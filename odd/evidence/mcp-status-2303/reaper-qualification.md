@@ -23,3 +23,18 @@ The `auth-storage` failure from the full suite is **not replicated** in isolatio
 The baseline copy kept candidate-built `dist` outputs. None of these five tests depend on the changed coding-agent files: the parent verified that `auth-storage` imports none of them. The first preparation attempt failed only because `cp -a` leaves stale Git index stat data. The single correction refreshes the index before comparing; content and tree identity were verified.
 
 `reaper-qualification.tar.gz` contains the scripts, inputs, every command, stream and exit, and checksums.
+
+## Follow-up: full suite with a subreaper and the auth-storage comparison
+
+One full `./test.sh` run on the candidate, under `tini -s --` and otherwise identical to the verifier's run, exited 1 after 165 s with **one** failure: coding-agent `auth-storage.test.ts` "keeps a coalesced reload alive while another credential reader is waiting" (expected key `new`, got `old`). The four process-tree failures did not recur. Evidence: `full-suite-tini.tar.gz`.
+
+The coding-agent package suite then ran once per tree, under the same subreaper and with a fresh HOME and TMPDIR:
+
+| Tree | Passed | Failed | Skipped | Failing test |
+|---|---:|---:|---:|---|
+| Baseline `6291b9b` | 2,877 | 1 | 50 | the same auth-storage case, same error |
+| Candidate `d3a5ca8` | 2,887 | 1 | 50 | the same auth-storage case, same error |
+
+The ten extra candidate tests are the new MCP status tests; all of them pass. The auth-storage failure is therefore present **without** this change. It fails when run within its package suite and passes alone, on both trees.
+
+A plausible, unverified mechanism: `getFileRevision` keys on `dev:ino:size:mtimeNs:ctimeNs`, and the test rewrites the file with content of the same size. Two writes within one coarse kernel timestamp tick can therefore look unchanged. That code is not touched by this work. Evidence: `coding-agent-compare.tar.gz`.

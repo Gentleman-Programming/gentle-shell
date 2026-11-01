@@ -6,6 +6,8 @@ Gentle Shell extensions use Pi's native MCP status API directly. No second MCP m
 
 Use a Pi build that exposes `pi.getMcpStatus()` and `pi.onMcpStatusChanged()`. Published Pi 1.4.0 predates these methods; this Shell change does not claim that an upstream release is already available or raise the optional peer requirement to a nonexistent version. Feature-detect both methods on older Pi builds.
 
+The native contribution is preserved in [`patches/pi-mcp-status-2303.patch`](../patches/pi-mcp-status-2303.patch), targeting Pi base `6291b9b` and original commit `c8fb968`. This is an upstream contribution artifact; Shell never applies it to installed dependencies.
+
 Configured-server counts and `pi.getAllTools()` are **not** connection health. A server can retain registered tools after its transport dies. Until the native API is available, show `connection status: /mcp`, not an inferred ready/error state.
 
 ## Extension example

@@ -1,0 +1,734 @@
+From c8fb968ea8c5672e11217b02610a729a80cac881 Mon Sep 17 00:00:00 2001
+From: Alan Buscaglia <gentlemanprogramming@gmail.com>
+Date: Sun, 1 Nov 2026 13:33:48 +0100
+Subject: [PATCH] feat(coding-agent): expose sanitized MCP server status
+
+---
+ packages/coding-agent/docs/extensions.md      |   4 +
+ packages/coding-agent/docs/mcp.md             |  32 +++
+ packages/coding-agent/docs/sdk.md             |   2 +
+ .../src/core/extensions/loader.ts             |  14 ++
+ .../coding-agent/src/core/extensions/types.ts |   7 +
+ packages/coding-agent/src/core/mcp-status.ts  |  72 ++++++
+ .../coding-agent/src/extensions/mcp/index.ts  |  21 ++
+ .../src/extensions/mcp/runtime.ts             |  39 ++-
+ packages/coding-agent/src/index.ts            |   1 +
+ packages/coding-agent/test/mcp-status.test.ts |  66 +++++
+ .../test/suite/mcp-status.test.ts             | 238 ++++++++++++++++++
+ 11 files changed, 494 insertions(+), 2 deletions(-)
+ create mode 100644 packages/coding-agent/src/core/mcp-status.ts
+ create mode 100644 packages/coding-agent/test/mcp-status.test.ts
+ create mode 100644 packages/coding-agent/test/suite/mcp-status.test.ts
+
+diff --git a/packages/coding-agent/docs/extensions.md b/packages/coding-agent/docs/extensions.md
+index 5879058..9e3ad2d 100644
+--- a/packages/coding-agent/docs/extensions.md
++++ b/packages/coding-agent/docs/extensions.md
+@@ -2104,6 +2104,10 @@ Register a selectable catalog entry that routes each request to a physical model
+ 
+ Register an MCP server for the current session. See [MCP Servers](#mcp-servers).
+ 
++### pi.getMcpStatus() / pi.onMcpStatusChanged(listener)
++
++Read a sanitized native MCP connection-status snapshot and subscribe to changes. Unlike `getMcpServers()` and `getAllTools()`, these report transport state, not registrations. Neither method starts or reconnects servers. The subscription returns `{ dispose() }`; dispose it on `session_shutdown`. See [Observe connection status](mcp.md#observe-connection-status) for the schema, lifecycle and example.
++
+ ### pi.registerToolRenderer(resolver)
+ 
+ Choose how calls to any tool are drawn, including tools that are not registered yet, such as MCP tools in a resumed session before their server connected. The resolver receives the tool name and `next()`, which returns what the remaining resolvers (in extension load order), then the registered tool, would use, so `next() ?? mine` only fills in.
+diff --git a/packages/coding-agent/docs/mcp.md b/packages/coding-agent/docs/mcp.md
+index 5c6aa7d..0c133fc 100644
+--- a/packages/coding-agent/docs/mcp.md
++++ b/packages/coding-agent/docs/mcp.md
+@@ -263,6 +263,38 @@ Extensions can add servers for the current session with `pi.registerMcpServer(na
+ 
+ Changes to enabled state or exposure apply only to the current session. A file-configured server with the same name takes precedence, and `/mcp` lists the overridden registration. `pi mcp` shell commands do not load extensions and only see file-configured servers.
+ 
++### Observe connection status
++
++Extensions can read the native manager without opening connections:
++
++```typescript
++import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
++
++export default function (pi: ExtensionAPI) {
++  const subscription = pi.onMcpStatusChanged((all) => {
++    console.log(all); // Only sanitized status fields, never transport diagnostics.
++  });
++  pi.on("session_start", () => console.log(pi.getMcpStatus()));
++  pi.on("session_shutdown", () => subscription.dispose());
++}
++```
++
++`getMcpStatus()` returns detached `McpServerStatus[]` snapshots. `onMcpStatusChanged()` receives a fresh snapshot whenever a public field changes, including tool counts; it does not immediately call the listener. `dispose()` is idempotent. Subscriptions are also removed on runtime replacement or a failed extension factory. Rebind after reload or session replacement, like other extension state.
++
++| Field | Meaning |
++|---|---|
++| `name` | Normalized namespace suffix: `dev-docs` becomes `dev_docs`, matching `mcp__dev_docs`. |
++| `state` | Exactly `connecting`, `ready`, `error`, or `disabled`. |
++| `tools?` | Registered tool count, when known; tools can remain registered after a connection drops. |
++| `error?` | Only `{ kind: "auth" \| "timeout" \| "transport" \| "config" \| "unknown" }`, when in `error`. |
++| `since` | Unix milliseconds of the last public **state** change; count/category-only updates keep it. |
++
++Native `connected` maps to `ready`; pending startup/reconnect maps to `connecting`; disabled entries map to `disabled`. Disconnected, failed, closed and authentication-required connections map to `error`. Error categories come from typed failures, not message parsing; unclassified failures use `unknown`. Configuration-value resolution failures use `config`.
++
++Snapshots never contain configuration, credentials, URLs, headers, environment values, auth prompts, stderr or raw errors. Full diagnostics and connection/auth controls remain in `/mcp`. Invalid configuration entries that cannot form runtime server records remain diagnostics in `/mcp`; they do not acquire invented status identities.
++
++Before the native manager starts, or when it is disabled/replaced or has no servers, the snapshot is empty. Shutdown clears it. Reading or subscribing never loads the MCP client, validates configuration, waits for startup, opens a transport, retries a call or starts authentication. A `ready` state is the runtime's known connection state, not an active health probe.
++
+ ### Replace the built-in MCP support
+ 
+ An installed extension that registers `/mcp`, such as `pi-mcp-adapter`, replaces the built-in MCP support for sessions. Pi then does not read `mcp.json` or connect its servers in a session, and `/mcp` belongs to the extension. Remove the extension to restore the built-in behavior. To disable built-in MCP support without a replacement, disable `mcp` under Built-in in `pi config`, or set `"extensions": ["-builtin:mcp"]` in [settings](settings.md#resources). `--no-mcp` disables it for one run.
+diff --git a/packages/coding-agent/docs/sdk.md b/packages/coding-agent/docs/sdk.md
+index 7d0883b..a92c285 100644
+--- a/packages/coding-agent/docs/sdk.md
++++ b/packages/coding-agent/docs/sdk.md
+@@ -115,6 +115,8 @@ Inline extension factories can be supplied through `DefaultResourceLoader`. Give
+ 
+ The CLI loads `codemode`, `tool_search`, and MCP as built-in extensions. SDK sessions do not; add `createCodemodeExtension()`, `createToolSearchExtension()`, and `createMcpExtension()` to the `extensionFactories` of `DefaultResourceLoader`. `codemode` and `tool_search` are registered inactive: enable them through the `defaultTools` setting (`["+codemode", "+tool_search"]` keeps the other default tools), or let the MCP extension activate them: `codemode` for servers with `codemode` exposure, `tool_search` for servers with `deferred` exposure. The MCP extension connects its servers on `session_start`, so call `session.bindExtensions()`. See [Codemode and MCP](../examples/sdk/14-codemode-mcp.ts).
+ 
++Extensions in SDK sessions can observe native connection state through `pi.getMcpStatus()` and `pi.onMcpStatusChanged()` once the MCP extension is included. These reads do not load or connect MCP; see [Observe connection status](mcp.md#observe-connection-status).
++
+ See the focused examples for [models](../examples/sdk/02-custom-model.ts), [tools](../examples/sdk/05-tools.ts), [extensions](../examples/sdk/06-extensions.ts), and [full control](../examples/sdk/12-full-control.ts).
+ 
+ ## Examples
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index ff9f127..492d0eb 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -16,6 +16,7 @@ import { createEventBus, type EventBus } from "../event-bus.ts";
+ import type { ExecOptions } from "../exec.ts";
+ import { execCommand } from "../exec.ts";
+ import { type McpServerConfig, McpServerRegistry, mcpNamespace, validateMcpServerConfig } from "../mcp-servers.ts";
++import { bindMcpStatusApi, getMcpStatus, subscribeMcpStatus } from "../mcp-status.ts";
+ import { readPiManifest } from "../pi-manifest.ts";
+ import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../source-info.ts";
+ import { time } from "../timings.ts";
+@@ -501,6 +502,18 @@ function createExtensionAPI(
+ 			return runtime.mcpServers.list();
+ 		},
+ 
++		getMcpStatus() {
++			assertActive();
++			return getMcpStatus(api);
++		},
++
++		onMcpStatusChanged(listener) {
++			assertActive();
++			const unsubscribe = runtime.trackEventBusSubscription(subscribeMcpStatus(api, listener));
++			if (state === "loading") loadingUnsubscribers.push(unsubscribe);
++			return { dispose: unsubscribe };
++		},
++
+ 		registerVirtualModel<TState>(model: ExtensionVirtualModel<TState>) {
+ 			assertActive();
+ 			// Routing runs after the runner binds, so the context is created per request. The state
+@@ -530,6 +543,7 @@ function createExtensionAPI(
+ 			},
+ 		},
+ 	} as ExtensionAPI;
++	bindMcpStatusApi(api, runtime);
+ 
+ 	return {
+ 		api,
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index 098f7fb..89e4ff7 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -66,6 +66,7 @@ import type { ExecOptions, ExecResult } from "../exec.ts";
+ import type { ReadonlyFooterDataProvider } from "../footer-data-provider.ts";
+ import type { KeybindingsManager } from "../keybindings.ts";
+ import type { McpServerConfig, McpServerRegistry, RegisteredMcpServer } from "../mcp-servers.ts";
++import type { McpServerStatus, McpStatusSubscription } from "../mcp-status.ts";
+ import type { CustomMessage } from "../messages.ts";
+ import type { ModelRegistry } from "../model-registry.ts";
+ import type { ScopedModel } from "../model-resolver.ts";
+@@ -1923,6 +1924,12 @@ export interface ExtensionAPI {
+ 	/** Every MCP server registered by extensions. For extensions that connect MCP servers. */
+ 	getMcpServers(): RegisteredMcpServer[];
+ 
++	/** Sanitized native MCP connection states. Never starts connections; empty before native MCP starts. */
++	getMcpStatus(): McpServerStatus[];
++
++	/** Observe public status changes. Read the initial snapshot separately; dispose on shutdown. */
++	onMcpStatusChanged(listener: (all: McpServerStatus[]) => void): McpStatusSubscription;
++
+ 	/**
+ 	 * Register a virtual model: a selectable catalog entry that routes each request to a physical
+ 	 * model. The selection (`ctx.model`, `model_change` entries) names the virtual model; assistant
+diff --git a/packages/coding-agent/src/core/mcp-status.ts b/packages/coding-agent/src/core/mcp-status.ts
+new file mode 100644
+index 0000000..b8eaea8
+--- /dev/null
++++ b/packages/coding-agent/src/core/mcp-status.ts
+@@ -0,0 +1,72 @@
++/** Sanitized native MCP status shared by extensions in one runtime. */
++import { createEventBus, type EventBus } from "./event-bus.ts";
++import type { ExtensionAPI, ExtensionRuntime } from "./extensions/types.ts";
++
++/** Read-only connection state; name is the part after `mcp__` in the tool namespace. */
++export interface McpServerStatus {
++	name: string;
++	state: "connecting" | "ready" | "error" | "disabled";
++	tools?: number;
++	error?: { kind: "auth" | "timeout" | "transport" | "config" | "unknown" };
++	/** Unix milliseconds when the public state last changed. */
++	since: number;
++}
++
++/** Stops status notifications; repeated disposal has no effect. */
++export interface McpStatusSubscription {
++	dispose(): void;
++}
++
++interface StatusChannel {
++	snapshot: McpServerStatus[];
++	events: EventBus;
++}
++
++const runtimes = new WeakMap<ExtensionRuntime, StatusChannel>();
++const apis = new WeakMap<ExtensionAPI, StatusChannel>();
++
++/** Attach a loaded extension to its runtime's status channel without loading MCP. */
++export function bindMcpStatusApi(api: ExtensionAPI, runtime: ExtensionRuntime): void {
++	let channel = runtimes.get(runtime);
++	if (!channel) {
++		channel = { snapshot: [], events: createEventBus() };
++		runtimes.set(runtime, channel);
++	}
++	apis.set(api, channel);
++}
++
++/** Return a detached snapshot without starting or reconnecting servers. */
++export function getMcpStatus(api: ExtensionAPI): McpServerStatus[] {
++	return structuredClone(apis.get(api)?.snapshot ?? []);
++}
++
++/** Subscribe to public changes; each consumer receives its own snapshot. */
++export function subscribeMcpStatus(api: ExtensionAPI, listener: (all: McpServerStatus[]) => void): () => void {
++	return (
++		apis.get(api)?.events.on("change", (snapshot) => {
++			// This channel is private; publishMcpStatus emits only the allowlisted snapshot below.
++			listener(structuredClone(snapshot as McpServerStatus[]));
++		}) ?? (() => {})
++	);
++}
++
++/** Publish native transitions through an explicit allowlist, never transport/config objects. */
++export function publishMcpStatus(api: ExtensionAPI, statuses: Omit<McpServerStatus, "since">[]): void {
++	const channel = apis.get(api);
++	if (!channel) return;
++	const previous = new Map(channel.snapshot.map((status) => [status.name, status]));
++	const now = Date.now();
++	const snapshot = statuses.map((status): McpServerStatus => {
++		const old = previous.get(status.name);
++		return {
++			name: status.name,
++			state: status.state,
++			...(status.tools === undefined ? {} : { tools: status.tools }),
++			...(status.error ? { error: { kind: status.error.kind } } : {}),
++			since: old?.state === status.state ? old.since : now,
++		};
++	});
++	if (JSON.stringify(snapshot) === JSON.stringify(channel.snapshot)) return;
++	channel.snapshot = snapshot;
++	channel.events.emit("change", snapshot);
++}
+diff --git a/packages/coding-agent/src/extensions/mcp/index.ts b/packages/coding-agent/src/extensions/mcp/index.ts
+index 8a97d7f..4eeacd0 100644
+--- a/packages/coding-agent/src/extensions/mcp/index.ts
++++ b/packages/coding-agent/src/extensions/mcp/index.ts
+@@ -38,6 +38,7 @@ import type {
+ 	ToolDefinition,
+ } from "../../core/extensions/types.ts";
+ import { mcpNamespace } from "../../core/mcp-servers.ts";
++import { type McpServerStatus, publishMcpStatus } from "../../core/mcp-status.ts";
+ import type { ModelRegistry } from "../../core/model-registry.ts";
+ import { openBrowser } from "../../utils/open-browser.ts";
+ import { CODEMODE_TOOL_NAME } from "../codemode/tool.ts";
+@@ -329,6 +330,26 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
+ 		};
+ 		const listeners = new Set<() => void>();
+ 		const emitChange = () => {
++			publishMcpStatus(
++				pi,
++				servers.map((server): Omit<McpServerStatus, "since"> => {
++					const connection = server.connection;
++					const state = !isEnabled(server)
++						? "disabled"
++						: connection?.state === "connected"
++							? "ready"
++							: !connection || connection.state === "connecting"
++								? "connecting"
++								: "error";
++					const tools = serverTools.get(server.entry.name)?.size;
++					return {
++						name: mcpNamespace(server.entry.name).slice("mcp__".length),
++						state,
++						...(tools === undefined ? {} : { tools }),
++						...(state === "error" ? { error: { kind: connection?.errorKind ?? "unknown" } } : {}),
++					};
++				}),
++			);
+ 			for (const listener of listeners) listener();
+ 		};
+ 		const subscribe = (listener: () => void) => {
+diff --git a/packages/coding-agent/src/extensions/mcp/runtime.ts b/packages/coding-agent/src/extensions/mcp/runtime.ts
+index f13d21b..854ac70 100644
+--- a/packages/coding-agent/src/extensions/mcp/runtime.ts
++++ b/packages/coding-agent/src/extensions/mcp/runtime.ts
+@@ -16,10 +16,12 @@ import {
+ 	type ListResourceTemplatesResult,
+ 	McpAuthRequiredError,
+ 	McpClient,
++	McpConnectionClosedError,
+ 	McpError,
+ 	McpHttpError,
+ 	type McpRequestOptions,
+ 	McpSessionExpiredError,
++	McpTimeoutError,
+ 	type Tool as McpTool,
+ 	type McpTransport,
+ 	type ReadResourceResult,
+@@ -30,6 +32,7 @@ import {
+ } from "@earendil-works/pi-mcp";
+ import { McpOAuthAuthorizationRequiredError, type OAuthChallenge } from "@earendil-works/pi-mcp/oauth";
+ import { VERSION } from "../../config.ts";
++import type { McpServerStatus } from "../../core/mcp-status.ts";
+ import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
+ import type { McpServerEntry } from "./config.ts";
+ import type { McpServerLog } from "./log.ts";
+@@ -66,6 +69,30 @@ function errorMessage(error: unknown): string {
+ 	return error instanceof Error ? error.message : String(error);
+ }
+ 
++const configurationErrors = new WeakSet<Error>();
++
++/** Preserve config diagnostics for /mcp while retaining a typed, value-free public category. */
++function configValue<T>(resolveValue: () => T): T {
++	try {
++		return resolveValue();
++	} catch (error) {
++		if (error instanceof Error) configurationErrors.add(error);
++		throw error;
++	}
++}
++
++function statusErrorKind(error: unknown): NonNullable<McpServerStatus["error"]>["kind"] {
++	if (error instanceof McpAuthRequiredError || error instanceof McpOAuthAuthorizationRequiredError) return "auth";
++	if (
++		error instanceof McpTimeoutError ||
++		(error instanceof McpHttpError && (error.status === 408 || error.status === 504))
++	)
++		return "timeout";
++	if (error instanceof Error && configurationErrors.has(error)) return "config";
++	if (error instanceof McpConnectionClosedError || error instanceof McpHttpError) return "transport";
++	return "unknown";
++}
++
+ /** Network failures and overloaded or restarting servers, which are worth another attempt. */
+ function isTransientError(error: unknown): boolean {
+ 	if (error instanceof McpHttpError) {
+@@ -104,13 +131,13 @@ export function createDefaultTransport(
+ 	if ("url" in config) {
+ 		return new StreamableHttpTransport({
+ 			url: config.url,
+-			headers: resolveHeadersOrThrow(config.headers, `MCP server "${name}"`),
++			headers: configValue(() => resolveHeadersOrThrow(config.headers, `MCP server "${name}"`)),
+ 			authProvider,
+ 		});
+ 	}
+ 	const env: Record<string, string> = {};
+ 	for (const [key, value] of Object.entries(config.env ?? {})) {
+-		env[key] = resolveConfigValueOrThrow(value, `MCP server "${name}" env "${key}"`);
++		env[key] = configValue(() => resolveConfigValueOrThrow(value, `MCP server "${name}" env "${key}"`));
+ 	}
+ 	return new StdioTransport({
+ 		command: expandHome(config.command),
+@@ -140,6 +167,8 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 	readonly entry: McpServerEntry;
+ 	state: ServerState = "connecting";
+ 	error: string | undefined;
++	/** Closed public category; raw error text remains exclusively in /mcp diagnostics. */
++	errorKind: NonNullable<McpServerStatus["error"]>["kind"] | undefined;
+ 	tools: McpTool[] = [];
+ 	/**
+ 	 * Whether the server offers resources, which the resource tools list and read on demand. They are
+@@ -325,6 +354,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 	private markNeedsAuth(): void {
+ 		this.state = "needs-auth";
+ 		this.error = undefined;
++		this.errorKind = "auth";
+ 		this.changed();
+ 	}
+ 
+@@ -339,6 +369,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 
+ 	private async open(): Promise<McpClient> {
+ 		this.state = "connecting";
++		this.errorKind = undefined;
+ 		this.changed();
+ 		const retries = "url" in this.entry.config ? CONNECT_RETRY_DELAYS_MS : [];
+ 		for (let attempt = 0; ; attempt++) {
+@@ -392,6 +423,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 			this.instructions = client.instructions?.trim() || undefined;
+ 			this.state = "connected";
+ 			this.error = undefined;
++			this.errorKind = undefined;
+ 			this.onTools(this);
+ 			this.changed();
+ 			return client;
+@@ -412,6 +444,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 			return new Error(signInRequiredMessage(this.entry));
+ 		}
+ 		this.state = this.closed ? "closed" : "failed";
++		this.errorKind = this.closed ? "transport" : statusErrorKind(error);
+ 		this.error = this.stderrTail ? `${errorMessage(error)}\n${this.stderrTail}` : errorMessage(error);
+ 		this.changed();
+ 		return new Error(`MCP server "${this.entry.name}" failed to connect: ${this.error}`);
+@@ -422,6 +455,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 		if (this.client !== client || this.closed) return;
+ 		this.client = undefined;
+ 		this.state = "disconnected";
++		this.errorKind = "transport";
+ 		const stderr = stdio?.stderr.trim().slice(-STDERR_TAIL_CHARS);
+ 		this.error = stderr ? `Connection closed\n${stderr}` : "Connection closed";
+ 		this.changed();
+@@ -443,6 +477,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
+ 	async close(): Promise<void> {
+ 		this.shutdown.abort();
+ 		this.state = "closed";
++		this.errorKind = "transport";
+ 		this.changed();
+ 		const client = this.client;
+ 		this.client = undefined;
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index 7e25c2c..28c50af 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -219,6 +219,7 @@ export {
+ // Footer data provider (git branch + extension statuses - data not otherwise available to extensions)
+ export type { ReadonlyFooterDataProvider } from "./core/footer-data-provider.ts";
+ export type { RegisteredMcpServer } from "./core/mcp-servers.ts";
++export type { McpServerStatus, McpStatusSubscription } from "./core/mcp-status.ts";
+ export { convertToLlm } from "./core/messages.ts";
+ export { ModelRegistry } from "./core/model-registry.ts";
+ export {
+diff --git a/packages/coding-agent/test/mcp-status.test.ts b/packages/coding-agent/test/mcp-status.test.ts
+new file mode 100644
+index 0000000..691b1aa
+--- /dev/null
++++ b/packages/coding-agent/test/mcp-status.test.ts
+@@ -0,0 +1,66 @@
++import { describe, expect, it, vi } from "vitest";
++import { createEventBus } from "../src/core/event-bus.ts";
++import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
++import type { ExtensionAPI } from "../src/core/extensions/types.ts";
++
++async function consumer() {
++	const runtime = createExtensionRuntime();
++	let api: ExtensionAPI | undefined;
++	await loadExtensionFromFactory(
++		(pi) => {
++			api = pi;
++		},
++		process.cwd(),
++		createEventBus(),
++		runtime,
++	);
++	if (!api) throw new Error("Consumer did not load");
++	return { pi: api, runtime };
++}
++
++// Gentleman-Programming/gentle-shell#2303: registrations are not connection health.
++describe("MCP status API", () => {
++	it("returns independent empty snapshots without connecting registered servers", async () => {
++		const { pi } = await consumer();
++		pi.registerMcpServer("docs", { command: "never-start-this-server" });
++		const first = pi.getMcpStatus();
++		expect(first).toEqual([]);
++		expect(pi.getMcpStatus()).not.toBe(first);
++		expect(pi.getMcpStatus()).toEqual([]);
++		expect(pi.getMcpServers()).toMatchObject([{ name: "docs", config: { command: "never-start-this-server" } }]);
++	});
++
++	it("returns an idempotent disposable without publishing invented state", async () => {
++		const { pi, runtime } = await consumer();
++		const changed = vi.fn();
++		const subscription = pi.onMcpStatusChanged(changed);
++		expect(changed).not.toHaveBeenCalled();
++		subscription.dispose();
++		subscription.dispose();
++		runtime.invalidate();
++		expect(changed).not.toHaveBeenCalled();
++		expect(() => pi.getMcpStatus()).toThrow("stale");
++		expect(() => pi.onMcpStatusChanged(changed)).toThrow("stale");
++	});
++
++	it("invalidates status access after a failed extension factory", async () => {
++		let captured: ExtensionAPI | undefined;
++		const runtime = createExtensionRuntime();
++		await expect(
++			loadExtensionFromFactory(
++				(pi) => {
++					captured = pi;
++					pi.onMcpStatusChanged(() => {});
++					throw new Error("factory failed");
++				},
++				process.cwd(),
++				createEventBus(),
++				runtime,
++			),
++		).rejects.toThrow("factory failed");
++		if (!captured) throw new Error("Factory was not called");
++		const pi = captured;
++		expect(() => pi.getMcpStatus()).toThrow("failed to load");
++		expect(() => pi.onMcpStatusChanged(() => {})).toThrow("failed to load");
++	});
++});
+diff --git a/packages/coding-agent/test/suite/mcp-status.test.ts b/packages/coding-agent/test/suite/mcp-status.test.ts
+new file mode 100644
+index 0000000..1841da6
+--- /dev/null
++++ b/packages/coding-agent/test/suite/mcp-status.test.ts
+@@ -0,0 +1,238 @@
++import {
++	type JsonRpcRequest,
++	LATEST_PROTOCOL_VERSION,
++	McpAuthRequiredError,
++	McpConnectionClosedError,
++	McpTimeoutError,
++} from "@earendil-works/pi-mcp";
++import { createInMemoryTransportPair } from "@earendil-works/pi-mcp/testing";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { InMemoryAuthStorageBackend } from "../../src/core/auth-storage.ts";
++import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
++import type { McpServerStatus } from "../../src/core/mcp-status.ts";
++import type { McpServerEntry } from "../../src/extensions/mcp/config.ts";
++import { createMcpExtension, type McpTransportFactory } from "../../src/extensions/mcp/index.ts";
++import { McpOAuthCredentialStore } from "../../src/extensions/mcp/oauth.ts";
++import { createDefaultTransport } from "../../src/extensions/mcp/runtime.ts";
++import { createHarness, createTestUiContext, type Harness } from "./harness.ts";
++
++function fakeServer() {
++	const pair = createInMemoryTransportPair();
++	let tools = ["search"];
++	let initialize: JsonRpcRequest | undefined;
++	const initialized = () => {
++		if (!initialize) throw new Error("Initialize not received");
++		return pair.server.send({
++			jsonrpc: "2.0",
++			id: initialize.id,
++			result: {
++				protocolVersion: LATEST_PROTOCOL_VERSION,
++				capabilities: { tools: {} },
++				serverInfo: { name: "fixture", version: "1" },
++			},
++		});
++	};
++	pair.server.onMessage((message) => {
++		if (!("id" in message) || !("method" in message)) return;
++		if (message.method === "initialize") {
++			initialize = message as JsonRpcRequest;
++			return;
++		}
++		const result =
++			message.method === "tools/list"
++				? { tools: tools.map((name) => ({ name, inputSchema: { type: "object" } })) }
++				: {};
++		queueMicrotask(() => {
++			void pair.server.send({ jsonrpc: "2.0", id: message.id, result });
++		});
++	});
++	return {
++		...pair,
++		initialized,
++		hasInitialize: () => initialize !== undefined,
++		setTools: async (names: string[]) => {
++			tools = names;
++			await pair.server.send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
++		},
++	};
++}
++
++// Gentleman-Programming/gentle-shell#2303: observe the native transport, not the tool inventory.
++describe("native MCP status snapshots and events", () => {
++	const harnesses: Harness[] = [];
++	afterEach(() => {
++		while (harnesses.length) harnesses.pop()?.cleanup();
++		vi.restoreAllMocks();
++		vi.unstubAllEnvs();
++	});
++
++	async function setup(servers: McpServerEntry[], createTransport: McpTransportFactory) {
++		let captured: ExtensionAPI | undefined;
++		const events: McpServerStatus[][] = [];
++		const harness = await createHarness({
++			extensionFactories: [
++				(pi) => {
++					captured = pi;
++					pi.onMcpStatusChanged((all) => events.push(all));
++				},
++				createMcpExtension({
++					loadConfig: () => ({ servers, errors: ["fixture-only config diagnostic"] }),
++					credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
++					createTransport,
++				}),
++			],
++		});
++		harnesses.push(harness);
++		if (!captured) throw new Error("Consumer did not load");
++		const pi = captured;
++		expect(pi.getMcpStatus()).toEqual([]);
++		await harness.session.bindExtensions({ uiContext: createTestUiContext() });
++		return { harness, pi, events };
++	}
++
++	it("publishes real transitions, normalized namespaces, stable timestamps and detached snapshots", async () => {
++		const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
++		const server = fakeServer();
++		const createTransport = vi.fn(() => {
++			void server.server.start();
++			return server.client;
++		});
++		const { pi, events } = await setup(
++			[
++				{ name: "dev-docs", source: "fixture", config: { command: "fixture" } },
++				{ name: "off", source: "fixture", config: { command: "never-start", enabled: false } },
++			],
++			createTransport,
++		);
++		expect(pi.getMcpStatus()).toEqual([
++			{ name: "dev_docs", state: "connecting", since: 1000 },
++			{ name: "off", state: "disabled", since: 1000 },
++		]);
++		await vi.waitFor(() => expect(server.hasInitialize()).toBe(true));
++		const changes = events.length;
++		for (let i = 0; i < 3; i++) pi.getMcpStatus();
++		expect(createTransport).toHaveBeenCalledTimes(1);
++		expect(events).toHaveLength(changes);
++		clock.mockReturnValue(2000);
++		await server.initialized();
++		await vi.waitFor(() =>
++			expect(pi.getMcpStatus()[0]).toEqual({ name: "dev_docs", state: "ready", tools: 1, since: 2000 }),
++		);
++		expect(
++			pi
++				.getAllTools()
++				.filter((tool) => tool.namespace?.name === "mcp__dev_docs")
++				.map((tool) => tool.name),
++		).toEqual(["mcp__dev_docs__search"]);
++		const copy = pi.getMcpStatus();
++		copy[0].state = "disabled";
++		expect(pi.getMcpStatus()[0].state).toBe("ready");
++		clock.mockReturnValue(3000);
++		await server.setTools(["search", "extra"]);
++		await vi.waitFor(() =>
++			expect(pi.getMcpStatus()[0]).toEqual({ name: "dev_docs", state: "ready", tools: 2, since: 2000 }),
++		);
++		clock.mockReturnValue(4000);
++		await server.server.close();
++		await vi.waitFor(() =>
++			expect(pi.getMcpStatus()[0]).toEqual({
++				name: "dev_docs",
++				state: "error",
++				tools: 2,
++				error: { kind: "transport" },
++				since: 4000,
++			}),
++		);
++		expect(pi.getAllTools().map((tool) => tool.name)).toContain("mcp__dev_docs__search");
++		const error = pi.getMcpStatus();
++		if (error[0].error) error[0].error.kind = "unknown";
++		expect(pi.getMcpStatus()[0].error).toEqual({ kind: "transport" });
++		expect(events.map((all) => all[0]?.state)).toEqual(["connecting", "ready", "ready", "error"]);
++		expect(events[1][0].state).toBe("ready");
++		expect(createTransport).toHaveBeenCalledTimes(1);
++	});
++
++	it.each([
++		[
++			"auth",
++			new McpAuthRequiredError(
++				new Response(null, { status: 401, headers: { "WWW-Authenticate": "Bearer realm=fixture-private" } }),
++				"fixture-secret",
++			),
++		],
++		["timeout", new McpTimeoutError(10)],
++		["transport", new McpConnectionClosedError("fixture-secret https://user:pass@private.invalid:444/secret")],
++		["unknown", new Error("fixture-secret Authorization: Bearer fixture-token /private/fixture")],
++	] as const)("exposes only the typed %s category on snapshots and events", async (kind, failure) => {
++		const pair = createInMemoryTransportPair();
++		pair.client.start = async () => {
++			throw failure;
++		};
++		const { pi, events } = await setup(
++			[
++				{
++					name: "docs",
++					source: "private-fixture-path",
++					config: { url: "https://private.invalid", headers: { "X-Fixture": "fixture-secret" } },
++				},
++			],
++			() => pair.client,
++		);
++		await vi.waitFor(() => expect(pi.getMcpStatus()[0]?.state).toBe("error"));
++		expect(pi.getMcpStatus()).toEqual([{ name: "docs", state: "error", error: { kind }, since: expect.any(Number) }]);
++		expect(events.at(-1)).toEqual(pi.getMcpStatus());
++		for (const value of [
++			"fixture-secret",
++			"fixture-token",
++			"private.invalid",
++			"private-fixture-path",
++			"WWW-Authenticate",
++			"Authorization",
++		])
++			expect(JSON.stringify([events, pi.getMcpStatus()])).not.toContain(value);
++	});
++
++	it("classifies configuration resolution failures without exposing values or starting a transport", async () => {
++		vi.stubEnv("PI_MCP_STATUS_TEST_MISSING", undefined);
++		const { pi } = await setup(
++			[
++				{
++					name: "docs",
++					source: "fixture",
++					// biome-ignore lint/suspicious/noTemplateCurlyInString: Literal MCP configuration reference.
++					config: { command: "never-start", env: { FIXTURE: "${PI_MCP_STATUS_TEST_MISSING}" } },
++				},
++			],
++			createDefaultTransport,
++		);
++		await vi.waitFor(() => expect(pi.getMcpStatus()[0]?.state).toBe("error"));
++		expect(pi.getMcpStatus()).toEqual([
++			{ name: "docs", state: "error", error: { kind: "config" }, since: expect.any(Number) },
++		]);
++		expect(JSON.stringify(pi.getMcpStatus())).not.toContain("PI_MCP_STATUS_TEST_MISSING");
++	});
++
++	it("stops disposed subscriptions, clears shutdown state and isolates replacement runtimes", async () => {
++		const { harness, pi } = await setup(
++			[{ name: "off", source: "fixture", config: { command: "never-start", enabled: false } }],
++			() => {
++				throw new Error("Disabled server connected");
++			},
++		);
++		const changed = vi.fn();
++		const subscription = pi.onMcpStatusChanged(changed);
++		subscription.dispose();
++		subscription.dispose();
++		await harness.session.extensionRunner?.emit({ type: "session_shutdown", reason: "reload" });
++		expect(pi.getMcpStatus()).toEqual([]);
++		expect(changed).not.toHaveBeenCalled();
++		const replacement = await setup(
++			[{ name: "new", source: "fixture", config: { command: "never-start", enabled: false } }],
++			() => {
++				throw new Error("Disabled server connected");
++			},
++		);
++		expect(replacement.pi.getMcpStatus().map((status) => status.name)).toEqual(["new"]);
++		expect(pi.getMcpStatus()).toEqual([]);
++	});
++});
+-- 
+2.53.0
+

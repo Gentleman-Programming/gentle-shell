@@ -1,0 +1,55 @@
+From 85a0576e35696a14d66aa4fdcd4b4dbe2e4b50cb Mon Sep 17 00:00:00 2001
+From: Alan Buscaglia <gentlemanprogramming@gmail.com>
+Date: Sun, 1 Nov 2026 18:23:21 +0100
+Subject: [PATCH] test(codemode): observe actual process exit from parent
+
+---
+ .../codemode/test/fixtures/worker-process-exit.ts   |  3 ---
+ packages/codemode/test/worker-lifetime.test.ts      | 13 ++++++++-----
+ 2 files changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/packages/codemode/test/fixtures/worker-process-exit.ts b/packages/codemode/test/fixtures/worker-process-exit.ts
+index f411a9a..e6eae37 100644
+--- a/packages/codemode/test/fixtures/worker-process-exit.ts
++++ b/packages/codemode/test/fixtures/worker-process-exit.ts
+@@ -3,9 +3,6 @@ import { CodemodeSandbox } from "../../src/runtime/host.ts";
+ const how = process.argv[2];
+ if (how !== "abort" && how !== "timeout" && how !== "close") throw new Error(`Unknown stop mode: ${how}`);
+ const started = performance.now();
+-process.on("exit", () => {
+-	console.log(JSON.stringify({ type: "exit", elapsedMs: performance.now() - started }));
+-});
+ const controller = new AbortController();
+ let timer: ReturnType<typeof setTimeout> | undefined;
+ let workerExited = false;
+diff --git a/packages/codemode/test/worker-lifetime.test.ts b/packages/codemode/test/worker-lifetime.test.ts
+index 67ac4b2..943deff 100644
+--- a/packages/codemode/test/worker-lifetime.test.ts
++++ b/packages/codemode/test/worker-lifetime.test.ts
+@@ -214,15 +214,18 @@ describe.each(runtimes)("$name process lifetime", ({ name, command, available })
+ 		name === "Node" ? "exits promptly after %s with a real worker" : "settles %s promptly with a real worker",
+ 		async (how) => {
+ 			const fixture = fileURLToPath(new URL("./fixtures/worker-process-exit.ts", import.meta.url));
+-			const { stdout } = await promisify(execFile)(command, [fixture, how], { timeout: 20000 });
++			const started = performance.now();
++			// execFile resolves only after the real process exits successfully and its streams close.
++			const { stdout, stderr } = await promisify(execFile)(command, [fixture, how], { timeout: 20000 });
++			const processElapsedMs = performance.now() - started;
+ 			const lines = stdout.trim().split(/\r?\n/);
+-			expect(lines).toHaveLength(2);
++			expect(stderr).toBe("");
++			expect(lines).toHaveLength(1);
+ 			const result = JSON.parse(lines[0]) as { type: string; kind: string; elapsedMs: number };
+-			const exit = JSON.parse(lines[1]) as { type: string; elapsedMs: number };
+ 			expect(result).toMatchObject({ type: "result", kind: how === "timeout" ? "timeout" : "aborted" });
+-			expect(exit.type).toBe("exit");
+ 			expect(result.elapsedMs).toBeLessThan(1000);
+-			if (name === "Node") expect(exit.elapsedMs - result.elapsedMs).toBeLessThan(1000);
++			// Including process startup makes this a conservative bound on the delay after the result.
++			if (name === "Node") expect(processElapsedMs - result.elapsedMs).toBeLessThan(1000);
+ 		},
+ 		25000,
+ 	);
+-- 
+2.53.0
+

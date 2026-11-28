@@ -172,6 +172,20 @@ test("validated ASSESS objects reach the mocked native facade with parsed fields
 	assert.deepEqual(requests[1], requests[0]);
 });
 
+test("ASSESS accepts empty and whitespace-only string input as an empty object (#1648)", async () => {
+	const requests: unknown[] = [];
+	const native = { assess: async (request: unknown) => { requests.push(request); throw new Error("mock assessment unavailable"); } } as unknown as NativeReviewCli;
+	for (const input of ["", "   "]) {
+		await __testing.executeReviewControllerOperation({ operation: "assess", input }, process.cwd(), native);
+	}
+	assert.deepEqual(requests, [{ cwd: process.cwd() }, { cwd: process.cwd() }]);
+	await assert.rejects(
+		() => __testing.executeReviewControllerOperation({ operation: "assess", input: "{" }, process.cwd(), native),
+		/not valid JSON/,
+	);
+	assert.equal(requests.length, 2);
+});
+
 test("ASSESS ignores empty top-level selection defaults and targets the selected child repository (#2808)", async (t) => {
 	const parent = realpathSync(mkdtempSync(join(tmpdir(), "assess-parent-")));
 	t.after(() => rmSync(parent, { recursive: true, force: true }));

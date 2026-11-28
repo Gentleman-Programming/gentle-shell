@@ -78,25 +78,28 @@ export class DesktopTelemetryBridge {
 		if (method === "get_telemetry") {
 			const invalid = parseGetTelemetryParams(params);
 			if (invalid) return { ok: false, error: invalid.error };
-			return this.observed(await this.readPolicy());
+			const lifetime = this.watcher.lifetime;
+			return this.observed(await this.readPolicy(), lifetime);
 		}
 		if (method === "set_telemetry") {
 			// Parse first: a malformed request never runs gentle-ai.
 			const request = parseSetTelemetryParams(params);
 			if ("error" in request) return { ok: false, error: request.error };
 			// Its own file change is not an external one: the answer is the baseline.
+			const lifetime = this.watcher.lifetime;
 			return this.watcher.own(async () => {
 				const written = await this.run([request.enabled ? "enable" : "disable", "--json"]);
 				// The output carries install_id and endpoint: only success matters.
 				if (written.ok === false) return { ok: false, error: written.error };
-				return this.observed(await this.readPolicy());
+				return this.observed(await this.readPolicy(), lifetime);
 			});
 		}
 		return undefined;
 	}
 
-	private observed(outcome: DesktopRpcOutcome): DesktopRpcOutcome {
-		this.watcher.observe(outcome);
+	/** The caller always gets its answer; only a result from the current session lifetime moves the baseline. */
+	private observed(outcome: DesktopRpcOutcome, lifetime: number): DesktopRpcOutcome {
+		this.watcher.observe(outcome, lifetime);
 		return outcome;
 	}
 

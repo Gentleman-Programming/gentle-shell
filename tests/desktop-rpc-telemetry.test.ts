@@ -647,7 +647,7 @@ test("a window that closes during an own write is read once when the write ends,
 	let current = OK_A;
 	app.watcher.start(async () => { reads += 1; return current; }, app.emit);
 	await app.watcher.own(async () => {
-		app.watcher.observe(OK_A); // the set's answer is the baseline
+		app.watcher.observe(OK_A, app.watcher.lifetime); // the set's answer is the baseline
 		current = OK_B; // an external disable lands after that read
 		app.fs.fire("/state");
 		await app.timers.advance(250); // its window closes before the bracket does
@@ -663,7 +663,7 @@ test("the read pending after an own write still never echoes the write's own pay
 	let reads = 0;
 	app.watcher.start(async () => { reads += 1; return OK_A; }, app.emit);
 	await app.watcher.own(async () => {
-		app.watcher.observe(OK_A);
+		app.watcher.observe(OK_A, app.watcher.lifetime);
 		app.fs.fire("/state");
 		await app.timers.advance(250);
 	});
@@ -682,7 +682,7 @@ test("a read still pending from a stopped generation neither swallows the new ge
 	app.watcher.stop();
 	let reads2 = 0;
 	app.watcher.start(async () => { reads2 += 1; return OK_B; }, app.emit);
-	app.watcher.observe(OK_A);
+	app.watcher.observe(OK_A, app.watcher.lifetime);
 	app.fs.fire("/state");
 	await app.timers.advance(250);
 	assert.equal(reads2, 1, "the current generation reads while the obsolete read is pending");
@@ -756,7 +756,7 @@ test("a stop()/restart while an own write runs cannot drive the write counter ne
 	let finishFirst!: () => void;
 	const first = app.watcher.own(() => new Promise<void>((resolve) => { finishFirst = resolve; }));
 	app.watcher.start(read, app.emit);
-	app.watcher.observe(OK_A);
+	app.watcher.observe(OK_A, app.watcher.lifetime);
 	finishFirst();
 	await first;
 	// A second Desktop write: its file change settles before its own answer lands.
@@ -764,7 +764,7 @@ test("a stop()/restart while an own write runs cannot drive the write counter ne
 		current = OK_B;
 		app.fs.fire("/state");
 		await app.timers.advance(250);
-		app.watcher.observe(OK_B);
+		app.watcher.observe(OK_B, app.watcher.lifetime);
 	});
 	for (let i = 0; i < 20; i += 1) await Promise.resolve();
 	assert.deepEqual(app.events, [], "the Desktop's own write is never echoed");
@@ -798,4 +798,157 @@ test("get_telemetry (through decodeTelemetryPolicy) forwards only the contract f
 	});
 	assert.equal(JSON.stringify(response).includes(SECRET_INSTALL_ID), false);
 	assert.equal(JSON.stringify(response).includes(SECRET_ENDPOINT), false);
+});
+
+// ---- Late results after a session reset (T8, S12) ----
+
+/** A bridge on a fake watch seam whose next `policy --json` read blocks until the test releases it. */
+function lateReadBridge(state: FakeState) {
+	const base = fakeGentleAi(state);
+	const fs = fakeWatch(false);
+	const timers = manualTimers();
+	let armed = false;
+	let release!: (stdout: string) => void;
+	let entered!: () => void;
+	const blocked = new Promise<void>((resolve) => { entered = resolve; });
+	const exec = async (request: ExecFileRequest): Promise<ExecFileResult> => {
+		if (armed && request.arguments[1] === "policy") {
+			armed = false;
+			entered();
+			return result({ stdout: await new Promise<string>((resolve) => { release = resolve; }) });
+		}
+		return base.exec(request);
+	};
+	const bridge = new DesktopTelemetryBridge({
+		exec,
+		resolveBinary: () => "/fake/gentle-ai",
+		watch: { stateDirectory: () => "/state", watch: fs.watch, timers: timers.timers, exists: () => true },
+	});
+	const events: Array<Record<string, unknown>> = [];
+	const emit = (_event: string, data: Record<string, unknown>) => { events.push(data); };
+	bridge.wire(emit);
+	return {
+		bridge, fs, timers, events, blocked,
+		arm: () => { armed = true; },
+		/** The next session: reset() then wire(), as session_start does. */
+		restart: () => { bridge.reset(); bridge.wire(emit); },
+		finish: (policy: FakeState) => release(`${JSON.stringify(policyOf(policy))}\n`),
+	};
+}
+
+test("a get_telemetry that completes after reset() answers its caller but never becomes the next session's baseline", async () => {
+	const state: FakeState = { enabled: true, noticeShown: true };
+	const app = lateReadBridge(state);
+	app.arm();
+	const late = app.bridge.handle("get_telemetry", {});
+	await app.blocked;
+	app.restart(); // session B
+	const sessionB = await app.bridge.handle("get_telemetry", {});
+	assert.equal((sessionB as any).data.toggle, "on");
+	app.finish({ enabled: false, noticeShown: true }); // session A's read resolves with OFF
+	const answered = (await late) as any;
+	assert.equal(answered.ok, true);
+	assert.equal(answered.data.toggle, "off", "the late caller still gets its own answer");
+	// The CLI disables: the policy now reads OFF, which differs from B's ON baseline.
+	state.enabled = false;
+	app.fs.fire("/state");
+	await app.timers.advance(250);
+	assert.deepEqual(app.events, [{ enabled: false, source: "state", reason: "disabled", toggle: "off", locked: false }]);
+});
+
+test("a set_telemetry re-read that completes after reset() is neither echoed nor the next session's baseline", async () => {
+	const state: FakeState = { enabled: true, noticeShown: true };
+	const app = lateReadBridge(state);
+	app.arm(); // blocks the re-read that follows the write
+	const late = app.bridge.handle("set_telemetry", { enabled: false });
+	await app.blocked;
+	app.restart(); // session B
+	const sessionB = await app.bridge.handle("get_telemetry", {});
+	assert.equal((sessionB as any).data.toggle, "off");
+	app.finish({ enabled: true, noticeShown: true }); // A's stale re-read answer: ON
+	const answered = (await late) as any;
+	assert.equal(answered.ok, true);
+	assert.equal(answered.data.toggle, "on", "the late caller still gets its own answer");
+	await app.timers.advance(250);
+	assert.deepEqual(app.events, [], "the write's own result is not an event");
+	// An external enable: the policy reads ON, which differs from B's OFF baseline.
+	state.enabled = true;
+	app.fs.fire("/state");
+	await app.timers.advance(250);
+	assert.deepEqual(app.events, [{ enabled: true, source: "state", reason: "enabled", toggle: "on", locked: false }]);
+});
+
+/** A bridge whose chosen verbs block until released; the gated call runs gentle-ai only on release, so it sees the state at that moment. */
+function gatedBridge(state: FakeState) {
+	const base = fakeGentleAi(state);
+	const fs = fakeWatch(false);
+	const timers = manualTimers();
+	const queues = new Map<string, Array<{ enter: () => void; open: Promise<void> }>>();
+	const exec = async (request: ExecFileRequest): Promise<ExecFileResult> => {
+		const gate = queues.get(request.arguments[1] ?? "")?.shift();
+		if (gate) {
+			gate.enter();
+			await gate.open;
+		}
+		return base.exec(request);
+	};
+	const bridge = new DesktopTelemetryBridge({
+		exec,
+		resolveBinary: () => "/fake/gentle-ai",
+		watch: { stateDirectory: () => "/state", watch: fs.watch, timers: timers.timers, exists: () => true },
+	});
+	const events: Array<Record<string, unknown>> = [];
+	const emit = (_event: string, data: Record<string, unknown>) => { events.push(data); };
+	bridge.wire(emit);
+	return {
+		bridge, fs, timers, events,
+		/** The next call of `verb` blocks: `entered` settles once it is running, `release()` lets it through. */
+		gate(verb: string) {
+			let enter!: () => void;
+			let release!: () => void;
+			const entered = new Promise<void>((resolve) => { enter = resolve; });
+			const open = new Promise<void>((resolve) => { release = resolve; });
+			queues.set(verb, [...(queues.get(verb) ?? []), { enter, open }]);
+			return { entered, release };
+		},
+		restart: () => { bridge.reset(); bridge.wire(emit); },
+	};
+}
+
+test("within one session an older overlapping get_telemetry that resolves last still becomes the baseline (the token is the lifetime, not the baseline version)", async () => {
+	const state: FakeState = { enabled: true, noticeShown: true };
+	const app = gatedBridge(state);
+	const older = app.gate("policy");
+	const first = app.bridge.handle("get_telemetry", {});
+	await older.entered;
+	const second = (await app.bridge.handle("get_telemetry", {})) as any; // resolves first: ON
+	assert.equal(second.data.toggle, "on");
+	state.enabled = false;
+	older.release(); // the older read resolves last, with OFF
+	assert.equal(((await first) as any).data.toggle, "off");
+	// OFF is the baseline: a change back to ON is a real change and is reported once.
+	state.enabled = true;
+	app.fs.fire("/state");
+	await app.timers.advance(250);
+	assert.deepEqual(app.events, [{ enabled: true, source: "state", reason: "enabled", toggle: "on", locked: false }]);
+});
+
+test("a set_telemetry spanning reset() while the new session read the old state: one truthful telemetry_changed follows the write, never a duplicate", async () => {
+	const state: FakeState = { enabled: true, noticeShown: true };
+	const app = gatedBridge(state);
+	const write = app.gate("disable");
+	const set = app.bridge.handle("set_telemetry", { enabled: false });
+	await write.entered;
+	app.restart(); // session B
+	assert.equal(((await app.bridge.handle("get_telemetry", {})) as any).data.toggle, "on", "B read the state before the write landed");
+	const reread = app.gate("policy"); // armed after B's read, for the write's own re-read
+	write.release();
+	await reread.entered; // the write landed; its re-read is pending
+	app.fs.fire("/state");
+	await app.timers.advance(250); // the window settles inside the write: read deferred
+	assert.deepEqual(app.events, []);
+	reread.release();
+	assert.equal(((await set) as any).data.toggle, "off", "the caller still gets its own answer");
+	await app.timers.advance(250);
+	assert.deepEqual(app.events, [{ enabled: false, source: "state", reason: "disabled", toggle: "off", locked: false }]);
 });

@@ -71,9 +71,16 @@ export class DesktopTelemetryWatcher {
 	private writes = 0;
 	/** Bumped whenever the baseline moves, so a read that overlapped the move is retried. */
 	private version = 0;
+	/** Bumped by stop() only (not by observe()): identifies the session a Desktop request started in. */
+	private lifetimeCount = 0;
 
 	constructor(options: DesktopTelemetryWatchOptions = {}) {
 		this.options = options;
+	}
+
+	/** The current session lifetime; capture it before an await and pass it to observe(). */
+	get lifetime(): number {
+		return this.lifetimeCount;
 	}
 
 	/** Whether an open watcher backs the event; only then is it advertised. */
@@ -122,12 +129,13 @@ export class DesktopTelemetryWatcher {
 		// `writes` is deliberately left alone: an own() bracket may still be running,
 		// and its finally releases exactly the increment it made.
 		this.version += 1;
+		this.lifetimeCount += 1;
 		watcher?.dispose();
 	}
 
-	/** A payload answered to the Desktop (`get_telemetry`, `set_telemetry`) is already known. */
-	observe(outcome: DesktopRpcOutcome): void {
-		if (!outcome.ok) return;
+	/** A payload answered to the Desktop (`get_telemetry`, `set_telemetry`) is already known; one from an earlier lifetime is dropped. */
+	observe(outcome: DesktopRpcOutcome, lifetime: number): void {
+		if (!outcome.ok || lifetime !== this.lifetimeCount) return;
 		this.known = JSON.stringify(outcome.data);
 		this.version += 1;
 	}

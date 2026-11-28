@@ -3,10 +3,9 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
 
-// The persisted push-to-talk toggle (hold Space to dictate). It lives in the
-// Gentle AI config home next to the other per-feature preference files, never
-// inside the voice directory, so reading it touches no voice install. A
-// missing, malformed or foreign file reads as off.
+// Persisted voice preferences live in the Gentle AI config home, not inside
+// the voice directory, so reading them touches no voice install. Each setting
+// falls back independently when absent or invalid.
 
 export const VOICE_SETTINGS_SCHEMA = "gentle-pi.voice-settings/v1";
 export const VOICE_SETTINGS_FILE = "voice-settings.json";
@@ -18,30 +17,54 @@ export interface VoiceSettingsOptions {
 
 const homeFor = (options: VoiceSettingsOptions) => options.gentlePiConfigHome ?? gentlePiConfigHome(options.env);
 
-export function parseVoiceSettingsFile(raw: string): boolean | undefined {
+interface VoicePreferences {
+	pushToTalk?: boolean;
+	maxRecordingMinutes?: number;
+}
+
+function parseVoicePreferences(raw: string): VoicePreferences | undefined {
 	try {
 		const value: unknown = JSON.parse(raw);
 		if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-		if (Object.keys(value).length !== 2 || !("schema" in value) || value.schema !== VOICE_SETTINGS_SCHEMA || !("pushToTalk" in value)) return undefined;
-		return typeof value.pushToTalk === "boolean" ? value.pushToTalk : undefined;
+		const { schema, pushToTalk, maxRecordingMinutes, ...unknownFields } = value as Record<string, unknown>;
+		if (schema !== VOICE_SETTINGS_SCHEMA || Object.keys(unknownFields).length !== 0) return undefined;
+		return {
+			pushToTalk: typeof pushToTalk === "boolean" ? pushToTalk : undefined,
+			maxRecordingMinutes: typeof maxRecordingMinutes === "number" && Number.isInteger(maxRecordingMinutes) && maxRecordingMinutes >= 1 && maxRecordingMinutes <= 10
+				? maxRecordingMinutes
+				: undefined,
+		};
 	} catch { return undefined; }
 }
 
-export function readVoicePushToTalk(options: VoiceSettingsOptions = {}): boolean {
+export function parseVoiceSettingsFile(raw: string): boolean | undefined {
+	return parseVoicePreferences(raw)?.pushToTalk;
+}
+
+function readVoicePreferences(options: VoiceSettingsOptions): VoicePreferences | undefined {
 	try {
-		return parseVoiceSettingsFile(readFileSync(join(homeFor(options), VOICE_SETTINGS_FILE), "utf8")) ?? false;
+		return parseVoicePreferences(readFileSync(join(homeFor(options), VOICE_SETTINGS_FILE), "utf8"));
 	} catch {
-		return false;
+		return undefined;
 	}
+}
+
+export function readVoicePushToTalk(options: VoiceSettingsOptions = {}): boolean {
+	return readVoicePreferences(options)?.pushToTalk ?? false;
+}
+
+export function readVoiceMaxRecordingMinutes(options: VoiceSettingsOptions = {}): number | undefined {
+	return readVoicePreferences(options)?.maxRecordingMinutes;
 }
 
 export function writeVoicePushToTalk(enabled: boolean, options: VoiceSettingsOptions = {}): string {
 	const home = homeFor(options);
 	const path = join(home, VOICE_SETTINGS_FILE);
+	const maxRecordingMinutes = readVoiceMaxRecordingMinutes({ gentlePiConfigHome: home });
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	mkdirSync(home, { recursive: true });
 	try {
-		writeFileSync(temporary, `${JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: enabled })}\n`, { flag: "wx", mode: 0o600 });
+		writeFileSync(temporary, `${JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: enabled, maxRecordingMinutes })}\n`, { flag: "wx", mode: 0o600 });
 		renameSync(temporary, path);
 	} finally {
 		try { unlinkSync(temporary); } catch { /* Rename consumed the temporary file. */ }

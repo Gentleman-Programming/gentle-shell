@@ -1,6 +1,6 @@
 import { isKeyRelease, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
 import type { VoiceInstallProgress } from "./voice-install.ts";
-import type { VoiceSessionState } from "./voice-session.ts";
+import { VOICE_SESSION_DEFAULTS, type VoiceSessionState } from "./voice-session.ts";
 
 // The two compact /gentle:voice overlays: download progress and one dictation.
 // They only render state and report keys; the command owns the install and the
@@ -100,13 +100,13 @@ export class VoiceProgressView extends VoiceView {
 }
 
 interface VoiceDictationViewOptions extends VoiceViewOptions {
+	maxRecordingMs?: number;
 	onStop(): void;
 }
 
-const STATE_TEXT: Record<VoiceSessionState, string> = {
+const STATE_TEXT: Record<Exclude<VoiceSessionState, "recording">, string> = {
 	idle: "Preparing the microphone and model…",
 	starting: "Preparing the microphone and model…",
-	recording: "● Recording · stops by itself after 2 minutes",
 	transcribing: "Transcribing locally…",
 	finished: "Finishing…",
 };
@@ -129,10 +129,13 @@ export class VoiceDictationView extends VoiceView {
 	private state: VoiceSessionState = "starting";
 	private stopping = false;
 	private readonly onStop: () => void;
+	private readonly recordingText: string;
 
 	constructor(options: VoiceDictationViewOptions) {
 		super(options);
 		this.onStop = options.onStop;
+		const minutes = (options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs) / 60_000;
+		this.recordingText = `● Recording · stops by itself after ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
 	}
 
 	setState(state: VoiceSessionState): void {
@@ -150,7 +153,8 @@ export class VoiceDictationView extends VoiceView {
 	}
 
 	protected body(): string[] {
-		const status = this.cancelling ? "Cancelling…" : this.stopping && this.state === "recording" ? "Stopping…" : STATE_TEXT[this.state];
+		const stateText = this.state === "recording" ? this.stopping ? "Stopping…" : this.recordingText : STATE_TEXT[this.state];
+		const status = this.cancelling ? "Cancelling…" : stateText;
 		const color = this.state === "recording" && !this.cancelling ? "error" : "muted";
 		const hint = this.cancelling ? "" : this.state === "recording" && !this.stopping ? "enter stop and insert · esc cancel" : "esc cancel";
 		return [this.theme.fg(color, status), this.theme.fg("dim", hint)];

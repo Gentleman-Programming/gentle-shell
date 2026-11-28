@@ -28,6 +28,8 @@ const PI_PACKAGE = "@earendil-works/pi-coding-agent";
 const VERSION_ID = /^[0-9A-Za-z][0-9A-Za-z.-]*$/;
 const MAX_EXPANDED = 512 * 1024 * 1024;
 const INSTALL_TIMEOUT = 15 * 60 * 1000;
+// How long prewarmVersion lets the newly active version's Pi load.
+const PREWARM_TIMEOUT = 2 * 60 * 1000;
 // The gentle-stream commit the /gentle:music offer installs, as a GitHub
 // archive (no git needed); `samples` adds pyfluidsynth for the sample voices.
 export const MUSIC_PLAYER_ARCHIVE = "https://github.com/Gentleman-Programming/gentle-stream/archive/381290451544ad2ca3348a68a81b3056bdac73b7.tar.gz";
@@ -1097,6 +1099,7 @@ async function installAndActivate({ layout, home, platform, arch, env, adapters,
 		throw error;
 	}
 	out(success);
+	await (adapters.prewarm ?? prewarmVersion)(layout, { id, platform, env });
 	try {
 		return { id, changed: true, previous: active, removed: (adapters.prune ?? pruneVersions)(layout, 2) };
 	} catch (error) {
@@ -1184,7 +1187,30 @@ export async function rollbackBundled({ layout, home, platform = layout.platform
 	const loaded = await loadRelease({ layout, id: previous, home, platform, env, adapters, active });
 	await loaded.module.ensureRuntime({ layout: loaded.next, platform, arch, go: platform === "win32", engram: true, env });
 	activateWithLauncher(layout, previous, active, loaded);
+	await (adapters.prewarm ?? prewarmVersion)(layout, { id: previous, platform, env });
 	return { from: active, to: previous };
+}
+
+/** Loads version `id`'s Pi once, the way an agent session starts it (`--mode
+ * rpc`, with no session and its input already closed, so it exits once loaded),
+ * so that its first real start finds the extensions' TypeScript transforms
+ * (jiti) and their compiled code (Node's compile cache) ready. Both caches live
+ * in the temporary folder and are keyed by file path, and every version has its
+ * own folder: without this the first start after an install, upgrade or
+ * rollback transforms all of them again (seconds, more on a slow disk).
+ * The run gets the user's environment (`env`), where later starts look for the
+ * temporary folder (TMPDIR, TEMP), without the Gentle and Pi overrides that
+ * could point it at another Pi or agent home. Best effort: it never fails the
+ * caller; a run that fails or times out only leaves that work to the first start.
+ */
+export async function prewarmVersion(layout, { id, platform = layout.platform, env = {}, run = runCommand }) {
+	const entry = pathFor(platform).join(layout.versions, id, "node_modules", "gentle-pi", "bin", "gentle-shell.mjs");
+	const warmEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/^(?:gentle_|pi_|node_options$)/i.test(key)));
+	try {
+		await run(layout.node, [entry, "--mode", "rpc", "--no-session"], { cwd: layout.root, env: warmEnv, timeout: PREWARM_TIMEOUT });
+	} catch {
+		// The first start does the work instead.
+	}
 }
 
 /** The launcher text: our Node running the current gentle-pi's

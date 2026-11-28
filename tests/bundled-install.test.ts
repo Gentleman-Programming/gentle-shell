@@ -8,7 +8,7 @@ import test, { after, type TestContext } from "node:test";
 import { crc32, gzipSync } from "node:zlib";
 import { activateVersion, activeVersion, applyPathEntry, claimPrefix, prefixRoot, distributionFiles, engramExecutable, ensureEngram, ensureLauncher, ensureRuntime, ensureUv, filterNpmrc, installMusicPlayer, installedMusicPlayer, installVersion, nodeExecutable, uvExecutable,
 	nodeRuntimeFiles, pathEntryPlan, pnpmEnvironment, prefixLayout, pruneVersions, removePathEntry, rollbackBundled, setupEnvironment, bundledNpmCommand, ensureNpmShim, upgradeBundled, userNpmrc, writeNpmrcAuth,
-	publishedPi, upgradePiLatest, describePathReceipt, readPathReceipt, scheduleWindowsRemoval, writePathReceipt }
+	prewarmVersion, publishedPi, upgradePiLatest, describePathReceipt, readPathReceipt, scheduleWindowsRemoval, writePathReceipt }
 	from "../scripts/bundled-install.mjs";
 
 // Real directories, modes, symlinks and uids need a POSIX host.
@@ -1270,6 +1270,38 @@ posixTest("upgradeBundled changes nothing when the latest release is already cur
 	assert.deepEqual([calls.ensureRuntime.length, calls.verify.length, calls.loaded.length], [0, 0, 0]);
 	assert.match(lines.join("\n"), /Gentle Shell 4\.1\.0 with Pi 1\.0\.1 is already current/);
 	assert.deepEqual(readdirSync(layout.versions).sort(), ["4.0.0-1.0.0", "4.1.0-1.0.1"]);
+});
+
+posixTest("upgradeBundled loads the version it switched to once, and an upgrade that failed loads nothing", async () => {
+	const { user, layout } = await activeInstall();
+	const { adapters } = upgradeAdapters(layout);
+	const warmed: { id: string; active: string | null }[] = [];
+	const prewarm = async (at: typeof layout, { id }: { id: string }) => { warmed.push({ id, active: activeVersion(at) }); };
+	await upgradeBundled({ layout, home: user, platform: "darwin", arch: "arm64", env: {}, adapters: { ...adapters, prewarm } });
+	// After `current` switched: the version loaded is the one later sessions run.
+	assert.deepEqual(warmed, [{ id: "4.2.0-1.0.2", active: "4.2.0-1.0.2" }]);
+
+	const failed = await activeInstall();
+	const wrong = upgradeAdapters(failed.layout, { reported: { shell: "4.2.0", pi: "1.0.0" } });
+	warmed.length = 0;
+	await assert.rejects(upgradeBundled({ layout: failed.layout, home: failed.user, platform: "darwin", arch: "arm64", env: {}, adapters: { ...wrong.adapters, prewarm } }), /reported/);
+	assert.deepEqual(warmed, []);
+});
+
+test("prewarmVersion starts the version's Pi as a session would, in the user's temporary folder, and never fails", async () => {
+	const layout = prefixLayout({ platform: "linux", env: {}, home: "/home/me" });
+	const runs: { command: string; args: string[]; options: { cwd: string; env: Record<string, string> } }[] = [];
+	const env = { PATH: "/usr/bin", TMPDIR: "/var/tmp/me/", GENTLE_SHELL_HOME: "/elsewhere", PI_CODING_AGENT_DIR: "/other", NODE_OPTIONS: "--inspect" };
+	await prewarmVersion(layout, { id: "4.2.0-1.0.2", env, run: async (command: string, args: string[], options: { cwd: string; env: Record<string, string> }) => {
+		runs.push({ command, args, options });
+		return { status: 0, stdout: "", stderr: "" };
+	} });
+	assert.equal(runs.length, 1);
+	assert.equal(runs[0].command, layout.node);
+	assert.deepEqual(runs[0].args, [join(layout.versions, "4.2.0-1.0.2", "node_modules", "gentle-pi", "bin", "gentle-shell.mjs"), "--mode", "rpc", "--no-session"]);
+	// The caches are keyed in the temporary folder later sessions use; no override points it at another Pi or home.
+	assert.deepEqual(runs[0].options.env, { PATH: "/usr/bin", TMPDIR: "/var/tmp/me/" });
+	await prewarmVersion(layout, { id: "4.2.0-1.0.2", env, run: async () => { throw new Error("spawn failed"); } });
 });
 
 posixTest("upgradeBundled leaves current untouched when the release is unpublished or its verification fails", async () => {

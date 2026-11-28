@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import { DISTRIBUTION_ASSETS, activateVersion, applyPathEntry, checkLauncher, claimPrefix, ensureLauncher, ensureRuntime, installVersion, pathEntryPlan,
-	prefixLayout, prefixRoot, readDistribution, removePathEntry, runCommand, setupEnvironment, userNpmrc, writeNpmrcAuth, writePathReceipt } from "./bundled-install.mjs";
+	prefixLayout, prefixRoot, prewarmVersion, readDistribution, removePathEntry, runCommand, setupEnvironment, userNpmrc, writeNpmrcAuth, writePathReceipt } from "./bundled-install.mjs";
 import { removeGlobalCommand, removeGlobalShell } from "./main-channel.mjs";
 import { artifactFor, download as httpDownload, goPinVersion } from "./installer-downloads.mjs";
 import { setupErrorDetail } from "./installer-runner.mjs";
@@ -164,7 +164,7 @@ export async function runBundledInstall(request, adapters) {
 	if (request?.consent !== true) return blocked(validPlan(request?.plan, distribution) ? "consent-required" : "invalid-request");
 	if (!validPlan(request.plan, distribution)) return blocked("invalid-request");
 	const ops = { claimPrefix, userNpmrc, writeNpmrcAuth, ensureRuntime, installVersion, activateVersion, ensureLauncher, pathEntryPlan, applyPathEntry, checkLauncher,
-		writePathReceipt, removePathEntry, run: runCommand, ...adapters.operations };
+		writePathReceipt, removePathEntry, prewarmVersion, run: runCommand, ...adapters.operations };
 	const consented = request.plan.bundled;
 	const planned = (id) => request.plan.actions.some((action) => action.id === id);
 	let layout = null;
@@ -232,6 +232,8 @@ export async function runBundledInstall(request, adapters) {
 		completed.push(step);
 		log({ step, status: "done" });
 	}
+	// The first session should not transform every extension itself (best effort, never a failed step).
+	await ops.prewarmVersion(layout, { id: consented.id, platform, env });
 	let removal = {};
 	if (planned("remove-global-shell")) {
 		const removed = await Promise.resolve().then(() => adapters.removeGlobal?.(consented.migrate.manager)).catch(() => false);

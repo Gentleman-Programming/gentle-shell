@@ -341,7 +341,10 @@ It then runs and logs these steps, in this order:
 
 A migration plan adds `verify-launcher` (the launcher's `--version` must print
 both exact versions) before `bundled-path`, and ends with `remove-global-shell`.
-The wizard's progress list (`expectedSteps`) follows the same order.
+The wizard's progress list (`expectedSteps`) follows the same order. After the
+last step, `prewarmVersion` loads the installed version's Pi once so the first
+session starts warm ([`gentle-shell upgrade` in a bundled install](bundled-install.md#gentle-shell-upgrade-in-a-bundled-install),
+step 7); it is not a step and never fails the install.
 
 | PATH change | Outcome |
 |---|---|

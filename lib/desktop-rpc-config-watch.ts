@@ -5,7 +5,8 @@
 // that turns "something in one of these owner directories changed" into one
 // debounced callback. Neither ever throws into the caller: a directory that
 // cannot be watched (missing, unsupported platform, watcher limits) is skipped,
-// and a watcher that later errors is closed. Revisions stay the source of truth;
+// and a watcher that later errors is closed and re-armed, a bounded number of
+// times per directory. Revisions stay the source of truth;
 // this module only decides *when* to recompute them.
 
 import { existsSync, watch as fsWatch } from "node:fs";
@@ -46,7 +47,8 @@ export type DesktopDirectoryWatch = (
 ) => () => void;
 
 /**
- * `fs.watch` on a directory, non-persistent; a runtime error closes it silently.
+ * `fs.watch` on a directory, non-persistent; a runtime error closes it and
+ * calls `onClosed`, so the caller can re-arm it.
  *
  * When the watched directory itself is removed, Windows keeps reporting events
  * for it indefinitely, which keeps the process alive and never reaches the
@@ -164,8 +166,8 @@ export class DesktopDirectoryWatcher {
 	private readonly debouncer: DesktopDebouncer;
 	private readonly closers = new Set<() => void>();
 	private disposed = false;
-	/** Runtime-error re-arms since the last delivered event; bounded so a persistent error cannot spin. */
-	private rearms = 0;
+	/** Runtime-error re-arms per target directory since its last delivered event; bounded so a persistent error cannot spin. */
+	private readonly rearms = new Map<string, number>();
 
 	constructor(onChange: () => void, options: DesktopDirectoryWatcherOptions = {}) {
 		this.watch = options.watch ?? watchDesktopDirectory;
@@ -217,7 +219,7 @@ export class DesktopDirectoryWatcher {
 			present = false;
 		}
 		if (present) {
-			const close = this.open(dir, (filename, removed) => {
+			const close = this.open(dir, dir, (filename, removed) => {
 				if (removed) {
 					// The real watcher already closed itself; watch for the directory
 					// to come back, and recompute: its stores just changed.
@@ -234,7 +236,7 @@ export class DesktopDirectoryWatcher {
 		const pending = this.nearestExisting(dir);
 		if (!pending) return;
 		let upgraded = false;
-		const close = this.open(pending.ancestor, (filename) => {
+		const close = this.open(pending.ancestor, dir, (filename) => {
 			if (upgraded) return;
 			if (filename !== undefined && filename !== basename(pending.next)) return;
 			let created: boolean;
@@ -256,11 +258,13 @@ export class DesktopDirectoryWatcher {
 	 * directory this way): watch the directory again, or its nearest ancestor if
 	 * it is gone, and recompute once because its stores may have changed while
 	 * unwatched. Bounded: consecutive errors with no event in between stop
-	 * re-arming, and a re-arm that cannot open leaves the watcher inactive.
+	 * re-arming (counted per directory, so a healthy neighbour cannot reset the
+	 * cap), and a re-arm that cannot open leaves the watcher inactive.
 	 */
 	private rearm(dir: string, names: ReadonlySet<string>): void {
-		if (this.disposed || this.rearms >= MAX_CONSECUTIVE_REARMS) return;
-		this.rearms += 1;
+		const count = this.rearms.get(dir) ?? 0;
+		if (this.disposed || count >= MAX_CONSECUTIVE_REARMS) return;
+		this.rearms.set(dir, count + 1);
 		this.arm(dir, names);
 		this.debouncer.schedule();
 	}
@@ -281,9 +285,10 @@ export class DesktopDirectoryWatcher {
 		return undefined;
 	}
 
-	/** Opens one watcher, or none: a directory that cannot be watched is skipped. */
+	/** Opens one watcher on `dir` for the target `key`, or none: a directory that cannot be watched is skipped. */
 	private open(
 		dir: string,
+		key: string,
 		onEvent: (filename: string | undefined, removed?: boolean) => void,
 		onError?: () => void,
 	): (() => void) | undefined {
@@ -293,7 +298,7 @@ export class DesktopDirectoryWatcher {
 				dir,
 				(filename, removed) => {
 					if (this.disposed) return;
-					this.rearms = 0;
+					this.rearms.delete(key);
 					onEvent(filename, removed);
 				},
 				// A watcher that closed itself on a runtime error is no longer open.

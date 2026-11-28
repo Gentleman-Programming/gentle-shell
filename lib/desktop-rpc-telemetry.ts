@@ -60,8 +60,10 @@ export function deriveTelemetryToggle(policy: { reason: string; source: string }
 
 /**
  * Decodes `telemetry policy --json` stdout: a JSON object with a boolean
- * `enabled` and string `source` and `reason`. Its fields pass through
- * unchanged; `toggle` and `locked` are added. Anything else is undefined.
+ * `enabled` and string `source` and `reason`. An allowlist: only `enabled`,
+ * `source` and `reason` are kept, plus the derived `toggle` and `locked`;
+ * everything else gentle-ai prints (`install_id`, `endpoint`, `schema`,
+ * `operation`, any future field) is dropped. Anything else is undefined.
  */
 export function decodeTelemetryPolicy(stdout: string): DesktopTelemetryPolicy | undefined {
 	let parsed: unknown;

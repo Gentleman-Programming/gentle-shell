@@ -1,8 +1,10 @@
 // External-change detection for Desktop RPC's `telemetry_changed` event
 // (Gentleman-Programming/gentle-shell#3586).
 //
-// gentle-ai owns telemetry state in `telemetry.json` inside its home directory
-// (`GENTLE_AI_HOME`, else `~/.gentle-ai`). This module watches that directory
+// gentle-ai owns telemetry state in `telemetry.json` inside its home directory:
+// `GENTLE_AI_HOME` when it is an absolute path, else `~/.gentle-ai` (the same
+// rule as gentle-ai `internal/state/home.go`; the file name is from
+// `internal/telemetry/state.go`). This module watches that directory
 // with the shared debounced directory watcher and, once a window settles,
 // re-reads the policy through the bridge (`telemetry policy --json` only,
 // never `status`) and reports it only when the payload differs from the last
@@ -13,7 +15,7 @@
 // policy: a failed re-read emits nothing and keeps the old baseline.
 
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
 import {
 	DesktopDirectoryWatcher,
@@ -26,12 +28,17 @@ import { gentleAiProcessEnvironment } from "./native-review-cli.ts";
 /** The file gentle-ai keeps its telemetry state in, inside its home directory. */
 export const TELEMETRY_STATE_FILE = "telemetry.json";
 
-/** Where the gentle-ai this extension runs keeps `telemetry.json`. */
+/**
+ * Where the gentle-ai this extension runs keeps `telemetry.json`. Same rule as
+ * gentle-ai `internal/state/home.go`: `GENTLE_AI_HOME` only when it is an
+ * absolute path, otherwise `~/.gentle-ai` (gentle-ai itself rejects a relative
+ * value, so there is no state to watch there).
+ */
 export function telemetryStateDirectory(env: NodeJS.ProcessEnv = process.env): string {
 	// The same environment the bridge's own gentle-ai runs get, so a bundled
 	// install watches its prefix's gentle-ai home and not the user's.
 	const home = gentleAiProcessEnvironment(env).GENTLE_AI_HOME;
-	return typeof home === "string" && home.length > 0 ? home : join(homedir(), ".gentle-ai");
+	return typeof home === "string" && isAbsolute(home) ? home : join(homedir(), ".gentle-ai");
 }
 
 /** Test seams; production uses `fs.watch`, real timers and the resolved directory. */

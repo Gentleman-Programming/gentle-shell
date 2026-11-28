@@ -99,7 +99,9 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	// usage stats delegate to the existing `/gentle:stats` owner and its one
 	// cached loader; update status reads Gentle Shell's own channel and version
 	// resolution and Pi's own package update check, keeping refresh results in
-	// memory only. None has a store of its own.
+	// memory only; telemetry consent reads and writes delegate to the gentle-ai
+	// binary's own `telemetry` commands (the state stays in its `telemetry.json`).
+	// None has a store of its own.
 	const changeTimers = options.timers === undefined ? {} : { timers: options.timers };
 	const permissions = new DesktopPermissionBridge(pi, undefined, changeTimers);
 	const config = new DesktopConfigBridge({}, { ...changeTimers, ...(options.watch === undefined ? {} : { watch: options.watch }) });

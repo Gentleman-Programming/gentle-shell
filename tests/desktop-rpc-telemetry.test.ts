@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { DESKTOP_RPC_SCHEMA, DesktopRpcRouter } from "../lib/desktop-rpc.ts";
 import {
-	DESKTOP_TELEMETRY_EVENTS,
 	DESKTOP_TELEMETRY_METHODS,
 	INVALID_TELEMETRY_PARAMS,
 	TELEMETRY_BINARY_MISSING,
@@ -19,7 +18,7 @@ import {
 	deriveTelemetryToggle,
 } from "../lib/desktop-rpc-telemetry.ts";
 import { DesktopTelemetryBridge } from "../lib/desktop-telemetry-service.ts";
-import { DesktopTelemetryWatcher } from "../lib/desktop-telemetry-watcher.ts";
+import { DesktopTelemetryWatcher, telemetryStateDirectory } from "../lib/desktop-telemetry-watcher.ts";
 import type { ExecFileRequest, ExecFileResult } from "../lib/native-review-cli.ts";
 
 // get_telemetry / set_telemetry (gentle-shell#3586). The tests drive the real
@@ -108,8 +107,6 @@ function expectError(response: any, error: { code: string; message: string }): v
 // ---- Capabilities ----
 
 test("the methods are advertised, and the event only where a watcher backs it", async () => {
-	assert.deepEqual([...DESKTOP_TELEMETRY_METHODS], ["get_telemetry", "set_telemetry"]);
-	assert.deepEqual([...DESKTOP_TELEMETRY_EVENTS], ["telemetry_changed"]);
 	// The bare router below is given no events: nothing backs telemetry_changed there.
 	const app = harness(fakeGentleAi({ noticeShown: false }).exec);
 	const response = await app.call("capabilities");
@@ -146,12 +143,6 @@ test("the derivation never keys on source alone", () => {
 	assert.deepEqual(deriveTelemetryToggle({ reason: "enabled", source: "CI" }), { toggle: "on", locked: false });
 	assert.equal(deriveTelemetryToggle({ reason: "disabled", source: "something_new" }), undefined);
 	assert.equal(deriveTelemetryToggle({ reason: "something_new", source: "state" }), undefined);
-});
-
-test("get_telemetry passes the contract policy fields through unchanged", async () => {
-	const stdout = JSON.stringify({ enabled: true, source: "state", reason: "enabled" });
-	const app = harness(fakeGentleAi({ noticeShown: true }, () => result({ stdout })).exec);
-	expectOk(await app.call("get_telemetry"), { enabled: true, source: "state", reason: "enabled", toggle: "on", locked: false });
 });
 
 // ---- set_telemetry ----
@@ -274,9 +265,9 @@ test("unparseable policy output is telemetry_output_invalid, never a fabricated 
 	expectError(await exceeded.call("get_telemetry"), TELEMETRY_OUTPUT_INVALID);
 });
 
-test("an older gentle-ai without `telemetry policy` is telemetry_policy_unsupported", async () => {
-	const old: Override = (args) => (args[1] === "policy" ? result({ exitCode: 2, stderr: "unknown telemetry command policy\n" }) : undefined);
-	const app = harness(fakeGentleAi({ noticeShown: false }, old).exec);
+test("v2.7.0 (telemetry group, no policy): the write works, the re-read is telemetry_policy_unsupported", async () => {
+	const v270: Override = (args) => (args[1] === "policy" ? result({ exitCode: 1, stderr: "Error: unknown telemetry command \"policy\"\n" }) : undefined);
+	const app = harness(fakeGentleAi({ noticeShown: false }, v270).exec);
 	expectError(await app.call("get_telemetry"), TELEMETRY_POLICY_UNSUPPORTED);
 	expectError(await app.call("set_telemetry", { enabled: true }), TELEMETRY_POLICY_UNSUPPORTED);
 });
@@ -376,16 +367,28 @@ function manualTimers() {
 function fakeWatch(fails: boolean) {
 	const watched = new Map<string, Array<(filename: string | undefined, removed?: boolean) => void>>();
 	const closed: string[] = [];
+	const hooks = new Map<(filename: string | undefined, removed?: boolean) => void, () => void>();
+	/** Watchers that closed themselves on a runtime error: they deliver nothing any more. */
+	const dead = new Set<(filename: string | undefined, removed?: boolean) => void>();
 	return {
-		watch: (dir: string, onChange: (filename: string | undefined, removed?: boolean) => void) => {
+		watch: (dir: string, onChange: (filename: string | undefined, removed?: boolean) => void, onClosed?: () => void) => {
 			if (fails) throw new Error("cannot watch");
 			watched.set(dir, [...(watched.get(dir) ?? []), onChange]);
+			if (onClosed) hooks.set(onChange, onClosed);
 			return () => { closed.push(dir); };
 		},
 		watched,
 		closed,
 		fire(dir: string, filename: string | undefined = "telemetry.json") {
-			for (const listener of watched.get(dir) ?? []) listener(filename);
+			for (const listener of watched.get(dir) ?? []) if (!dead.has(listener)) listener(filename);
+		},
+		/** A runtime watcher error: the newest live watcher on `dir` closes itself and reports it. */
+		error(dir: string) {
+			const live = (watched.get(dir) ?? []).filter((listener) => !dead.has(listener));
+			const listener = live[live.length - 1];
+			assert.ok(listener, "a live watcher to fail");
+			dead.add(listener);
+			hooks.get(listener)?.();
 		},
 	};
 }
@@ -523,12 +526,52 @@ test("a file change that settles while set_telemetry is still writing is not an 
 	assert.equal(app.events().length, 0);
 });
 
+test("enable/disable succeeds but the re-read fails: set_telemetry is the typed error, and the write's own settled window emits the real state once", async (t) => {
+	const state: FakeState = { enabled: true, noticeShown: true };
+	let rereadFails = false;
+	const app = await wiredTransport(t, state, { override: (args) => (rereadFails && args[1] === "policy" ? result({ exitCode: 1, stderr: "boom" }) : undefined) });
+	await app.invoke("before", "get_telemetry");
+	rereadFails = true;
+	await app.invoke("set", "set_telemetry", { enabled: false });
+	assert.equal(app.response("set").ok, false);
+	assert.deepEqual(app.response("set").error, TELEMETRY_COMMAND_FAILED);
+	assert.equal(state.enabled, false, "the write itself happened");
+	rereadFails = false;
+	app.fs.fire(app.stateDirectory); // the file change the write caused
+	assert.equal(app.events().length, 0, "nothing before the window settles");
+	await app.timers.advance(250);
+	assert.equal(app.events().length, 1, "the Desktop never received the new state, so this is not an echo");
+	assert.deepEqual(app.events()[0].data, { enabled: false, source: "state", reason: "disabled", toggle: "off", locked: false });
+	// The baseline is the emitted payload now: a further rewrite of the same state is silent.
+	app.fs.fire(app.stateDirectory);
+	await app.timers.advance(250);
+	assert.equal(app.events().length, 1, "not doubled");
+});
+
 test("a rewrite that leaves the policy unchanged (a heartbeat timestamp) is not an event", async (t) => {
 	const app = await wiredTransport(t, { enabled: true, noticeShown: true });
 	await app.invoke("before", "get_telemetry");
 	app.fs.fire(app.stateDirectory);
 	await app.timers.advance(250);
 	assert.equal(app.events().length, 0);
+});
+
+test("a runtime watcher error is re-armed: the event stays advertised and a later external change still fires", async (t) => {
+	const state: FakeState = { enabled: true, noticeShown: true };
+	const app = await wiredTransport(t, state);
+	await app.invoke("before", "get_telemetry");
+	app.fs.error(app.stateDirectory);
+	await app.invoke("cap", "capabilities");
+	assert.ok(app.response("cap").data.events.includes("telemetry_changed"), "still advertised");
+	assert.equal(app.watchedHere().length, 1);
+	assert.equal(app.fs.watched.get(app.stateDirectory)!.length, 2, "the directory was watched again");
+	await app.timers.advance(250); // the re-arm's own recompute: nothing changed, so no event
+	assert.equal(app.events().length, 0);
+	state.enabled = false;
+	app.fs.fire(app.stateDirectory);
+	await app.timers.advance(250);
+	assert.equal(app.events().length, 1);
+	assert.equal(app.events()[0].data.toggle, "off");
 });
 
 test("a failed re-read emits nothing and never fabricates a policy", async (t) => {
@@ -690,6 +733,18 @@ test("wired stays true when the removed directory is re-armed on an ancestor", (
 	assert.equal(opened[1]!.dir, "/");
 });
 
+// ---- State directory ----
+
+test("the state directory follows gentle-ai's own rule: GENTLE_AI_HOME only when absolute, else ~/.gentle-ai", () => {
+	const fallback = join(homedir(), ".gentle-ai");
+	const absolute = resolve("gentle-ai-home-under-test");
+	assert.equal(telemetryStateDirectory({ GENTLE_AI_HOME: absolute }), absolute);
+	for (const home of ["relative/gentle-ai", "./gentle-ai", "gentle-ai", ""]) {
+		assert.equal(telemetryStateDirectory({ GENTLE_AI_HOME: home }), fallback, `ignored: "${home}"`);
+	}
+	assert.equal(telemetryStateDirectory({}), fallback);
+});
+
 // ---- Review fixes on #3597 (T6, S11) ----
 
 test("a stop()/restart while an own write runs cannot drive the write counter negative: a later own write is still not echoed", async () => {
@@ -720,7 +775,7 @@ test("a stop()/restart while an own write runs cannot drive the write counter ne
 	assert.deepEqual(app.events, [OK_A.data]);
 });
 
-test("decodeTelemetryPolicy forwards only the contract fields: install_id, endpoint and unknown fields never cross", async () => {
+test("get_telemetry (through decodeTelemetryPolicy) forwards only the contract fields: install_id, endpoint and unknown fields never cross", async () => {
 	const stdout = JSON.stringify({
 		schema: "gentle-ai.telemetry-policy/v1",
 		operation: "policy",

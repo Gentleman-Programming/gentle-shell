@@ -304,6 +304,54 @@ test("a watcher that keeps erroring right after it is re-armed gives up instead 
 	assert.ok(watches.all.length <= 6, "not a tight loop");
 });
 
+test("the re-arm cap is per directory: an event in another directory does not reset it", () => {
+	const clock = fakeClock();
+	const hooks: Array<{ dir: string; onClosed: () => void }> = [];
+	const watches = fakeWatches();
+	const watcher = new DesktopDirectoryWatcher(() => {}, {
+		watch: (dir, onChange, onClosed) => {
+			if (onClosed) hooks.push({ dir, onClosed });
+			return watches.factory(dir, onChange);
+		},
+		timers: clock,
+		exists: () => true,
+	});
+	watcher.start([{ dir: "/a", names: ["x.json"] }, { dir: "/b", names: ["y.json"] }]);
+	const lastHook = (dir: string) => [...hooks].reverse().find((hook) => hook.dir === dir)!;
+	for (let index = 0; index < 20 && watches.open().some((watch) => watch.dir === "/a"); index += 1) {
+		watches.fire("/b", "y.json"); // a healthy neighbour delivering events
+		const a = watches.open().find((watch) => watch.dir === "/a")!;
+		a.closed = true;
+		lastHook("/a").onClosed();
+	}
+	assert.equal(watches.open().some((watch) => watch.dir === "/a"), false, "/a gave up after its own bounded errors");
+	assert.equal(watches.open().some((watch) => watch.dir === "/b"), true, "/b is untouched");
+	assert.ok(watches.all.filter((watch) => watch.dir === "/a").length <= 4, "not a loop");
+	watcher.dispose();
+});
+
+test("an event in the same directory resets its own re-arm cap", () => {
+	const clock = fakeClock();
+	const hooks: Array<() => void> = [];
+	const watches = fakeWatches();
+	const watcher = new DesktopDirectoryWatcher(() => {}, {
+		watch: (dir, onChange, onClosed) => {
+			if (onClosed) hooks.push(onClosed);
+			return watches.factory(dir, onChange);
+		},
+		timers: clock,
+		exists: () => true,
+	});
+	watcher.start([{ dir: "/a", names: ["x.json"] }]);
+	for (let index = 0; index < 10; index += 1) {
+		watches.fire("/a", "x.json");
+		watches.open()[0]!.closed = true;
+		hooks[hooks.length - 1]!();
+	}
+	assert.equal(watcher.active, true, "a watcher that keeps delivering events keeps being re-armed");
+	watcher.dispose();
+});
+
 // ---- Through the channel ----
 
 function profilesFile(active: string): Record<string, unknown> {

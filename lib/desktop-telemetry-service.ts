@@ -31,8 +31,10 @@ type Failure = { code: string; message: string };
 type Step = { ok: true; stdout: string } | { ok: false; error: Failure };
 
 const MAX_BUFFER_BYTES = 1024 * 1024;
-/** What an older gentle-ai prints for a verb it does not have. */
-const UNKNOWN_SUBCOMMAND = /unknown telemetry (sub)?command/i;
+/** v2.7.0 (telemetry group, no policy): `Error: unknown telemetry command "policy"`. */
+const UNKNOWN_POLICY = /unknown telemetry (?:sub)?command "?policy"?/i;
+/** v2.6.0 (before the telemetry group): `Error: unknown command "telemetry" — run 'gentle-ai help' ...`. Anchored on `telemetry`; any other unknown command is unrelated. */
+const UNKNOWN_TELEMETRY_GROUP = /unknown command "telemetry"/i;
 
 export interface DesktopTelemetryBridgeOptions {
 	/** Test seam; production resolves the pinned gentle-ai binary. */
@@ -129,7 +131,8 @@ export class DesktopTelemetryBridge {
 		if (result.timedOut) return { ok: false, error: TELEMETRY_TIMEOUT };
 		if (result.outputLimitExceeded) return { ok: false, error: TELEMETRY_OUTPUT_INVALID };
 		if (result.exitCode !== 0) {
-			if (args[0] === "policy" && UNKNOWN_SUBCOMMAND.test(`${result.stderr}\n${result.stdout}`)) return { ok: false, error: TELEMETRY_POLICY_UNSUPPORTED };
+			const output = `${result.stderr}\n${result.stdout}`;
+			if (UNKNOWN_TELEMETRY_GROUP.test(output) || (args[0] === "policy" && UNKNOWN_POLICY.test(output))) return { ok: false, error: TELEMETRY_POLICY_UNSUPPORTED };
 			return { ok: false, error: TELEMETRY_COMMAND_FAILED };
 		}
 		return { ok: true, stdout: result.stdout };

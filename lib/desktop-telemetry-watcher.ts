@@ -112,7 +112,8 @@ export class DesktopTelemetryWatcher {
 		this.emit = undefined;
 		this.read = undefined;
 		this.known = undefined;
-		this.writes = 0;
+		// `writes` is deliberately left alone: an own() bracket may still be running,
+		// and its finally releases exactly the increment it made.
 		this.version += 1;
 		watcher?.dispose();
 	}

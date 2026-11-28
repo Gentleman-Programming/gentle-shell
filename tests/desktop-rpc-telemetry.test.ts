@@ -148,10 +148,10 @@ test("the derivation never keys on source alone", () => {
 	assert.equal(deriveTelemetryToggle({ reason: "something_new", source: "state" }), undefined);
 });
 
-test("get_telemetry passes the policy fields through unchanged", async () => {
-	const stdout = JSON.stringify({ enabled: true, source: "state", reason: "enabled", extra: { a: 1 } });
+test("get_telemetry passes the contract policy fields through unchanged", async () => {
+	const stdout = JSON.stringify({ enabled: true, source: "state", reason: "enabled" });
 	const app = harness(fakeGentleAi({ noticeShown: true }, () => result({ stdout })).exec);
-	expectOk(await app.call("get_telemetry"), { enabled: true, source: "state", reason: "enabled", extra: { a: 1 }, toggle: "on", locked: false });
+	expectOk(await app.call("get_telemetry"), { enabled: true, source: "state", reason: "enabled", toggle: "on", locked: false });
 });
 
 // ---- set_telemetry ----
@@ -279,6 +279,27 @@ test("an older gentle-ai without `telemetry policy` is telemetry_policy_unsuppor
 	const app = harness(fakeGentleAi({ noticeShown: false }, old).exec);
 	expectError(await app.call("get_telemetry"), TELEMETRY_POLICY_UNSUPPORTED);
 	expectError(await app.call("set_telemetry", { enabled: true }), TELEMETRY_POLICY_UNSUPPORTED);
+});
+
+test("older gentle-ai strings: v2.6.0 (no telemetry group) and v2.7.0 (no policy) are telemetry_policy_unsupported; other failures are not", async () => {
+	const stderrOnly = (stderr: string): Override => () => result({ exitCode: 1, stderr });
+	const v260 = "Error: unknown command \"telemetry\" — run 'gentle-ai help' for available commands\n";
+	const v270 = "Error: unknown telemetry command \"policy\"\n";
+	for (const stderr of [v260, v270]) {
+		const app = harness(fakeGentleAi({ noticeShown: false }, stderrOnly(stderr)).exec);
+		expectError(await app.call("get_telemetry"), TELEMETRY_POLICY_UNSUPPORTED);
+		// v2.6.0 fails on the write already: the group is missing for every verb.
+		if (stderr === v260) expectError(await app.call("set_telemetry", { enabled: true }), TELEMETRY_POLICY_UNSUPPORTED);
+	}
+	const unrelated = [
+		"Error: unknown command \"foo\" — run 'gentle-ai help' for available commands\n",
+		"Error: unknown telemetry command \"bogus\"\n",
+		"Error: permission denied\n",
+	];
+	for (const stderr of unrelated) {
+		const app = harness(fakeGentleAi({ noticeShown: false }, stderrOnly(stderr)).exec);
+		expectError(await app.call("get_telemetry"), TELEMETRY_COMMAND_FAILED);
+	}
 });
 
 // ---- Transport wiring ----
@@ -667,4 +688,59 @@ test("wired stays true when the removed directory is re-armed on an ancestor", (
 	opened[0]!.onChange(undefined, true);
 	assert.equal(watcher.wired, true);
 	assert.equal(opened[1]!.dir, "/");
+});
+
+// ---- Review fixes on #3597 (T6, S11) ----
+
+test("a stop()/restart while an own write runs cannot drive the write counter negative: a later own write is still not echoed", async () => {
+	const app = directWatcher();
+	let current = OK_A;
+	const read = async () => current;
+	app.watcher.start(read, app.emit);
+	// A set_telemetry is running when the session switches (stop + wire).
+	let finishFirst!: () => void;
+	const first = app.watcher.own(() => new Promise<void>((resolve) => { finishFirst = resolve; }));
+	app.watcher.start(read, app.emit);
+	app.watcher.observe(OK_A);
+	finishFirst();
+	await first;
+	// A second Desktop write: its file change settles before its own answer lands.
+	await app.watcher.own(async () => {
+		current = OK_B;
+		app.fs.fire("/state");
+		await app.timers.advance(250);
+		app.watcher.observe(OK_B);
+	});
+	for (let i = 0; i < 20; i += 1) await Promise.resolve();
+	assert.deepEqual(app.events, [], "the Desktop's own write is never echoed");
+	// A genuine external change afterwards is still reported.
+	current = OK_A;
+	app.fs.fire("/state");
+	await app.timers.advance(250);
+	assert.deepEqual(app.events, [OK_A.data]);
+});
+
+test("decodeTelemetryPolicy forwards only the contract fields: install_id, endpoint and unknown fields never cross", async () => {
+	const stdout = JSON.stringify({
+		schema: "gentle-ai.telemetry-policy/v1",
+		operation: "policy",
+		enabled: true,
+		source: "state",
+		reason: "enabled",
+		install_id: SECRET_INSTALL_ID,
+		endpoint: SECRET_ENDPOINT,
+		future_field: "x",
+	});
+	const app = harness(fakeGentleAi({ noticeShown: true }, (args) => (args[1] === "policy" ? result({ stdout }) : undefined)).exec);
+	const response = await app.call("get_telemetry");
+	assert.equal(response.ok, true);
+	assert.deepEqual(response.data, {
+		enabled: true,
+		source: "state",
+		reason: "enabled",
+		toggle: "on",
+		locked: false,
+	});
+	assert.equal(JSON.stringify(response).includes(SECRET_INSTALL_ID), false);
+	assert.equal(JSON.stringify(response).includes(SECRET_ENDPOINT), false);
 });

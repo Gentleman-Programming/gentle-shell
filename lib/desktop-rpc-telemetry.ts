@@ -27,8 +27,8 @@ export type TelemetryToggle = "on" | "off" | "unset";
 /** The sources that lock the preference: they override what the state file says. */
 export const TELEMETRY_LOCK_SOURCES = ["DO_NOT_TRACK", "GENTLE_AI_TELEMETRY", "CI"] as const;
 
-/** The policy exactly as gentle-ai printed it, plus the two derived fields. */
-export type DesktopTelemetryPolicy = Record<string, unknown> & {
+/** The contract policy fields (an explicit allowlist), plus the two derived fields. */
+export type DesktopTelemetryPolicy = {
 	enabled: boolean;
 	source: string;
 	reason: string;
@@ -75,7 +75,7 @@ export function decodeTelemetryPolicy(stdout: string): DesktopTelemetryPolicy | 
 	if (typeof record.enabled !== "boolean" || typeof record.source !== "string" || typeof record.reason !== "string") return undefined;
 	const derived = deriveTelemetryToggle({ reason: record.reason, source: record.source });
 	if (derived === undefined) return undefined;
-	return { ...record, enabled: record.enabled, source: record.source, reason: record.reason, ...derived };
+	return { enabled: record.enabled, source: record.source, reason: record.reason, ...derived };
 }
 
 /** `get_telemetry` takes no params. */

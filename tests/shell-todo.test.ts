@@ -115,6 +115,10 @@ test("applyTodo accepts completed as an alias of done, rejects unknown statuses,
 	assert.equal(alias.state.tasks[0].status, TODO_STATUS.DONE);
 	const bad = applyTodo(emptyTodo(), { action: "write", tasks: [{ title: "X", status: "later" }] }, 1);
 	assert.match(bad.error ?? "", /unknown status "later"/);
+	const before = emptyTodo();
+	const inherited = applyTodo(before, { action: "add", title: "X", status: "constructor" }, 1);
+	assert.match(inherited.error ?? "", /unknown status "constructor"/);
+	assert.strictEqual(inherited.state, before);
 	const dirty = applyTodo(emptyTodo(), { action: "add", title: "Evil\x1b[31m title\n" }, 1).state;
 	assert.equal(dirty.tasks[0].title, "Evil title");
 	const empty = applyTodo(emptyTodo(), { action: "add", title: "   " }, 1);
@@ -152,6 +156,48 @@ test("replayTodo rebuilds the latest state from Gentle and rpiv tool results ali
 	assert.equal(replayTodo([rpiv, gentle]).tasks[0].title, "Ours", "the last write wins");
 	assert.equal(replayTodo([rpiv, gentle]).updatedTurn, 7);
 	assert.deepEqual(replayTodo([]), emptyTodo());
+});
+
+test("replayTodo uses branch order across native, rpiv and durable TODO snapshots", () => {
+	const nativeState = { ...seeded(), updatedTurn: 7 };
+	const native = { type: "message", message: { role: "toolResult", toolName: "todo", details: { gentleTodo: nativeState } } };
+	const rpiv = { type: "message", message: { role: "toolResult", toolName: "todo", details: { tasks: [{ id: 2, subject: "Legacy", status: "completed" }], nextId: 3 } } };
+	const durableState = applyTodo(emptyTodo(), { action: "add", title: "Embedded" }, 8).state;
+	const durable = { type: "custom", customType: "gentle-todo-snapshot-v1", data: durableState };
+	const failed = { ...native, message: { ...native.message, isError: true } };
+	const unrelated = { ...durable, customType: "other-extension", data: emptyTodo() };
+	const malformed = { ...durable, data: { ...durableState, nextId: 0 } };
+	assert.deepEqual(replayTodo([rpiv, native, malformed]), nativeState);
+	assert.deepEqual(replayTodo([rpiv, native, durable, failed, unrelated]), durableState);
+	assert.deepEqual(replayTodo([rpiv, durable, native]), nativeState);
+	assert.deepEqual(replayTodo([native, durable, rpiv]), { tasks: [{ id: 2, title: "Legacy", status: "done" }], nextId: 3, updatedTurn: null });
+});
+
+test("replayTodo keeps a maximum safe task ID and skips malformed durable snapshots", () => {
+	const id = Number.MAX_SAFE_INTEGER;
+	const task = { id, title: "Keep me", status: "blocked", note: "Original" };
+	const state = { tasks: [task], nextId: id + 1, updatedTurn: 3 };
+	const entry = (data: unknown) => ({ type: "custom", customType: "gentle-todo-snapshot-v1", data });
+	assert.deepEqual(replayTodo([entry(state)]), state, "the exhausted allocator sentinel is valid");
+	const replacement = { ...task, title: "Do not replace" };
+	const updated = { ...state, tasks: [replacement] };
+	const malformed = {
+		"not an object": null,
+		"missing tasks": { ...updated, tasks: undefined },
+		"non-advancing next ID": { ...updated, nextId: id },
+		"out-of-range next ID": { ...updated, nextId: id + 3 },
+		"invalid turn": { ...updated, updatedTurn: -1 },
+		"duplicated task ID": { ...updated, tasks: [replacement, replacement] },
+		"missing status": { ...updated, tasks: [{ ...replacement, status: undefined }] },
+		"inherited status alias": { ...updated, tasks: [{ ...replacement, status: "constructor" }] },
+		"non-string note": { ...updated, tasks: [{ ...replacement, note: 23 }] },
+		"blocked without a note": { ...updated, tasks: [{ ...replacement, note: undefined }] },
+		"non-canonical title": { ...updated, tasks: [{ ...replacement, title: "   extra whitespace" }] },
+	};
+	for (const [reason, data] of Object.entries(malformed)) {
+		assert.deepEqual(replayTodo([entry(state), entry(data)]), state, reason);
+	}
+	assert.deepEqual(replayTodo([entry(malformed["non-advancing next ID"])]), emptyTodo());
 });
 
 test("todoPromptBlock is the byte-stable rules block; todoStateMessage carries the open work (#1662)", () => {

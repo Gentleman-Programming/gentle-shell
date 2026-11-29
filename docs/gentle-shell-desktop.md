@@ -82,9 +82,11 @@ with the session's name, its Herdr badge, its folder and the same **Chat \| Term
 (Terminal active; on a narrow card the switch keeps only its icons). Click **Chat** or press `⌘J` to
 go back. Nothing is copied: the chat and the TUI are two views of one session.
 
-Some facts are not published yet and show as empty: integrations
-("Engram and MCP status are not published by this session yet"), and plan usage for providers
-that report none (the usage panel's own note, such as "usage arrives with the first response").
+The Inspector’s **Session → Integrations** mirrors the selected local TUI session’s `/panel`
+text for Engram and the optional `mcp-health` status producer only. Other extension rows are not
+shared, and no connection health is inferred. If neither producer reports a row, the Inspector
+says so. Plan usage for providers that report none shows the usage panel’s own note, such as
+"usage arrives with the first response".
 
 ### Remote machines
 

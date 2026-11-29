@@ -2909,7 +2909,9 @@ test("vim abandons an idle overflowed paste frame and drops its late terminator"
 	const { editor, clock } = clockedVimEditor();
 	try {
 		editor.handleInput("\x1b[200~");
-		editor.handleInput("z".repeat(1024 * 1024 + 1));
+		// The editor holds back the last 5 chars as a possible terminator prefix,
+		// so the frame only overflows MAX_BRACKETED_PASTE_CHARS past 1 MiB + 5.
+		editor.handleInput("z".repeat(1024 * 1024 + 6));
 		clock.now = 1001;
 		editor.handleInput("a");
 		assert.equal(editor.getText(), "a", "overflowed frame no longer swallows input");

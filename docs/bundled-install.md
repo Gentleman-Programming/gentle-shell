@@ -18,7 +18,7 @@ The building blocks live in `scripts/bundled-install.mjs`. The web installer and
 | `~/.gentle-shell/config/gentle-ai/` | gentle-pi's config home in a bundled install (derived, never exported to Pi): profiles, preferences, persona, background subagents. |
 | `~/.gentle-shell/pnpm/{store,cache,state,config}/` | Every folder pnpm writes. |
 | `~/.gentle-shell/versions/<shell>-<pi>/` | One frozen install per release. |
-| `~/.gentle-shell/current` | Symlink to `versions/<id>`, switched with one rename. |
+| `~/.gentle-shell/current` | Symlink to `versions/<id>`, switched with one rename (retried on a transient Windows lock). |
 | `~/.gentle-shell/versions.history` | Activation order, newest first, for `keep 2`. |
 | `~/.gentle-shell/bin/gentle-shell` | The launcher. |
 
@@ -50,7 +50,7 @@ Elapsed time alone does not establish timeout or diagnose the historical CI fail
 - **Interrupted installs.** A folder whose marker is `installing <id> <pid>` for this id, and whose process is gone, is removed and installed again. A live process stops the install. Anything else at that path is never replaced. A failed install removes the folder it claimed.
 - **Go on Windows.** `installVersion` refuses to run on Windows without the pinned Go under `runtime/go`. gentle-pi's postinstall builds Gentle AI with the first `go.exe` on PATH, which must never be the user's.
 - **`current`.** Only our own symlink or pointer file is switched. Anything else at that path stops the switch.
-- **Pruning.** `pruneVersions(layout, 2)` keeps the active version and the most recently activated other one. It deletes nothing unless `current` names an installed version. It never deletes the active version, an unfinished install, or a folder without our marker.
+- **Pruning.** `pruneVersions(layout, 2)` keeps the active version and the most recently activated other one. It deletes nothing unless `current` names an installed version. It never deletes the active version, an unfinished install, a folder without our marker, or a version a running Gentle Shell still executes from. Every bundled launcher process (`bin/gentle-shell.mjs` resolved to a version) records a lease, an empty file `versions/.leases/<id>.<pid>`, with `holdVersion` and removes it when it exits. Subagents run under that process, so they are covered too. `pruneVersions` keeps a version while any of its leases names a live process (`process.kill(pid, 0)`), and a later run prunes it once none does. A lease whose process is gone, for example after a crash, is removed by the next prune. A reused pid can only keep a version longer. A lease that cannot be written never stops Gentle Shell from starting.
 - **Launcher.** Only a launcher that carries our generated marker line is refreshed. Any other file there is never replaced. The launcher passes every argument and the exit code through. When no active version exists, it prints `gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again.` and exits 1. The Windows `.cmd` runs with delayed expansion off, so `!`, `%`, `^`, `&`, `(` and `,` in the prefix path stay literal.
 
 ## pnpm environment
@@ -380,8 +380,8 @@ Ctrl+C cancels opening (exit 130). No update runs without explicit confirmation.
 3. Otherwise `ensureRuntime` runs (with Go on Windows), and `installVersion` installs the release in place beside the active version. If the active Pi is newer than the release's verified Pi, Shell keeps that Pi and warns that it installs without the release's lockfile. The release lockfile is used only for its exact pair.
 4. The new version's own `scripts/bundled-install.mjs` is loaded, only from that freshly installed folder, and only when its real path stays inside it. Its `prefixLayout`, `ensureRuntime` and `ensureLauncher` must all be functions; otherwise the upgrade stops. Its `ensureRuntime` installs that release's pinned Node and pnpm beside ours when the pins moved, and reuses them otherwise.
 5. The new version's launcher must print exactly `gentle-shell <shell>` and `pi <pi>`. It runs with the release's Node, in the pnpm environment, with no `GENTLE_*` or `PI_*` overrides. It runs in bundled mode for that version, with its exact Pi: the only extra variable, `GENTLE_SHELL_VERIFY_VERSION=<id>`, makes `resolveBundledInstall` treat that id as current. The launcher honors it for `--version` only, and never passes it to a child. A `pi` on `PATH` cannot pass this check.
-6. Only then does `current` switch (`activateVersion`, one rename), and the release's own `ensureLauncher` writes the launcher for its Node. If the launcher cannot be written, `current` switches back and the command fails.
-7. `pruneVersions(layout, 2)` keeps the new version and the previous one. If pruning fails, the upgrade still succeeds and prints a warning.
+6. Only then does `current` switch (`activateVersion`, one rename that retries a transient Windows EPERM, EBUSY or EACCES with `renameWithWindowsRetrySync`, the synchronous twin of runtime publication's `renameWithWindowsRetry`), and the release's own `ensureLauncher` writes the launcher for its Node, replacing it with the same retry. If the launcher cannot be written, `current` switches back and the command fails.
+7. `pruneVersions(layout, 2)` keeps the new version, the previous one and any version a running Gentle Shell still holds. If pruning fails, the upgrade still succeeds and prints a warning.
 
 Any failure before step 7 leaves `current` as it was and removes a version folder this command installed.
 

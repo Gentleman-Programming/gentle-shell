@@ -4,6 +4,7 @@ import { chmodSync, existsSync, rmSync, lstatSync, mkdirSync, mkdtempSync, readF
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, win32 } from "node:path";
+import * as bundled from "../scripts/bundled-install.mjs";
 import test, { after, type TestContext } from "node:test";
 import { crc32, gzipSync } from "node:zlib";
 import { activateVersion, activeVersion, applyPathEntry, claimPrefix, prefixRoot, distributionFiles, engramExecutable, ensureEngram, ensureLauncher, ensureRuntime, ensureUv, filterNpmrc, installMusicPlayer, installedMusicPlayer, installVersion, nodeExecutable, uvExecutable,
@@ -733,6 +734,82 @@ posixTest("pruneVersions deletes nothing while current names a version that is n
 	assert.equal(activeVersion(layout), "4.9.0-1.0.9");
 	assert.deepEqual(pruneVersions(layout), []);
 	assert.deepEqual(readdirSync(layout.versions).sort(), ["4.0.0-1.0.0", "4.1.0-1.0.1", "4.2.0-1.0.2"]);
+});
+
+function deadPid() {
+	return spawnSync(process.execPath, ["-e", ""]).pid as number;
+}
+async function threeVersions() {
+	const { layout } = claimed();
+	await installed(layout, [["4.0.0", "1.0.0"], ["4.1.0", "1.0.1"], ["4.2.0", "1.0.2"]]);
+	return layout;
+}
+
+posixTest("pruneVersions keeps a version a live process holds and prunes it once the holder is gone", async () => {
+	const layout = await threeVersions();
+	const release = bundled.holdVersion(layout, "4.0.0-1.0.0");
+	for (const id of ["4.0.0-1.0.0", "4.1.0-1.0.1", "4.2.0-1.0.2"]) activateVersion(layout, id);
+	assert.deepEqual(pruneVersions(layout), []);
+	assert.ok(existsSync(join(layout.versions, "4.0.0-1.0.0")));
+	release();
+	assert.deepEqual(pruneVersions(layout), ["4.0.0-1.0.0"]);
+});
+
+posixTest("pruneVersions ignores and cleans a lease whose process is gone", async () => {
+	const layout = await threeVersions();
+	bundled.holdVersion(layout, "4.0.0-1.0.0", { pid: deadPid() });
+	for (const id of ["4.0.0-1.0.0", "4.1.0-1.0.1", "4.2.0-1.0.2"]) activateVersion(layout, id);
+	assert.deepEqual(pruneVersions(layout), ["4.0.0-1.0.0"]);
+	assert.deepEqual(readdirSync(join(layout.versions, ".leases")), []);
+});
+
+async function pointerLayout() {
+	const { layout } = claimed();
+	const pointer = { ...layout, currentKind: "pointer" };
+	await installed(pointer, [["4.0.0", "1.0.0"]]);
+	return pointer;
+}
+const locked = (code: string, failures: number) => {
+	const calls = { count: 0 };
+	const rename = (from: string, to: string) => {
+		calls.count += 1;
+		if (calls.count <= failures) throw Object.assign(new Error(code), { code });
+		renameSync(from, to);
+	};
+	return { calls, rename };
+};
+
+posixTest("activateVersion retries a transient Windows lock on the current swap synchronously", async () => {
+	const pointer = await pointerLayout();
+	const { calls, rename } = locked("EPERM", 1);
+	activateVersion(pointer, "4.0.0-1.0.0", { platform: "win32", rename, delays: [1] });
+	assert.equal(calls.count, 2);
+	assert.equal(activeVersion(pointer), "4.0.0-1.0.0");
+});
+
+posixTest("activateVersion throws synchronously on a non-transient rename error", async () => {
+	const pointer = await pointerLayout();
+	const { calls, rename } = locked("ENOSPC", 5);
+	assert.throws(() => activateVersion(pointer, "4.0.0-1.0.0", { platform: "win32", rename, delays: [1, 1] }), { code: "ENOSPC" });
+	assert.equal(calls.count, 1);
+});
+
+posixTest("a lock that outlasts the retry budget throws EPERM and leaves no temp file", async () => {
+	const pointer = await pointerLayout();
+	const { calls, rename } = locked("EPERM", 99);
+	assert.throws(() => activateVersion(pointer, "4.0.0-1.0.0", { platform: "win32", rename, delays: [1, 1] }), { code: "EPERM" });
+	assert.equal(calls.count, 3);
+	assert.deepEqual(readdirSync(pointer.root).filter((name) => name.startsWith(".current")), []);
+});
+
+posixTest("an old-style synchronous caller of ensureLauncher observes the conflicting launcher throw", () => {
+	const { layout } = claimed();
+	mkdirSync(layout.bin, { recursive: true });
+	writeFileSync(layout.launcher, "user file");
+	let observed: unknown;
+	try { bundled.ensureLauncher(layout); } catch (error) { observed = error; }
+	assert.match(String((observed as Error)?.message), /Conflicting launcher/);
+	assert.equal(readFileSync(layout.launcher, "utf8"), "user file");
 });
 
 posixTest("activateVersion never replaces a current that is not ours and writes a pointer file on Windows layouts", async () => {

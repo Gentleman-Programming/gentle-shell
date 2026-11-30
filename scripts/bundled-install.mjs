@@ -915,8 +915,8 @@ const LEASES = ".leases";
 /** Records that this process runs from versions/<id>: an empty file
  * versions/.leases/<id>.<pid>. pruneVersions keeps a version while any of its
  * leases names a live process. Returns the function that removes the lease
- * (the caller runs it when the process exits; a lease a crash leaves behind
- * is removed by the next prune once its pid is gone).
+ * (the caller runs it when the process exits; it never throws, and a lease it
+ * or a crash leaves behind is removed by the next prune once its pid is gone).
  */
 export function holdVersion(layout, id, { pid = process.pid } = {}) {
 	versionDirectory(layout, id);
@@ -924,7 +924,10 @@ export function holdVersion(layout, id, { pid = process.pid } = {}) {
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const lease = pathFor(process.platform).join(directory, `${id}.${pid}`);
 	writeFileSync(lease, "", { mode: 0o600 });
-	return () => rmSync(lease, { force: true });
+	// Runs from an exit listener: a lease that cannot be removed stays for a later prune, like a crashed process's.
+	return () => {
+		try { rmSync(lease, { force: true }); } catch {}
+	};
 }
 /** Whether a live process holds versions/<id>; leases of gone processes are removed.
  * A pid reused by another process only keeps the version longer.

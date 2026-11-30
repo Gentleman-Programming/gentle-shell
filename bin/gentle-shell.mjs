@@ -2197,6 +2197,17 @@ async function startupUpdate(bundled, args, startupEnv) {
 	});
 }
 
+// Tells `gentle-shell upgrade` that this process still runs from its version folder, so prune keeps it.
+// A lease that cannot be written only means the version may be pruned early: never fatal.
+async function holdBundledVersion(bundled) {
+	if (!bundled) return;
+	try {
+		const { holdVersion, prefixLayout } = await import("../scripts/bundled-install.mjs");
+		const release = holdVersion(prefixLayout({ platform: process.platform, env: process.env, home: homedir(), root: bundled.root }), bundled.id);
+		process.once("exit", release);
+	} catch {}
+}
+
 async function main() {
 	// One launch only: never leak the update handoff opt-out into Pi or its tools.
 	const startupEnv = { ...process.env };
@@ -2222,6 +2233,8 @@ async function main() {
 	if (args.command === "tower") {
 		const tower = parseTowerArgs(args.commandArgs);
 		if (tower.error !== undefined) fail(`gentle-shell tower: ${tower.error}\nRun 'gentle-shell --help' for usage.`, 2);
+		// The tower server is long-lived: keep its version folder from being pruned.
+		await holdBundledVersion(resolveBundledInstall({ packageRoot, platform: process.platform, fs: bundledFs }));
 		const { runTower } = await import("../runtime/tower-open.mjs");
 		process.exitCode = await runTower({ env: process.env, open: tower.open, port: tower.port, json: tower.json === true,
 			stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
@@ -2240,15 +2253,7 @@ async function main() {
 	// The verification input applies to `--version` only (scripts/bundled-install.mjs upgradeBundled).
 	const verifying = args.version && args.command === undefined ? process.env[BUNDLED_VERIFY_ENV] : undefined;
 	const bundled = resolveBundledInstall({ packageRoot, platform: process.platform, fs: bundledFs, verifying });
-	// Tell `gentle-shell upgrade` that this process still runs from its version folder (it is not pruned meanwhile).
-	// A lease that cannot be written only means the version may be pruned early: never fatal.
-	if (bundled) {
-		try {
-			const { holdVersion, prefixLayout } = await import("../scripts/bundled-install.mjs");
-			const release = holdVersion(prefixLayout({ platform: process.platform, env: process.env, home: homedir(), root: bundled.root }), bundled.id);
-			process.once("exit", release);
-		} catch {}
-	}
+	await holdBundledVersion(bundled);
 	if (args.command === "memory") {
 		if (args.commandArgs.length !== 2 || args.commandArgs[0] !== "migrate" || args.commandArgs[1] !== "--confirm-quiescent") {
 			process.stderr.write(MIGRATION_USAGE);

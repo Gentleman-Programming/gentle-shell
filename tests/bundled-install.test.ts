@@ -763,6 +763,16 @@ posixTest("pruneVersions ignores and cleans a lease whose process is gone", asyn
 	assert.deepEqual(readdirSync(join(layout.versions, ".leases")), []);
 });
 
+posixTest("a lease release that cannot remove its file does not throw and leaves it for a later prune", async () => {
+	const layout = await threeVersions();
+	const release = bundled.holdVersion(layout, "4.0.0-1.0.0");
+	const lease = join(layout.versions, ".leases", `4.0.0-1.0.0.${process.pid}`);
+	rmSync(lease);
+	mkdirSync(join(lease, "blocker"), { recursive: true });
+	assert.doesNotThrow(release);
+	assert.ok(existsSync(lease));
+});
+
 async function pointerLayout() {
 	const { layout } = claimed();
 	const pointer = { ...layout, currentKind: "pointer" };

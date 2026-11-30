@@ -275,3 +275,160 @@ test("Changes rows never show a zero count; the header keeps the full totals", a
 	assert.match(text, /new\.ts\s+\[diff\]/, "the untracked row shows no numbers");
 	assert.match(text, /\+36 -6 · partial counts/, "the header keeps the full totals");
 });
+
+for (const role of ["accent", "muted", "text", "success", "error", "warning", "bold"]) test(`changes cache follows mutable ${role} styles behind the same functions`, async () => {
+	const f = fixture();
+	f.cards.enter(MAIN);
+	await f.settle();
+	const palette: Record<string, number> = {};
+	const paint = {
+		fg: (role: string, text: string) => `\x1b[${palette[role] ?? 32}m${text}\x1b[0m`,
+		bold: (text: string) => `\x1b[${palette.bold ?? 1}m${text}\x1b[0m`,
+	};
+	const draw = () => f.cards.changesRows(paint, 80, 4, 0, false, role === "warning");
+	const before = draw();
+	assert.strictEqual(draw(), before);
+	palette[role] = role === "bold" ? 4 : 35;
+	const after = draw();
+	assert.notStrictEqual(after, before);
+	assert.notDeepEqual(after, before, "the returned rows carry the changed style");
+	assert.match(after.join("\n"), role === "bold" ? /\x1b\[4m/ : /\x1b\[35m/);
+	assert.ok(after.every(row => visibleWidth(row) === 80), "style changes preserve layout");
+	assert.strictEqual(draw(), after, "stable current styles reuse the rebuilt frame");
+	f.cards.dispose();
+});
+
+test("changes style signatures preserve role boundaries", async () => {
+	const f = fixture();
+	f.cards.enter(MAIN);
+	await f.settle();
+	let changed = false;
+	const paint = { fg: (role: string, text: string) => (role === "accent" ? changed ? "ab" : "a" : role === "muted" ? changed ? "c" : "bc" : "") + (text === "·" ? "" : text) };
+	const draw = () => f.cards.changesRows(paint, 100, 4);
+	const before = draw();
+	changed = true;
+	const after = draw();
+	assert.notDeepEqual(after, before);
+	assert.strictEqual(draw(), after);
+	f.cards.dispose();
+});
+
+test("changes frames cache with bounded style probes and invalidate every render input", async () => {
+	const f = fixture();
+	f.cards.enter(MAIN);
+	await f.settle();
+	let colors = 0;
+	let bolds = 0;
+	const counted = { fg: (_role: string, text: string) => { colors++; return text; }, bold: (text: string) => { bolds++; return text; } };
+	const draw = (width = 80, viewport = 4, offset = 0, collapsed = false, hovered = false, paint = counted) => f.cards.changesRows(paint, width, viewport, offset, collapsed, hovered);
+	const hit = (render: () => string[]) => {
+		const first = render();
+		const before = [colors, bolds];
+		assert.strictEqual(render(), first, "a hit reuses the single frame");
+		assert.deepEqual([colors - before[0], bolds - before[1]], [6, 1], "a hit probes styles only, without reconstructing rows");
+		return first;
+	};
+	const original = hit(() => draw());
+	for (const render of [() => draw(60), () => draw(60, 3), () => draw(60, 3, 1), () => draw(60, 3, 1, true), () => draw(60, 3, 1, true, true), () => draw(60, 3, 1, true, true, { ...counted })]) {
+		const before = colors;
+		render();
+		assert.ok(colors > before, "each changed key repaints");
+	}
+	assert.notStrictEqual(draw(), original, "only the most recent frame is retained");
+	f.extra.add(MAIN);
+	await f.cards.refreshDiff();
+	assert.match(hit(() => draw()).join("\n"), /created\.ts/, "digest invalidates the frame");
+	const main = draw();
+	f.cards.select(WT);
+	await f.settle();
+	const wt = hit(() => draw());
+	assert.notStrictEqual(wt, main, "roots do not share frames");
+	assert.match(wt.join("\n"), /wt\.ts/);
+	assert.doesNotMatch(wt.join("\n"), /main\.ts|created\.ts/);
+	f.hold(MAIN);
+	f.cards.select(MAIN);
+	assert.strictEqual(draw(), main, "each root retains its own single frame");
+	f.release(MAIN);
+	await f.settle();
+	f.cards.dispose();
+});
+
+test("changes cache follows placeholder settlement even without a model", async () => {
+	let fail: (() => void) | undefined;
+	const gate = new Promise<void>((_resolve, reject) => { fail = () => reject(new Error("runner failed")); });
+	const cards = new SidebarGitCards({
+		git: () => async () => { await gate; return { code: 0, stdout: "" }; },
+		untrackedLines: () => async () => 0,
+		fileRevision: () => undefined,
+		publish: () => {},
+	}, { history: false, diff: true });
+	cards.enter(MAIN);
+	const loading = cards.changesRows(theme, 80, 4);
+	assert.match(loading.join("\n"), /Loading changes…/);
+	assert.strictEqual(cards.changesRows(theme, 80, 4), loading);
+	fail!();
+	// Let the load settle without starting a second refresh, which can supply an empty model.
+	await new Promise(resolve => setImmediate(resolve));
+	const failed = cards.changesRows(theme, 80, 4);
+	assert.equal(cards.model, undefined);
+	assert.equal(cards.statusRead, false);
+	assert.notStrictEqual(failed, loading, "settlement invalidates unchanged digest and status");
+	assert.match(failed.join("\n"), /Counts unavailable/);
+	assert.strictEqual(cards.changesRows(theme, 80, 4), failed);
+	cards.leave();
+	cards.enter(MAIN);
+	assert.strictEqual(cards.changesRows(theme, 80, 4), failed, "a painted root stays settled during reload");
+	await cards.refreshDiff();
+	cards.dispose();
+});
+
+test("changes cache invalidates status independently of an unchanged empty digest", async () => {
+	let unavailable = true;
+	const cards = new SidebarGitCards({
+		git: () => async () => ({ code: unavailable ? 128 : 0, stdout: "" }),
+		untrackedLines: () => async () => 0,
+		fileRevision: () => undefined,
+		publish: () => {},
+	}, { history: false, diff: true });
+	cards.enter(MAIN);
+	await cards.refreshDiff();
+	const digest = cards.model?.digest;
+	const failed = cards.changesRows(theme, 80, 4);
+	assert.match(failed.join("\n"), /Counts unavailable/);
+	assert.strictEqual(cards.changesRows(theme, 80, 4), failed);
+	unavailable = false;
+	// An unread initial status is retried on re-entry, not by the existing refresh path.
+	cards.leave();
+	cards.enter(MAIN);
+	await cards.refreshDiff();
+	assert.equal(cards.model?.digest, digest);
+	assert.equal(cards.statusRead, true);
+	const empty = cards.changesRows(theme, 80, 4);
+	assert.notStrictEqual(empty, failed);
+	assert.match(empty.join("\n"), /No changes\./);
+	assert.strictEqual(cards.changesRows(theme, 80, 4), empty);
+	cards.dispose();
+});
+
+test("digest-less changes models stay uncached and preserve sanitized exact-width rows", async () => {
+	const f = fixture();
+	f.cards.enter(MAIN);
+	await f.settle();
+	const model = f.cards.model!;
+	const cached = f.cards.changesRows(theme, 40, 4);
+	delete model.digest;
+	model.files[0].path = "dir/unsafe\x1b[31m\n\tname.ts";
+	model.files[0].added = 7;
+	model.added = 7;
+	const rows = f.cards.changesRows(theme, 40, 4);
+	assert.notStrictEqual(rows, cached);
+	assert.notStrictEqual(f.cards.changesRows(theme, 40, 4), rows, "no digest means no frame reuse");
+	assert.match(rows[1], /\+7 -1 · partial counts/);
+	assert.match(rows[2], /unsafe  name\.ts/);
+	assert.doesNotMatch(rows[2], /\x1b|\n|\t/);
+	assert.ok(rows[2].endsWith("+7 -1 [diff]"));
+	for (const row of rows) assert.equal(visibleWidth(row), 40);
+	model.files[0].path = "renamed.ts";
+	assert.match(f.cards.changesRows(theme, 40, 4).join("\n"), /renamed\.ts/);
+	f.cards.dispose();
+});

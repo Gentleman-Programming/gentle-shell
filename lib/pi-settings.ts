@@ -16,7 +16,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { CONFIG_DIR_NAME, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 
 /** Pi's `SettingsStorage` contract: accepted by the exported `SettingsManager.fromStorage`, not exported by name. */
 type SettingsStorage = Parameters<typeof SettingsManager.fromStorage>[0];
@@ -154,4 +154,33 @@ export function readPiSettings(input: { agentHome: string; cwd: string; projectT
 		...(projectStatus === undefined ? {} : { project: projectStatus }),
 		...(view === undefined ? {} : { view }),
 	};
+}
+
+/**
+ * Skill files Pi's own loader leaves disabled because a `skills` entry in the
+ * global or (trusted) project settings excludes them (`-path`, `!glob`, with
+ * `~` and scope-relative bases resolved exactly as Pi resolves them).
+ *
+ * Read-only: both settings files are read through `ReadOnlySettingsStorage`,
+ * and only their `skills` lists reach Pi's resolver, so no package source is
+ * installed, repaired, or written. A layer Pi cannot parse contributes no
+ * entries, matching what Pi loads then.
+ */
+export async function piSettingsDisabledSkillPaths(input: { agentHome: string; cwd: string; projectTrusted: boolean }): Promise<string[]> {
+	const paths = { global: globalPiSettingsPath(input.agentHome), project: projectPiSettingsPath(input.cwd) };
+	const manager = SettingsManager.fromStorage(new ReadOnlySettingsStorage(paths), { projectTrusted: input.projectTrusted });
+	manager.drainErrors();
+	const skillsOf = (settings: { skills?: unknown }): string[] =>
+		Array.isArray(settings.skills) ? settings.skills.filter((entry): entry is string => typeof entry === "string") : [];
+	const globalSkills = skillsOf(manager.getGlobalSettings());
+	const projectSkills = input.projectTrusted ? skillsOf(manager.getProjectSettings()) : [];
+	if (![...globalSkills, ...projectSkills].some((entry) => entry.startsWith("-") || entry.startsWith("!"))) return [];
+	const skillsOnly = SettingsManager.fromStorage({
+		withLock(scope, fn) {
+			fn(JSON.stringify({ skills: scope === "global" ? globalSkills : projectSkills }));
+		},
+	}, { projectTrusted: input.projectTrusted });
+	const resolved = await new DefaultPackageManager({ cwd: input.cwd, agentDir: input.agentHome, settingsManager: skillsOnly })
+		.resolve(() => Promise.resolve("skip"));
+	return resolved.skills.filter((resource) => !resource.enabled).map((resource) => resource.path);
 }

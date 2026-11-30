@@ -327,6 +327,39 @@ The Status panel has a **Jobs** section with each running job's description. Whe
 
 ---
 
+<a id="gentle-shell-app"></a>
+
+### Gentle Shell app — Your agents in a native desktop app
+
+<a href="https://github.com/Gentleman-Programming/gentle-shell-gpui/releases/latest"><img width="100%" src="docs/images/desktop-app/gentle-shell-app.jpg" alt="The Gentle Shell desktop app on a new agent tab: the pixel rose and the Gentle Shell wordmark above an empty conversation, the workspace and its tab in the title bar, the composer below with the model and effort, and the project's files and branch on the right"></a>
+
+<p align="center"><sub>A new agent tab, ready for your first message.</sub></p>
+
+<img width="100%" src="docs/images/desktop-app/gentle-shell-app-session.jpg" alt="The Gentle Shell desktop app running a real session: the chat in the centre with tool calls as collapsed cards, the agent's summary and a code block, the composer below with the model, effort and cost, and the project's files with its changes and branch on the right">
+
+<p align="center"><sub>A real session: the agent fixes <code>src/timer.js</code>, runs the tests and reports, while the sidebar tracks the files and changes.</sub></p>
+
+The Gentle Shell app ([gentle-shell-gpui](https://github.com/Gentleman-Programming/gentle-shell-gpui)) is Gentle Shell in a native window, built in Rust with [GPUI](https://gpui.rs): your agents, terminals, files and previews in one desktop app for macOS, Windows and Linux. It does not reimplement Gentle Shell: each tab runs `gentle-shell --mode rpc`, so el Gentleman, ODD, Gentle Agents, permissions, Engram memory, review, skills and every extension work as they do in the terminal.
+
+- **Workspaces, tabs and tiling panes**: one workspace per project, with agent, terminal and file panes side by side; agents in other workspaces keep running while you switch.
+- **A chat built for agents**: tool calls, diffs and subagents as cards that expand, with the model, effort and cost in the composer.
+- **Files, changes and branches** in a sidebar next to the conversation.
+- **Setup on first run**: the app checks what is missing (Node.js, Gentle Shell, a signed-in provider) and installs what it can in place.
+
+**[Download the latest release →](https://github.com/Gentleman-Programming/gentle-shell-gpui/releases/latest)**
+
+| Your computer | Download | Then |
+| --- | --- | --- |
+| **macOS** | `gentle-shell-gpui-<version>-macos-aarch64.dmg` (Apple silicon) or `…-macos-x86_64.dmg` (Intel) | Open it and drag **Gentle Shell** onto **Applications**. The app is not notarized, so the first launch is blocked: right-click the app → **Open** → **Open**. |
+| **Windows** | `gentle-shell-gpui-<version>-windows-x86_64-setup.exe` | Run it; it installs for your user only, without admin rights. If SmartScreen warns: **More info** → **Run anyway**. |
+| **Linux** | `gentle-shell-gpui-<version>-linux-x86_64.tar.gz` | Extract it and run `gentle-shell-gpui-<version>/gentle-shell-gpui`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian or Ubuntu). |
+
+To check a download, compare its SHA-256 with `SHA256SUMS` in the same release. Later versions install from inside the app.
+
+**[Docs →](https://github.com/Gentleman-Programming/gentle-shell-gpui#readme)**
+
+---
+
 ### Gentle Shell Desktop — The same session, in a native window
 
 <img width="100%" src="docs/images/desktop/chat.png" alt="Gentle Shell Desktop running a real session: projects and agents in the left sidebar with plan usage below, sessions as tabs, the chat in the centre with an edit diff card, tool calls and the agent's summary, the Changes inspector on the right with per-file line counts, and a status bar with the ODD todo progress and jobs">
@@ -505,6 +538,7 @@ NaN defaults Hy4 to `low` only if the API request omits `reasoning_effort`; an e
 | If you… | Use |
 | :--- | :--- |
 | Want the simplest setup, no terminal needed | [Download and double-click](#easiest-download-and-double-click-no-terminal-needed) |
+| Want a desktop app instead of a terminal | [Gentle Shell app](#gentle-shell-app) |
 | Work from a clone of this repository | [Path C: browser installer from a checkout](#path-c-browser-installer-from-a-checkout) |
 | Are comfortable with npm and want Pi left untouched | [Path A: standalone `gentle-shell`](#path-a-standalone-gentle-shell-recommended-no-pi-changes) |
 | Already use Pi and want the package inside it | [Path B: inside an existing pi](#path-b-inside-an-existing-pi) |
@@ -714,6 +748,7 @@ Start with the product-facing destination, then move into the operational refere
 | Destination | Purpose |
 | --- | --- |
 | [gentle-shell reference](docs/gentle-shell.md) | Workspace layout, changes, usage, agents, and todo interactions. |
+| [Gentle Shell app](https://github.com/Gentleman-Programming/gentle-shell-gpui#readme) | The native desktop app (gentle-shell-gpui) for macOS, Windows and Linux: download, first run, workspaces and panes. |
 | [Gentle Shell Desktop](docs/gentle-shell-desktop.md) | Install, controls, shortcuts, safety and troubleshooting for the Herdr app window. |
 | [ODD workflow](docs/readme-reference.md#organic-driven-development) · [Technical reference](docs/readme-reference.md) | Everyday work and recovery, installation, configuration, commands, and contributor detail. |
 | [Installation wizard (preview)](docs/install-wizard.md) | How the browser installer checks your computer, what it installs on the release and main channels, its security model, and what is still being verified. |

@@ -8,6 +8,12 @@ terminals, and in any other terminal (the Herdr TUI, Ghostty, …). It is
 `gentle-shell` layout. Gentle Shell ships Herdr the way it ships Pi: one pinned version, an exact
 download it checks, and its own files kept separate.
 
+> Looking for the standalone desktop app? The **Gentle Shell app**
+> ([gentle-shell-gpui](https://github.com/Gentleman-Programming/gentle-shell-gpui)) is a separate
+> native app for macOS, Windows and Linux:
+> [download the latest release](https://github.com/Gentleman-Programming/gentle-shell-gpui/releases/latest).
+> This page covers Gentle Shell Desktop, which runs inside Herdr app.
+
 ![Gentle Shell Desktop, design render](../herdr/preview.png)
 
 <sub>The approved design (`design/herdr-desktop/01-inspector.html`), rendered headless. The live

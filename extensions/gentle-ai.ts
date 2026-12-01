@@ -13488,7 +13488,7 @@ function createGentleAiExtensionForTesting(
 		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async () => {
 			try {
 				const scope = isReadOnlyPathTool(toolName)
-					? "approval covers this path and everything under it for read-only tools, for the rest of the session and its subagents"
+					? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
 					: "approval covers only this target for the rest of the session";
 				const message = `${toolName}: ${displayedTarget} (${scope})`;
 				if ((await ctx.ui.confirm("Allow access outside the session worktree?", message)) !== true) return false;
@@ -13505,7 +13505,7 @@ function createGentleAiExtensionForTesting(
 			: "Gentle AI safety policy blocked the path access because it was not confirmed." };
 		const denied = await gateWithTargetRecheck();
 		if (denied) return denied;
-		recordPathGrant(manager, toolName, target);
+		recordPathGrant(manager, sessionId, toolName, target);
 		return undefined;
 	}
 

@@ -9,13 +9,13 @@ import { SessionManager, type ExtensionAPI, type ExtensionContext, type ToolCall
 import { Type } from "typebox";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import skillRegistry from "../extensions/skill-registry.ts";
-import { isTempTarget, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
+import { isReadOnlyPathTool, isTempTarget, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
 import type { PermissionMode } from "../lib/permission-mode-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 
-const prompt = (tool: string, path: string) => ["Allow access outside the session worktree?", `${tool}: ${path} (${tool === "write" || tool === "edit"
-	? "approval covers only this target for the rest of the session"
-	: "approval covers this path and everything under it for read-only tools, for the rest of the session and its subagents"})`];
+const prompt = (tool: string, path: string) => ["Allow access outside the session worktree?", `${tool}: ${path} (${isReadOnlyPathTool(tool)
+	? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
+	: "approval covers only this target for the rest of the session"})`];
 const outsideDir = join(parse(process.cwd()).root, "__gentle_path_consent_fixture__");
 const outside = join(outsideDir, "notes.md");
 const declined = { block: true, reason: "Gentle AI safety policy blocked the path access because it was not confirmed." };

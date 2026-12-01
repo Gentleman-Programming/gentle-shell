@@ -74,8 +74,8 @@ async function launch(sessionId: string, parentEnv: NodeJS.ProcessEnv, grant: (m
 
 test("a child receives the read roots approved in the launching session, never its write targets", async () => {
 	const env = await launch("roots-granted", {}, manager => {
-		recordPathGrant(manager, "ls", outside);
-		recordPathGrant(manager, "write", join(outside, "written.md"));
+		recordPathGrant(manager, "roots-granted", "ls", outside);
+		recordPathGrant(manager, "roots-granted", "write", join(outside, "written.md"));
 	});
 	assert.deepEqual(JSON.parse(env[PATH_CONSENT_READ_ROOTS_ENV] ?? "null"), [outside]);
 });

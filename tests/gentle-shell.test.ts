@@ -1213,9 +1213,15 @@ test("Git selector switches history and changes without hidden or frame Git call
   assert.match(rows().join("\n"), /WORKTREE/); assert.match(rows().join("\n"), /worktree\.ts/, diagnostics()); assert.match(rows().join("\n"), /\/repo history/, diagnostics());
   assert.match(rows().join("\n"), /\+1 -0 · partial counts/, "worktree totals are labeled partial");
   extra = true;
-  await fire(handlers, "agent_end", ctx); await changesSettled();
+  const otherSession = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "other-session" } } as ExtensionContext;
+  const beforeOtherSession = calls.length;
+  await fire(handlers, "agent_end", otherSession); await changesSettled();
+  assert.equal(calls.length, beforeOtherSession, "another session cannot scan the selected root");
+  assert.doesNotMatch(rows().join("\n"), /created\.ts/);
+  // Pi creates a new context wrapper for each event in the same session.
+  await fire(handlers, "agent_end", { ...ctx }); await changesSettled();
   for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
-  frame(); assert.match(rows().join("\n"), /created\.ts/, "turn end refreshes the visible selected worktree");
+  frame(); assert.match(rows().join("\n"), /created\.ts/, "turn end refreshes the visible selected worktree with a fresh context");
   await fire(handlers, "agent_end", ctx); await changesSettled();
   const beforeUnchanged = renders;
   await fire(handlers, "agent_end", ctx); await changesSettled();
@@ -1242,7 +1248,7 @@ test("Git selector switches history and changes without hidden or frame Git call
   assert.equal(calls.some(call => call.root === "/sibling"), false);
   calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
   navClick("MAIN"); frame(); calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
-  await fire(handlers, "agent_end", ctx); await changesSettled();
+  await fire(handlers, "agent_end", { ...ctx }); await changesSettled();
   assert.equal(calls.some(call => call.root === "/main"), false, "hidden Git does not query the selected root");
   navClick("GIT"); frame();
   // Re-entry keeps the selected root (MAIN) and its painted cards.

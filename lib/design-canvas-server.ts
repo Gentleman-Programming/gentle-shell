@@ -534,24 +534,35 @@ export async function setDesignGroup(designRoot: string, slug: string, value: un
 	const path = resolveDesignFileSync(designRoot, slug, ["design.json"]);
 	if (!path || !statSync(path).isFile()) throw new HttpError(404, "not-found");
 	return serializeDesignWrite(path, async () => {
-		const raw = await readFile(path, "utf8").catch(() => { throw new HttpError(404, "not-found"); });
-		try {
-			normalizeManifest(slug, raw);
-		} catch (error) {
-			const reason = error instanceof Error ? error.message : String(error);
-			throw new HttpError(422, "invalid-manifest", { error: "invalid-manifest", reason });
+		// Agent edits and other processes do not share this queue: each attempt reads the file again, and when it changed
+		// between the read and the write, the change is read again instead of being overwritten.
+		for (let attempt = 1; ; attempt++) {
+			const raw = await readFile(path, "utf8").catch(() => { throw new HttpError(404, "not-found"); });
+			let normalized: DesignManifest;
+			try {
+				normalized = normalizeManifest(slug, raw);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				throw new HttpError(422, "invalid-manifest", { error: "invalid-manifest", reason });
+			}
+			// The normalized group: a name is stored trimmed and a blank one is no group, so the comparison uses that value.
+			const current = normalized.group;
+			const result = (changed: boolean): DesignGroupChange => ({ slug, ...(next === undefined ? {} : { group: next }), changed });
+			if (current === next) return result(false);
+			const edited = JSON.parse(raw) as Record<string, unknown>;
+			if (next === undefined) delete edited.group;
+			else edited.group = next;
+			const text = `${JSON.stringify(edited, null, 2)}\n`;
+			// A file the server could not read back (over the manifest limit) is never written.
+			if (Buffer.byteLength(text, "utf8") > LIMITS.manifestBytes) throw new HttpError(422, "manifest-too-large", { error: "manifest-too-large", reason: "design.json would exceed the manifest size limit" });
+			// Narrows the lost-update window to the moment before the rename; an edit landing in that instant is still possible.
+			const latest = await readFile(path, "utf8").catch(() => undefined);
+			if (latest === raw) {
+				await replaceDesignFile(dirname(path), path, "design.json", text);
+				return result(true);
+			}
+			if (attempt >= 3) throw new HttpError(409, "manifest-changed", { error: "manifest-changed", reason: "design.json changed while the group was saved; try again" });
 		}
-		const manifest = JSON.parse(raw) as Record<string, unknown>;
-		const current = typeof manifest.group === "string" && manifest.group !== "" ? manifest.group : undefined;
-		const result = (changed: boolean): DesignGroupChange => ({ slug, ...(next === undefined ? {} : { group: next }), changed });
-		if (current === next) return result(false);
-		if (next === undefined) delete manifest.group;
-		else manifest.group = next;
-		const text = `${JSON.stringify(manifest, null, 2)}\n`;
-		// A file the server could not read back (over the manifest limit) is never written.
-		if (Buffer.byteLength(text, "utf8") > LIMITS.manifestBytes) throw new HttpError(422, "manifest-too-large", { error: "manifest-too-large", reason: "design.json would exceed the manifest size limit" });
-		await replaceDesignFile(dirname(path), path, "design.json", text);
-		return result(true);
 	});
 }
 

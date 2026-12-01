@@ -31,6 +31,7 @@ const TEXT = Object.freeze({
 	groupSuggest: (name) => `Did you mean "${name}"?`,
 	groupFailed: (reason) => `Not saved: ${reason}`,
 	groupRefreshFailed: (reason) => `Saved, but the list did not refresh: ${reason}`,
+	groupChanged: "the selected design or focus mode changed; open the group menu again",
 	noDesigns: "No designs yet. Run /gentle:design with a brief to create one.",
 	cannotShow: (slug, reason) => `Design "${slug}" cannot be shown: ${reason}`,
 	invalidManifest: (slug) => `design.json for ${slug} is invalid`,
@@ -50,6 +51,8 @@ export function init(ctx) {
 	let invalidOptions = [];
 	// Design groups (design.json "group"): the design selector lists every design, grouped; the group pill and its popover are below.
 	let listed = [];
+	// The design the group menu opened on: its choices save to that design only.
+	let groupMenuSlug = null;
 	const groupOf = (design) => design.group || "";
 	// Named groups alphabetically, designs without one last; then by title.
 	const byGroup = (a, b) => Number(groupOf(a) === "") - Number(groupOf(b) === "") || groupOf(a).localeCompare(groupOf(b)) || a.title.localeCompare(b.title) || a.slug.localeCompare(b.slug);
@@ -433,6 +436,7 @@ export function init(ctx) {
 	function openGroupMenu() {
 		const design = listed.find((candidate) => candidate.slug === state.slug);
 		if (!design) return;
+		groupMenuSlug = state.slug;
 		const current = groupOf(design);
 		const names = [...new Set(listed.map(groupOf).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 		els.groupItems.replaceChildren(...["", ...names].map((name) => {
@@ -442,7 +446,7 @@ export function init(ctx) {
 			item.setAttribute("role", "menuitemradio");
 			item.setAttribute("aria-checked", String(name === current));
 			item.textContent = name === "" ? T.noGroup : name;
-			item.addEventListener("click", () => saveGroup(name));
+			item.addEventListener("click", () => saveGroup(name, groupMenuSlug));
 			return item;
 		}));
 		els.groupNewRow.hidden = true;
@@ -472,11 +476,17 @@ export function init(ctx) {
 	}
 
 	/** Files the open design under a group, or takes it out of one (null, or an empty name). */
-	async function saveGroup(group) {
+	async function saveGroup(group, slug) {
+		// The save goes to the design the menu opened on: another selection, or focus mode, refuses it.
+		if (slug !== state.slug || state.focus) {
+			setStatus(T.groupFailed(T.groupChanged), true);
+			setGroupMenu(false);
+			return;
+		}
 		const value = group === null || group === "" ? null : group;
 		let reply;
 		try {
-			reply = await api.postJson(`api/designs/${encodeURIComponent(state.slug)}/group`, { group: value });
+			reply = await api.postJson(`api/designs/${encodeURIComponent(slug)}/group`, { group: value });
 		} catch (error) {
 			els.groupError.textContent = T.groupFailed(error.message);
 			els.groupError.hidden = false;
@@ -498,7 +508,7 @@ export function init(ctx) {
 
 	function createGroup() {
 		const typed = els.groupInput.value.trim();
-		if (typed) saveGroup(typed);
+		if (typed) saveGroup(typed, groupMenuSlug);
 	}
 
 	// The popover starts closed whatever the markup says, so a press always opens it first.
@@ -557,6 +567,8 @@ export function init(ctx) {
 		if (!same) {
 			actions.exitCompare(false);
 			actions.exitFocus();
+			// An open group menu belongs to the design it opened on; a show of another design closes it.
+			setGroupMenu(false);
 			store.setDesign({ slug });
 			labelGroupButton(listed);
 			actions.hideInspector();

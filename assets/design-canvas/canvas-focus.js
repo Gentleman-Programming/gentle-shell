@@ -157,6 +157,11 @@ export function init(ctx) {
 		els.railFit.disabled = Boolean(focused || state.compare);
 		els.design.disabled = Boolean(focused) || state.designCount === 0;
 		els.group.disabled = els.design.disabled;
+		// An open group menu belongs to navigation: focus mode closes it, so a keyboard-entered focus cannot save from it.
+		if (focused) {
+			els.groupMenu.hidden = true;
+			els.group.setAttribute("aria-expanded", "false");
+		}
 		els.back.hidden = !focused;
 		renderNavMode();
 		els.navMode.classList.toggle("gd-using", Boolean(focused));

@@ -570,7 +570,7 @@ const LISTED_DESIGN_SOURCES = 20;
 export type DesignSystemState = { exists: boolean; file: "design/system.md"; staleSources: string[] };
 export type DesignToolDetails =
 	| {
-		designs: Array<{ slug: string; title: string; artboards: Array<{ file: string; title: string }>; error?: string }>;
+		designs: Array<{ slug: string; title: string; artboards: Array<{ file: string; title: string }>; group?: string; error?: string }>;
 		systemBoard: boolean;
 		designSources: { paths: string[]; total: number };
 		system: DesignSystemState;

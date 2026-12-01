@@ -66,6 +66,7 @@ export const ES = Object.freeze({
 		groupSuggest: (name) => `¿Querías decir «${name}»?`,
 		groupFailed: (reason) => `No se ha guardado: ${reason}`,
 		groupRefreshFailed: (reason) => `Guardado, pero la lista no se ha actualizado: ${reason}`,
+		groupChanged: "el diseño seleccionado o el modo de foco han cambiado; abre de nuevo el menú de grupo",
 		frameTitle: (title) => `Propuesta ${title}`,
 		viewSystem: (title) => `Ver ${title} (solo lectura)`,
 		use: (title) => `Usar ${title}`,

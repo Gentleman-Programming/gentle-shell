@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, afterEach, type TestContext } from "node:test";
@@ -10370,6 +10370,234 @@ test("Git and TREE selectors and cards share geometry", async t => {
  }
 });
 
+test("MEM polls only while visible and discards responses from earlier activations", { timeout: 5000 }, async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "off", diff: "off", tree: "off", profile: "off", mem: "on", memLocal: "on", memCloud: "off" }));
+	const oldBin = process.env.ENGRAM_BIN, oldData = process.env.ENGRAM_DATA_DIR;
+	process.env.ENGRAM_BIN = join(home, "absent-engram");
+	process.env.ENGRAM_DATA_DIR = home;
+	t.after(() => {
+		if (oldBin === undefined) delete process.env.ENGRAM_BIN; else process.env.ENGRAM_BIN = oldBin;
+		if (oldData === undefined) delete process.env.ENGRAM_DATA_DIR; else process.env.ENGRAM_DATA_DIR = oldData;
+	});
+	const requests: Array<{ path: string; signal?: AbortSignal | null; finish(body: unknown): void }> = [];
+	let requestStarted: (() => void) | undefined;
+	const waitForRequests = async (count: number) => {
+		while (requests.length < count) await new Promise<void>(resolve => { requestStarted = resolve; });
+	};
+	t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+		const url = new URL(String(input));
+		assert.equal(url.hostname, "127.0.0.1", "only the fake daemon is queried");
+		return new Promise<Response>(resolve => {
+			requests.push({ path: url.pathname, signal: init?.signal, finish: body => resolve(Response.json(body)) });
+			requestStarted?.();
+		});
+	});
+	const { pi, handlers } = fakePi();
+	installGentleShell(pi, isolatedEnv({ GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }), { activeProfile: () => undefined });
+	const { ctx, ui } = fakeContext({ cwd: home });
+	await fire(handlers, "session_start", ctx);
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	let renders = 0;
+	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+	const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+	const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+	const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+	const select = (label: string) => {
+		const nav = boxes(frame().root).find(box => {
+			const row = stripAnsi(box.component.render(box.rect.width)[0] ?? "");
+			return box.children.length === 0 && row.includes("MAIN") && row.includes("MEM");
+		});
+		assert.ok(nav, "MEM navigation is visible");
+		const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+		assert.ok(nav.component.handleMouse?.({ type: "click", button: "left", x, y: 0, width: nav.rect.width, height: nav.rect.height } as TuiMouseEvent)?.handled);
+		frame();
+	};
+	const realInterval = setInterval;
+	let tick: (() => void) | undefined;
+	t.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
+		if (delay === 2_000) { tick = callback; return realInterval(callback, 60_000); }
+		return realInterval(callback, delay);
+	});
+	try {
+		frame();
+		assert.equal(requests.length, 0, "MAIN does not poll MEM");
+		select("MEM");
+		await waitForRequests(1);
+		assert.equal(requests[0].path, "/observations");
+		assert.ok(tick, "MEM registered an interval");
+		const staleTick = tick;
+		tick(); tick();
+		await settle();
+		assert.equal(requests.length, 1, "interval ticks do not start overlapping reads");
+		select("MAIN");
+		const hiddenRenders = renders;
+		assert.equal(requests[0].signal?.aborted, true, "leaving cancels the active fetch");
+		staleTick();
+		requests[0].finish([]);
+		await settle();
+		assert.equal(requests.length, 1, "leaving during observations prevents all next-stage reads");
+		assert.equal(renders, hiddenRenders, "hidden MEM does not request a repaint");
+
+		select("MEM");
+		await waitForRequests(2);
+		requests[1].finish([]);
+		await waitForRequests(5);
+		assert.deepEqual(requests.slice(2, 5).map(request => request.path), ["/health", "/stats", "/sync/status"]);
+		select("MAIN");
+		select("MEM");
+		await waitForRequests(8);
+		assert.deepEqual(requests.slice(5, 8).map(request => request.path), ["/health", "/stats", "/sync/status"]);
+		const finishBatch = (start: number, observations: number) => {
+			requests[start].finish({ status: "ok" });
+			requests[start + 1].finish({ total_observations: observations, total_sessions: 1 });
+			requests[start + 2].finish({ enabled: false });
+		};
+		const memoRows = () => stripAnsi(frame().lines.join("\n"));
+		finishBatch(5, 42);
+		for (let i = 0; i < 20 && !/42 observations/.test(memoRows()); i++) await settle();
+		assert.match(memoRows(), /42 observations/);
+		const freshRenders = renders;
+		finishBatch(2, 99);
+		await settle();
+		assert.equal(renders, freshRenders, "a previous activation cannot request a repaint");
+		assert.match(memoRows(), /42 observations/);
+		assert.doesNotMatch(memoRows(), /99 observations/);
+
+		assert.ok(tick);
+		tick();
+		await waitForRequests(11);
+		footer.dispose();
+		const disposedRenders = renders;
+		finishBatch(8, 77);
+		tick();
+		await settle();
+		assert.equal(requests.length, 11, "disposed MEM cannot start another probe");
+		assert.equal(renders, disposedRenders, "disposal prevents a late repaint");
+	} finally {
+		footer.dispose();
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+
+test("MEM rechecks explicit enrollment if a queued refresh cannot run before leaving", { timeout: 5000 }, async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "off", diff: "off", tree: "off", profile: "off", mem: "on", memLocal: "off", memCloud: "on" }));
+	writeFileSync(join(home, "cloud.json"), JSON.stringify({ server_url: "https://example.invalid" }));
+	const bin = join(home, "engram-fixture");
+	for (const [key, value] of Object.entries({ ENGRAM_BIN: bin, ENGRAM_DATA_DIR: home })) {
+		const old = process.env[key];
+		process.env[key] = value;
+		t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+	}
+	const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+	const original = childProcess.execFile;
+	const commands: string[][] = [];
+	let enrolled = false;
+	let finishEnrollment: (() => void) | undefined;
+	const hook = t.mock.method(childProcess, "execFile", ((file: string, args: string[], options: unknown, callback: (error: null, stdout: string, stderr: string) => void) => {
+		if (file !== bin) return Reflect.apply(original, undefined, [file, args, options, callback]);
+		commands.push(args);
+		if (args[1] === "enroll") {
+			finishEnrollment = () => { enrolled = true; callback(null, "", ""); };
+		} else {
+			queueMicrotask(() => callback(null, `Project enrollment: ${enrolled ? "enrolled" : "not enrolled"}`, ""));
+		}
+	}) as typeof original);
+	syncBuiltinESMExports();
+	t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+	const paths: string[] = [];
+	let holdStats = false;
+	let finishStats: ((body: Response) => void) | undefined;
+	t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+		const url = new URL(String(input));
+		assert.equal(url.hostname, "127.0.0.1");
+		paths.push(url.pathname);
+		if (holdStats && url.pathname === "/stats") {
+			holdStats = false;
+			return new Promise<Response>(resolve => { finishStats = resolve; });
+		}
+		return Response.json(url.pathname === "/health" ? { status: "ok" } : url.pathname === "/sync/status" ? { enabled: true, phase: "healthy" } : url.pathname === "/observations" ? [] : {});
+	});
+	const { pi, handlers } = fakePi();
+	installGentleShell(pi, isolatedEnv({ GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }), { activeProfile: () => undefined });
+	const { ctx, ui } = fakeContext({ cwd: home });
+	let confirmed = false;
+	const confirmations: string[][] = [];
+	ctx.ui.confirm = async (title, message) => { confirmations.push([title, message]); return confirmed; };
+	await fire(handlers, "session_start", ctx);
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	let renders = 0;
+	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+	const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+	const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+	const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+	const click = (label: string) => {
+		const card = label === "Enroll this project";
+		const box = boxes(frame().root).find(box => {
+			if (card) return "getContentWidth" in box.component;
+			const row = stripAnsi(box.component.render(box.rect.width)[0] ?? "");
+			return box.children.length === 0 && row.includes("MAIN") && row.includes("MEM");
+		});
+		assert.ok(box, `missing component for ${label}`);
+		const rows = box.component.render(box.rect.width).map(stripAnsi);
+		const y = rows.findIndex(row => row.includes(label));
+		assert.ok(y >= 0, `missing row for ${label}`);
+		const x = rows[y].indexOf(label);
+		assert.ok(box.component.handleMouse?.({ type: "click", button: "left", x, y, width: box.rect.width, height: box.rect.height } as TuiMouseEvent)?.handled);
+	};
+	const waitForText = async (label: string) => {
+		for (let i = 0; i < 100; i++) {
+			if (stripAnsi(frame().lines.join("\n")).includes(label)) return;
+			await new Promise(resolve => setTimeout(resolve, 5));
+		}
+		assert.fail(`never painted ${label}`);
+	};
+	const realInterval = setInterval;
+	let tick: (() => void) | undefined;
+	t.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
+		if (delay === 2_000) { tick = callback; return realInterval(callback, 60_000); }
+		return realInterval(callback, delay);
+	});
+	try {
+		click("MEM");
+		await waitForText("Enroll this project");
+		assert.equal(commands.length, 1);
+		const project = commands[0][3];
+		const status = ["cloud", "status", "--project", project];
+		assert.deepEqual(commands, [status]);
+		click("Enroll this project");
+		await settle();
+		assert.deepEqual(commands, [status], "declining does not execute enrollment");
+		confirmed = true;
+		click("Enroll this project");
+		await settle();
+		const enroll = ["cloud", "enroll", project];
+		assert.deepEqual(commands, [status, enroll]);
+		assert.deepEqual(confirmations, Array(2).fill(["Engram Cloud", `Enroll project "${project}" for cloud sync?`]));
+		holdStats = true;
+		assert.ok(tick);
+		tick();
+		assert.ok(finishStats);
+		assert.ok(finishEnrollment);
+		finishEnrollment();
+		const beforeLeave = paths.length;
+		click("MAIN");
+		const hiddenRenders = renders;
+		finishStats(Response.json({}));
+		await settle();
+		assert.deepEqual(commands, [status, enroll], "do not refresh enrollment while hidden");
+		assert.equal(paths.length, beforeLeave, "hidden MEM starts no new requests");
+		assert.equal(renders, hiddenRenders, "hidden MEM does not repaint");
+		click("MEM");
+		await waitForText("Synced");
+		assert.deepEqual(commands, [status, enroll, status], "the next activation rechecks enrollment exactly once");
+	} finally {
+		footer.dispose();
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+
 test("independent STAT public lifecycle: results, cache, subscription, folding and MAIN preservation", async (t) => {
 	const home = scopedDoubleEscCancelConfigHome(t);
 	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "on", tree: "off", profile: "off", mem: "off", memLocal: "on", memCloud: "on", stats: "on" }));
@@ -10441,6 +10669,19 @@ test("independent STAT public lifecycle: results, cache, subscription, folding a
 		select("STAT");
 		assert.match(text(), /▸ TOOLS/);
 		assert.equal(network, 0);
+		select("MAIN");
+		pi.getAllTools = () => [{ name: "mem_current_project", sourceInfo: { origin: "package", source: "npm:gentle-engram", path: "/fixture/engram/index.ts" } } as ReturnType<typeof pi.getAllTools>[number]];
+		const health: string[] = [];
+		t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+			const url = new URL(String(input));
+			assert.equal(url.hostname, "127.0.0.1");
+			health.push(url.pathname);
+			return Response.json({ status: "ok", version: "3.7.0" });
+		});
+		select("STAT");
+		await settle();
+		assert.deepEqual(health, ["/health"], "STAT reads its own Engram version without activating MEM");
+		assert.match(text(), /Engram\s+3\.7\.0\s+running/);
 	} finally {
 		footer.dispose();
 		await fire(handlers, "session_shutdown", ctx);

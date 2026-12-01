@@ -34,7 +34,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathConsentSkills, isIndexedSkillTarget, isTempTarget, isWithinPath, setPathConsentSkills } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, isGrantedPathTarget, isIndexedSkillTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, recordPathGrant, setPathConsentSkills } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -12386,7 +12386,6 @@ function createGentleAiExtensionForTesting(
 		cancel: () => classifier?.cancel(),
 	}, { configHome: gentlePiConfigHome(permissionEnvironment) });
 	const auto = autoPermissions;
-	const pathTargetGrants = new WeakMap<object, { sessionId: string; targets: Set<string> }>();
 	const verifierSettleReminders = createVerifierSettleReminders<PendingReviewConsentSessionKey>();
 	const explorationBudget = createExplorationBudget();
 	// Named-agent or child runs started and not yet settled, per session. Such a run never records verifier attempts (its
@@ -12514,7 +12513,7 @@ function createGentleAiExtensionForTesting(
 		invalidateRddStatus(context.cwd);
 		rddOffReviewLoadout = false;
 		auto.reset();
-		pathTargetGrants.delete(context.sessionManager);
+		clearPathGrants(context.sessionManager);
 		clearPathConsentSkills(context);
 		yolo.reset(context);
 		reviewSidebar.reset();
@@ -13480,8 +13479,7 @@ function createGentleAiExtensionForTesting(
 		if (toolName === "read" && isIndexedSkillTarget(ctx, target)) return gateWithTargetRecheck();
 		if (worktree && sessionId && typeof manager.getEntries === "function"
 			&& new SessionWorktreeRegistry(pi, manager, sessionCwd).roots().some(root => isWithinPath(root, target))) return gateWithTargetRecheck();
-		const grant = manager && pathTargetGrants.get(manager);
-		if (grant && grant.sessionId === sessionId && grant.targets.has(target)) return gateWithTargetRecheck();
+		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, toolName, target)) return gateWithTargetRecheck();
 		const displayedTarget = sanitizeTerminalText(target);
 		if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") return { block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${displayedTarget}. Ask the user for an explicit safer plan.` };
 		if (!sessionId || !manager) return { block: true, reason: "Session identity is unavailable; access outside the session worktree is blocked." };
@@ -13489,7 +13487,10 @@ function createGentleAiExtensionForTesting(
 		let changed = false;
 		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async () => {
 			try {
-				const message = `${toolName}: ${displayedTarget} (approval covers only this target for the rest of the session)`;
+				const scope = isReadOnlyPathTool(toolName)
+					? "approval covers this path and everything under it for read-only tools, for the rest of the session and its subagents"
+					: "approval covers only this target for the rest of the session";
+				const message = `${toolName}: ${displayedTarget} (${scope})`;
 				if ((await ctx.ui.confirm("Allow access outside the session worktree?", message)) !== true) return false;
 			} catch { return false; }
 			try {
@@ -13504,10 +13505,7 @@ function createGentleAiExtensionForTesting(
 			: "Gentle AI safety policy blocked the path access because it was not confirmed." };
 		const denied = await gateWithTargetRecheck();
 		if (denied) return denied;
-		const latest = pathTargetGrants.get(manager);
-		const targets = latest?.sessionId === sessionId ? latest.targets : new Set<string>();
-		targets.add(target);
-		pathTargetGrants.set(manager, { sessionId, targets });
+		recordPathGrant(manager, toolName, target);
 		return undefined;
 	}
 

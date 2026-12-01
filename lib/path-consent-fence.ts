@@ -111,3 +111,58 @@ export function isIndexedSkillTarget(ctx: ExtensionContext, target: string): boo
 	return index !== undefined && index.sessionId === ctx.sessionManager.getSessionId() && index.cwd === ctx.cwd
 		&& (index.pi?.has(target) === true || index.registry?.has(target) === true);
 }
+
+// #3633: an approved read-only target is a root. It covers everything under it
+// for read-only tools, in this session and in the subagents it launches.
+export const PATH_CONSENT_READ_ROOTS_ENV = "GENTLE_PI_PATH_CONSENT_READ_ROOTS";
+const READ_ONLY_PATH_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
+export function isReadOnlyPathTool(toolName: string): boolean {
+	return READ_ONLY_PATH_TOOLS.has(toolName);
+}
+
+// Shared across extension entries like the skill index above: the launcher
+// reads the roots the fence recorded for the same session manager.
+const grantsKey = Symbol.for("gentle-pi.path-consent.grants");
+type PathGrants = WeakMap<object, { sessionId: string; targets: Set<string>; readRoots: Set<string> }>;
+const grants = ((globalThis as typeof globalThis & { [grantsKey]?: PathGrants })[grantsKey] ??= new WeakMap());
+
+type GrantSession = { getSessionId?: () => string | undefined };
+const currentGrant = (manager: object | undefined) => {
+	const grant = manager && grants.get(manager);
+	return grant && grant.sessionId === (manager as GrantSession).getSessionId?.() ? grant : undefined;
+};
+
+export function clearPathGrants(manager: object): void {
+	grants.delete(manager);
+}
+
+/** Records one human approval: the exact target, and a read root when a read-only tool asked. */
+export function recordPathGrant(manager: object, toolName: string, target: string): void {
+	const sessionId = (manager as GrantSession).getSessionId?.();
+	if (!sessionId) return;
+	const grant = currentGrant(manager) ?? { sessionId, targets: new Set<string>(), readRoots: new Set<string>() };
+	grant.targets.add(target);
+	if (isReadOnlyPathTool(toolName)) grant.readRoots.add(target);
+	grants.set(manager, grant);
+}
+
+export function grantedReadRoots(manager: object | undefined): string[] {
+	return [...currentGrant(manager)?.readRoots ?? []];
+}
+
+/** Read roots a launching parent handed to this child; a primary session never honors the variable. */
+export function inheritedReadRoots(env: NodeJS.ProcessEnv): string[] {
+	if (env.GENTLE_PI_AGENTS_CHILD !== "1") return [];
+	try {
+		const roots: unknown = JSON.parse(env[PATH_CONSENT_READ_ROOTS_ENV] ?? "[]");
+		return Array.isArray(roots) ? roots.filter((root): root is string => typeof root === "string" && isAbsolute(root)) : [];
+	} catch { return []; }
+}
+
+export function isGrantedPathTarget(manager: object | undefined, env: NodeJS.ProcessEnv, toolName: string, target: string): boolean {
+	const grant = currentGrant(manager);
+	if (grant?.targets.has(target)) return true;
+	return isReadOnlyPathTool(toolName)
+		&& [...grant?.readRoots ?? [], ...inheritedReadRoots(env)].some(root => isWithinPath(root, target));
+}

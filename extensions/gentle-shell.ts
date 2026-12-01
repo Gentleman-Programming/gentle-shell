@@ -4765,10 +4765,12 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	});
 	pi.on("agent_end", async (_event, ctx) => {
 		if (currentContext === ctx) refreshSidebarTree?.();
-		if (registry?.sessionId === ctx.sessionManager.getSessionId()) changesIdle?.turnEnded();
+		// Pi creates a new context for each event; the registry owns the active session.
+		const activeSession = registry?.sessionId === ctx.sessionManager.getSessionId();
+		if (activeSession) changesIdle?.turnEnded();
 		// A slow or failing Git never holds the turn end.
 		trackChangeRefresh(refreshChanges(ctx));
-		if (currentContext === ctx) trackChangeRefresh(refreshSidebarDiff?.() ?? Promise.resolve());
+		if (activeSession && refreshSidebarDiff) trackChangeRefresh(refreshSidebarDiff());
 		void refreshUsage(ctx, false);
 	});
 }

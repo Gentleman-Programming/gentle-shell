@@ -2643,11 +2643,6 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	let changesIdle: ReturnType<typeof createIdleChanges> | undefined;
 	let registry: SessionWorktreeRegistry | undefined;
 	let currentContext: ExtensionContext | undefined;
-	// MEM tab probe state lives here because it spans scopes: the sidebar's
-	// session_start handler starts and stops the poll loop, while
-	// session_shutdown must always be able to clear its timer.
-	let engramSnapshot: EngramCardsSnapshot | undefined;
-	let engramTimer: ReturnType<typeof setInterval> | undefined;
 	let disposeFooter: (() => void) | undefined;
 	let refreshSidebarHistory: (() => Promise<void>) | undefined;
 	let refreshSidebarDiff: (() => Promise<void>) | undefined;
@@ -3472,6 +3467,21 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			// CLI, and the cloud token never leaves cloud.json: only its server URL
 			// is read, matching the paint-only contract of the other cards.
 			const engramPort = Number(process.env.ENGRAM_PORT) > 0 ? Number(process.env.ENGRAM_PORT) : ENGRAM_DEFAULT_PORT;
+			let engramSnapshot: EngramCardsSnapshot | undefined;
+			let engramTimer: ReturnType<typeof setInterval> | undefined;
+			type EngramActivation = { controller: AbortController; polling: boolean; refreshQueued: boolean };
+			let engramActivation: EngramActivation | undefined;
+			const stopEngram = () => {
+				const activation = engramActivation;
+				engramActivation = undefined;
+				if (engramTimer) clearInterval(engramTimer);
+				engramTimer = undefined;
+				engramSnapshot = undefined;
+				// An explicit enrollment can finish while a poll is busy. If the
+				// tab closes before the queued refresh, recheck on the next entry.
+				if (activation?.refreshQueued) engramEnrollmentTried = false;
+				activation?.controller.abort();
+			};
 			// Engram groups data by repository, not by checkout directory, so the
 			// stats project is the MAIN repository's name: from a worktree like
 			// .worktrees/contrib-profile neither the cwd nor the worktree root is
@@ -3480,9 +3490,10 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			let engramProjectName: string | undefined;
 			let engramProjectTried = false;
 			const engramProject = () => engramProjectName ?? basename(ctx.cwd);
-			const engramResolveProject = () => new Promise<void>(done => {
-				engramProjectTried = true;
-				execFile("git", ["-C", ctx.cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 2_000 }, (error, stdout) => {
+			const engramResolveProject = (signal: AbortSignal) => new Promise<void>(done => {
+				execFile("git", ["-C", ctx.cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 2_000, signal }, (error, stdout) => {
+					if (signal.aborted) { done(); return; }
+					engramProjectTried = true;
 					if (!error && typeof stdout === "string") {
 						const gitDir = stdout.trim();
 						if (gitDir) engramProjectName = basename(dirname(gitDir === ".git" ? join(ctx.cwd, ".git") : gitDir));
@@ -3490,36 +3501,42 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 					done();
 				});
 			});
-			const engramCloudServer = async (): Promise<string | undefined> => {
+			const engramCloudServer = async (signal: AbortSignal): Promise<string | undefined> => {
 				try {
 					const cloudHome = process.env.ENGRAM_DATA_DIR?.trim() || join(os.homedir(), ".engram");
-					const record = JSON.parse(await readFile(join(cloudHome, "cloud.json"), "utf8")) as { server_url?: unknown };
+					const record = JSON.parse(await readFile(join(cloudHome, "cloud.json"), { encoding: "utf8", signal })) as { server_url?: unknown };
 					return typeof record.server_url === "string" && /^https?:\/\//.test(record.server_url) ? record.server_url : undefined;
 				} catch { return undefined; }
 			};
-			const engramFetchJson = async (path: string): Promise<unknown | null> => {
+			const engramFetchJson = async (path: string, activationSignal?: AbortSignal): Promise<unknown | null> => {
 				try {
-					const response = await fetch(`http://127.0.0.1:${engramPort}${path}`, { signal: AbortSignal.timeout(1_000) });
-					if (!response.ok) return null;
+					const timeout = AbortSignal.timeout(1_000);
+					const signal = activationSignal ? AbortSignal.any([activationSignal, timeout]) : timeout;
+					const response = await fetch(`http://127.0.0.1:${engramPort}${path}`, { signal });
+					if (activationSignal?.aborted || !response.ok) return null;
 					return await response.json();
 				} catch { return null; }
 			};
-			const engramPoll = async () => {
-				if (engramProjectTried === false) await engramResolveProject();
-				if (engramEnrollmentTried === false) await engramDetectEnrollment();
+			const engramPoll = async (signal: AbortSignal) => {
+				if (!engramProjectTried) await engramResolveProject(signal);
+				if (signal.aborted) return;
+				if (!engramEnrollmentTried) await engramDetectEnrollment(signal);
+				if (signal.aborted) return;
 				// The observation list is heavy, so it refreshes on a slower cadence
 				// than the 2s status probe; both ride the same visibility-gated loop.
 				if (Date.now() - engramListAt > 30_000) {
-					const list = await engramFetchJson(`/observations?project=${encodeURIComponent(engramProject())}&limit=100`);
+					const list = await engramFetchJson(`/observations?project=${encodeURIComponent(engramProject())}&limit=100`, signal);
+					if (signal.aborted) return;
 					if (list !== null) engramActivity = parseEngramObservationList(list, Date.now());
 					engramListAt = Date.now();
 				}
 				const [health, stats, sync, server] = await Promise.all([
-					engramFetchJson("/health"),
-					engramFetchJson(`/stats?project=${encodeURIComponent(engramProject())}`),
-					engramFetchJson("/sync/status"),
-					engramCloudServer(),
+					engramFetchJson("/health", signal),
+					engramFetchJson(`/stats?project=${encodeURIComponent(engramProject())}`, signal),
+					engramFetchJson("/sync/status", signal),
+					engramCloudServer(signal),
 				]);
+				if (signal.aborted) return;
 				if (health !== null) engramDaemonSeen = true;
 				engramProbes += 1;
 				const counts = parseEngramStats(stats);
@@ -3539,6 +3556,21 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				};
 				invalidateSidebar(tui); tui.requestRender();
 			};
+			const pollEngram = async (activation: EngramActivation) => {
+				const { signal } = activation.controller;
+				if (signal.aborted || activation.polling) return;
+				activation.polling = true;
+				try {
+					await engramPoll(signal);
+				} finally {
+					activation.polling = false;
+					if (!signal.aborted && activation.refreshQueued) {
+						activation.refreshQueued = false;
+						engramEnrollmentTried = false;
+						void pollEngram(activation);
+					}
+				}
+			};
 			// The dashboard opener mirrors design-open-browser's fixed per-platform
 			// shape but accepts the cloud.json https URL, which is the user's own
 			// configured server and never a loopback canvas address.
@@ -3554,7 +3586,14 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			const enrollEngramProject = async () => {
 				const project = engramProject();
 				if (!(await ctx.ui.confirm("Engram Cloud", `Enroll project "${project}" for cloud sync?`))) return;
-				execFile(process.env.ENGRAM_BIN?.trim() || "engram", ["cloud", "enroll", project], { timeout: 15_000 }, () => { engramEnrollmentTried = false; void engramPoll(); });
+				execFile(process.env.ENGRAM_BIN?.trim() || "engram", ["cloud", "enroll", project], { timeout: 15_000 }, () => {
+					const activation = engramActivation;
+					if (activation?.polling) activation.refreshQueued = true;
+					else {
+						engramEnrollmentTried = false;
+						if (activation) void pollEngram(activation);
+					}
+				});
 			};
 			// /sync/status is global: it stays healthy while projects are unenrolled,
 			// so per-project enrollment comes from the CLI, once per tab session and
@@ -3562,10 +3601,12 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			// enrolled"). A missing CLI leaves the state unknown, not invented.
 			let engramEnrolled: boolean | undefined;
 			let engramEnrollmentTried = false;
-			const engramDetectEnrollment = () => new Promise<void>(done => {
-				engramEnrollmentTried = true;
-				execFile(process.env.ENGRAM_BIN?.trim() || "engram", ["cloud", "status", "--project", engramProject()], { timeout: 10_000 }, (error, stdout) => {
-					engramEnrolled = error ? undefined : parseEngramEnrollment(typeof stdout === "string" ? stdout : "");
+			const engramDetectEnrollment = (signal: AbortSignal) => new Promise<void>(done => {
+				execFile(process.env.ENGRAM_BIN?.trim() || "engram", ["cloud", "status", "--project", engramProject()], { timeout: 10_000, signal }, (error, stdout) => {
+					if (!signal.aborted) {
+						engramEnrollmentTried = true;
+						engramEnrolled = error ? undefined : parseEngramEnrollment(typeof stdout === "string" ? stdout : "");
+					}
 					done();
 				});
 			});
@@ -3739,12 +3780,14 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				// an immediate probe and starts the ~2s refresh; leaving stops the
 				// timer and drops the snapshot so nothing keeps probing in background.
 				if (id === "mem") {
-					if (!engramTimer) {
-						void engramPoll();
-						engramTimer = setInterval(() => { void engramPoll(); }, 2_000);
+					if (!engramActivation) {
+						const activation: EngramActivation = { controller: new AbortController(), polling: false, refreshQueued: false };
+						engramActivation = activation;
+						void pollEngram(activation);
+						engramTimer = setInterval(() => { void pollEngram(activation); }, 2_000);
 						engramTimer.unref?.();
 					}
-				} else if (engramTimer) { clearInterval(engramTimer); engramTimer = undefined; engramSnapshot = undefined; }
+				} else if (engramActivation) stopEngram();
 				const active = id === "git";
 				if (active === gitActive) return;
 				gitActive = active;
@@ -3813,6 +3856,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				aliveGit = false; gitActive = false; generation++; gitCardsState.dispose();
 				treeActive = false; treeEpoch++; disposeTreePreview?.(); treeSession.dispose();
 				statsActive = false; statsEpoch++;
+				stopEngram();
 				if (refreshSidebarTree === refreshTree) refreshSidebarTree = undefined;
 				if (disposeFooter === dispose) disposeFooter = undefined;
 				clearInterval(jobsTimer);
@@ -3944,7 +3988,6 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		}
 		registry?.close();
 		registry = undefined;
-		if (engramTimer) { clearInterval(engramTimer); engramTimer = undefined; engramSnapshot = undefined; }
 		changes = undefined;
 		currentContext = undefined;
 		await Promise.all([gitStopped, countsSaved]);

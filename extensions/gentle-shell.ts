@@ -135,7 +135,7 @@ import {
 	type DoubleEscCancelPolicy,
 	type DoubleEscCancelResolution,
 } from "../lib/double-esc-cancel-policy.ts";
-import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_QUOTA_URL, parseCodexUsage, parseNanQuota, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
+import { accountIdFromToken, ANTHROPIC_OAUTH_BETA, ANTHROPIC_PROVIDER, ANTHROPIC_USAGE_URL, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_QUOTA_URL, parseAnthropicUsage, parseCodexUsage, parseNanQuota, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
 import {
 	DESKTOP_USAGE_SERVICE_CHANNEL,
 	DESKTOP_USAGE_SERVICE_SCHEMA,
@@ -1985,6 +1985,7 @@ export function devBinaryCard(notice: DevBinaryNotice): Card {
 }
 
 const USAGE_REFRESH_MS = 5 * 60_000;
+const HEADERS_ONLY = Symbol("headers-only");
 
 // The Codex usage endpoint is what the Codex CLI itself reads. The OAuth
 // token pi already holds carries the account id; nothing else is sent.
@@ -1998,6 +1999,27 @@ export async function fetchCodexUsage(token: string | undefined, fetchFn: typeof
 		});
 		if (!response.ok) return undefined;
 		return parseCodexUsage(await response.json(), now);
+	} catch {
+		return undefined;
+	}
+}
+
+// Only a Claude subscription OAuth token has usage windows to report; an API
+// key or any other credential is never sent to the endpoint.
+function isAnthropicSubscriptionToken(token: string | undefined): token is string {
+	return token?.startsWith("sk-ant-oat") === true;
+}
+
+// Claude Code's own /usage reads this endpoint with the same OAuth token pi
+// already holds, so a refresh no longer has to wait for the next response.
+export async function fetchAnthropicUsage(token: string | undefined, fetchFn: typeof fetch, now: number): Promise<ProviderUsage | undefined> {
+	if (!isAnthropicSubscriptionToken(token)) return undefined;
+	try {
+		const response = await fetchFn(ANTHROPIC_USAGE_URL, {
+			headers: { Authorization: `Bearer ${token}`, "anthropic-beta": ANTHROPIC_OAUTH_BETA, "User-Agent": "gentle-pi" },
+		});
+		if (!response.ok) return undefined;
+		return parseAnthropicUsage(await response.json(), now);
 	} catch {
 		return undefined;
 	}
@@ -2148,7 +2170,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	// concurrently: a stalled credential lookup or fetch for one can never hold
 	// the others — or the overlay opening on them — past its own window.
 	const refreshProvider = async (ctx: ExtensionContext, provider: string, source: UsageSource | undefined, force: boolean, now: number): Promise<boolean> => {
-		if (!source && provider !== CODEX_PROVIDER && provider !== NAN_PROVIDER) return false;
+		if (!source && provider !== CODEX_PROVIDER && provider !== NAN_PROVIDER && provider !== ANTHROPIC_PROVIDER) return false;
 		if (!force && now - (usageFetchedAt.get(provider) ?? 0) < USAGE_REFRESH_MS) return false;
 		usageFetchedAt.set(provider, now);
 		const generation = (usageGenerations.get(provider) ?? 0) + 1;
@@ -2183,9 +2205,14 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			// The window may have expired while the credential was resolving: an
 			// aborted provider must not start its fetch at all.
 			if (controller.signal.aborted) return undefined;
+			// Without a subscription token Claude stays headers-only: no fetch,
+			// and no failure note for a refresh that never had anything to ask.
+			if (!source && provider === ANTHROPIC_PROVIDER && !isAnthropicSubscriptionToken(apiKey)) return HEADERS_ONLY;
 			return source
 				? fetchFromSource(source, apiKey, boundedFetch, deps.now())
-				: provider === NAN_PROVIDER
+				: provider === ANTHROPIC_PROVIDER
+					? fetchAnthropicUsage(apiKey, boundedFetch, deps.now())
+					: provider === NAN_PROVIDER
 					? fetchNanUsage(apiKey, boundedFetch, deps.now())
 					: fetchCodexUsage(apiKey, boundedFetch, deps.now());
 		})();
@@ -2202,6 +2229,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		// provider failed after its replacement succeeded.
 		if (usageGenerations.get(provider) !== generation) return false;
 		if (source && usageSources.get(provider) !== source) return false;
+		if (settled === HEADERS_ONLY) return false;
 		if (settled === "timeout" || !settled) {
 			usageFailures.add(provider);
 			notifyUsageSettled();
@@ -2266,8 +2294,9 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				}
 				// The same API-key/auth logic the panel uses: refreshUsage resolves
 				// the scope, the credentials, and the fetch window itself. Anthropic
-				// is skipped there because it has no usage endpoint, so a refresh
-				// for it is a truthful no-op rather than a fabricated snapshot.
+				// without a subscription token stays headers-only there, so a
+				// refresh for it is a truthful no-op rather than a fabricated
+				// snapshot; with one, the owner fetches and read() returns it.
 				await refreshUsage(ctx, true, provider);
 				return read(provider);
 			};

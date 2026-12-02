@@ -51,6 +51,8 @@ export class DesktopTelemetryBridge {
 	private readonly exec: ExecFileAdapter;
 	private readonly cwd: () => string;
 	private readonly watcher: DesktopTelemetryWatcher;
+	/** `set_telemetry` runs one write at a time: an overlapping call waits instead of interleaving. */
+	private writes: Promise<unknown> = Promise.resolve();
 
 	constructor(options: DesktopTelemetryBridgeOptions = {}) {
 		this.resolveBinary = options.resolveBinary ?? resolveGentleAiBinary;
@@ -87,14 +89,21 @@ export class DesktopTelemetryBridge {
 			if ("error" in request) return { ok: false, error: request.error };
 			// Its own file change is not an external one: the answer is the baseline.
 			const lifetime = this.watcher.lifetime;
-			return this.watcher.own(async () => {
+			return this.serializeWrite(() => this.watcher.own(async () => {
 				const written = await this.run([request.enabled ? "enable" : "disable", "--json"]);
 				// The output carries install_id and endpoint: only success matters.
 				if (written.ok === false) return { ok: false, error: written.error };
 				return this.observed(await this.readPolicy(), lifetime);
-			});
+			}));
 		}
 		return undefined;
+	}
+
+	/** Queues one write behind the previous one, whether it answered or failed. */
+	private serializeWrite<T>(task: () => Promise<T>): Promise<T> {
+		const queued = this.writes.then(task, task);
+		this.writes = queued.catch(() => undefined);
+		return queued;
 	}
 
 	/** The caller always gets its answer; only a result from the current session lifetime moves the baseline. */

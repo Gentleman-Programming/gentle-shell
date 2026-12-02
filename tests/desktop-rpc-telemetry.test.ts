@@ -952,3 +952,44 @@ test("a set_telemetry spanning reset() while the new session read the old state:
 	await app.timers.advance(250);
 	assert.deepEqual(app.events, [{ enabled: false, source: "state", reason: "disabled", toggle: "off", locked: false }]);
 });
+
+test("two overlapping set_telemetry calls never run gentle-ai writes side by side, and each answers its own write", async () => {
+	const state: FakeState = { enabled: false, noticeShown: true };
+	const base = fakeGentleAi(state);
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const gates: Array<() => void> = [];
+	const exec = async (request: ExecFileRequest): Promise<ExecFileResult> => {
+		const verb = request.arguments[1];
+		if (verb === "enable" || verb === "disable") {
+			inFlight += 1;
+			maxInFlight = Math.max(maxInFlight, inFlight);
+			await new Promise<void>((resolve) => gates.push(resolve));
+			inFlight -= 1;
+		}
+		return base.exec(request);
+	};
+	const settle = async () => {
+		for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve));
+	};
+	const bridge = new DesktopTelemetryBridge({ exec, resolveBinary: () => "/fake/gentle-ai" });
+
+	const first = bridge.handle("set_telemetry", { enabled: true });
+	await settle();
+	assert.equal(gates.length, 1, "the first write runs");
+	const second = bridge.handle("set_telemetry", { enabled: false });
+	await settle();
+
+	assert.equal(maxInFlight, 1, "a second write must wait for the first instead of running beside it");
+	assert.equal(gates.length, 1, "only the first write reached gentle-ai");
+
+	gates.shift()!(); // the enable lands
+	await settle();
+	assert.equal(gates.length, 1, "the queued write runs once the first answered");
+
+	gates.shift()!(); // the disable lands
+	const [enabled, disabled] = (await Promise.all([first, second])) as any[];
+	assert.equal(enabled.data.toggle, "on", "the enable answers its own write");
+	assert.equal(disabled.data.toggle, "off", "the disable answers its own write");
+	assert.equal(maxInFlight, 1);
+});

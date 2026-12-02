@@ -2120,7 +2120,7 @@ for (const provider of getProviderConfigs()) runtime.registerNativeProvider(prov
 - **Same providers as the session.** Each entry is the provider the extension registers, with its own `login()`, so `runtime.login()` stores the result in `auth.json` exactly as `/login` does.
 - **No credential on the channel.** The secret goes from the host's prompt to Pi's runtime; nothing crosses Desktop RPC.
 - **gentle-pi's providers only.** Third-party extension providers are not included.
-- **Needs a Pi `pi-ai` that exposes its per-API subpaths.** `runtime/nan-provider.mjs` imports `@earendil-works/pi-ai/api/openai-completions.lazy` rather than the deprecated `compat` entrypoint, which also avoids registering every built-in API in the host's registry on import. Verified against `@earendil-works/pi-ai` 1.6.0; the package keeps its open `*` peer range by policy, so a host on an older Pi sees the failure at import.
+- **Works across Pi versions without failing at import.** `runtime/nan-provider.mjs` loads Pi's stable per-API subpath (`@earendil-works/pi-ai/api/openai-completions.lazy`) on the first stream, and falls back to the `compat` entrypoint on a Pi that predates it — preferring the stable surface without dropping older hosts, and never registering every built-in API in the host's registry. Neither load happens at module import, and the open `*` peer range stays as policy.
 
 ## Verification
 

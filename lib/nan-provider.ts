@@ -1,7 +1,8 @@
-// The bare root lacks the factory, and compat is slated for deletion with Pi's
-// ModelManager migration, so native hosts import the stable per-API subpath.
+// Pi's per-API subpath is the stable way to reach the completions factory, and compat is
+// slated for deletion with the ModelManager migration. An older Pi that does not export the
+// subpath still works through compat, and neither is loaded at module load.
+import * as piAi from "@earendil-works/pi-ai";
 import type { Provider, RefreshModelsContext } from "@earendil-works/pi-ai";
-import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
 export const NAN_PROVIDER_ID = "nan";
@@ -182,11 +183,25 @@ function cloneCatalog(models: readonly NanChatModelConfig[]): NanChatModelConfig
 	return models.map(cloneModel);
 }
 
+/**
+ * Prefers Pi's stable per-API subpath and falls back to compat for a Pi that predates it.
+ * Loaded on the first stream, so a Pi without either entrypoint fails that stream rather
+ * than the module import that the extension and the published host entrypoint depend on.
+ */
+async function loadCompletionsApi() {
+	const stable = await import("@earendil-works/pi-ai/api/openai-completions.lazy").catch((error: unknown) => {
+		const code = (error as { code?: unknown } | null)?.code;
+		if (code !== "ERR_MODULE_NOT_FOUND" && code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error;
+		return undefined;
+	});
+	if (stable) return stable.openAICompletionsApi();
+	return (await import("@earendil-works/pi-ai/compat")).openAICompletionsApi();
+}
+
 /** Native auth belongs to the provider; Pi persists only a successful login result. */
 export function createNanProviderConfig(options: NanProviderOptions = {}): Provider<"openai-completions"> {
 	const config = createCatalogConfig(options);
-	// The subpath factory is already lazy: the module loads on the first stream call.
-	const api = openAICompletionsApi();
+	const api = piAi.lazyApi(loadCompletionsApi);
 	return {
 		id: NAN_PROVIDER_ID,
 		name: "NaN",

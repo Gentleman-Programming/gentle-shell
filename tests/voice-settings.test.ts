@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after } from "node:test";
@@ -21,9 +22,11 @@ test("push-to-talk is off until written, and a written value survives a fresh re
 	const home = scratchHome();
 	const options = { gentlePiConfigHome: home };
 	assert.equal(readVoicePushToTalk(options), false);
+	assert.deepEqual(readdirSync(home), []);
 	const path = writeVoicePushToTalk(true, options);
 	assert.equal(path, join(home, VOICE_SETTINGS_FILE));
 	assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true });
+	assert.deepEqual(readdirSync(home), [VOICE_SETTINGS_FILE]);
 	// A reload only re-reads the file.
 	assert.equal(readVoicePushToTalk({ gentlePiConfigHome: home }), true);
 	writeVoicePushToTalk(false, options);
@@ -71,6 +74,34 @@ test("only integer recording limits from 1 through 10 are accepted independently
 	}
 });
 
+test("a denied settings read keeps reads tolerant and rejects toggle writes before creating a temporary file", (t) => {
+	const home = scratchHome();
+	const options = { gentlePiConfigHome: home };
+	const path = join(home, VOICE_SETTINGS_FILE);
+	writeFileSync(path, `${JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true, maxRecordingMinutes: 10 }, null, 2)}\n`);
+	const before = readFileSync(path);
+	const entries = readdirSync(home);
+	const denied = Object.assign(new Error("fixture access denied"), { code: "EACCES" });
+	const originalRead = fs.readFileSync;
+	t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+		if (args[0] === path) throw denied;
+		return originalRead(...args);
+	});
+	const writes = t.mock.method(fs, "writeFileSync");
+	syncBuiltinESMExports();
+	try {
+		assert.equal(readVoicePushToTalk(options), false);
+		assert.equal(readVoiceMaxRecordingMinutes(options), undefined);
+		assert.throws(() => writeVoicePushToTalk(false, options), (error) => error === denied);
+		assert.equal(writes.mock.callCount(), 0);
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+	assert.deepEqual(readFileSync(path), before);
+	assert.deepEqual(readdirSync(home), entries);
+});
+
 test("toggle writes preserve valid limits, omit invalid limits and keep the file private", () => {
 	const home = scratchHome();
 	const options = { gentlePiConfigHome: home };
@@ -84,9 +115,12 @@ test("toggle writes preserve valid limits, omit invalid limits and keep the file
 		if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
 		assert.deepEqual(readdirSync(home), [VOICE_SETTINGS_FILE]);
 	}
-	writeFileSync(path, JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: false, maxRecordingMinutes: 11 }));
-	writeVoicePushToTalk(true, options);
-	assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true });
+	for (const raw of [JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: false, maxRecordingMinutes: 11 }), "not json"]) {
+		writeFileSync(path, raw);
+		assert.equal(writeVoicePushToTalk(true, options), path);
+		assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true });
+		assert.deepEqual(readdirSync(home), [VOICE_SETTINGS_FILE]);
+	}
 });
 
 test("the config home follows the environment when no home is given", () => {

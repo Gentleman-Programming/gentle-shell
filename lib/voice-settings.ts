@@ -60,7 +60,13 @@ export function readVoiceMaxRecordingMinutes(options: VoiceSettingsOptions = {})
 export function writeVoicePushToTalk(enabled: boolean, options: VoiceSettingsOptions = {}): string {
 	const home = homeFor(options);
 	const path = join(home, VOICE_SETTINGS_FILE);
-	const maxRecordingMinutes = readVoiceMaxRecordingMinutes({ gentlePiConfigHome: home });
+	let raw: string | undefined;
+	try {
+		raw = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+	}
+	const maxRecordingMinutes = raw === undefined ? undefined : parseVoicePreferences(raw)?.maxRecordingMinutes;
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	mkdirSync(home, { recursive: true });
 	try {

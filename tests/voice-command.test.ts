@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import nodeTest from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import gentleVoice from "../extensions/gentle-voice.ts";
 import { VoiceInstallError, type VoiceInstallProgress, type VoiceInstallResult } from "../lib/voice-install.ts";
-import { VoiceSessionError, type VoiceSessionState, type VoiceTranscript } from "../lib/voice-session.ts";
+import { VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA } from "../lib/voice-settings.ts";
+import { VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionState, type VoiceTranscript } from "../lib/voice-session.ts";
 import { VOICE_COMMAND_NAME, type VoiceCommandDeps, type VoiceDictation } from "../lib/voice-command.ts";
 import type { PushToTalkTimers } from "../lib/voice-push-to-talk.ts";
 
@@ -118,11 +122,13 @@ function fakeContext(script: UiScript = {}, mode = "tui", hasUI = true) {
 class FakeSession implements VoiceDictation {
 	state: VoiceSessionState = "idle";
 	readonly calls: string[] = [];
+	readonly maxRecordingMs: number | undefined;
 	readonly started = deferred<void>();
 	readonly result = deferred<VoiceTranscript>();
 	readonly onStateChange: (state: VoiceSessionState) => void;
-	constructor(onStateChange: (state: VoiceSessionState) => void) {
+	constructor(onStateChange: (state: VoiceSessionState) => void, maxRecordingMs?: number) {
 		this.onStateChange = onStateChange;
+		this.maxRecordingMs = maxRecordingMs;
 		this.result.promise.catch(() => {});
 	}
 	emit(state: VoiceSessionState) {
@@ -209,7 +215,7 @@ function harness(overrides: { platform?: string; arch?: string; installed?: bool
 		installModel: async (options) => { calls.push("install:model"); installs.push({ kind: "model", options: options as unknown as Record<string, unknown> }); return install("model", options); },
 		createSession: (options) => {
 			calls.push(`session:${options.target}`);
-			const session = new FakeSession(options.onStateChange);
+			const session = new FakeSession(options.onStateChange, options.maxRecordingMs);
 			sessions.push(session);
 			return session;
 		},
@@ -220,6 +226,20 @@ function harness(overrides: { platform?: string; arch?: string; installed?: bool
 		pushToTalk: { timers: clock.timers },
 	};
 	return { deps, calls, sessions, installs, settings, clock };
+}
+
+// Use the real settings store with the same fake session as the other tests.
+async function withRecordingLimit(runTest: (h: Harness, setLimit: (minutes: unknown) => void) => Promise<void>) {
+	const home = mkdtempSync(join(tmpdir(), "voice-command-"));
+	try {
+		const h = harness({ installed: true, env: { GENTLE_PI_CONFIG_HOME: home } });
+		delete h.deps.settings;
+		await runTest(h, (maxRecordingMinutes) => {
+			writeFileSync(join(home, VOICE_SETTINGS_FILE), JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true, maxRecordingMinutes }));
+		});
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
 }
 
 const pick = (pattern: RegExp) => (_title: string, options: string[]) => options.find((option) => pattern.test(option));
@@ -421,7 +441,46 @@ test("the recording limit transcribes by itself and delivers without a key press
 	await done;
 	assert.ok(!ui.open());
 	assert.equal(ui.editor(), "draft: limit reached");
-	assert.match(ui.notices.map((notice) => notice.message).join("\n"), /limit/i);
+	assert.deepEqual(ui.notices, [{ message: "Recording reached the 2-minute limit; the transcript covers what was recorded.", type: "info" }]);
+});
+
+test("command dictation keeps its configured limit from start through the truncated transcript notice", async () => {
+	await withRecordingLimit(async (h, setLimit) => {
+		const pi = register(h);
+		setLimit(1);
+		const ui = fakeContext({ select: pick(/start dictation/i) });
+		const { done, session } = await startDictation(h, pi, ui);
+		const recording = ui.component()!.render(80);
+		setLimit(10);
+		session.emit("transcribing");
+		session.result.resolve({ text: "one minute", truncated: true });
+		session.emit("finished");
+		await done;
+		assert.equal(session.maxRecordingMs, 60_000);
+		assert.ok(recording.includes("● Recording · stops by itself after 1 minute"));
+		assert.deepEqual(ui.notices, [{ message: "Recording reached the 1-minute limit; the transcript covers what was recorded.", type: "info" }]);
+		assert.equal(ui.editor(), "draft: one minute");
+		assert.equal(pi.counts.sends, 0);
+	});
+});
+
+test("invalid recording settings fall back to the default in command dictation", async () => {
+	await withRecordingLimit(async (h, setLimit) => {
+		setLimit("10");
+		const pi = register(h);
+		const ui = fakeContext({ select: pick(/start dictation/i) });
+		const { done, session } = await startDictation(h, pi, ui);
+		const recording = ui.component()!.render(80);
+		session.emit("transcribing");
+		session.result.resolve({ text: "default", truncated: true });
+		session.emit("finished");
+		await done;
+		assert.equal(session.maxRecordingMs, VOICE_SESSION_DEFAULTS.maxRecordingMs);
+		assert.ok(recording.includes("● Recording · stops by itself after 2 minutes"));
+		assert.deepEqual(ui.notices, [{ message: "Recording reached the 2-minute limit; the transcript covers what was recorded.", type: "info" }]);
+		assert.equal(ui.editor(), "draft: default");
+		assert.equal(pi.counts.sends, 0);
+	});
 });
 
 test("a session failure shows its fixed message with a user action and pastes nothing", async () => {
@@ -625,6 +684,28 @@ test("holding Space records, releasing it pastes the transcript into the draft a
 	// The lock is free again: a second hold starts a second dictation directly.
 	holdSpace(h, ui, 4);
 	assert.equal(h.sessions.length, 2);
+});
+
+test("a hold uses the ten-minute setting until its transcript settles", async () => {
+	await withRecordingLimit(async (h, setLimit) => {
+		setLimit(undefined);
+		const pi = register(h);
+		const ui = fakeContext();
+		await startSession(pi, ui);
+		assert.equal(ui.terminal.subscribes, 1);
+		setLimit(10);
+		const session = await holdUntilRecording(h, ui);
+		setLimit(1);
+		session.emit("transcribing");
+		session.result.resolve({ text: "ten minutes", truncated: true });
+		session.emit("finished");
+		await until(() => ui.statuses.at(-1) === undefined);
+		assert.equal(session.maxRecordingMs, 600_000);
+		assert.deepEqual(ui.notices, [{ message: "Recording reached the 10-minute limit; the transcript covers what was recorded.", type: "info" }]);
+		assert.equal(ui.editor(), "draft: ten minutes");
+		assert.equal(pi.counts.sends, 0);
+		assert.ok(!ui.open());
+	});
 });
 
 test("a release before recording starts stops as soon as recording begins", async () => {

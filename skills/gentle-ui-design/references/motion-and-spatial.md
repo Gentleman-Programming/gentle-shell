@@ -14,7 +14,7 @@ Decoration alone does not justify a scene, a camera journey, or a timeline. Stat
 ## Keep content independent of WebGL and animation
 
 Essential content and actions stay in the DOM: headings, prices, labels, and the primary action are readable and operable without the canvas or the animation running.
-A 3D view has a designed fallback poster: a composed still with the same information, shown while the scene loads, when WebGL is unavailable, or when the context is lost.
+A 3D view keeps a fallback that still shows the scene: a composed still with the same information while it loads, and a CSS 3D transform of it — not a flat poster — when WebGL is unavailable or the context is lost. The fallback turns where motion is allowed and holds a posed frame under reduced motion.
 Text that a scene reveals is also present as text, not only painted into pixels.
 
 ## Respect reduced motion

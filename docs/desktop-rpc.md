@@ -1625,7 +1625,9 @@ The policy fields `enabled`, `source` and `reason` pass through unchanged; no ot
 
 ### `set_telemetry`
 
-Writes the preference: `gentle-ai telemetry enable --json` or `disable --json`, then re-reads `telemetry policy --json` and answers it in the `get_telemetry` shape. Emits no event, and is not echoed as `telemetry_changed`.
+Writes the preference: `gentle-ai telemetry enable --json` or `disable --json`, then re-reads `telemetry policy --json` and answers it in the `get_telemetry` shape. It emits no event of its own and its own change is never echoed as `telemetry_changed`; the one exception is the truthful event that follows a write which overtook a read made before it landed, described in [Telemetry limits](#telemetry-limits).
+
+Only one write runs at a time in a Pi process: a request that arrives while another is in flight waits its turn, so the answer always reflects its own write and never the other caller's.
 
 | Param | Required | Type | Meaning |
 | --- | --- | --- | --- |
@@ -2019,7 +2021,7 @@ Follows a confirmed `set_review_mode` whose re-read state differs from the state
 
 ### `telemetry_changed`
 
-Emitted when the telemetry policy changes outside this channel: `gentle-ai telemetry enable` or `disable` in a terminal, another process, or a lock appearing or clearing. `data` is exactly the `get_telemetry` payload, including `toggle` and `locked`.
+Emitted when the telemetry policy changes outside this channel: `gentle-ai telemetry enable` or `disable` in a terminal or another process. `data` is exactly the `get_telemetry` payload, including `toggle` and `locked`.
 
 ```json
 { "event": "telemetry_changed", "data": { "enabled": false, "source": "state", "reason": "disabled", "toggle": "off", "locked": false } }

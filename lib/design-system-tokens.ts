@@ -33,14 +33,17 @@ const SHADOW_SECTION = /shadow|elevation/i;
 // A duration ("120ms", ".3s") or a CSS easing function: how a token in a mixed section, such as
 // "Shadows and motion", is told apart from its shadow neighbours.
 const MOTION_VALUE = /^(?:-?(?:\d+(?:\.\d+)?|\.\d+)m?s|linear|ease(?:-in|-out|-in-out)?|step-start|step-end|(?:cubic-bezier|steps|linear)\(.*\))$/i;
+// A motion token whose value is neither a duration nor an easing still says what it is in its name.
+// Segment boundaries keep "release" from matching "ease".
+const MOTION_NAME = /(?:^|-)(?:ease|easing|duration|delay|motion|transition|stagger|tween|timing|animation)(?:-|$)/i;
 
-function groupOf(section: string, value: string): DesignTokenGroup {
+function groupOf(section: string, value: string, name: string): DesignTokenGroup {
 	if (/color/i.test(section)) return "color";
 	if (/typograph|font/i.test(section)) return "font";
 	if (/spacing/i.test(section)) return "spacing";
 	if (/radius/i.test(section)) return "radius";
 	const motion = MOTION_SECTION.test(section);
-	if (SHADOW_SECTION.test(section)) return motion && MOTION_VALUE.test(value) ? "motion" : "shadow";
+	if (SHADOW_SECTION.test(section)) return motion && (MOTION_VALUE.test(value) || MOTION_NAME.test(name)) ? "motion" : "shadow";
 	if (motion) return "motion";
 	if (/layout/i.test(section)) return "layout";
 	return "other";
@@ -87,7 +90,7 @@ export function parseSystemTokens(text: string): DesignToken[] {
 			if (name.length > MAX_NAME || value.length === 0 || value.length > MAX_VALUE || seen.has(name)) continue;
 			if (tokens.length >= MAX_SYSTEM_TOKENS) return tokens;
 			seen.add(name);
-			tokens.push({ name, value, section, group: groupOf(section, value) });
+			tokens.push({ name, value, section, group: groupOf(section, value, name) });
 		}
 	}
 	return tokens;

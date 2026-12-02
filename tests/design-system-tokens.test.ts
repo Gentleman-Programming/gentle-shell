@@ -85,6 +85,32 @@ test("mixed sections keep non-motion values as shadows, and section names keep t
 	});
 });
 
+// The group is what the canvas reads; a motion token whose value is neither a duration nor an easing has
+// to be recognisable from its name, the way canvas-tokens.js already classifies radius, spacing and font.
+test("a mixed section reads the token name as well as its value, without widening a shadow-only section", () => {
+	const row = (name: string, value: string) => `| \`${name}\` | \`${value}\` | x |`;
+	const text = [
+		"## Shadows and motion",
+		row("--ease-spring", "1.56 1 0.6 1"),
+		row("--motion-distance", "24px"),
+		row("--release-note", "0 1px 2px #0003"),
+		row("--shadow-lg", "0 24px 60px #00000073"),
+		"## Shadows",
+		row("--ease", "120ms"),
+		row("--duration-slow", "400ms"),
+	].join("\n");
+	assert.deepEqual(Object.fromEntries(parseSystemTokens(text).map((token) => [token.name, token.group])), {
+		"--ease-spring": "motion",
+		"--motion-distance": "motion",
+		// "ease" is a substring of "release", not a name segment.
+		"--release-note": "shadow",
+		"--shadow-lg": "shadow",
+		// A section that names only shadows keeps returning shadow, whatever the name or the value.
+		"--ease": "shadow",
+		"--duration-slow": "shadow",
+	});
+});
+
 // Every documented token row names the file it comes from in its Source cell, and that file must
 // declare the token with the same value. Returns one line per problem; empty when the file is sound.
 const REPO = fileURLToPath(new URL("..", import.meta.url));

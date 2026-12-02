@@ -5,8 +5,8 @@ import { PARAKEET_MODEL_MANIFEST, VOICE_NOTICES, voiceRuntimeManifest, type Voic
 import { installVoiceModel, installVoiceRuntime, readVoiceStatus, VoiceInstallError, type VoiceComponentStatus, type VoiceInstallErrorCode, type VoiceInstallProgress, type VoiceInstallResult } from "./voice-install.ts";
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformDiagnosis, type VoicePlatformProbe } from "./voice-platform.ts";
 import { SpaceHoldDetector, type PushToTalkOptions } from "./voice-push-to-talk.ts";
-import { createVoiceSession, VoiceSessionError, type VoiceSessionErrorCode, type VoiceSessionState, type VoiceTranscript } from "./voice-session.ts";
-import { readVoicePushToTalk, writeVoicePushToTalk } from "./voice-settings.ts";
+import { createVoiceSession, VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionErrorCode, type VoiceSessionState, type VoiceTranscript } from "./voice-session.ts";
+import { readVoiceMaxRecordingMinutes, readVoicePushToTalk, writeVoicePushToTalk } from "./voice-settings.ts";
 import { pushToTalkStatus, VoiceDictationView, VoiceProgressView, type VoiceViewTheme } from "./voice-ui.ts";
 
 // /gentle:voice (S1-S3): the only entry point to optional local dictation. It
@@ -49,9 +49,8 @@ export interface VoiceCommandDeps {
 	readStatus?: (target: VoiceTarget) => Promise<VoiceStatusSnapshot>;
 	installRuntime?: (options: VoiceInstallRequest & { target: VoiceTarget }) => Promise<VoiceInstallResult>;
 	installModel?: (options: VoiceInstallRequest) => Promise<VoiceInstallResult>;
-	createSession?: (options: { target: VoiceTarget; onStateChange(state: VoiceSessionState): void }) => VoiceDictation;
-	// The persisted push-to-talk toggle.
-	settings?: { read(): boolean; write(enabled: boolean): void };
+	createSession?: (options: { target: VoiceTarget; maxRecordingMs: number; onStateChange(state: VoiceSessionState): void }) => VoiceDictation;
+	settings?: { read(): boolean; write(enabled: boolean): void; readMaxRecordingMinutes?(): number | undefined };
 	pushToTalk?: PushToTalkOptions;
 }
 
@@ -117,7 +116,7 @@ type Say = (message: string, type: "info" | "warning" | "error") => void;
 
 // Reports a settled dictation. The transcript goes through the editor's paste
 // pipeline as is; it is never sent.
-function deliver(ctx: ExtensionContext, result: Outcome, platform: string, start: DictationStart, say: Say, afterPaste?: () => void): void {
+function deliver(ctx: ExtensionContext, result: Outcome, platform: string, start: DictationStart, maxRecordingMs: number, say: Say, afterPaste?: () => void): void {
 	if (result.kind === "cancelled") {
 		say("Voice dictation cancelled; the draft is unchanged.", "info");
 		return;
@@ -133,13 +132,13 @@ function deliver(ctx: ExtensionContext, result: Outcome, platform: string, start
 	}
 	ctx.ui.pasteToEditor(text);
 	afterPaste?.();
-	if (truncated) say("Recording reached the 2-minute limit; the transcript covers what was recorded.", "info");
+	if (truncated) say(`Recording reached the ${maxRecordingMs / 60_000}-minute limit; the transcript covers what was recorded.`, "info");
 }
 
 // One dictation session driven to an Outcome. stop() and cancel() settle only
 // after the worker has exited; a transcript that lands while cancelling is
 // dropped. A release before recording starts waits for recording.
-function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession"]>, target: VoiceTarget, onState: (state: VoiceSessionState) => void) {
+function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession"]>, target: VoiceTarget, maxRecordingMs: number, onState: (state: VoiceSessionState) => void) {
 	let settled = false;
 	let stopping = false;
 	let cancelled = false;
@@ -173,7 +172,7 @@ function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession
 			/* the observer is advisory */
 		}
 	};
-	const session = createSession({ target, onStateChange });
+	const session = createSession({ target, maxRecordingMs, onStateChange });
 	return {
 		session,
 		outcome,
@@ -266,8 +265,16 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	// fetch override is ever passed from here.
 	const installRuntime = deps.installRuntime ?? (({ target, signal, onProgress }) => installVoiceRuntime({ env, target, signal, onProgress }));
 	const installModel = deps.installModel ?? (({ signal, onProgress }) => installVoiceModel({ env, signal, onProgress }));
-	const createSession = deps.createSession ?? (({ target, onStateChange }) => createVoiceSession({ env, target, onStateChange }));
-	const settings = deps.settings ?? { read: () => readVoicePushToTalk({ env }), write: (enabled: boolean) => { writeVoicePushToTalk(enabled, { env }); } };
+	const createSession = deps.createSession ?? ((options) => createVoiceSession({ env, ...options }));
+	const settings = deps.settings ?? {
+		read: () => readVoicePushToTalk({ env }),
+		write: (enabled: boolean) => { writeVoicePushToTalk(enabled, { env }); },
+		readMaxRecordingMinutes: () => readVoiceMaxRecordingMinutes({ env }),
+	};
+	const resolveRecordingLimit = (): number => {
+		const minutes = settings.readMaxRecordingMinutes?.();
+		return minutes === undefined ? VOICE_SESSION_DEFAULTS.maxRecordingMs : minutes * 60_000;
+	};
 	let generation = 0;
 	let active: Run | undefined;
 
@@ -388,12 +395,13 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	};
 
 	const dictate = async (ctx: ExtensionCommandContext, run: Run, target: VoiceTarget, platform: string, say: Say): Promise<void> => {
+		const maxRecordingMs = resolveRecordingLimit();
 		let overlay: Overlay<VoiceDictationView> | undefined;
-		const dictation = runDictation(createSession, target, (state) => overlay?.view()?.setState(state));
+		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => overlay?.view()?.setState(state));
 		const { session } = dictation;
 		run.abort = dictation.cancel;
 		overlay = openOverlay(ctx, (theme, requestRender) => {
-			const view = new VoiceDictationView({ theme, requestRender, onStop: dictation.stop, onCancel: dictation.cancel });
+			const view = new VoiceDictationView({ theme, requestRender, maxRecordingMs, onStop: dictation.stop, onCancel: dictation.cancel });
 			// The factory may run after the session has already moved on.
 			if (session.state !== "idle") view.setState(session.state);
 			return view;
@@ -404,7 +412,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		const tui = overlay.tui();
 		await overlay.close();
 		if (run.generation !== generation) return;
-		deliver(ctx, result, platform, "command", say, () => {
+		deliver(ctx, result, platform, "command", maxRecordingMs, say, () => {
 			setTimeout(() => {
 				try {
 					tui?.requestRender();
@@ -528,14 +536,15 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 				/* the status is display only */
 			}
 		};
-		const dictation = runDictation(createSession, target, (state) => status(pushToTalkStatus(state)));
+		const maxRecordingMs = resolveRecordingLimit();
+		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => status(pushToTalkStatus(state)));
 		run.abort = dictation.cancel;
 		current.hold = { release: dictation.stop, cancel: dictation.cancel };
 		status(pushToTalkStatus("starting"));
 		try {
 			dictation.start();
 			const result = await dictation.outcome;
-			if (live()) deliver(ctx, result, platform, "hold", say);
+			if (live()) deliver(ctx, result, platform, "hold", maxRecordingMs, say);
 		} finally {
 			run.abort = () => {};
 			current.hold = undefined;

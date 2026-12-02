@@ -25,7 +25,7 @@ from `/gentle:voice`; nothing described here runs at startup.
 | Menu | Built-in select and confirm dialogs. **Show status and notices** reports the target, both components, limitations and licenses. **Disable push-to-talk (hold Space)** appears while it is on; **Enable push-to-talk (hold Space)** appears only when voice is installed. |
 | Download | Only after the confirmation; runtime first, then the model. A cancelled download keeps components that already finished. |
 | Dictation | A compact overlay shows preparing, recording, transcribing. Enter stops recording; the overlay stays until the transcript is ready. |
-| Recording limit | After 2 minutes recording stops by itself, and the transcript is pasted without a key press. |
+| Recording limit | Recording stops by itself after 2 minutes by default, and the transcript is pasted without a key press. See [Recording limit](#recording-limit) to set a different limit. |
 | Insertion | The recognized text goes through Pi's editor paste pipeline, which may collapse long text into a paste marker. A blank result pastes nothing. |
 | One at a time | A second `/gentle:voice` while a download or dictation runs is refused with a notice. A Space hold during either one types spaces as usual. |
 | Cancel and shutdown | Esc, reload or session shutdown aborts the download or cancels the session. A transcript that arrives afterwards is dropped. |
@@ -34,6 +34,29 @@ from `/gentle:voice`; nothing described here runs at startup.
 
 The command is tested with fake dialogs, downloads and sessions only. No real
 download, native load or microphone recording has been exercised through it.
+
+## Recording limit
+
+To change the limit, add `maxRecordingMinutes` to `voice-settings.json` in
+the Gentle AI config home (by default `~/.pi/gentle-ai`). Keep the existing
+`pushToTalk` value. For example, with push-to-talk enabled:
+
+```json
+{
+  "schema": "gentle-pi.voice-settings/v1",
+  "pushToTalk": true,
+  "maxRecordingMinutes": 5
+}
+```
+
+Use a whole number from 1 to 10. If the setting is missing or invalid, the
+limit stays at 2 minutes without changing the push-to-talk toggle. The same
+limit applies to **Start dictation** and holding Space. Changes apply when the
+next recording starts. Toggling push-to-talk keeps a valid recording limit.
+
+Longer recordings use more memory; the transcription timeout is unchanged.
+Ten minutes is the supported setting ceiling, not a verified capture or
+transcription duration on real hardware.
 
 ## Push-to-talk (hold Space)
 
@@ -192,8 +215,9 @@ submits the text or touches the editor; the caller decides what to do with it.
   a failed `start()` settle only after the worker has exited. A worker that does
   not exit within 2 seconds of finishing or being cancelled is killed. If the parent
   disappears, the worker sees its input close and stops capturing.
-- **Bounds.** Recording stops by itself after 120 seconds, and the worker then
-  transcribes what it has (`truncated: true`). Starting (runtime checks and
+- **Bounds.** Recording stops by itself after the configured limit (120 seconds
+  by default), and the worker then transcribes what it has (`truncated: true`).
+  Starting (runtime checks and
   opening the microphone) and transcribing (the rest of the model
   verification, the model load and the decode) each have a 120-second limit. Audio is kept in memory
   only up to the recording limit. All of these are options.

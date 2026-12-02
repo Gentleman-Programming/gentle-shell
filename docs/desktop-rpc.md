@@ -2216,6 +2216,20 @@ Emitted when the telemetry policy changes outside this channel: `gentle-ai telem
 - **In-flight requests across a session reset.** A `get_telemetry` or `set_telemetry` still in flight when the session resets (session switch or reload) is answered to its caller, but its result does not become the new session's baseline. If the new session read the state before an in-flight write landed, one `telemetry_changed` carrying the real state follows the write.
 - **Event only when wired.** `telemetry_changed` is advertised only while its state-directory watcher is open. A watcher that closes itself on a runtime error (Windows can report a deleted `~/.gentle-ai` this way) is re-armed on the directory, or its nearest existing ancestor, up to 3 consecutive times with no event between; a re-arm that cannot open leaves the event unwired. A change to an environment variable is not a file change and is seen on the next read.
 
+## Provider sign-in outside the channel
+
+A host that signs in with its own Pi `ModelRuntime` (the desktop app's sign-in helper) loads no extensions, so it does not see the providers gentle-pi registers, such as NaN. The package publishes them as `runtime/provider-configs.mjs`:
+
+```js
+import { getProviderConfigs } from "<gentle-pi>/runtime/provider-configs.mjs";
+for (const provider of getProviderConfigs()) runtime.registerNativeProvider(provider);
+```
+
+- **Same providers as the session.** Each entry is the provider the extension registers, with its own `login()`, so `runtime.login()` stores the result in `auth.json` exactly as `/login` does.
+- **No credential on the channel.** The secret goes from the host's prompt to Pi's runtime; nothing crosses Desktop RPC.
+- **gentle-pi's providers only.** Third-party extension providers are not included.
+- **Works across Pi versions without failing at import.** `runtime/nan-provider.mjs` loads Pi's stable per-API subpath (`@earendil-works/pi-ai/api/openai-completions.lazy`) on the first stream, and falls back to the `compat` entrypoint on a Pi that predates it — preferring the stable surface without dropping older hosts, and never registering every built-in API in the host's registry. Neither load happens at module import, and the open `*` peer range stays as policy.
+
 ## Verification
 
 ```sh

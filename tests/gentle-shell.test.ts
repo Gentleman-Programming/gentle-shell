@@ -8701,3 +8701,35 @@ test("the usage panel refresh fetches Anthropic subscription usage every time it
 	ui.closeOverlay?.();
 	await opened;
 });
+
+test("an Anthropic refresh without a subscription token keeps the pending note and drops an earlier failure", async () => {
+	let ok = false;
+	const calls: string[] = [];
+	const fetchFn = (async (url: string | URL) => {
+		calls.push(String(url));
+		return { ok, json: async () => anthropicUsagePayload(40) } as Response;
+	}) as typeof fetch;
+	const { pi, handlers, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
+	const { ctx, ui } = fakeContext({ token: ANTHROPIC_OAUTH_TOKEN });
+	let token = ANTHROPIC_OAUTH_TOKEN;
+	(ctx as unknown as { modelRegistry: unknown }).modelRegistry = { isUsingOAuth: () => true, getApiKeyForProvider: async () => token };
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "anthropic", id: "claude-opus-5-5" });
+	await fire(handlers, "session_start", ctx);
+	await settle();
+	const opened = commands.get("gentle:usage")!.handler("", ctx);
+	await settle();
+	await settle();
+	assert.ok(openPanelLines(ui).some((line) => line.includes("fetch failed")), "a failed subscription fetch says so");
+	token = "sk-ant-api03-key";
+	const before = calls.length;
+	ui.overlayView!.handleInput("r");
+	await settle();
+	await settle();
+	assert.equal(calls.length, before, "an API key is never sent to the usage endpoint");
+	const lines = openPanelLines(ui);
+	assert.equal(lines.some((line) => line.includes("fetch failed")), false, "the earlier failure no longer stands");
+	assert.ok(lines.some((line) => line.includes("usage arrives with the first response")), "Claude is back to its pending note");
+	ui.closeOverlay?.();
+	await opened;
+});

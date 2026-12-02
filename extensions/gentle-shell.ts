@@ -2229,7 +2229,12 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		// provider failed after its replacement succeeded.
 		if (usageGenerations.get(provider) !== generation) return false;
 		if (source && usageSources.get(provider) !== source) return false;
-		if (settled === HEADERS_ONLY) return false;
+		if (settled === HEADERS_ONLY) {
+			// A failure an earlier subscription fetch recorded no longer stands
+			// once the credential cannot fetch at all: back to the pending note.
+			if (usageFailures.delete(provider)) notifyUsageSettled();
+			return false;
+		}
 		if (settled === "timeout" || !settled) {
 			usageFailures.add(provider);
 			notifyUsageSettled();

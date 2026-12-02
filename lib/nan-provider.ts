@@ -1,8 +1,7 @@
-import * as piAi from "@earendil-works/pi-ai";
+// The bare root lacks the factory, and compat is slated for deletion with Pi's
+// ModelManager migration, so native hosts import the stable per-API subpath.
 import type { Provider, RefreshModelsContext } from "@earendil-works/pi-ai";
-// The bare root lacks the factory outside Pi's extension loader (native hosts);
-// compat exposes it in both. Revisit when Pi retires compat.
-import { openAICompletionsApi } from "@earendil-works/pi-ai/compat";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
 export const NAN_PROVIDER_ID = "nan";
@@ -186,7 +185,8 @@ function cloneCatalog(models: readonly NanChatModelConfig[]): NanChatModelConfig
 /** Native auth belongs to the provider; Pi persists only a successful login result. */
 export function createNanProviderConfig(options: NanProviderOptions = {}): Provider<"openai-completions"> {
 	const config = createCatalogConfig(options);
-	const api = piAi.lazyApi(async () => openAICompletionsApi());
+	// The subpath factory is already lazy: the module loads on the first stream call.
+	const api = openAICompletionsApi();
 	return {
 		id: NAN_PROVIDER_ID,
 		name: "NaN",

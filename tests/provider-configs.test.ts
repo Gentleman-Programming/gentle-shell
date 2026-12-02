@@ -64,25 +64,74 @@ test("signing in to NaN asks for a secret and stores it as /login does", withRun
 	assert.deepEqual(stored.nan, { type: "api_key", key: "test-key" });
 }));
 
-test("a NaN stream started outside the extension loader reaches the endpoint", async () => {
-	const paths: string[] = [];
+interface CapturedRequest {
+	path: string;
+	authorization?: string;
+	body: string;
+}
+
+/** Answers every request with a 500 stub so the stream settles without a network peer. */
+async function withStubServer(run: (baseUrl: string, requests: CapturedRequest[]) => Promise<void>) {
+	const requests: CapturedRequest[] = [];
 	const server = createServer((req, res) => {
-		paths.push(`${req.method} ${req.url ?? ""}`);
-		res.writeHead(500, { "content-type": "application/json" });
-		res.end(JSON.stringify({ error: { message: "stub" } }));
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				path: `${req.method} ${req.url ?? ""}`,
+				authorization: req.headers.authorization,
+				body: Buffer.concat(chunks).toString("utf8"),
+			});
+			res.writeHead(500, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: { message: "stub" } }));
+		});
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 	try {
 		const { port } = server.address() as AddressInfo;
-		const [nan] = getProviderConfigs();
-		const model = { ...nan.getModels()[0], baseUrl: `http://127.0.0.1:${port}/v1` };
-		const stream = nan.streamSimple(model as never, { messages: [{ role: "user", content: "hi", timestamp: 0 }] } as never, { apiKey: "test-key", maxRetries: 0 } as never);
-		const result = await stream.result();
-		assert.doesNotMatch(result.errorMessage ?? "", /OpenAI completions API factory/);
-		assert.deepEqual(paths, ["POST /v1/chat/completions"]);
+		await run(`http://127.0.0.1:${port}/v1`, requests);
 	} finally {
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
+}
+
+test("a NaN stream started outside the extension loader sends the exact completions request", async () => {
+	await withStubServer(async (baseUrl, requests) => {
+		const [nan] = getProviderConfigs();
+		const model = { ...nan.getModels()[0], baseUrl };
+		const stream = nan.streamSimple(model as never, { messages: [{ role: "user", content: "hi", timestamp: 0 }] } as never, { apiKey: "test-key", maxRetries: 0 } as never);
+		await stream.result();
+
+		assert.equal(requests.length, 1);
+		const [request] = requests;
+		assert.equal(request.path, "POST /v1/chat/completions");
+		assert.equal(request.authorization, "Bearer test-key");
+		assert.deepEqual(JSON.parse(request.body), {
+			model: model.id,
+			messages: [{ role: "user", content: "hi" }],
+			stream: true,
+			stream_options: { include_usage: true },
+			store: false,
+			max_completion_tokens: model.maxTokens,
+		});
+	});
+});
+
+test("a model with a maxTokensField compat sends that field instead of the default", async () => {
+	await withStubServer(async (baseUrl, requests) => {
+		const [nan] = getProviderConfigs();
+		const catalogued = nan.getModels().find((entry) => entry.id === "deepseek-v4-flash");
+		assert.ok(catalogued, "the catalog must still declare deepseek-v4-flash");
+		const model = { ...catalogued, baseUrl };
+		const stream = nan.streamSimple(model as never, { messages: [{ role: "user", content: "hi", timestamp: 0 }] } as never, { apiKey: "test-key", maxRetries: 0 } as never);
+		await stream.result();
+
+		assert.equal(requests.length, 1);
+		const body = JSON.parse(requests[0].body) as Record<string, unknown>;
+		assert.equal(body.model, "deepseek-v4-flash");
+		assert.equal(body.max_tokens, model.maxTokens);
+		assert.equal(body.max_completion_tokens, undefined);
+	});
 });
 
 test("an empty NaN key is rejected and nothing is stored", withRuntime(async (runtime, authPath) => {

@@ -918,6 +918,40 @@ test("the skill's Design system sync section names both files and the self-check
 	}
 });
 
+test("the skill's sync records motion apart from shadows, and 3D or timeline briefs route away from improvised WebGL", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Design system sync");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of ["motion (durations, easing curves, stagger, and reduced-motion behavior)", "Keep shadows and motion in separate `##` sections", "shadows, motion)"]) {
+		assert.ok(section.includes(part), `the sync section mentions ${part}`);
+	}
+	const gates = source.slice(source.indexOf("## Decision Gates"), source.indexOf("## Before designing"));
+	const row = gates.split("\n").find((line) => line.includes("3D, WebGL, a camera journey, or timeline animation"));
+	assert.ok(row, "a decision gate routes 3D and timeline briefs");
+	for (const part of ["cannot load external modules, model files, or WebAssembly", "static or CSS-motion direction", "motion-and-spatial.md", "never improvise WebGL"]) assert.ok(row.includes(part), `the gate says ${part}`);
+});
+
+const SERVER_PATH = fileURLToPath(new URL("../lib/design-canvas-server.ts", import.meta.url));
+
+// The gate tells the agent what the artboard policy blocks, so the wording and the directives have to
+// move together: relaxing the policy (WebAssembly support, a cross-origin source) fails here instead
+// of leaving the guidance quietly wrong.
+test("the 3D gate's CSP claim matches the directives the artboard policy actually sets", () => {
+	const server = readFileSync(SERVER_PATH, "utf8");
+	const start = server.indexOf("function artboardCsp");
+	const end = server.indexOf("\n\tasync function serveFile", start);
+	assert.ok(start > 0, "the artboard policy is still declared as artboardCsp");
+	const policy = server.slice(start, end === -1 ? server.length : end);
+	assert.match(policy, /"sandbox allow-scripts"/, "the policy slice covers the whole directive list");
+	assert.match(policy, /connect-src 'none'/, "network loads are blocked by connect-src 'none'");
+	assert.doesNotMatch(policy, /'unsafe-eval'|'wasm-unsafe-eval'/, "WebAssembly stays blocked without an eval source");
+	assert.doesNotMatch(policy, /https:|\*/, "no cross-origin source is allowed");
+	assert.doesNotMatch(policy, /script-src/, "scripts follow default-src, so no script-src widens them");
+	const gate = readFileSync(SKILL_PATH, "utf8").split("\n").find((line) => line.includes("3D, WebGL"));
+	assert.ok(gate, "the skill gates 3D and WebGL briefs");
+	for (const mechanism of ["cross-origin modules", "network loads", "WebAssembly"]) assert.ok(gate.includes(mechanism), `the gate names ${mechanism}, which the policy blocks`);
+});
+
 test("skills/design/SKILL.md is named gentle-design and documents the manifest fields", () => {
 	const source = readFileSync(SKILL_PATH, "utf8");
 	assert.equal(__testing.parseFrontmatter(source).name, "gentle-design");

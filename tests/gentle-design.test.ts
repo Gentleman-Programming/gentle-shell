@@ -918,7 +918,7 @@ test("the skill's Design system sync section names both files and the self-check
 	}
 });
 
-test("the skill's sync records motion apart from shadows, and 3D or timeline briefs route away from improvised WebGL", () => {
+test("the skill's sync records motion apart from shadows, and 3D briefs get a self-contained scene instead of a library", () => {
 	const source = readFileSync(SKILL_PATH, "utf8");
 	const start = source.indexOf("## Design system sync");
 	const section = source.slice(start, source.indexOf("\n## ", start + 1));
@@ -928,7 +928,26 @@ test("the skill's sync records motion apart from shadows, and 3D or timeline bri
 	const gates = source.slice(source.indexOf("## Decision Gates"), source.indexOf("## Before designing"));
 	const row = gates.split("\n").find((line) => line.includes("3D, WebGL, a camera journey, or timeline animation"));
 	assert.ok(row, "a decision gate routes 3D and timeline briefs");
-	for (const part of ["cannot load external modules, model files, or WebAssembly", "static or CSS-motion direction", "motion-and-spatial.md", "never improvise WebGL"]) assert.ok(row.includes(part), `the gate says ${part}`);
+	for (const part of ["cannot load external modules, model files, or WebAssembly", "Self-contained 3D scenes", "motion-and-spatial.md", "never a library, a model file, or a network request"]) assert.ok(row.includes(part), `the gate says ${part}`);
+});
+
+// A hand-written scene is allowed; the limits that make it safe and visible are what the skill must state.
+test("the self-contained 3D rule names its limits and the traps that cost a debugging session", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Self-contained 3D scenes");
+	assert.ok(start > 0, "the skill documents the self-contained 3D scenes rule");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of [
+		"Hand-write the WebGL",
+		"experimental-webgl",
+		"transform-style: preserve-3d",
+		"One turn, then still",
+		"prefers-reduced-motion: reduce",
+		"canvas[hidden]",
+		"node --check",
+		"frustum",
+	]) assert.ok(section.includes(part), `the rule states ${part}`);
+	for (const banned of ["three.js", "GLTF"]) assert.ok(/never|no |without/i.test(section), `the rule constrains ${banned} by naming what it excludes`);
 });
 
 const SERVER_PATH = fileURLToPath(new URL("../lib/design-canvas-server.ts", import.meta.url));

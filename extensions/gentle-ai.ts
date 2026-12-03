@@ -15,7 +15,7 @@ import { withReviewerProgress } from "../lib/reviewer-stream.ts";
 import { checkDeliveryConflictMarkers } from "../lib/delivery-conflict-markers.ts";
 import { appendContextBackstopNotice, createContextBackstopSignal, createThrottledContextMeasure } from "../lib/context-backstop.ts";
 import { createExplorationBudget } from "../lib/exploration-budget.ts";
-import { REPLY_LANGUAGE_ANCHOR_TYPE, isHumanInput, placePersistedReplyAnchors, replyLanguageAnchorFor, replyLanguageAnchorPosition, type ReplyLanguageAnchorDetails } from "../lib/reply-language-anchor.ts";
+import { REPLY_LANGUAGE_ANCHOR_TYPE, isHumanInput, placePersistedReplyAnchors, replyLanguageAnchorFor, replyLanguageAnchorForHuman, replyLanguageAnchorPosition, type ReplyLanguageAnchorDetails } from "../lib/reply-language-anchor.ts";
 import { blockChildDestructiveCommand } from "./child-safety.ts";
 import { evaluateExecutionSurfaceTool } from "../lib/execution-surface-guard.ts";
 import { allowedEditSurfaces as hasTaskScopedAllowedEditSurfaces, bindSessionRepositoryPreparation, captureBoundSessionRepositoryAuthority, isHomeOrBroadUserDirectory, prepareBoundSessionRepository, rejectUndocumentedWriterLaunch, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sourcePathWithinProject } from "../lib/bounded-writer-admission.ts";
@@ -12437,8 +12437,15 @@ function createGentleAiExtensionForTesting(
 		compactedSinceRequest = false;
 		if (controlledForRequest !== undefined) previouslyControlled = controlledForRequest;
 		if (!remind) return;
-		return { messages: [...event.messages, { role: "custom", customType: "gentle-pi.controlled-engineering-reminder", display: false, timestamp: Date.now(),
-			content: "Continue the current task under Controlled Engineering. If the next change has no supporting evidence, do not make that change." }] };
+		const reminder = { role: "custom", customType: "gentle-pi.controlled-engineering-reminder", display: false, timestamp: Date.now(),
+			content: "Continue the current task under Controlled Engineering. If the next change has no supporting evidence, do not make that change." };
+		// The English reminder must never be the last thing the model reads: the reply-language anchor stays last.
+		const last = event.messages.at(-1) as { customType?: unknown } | undefined;
+		if (last?.customType === REPLY_LANGUAGE_ANCHOR_TYPE) return { messages: [...event.messages.slice(0, -1), reminder, last] } as never;
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1") return { messages: [...event.messages, reminder] } as never;
+		const anchor = replyLanguageAnchorForHuman(event.messages.filter((message) => message.role !== "system"), humanReplyTexts.get(pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey)));
+		const ephemeralAnchor = anchor === undefined ? [] : [{ role: "custom", customType: REPLY_LANGUAGE_ANCHOR_TYPE, content: anchor, display: false, timestamp: Date.now() }];
+		return { messages: [...event.messages, reminder, ...ephemeralAnchor] } as never;
 	});
 
 	pi.on("input", (event, ctx) => {

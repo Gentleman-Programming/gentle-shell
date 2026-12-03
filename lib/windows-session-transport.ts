@@ -68,7 +68,8 @@ export const isWindowsSessionBootstrapDiagnosticCode = (value: unknown): value i
 function classifyBootstrapStderr(line: string, beforeScriptEntry: boolean): WindowsSessionBootstrapDiagnosticCode | undefined {
 	let value: unknown;
 	try { value = JSON.parse(line); } catch {
-		return beforeScriptEntry && /^(?:File .+ cannot be loaded because )?running scripts is disabled on this system(?:\.|$)/.test(line) ? powershellScriptsDisabled : undefined;
+		// PowerShell localizes the refusal sentence but not its help topic name, so that token also identifies it.
+		return beforeScriptEntry && (/^(?:File .+ cannot be loaded because )?running scripts is disabled on this system(?:\.|$)/.test(line) || line.includes("about_Execution_Policies")) ? powershellScriptsDisabled : undefined;
 	}
 	if (!plainRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) return undefined;
 	const keys = Object.keys(value).sort().join(",");

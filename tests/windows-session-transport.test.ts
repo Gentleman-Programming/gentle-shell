@@ -845,6 +845,38 @@ test("Windows host ignores generic PowerShell access errors and disabled-script 
 	assert.equal(host.bootstrapDiagnostic, null);
 });
 
+const spanishPolicyRefusal = "No se puede cargar el archivo C:\\fixture\\transport.ps1 porque la ejecución de scripts está deshabilitada en este sistema. Para obtener más información, consulta el tema about_Execution_Policies en https:/go.microsoft.com/fwlink/?LinkID=135170.";
+
+test("Windows host classifies a localized scripts-disabled refusal through the help-topic token before script entry", async () => {
+	const child = new FakeTransportChild();
+	const codes: string[] = [];
+	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: (code) => { codes.push(code); return undefined; } });
+	const starting = host.start();
+	child.stderr.emit("data", Buffer.from(`${spanishPolicyRefusal}\r\n`));
+	assert.deepEqual(codes, ["diagnostic-powershell-scripts-disabled"]);
+	assert.equal(host.bootstrapDiagnostic, "diagnostic-powershell-scripts-disabled");
+	child.emit("exit", 1, null);
+	child.emit("close", 1, null);
+	await assert.rejects(starting, { message: "Windows transport host exited" });
+});
+
+test("Windows host ignores the localized refusal after script entry and access errors without the help-topic token", async () => {
+	const child = new FakeTransportChild();
+	const codes: string[] = [];
+	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: (code) => { codes.push(code); return undefined; } });
+	const starting = host.start();
+	child.stderr.emit("data", Buffer.from("    + FullyQualifiedErrorId : UnauthorizedAccess\r\n"));
+	assert.deepEqual(codes, []);
+	child.stdout.emit("data", Buffer.from('{"event":"startup-marker","marker":"script-entered"}\n'));
+	child.stderr.emit("data", Buffer.from(`${spanishPolicyRefusal}\r\n`));
+	child.stdout.emit("data", Buffer.from('{"requestId":"start-1","ok":true,"result":{"state":"partial"}}\n'));
+	await starting;
+	child.emit("exit", 1, null);
+	child.emit("close", 1, null);
+	assert.deepEqual(codes, []);
+	assert.equal(host.bootstrapDiagnostic, null);
+});
+
 const startBootstrapHost = async (child: FakeTransportChild = new FakeTransportChild()) => {
 	const codes: string[] = [];
 	const host = new WindowsSessionTransportHost({ spawnProcess: () => child as never, onBootstrapDiagnostic: (code) => { codes.push(code); return undefined; } });

@@ -681,3 +681,40 @@ test("review: a return to a model that only was skipped says no quota failure of
 	await failedOne.fallback.onUserMessage({ prompt: "next" });
 	assert.equal(failedOne.changes.at(-1)!.unrecorded, undefined, "a model with a recorded failure is not marked");
 });
+
+const namedFailure = (provider: string, model: string, errorMessage: string) => [{ role: "assistant", provider, model, content: [], stopReason: "error", errorMessage }];
+
+test("review V1: a manual pick made during the run, before it settles, is never overwritten by the settle", async () => {
+	const t = gated();
+	t.auto.add("orc/second");
+	t.auto.add("orc/third");
+	t.fallback.onRunStart(); // the run on orc/primary starts
+	t.setCurrent("orc/third");
+	t.fallback.onModelSelected("orc/third"); // the user picks another model while it runs
+	assert.equal(await t.fallback.onSettled(namedFailure("orc", "primary", "insufficient_quota")), false);
+	assert.deepEqual(t.calls, [], "no switch");
+	assert.deepEqual(t.resumes, [], "no resume");
+	assert.equal(t.current(), "orc/third", "the user's pick stands");
+	assert.equal(t.cooldown.available("orc/primary", 1000), false, "the failed model is still cooled");
+});
+
+test("review V1: without onRunStart the settle keeps its own snapshot and still falls back", async () => {
+	const t = gated();
+	t.auto.add("orc/second");
+	assert.equal(await t.fallback.onSettled(failed("insufficient_quota")), true);
+	assert.equal(t.current(), "orc/second");
+});
+
+test("review V2: a settle overtaken by a newer user turn leaves the attempt history alone", async () => {
+	const t = gated({ chain: [{ model: "orc/second" }] }); // the sole fallback
+	t.auto.add("orc/second");
+	t.fallback.onRunStart();
+	const message = t.fallback.onUserMessage({ prompt: "next", running: true }); // a newer user turn is admitted during the run
+	assert.equal(await t.fallback.onSettled(failed("insufficient_quota")), false);
+	await message;
+	assert.deepEqual(t.calls, [], "no switch under the newer turn");
+	// The newer run on the primary fails in turn: the sole fallback must still be untried.
+	t.fallback.onRunStart();
+	assert.equal(await t.fallback.onSettled(failed("overloaded")), true);
+	assert.equal(t.current(), "orc/second");
+});

@@ -67,6 +67,10 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 	// `userTurn` as it was when the run that is about to settle started, so a user turn
 	// admitted between its failure and its settle is seen as newer than that run.
 	let runTurn: number | undefined;
+	// `epoch` as it was when the run that is about to settle started: a selection made
+	// during the run, before it settles, is newer than the run. Undefined until `onRunStart`
+	// is called; the settle then falls back to the epoch it sees itself.
+	let runEpoch: number | undefined;
 	// The model the fallback itself is selecting: Pi's model_select for it is not a manual change.
 	let selecting: string | undefined;
 	// The text of the resume the fallback sent, until the run it starts is seen.
@@ -139,6 +143,9 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 		if (current) deps.cooldown.mark(current, category, now, last?.errorMessage);
 		// The user chose a model since the run failed: theirs stands.
 		if (epoch !== bound) return false;
+		// Overtaken by a newer user turn: only the cooldown above is recorded; the attempt
+		// history (`tried`, the episode) is the newer run's.
+		if (userTurn !== turn) return false;
 		// A model chosen by hand since the last fallback starts over.
 		if (away && away.model !== current) endEpisode();
 		if (tried.size === 0) episodeThinking = deps.thinking();
@@ -179,12 +186,14 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 			runTurn = undefined;
 			const named = lastAssistant(messages);
 			const failedModel = typeof named?.provider === "string" && typeof named.model === "string" ? `${named.provider}/${named.model}` : deps.current();
-			const bound = epoch;
+			const bound = runEpoch ?? epoch;
+			runEpoch = undefined;
 			return serial(() => settle(turn, bound, failedModel, messages, settled));
 		},
 		/** A run starts (`agent_start`): the user turns admitted after this one are newer than the run if it fails. */
 		onRunStart(): void {
 			runTurn ??= userTurn;
+			runEpoch ??= epoch;
 		},
 		/**
 		 * Pi selected a model (`model_select`). A selection the fallback did not make

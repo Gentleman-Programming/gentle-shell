@@ -178,14 +178,15 @@ export function syncUsageCooldown(usage: UsageLike, cooldown: ModelCooldown, now
 	const covering = usage.limits.flatMap((limit, index) => (limit.scope === "provider" && spent[index] !== undefined ? [spent[index]!] : []));
 	const all = spent.length > 0 && spent.every((until) => until !== undefined);
 	const providerUntil = covering.length ? Math.min(...covering) : all ? Math.min(...(spent as number[])) : undefined;
+	// A provider-wide wait is released only by a reading that shows room (below): a stale full window shows none.
 	if (providerUntil !== undefined) cooldown.markProvider(usage.provider, providerUntil);
-	else cooldown.clearProvider(usage.provider);
 	// A reading the provider published on request, with no limit reached, shows the
 	// quota is back (e.g. an early reset the user bought): per-model quota waits end.
 	// A reading that arrived with a response (headers) never does: it comes with the
 	// very response of a rejected model and would bring that model straight back.
 	// A stale full window (its reset passed) shows no room either: it neither adds nor clears a wait.
 	const hasRoom = usage.limits.length > 0 && usage.limits.every((limit) => !limit.limitReached && limit.windows.every((window) => window.usedPercent < 100));
+	if (hasRoom && providerUntil === undefined) cooldown.clearProvider(usage.provider);
 	if (source.fetched && hasRoom) cooldown.clearProviderQuota(usage.provider, now);
 	usage.limits.forEach((limit, index) => {
 		const until = spent[index];

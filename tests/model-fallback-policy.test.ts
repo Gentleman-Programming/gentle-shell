@@ -286,3 +286,17 @@ test("review: a clock reset with an invalid seconds field is unparseable", async
 	assert.equal(parseQuotaReset("limit; resets 10:00: You've reached", now), new Date(2026, 11, 3, 10).getTime(), "a colon before prose is not a seconds field");
 	assert.equal(parseQuotaReset("Claude quota exceeded — resets 10:00:00 p.m.: You've reached your Fable limit.", now), new Date(2026, 11, 3, 22).getTime());
 });
+
+test("review V3: a fetched stale full provider window neither releases nor adds a live provider wait", () => {
+	const window = (usedPercent: number, resetAt: number | null) => ({ label: "7d", usedPercent, windowSeconds: 604_800, resetAt });
+	const cooldown = new ModelCooldown();
+	cooldown.markProvider("openai", 90_000);
+	syncUsageCooldown({ provider: "openai", limits: [{ name: "codex", scope: "provider", limitReached: false, windows: [window(100, 500)] }] }, cooldown, 2_000, { fetched: true });
+	assert.equal(cooldown.providerWaiting("openai", 2_000), true, "a stale reading shows no room: the live wait stands");
+	syncUsageCooldown({ provider: "openai", limits: [{ name: "codex", scope: "provider", limitReached: false, windows: [window(100, 500)] }] }, cooldown, 2_000);
+	assert.equal(cooldown.providerWaiting("openai", 2_000), true, "nor does a header reading release it");
+	syncUsageCooldown({ provider: "openai", limits: [{ name: "codex", scope: "provider", limitReached: false, windows: [window(10, 99_000)] }] }, cooldown, 2_000, { fetched: true });
+	assert.equal(cooldown.providerWaiting("openai", 2_000), false, "a fresh reading with room still releases it");
+	syncUsageCooldown({ provider: "openai", limits: [{ name: "codex", scope: "provider", limitReached: false, windows: [window(100, 50_000)] }] }, cooldown, 2_000, { fetched: true });
+	assert.equal(cooldown.providerWaiting("openai", 2_000), true, "a fresh spent window still sets the wait");
+});

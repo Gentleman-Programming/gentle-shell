@@ -185,8 +185,15 @@ export function syncUsageCooldown(usage: UsageLike, cooldown: ModelCooldown, now
 	// A reading that arrived with a response (headers) never does: it comes with the
 	// very response of a rejected model and would bring that model straight back.
 	// A stale full window (its reset passed) shows no room either: it neither adds nor clears a wait.
-	const hasRoom = usage.limits.length > 0 && usage.limits.every((limit) => !limit.limitReached && limit.windows.every((window) => window.usedPercent < 100));
-	if (hasRoom && providerUntil === undefined) cooldown.clearProvider(usage.provider);
+	const roomy = (limit: UsageLike["limits"][number]) => !limit.limitReached && limit.windows.every((window) => window.usedPercent < 100);
+	const hasRoom = usage.limits.length > 0 && usage.limits.every(roomy);
+	// The provider-wide wait comes back with room on the limits that cover the provider: a
+	// fresh provider-scope limit with room releases it even while one model's own limit is
+	// still spent (that model keeps its own wait below). Without such a limit, only a reading
+	// where every limit has room does.
+	const providerScoped = usage.limits.filter((limit) => limit.scope === "provider");
+	const providerRoom = providerScoped.length > 0 ? providerScoped.every(roomy) : hasRoom;
+	if (providerRoom && providerUntil === undefined) cooldown.clearProvider(usage.provider);
 	if (source.fetched && hasRoom) cooldown.clearProviderQuota(usage.provider, now);
 	usage.limits.forEach((limit, index) => {
 		const until = spent[index];

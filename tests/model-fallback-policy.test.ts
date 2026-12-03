@@ -93,6 +93,17 @@ test("a spent provider-wide limit (Codex's main one) skips every model; an extra
 	assert.equal(extras.available("openai-codex/gpt-5.5", 2_000), true);
 });
 
+test("a fresh reading whose provider-wide limit has room releases the provider wait even while one model's own limit is spent", () => {
+	const cooldown = new ModelCooldown();
+	const window = (usedPercent: number, resetAt: number | null) => ({ usedPercent, resetAt });
+	syncUsageCooldown({ provider: "openai-codex", limits: [{ name: "codex", scope: "provider", limitReached: true, windows: [window(100, 80_000)] }, { name: "codex_spark", limitReached: false, windows: [window(10, 80_000)] }] }, cooldown, 1_000, { fetched: true });
+	assert.equal(cooldown.available("openai-codex/gpt-5.5", 2_000), false, "the main limit is spent: every model waits");
+	syncUsageCooldown({ provider: "openai-codex", limits: [{ name: "codex", scope: "provider", limitReached: false, windows: [window(10, 80_000)] }, { name: "codex_spark", limitReached: true, windows: [window(100, 90_000)] }] }, cooldown, 3_000, { fetched: true });
+	assert.equal(cooldown.providerWaiting("openai-codex", 3_000), false, "the provider-wide quota is back");
+	assert.equal(cooldown.available("openai-codex/gpt-5.5", 3_000), true, "ordinary models are usable again");
+	assert.equal(cooldown.available("openai-codex/codex-spark", 3_000), false, "only the model whose own limit is spent waits");
+});
+
 test("a NaN quota reading never releases a model cooled by a real NaN error", () => {
 	const cooldown = new ModelCooldown();
 	cooldown.mark("nan/hy4", C.QUOTA, 1_000);

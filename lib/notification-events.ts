@@ -60,7 +60,8 @@ interface MainRun {
 	runId: string;
 	outcome?: Extract<NotificationEvent, `agent.${string}`>;
 	boundary: boolean;
-	blocked: boolean;
+	/** Open herdr:blocked intervals; several producers (own dialogs, relayed child dialogs) can overlap. */
+	blocked: number;
 }
 /** Pure adapter, NOT a Pi hook registrar. Native events have no runId: owner captures
  * the begin token synchronously and uses it for every boundary; stale callbacks must
@@ -75,7 +76,7 @@ export class MainNotificationRun {
 	constructor(now: () => number) { this.now = now; }
 
 	begin(sessionId: string): NotificationSourceEvent {
-		this.run = { sessionId, runId: `${this.producerId}:${randomUUID()}`, boundary: false, blocked: false };
+		this.run = { sessionId, runId: `${this.producerId}:${randomUUID()}`, boundary: false, blocked: 0 };
 		return this.emit(this.run, "agent.started");
 	}
 	reset(): void { this.run = undefined; }
@@ -99,9 +100,12 @@ export class MainNotificationRun {
 	/** Only feed the verified herdr aggregate channel, never ui_prompt_start. */
 	blocked(sessionId: string, runId: string, payload: unknown): NotificationSourceEvent | undefined {
 		const run = this.current(sessionId, runId);
-		if (!run || !record(payload) || typeof payload.active !== "boolean" || payload.active === run.blocked) return undefined;
-		run.blocked = payload.active;
-		return payload.active ? this.emit(run, "agent.attention") : undefined;
+		if (!run || !record(payload) || typeof payload.active !== "boolean") return undefined;
+		if (!payload.active) {
+			run.blocked = Math.max(0, run.blocked - 1);
+			return undefined;
+		}
+		return run.blocked++ === 0 ? this.emit(run, "agent.attention") : undefined;
 	}
 	private current(sessionId: string, runId: string): MainRun | undefined {
 		return this.run?.sessionId === sessionId && this.run.runId === runId ? this.run : undefined;

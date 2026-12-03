@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension, SCRATCH_COMMAND_USAGE } from "../extensions/session-scratch.ts";
 import * as scratchLib from "../lib/session-scratch.ts";
+import { isTempTarget } from "../lib/path-consent-fence.ts";
 import { gitArtifactTargets, LEDGER_ARTIFACTS_CAP, LEDGER_VERSION, type ScratchLedger } from "../lib/session-scratch.ts";
 
 // Session scratch and artifact ledger (odd/tasks/session-scratch-ledger.md):
@@ -161,6 +162,72 @@ test("S2: a primary session points TMPDIR at a private session scratch under the
 	assert.ok(statSync(scratch).isDirectory());
 	if (process.platform !== "win32") assert.equal(statSync(scratch).mode & 0o777, 0o700);
 	assert.equal(s.env.TMP, undefined, "TMP/TEMP are only set on win32");
+});
+
+test("Darwin shell scripts create bare mktemp directories inside the active session scratch", { skip: process.platform !== "darwin" }, async t => {
+	const fx = fixture(t);
+	const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", TMPDIR: fx.base, GENTLE_PI_CONFIG_HOME: fx.configHome };
+	const s = session(fx, { env });
+	await s.start();
+	const scratch = env.TMPDIR!;
+	// A regression must not create a test directory in Darwin's shared per-user temp root.
+	const profile = `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath ${JSON.stringify(fx.root)}))`;
+	const run = (script: string, vars = env) => execFileSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script], { env: vars, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	const dir = realpathSync(run(`d=$(mktemp -d) && printf x > "$d/a.txt" && printf '%s' "$d"`));
+	assert.equal(dirname(dir), realpathSync(scratch));
+	assert.equal(isTempTarget(join(dir, "a.txt"), env), true);
+	assert.equal(dirname(realpathSync(run("mktemp -d", { ...env, TMPDIR: join(scratch, "already-cleaned") }))), realpathSync(scratch));
+	const readOnly = join(fx.root, "read-only");
+	mkdirSync(readOnly, { mode: 0o555 });
+	assert.equal(dirname(realpathSync(run("mktemp -d", { ...env, TMPDIR: readOnly }))), realpathSync(scratch));
+	const child = join(scratch, "child");
+	mkdirSync(child);
+	const childEnv = { ...env, TMPDIR: child, GENTLE_PI_AGENTS_CHILD: "1" };
+	const delegated = session(fx, { env: childEnv });
+	await delegated.start();
+	assert.equal(dirname(realpathSync(run("mktemp -d", childEnv))), realpathSync(child));
+	assert.equal(dirname(realpathSync(run("mktemp -d", { ...childEnv, TMPDIR: join(child, "gone") }))), realpathSync(child));
+	for (const script of ["unset TMPDIR; mktemp -d", "TMPDIR=relative mktemp -d"]) {
+		assert.equal(dirname(realpathSync(run(script))), realpathSync(scratch), script);
+		assert.equal(dirname(realpathSync(run(script, childEnv))), realpathSync(child), script);
+	}
+	assert.equal(dirname(realpathSync(run('mktemp -d "$base/explicit.XXXXXX"', { ...env, base: fx.base }))), fx.base);
+	await s.shutdown();
+	assert.equal(env.PATH, "/usr/bin:/bin");
+});
+
+test("Darwin reload and quit restore only the PATH entry the session inserted", { skip: process.platform !== "darwin" }, async t => {
+	const fx = fixture(t);
+	const env = { TMPDIR: fx.base, PATH: "/usr/bin/:/bin" };
+	const first = session(fx, { env });
+	await first.start();
+	const activePath = env.PATH;
+	assert.notEqual(activePath, "/usr/bin/:/bin");
+	await first.shutdown("reload");
+	const next = session(fx, { env, factory: await loadInstance("mktemp-reload") });
+	await next.start("reload");
+	assert.equal(env.PATH, activePath);
+	await next.shutdown();
+	assert.equal(env.PATH, "/usr/bin/:/bin");
+	env.PATH = activePath; // Already provided by the caller, not owned by this session.
+	const inherited = session(fx, { env });
+	await inherited.start();
+	await inherited.shutdown();
+	assert.equal(env.PATH, activePath);
+});
+
+test("Darwin activates a late inherited mktemp entry and restores the original PATH", { skip: process.platform !== "darwin" }, async t => {
+	const fx = fixture(t);
+	const shim = realpathSync(new URL("../bin/darwin-session", import.meta.url));
+	const original = `/usr/bin/:${shim}:/bin`;
+	const env = { TMPDIR: fx.base, PATH: original };
+	const s = session(fx, { env });
+	await s.start();
+	const profile = `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath ${JSON.stringify(fx.root)}))`;
+	const dir = execFileSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", "mktemp -d"], { env, encoding: "utf8" }).trim();
+	assert.equal(dirname(realpathSync(dir)), realpathSync(env.TMPDIR));
+	await s.shutdown();
+	assert.equal(env.PATH, original);
 });
 
 test("S2: on win32 TMP and TEMP follow the session scratch", async (t) => {
@@ -798,7 +865,7 @@ test("advisories S3: a ledger counts as live only when its pid has the start tok
 	await s.shutdown();
 });
 
-test("advisories S3: the process start token is read from the OS, stable for a process, and skipped on Windows", () => {
+test("advisories S3: the process start token is read from the OS, stable for a process, and skipped on Windows", async () => {
 	const read = (scratchLib as { processStartToken?: (pid: number, platform?: NodeJS.Platform) => string | undefined }).processStartToken;
 	assert.equal(typeof read, "function", "lib/session-scratch.ts exports processStartToken");
 	assert.equal(read!(process.pid, "win32"), undefined, "Windows checks pid liveness only");
@@ -807,7 +874,12 @@ test("advisories S3: the process start token is read from the OS, stable for a p
 		const own = read!(process.pid);
 		assert.ok(typeof own === "string" && own.length > 0, `own start token ${own}`);
 		assert.equal(read!(process.pid), own, "the token of one process never changes");
-		assert.notEqual(read!(process.ppid), own, "another process has another token");
+		// BSD ps reports start times in whole seconds. Start the comparison process in a later second.
+		await new Promise(resolve => setTimeout(resolve, 1_100));
+		const module = new URL("../lib/session-scratch.ts", import.meta.url);
+		const child = execFileSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e",
+			`import { processStartToken } from ${JSON.stringify(module.href)}; process.stdout.write(processStartToken(process.pid));`], { encoding: "utf8" });
+		assert.notEqual(child, own, "a process started later has another token");
 	}
 });
 

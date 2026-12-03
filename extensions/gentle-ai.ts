@@ -13346,14 +13346,14 @@ function createGentleAiExtensionForTesting(
 	// gate STATUS and consume only the generation captured before that await.
 	pi.on("agent_end", async (_event, ctx) => {
 		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1") return;
-		if (nativeReviewCli?.reviewMode === undefined || nativeReviewCli.targetStatus === undefined) return;
-		if (ctx.hasUI !== true || !reminderSessionActive) return;
+		// gentle-pi#3632: pair off the subagent depth before the review-only early
+		// returns, or a skipped decrement leaves the parent evaluated as a subagent.
 		const sessionKey = pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey);
 		const subagentDepth = processAgentEndSubagentDepth.get(sessionKey) ?? 0;
-		if (subagentDepth > 0) {
-			processAgentEndSubagentDepth.set(sessionKey, subagentDepth - 1);
-			return;
-		}
+		if (subagentDepth > 0) processAgentEndSubagentDepth.set(sessionKey, subagentDepth - 1);
+		if (nativeReviewCli?.reviewMode === undefined || nativeReviewCli.targetStatus === undefined) return;
+		if (ctx.hasUI !== true || !reminderSessionActive) return;
+		if (subagentDepth > 0) return;
 		const root = resolveSessionWorktree(ctx.cwd, ctx.cwd)?.root;
 		if (!root) return;
 		let mutation: string | undefined;

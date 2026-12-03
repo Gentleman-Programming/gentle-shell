@@ -462,6 +462,38 @@ test("YOLO allows non-sensitive outside reads and listings but not outside mutat
 	assert.equal(f.classifications(), 0);
 });
 
+// #3632: an in-process subagent's agent_end must pair off its depth even when
+// the review reminder returns early (no native review CLI), or the parent is
+// evaluated as a subagent and loses its selected YOLO.
+test("YOLO is honored after an in-process subagent ends while the review reminder returns early", async t => {
+	const f = fixture(t, { mode: "yolo" });
+	const options = { appendSystemPrompt: "base" };
+	await f.emit("before_agent_start", { type: "before_agent_start", prompt: "task", systemPrompt: "", systemPromptOptions: options, agent: { name: "worker" } });
+	await f.emit("agent_end", { type: "agent_end", messages: [] });
+	assert.equal(await f.call("read", { path: outside }), undefined);
+	assert.deepEqual(f.prompts, []);
+	assert.equal(f.classifications(), 0);
+});
+
+test("a child-process agent_end never decrements the parent's subagent depth", async t => {
+	const f = fixture(t, { mode: "yolo" });
+	await f.emit("before_agent_start", { type: "before_agent_start", prompt: "task", systemPrompt: "", systemPromptOptions: { appendSystemPrompt: "base" }, agent: { name: "worker" } });
+	const childHandlers: ((event: any, ctx: ExtensionContext) => unknown)[] = [];
+	createGentleAiExtension({
+		processEnv: { GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_CONFIG_HOME: f.config, TMPDIR: f.temp },
+		nativeReviewCli: null,
+		resolveTelemetryTriggerBinary: () => { throw new Error("No native telemetry in fixture"); },
+	})({
+		on(name: string, handler: (event: any, ctx: ExtensionContext) => unknown) { if (name === "agent_end") childHandlers.push(handler); },
+		events: { on() {}, emit() {} },
+		registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, registerFlag() {},
+		getFlag: () => false, getActiveTools: () => [], getAllTools: () => [], appendEntry() {},
+	} as unknown as ExtensionAPI);
+	for (const handler of childHandlers) await handler({ type: "agent_end", messages: [] }, f.ctx);
+	assert.deepEqual(await f.call("read", { path: outside }), declined);
+	assert.deepEqual(f.prompts, [prompt("read", outside)], "parent is still inside the subagent run, so Normal prompts");
+});
+
 test("Super Yolo waives outside permission asks, but not sensitive-path denials", async t => {
 	const f = fixture(t, { mode: "super-yolo" });
 	assert.equal(await f.call("write", { path: outside, content: "fixture" }), undefined);

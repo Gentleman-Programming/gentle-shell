@@ -34,7 +34,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, isGrantedPathTarget, isIndexedSkillTarget, isParentScratchReadTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, recordPathGrant, setPathConsentSkills } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isIndexedSkillTarget, isParentScratchReadTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -12422,6 +12422,25 @@ function createGentleAiExtensionForTesting(
 		return { messages: [...messages, { role: "custom", customType: REPLY_LANGUAGE_ANCHOR_TYPE, content: anchor.text, display: false, details: saved.details, timestamp: saved.details.at }] };
 	});
 
+	// Overflow recovery can continue without another before_agent_start. Consume all
+	// transitions together on the work request, never on the summarizer or in history.
+	let compactedSinceRequest = false;
+	let controlledForRequest: boolean | undefined;
+	let previouslyControlled: boolean | undefined;
+	let lastWorkModel: ExtensionContext["model"];
+	pi.on("session_compact", () => { compactedSinceRequest = true; });
+	pi.on("context_with_system", (event, ctx) => {
+		const model = ctx.model;
+		const changedModel = lastWorkModel && model && (model.provider !== lastWorkModel.provider || model.id !== lastWorkModel.id);
+		const remind = controlledForRequest && (compactedSinceRequest || changedModel || previouslyControlled === false);
+		lastWorkModel = model;
+		compactedSinceRequest = false;
+		if (controlledForRequest !== undefined) previouslyControlled = controlledForRequest;
+		if (!remind) return;
+		return { messages: [...event.messages, { role: "custom", customType: "gentle-pi.controlled-engineering-reminder", display: false, timestamp: Date.now(),
+			content: "Continue the current task under Controlled Engineering. If the next change has no supporting evidence, do not make that change." }] };
+	});
+
 	pi.on("input", (event, ctx) => {
 		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1" && isHumanInput(event.source, event.text)) {
 			const key = pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey);
@@ -13057,6 +13076,13 @@ function createGentleAiExtensionForTesting(
 				// reporting failure never aborts the remaining startup work.
 			}
 		}
+		lastWorkModel = ctx.model;
+		compactedSinceRequest = false;
+		controlledForRequest = previouslyControlled = undefined;
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
+			const workflow = resolveSessionWorkflow(ctx, permissionEnvironment);
+			previouslyControlled = workflow.orchestratorMode === "organic" && workflow.controlledEngineering === true;
+		}
 		readSessionProfileAuthority(ctx.sessionManager);
 		if (ctx.hasUI) notifySessionProfileProblem(ctx);
 		auto.reset();
@@ -13173,9 +13199,7 @@ function createGentleAiExtensionForTesting(
 	};
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		const skills = event.systemPromptOptions?.skills;
-		setPathConsentSkills(ctx, "pi", Array.isArray(skills) ? skills
-			.filter(skill => skill?.disableModelInvocation !== true && typeof skill?.filePath === "string").map(skill => skill.filePath) : []);
+		indexPiSkillPaths(ctx, event.systemPromptOptions);
 		const isNamedAgent = isNamedAgentStartEvent(event);
 		const isChildSession = permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1";
 		const isPrimarySession = !isNamedAgent && !isChildSession;
@@ -13305,7 +13329,9 @@ function createGentleAiExtensionForTesting(
 		const primaryRole: ControlledEngineeringRole | undefined =
 			sessionWorkflow?.orchestratorMode === "organic" && sessionWorkflow.controlledEngineering === true ? "writer" : undefined;
 		const childRole = CONTROLLED_ENGINEERING_ROLES.find((role) => role === childMark);
-		updateControlledEngineeringPrompt(event.systemPromptOptions, isPrimarySession ? primaryRole : isChildSession ? childRole : undefined);
+		const controlledRole = isPrimarySession ? primaryRole : isChildSession ? childRole : undefined;
+		controlledForRequest = isPrimarySession || isChildSession ? controlledRole !== undefined : undefined;
+		updateControlledEngineeringPrompt(event.systemPromptOptions, controlledRole);
 		const promptMode = isPrimarySession ? await yolo.mode(ctx) : "normal";
 		updateYoloPrompt(event.systemPromptOptions, promptMode === "yolo", promptMode === "super-yolo");
 		updateAutoPrompt(event.systemPromptOptions, promptMode === "auto");

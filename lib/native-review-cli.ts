@@ -1205,6 +1205,14 @@ function windowsExecFile(request: ExecFileRequest, killProcessTree: ProcessTreeK
 		// which would keep execFile from calling back, so cut the pipes too.
 		const killTree = () => {
 			if (child.pid === undefined) { child.kill(); return; }
+			// Once exit is observed, the OS may reuse the PID. Cut the pipes
+			// so execFile can call back without targeting another process.
+			if (child.exitCode !== null || child.signalCode !== null) {
+				pipesCut = true;
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				return;
+			}
 			killProcessTree(child.pid);
 			fallback = setTimeout(() => {
 				if (child.exitCode === null && child.signalCode === null) child.kill();

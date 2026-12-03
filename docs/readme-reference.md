@@ -1312,6 +1312,8 @@ Every profile can also turn on **Controlled Engineering**, off by default. It ad
 
 On the models screen, `c` toggles the shown profile's option and `s` saves it together with that profile's routing and orchestrator mode; **Use in this session** saves a changed option first, like the mode. While it is on, the Orchestrator row shows `· controlled` after the mode chip.
 
+When the section applies, the model gets one short reminder on the first work request after compaction (manual or automatic), a change of model, or a switch from an ineligible profile to an eligible one. It tells the model to continue the task and skip the next change if it lacks evidence. Overlapping transitions produce one reminder; startup, ordinary turns, and the summary request get none. The reminder does not start a turn or ask for an audit of earlier work.
+
 The section reaches only sessions that write or verify code:
 
 - the primary session gets the writer section, when its profile has the option on and its orchestrator mode is `organic` (a full delegation orchestrator does not write); the mode that counts is the session's effective mode, so `GENTLE_PI_ORCHESTRATOR_MODE` decides it when set;

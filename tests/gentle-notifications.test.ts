@@ -258,7 +258,11 @@ test("attention is active main edge only, generic/own UI prompts and idle ignore
 		await h.emit("agent_start"); h.played.length = 0; await h.emit("ui_prompt_start", { kind: "confirm" }); assert.equal(h.played.length, 0);
 		h.pi.events.emit(NOTIFICATION_ATTENTION_EVENT, { active: true }); await drain();
 		h.pi.events.emit(NOTIFICATION_ATTENTION_EVENT, { active: true }); await drain(); assert.equal(h.played.length, 1);
+		// Two overlapping intervals: closing one keeps the pane blocked, so a re-raise stays silent.
 		h.pi.events.emit(NOTIFICATION_ATTENTION_EVENT, { active: false }); h.pi.events.emit(NOTIFICATION_ATTENTION_EVENT, { active: true }); await drain();
+		assert.equal(h.played.length, 1);
+		h.pi.events.emit(NOTIFICATION_ATTENTION_EVENT, { active: false }); h.pi.events.emit(NOTIFICATION_ATTENTION_EVENT, { active: false });
+		h.pi.events.emit(NOTIFICATION_ATTENTION_EVENT, { active: true }); await drain();
 		assert.equal(h.played.length, 2); await h.emit("agent_settled"); h.pi.events.emit(NOTIFICATION_ATTENTION_EVENT, { active: true }); await drain(); assert.equal(h.played.length, 2);
 	} finally { h.retire(); }
 });

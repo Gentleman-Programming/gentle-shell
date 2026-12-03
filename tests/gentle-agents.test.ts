@@ -4901,7 +4901,7 @@ test("the Stale agent result card previews its truthful warning when collapsed",
 });
 
 test("a task-mode child's dialog reaches the host UI and the answer goes back to the child", async () => {
-	const { pi, tools, fire } = fakePi();
+	const { pi, tools, fire, events } = fakePi();
 	const harness = deps();
 	gentleAgents(pi, {}, harness.deps);
 	const { ctx, dialogs, widget } = fakeContext();
@@ -4913,6 +4913,9 @@ test("a task-mode child's dialog reaches the host UI and the answer goes back to
 	await tick();
 	assert.deepEqual(dialogs, ["select:❀ Which file?:a.ts|b.ts"]);
 	assert.deepEqual(harness.children[0].written.at(-1), { type: "extension_ui_response", id: "u1", value: "a.ts" });
+	// The child's own herdr:blocked edge stays in its process: the host reports the wait.
+	assert.deepEqual(events.filter((event) => event.name === "herdr:blocked").map((event) => event.data),
+		[{ active: true, label: "Subagent awaiting input" }, { active: false }]);
 	assert.match(widget()![1], /◐  explore  Ask me/);
 	harness.children[0].emit({ type: "agent_end", messages: [] });
 	harness.children[0].emit({ type: "agent_settled" });
@@ -4921,6 +4924,13 @@ test("a task-mode child's dialog reaches the host UI and the answer goes back to
 	assert.deepEqual(await answerThroughUi(ctx.ui, { id: "u3", method: "input", title: "Name" }, {}), { cancelled: true });
 	assert.deepEqual(await answerThroughUi(ctx.ui, { id: "u4", method: "editor", title: "Edit" }, {}), { value: "edited" });
 	assert.deepEqual(await answerThroughUi(undefined, { id: "u5", method: "select", title: "x" }, {}), { cancelled: true });
+	const edges: unknown[] = [];
+	const bus = { emit: (name: string, data: unknown) => { if (name === "herdr:blocked") edges.push(data); }, on: () => () => {} } as unknown as ExtensionAPI["events"];
+	const failing = { ...ctx.ui, confirm: async () => { throw new Error("dialog closed"); } } as ExtensionContext["ui"];
+	await assert.rejects(answerThroughUi(failing, { id: "u6", method: "confirm", title: "Sure?" }, {}, bus), /dialog closed/);
+	assert.deepEqual(edges, [{ active: true, label: "Subagent awaiting input" }, { active: false }]);
+	await answerThroughUi(undefined, { id: "u7", method: "confirm", title: "Sure?" }, {}, bus);
+	assert.equal(edges.length, 2);
 });
 
 test("AgentsView production composition observes each pointer event once and accepts only left clicks", async () => {

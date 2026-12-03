@@ -92,7 +92,8 @@ points at the policy instead of at this package. A signing policy can instead re
 helper: `RemoteSigned` permits an unsigned local script that carries no Internet-zone
 mark, while `AllSigned` refuses it. That refusal also cites `about_Execution_Policies`,
 so it is reported with the same code: the cause is still the execution policy, not this
-package. A refusal that does not cite the topic still surfaces only as `code=exit`.
+package. A refusal that matches neither the English message nor the topic token still
+surfaces only as `code=exit`.
 
 ### Declare a recognizable subject
 

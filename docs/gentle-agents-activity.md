@@ -80,6 +80,14 @@ The warning explains why peer tools may remain "not ready"; it does not retry
 startup, increase deadlines, or establish the cause of a native helper stall.
 Successful startup remains silent.
 
+On Windows the helper is a `powershell.exe -File` script that this host launches with
+`-ExecutionPolicy Bypass`, so a stock client whose effective policy resolves to
+`Restricted` still starts it: the override is scoped to that child process and neither
+reads nor writes user or machine policy. A Group Policy that sets `MachinePolicy` or
+`UserPolicy` outranks the child override, and the blocked launch is then reported with
+the fixed code `diagnostic-powershell-scripts-disabled` rather than an unexplained
+`code=exit`, which points at the policy instead of at this package.
+
 ### Declare a recognizable subject
 
 Before delegation or cross-session coordination, call `orchestrator_session_id`

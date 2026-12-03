@@ -58,21 +58,24 @@ export type WindowsSessionRegistryPhaseEvent = Readonly<{ phase: WindowsSessionR
 export type WindowsSessionRegistryPhaseObserver = (event: WindowsSessionRegistryPhaseEvent) => undefined;
 const bootstrapDiagnosticCategories = ["compiler", "argument", "invalid-operation", "not-supported", "security", "assembly-load", "type-load", "other"] as const;
 const bootstrapRejectionStages = ["volume-open", "ancestor-open", "routing-open", "transport-create-or-open", "transport-assert-owned", "presence-create-or-open", "presence-assert-owned", "unknown"] as const;
-/** A fixed code derived from the helper's known bootstrap stderr markers; no stderr text, path, SID, or status crosses it. */
-export type WindowsSessionBootstrapDiagnosticCode = `diagnostic-${typeof bootstrapDiagnosticCategories[number]}` | `rejection-${typeof bootstrapRejectionStages[number]}`;
+const powershellScriptsDisabled = "diagnostic-powershell-scripts-disabled";
+/** A fixed code derived from known startup stderr; no stderr text, path, SID, or status crosses it. */
+export type WindowsSessionBootstrapDiagnosticCode = typeof powershellScriptsDisabled | `diagnostic-${typeof bootstrapDiagnosticCategories[number]}` | `rejection-${typeof bootstrapRejectionStages[number]}`;
 export type WindowsSessionBootstrapDiagnosticObserver = (code: WindowsSessionBootstrapDiagnosticCode) => undefined;
-const bootstrapDiagnosticCodes: ReadonlySet<string> = new Set([...bootstrapDiagnosticCategories.map((category) => `diagnostic-${category}`), ...bootstrapRejectionStages.map((stage) => `rejection-${stage}`)]);
+const bootstrapDiagnosticCodes: ReadonlySet<string> = new Set([powershellScriptsDisabled, ...bootstrapDiagnosticCategories.map((category) => `diagnostic-${category}`), ...bootstrapRejectionStages.map((stage) => `rejection-${stage}`)]);
 export const isWindowsSessionBootstrapDiagnosticCode = (value: unknown): value is WindowsSessionBootstrapDiagnosticCode => typeof value === "string" && bootstrapDiagnosticCodes.has(value);
-/** Classify one helper stderr line. Anything but an exact known marker is dropped. */
-function classifyBootstrapStderr(line: string): WindowsSessionBootstrapDiagnosticCode | undefined {
+/** Classify one startup stderr line, without inferring a policy or its scope. */
+function classifyBootstrapStderr(line: string, beforeScriptEntry: boolean): WindowsSessionBootstrapDiagnosticCode | undefined {
 	let value: unknown;
-	try { value = JSON.parse(line); } catch { return undefined; }
+	try { value = JSON.parse(line); } catch {
+		return beforeScriptEntry && /^(?:File .+ cannot be loaded because )?running scripts is disabled on this system(?:\.|$)/.test(line) ? powershellScriptsDisabled : undefined;
+	}
 	if (!plainRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) return undefined;
 	const keys = Object.keys(value).sort().join(",");
 	let code: string | undefined;
 	if (value.kind === "windows-session-bootstrap-diagnostic" && keys === "category,compilerCodes,kind,languageMode,reason") code = `diagnostic-${String(value.category)}`;
 	else if (value.kind === "windows-session-bootstrap-rejection" && keys === "kind,ntstatus,stage") code = `rejection-${String(value.stage)}`;
-	return isWindowsSessionBootstrapDiagnosticCode(code) ? code : undefined;
+	return code !== powershellScriptsDisabled && isWindowsSessionBootstrapDiagnosticCode(code) ? code : undefined;
 }
 export type WindowsSessionRegistryObservation = Readonly<{
 	availability: "unavailable" | "observed";
@@ -328,7 +331,12 @@ export class WindowsSessionTransportHost {
 		if (this.started) return this.started;
 		if (this.stopped) return Promise.reject(transportError("Windows transport host exited", "stopped"));
 		try {
-			this.child = this.spawnProcess(FIXED_WINDOWS_POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", this.runtimeScript], { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] }) as SpawnedHost;
+			// A stock Windows client resolves an undefined policy to Restricted, and PowerShell
+			// then refuses a -File script before it can emit a single startup marker. Bypass is
+			// scoped to this child process: it reads and writes no user or machine policy, and a
+			// Group Policy that sets MachinePolicy or UserPolicy still wins, which stays visible
+			// as the classified disabled-scripts diagnostic instead of an opaque exit.
+			this.child = this.spawnProcess(FIXED_WINDOWS_POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", this.runtimeScript], { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] }) as SpawnedHost;
 		} catch { return Promise.reject(transportError("Windows transport host unavailable", "spawn")); }
 		this.child.stdout.on("data", this.onStdoutData);
 		this.child.stdout.on("error", this.onStdoutError);
@@ -429,8 +437,8 @@ export class WindowsSessionTransportHost {
 		this.startupMarker = marker;
 		return true;
 	}
-	// stderr is always consumed. Only the first exact known bootstrap marker becomes a
-	// fixed code; unknown, malformed, or oversized lines are dropped unread.
+	// stderr stays attached through exit until child cleanup, so startup errors can
+	// arrive after the start promise rejects. Only the first known diagnostic is kept.
 	private onDiagnosticOutput(chunk: Buffer) {
 		if (!Buffer.isBuffer(chunk)) return;
 		const output = this.diagnosticOutput.length === 0 ? chunk : Buffer.concat([this.diagnosticOutput, chunk]);
@@ -441,7 +449,7 @@ export class WindowsSessionTransportHost {
 			const overflowed = this.diagnosticOverflow;
 			this.diagnosticOverflow = false;
 			if (overflowed || this.bootstrapDiagnosticCode !== null || bytes.length > MAX_CONTROL_BYTES) continue;
-			const code = classifyBootstrapStderr(bytes.toString("utf8").replace(/\r$/, ""));
+			const code = classifyBootstrapStderr(bytes.toString("utf8").replace(/\r$/, ""), this.startupMarker === null && !this.startupReplyObserved);
 			if (!code) continue;
 			this.bootstrapDiagnosticCode = code;
 			try { this.onBootstrapDiagnostic?.(code); } catch { /* an observer never disturbs the helper */ }

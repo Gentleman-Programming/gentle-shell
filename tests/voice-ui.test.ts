@@ -57,7 +57,7 @@ test("dictation view accepts Enter only while recording and Esc once in any stat
 	view.handleInput(ENTER);
 	assert.equal(c.counts.stops, 0, "no stop before recording");
 	view.setState("recording");
-	assert.match(view.render(80).join("\n"), /recording/i);
+	assert.ok(view.render(80).includes("● Recording · stops by itself after 2 minutes"));
 	assert.match(view.render(80).join("\n"), /enter/i);
 	view.handleInput(ENTER_RELEASE);
 	assert.equal(c.counts.stops, 0, "key release ignored");
@@ -70,6 +70,15 @@ test("dictation view accepts Enter only while recording and Esc once in any stat
 	view.handleInput(ESC);
 	assert.equal(c.counts.cancels, 1);
 	for (const width of [80, 24]) assert.ok(view.render(width).every((line) => visibleWidth(line) <= width));
+});
+
+test("the dictation view renders the supplied recording limit", () => {
+	const c = counters();
+	for (const [maxRecordingMs, wording] of [[60_000, "1 minute"], [600_000, "10 minutes"]] as const) {
+		const view = new VoiceDictationView({ theme, requestRender: c.requestRender, onStop: c.onStop, onCancel: c.onCancel, maxRecordingMs });
+		view.setState("recording");
+		assert.ok(view.render(80).includes(`● Recording · stops by itself after ${wording}`));
+	}
 });
 
 test("a disposed view ignores state changes and keys without repainting", () => {

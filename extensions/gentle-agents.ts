@@ -5,11 +5,13 @@ import type { ThinkingLevel } from "../lib/model-routing-authority.ts";
 import { agentsViewKey, agentsCollapseKey, agentsStopKey } from "../lib/agents-keys.ts";
 import { loadKeymaps } from "../lib/keymaps.ts";
 import { CHILD_TIER_ENV } from "../lib/openai-fast-tier.ts";
+import { CONTROLLED_ENGINEERING_ENV, workflowFromProfile, type ControlledEngineeringRole } from "../lib/orchestrator-mode-policy.ts";
 import { spawn } from "node:child_process";
 import { Type } from "typebox";
 import { recordReviewMutation } from "../lib/review-reminder-receipt.ts";
 import { SESSION_CHANGE_RELAY } from "../lib/session-changes.ts";
 import { publishForeignSessionChange } from "../lib/session-change-capture.ts";
+import { grantedReadRoots, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
 import { SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, SessionWorktreeRegistry, nativeRootSpelling, resolveSessionWorktree, type WorktreeResolver } from "../lib/session-worktree-registry.ts";
 import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
@@ -196,6 +198,13 @@ export interface SessionTransportFactory {
 	createListener(registry: SessionTransportRegistry, sessionId: string, onNotification: (notification: ReceivedNotification) => Promise<void>): SessionTransportListener;
 	createClient(registry: SessionTransportRegistry, sessionId: string): SessionTransportClient;
 }
+
+/** Which Controlled Engineering section each child agent gets (controlled-engineering S3). */
+const CONTROLLED_ENGINEERING_AGENT_ROLES: Partial<Record<string, ControlledEngineeringRole>> = {
+	"gentle-ai-worker": "writer",
+	"jd-fix-agent": "writer",
+	"gentle-ai-verify": "verify",
+};
 
 export interface AgentsDeps extends RunnerDeps {
 	home: string;
@@ -2797,9 +2806,22 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const parentRepositoryIdentity = resolveCanonicalGitRepositoryIdentitySync(parentWorktreeRoot);
 		const childEnv = { ...deps.env };
 		delete childEnv[CHILD_TIER_ENV];
+		// #3633: read roots the human approved in this session reach the child.
+		const readRoots = grantedReadRoots(ctx.sessionManager);
+		delete childEnv[PATH_CONSENT_READ_ROOTS_ENV];
+		if (readRoots.length > 0) childEnv[PATH_CONSENT_READ_ROOTS_ENV] = JSON.stringify(readRoots);
 		const childModel = profile.model ?? ctx.model;
 		if (profile.tier && childModel?.provider && childModel.id) {
 			childEnv[CHILD_TIER_ENV] = JSON.stringify({ tier: profile.tier, model: `${childModel.provider}/${childModel.id}` });
+		}
+		// controlled-engineering S3: only the writers and the verifier, and only when
+		// the launching session's profile enables the option; read live per launch.
+		const sessionProfileName = sessionProfile.kind === "explicit" ? sessionProfile.name : sessionProfile.profile?.name;
+		delete childEnv[CONTROLLED_ENGINEERING_ENV];
+		const controlledRole = CONTROLLED_ENGINEERING_AGENT_ROLES[agent.name];
+		if (controlledRole !== undefined && sessionProfileName !== undefined
+			&& workflowFromProfile(profileConfigHome, sessionProfileName).controlledEngineering === true) {
+			childEnv[CONTROLLED_ENGINEERING_ENV] = controlledRole;
 		}
 		if (foreign) for (const key of inheritedUnsafeGitEnvironmentKeys(childEnv)) delete childEnv[key];
 		const extensions = childExtensionRequest(deps.env, deps.childExtensionPaths);
@@ -2807,6 +2829,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const fastPath = fileURLToPath(new URL("./gentle-fast.ts", import.meta.url));
 			if (existsSync(fastPath)) extensions.extensionPaths = [...new Set([...(extensions.extensionPaths ?? []), fastPath])];
 		}
+		const activeMcpTools = typeof pi.getAllTools === "function"
+			? pi.getAllTools().map((tool) => tool.name).filter((name) => name.startsWith("mcp__"))
+			: undefined;
 		const request: TaskRequest = {
 			agent,
 			prompt,
@@ -2815,6 +2840,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			mode,
 			cwd: target ?? parentWorktreeRoot,
 			parentSessionId,
+			...(activeMcpTools && activeMcpTools.length > 0 ? { mcpTools: activeMcpTools } : {}),
 			...(admittedModel === undefined ? {} : { beforeSpawn: () => {
 				if (!current()) throw new Error("Writer session changed before spawn.");
 				registry.validate(originalCwd);
@@ -2832,8 +2858,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			thinking: profile.thinking,
 			...(() => {
 				// The chain of the profile this launch resolved, else the active profile's.
-				const name = sessionProfile.kind === "explicit" ? sessionProfile.name : sessionProfile.profile?.name;
-				const fallbacks = profileFallbackChain(profileConfigHome, name, agent.name);
+				const fallbacks = profileFallbackChain(profileConfigHome, sessionProfileName, agent.name);
 				return fallbacks.length ? { fallbacks } : {};
 			})(),
 			sessionDir,

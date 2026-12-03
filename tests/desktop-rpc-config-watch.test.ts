@@ -199,6 +199,159 @@ test("dispose closes every watcher and cancels a pending recompute", () => {
 	assert.equal(watcher.start([{ dir: "/a", names: ["x.json"] }]), 0, "a disposed watcher never restarts");
 });
 
+test("active reflects an open directory or ancestor watcher, and drops when the last one closes", () => {
+	const clock = fakeClock();
+	const closedHooks: Array<() => void> = [];
+	const present = new Set(["/", "/owner"]);
+	let failOpen = false;
+	const watches = fakeWatches();
+	const factory = (dir: string, onChange: (filename: string | undefined, removed?: boolean) => void, onClosed?: () => void) => {
+		if (failOpen) throw new Error("ENOSPC: watcher limit");
+		if (onClosed) closedHooks.push(onClosed);
+		return watches.factory(dir, onChange);
+	};
+	const watcher = new DesktopDirectoryWatcher(() => {}, { watch: factory, timers: clock, exists: (path) => present.has(path) });
+	assert.equal(watcher.active, false, "nothing started yet");
+	watcher.start([{ dir: "/owner", names: ["x.json"] }]);
+	assert.equal(watcher.active, true);
+	// A runtime error closes the watcher by itself and reports it; with the
+	// directory still there it is re-armed, so the watcher stays active.
+	watches.all[0]!.closed = true;
+	closedHooks[0]!();
+	assert.equal(watcher.active, true);
+	assert.equal(watches.open().length, 1);
+	// A re-arm that fails leaves it inactive instead of looping.
+	failOpen = true;
+	closedHooks[1]!();
+	assert.equal(watcher.active, false);
+	failOpen = false;
+	watcher.dispose();
+
+	// The directory vanishes and its ancestor cannot be watched: not active.
+	const second = new DesktopDirectoryWatcher(() => {}, { watch: factory, timers: clock, exists: (path) => present.has(path) });
+	second.start([{ dir: "/owner", names: ["x.json"] }]);
+	present.delete("/owner");
+	failOpen = true;
+	watches.remove("/owner");
+	assert.equal(second.active, false);
+	second.dispose();
+
+	// A successful re-arm on the ancestor keeps it active; dispose ends it.
+	failOpen = false;
+	present.add("/owner");
+	const third = new DesktopDirectoryWatcher(() => {}, { watch: factory, timers: clock, exists: (path) => present.has(path) });
+	third.start([{ dir: "/owner", names: ["x.json"] }]);
+	present.delete("/owner");
+	watches.remove("/owner");
+	assert.equal(third.active, true, "an ancestor watcher counts");
+	third.dispose();
+	assert.equal(third.active, false);
+});
+
+test("a directory watcher that closes itself on a runtime error is re-armed, on the directory or its nearest ancestor, and still triggers", () => {
+	const clock = fakeClock();
+	const hooks: Array<() => void> = [];
+	const present = new Set(["/", "/owner"]);
+	const watches = fakeWatches();
+	const factory = (dir: string, onChange: (filename: string | undefined, removed?: boolean) => void, onClosed?: () => void) => {
+		if (onClosed) hooks.push(onClosed);
+		return watches.factory(dir, onChange);
+	};
+	let changes = 0;
+	const watcher = new DesktopDirectoryWatcher(() => { changes += 1; }, { watch: factory, timers: clock, exists: (path) => present.has(path) });
+	watcher.start([{ dir: "/owner", names: ["x.json"] }]);
+	// Windows can report a deleted directory as an error: close, then the hook.
+	present.delete("/owner");
+	watches.all[0]!.closed = true;
+	hooks[0]!();
+	assert.equal(watcher.active, true, "re-armed on the nearest existing ancestor");
+	assert.deepEqual(watches.open().map((watch) => watch.dir), ["/"]);
+	// The directory comes back: the ancestor watcher upgrades to it and recomputes once.
+	present.add("/owner");
+	watches.fire("/", "owner");
+	clock.advance(DESKTOP_CHANGE_DEBOUNCE_MS);
+	assert.equal(changes, 1);
+	assert.deepEqual(watches.open().map((watch) => watch.dir), ["/owner"]);
+	// An error with the directory present re-arms it directly, and the change after it still triggers.
+	watches.all[watches.all.length - 1]!.closed = true;
+	hooks[hooks.length - 1]!();
+	assert.deepEqual(watches.open().map((watch) => watch.dir), ["/owner"]);
+	watches.fire("/owner", "x.json");
+	clock.advance(DESKTOP_CHANGE_DEBOUNCE_MS);
+	assert.equal(changes, 2, "the re-arm and the change share one debounce window");
+	// After dispose a late error opens nothing.
+	const before = watches.all.length;
+	watcher.dispose();
+	hooks[hooks.length - 1]!();
+	assert.equal(watches.all.length, before);
+});
+
+test("a watcher that keeps erroring right after it is re-armed gives up instead of looping", () => {
+	const clock = fakeClock();
+	const hooks: Array<() => void> = [];
+	const watches = fakeWatches();
+	const watcher = new DesktopDirectoryWatcher(() => {}, {
+		watch: (dir, onChange, onClosed) => {
+			if (onClosed) hooks.push(onClosed);
+			return watches.factory(dir, onChange);
+		},
+		timers: clock,
+		exists: () => true,
+	});
+	watcher.start([{ dir: "/owner", names: ["x.json"] }]);
+	for (let index = 0; index < 20 && watcher.active; index += 1) hooks[hooks.length - 1]!();
+	assert.equal(watcher.active, false, "bounded re-arms with no event in between");
+	assert.ok(watches.all.length <= 6, "not a tight loop");
+});
+
+test("the re-arm cap is per directory: an event in another directory does not reset it", () => {
+	const clock = fakeClock();
+	const hooks: Array<{ dir: string; onClosed: () => void }> = [];
+	const watches = fakeWatches();
+	const watcher = new DesktopDirectoryWatcher(() => {}, {
+		watch: (dir, onChange, onClosed) => {
+			if (onClosed) hooks.push({ dir, onClosed });
+			return watches.factory(dir, onChange);
+		},
+		timers: clock,
+		exists: () => true,
+	});
+	watcher.start([{ dir: "/a", names: ["x.json"] }, { dir: "/b", names: ["y.json"] }]);
+	const lastHook = (dir: string) => [...hooks].reverse().find((hook) => hook.dir === dir)!;
+	for (let index = 0; index < 20 && watches.open().some((watch) => watch.dir === "/a"); index += 1) {
+		watches.fire("/b", "y.json"); // a healthy neighbour delivering events
+		const a = watches.open().find((watch) => watch.dir === "/a")!;
+		a.closed = true;
+		lastHook("/a").onClosed();
+	}
+	assert.equal(watches.open().some((watch) => watch.dir === "/a"), false, "/a gave up after its own bounded errors");
+	assert.equal(watches.open().some((watch) => watch.dir === "/b"), true, "/b is untouched");
+	assert.ok(watches.all.filter((watch) => watch.dir === "/a").length <= 4, "not a loop");
+	watcher.dispose();
+});
+
+test("an event in the same directory resets its own re-arm cap", () => {
+	const clock = fakeClock();
+	const hooks: Array<() => void> = [];
+	const watches = fakeWatches();
+	const watcher = new DesktopDirectoryWatcher(() => {}, {
+		watch: (dir, onChange, onClosed) => {
+			if (onClosed) hooks.push(onClosed);
+			return watches.factory(dir, onChange);
+		},
+		timers: clock,
+		exists: () => true,
+	});
+	watcher.start([{ dir: "/a", names: ["x.json"] }]);
+	for (let index = 0; index < 10; index += 1) {
+		watches.fire("/a", "x.json");
+		watches.open()[0]!.closed = true;
+		hooks[hooks.length - 1]!();
+	}
+	assert.equal(watcher.active, true, "a watcher that keeps delivering events keeps being re-armed");
+	watcher.dispose();
+});
+
 // ---- Through the channel ----
 
 function profilesFile(active: string): Record<string, unknown> {

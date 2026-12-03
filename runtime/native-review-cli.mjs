@@ -3,7 +3,6 @@ import { execFile, spawn } from "node:child_process";
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, win32 } from "node:path";
-import { promisify } from "node:util";
 import { binaryDigest, gentleAiIsolationEnv, PackageLocalGentleAiBinaryMissingError, resolveGentleAiBinary } from "./gentle-ai-binary.mjs";
 import { GENTLE_PI_REVIEW_RELAY_CONTRACT, GENTLE_PI_REVIEW_RELAY_CONTRACT_ENV } from "./review-relay-contract.mjs";
 import { decodeAgentRiskEscalation, decodeReviewAssessmentV1,                                                   } from "./review-risk-assessment.mjs";
@@ -34,8 +33,6 @@ import {
 } from "./review-integration-v2.mjs";
 
 import { observeNativeStatus, measureStatusSync, measureStatusAsync } from "./status-timing-diagnostics.mjs";
-
-const execFileAsync = promisify(execFile);
 
 // Negotiated review/status responses can carry a complete authority inventory.
 // Keep the production default large enough for that payload while retaining a
@@ -1092,6 +1089,10 @@ export const NATIVE_CLI_CONTRACTS = Object.freeze({
 	// both abandon authorization flags. The compact-v2 Shell adapter stays
 	// on the same support row. The refreshed 1.6.0 provider bundle is separate.
 	"5.0.0": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
+	// The published darwin/arm64 v5.1.0 binary still advertises capabilities/v2.6
+	// at protocol 2.6 with compact-v2 only. Its additive optional features do
+	// not change the negotiated columns Shell consumes.
+	"5.1.0": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
 });
 
 
@@ -1205,6 +1206,14 @@ function windowsExecFile(request                 , killProcessTree              
 		// which would keep execFile from calling back, so cut the pipes too.
 		const killTree = () => {
 			if (child.pid === undefined) { child.kill(); return; }
+			// Once exit is observed, the OS may reuse the PID. Cut the pipes
+			// so execFile can call back without targeting another process.
+			if (child.exitCode !== null || child.signalCode !== null) {
+				pipesCut = true;
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+				return;
+			}
 			killProcessTree(child.pid);
 			fallback = setTimeout(() => {
 				if (child.exitCode === null && child.signalCode === null) child.kill();
@@ -1224,14 +1233,25 @@ export function createNodeExecFileAdapter(options                               
 		const killProcessTree = options.killProcessTree ?? windowsProcessTreeKiller;
 		return (request) => windowsExecFile(request, killProcessTree);
 	}
-	return async (request) => {
-		try {
-			const output = await execFileAsync(request.file, [...request.arguments], { cwd: request.cwd, encoding: "utf8", shell: false, windowsHide: true, timeout: request.timeoutMs, maxBuffer: request.maxBufferBytes, signal: request.signal, env: gentleAiProcessEnvironment(process.env, request.boundSelection) });
-			return { stdout: output.stdout, stderr: output.stderr, exitCode: 0, signal: null, timedOut: false, outputLimitExceeded: false };
-		} catch (error) {
-			return execFileResultFromError(error, false);
+	return (request) => new Promise((resolve, reject) => {
+		let timer                                           ;
+		const { timeoutMs } = request;
+		const boundedStatus = timeoutMs !== undefined && timeoutMs > 0 && request.arguments[0] === "review" && request.arguments[1] === "status";
+		const child = execFile(request.file, [...request.arguments], { cwd: request.cwd, encoding: "utf8", shell: false, windowsHide: true, timeout: boundedStatus ? undefined : timeoutMs, maxBuffer: request.maxBufferBytes, signal: request.signal, env: gentleAiProcessEnvironment(process.env, request.boundSelection) }, (error, stdout, stderr) => {
+			if (timer !== undefined) clearTimeout(timer);
+			if (error === null) { resolve({ stdout, stderr, exitCode: 0, signal: null, timedOut: false, outputLimitExceeded: false }); return; }
+			try { resolve(execFileResultFromError(Object.assign(error, { stdout, stderr }), false)); } catch (failure) { reject(failure); }
+		});
+		if (boundedStatus) {
+			timer = setTimeout(() => {
+				// Neither a SIGTERM-resistant child nor inherited pipes may hold the deadline open.
+				resolve({ stdout: "", stderr: "", exitCode: 1, signal: child.signalCode, timedOut: true, outputLimitExceeded: false });
+				if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+				child.stdout?.destroy();
+				child.stderr?.destroy();
+			}, timeoutMs);
 		}
-	};
+	});
 }
 
 function object(value         )                          {

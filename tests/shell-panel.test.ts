@@ -51,16 +51,18 @@ const state = (tasks: Array<[string, string, string?]>): TodoState => ({
 	updatedTurn: 0,
 });
 
-test("the Todos section folds finished work into one row and keeps open tasks one row each", () => {
+test("the Todos section folds finished work into counts and shows stable IDs on open tasks", () => {
 	const todos = state([["Rebuild the chain", "done"], ["Create the issue", "done"], ["Run the full suite", "in_progress", "job-1"], ["Push the tracker", "pending"], ["Drop it", "dropped"]]);
+	todos.tasks[3]!.id = 24;
+	todos.nextId = 25;
 	const section = renderTodoSection(todos, plain, 40, { collapsed: false, staleTurns: 0 });
 	assert.equal(stripAnsi(section.header).trim().replace(/\s+/g, " "), "▾ TODOS 2/4");
 	assert.deepEqual(section.body.map((row) => stripAnsi(row).trimEnd()), [
 		"  ✓ 2 done",
 		"  ✕ 1 dropped",
-		"  ◐ Run the full suite",
+		"  ◐ #3 - Run the full suite",
 		"    └ job-1",
-		"  ○ Push the tracker",
+		"  ○ #24 - Push the tracker",
 	]);
 	for (const row of [section.header, ...section.body]) assert.equal(visibleWidth(stripAnsi(row)), 40);
 });
@@ -69,12 +71,12 @@ test("the task in progress wraps its title and note so the current work is reada
 	const todos = state([["Run the focused tests, the typecheck and the full suite", "in_progress", "job-1 pnpm test in the worktree"], ["A pending task with a very long title that clips", "pending"]]);
 	const rows = renderTodoSection(todos, plain, 30, { collapsed: false, staleTurns: 0 }).body.map((row) => stripAnsi(row).trimEnd());
 	assert.deepEqual(rows, [
-		"  ◐ Run the focused tests, the",
-		"    typecheck and the full",
-		"    suite",
+		"  ◐ #1 - Run the focused",
+		"    tests, the typecheck and",
+		"    the full suite",
 		"    └ job-1 pnpm test in the",
 		"      worktree",
-		"  ○ A pending task with a ver…",
+		"  ○ #2 - A pending task with …",
 	]);
 });
 
@@ -82,7 +84,7 @@ test("a collapsed Todos section keeps only the task in progress", () => {
 	const todos = state([["Done", "done"], ["Current", "in_progress"], ["Next", "pending"]]);
 	const section = renderTodoSection(todos, plain, 30, { collapsed: true, staleTurns: 0 });
 	assert.match(stripAnsi(section.header), /^▸ TODOS/);
-	assert.deepEqual(section.body.map((row) => stripAnsi(row).trimEnd()), ["  ◐ Current"]);
+	assert.deepEqual(section.body.map((row) => stripAnsi(row).trimEnd()), ["  ◐ #2 - Current"]);
 });
 
 test("a stale Todos section says so in its count, in the warning role", () => {

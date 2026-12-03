@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
+import { getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
 import askUserChoice from "../extensions/ask-user-choice.ts";
 
 interface ChoiceResult {
@@ -56,6 +56,8 @@ interface NativeChoiceMouseResult {
 
 interface ChoiceTui {
 	requestRender(): void;
+	/** A real TUI always exposes the terminal size the prompt editor lays out against. */
+	terminal: { rows: number };
 }
 
 interface ChoiceTheme {
@@ -183,7 +185,7 @@ function tuiContext(inputs: readonly string[], rendered: { value: string }) {
 			custom: async (factory: ChoiceCustomFactory) => {
 				let result: unknown;
 				const component = factory(
-					{ requestRender() {} },
+					{ requestRender() {}, terminal: { rows: 24 } },
 					{ fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text },
 					{},
 					(value) => {
@@ -242,7 +244,7 @@ test("ask_user_choice hover preserves the keyboard-selected opaque value", async
 		mode: "tui",
 		ui: { custom: async (factory: ChoiceCustomFactory) => {
 			let completed: unknown;
-			const component = factory({ requestRender() {} }, {
+			const component = factory({ requestRender() {}, terminal: { rows: 24 } }, {
 				fg: (color, text) => color === "warning" ? `\u001b[33m${text}\u001b[39m` : `\u001b[38;5;39m${text}\u001b[39m`,
 				bg: (_color, text) => `\u001b[48;5;236m${text}\u001b[49m`, bold: (text) => text,
 			}, {}, (value) => { completionCalls++; completed = value; });
@@ -302,7 +304,7 @@ test("ask_user_choice retains native rendered hit testing for mouse selection", 
 				custom: async (factory: ChoiceCustomFactory) => {
 					let completed: unknown;
 					const component = factory(
-						{ requestRender() {} },
+						{ requestRender() {}, terminal: { rows: 24 } },
 						{ fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text },
 						{},
 						(value) => {
@@ -368,7 +370,7 @@ test("ask_user_choice offers Type your answer by default and returns the typed c
 			custom: async (factory: ChoiceCustomFactory) => {
 				let completed: unknown;
 				const component = factory(
-					{ requestRender() {} },
+					{ requestRender() {}, terminal: { rows: 24 } },
 					{ fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text },
 					{},
 					(value) => { completed = value; },
@@ -390,6 +392,45 @@ test("ask_user_choice offers Type your answer by default and returns the typed c
 	assert.equal(result.content[0]?.text, `User responded: ${response}`);
 });
 
+test("ask_user_choice wraps a long custom response instead of scrolling it horizontally", async () => {
+	const { tool } = registerChoiceTool();
+	const width = 40;
+	// Long enough that a single-line field can only show its tail.
+	const answer = "this answer is long enough that no single narrow line can hold all of it";
+	let lines: string[] = [];
+	const result = await tool.execute("call", { question: "Explain?", options }, new AbortController().signal, undefined, {
+		mode: "tui",
+		ui: {
+			custom: async (factory: ChoiceCustomFactory) => {
+				let completed: unknown;
+				const component = factory(
+					{ requestRender() {}, terminal: { rows: 24 } },
+					{ fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text },
+					{},
+					(value) => { completed = value; },
+				);
+				component.handleInput("\x1b[B");
+				component.handleInput("\x1b[B");
+				component.handleInput("\r");
+				component.handleInput(answer);
+				lines = component.render(width).map((line) => stripTerminalSequences(line));
+				component.handleInput("\r");
+				return completed;
+			},
+		},
+	});
+	assert.deepEqual(result.details, { question: "Explain?", options, customResponse: answer });
+	const body = lines.filter((line) => line.trim().length > 0);
+	for (const line of body) {
+		assert.ok(visibleWidth(line) <= width, `a rendered line exceeds ${width} columns: ${JSON.stringify(line)}`);
+	}
+	// The reader must be able to see the beginning of what was typed, not only its tail.
+	assert.ok(
+		body.join(" ").includes("this answer is long enough"),
+		`the whole answer must stay readable inside ${width} columns, got:\n${lines.join("\n")}`,
+	);
+});
+
 test("ask_user_choice uses native input decoding and supplied custom editor keybindings", async () => {
 	const { tool } = registerChoiceTool();
 	const configured = new KeybindingsManager(TUI_KEYBINDINGS, {
@@ -407,7 +448,7 @@ test("ask_user_choice uses native input decoding and supplied custom editor keyb
 			ui: { custom: async (factory: ChoiceCustomFactory) => {
 				let completed: unknown;
 				const component = factory(
-					{ requestRender() {} },
+					{ requestRender() {}, terminal: { rows: 24 } },
 					{ fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text },
 					configured, (value) => { completed = value; },
 				);
@@ -438,7 +479,7 @@ test("ask_user_choice activates an opt-in custom response from the Other row poi
 			custom: async (factory: ChoiceCustomFactory) => {
 				let completed: unknown;
 				const component = factory(
-					{ requestRender() {} },
+					{ requestRender() {}, terminal: { rows: 24 } },
 					{ fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text },
 					{},
 					(value) => { completed = value; },
@@ -469,7 +510,7 @@ test("ask_user_choice rejects empty custom responses and escapes back to list ca
 			custom: async (factory: ChoiceCustomFactory) => {
 				let completed: unknown;
 				const choice = factory(
-					{ requestRender() {} },
+					{ requestRender() {}, terminal: { rows: 24 } },
 					{ fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text },
 					{},
 					(value) => { completed = value; },
@@ -500,7 +541,7 @@ test("ask_user_choice renders Type your answer unless allowCustomResponse is exp
 			mode: "tui",
 			ui: { custom: async (factory: ChoiceCustomFactory) => {
 				const component = factory(
-					{ requestRender() {} },
+					{ requestRender() {}, terminal: { rows: 24 } },
 					{ fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text },
 					{}, () => {},
 				);

@@ -177,6 +177,9 @@ test("Darwin shell scripts create bare mktemp directories inside the active sess
 	assert.equal(dirname(dir), realpathSync(scratch));
 	assert.equal(isTempTarget(join(dir, "a.txt"), env), true);
 	assert.equal(dirname(realpathSync(run("mktemp -d", { ...env, TMPDIR: join(scratch, "already-cleaned") }))), realpathSync(scratch));
+	const readOnly = join(fx.root, "read-only");
+	mkdirSync(readOnly, { mode: 0o555 });
+	assert.equal(dirname(realpathSync(run("mktemp -d", { ...env, TMPDIR: readOnly }))), realpathSync(scratch));
 	const child = join(scratch, "child");
 	mkdirSync(child);
 	const childEnv = { ...env, TMPDIR: child, GENTLE_PI_AGENTS_CHILD: "1" };
@@ -862,7 +865,7 @@ test("advisories S3: a ledger counts as live only when its pid has the start tok
 	await s.shutdown();
 });
 
-test("advisories S3: the process start token is read from the OS, stable for a process, and skipped on Windows", () => {
+test("advisories S3: the process start token is read from the OS, stable for a process, and skipped on Windows", async () => {
 	const read = (scratchLib as { processStartToken?: (pid: number, platform?: NodeJS.Platform) => string | undefined }).processStartToken;
 	assert.equal(typeof read, "function", "lib/session-scratch.ts exports processStartToken");
 	assert.equal(read!(process.pid, "win32"), undefined, "Windows checks pid liveness only");
@@ -871,7 +874,12 @@ test("advisories S3: the process start token is read from the OS, stable for a p
 		const own = read!(process.pid);
 		assert.ok(typeof own === "string" && own.length > 0, `own start token ${own}`);
 		assert.equal(read!(process.pid), own, "the token of one process never changes");
-		assert.notEqual(read!(process.ppid), own, "another process has another token");
+		// BSD ps reports start times in whole seconds. Start the comparison process in a later second.
+		await new Promise(resolve => setTimeout(resolve, 1_100));
+		const module = new URL("../lib/session-scratch.ts", import.meta.url);
+		const child = execFileSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e",
+			`import { processStartToken } from ${JSON.stringify(module.href)}; process.stdout.write(processStartToken(process.pid));`], { encoding: "utf8" });
+		assert.notEqual(child, own, "a process started later has another token");
 	}
 });
 

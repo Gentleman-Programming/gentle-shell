@@ -4,7 +4,7 @@
 if [ "$#" -eq 1 ] && [ "$1" = -d ]; then
     root=${TMPDIR:-}
     case $root in
-        /*) if [ ! -d "$root" ]; then
+        /*) if [ ! -d "$root" ] || [ ! -w "$root" ]; then
                 case ${GENTLE_PI_MKTEMP_SCRATCH:-} in /*) root=$GENTLE_PI_MKTEMP_SCRATCH ;; esac
             fi ;;
         *) root=${GENTLE_PI_MKTEMP_SCRATCH:-} ;;

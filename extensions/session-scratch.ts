@@ -81,8 +81,8 @@ function insertDarwinSessionBin(env: NodeJS.ProcessEnv): (() => void) | undefine
 	if (!entries || darwinSessionBin.includes(":")) return;
 	const system = entries.findIndex(entry => /^\/usr\/bin\/*$/.test(entry));
 	if (system < 0 || entries.slice(0, system).some(entry => entry.replace(/\/+$/, "") === darwinSessionBin)) return;
-	// Keep inherited entries in place. A distinct spelling lets teardown remove
-	// only our entry even if the caller drops it before the session ends.
+	// PATH lookup treats dir and dir/ alike. Keep a distinct spelling so teardown
+	// removes only our exact entry, never a normalized or inherited lookalike.
 	let inserted = darwinSessionBin;
 	while (entries.includes(inserted)) inserted += "/";
 	entries.splice(system, 0, inserted);

@@ -674,6 +674,41 @@ test("failed Git removal preserves owned candidate and marker without recursive 
 	assert.equal(existsSync(ownerMarker(view.root)), true);
 });
 
+test("failed removal during cleanupTerminal still drops the burned lineage binding and stays retryable (#3482)", (t) => {
+	const rootA = repository(t);
+	const rootB = repository(t);
+	let failRemove = true;
+	const registry = new CandidateViewRegistry((file, args, options) => {
+		if (failRemove && args[0] === "worktree" && args[1] === "remove") throw new Error("fixture removal failure");
+		return execFileSync(file, args, options);
+	});
+	t.after(() => { failRemove = false; registry.cleanupAll(); });
+	const viewA = registry.create({ contributorRoot: rootA });
+	const viewB = registry.create({ contributorRoot: rootB });
+	registry.bindCurrent({ token: viewA.token, lineageId: "burned-lineage", selectedLenses: ["review-risk"] });
+	assert.throws(() => registry.cleanupTerminal("burned-lineage", "approved", rootA));
+	assert.equal(registry.hasCurrentBinding(rootA), false);
+	registry.bindCurrent({ token: viewB.token, lineageId: "next-lineage", selectedLenses: ["review-risk"] });
+	assert.equal(registry.currentLineageId(), "next-lineage");
+	failRemove = false;
+	registry.cleanupTerminal("burned-lineage", "approved", rootA);
+	assert.equal(existsSync(viewA.root), false);
+	registry.cleanupTerminal("next-lineage", "approved", rootB);
+});
+
+test("cleanup of an older record does not drop a newer binding on the same root (#3482)", (t) => {
+	const root = repository(t);
+	const registry = new CandidateViewRegistry();
+	t.after(() => registry.cleanupAll());
+	const older = registry.create({ contributorRoot: root });
+	registry.bindCurrent({ token: older.token, lineageId: "older-lineage", selectedLenses: ["review-risk"] });
+	const newer = registry.create({ contributorRoot: root });
+	registry.bindCurrent({ token: newer.token, lineageId: "newer-lineage", selectedLenses: ["review-risk"] });
+	registry.cleanup(older.token);
+	assert.equal(registry.currentLineageId(root), "newer-lineage");
+	registry.cleanupTerminal("newer-lineage", "approved", root);
+});
+
 test("failed creation retains a recoverable marker when Git removal also fails", (t) => {
 	const cwd = repository(t);
 	let root = "";

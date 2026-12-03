@@ -82,7 +82,7 @@ import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
 import { allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
 import { CHILD_METRICS_EVENT, CHILD_METRICS_REVOKED, childEvent, launchSelection, type LaunchSelection } from "../lib/runtime-metrics-children.ts";
 import { runtimeMetricsEnvAllows, type RuntimeMetricsPolicyDeps } from "../lib/runtime-metrics-policy.ts";
-import { publishTaskStatusChanges } from "../lib/notification-events.ts";
+import { NOTIFICATION_ATTENTION_EVENT, publishTaskStatusChanges } from "../lib/notification-events.ts";
 import { appendSystemPromptOnce } from "../lib/append-system-prompt.ts";
 import { codemodeReaches, COORDINATION_TOOLS_ROUTE, hideBehindCodemode } from "../lib/hidden-tools.ts";
 
@@ -738,8 +738,23 @@ export function agentResultPreview(text: string): string {
 
 // Host-side answer to a child's dialog: the same ctx.ui the human already
 // uses, so a subagent's question looks like any other pi dialog.
-export async function answerThroughUi(ui: ExtensionContext["ui"] | undefined, ask: AskRequest, raw: Record<string, unknown>): Promise<AskAnswer> {
+/**
+ * Opens a child's dialog in this session's UI. The child's own `herdr:blocked`
+ * edge stays in the child process, so the parent emits the blocked interval
+ * itself; otherwise Herdr shows the pane as working while it waits for the user.
+ */
+export async function answerThroughUi(ui: ExtensionContext["ui"] | undefined, ask: AskRequest, raw: Record<string, unknown>, events?: ExtensionAPI["events"]): Promise<AskAnswer> {
 	if (!ui) return { cancelled: true };
+	const emit = (data: unknown) => { try { events?.emit?.(NOTIFICATION_ATTENTION_EVENT, data); } catch { /* Display must never affect the answer. */ } };
+	emit({ active: true, label: "Subagent awaiting input" });
+	try {
+		return await openDialog(ui, ask, raw);
+	} finally {
+		emit({ active: false });
+	}
+}
+
+async function openDialog(ui: ExtensionContext["ui"], ask: AskRequest, raw: Record<string, unknown>): Promise<AskAnswer> {
 	const title = `${AGENTS_GLYPH} ${ask.title}`;
 	switch (ask.method) {
 		case "select": {
@@ -2110,7 +2125,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	const runner = new AgentRunner(store, loadAgentsConfig({ cwd: process.cwd(), home: deps.home, agentHome }), deps, {
-		askUser: (_taskId, ask, raw) => answerThroughUi(ui, ask, raw),
+		askUser: (_taskId, ask, raw) => answerThroughUi(ui, ask, raw, pi.events),
 		onNotification: (task, message) => {
 			if (activeSessionId() !== task.parentSessionId || isFinished(task.status)) return false;
 			messages.enqueueNotification(task, message, deps.now());

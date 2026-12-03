@@ -84,9 +84,12 @@ On Windows the helper is a `powershell.exe -File` script that this host launches
 `-ExecutionPolicy Bypass`, so a stock client whose effective policy resolves to
 `Restricted` still starts it: the override is scoped to that child process and neither
 reads nor writes user or machine policy. A Group Policy that sets `MachinePolicy` or
-`UserPolicy` outranks the child override, and the blocked launch is then reported with
-the fixed code `diagnostic-powershell-scripts-disabled` rather than an unexplained
-`code=exit`, which points at the policy instead of at this package.
+`UserPolicy` outranks the child override. When PowerShell then refuses the helper with
+the scripts-disabled message, the launch is reported with the fixed code
+`diagnostic-powershell-scripts-disabled` rather than an unexplained `code=exit`, which
+points at the policy instead of at this package. A policy that instead enforces signing
+rejects the helper with different text, and that launch still surfaces only as
+`code=exit`.
 
 ### Declare a recognizable subject
 

@@ -80,6 +80,21 @@ The warning explains why peer tools may remain "not ready"; it does not retry
 startup, increase deadlines, or establish the cause of a native helper stall.
 Successful startup remains silent.
 
+On Windows the helper is a `powershell.exe -File` script that this host launches with
+`-ExecutionPolicy Bypass`, so a stock client whose effective policy resolves to
+`Restricted` still starts it: the override is scoped to that child process and neither
+reads nor writes user or machine policy. A Group Policy that sets `MachinePolicy` or
+`UserPolicy` outranks the child override. When PowerShell then refuses the helper with
+the scripts-disabled message (recognized in English, and in localized text through the
+`about_Execution_Policies` help-topic name), the launch is reported with the fixed code
+`diagnostic-powershell-scripts-disabled` rather than an unexplained `code=exit`, which
+points at the policy instead of at this package. A signing policy can instead reject the
+helper: `RemoteSigned` permits an unsigned local script that carries no Internet-zone
+mark, while `AllSigned` refuses it. That refusal also cites `about_Execution_Policies`,
+so it is reported with the same code: the cause is still the execution policy, not this
+package. A refusal that matches neither the English message nor the topic token still
+surfaces only as `code=exit`.
+
 ### Declare a recognizable subject
 
 Before delegation or cross-session coordination, call `orchestrator_session_id`

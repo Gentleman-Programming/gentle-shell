@@ -34,7 +34,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, isGrantedPathTarget, isIndexedSkillTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, recordPathGrant, setPathConsentSkills } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isIndexedSkillTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -13173,9 +13173,7 @@ function createGentleAiExtensionForTesting(
 	};
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		const skills = event.systemPromptOptions?.skills;
-		setPathConsentSkills(ctx, "pi", Array.isArray(skills) ? skills
-			.filter(skill => skill?.disableModelInvocation !== true && typeof skill?.filePath === "string").map(skill => skill.filePath) : []);
+		indexPiSkillPaths(ctx, event.systemPromptOptions);
 		const isNamedAgent = isNamedAgentStartEvent(event);
 		const isChildSession = permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1";
 		const isPrimarySession = !isNamedAgent && !isChildSession;

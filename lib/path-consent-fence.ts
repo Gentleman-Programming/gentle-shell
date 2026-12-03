@@ -75,6 +75,32 @@ export function isTempTarget(target: string, env: NodeJS.ProcessEnv): boolean {
 	});
 }
 
+type PiSkillPromptOptions = { skills?: unknown };
+
+function enabledPiSkillPaths(skills: unknown): string[] {
+	return Array.isArray(skills) ? skills
+		.filter(skill => skill?.disableModelInvocation !== true && typeof skill?.filePath === "string")
+		.map(skill => skill.filePath) : [];
+}
+
+// Pi clones its source skills into fresh prompt options each turn, then shares
+// those options across startup hooks. Only the child presentation hook writes
+// this handoff; prompt text and paths supplied by the parent are not inputs.
+const hiddenPiSkillsKey = Symbol.for("gentle-pi.path-consent.hidden-pi-skills");
+const hiddenPiSkills = ((globalThis as typeof globalThis & { [hiddenPiSkillsKey]?: WeakMap<PiSkillPromptOptions, string[]> })[hiddenPiSkillsKey] ??= new WeakMap());
+
+export function hidePiSkillCatalog(options: PiSkillPromptOptions | null | undefined): void {
+	if (!options || !Array.isArray(options.skills)) return;
+	if (!hiddenPiSkills.has(options)) hiddenPiSkills.set(options, enabledPiSkillPaths(options.skills));
+	options.skills.length = 0;
+}
+
+export function indexPiSkillPaths(ctx: ExtensionContext, options: PiSkillPromptOptions | null | undefined): void {
+	const hidden = options && hiddenPiSkills.get(options);
+	if (options) hiddenPiSkills.delete(options);
+	setPathConsentSkills(ctx, "pi", hidden ?? enabledPiSkillPaths(options?.skills));
+}
+
 // Both producers publish only host-indexed, exact files. Snapshot their real
 // destinations: a later retargeted symlink must not inherit the exemption.
 // Pi loads extension entries independently with Jiti's module cache disabled.

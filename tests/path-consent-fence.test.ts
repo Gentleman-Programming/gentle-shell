@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join, parse, relative } from "node:path";
 import test from "node:test";
 import { runToolCall, type RunToolCallOptions } from "@earendil-works/pi-agent-core";
-import { SessionManager, type ExtensionAPI, type ExtensionContext, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import { loadSkills, SessionManager, type ExtensionAPI, type ExtensionContext, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { createChildContextExtension } from "../extensions/child-context.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import skillRegistry from "../extensions/skill-registry.ts";
 import { isReadOnlyPathTool, isTempTarget, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
@@ -21,7 +22,7 @@ const outside = join(outsideDir, "notes.md");
 const declined = { block: true, reason: "Gentle AI safety policy blocked the path access because it was not confirmed." };
 const headless = (path: string) => ({ block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${path}. Ask the user for an explicit safer plan.` });
 
-function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: boolean; approve?: boolean; confirm?: () => Promise<boolean>; skills?: boolean; classify?: () => "allow" | "deny"; env?: NodeJS.ProcessEnv } = {}) {
+function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: boolean; approve?: boolean; confirm?: () => Promise<boolean>; skills?: boolean; childCatalogHidden?: boolean; classify?: () => "allow" | "deny"; env?: NodeJS.ProcessEnv } = {}) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "path-consent-")));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const repo = join(dir, "repo"), config = join(dir, "config");
@@ -48,14 +49,26 @@ function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: 
 		getFlag: () => false, getActiveTools: () => [], getAllTools: () => [],
 		appendEntry: (type: string, data: unknown) => { manager.appendCustomEntry(type, data); },
 	};
+	const env = { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: config, TMPDIR: temp, ...options.env };
+	if (options.childCatalogHidden !== undefined) {
+		env.GENTLE_PI_AGENTS_CHILD = "1";
+		const previous = process.env.GENTLE_PI_AGENTS_CHILD;
+		process.env.GENTLE_PI_AGENTS_CHILD = "1"; // The registry reads the live child marker.
+		t.after(() => {
+			if (previous === undefined) delete process.env.GENTLE_PI_AGENTS_CHILD;
+			else process.env.GENTLE_PI_AGENTS_CHILD = previous;
+		});
+		// Pi's package loader registers child-context before gentle-ai, then skill-registry.
+		createChildContextExtension({ ...env, GENTLE_PI_AGENTS_NO_SKILLS_CATALOG: options.childCatalogHidden ? "1" : "0" })(pi as unknown as ExtensionAPI);
+	}
 	let classifications = 0;
 	createGentleAiExtension({
-		processEnv: { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: config, TMPDIR: temp, ...options.env },
+		processEnv: env,
 		nativeReviewCli: null,
 		resolveTelemetryTriggerBinary: () => { throw new Error("No native telemetry in fixture"); },
 		autoPermissionClassifier: { run: async () => { classifications++; return { status: "available", decision: options.classify?.() ?? "deny", reason: "Fixture restriction" }; }, cancel() {} },
 	})(pi as unknown as ExtensionAPI);
-	if (options.skills) skillRegistry(pi as unknown as ExtensionAPI);
+	if (options.skills || options.childCatalogHidden !== undefined) skillRegistry(pi as unknown as ExtensionAPI);
 	const ctx = {
 		cwd: repo, mode: "tui", hasUI: options.hasUI ?? true, sessionManager: manager,
 		model: { id: "fixture", provider: "fixture" }, signal: new AbortController().signal,
@@ -69,8 +82,8 @@ function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: 
 		return undefined;
 	}
 	let callId = 0;
-	return { dir, repo, temp, git, manager, ctx, pi, prompts, permissionEvents, emit, classifications: () => classifications,
-		call: (toolName: string, input: unknown) => emit("tool_call", { toolName, input, toolCallId: `path-${++callId}` }),
+	return { dir, repo, config, temp, git, manager, ctx, pi, prompts, permissionEvents, emit, classifications: () => classifications,
+		call: (toolName: string, input: unknown) => emit("tool_call", { type: "tool_call", toolName, input, toolCallId: `path-${++callId}` }),
 	};
 }
 
@@ -192,6 +205,79 @@ test("session TMPDIR and exact files from both session skill indexes need no con
 	assert.deepEqual(await f.call("read", { path: other }), headless(join(realpathSync(process.cwd()), "skills", "chained-pr", "not-indexed.md")));
 	assert.deepEqual(f.prompts, []);
 });
+
+for (const hidden of [false, true]) {
+	test(`an exact host-loaded skill remains readable with the child catalog ${hidden ? "hidden" : "visible"} (#3611)`, async t => {
+		const f = fixture(t, { hasUI: false, childCatalogHidden: hidden });
+		const path = realpathSync(join(process.cwd(), "skills", "branch-pr", "SKILL.md"));
+		isolateFixedTempRoots(t, f.temp, path, f.repo);
+		const { skills } = loadSkills({ cwd: f.repo, agentDir: f.config, skillPaths: [path], includeDefaults: false });
+		const skill = skills.find(entry => entry.filePath === path);
+		assert.ok(skill && !skill.disableModelInvocation, "Pi must load the exact enabled skill");
+
+		const disabled = realpathSync(join(process.cwd(), "skills", "chained-pr", "SKILL.md"));
+		const skillDir = join(path, "..");
+		const neighbor = join(skillDir, "not-indexed.md");
+		const missing = join(skillDir, "removed-skill.md");
+		const sensitive = join(skillDir, ".env");
+		const beginTurn = async (skills: typeof skill[]) => {
+			const options = { skills, appendSystemPrompt: "" };
+			await f.emit("before_agent_start", { type: "before_agent_start", prompt: "Read the assigned skill", systemPrompt: "", systemPromptOptions: options });
+			return options;
+		};
+		const hostSkills = [
+			skill,
+			{ ...skill, filePath: disabled, disableModelInvocation: true },
+			{ ...skill, filePath: missing }, // Stale metadata whose file is gone.
+			{ ...skill, filePath: skillDir }, // An existing directory is not a skill file.
+			{ ...skill, filePath: sensitive },
+		];
+		const options = await beginTurn([...hostSkills]);
+		assert.deepEqual(options.skills, hidden ? [] : hostSkills);
+		assert.doesNotMatch(options.appendSystemPrompt, /Effective session skills/);
+		const exact = await f.call("read", { path });
+		for (const candidate of [neighbor, disabled, missing, skillDir]) {
+			assert.deepEqual(await f.call("read", { path: candidate }), headless(candidate));
+		}
+		assert.deepEqual(await f.call("read", { path: sensitive }), {
+			block: true, reason: `Gentle AI safety policy blocked access to sensitive path: ${sensitive}. Ask the user for an explicit safer plan.`,
+		});
+		for (const [tool, input] of inputs(path).slice(1)) {
+			assert.deepEqual(await f.call(tool, input), headless(path), tool);
+		}
+
+		let canonicalAlias: unknown;
+		if (process.platform !== "win32") {
+			const alias = join(f.repo, "assigned-skill");
+			symlinkSync(path, alias, "file");
+			canonicalAlias = await f.call("read", { path: alias });
+			const replacement = join(f.repo, "replacement-link");
+			symlinkSync(disabled, replacement, "file");
+			renameSync(replacement, alias);
+			assert.deepEqual(await f.call("read", { path: alias }), headless(disabled));
+		}
+
+		const otherCwd = join(f.repo, "other-context");
+		mkdirSync(otherCwd);
+		f.ctx.cwd = otherCwd;
+		assert.deepEqual(await f.call("read", { path }), headless(path));
+		f.ctx.cwd = f.repo;
+		f.ctx.sessionManager = SessionManager.inMemory(f.repo);
+		assert.deepEqual(await f.call("read", { path }), headless(path));
+		f.ctx.sessionManager = f.manager;
+		await beginTurn([]);
+		assert.deepEqual(await f.call("read", { path }), headless(path), "a later turn without the skill must not reuse its exemption");
+		assert.deepEqual(f.prompts, []);
+		assert.deepEqual(f.permissionEvents, []);
+		assert.equal(exact, undefined, "the exact enabled skill should not require outside-path consent");
+		if (process.platform !== "win32") assert.equal(canonicalAlias, undefined, "an alias resolves to the indexed exact file");
+
+		// Like Pi, start each turn from a fresh copy of the authoritative skills.
+		const laterOptions = await beginTurn(hostSkills.map(entry => ({ ...entry })));
+		assert.deepEqual(laterOptions.skills, hidden ? [] : hostSkills);
+		assert.equal(await f.call("read", { path }), undefined, "a fresh host-provided skill is indexed again on a later turn");
+	});
+}
 
 test("a grant covers the approved canonical target for every tool and only in the current session", async t => {
 	const f = fixture(t, { approve: true });

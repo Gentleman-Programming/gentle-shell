@@ -4,7 +4,7 @@ import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -2058,6 +2058,30 @@ test("unchanged committed symlinks materialize as links with core.symlinks disab
 			assert.equal(git(contributorRoot, "config", "core.symlinks"), setting);
 			view.verify();
 		} finally { view.cleanup(); }
+	}
+});
+
+test("committed symlink to /dev/null materializes as an unfollowed link (#3626)", (t) => {
+	const contributorRoot = repository(t);
+	try { symlinkSync("/dev/null", join(contributorRoot, "mask.service")); }
+	catch { t.skip("native symlink creation unavailable"); return; }
+	git(contributorRoot, "add", "mask.service");
+	git(contributorRoot, "-c", "user.name=Candidate Test", "-c", "user.email=candidate@example.invalid", "commit", "-m", "mask");
+	writeFileSync(join(contributorRoot, "tracked.txt"), "changed\n");
+	const view = createCandidateView({ contributorRoot });
+	try {
+		assert.equal(lstatSync(join(view.root, "mask.service")).isSymbolicLink(), true);
+		assert.equal(readlinkSync(join(view.root, "mask.service")), "/dev/null");
+		view.verify();
+	} finally { view.cleanup(); }
+});
+
+test("only the exact /dev/null absolute symlink target is accepted (#3626)", (t) => {
+	for (const target of ["/dev/zero", "/etc/passwd", "/dev/null/x", "//dev/null", "/dev/null/"]) {
+		const contributorRoot = repository(t);
+		try { symlinkSync(target, join(contributorRoot, "mask.service")); }
+		catch { t.skip("native symlink creation unavailable"); return; }
+		assert.throws(() => createCandidateView({ contributorRoot }), (error: unknown) => error instanceof CandidateViewError && error.message === "candidate view symlink target is unsafe", target);
 	}
 });
 

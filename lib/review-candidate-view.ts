@@ -408,6 +408,9 @@ function decodeCanonicalPath(value: Buffer): string {
 
 function assertSafeSymlinkTarget(root: string, entryPath: string, value: Buffer): void {
 	const target = value.toString("utf8");
+	// #3626: a committed systemd mask (`unit.service -> /dev/null`) is legitimate. Accept exactly
+	// these bytes; the link is materialized by name and only lstat/readlink touch it, never followed.
+	if (target === "/dev/null" && Buffer.from(target, "utf8").equals(value)) return;
 	const normalized = target.endsWith("/") ? target.slice(0, -1) : target;
 	if (
 		!Buffer.from(target, "utf8").equals(value) ||

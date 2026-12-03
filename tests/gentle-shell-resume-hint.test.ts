@@ -178,8 +178,12 @@ test("the gentle-shell command matches pi's real exit hint with the binary swapp
 			assert.ok(handoff);
 			const piCommand: string = formatResumeCommand(manager);
 			assert.ok(piCommand.startsWith("pi "), piCommand);
+			// Pi 1.8.0 adds `--agent-dir <dir>` when the agent dir is not ~/.pi/agent. Under gentle-shell the
+			// agent dir is the gentle-shell home, which the launcher names with its own home flags (none here),
+			// so the pi flag is not part of what the gentle-shell command must match.
+			const piArgs = piCommand.replace(/^pi (?:--agent-dir (?:'(?:[^']|'\\'')*'|\S+) )?/, "");
 			// pi quotes the POSIX way on every platform; compare with the same quoting.
-			assert.equal(gentleShellResumeCommand(handoff, [], "linux"), `gentle-shell ${piCommand.slice("pi ".length)}`);
+			assert.equal(gentleShellResumeCommand(handoff, [], "linux"), `gentle-shell ${piArgs}`);
 		}
 	} finally {
 		if (previousTTY) Object.defineProperty(process.stdout, "isTTY", previousTTY);

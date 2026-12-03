@@ -181,7 +181,7 @@ test("actual upstream execution publishes observed calls and keeps failed-script
 	const updates: AgentToolResult<unknown>[] = [];
 	const child = { ...tool, name: "observed", description: "fixture", execute: async () => result() };
 	const ctx = {
-		tools: [child], sessionManager: { getBranch: () => [] }, modelRegistry: {},
+		tools: [child], sessionManager: { getBranch: () => [], getSessionId: () => "codemode-rendering-session" }, modelRegistry: {},
 		executeTool: async (name: string, args: unknown) => {
 			assert.equal(name, "observed");
 			assert.deepEqual(args, { code: "private argument" });

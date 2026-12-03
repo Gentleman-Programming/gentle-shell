@@ -4543,7 +4543,7 @@ test("background runs return at once; status, result, send_message, cancel, and 
 	assert.match((await tools.get("subagent_status")!.execute("c2", { task_id: id }, undefined, undefined, ctx)).content[0].text, /running · background/);
 	assert.match((await tools.get("subagent_result")!.execute("c3", { task_id: id }, undefined, undefined, ctx)).content[0].text, /still running/);
 	const steer = tools.get("subagent_send_message")!;
-	const replyHint = "Interim replies stay in the child thread. For an update before completion, ask the child to use subagent_parent_message. The parent receives the final background result separately.";
+	const replyHint = "Interim replies stay in the child thread. For an update before completion, ask the child to use subagent_parent_message. The final report arrives separately unless delivery is stale; then the parent gets a notice to call subagent_result.";
 	assert.ok(steer.description.includes(replyHint), "explain how to request a reply before the parent sends the message");
 	assert.equal((await steer.execute("c4", { task_id: id, message: "Skip tests" }, undefined, undefined, ctx)).content[0].text, `Message queued for task ${id}. ${replyHint}`);
 	await tick();

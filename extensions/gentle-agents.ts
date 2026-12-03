@@ -3524,9 +3524,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		return runner.cancel(id, "cancelled by the cancel tool") ? text(`Cancelled task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
-	tool("send_message", "Steer a running subagent with a message delivered before its next model call.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" } } }, async (params) => {
+	const steeringReplyHint = "Ordinary replies stay in the child thread. For a live reply, ask the child to use subagent_parent_message.";
+	tool("send_message", `Steer a running subagent before its next model call. ${steeringReplyHint}`, { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" } } }, async (params) => {
 		const id = String(params.task_id);
-		return runner.steer(id, String(params.message ?? "")) ? text(`Message queued for task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
+		return runner.steer(id, String(params.message ?? "")) ? text(`Message queued for task ${id}. ${steeringReplyHint}`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
 	tool(

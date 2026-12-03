@@ -52,6 +52,7 @@ after(() => setCardStyle(initialCardStyle));
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 interface Registered {
+	description: string;
 	parameters: { properties: Record<string, unknown> };
 	renderShell?: string;
 	name: string;
@@ -4541,7 +4542,10 @@ test("background runs return at once; status, result, send_message, cancel, and 
 	await tick();
 	assert.match((await tools.get("subagent_status")!.execute("c2", { task_id: id }, undefined, undefined, ctx)).content[0].text, /running · background/);
 	assert.match((await tools.get("subagent_result")!.execute("c3", { task_id: id }, undefined, undefined, ctx)).content[0].text, /still running/);
-	assert.match((await tools.get("subagent_send_message")!.execute("c4", { task_id: id, message: "Skip tests" }, undefined, undefined, ctx)).content[0].text, /queued/);
+	const steer = tools.get("subagent_send_message")!;
+	const replyHint = "Ordinary replies stay in the child thread. For a live reply, ask the child to use subagent_parent_message.";
+	assert.ok(steer.description.includes(replyHint), "explain how to request a reply before the parent sends the message");
+	assert.equal((await steer.execute("c4", { task_id: id, message: "Skip tests" }, undefined, undefined, ctx)).content[0].text, `Message queued for task ${id}. ${replyHint}`);
 	await tick();
 	assert.equal(harness.children[0].written.at(-1)?.message, "Skip tests");
 	assert.match((await tools.get("subagent_continue")!.execute("c5", { task_id: id, prompt: "more" }, undefined, undefined, ctx)).content[0].text, /cannot be continued yet/);

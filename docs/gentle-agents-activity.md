@@ -87,9 +87,10 @@ reads nor writes user or machine policy. A Group Policy that sets `MachinePolicy
 `UserPolicy` outranks the child override. When PowerShell then refuses the helper with
 the scripts-disabled message, the launch is reported with the fixed code
 `diagnostic-powershell-scripts-disabled` rather than an unexplained `code=exit`, which
-points at the policy instead of at this package. A policy that instead enforces signing
-rejects the helper with different text, and that launch still surfaces only as
-`code=exit`.
+points at the policy instead of at this package. A signing policy can instead reject the
+helper with different text: `RemoteSigned` permits an unsigned local script that carries
+no Internet-zone mark, while `AllSigned` refuses it. A launch refused that way still
+surfaces only as `code=exit`.
 
 ### Declare a recognizable subject
 

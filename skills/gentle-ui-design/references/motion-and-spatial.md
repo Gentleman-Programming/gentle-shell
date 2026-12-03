@@ -16,6 +16,7 @@ Decoration alone does not justify a scene, a camera journey, or a timeline. Stat
 Essential content and actions stay in the DOM: headings, prices, labels, and the primary action are readable and operable without the canvas or the animation running.
 A 3D view keeps a fallback that still shows the scene: a composed still with the same information while it loads, and a CSS 3D transform of it — not a flat poster — when WebGL is unavailable or the context is lost. The fallback turns where motion is allowed and holds a posed frame under reduced motion.
 Text that a scene reveals is also present as text, not only painted into pixels.
+Vendoring a 3D library changes none of this: the fallback, the DOM content and the reduced-motion path are still required, and the library is one file with a recorded source and hash, never a CDN.
 
 ## Respect reduced motion
 

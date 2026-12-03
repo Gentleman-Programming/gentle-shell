@@ -76,20 +76,25 @@ const activeSessions = new WeakMap<NodeJS.ProcessEnv, ActiveSession>();
 // Interpose only at the stock mktemp's PATH position. User-supplied tools earlier
 // on PATH keep precedence; never put a session-writable scratch directory on PATH.
 const darwinSessionBin = fileURLToPath(new URL("../bin/darwin-session", import.meta.url));
-function setDarwinSessionBin(env: NodeJS.ProcessEnv, enabled: boolean) {
+function insertDarwinSessionBin(env: NodeJS.ProcessEnv): (() => void) | undefined {
 	const entries = env.PATH?.split(":");
-	if (!entries || darwinSessionBin.includes(":")) return false;
-	const current = entries.indexOf(darwinSessionBin);
-	if (enabled) {
-		const system = entries.findIndex(entry => /^\/usr\/bin\/*$/.test(entry));
-		if (current >= 0 || system < 0) return false;
-		entries.splice(system, 0, darwinSessionBin);
-	} else {
-		if (current < 0) return false;
-		entries.splice(current, 1);
-	}
+	if (!entries || darwinSessionBin.includes(":")) return;
+	const system = entries.findIndex(entry => /^\/usr\/bin\/*$/.test(entry));
+	if (system < 0 || entries.slice(0, system).some(entry => entry.replace(/\/+$/, "") === darwinSessionBin)) return;
+	// Keep inherited entries in place. A distinct spelling lets teardown remove
+	// only our entry even if the caller drops it before the session ends.
+	let inserted = darwinSessionBin;
+	while (entries.includes(inserted)) inserted += "/";
+	entries.splice(system, 0, inserted);
 	env.PATH = entries.join(":");
-	return true;
+	return () => {
+		const live = env.PATH?.split(":");
+		const index = live?.indexOf(inserted) ?? -1;
+		if (live && index >= 0) {
+			live.splice(index, 1);
+			env.PATH = live.join(":");
+		}
+	};
 }
 
 export function createSessionScratchExtension(options: SessionScratchOptions = {}): (pi: ExtensionAPI) => void {
@@ -97,10 +102,10 @@ export function createSessionScratchExtension(options: SessionScratchOptions = {
 	const darwin = (options.platform ?? process.platform) === "darwin";
 	const inheritedMktempScratch = env.GENTLE_PI_MKTEMP_SCRATCH;
 	let publishedMktempScratch: string | undefined;
-	let insertedSessionBin = false;
+	let removeSessionBin: (() => void) | undefined;
 	const restoreSessionPath = () => {
-		if (insertedSessionBin) setDarwinSessionBin(env, false);
-		insertedSessionBin = false;
+		removeSessionBin?.();
+		removeSessionBin = undefined;
 		if (publishedMktempScratch && env.GENTLE_PI_MKTEMP_SCRATCH === publishedMktempScratch) {
 			if (inheritedMktempScratch === undefined) delete env.GENTLE_PI_MKTEMP_SCRATCH;
 			else env.GENTLE_PI_MKTEMP_SCRATCH = inheritedMktempScratch;
@@ -385,7 +390,7 @@ export function createSessionScratchExtension(options: SessionScratchOptions = {
 				const scratch = activeSessions.get(env)?.ledger.scratchDir;
 				if (darwin && scratch) {
 					publishedMktempScratch = env.GENTLE_PI_MKTEMP_SCRATCH = scratch;
-					if (!insertedSessionBin) insertedSessionBin = setDarwinSessionBin(env, true);
+					removeSessionBin ??= insertDarwinSessionBin(env);
 				}
 			} catch { /* The session keeps the inherited TMPDIR. */ }
 		});

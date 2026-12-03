@@ -184,6 +184,10 @@ test("Darwin shell scripts create bare mktemp directories inside the active sess
 	await delegated.start();
 	assert.equal(dirname(realpathSync(run("mktemp -d", childEnv))), realpathSync(child));
 	assert.equal(dirname(realpathSync(run("mktemp -d", { ...childEnv, TMPDIR: join(child, "gone") }))), realpathSync(child));
+	for (const script of ["unset TMPDIR; mktemp -d", "TMPDIR=relative mktemp -d"]) {
+		assert.equal(dirname(realpathSync(run(script))), realpathSync(scratch), script);
+		assert.equal(dirname(realpathSync(run(script, childEnv))), realpathSync(child), script);
+	}
 	assert.equal(dirname(realpathSync(run('mktemp -d "$base/explicit.XXXXXX"', { ...env, base: fx.base }))), fx.base);
 	await s.shutdown();
 	assert.equal(env.PATH, "/usr/bin:/bin");
@@ -207,6 +211,20 @@ test("Darwin reload and quit restore only the PATH entry the session inserted", 
 	await inherited.start();
 	await inherited.shutdown();
 	assert.equal(env.PATH, activePath);
+});
+
+test("Darwin activates a late inherited mktemp entry and restores the original PATH", { skip: process.platform !== "darwin" }, async t => {
+	const fx = fixture(t);
+	const shim = realpathSync(new URL("../bin/darwin-session", import.meta.url));
+	const original = `/usr/bin/:${shim}:/bin`;
+	const env = { TMPDIR: fx.base, PATH: original };
+	const s = session(fx, { env });
+	await s.start();
+	const profile = `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath ${JSON.stringify(fx.root)}))`;
+	const dir = execFileSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", "mktemp -d"], { env, encoding: "utf8" }).trim();
+	assert.equal(dirname(realpathSync(dir)), realpathSync(env.TMPDIR));
+	await s.shutdown();
+	assert.equal(env.PATH, original);
 });
 
 test("S2: on win32 TMP and TEMP follow the session scratch", async (t) => {

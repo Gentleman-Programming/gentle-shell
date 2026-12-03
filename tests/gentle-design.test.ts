@@ -918,7 +918,7 @@ test("the skill's Design system sync section names both files and the self-check
 	}
 });
 
-test("the skill's sync records motion apart from shadows, and 3D briefs get a self-contained scene instead of a library", () => {
+test("the skill's sync records motion apart from shadows, and 3D briefs get a scene under stated limits", () => {
 	const source = readFileSync(SKILL_PATH, "utf8");
 	const start = source.indexOf("## Design system sync");
 	const section = source.slice(start, source.indexOf("\n## ", start + 1));
@@ -928,7 +928,28 @@ test("the skill's sync records motion apart from shadows, and 3D briefs get a se
 	const gates = source.slice(source.indexOf("## Decision Gates"), source.indexOf("## Before designing"));
 	const row = gates.split("\n").find((line) => line.includes("3D, WebGL, a camera journey, or timeline animation"));
 	assert.ok(row, "a decision gate routes 3D and timeline briefs");
-	for (const part of ["cannot load external modules, model files, or WebAssembly", "Self-contained 3D scenes", "motion-and-spatial.md", "never a library, a model file, or a network request"]) assert.ok(row.includes(part), `the gate says ${part}`);
+	for (const part of ["cannot load from a CDN", "Self-contained 3D scenes", "Vendored libraries", "motion-and-spatial.md", "never a runtime fetch of a model or a texture"]) assert.ok(row.includes(part), `the gate says ${part}`);
+});
+
+// A vendored library is the one exception to the self-contained artboard, so its conditions are the contract.
+test("a vendored library is allowed only with its provenance, its license and a scene that still degrades", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Vendored libraries");
+	assert.ok(start > 0, "the skill documents the vendored libraries rule");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of [
+		"design/<slug>/vendor/",
+		"same-origin with a relative path",
+		"vendor/README.md",
+		"sha256",
+		"the license text ships beside it",
+		"One library per design",
+		"connect-src 'none'",
+		"self-contained for everything else",
+		"still degrades",
+	]) assert.ok(section.includes(part), `the rule states ${part}`);
+	const hardRules = source.slice(source.indexOf("## Hard Rules"), source.indexOf("## Decision Gates"));
+	assert.ok(hardRules.includes("Vendored libraries"), "the self-contained hard rule names its one exception");
 });
 
 // A hand-written scene is allowed; the limits that make it safe and visible are what the skill must state.

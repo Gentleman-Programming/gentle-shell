@@ -348,6 +348,8 @@ export function expandChildTools(tools: readonly string[], activeMcpTools: reado
 	if (tools.length === 0) return [];
 	const expanded: string[] = [];
 	for (const tool of tools) {
+		// The packaged YAML deny-all rule is policy, not a Pi tool selector.
+		if (tool === '"*": false') continue;
 		if (tool === "mcp") {
 			expanded.push("codemode", "tool_search", ...activeMcpTools);
 		} else if (/^mcp__[a-zA-Z0-9_-]+$/.test(tool)) {

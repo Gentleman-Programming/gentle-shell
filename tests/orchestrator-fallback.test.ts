@@ -210,7 +210,7 @@ function gated(options: { chain?: Array<{ model: string; thinking?: "low" | "hig
 	let current = "orc/primary";
 	let now = 1000;
 	const log: string[] = [];
-	const changes: Array<{ from: string; to: string; category: string; restored?: boolean }> = [];
+	const changes: Array<{ from: string; to: string; category: string; restored?: boolean; unrecorded?: boolean }> = [];
 	const gates: Gate[] = [];
 	const resumes: string[] = [];
 	const cooldown = new ModelCooldown();
@@ -280,13 +280,37 @@ test("race: a fallback whose turn is overtaken by a user message does not start 
 	assert.equal(t.current(), "orc/primary");
 });
 
-test("race: a message that starts before the settled run is handled is not undone by it", async () => {
+test("race: a run overtaken by a newer user turn is not switched nor resumed by its late settle", async () => {
+	const t = gated();
+	t.auto.add("orc/second");
+	t.fallback.onRunStart(); // the run that will fail starts
+	const message = t.fallback.onUserMessage({ prompt: "next", running: true }); // a newer user turn is admitted before its settle
+	const settled = t.fallback.onSettled(failed("insufficient_quota"));
+	assert.equal(await message, false);
+	assert.equal(await settled, false, "the failed run began before the newer turn: no switch under it");
+	assert.equal(t.current(), "orc/primary");
+	assert.deepEqual(t.calls, []);
+	assert.deepEqual(t.resumes, []);
+	assert.equal(t.cooldown.available("orc/primary", 1000), false, "the failure itself still cools the model down");
+});
+
+test("race: a run that settles with no newer user turn since it began still falls back", async () => {
+	const t = gated();
+	t.auto.add("orc/second");
+	t.fallback.onRunStart();
+	assert.equal(await t.fallback.onSettled(failed("insufficient_quota")), true);
+	assert.equal(t.current(), "orc/second");
+	t.fallback.onRunStart(); // the next run (its own start) is a new snapshot
+	assert.equal(await t.fallback.onSettled(ok), false);
+});
+
+test("race: a message that starts before the settled run is handled and before any run began is not undone by it", async () => {
 	const t = gated();
 	t.auto.add("orc/second");
 	const message = t.fallback.onUserMessage({ prompt: "next" });
 	const settled = t.fallback.onSettled(failed("insufficient_quota"));
 	assert.equal(await message, false);
-	assert.equal(await settled, true, "the failure of the earlier run still moves the session (nothing newer started after it)");
+	assert.equal(await settled, true, "no run start was seen: the settle is judged from when it arrives");
 });
 
 test("a selection the fallback did not make ends the episode, even when it lands back on the fallback", async () => {
@@ -562,4 +586,98 @@ test("retryNow during an in-flight settle clears the primary the settle just coo
 	assert.deepEqual(t.fallback.retryNow(), { models: ["orc/primary"], providers: [] });
 	t.gates[0]!.release();
 	await settled;
+});
+
+// CodeRabbit review of the orchestrator return.
+const assistantOn = (provider: string, model: string, errorMessage: string) => [{ role: "assistant", provider, model, content: [], stopReason: "error", errorMessage }];
+
+test("review: a settled failure is bound to the model that failed, not to whatever the user selected before it ran", async () => {
+	for (const messages of [failed("insufficient_quota"), assistantOn("orc", "primary", "insufficient_quota")]) {
+		const t = gated();
+		t.auto.add("orc/second"); t.auto.add("orc/third");
+		const settled = t.fallback.onSettled(messages); // queued; the user's pick lands before it runs
+		t.setCurrent("orc/third"); t.fallback.onModelSelected("orc/third");
+		assert.equal(await settled, false, "the manual choice supersedes the failure");
+		assert.equal(t.current(), "orc/third");
+		assert.deepEqual(t.calls, [], "nothing replaced the user's model");
+		assert.deepEqual(t.changes, [], "and nothing was announced");
+		assert.deepEqual(t.resumes, []);
+		assert.equal(t.cooldown.available("orc/primary", 1000), false, "the model that failed cools down");
+		assert.equal(t.cooldown.available("orc/third", 1000), true, "the user's model carries no failure");
+	}
+});
+
+test("review: a manual choice ends the attempt history, so a later failure may use a model tried before", async () => {
+	const t = gated({ chain: [{ model: "orc/second" }, { model: "orc/third" }] });
+	t.auto.add("orc/second"); t.auto.add("orc/third");
+	assert.equal(await t.fallback.onSettled(failed("insufficient_quota")), true); // primary -> second
+	t.setCurrent("orc/third"); t.fallback.onModelSelected("orc/third"); // the user picks the third before second succeeds
+	assert.equal(await t.fallback.onSettled(failed("insufficient_quota")), true, "second was tried in the ended episode only");
+	assert.equal(t.current(), "orc/second");
+});
+
+test("review: a refused fallback model is selectable again after a retry or on the next user turn", async () => {
+	const refuse = async (t: ReturnType<typeof gated>) => {
+		const settled = t.fallback.onSettled(failed("insufficient_quota"));
+		await tickAsync();
+		t.gates.at(-1)!.release(false); // login expired: Pi refuses the only step
+		assert.equal(await settled, false);
+	};
+	for (const clear of ["retry", "user turn"] as const) {
+		const t = gated({ chain: [{ model: "orc/second" }] });
+		await refuse(t);
+		assert.equal(t.current(), "orc/primary");
+		if (clear === "retry") t.fallback.retryNow(); else await t.fallback.onUserMessage({ prompt: "next" });
+		const again = t.fallback.onSettled(failed("insufficient_quota"));
+		await tickAsync();
+		assert.equal(t.gates.length, 2, `${clear}: the refused model is tried again`);
+		t.gates.at(-1)!.release(true);
+		assert.equal(await again, true);
+		assert.equal(t.current(), "orc/second");
+	}
+	const same = gated({ chain: [{ model: "orc/second" }, { model: "orc/third" }] });
+	same.auto.add("orc/third");
+	const settled = same.fallback.onSettled(failed("insufficient_quota"));
+	await tickAsync();
+	same.gates[0]!.release(false);
+	assert.equal(await settled, true);
+	assert.deepEqual(same.calls, ["orc/second", "orc/third"], "within one pass a refusing model is not asked twice");
+});
+
+test("review: the return reads the clock for each candidate", async () => {
+	const t = gated({ chain: [{ model: "orc/second" }, { model: "orc/third" }] });
+	t.auto.add("orc/second"); t.auto.add("orc/third");
+	await t.fallback.onSettled(failed("insufficient_quota; resets in 20m")); // primary -> second
+	await t.fallback.onSettled(failed("insufficient_quota; resets in 40m")); // second -> third
+	t.calls.length = 0;
+	t.setNow(1000 + 25 * 60_000); // primary is back, second is not yet
+	const message = t.fallback.onUserMessage({ prompt: "next" });
+	await tickAsync();
+	assert.deepEqual(t.calls, ["orc/primary"], "the primary is asked first; second still cools down");
+	t.auto.add("orc/second");
+	t.setNow(1000 + 45 * 60_000); // second's wait ends while Pi works on the primary
+	t.gates.at(-1)!.release(false); // primary refused
+	assert.equal(await message, true, "second is checked against the time it is tried");
+	assert.deepEqual(t.calls, ["orc/primary", "orc/second"]);
+	assert.equal(t.current(), "orc/second");
+});
+
+test("review: a return to a model that only was skipped says no quota failure of its own", async () => {
+	const catalog = ["orc/primary", "orc/third"];
+	const t = gated({ chain: [{ model: "orc/second" }, { model: "orc/third" }], catalog });
+	t.auto.add("orc/third"); t.auto.add("orc/second");
+	await t.fallback.onSettled(failed("insufficient_quota")); // second is not in the catalog: primary -> third
+	catalog.push("orc/second"); // it shows up later
+	t.cooldown.markModelUntil("orc/primary", 100 * HOUR);
+	t.changes.length = 0;
+	assert.equal(await t.fallback.onUserMessage({ prompt: "next" }), true);
+	assert.equal(t.current(), "orc/second");
+	assert.equal(t.changes[0]!.restored, true);
+	assert.equal(t.changes[0]!.unrecorded, true, "second never failed: the notice must not claim a quota reset");
+	const failedOne = gated();
+	failedOne.auto.add("orc/second"); failedOne.auto.add("orc/primary");
+	await failedOne.fallback.onSettled(failed("insufficient_quota; resets in 5m"));
+	failedOne.setNow(1000 + 6 * 60_000);
+	await failedOne.fallback.onUserMessage({ prompt: "next" });
+	assert.equal(failedOne.changes.at(-1)!.unrecorded, undefined, "a model with a recorded failure is not marked");
 });

@@ -53,3 +53,7 @@ test("a return never appends a price label, however the prices compare", () => {
 	assert.equal(fallbackNotice({ agent: "orchestrator", from: "a/cheap", to: "b/pricey", category: C.QUOTA, restored: true }, lookup), "orchestrator: b/pricey quota reset; back from a/cheap.");
 	assert.equal(fallbackNotice({ agent: "orchestrator", from: "a/cheap", to: "x/unknown", category: C.QUOTA, restored: true }, lookup), "orchestrator: x/unknown quota reset; back from a/cheap.");
 });
+
+test("review: a return to a model with no recorded failure says it is available, never that its quota reset", () => {
+	assert.equal(fallbackNotice({ agent: "orchestrator", from: "a/cheap", to: "b/skipped", category: C.QUOTA, restored: true, unrecorded: true }), "orchestrator: b/skipped is available again; back from a/cheap.");
+});

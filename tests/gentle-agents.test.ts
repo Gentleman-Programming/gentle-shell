@@ -9785,3 +9785,43 @@ test("wiring: the fallback's continuation never returns, once, even through a pr
 		assert.deepEqual(t.selected, ["rtn4/backup", "rtn4/main"], "the same text again is the user's");
 	} finally { await t.done(); }
 });
+
+// CodeRabbit review of the orchestrator return, as the extension wires it.
+test("wiring: a Claude Bridge wake (a plain user message the extension generated) never returns the orchestrator", async () => {
+	const t = await returnRig("rtn5");
+	try {
+		await t.fail();
+		assert.deepEqual(t.selected, ["rtn5/backup"]);
+		t.reset();
+		const sessionId = t.ctx.sessionManager.getSessionId();
+		const nonce = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d";
+		const wake = `[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue. [gentle-agents wake: ${nonce}]`;
+		const entries = [{ type: "custom", customType: "gentle-agents.wake-identity", data: { sessionId, nonce, text: wake } }];
+		(t.ctx.sessionManager as unknown as { getEntries: () => unknown[] }).getEntries = () => entries;
+		await t.fake.fire("session_start", t.ctx, { reason: "reload" });
+		await t.message({ prompt: wake });
+		assert.deepEqual(t.selected, ["rtn5/backup"], "the wake carries a child result: it is not the user's next message");
+		await t.message({ prompt: wake.replace(nonce, "other") });
+		assert.deepEqual(t.selected, ["rtn5/backup", "rtn5/main"], "any other text is the user's");
+	} finally { await t.done(); }
+	const compat = await returnRig("rtn5c");
+	try {
+		await compat.fail();
+		compat.reset();
+		await compat.message({ prompt: "[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue." });
+		assert.deepEqual(compat.selected, ["rtn5c/backup"], "the compatibility wake (no transformer) is a wake too");
+	} finally { await compat.done(); }
+});
+
+test("wiring: a user turn admitted before the failed run settles is not switched under by that run's fallback", async () => {
+	const t = await returnRig("rtn6");
+	try {
+		await t.fake.fire("agent_start", t.ctx, { type: "agent_start" });
+		await t.fake.fire("agent_end", t.ctx, { type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "insufficient_quota: monthly usage limit reached" }] });
+		await t.message({ prompt: "typed while the failed run was retrying" });
+		await t.fake.fire("agent_settled", t.ctx, { type: "agent_settled", aborted: false });
+		await tick(); await tick();
+		assert.deepEqual(t.selected, [], "the newer user turn keeps its model");
+		assert.equal(t.fake.userMessages.length, 0, "and no continuation lands in it");
+	} finally { await t.done(); }
+});

@@ -2063,6 +2063,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// A run a custom message starts (a wake, a notification) is not the user's next message.
 		if (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !ctx || event?.messageType === "custom") return;
 		const prompt = event && "prompt" in event ? event.prompt : undefined;
+		// A Claude Bridge wake is a plain user message the extension generated: it carries a child result.
+		if (typeof prompt === "string" && (prompt === bridgeWakeIdentity?.text || prompt === PARENT_WAKE_TEXT)) return;
 		try {
 			await orchestratorFallbackFor(ctx).onUserMessage({ running: parentRunActive, ...(typeof prompt === "string" ? { prompt } : {}) });
 		} catch (error: unknown) {
@@ -2078,6 +2080,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("agent_start", (_event, ctx) => {
 		activeAgentRuns += 1;
 		parentRunActive = true;
+		// The fallback judges a failed run against the user turns admitted since this start.
+		if (deps.env.GENTLE_PI_AGENTS_CHILD !== "1" && ctx) orchestratorFallbackFor(ctx).onRunStart();
 		if (ownsInboundDisplay(ctx)) for (const entry of inboundDisplay.values()) if (entry.state === "idle") entry.state = "consumed";
 		// The run carries everything stored while the parent was idle.
 		wakeOwed = false;

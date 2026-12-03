@@ -44,7 +44,8 @@ interface Return {
 	failed: ReadonlyMap<string, TerminalErrorCategory>;
 }
 
-type AssistantLike = { role?: unknown; stopReason?: unknown; errorMessage?: unknown };
+type AssistantLike = { role?: unknown; stopReason?: unknown; errorMessage?: unknown; provider?: unknown; model?: unknown };
+const lastAssistant = (messages: readonly unknown[]) => [...messages].reverse().find((message) => (message as AssistantLike)?.role === "assistant") as AssistantLike | undefined;
 
 export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 	const tried = new Set<string>();
@@ -60,9 +61,12 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 		queue = run.catch(() => undefined);
 		return run;
 	};
-	// Counts the user turns that started: a settle overtaken by one never switches
-	// again nor resumes into the run the user started.
+	// Counts the user turns admitted (also while a run is still unsettled): a settle
+	// overtaken by one never switches again nor resumes into the run the user started.
 	let userTurn = 0;
+	// `userTurn` as it was when the run that is about to settle started, so a user turn
+	// admitted between its failure and its settle is seen as newer than that run.
+	let runTurn: number | undefined;
 	// The model the fallback itself is selecting: Pi's model_select for it is not a manual change.
 	let selecting: string | undefined;
 	// The text of the resume the fallback sent, until the run it starts is seen.
@@ -105,18 +109,21 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 		}
 		return ok ? "switched" : "refused";
 	};
+	// A manual choice (or any other end of the episode) starts the next fallback from scratch.
 	const endEpisode = () => {
 		away = undefined;
 		resumePending = undefined;
+		tried.clear();
 	};
-	const settle = async (turn: number, messages: readonly unknown[], settled: { aborted?: boolean }): Promise<boolean> => {
+	/** `failedModel` and `bound` (the selection epoch) are those of the moment the run settled, before it was queued. */
+	const settle = async (turn: number, bound: number, failedModel: string | undefined, messages: readonly unknown[], settled: { aborted?: boolean }): Promise<boolean> => {
 		if (settled.aborted) {
 			// The user stopped the run: never resume it on another model.
 			tried.clear();
 			resumePending = undefined;
 			return false;
 		}
-		const last = [...messages].reverse().find((message) => (message as AssistantLike)?.role === "assistant") as AssistantLike | undefined;
+		const last = lastAssistant(messages);
 		const category = assistantErrorCategory(last);
 		if (category === undefined) {
 			// Success or an abort ends the episode.
@@ -127,14 +134,15 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 		const chain = deps.chain();
 		if (!chain.length || !shouldFallBack(category)) return false;
 		const now = deps.now();
-		const current = deps.current();
-		if (tried.size === 0) episodeThinking = deps.thinking();
+		const current = failedModel;
+		// The failure belongs to the model that failed, whatever the session selects by now.
+		if (current) deps.cooldown.mark(current, category, now, last?.errorMessage);
+		// The user chose a model since the run failed: theirs stands.
+		if (epoch !== bound) return false;
 		// A model chosen by hand since the last fallback starts over.
 		if (away && away.model !== current) endEpisode();
-		if (current) {
-			tried.add(current);
-			deps.cooldown.mark(current, category, now, last?.errorMessage);
-		}
+		if (tried.size === 0) episodeThinking = deps.thinking();
+		if (current) tried.add(current);
 		for (;;) {
 			const pick = pickModel(current, chain, { cooldown: deps.cooldown, now, tried });
 			if (!pick?.fallback || !pick.model) return false;
@@ -167,8 +175,16 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 	return {
 		/** Handles a settled run (its last attempt's messages); true when the session moved to a fallback and resumed. */
 		onSettled(messages: readonly unknown[], settled: { aborted?: boolean } = {}): Promise<boolean> {
-			const turn = userTurn;
-			return serial(() => settle(turn, messages, settled));
+			const turn = runTurn ?? userTurn;
+			runTurn = undefined;
+			const named = lastAssistant(messages);
+			const failedModel = typeof named?.provider === "string" && typeof named.model === "string" ? `${named.provider}/${named.model}` : deps.current();
+			const bound = epoch;
+			return serial(() => settle(turn, bound, failedModel, messages, settled));
+		},
+		/** A run starts (`agent_start`): the user turns admitted after this one are newer than the run if it fails. */
+		onRunStart(): void {
+			runTurn ??= userTurn;
 		},
 		/**
 		 * Pi selected a model (`model_select`). A selection the fallback did not make
@@ -192,6 +208,8 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 		 */
 		retryNow(): { models: string[]; providers: string[] } {
 			const now = deps.now();
+			// A model Pi refused (a login fixed since) is a candidate again.
+			tried.clear();
 			// The model the session sits on counts too: with no episode (chain exhausted, a primary a
 			// subagent cooled) or a settle in flight, it may be the very model that is cooling down.
 			const models = [...new Set([...(deps.current() ? [deps.current()!] : []), ...(away?.origin ? [away.origin] : []), ...(pendingOrigin ? [pendingOrigin] : []), ...deps.chain().map((step) => step.model)])];
@@ -208,7 +226,9 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 		onUserMessage(state: { running?: boolean; resume?: boolean; prompt?: string } = {}): Promise<boolean> {
 			const resume = state.resume === true || (resumePending !== undefined && typeof state.prompt === "string" && state.prompt.includes(resumePending));
 			if (resume) resumePending = undefined;
-			if (!resume && !state.running) userTurn += 1;
+			if (!resume) userTurn += 1;
+			// A user turn on its own starts a new episode: a model refused earlier (an expired login) may be tried again.
+			if (!resume && !state.running) tried.clear();
 			if (resume || state.running) return Promise.resolve(false);
 			return serial(async () => {
 				const episode = away;
@@ -223,15 +243,15 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 				const earlier: Array<{ model: string; thinking: ThinkingLevel | undefined }> = [];
 				if (episode.origin) earlier.push({ model: episode.origin, thinking: episode.thinking });
 				for (const step of index < 0 ? [] : chain.slice(0, index)) if (!earlier.some((entry) => entry.model === step.model)) earlier.push({ model: step.model, thinking: step.thinking ?? episode.thinking });
-				const now = deps.now();
 				for (const candidate of earlier) {
+					const now = deps.now();
 					if (candidate.model === episode.model || !deps.cooldown.available(candidate.model, now) || !deps.available(candidate.model)) continue;
 					// Pi may refuse or throw (an expired login): the next candidate gets its turn.
 					const switched = await switchTo(candidate.model);
 					if (switched === "overridden") return false;
 					if (switched === "refused") continue;
 					if (candidate.thinking) deps.setThinking(candidate.thinking);
-					deps.announce({ agent: "orchestrator", from: episode.model, to: candidate.model, category: episode.failed.get(candidate.model) ?? episode.category, restored: true });
+					deps.announce({ agent: "orchestrator", from: episode.model, to: candidate.model, category: episode.failed.get(candidate.model) ?? episode.category, restored: true, ...(episode.failed.has(candidate.model) ? {} : { unrecorded: true }) });
 					away = candidate.model === episode.origin ? undefined : { ...episode, model: candidate.model };
 					// A later failure may walk the chain again from the model it returned to.
 					tried.clear();

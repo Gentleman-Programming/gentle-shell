@@ -235,3 +235,54 @@ test("a parsed quota reset never shortens a longer wait the model already has", 
 	syncUsageCooldown({ provider: "agy", limits: [{ name: "long", limitReached: true, windows: [{ usedPercent: 100, resetAt: now + 3_600_000 }] }] }, cooldown, now);
 	assert.equal(cooldown.available("agy/long", now + 9 * 3_600_000), false, "a usage reading with an earlier reset does not shorten it either");
 });
+
+// CodeRabbit review of the orchestrator return.
+test("review: a quota wait added over an AUTH wait never releases it when quota waits are cleared", () => {
+	const window = (usedPercent: number, resetAt: number | null) => ({ label: "7d", usedPercent, windowSeconds: 604_800, resetAt });
+	const cooldown = new ModelCooldown();
+	cooldown.mark("openai/gpt-5.4", C.AUTH, 1_000); // until 1_000 + 30 min
+	cooldown.markModelUntil("openai/gpt-5.4", 1_000 + 3_600_000); // a longer quota wait
+	assert.equal(cooldown.reason("openai/gpt-5.4", 2_000), C.QUOTA, "the longer wait names the reason");
+	assert.equal(cooldown.clearQuota("openai/gpt-5.4", 2_000), true, "the quota wait was running");
+	assert.equal(cooldown.available("openai/gpt-5.4", 2_000), false, "the AUTH wait stands");
+	assert.equal(cooldown.reason("openai/gpt-5.4", 2_000), C.AUTH);
+	assert.equal(cooldown.available("openai/gpt-5.4", 1_000 + 30 * 60_000), true, "until the AUTH wait ends");
+	const fetched = new ModelCooldown();
+	fetched.mark("openai/gpt-5.4", C.AUTH, 1_000);
+	fetched.markModelUntil("openai/gpt-5.4", 1_000 + 3_600_000);
+	syncUsageCooldown({ provider: "openai", limits: [{ name: "codex", scope: "provider", limitReached: false, windows: [window(10, 90_000_000)] }] }, fetched, 2_000, { fetched: true });
+	assert.equal(fetched.available("openai/gpt-5.4", 2_000), false, "a fetched reading with room keeps the AUTH wait");
+	const quotaThenAuth = new ModelCooldown();
+	quotaThenAuth.mark("a/m", C.QUOTA, 1_000, "resets in 10h");
+	quotaThenAuth.mark("a/m", C.AUTH, 1_000);
+	assert.equal(quotaThenAuth.clearQuota("a/m", 2_000), true);
+	assert.equal(quotaThenAuth.available("a/m", 2_000), false, "a later AUTH failure survives the quota clear");
+});
+
+test("review: a fetched reading with only stale full windows neither adds nor clears waits", () => {
+	const window = (usedPercent: number, resetAt: number | null) => ({ label: "7d", usedPercent, windowSeconds: 604_800, resetAt });
+	const cooldown = new ModelCooldown();
+	cooldown.mark("openai/gpt-5.5", C.QUOTA, 1_000, "usage limit");
+	syncUsageCooldown({ provider: "openai", limits: [{ name: "codex", scope: "provider", limitReached: false, windows: [window(100, 500)] }] }, cooldown, 2_000, { fetched: true });
+	assert.equal(cooldown.available("openai/gpt-5.5", 2_000), false, "a stale reading does not show room: the quota error's wait stands");
+	assert.equal(cooldown.providerWaiting("openai", 2_000), false, "and it adds no provider wait");
+	syncUsageCooldown({ provider: "openai", limits: [{ name: "codex", scope: "provider", limitReached: false, windows: [window(10, 90_000), window(100, 500)] }] }, cooldown, 2_000, { fetched: true });
+	assert.equal(cooldown.available("openai/gpt-5.5", 2_000), false, "one stale full window among others is no room either");
+});
+
+test("review: a relative reset never accepts a prefix of a comma-separated duration", async () => {
+	const { parseQuotaReset } = await import("../lib/model-fallback-policy.ts");
+	const now = new Date(2026, 11, 3, 15, 0, 0).getTime();
+	assert.equal(parseQuotaReset("quota exhausted; resets in 1h, 30m", now), undefined);
+	assert.equal(parseQuotaReset("quota exhausted; resets in 1h,30m", now), undefined);
+	assert.equal(parseQuotaReset("quota exhausted; resets in 45m, then", now), now + 45 * 60_000, "a comma before words still ends the duration");
+	assert.equal(parseQuotaReset("quota exhausted; resets in 45m.", now), now + 45 * 60_000);
+});
+
+test("review: a clock reset with an invalid seconds field is unparseable", async () => {
+	const { parseQuotaReset } = await import("../lib/model-fallback-policy.ts");
+	const now = new Date(2026, 11, 3, 9, 0, 0).getTime();
+	for (const bad of ["limit; resets 10:00:xx", "limit; resets 10:00:x p.m."]) assert.equal(parseQuotaReset(bad, now), undefined, bad);
+	assert.equal(parseQuotaReset("limit; resets 10:00: You've reached", now), new Date(2026, 11, 3, 10).getTime(), "a colon before prose is not a seconds field");
+	assert.equal(parseQuotaReset("Claude quota exceeded — resets 10:00:00 p.m.: You've reached your Fable limit.", now), new Date(2026, 11, 3, 22).getTime());
+});

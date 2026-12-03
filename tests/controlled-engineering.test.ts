@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, getCurrentSystemPrompt, type FauxResponseFactory } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 
 // ---------------------------------------------------------------------------
@@ -81,6 +82,7 @@ const WRITER = `${COMMON}\n\n${WRITER_BLOCK}`;
 const VERIFIER = `${COMMON}\n\n${VERIFIER_BLOCK}`;
 
 const CHILD_FLAG = "GENTLE_PI_CONTROLLED_ENGINEERING";
+const REMINDER = "Continue the current task under Controlled Engineering. If the next change has no supporting evidence, do not make that change.";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 
@@ -172,6 +174,59 @@ test("S2/S6: an organic primary with the option on gets the writer section verba
 	assert.ok(section.startsWith(WRITER));
 	assert.doesNotMatch(WRITER, /codegraph/i);
 	assert.doesNotMatch(VERIFIER, /codegraph/i);
+});
+
+test("the first work request after a transition carries one reminder, including an overflow continuation", async (t) => {
+	writeProfiles();
+	const cwd = join(root, "project");
+	const faux = fauxProvider({ models: [{ id: "first" }, { id: "second" }] });
+	const modelRuntime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "models.json"), allowModelNetwork: false, refreshOnCreate: false });
+	modelRuntime.registerNativeProvider(faux.provider);
+	await modelRuntime.setRuntimeApiKey(faux.provider.id, "fixture");
+	const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } });
+	const resourceLoader = new DefaultResourceLoader({
+		cwd, agentDir: root, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+		extensionFactories: [createGentleAiExtension({ processEnv: fixtureEnvironment, nativeReviewCli: null, candidateViews: null, resolveTelemetryTriggerBinary: () => { throw new Error("offline fixture"); } })],
+	});
+	await resourceLoader.reload();
+	const { session } = await createAgentSession({ cwd, agentDir: root, modelRuntime, model: faux.getModel(), resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(cwd), noTools: "all" });
+	t.after(() => session.dispose());
+	const errors: string[] = [];
+	await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
+	const received: Array<{ rules: boolean; reminders: number }> = [];
+	const capture = (reply = fauxAssistantMessage("Done.")): FauxResponseFactory => context => {
+		const system = getCurrentSystemPrompt(context.messages);
+		received.push({ rules: system.includes(WRITER), reminders: occurrences(JSON.stringify(context.messages), REMINDER) });
+		return reply;
+	};
+	const check = async (label: string, rules: boolean, reminders: number) => {
+		faux.setResponses([capture()]);
+		await session.prompt(label);
+		assert.deepEqual(received.splice(0), [{ rules, reminders }], label);
+	};
+	await check("startup", false, 0);
+	writeProfiles({ orchestratorMode: "organic", controlledEngineering: true });
+	await check("off to on", true, 1);
+	await session.setModel(faux.getModel());
+	await check("same model, same enabled policy", true, 0);
+	await session.setModel(faux.getModel("second")!);
+	await check("different model", true, 1);
+	const summary = capture(fauxAssistantMessage("## Summary\nContinue."));
+	faux.setResponses([summary, summary]); // Pi may also summarize a split turn's prefix.
+	await session.compact();
+	assert.ok(received.length > 0);
+	for (const request of received.splice(0)) assert.deepEqual(request, { rules: false, reminders: 0 }, "no reminder to the summarizer");
+	await session.setModel(faux.getModel());
+	await check("compaction plus model switch", true, 1);
+	await check("ordinary turn", true, 0);
+	faux.setResponses([capture(fauxAssistantMessage("", { stopReason: "error", errorMessage: "maximum context length exceeded" })), summary, summary, capture()]);
+	await session.prompt("Recover and continue working.");
+	assert.deepEqual(received.splice(0), [{ rules: true, reminders: 0 }, { rules: false, reminders: 0 }, { rules: false, reminders: 0 }, { rules: true, reminders: 1 }], "overflow retry retains the rules and gets the reminder");
+	await check("after retry", true, 0);
+	writeProfiles();
+	await session.setModel(faux.getModel("second")!);
+	await check("disabled destination", false, 0);
+	assert.deepEqual(errors, []);
 });
 
 test("S1/S2: turning the option off removes either section and leaves the prompt of a profile that never had it", async () => {

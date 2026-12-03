@@ -93,9 +93,13 @@ function hookFixture(t: TestContext, child = false) {
 	const cwd = mkdtempSync(join(tmpdir(), "reply-language-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const handlers = new Map<string, Handler>();
+	const contextHandlers: Handler[] = [];
 	const sent: Array<{ message: { customType: string; content: string; display: boolean }; options: unknown }> = [];
 	const pi = {
-		on(name: string, handler: Handler) { handlers.set(name, handler); },
+		on(name: string, handler: Handler) {
+			if (name === "context_with_system") contextHandlers.push(handler);
+			else handlers.set(name, handler);
+		},
 		events: { on() {}, emit() {} }, registerCommand() {}, registerTool() {},
 		getActiveTools: () => ["read"], getFlag: () => undefined,
 		sendMessage(message: never, options: unknown) { sent.push({ message, options }); },
@@ -113,7 +117,14 @@ function hookFixture(t: TestContext, child = false) {
 		sent,
 		input: (text: string, source = "interactive") => handlers.get("input")!({ type: "input", text, source }, ctx),
 		// P1: the anchor runs in `context_with_system`, so a changed list never folds Pi's system messages.
-		context: (messages: unknown[]) => handlers.get("context_with_system")?.({ type: "context_with_system", messages }, ctx) as { messages?: unknown[] } | undefined,
+		context: async (messages: unknown[]) => {
+			let result: { messages: unknown[] } | undefined;
+			for (const handler of contextHandlers) {
+				const next = await handler({ type: "context_with_system", messages: result?.messages ?? messages }, ctx) as typeof result;
+				if (next) result = next;
+			}
+			return result;
+		},
 	};
 }
 

@@ -2081,7 +2081,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		profileReader.reset();
 	};
 	// A full subscription window makes model fallbacks skip that provider until it resets.
-	const usage = new UsageStore((reading) => syncUsageCooldown(reading, sharedCooldown(), Date.now()));
+	const usage = new UsageStore((reading, source) => syncUsageCooldown(reading, sharedCooldown(), Date.now(), { fetched: source === "fetched" }));
 	// Providers gentle-shell has never heard of get a usage source too, when
 	// the extension that owns them registers one on pi.events; see the
 	// USAGE_SOURCE_EVENT subscription below.
@@ -2207,7 +2207,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			notifyUsageSettled();
 			return false;
 		}
-		usage.record(settled);
+		usage.record(settled, "fetched");
 		usageFailures.delete(provider);
 		notifyUsageSettled();
 		return true;

@@ -43,3 +43,13 @@ test("a launch that starts on a fallback says the primary is still cooling down"
 	assert.equal(fallbackNotice({ agent: "explore", from: "a/cheap", to: "b/pricey", category: C.QUOTA, launch: true }, lookup),
 		"explore: a/cheap is still cooling down after its usage limit; starting on b/pricey (5.0x the price).");
 });
+
+test("a return to the primary names the reset and the fallback it leaves", () => {
+	assert.equal(fallbackNotice({ agent: "orchestrator", from: "ag/gemini", to: "cl/fable", category: C.QUOTA, restored: true }), "orchestrator: cl/fable quota reset; back from ag/gemini.");
+	assert.equal(fallbackNotice({ agent: "orchestrator", from: "ag/gemini", to: "cl/fable", category: C.NETWORK, restored: true }), "orchestrator: cl/fable is available again; back from ag/gemini.");
+});
+
+test("a return never appends a price label, however the prices compare", () => {
+	assert.equal(fallbackNotice({ agent: "orchestrator", from: "a/cheap", to: "b/pricey", category: C.QUOTA, restored: true }, lookup), "orchestrator: b/pricey quota reset; back from a/cheap.");
+	assert.equal(fallbackNotice({ agent: "orchestrator", from: "a/cheap", to: "x/unknown", category: C.QUOTA, restored: true }, lookup), "orchestrator: x/unknown quota reset; back from a/cheap.");
+});

@@ -21,6 +21,39 @@ const EXHAUSTED = new Set<TerminalErrorCategory>([TERMINAL_ERROR_CATEGORY.QUOTA,
 /** How long a failed model is skipped by every agent of the process. */
 export const COOLDOWN_MS = { exhausted: 30 * 60_000, transient: 2 * 60_000 } as const;
 
+const UNIT_MS = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 } as const;
+
+/**
+ * When a quota error says its limit resets: `resets in 28h42m39s` (any of
+ * d/h/m/s) or a local clock time, `resets 10:00:00 p.m.` / `resets 10:00 pm` /
+ * `resets 22:00`, taken as its next occurrence. Epoch ms, undefined when the
+ * text states none or the time is not in the future.
+ */
+export function parseQuotaReset(message: unknown, now: number): number | undefined {
+	if (typeof message !== "string") return undefined;
+	const relative = /\bresets?\s+in\s+((?:\d+\s*[dhms](?![a-z])\s*)+)(?![a-z0-9])(?!\s+\d)/i.exec(message);
+	if (relative) {
+		let ms = 0;
+		for (const part of relative[1]!.matchAll(/(\d+)\s*([dhms])/gi)) ms += Number(part[1]) * UNIT_MS[part[2]!.toLowerCase() as keyof typeof UNIT_MS];
+		return ms > 0 ? now + ms : undefined;
+	}
+	const clock = /\bresets?\s+(?:at\s+)?(?<!\d)(\d{1,2}):(\d{2})(?!\d)(?::(\d{2})(?!\d))?(?!:?\d)(?:\s*([ap])\.?\s*m\b\.?)?(?!\s*[ap]\.?\s*m)(?![a-z0-9])/i.exec(message);
+	if (!clock) return undefined;
+	let hour = Number(clock[1]);
+	const minute = Number(clock[2]);
+	const second = Number(clock[3] ?? 0);
+	const meridian = clock[4]?.toLowerCase();
+	if (meridian) {
+		if (hour < 1 || hour > 12) return undefined;
+		hour = (hour % 12) + (meridian === "p" ? 12 : 0);
+	}
+	if (hour > 23 || minute > 59 || second > 59) return undefined;
+	const at = new Date(now);
+	at.setHours(hour, minute, second, 0);
+	if (at.getTime() <= now) at.setDate(at.getDate() + 1);
+	return at.getTime();
+}
+
 export function shouldFallBack(category: TerminalErrorCategory | undefined): boolean {
 	return category !== undefined && FALL_BACK.has(category);
 }
@@ -38,6 +71,24 @@ export class ModelCooldown {
 	clearProvider(provider: string): void {
 		this.providers.delete(provider);
 	}
+	/** True while the provider as a whole is waiting for a subscription window to reset. */
+	providerWaiting(provider: string, now: number): boolean {
+		const until = this.providers.get(provider);
+		return until !== undefined && now < until;
+	}
+	/** Ends a model's own quota wait (never a transient or auth one); true when one was running. */
+	clearQuota(model: string, now: number): boolean {
+		const until = this.until.get(model);
+		if (until === undefined || now >= until) return false;
+		if ((this.why.get(model) ?? TERMINAL_ERROR_CATEGORY.QUOTA) !== TERMINAL_ERROR_CATEGORY.QUOTA) return false;
+		this.until.delete(model);
+		this.why.delete(model);
+		return true;
+	}
+	/** Ends the quota wait of every model of `provider`; returns the models released. */
+	clearProviderQuota(provider: string, now: number): string[] {
+		return [...this.until.keys()].filter((model) => providerOf(model) === provider && this.clearQuota(model, now));
+	}
 	private providerWaits(model: string, now: number): boolean {
 		const provider = providerOf(model);
 		const until = provider === undefined ? undefined : this.providers.get(provider);
@@ -46,9 +97,11 @@ export class ModelCooldown {
 		this.providers.delete(provider!);
 		return false;
 	}
-	mark(model: string, category: TerminalErrorCategory, now: number): void {
+	/** `message` is the provider's error text: a quota error that states its reset cools the model down until then. */
+	mark(model: string, category: TerminalErrorCategory, now: number, message?: unknown): void {
 		if (!shouldFallBack(category)) return;
-		const until = now + (EXHAUSTED.has(category) ? COOLDOWN_MS.exhausted : COOLDOWN_MS.transient);
+		const reset = category === TERMINAL_ERROR_CATEGORY.QUOTA ? parseQuotaReset(message, now) : undefined;
+		const until = reset ?? now + (EXHAUSTED.has(category) ? COOLDOWN_MS.exhausted : COOLDOWN_MS.transient);
 		if (until >= (this.until.get(model) ?? 0)) this.why.set(model, category);
 		this.until.set(model, Math.max(this.until.get(model) ?? 0, until));
 	}
@@ -89,11 +142,12 @@ type UsageLike = {
  * a reading with room releases it. A full window whose reset already passed
  * is a stale reading and blocks nothing; a spent limit with no reset time at
  * all waits the usual exhausted time. A model's own failures stay.
+ * With `source.fetched` and no limit reached, the provider's per-model quota waits end too.
  * NaN's reading is advisory: it reports legacy per-model token caps while
  * billing from a shared credit pool, so it never cools anything down; NaN's
  * real quota errors still do, through `mark`.
  */
-export function syncUsageCooldown(usage: UsageLike, cooldown: ModelCooldown, now: number): void {
+export function syncUsageCooldown(usage: UsageLike, cooldown: ModelCooldown, now: number, source: { fetched?: boolean } = {}): void {
 	if (ADVISORY_USAGE_PROVIDERS.has(usage.provider)) {
 		cooldown.clearProvider(usage.provider);
 		return;
@@ -113,6 +167,11 @@ export function syncUsageCooldown(usage: UsageLike, cooldown: ModelCooldown, now
 	const providerUntil = covering.length ? Math.min(...covering) : all ? Math.min(...(spent as number[])) : undefined;
 	if (providerUntil !== undefined) cooldown.markProvider(usage.provider, providerUntil);
 	else cooldown.clearProvider(usage.provider);
+	// A reading the provider published on request, with no limit reached, shows the
+	// quota is back (e.g. an early reset the user bought): per-model quota waits end.
+	// A reading that arrived with a response (headers) never does: it comes with the
+	// very response of a rejected model and would bring that model straight back.
+	if (source.fetched && spent.length > 0 && spent.every((until) => until === undefined)) cooldown.clearProviderQuota(usage.provider, now);
 	usage.limits.forEach((limit, index) => {
 		const until = spent[index];
 		// Display names ("GPT-5.3 Codex_Spark") are matched in model-id form.

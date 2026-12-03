@@ -628,19 +628,23 @@ export function renderUsagePanel(usages: ProviderUsage[], theme: UsageTheme, wid
 	return lines.map((line) => truncateToWidth(line, width, "…"));
 }
 
+/** A snapshot came from a usage request ("fetched") or rode along a model response ("headers"). */
+export type UsageSnapshotSource = "fetched" | "headers";
+
 export class UsageStore {
 	private readonly usages = new Map<string, ProviderUsage>();
 
-	private readonly onRecord: ((usage: ProviderUsage) => void) | undefined;
+	private readonly onRecord: ((usage: ProviderUsage, source: UsageSnapshotSource) => void) | undefined;
 
-	/** `onRecord` hears every reading, e.g. the model fallback cooldown. */
-	constructor(onRecord?: (usage: ProviderUsage) => void) {
+	/** `onRecord` hears every reading, e.g. the model fallback cooldown, with where it came from. */
+	constructor(onRecord?: (usage: ProviderUsage, source: UsageSnapshotSource) => void) {
 		this.onRecord = onRecord;
 	}
 
-	record(usage: ProviderUsage): void {
+	/** `source` defaults to the conservative "headers": only a refresh the provider answered on request is "fetched". */
+	record(usage: ProviderUsage, source: UsageSnapshotSource = "headers"): void {
 		this.usages.set(usage.provider, usage);
-		try { this.onRecord?.(usage); } catch { /* A listener never breaks the usage panel. */ }
+		try { this.onRecord?.(usage, source); } catch { /* A listener never breaks the usage panel. */ }
 	}
 
 	get(provider: string): ProviderUsage | undefined {

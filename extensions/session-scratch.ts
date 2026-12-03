@@ -95,10 +95,17 @@ function setDarwinSessionBin(env: NodeJS.ProcessEnv, enabled: boolean) {
 export function createSessionScratchExtension(options: SessionScratchOptions = {}): (pi: ExtensionAPI) => void {
 	const env = options.env ?? process.env;
 	const darwin = (options.platform ?? process.platform) === "darwin";
+	const inheritedMktempScratch = env.GENTLE_PI_MKTEMP_SCRATCH;
+	let publishedMktempScratch: string | undefined;
 	let insertedSessionBin = false;
 	const restoreSessionPath = () => {
 		if (insertedSessionBin) setDarwinSessionBin(env, false);
 		insertedSessionBin = false;
+		if (publishedMktempScratch && env.GENTLE_PI_MKTEMP_SCRATCH === publishedMktempScratch) {
+			if (inheritedMktempScratch === undefined) delete env.GENTLE_PI_MKTEMP_SCRATCH;
+			else env.GENTLE_PI_MKTEMP_SCRATCH = inheritedMktempScratch;
+		}
+		publishedMktempScratch = undefined;
 	};
 	const now = options.now ?? Date.now;
 	const alive = options.isProcessAlive ?? isProcessAlive;
@@ -367,11 +374,19 @@ export function createSessionScratchExtension(options: SessionScratchOptions = {
 	};
 
 	return (pi: ExtensionAPI) => {
-		if (env.GENTLE_PI_AGENTS_CHILD === "1") return;
+		if (env.GENTLE_PI_AGENTS_CHILD === "1") {
+			// A delegated child inherits the shim but owns a different scratch root.
+			if (darwin && inheritedMktempScratch && env.TMPDIR) env.GENTLE_PI_MKTEMP_SCRATCH = env.TMPDIR;
+			return;
+		}
 		pi.on("session_start", (event, ctx) => {
 			try {
 				startSession(ctx, (event as { reason?: string }).reason ?? "startup");
-				if (darwin && activeSessions.get(env)?.ledger.scratchDir && !insertedSessionBin) insertedSessionBin = setDarwinSessionBin(env, true);
+				const scratch = activeSessions.get(env)?.ledger.scratchDir;
+				if (darwin && scratch) {
+					publishedMktempScratch = env.GENTLE_PI_MKTEMP_SCRATCH = scratch;
+					if (!insertedSessionBin) insertedSessionBin = setDarwinSessionBin(env, true);
+				}
 			} catch { /* The session keeps the inherited TMPDIR. */ }
 		});
 		pi.on("session_shutdown", (event) => {

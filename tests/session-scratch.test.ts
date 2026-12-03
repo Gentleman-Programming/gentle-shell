@@ -176,9 +176,14 @@ test("Darwin shell scripts create bare mktemp directories inside the active sess
 	const dir = realpathSync(run(`d=$(mktemp -d) && printf x > "$d/a.txt" && printf '%s' "$d"`));
 	assert.equal(dirname(dir), realpathSync(scratch));
 	assert.equal(isTempTarget(join(dir, "a.txt"), env), true);
+	assert.equal(dirname(realpathSync(run("mktemp -d", { ...env, TMPDIR: join(scratch, "already-cleaned") }))), realpathSync(scratch));
 	const child = join(scratch, "child");
 	mkdirSync(child);
-	assert.equal(dirname(realpathSync(run("mktemp -d", { ...env, TMPDIR: child }))), realpathSync(child));
+	const childEnv = { ...env, TMPDIR: child, GENTLE_PI_AGENTS_CHILD: "1" };
+	const delegated = session(fx, { env: childEnv });
+	await delegated.start();
+	assert.equal(dirname(realpathSync(run("mktemp -d", childEnv))), realpathSync(child));
+	assert.equal(dirname(realpathSync(run("mktemp -d", { ...childEnv, TMPDIR: join(child, "gone") }))), realpathSync(child));
 	assert.equal(dirname(realpathSync(run('mktemp -d "$base/explicit.XXXXXX"', { ...env, base: fx.base }))), fx.base);
 	await s.shutdown();
 	assert.equal(env.PATH, "/usr/bin:/bin");

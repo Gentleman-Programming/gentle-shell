@@ -3,7 +3,11 @@
 # Only adapt the bare directory form; preserve BSD options and explicit paths.
 if [ "$#" -eq 1 ] && [ "$1" = -d ]; then
     case ${TMPDIR:-} in
-        /*) exec /usr/bin/mktemp -d "${TMPDIR%/}/tmp.XXXXXXXXXX" ;;
+        /*) root=$TMPDIR
+            if [ ! -d "$root" ]; then
+                case ${GENTLE_PI_MKTEMP_SCRATCH:-} in /*) root=$GENTLE_PI_MKTEMP_SCRATCH ;; esac
+            fi
+            exec /usr/bin/mktemp -d "${root%/}/tmp.XXXXXXXXXX" ;;
     esac
 fi
 exec /usr/bin/mktemp "$@"

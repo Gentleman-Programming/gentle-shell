@@ -1,0 +1,9 @@
+#!/bin/sh
+# BSD mktemp with no template uses the Darwin user temp root, not TMPDIR.
+# Only adapt the bare directory form; preserve BSD options and explicit paths.
+if [ "$#" -eq 1 ] && [ "$1" = -d ]; then
+    case ${TMPDIR:-} in
+        /*) exec /usr/bin/mktemp -d "${TMPDIR%/}/tmp.XXXXXXXXXX" ;;
+    esac
+fi
+exec /usr/bin/mktemp "$@"

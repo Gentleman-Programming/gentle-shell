@@ -7,6 +7,7 @@ import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension, SCRATCH_COMMAND_USAGE } from "../extensions/session-scratch.ts";
 import * as scratchLib from "../lib/session-scratch.ts";
+import { isTempTarget } from "../lib/path-consent-fence.ts";
 import { gitArtifactTargets, LEDGER_ARTIFACTS_CAP, LEDGER_VERSION, type ScratchLedger } from "../lib/session-scratch.ts";
 
 // Session scratch and artifact ledger (odd/tasks/session-scratch-ledger.md):
@@ -161,6 +162,46 @@ test("S2: a primary session points TMPDIR at a private session scratch under the
 	assert.ok(statSync(scratch).isDirectory());
 	if (process.platform !== "win32") assert.equal(statSync(scratch).mode & 0o777, 0o700);
 	assert.equal(s.env.TMP, undefined, "TMP/TEMP are only set on win32");
+});
+
+test("Darwin shell scripts create bare mktemp directories inside the active session scratch", { skip: process.platform !== "darwin" }, async t => {
+	const fx = fixture(t);
+	const env: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", TMPDIR: fx.base, GENTLE_PI_CONFIG_HOME: fx.configHome };
+	const s = session(fx, { env });
+	await s.start();
+	const scratch = env.TMPDIR!;
+	// A regression must not create a test directory in Darwin's shared per-user temp root.
+	const profile = `(version 1)(allow default)(deny file-write*)(allow file-write* (subpath ${JSON.stringify(fx.root)}))`;
+	const run = (script: string, vars = env) => execFileSync("/usr/bin/sandbox-exec", ["-p", profile, "/bin/sh", "-c", script], { env: vars, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+	const dir = realpathSync(run(`d=$(mktemp -d) && printf x > "$d/a.txt" && printf '%s' "$d"`));
+	assert.equal(dirname(dir), realpathSync(scratch));
+	assert.equal(isTempTarget(join(dir, "a.txt"), env), true);
+	const child = join(scratch, "child");
+	mkdirSync(child);
+	assert.equal(dirname(realpathSync(run("mktemp -d", { ...env, TMPDIR: child }))), realpathSync(child));
+	assert.equal(dirname(realpathSync(run('mktemp -d "$base/explicit.XXXXXX"', { ...env, base: fx.base }))), fx.base);
+	await s.shutdown();
+	assert.equal(env.PATH, "/usr/bin:/bin");
+});
+
+test("Darwin reload and quit restore only the PATH entry the session inserted", { skip: process.platform !== "darwin" }, async t => {
+	const fx = fixture(t);
+	const env = { TMPDIR: fx.base, PATH: "/usr/bin/:/bin" };
+	const first = session(fx, { env });
+	await first.start();
+	const activePath = env.PATH;
+	assert.notEqual(activePath, "/usr/bin/:/bin");
+	await first.shutdown("reload");
+	const next = session(fx, { env, factory: await loadInstance("mktemp-reload") });
+	await next.start("reload");
+	assert.equal(env.PATH, activePath);
+	await next.shutdown();
+	assert.equal(env.PATH, "/usr/bin/:/bin");
+	env.PATH = activePath; // Already provided by the caller, not owned by this session.
+	const inherited = session(fx, { env });
+	await inherited.start();
+	await inherited.shutdown();
+	assert.equal(env.PATH, activePath);
 });
 
 test("S2: on win32 TMP and TEMP follow the session scratch", async (t) => {

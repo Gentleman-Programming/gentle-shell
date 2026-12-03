@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { TERMINAL_ERROR_CATEGORY as C } from "../lib/agents-protocol.ts";
+import { parseAnthropicHeaders } from "../lib/shell-usage.ts";
 import { COOLDOWN_MS, ModelCooldown, pickModel, sharedCooldown, shouldFallBack, syncUsageCooldown } from "../lib/model-fallback-policy.ts";
 
 test("only quota, auth and spent transient errors move a run to its next model", () => {
@@ -99,4 +100,19 @@ test("a NaN quota reading never releases a model cooled by a real NaN error", ()
 	syncUsageCooldown({ provider: "nan", limits: [{ name: "hy4", limitReached: false, windows: [{ usedPercent: 5, resetAt: 90_000 }] }] }, cooldown, 1_500);
 	assert.equal(cooldown.available("nan/hy4", 2_000), false);
 	assert.equal(cooldown.reason("nan/hy4", 2_000), C.QUOTA);
+});
+
+test("a one-model Claude rejection does not cool down the other models of the provider", () => {
+	const cooldown = new ModelCooldown();
+	const usage = parseAnthropicHeaders({
+		"anthropic-ratelimit-unified-status": "rejected",
+		"anthropic-ratelimit-unified-7d-utilization": "0.59",
+		"anthropic-ratelimit-unified-7d-reset": "1789206961",
+		"anthropic-ratelimit-unified-representative-claim": "seven_day_overage_included",
+	}, 1_000);
+	assert.ok(usage);
+	syncUsageCooldown({ ...usage, provider: "claude-bridge" }, cooldown, 1_000);
+	assert.equal(cooldown.available("claude-bridge/claude-opus-5-5", 1_000), true);
+	const pick = pickModel("claude-bridge/claude-fable-5-2", [{ model: "claude-bridge/claude-opus-5-5" }, { model: "antigravity/claude-opus-5-5" }], { cooldown, now: 1_000, tried: new Set(["claude-bridge/claude-fable-5-2"]) });
+	assert.equal(pick?.model, "claude-bridge/claude-opus-5-5");
 });

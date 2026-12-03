@@ -1,3 +1,4 @@
+import { sharedCooldown } from "../lib/model-fallback-policy.ts";
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -9621,4 +9622,206 @@ test("cross-session coordination tools are hidden behind codemode and named by a
 	} finally {
 		await fire("session_shutdown", ctx);
 	}
+});
+
+test("/gentle:fallback retry clears the orchestrator chain's quota waits and the next message returns to the primary", async () => {
+	const config = join(root, "orchestrator-retry", "config");
+	mkdirSync(config, { recursive: true });
+	writeFileSync(join(config, "profiles.json"), JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, active: "home", profiles: { home: {} } }));
+	writeFileSync(join(config, "profile-fallbacks.json"), JSON.stringify({ kind: "gentle-pi.profile_model_fallbacks", version: 1, profiles: { home: { orchestrator: [{ model: "ory/backup" }] } } }));
+	const catalog = new Map([["ory/main", { provider: "ory", id: "main", cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }], ["ory/backup", { provider: "ory", id: "backup", cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }]]);
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const fake = fakePi();
+	const selected: string[] = [];
+	const { ctx, dialogs } = fakeContext();
+	Object.assign(fake.pi, { setModel: async (model: { provider: string; id: string }) => { selected.push(`${model.provider}/${model.id}`); Object.assign(ctx, { model }); return true; }, setThinkingLevel: () => {} });
+	gentleAgents(fake.pi, { GENTLE_PI_CONFIG_HOME: config }, overrides);
+	Object.assign(ctx, { model: catalog.get("ory/main"), modelRegistry: { find: (provider: string, id: string) => catalog.get(`${provider}/${id}`), getAll: () => [...catalog.values()] } });
+	try {
+		await fake.fire("session_start", ctx);
+		await fake.commands.get("gentle:fallback")!.handler("retry", ctx);
+		assert.ok(dialogs.some((line) => /nothing in the orchestrator chain was cooling down/.test(line)), dialogs.join("\n"));
+		await fake.commands.get("gentle:fallback")!.handler("nonsense", ctx);
+		assert.ok(dialogs.some((line) => /Usage: \/gentle:fallback retry/.test(line)));
+		await fake.fire("agent_end", ctx, { type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "insufficient_quota: monthly usage limit reached" }] });
+		await fake.fire("agent_settled", ctx, { type: "agent_settled", aborted: false });
+		await tick(); await tick();
+		assert.deepEqual(selected, ["ory/backup"]);
+		await fake.commands.get("gentle:fallback")!.handler("retry", ctx);
+		assert.ok(dialogs.some((line) => /Fallback retry: cleared the quota wait of ory\/main\./.test(line)), dialogs.join("\n"));
+		assert.deepEqual(selected, ["ory/backup"], "the command itself never switches");
+		await fake.fire("before_agent_start", ctx, { type: "before_agent_start", prompt: "next", systemPrompt: "", systemPromptOptions: {} });
+		assert.deepEqual(selected, ["ory/backup", "ory/main"]);
+	} finally {
+		await fake.fire("session_shutdown", ctx);
+		sharedCooldown().clearQuota("ory/main", 0);
+	}
+});
+
+// The orchestrator's return to its primary, as the extension wires it.
+async function returnRig(name: string, env: Record<string, string> = {}) {
+	const config = join(root, name, "config");
+	mkdirSync(config, { recursive: true });
+	writeFileSync(join(config, "profiles.json"), JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, active: "home", profiles: { home: {} } }));
+	writeFileSync(join(config, "profile-fallbacks.json"), JSON.stringify({ kind: "gentle-pi.profile_model_fallbacks", version: 1, profiles: { home: { orchestrator: [{ model: `${name}/backup` }, { model: `${name}/third` }] } } }));
+	const cost = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 };
+	const catalog = new Map(["main", "backup", "third"].map((id) => [`${name}/${id}`, { provider: name, id, cost }]));
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const fake = fakePi();
+	const selected: string[] = [];
+	const { ctx, dialogs } = fakeContext();
+	Object.assign(fake.pi, {
+		setModel: async (model: { provider: string; id: string }) => {
+			selected.push(`${model.provider}/${model.id}`);
+			const previousModel = (ctx as unknown as { model: unknown }).model;
+			Object.assign(ctx, { model });
+			await fake.fire("model_select", ctx, { type: "model_select", model, previousModel, source: "set" });
+			return true;
+		},
+		setThinkingLevel: () => {},
+	});
+	gentleAgents(fake.pi, { GENTLE_PI_CONFIG_HOME: config, ...env }, overrides);
+	Object.assign(ctx, { model: catalog.get(`${name}/main`), modelRegistry: { find: (provider: string, id: string) => catalog.get(`${provider}/${id}`), getAll: () => [...catalog.values()] } });
+	const pick = (id: string) => Object.assign(ctx, { model: catalog.get(`${name}/${id}`) });
+	await fake.fire("session_start", ctx);
+	const fail = async () => {
+		await fake.fire("agent_end", ctx, { type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "insufficient_quota: monthly usage limit reached" }] });
+		await fake.fire("agent_settled", ctx, { type: "agent_settled", aborted: false });
+		await tick(); await tick();
+	};
+	const message = (payload: Record<string, unknown> = {}) => fake.fire("before_agent_start", ctx, { type: "before_agent_start", prompt: "next", systemPrompt: "", systemPromptOptions: {}, ...payload });
+	const reset = () => sharedCooldown().clearQuota(`${name}/main`, 0);
+	const done = async () => { reset(); await fake.fire("session_shutdown", ctx); await tick(); };
+	return { fake, ctx, dialogs, selected, fail, message, reset, pick, done };
+}
+
+test("wiring: the user's next message returns the orchestrator to its primary once the quota reset, and says so", async () => {
+	const t = await returnRig("rtn1");
+	try {
+		await t.fail();
+		assert.deepEqual(t.selected, ["rtn1/backup"]);
+		await t.message({ prompt: "still cooling" });
+		assert.deepEqual(t.selected, ["rtn1/backup"], "the quota has not reset");
+		t.reset();
+		await t.message();
+		assert.deepEqual(t.selected, ["rtn1/backup", "rtn1/main"]);
+		assert.ok(t.dialogs.some((line) => /orchestrator: rtn1\/main quota reset; back from rtn1\/backup\./.test(line)), t.dialogs.join("\n"));
+	} finally { await t.done(); }
+});
+
+test("wiring: a child session never returns, and a run in progress or a custom-message run never returns", async () => {
+	const child = await returnRig("rtn2c", { GENTLE_PI_AGENTS_CHILD: "1" });
+	try {
+		await child.fail();
+		child.reset();
+		await child.message();
+		assert.deepEqual(child.selected, [], "a child leaves model choices to its parent");
+	} finally { await child.done(); }
+	const t = await returnRig("rtn2");
+	try {
+		await t.fail();
+		t.reset();
+		await t.message({ messageType: "custom", prompt: "wake" });
+		assert.deepEqual(t.selected, ["rtn2/backup"], "a custom message's run is not the user's next message");
+		await t.fake.fire("agent_start", t.ctx, { type: "agent_start" });
+		await t.message();
+		assert.deepEqual(t.selected, ["rtn2/backup"], "a run is in progress");
+		await t.fake.fire("agent_settled", t.ctx, { type: "agent_settled", aborted: false });
+		await tick();
+		await t.message();
+		assert.deepEqual(t.selected, ["rtn2/backup", "rtn2/main"]);
+	} finally { await t.done(); }
+});
+
+test("wiring: a model the user selects ends the episode, even when it comes back to the fallback, while the fallback's own selections do not", async () => {
+	const t = await returnRig("rtn3");
+	try {
+		await t.fail();
+		assert.deepEqual(t.selected, ["rtn3/backup"], "its own model_select did not end the episode");
+		t.pick("third");
+		await t.fake.fire("model_select", t.ctx, { type: "model_select", model: { provider: "rtn3", id: "third" }, previousModel: { provider: "rtn3", id: "backup" }, source: "set" });
+		t.pick("backup");
+		await t.fake.fire("model_select", t.ctx, { type: "model_select", model: { provider: "rtn3", id: "backup" }, previousModel: { provider: "rtn3", id: "third" }, source: "cycle" });
+		t.reset();
+		await t.message();
+		assert.deepEqual(t.selected, ["rtn3/backup"], "the user's choice stays");
+	} finally { await t.done(); }
+});
+
+test("wiring: a manual cycle to the model the fallback is selecting wins over the in-flight switch (event.source reaches the fallback)", async () => {
+	const t = await returnRig("rtn3b");
+	try {
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => { release = resolve; });
+		Object.assign(t.fake.pi, {
+			setModel: async (model: { provider: string; id: string }) => {
+				await held;
+				t.selected.push(`${model.provider}/${model.id}`);
+				Object.assign(t.ctx, { model });
+				await t.fake.fire("model_select", t.ctx, { type: "model_select", model, previousModel: undefined, source: "set" });
+				return true;
+			},
+		});
+		const failing = t.fail();
+		await tick(); await tick();
+		await t.fake.fire("model_select", t.ctx, { type: "model_select", model: { provider: "rtn3b", id: "backup" }, previousModel: { provider: "rtn3b", id: "main" }, source: "cycle" });
+		release();
+		await failing; await tick(); await tick();
+		assert.equal(t.fake.userMessages.length, 0, "no resume over the user's selection");
+	} finally { await t.done(); }
+});
+
+test("wiring: the fallback's continuation never returns, once, even through a prompt transform", async () => {
+	const t = await returnRig("rtn4");
+	try {
+		await t.fail();
+		const resume = String(t.fake.userMessages[0]!.content);
+		t.reset();
+		await t.message({ prompt: `[note] ${resume}` });
+		assert.deepEqual(t.selected, ["rtn4/backup"], "the transformed resume is still the fallback's own message");
+		await t.message({ prompt: resume });
+		assert.deepEqual(t.selected, ["rtn4/backup", "rtn4/main"], "the same text again is the user's");
+	} finally { await t.done(); }
+});
+
+// CodeRabbit review of the orchestrator return, as the extension wires it.
+test("wiring: a Claude Bridge wake (a plain user message the extension generated) never returns the orchestrator", async () => {
+	const t = await returnRig("rtn5");
+	try {
+		await t.fail();
+		assert.deepEqual(t.selected, ["rtn5/backup"]);
+		t.reset();
+		const sessionId = t.ctx.sessionManager.getSessionId();
+		const nonce = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d";
+		const wake = `[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue. [gentle-agents wake: ${nonce}]`;
+		const entries = [{ type: "custom", customType: "gentle-agents.wake-identity", data: { sessionId, nonce, text: wake } }];
+		(t.ctx.sessionManager as unknown as { getEntries: () => unknown[] }).getEntries = () => entries;
+		await t.fake.fire("session_start", t.ctx, { reason: "reload" });
+		await t.message({ prompt: wake });
+		assert.deepEqual(t.selected, ["rtn5/backup"], "the wake carries a child result: it is not the user's next message");
+		await t.message({ prompt: wake.replace(nonce, "other") });
+		assert.deepEqual(t.selected, ["rtn5/backup", "rtn5/main"], "any other text is the user's");
+	} finally { await t.done(); }
+	const compat = await returnRig("rtn5c");
+	try {
+		await compat.fail();
+		compat.reset();
+		await compat.message({ prompt: "[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue." });
+		assert.deepEqual(compat.selected, ["rtn5c/backup"], "the compatibility wake (no transformer) is a wake too");
+	} finally { await compat.done(); }
+});
+
+test("wiring: a user turn admitted before the failed run settles is not switched under by that run's fallback", async () => {
+	const t = await returnRig("rtn6");
+	try {
+		await t.fake.fire("agent_start", t.ctx, { type: "agent_start" });
+		await t.fake.fire("agent_end", t.ctx, { type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "insufficient_quota: monthly usage limit reached" }] });
+		await t.message({ prompt: "typed while the failed run was retrying" });
+		await t.fake.fire("agent_settled", t.ctx, { type: "agent_settled", aborted: false });
+		await tick(); await tick();
+		assert.deepEqual(t.selected, [], "the newer user turn keeps its model");
+		assert.equal(t.fake.userMessages.length, 0, "and no continuation lands in it");
+	} finally { await t.done(); }
 });

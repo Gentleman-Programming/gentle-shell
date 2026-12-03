@@ -93,6 +93,7 @@ import { codemodeReaches, COORDINATION_TOOLS_ROUTE, hideBehindCodemode } from ".
 
 export const AGENTS_WIDGET_KEY = "gentle-agents";
 export const AGENTS_COMMAND_NAME = "gentle:agents";
+export const FALLBACK_COMMAND_NAME = "gentle:fallback";
 export const JOBS_COMMAND_NAME = "gentle:jobs";
 // How long session shutdown waits for stopped jobs to close their logs.
 const JOBS_SHUTDOWN_GRACE_MS = 2000;
@@ -2055,9 +2056,32 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const options = event?.systemPromptOptions;
 		if (codemodeReaches(options?.selectedTools) && ["orchestrator_list", "orchestrator_consult", "orchestrator_send_message"].some((name) => options?.selectedTools?.includes(name))) appendSystemPromptOnce(options, COORDINATION_TOOLS_ROUTE);
 	});
+	// The user's next message, before the model runs: Pi awaits this handler and
+	// reads the session model afterwards, so going back to the primary here takes
+	// effect on this very turn. Never mid-run, and never on the fallback's own resume.
+	pi.on("before_agent_start", async (event, ctx) => {
+		// A run a custom message starts (a wake, a notification) is not the user's next message.
+		if (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !ctx || event?.messageType === "custom") return;
+		const prompt = event && "prompt" in event ? event.prompt : undefined;
+		// A Claude Bridge wake is a plain user message the extension generated: it carries a child result.
+		if (typeof prompt === "string" && (prompt === bridgeWakeIdentity?.text || prompt === PARENT_WAKE_TEXT)) return;
+		try {
+			await orchestratorFallbackFor(ctx).onUserMessage({ running: parentRunActive, ...(typeof prompt === "string" ? { prompt } : {}) });
+		} catch (error: unknown) {
+			ui?.notify(`Model return failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+		}
+	});
+	// A model the fallback did not select itself (the picker, a cycle key, a command) is the
+	// user's own, even when it lands back on the fallback: it ends the return episode.
+	pi.on("model_select", (event, ctx) => {
+		if (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !ctx || !event?.model) return;
+		orchestratorFallbacks.get(ctx.sessionManager.getSessionId() ?? "")?.onModelSelected(`${event.model.provider}/${event.model.id}`, event.source);
+	});
 	pi.on("agent_start", (_event, ctx) => {
 		activeAgentRuns += 1;
 		parentRunActive = true;
+		// The fallback judges a failed run against the user turns admitted since this start.
+		if (deps.env.GENTLE_PI_AGENTS_CHILD !== "1" && ctx) orchestratorFallbackFor(ctx).onRunStart();
 		if (ownsInboundDisplay(ctx)) for (const entry of inboundDisplay.values()) if (entry.state === "idle") entry.state = "consumed";
 		// The run carries everything stored while the parent was idle.
 		wakeOwed = false;
@@ -3589,6 +3613,22 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				});
 				return view;
 			}, { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", margin: 0, anchor: "center" } }).finally(() => view?.dispose());
+		},
+	});
+	pi.registerCommand(FALLBACK_COMMAND_NAME, {
+		description: "Model fallback: `retry` forgets the quota waits of the orchestrator's chain (after you reset a limit early) so your next message returns to the best available model.",
+		handler: async (args, ctx) => {
+			if (args.trim().toLowerCase() !== "retry") {
+				ctx.ui.notify(`Usage: /${FALLBACK_COMMAND_NAME} retry`, "info");
+				return;
+			}
+			const cleared = orchestratorFallbackFor(ctx).retryNow();
+			if (!cleared.models.length && !cleared.providers.length) {
+				ctx.ui.notify("Fallback retry: nothing in the orchestrator chain was cooling down.", "info");
+				return;
+			}
+			const parts = [...(cleared.models.length ? [`quota wait of ${cleared.models.join(", ")}`] : []), ...(cleared.providers.length ? [`usage wait of ${cleared.providers.join(", ")}`] : [])];
+			ctx.ui.notify(`Fallback retry: cleared the ${parts.join(" and the ")}. Your next message returns to the best available model of the chain.`, "info");
 		},
 	});
 	pi.registerCommand(AGENTS_COMMAND_NAME, {

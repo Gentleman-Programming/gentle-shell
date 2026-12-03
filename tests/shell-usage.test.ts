@@ -743,3 +743,12 @@ test("Codex's main limit covers the whole provider; its extra limits cover one m
 	const usage = parseCodexUsage(CODEX_PAYLOAD, NOW);
 	assert.deepEqual(usage.limits.map((limit) => [limit.name, limit.scope]), [["codex", "provider"], ["codex_spark", undefined]]);
 });
+
+test("UsageStore tells fetched readings from header readings; an unlabelled record counts as headers", () => {
+	const seen: string[] = [];
+	const store = new UsageStore((usage, source) => seen.push(`${usage.provider}:${source}`));
+	store.record({ provider: "a", plan: undefined, limits: [], fetchedAt: 1 });
+	store.record({ provider: "b", plan: undefined, limits: [], fetchedAt: 1 }, "fetched");
+	store.record({ provider: "c", plan: undefined, limits: [], fetchedAt: 1 }, "headers");
+	assert.deepEqual(seen, ["a:headers", "b:fetched", "c:headers"]);
+});

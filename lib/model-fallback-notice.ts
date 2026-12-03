@@ -16,6 +16,10 @@ export interface FallbackChange {
 	category: TerminalErrorCategory;
 	/** The run started on the fallback because the primary was still cooling down. */
 	launch?: boolean;
+	/** The orchestrator went back to `to` after its limit reset; `from` is the fallback it leaves. */
+	restored?: boolean;
+	/** With `restored`: `to` has no recorded failure (it was only skipped), so `category` is another model's. */
+	unrecorded?: boolean;
 }
 
 const REASON: Partial<Record<TerminalErrorCategory, string>> = {
@@ -37,12 +41,13 @@ export function fallbackNotice(change: FallbackChange, prices?: ModelPriceLookup
 	let price = "";
 	const from = parseModelRef(change.from);
 	const to = parseModelRef(change.to);
-	if (prices && from && to) {
+	if (prices && from && to && !change.restored) {
 		const ratio = computeModelPriceRatio(to, from, prices);
 		if (ratio.kind === "unknown") price = " (price unknown)";
 		else if (ratio.blended >= 1.05) price = ` (${(Math.round(ratio.blended * 10) / 10).toFixed(1)}x the price)`;
 	}
 	const reason = REASON[change.category] ?? change.category;
+	if (change.restored) return `${change.agent}: ${change.to} ${change.category === TERMINAL_ERROR_CATEGORY.QUOTA && !change.unrecorded ? "quota reset" : "is available again"}; back from ${change.from}${price}.`;
 	return change.launch
 		? `${change.agent}: ${change.from} is still cooling down after ${reason}; starting on ${change.to}${price}.`
 		: `${change.agent}: ${change.from} hit ${reason}; continuing on ${change.to}${price}.`;

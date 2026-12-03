@@ -111,6 +111,18 @@ export function replyLanguageAnchorFor(
 }
 
 /**
+ * The anchor text for the human's latest own words, whatever the tail is: the
+ * recorded text, else the latest human message still in context. `undefined`
+ * when no human text is known.
+ */
+export function replyLanguageAnchorForHuman(messages: readonly AgentMessage[], recorded: string | undefined): string | undefined {
+	const latestHuman = [...(messages as readonly Message[])].reverse().find(isHumanMessage);
+	const source = recorded ?? (latestHuman === undefined ? undefined : text(latestHuman.content));
+	const excerpt = source === undefined ? undefined : humanLanguageExcerpt(source);
+	return excerpt === undefined ? undefined : replyLanguageAnchorText(excerpt);
+}
+
+/**
  * The anchor this request needs, or `undefined`. `recorded` is the human's last
  * typed text, when known; otherwise the latest human message still in context.
  */
@@ -119,11 +131,8 @@ export function replyLanguageAnchor(messages: readonly AgentMessage[], recorded:
 	let tail = list.length - 1;
 	while (tail >= 0 && isPassive(list[tail]!)) tail--;
 	if (tail < 0 || !isAutomated(list[tail]!)) return undefined;
-	const latestHuman = [...list].reverse().find(isHumanMessage);
-	const source = recorded ?? (latestHuman === undefined ? undefined : text(latestHuman.content));
-	const excerpt = source === undefined ? undefined : humanLanguageExcerpt(source);
-	if (excerpt === undefined) return undefined;
-	const anchor = replyLanguageAnchorText(excerpt);
+	const anchor = replyLanguageAnchorForHuman(messages, recorded);
+	if (anchor === undefined) return undefined;
 	const anchored = list.slice(tail + 1).some((message) => message.customType === REPLY_LANGUAGE_ANCHOR_TYPE && text(message.content) === anchor);
 	return anchored ? undefined : anchor;
 }

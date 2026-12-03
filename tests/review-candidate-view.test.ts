@@ -3350,3 +3350,62 @@ test("gentle-pi#185 review correction: a restore whose materialization fails lea
 	assert.equal(registry.resolveForFinalize(lineageId, cwd).token, first.token, "the lineage must still resolve to its original worktree");
 	registry.cleanupTerminal(lineageId, "approved", cwd);
 });
+
+test("checkout-index failure carries bounded, sanitized Git stderr without changing the message", (t) => {
+	const contributorRoot = repository(t);
+	const stderr = `error: unable to create file ${"deep/".repeat(300)}file.txt: Filename too long\nfatal: cannot checkout in \u0007${"X"}`;
+	const executor: CandidateGitExecutor = (file, arguments_, options) => {
+		if (arguments_[0] === "checkout-index") throw Object.assign(new Error("Command failed"), { status: 128, stderr: Buffer.from(`${options.cwd}\n${stderr}`) });
+		return execFileSync(file, arguments_, options);
+	};
+	let failure: unknown;
+	try {
+		new CandidateViewRegistry(executor).create({ contributorRoot });
+	} catch (error) {
+		failure = error;
+	}
+	assert.ok(failure instanceof CandidateViewError);
+	assert.equal(failure.reason, "candidate-view-git-failure");
+	assert.equal(failure.message, "candidate-view Git command checkout-index failed; inspect the candidate state before any new START");
+	const diagnostics = failure.diagnostics as { stderr?: string; category?: string; git_subcommand?: string };
+	assert.equal(diagnostics.category, "git-failure");
+	assert.equal(diagnostics.git_subcommand, "checkout-index");
+	assert.ok(diagnostics.stderr?.startsWith("<candidate-view>\nerror: unable to create file deep/"));
+	assert.ok(diagnostics.stderr.length <= 1024 + 3);
+	assert.doesNotMatch(diagnostics.stderr, /\u0007/);
+	assert.equal(diagnostics.stderr.includes(contributorRoot), false);
+});
+
+test("Windows candidate checkout-index enables long paths and succeeds where MAX_PATH would fail", (t) => {
+	mockWindowsAcl(t);
+	const calls: string[][] = [];
+	const executor: CandidateGitExecutor = (file, arguments_, options) => {
+		if (arguments_.includes("checkout-index")) {
+			calls.push([...arguments_]);
+			if (!(arguments_[0] === "-c" && arguments_[1] === "core.longpaths=true")) throw Object.assign(new Error("Command failed"), { status: 128, stderr: Buffer.from("error: unable to create file: Filename too long\n") });
+		}
+		return execFileSync(file, arguments_, options);
+	};
+	const view = new CandidateViewRegistry(executor, "win32").create({ contributorRoot: repository(t) });
+	try {
+		assert.ok(calls.length > 0);
+		assert.deepEqual(calls[0].slice(0, 4), ["-c", "core.longpaths=true", "checkout-index", "-f"]);
+	} finally {
+		view.cleanup();
+	}
+});
+
+test("non-Windows candidate checkout-index invocation is unchanged", (t) => {
+	const calls: string[][] = [];
+	const executor: CandidateGitExecutor = (file, arguments_, options) => {
+		if (arguments_.includes("checkout-index")) calls.push([...arguments_]);
+		return execFileSync(file, arguments_, options);
+	};
+	const view = new CandidateViewRegistry(executor, "linux").create({ contributorRoot: repository(t) });
+	try {
+		assert.ok(calls.length > 0);
+		assert.deepEqual(calls[0].slice(0, 3), ["checkout-index", "-f", "--"]);
+	} finally {
+		view.cleanup();
+	}
+});

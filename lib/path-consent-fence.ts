@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isSessionScratchName, isSubagentScratchName } from "./session-scratch.ts";
 
 export function isWithinPath(root: string, target: string): boolean {
 	const rel = relative(root, target);
@@ -73,6 +74,19 @@ export function isTempTarget(target: string, env: NodeJS.ProcessEnv): boolean {
 			return dirname(root) !== root && statSync(root).isDirectory() && isWithinPath(root, target);
 		} catch { return false; }
 	});
+}
+
+// #3662: a delegated child's TMPDIR is `<parent scratch>/gaXXXXXX` (agents-runner),
+// so the parent's `gpXXXXXX` scratch is derived from that structure, never from
+// the raw OS temp. Read-only tools only; a child has no UI to confirm with.
+export function isParentScratchReadTarget(toolName: string, target: string, env: NodeJS.ProcessEnv): boolean {
+	if (env.GENTLE_PI_AGENTS_CHILD !== "1" || !isReadOnlyPathTool(toolName)) return false;
+	const tmp = env.TMPDIR;
+	if (!tmp || !isAbsolute(tmp) || !isSubagentScratchName(tmp)) return false;
+	try {
+		const parent = dirname(realpathSync.native(tmp));
+		return isSessionScratchName(parent) && statSync(parent).isDirectory() && isWithinPath(parent, target);
+	} catch { return false; }
 }
 
 // Both producers publish only host-indexed, exact files. Snapshot their real

@@ -25,6 +25,8 @@ const SCRATCH_NAME = new RegExp(`^${SCRATCH_PREFIX}[A-Za-z0-9]{6}$`);
 const SUBAGENT_SCRATCH_NAME = new RegExp(`^${SUBAGENT_SCRATCH_PREFIX}[A-Za-z0-9]{6}$`);
 /** Whether a path's last component is named as the runtime names a session scratch. */
 export const isSessionScratchName = (path: string): boolean => SCRATCH_NAME.test(basename(path));
+/** Whether a path's last component is named as the runner names a subagent TMPDIR. */
+export const isSubagentScratchName = (path: string): boolean => SUBAGENT_SCRATCH_NAME.test(basename(path));
 export const SWEEP_GRACE_MS = 60 * 60 * 1000;
 /** `/gentle:scratch clean` keeps the live scratch's entries changed this long before it started. */
 export const CLEAN_RECENT_MS = 60_000;

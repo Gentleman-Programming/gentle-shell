@@ -363,3 +363,71 @@ test("Super Yolo waives outside permission asks, but not sensitive-path denials"
 	assert.deepEqual(f.prompts, []);
 	assert.equal(f.classifications(), 0);
 });
+
+// #3662: a delegated child may read the parent session scratch (`gp…`) that its
+// own TMPDIR (`gp…/ga…`) lives in, but never write it.
+function childFixture(t: test.TestContext, options: { parent?: string; child?: string; isChild?: boolean } = {}) {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "path-consent-parent-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const parent = join(root, options.parent ?? "gpAbC123"), child = join(parent, options.child ?? "gaXyZ789");
+	mkdirSync(child, { recursive: true });
+	const f = fixture(t, { hasUI: false, env: { GENTLE_PI_AGENTS_CHILD: options.isChild === false ? "0" : "1", TMPDIR: child } });
+	// Keep the fixed /tmp aliases from exempting the fixture on hosts where the OS temp lives there.
+	isolateFixedTempRoots(t, child, parent, f.repo);
+	return { ...f, root, parent, child };
+}
+
+test("a child reads the parent session scratch with read-only tools and no prompt", async t => {
+	const f = childFixture(t);
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	for (const [tool, input] of [["read", { path: file }], ["grep", { path: file, pattern: "fixture" }], ["ls", { path: f.parent }], ["find", { path: f.parent, pattern: "*" }]] as const) {
+		assert.equal(await f.call(tool, input), undefined, tool);
+	}
+	assert.deepEqual(f.prompts, []);
+});
+
+test("a child still needs confirmation to write or edit the parent session scratch", async t => {
+	const f = childFixture(t);
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), headless(file));
+	assert.deepEqual(await f.call("edit", { path: file, edits: [] }), headless(file));
+	assert.deepEqual(f.prompts, []);
+});
+
+test("a non-child session gets no parent scratch exemption", async t => {
+	const f = childFixture(t, { isChild: false });
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	assert.deepEqual(await f.call("read", { path: file }), headless(file));
+});
+
+test("a child TMPDIR whose parent is not a session scratch exempts nothing above it", async t => {
+	const f = childFixture(t, { parent: "plain" });
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	assert.deepEqual(await f.call("read", { path: file }), headless(file));
+});
+
+test("a TMPDIR that is not a subagent scratch exempts nothing above it", async t => {
+	const f = childFixture(t, { child: "other" });
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	assert.deepEqual(await f.call("read", { path: file }), headless(file));
+});
+
+test("a sensitive file in the parent session scratch stays blocked", async t => {
+	const f = childFixture(t);
+	const path = join(f.parent, ".en" + "v");
+	writeFileSync(path, "FIXTURE=1");
+	assert.deepEqual(await f.call("read", { path }), { block: true, reason: `Gentle AI safety policy blocked access to sensitive path: ${path}. Ask the user for an explicit safer plan.` });
+});
+
+test("a symlink in the parent session scratch resolves to its real target", { skip: process.platform === "win32" }, async t => {
+	const f = childFixture(t);
+	const real = join(f.root, "elsewhere.md");
+	writeFileSync(real, "fixture");
+	symlinkSync(real, join(f.parent, "link.md"));
+	assert.deepEqual(await f.call("read", { path: join(f.parent, "link.md") }), headless(real));
+});

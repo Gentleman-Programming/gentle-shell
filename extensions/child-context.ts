@@ -20,7 +20,9 @@ export function createChildContextExtension(env: NodeJS.ProcessEnv = process.env
 			// memory protocol every turn; the file on disk keeps it.
 			const options = (event as { systemPromptOptions?: ContextFileOptions | null } | undefined)?.systemPromptOptions;
 			filterChildSessionContextFiles(options);
-			// Pi renders this turn's copy; its source skills remain available next turn.
+			// Emptying Pi's per-turn skills array in place hides <available_skills>
+			// across launch forms, including package skills from --extension that
+			// --no-skills alone leaves loaded. The source skills remain for later turns.
 			if (env[CHILD_SKILLS_CATALOG_ENV] === "1") hidePiSkillCatalog(event?.systemPromptOptions);
 			return undefined;
 		});

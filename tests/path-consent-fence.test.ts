@@ -10,7 +10,7 @@ import { Type } from "typebox";
 import { createChildContextExtension } from "../extensions/child-context.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import skillRegistry from "../extensions/skill-registry.ts";
-import { isReadOnlyPathTool, isTempTarget, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
+import { hidePiSkillCatalog, isReadOnlyPathTool, isTempTarget, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
 import type { PermissionMode } from "../lib/permission-mode-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 
@@ -278,6 +278,27 @@ for (const hidden of [false, true]) {
 		assert.equal(await f.call("read", { path }), undefined, "a fresh host-provided skill is indexed again on a later turn");
 	});
 }
+
+test("hiding the same child skill catalog twice before indexing preserves exact host skill reads (#3611)", async t => {
+	const f = fixture(t, { hasUI: false, childCatalogHidden: true });
+	const skillsDir = realpathSync(join(process.cwd(), "skills"));
+	isolateFixedTempRoots(t, f.temp, skillsDir, f.repo);
+	const skillPaths = ["branch-pr", "chained-pr"].map(name => realpathSync(join(skillsDir, name, "SKILL.md")));
+	const textOnlyPath = realpathSync(join(skillsDir, "comment-writer", "SKILL.md"));
+	const { skills } = loadSkills({ cwd: f.repo, agentDir: f.config, skillPaths, includeDefaults: false });
+	assert.deepEqual(skills.filter(skill => !skill.disableModelInvocation).map(skill => skill.filePath).sort(), [...skillPaths].sort());
+	const options = { skills, appendSystemPrompt: "" };
+
+	// The child hook hides these same options again before gentle-ai indexes them.
+	hidePiSkillCatalog(options);
+	await f.emit("before_agent_start", { type: "before_agent_start", prompt: `Read the assigned skill at ${textOnlyPath}`, systemPrompt: "", systemPromptOptions: options });
+
+	assert.deepEqual(options.skills, []);
+	assert.doesNotMatch(options.appendSystemPrompt, /Effective session skills/);
+	for (const path of skillPaths) assert.equal(await f.call("read", { path }), undefined, path);
+	assert.deepEqual(await f.call("read", { path: textOnlyPath }), headless(textOnlyPath));
+	assert.deepEqual(await f.call("write", { path: skillPaths[0], content: "fixture" }), headless(skillPaths[0]));
+});
 
 test("a grant covers the approved canonical target for every tool and only in the current session", async t => {
 	const f = fixture(t, { approve: true });

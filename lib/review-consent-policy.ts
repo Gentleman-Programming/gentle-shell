@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { assertManagedStorePathV1, resolveRepositoryAuthorityV1 } from "./review-repository.ts";
@@ -88,12 +89,29 @@ function clonePolicyPath(cwd: string): string {
 	return assertManagedStorePathV1(authority.common_directory, join(authority.common_directory, "gentle-pi", "review-consent", "policy.json"));
 }
 
+/** A policy that can approve reviews must be a regular file nobody else can write. */
+function trustedPolicyFile(path: string): boolean {
+	try {
+		const info = lstatSync(path);
+		if (!info.isFile()) return false;
+		return process.platform === "win32" || (info.mode & 0o022) === 0;
+	} catch { return false; }
+}
+
 function decide(source: ReviewConsentPolicySource, path: string): ReviewConsentPolicyResolution {
 	let stored: StoredPolicy | undefined;
-	try { stored = parseReviewConsentPolicyFile(readFileSync(path, "utf8")); } catch { stored = undefined; }
+	try { stored = trustedPolicyFile(path) ? parseReviewConsentPolicyFile(readFileSync(path, "utf8")) : undefined; } catch { stored = undefined; }
 	return stored === undefined
 		? { preset: "manual", levels: SAFE_LEVELS, source, malformed: true }
 		: { preset: stored.preset, levels: stored.levels, source, malformed: false };
+}
+
+function repositoryResolves(cwd: string): boolean {
+	try { resolveRepositoryAuthorityV1(cwd); return true; } catch { return false; }
+}
+
+function lstatExists(path: string): boolean {
+	return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
 
 /**
@@ -104,10 +122,17 @@ function decide(source: ReviewConsentPolicySource, path: string): ReviewConsentP
  */
 export function resolveReviewConsentPolicy(cwd: string, options: ReviewConsentPolicyOptions = {}): ReviewConsentPolicyResolution {
 	try {
-		const clonePath = (() => { try { return clonePolicyPath(cwd); } catch { return undefined; } })();
-		if (clonePath !== undefined && existsSync(clonePath)) return decide("clone", clonePath);
+		let clonePath: string | undefined;
+		try {
+			clonePath = clonePolicyPath(cwd);
+		} catch {
+			// Not a usable Git clone: no clone source. A resolvable clone whose managed store is unsafe (for example a symlinked
+			// directory) fails closed on the clone instead of falling to a looser global.
+			if (repositoryResolves(cwd)) return { preset: "manual", levels: SAFE_LEVELS, source: "clone", malformed: true };
+		}
+		if (clonePath !== undefined && lstatExists(clonePath)) return decide("clone", clonePath);
 		const globalPath = globalPolicyPath(options);
-		if (existsSync(globalPath)) return decide("global", globalPath);
+		if (lstatExists(globalPath)) return decide("global", globalPath);
 	} catch {
 		// Unresolvable stores behave like no configuration: ask.
 	}
@@ -136,8 +161,9 @@ export function writeReviewConsentPolicy(
 ): void {
 	const path = writePath(scope, cwd, options);
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-	const temp = `${path}.${process.pid}.tmp`;
-	writeFileSync(temp, `${JSON.stringify({ schema: REVIEW_CONSENT_POLICY_SCHEMA, preset })}\n`, { mode: 0o600 });
+	// Exclusive create with an unpredictable name: a planted symlink is never followed.
+	const temp = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+	writeFileSync(temp, `${JSON.stringify({ schema: REVIEW_CONSENT_POLICY_SCHEMA, preset })}\n`, { mode: 0o600, flag: "wx" });
 	renameSync(temp, path);
 	chmodSync(path, 0o600);
 }

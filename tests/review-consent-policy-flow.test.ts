@@ -159,7 +159,7 @@ function startStatus(cwd: string): ReviewStatusV3 {
 	}
 }
 
-function controllerHarness(cwd: string, options: { consent?: ReviewConsentEnvelope } = {}) {
+function controllerHarness(cwd: string, options: { consent?: ReviewConsentEnvelope; processEnv?: NodeJS.ProcessEnv } = {}) {
 	const tools = new Map<string, RegisteredTool>();
 	const commands = new Map<string, RegisteredCommand>();
 	const events = new Map<string, RegisteredEvent>();
@@ -186,7 +186,7 @@ function controllerHarness(cwd: string, options: { consent?: ReviewConsentEnvelo
 			return { kind: "started", start: { lineageId: `lineage-${answers.length}`, state: "approved", riskLevel: "high", selectedLenses: [], changedFiles: 1, changedLines: 2, correctionBudget: 0, action: "closed", lensesRequired: false, riskReasons: [] } };
 		},
 	} as unknown as NativeReviewCli;
-	createGentleAiExtension({ nativeReviewCli: native, candidateViews: new CandidateViewRegistry(), processEnv: {} })({
+	createGentleAiExtension({ nativeReviewCli: native, candidateViews: new CandidateViewRegistry(), processEnv: options.processEnv ?? {} })({
 		on(name: string, handler: RegisteredEvent) { events.set(name, handler); },
 		registerCommand(name: string, definition: RegisteredCommand) { commands.set(name, definition); },
 		registerTool(definition: RegisteredTool & { name: string }) { tools.set(definition.name, definition); },
@@ -451,4 +451,21 @@ test("S7: an unknown risk level always asks even under unattended", async (t) =>
 	assert.equal(reviewConsentActionForRisk(resolution, "high"), "approve");
 	assert.equal(reviewConsentActionForRisk(resolution, "medium"), "approve");
 	assert.equal(existsSync(globalPolicyPath(home)), true);
+});
+
+test("S8: headless and child sessions never receive an automatic answer, even under unattended", async (t) => {
+	isolatedConfigHome(t);
+	const cwd = reviewRepository(t);
+	writeReviewConsentPolicy("global", cwd, "unattended");
+	const headless = controllerHarness(cwd);
+	const ui = neverPrompt(cwd);
+	const headlessDetails = (await headless.controller.execute("headless", START, undefined, undefined, { ...ui.ctx, mode: "print", hasUI: false } as ExtensionContext)).details;
+	assert.equal(headlessDetails.outcome, "native-review-consent-required");
+	assert.deepEqual(headless.answers, []);
+	assert.equal(policyFields(headlessDetails), undefined);
+
+	const child = controllerHarness(cwd, { processEnv: { GENTLE_PI_AGENTS_CHILD: "1" } });
+	const childDetails = (await child.controller.execute("child", START, undefined, undefined, neverPrompt(cwd).ctx)).details;
+	assert.deepEqual(child.answers, []);
+	assert.equal(policyFields(childDetails), undefined);
 });

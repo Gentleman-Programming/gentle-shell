@@ -374,6 +374,8 @@ export class AutoPermissionRuntime {
   if ((event.toolName==="write" || event.toolName==="edit") && typeof args.path==="string") {
    try {
     const target=canonicalizeTarget(args.path,ctx.cwd,event.toolName),home=canonical(this.configHome);
+    // The clone-local review consent policy and latch live under .git and decide who answers review consent: human-owned.
+    if(/[\\/]gentle-pi[\\/]review-consent(?:[\\/]|$)/.test(target))return true;
     // Keep policy aliases and containing directories protected, including project restrictions.
     if([resolve(this.configHome,"permission-mode.json"),resolve(this.configHome,"runtime-guardrails.json"),
      resolve(projectHome,"runtime-guardrails.json")].some(path=>within(canonical(path),target)))return true;
@@ -389,7 +391,7 @@ export class AutoPermissionRuntime {
   }
   if (["bash","bash_background","monitor"].includes(event.toolName) && typeof args.command==="string") {
    // Best-effort shell recognition supplements classification, not OS containment.
-   return args.command.includes(this.configHome) || /(?:permission-mode|runtime-guardrails)\.json/.test(args.command);
+   return args.command.includes(this.configHome) || /(?:permission-mode|runtime-guardrails|review-consent-policy)\.json|gentle-pi[\\/]review-consent/.test(args.command);
   }
   return false;
  }

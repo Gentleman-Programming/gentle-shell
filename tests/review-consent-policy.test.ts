@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -127,4 +127,57 @@ test("a custom file can decline a level; writes are exact canonical bytes", (t) 
 	assert.equal(reviewConsentActionForRisk(resolution, "high"), "ask");
 	writeReviewConsentPolicy("global", root, "risk-based", options);
 	assert.equal(readFileSync(path, "utf8"), `{"schema":"${REVIEW_CONSENT_POLICY_SCHEMA}","preset":"risk-based"}\n`);
+});
+
+test("an unsafe clone store (symlinked directory or file) fails closed on the clone instead of falling to a looser global", (t) => {
+	for (const kind of ["directory", "file"] as const) {
+		const { root, options } = fixture(t);
+		writeReviewConsentPolicy("global", root, "unattended", options);
+		const common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir");
+		const target = join(root, "elsewhere");
+		mkdirSync(target);
+		if (kind === "directory") {
+			mkdirSync(join(common, "gentle-pi"), { recursive: true });
+			symlinkSync(target, join(common, "gentle-pi", "review-consent"));
+		} else {
+			mkdirSync(join(common, "gentle-pi", "review-consent"), { recursive: true });
+			writeFileSync(join(target, "p.json"), `{"schema":"${REVIEW_CONSENT_POLICY_SCHEMA}","preset":"unattended"}`);
+			symlinkSync(join(target, "p.json"), join(common, "gentle-pi", "review-consent", "policy.json"));
+		}
+		const resolution = resolveReviewConsentPolicy(root, options);
+		assert.equal(resolution.source, "clone", kind);
+		assert.equal(resolution.malformed, true, kind);
+		assert.equal(reviewConsentActionForRisk(resolution, "high"), "ask", kind);
+	}
+});
+
+test("a symlinked or group/world-writable policy file is never honored", (t) => {
+	if (process.platform === "win32") return;
+	const { root, options, configHome } = fixture(t);
+	const path = join(configHome, REVIEW_CONSENT_POLICY_FILE);
+	const body = `{"schema":"${REVIEW_CONSENT_POLICY_SCHEMA}","preset":"unattended"}\n`;
+	writeFileSync(path, body);
+	chmodSync(path, 0o666);
+	assert.equal(resolveReviewConsentPolicy(root, options).malformed, true);
+	chmodSync(path, 0o600);
+	assert.equal(resolveReviewConsentPolicy(root, options).malformed, false);
+	rmSync(path);
+	writeFileSync(join(configHome, "real.json"), body, { mode: 0o600 });
+	symlinkSync(join(configHome, "real.json"), path);
+	const linked = resolveReviewConsentPolicy(root, options);
+	assert.equal(linked.malformed, true);
+	assert.equal(reviewConsentActionForRisk(linked, "high"), "ask");
+});
+
+test("writing the policy never follows a planted temp symlink", (t) => {
+	if (process.platform === "win32") return;
+	const { root, options, configHome } = fixture(t);
+	const victim = join(configHome, "victim.txt");
+	writeFileSync(victim, "keep\n");
+	writeReviewConsentPolicy("global", root, "manual", options);
+	for (const name of readdirSync(configHome).filter((entry) => entry.endsWith(".tmp"))) rmSync(join(configHome, name));
+	symlinkSync(victim, join(configHome, `${REVIEW_CONSENT_POLICY_FILE}.${process.pid}.tmp`));
+	writeReviewConsentPolicy("global", root, "unattended", options);
+	assert.equal(readFileSync(victim, "utf8"), "keep\n");
+	assert.equal(resolveReviewConsentPolicy(root, options).preset, "unattended");
 });

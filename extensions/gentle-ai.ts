@@ -12943,7 +12943,9 @@ function createGentleAiExtensionForTesting(
 						if (initialEpoch !== undefined && confirmedIdentity !== undefined && sameReviewSessionIdentity(initialIdentity, confirmedIdentity) && reviewSessionPermissionEpoch(confirmedIdentity) === initialEpoch) {
 							const answer = selection.kind === "provider" ? selection.answer : "granted";
 							details = await answerPendingConsent(answer);
-							if (policyAction !== "ask" && consentPolicy !== undefined) {
+							// Record only an answer the native side actually applied (an approved start or a decline), never a gated or failed one.
+							const policyAnswerApplied = policyAction === "approve" ? completedGrantedReviewConsent(details) : details.outcome === "consent-declined-this-candidate";
+							if (policyAction !== "ask" && consentPolicy !== undefined && policyAnswerApplied) {
 								details = { ...details, review_consent_policy: { action: policyAction, preset: consentPolicy.preset, source: consentPolicy.source, risk_level: eligiblePending.consent.riskLevel } };
 								try { ctx.ui.notify(`Review consent ${policyAction === "approve" ? "approved" : "declined"} for this candidate by policy (${consentPolicy.preset}, ${consentPolicy.source}); delivery still needs its own approval.`, "info"); } catch { /* Best effort. */ }
 							}

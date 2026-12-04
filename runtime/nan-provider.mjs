@@ -196,6 +196,9 @@ async function fetchLiveModelIds(options
 /** Marker appended to a model name when the catalog was not confirmed for the active key. */
 export const NAN_UNVERIFIED_SUFFIX = " (unverified)";
 
+/** Shown while the plan cannot be proven; NaN publishes no plan field. */
+export const NAN_UNKNOWN_PLAN = "Unknown plan";
+
 // The Gentle plan (cloud.nan.builders/gentle, EUR 20/month) includes exactly these two models.
 const GENTLE_PLAN_MODEL_IDS                      = new Set(["deepseek-v4-flash", "glm5.3-flash"]);
 
@@ -237,7 +240,7 @@ export function createNanProviderConfig(options                     = {})       
 		// Read per call by Pi: reflects the plan once live discovery proves it.
 		get name() {
 			const plan = config.verified() ? nanPlanLabel(config.getModels().map((model) => model.id)) : undefined;
-			return plan ? `NaN · ${plan}` : "NaN";
+			return `NaN · ${plan ?? NAN_UNKNOWN_PLAN}`;
 		},
 		baseUrl: NAN_PROVIDER_BASE_URL,
 		auth: { apiKey: {

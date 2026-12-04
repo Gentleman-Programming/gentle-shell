@@ -70,7 +70,7 @@ test("extension registers NaN with Pi's OpenAI-compatible and native API-key con
 		registerProvider(provider: Provider) { registeredConfig = provider; },
 	} as never);
 	assert.equal(registeredConfig?.id, NAN_PROVIDER_ID);
-	assert.equal(registeredConfig?.name, "NaN");
+	assert.equal(registeredConfig?.name, "NaN · Unknown plan");
 	assert.equal(registeredConfig?.baseUrl, NAN_PROVIDER_BASE_URL);
 	assert.equal(registeredConfig?.getModels()[0]?.api, "openai-completions");
 	assert.equal(typeof registeredConfig?.auth.apiKey?.login, "function");
@@ -581,7 +581,7 @@ test("NaN effort levels per model follow the reasoning contract", () => {
 test("an unverified catalog is marked, and a verified one is not", async () => {
 	const failing = createNativeProvider({ fetchImpl: async () => jsonResponse({}, 500) });
 	await failing.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
-	assert.equal(failing.name, "NaN");
+	assert.equal(failing.name, "NaN · Unknown plan");
 	assert.deepEqual(failing.getModels().map((model) => model.id), DOCUMENTED_CHAT_IDS);
 	assert.ok(failing.getModels().every((model) => model.name.endsWith(" (unverified)")));
 
@@ -592,13 +592,13 @@ test("an unverified catalog is marked, and a verified one is not", async () => {
 
 test("the provider names the Gentle plan only when the entitled ids prove it", async () => {
 	const gentle = createNativeProvider({ fetchImpl: async () => jsonResponse({ data: [{ id: "deepseek-v4-flash" }, { id: "glm5.3-flash" }] }) });
-	assert.equal(gentle.name, "NaN");
+	assert.equal(gentle.name, "NaN · Unknown plan");
 	await gentle.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
 	assert.equal(gentle.name, "NaN · Gentle plan");
 
 	const other = createNativeProvider({ fetchImpl: async () => jsonResponse({ data: [{ id: "deepseek-v4-flash" }, { id: "hy4" }] }) });
 	await other.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
-	assert.equal(other.name, "NaN");
+	assert.equal(other.name, "NaN · Unknown plan");
 
 	await gentle.refreshModels!(refreshContext({ type: "api_key", key: "other-key" }));
 	assert.equal(gentle.name, "NaN · Gentle plan");

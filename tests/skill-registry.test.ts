@@ -7,6 +7,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import skillRegistryExtension, { __testing, type ResolvedSkill } from "../extensions/skill-registry.ts";
+import { isIndexedSkillTarget } from "../lib/path-consent-fence.ts";
 const skillRegistry = skillRegistryExtension;
 
 // Registered startup reads process.env directly; a suite launched from a
@@ -803,6 +804,81 @@ test("regenerateRegistry never re-indexes a filtered Pi skill from a loose root"
 	assert.equal((await __testing.regenerateRegistry(cwd, true, true)).regenerated, true);
 	const registry = readFileSync(join(cwd, ".atl", "skill-registry.md"), "utf8");
 	assert.ok(registry.includes(livePath) && registry.includes(disabledPath), "disk indexing is independent of session disablement");
+});
+
+// Pi settings `-`/`!` skill entries hide a skill from Pi's own loader; the
+// effective block and path consent must not re-advertise it from a loose root.
+function settingsExclusionFixture(t: { after(fn: () => void): void }, globalSkills: string[], projectSkills?: string[]) {
+	const home = isolatedHome(t);
+	const cwd = realpathSync(mkdtempSync(join(tmpdir(), "gentle-exclusion-parity-")));
+	const agentDir = join(home, ".pi", "agent");
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		rmSync(cwd, { recursive: true, force: true });
+	});
+	const create = (root: string, name: string) => {
+		const path = join(root, name, "SKILL.md");
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `---\nname: ${name}\ndescription: Harmless ${name} fixture.\n---\n`);
+		return path;
+	};
+	mkdirSync(agentDir, { recursive: true });
+	const globalSettings = JSON.stringify({ skills: globalSkills });
+	writeFileSync(join(agentDir, "settings.json"), globalSettings);
+	const projectSettings = projectSkills === undefined ? undefined : JSON.stringify({ skills: projectSkills });
+	if (projectSettings !== undefined) {
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "settings.json"), projectSettings);
+	}
+	const sessionManager = { getSessionId: () => "exclusion-session" };
+	const ctx = { cwd, hasUI: false, isProjectTrusted: () => true, sessionManager, ui: { notify() {} } };
+	return { home, cwd, agentDir, create, ctx, globalSettings, projectSettings };
+}
+
+test("before_agent_start leaves Pi settings-excluded skills out of the effective block and path consent", async (t) => {
+	const excludedNames = ["chained-pr", "judgment-day", "work-unit-commits"];
+	const fx = settingsExclusionFixture(t, [
+		...excludedNames.map((name) => `-~/.agents/skills/${name}`),
+		"-skills/global-relative", "!skills/glob-*", "+skills/glob-included",
+	], ["-skills/project-relative/SKILL.md"]);
+	const excluded = excludedNames.map((name) => fx.create(join(fx.home, ".agents", "skills"), name));
+	const globalRelative = fx.create(join(fx.agentDir, "skills"), "global-relative");
+	const projectRelative = fx.create(join(fx.cwd, ".pi", "skills"), "project-relative");
+	const globHidden = fx.create(join(fx.agentDir, "skills"), "glob-hidden");
+	const included = fx.create(join(fx.agentDir, "skills"), "glob-included");
+	const loose = fx.create(join(fx.cwd, ".claude", "skills"), "other-agent");
+	const { pi, handlers } = fakeSkillRegistryPi();
+	skillRegistry(pi);
+	const options = { skills: [], appendSystemPrompt: "existing" };
+	await handlers.get("before_agent_start")![0]({ systemPromptOptions: options }, fx.ctx);
+	assert.deepEqual(options.appendSystemPrompt.split("\n").filter((line) => line.startsWith("| `")), [
+		`| \`glob-included\` | Harmless glob-included fixture. | \`${included}\` |`,
+		`| \`other-agent\` | Harmless other-agent fixture. | \`${loose}\` |`,
+	]);
+	for (const path of [...excluded, globalRelative, projectRelative, globHidden]) {
+		assert.ok(!options.appendSystemPrompt.includes(path), `settings-excluded path was advertised: ${path}`);
+		assert.equal(isIndexedSkillTarget(fx.ctx as never, realpathSync(path)), false, `settings-excluded path got path consent: ${path}`);
+	}
+	assert.equal(isIndexedSkillTarget(fx.ctx as never, realpathSync(loose)), true);
+	assert.ok(options.appendSystemPrompt.startsWith("existing\n\n"));
+	assert.equal(readFileSync(join(fx.agentDir, "settings.json"), "utf8"), fx.globalSettings);
+	assert.equal(readFileSync(join(fx.cwd, ".pi", "settings.json"), "utf8"), fx.projectSettings);
+});
+
+test("before_agent_start still advertises a loose disk skill that Pi settings do not exclude", async (t) => {
+	const fx = settingsExclusionFixture(t, ["-~/.agents/skills/excluded-only"]);
+	const kept = fx.create(join(fx.home, ".agents", "skills"), "kept-skill");
+	const { pi, handlers } = fakeSkillRegistryPi();
+	skillRegistry(pi);
+	const options = { skills: [], appendSystemPrompt: "" };
+	await handlers.get("before_agent_start")![0]({ systemPromptOptions: options }, fx.ctx);
+	assert.deepEqual(options.appendSystemPrompt.split("\n").filter((line) => line.startsWith("| `")), [
+		`| \`kept-skill\` | Harmless kept-skill fixture. | \`${kept}\` |`,
+	]);
+	assert.equal(isIndexedSkillTarget(fx.ctx as never, realpathSync(kept)), true);
 });
 
 test("renderRegistry describes disk-only authority rather than runtime counts", () => {

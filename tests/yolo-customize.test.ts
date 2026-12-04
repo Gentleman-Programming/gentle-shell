@@ -169,7 +169,7 @@ for (const order of ["owner-first", "shell-first"]) test(`Editor YOLO menu and s
 	assert.match(initial, /Vim\s+○ on\s+● off[\s\S]*YOLO: OFF · session only/);
 	assert.match(initial, /ordinary scoped commits\/push\/PR/);
 	assert.match(initial, /destructive confirmations remain/);
-	assert.match(initial, /review consent unchanged/);
+	assert.match(initial, /review consent per \/gentle:rdd policy/);
 	assert.match(initial, /reset on reload/);
 	assert.equal(await h.controller().active(h.ctx), false, "render/preview/navigation never grant");
 	await h.apply("\r");

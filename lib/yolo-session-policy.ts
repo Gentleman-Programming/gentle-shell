@@ -63,7 +63,7 @@ const MODE_CHOICES: ReadonlyArray<{ mode: PermissionMode; label: string }> = [
 	{ mode: "normal", label: "normal — standard permission prompts" },
 	{ mode: "auto", label: "auto — independent checks; extra model calls" },
 	{ mode: "yolo", label: "yolo — scoped work; destructive actions ask" },
-	{ mode: "super-yolo", label: "super-yolo — no permission prompts; private paths blocked; consent remains" },
+	{ mode: "super-yolo", label: "super-yolo — no permission prompts; private paths blocked; consent remains (review consent: /gentle:rdd)" },
 ];
 const HUMAN_ACTION = { on: "on", off: "off", toggle: "" } as const;
 type HumanAction = (typeof HUMAN_ACTION)[keyof typeof HUMAN_ACTION];

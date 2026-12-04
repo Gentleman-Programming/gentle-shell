@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -8,8 +9,18 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { createGentleAiExtension, __testing } from "../extensions/gentle-ai.ts";
 import type { NativeReviewCli, NativeReviewModeRequest, NativeReviewModeResult } from "../lib/native-review-cli.ts";
 import { discoverRddModeControl } from "../lib/rdd-mode-control.ts";
+import { REVIEW_CONSENT_POLICY_FILE, resolveReviewConsentPolicy } from "../lib/review-consent-policy.ts";
 
-const OPTIONS = ["Enable RDD for this repository", "Disable RDD for this repository", "Enable RDD machine-wide", "Disable RDD machine-wide"];
+const CONSENT_OPTIONS = [
+	"Review consent: ask every time (manual) for this repository",
+	"Review consent: auto-approve medium risk (risk-based) for this repository",
+	"Review consent: auto-approve medium and high risk (unattended) for this repository",
+	"Review consent: use the machine-wide setting for this repository",
+	"Review consent: ask every time (manual) machine-wide",
+	"Review consent: auto-approve medium risk (risk-based) machine-wide",
+	"Review consent: auto-approve medium and high risk (unattended) machine-wide",
+];
+const OPTIONS = ["Enable RDD for this repository", "Disable RDD for this repository", "Enable RDD machine-wide", "Disable RDD machine-wide", ...CONSENT_OPTIONS];
 const CHANNEL = "gentle:rdd:host-ui";
 type Handler = (event: any, context: any) => any;
 type Mode = "" | "on" | "off";
@@ -404,4 +415,47 @@ test("existing review-mode retains clone-default requests and exact notices", as
 	assert.deepEqual(h.notices.at(-1), report("on", "default"));
 	assert.deepEqual(f.calls, [{ cwd: h.cwd, operation: "disable" }, { cwd: h.cwd, operation: "enable" }, { cwd: h.cwd, operation: "status" }]);
 	assert.deepEqual(f.writes, f.calls.slice(0, 2));
+});
+
+test("the selector shows no consent policy until one is configured, then shows it with its source", async (t) => {
+	const f = fixture(t, ""); const h = f.host(); await h.start();
+	h.select(async () => undefined); await h.command("gentle:rdd");
+	assert.equal(h.prompts[0]!.title, "Receipt-driven development: on (decided by default)", "unconfigured users see the same title");
+	assert.deepEqual(h.prompts[0]!.options.slice(0, 4), OPTIONS.slice(0, 4));
+	h.select(async () => CONSENT_OPTIONS[6]); await h.command("gentle:rdd");
+	assert.equal(resolveReviewConsentPolicy(h.cwd).preset, "unattended");
+	assert.equal(resolveReviewConsentPolicy(h.cwd).source, "global");
+	assert.match(h.notices.at(-1)!.message, /Review consent policy updated: review consent: unattended \(decided by global\)\. .*delivery still needs its own approval/);
+	assert.equal(h.notices.at(-1)!.type, "info");
+	h.select(async () => undefined); await h.command("gentle:rdd");
+	assert.equal(h.prompts.at(-1)!.title, "Receipt-driven development: on (decided by default); review consent: unattended (decided by global)");
+	assert.deepEqual(f.writes, [], "a consent policy choice never writes the native RDD switch");
+});
+
+test("a repository consent choice beats machine-wide, stays in its clone and can be cleared", async (t) => {
+	const f = fixture(t); const h = f.host(); await h.start();
+	const initRepository = (cwd: string) => {
+		for (const args of [["init", "-q", "-b", "main"], ["config", "user.email", "t@example.com"], ["config", "user.name", "T"], ["commit", "-q", "--allow-empty", "-m", "init"]]) execFileSync("git", args, { cwd });
+	};
+	initRepository(h.cwd);
+	const other = join(realpathSync(tmpdir()), `gentle-rdd-other-${process.pid}-${Date.now()}`); mkdirSync(other);
+	t.after(() => rmSync(other, { recursive: true, force: true }));
+	initRepository(other);
+	h.select(async () => CONSENT_OPTIONS[6]); await h.command("gentle:rdd");
+	h.select(async () => CONSENT_OPTIONS[0]); await h.command("gentle:rdd");
+	assert.deepEqual({ ...resolveReviewConsentPolicy(h.cwd) }.source, "clone");
+	assert.equal(resolveReviewConsentPolicy(h.cwd).preset, "manual");
+	assert.equal(resolveReviewConsentPolicy(other).preset, "unattended", "another repository only sees the machine-wide setting");
+	h.select(async () => CONSENT_OPTIONS[3]); await h.command("gentle:rdd");
+	assert.equal(resolveReviewConsentPolicy(h.cwd).source, "global");
+	assert.equal(existsSync(join(process.env.GENTLE_PI_CONFIG_HOME!, REVIEW_CONSENT_POLICY_FILE)), true);
+	assert.match(readFileSync(join(process.env.GENTLE_PI_CONFIG_HOME!, REVIEW_CONSENT_POLICY_FILE), "utf8"), /"preset":"unattended"/);
+});
+
+test("a consent choice in a non-Git directory reports the failure and changes nothing", async (t) => {
+	const f = fixture(t); const h = f.host(); await h.start();
+	h.select(async () => CONSENT_OPTIONS[2]); await h.command("gentle:rdd");
+	assert.equal(h.notices.at(-1)!.type, "error");
+	assert.match(h.notices.at(-1)!.message, /^Review consent policy unchanged: /);
+	assert.equal(resolveReviewConsentPolicy(h.cwd).source, "default");
 });

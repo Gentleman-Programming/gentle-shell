@@ -195,7 +195,7 @@ async function fetchLiveModelIds(options: {
 /** Marker appended to a model name when the catalog was not confirmed for the active key. */
 export const NAN_UNVERIFIED_SUFFIX = " (unverified)";
 
-// The Gentle plan is documented (nan.builders/docs) as exactly these two routable ids.
+// The Gentle plan (cloud.nan.builders/gentle, EUR 20/month) includes exactly these two models.
 const GENTLE_PLAN_MODEL_IDS: ReadonlySet<string> = new Set(["deepseek-v4-flash", "glm5.3-flash"]);
 
 /**

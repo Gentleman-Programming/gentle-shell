@@ -5,7 +5,7 @@ import { clampThinkingLevel, createModels, getSupportedThinkingLevels, InMemoryC
 import type { Provider } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import nanProviderExtension from "../extensions/nan-provider.ts";
-import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID } from "../lib/nan-provider.ts";
+import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, nanAvailablePlanDisposition, nanGentlePlanSuggestion, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID } from "../lib/nan-provider.ts";
 
 // Keep catalog assertions independent of the native refresh's void return contract.
 function createNanProviderConfig(options: Parameters<typeof createNativeProvider>[0] = {}) {
@@ -602,4 +602,28 @@ test("the provider names the Gentle plan only when the entitled ids prove it", a
 
 	await gentle.refreshModels!(refreshContext({ type: "api_key", key: "other-key" }));
 	assert.equal(gentle.name, "NaN · Gentle plan");
+});
+
+test("the plan disposition reads the verified nan slice of the available models", () => {
+	const available = [
+		{ provider: "openai", id: "gpt-5.1", name: "GPT-5.1" },
+		{ provider: "nan", id: "deepseek-v4-flash", name: "DeepSeek V4 Flash" },
+		{ provider: "nan", id: "glm5.3-flash", name: "GLM 5.3 Flash" },
+	];
+	assert.equal(nanAvailablePlanDisposition(available), "gentle");
+	assert.equal(nanAvailablePlanDisposition([{ provider: "nan", id: "hy4", name: "Hy4" }]), "other");
+	assert.equal(nanAvailablePlanDisposition([
+		{ provider: "nan", id: "deepseek-v4-flash", name: "DeepSeek V4 Flash (unverified)" },
+		{ provider: "nan", id: "glm5.3-flash", name: "GLM 5.3 Flash" },
+	]), "unverified");
+	assert.equal(nanAvailablePlanDisposition([{ provider: "openai", id: "gpt-5.1", name: "GPT-5.1" }]), "none");
+});
+
+test("the Gentle plan suggests a model and effort per routing row", () => {
+	assert.deepEqual(nanGentlePlanSuggestion("orchestrator"), { model: "nan/deepseek-v4-flash", thinking: "high" });
+	assert.deepEqual(nanGentlePlanSuggestion("writer"), { model: "nan/deepseek-v4-flash", thinking: "high" });
+	assert.deepEqual(nanGentlePlanSuggestion("verify"), { model: "nan/deepseek-v4-flash", thinking: "medium" });
+	assert.deepEqual(nanGentlePlanSuggestion("review-resilience"), { model: "nan/glm5.3-flash", thinking: "high" });
+	assert.deepEqual(nanGentlePlanSuggestion("reviews-arbitrary-agent"), { model: "nan/glm5.3-flash", thinking: "high" });
+	assert.deepEqual(nanGentlePlanSuggestion("some-custom-agent"), { model: "nan/glm5.3-flash", thinking: "medium" });
 });

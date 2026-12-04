@@ -65,6 +65,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { PROVIDER_REVIEW_ROLES, builtinAgentDirectories, discoverAgents, loadAgentsConfig, unmatchedProfileKeys } from "../lib/agents-config.ts";
+import { nanAvailablePlanDisposition, nanGentlePlanSuggestion } from "../lib/nan-provider.ts";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -4628,6 +4629,7 @@ class RoutingTablePanel implements OverlayComponent {
 	private readonly fastModels: ReadonlySet<string>;
 	/** Configuration problems the screen must not hide: pins that do not resolve, keys no agent matches. */
 	private notices: string[];
+	private nanGentlePlan = false;
 	private readonly switchProfile: RoutingProfileSwitcher | undefined;
 
 	constructor(
@@ -4650,6 +4652,7 @@ class RoutingTablePanel implements OverlayComponent {
 			fallbacks?: RoutingFallbacks;
 			modeDraft?: OrchestratorMode;
 			controlledEngineeringDraft?: boolean;
+			nanGentlePlan?: boolean;
 		} = {},
 	) {
 		this.switchProfile = options.switchProfile;
@@ -4657,6 +4660,7 @@ class RoutingTablePanel implements OverlayComponent {
 		this.thinkingSupport = options.thinkingSupport ?? {};
 		this.fastModels = new Set(options.fastModels ?? []);
 		this.notices = options.notices ?? [];
+		this.nanGentlePlan = options.nanGentlePlan === true;
 		this.file = options.file ?? bootstrapProfilesFile(cloneModelConfig(draft));
 		const names = Object.keys(this.file.profiles);
 		this.profileName = hasOwnProfile(this.file.profiles, profileName) ? profileName : (names[0] ?? profileName);
@@ -4812,6 +4816,7 @@ class RoutingTablePanel implements OverlayComponent {
 			{ id: "rename", label: "Rename" },
 			{ id: "duplicate", label: "Duplicate" },
 			{ id: "repo", label: this.pinWinner === this.profileName ? "Stop using in this repo" : "Use in this repo" },
+			...(this.nanGentlePlan ? [{ id: "nan-suggest-plan", label: "Suggest for my plan", tone: "muted" } as const] : []),
 			{ id: "delete", label: "Delete", tone: "danger" },
 		];
 	}
@@ -5132,6 +5137,13 @@ class RoutingTablePanel implements OverlayComponent {
 				this.closeOverlay();
 				this.leave({ type: "create" });
 				return;
+			case "nan-suggest-plan": {
+				for (const key of [PROFILE_ORCHESTRATOR_KEY, ...this.agents]) {
+					this.draft[key] = { ...nanGentlePlanSuggestion(key) };
+				}
+				this.say("Drafted for the Gentle plan: DeepSeek V4 Flash for the orchestrator, writers and verify; GLM 5.3 Flash elsewhere. Review every row, then Save, Session or Global.");
+				return;
+			}
 		}
 	}
 
@@ -6094,6 +6106,8 @@ function routingScreenNotices(
 	return notices;
 }
 
+const NAN_GENTLE_PLAN_NOTICE = "Gentle plan detected. Menu → \u2018Suggest for my plan\u2019 drafts a model and effort for every agent."
+
 async function showRoutingTablePanel(
 	ctx: ExtensionContext,
 	request: RoutingTablePanelRequest,
@@ -6104,6 +6118,10 @@ async function showRoutingTablePanel(
 	try {
 		fastModels = (await ctx.modelRegistry.getAvailable()).filter(supportsOpenAIFast).map((model) => `${model.provider}/${model.id}`);
 	} catch { /* Unknown catalog entries do not claim Fast compatibility. */ }
+	let nanGentlePlan = false;
+	try {
+		nanGentlePlan = nanAvailablePlanDisposition(await ctx.modelRegistry.getAvailable()) === "gentle";
+	} catch { /* Without a catalog, the Gentle plan stays unproven. */ }
 	const agents = modelAssignmentNames(ctx.cwd);
 	return ctx.ui.custom<RoutingTableResult>(
 		(tui, theme, _keybindings, done) => {
@@ -6122,7 +6140,8 @@ async function showRoutingTablePanel(
 					feedback: request.feedback,
 					thinkingSupport,
 					fastModels,
-					notices: request.notices,
+					notices: [...(request.notices ?? []), ...(nanGentlePlan ? [NAN_GENTLE_PLAN_NOTICE] : [])],
+					nanGentlePlan,
 					switchProfile: request.switchProfile,
 					fallbacks: fileRoutingFallbacks(gentleAiConfigHome()),
 					modeDraft: request.modeDraft,

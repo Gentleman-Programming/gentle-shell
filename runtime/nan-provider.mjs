@@ -196,6 +196,35 @@ async function fetchLiveModelIds(options
 /** Marker appended to a model name when the catalog was not confirmed for the active key. */
 export const NAN_UNVERIFIED_SUFFIX = " (unverified)";
 
+
+
+
+
+
+
+
+
+/**
+ * Classifies the nan slice of Pi's available models for the Gentle plan surfaces:
+ * "gentle" proves the plan, "other" is a verified different plan, "unverified"
+ * has nan models but no live proof, and "none" has none at all.
+ */
+export function nanAvailablePlanDisposition(models                              )                     {
+	const nan = models.filter((model) => model.provider === NAN_PROVIDER_ID && typeof model.id === "string");
+	if (nan.length === 0) return "none";
+	if (nan.some((model) => model.name?.endsWith(NAN_UNVERIFIED_SUFFIX) === true)) return "unverified";
+	return nanPlanLabel(nan.map((model) => model.id)) === undefined ? "other" : "gentle";
+}
+
+/** Drafts model and effort for one routing row under the Gentle plan's two models. */
+export function nanGentlePlanSuggestion(key        )                                                         {
+	const row = key.toLowerCase();
+	if (row === "orchestrator" || row.includes("write")) return { model: "nan/deepseek-v4-flash", thinking: "high" };
+	if (row.includes("verify")) return { model: "nan/deepseek-v4-flash", thinking: "medium" };
+	if (row.startsWith("review")) return { model: "nan/glm5.3-flash", thinking: "high" };
+	return { model: "nan/glm5.3-flash", thinking: "medium" };
+}
+
 /** Shown while the plan cannot be proven; NaN publishes no plan field. */
 export const NAN_UNKNOWN_PLAN = "Unknown plan";
 

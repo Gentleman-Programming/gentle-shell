@@ -192,6 +192,22 @@ async function fetchLiveModelIds(options: {
 	}
 }
 
+/** Marker appended to a model name when the catalog was not confirmed for the active key. */
+export const NAN_UNVERIFIED_SUFFIX = " (unverified)";
+
+// The Gentle plan is documented (nan.builders/docs) as exactly these two routable ids.
+const GENTLE_PLAN_MODEL_IDS: ReadonlySet<string> = new Set(["deepseek-v4-flash", "glm5.3-flash"]);
+
+/**
+ * Names the plan only when the entitled id set proves it. NaN publishes no plan field, so
+ * any other set yields undefined and the provider stays plain "NaN" rather than guessing.
+ */
+export function nanPlanLabel(entitledIds: readonly string[]): string | undefined {
+	const ids = new Set(entitledIds);
+	if (ids.size === GENTLE_PLAN_MODEL_IDS.size && [...GENTLE_PLAN_MODEL_IDS].every((id) => ids.has(id))) return "Gentle plan";
+	return undefined;
+}
+
 function cloneCatalog(models: readonly NanChatModelConfig[]): NanChatModelConfig[] {
 	return models.map(cloneModel);
 }
@@ -217,7 +233,11 @@ export function createNanProviderConfig(options: NanProviderOptions = {}): Provi
 	const api = piAi.lazyApi(loadCompletionsApi);
 	return {
 		id: NAN_PROVIDER_ID,
-		name: "NaN",
+		// Read per call by Pi: reflects the plan once live discovery proves it.
+		get name() {
+			const plan = config.verified() ? nanPlanLabel(config.getModels().map((model) => model.id)) : undefined;
+			return plan ? `NaN · ${plan}` : "NaN";
+		},
 		baseUrl: NAN_PROVIDER_BASE_URL,
 		auth: { apiKey: {
 			name: "NaN API key",
@@ -240,7 +260,7 @@ export function createNanProviderConfig(options: NanProviderOptions = {}): Provi
 			},
 		} },
 		getModels: () => config.getModels().map((model) => ({
-			...cloneModel(model), provider: NAN_PROVIDER_ID,
+			...cloneModel(model), name: config.verified() ? model.name : `${model.name}${NAN_UNVERIFIED_SUFFIX}`, provider: NAN_PROVIDER_ID,
 			baseUrl: NAN_PROVIDER_BASE_URL, api: "openai-completions" as const,
 		})),
 		refreshModels: (context) => config.refreshModels(context),
@@ -251,16 +271,20 @@ export function createNanProviderConfig(options: NanProviderOptions = {}): Provi
 
 function createCatalogConfig(options: NanProviderOptions = {}): {
 	getModels(): NanChatModelConfig[];
+	/** True only while the catalog came from a live discovery for the current key. */
+	verified(): boolean;
 	refreshModels(context: RefreshModelsContext): Promise<void>;
 } {
 	let catalog = cloneCatalog(OFFLINE_MODELS);
 	let catalogKey: string | undefined;
+	let verified = false;
 	let credentialRevision = 0;
 	const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
 	return {
 		// One source of truth lets Pi snapshot the new catalog inside publish.update.
 		getModels: () => cloneCatalog(catalog),
+		verified: () => verified,
 		refreshModels: async (context: RefreshModelsContext) => {
 			const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
 			if (apiKey !== catalogKey) {
@@ -268,6 +292,7 @@ function createCatalogConfig(options: NanProviderOptions = {}): {
 				catalogKey = apiKey;
 				credentialRevision++;
 				catalog = cloneCatalog(OFFLINE_MODELS);
+				verified = false;
 			}
 			const revision = credentialRevision;
 			if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
@@ -285,7 +310,7 @@ function createCatalogConfig(options: NanProviderOptions = {}): {
 			}
 
 			await context.publish({ update: () => {
-				if (revision === credentialRevision && !context.signal.aborted) catalog = knownChatModels(ids);
+				if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); verified = true; }
 			} });
 		},
 	};

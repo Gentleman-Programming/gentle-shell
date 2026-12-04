@@ -321,15 +321,17 @@ test("thinking maps are isolated across snapshots, providers, and live catalog r
 	assert.deepEqual(provider.getModels(), baseline);
 	assert.deepEqual(createNativeProvider().getModels(), baseline);
 	await provider.refreshModels!(refreshContext({ type: "api_key", key: "map-key" }));
-	assert.deepEqual(provider.getModels(), baseline);
+	// Live discovery verifies the catalog, which only drops the unverified marker from names.
+	const verified = baseline.map((model) => ({ ...model, name: model.name.replace(" (unverified)", "") }));
+	assert.deepEqual(provider.getModels(), verified);
 	for (const model of provider.getModels()) {
 		const map = levelMap(model);
 		assert.ok(map);
 		map.xhigh = "mutated";
 	}
-	assert.deepEqual(provider.getModels(), baseline);
+	assert.deepEqual(provider.getModels(), verified);
 	await provider.refreshModels!(refreshContext({ type: "api_key", key: "map-key" }));
-	assert.deepEqual(provider.getModels(), baseline);
+	assert.deepEqual(provider.getModels(), verified);
 });
 
 test("catalog snapshots cannot mutate the offline baseline or another provider", async () => {
@@ -574,4 +576,30 @@ test("NaN effort levels per model follow the reasoning contract", () => {
 	});
 	const mimo = models.find((model) => model.id === "mimo-v2.6-flash");
 	assert.deepEqual(mimo?.thinkingLevelMap, { off: "none", minimal: "low", xhigh: "max", max: "max" });
+});
+
+test("an unverified catalog is marked, and a verified one is not", async () => {
+	const failing = createNativeProvider({ fetchImpl: async () => jsonResponse({}, 500) });
+	await failing.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
+	assert.equal(failing.name, "NaN");
+	assert.deepEqual(failing.getModels().map((model) => model.id), DOCUMENTED_CHAT_IDS);
+	assert.ok(failing.getModels().every((model) => model.name.endsWith(" (unverified)")));
+
+	const live = createNativeProvider({ fetchImpl: async () => jsonResponse({ data: [{ id: "hy4" }, { id: "glm5.3" }] }) });
+	await live.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
+	assert.deepEqual(live.getModels().map((model) => model.name), ["Hy4", "GLM 5.3"]);
+});
+
+test("the provider names the Gentle plan only when the entitled ids prove it", async () => {
+	const gentle = createNativeProvider({ fetchImpl: async () => jsonResponse({ data: [{ id: "deepseek-v4-flash" }, { id: "glm5.3-flash" }] }) });
+	assert.equal(gentle.name, "NaN");
+	await gentle.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
+	assert.equal(gentle.name, "NaN · Gentle plan");
+
+	const other = createNativeProvider({ fetchImpl: async () => jsonResponse({ data: [{ id: "deepseek-v4-flash" }, { id: "hy4" }] }) });
+	await other.refreshModels!(refreshContext({ type: "api_key", key: "k" }));
+	assert.equal(other.name, "NaN");
+
+	await gentle.refreshModels!(refreshContext({ type: "api_key", key: "other-key" }));
+	assert.equal(gentle.name, "NaN · Gentle plan");
 });

@@ -3523,8 +3523,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		messages.invalidateTask(id);
 		return runner.cancel(id, "cancelled by the cancel tool") ? text(`Cancelled task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
-
-	const steeringReplyHint = "Interim replies stay in the child thread. For an update before completion, ask the child to use subagent_parent_message; such updates are best-effort, so important status belongs in the final report. The final report arrives separately unless delivery is stale; then the parent gets a notice to call subagent_result.";
+    const steeringReplyHint = "Interim replies stay in the child thread. For an update before completion, ask the child to use subagent_parent_message; such updates are best-effort, so important status belongs in the final report. The final report arrives separately only while the parent session is active. If the session changes before completion, the parent gets neither the report nor a stale notice.";
 	tool("send_message", `Steer a running subagent before its next model call. ${steeringReplyHint}`, { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" } } }, async (params) => {
 		const id = String(params.task_id);
 		return runner.steer(id, String(params.message ?? "")) ? text(`Message queued for task ${id}. ${steeringReplyHint}`) : text(`Error: task ${id} is not running.`, { error: "not running" });

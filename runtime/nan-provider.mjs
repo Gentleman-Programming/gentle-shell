@@ -216,6 +216,63 @@ export function nanAvailablePlanDisposition(models                              
 	return nanPlanLabel(nan.map((model) => model.id)) === undefined ? "other" : "gentle";
 }
 
+/** Reads '/v1/usage' for plan naming. Returns the credits object, null (not billed in credits), or undefined when unusable. */
+async function fetchUsageCredits(options
+
+
+
+
+ )                                                      {
+	const { apiKey, signal, fetchImpl, timeoutMs } = options;
+	if (signal.aborted) return undefined;
+
+	const controller = new AbortController();
+	const abort = () => controller.abort(signal.reason);
+	if (signal.aborted) abort();
+	else signal.addEventListener("abort", abort, { once: true });
+	const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+	try {
+		const headers                         = { Accept: "application/json" };
+		if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+		const response = await fetchImpl(`${NAN_PROVIDER_BASE_URL}/usage`, {
+			method: "GET",
+			headers,
+			signal: controller.signal,
+			redirect: "error",
+			cache: "no-store",
+		});
+		if (!response.ok) return undefined;
+
+		const payload          = await response.json();
+		if (!isRecord(payload) || !("credits" in payload)) return undefined;
+		if (payload.credits === null) return null;
+		return isRecord(payload.credits) ? payload.credits : undefined;
+	} catch {
+		// Never log request or response data: it may contain credentials.
+		return undefined;
+	} finally {
+		clearTimeout(timeout);
+		signal.removeEventListener("abort", abort);
+	}
+}
+
+/**
+ * Names the credit-billed plans from the documented allowance constants
+ * (nan.builders openapi.json / getting-started: Inference 14,000, Premium 40,000;
+ * Community buys packs without a plan allowance). `null` credits means quota-per-model
+ * billing, which is the Gentle plan's mode. Other values stay unnamed; the number couples
+ * to NaN's published constants and changing them degrades to "Unknown plan" again.
+ */
+export function nanPlanFromUsageCredits(credits                                )                     {
+	if (credits === null) return "Gentle plan";
+	if (typeof credits.allowance !== "number") return undefined;
+	if (credits.allowance === 14_000) return "Inference";
+	if (credits.allowance === 40_000) return "Premium";
+	if (credits.allowance === 0) return "Community";
+	return undefined;
+}
+
 /** Drafts model and effort for one routing row under the Gentle plan's two models. */
 export function nanGentlePlanSuggestion(key        )                                                         {
 	const row = key.toLowerCase();
@@ -268,8 +325,7 @@ export function createNanProviderConfig(options                     = {})       
 		id: NAN_PROVIDER_ID,
 		// Read per call by Pi: reflects the plan once live discovery proves it.
 		get name() {
-			const plan = config.verified() ? nanPlanLabel(config.getModels().map((model) => model.id)) : undefined;
-			return `NaN · ${plan ?? NAN_UNKNOWN_PLAN}`;
+			return `NaN · ${config.plan() ?? NAN_UNKNOWN_PLAN}`;
 		},
 		baseUrl: NAN_PROVIDER_BASE_URL,
 		auth: { apiKey: {
@@ -311,6 +367,7 @@ function createCatalogConfig(options                     = {})
 	let catalog = cloneCatalog(OFFLINE_MODELS);
 	let catalogKey                    ;
 	let verified = false;
+	let planFromUsage                    ;
 	let credentialRevision = 0;
 	const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
@@ -318,6 +375,8 @@ function createCatalogConfig(options                     = {})
 		// One source of truth lets Pi snapshot the new catalog inside publish.update.
 		getModels: () => cloneCatalog(catalog),
 		verified: () => verified,
+		// Verified Gentle ids win; otherwise the documented /v1/usage constants name the plan.
+		plan: () => (verified ? nanPlanLabel(catalog.map((model) => model.id)) : undefined) ?? planFromUsage,
 		refreshModels: async (context                      ) => {
 			const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
 			if (apiKey !== catalogKey) {
@@ -326,19 +385,32 @@ function createCatalogConfig(options                     = {})
 				credentialRevision++;
 				catalog = cloneCatalog(OFFLINE_MODELS);
 				verified = false;
+				planFromUsage = undefined;
 			}
 			const revision = credentialRevision;
 			if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
 				return;
 			}
 
-			const ids = await fetchLiveModelIds({
-				apiKey,
-				signal: context.signal,
-				fetchImpl,
-				timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
-			});
-			if (revision !== credentialRevision || ids === undefined || context.signal.aborted) {
+			const [ids, credits] = await Promise.all([
+				fetchLiveModelIds({
+					apiKey,
+					signal: context.signal,
+					fetchImpl,
+					timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
+				}),
+				fetchUsageCredits({
+					apiKey,
+					signal: context.signal,
+					fetchImpl,
+					timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
+				}),
+			]);
+			if (revision !== credentialRevision || context.signal.aborted) {
+				return;
+			}
+			if (credits !== undefined) planFromUsage = nanPlanFromUsageCredits(credits);
+			if (ids === undefined) {
 				return;
 			}
 

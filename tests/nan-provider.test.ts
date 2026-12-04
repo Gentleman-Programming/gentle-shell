@@ -5,7 +5,7 @@ import { clampThinkingLevel, createModels, getSupportedThinkingLevels, InMemoryC
 import type { Provider } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import nanProviderExtension from "../extensions/nan-provider.ts";
-import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, nanAvailablePlanDisposition, nanGentlePlanSuggestion, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID } from "../lib/nan-provider.ts";
+import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, nanAvailablePlanDisposition, nanGentlePlanSuggestion, nanPlanFromUsageCredits, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID } from "../lib/nan-provider.ts";
 
 // Keep catalog assertions independent of the native refresh's void return contract.
 function createNanProviderConfig(options: Parameters<typeof createNativeProvider>[0] = {}) {
@@ -356,8 +356,12 @@ test("live discovery uses the key-scoped endpoint and replaces the fallback with
 	let request: { url: string; init?: RequestInit } | undefined;
 	const config = createNanProviderConfig({
 		fetchImpl: async (input, init) => {
-			request = { url: String(input), init };
-			return jsonResponse({ data: [{ id: " glm5.3 " }, { id: "glm5.3" }, { id: "hy4" }, { id: "qwen3.8-max" }, { id: "deepseek-v4-pro" }, { id: "kimi-k3.1-pro" }, { id: "unknown-chat" }, { id: "embedding" }, { id: "image" }, { id: "speech" }, { id: "rerank" }] });
+			const url = String(input);
+			if (url.endsWith("/models")) {
+				request = { url, init };
+				return jsonResponse({ data: [{ id: " glm5.3 " }, { id: "glm5.3" }, { id: "hy4" }, { id: "qwen3.8-max" }, { id: "deepseek-v4-pro" }, { id: "kimi-k3.1-pro" }, { id: "unknown-chat" }, { id: "embedding" }, { id: "image" }, { id: "speech" }, { id: "rerank" }] });
+			}
+			return jsonResponse({ object: "usage.report", credits: null });
 		},
 	});
 	const fallbackId = "deepseek-v4-flash";
@@ -488,11 +492,17 @@ test("offline model refresh does not make a network request", async () => {
 
 test("credential changes discard previous live models before failed, offline, or cancelled discovery", async () => {
 	for (const mode of ["failure", "offline", "cancelled", "removed"] as const) {
+		// Counts only /models calls; /usage serves plan naming and never affects the catalog.
 		let calls = 0;
 		const config = createNanProviderConfig({
-			fetchImpl: async () => ++calls === 1
-				? jsonResponse({ data: [{ id: "glm5.3" }] })
-				: jsonResponse({ error: "denied" }, 401),
+			fetchImpl: async (input, init) => {
+				const first = new Headers(init?.headers).get("authorization") === "Bearer first-key";
+				if (String(input).endsWith("/usage")) {
+					return first ? jsonResponse({ credits: { allowance: 14_000 } }) : jsonResponse({ error: "denied" }, 401);
+				}
+				calls++;
+				return first ? jsonResponse({ data: [{ id: "glm5.3" }] }) : jsonResponse({ error: "denied" }, 401);
+			},
 		});
 		await config.refreshModels?.(refreshContext({ type: "api_key", key: "first-key" }));
 		const controller = new AbortController();
@@ -509,9 +519,10 @@ test("credential changes discard previous live models before failed, offline, or
 });
 
 test("same-key failure retains an authoritative empty catalog", async () => {
-	let calls = 0;
 	const config = createNanProviderConfig({
-		fetchImpl: async () => ++calls === 1 ? jsonResponse({ data: [] }) : jsonResponse({}, 503),
+		fetchImpl: async (input) => String(input).endsWith("/usage")
+			? jsonResponse({ credits: { allowance: 0 } })
+			: jsonResponse({ data: [] }),
 	});
 	const context = refreshContext({ type: "api_key", key: "empty-key" });
 	assert.deepEqual(await config.refreshModels?.(context), []);
@@ -524,7 +535,10 @@ test("cancelling discovery aborts fetch and does not restore the previous key's 
 	let started!: () => void;
 	const pending = new Promise<void>((resolve) => { started = resolve; });
 	const config = createNanProviderConfig({
-		fetchImpl: async (_input, init) => {
+		fetchImpl: async (input, init) => {
+			if (String(input).endsWith("/usage")) {
+				return jsonResponse({ credits: { allowance: 14_000 } });
+			}
 			if (++calls === 1) return jsonResponse({ data: [{ id: "glm5.3" }] });
 			requestSignal = init?.signal as AbortSignal;
 			return new Promise<Response>((_resolve, reject) => {
@@ -547,11 +561,14 @@ test("cancelling discovery aborts fetch and does not restore the previous key's 
 test("an old in-flight discovery cannot overwrite a changed credential's catalog", async () => {
 	let resolveOld!: (response: Response) => void;
 	const config = createNanProviderConfig({
-		fetchImpl: async (_input, init) => {
-			if (new Headers(init?.headers).get("authorization") === "Bearer first-key") {
-				return new Promise<Response>((resolve) => { resolveOld = resolve; });
+		fetchImpl: async (input, init) => {
+			if (new Headers(init?.headers).get("authorization") !== "Bearer first-key") {
+				return String(input).endsWith("/usage")
+					? jsonResponse({ credits: { allowance: 40_000 } })
+					: jsonResponse({ data: [] });
 			}
-			return jsonResponse({ data: [] });
+			if (String(input).endsWith("/usage")) return jsonResponse({ credits: { allowance: 14_000 } });
+			return new Promise<Response>((resolve) => { resolveOld = resolve; });
 		},
 	});
 	const old = config.refreshModels?.(refreshContext({ type: "api_key", key: "first-key" }));
@@ -626,4 +643,43 @@ test("the Gentle plan suggests a model and effort per routing row", () => {
 	assert.deepEqual(nanGentlePlanSuggestion("review-resilience"), { model: "nan/glm5.3-flash", thinking: "high" });
 	assert.deepEqual(nanGentlePlanSuggestion("reviews-arbitrary-agent"), { model: "nan/glm5.3-flash", thinking: "high" });
 	assert.deepEqual(nanGentlePlanSuggestion("some-custom-agent"), { model: "nan/glm5.3-flash", thinking: "medium" });
+});
+
+test("the usage endpoint names the credit-billed plans from its allowances", () => {
+	assert.equal(nanPlanFromUsageCredits(null), "Gentle plan");
+	assert.equal(nanPlanFromUsageCredits({ allowance: 14_000 }), "Inference");
+	assert.equal(nanPlanFromUsageCredits({ allowance: 40_000 }), "Premium");
+	assert.equal(nanPlanFromUsageCredits({ allowance: 0 }), "Community");
+	assert.equal(nanPlanFromUsageCredits({ allowance: 12_345 }), undefined);
+	assert.equal(nanPlanFromUsageCredits({}), undefined);
+});
+
+test("the provider resolves its name from both reports, verified ids first", async () => {
+	const planUrl = "https://api.nan.builders/v1/usage";
+	const mk = (usage: unknown) => createNativeProvider({
+		fetchImpl: async (input, init) => {
+			if (!String(input).endsWith("/usage")) {
+				return jsonResponse({ data: [{ id: "deepseek-v4-pro" }] });
+			}
+			assert.equal(String(input), planUrl);
+			assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-secret");
+			return jsonResponse(usage);
+		},
+	});
+	const rows: Array<[unknown, string]> = [
+		[{ credits: { allowance: 40_000 } }, "NaN · Premium"],
+		[{ credits: { allowance: 14_000 } }, "NaN · Inference"],
+		[{ credits: { allowance: 0 } }, "NaN · Community"],
+		[{ credits: null }, "NaN · Gentle plan"],
+		[{ credits: { allowance: 500 } }, "NaN · Unknown plan"],
+	];
+	for (const [usage, expected] of rows) {
+		const config = mk(usage);
+		await config.refreshModels!(refreshContext({ type: "api_key", key: "test-secret" }));
+		assert.equal(config.name, expected);
+	}
+
+	const silent = mk(500);
+	await silent.refreshModels!(refreshContext({ type: "api_key", key: "test-secret" }));
+	assert.equal(silent.name, "NaN · Unknown plan");
 });

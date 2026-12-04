@@ -84,7 +84,7 @@ const CHAT_MODELS: NanChatModelConfig[] = ([
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 131_000,
 	},
 	{
-		id: "qwen4-max", name: "Qwen4 Max", input: ["text", "image"], contextWindow: 1_000_000,
+		id: "qwen4-max", name: "Qwen 4 Max", input: ["text", "image"], contextWindow: 1_000_000,
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 131_000,
 	},
 	{
@@ -96,7 +96,7 @@ const CHAT_MODELS: NanChatModelConfig[] = ([
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 64_000,
 	},
 	{
-		id: "qwen4-35b-a3b", name: "Qwen4 35B A3B", input: ["text", "image"], contextWindow: 262_000,
+		id: "qwen4-35b-a3b", name: "Qwen 4 35B A3B", input: ["text", "image"], contextWindow: 262_000,
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 65_536,
 	},
 	{

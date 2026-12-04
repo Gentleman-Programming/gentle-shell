@@ -7,6 +7,8 @@ import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createDesktopFeedExtension, type DesktopFeedOptions } from "../extensions/gentle-desktop-feed.ts";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
+import gentleShell from "../extensions/gentle-shell.ts";
+import type { ShellBarTheme } from "../lib/shell-bar.ts";
 import {
 	buildDesktopFeedSnapshot,
 	createDesktopFeedScheduler,
@@ -17,6 +19,7 @@ import {
 	type DesktopFeedSnapshot,
 	type DesktopFeedTimers,
 } from "../lib/desktop-feed.ts";
+import { PANEL_INTEGRATIONS_EVENT, observePanelIntegrations } from "../lib/desktop-feed-integrations.ts";
 import { createDesktopFeedStore, desktopFeedFile } from "../lib/desktop-feed-store.ts";
 import { createParentOf, createUntrackedLineCounter, parseProcessTable, processAncestors, psParentOf } from "../lib/desktop-feed-sources.ts";
 import { SESSION_WORKTREE_ENTRY } from "../lib/session-worktree-registry.ts";
@@ -480,6 +483,141 @@ test("S2: the extension writes once per burst and never rewrites an unchanged sn
 	assert.equal(h.writes.length, writes + 1);
 	assert.deepEqual(h.read().activity, { state: "working", streaming: true, phase: null, phaseLabel: null, blockedLabel: null, agents: 0, jobs: 0, label: "Working" });
 	assert.equal(h.clock.armed, 0, "nothing stays armed while nothing changes");
+});
+
+test("publishes only approved panel rows for the live TUI session, including updates and removal", async (t) => {
+	const h = feedHarness(t, { actionWatch: () => () => {} });
+	await h.start();
+	const publish = (sessionId: string, rows: Record<string, string>) => h.bus.emit(PANEL_INTEGRATIONS_EVENT, { sessionId, rows });
+	const seen = () => { h.clock.run(); return h.read().integrations; };
+	assert.equal(seen(), null);
+	const writes = h.writes.length;
+	publish("other", { engram: "wrong project" });
+	publish("sess-1", { mcp: "fixture-only key", music: "private text" });
+	assert.equal(seen(), null);
+	assert.equal(h.writes.length, writes);
+	publish("sess-1", { "mcp-health": "connection status: /mcp", engram: "\x1b[32m🧠 gentle-shell · saving…\x1b[0m", music: "private text" });
+	assert.equal(h.writes.length, writes, "publishing schedules a flush, not a synchronous write");
+	assert.deepEqual(seen(), [{ key: "engram", text: "🧠 gentle-shell · saving…" }, { key: "mcp-health", text: "connection status: /mcp" }]);
+	publish("sess-1", { engram: "🧠 gentle-shell · saved" });
+	assert.deepEqual(seen(), [{ key: "engram", text: "🧠 gentle-shell · saved" }]);
+	publish("sess-1", {});
+	assert.equal(seen(), null);
+});
+
+test("observes live footer status in either startup order and disconnects from the old TUI session", async (t) => {
+	const h = feedHarness(t, { actionWatch: () => () => {} });
+	const attachFooter = (id: string, rows: [string, string][]) => {
+		const statuses = new Map(rows);
+		const setStatus = (key: string, text: string | undefined) => {
+			if (text === undefined) statuses.delete(key);
+			else statuses.set(key, text);
+		};
+		const observation = observePanelIntegrations(h.pi.events, id, () => statuses);
+		t.after(observation.dispose);
+		return { ...observation, statuses, setStatus };
+	};
+	const published: unknown[] = [];
+	h.bus.on(PANEL_INTEGRATIONS_EVENT, (data) => published.push(data));
+	const old = attachFooter("sess-1", [["engram", "🧠 first project · ready"], ["music", "private status"]]);
+	await h.start();
+	assert.deepEqual(h.read().integrations, [{ key: "engram", text: "🧠 first project · ready" }]);
+	assert.deepEqual(published.at(-1), { sessionId: "sess-1", rows: { engram: "🧠 first project · ready" } });
+	const count = published.length;
+	old.setStatus("music", "new private status");
+	old.observe();
+	await Promise.resolve();
+	assert.equal(old.statuses.get("music"), "new private status", "ordinary footer behavior is preserved");
+	assert.equal(published.length, count);
+
+	const next = fakeCtx({ sessionManager: { ...h.ctx.sessionManager, getSessionId: () => "sess-2" } });
+	await h.start(next);
+	const readNext = () => JSON.parse(readFileSync(desktopFeedFile(h.agentDir, "sess-2"), "utf8")).integrations;
+	old.setStatus("engram", "🧠 first project · saved");
+	old.observe();
+	await Promise.resolve(); h.clock.run();
+	assert.equal(readNext(), null);
+	old.dispose();
+
+	const active = attachFooter("sess-2", [["mcp-health", "connection status: /mcp"]]);
+	await Promise.resolve(); h.clock.run();
+	assert.deepEqual(readNext(), [{ key: "mcp-health", text: "connection status: /mcp" }]);
+	active.setStatus("engram", "🧠 second project · saving…");
+	active.setStatus("mcp-health", undefined);
+	active.observe();
+	await Promise.resolve(); h.clock.run();
+	assert.deepEqual(readNext(), [{ key: "engram", text: "🧠 second project · saving…" }]);
+	active.setStatus("engram", "🧠 second project · obsolete");
+	active.observe();
+	active.dispose();
+	await Promise.resolve(); h.clock.run();
+	assert.equal(readNext(), null);
+	h.fire("session_shutdown", { reason: "quit" }, next);
+});
+
+test("publishes approved changes painted from the shared footer map, even from independent UI contexts", async (t) => {
+	const h = feedHarness(t, { actionWatch: () => () => {} });
+	Object.assign(h.pi, { registerTool() {}, registerShortcut() {}, registerMessageRenderer() {} });
+	gentleShell(h.pi, { ...GENTLE_ENV, GENTLE_PI_CONFIG_HOME: h.agentDir, GENTLE_PI_AGENT_HOME: h.agentDir }, {
+		activeProfile: () => undefined, devBinary: () => undefined, resolveWorktree: () => undefined, rootExists: () => false,
+		gitRunner: () => async () => ({ stdout: "", code: 128 }),
+	});
+	const statuses = new Map<string, string>();
+	// Pi creates separate UI objects for shortcuts and hooks; both update the same map.
+	const makeStatusUI = () => ({ setStatus(key: string, value: string | undefined) {
+		if (value === undefined) statuses.delete(key); else statuses.set(key, value);
+	} });
+	let footer!: { render(width: number): string[]; dispose(): void };
+	const theme: ShellBarTheme & { name: string } = { name: "plain", fg: (_role, text) => text, bold: (text) => text };
+	const ctx = fakeCtx({ cwd: h.agentDir, model: undefined, ui: {
+		...makeStatusUI(), theme, setWidget() {}, getEditorComponent: () => undefined, setEditorComponent() {}, setWorkingVisible() {},
+		setFooter(factory: (tui: unknown, theme: ShellBarTheme, data: unknown) => typeof footer) {
+			footer = factory({ requestRender() {} }, theme, {
+				getGitBranch: () => null, getExtensionStatuses: () => statuses, onBranchChange: () => () => {},
+			});
+		},
+	} });
+	t.after(async () => { for (const handler of h.handlers.get("session_shutdown") ?? []) await handler({}, ctx); });
+	for (const handler of h.handlers.get("session_start") ?? []) await handler({ reason: "startup" }, ctx);
+	await settle(); h.clock.run(); await settle(); h.clock.run();
+	const shortcutUI = makeStatusUI();
+	const published: unknown[] = [];
+	h.bus.on(PANEL_INTEGRATIONS_EVENT, (data) => published.push(data));
+	const writes = h.writes.length;
+	shortcutUI.setStatus("engram", "🧠 shared project · saving…");
+	footer.render(120);
+	assert.equal(published.length, 0, "paint must not call feed subscribers synchronously");
+	assert.equal(h.writes.length, writes, "paint must not write the feed");
+	await Promise.resolve(); h.clock.run();
+	assert.deepEqual(h.read().integrations, [{ key: "engram", text: "🧠 shared project · saving…" }]);
+	assert.equal(h.writes.length, writes + 1);
+	assert.equal(published.length, 1);
+	shortcutUI.setStatus("music", "private status");
+	footer.render(120);
+	await Promise.resolve();
+	assert.equal(published.length, 1, "unchanged approved rows do not publish, regardless of other feed work");
+	shortcutUI.setStatus("engram", undefined);
+	footer.render(120);
+	await Promise.resolve(); h.clock.run();
+	assert.equal(h.read().integrations, null);
+});
+
+test("preserves a long 24-server MCP panel row and publishes a tail-only update", async (t) => {
+	const h = feedHarness(t, { actionWatch: () => () => {} });
+	await h.start();
+	const row = (tail: string) => Array.from({ length: 24 }, (_, i) => `named-mcp-server-${i + 1} · ${i === 23 ? tail : "ready"}`).join(" | ");
+	const report = (text: string) => {
+		h.bus.emit(PANEL_INTEGRATIONS_EVENT, { sessionId: "sess-1", rows: { "mcp-health": text } });
+		h.clock.run();
+	};
+	assert.ok(row("ready").length > DESKTOP_FEED_LIMITS.text);
+	report(row("ready"));
+	const first = h.read().integrations;
+	const writes = h.writes.length;
+	report(row("error (transport)"));
+	assert.deepEqual(first, [{ key: "mcp-health", text: row("ready") }]);
+	assert.deepEqual(h.read().integrations, [{ key: "mcp-health", text: row("error (transport)") }]);
+	assert.equal(h.writes.length, writes + 1);
 });
 
 test("S2: todo, review and attention events reach the snapshot", async (t) => {

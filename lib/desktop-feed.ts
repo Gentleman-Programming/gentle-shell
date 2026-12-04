@@ -23,6 +23,7 @@ import type { PersonaMode } from "./persona-config.ts";
 import { CODEX_PROVIDER, providerNote, USAGE_FETCH_FAILED_NOTE } from "./shell-usage.ts";
 import { FINISHED_STATUSES } from "./agents-protocol.ts";
 import { extensionCommandWorksOverRpc } from "./desktop-command-rpc.ts";
+import { PANEL_INTEGRATION_KEYS, panelStatusText, type PanelIntegrationRow } from "./desktop-feed-integrations.ts";
 
 export const DESKTOP_FEED_SCHEMA = "gentle-shell.desktop-feed/v1";
 /** Coalescing window: a burst of changes becomes one write at most this late. */
@@ -241,8 +242,8 @@ export interface DesktopFeedSnapshot {
 	permission: { mode: string; defaultMode: string | null; yolo: boolean; detail: string | null } | null;
 	/** Opaque setStatus map: only pi's footer data provider can read it (null, see the T4 report). */
 	statuses: null;
-	/** The rail's Integrations come from the same opaque statuses (null, see the T4 report). */
-	integrations: null;
+	/** Approved /panel rows only; null when there are no published rows. */
+	integrations: PanelIntegrationRow[] | null;
 	todo: {
 		items: Array<{ id: number; title: string; state: string; note: string | null }>;
 		progress: { done: number; total: number; open: number };
@@ -381,6 +382,7 @@ export interface DesktopFeedInput {
 	stats: SessionStats;
 	activity: { working: boolean; blocked: number; blockedLabel: string | undefined; streaming: boolean; phase: OddPhase | undefined };
 	pendingQuestion: DesktopFeedPendingQuestion | undefined;
+	integrations?: DesktopFeedSnapshot["integrations"];
 	/** pi's command registry; undefined when the runtime has none. */
 	commands?: readonly DesktopFeedCommandInput[];
 }
@@ -392,6 +394,17 @@ export function clipText(value: unknown, max: number = DESKTOP_FEED_LIMITS.text)
 	if (typeof value !== "string") return "";
 	const clean = value.replace(/[\u0000-\u0008\u000b-\u001f\u007f\u009b]/g, "");
 	return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+export function desktopPanelIntegrations(rows: Record<string, unknown>): DesktopFeedSnapshot["integrations"] {
+	const integrations: PanelIntegrationRow[] = [];
+	for (const key of PANEL_INTEGRATION_KEYS) {
+		const value = Object.hasOwn(rows, key) && rows[key];
+		if (typeof value !== "string") continue;
+		const text = panelStatusText(value);
+		if (text) integrations.push({ key, text });
+	}
+	return integrations.length ? integrations : null;
 }
 
 const optionalText = (value: unknown, max?: number): string | null => {
@@ -662,7 +675,7 @@ export function buildDesktopFeedSnapshot(input: DesktopFeedInput): DesktopFeedSn
 			detail: optionalText(input.permission.detail),
 		} : null,
 		statuses: null,
-		integrations: null,
+		integrations: input.integrations ?? null,
 		todo: {
 			items: todo.tasks.slice(0, DESKTOP_FEED_LIMITS.todo).map((task) => ({ id: task.id, title: clipText(task.title), state: task.status, note: optionalText(task.note) })),
 			progress,

@@ -12,6 +12,7 @@ import {
 	DESKTOP_FEED_LIMITS,
 	DESKTOP_FEED_QUESTION_TOOLS,
 	desktopFeedDigest,
+	desktopPanelIntegrations,
 	pendingPrompt,
 	pendingQuestionFromTool,
 	realDesktopFeedTimers,
@@ -21,6 +22,7 @@ import {
 	type DesktopFeedSnapshot,
 	type DesktopFeedTimers,
 } from "../lib/desktop-feed.ts";
+import { PANEL_INTEGRATIONS_EVENT, PANEL_INTEGRATIONS_REQUEST } from "../lib/desktop-feed-integrations.ts";
 import { createDesktopFeedStore, sweepDesktopFeedOrphans, type DesktopFeedStore } from "../lib/desktop-feed-store.ts";
 import { answerableFromDesktop, createDesktopActionInbox, DESKTOP_ACTION_LIMITS, createDesktopActivityTimeline, providerDecisionIn, questionShape, sweepDesktopActionOrphans, watchDesktopActionInbox, type DesktopActionInbox, type DesktopActionQuestion, type DesktopActivityTimeline } from "../lib/desktop-feed-actions.ts";
 import { askAnswerHandle } from "../lib/desktop-feed-answers.ts";
@@ -113,6 +115,7 @@ interface Live {
 	askShape: DesktopActionQuestion | undefined;
 	uiPrompt: DesktopFeedPendingQuestion | undefined;
 	review: ReviewSidebarSnapshot | undefined;
+	integrations: DesktopFeedSnapshot["integrations"];
 	todo: TodoState;
 	jobs: DesktopJobEntry[] | undefined;
 	agents: DesktopAgentEntry[] | undefined;
@@ -304,6 +307,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 				agents: session.agents,
 				jobs: session.jobs,
 				review: session.review,
+				integrations: session.integrations,
 				stats: sessionStats(session),
 				activity: { working: session.working, blocked: session.blocked, blockedLabel: session.blockedLabel, streaming: session.streaming, phase: oddPhaseRegistry.get(session.sessionId) },
 				pendingQuestion: pendingQuestion(session),
@@ -477,7 +481,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 				ctx, sessionId, store, lastDigest: undefined,
 				realCwd: realpath(ctx.cwd), ancestors: [],
 				working: ctx.isIdle?.() === false, streaming: false, blocked: 0, blockedLabel: undefined, blockedAt: 0,
-				askTool: undefined, askShape: undefined, uiPrompt: undefined, review: undefined, todo,
+				askTool: undefined, askShape: undefined, uiPrompt: undefined, review: undefined, integrations: null, todo,
 				jobs: undefined, agents: undefined, usage: undefined, usageProviders: undefined, usageFollow: undefined, usageEpoch: 0, permission: undefined,
 				profile: { name: undefined, tier: undefined }, branch: undefined,
 				changes: { tracker: new WorktreeChangesTracker(gitFor(ctx.cwd), gitFor, lines.forRoot, roots), lines, scanned: false, requested: false },
@@ -489,6 +493,9 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			};
 			markActivity(session);
 			live = session;
+			if (ctx.mode === "tui") {
+				try { pi.events.emit(PANEL_INTEGRATIONS_REQUEST, sessionId); } catch { /* Optional footer source. */ }
+			}
 			try {
 				if (options.sweep) options.sweep(agentDir, store.path);
 				else {
@@ -680,6 +687,12 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			const event = record(data);
 			if (!live || event.sessionId !== live.sessionId || !isReviewSidebarSnapshot(event.snapshot)) return;
 			live.review = { state: event.snapshot.state, scope: event.snapshot.scope };
+			schedule();
+		});
+		pi.events.on(PANEL_INTEGRATIONS_EVENT, (data: unknown) => {
+			const event = record(data);
+			if (!live || live.ctx.mode !== "tui" || event.sessionId !== live.sessionId || !event.rows || typeof event.rows !== "object" || Array.isArray(event.rows)) return;
+			live.integrations = desktopPanelIntegrations(record(event.rows));
 			schedule();
 		});
 		pi.events.on(TODO_PROGRESS_EVENT, () => schedule());

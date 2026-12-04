@@ -20,11 +20,19 @@ S4. "Apply the same filter in `/gentle:profiles`, so an imported preset cannot n
 - Risk: item 3 (changes what the picker/profiles consume; shared nan-provider code) and arguably item 6 if untested. Native RDD review is due when high; last time the reviewer model nan/deepseek-v4-flash exhausted output (declare unavailable, do not retry blindly). An independent gentle-ai-verify pass is the plan.
 
 ## Tasks
-- [ ] T1 S2,S3 filterModels in lib/nan-provider.ts: live entitlement filters; failed/unverified -> marked unverified (design: model/provider name suffix and/or hide unverified) + tests + regenerate runtime mirror — commit:
-- [ ] T2 S1 provider display name by entitlement (only when derivable) + tests — commit:
-- [ ] T3 S4 /gentle:profiles: flag or refuse models outside getAvailable on import/apply + tests — commit:
-- [ ] T4 docs (README, docs/gentle-shell.md, readme-reference), full suite, verifier, PR as achede22 — commit:
+- [ ] T1 S1,S2,S3 [done] filterModels in lib/nan-provider.ts: live entitlement filters; failed/unverified -> marked unverified (design: model/provider name suffix and/or hide unverified) + tests + regenerate runtime mirror — commit:
+- [ ] T2 S1 [done] provider display name by entitlement (only when derivable) + tests — commit:
+- [ ] T3 S4 [done-partial] suggestion action + unverified suffix surfaced in profiles; import/apply validation NOT changed (deferred, maintainer may scope) — commit:
+- [ ] T4 docs [partial: README kept in sync; full suite + native review pending] (README, docs/gentle-shell.md, readme-reference), full suite, verifier, PR as achede22 — commit:
 
 ## Log
+L3 (continuation, new session): T1+T2 done and PR #3704 opened without full approval (user: "no importa si no aprobó el issue, quiero aportar, abre el PR"). Gentle plan source confirmed by user (cloud.nan.builders/gentle). User rejected plain "NaN": added NAN_UNKNOWN_PLAN ("NaN · Unknown plan"). User added S5: recommend a /gentle:profile per plan → menu action "Suggest for my plan" drafts model+effort (DeepSeek V4 Flash high orchestrator/writers, medium verify; GLM 5.3 Flash high review lenses, medium elsewhere) only when nanAvailablePlanDisposition===gentle. User asked for other plans → discovered nan.builders/openapi.json /v1/usage credits (null→Gentle; allowance 14000→Inference, 40000→Premium, 0→Community via nanPlanFromUsageCredits); verified ids still win. Name getter reads config.plan() per call. Concurrency test mocks made URL/key-aware; spread wrapper snapshots name getter — tests use createNativeProvider for name assertions. Plan tests: nan-provider 46 pass, runtime 14 pass; typecheck clean. Full suite/native review still NOT run.
 L1 (user) "seguimos con el otro issue ... con su PR https://github.com/Gentleman-Programming/gentle-shell/issues/3318" ; then chose option "Implementar y abrir el PR ya" knowing the issue has no status:approved yet (Alan may narrow scope as happened with #3314).
 L2 Exploration done (findings above). No code written yet. User asked whether to compact or start a new session; recommendation: new session, resume from this file.
+
+L4 commits on feat/3318-nan-plan-aware-models:
+c8d8f60a1 feat(nan): name Inference, Premium and Community from the usage endpoint (#3318)
+ef9c8b7c4 feat(nan): suggest a Gentle-plan profile in /gentle:profiles (#3318)
+c071845d6 feat(nan): name the provider NaN · Unknown plan when the plan is unproven (#3318)
+7b63c9b5d docs(nan): cite the Gentle plan page as the source of its two models (#3318)
+7733e17a8 feat(nan): mark unverified catalogs and name the Gentle plan when proven (#3318)

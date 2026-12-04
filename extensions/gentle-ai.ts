@@ -156,7 +156,7 @@ import { createSessionProfileIntegration, hasPendingSessionProfileSelection, rea
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
 import type { SessionProfileAppendOutcome, SessionProfileAttachment } from "../lib/session-profile-append-controller.ts";
-import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
+import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveInheritedProfile, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
 import {
 	applyOrchestratorSettings,
 	readOrchestratorSettings,
@@ -13062,9 +13062,16 @@ function createGentleAiExtensionForTesting(
 		} catch { /* The startup state stays unknown. */ }
 		const left = takeSessionProfileLeftByNew(ctx.sessionManager?.getSessionFile?.());
 		const dropped = event.reason === "new" ? left : undefined;
-		const startedOn = startupProfile && startupProfile !== "none" ? startupProfile.name : undefined;
+		// A follow session never freezes; it uses the current defaults instead.
+		const follows = dropped !== undefined && startupProfile === undefined && profileFollowEnabled(permissionEnvironment);
+		let followed: { name?: string } | undefined;
+		try {
+			if (follows) followed = { name: resolveInheritedProfile({ cwd: ctx.sessionManager.getCwd(), configHome: gentleAiConfigHome() })?.name };
+		} catch { /* The current defaults stay unknown. */ }
+		const startedOn = startupProfile && startupProfile !== "none" ? startupProfile.name : followed?.name;
 		if (dropped !== undefined && dropped !== startedOn && permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
-			const uses = startupProfile === undefined ? "its default profile" : startedOn === undefined ? "no profile" : `"${startedOn}"`;
+			const known = startupProfile !== undefined || followed !== undefined;
+			const uses = startedOn !== undefined ? `"${startedOn}"` : known ? "no profile" : "its default profile";
 			const note = `Session profile "${dropped}" applied only to the previous session; this new session uses ${uses}. To use "${dropped}" here, open /gentle:profiles and choose Use in this session.`;
 			if (ctx.hasUI) ctx.ui.notify(note, "info");
 			else console.error(note);

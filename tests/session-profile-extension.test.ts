@@ -653,6 +653,18 @@ test("#3639 reload, /new without a choice, and a choice equal to the new start a
  assert.equal(f.notices.filter((n) => droppedProfileNotice.test(n.text)).length, 1, "only the /new that left team behind");
 });
 
+test("#3639 in follow mode /new compares the dropped profile with the current defaults", async (t) => {
+ const f = await fixture(t, false, true, "live", { env: { GENTLE_PI_PROFILE_FOLLOW: "1" } });
+ await f.enter("live");
+ await f.runtime.newSession();
+ assert.equal(f.notices.some((n) => droppedProfileNotice.test(n.text)), false, "the new session follows live, the profile it left");
+ await f.enter("team");
+ await f.runtime.newSession();
+ assert.deepEqual(f.notices.filter((n) => droppedProfileNotice.test(n.text)).map((n) => n.text), [
+  'Session profile "team" applied only to the previous session; this new session uses "live". To use "team" here, open /gentle:profiles and choose Use in this session.',
+ ]);
+});
+
 for (const transition of ["fork", "tree", "reload", "new"] as const)
  test(`U3 pending Enter serializes before ${transition} on actual public SDK`, async (t) => {
   const f = await fixture(t);

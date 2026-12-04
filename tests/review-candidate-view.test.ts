@@ -4,7 +4,7 @@ import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -672,6 +672,41 @@ test("failed Git removal preserves owned candidate and marker without recursive 
 	assert.throws(() => view.cleanup());
 	assert.equal(existsSync(view.root), true);
 	assert.equal(existsSync(ownerMarker(view.root)), true);
+});
+
+test("failed removal during cleanupTerminal still drops the burned lineage binding and stays retryable (#3482)", (t) => {
+	const rootA = repository(t);
+	const rootB = repository(t);
+	let failRemove = true;
+	const registry = new CandidateViewRegistry((file, args, options) => {
+		if (failRemove && args[0] === "worktree" && args[1] === "remove") throw new Error("fixture removal failure");
+		return execFileSync(file, args, options);
+	});
+	t.after(() => { failRemove = false; registry.cleanupAll(); });
+	const viewA = registry.create({ contributorRoot: rootA });
+	const viewB = registry.create({ contributorRoot: rootB });
+	registry.bindCurrent({ token: viewA.token, lineageId: "burned-lineage", selectedLenses: ["review-risk"] });
+	assert.throws(() => registry.cleanupTerminal("burned-lineage", "approved", rootA));
+	assert.equal(registry.hasCurrentBinding(rootA), false);
+	registry.bindCurrent({ token: viewB.token, lineageId: "next-lineage", selectedLenses: ["review-risk"] });
+	assert.equal(registry.currentLineageId(), "next-lineage");
+	failRemove = false;
+	registry.cleanupTerminal("burned-lineage", "approved", rootA);
+	assert.equal(existsSync(viewA.root), false);
+	registry.cleanupTerminal("next-lineage", "approved", rootB);
+});
+
+test("cleanup of an older record does not drop a newer binding on the same root (#3482)", (t) => {
+	const root = repository(t);
+	const registry = new CandidateViewRegistry();
+	t.after(() => registry.cleanupAll());
+	const older = registry.create({ contributorRoot: root });
+	registry.bindCurrent({ token: older.token, lineageId: "older-lineage", selectedLenses: ["review-risk"] });
+	const newer = registry.create({ contributorRoot: root });
+	registry.bindCurrent({ token: newer.token, lineageId: "newer-lineage", selectedLenses: ["review-risk"] });
+	registry.cleanup(older.token);
+	assert.equal(registry.currentLineageId(root), "newer-lineage");
+	registry.cleanupTerminal("newer-lineage", "approved", root);
 });
 
 test("failed creation retains a recoverable marker when Git removal also fails", (t) => {
@@ -2061,6 +2096,30 @@ test("unchanged committed symlinks materialize as links with core.symlinks disab
 	}
 });
 
+test("committed symlink to /dev/null materializes as an unfollowed link (#3626)", (t) => {
+	const contributorRoot = repository(t);
+	try { symlinkSync("/dev/null", join(contributorRoot, "mask.service")); }
+	catch { t.skip("native symlink creation unavailable"); return; }
+	git(contributorRoot, "add", "mask.service");
+	git(contributorRoot, "-c", "user.name=Candidate Test", "-c", "user.email=candidate@example.invalid", "commit", "-m", "mask");
+	writeFileSync(join(contributorRoot, "tracked.txt"), "changed\n");
+	const view = createCandidateView({ contributorRoot });
+	try {
+		assert.equal(lstatSync(join(view.root, "mask.service")).isSymbolicLink(), true);
+		assert.equal(readlinkSync(join(view.root, "mask.service")), "/dev/null");
+		view.verify();
+	} finally { view.cleanup(); }
+});
+
+test("only the exact /dev/null absolute symlink target is accepted (#3626)", (t) => {
+	for (const target of ["/dev/zero", "/etc/passwd", "/dev/null/x", "//dev/null", "/dev/null/"]) {
+		const contributorRoot = repository(t);
+		try { symlinkSync(target, join(contributorRoot, "mask.service")); }
+		catch { t.skip("native symlink creation unavailable"); return; }
+		assert.throws(() => createCandidateView({ contributorRoot }), (error: unknown) => error instanceof CandidateViewError && error.message === "candidate view symlink target is unsafe", target);
+	}
+});
+
 test("frozen symlink bytes survive disabled checkout, while replaced links and regular files fail verification", (t) => {
 	const cwd = repository(t);
 	try { symlinkSync("tracked.txt", join(cwd, "alias")); }
@@ -3290,4 +3349,63 @@ test("gentle-pi#185 review correction: a restore whose materialization fails lea
 	assert.equal(candidateViewWorktreeCount(cwd), 1, "the previously registered worktree must survive the failed restore");
 	assert.equal(registry.resolveForFinalize(lineageId, cwd).token, first.token, "the lineage must still resolve to its original worktree");
 	registry.cleanupTerminal(lineageId, "approved", cwd);
+});
+
+test("checkout-index failure carries bounded, sanitized Git stderr without changing the message", (t) => {
+	const contributorRoot = repository(t);
+	const stderr = `error: unable to create file ${"deep/".repeat(300)}file.txt: Filename too long\nfatal: cannot checkout in \u0007${"X"}`;
+	const executor: CandidateGitExecutor = (file, arguments_, options) => {
+		if (arguments_[0] === "checkout-index") throw Object.assign(new Error("Command failed"), { status: 128, stderr: Buffer.from(`${options.cwd}\n${stderr}`) });
+		return execFileSync(file, arguments_, options);
+	};
+	let failure: unknown;
+	try {
+		new CandidateViewRegistry(executor).create({ contributorRoot });
+	} catch (error) {
+		failure = error;
+	}
+	assert.ok(failure instanceof CandidateViewError);
+	assert.equal(failure.reason, "candidate-view-git-failure");
+	assert.equal(failure.message, "candidate-view Git command checkout-index failed; inspect the candidate state before any new START");
+	const diagnostics = failure.diagnostics as { stderr?: string; category?: string; git_subcommand?: string };
+	assert.equal(diagnostics.category, "git-failure");
+	assert.equal(diagnostics.git_subcommand, "checkout-index");
+	assert.ok(diagnostics.stderr?.startsWith("<candidate-view>\nerror: unable to create file deep/"));
+	assert.ok(diagnostics.stderr.length <= 1024 + 3);
+	assert.doesNotMatch(diagnostics.stderr, /\u0007/);
+	assert.equal(diagnostics.stderr.includes(contributorRoot), false);
+});
+
+test("Windows candidate checkout-index enables long paths and succeeds where MAX_PATH would fail", (t) => {
+	mockWindowsAcl(t);
+	const calls: string[][] = [];
+	const executor: CandidateGitExecutor = (file, arguments_, options) => {
+		if (arguments_.includes("checkout-index")) {
+			calls.push([...arguments_]);
+			if (!(arguments_[0] === "-c" && arguments_[1] === "core.longpaths=true")) throw Object.assign(new Error("Command failed"), { status: 128, stderr: Buffer.from("error: unable to create file: Filename too long\n") });
+		}
+		return execFileSync(file, arguments_, options);
+	};
+	const view = new CandidateViewRegistry(executor, "win32").create({ contributorRoot: repository(t) });
+	try {
+		assert.ok(calls.length > 0);
+		assert.deepEqual(calls[0].slice(0, 4), ["-c", "core.longpaths=true", "checkout-index", "-f"]);
+	} finally {
+		view.cleanup();
+	}
+});
+
+test("non-Windows candidate checkout-index invocation is unchanged", (t) => {
+	const calls: string[][] = [];
+	const executor: CandidateGitExecutor = (file, arguments_, options) => {
+		if (arguments_.includes("checkout-index")) calls.push([...arguments_]);
+		return execFileSync(file, arguments_, options);
+	};
+	const view = new CandidateViewRegistry(executor, "linux").create({ contributorRoot: repository(t) });
+	try {
+		assert.ok(calls.length > 0);
+		assert.deepEqual(calls[0].slice(0, 3), ["checkout-index", "-f", "--"]);
+	} finally {
+		view.cleanup();
+	}
 });

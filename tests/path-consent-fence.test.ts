@@ -5,20 +5,24 @@ import { tmpdir } from "node:os";
 import { join, parse, relative } from "node:path";
 import test from "node:test";
 import { runToolCall, type RunToolCallOptions } from "@earendil-works/pi-agent-core";
-import { SessionManager, type ExtensionAPI, type ExtensionContext, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import { loadSkills, SessionManager, type ExtensionAPI, type ExtensionContext, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { createChildContextExtension } from "../extensions/child-context.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import skillRegistry from "../extensions/skill-registry.ts";
-import { isTempTarget } from "../lib/path-consent-fence.ts";
+import { hidePiSkillCatalog, isReadOnlyPathTool, isTempTarget, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
 import type { PermissionMode } from "../lib/permission-mode-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 
-const prompt = (tool: string, path: string) => ["Allow access outside the session worktree?", `${tool}: ${path} (approval covers only this target for the rest of the session)`];
-const outside = join(parse(process.cwd()).root, "__gentle_path_consent_fixture__", "notes.md");
+const prompt = (tool: string, path: string) => ["Allow access outside the session worktree?", `${tool}: ${path} (${isReadOnlyPathTool(tool)
+	? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
+	: "approval covers only this target for the rest of the session"})`];
+const outsideDir = join(parse(process.cwd()).root, "__gentle_path_consent_fixture__");
+const outside = join(outsideDir, "notes.md");
 const declined = { block: true, reason: "Gentle AI safety policy blocked the path access because it was not confirmed." };
 const headless = (path: string) => ({ block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${path}. Ask the user for an explicit safer plan.` });
 
-function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: boolean; approve?: boolean; confirm?: () => Promise<boolean>; skills?: boolean; classify?: () => "allow" | "deny" } = {}) {
+function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: boolean; approve?: boolean; confirm?: () => Promise<boolean>; skills?: boolean; childCatalogHidden?: boolean; classify?: () => "allow" | "deny"; env?: NodeJS.ProcessEnv } = {}) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "path-consent-")));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const repo = join(dir, "repo"), config = join(dir, "config");
@@ -45,14 +49,26 @@ function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: 
 		getFlag: () => false, getActiveTools: () => [], getAllTools: () => [],
 		appendEntry: (type: string, data: unknown) => { manager.appendCustomEntry(type, data); },
 	};
+	const env = { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: config, TMPDIR: temp, ...options.env };
+	if (options.childCatalogHidden !== undefined) {
+		env.GENTLE_PI_AGENTS_CHILD = "1";
+		const previous = process.env.GENTLE_PI_AGENTS_CHILD;
+		process.env.GENTLE_PI_AGENTS_CHILD = "1"; // The registry reads the live child marker.
+		t.after(() => {
+			if (previous === undefined) delete process.env.GENTLE_PI_AGENTS_CHILD;
+			else process.env.GENTLE_PI_AGENTS_CHILD = previous;
+		});
+		// Pi's package loader registers child-context before gentle-ai, then skill-registry.
+		createChildContextExtension({ ...env, GENTLE_PI_AGENTS_NO_SKILLS_CATALOG: options.childCatalogHidden ? "1" : "0" })(pi as unknown as ExtensionAPI);
+	}
 	let classifications = 0;
 	createGentleAiExtension({
-		processEnv: { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: config, TMPDIR: temp },
+		processEnv: env,
 		nativeReviewCli: null,
 		resolveTelemetryTriggerBinary: () => { throw new Error("No native telemetry in fixture"); },
 		autoPermissionClassifier: { run: async () => { classifications++; return { status: "available", decision: options.classify?.() ?? "deny", reason: "Fixture restriction" }; }, cancel() {} },
 	})(pi as unknown as ExtensionAPI);
-	if (options.skills) skillRegistry(pi as unknown as ExtensionAPI);
+	if (options.skills || options.childCatalogHidden !== undefined) skillRegistry(pi as unknown as ExtensionAPI);
 	const ctx = {
 		cwd: repo, mode: "tui", hasUI: options.hasUI ?? true, sessionManager: manager,
 		model: { id: "fixture", provider: "fixture" }, signal: new AbortController().signal,
@@ -66,8 +82,8 @@ function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: 
 		return undefined;
 	}
 	let callId = 0;
-	return { dir, repo, temp, git, manager, ctx, pi, prompts, permissionEvents, emit, classifications: () => classifications,
-		call: (toolName: string, input: unknown) => emit("tool_call", { toolName, input, toolCallId: `path-${++callId}` }),
+	return { dir, repo, config, temp, git, manager, ctx, pi, prompts, permissionEvents, emit, classifications: () => classifications,
+		call: (toolName: string, input: unknown) => emit("tool_call", { type: "tool_call", toolName, input, toolCallId: `path-${++callId}` }),
 	};
 }
 
@@ -190,15 +206,145 @@ test("session TMPDIR and exact files from both session skill indexes need no con
 	assert.deepEqual(f.prompts, []);
 });
 
-test("a grant covers only the approved canonical target and only in the current session", async t => {
+for (const hidden of [false, true]) {
+	test(`an exact host-loaded skill remains readable with the child catalog ${hidden ? "hidden" : "visible"} (#3611)`, async t => {
+		const f = fixture(t, { hasUI: false, childCatalogHidden: hidden });
+		const path = realpathSync(join(process.cwd(), "skills", "branch-pr", "SKILL.md"));
+		isolateFixedTempRoots(t, f.temp, path, f.repo);
+		const { skills } = loadSkills({ cwd: f.repo, agentDir: f.config, skillPaths: [path], includeDefaults: false });
+		const skill = skills.find(entry => entry.filePath === path);
+		assert.ok(skill && !skill.disableModelInvocation, "Pi must load the exact enabled skill");
+
+		const disabled = realpathSync(join(process.cwd(), "skills", "chained-pr", "SKILL.md"));
+		const skillDir = join(path, "..");
+		const neighbor = join(skillDir, "not-indexed.md");
+		const missing = join(skillDir, "removed-skill.md");
+		const sensitive = join(skillDir, ".env");
+		const beginTurn = async (skills: typeof skill[]) => {
+			const options = { skills, appendSystemPrompt: "" };
+			await f.emit("before_agent_start", { type: "before_agent_start", prompt: "Read the assigned skill", systemPrompt: "", systemPromptOptions: options });
+			return options;
+		};
+		const hostSkills = [
+			skill,
+			{ ...skill, filePath: disabled, disableModelInvocation: true },
+			{ ...skill, filePath: missing }, // Stale metadata whose file is gone.
+			{ ...skill, filePath: skillDir }, // An existing directory is not a skill file.
+			{ ...skill, filePath: sensitive },
+		];
+		const options = await beginTurn([...hostSkills]);
+		assert.deepEqual(options.skills, hidden ? [] : hostSkills);
+		assert.doesNotMatch(options.appendSystemPrompt, /Effective session skills/);
+		const exact = await f.call("read", { path });
+		for (const candidate of [neighbor, disabled, missing, skillDir]) {
+			assert.deepEqual(await f.call("read", { path: candidate }), headless(candidate));
+		}
+		assert.deepEqual(await f.call("read", { path: sensitive }), {
+			block: true, reason: `Gentle AI safety policy blocked access to sensitive path: ${sensitive}. Ask the user for an explicit safer plan.`,
+		});
+		for (const [tool, input] of inputs(path).slice(1)) {
+			assert.deepEqual(await f.call(tool, input), headless(path), tool);
+		}
+
+		let canonicalAlias: unknown;
+		if (process.platform !== "win32") {
+			const alias = join(f.repo, "assigned-skill");
+			symlinkSync(path, alias, "file");
+			canonicalAlias = await f.call("read", { path: alias });
+			const replacement = join(f.repo, "replacement-link");
+			symlinkSync(disabled, replacement, "file");
+			renameSync(replacement, alias);
+			assert.deepEqual(await f.call("read", { path: alias }), headless(disabled));
+		}
+
+		const otherCwd = join(f.repo, "other-context");
+		mkdirSync(otherCwd);
+		f.ctx.cwd = otherCwd;
+		assert.deepEqual(await f.call("read", { path }), headless(path));
+		f.ctx.cwd = f.repo;
+		f.ctx.sessionManager = SessionManager.inMemory(f.repo);
+		assert.deepEqual(await f.call("read", { path }), headless(path));
+		f.ctx.sessionManager = f.manager;
+		await beginTurn([]);
+		assert.deepEqual(await f.call("read", { path }), headless(path), "a later turn without the skill must not reuse its exemption");
+		assert.deepEqual(f.prompts, []);
+		assert.deepEqual(f.permissionEvents, []);
+		assert.equal(exact, undefined, "the exact enabled skill should not require outside-path consent");
+		if (process.platform !== "win32") assert.equal(canonicalAlias, undefined, "an alias resolves to the indexed exact file");
+
+		// Like Pi, start each turn from a fresh copy of the authoritative skills.
+		const laterOptions = await beginTurn(hostSkills.map(entry => ({ ...entry })));
+		assert.deepEqual(laterOptions.skills, hidden ? [] : hostSkills);
+		assert.equal(await f.call("read", { path }), undefined, "a fresh host-provided skill is indexed again on a later turn");
+	});
+}
+
+test("hiding the same child skill catalog twice before indexing preserves exact host skill reads (#3611)", async t => {
+	const f = fixture(t, { hasUI: false, childCatalogHidden: true });
+	const skillsDir = realpathSync(join(process.cwd(), "skills"));
+	isolateFixedTempRoots(t, f.temp, skillsDir, f.repo);
+	const skillPaths = ["branch-pr", "chained-pr"].map(name => realpathSync(join(skillsDir, name, "SKILL.md")));
+	const textOnlyPath = realpathSync(join(skillsDir, "comment-writer", "SKILL.md"));
+	const { skills } = loadSkills({ cwd: f.repo, agentDir: f.config, skillPaths, includeDefaults: false });
+	assert.deepEqual(skills.filter(skill => !skill.disableModelInvocation).map(skill => skill.filePath).sort(), [...skillPaths].sort());
+	const options = { skills, appendSystemPrompt: "" };
+
+	// The child hook hides these same options again before gentle-ai indexes them.
+	hidePiSkillCatalog(options);
+	await f.emit("before_agent_start", { type: "before_agent_start", prompt: `Read the assigned skill at ${textOnlyPath}`, systemPrompt: "", systemPromptOptions: options });
+
+	assert.deepEqual(options.skills, []);
+	assert.doesNotMatch(options.appendSystemPrompt, /Effective session skills/);
+	for (const path of skillPaths) assert.equal(await f.call("read", { path }), undefined, path);
+	assert.deepEqual(await f.call("read", { path: textOnlyPath }), headless(textOnlyPath));
+	assert.deepEqual(await f.call("write", { path: skillPaths[0], content: "fixture" }), headless(skillPaths[0]));
+});
+
+test("a grant covers the approved canonical target for every tool and only in the current session", async t => {
 	const f = fixture(t, { approve: true });
 	assert.equal(await f.call("read", { path: outside }), undefined);
 	assert.equal(await f.call("write", { path: outside, content: "fixture" }), undefined);
-	const other = join(outside, "other.md");
-	assert.equal(await f.call("read", { path: other }), undefined);
+	const neighbor = join(outsideDir, "other.md");
+	assert.equal(await f.call("read", { path: neighbor }), undefined);
 	f.ctx.sessionManager = SessionManager.inMemory(f.repo);
 	assert.equal(await f.call("read", { path: outside }), undefined);
-	assert.deepEqual(f.prompts, [prompt("read", outside), prompt("read", other), prompt("read", outside)]);
+	assert.deepEqual(f.prompts, [prompt("read", outside), prompt("read", neighbor), prompt("read", outside)]);
+});
+
+test("an approved read-only target covers everything under it for read-only tools, not writes or neighbors (#3633)", async t => {
+	const f = fixture(t, { approve: true });
+	assert.equal(await f.call("ls", { path: outsideDir }), undefined);
+	for (const tool of ["read", "grep", "find", "ls"]) assert.equal(await f.call(tool, { path: join(outsideDir, "deep", `${tool}.md`) }), undefined);
+	const under = join(outsideDir, "deep", "new.md"), beside = `${outsideDir}-neighbor`;
+	assert.equal(await f.call("write", { path: under, content: "fixture" }), undefined);
+	assert.equal(await f.call("edit", { path: join(outsideDir, "deep", "read.md"), edits: [] }), undefined);
+	assert.equal(await f.call("read", { path: beside }), undefined);
+	assert.deepEqual(f.prompts, [prompt("ls", outsideDir), prompt("write", under), prompt("edit", join(outsideDir, "deep", "read.md")), prompt("read", beside)]);
+});
+
+test("an approved write target is no read root (#3633)", async t => {
+	const f = fixture(t, { approve: true });
+	assert.equal(await f.call("write", { path: outsideDir, content: "fixture" }), undefined);
+	const under = join(outsideDir, "notes.md");
+	assert.equal(await f.call("read", { path: under }), undefined);
+	assert.deepEqual(f.prompts, [prompt("write", outsideDir), prompt("read", under)]);
+});
+
+test("a child reads under the roots its parent handed over without asking; writes and other paths still ask (#3633)", async t => {
+	const env = { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([outsideDir, "relative", 7]) };
+	const f = fixture(t, { env });
+	for (const tool of ["read", "grep", "find", "ls"]) assert.equal(await f.call(tool, { path: outside }), undefined);
+	const beside = `${outsideDir}-neighbor`;
+	assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), declined);
+	assert.deepEqual(await f.call("read", { path: beside }), declined);
+	assert.deepEqual(await f.call("read", { path: join(parse(outside).root, "relative") }), declined);
+	assert.deepEqual(f.prompts, [prompt("write", outside), prompt("read", beside), prompt("read", join(parse(outside).root, "relative"))]);
+});
+
+test("a primary session ignores handed-over read roots (#3633)", async t => {
+	const f = fixture(t, { env: { [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([outsideDir]) } });
+	assert.deepEqual(await f.call("read", { path: outside }), declined);
+	assert.deepEqual(f.prompts, [prompt("read", outside)]);
 });
 
 test("a relative dangling symlink to an outside file requests consent (#1659)", { skip: process.platform === "win32" }, async t => {
@@ -316,6 +462,38 @@ test("YOLO allows non-sensitive outside reads and listings but not outside mutat
 	assert.equal(f.classifications(), 0);
 });
 
+// #3632: an in-process subagent's agent_end must pair off its depth even when
+// the review reminder returns early (no native review CLI), or the parent is
+// evaluated as a subagent and loses its selected YOLO.
+test("YOLO is honored after an in-process subagent ends while the review reminder returns early", async t => {
+	const f = fixture(t, { mode: "yolo" });
+	const options = { appendSystemPrompt: "base" };
+	await f.emit("before_agent_start", { type: "before_agent_start", prompt: "task", systemPrompt: "", systemPromptOptions: options, agent: { name: "worker" } });
+	await f.emit("agent_end", { type: "agent_end", messages: [] });
+	assert.equal(await f.call("read", { path: outside }), undefined);
+	assert.deepEqual(f.prompts, []);
+	assert.equal(f.classifications(), 0);
+});
+
+test("a child-process agent_end never decrements the parent's subagent depth", async t => {
+	const f = fixture(t, { mode: "yolo" });
+	await f.emit("before_agent_start", { type: "before_agent_start", prompt: "task", systemPrompt: "", systemPromptOptions: { appendSystemPrompt: "base" }, agent: { name: "worker" } });
+	const childHandlers: ((event: any, ctx: ExtensionContext) => unknown)[] = [];
+	createGentleAiExtension({
+		processEnv: { GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_CONFIG_HOME: f.config, TMPDIR: f.temp },
+		nativeReviewCli: null,
+		resolveTelemetryTriggerBinary: () => { throw new Error("No native telemetry in fixture"); },
+	})({
+		on(name: string, handler: (event: any, ctx: ExtensionContext) => unknown) { if (name === "agent_end") childHandlers.push(handler); },
+		events: { on() {}, emit() {} },
+		registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, registerFlag() {},
+		getFlag: () => false, getActiveTools: () => [], getAllTools: () => [], appendEntry() {},
+	} as unknown as ExtensionAPI);
+	for (const handler of childHandlers) await handler({ type: "agent_end", messages: [] }, f.ctx);
+	assert.deepEqual(await f.call("read", { path: outside }), declined);
+	assert.deepEqual(f.prompts, [prompt("read", outside)], "parent is still inside the subagent run, so Normal prompts");
+});
+
 test("Super Yolo waives outside permission asks, but not sensitive-path denials", async t => {
 	const f = fixture(t, { mode: "super-yolo" });
 	assert.equal(await f.call("write", { path: outside, content: "fixture" }), undefined);
@@ -323,4 +501,72 @@ test("Super Yolo waives outside permission asks, but not sensitive-path denials"
 	assert.deepEqual(await f.call("read", { path }), { block: true, reason: `Gentle AI safety policy blocked access to sensitive path: ${path}. Ask the user for an explicit safer plan.` });
 	assert.deepEqual(f.prompts, []);
 	assert.equal(f.classifications(), 0);
+});
+
+// #3662: a delegated child may read the parent session scratch (`gp…`) that its
+// own TMPDIR (`gp…/ga…`) lives in, but never write it.
+function childFixture(t: test.TestContext, options: { parent?: string; child?: string; isChild?: boolean } = {}) {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "path-consent-parent-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const parent = join(root, options.parent ?? "gpAbC123"), child = join(parent, options.child ?? "gaXyZ789");
+	mkdirSync(child, { recursive: true });
+	const f = fixture(t, { hasUI: false, env: { GENTLE_PI_AGENTS_CHILD: options.isChild === false ? "0" : "1", TMPDIR: child } });
+	// Keep the fixed /tmp aliases from exempting the fixture on hosts where the OS temp lives there.
+	isolateFixedTempRoots(t, child, parent, f.repo);
+	return { ...f, root, parent, child };
+}
+
+test("a child reads the parent session scratch with read-only tools and no prompt", async t => {
+	const f = childFixture(t);
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	for (const [tool, input] of [["read", { path: file }], ["grep", { path: file, pattern: "fixture" }], ["ls", { path: f.parent }], ["find", { path: f.parent, pattern: "*" }]] as const) {
+		assert.equal(await f.call(tool, input), undefined, tool);
+	}
+	assert.deepEqual(f.prompts, []);
+});
+
+test("a child still needs confirmation to write or edit the parent session scratch", async t => {
+	const f = childFixture(t);
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), headless(file));
+	assert.deepEqual(await f.call("edit", { path: file, edits: [] }), headless(file));
+	assert.deepEqual(f.prompts, []);
+});
+
+test("a non-child session gets no parent scratch exemption", async t => {
+	const f = childFixture(t, { isChild: false });
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	assert.deepEqual(await f.call("read", { path: file }), headless(file));
+});
+
+test("a child TMPDIR whose parent is not a session scratch exempts nothing above it", async t => {
+	const f = childFixture(t, { parent: "plain" });
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	assert.deepEqual(await f.call("read", { path: file }), headless(file));
+});
+
+test("a TMPDIR that is not a subagent scratch exempts nothing above it", async t => {
+	const f = childFixture(t, { child: "other" });
+	const file = join(f.parent, "report.md");
+	writeFileSync(file, "fixture");
+	assert.deepEqual(await f.call("read", { path: file }), headless(file));
+});
+
+test("a sensitive file in the parent session scratch stays blocked", async t => {
+	const f = childFixture(t);
+	const path = join(f.parent, ".en" + "v");
+	writeFileSync(path, "FIXTURE=1");
+	assert.deepEqual(await f.call("read", { path }), { block: true, reason: `Gentle AI safety policy blocked access to sensitive path: ${path}. Ask the user for an explicit safer plan.` });
+});
+
+test("a symlink in the parent session scratch resolves to its real target", { skip: process.platform === "win32" }, async t => {
+	const f = childFixture(t);
+	const real = join(f.root, "elsewhere.md");
+	writeFileSync(real, "fixture");
+	symlinkSync(real, join(f.parent, "link.md"));
+	assert.deepEqual(await f.call("read", { path: join(f.parent, "link.md") }), headless(real));
 });

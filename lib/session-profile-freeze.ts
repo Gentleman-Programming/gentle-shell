@@ -13,9 +13,10 @@
 //
 //   explicit Enter binding  →  frozen inherited snapshot  →  live p → P → G
 //
-// The live resolution applies only in `follow` mode (GENTLE_PI_PROFILE_FOLLOW=1,
+// The live resolution applies in `follow` mode (GENTLE_PI_PROFILE_FOLLOW=1,
 // for CI and headless runs), in subagent children (their routing comes from the
-// parent through --model), and when no session id is available. In `follow`
+// parent through --model), when no session id is available, and for read-only
+// observations with no recorded or frozen profile authority. In `follow`
 // mode the orchestrator is still chosen at startup while children follow later
 // defaults: an accepted, documented limitation.
 //
@@ -261,12 +262,17 @@ export function freezeSessionProfileAtStartup(options: SessionProfileOptions): v
 	if (freezes(options)) frozenOrFreeze(options);
 }
 
+export type SessionProfileReadMode = "freeze" | "read-only";
+
 /**
  * The single precedence rule for launch, status and Usage. A parent session
- * that has not frozen yet freezes here, so the snapshot never depends on which
- * extension's `session_start` ran first.
+ * that has not frozen yet normally freezes here, regardless of startup order.
+ * A read-only observation uses existing authority without creating a snapshot.
  */
-export function resolveSessionProfile(options: SessionProfileOptions): SessionProfileResolution {
+export function resolveSessionProfile(
+	options: SessionProfileOptions,
+	readMode: SessionProfileReadMode = "freeze",
+): SessionProfileResolution {
 	const env = options.env ?? process.env;
 	const recorded = readSessionProfileBinding(options.sessionId);
 	if (recorded?.origin === "user") return { kind: "explicit", name: recorded.name, modelProfiles: recorded.modelProfiles };
@@ -277,8 +283,12 @@ export function resolveSessionProfile(options: SessionProfileOptions): SessionPr
 	// still wins.
 	if (recorded !== undefined && !profileFollowEnabled(env))
 		return { kind: "inherited", profile: { name: recorded.name, origin: recorded.origin, modelProfiles: roleRouting(recorded.modelProfiles) } };
-	if (freezes(options) && readSessionProfileStartupNone(options.sessionId)) return { kind: "inherited", profile: undefined };
-	if (freezes(options)) return { kind: "inherited", profile: frozenOrFreeze(options).profile };
+	if (freezes(options)) {
+		if (readSessionProfileStartupNone(options.sessionId)) return { kind: "inherited", profile: undefined };
+		if (readMode === "freeze") return { kind: "inherited", profile: frozenOrFreeze(options).profile };
+		const frozen = readFrozenInheritedProfile(options.sessionId);
+		if (frozen !== undefined) return { kind: "inherited", profile: frozen.profile };
+	}
 	const profile = resolveInheritedProfile(options);
 	return isChildSession(env) || !profileFollowEnabled(env) ? { kind: "live", profile } : { kind: "follow", profile };
 }

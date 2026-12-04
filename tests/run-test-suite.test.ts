@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { DEFAULT_STAGES, runTestSuite } from "../scripts/run-test-suite.mjs";
+import { DEFAULT_STAGES, runTestSuite, unitTestConcurrency, unitTestStageCommand, UNIT_TEST_CONCURRENCY_CEILING } from "../scripts/run-test-suite.mjs";
 
 // #1285 requires that a stage-1 failure never suppresses later stages.
 // Orchestration tests use fake stages; CLI tests exercise real child processes.
@@ -195,7 +195,7 @@ test("unit stage isolates the XDG ignore file; a hostile host ignore cannot hide
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 const cwd = mkdtempSync(join(tmpdir(), "gentle-pi-xdg-repo-"));
 const run = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" });
 run("init", "-b", "main");
@@ -310,7 +310,7 @@ test("long inherited TMPDIR permits a real unit socket and preserves later stage
 	writeFileSync(probePath, `
 import { mkdtempSync, statSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 const name = process.argv[2];
 const env = process.env;
@@ -391,4 +391,26 @@ process.exitCode = results.some(result => result.code !== 0) ? 1 : 0;
 		"", "=== test suite summary ===", "FAIL  unit-tests", "FAIL  provider-contract", "PASS  runtime-harness",
 		"2 stage(s) failed: unit-tests, provider-contract", `RESULTS=${JSON.stringify(results)}`, "",
 	].join("\n"));
+});
+
+// `node --test` defaults to one process per CPU. Inside a 3 GiB session job (the shipped
+// shell limits) that many workers are killed by the budget, so the stage states its own bound.
+test("the unit stage states a bounded test concurrency instead of one process per CPU", () => {
+	const command = unitTestStageCommand(4);
+	assert.equal(command, "node --experimental-strip-types --test --test-concurrency=4 tests/*.test.ts");
+	assert.match(DEFAULT_STAGES[0].command, /--test-concurrency=[1-9][0-9]*/, "the shipped stage is bounded");
+	const shipped = Number(DEFAULT_STAGES[0].command.match(/--test-concurrency=([0-9]+)/)[1]);
+	assert.ok(shipped >= 1 && shipped <= UNIT_TEST_CONCURRENCY_CEILING, `shipped concurrency ${shipped} stays inside the ceiling`);
+	assert.ok(shipped <= availableParallelism(), `shipped concurrency ${shipped} never exceeds the host parallelism`);
+});
+
+test("the concurrency bound follows the host, never the host's core count alone", () => {
+	assert.equal(unitTestConcurrency({}, 32), UNIT_TEST_CONCURRENCY_CEILING, "a 32-core host is capped");
+	assert.equal(unitTestConcurrency({}, 2), 2, "a small host keeps its own parallelism");
+	assert.equal(unitTestConcurrency({}, 1), 1);
+	assert.equal(unitTestConcurrency({}, 0), 1, "an unreadable parallelism still yields a usable value");
+	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "8" }, 32), 8, "an explicit bound is honoured");
+	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "99" }, 8), 8, "an explicit bound is clamped to the host");
+	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "0" }, 32), UNIT_TEST_CONCURRENCY_CEILING, "zero is not a bound");
+	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "many" }, 32), UNIT_TEST_CONCURRENCY_CEILING, "junk is not a bound");
 });

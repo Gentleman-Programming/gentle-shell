@@ -15,7 +15,7 @@ import { withReviewerProgress } from "../lib/reviewer-stream.ts";
 import { checkDeliveryConflictMarkers } from "../lib/delivery-conflict-markers.ts";
 import { appendContextBackstopNotice, createContextBackstopSignal, createThrottledContextMeasure } from "../lib/context-backstop.ts";
 import { createExplorationBudget } from "../lib/exploration-budget.ts";
-import { REPLY_LANGUAGE_ANCHOR_TYPE, isHumanInput, placePersistedReplyAnchors, replyLanguageAnchorFor, replyLanguageAnchorPosition, type ReplyLanguageAnchorDetails } from "../lib/reply-language-anchor.ts";
+import { REPLY_LANGUAGE_ANCHOR_TYPE, isHumanInput, placePersistedReplyAnchors, replyLanguageAnchorFor, replyLanguageAnchorForHuman, replyLanguageAnchorPosition, type ReplyLanguageAnchorDetails } from "../lib/reply-language-anchor.ts";
 import { blockChildDestructiveCommand } from "./child-safety.ts";
 import { evaluateExecutionSurfaceTool } from "../lib/execution-surface-guard.ts";
 import { allowedEditSurfaces as hasTaskScopedAllowedEditSurfaces, bindSessionRepositoryPreparation, captureBoundSessionRepositoryAuthority, isHomeOrBroadUserDirectory, prepareBoundSessionRepository, rejectUndocumentedWriterLaunch, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sourcePathWithinProject } from "../lib/bounded-writer-admission.ts";
@@ -35,7 +35,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathConsentSkills, isIndexedSkillTarget, isTempTarget, isWithinPath, setPathConsentSkills } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isIndexedSkillTarget, isParentScratchReadTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -157,7 +157,7 @@ import { createSessionProfileIntegration, hasPendingSessionProfileSelection, rea
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
 import type { SessionProfileAppendOutcome, SessionProfileAttachment } from "../lib/session-profile-append-controller.ts";
-import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
+import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator, type SessionProfileReadMode } from "../lib/session-profile-freeze.ts";
 import {
 	applyOrchestratorSettings,
 	readOrchestratorSettings,
@@ -1785,6 +1785,7 @@ const NEUTRAL_PERSONA_PROMPT = `Persona:
 function resolveSessionWorkflow(
 	ctx: Pick<ExtensionContext, "cwd"> & { sessionManager?: { getSessionId?: () => string | undefined } },
 	env?: NodeJS.ProcessEnv,
+	profileReadMode?: SessionProfileReadMode,
 ): ProfileWorkflow {
 	try {
 		const resolution = resolveOrchestratorMode({
@@ -1792,7 +1793,7 @@ function resolveSessionWorkflow(
 			configHome: gentleAiConfigHome(),
 			sessionId: ctx.sessionManager?.getSessionId?.(),
 			...(env === undefined ? {} : { env }),
-		});
+		}, profileReadMode);
 		return { orchestratorMode: resolution.mode, controlledEngineering: resolution.controlledEngineering };
 	} catch {
 		return { orchestratorMode: DEFAULT_ORCHESTRATOR_MODE, controlledEngineering: false };
@@ -12413,7 +12414,6 @@ function createGentleAiExtensionForTesting(
 		cancel: () => classifier?.cancel(),
 	}, { configHome: gentlePiConfigHome(permissionEnvironment) });
 	const auto = autoPermissions;
-	const pathTargetGrants = new WeakMap<object, { sessionId: string; targets: Set<string> }>();
 	const verifierSettleReminders = createVerifierSettleReminders<PendingReviewConsentSessionKey>();
 	const explorationBudget = createExplorationBudget();
 	// Named-agent or child runs started and not yet settled, per session. Such a run never records verifier attempts (its
@@ -12448,6 +12448,32 @@ function createGentleAiExtensionForTesting(
 			try { pi.sendMessage({ customType: REPLY_LANGUAGE_ANCHOR_TYPE, content: anchor.text, display: false, details: saved.details }, { triggerTurn: false }); } catch { /* The trailing copy below still serves this request. */ }
 		}
 		return { messages: [...messages, { role: "custom", customType: REPLY_LANGUAGE_ANCHOR_TYPE, content: anchor.text, display: false, details: saved.details, timestamp: saved.details.at }] };
+	});
+
+	// Overflow recovery can continue without another before_agent_start. Consume all
+	// transitions together on the work request, never on the summarizer or in history.
+	let compactedSinceRequest = false;
+	let controlledForRequest: boolean | undefined;
+	let previouslyControlled: boolean | undefined;
+	let lastWorkModel: ExtensionContext["model"];
+	pi.on("session_compact", () => { compactedSinceRequest = true; });
+	pi.on("context_with_system", (event, ctx) => {
+		const model = ctx.model;
+		const changedModel = lastWorkModel && model && (model.provider !== lastWorkModel.provider || model.id !== lastWorkModel.id);
+		const remind = controlledForRequest && (compactedSinceRequest || changedModel || previouslyControlled === false);
+		lastWorkModel = model;
+		compactedSinceRequest = false;
+		if (controlledForRequest !== undefined) previouslyControlled = controlledForRequest;
+		if (!remind) return;
+		const reminder = { role: "custom", customType: "gentle-pi.controlled-engineering-reminder", display: false, timestamp: Date.now(),
+			content: "Continue the current task under Controlled Engineering. If the next change has no supporting evidence, do not make that change." };
+		// The English reminder must never be the last thing the model reads: the reply-language anchor stays last.
+		const last = event.messages.at(-1) as { customType?: unknown } | undefined;
+		if (last?.customType === REPLY_LANGUAGE_ANCHOR_TYPE) return { messages: [...event.messages.slice(0, -1), reminder, last] } as never;
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1") return { messages: [...event.messages, reminder] } as never;
+		const anchor = replyLanguageAnchorForHuman(event.messages.filter((message) => message.role !== "system"), humanReplyTexts.get(pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey)));
+		const ephemeralAnchor = anchor === undefined ? [] : [{ role: "custom", customType: REPLY_LANGUAGE_ANCHOR_TYPE, content: anchor, display: false, timestamp: Date.now() }];
+		return { messages: [...event.messages, reminder, ...ephemeralAnchor] } as never;
 	});
 
 	pi.on("input", (event, ctx) => {
@@ -12541,7 +12567,7 @@ function createGentleAiExtensionForTesting(
 		invalidateRddStatus(context.cwd);
 		rddOffReviewLoadout = false;
 		auto.reset();
-		pathTargetGrants.delete(context.sessionManager);
+		clearPathGrants(context.sessionManager);
 		clearPathConsentSkills(context);
 		yolo.reset(context);
 		reviewSidebar.reset();
@@ -13086,7 +13112,15 @@ function createGentleAiExtensionForTesting(
 				// reporting failure never aborts the remaining startup work.
 			}
 		}
+		lastWorkModel = ctx.model;
+		compactedSinceRequest = false;
+		controlledForRequest = previouslyControlled = undefined;
 		readSessionProfileAuthority(ctx.sessionManager);
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
+			// Observe the starting policy without creating a freeze on resume or reload.
+			const workflow = resolveSessionWorkflow(ctx, permissionEnvironment, "read-only");
+			previouslyControlled = workflow.orchestratorMode === "organic" && workflow.controlledEngineering === true;
+		}
 		if (ctx.hasUI) notifySessionProfileProblem(ctx);
 		auto.reset();
 		yolo.reset(ctx);
@@ -13203,9 +13237,7 @@ function createGentleAiExtensionForTesting(
 	};
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		const skills = event.systemPromptOptions?.skills;
-		setPathConsentSkills(ctx, "pi", Array.isArray(skills) ? skills
-			.filter(skill => skill?.disableModelInvocation !== true && typeof skill?.filePath === "string").map(skill => skill.filePath) : []);
+		indexPiSkillPaths(ctx, event.systemPromptOptions);
 		const isNamedAgent = isNamedAgentStartEvent(event);
 		const isChildSession = permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1";
 		const isPrimarySession = !isNamedAgent && !isChildSession;
@@ -13335,7 +13367,9 @@ function createGentleAiExtensionForTesting(
 		const primaryRole: ControlledEngineeringRole | undefined =
 			sessionWorkflow?.orchestratorMode === "organic" && sessionWorkflow.controlledEngineering === true ? "writer" : undefined;
 		const childRole = CONTROLLED_ENGINEERING_ROLES.find((role) => role === childMark);
-		updateControlledEngineeringPrompt(event.systemPromptOptions, isPrimarySession ? primaryRole : isChildSession ? childRole : undefined);
+		const controlledRole = isPrimarySession ? primaryRole : isChildSession ? childRole : undefined;
+		controlledForRequest = isPrimarySession || isChildSession ? controlledRole !== undefined : undefined;
+		updateControlledEngineeringPrompt(event.systemPromptOptions, controlledRole);
 		const promptMode = isPrimarySession ? await yolo.mode(ctx) : "normal";
 		updateYoloPrompt(event.systemPromptOptions, promptMode === "yolo", promptMode === "super-yolo");
 		updateAutoPrompt(event.systemPromptOptions, promptMode === "auto");
@@ -13350,14 +13384,14 @@ function createGentleAiExtensionForTesting(
 	// gate STATUS and consume only the generation captured before that await.
 	pi.on("agent_end", async (_event, ctx) => {
 		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1") return;
-		if (nativeReviewCli?.reviewMode === undefined || nativeReviewCli.targetStatus === undefined) return;
-		if (ctx.hasUI !== true || !reminderSessionActive) return;
+		// gentle-pi#3632: pair off the subagent depth before the review-only early
+		// returns, or a skipped decrement leaves the parent evaluated as a subagent.
 		const sessionKey = pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey);
 		const subagentDepth = processAgentEndSubagentDepth.get(sessionKey) ?? 0;
-		if (subagentDepth > 0) {
-			processAgentEndSubagentDepth.set(sessionKey, subagentDepth - 1);
-			return;
-		}
+		if (subagentDepth > 0) processAgentEndSubagentDepth.set(sessionKey, subagentDepth - 1);
+		if (nativeReviewCli?.reviewMode === undefined || nativeReviewCli.targetStatus === undefined) return;
+		if (ctx.hasUI !== true || !reminderSessionActive) return;
+		if (subagentDepth > 0) return;
 		const root = resolveSessionWorktree(ctx.cwd, ctx.cwd)?.root;
 		if (!root) return;
 		let mutation: string | undefined;
@@ -13507,10 +13541,10 @@ function createGentleAiExtensionForTesting(
 		};
 		if (isWithinPath(root, target) || isTempTarget(target, permissionEnvironment)) return gateWithTargetRecheck();
 		if (toolName === "read" && isIndexedSkillTarget(ctx, target)) return gateWithTargetRecheck();
+		if (isParentScratchReadTarget(toolName, target, permissionEnvironment)) return gateWithTargetRecheck();
 		if (worktree && sessionId && typeof manager.getEntries === "function"
 			&& new SessionWorktreeRegistry(pi, manager, sessionCwd).roots().some(root => isWithinPath(root, target))) return gateWithTargetRecheck();
-		const grant = manager && pathTargetGrants.get(manager);
-		if (grant && grant.sessionId === sessionId && grant.targets.has(target)) return gateWithTargetRecheck();
+		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, toolName, target)) return gateWithTargetRecheck();
 		const displayedTarget = sanitizeTerminalText(target);
 		if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") return { block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${displayedTarget}. Ask the user for an explicit safer plan.` };
 		if (!sessionId || !manager) return { block: true, reason: "Session identity is unavailable; access outside the session worktree is blocked." };
@@ -13518,7 +13552,10 @@ function createGentleAiExtensionForTesting(
 		let changed = false;
 		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async () => {
 			try {
-				const message = `${toolName}: ${displayedTarget} (approval covers only this target for the rest of the session)`;
+				const scope = isReadOnlyPathTool(toolName)
+					? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
+					: "approval covers only this target for the rest of the session";
+				const message = `${toolName}: ${displayedTarget} (${scope})`;
 				if ((await ctx.ui.confirm("Allow access outside the session worktree?", message)) !== true) return false;
 			} catch { return false; }
 			try {
@@ -13533,10 +13570,7 @@ function createGentleAiExtensionForTesting(
 			: "Gentle AI safety policy blocked the path access because it was not confirmed." };
 		const denied = await gateWithTargetRecheck();
 		if (denied) return denied;
-		const latest = pathTargetGrants.get(manager);
-		const targets = latest?.sessionId === sessionId ? latest.targets : new Set<string>();
-		targets.add(target);
-		pathTargetGrants.set(manager, { sessionId, targets });
+		recordPathGrant(manager, sessionId, toolName, target);
 		return undefined;
 	}
 

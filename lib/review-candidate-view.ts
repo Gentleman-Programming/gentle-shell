@@ -254,6 +254,8 @@ export interface CandidateViewDiagnostic {
 	timeout_ms: number;
 	max_buffer_bytes: number;
 	message: string;
+	/** Bounded, control-character-free Git stderr, present only for git-failure. */
+	stderr?: string;
 }
 
 export class CandidateViewError extends Error {
@@ -268,7 +270,10 @@ export class CandidateViewError extends Error {
 }
 
 function candidateGitSubcommand(arguments_: readonly string[]): CandidateGitSubcommand {
-	switch (arguments_[0]) {
+	// Skip leading `-c <key=value>` pairs so a config override never hides the subcommand.
+	let index = 0;
+	while (arguments_[index] === "-c") index += 2;
+	switch (arguments_[index]) {
 		case CANDIDATE_GIT_SUBCOMMAND.ADD: return CANDIDATE_GIT_SUBCOMMAND.ADD;
 		case CANDIDATE_GIT_SUBCOMMAND.CHECKOUT_INDEX: return CANDIDATE_GIT_SUBCOMMAND.CHECKOUT_INDEX;
 		case CANDIDATE_GIT_SUBCOMMAND.DIFF: return CANDIDATE_GIT_SUBCOMMAND.DIFF;
@@ -308,7 +313,7 @@ function sanitizeCandidateViewDiagnostic(diagnostics: CandidateViewDiagnostic | 
 		if (diagnostics.code === "candidate-owner-parent-chmod-ineffective" && diagnostics.message === CANDIDATE_OWNER_PARENT_CHMOD_INEFFECTIVE_MESSAGE) return Object.freeze({ code: diagnostics.code, message: CANDIDATE_OWNER_PARENT_CHMOD_INEFFECTIVE_MESSAGE });
 		return undefined;
 	}
-	const { phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message } = diagnostics;
+	const { phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, stderr } = diagnostics;
 	if (
 		phase !== CANDIDATE_VIEW_DIAGNOSTIC_PHASE ||
 		!Object.values(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY).includes(category) ||
@@ -317,11 +322,27 @@ function sanitizeCandidateViewDiagnostic(diagnostics: CandidateViewDiagnostic | 
 		max_buffer_bytes !== CANDIDATE_GIT_MAX_BUFFER_BYTES ||
 		message !== candidateGitDiagnosticMessage(category, git_subcommand, timeout_ms)
 	) return undefined;
-	return Object.freeze({ phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message });
+	const safeStderr = category === CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE && typeof stderr === "string" ? sanitizeCandidateGitStderr(stderr) : undefined;
+	return Object.freeze({ phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, ...(safeStderr === undefined ? {} : { stderr: safeStderr }) });
 }
 
-function candidateGitFailure(category: CandidateViewGitFailureCategory, arguments_: readonly string[], timeoutMs: number): CandidateViewError {
-	const diagnostics = candidateGitDiagnostic(category, arguments_, timeoutMs);
+const CANDIDATE_GIT_STDERR_MAX_CHARS = 1024;
+
+// Bounds Git stderr and strips control characters. The working directory (the
+// owned view root, or a Windows spelling of it) is replaced so the diagnostic
+// does not leak local paths.
+function sanitizeCandidateGitStderr(raw: string | Buffer, cwd?: string): string | undefined {
+	let text = typeof raw === "string" ? raw : raw.toString("utf8");
+	if (cwd !== undefined && cwd.length > 0) {
+		for (const spelling of new Set([cwd, cwd.replaceAll("\\", "/"), cwd.replaceAll("/", "\\")])) text = text.replaceAll(spelling, "<candidate-view>");
+	}
+	text = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim();
+	if (text.length === 0) return undefined;
+	return text.length > CANDIDATE_GIT_STDERR_MAX_CHARS ? `${text.slice(0, CANDIDATE_GIT_STDERR_MAX_CHARS)}...` : text;
+}
+
+function candidateGitFailure(category: CandidateViewGitFailureCategory, arguments_: readonly string[], timeoutMs: number, stderr?: string): CandidateViewError {
+	const diagnostics = { ...candidateGitDiagnostic(category, arguments_, timeoutMs), ...(stderr === undefined ? {} : { stderr }) };
 	return new CandidateViewError(diagnostics.message, `candidate-view-${category}`, diagnostics);
 }
 
@@ -341,7 +362,8 @@ function candidateGit(cwd: string, arguments_: readonly string[], env: NodeJS.Pr
 		const detail = error as NodeJS.ErrnoException & { killed?: boolean };
 		if (detail.code === "ENOBUFS" || detail.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.OUTPUT_LIMIT, arguments_, timeoutMs);
 		if (detail.code === "ETIMEDOUT" || detail.killed === true) throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.TIMEOUT, arguments_, timeoutMs);
-		throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE, arguments_, timeoutMs);
+		const stderr = (error as { stderr?: string | Buffer }).stderr;
+		throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE, arguments_, timeoutMs, stderr === undefined ? undefined : sanitizeCandidateGitStderr(stderr, cwd));
 	}
 }
 
@@ -408,6 +430,9 @@ function decodeCanonicalPath(value: Buffer): string {
 
 function assertSafeSymlinkTarget(root: string, entryPath: string, value: Buffer): void {
 	const target = value.toString("utf8");
+	// #3626: a committed systemd mask (`unit.service -> /dev/null`) is legitimate. Accept exactly
+	// these bytes; the link is materialized by name and only lstat/readlink touch it, never followed.
+	if (target === "/dev/null" && Buffer.from(target, "utf8").equals(value)) return;
 	const normalized = target.endsWith("/") ? target.slice(0, -1) : target;
 	if (
 		!Buffer.from(target, "utf8").equals(value) ||
@@ -881,12 +906,14 @@ function materializeSymlinkEntries(root: string, entries: readonly CandidateTree
 	return new Map(links.map((link) => [link.path, createHash("sha256").update(Buffer.from(link.target, "utf8")).digest("hex")]));
 }
 
-function checkoutMaterializedEntries(root: string, entries: readonly CandidateTreeEntry[], executor: CandidateGitExecutor): void {
+function checkoutMaterializedEntries(root: string, entries: readonly CandidateTreeEntry[], executor: CandidateGitExecutor, platform: NodeJS.Platform): void {
+	// Windows rejects paths past MAX_PATH unless Git is told to use long paths; the owned view root is nested deep under the Git common directory.
+	const prefix = platform === "win32" ? ["-c", "core.longpaths=true"] : [];
 	let batch: string[] = [];
 	let bytes = 0;
 	const flush = (): void => {
 		if (batch.length === 0) return;
-		git(root, ["checkout-index", "-f", "--", ...batch], process.env, executor);
+		git(root, [...prefix, "checkout-index", "-f", "--", ...batch], process.env, executor);
 		batch = []; bytes = 0;
 	};
 	for (const entry of entries) {
@@ -1049,7 +1076,7 @@ function materializeCandidateView(request: CreateCandidateViewRequest, executor:
 			else git(contributorRoot, ["worktree", "add", "--detach", "--no-checkout", root, candidateCommit.commit], process.env, executor);
 			git(root, ["read-tree", candidateTree], process.env, executor);
 			const tree = parseTree(root, candidateTree, executor);
-			checkoutMaterializedEntries(root, tree.entries, executor);
+			checkoutMaterializedEntries(root, tree.entries, executor, platform);
 			const symlinkHashes = materializeSymlinkEntries(root, tree.entries, executor);
 			const entries = tree.entries.map((entry) => {
 				const contentHash = entryContentHash(root, entry);
@@ -1728,6 +1755,10 @@ export class CandidateViewRegistry {
 	cleanup(token: string): void {
 		const record = this.records.get(token);
 		if (!record) return;
+		// #3482 (analysis by @aiorellana502): drop the dispatch binding before `remove` so a failed
+		// removal cannot leave a burned lineage current. Only this record's own token is dropped; the
+		// record stays registered so removal remains retryable.
+		if (this.current.get(record.contributorRoot)?.token === record.token) this.current.delete(record.contributorRoot);
 		this.remove(record);
 		this.forget(record);
 	}

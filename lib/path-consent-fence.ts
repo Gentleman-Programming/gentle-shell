@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isSessionScratchName, isSubagentScratchName } from "./session-scratch.ts";
 
 export function isWithinPath(root: string, target: string): boolean {
 	const rel = relative(root, target);
@@ -75,6 +76,45 @@ export function isTempTarget(target: string, env: NodeJS.ProcessEnv): boolean {
 	});
 }
 
+type PiSkillPromptOptions = { skills?: unknown };
+
+function enabledPiSkillPaths(skills: unknown): string[] {
+	return Array.isArray(skills) ? skills
+		.filter(skill => skill?.disableModelInvocation !== true && typeof skill?.filePath === "string")
+		.map(skill => skill.filePath) : [];
+}
+
+// Pi clones its source skills into fresh prompt options each turn, then shares
+// those options across startup hooks. Only the child presentation hook writes
+// this handoff; prompt text and paths supplied by the parent are not inputs.
+const hiddenPiSkillsKey = Symbol.for("gentle-pi.path-consent.hidden-pi-skills");
+const hiddenPiSkills = ((globalThis as typeof globalThis & { [hiddenPiSkillsKey]?: WeakMap<PiSkillPromptOptions, string[]> })[hiddenPiSkillsKey] ??= new WeakMap());
+
+export function hidePiSkillCatalog(options: PiSkillPromptOptions | null | undefined): void {
+	if (!options || !Array.isArray(options.skills)) return;
+	if (!hiddenPiSkills.has(options)) hiddenPiSkills.set(options, enabledPiSkillPaths(options.skills));
+	options.skills.length = 0;
+}
+
+export function indexPiSkillPaths(ctx: ExtensionContext, options: PiSkillPromptOptions | null | undefined): void {
+	const hidden = options && hiddenPiSkills.get(options);
+	if (options) hiddenPiSkills.delete(options);
+	setPathConsentSkills(ctx, "pi", hidden ?? enabledPiSkillPaths(options?.skills));
+}
+
+// #3662: a delegated child's TMPDIR is `<parent scratch>/gaXXXXXX` (agents-runner),
+// so the parent's `gpXXXXXX` scratch is derived from that structure, never from
+// the raw OS temp. Read-only tools only; a child has no UI to confirm with.
+export function isParentScratchReadTarget(toolName: string, target: string, env: NodeJS.ProcessEnv): boolean {
+	if (env.GENTLE_PI_AGENTS_CHILD !== "1" || !isReadOnlyPathTool(toolName)) return false;
+	const tmp = env.TMPDIR;
+	if (!tmp || !isAbsolute(tmp) || !isSubagentScratchName(tmp)) return false;
+	try {
+		const parent = dirname(realpathSync.native(tmp));
+		return isSessionScratchName(parent) && statSync(parent).isDirectory() && isWithinPath(parent, target);
+	} catch { return false; }
+}
+
 // Both producers publish only host-indexed, exact files. Snapshot their real
 // destinations: a later retargeted symlink must not inherit the exemption.
 // Pi loads extension entries independently with Jiti's module cache disabled.
@@ -110,4 +150,59 @@ export function isIndexedSkillTarget(ctx: ExtensionContext, target: string): boo
 	const index = indexedSkills.get(ctx.sessionManager);
 	return index !== undefined && index.sessionId === ctx.sessionManager.getSessionId() && index.cwd === ctx.cwd
 		&& (index.pi?.has(target) === true || index.registry?.has(target) === true);
+}
+
+// #3633: an approved read-only target is a root. It covers everything under it
+// for read-only tools, in this session and in the subagents it launches.
+export const PATH_CONSENT_READ_ROOTS_ENV = "GENTLE_PI_PATH_CONSENT_READ_ROOTS";
+const READ_ONLY_PATH_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
+export function isReadOnlyPathTool(toolName: string): boolean {
+	return READ_ONLY_PATH_TOOLS.has(toolName);
+}
+
+// Shared across extension entries like the skill index above: the launcher
+// reads the roots the fence recorded for the same session manager.
+const grantsKey = Symbol.for("gentle-pi.path-consent.grants");
+type PathGrants = WeakMap<object, { sessionId: string; targets: Set<string>; readRoots: Set<string> }>;
+const grants = ((globalThis as typeof globalThis & { [grantsKey]?: PathGrants })[grantsKey] ??= new WeakMap());
+
+type GrantSession = { getSessionId?: () => string | undefined };
+const currentGrant = (manager: object | undefined) => {
+	const grant = manager && grants.get(manager);
+	return grant && grant.sessionId === (manager as GrantSession).getSessionId?.() ? grant : undefined;
+};
+
+export function clearPathGrants(manager: object): void {
+	grants.delete(manager);
+}
+
+/** Records one human approval: the exact target, and a read root when a read-only tool asked. */
+export function recordPathGrant(manager: object, sessionId: string, toolName: string, target: string): void {
+	// The caller's session id, captured before the dialog: an approval never moves to a later session.
+	const existing = grants.get(manager);
+	const grant = existing?.sessionId === sessionId ? existing : { sessionId, targets: new Set<string>(), readRoots: new Set<string>() };
+	grant.targets.add(target);
+	if (isReadOnlyPathTool(toolName)) grant.readRoots.add(target);
+	grants.set(manager, grant);
+}
+
+export function grantedReadRoots(manager: object | undefined): string[] {
+	return [...currentGrant(manager)?.readRoots ?? []];
+}
+
+/** Read roots a launching parent handed to this child; a primary session never honors the variable. */
+export function inheritedReadRoots(env: NodeJS.ProcessEnv): string[] {
+	if (env.GENTLE_PI_AGENTS_CHILD !== "1") return [];
+	try {
+		const roots: unknown = JSON.parse(env[PATH_CONSENT_READ_ROOTS_ENV] ?? "[]");
+		return Array.isArray(roots) ? roots.filter((root): root is string => typeof root === "string" && isAbsolute(root)) : [];
+	} catch { return []; }
+}
+
+export function isGrantedPathTarget(manager: object | undefined, env: NodeJS.ProcessEnv, toolName: string, target: string): boolean {
+	const grant = currentGrant(manager);
+	if (grant?.targets.has(target)) return true;
+	return isReadOnlyPathTool(toolName)
+		&& [...grant?.readRoots ?? [], ...inheritedReadRoots(env)].some(root => isWithinPath(root, target));
 }

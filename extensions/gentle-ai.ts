@@ -339,6 +339,7 @@ import { AutoPermissionRuntime, updateAutoPrompt, type AutoRuntimeClassifier } f
 import { AutoPermissionClassifier } from "../lib/auto-permission-classifier.ts";
 import { acquireChildStandingReviewPermissionClient, type ChildStandingReviewPermissionClient } from "../lib/review-session-standing-permission-ipc.ts";
 import { isPiConsentV3, presentReviewConsentUi } from "../lib/review-consent-ui.ts";
+import { resolveReviewConsentPolicy, reviewConsentActionForRisk } from "../lib/review-consent-policy.ts";
 import {
 	captureReviewSessionIdentity,
 	grantReviewSessionPermission,
@@ -12918,16 +12919,34 @@ function createGentleAiExtensionForTesting(
 				} else if (eligiblePending !== undefined && initialIdentity !== undefined) {
 					const initialEpoch = reviewSessionPermissionEpoch(initialIdentity);
 					const permissionAlreadyActive = hasReviewSessionPermission(initialIdentity);
+					// Review consent policy (#3314): it only decides who answers this same
+					// envelope. An automatic answer replays the pending binding through the
+					// normal answer path below, is candidate-only (never a session grant),
+					// and unknown risk always asks.
+					const consentPolicy = permissionAlreadyActive || permissionWorkspaceRoot === undefined
+						? undefined
+						: resolveReviewConsentPolicy(permissionWorkspaceRoot);
+					const policyAction = consentPolicy === undefined
+						? "ask" as const
+						: reviewConsentActionForRisk(consentPolicy, eligiblePending.consent.riskLevel);
 					const selection = initialEpoch === undefined
 						? undefined
 						: permissionAlreadyActive
 							? { kind: "host-session" as const }
-							: await presentReviewConsentUi(ctx, eligiblePending.consent);
+							: policyAction === "approve"
+								? { kind: "provider" as const, answer: "granted" as const }
+								: policyAction === "decline"
+									? { kind: "provider" as const, answer: "declined" as const }
+									: await presentReviewConsentUi(ctx, eligiblePending.consent);
 					if (selection !== undefined) {
 						const confirmedIdentity = await capturePermissionIdentity(ctx, permissionWorkspaceRoot);
 						if (initialEpoch !== undefined && confirmedIdentity !== undefined && sameReviewSessionIdentity(initialIdentity, confirmedIdentity) && reviewSessionPermissionEpoch(confirmedIdentity) === initialEpoch) {
 							const answer = selection.kind === "provider" ? selection.answer : "granted";
 							details = await answerPendingConsent(answer);
+							if (policyAction !== "ask" && consentPolicy !== undefined) {
+								details = { ...details, review_consent_policy: { action: policyAction, preset: consentPolicy.preset, source: consentPolicy.source, risk_level: eligiblePending.consent.riskLevel } };
+								try { ctx.ui.notify(`Review consent ${policyAction === "approve" ? "approved" : "declined"} for this candidate by policy (${consentPolicy.preset}, ${consentPolicy.source}); delivery still needs its own approval.`, "info"); } catch { /* Best effort. */ }
+							}
 							if (!permissionAlreadyActive && selection.kind === "host-session") {
 								const started = completedGrantedReviewConsent(details);
 								const grantedIdentity = started

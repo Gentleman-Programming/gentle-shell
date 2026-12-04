@@ -624,6 +624,35 @@ test("U3 actual new/resume/tree/reload revoke stale public contexts without rest
  assert.ok(f.events.includes("start:resume"));
 });
 
+const droppedProfileNotice = /applied only to the previous session/;
+
+test("#3639 /new says the session profile stayed with the previous session", async (t) => {
+ const f = await fixture(t, false, false, "live", { env: {} });
+ await f.enter("team");
+ const before = f.notices.length;
+ await f.runtime.newSession();
+ assert.deepEqual([f.binding()?.name, f.binding()?.origin], ["live", "global"], "/new still starts from the shared profile, not the previous session's choice");
+ assert.deepEqual(
+  f.notices.slice(before).filter((n) => droppedProfileNotice.test(n.text)),
+  [{
+   text: 'Session profile "team" applied only to the previous session; this new session uses "live". To use "team" here, open /gentle:profiles and choose Use in this session.',
+   severity: "info",
+  }],
+ );
+});
+
+test("#3639 reload, /new without a choice, and a choice equal to the new start add no dropped-profile notice", async (t) => {
+ const f = await fixture(t, false, true, "live", { env: {} });
+ await f.enter("team");
+ await f.runtime.session.reload();
+ assert.equal(f.binding()?.name, "team", "reload keeps the session profile");
+ await f.runtime.newSession();
+ await f.runtime.newSession();
+ await f.enter("live");
+ await f.runtime.newSession();
+ assert.equal(f.notices.filter((n) => droppedProfileNotice.test(n.text)).length, 1, "only the /new that left team behind");
+});
+
 for (const transition of ["fork", "tree", "reload", "new"] as const)
  test(`U3 pending Enter serializes before ${transition} on actual public SDK`, async (t) => {
   const f = await fixture(t);

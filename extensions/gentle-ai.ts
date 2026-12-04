@@ -151,7 +151,7 @@ import {
 	type ProfilePinSource,
 	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
-import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone } from "../lib/session-profile-binding.ts";
+import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
@@ -12532,6 +12532,10 @@ function createGentleAiExtensionForTesting(
 	});
 	function shutdownSession(event: SessionShutdownEvent, context: ExtensionContext): void {
 		if (sessionProfiles.isCurrent(context.sessionManager)) {
+			// gentle-shell#3639: /new is a clean start and does not inherit a
+			// session-scoped profile; remember the choice so the new session can say so.
+			const binding = readSessionProfileBinding(context.sessionManager.getSessionId());
+			rememberSessionProfileLeftByNew(event.reason === "new" && binding?.origin === "user" ? binding.name : undefined, event.targetSessionFile);
 			clearSessionProfileBinding(context.sessionManager.getSessionId());
 			sessionProfiles.shutdown(context.sessionManager, event);
 		}
@@ -13056,6 +13060,15 @@ function createGentleAiExtensionForTesting(
 				appendSessionProfileStartupRecord(profileSession.attachment, startupProfile, ctx.sessionManager, permissionEnvironment);
 			}
 		} catch { /* The startup state stays unknown. */ }
+		const left = takeSessionProfileLeftByNew(ctx.sessionManager?.getSessionFile?.());
+		const dropped = event.reason === "new" ? left : undefined;
+		const startedOn = startupProfile && startupProfile !== "none" ? startupProfile.name : undefined;
+		if (dropped !== undefined && dropped !== startedOn && permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
+			const uses = startupProfile === undefined ? "its default profile" : startedOn === undefined ? "no profile" : `"${startedOn}"`;
+			const note = `Session profile "${dropped}" applied only to the previous session; this new session uses ${uses}. To use "${dropped}" here, open /gentle:profiles and choose Use in this session.`;
+			if (ctx.hasUI) ctx.ui.notify(note, "info");
+			else console.error(note);
+		}
 		// A3: only this session's own start applies its frozen full definition.
 		// The workflow mode remains live; launches still receive role routing only.
 		if (startupProfile && startupProfile !== "none" && permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1" && !profileFollowEnabled(permissionEnvironment)) {

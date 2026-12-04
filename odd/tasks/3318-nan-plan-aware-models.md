@@ -25,7 +25,7 @@ S4. "Apply the same filter in `/gentle:profiles`, so an imported preset cannot n
 - [ ] T3 S4 [done-partial] suggestion action + unverified suffix surfaced in profiles; import/apply validation NOT changed (deferred, maintainer may scope) — commit:
 - [ ] T4 docs [partial: README kept in sync; full suite + native review pending] (README, docs/gentle-shell.md, readme-reference), full suite, verifier, PR as achede22 — commit:
 
-- [ ] T5 S5 suggest-for-my-plan for ALL plans (user: "lo de /gentle:profiles es para todos los planes de NaN") — commit:
+- [x] T5 S5 suggest-for-my-plan for ALL plans (user: "lo de /gentle:profiles es para todos los planes de NaN") — commit:
 
 ## Log
 L3 (continuation, new session): T1+T2 done and PR #3704 opened without full approval (user: "no importa si no aprobó el issue, quiero aportar, abre el PR"). Gentle plan source confirmed by user (cloud.nan.builders/gentle). User rejected plain "NaN": added NAN_UNKNOWN_PLAN ("NaN · Unknown plan"). User added S5: recommend a /gentle:profile per plan → menu action "Suggest for my plan" drafts model+effort (DeepSeek V4 Flash high orchestrator/writers, medium verify; GLM 5.3 Flash high review lenses, medium elsewhere) only when nanAvailablePlanDisposition===gentle. User asked for other plans → discovered nan.builders/openapi.json /v1/usage credits (null→Gentle; allowance 14000→Inference, 40000→Premium, 0→Community via nanPlanFromUsageCredits); verified ids still win. Name getter reads config.plan() per call. Concurrency test mocks made URL/key-aware; spread wrapper snapshots name getter — tests use createNativeProvider for name assertions. Plan tests: nan-provider 46 pass, runtime 14 pass; typecheck clean. Full suite/native review still NOT run.

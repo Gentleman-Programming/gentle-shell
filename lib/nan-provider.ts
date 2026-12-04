@@ -195,26 +195,6 @@ async function fetchLiveModelIds(options: {
 /** Marker appended to a model name when the catalog was not confirmed for the active key. */
 export const NAN_UNVERIFIED_SUFFIX = " (unverified)";
 
-export interface NanAvailableModel {
-	provider: string;
-	id: string;
-	name?: string;
-}
-
-export type NanPlanDisposition = "gentle" | "other" | "unverified" | "none";
-
-/**
- * Classifies the nan slice of Pi's available models for the Gentle plan surfaces:
- * "gentle" proves the plan, "other" is a verified different plan, "unverified"
- * has nan models but no live proof, and "none" has none at all.
- */
-export function nanAvailablePlanDisposition(models: readonly NanAvailableModel[]): NanPlanDisposition {
-	const nan = models.filter((model) => model.provider === NAN_PROVIDER_ID && typeof model.id === "string");
-	if (nan.length === 0) return "none";
-	if (nan.some((model) => model.name?.endsWith(NAN_UNVERIFIED_SUFFIX) === true)) return "unverified";
-	return nanPlanLabel(nan.map((model) => model.id)) === undefined ? "other" : "gentle";
-}
-
 /** Reads '/v1/usage' for plan naming. Returns the credits object, null (not billed in credits), or undefined when unusable. */
 async function fetchUsageCredits(options: {
 	apiKey?: string;
@@ -272,17 +252,65 @@ export function nanPlanFromUsageCredits(credits: Record<string, unknown> | null)
 	return undefined;
 }
 
-/** Drafts model and effort for one routing row under the Gentle plan's two models. */
-export function nanGentlePlanSuggestion(key: string): { model: string; thinking: "high" | "medium" | "low" } {
-	const row = key.toLowerCase();
-	if (row === "orchestrator" || row.includes("write")) return { model: "nan/deepseek-v4-flash", thinking: "high" };
-	if (row.includes("verify")) return { model: "nan/deepseek-v4-flash", thinking: "medium" };
-	if (row.startsWith("review")) return { model: "nan/glm5.3-flash", thinking: "high" };
-	return { model: "nan/glm5.3-flash", thinking: "medium" };
-}
-
 /** Shown while the plan cannot be proven; NaN publishes no plan field. */
 export const NAN_UNKNOWN_PLAN = "Unknown plan";
+
+/** Display-name prefix the provider owns; the plan after it is what the plan surfaces read. */
+const NAN_NAME_PREFIX = "NaN · ";
+
+/**
+ * Reads the plan the provider advertises in its display name. The provider names a plan only
+ * when one of its two key-scoped reports proves it, so an unproven or foreign name yields
+ * undefined rather than a guess.
+ */
+export function nanPlanFromDisplayName(name: string | undefined): string | undefined {
+	if (typeof name !== "string" || !name.startsWith(NAN_NAME_PREFIX)) return undefined;
+	const plan = name.slice(NAN_NAME_PREFIX.length).trim();
+	return plan === "" || plan === NAN_UNKNOWN_PLAN ? undefined : plan;
+}
+
+export interface NanPlanSuggestion {
+	model: string;
+	thinking: "high" | "medium" | "low";
+}
+
+/**
+ * The two models each billable plan can call: the authoring one and the review one. Gentle and
+ * Inference share a credit pool, so Flash goes furthest there; Premium can afford Pro and GLM 5.3.
+ * Community has no models or API key, so it never drafts anything.
+ */
+const NAN_PLAN_SUGGESTION_MODELS: ReadonlyMap<string, { authoring: string; review: string; other: string }> = new Map([
+	["Gentle plan", { authoring: "deepseek-v4-flash", review: "glm5.3-flash", other: "glm5.3-flash" }],
+	["Inference", { authoring: "deepseek-v4-flash", review: "glm5.3-flash", other: "glm5.3-flash" }],
+	["Premium", { authoring: "deepseek-v4-pro", review: "glm5.3", other: "deepseek-v4-flash" }],
+]);
+
+/** The widest-reaching model every billable plan can call, used when a preferred one is missing. */
+const NAN_PLAN_SUGGESTION_FALLBACK_ID = "deepseek-v4-flash";
+
+/**
+ * Drafts model and effort for one routing row under a proven plan. An unproven plan or one
+ * without callable models yields undefined, and so does a row whose plan model and fallback
+ * are both outside the credential's catalog, so that row is left untouched.
+ */
+export function nanPlanSuggestion(
+	plan: string | undefined,
+	key: string,
+	availableIds: readonly string[],
+): NanPlanSuggestion | undefined {
+	const models = plan === undefined ? undefined : NAN_PLAN_SUGGESTION_MODELS.get(plan);
+	if (models === undefined) return undefined;
+	const available = new Set(availableIds);
+	const row = key.toLowerCase();
+	// verify reasons with the authoring model at a lower effort; anything unrouted gets the plan's default.
+	const kind = row.includes("verify") ? "verify"
+		: row === "orchestrator" || row.includes("write") ? "authoring"
+			: row.startsWith("review") ? "review" : "other";
+	const preferred = kind === "review" ? models.review : kind === "other" ? models.other : models.authoring;
+	const id = available.has(preferred) ? preferred : available.has(NAN_PLAN_SUGGESTION_FALLBACK_ID) ? NAN_PLAN_SUGGESTION_FALLBACK_ID : undefined;
+	if (id === undefined) return undefined;
+	return { model: `${NAN_PROVIDER_ID}/${id}`, thinking: kind === "authoring" || kind === "review" ? "high" : "medium" };
+}
 
 // The Gentle plan (cloud.nan.builders/gentle, EUR 20/month) includes exactly these two models.
 const GENTLE_PLAN_MODEL_IDS: ReadonlySet<string> = new Set(["deepseek-v4-flash", "glm5.3-flash"]);

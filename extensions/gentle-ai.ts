@@ -6155,8 +6155,9 @@ async function showRoutingTablePanel(
 		nanPlan = nanPlanFromDisplayName(ctx.modelRegistry.getProviderDisplayName(NAN_PROVIDER_ID));
 	} catch { /* Without a name, the plan stays unproven. */ }
 	try {
-		nanAvailableModelIds = (await ctx.modelRegistry.getAvailable())
-			.filter((model) => model.provider === NAN_PROVIDER_ID).map((model) => model.id);
+		const nanModels = (await ctx.modelRegistry.getAvailable()).filter((model) => model.provider === NAN_PROVIDER_ID);
+		// An unverified catalog is the packaged list, not what this key can call: suggest nothing from it.
+		if (!nanModels.some((model) => model.name.endsWith(" (unverified)"))) nanAvailableModelIds = nanModels.map((model) => model.id);
 	} catch { /* Without a catalog, the plan has nothing to suggest. */ }
 	const agents = modelAssignmentNames(ctx.cwd);
 	const nanCanSuggest = nanPlanSuggestions(nanPlan, [PROFILE_ORCHESTRATOR_KEY, ...agents], nanAvailableModelIds).length > 0;

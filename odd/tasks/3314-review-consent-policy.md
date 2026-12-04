@@ -18,7 +18,7 @@ S11. "Tests for the three presets, the cross-repo boundary, and "approved review
 ## Tasks
 - [x] T1 S2-S5,S7 policy store + resolution (clone>global, presets, unknown->ask) — inline — commit: 55746b3e4
 - [x] T2 S6,S8,S9,S11 wire into consent flow at presentReviewConsentUi selection point, recorded, same digest — inline — commit: 5fc44a3d7
-- [ ] T3 S5,S10 /gentle:rdd UI + status source, docs, label wording — inline — commit:
+- [x] T3 S5,S10 /gentle:rdd UI + status source, docs, label wording — inline — commit: 914aeddc7
 - [ ] T4 PR to upstream as achede22 (user decides push/PR timing: authorized by user "hazlo") — commit:
 
 ## Log

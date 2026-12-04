@@ -5,7 +5,7 @@ import { clampThinkingLevel, createModels, getSupportedThinkingLevels, InMemoryC
 import type { Provider } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import nanProviderExtension from "../extensions/nan-provider.ts";
-import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, nanPlanFromUsageCredits, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID } from "../lib/nan-provider.ts";
+import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, nanPlanFromDisplayName, nanPlanFromUsageCredits, nanPlanSuggestion, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID } from "../lib/nan-provider.ts";
 
 // Keep catalog assertions independent of the native refresh's void return contract.
 function createNanProviderConfig(options: Parameters<typeof createNativeProvider>[0] = {}) {
@@ -619,6 +619,78 @@ test("the provider names the Gentle plan only when the entitled ids prove it", a
 
 	await gentle.refreshModels!(refreshContext({ type: "api_key", key: "other-key" }));
 	assert.equal(gentle.name, "NaN · Gentle plan");
+});
+
+test("the provider's display name is the only source of a proven plan", () => {
+	assert.equal(nanPlanFromDisplayName("NaN · Gentle plan"), "Gentle plan");
+	assert.equal(nanPlanFromDisplayName("NaN · Inference"), "Inference");
+	assert.equal(nanPlanFromDisplayName("NaN · Premium"), "Premium");
+	assert.equal(nanPlanFromDisplayName("NaN · Community"), "Community");
+	assert.equal(nanPlanFromDisplayName("NaN · Unknown plan"), undefined);
+	assert.equal(nanPlanFromDisplayName("NaN"), undefined);
+	assert.equal(nanPlanFromDisplayName("OpenAI Codex"), undefined);
+	assert.equal(nanPlanFromDisplayName(undefined), undefined);
+});
+
+const GENTLE_PLAN_MODEL_IDS = ["deepseek-v4-flash", "glm5.3-flash"];
+
+test("the credit-billed plans draft Flash for authoring and GLM Flash for review", () => {
+	const expected = {
+		orchestrator: { model: "nan/deepseek-v4-flash", thinking: "high" },
+		writer: { model: "nan/deepseek-v4-flash", thinking: "high" },
+		verify: { model: "nan/deepseek-v4-flash", thinking: "medium" },
+		"review-resilience": { model: "nan/glm5.3-flash", thinking: "high" },
+		"reviews-arbitrary-agent": { model: "nan/glm5.3-flash", thinking: "high" },
+		"some-custom-agent": { model: "nan/glm5.3-flash", thinking: "medium" },
+	} as const;
+	for (const [plan, ids] of [
+		["Gentle plan", GENTLE_PLAN_MODEL_IDS],
+		["Inference", DOCUMENTED_CHAT_IDS],
+	] as const) {
+		for (const [key, suggestion] of Object.entries(expected)) {
+			assert.deepEqual(nanPlanSuggestion(plan, key, ids), suggestion, `${plan} ${key}`);
+		}
+	}
+});
+
+test("the Premium plan drafts Pro for authoring and GLM 5.3 for review", () => {
+	const expected = {
+		orchestrator: { model: "nan/deepseek-v4-pro", thinking: "high" },
+		writer: { model: "nan/deepseek-v4-pro", thinking: "high" },
+		verify: { model: "nan/deepseek-v4-pro", thinking: "medium" },
+		"review-resilience": { model: "nan/glm5.3", thinking: "high" },
+		"reviews-arbitrary-agent": { model: "nan/glm5.3", thinking: "high" },
+		"some-custom-agent": { model: "nan/deepseek-v4-flash", thinking: "medium" },
+	} as const;
+	for (const [key, suggestion] of Object.entries(expected)) {
+		assert.deepEqual(nanPlanSuggestion("Premium", key, DOCUMENTED_CHAT_IDS), suggestion, key);
+	}
+});
+
+test("a plan without callable models, or an unproven plan, suggests nothing", () => {
+	for (const plan of ["Community", "Unknown plan", "OpenAI", undefined]) {
+		for (const key of ["orchestrator", "writer", "verify", "review-resilience", "some-custom-agent"]) {
+			assert.equal(nanPlanSuggestion(plan, key, DOCUMENTED_CHAT_IDS), undefined, `${plan} ${key}`);
+		}
+	}
+});
+
+test("a model the key cannot call falls back to Flash, and leaves the row untouched without it", () => {
+	// Premium prefers Pro and GLM 5.3; only the Flash fallback is callable here.
+	const flashOnly = ["deepseek-v4-flash"];
+	assert.deepEqual(nanPlanSuggestion("Premium", "orchestrator", flashOnly), { model: "nan/deepseek-v4-flash", thinking: "high" });
+	assert.deepEqual(nanPlanSuggestion("Premium", "verify", flashOnly), { model: "nan/deepseek-v4-flash", thinking: "medium" });
+	assert.deepEqual(nanPlanSuggestion("Premium", "review-resilience", flashOnly), { model: "nan/deepseek-v4-flash", thinking: "high" });
+	assert.deepEqual(nanPlanSuggestion("Premium", "some-custom-agent", flashOnly), { model: "nan/deepseek-v4-flash", thinking: "medium" });
+	// The Gentle plan's review model is absent too, and Flash is available.
+	assert.deepEqual(nanPlanSuggestion("Gentle plan", "review-resilience", flashOnly), { model: "nan/deepseek-v4-flash", thinking: "high" });
+	// Neither the plan's models nor the fallback are callable: the row keeps whatever it had.
+	for (const plan of ["Gentle plan", "Inference", "Premium"]) {
+		for (const key of ["orchestrator", "verify", "review-resilience", "some-custom-agent"]) {
+			assert.equal(nanPlanSuggestion(plan, key, ["gemma4", "hy4"]), undefined, `${plan} ${key}`);
+			assert.equal(nanPlanSuggestion(plan, key, []), undefined, `${plan} ${key} empty`);
+		}
+	}
 });
 
 test("the usage endpoint names the credit-billed plans from its allowances", () => {

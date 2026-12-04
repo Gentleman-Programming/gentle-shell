@@ -65,7 +65,6 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { PROVIDER_REVIEW_ROLES, builtinAgentDirectories, discoverAgents, loadAgentsConfig, unmatchedProfileKeys } from "../lib/agents-config.ts";
-import { nanPlanFromDisplayName, nanPlanSuggestion, NAN_PROVIDER_ID, type NanPlanSuggestion } from "../lib/nan-provider.ts";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -4629,9 +4628,6 @@ class RoutingTablePanel implements OverlayComponent {
 	private readonly fastModels: ReadonlySet<string>;
 	/** Configuration problems the screen must not hide: pins that do not resolve, keys no agent matches. */
 	private notices: string[];
-	/** The plan NaN's display name proved, and the NaN models this key can call; both gate suggestions. */
-	private readonly nanPlan: string | undefined;
-	private readonly nanAvailableModelIds: readonly string[];
 	private readonly switchProfile: RoutingProfileSwitcher | undefined;
 
 	constructor(
@@ -4654,8 +4650,6 @@ class RoutingTablePanel implements OverlayComponent {
 			fallbacks?: RoutingFallbacks;
 			modeDraft?: OrchestratorMode;
 			controlledEngineeringDraft?: boolean;
-			nanPlan?: string;
-			nanAvailableModelIds?: string[];
 		} = {},
 	) {
 		this.switchProfile = options.switchProfile;
@@ -4663,8 +4657,6 @@ class RoutingTablePanel implements OverlayComponent {
 		this.thinkingSupport = options.thinkingSupport ?? {};
 		this.fastModels = new Set(options.fastModels ?? []);
 		this.notices = options.notices ?? [];
-		this.nanPlan = options.nanPlan;
-		this.nanAvailableModelIds = options.nanAvailableModelIds ?? [];
 		this.file = options.file ?? bootstrapProfilesFile(cloneModelConfig(draft));
 		const names = Object.keys(this.file.profiles);
 		this.profileName = hasOwnProfile(this.file.profiles, profileName) ? profileName : (names[0] ?? profileName);
@@ -4808,11 +4800,6 @@ class RoutingTablePanel implements OverlayComponent {
 		return [...matches, ROUTING_CUSTOM_MODEL];
 	}
 
-	/** The rows this plan can staff; a row the plan cannot fill is left untouched. */
-	private nanSuggestions(): Array<{ key: string; suggestion: NanPlanSuggestion }> {
-		return nanPlanSuggestions(this.nanPlan, [PROFILE_ORCHESTRATOR_KEY, ...this.agents], this.nanAvailableModelIds);
-	}
-
 	private menuItems(): RoutingMenuItem[] {
 		if (this.overlay === "new") {
 			return [
@@ -4825,7 +4812,6 @@ class RoutingTablePanel implements OverlayComponent {
 			{ id: "rename", label: "Rename" },
 			{ id: "duplicate", label: "Duplicate" },
 			{ id: "repo", label: this.pinWinner === this.profileName ? "Stop using in this repo" : "Use in this repo" },
-			...(this.nanSuggestions().length > 0 ? [{ id: "nan-suggest-plan", label: "Suggest for my plan", tone: "muted" } as const] : []),
 			{ id: "delete", label: "Delete", tone: "danger" },
 		];
 	}
@@ -5146,15 +5132,6 @@ class RoutingTablePanel implements OverlayComponent {
 				this.closeOverlay();
 				this.leave({ type: "create" });
 				return;
-			case "nan-suggest-plan": {
-				// The menu offers this only for a proven plan, so a plan-less press changes nothing.
-				if (this.nanPlan === undefined) return;
-				const suggestions = this.nanSuggestions();
-				for (const { key, suggestion } of suggestions) this.draft[key] = { ...suggestion };
-				const models = [...new Set(suggestions.map(({ suggestion }) => suggestion.model.replace(`${NAN_PROVIDER_ID}/`, "")))].join(" and ");
-				this.say(`Drafted for the ${nanPlanName(this.nanPlan)}: ${models}. Review every row, then Save, Session or Global.`);
-				return;
-			}
 		}
 	}
 
@@ -6117,28 +6094,6 @@ function routingScreenNotices(
 	return notices;
 }
 
-/** "Gentle plan" already carries the word; "Inference" and "Premium" need it appended. */
-function nanPlanName(plan: string): string {
-	return plan.endsWith(" plan") ? plan : `${plan} plan`;
-}
-
-/** Names the plan the provider proved, without doubling "plan" in the Gentle plan's own name. */
-function nanPlanNotice(plan: string): string {
-	return `${nanPlanName(plan)} detected. Menu \u2192 \u2018Suggest for my plan\u2019 drafts a model and effort for every agent.`;
-}
-
-/** Fills the rows a proven plan can staff; rows whose plan models and fallback are unavailable stay untouched. */
-function nanPlanSuggestions(
-	plan: string | undefined,
-	keys: readonly string[],
-	modelIds: readonly string[],
-): Array<{ key: string; suggestion: NanPlanSuggestion }> {
-	return keys.flatMap((key) => {
-		const suggestion = nanPlanSuggestion(plan, key, modelIds);
-		return suggestion === undefined ? [] : [{ key, suggestion }];
-	});
-}
-
 async function showRoutingTablePanel(
 	ctx: ExtensionContext,
 	request: RoutingTablePanelRequest,
@@ -6149,18 +6104,7 @@ async function showRoutingTablePanel(
 	try {
 		fastModels = (await ctx.modelRegistry.getAvailable()).filter(supportsOpenAIFast).map((model) => `${model.provider}/${model.id}`);
 	} catch { /* Unknown catalog entries do not claim Fast compatibility. */ }
-	let nanPlan: string | undefined;
-	let nanAvailableModelIds: string[] = [];
-	try {
-		nanPlan = nanPlanFromDisplayName(ctx.modelRegistry.getProviderDisplayName(NAN_PROVIDER_ID));
-	} catch { /* Without a name, the plan stays unproven. */ }
-	try {
-		const nanModels = (await ctx.modelRegistry.getAvailable()).filter((model) => model.provider === NAN_PROVIDER_ID);
-		// An unverified catalog is the packaged list, not what this key can call: suggest nothing from it.
-		if (!nanModels.some((model) => model.name.endsWith(" (unverified)"))) nanAvailableModelIds = nanModels.map((model) => model.id);
-	} catch { /* Without a catalog, the plan has nothing to suggest. */ }
 	const agents = modelAssignmentNames(ctx.cwd);
-	const nanCanSuggest = nanPlanSuggestions(nanPlan, [PROFILE_ORCHESTRATOR_KEY, ...agents], nanAvailableModelIds).length > 0;
 	return ctx.ui.custom<RoutingTableResult>(
 		(tui, theme, _keybindings, done) => {
 			const panel = new RoutingTablePanel(
@@ -6178,9 +6122,7 @@ async function showRoutingTablePanel(
 					feedback: request.feedback,
 					thinkingSupport,
 					fastModels,
-					notices: [...(request.notices ?? []), ...(nanCanSuggest && nanPlan !== undefined ? [nanPlanNotice(nanPlan)] : [])],
-					nanPlan,
-					nanAvailableModelIds,
+					notices: request.notices,
 					switchProfile: request.switchProfile,
 					fallbacks: fileRoutingFallbacks(gentleAiConfigHome()),
 					modeDraft: request.modeDraft,

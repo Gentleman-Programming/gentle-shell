@@ -339,6 +339,7 @@ import { AutoPermissionRuntime, updateAutoPrompt, type AutoRuntimeClassifier } f
 import { AutoPermissionClassifier } from "../lib/auto-permission-classifier.ts";
 import { acquireChildStandingReviewPermissionClient, type ChildStandingReviewPermissionClient } from "../lib/review-session-standing-permission-ipc.ts";
 import { isPiConsentV3, presentReviewConsentUi } from "../lib/review-consent-ui.ts";
+import { clearReviewConsentPolicy, resolveReviewConsentPolicy, reviewConsentActionForRisk, writeReviewConsentPolicy, type ReviewConsentPreset } from "../lib/review-consent-policy.ts";
 import {
 	captureReviewSessionIdentity,
 	grantReviewSessionPermission,
@@ -12918,16 +12919,36 @@ function createGentleAiExtensionForTesting(
 				} else if (eligiblePending !== undefined && initialIdentity !== undefined) {
 					const initialEpoch = reviewSessionPermissionEpoch(initialIdentity);
 					const permissionAlreadyActive = hasReviewSessionPermission(initialIdentity);
+					// Review consent policy (#3314): it only decides who answers this same
+					// envelope. An automatic answer replays the pending binding through the
+					// normal answer path below, is candidate-only (never a session grant),
+					// and unknown risk always asks.
+					const consentPolicy = permissionAlreadyActive || permissionWorkspaceRoot === undefined
+						? undefined
+						: resolveReviewConsentPolicy(permissionWorkspaceRoot);
+					const policyAction = consentPolicy === undefined
+						? "ask" as const
+						: reviewConsentActionForRisk(consentPolicy, eligiblePending.consent.riskLevel);
 					const selection = initialEpoch === undefined
 						? undefined
 						: permissionAlreadyActive
 							? { kind: "host-session" as const }
-							: await presentReviewConsentUi(ctx, eligiblePending.consent);
+							: policyAction === "approve"
+								? { kind: "provider" as const, answer: "granted" as const }
+								: policyAction === "decline"
+									? { kind: "provider" as const, answer: "declined" as const }
+									: await presentReviewConsentUi(ctx, eligiblePending.consent);
 					if (selection !== undefined) {
 						const confirmedIdentity = await capturePermissionIdentity(ctx, permissionWorkspaceRoot);
 						if (initialEpoch !== undefined && confirmedIdentity !== undefined && sameReviewSessionIdentity(initialIdentity, confirmedIdentity) && reviewSessionPermissionEpoch(confirmedIdentity) === initialEpoch) {
 							const answer = selection.kind === "provider" ? selection.answer : "granted";
 							details = await answerPendingConsent(answer);
+							// Record only an answer the native side actually applied (an approved start or a decline), never a gated or failed one.
+							const policyAnswerApplied = policyAction === "approve" ? completedGrantedReviewConsent(details) : details.outcome === "consent-declined-this-candidate";
+							if (policyAction !== "ask" && consentPolicy !== undefined && policyAnswerApplied) {
+								details = { ...details, review_consent_policy: { action: policyAction, preset: consentPolicy.preset, source: consentPolicy.source, risk_level: eligiblePending.consent.riskLevel } };
+								try { ctx.ui.notify(`Review consent ${policyAction === "approve" ? "approved" : "declined"} for this candidate by policy (${consentPolicy.preset}, ${consentPolicy.source}); delivery still needs its own approval.`, "info"); } catch { /* Best effort. */ }
+							}
 							if (!permissionAlreadyActive && selection.kind === "host-session") {
 								const started = completedGrantedReviewConsent(details);
 								const grantedIdentity = started
@@ -13863,6 +13884,21 @@ function createGentleAiExtensionForTesting(
 		"Enable RDD machine-wide": { operation: NATIVE_REVIEW_MODE_OPERATION.ENABLE, scope: "global" as const },
 		"Disable RDD machine-wide": { operation: NATIVE_REVIEW_MODE_OPERATION.DISABLE, scope: "global" as const },
 	};
+	// Review consent policy rows (#3314). They only choose who answers the review
+	// consent question; the native RDD switch above is untouched.
+	const consentPolicyChoices: Record<string, { scope: "clone" | "global"; preset: Exclude<ReviewConsentPreset, "custom"> | "inherit" }> = {
+		"Review consent: ask every time (manual) for this repository": { scope: "clone", preset: "manual" },
+		"Review consent: auto-approve medium risk (risk-based) for this repository": { scope: "clone", preset: "risk-based" },
+		"Review consent: auto-approve medium and high risk (unattended) for this repository": { scope: "clone", preset: "unattended" },
+		"Review consent: use the machine-wide setting for this repository": { scope: "clone", preset: "inherit" },
+		"Review consent: ask every time (manual) machine-wide": { scope: "global", preset: "manual" },
+		"Review consent: auto-approve medium risk (risk-based) machine-wide": { scope: "global", preset: "risk-based" },
+		"Review consent: auto-approve medium and high risk (unattended) machine-wide": { scope: "global", preset: "unattended" },
+	};
+	const describeReviewConsentPolicy = (cwd: string): string => {
+		const policy = resolveReviewConsentPolicy(cwd);
+		return `review consent: ${policy.preset} (decided by ${policy.source}${policy.malformed ? ", unreadable file: asking" : ""})`;
+	};
 
 	// The context is captured at the session lifecycle boundary, not provided by
 	// a consumer. SDK contexts have live getters, so recheck UI and cwd too.
@@ -13908,8 +13944,19 @@ function createGentleAiExtensionForTesting(
 				owner.ui.notify("Gentle AI review mode returned an invalid status; RDD unchanged.", "error");
 				return;
 			}
-			const selected = await owner.ui.select(`Receipt-driven development: ${status.status.effective} (decided by ${status.status.source})`, Object.keys(rddChoices));
+			const selected = await owner.ui.select(`Receipt-driven development: ${status.status.effective} (decided by ${status.status.source})${resolveReviewConsentPolicy(cwd).source === "default" ? "" : `; ${describeReviewConsentPolicy(cwd)}`}`, [...Object.keys(rddChoices), ...Object.keys(consentPolicyChoices)]);
 			if (!current() || rddStatusGeneration(cwd) !== generation || selected === undefined) return;
+			if (Object.hasOwn(consentPolicyChoices, selected)) {
+				const policyChoice = consentPolicyChoices[selected]!;
+				try {
+					if (policyChoice.preset === "inherit") clearReviewConsentPolicy(policyChoice.scope, cwd);
+					else writeReviewConsentPolicy(policyChoice.scope, cwd, policyChoice.preset);
+					owner.ui.notify(`Review consent policy updated: ${describeReviewConsentPolicy(cwd)}. It only decides who answers the review question; delivery still needs its own approval.`, "info");
+				} catch (error) {
+					owner.ui.notify(`Review consent policy unchanged: ${error instanceof Error ? error.message : String(error)}`, "error");
+				}
+				return;
+			}
 			if (!Object.hasOwn(rddChoices, selected)) {
 				owner.ui.notify("RDD unchanged: unrecognized selection.", "warning");
 				return;
@@ -13952,7 +13999,10 @@ function createGentleAiExtensionForTesting(
 				try {
 					const result = await executeReviewMode({ cwd, operation: NATIVE_REVIEW_MODE_OPERATION.STATUS }, owner);
 					if (!current() || generation !== rddStatusGeneration(cwd) || result.operation !== NATIVE_REVIEW_MODE_OPERATION.STATUS || !isValidRddModeStatus(result.status)) return undefined;
-					return { effective: result.status.effective, source: result.status.source };
+					const policy = resolveReviewConsentPolicy(cwd);
+					return policy.source === "default"
+						? { effective: result.status.effective, source: result.status.source }
+						: { effective: result.status.effective, source: result.status.source, consentPolicy: { preset: policy.preset, source: policy.source } };
 				} catch { return undefined; }
 			},
 			async open() { if (current()) await openRddSelector(owner); },

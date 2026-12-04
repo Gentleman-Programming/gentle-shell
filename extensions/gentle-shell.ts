@@ -3467,8 +3467,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			};
 			rows.push({
 				category,
-				label: () => rddSnapshot ? `RDD: ${rddSnapshot.effective} (decided by ${rddSnapshot.source}) · checked on open` : `RDD: ${rddLoading ? "checking" : "unavailable"}`,
-				preview: () => ({ title: "RDD selector", sample: "Enter for fresh status and repository or explicitly machine-wide choices; review consent unchanged." }),
+				label: () => rddSnapshot ? `RDD: ${rddSnapshot.effective} (decided by ${rddSnapshot.source})${rddSnapshot.consentPolicy && rddSnapshot.consentPolicy.source !== "default" ? ` · review consent: ${rddSnapshot.consentPolicy.preset} (decided by ${rddSnapshot.consentPolicy.source})` : ""} · checked on open` : `RDD: ${rddLoading ? "checking" : "unavailable"}`,
+				preview: () => ({ title: "RDD selector", sample: "Enter for fresh status and repository or explicitly machine-wide choices, including the review consent policy (default: ask every time)." }),
 				action: () => {
 					if (closed || !currentRddSession()) return;
 					if (!rddControl || !rddSnapshot) {
@@ -3512,7 +3512,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				category,
 				label: () => `YOLO: ${value} · session only`,
 				choice: explicitChoice("YOLO", value, () => yoloDisplay === value),
-				preview: () => ({ title: `YOLO: ${yoloDisplay} · session only`, sample: "ordinary scoped commits/push/PR · destructive confirmations remain · review consent unchanged · reset on reload" }),
+				preview: () => ({ title: `YOLO: ${yoloDisplay} · session only`, sample: "ordinary scoped commits/push/PR · destructive confirmations remain · review consent per /gentle:rdd policy · reset on reload" }),
 				action: async () => {
 					if (closed) return;
 					if (!adapter || yoloDisplay === YOLO_DISPLAY.unavailable) {

@@ -130,12 +130,21 @@ test("headless, child, empty-session, and non-Git contexts cannot offer or consu
 	const root = repository(t);
 	const manager = {};
 	assert.equal(await captureReviewSessionIdentity(context(root, manager, "session", { mode: "print", hasUI: false }), {}), undefined);
-	assert.equal(await captureReviewSessionIdentity(context(root, manager, "session", { mode: "rpc", ui: { getAllThemes: () => [{}] } }), {}), undefined);
+	assert.equal(await captureReviewSessionIdentity(context(root, manager, "session", { mode: "rpc", hasUI: false }), {}), undefined, "an RPC host without UI fails closed");
+	assert.equal(await captureReviewSessionIdentity(context(root, manager, "session", { mode: "json" }), {}), undefined, "JSON output mode has no interactive host");
 	assert.equal(await captureReviewSessionIdentity(context(root, manager, "session", { mode: undefined }), {}), undefined, "an omitted mode with no verified TUI surface fails closed");
 	assert.ok(await captureReviewSessionIdentity(context(root, manager, "session", { mode: undefined, ui: { getAllThemes: () => [{}] } }), {}), "Pi 0.85 compatibility contexts prove TUI support through their nonempty theme surface");
 	assert.equal(await captureReviewSessionIdentity(context(root, manager, "session"), { GENTLE_PI_AGENTS_CHILD: "1" }), undefined);
 	assert.equal(await captureReviewSessionIdentity(context(root, manager, ""), {}), undefined);
 	assert.equal(await captureReviewSessionIdentity(context(tmpdir(), manager, "session"), {}), undefined);
+});
+
+test("an interactive RPC host, such as the desktop app, can offer standing permission", async (t) => {
+	const root = repository(t);
+	const identity = await captureReviewSessionIdentity(context(root, {}, "session", { mode: "rpc" }), {});
+	assert.ok(identity, "the desktop app answers the dialog through its RPC UI");
+	assert.equal(identity.sessionId, "session");
+	assert.equal(identity.repositoryIdentity, resolveCanonicalGitRepositoryIdentitySync(root));
 });
 
 test("revocation advances an epoch that prevents an older awaited UI from re-granting", async (t) => {

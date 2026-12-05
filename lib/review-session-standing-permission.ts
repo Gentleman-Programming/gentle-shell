@@ -143,8 +143,10 @@ export function resolveCanonicalGitRepositoryIdentitySync(
 	}
 }
 
-function hasInteractiveTui(context: ReviewSessionContext): boolean {
-	if (context.mode !== undefined) return context.mode === "tui";
+// The TUI and an RPC host with UI (the desktop app) both answer the consent
+// dialog themselves; print and JSON output modes have no one to ask.
+function hasInteractiveHost(context: ReviewSessionContext): boolean {
+	if (context.mode !== undefined) return context.mode === "tui" || context.mode === "rpc";
 	try {
 		// Pi 0.85 exposes ctx.mode in the documented SDK surface, while its
 		// compatibility runner omits that property. In the latter, the real TUI
@@ -161,7 +163,7 @@ export async function captureReviewSessionIdentity(
 	resolveRoot: (cwd: string) => Promise<string | undefined> = resolveCanonicalGitWorktreeRoot,
 	resolveRepositoryIdentity: (cwd: string) => Promise<string | undefined> = resolveCanonicalGitRepositoryIdentity,
 ): Promise<ReviewSessionIdentity | undefined> {
-	if (processEnv.GENTLE_PI_AGENTS_CHILD === "1" || context.hasUI !== true || !hasInteractiveTui(context)) return undefined;
+	if (processEnv.GENTLE_PI_AGENTS_CHILD === "1" || context.hasUI !== true || !hasInteractiveHost(context)) return undefined;
 	const sessionManager = context.sessionManager;
 	if (typeof sessionManager !== "object" || sessionManager === null) return undefined;
 	const sessionId = exactSessionId(sessionManager);

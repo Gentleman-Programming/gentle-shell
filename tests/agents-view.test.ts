@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
+import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord, type ThreadLimits } from "../lib/agents-protocol.ts";
 import { renderThreadItem } from "../lib/agents-thread-view.ts";
 import { AgentsView, taskHeader, type AgentsViewTheme } from "../lib/agents-view.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
@@ -18,8 +18,8 @@ function task(id: string, overrides: Partial<TaskRecord> = {}): TaskRecord {
 	return { id, agent: "explore", mode: "task", prompt: "p", label: "p", cwd: "/r", parentSessionId: "s", status: TASK_STATUS.RUNNING, createdAt: 1000, startedAt: 1000, endedAt: null, model: "gpt-5.6-terra", thinking: undefined, sessionPath: "/sessions/x.jsonl", error: null, result: null, lastStep: "grep", lastActivityAt: 1000, turns: 0, toolCalls: 0, tokens: 34_000, cost: 0.27, ...overrides };
 }
 
-function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?: (task: TaskRecord) => boolean, theme: AgentsViewTheme = plainTheme) {
-	const store = new TaskStore();
+function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?: (task: TaskRecord) => boolean, theme: AgentsViewTheme = plainTheme, limits: Partial<ThreadLimits> = {}) {
+	const store = new TaskStore(limits);
 	const events: string[] = [];
 	let renders = 0;
 	const view = new AgentsView({
@@ -1543,5 +1543,121 @@ test("real-shaped clicks through the native fullscreen interaction toggle thinki
 	assert.equal(click(5, 38)?.handled, true, "a footer Follow click through the interaction still works");
 	assert.deepEqual(events, [], "the pre-existing pointer controls fire no side effects here");
 	assert.equal(click(60, 40), undefined, "a click below the rendered frame stays inert");
+	view.dispose();
+});
+
+// Clicks the nth body row of the selected task's transcript that shows `label`,
+// through the same left click pi synthesizes on release.
+function clickThreadRow(view: AgentsView, label: string, occurrence = 0): void {
+	const lines = view.render(80).map(stripAnsi);
+	const rows = lines.flatMap((line, index) => (line.includes(label) ? [index] : []));
+	assert.ok(rows.length > occurrence, `${label} row ${occurrence} must be on screen`);
+	assert.equal(view.handleMouse(mouse(40, rows[occurrence], 80, lines.length, "click"))?.handled, true);
+}
+
+test("a click on the task header row stays inert when the transcript is scrolled, even with a card row just above the window", () => {
+	// Body row 0 is the task header. Once the transcript scrolled, the click
+	// hit-test indexed flat line start - 1 for it, so a header click toggled
+	// the thinking block or tool card scrolled off just above the window.
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "secret reasoning" },
+		{ kind: "tool" as const, callId: "call", name: "bash", args: {}, output: Array.from({ length: 6 }, (_, index) => `card out ${index}`).join(NL), running: false, isError: false },
+		...Array.from({ length: 12 }, (_, index) => ({ kind: "text" as const, text: `line ${index}${NL}` })),
+	] });
+	const frame = (): string[] => view.render(80).map(stripAnsi);
+	const top = (): string[] => {
+		view.handleInput(`${ESC}[1;5H`);
+		return frame();
+	};
+	const wheel = (delta: number): void => {
+		assert.equal(view.handleMouse(mouse(50, 2, 80, frame().length, "wheel", delta))?.handled, true, "a wheel notch scrolls the transcript by one line");
+	};
+	const headerClick = () => view.handleMouse(mouse(40, 1, 80, frame().length, "click"));
+	const initial = top();
+	assert.match(initial[1], /running · gpt-5\.6-terra/, "the premise: body row 0 is the task header line");
+	assert.match(initial[2], /Thinking\.\.\./, "the premise: from the top, the hidden block's label is the first transcript line");
+	const cardBottom = initial.findIndex((line) => line.includes("╰─"));
+	assert.ok(cardBottom > 2 && cardBottom < 14, "the premise: the collapsed tool card is on screen from the top");
+	wheel(1);
+	const labelAbove = frame();
+	assert.doesNotMatch(labelAbove.join(NL), /Thinking\.\.\./, "the premise: one notch down leaves the label row just above the window");
+	assert.equal(headerClick(), undefined, "a header click toggles nothing while a thinking block sits right above the window");
+	assert.deepEqual(frame(), labelAbove, "the header click leaves the frame unchanged");
+	assert.match(top().join(NL), /Thinking\.\.\./, "the block above the window is still hidden");
+	for (let notch = 1; notch < cardBottom; notch += 1) wheel(1);
+	const cardAbove = frame();
+	assert.doesNotMatch(cardAbove.slice(1, 14).join(NL), /card out|bash|╰─/, "the premise: the whole tool card sits above the window");
+	assert.equal(headerClick(), undefined, "a header click toggles nothing while the tool card's last row sits right above the window");
+	assert.deepEqual(frame(), cardAbove, "the header click leaves the frame unchanged");
+	assert.match(top().join(NL), /ctrl\+o to expand/, "the card above the window is still collapsed");
+	for (let notch = 1; notch < cardBottom; notch += 1) wheel(1);
+	wheel(-1);
+	assert.match(frame()[2], /╰─/, "the premise: one notch up brings the card's last row right under the header");
+	assert.equal(view.handleMouse(mouse(40, 2, 80, frame().length, "click"))?.handled, true, "a transcript row under the header still toggles the card it shows");
+	assert.match(top().join(NL), /ctrl\+o to collapse/, "that card expanded");
+	view.dispose();
+});
+
+test("a clicked thinking block's override belongs to its own task, so another task's block at the same index stays hidden", () => {
+	// The override key is scoped to the task, so it is never shared with the
+	// block another task's thread keeps at the same index.
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "alpha reasoning" },
+		{ kind: "text" as const, text: `alpha answer${NL}` },
+	] });
+	store.restore(task("b", { agent: "b", createdAt: 900, lastActivityAt: 900 }), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "beta reasoning" },
+		{ kind: "text" as const, text: `beta answer${NL}` },
+	] });
+	const text = () => stripAnsi(view.render(80).join(NL));
+	assert.equal(view.selectedTask()?.id, "a", "the newest task is selected first");
+	clickThreadRow(view, "Thinking...");
+	assert.match(text(), /alpha reasoning/, "the clicked block of the selected task is revealed");
+	view.handleInput("j");
+	assert.equal(view.selectedTask()?.id, "b", "j selects the other task");
+	assert.doesNotMatch(text(), /beta reasoning/, "the other task's block at the same index keeps the hidden default");
+	assert.match(text(), /Thinking\.\.\./, "the other task's block keeps its label row");
+	clickThreadRow(view, "Thinking...");
+	assert.match(text(), /beta reasoning/, "the other task's block reveals on its own click");
+	view.handleInput("k");
+	assert.match(text(), /alpha reasoning/, "returning to the first task finds its block still revealed");
+	view.handleInput("\x14");
+	assert.match(text(), /alpha reasoning/, "ctrl+t reveals every block globally");
+	view.handleInput("j");
+	assert.match(text(), /beta reasoning/, "the global flip reaches the other task's thread too");
+	view.handleInput("\x14");
+	assert.doesNotMatch(text(), /beta reasoning/, "the second global flip clears every task's override");
+	view.handleInput("k");
+	assert.doesNotMatch(text(), /alpha reasoning/, "including the first task's clicked block");
+	assert.equal((text().match(/Thinking\.\.\./g) ?? []).length, 1, "the block is back to its single label row");
+	view.dispose();
+});
+
+test("a clicked thinking block keeps its override when front retention drops earlier items", () => {
+	// A thread over its item limit drops items from the front and counts them
+	// in `dropped`, which moves every surviving item's index. The override key
+	// follows the item, so a revealed block stays revealed and its next click
+	// collapses that same block instead of re-revealing it.
+	const { store, view } = harness(16, "s", undefined, plainTheme, { maxItems: 3 });
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "first reasoning" },
+		{ kind: "text" as const, text: `filler answer${NL}` },
+		{ kind: "thinking" as const, text: "kept reasoning" },
+	] });
+	const text = () => stripAnsi(view.render(80).join(NL));
+	clickThreadRow(view, "Thinking...", 1);
+	assert.match(text(), /kept reasoning/, "the second block is revealed on its own");
+	assert.doesNotMatch(text(), /first reasoning/, "the first block keeps the hidden default");
+	store.apply("a", { type: TASK_EVENT.NOTE, text: "late note" }, 2000);
+	assert.equal(store.thread("a").dropped, 1, "the premise: the note over the limit dropped the first item");
+	assert.match(text(), /1 earlier items not kept/, "the premise: the transcript shows the retention notice");
+	assert.match(text(), /kept reasoning/, "the revealed block stays revealed after the trim");
+	clickThreadRow(view, "kept reasoning");
+	assert.doesNotMatch(text(), /kept reasoning/, "clicking the surviving block collapses it instead of re-revealing it");
+	assert.match(text(), /Thinking\.\.\./, "the block is back to its label row");
+	clickThreadRow(view, "Thinking...");
+	assert.match(text(), /kept reasoning/, "a further click reveals the same block again");
 	view.dispose();
 });

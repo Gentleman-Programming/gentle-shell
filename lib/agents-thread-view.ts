@@ -1,6 +1,7 @@
 import { highlightCode } from '@earendil-works/pi-coding-agent';
 import { Markdown, Text, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@earendil-works/pi-tui';
 import { paintSurfaceRow, surfaceOpener, type CardTheme } from './shell-card.ts';
+import { sanitizeTerminalText } from './terminal-theme.ts';
 import { THREAD_ITEM, type ThreadItem, type ToolItem } from './agents-protocol.ts';
 
 // Transcript items render exactly the way the main conversation transcript
@@ -12,6 +13,8 @@ export interface AgentsThreadTheme extends CardTheme {
 	/** Pi themes carry text styles; markdown only styles what the theme has. */
 	bold?(text: string): string;
 	italic?(text: string): string;
+	strikethrough?(text: string): string;
+	underline?(text: string): string;
 }
 
 interface DefaultTextStyleLike {
@@ -39,8 +42,8 @@ function markdownThemeFor(theme: AgentsThreadTheme): MarkdownTheme {
 		listBullet: role("mdListBullet"),
 		bold: style(theme.bold),
 		italic: style(theme.italic),
-		strikethrough: style(undefined),
-		underline: style(undefined),
+		strikethrough: style(theme.strikethrough),
+		underline: style(theme.underline),
 		highlightCode: (code, lang) => {
 			// Pi's highlighting reads the global theme, which a test stub does not
 			// initialize; degrade to the plain block role instead of failing.
@@ -66,15 +69,14 @@ function plainBlock(text: string, theme: AgentsThreadTheme, role: string, width:
 	return [...new Text(theme.fg(role, trimmed), 1, 0).render(width)];
 }
 
-const EXPAND_HINT = "ctrl+o to expand";
 // Pi's generic tool row (render-utils.js): the collapsed args summary clips
-// at 100 characters, and the body previews its first ten lines
-// (tool-execution.js FALLBACK_PREVIEW_LINES) inside one Box(1,1) block whose
-// rows carry a state-dependent background, exactly the roles pi's
+// at 100 characters, and the output sits inside one Box(1,1) block whose rows
+// carry a state-dependent background, exactly the roles pi's
 // ToolExecutionComponent picks (updateDisplay): pending while the call runs,
-// error when it failed, success once it finished.
+// error when it failed, success once it finished. Pi previews the first ten
+// lines behind a ctrl+o expand row; the overlay has no expand key, so every
+// line stays rendered and reachable through the scrolling the thread has.
 const COLLAPSED_ARGS_CHARS = 100;
-const GENERIC_PREVIEW_LINES = 10;
 const GENERIC_RUNNING_TEXT = "running…";
 
 // The Box background role pi's generic tool block uses for `item`'s call state.
@@ -96,8 +98,11 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 	const title = theme.fg("toolTitle", theme.bold ? theme.bold(item.name) : item.name);
 	const args = item.args;
 	if (args == null) return [title];
+	// The protocol keeps the argument object as the child sent it, so a key is
+	// sanitized here like the protocol sanitizes the tool name; the collapsed
+	// pairs rely on JSON.stringify to escape control characters in each value.
 	const entries: Array<[string, unknown]> = typeof args === "object" && args !== null && !Array.isArray(args)
-		? Object.entries(args)
+		? Object.entries(args).map(([key, value]): [string, unknown] => [sanitizeTerminalText(key), value])
 		: [["args", args]];
 	if (entries.length === 0) return [title];
 	if (expanded) {
@@ -111,19 +116,14 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 	return [`${title} ${theme.fg("muted", preview)}`];
 }
 
-// Pi's generic result fallback (tool-execution.js): the first ten output
-// lines in the toolOutput role with a muted expand row for the rest; an
-// errored call keeps its output tail visible in the error role instead.
-function genericToolBody(item: ToolItem, theme: AgentsThreadTheme, expanded: boolean): string[] {
+// Pi's generic result fallback (tool-execution.js): the output lines in the
+// toolOutput role, in the error role for a failed call. Unlike the ten-line
+// preview behind a ctrl+o row, every line stays rendered: the overlay has no
+// expand key, so a fold row would hide the rest of a long result for good.
+function genericToolBody(item: ToolItem, theme: AgentsThreadTheme): string[] {
 	if (item.output.length === 0) return item.running ? [theme.fg("muted", GENERIC_RUNNING_TEXT)] : [];
-	const lines = item.output.split("\n").map(replaceTabs);
-	if (expanded) return lines.map((line) => theme.fg(item.isError ? "error" : "toolOutput", line));
-	const shown = item.isError ? lines.slice(-GENERIC_PREVIEW_LINES) : lines.slice(0, GENERIC_PREVIEW_LINES);
-	const rows = shown.map((line) => theme.fg(item.isError ? "error" : "toolOutput", line));
-	const hidden = lines.length - shown.length;
-	if (hidden <= 0) return rows;
-	const more = theme.fg("muted", `... (${hidden} more lines, ${EXPAND_HINT})`);
-	return item.isError ? [more, ...rows] : [...rows, more];
+	const role = item.isError ? "error" : "toolOutput";
+	return item.output.split("\n").map((line) => theme.fg(role, replaceTabs(line)));
 }
 
 // One pi generic tool block (tool-execution.js): the rows sit inside a
@@ -131,7 +131,7 @@ function genericToolBody(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 // carries the theme's toolPendingBg background when the theme can paint it.
 function renderGenericTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean): string[] {
 	const inner = Math.max(1, width - 2);
-	const rows = [...genericToolHead(item, theme, expanded), ...genericToolBody(item, theme, expanded)]
+	const rows = [...genericToolHead(item, theme, expanded), ...genericToolBody(item, theme)]
 		.flatMap((row) => row.split("\n").flatMap((line) => (line === "" ? [""] : wrapTextWithAnsi(line, inner))));
 	const open = surfaceOpener(theme, genericBackgroundRole(item));
 	const boxed = (row: string): string => {
@@ -139,7 +139,10 @@ function renderGenericTool(item: ToolItem, theme: AgentsThreadTheme, width: numb
 		return paintSurfaceRow(row + " ".repeat(room), open);
 	};
 	const blank = boxed("");
-	return [blank, ...rows.map((line) => boxed(` ${line}`)), blank];
+	// The Box padding column only where the width leaves one outside the
+	// wrapped content: at one column that single column is all content.
+	const pad = inner < width ? " " : "";
+	return [blank, ...rows.map((line) => boxed(`${pad}${line}`)), blank];
 }
 
 /** Render already-sanitized, bounded protocol items in the main transcript's shapes. */

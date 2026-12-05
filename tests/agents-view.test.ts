@@ -195,7 +195,7 @@ test("fullscreen retains every semantic block and hides Stop for unowned active 
 		for (const line of frame.slice(1, 6)) seen.add(line);
 		view.handleMouse(mouse(4, 2, 60, 8, "wheel", 1));
 	}
-	assert.match([...seen].join("\n"), /reasoning retained[\s\S]*answer retained[\s\S]*bash[\s\S]*output 9[\s\S]*\(30 more lines[\s\S]*final retained note/);
+	assert.match([...seen].join("\n"), /reasoning retained[\s\S]*answer retained[\s\S]*bash[\s\S]*output 9[\s\S]*output 39[\s\S]*final retained note/);
 	view.handleInput("s");
 	assert.deepEqual(events, []);
 	assert.deepEqual(store.thread("a"), thread, "presentation does not mutate retention");

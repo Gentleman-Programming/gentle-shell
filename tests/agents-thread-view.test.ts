@@ -39,14 +39,13 @@ test("renderThreadItem renders every tool in pi's generic row shape", () => {
 	const call = { kind: "tool" as const, callId: "c", name: "tools_search", args: { query: "review", limit: 5 }, output, running: false, isError: false };
 	const collapsed = renderThreadItem(call, taggedTheme, 60).map(stripAnsi);
 	assert.doesNotMatch(collapsed.join("\n"), /╭|╰|✿|▎/, "no tool draws Gentle card chrome in the rows view");
-	assert.equal(collapsed.length, 14, "two padding rows, the head, ten preview rows, and the fold row");
+	assert.equal(collapsed.length, 14, "two padding rows, the head, and all eleven output rows");
 	assert.equal(collapsed[0].trim(), "", "the block opens with pi's Box padding row");
 	assert.equal(collapsed.at(-1)?.trim(), "", "the block closes with pi's Box padding row");
 	assert.equal(collapsed[1].trim(), '[toolTitle]tools_search [muted]query="review" limit=5', "the head is the plain tool name followed by its collapsed key=value pairs");
 	const body = collapsed.slice(2, 13);
-	for (let index = 0; index < 10; index += 1) assert.equal(body[index].includes(`[toolOutput]out line ${index}`), true, `out line ${index} previews in the toolOutput role`);
-	assert.equal(body[10].trim(), "[muted]... (1 more lines, ctrl+o to expand)", "the remaining line folds behind the muted expand row");
-	assert.equal(collapsed.some((row) => row.includes("out line 10")), false, "only the first ten output lines preview");
+	for (let index = 0; index < 10; index += 1) assert.equal(body[index].includes(`[toolOutput]out line ${index}`), true, `out line ${index} renders in the toolOutput role`);
+	assert.equal(body[10].trim(), "[toolOutput]out line 10", "the eleventh output line stays reachable: the overlay has no expand key");
 	const quiet = renderThreadItem({ ...call, name: "bash", args: { command: "echo hi" }, output: "done" }, taggedTheme, 60).map(stripAnsi);
 	assert.equal(quiet[1].trim(), '[toolTitle]bash [muted]command="echo hi"', "a quiet tool renders the same generic head in the rows view");
 });
@@ -73,17 +72,16 @@ test("the generic tool block paints every row with the theme's background", () =
 	assert.ok(plain.every((row) => !row.includes(ESC)), "a theme without backgrounds keeps the rows unpainted");
 });
 
-test("a running generic tool keeps its running row and an error keeps its tail in the error role", () => {
+test("a running generic tool keeps its running row and an error keeps its whole output in the error role", () => {
 	const output = Array.from({ length: 12 }, (_, index) => `err line ${index}`).join("\n");
 	const running = renderThreadItem({ kind: "tool" as const, callId: "c", name: "tools_search", args: {}, output: "", running: true, isError: false }, taggedTheme, 60).map(stripAnsi);
 	assert.deepEqual(running.map((row) => row.trim()), ["", "[toolTitle]tools_search", "[muted]running…", ""], "a running call with no output keeps one muted running row");
 	const errored = renderThreadItem({ kind: "tool" as const, callId: "c", name: "tools_search", args: {}, output, running: false, isError: true }, taggedTheme, 60).map(stripAnsi);
-	assert.equal(errored.some((row) => row.includes("[error]err line 11")), true, "the errored output tail stays visible");
-	assert.equal(errored.some((row) => row.includes("err line 0")), false, "the head of the output folds away");
-	const more = errored.findIndex((row) => row.includes("more lines"));
-	const tail = errored.findIndex((row) => row.includes("[error]err line 2"));
-	assert.ok(more >= 0 && tail > more, "the muted expand row precedes the retained error tail");
-	assert.equal(errored[more].trim(), "[muted]... (2 more lines, ctrl+o to expand)");
+	const shown = errored.filter((row) => row.includes("[error]err line"));
+	assert.equal(shown.length, 12, "every errored output line stays visible: the overlay has no expand key");
+	assert.equal(shown[0].trim(), "[error]err line 0", "the head of the output stays reachable");
+	assert.equal(shown[11].trim(), "[error]err line 11", "the errored output tail stays visible");
+	assert.doesNotMatch(errored.join("\n"), /more lines|ctrl\+o/, "no fold row or expand hint surrounds the error output");
 });
 
 test("the generic tool block paints its background by call state like the main context", () => {
@@ -131,4 +129,55 @@ test("renderThreadItem renders actual sanitized retention markers in the generic
 	assert.equal(lines.some((line) => line.trim().startsWith("[error]…")), true, "the retained marker renders in the error role");
 	assert.equal(lines.some((line) => line.includes("[error]last retained line")), true, "the retained tail renders in the error role");
 	assert.equal(lines.every((line) => !line.includes("\u001b")), true, "terminal escapes never reach the frame");
+});
+
+test("the generic head sanitizes argument keys the way the protocol sanitizes tool names", () => {
+	// The protocol keeps the argument object exactly as the child sent it, so
+	// the view is what stands between an argument key and the terminal.
+	const ESC = String.fromCharCode(27);
+	const BEL = String.fromCharCode(7);
+	const key = `${ESC}]52;c;payload${BEL}query`;
+	const call = { kind: "tool" as const, callId: "c", name: "tools_search", args: { [key]: "review", limit: 5 }, output: "", running: true, isError: false };
+	const rows = renderThreadItem(call, plainTheme, 160);
+	assert.equal(rows.some((row) => row.includes(ESC) || row.includes(BEL)), false, "no escape or control byte from an argument key reaches the frame");
+	assert.equal(rows[1].trim(), 'tools_search query="review" limit=5', "the key renders with its escape sequence stripped and ordinary keys unchanged");
+});
+
+test("a settled generic tool keeps every output line reachable and names no expand key", () => {
+	// The thread scrolls, but no key expands a tool row, so a preview limit
+	// would hide the rest of a long result for good.
+	const output = Array.from({ length: 25 }, (_, index) => `out line ${index}`).join("\n");
+	const call = { kind: "tool" as const, callId: "c", name: "tools_search", args: {}, output, running: false, isError: false };
+	const settled = renderThreadItem(call, taggedTheme, 60).map(stripAnsi);
+	assert.equal(settled.length, 28, "two padding rows, the head, and all twenty-five output rows");
+	for (let index = 0; index < 25; index += 1) assert.equal(settled[2 + index].trim(), `[toolOutput]out line ${index}`, `out line ${index} stays reachable`);
+	assert.doesNotMatch(settled.join("\n"), /more lines|ctrl\+o/, "no fold row and no expand hint while the overlay has no expand key");
+});
+
+test("the generic tool block stays inside the width down to one column", () => {
+	const call = { kind: "tool" as const, callId: "c", name: "x", args: {}, output: "y", running: false, isError: false };
+	for (const width of [1, 2, 3]) {
+		const lines = renderThreadItem(call, plainTheme, width);
+		assert.equal(lines.length, 4, `width ${width}: two padding rows, the head, and the one output row`);
+		for (const line of lines) assert.ok(visibleWidth(line) <= width, `"${line}" exceeds width ${width}`);
+	}
+	assert.deepEqual(renderThreadItem(call, plainTheme, 2), ["  ", " x", " y", "  "], "two columns keep the Box padding column");
+	assert.deepEqual(renderThreadItem(call, plainTheme, 3), ["   ", " x ", " y ", "   "], "three columns keep the padding column and the right rail");
+});
+
+test("markdown blocks forward the strikethrough and underline painters the main context uses", () => {
+	// pi forwards theme.strikethrough and theme.underline to its markdown;
+	// pi-tui strikes ~~text~~ and underlines links and level-one headings.
+	const styled = {
+		...plainTheme,
+		strikethrough: (text: string) => `<s>${text}</s>`,
+		underline: (text: string) => `<u>${text}</u>`,
+	};
+	const text = renderThreadItem({ kind: "text", text: "~~obsolete~~ [docs](https://example.com)\n\n# Title\n\n## Deeper" }, styled, 60);
+	assert.equal(text.some((row) => row.includes("<s>obsolete</s>")), true, "strikethrough reaches the painter the theme supplies");
+	assert.equal(text.some((row) => row.includes("<u>docs</u>")), true, "the text of a link reaches the underline painter");
+	assert.equal(text.some((row) => row.includes("<u>Title</u>")), true, "a level-one heading reaches the underline painter");
+	assert.equal(text.some((row) => row.includes("<u>Deeper</u>")), false, "deeper headings stay ununderlined, as in the main context");
+	const bare = renderThreadItem({ kind: "text", text: "~~obsolete~~ [docs](https://example.com)" }, plainTheme, 60);
+	assert.equal(bare.some((row) => row.includes("<s>") || row.includes("<u>")), false, "a theme without the styles keeps the text plain");
 });

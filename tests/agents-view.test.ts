@@ -195,7 +195,7 @@ test("fullscreen retains every semantic block and hides Stop for unowned active 
 		for (const line of frame.slice(1, 6)) seen.add(line);
 		view.handleMouse(mouse(4, 2, 60, 8, "wheel", 1));
 	}
-	assert.match([...seen].join("\n"), /reasoning retained[\s\S]*answer retained[\s\S]*bash[\s\S]*output 9[\s\S]*output 39[\s\S]*final retained note/);
+	assert.match([...seen].join("\n"), /reasoning retained[\s\S]*answer retained[\s\S]*\$ bash[\s\S]*output 39[\s\S]*final retained note/);
 	view.handleInput("s");
 	assert.deepEqual(events, []);
 	assert.deepEqual(store.thread("a"), thread, "presentation does not mutate retention");
@@ -232,14 +232,19 @@ test("renderThreadItem renders labeled text, thinking, tool-output, and note blo
 	assert.deepEqual(renderThreadItem({ kind: "text", text: "one two three four" }, plainTheme, 9), [" one two ", " three   ", " four    "]);
 	assert.deepEqual(renderThreadItem({ kind: "thinking", text: "deep\nthoughts" }, plainTheme, 20), [" deep               ", " thoughts           "]);
 	const output = Array.from({ length: 10 }, (_, index) => `line ${index}`).join("\n");
-	const tool = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: { command: "ls  -la" }, output, running: true, isError: false }, plainTheme, 30);
-	assert.equal(tool.length, 13, "padding rows, the generic head, and every retained output line");
-	assert.equal(tool[1], " bash command=\"ls  -la\"       ");
-	assert.equal(tool[2], " line 0                       ");
-	assert.equal(tool[11], " line 9                       ");
+	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command: "ls  -la" }, output, running: true, isError: false };
+	const tool = renderThreadItem(call, plainTheme, 40).map(stripAnsi);
+	assert.match(tool[0], /╭─ \$ bash \$ ls  -la/, "the tool card headlines with its glyph, verb, and command, verbatim like the main transcript");
+	assert.match(tool[0], /ctrl\+o to expand/, "a collapsed card offers the expand hint on its head rule");
+	assert.equal(tool.length, 5, "head, three preview rows, and the closing rule");
+	assert.match(tool[1], /line 7/);
+	assert.match(tool[3], /line 9/);
+	assert.doesNotMatch(tool.join("\n"), /line 0/, "earlier output rows stay folded behind the preview");
+	assert.equal(tool.at(-1)?.startsWith("╰"), true, "the tool closes with a bottom rule");
 	// A long output line wraps instead of being clipped, so nothing is hidden.
-	const wide = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: {}, output: "alpha beta gamma delta", running: false, isError: false }, plainTheme, 12);
-	assert.deepEqual(wide.slice(2), [" alpha beta ", " gamma      ", " delta      ", "            "]);
+	const wide = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: {}, output: "alpha beta gamma delta", running: false, isError: false }, plainTheme, 12).map(stripAnsi);
+	assert.ok(wide.some((row) => row.includes("delta")), "a long output line wraps, so its tail stays on screen");
+	assert.doesNotMatch(wide.join("\n"), /alpha/, "the collapsed card folds the wrapped line's head behind its preview");
 	assert.deepEqual(renderThreadItem({ kind: "note", text: "error: boom" }, plainTheme, 30), [" error: boom                  "]);
 	assert.equal(taskHeader(task("a"), 61_000), "explore · running · gpt-5.6-terra · 34k · $0.270 · 1m00s");
 });

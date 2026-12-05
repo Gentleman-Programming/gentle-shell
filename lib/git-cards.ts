@@ -1,6 +1,6 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { PANEL_ROW_INDENT, renderPanelHeader, renderPanelRow } from "./shell-panel.ts";
-import { ChangesTracker, type ChangesModel, type FileRevision, type GitRunner, type LineCounter } from "./shell-changes.ts";
+import { ChangesTracker, type ChangesModel, type FileRevision, type GitLineCounter, type GitRunner } from "./shell-changes.ts";
 import { renderSidebarGitGraph, SidebarGitFrameCache, SidebarGitHistory, type GraphTheme, type SidebarGitGraph } from "./sidebar-git-graph.ts";
 import { sanitizeTerminalText } from "./terminal-theme.ts";
 
@@ -16,7 +16,7 @@ export type GitCardsSettings = { history: boolean; diff: boolean };
 export type GitCardsDeps = {
 	/** The bounded Git runner for one root; the caller owns the buffer bound. */
 	git(root: string): GitRunner;
-	untrackedLines(root: string): LineCounter;
+	untrackedLines(root: string): GitLineCounter;
 	fileRevision(root: string): FileRevision | undefined;
 	/** Ask the host to repaint after the painted cards actually changed. */
 	publish(): void;
@@ -27,6 +27,7 @@ const CHANGES_FRAME_ROLES = ["accent", "muted", "text", "success", "error", "war
 
 type ChangesFrame = {
 	digest: string | undefined;
+	counts: ChangesModel["gitCounts"];
 	statusRead: boolean;
 	placeholderSettled: boolean;
 	width: number;
@@ -102,7 +103,7 @@ export class SidebarGitCards {
 	/** Everything the painted cards depend on; the host folds it into its rail digest. */
 	digest(): string {
 		const card = this.paintedCard();
-		return JSON.stringify([this.painted, card?.revision, card?.model?.digest, card?.statusRead, card && (card.painted || card.diffLoaded), this.settings.history, this.settings.diff]);
+		return JSON.stringify([this.painted, card?.revision, card?.model?.digest, card?.model?.gitCounts, card?.statusRead, card && (card.painted || card.diffLoaded), this.settings.history, this.settings.diff]);
 	}
 
 	configure(settings: GitCardsSettings): void {
@@ -182,7 +183,9 @@ export class SidebarGitCards {
 		if (shared) tracker.adopt(shared);
 		const model = shared ?? await tracker.refresh();
 		if (!current()) return;
-		if (model.digest !== card.model?.digest || tracker.statusRead !== card.statusRead) {
+		const next = model.gitCounts, previous = card.model?.gitCounts;
+		if (model.digest !== card.model?.digest || tracker.statusRead !== card.statusRead
+			|| next?.added !== previous?.added || next?.deleted !== previous?.deleted || next?.missing !== previous?.missing) {
 			card.model = model;
 			card.statusRead = tracker.statusRead;
 		}
@@ -212,19 +215,20 @@ export class SidebarGitCards {
 		const files = card?.model?.files ?? [];
 		const statusRead = card?.statusRead ?? false;
 		const digest = card?.model?.digest;
+		const counts = card?.model?.gitCounts;
 		const placeholderSettled = !!card && (card.painted || card.diffLoaded);
 		// Models without a digest must remain live. A theme can change its palette without changing identity.
 		const signature = card && (!card.model || digest !== undefined)
 			? JSON.stringify([...CHANGES_FRAME_ROLES.map(role => theme.fg(role, "·")), theme.bold?.("·") ?? "·"])
 			: undefined;
 		const frame = card?.changesFrame;
-		if (signature !== undefined && frame && frame.digest === digest && frame.statusRead === statusRead
+		if (signature !== undefined && frame && frame.digest === digest && frame.counts === counts && frame.statusRead === statusRead
 			&& frame.placeholderSettled === placeholderSettled && frame.width === width && frame.viewport === viewport
 			&& frame.offset === offset && frame.collapsed === collapsed && frame.hovered === hovered
 			&& frame.theme === theme && frame.signature === signature) return frame.rows;
 		const finish = (rows: string[]): string[] => {
 			if (card) card.changesFrame = signature === undefined ? undefined
-				: { digest, statusRead, placeholderSettled, width, viewport, offset, collapsed, hovered, theme, signature, rows };
+				: { digest, counts, statusRead, placeholderSettled, width, viewport, offset, collapsed, hovered, theme, signature, rows };
 			return rows;
 		};
 		const rows = [renderPanelHeader(theme, width, { title: "Changes", count: `${files.length}`, open: !collapsed, hovered })];
@@ -235,10 +239,10 @@ export class SidebarGitCards {
 		// the default ✿ glyph with a clipped count.
 		const fit = (row: string) => renderPanelRow(width, row);
 		if (collapsed || viewport <= 1) return finish(rows);
-		// The shared tracker does not distinguish failed numstat or binary counts
-		// from zero, so its sums are necessarily provisional.
-		rows.push(fit(card?.model && statusRead
-			? truncateToWidth(`${theme.fg("success", `+${card.model.added}`)} ${theme.fg("error", `-${card.model.deleted}`)} ${theme.fg("muted", "· partial counts")}`, width, "…")
+		const missing = counts?.missing ?? files.length;
+		const added = counts?.added ?? 0, deleted = counts?.deleted ?? 0;
+		rows.push(fit(card?.model && statusRead && (missing === 0 || missing < files.length)
+			? truncateToWidth(`${theme.fg("success", `+${added}`)} ${theme.fg("error", `-${deleted}`)}${missing ? ` ${theme.fg("muted", "· partial counts")}` : ""}`, width, "…")
 			: theme.fg("muted", placeholderSettled ? "Counts unavailable" : "Loading changes…")));
 		if (viewport > 2 && !files.length && statusRead) { rows.push(fit(theme.fg("muted", "No changes."))); return finish(rows); }
 		for (const file of files.slice(offset, offset + Math.max(0, viewport - 2))) {
@@ -338,6 +342,7 @@ export class SidebarGitCards {
 			async args => epoch === card.diffEpoch && this.live(card) ? this.deps.git(card.root)(args) : { code: 128, stdout: "" },
 			this.deps.untrackedLines(card.root),
 			this.deps.fileRevision(card.root),
+			true,
 		);
 		card.tracker = tracker;
 		card.start = tracker.start().then(() => {

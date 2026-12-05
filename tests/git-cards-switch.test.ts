@@ -191,6 +191,50 @@ test("an answered initial failure is visible and history refresh can recover", a
 	assert.match(f.render().join("\n"), /Counts unavailable/);
 });
 
+test("Changes warns only for counts Git could not establish", async () => {
+	let porcelain = " M text.ts\0";
+	let numstat: Awaited<ReturnType<GitRunner>> = { code: 0, stdout: "0\t0\ttext.ts\n" };
+	let renders = 0;
+	const cards = new SidebarGitCards({
+		git: () => async args => args[0] === "diff" ? numstat : { code: 0, stdout: porcelain },
+		untrackedLines: () => async () => 25,
+		fileRevision: () => undefined,
+		publish: () => { renders++; },
+	}, { history: false, diff: true });
+	const rows = () => cards.changesRows(theme, 45, 8);
+	const summary = () => rows()[1].trim();
+	try {
+		cards.enter(MAIN);
+		await cards.refreshDiff();
+		assert.equal(summary(), "+0 -0", "a numeric zero is a complete count");
+		const complete = rows(), before = renders;
+		numstat = { code: 0, stdout: "-\t-\ttext.ts\n" };
+		await cards.refreshDiff();
+		assert.equal(summary(), "Counts unavailable");
+		assert.match(rows()[2], /text\.ts .*\[diff\]/);
+		assert.notStrictEqual(rows(), complete, "count evidence invalidates a same-totals frame");
+		assert.equal(renders, before + 1);
+		porcelain += "?? notes.txt\0";
+		await cards.refreshDiff();
+		assert.equal(summary(), "+25 -0 · partial counts");
+		for (numstat of [
+			{ code: 1, stdout: "99\t9\ttext.ts\n" },
+			{ code: 0, truncated: true, stdout: "99\t9\ttext.ts\n" },
+			{ code: 0, stdout: "99\t9\tother.ts\n" },
+		]) {
+			await cards.refreshDiff();
+			assert.equal(summary(), "+25 -0 · partial counts", "only complete matched numstat contributes to the summary");
+		}
+		porcelain = "?? notes.txt\0";
+		await cards.refreshDiff();
+		assert.equal(summary(), "+25 -0");
+		porcelain = "";
+		await cards.refreshDiff();
+		assert.equal(summary(), "+0 -0");
+		assert.match(rows()[2], /No changes\./);
+	} finally { cards.dispose(); }
+});
+
 test("an unchanged diff refresh retries an undelivered initial capture without losing its counts", async () => {
 	const f = fixture({ history: false, diff: true });
 	f.hold(WT);
@@ -202,7 +246,7 @@ test("an unchanged diff refresh retries an undelivered initial capture without l
 	await f.settle();
 	assert.strictEqual(f.delivered(), loading, "the host did not receive the settled frame");
 	assert.equal(f.cards.statusRead, true, "a repaint failure is not a status read failure");
-	assert.match(f.render().join("\n"), /partial counts/);
+	assert.equal(f.cards.changesRows(theme, 80, 4)[1].trim(), "+3 -1");
 
 	await assert.doesNotReject(f.cards.refreshDiff());
 	assert.equal(f.delivered(), f.cards.digest());
@@ -467,14 +511,14 @@ test("Changes rows never show a zero count; the header keeps the full totals", a
 	const text = [...cards.historyRows(theme, 80, 2), ...cards.changesRows(theme, 80, 8)].join("\n");
 	assert.doesNotMatch(text, /[-+]0\b/, "no zero part in any file row");
 	for (const row of text.split("\n")) {
-		if (!row.includes("[diff]") || row.includes("partial counts") || row.includes("▾")) continue;
+		if (!row.includes("[diff]") || row.includes("▾")) continue;
 		assert.ok(row.endsWith("[diff]"), `the diff tag sits flush on the right margin of every row: ${JSON.stringify(row)}`);
 	}
 	assert.match(text, /\+34 \[diff\]/, "added only shows its +");
 	assert.match(text, /-5 \[diff\]/, "deleted only shows its -");
 	assert.match(text, /\+2 -1 \[diff\]/, "mixed keeps both");
 	assert.match(text, /new\.ts\s+\[diff\]/, "the untracked row shows no numbers");
-	assert.match(text, /\+36 -6 · partial counts/, "the header keeps the full totals");
+	assert.equal(cards.changesRows(theme, 40, 9)[1].trim(), "+36 -6", "the header keeps the full totals");
 });
 
 for (const role of ["accent", "muted", "text", "success", "error", "warning", "bold"]) test(`changes cache follows mutable ${role} styles behind the same functions`, async () => {
@@ -621,10 +665,11 @@ test("digest-less changes models stay uncached and preserve sanitized exact-widt
 	model.files[0].path = "dir/unsafe\x1b[31m\n\tname.ts";
 	model.files[0].added = 7;
 	model.added = 7;
+	model.gitCounts!.added = 7;
 	const rows = f.cards.changesRows(theme, 40, 4);
 	assert.notStrictEqual(rows, cached);
 	assert.notStrictEqual(f.cards.changesRows(theme, 40, 4), rows, "no digest means no frame reuse");
-	assert.match(rows[1], /\+7 -1 · partial counts/);
+	assert.equal(rows[1].trim(), "+7 -1");
 	assert.match(rows[2], /unsafe  name\.ts/);
 	assert.doesNotMatch(rows[2], /\x1b|\n|\t/);
 	assert.ok(rows[2].endsWith("+7 -1 [diff]"));

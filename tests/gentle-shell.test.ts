@@ -1489,11 +1489,11 @@ test("Git selector switches history and changes without hidden or frame Git call
  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
   activeProfile: () => undefined, rootExists: () => true,
   changesLineCache: () => ({
-   beginScan: () => async inventories => {
+   beginScan: () => async (inventories, known) => {
     for (const { files } of inventories) for (const file of files) {
      if (file.status !== "untracked") continue;
      if (deferCount) file.countsUnavailable = "deferred";
-     else { file.added = 3; file.diffRevision = "12:123"; }
+     else { file.added = 3; file.diffRevision = "12:123"; known?.add(file); }
     }
    },
    retainRoots: () => {},
@@ -1538,7 +1538,7 @@ test("Git selector switches history and changes without hidden or frame Git call
    await new Promise(resolve => setTimeout(resolve, 5)); frame();
   }
   assert.match(rows().join("\n"), /WORKTREE/); assert.match(rows().join("\n"), /worktree\.ts/, diagnostics()); assert.match(rows().join("\n"), /\/repo history/, diagnostics());
-  assert.match(rows().join("\n"), /\+1 -0 · partial counts/, "worktree totals are labeled partial");
+  assert.match(rows().join("\n"), /\+1 -0 *(?:│|\n|$)/, "worktree totals need no warning when complete");
   tracked = "shared.ts";
   const turnArgs = [
    ["worktree", "list", "--porcelain", "-z"],
@@ -1560,7 +1560,7 @@ test("Git selector switches history and changes without hidden or frame Git call
   };
   await sharedTurn();
   assert.match(rows().join("\n"), /shared\.ts/);
-  assert.match(rows().join("\n"), /\+1 -0 · partial counts/);
+  assert.match(rows().join("\n"), /\+1 -0 *(?:│|\n|$)/);
   assert.match(rows().join("\n"), /\/repo history/);
   assert.doesNotMatch(rows().join("\n"), /worktree\.ts|\/repo\/shared\.ts/);
   const sharedRenders = renders;
@@ -1580,6 +1580,7 @@ test("Git selector switches history and changes without hidden or frame Git call
   // Pi creates a new context wrapper for each event in the same session.
   await sharedTurn({ ...ctx });
   assert.match(rows().join("\n"), /created\.ts.*\+3 \[diff\]/, "turn end adopts completed untracked counts with a fresh context");
+  assert.match(rows().join("\n"), /\+4 -0 *(?:│|\n|$)/, "completed counts stay unqualified on the shared path");
   const beforeUnchanged = renders;
   await sharedTurn();
   assert.equal(renders, beforeUnchanged, "unchanged untracked turn does not request a render");
@@ -1604,7 +1605,7 @@ test("Git selector switches history and changes without hidden or frame Git call
   const mainSelectedRow = rows()[selector];
   assert.equal(mainSelectedRow.indexOf("MAIN"), selectorRow.indexOf("MAIN"), "MAIN remains stationary on selection");
   assert.equal(mainSelectedRow.indexOf("WORKTREE"), selectorRow.indexOf("WORKTREE"), "WORKTREE remains stationary on selection");
-  assert.match(rows().join("\n"), /\+7 -3 · partial counts/, "selected main root supplies totals");
+  assert.match(rows().join("\n"), /\+7 -3 *(?:│|\n|$)/, "selected main root supplies complete totals");
   const beforeLate = renders; releaseLate!(); await changesSettled();
   assert.equal(renders, beforeLate, "stale root result does not render");
   frame(); assert.doesNotMatch(rows().join("\n"), /created\.ts|worktree\.ts|late\.ts/);
@@ -1946,12 +1947,12 @@ test("Changes reports unavailable counts and keeps small viewport fold and file 
   assert.doesNotMatch(rows().join("\n"), /Counts unavailable/);
   release();
   for (let i = 0; i < 100 && !rows().join("\n").includes("binary.dat"); i++) { await new Promise(resolve => setTimeout(resolve, 5)); frame(); }
-  assert.match(rows().join("\n"), /\+0 -0 · partial counts/);
+  assert.match(rows().join("\n"), /Counts unavailable/);
   assert.match(rows().join("\n"), /binary\.dat.*\[diff\]/);
-  assert.equal(click(rows().findIndex((line: string) => line.includes("partial counts")))?.handled, true);
+  assert.equal(click(rows().findIndex((line: string) => line.includes("▾ CHANGES")) + 1)?.handled, true);
   assert.equal(ui.overlayView, undefined);
   assert.equal(click(rows().findIndex((line: string) => line.includes("▾ CHANGES")))?.handled, true); frame();
-  assert.doesNotMatch(rows().join("\n"), /binary\.dat|partial counts/);
+  assert.doesNotMatch(rows().join("\n"), /binary\.dat|Counts unavailable/);
   assert.equal(click(rows().findIndex((line: string) => line.includes("▸ CHANGES")))?.handled, true); frame();
   assert.equal(click(rows().findIndex((line: string) => line.includes("binary.dat")))?.handled, true);
   assert.ok(ui.overlayView); ui.closeOverlay?.();
@@ -2014,8 +2015,8 @@ test("Git and Diff share the viewport, route border wheels independently, and fo
   const heading = () => rows().findIndex((line: string) => /▾ CHANGES/.test(line));
   const mouse = (type: string, x: number, y: number, wheelDelta = 0) => ({ type, button: type === "click" ? "left" : "none", x, y, screenX: 110 + x, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false, wheelDelta });
   assert.match(rows().join("\n"), /▾ CHANGES/);
-  assert.match(rows().join("\n"), /\+60 -30 · partial counts/);
-  const summaryRow = rows().findIndex((line: string) => line.includes("partial counts"));
+  assert.match(rows().join("\n"), /\+60 -30 *(?:│|\n|$)/);
+  const summaryRow = heading() + 1;
   assert.equal(scroll.handleMouse(mouse("click", 8, summaryRow))?.handled, true);
   assert.equal(ui.overlayView, undefined, "summary does not open a file");
   assert.match(rows().join("\n"), /A dir\/f00\.ts +\+2 -1 \[diff\]/);

@@ -1,7 +1,7 @@
 import { sharedCooldown, syncUsageCooldown } from "../lib/model-fallback-policy.ts";
 import { CustomEditor, keyHint, type ExtensionAPI, type ExtensionContext, type KeybindingsManager } from "@earendil-works/pi-coding-agent";
 import { isHomeOrBroadUserDirectory } from "../lib/bounded-writer-admission.ts";
-import { discoverNestedRepositoryRoots, isInsideGitRepository } from "../lib/nested-repository-roots.ts";
+import { NESTED_DISCOVERY_TTL_MS, discoverNestedRepositoryRoots, isInsideGitRepository } from "../lib/nested-repository-roots.ts";
 import { Editor, Image, Key, decodeKittyPrintable, getCapabilities, isKeyRelease, matchesKey, parseKey, truncateToWidth, visibleWidth, type Component, type EditorTheme, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { readClipboardImage, type ClipboardImage } from "../lib/clipboard-image.ts";
 import { readPastedImagePaths } from "../lib/pasted-image-paths.ts";
@@ -2585,6 +2585,12 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	// scan waits until after startup and the first quiet paint.
 	const changesTracker = (ctx: ExtensionContext, git: ShellDeps["gitRunner"]) => {
 		const sessionId = ctx.sessionManager.getSessionId();
+		let nested: { at: number; roots: string[] } | undefined;
+		const nestedRoots = () => {
+			const now = deps.now();
+			if (!nested || now - nested.at >= NESTED_DISCOVERY_TTL_MS) nested = { at: now, roots: discoverNestedRepositoryRoots(ctx.cwd) };
+			return nested.roots;
+		};
 		const roots = () => {
 			try {
 				const surviving = (candidates: string[]) => candidates.filter((root) => deps.rootExists(root) && !isHomeOrBroadUserDirectory(root));
@@ -2593,7 +2599,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				// the repositories one level below it. They are display roots only:
 				// never registered as session worktrees.
 				if (isHomeOrBroadUserDirectory(ctx.cwd) || isInsideGitRepository(ctx.cwd)) return registered;
-				return [...new Set([...registered, ...surviving(discoverNestedRepositoryRoots(ctx.cwd))])];
+				return [...new Set([...registered, ...surviving(nestedRoots())])];
 			}
 			catch { return []; }
 		};

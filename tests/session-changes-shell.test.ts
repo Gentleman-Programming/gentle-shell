@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import shell, { shellGitRunner } from "../extensions/gentle-shell.ts";
+import { NESTED_DISCOVERY_TTL_MS } from "../lib/nested-repository-roots.ts";
 import { SESSION_CHANGE_ENTRY } from "../lib/session-changes.ts";
 import { SESSION_WORKTREE_ENTRY, resolveSessionWorktreeWithGit } from "../lib/session-worktree-registry.ts";
 
@@ -13,7 +14,7 @@ import { SESSION_WORKTREE_ENTRY, resolveSessionWorktreeWithGit } from "../lib/se
 // used. Captured write/edit evidence only names roots; Git names the files.
 
 type Runner = (root: string) => (args: string[]) => Promise<{ stdout: string; code: number }>;
-function fixture(entries: any[] = [], options: { root?: string; sessionId?: string; gitRunner?: Runner; pollMs?: number; resolveWorktree?: (path: string, cwd: string) => { root: string; commonDir: string } | undefined } = {}) {
+function fixture(entries: any[] = [], options: { root?: string; sessionId?: string; gitRunner?: Runner; pollMs?: number; now?: () => number; resolveWorktree?: (path: string, cwd: string) => { root: string; commonDir: string } | undefined } = {}) {
 	const handlers = new Map<string, Function[]>(), listeners = new Map<string, Function[]>();
 	const commands = new Map<string, any>(), widgets = new Map<string, any>();
 	let gitCalls = 0;
@@ -28,7 +29,7 @@ function fixture(entries: any[] = [], options: { root?: string; sessionId?: stri
 	const ctx: any = { hasUI:true, cwd:root, sessionManager:{getSessionId:()=>sessionId,getEntries:()=>entries},
 		ui: { setFooter() {}, getEditorComponent:()=>({}), setWorkingVisible() {}, setWidget:(key,value)=>value===undefined?widgets.delete(key):widgets.set(key,value), notify:(text,level)=>{ notices.push(text); levels.push(level); },
 			custom:(factory:any)=>new Promise(resolve=>{ overlay.close=()=>resolve(null); overlay.view=factory({terminal:{rows:40,columns:200},requestRender(){}},{fg:(_c:string,t:string)=>t,bold:(t:string)=>t},{},resolve); }) } };
-	shell(pi,{GENTLE_PI_SHELL_CHANGES_POLL_MS:String(options.pollMs ?? 60_000)}, {resolveWorktree:options.resolveWorktree??(()=>({root,commonDir:root+"/.git"})),devBinary:()=>undefined,
+	shell(pi,{GENTLE_PI_SHELL_CHANGES_POLL_MS:String(options.pollMs ?? 60_000)}, {...(options.now ? { now: options.now } : {}),resolveWorktree:options.resolveWorktree??(()=>({root,commonDir:root+"/.git"})),devBinary:()=>undefined,
 		gitRunner:(cwd)=>async(args)=>{gitCalls++; return options.gitRunner ? options.gitRunner(cwd)(args) : await new Promise<any>(()=>{});} });
 	const fire=async(key,event={})=>{for(const fn of handlers.get(key)??[]) await fn(event,ctx);};
 	// Opens the panel and closes it again: its groups (root, branch, files)
@@ -280,6 +281,25 @@ test("a non-Git umbrella folder lists its nested repositories grouped per repo",
 	const panel = await f.panel();
 	assert.deepEqual(panel!.trees.map(tree => [tree.root, tree.files]), [[join(umbrella, "backend"), ["app.ts"]], [join(umbrella, "frontend"), ["app.ts"]]]);
 	assert.equal(f.entries.some(entry => entry.customType === SESSION_WORKTREE_ENTRY), false, "discovered repositories are display roots, never registered");
+	await f.fire("session_shutdown");
+});
+
+test("nested discovery is cached for its TTL, so a repository added later appears after it expires", async (t) => {
+	const umbrella = realpathSync(mkdtempSync(join(tmpdir(), "gentle-changes-umbrella-")));
+	t.after(() => rmSync(umbrella, { recursive: true, force: true }));
+	gitRepoAt(join(umbrella, "backend"));
+	let clock = 1_000_000;
+	const f = fixture([], { root: umbrella, gitRunner: real, resolveWorktree: resolveSessionWorktreeWithGit, now: () => clock });
+	await f.fire("session_start");
+	await f.fire("agent_end"); await settle();
+	assert.deepEqual((await f.panel())!.trees.map(tree => tree.root), [join(umbrella, "backend")]);
+	gitRepoAt(join(umbrella, "frontend"));
+	clock += NESTED_DISCOVERY_TTL_MS - 1;
+	await f.fire("agent_end"); await settle();
+	assert.deepEqual((await f.panel())!.trees.map(tree => tree.root), [join(umbrella, "backend")], "within the TTL the earlier discovery stands");
+	clock += 1;
+	await f.fire("agent_end"); await settle();
+	assert.deepEqual((await f.panel())!.trees.map(tree => tree.root), [join(umbrella, "backend"), join(umbrella, "frontend")]);
 	await f.fire("session_shutdown");
 });
 

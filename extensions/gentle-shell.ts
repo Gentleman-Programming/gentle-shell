@@ -2119,7 +2119,7 @@ async function fetchFromSource(source: UsageSource, apiKey: string | undefined, 
 	}
 }
 
-// Fire-and-forget Changes refreshes are tracked so tests can wait for them
+// Track fire-and-forget Git refreshes so tests can wait for them
 // instead of guessing a delay.
 const backgroundChangeRefreshes = new Set<Promise<void>>();
 function trackChangeRefresh(refresh: Promise<void>): void {
@@ -2127,7 +2127,7 @@ function trackChangeRefresh(refresh: Promise<void>): void {
 	backgroundChangeRefreshes.add(tracked);
 }
 
-/** Resolves once every background Changes refresh has finished, or after `timeoutMs` for one that never settles. */
+/** Resolves once all tracked Changes, History, and Diff refreshes finish, or after `timeoutMs`. */
 export async function backgroundChangeRefreshesSettled(timeoutMs = 2000): Promise<void> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); });
@@ -2709,14 +2709,16 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		idle?.scanFinished(tracker.untrackedCountsPendingFiles, model, tracker.failedRoots.length, fromIdle ? turn : undefined);
 		return model;
 	};
-	const refreshChanges = async (ctx: ExtensionContext, fromIdle = false) => {
+	const refreshChanges = async (ctx: ExtensionContext, tracker: WorktreeChangesTracker, fromIdle: boolean) => {
+		const model = await refreshChangesTracker(tracker, fromIdle);
+		if (changes === tracker) applyChanges(ctx, model);
+	};
+	const queueChangesRefresh = (ctx: ExtensionContext, fromIdle = false) => {
 		const tracker = changes;
 		if (!tracker || !ctx.hasUI || registry?.sessionId !== ctx.sessionManager.getSessionId()) return;
-		const [model] = await Promise.all([
-			refreshChangesTracker(tracker, fromIdle),
-			fromIdle ? undefined : refreshSidebarHistory?.(),
-		]);
-		if (changes === tracker) applyChanges(ctx, model);
+		trackChangeRefresh(refreshChanges(ctx, tracker, fromIdle));
+		// MAIN publishes from its own scan; Git History may finish later.
+		if (!fromIdle && refreshSidebarHistory) trackChangeRefresh(refreshSidebarHistory());
 	};
 	// Desktop's changes slice reaches this tracker only through a versioned,
 	// adapter-shaped seam (the changes analogue of the usage seam above). Both
@@ -2797,7 +2799,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			if (!registry || registry.sessionId !== ctx.sessionManager.getSessionId()) throw new Error("No active session worktree registry.");
 			const root = registry.register((params as { path: string }).path, "explicit");
-			trackChangeRefresh(refreshChanges(ctx));
+			queueChangesRefresh(ctx);
 			return { content: [{ type: "text", text: `Registered session worktree: ${root}` }], details: { root, sessionId: registry.sessionId } };
 		},
 	});
@@ -2870,7 +2872,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		const tracker = changes;
 		const idle = changesIdle = createIdleChanges({
 			isIdle: () => ctx.isIdle(),
-			refresh: () => trackChangeRefresh(refreshChanges(ctx, true)),
+			refresh: () => queueChangesRefresh(ctx, true),
 			// Observe only: returning undefined neither consumes nor rewrites the input.
 			observeInput: (listener) => ctx.ui.onTerminalInput?.(() => { listener(); return undefined; }),
 			schedule: deps.scheduleChangesIdle,
@@ -4769,7 +4771,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		const activeSession = registry?.sessionId === ctx.sessionManager.getSessionId();
 		if (activeSession) changesIdle?.turnEnded();
 		// A slow or failing Git never holds the turn end.
-		trackChangeRefresh(refreshChanges(ctx));
+		queueChangesRefresh(ctx);
 		if (activeSession && refreshSidebarDiff) trackChangeRefresh(refreshSidebarDiff());
 		void refreshUsage(ctx, false);
 	});

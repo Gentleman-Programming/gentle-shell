@@ -1054,6 +1054,93 @@ test("turn end during initial Diff load waits and refreshes the selected root", 
  } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
 });
 
+for (const trigger of ["agent_end", "session_worktree_register"] as const) {
+ test(trigger === "agent_end" ? "turn end publishes MAIN Changes while Git History is pending" : "worktree registration still refreshes Git History", async t => {
+  const home = scopedDoubleEscCancelConfigHome(t);
+  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "on", diff: "on" }));
+  const { pi, handlers, tools } = fakePi();
+  let updated = false;
+  const historyRoots: string[] = [];
+  let releaseHistory!: () => void;
+  const historyGate = new Promise<void>(resolve => { releaseHistory = resolve; });
+  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, {
+   activeProfile: () => undefined,
+   scheduleChangesIdle: () => ({ cancel() {}, unref() {} }),
+   gitRunner: (root, limit) => async args => {
+    switch (args[0]) {
+     case "worktree": return { code: 0, stdout: "worktree /repo\0branch refs/heads/main\0\0worktree /linked\0branch refs/heads/linked\0\0" };
+     case "symbolic-ref": return { code: 0, stdout: "main\n" };
+     case "rev-parse": return { code: 0, stdout: args[1] === "--show-toplevel" ? "/repo\n" : "abc\n" };
+     case "-c": {
+      historyRoots.push(root);
+      const subject = updated ? "updated history" : "initial history";
+      if (updated) await historyGate;
+      return { code: 0, stdout: `* \x1eabc\x1f\x1f${subject}\x1e\n` };
+     }
+     case "status": return { code: 0, stdout: updated && !limit && root === "/repo" ? " M changed.ts\0" : "" };
+     case "diff": return { code: 0, stdout: updated && !limit && root === "/repo" ? "4\t0\tchanged.ts\n" : "" };
+     default: return { code: 0, stdout: "" };
+    }
+   },
+  });
+  const { ctx, ui } = fakeContext();
+  let publishChanges!: () => void;
+  const changesPublished = new Promise<void>(resolve => { publishChanges = resolve; });
+  const setWidget = ctx.ui.setWidget.bind(ctx.ui);
+  ctx.ui.setWidget = (...args: Parameters<typeof setWidget>) => {
+   setWidget(...args);
+   if (args[0] === "gentle-shell-changes" && args[1]) publishChanges();
+  };
+  await fire(handlers, "session_start", ctx);
+  const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+  const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+  const footer = (ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, footerData);
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+   const rows = () => stripAnsi(frame().lines.join("\n"));
+   const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"))!;
+   assert.ok(nav);
+   const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+   assert.ok(x >= 0);
+   assert.equal(nav.component.handleMouse?.({ type: "click", button: "left", x, y: 0, screenX: nav.rect.x + x, screenY: nav.rect.y, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false })?.handled, true);
+   frame(); // Assign the Git rail's viewport before reading its card body.
+   await new Promise(resolve => setImmediate(resolve));
+   assert.match(rows(), /initial history/);
+   assert.deepEqual(historyRoots, ["/repo"]);
+   assert.equal(ui.widgets.has("gentle-shell-changes"), false);
+
+   updated = true;
+   if (trigger === "agent_end") {
+    await Promise.race([fire(handlers, trigger, ctx).then(() => changesPublished), new Promise<never>((_, reject) => {
+     watchdog = setTimeout(() => reject(new Error("MAIN Changes did not publish while Git History was held")), 1000);
+    })]);
+    const widget = ui.widgets.get("gentle-shell-changes") as (tui: unknown, theme: ShellBarTheme) => { render(width: number): string[] };
+    assert.match(widget({}, plainTheme).render(140).join("\n"), /1 file · \+4 −0/);
+   } else {
+    assert.deepEqual(await tools.get(trigger)!.execute("register", { path: "/linked" }, undefined, undefined, ctx), {
+     content: [{ type: "text", text: "Registered session worktree: /linked" }], details: { root: "/linked", sessionId: "shell-session" },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+   }
+   assert.deepEqual(historyRoots, ["/repo", "/repo"], "the trigger refreshes the selected root exactly once");
+   assert.match(rows(), /initial history/);
+   assert.doesNotMatch(rows(), /updated history/);
+   releaseHistory();
+   await changesSettled();
+   assert.match(rows(), /updated history/, "the held History response still publishes");
+   assert.doesNotMatch(rows(), /initial history/);
+  } finally {
+   clearTimeout(watchdog);
+   releaseHistory();
+   await changesSettled();
+   footer.dispose();
+   await fire(handlers, "session_shutdown", ctx);
+  }
+ });
+}
+
 test("Git history checkbox controls reads and ignores stale results", async t => {
  const home = scopedDoubleEscCancelConfigHome(t);
  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "off", diff: "on" }));

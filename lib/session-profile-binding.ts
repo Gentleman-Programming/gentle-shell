@@ -141,10 +141,37 @@ export function readSessionProfileStartupNone(sessionId: string | undefined): bo
 	return sessionId !== undefined && startupNoneSessions().has(sessionId);
 }
 
+// gentle-shell#3639: /new replaces the extension runtime, so the profile a
+// session leaves behind is handed to the next session's start process-wide.
+const leftByNewRegistryKey = Symbol.for("gentle-pi:session-profile-left-by-new");
+
+type ProfileLeftByNew = { readonly name: string; readonly targetSessionFile?: string };
+
+function leftByNewHolder(): { [leftByNewRegistryKey]?: ProfileLeftByNew } {
+	return globalThis as { [leftByNewRegistryKey]?: ProfileLeftByNew };
+}
+
+/** Remember the session profile a session leaves behind on `/new`, or forget any earlier one. */
+export function rememberSessionProfileLeftByNew(name: string | undefined, targetSessionFile?: string): void {
+	const holder = leftByNewHolder();
+	if (name === undefined) delete holder[leftByNewRegistryKey];
+	else holder[leftByNewRegistryKey] = { name, ...(targetSessionFile === undefined ? {} : { targetSessionFile }) };
+}
+
+/** Take, once, the profile the previous session left behind for this new session. */
+export function takeSessionProfileLeftByNew(sessionFile: string | undefined): string | undefined {
+	const holder = leftByNewHolder();
+	const left = holder[leftByNewRegistryKey];
+	delete holder[leftByNewRegistryKey];
+	if (left === undefined) return undefined;
+	return left.targetSessionFile === undefined || sessionFile === undefined || left.targetSessionFile === sessionFile ? left.name : undefined;
+}
+
 /** Testing-only reset of every binding. */
 export function resetSessionProfileBindingsForTesting(): void {
 	bindingsBySession().clear();
 	startupNoneSessions().clear();
+	delete leftByNewHolder()[leftByNewRegistryKey];
 }
 
 /**

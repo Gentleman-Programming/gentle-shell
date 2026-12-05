@@ -21,12 +21,12 @@ export interface AgentsThreadTheme extends CardTheme {
 	underline?(text: string): string;
 }
 
-/** Which parts of the transcript the reader currently wants to see. `showToolOutput: true` expands every tool body to its full output; `expandedTools` maps a single tool card's callId to that card's state, outranking the global flag. `showThinkingItems` maps one thinking block's `thinking:<index>` key to its visibility, outranking `showThinking` for that block alone. */
+/** Which parts of the transcript the reader currently wants to see. `showToolOutput: true` expands every tool body to its full output; `expandedTools` maps a single tool card's callId to that card's state, outranking the global flag. `showThinkingItems` maps one thinking block's `thinkingKey` to its visibility, outranking `showThinking` for that block alone. */
 export interface ThreadRenderOptions {
 	showThinking?: boolean;
-	/** Per-thinking-block visibility overrides, keyed `thinking:<index>`. */
+	/** Per-thinking-block visibility overrides, keyed by the caller's `thinkingKey`. */
 	showThinkingItems?: ReadonlyMap<string, boolean>;
-	/** The `thinking:<index>` key of the thinking item currently being rendered. */
+	/** The caller's identity of the thinking item currently being rendered: opaque here, it only has to match the key its state is stored under. */
 	thinkingKey?: string;
 	showToolOutput?: boolean;
 	expandedTools?: ReadonlyMap<string, boolean>;

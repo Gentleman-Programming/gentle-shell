@@ -219,14 +219,16 @@ export class AgentsView {
 	// render cache key so a toggled card never keeps stale rows.
 	private readonly toolOverrides = new Map<string, boolean>();
 	private toolOverridesVersion = 0;
-	// Per-thinking-block visibility (`thinking:<index>` to that block's state)
-	// that outranks the global showThinking until ctrl+t resets it; its version
+	// Per-thinking-block visibility, keyed `thinking:<task id>:<position>`: the
+	// position counts an item from the start of its untrimmed thread, so another
+	// task's block never shares a key and front retention never moves one. It
+	// outranks the global showThinking until ctrl+t resets it; its version
 	// counter feeds the render cache key the same way.
 	private readonly thinkingOverrides = new Map<string, boolean>();
 	private thinkingOverridesVersion = 0;
 	// Transcript click hit-testing: one entry per rendered thread line — a tool
-	// card by callId or a thinking block by its `thinking:<index>` key — and
-	// the window start body row r>=1 maps to (flat line start + r - 1).
+	// card by callId or a thinking block by its override key — and the window
+	// start body row r>=1 maps to (flat line start + r - 1).
 	private threadRowCards: Array<{ callId: string } | { thinking: string } | undefined> = [];
 	private threadRowStart = 0;
 	private lastThreadLines = 0;
@@ -803,7 +805,7 @@ export class AgentsView {
 		return `Orchestrator ${group.sessionId.slice(0, 8)}`;
 	}
 
-	private threadLines(thread: TaskThread, width: number): string[] {
+	private threadLines(taskId: string, thread: TaskThread, width: number): string[] {
 		// Rows depend on the width, the card preferences (a /gentle:customize
 		// change switches them under an item that keeps its identity), and the
 		// visibility toggles with their per-card and per-block overrides, which
@@ -829,21 +831,25 @@ export class AgentsView {
 		};
 		if (thread.dropped > 0) push([this.deps.theme.fg(ROLE.META, `… ${thread.dropped} earlier items not kept`)], undefined);
 		for (const [index, item] of thread.items.entries()) {
+			// A thinking block's override key names its task and its position in the
+			// untrimmed thread (dropped + index): another task's block at the same
+			// index never shares it, and front retention, which drops items from the
+			// front, leaves every surviving item's position unchanged.
+			const thinkingKey = item.kind === THREAD_ITEM.THINKING ? `thinking:${taskId}:${thread.dropped + index}` : undefined;
 			let rendered = this.cache.get(item);
 			if (!rendered) {
-				// A thinking block resolves its own override through its
-				// `thinking:<index>` key; every other item shares the options.
-				const itemOptions = item.kind === THREAD_ITEM.THINKING ? { ...options, thinkingKey: `thinking:${index}` } : options;
+				// A thinking block resolves its own override through its key;
+				// every other item shares the options.
+				const itemOptions = thinkingKey === undefined ? options : { ...options, thinkingKey };
 				rendered = renderThreadItem(item, this.deps.theme, width, itemOptions);
 				this.cache.set(item, rendered);
 			}
 			// Every row of a tool card with output and of every thinking block
 			// is clickable, row by row; text, notes and separators stay inert.
+			// The click target carries the same key the block rendered under.
 			const card = item.kind === THREAD_ITEM.TOOL && item.output.length > 0
 				? { callId: item.callId }
-				: item.kind === THREAD_ITEM.THINKING
-					? { thinking: `thinking:${index}` }
-					: undefined;
+				: thinkingKey === undefined ? undefined : { thinking: thinkingKey };
 			push(rendered, card);
 		}
 		this.threadRowCards = cards;
@@ -859,7 +865,7 @@ export class AgentsView {
 		}
 		const theme = this.deps.theme;
 		const header = theme.fg(ROLE.META, truncateToWidth(taskHeader(task, this.deps.now()), width, "…"));
-		const lines = this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width);
+		const lines = this.threadLines(task.id, this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width);
 		this.lastThreadLines = lines.length;
 		if (lines.length === 0) return [header, theme.fg(ROLE.EMPTY, task.error ?? EMPTY_THREAD)];
 		const visible = Math.max(0, rows - 1);
@@ -906,7 +912,7 @@ export class AgentsView {
 		// in: wrapped text takes more rows there than at the pane's full width.
 		const area = this.threadArea(layout);
 		const width = area === undefined ? layout.threadWidth : this.threadTextWidth(layout, area);
-		const lines = task ? this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width) : [];
+		const lines = task ? this.threadLines(task.id, this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width) : [];
 		const maxScroll = Math.max(0, lines.length - Math.max(0, layout.bodyRows - 1));
 		// A followed viewport sits at the tail whatever offset the last frame
 		// painted: End and Follow re-arm it between frames, so a scroll from
@@ -1249,7 +1255,9 @@ export class AgentsView {
 		const area = this.threadArea(layout);
 		if (area === undefined) return undefined;
 		if (event.x < layout.threadX || event.x >= layout.threadX + this.threadTextWidth(layout, area)) return undefined;
-		// Body row 0 is the task header line; body row r>=1 shows flat line start + r - 1.
+		// Body row 0 is the task header line, which toggles nothing: only body
+		// row r>=1 shows a transcript line, flat line start + r - 1.
+		if (row <= 0) return undefined;
 		const card = this.threadRowCards[this.threadRowStart + row - 1];
 		if (card === undefined) return undefined;
 		if ("thinking" in card) {

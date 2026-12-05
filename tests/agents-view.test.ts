@@ -3,8 +3,9 @@ import test from "node:test";
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 import { renderThreadItem } from "../lib/agents-thread-view.ts";
-import { AgentsView, taskHeader } from "../lib/agents-view.ts";
+import { AgentsView, taskHeader, type AgentsViewTheme } from "../lib/agents-view.ts";
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
+import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 
 // Gentle Agents overlay: list left, selected thread right, tail-following,
@@ -16,12 +17,12 @@ function task(id: string, overrides: Partial<TaskRecord> = {}): TaskRecord {
 	return { id, agent: "explore", mode: "task", prompt: "p", label: "p", cwd: "/r", parentSessionId: "s", status: TASK_STATUS.RUNNING, createdAt: 1000, startedAt: 1000, endedAt: null, model: "gpt-5.6-terra", thinking: undefined, sessionPath: "/sessions/x.jsonl", error: null, result: null, lastStep: "grep", lastActivityAt: 1000, turns: 0, toolCalls: 0, tokens: 34_000, cost: 0.27, ...overrides };
 }
 
-function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?: (task: TaskRecord) => boolean) {
+function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?: (task: TaskRecord) => boolean, theme: AgentsViewTheme = plainTheme) {
 	const store = new TaskStore();
 	const events: string[] = [];
 	let renders = 0;
 	const view = new AgentsView({
-		theme: plainTheme,
+		theme,
 		rows,
 		store,
 		sessionId,
@@ -230,6 +231,28 @@ test("AgentsView scrolling reaches every retained row of a long quiet-tool resul
 	for (let index = 0; index < 40; index += 1) assert.equal(reached.has(index), true, `output ${index} is reachable by scrolling the thread`);
 	assert.equal(seen.some((row) => row.includes("answer retained")) && seen.some((row) => row.includes("final retained note")), true, "scrolling spans the whole thread, from the answer to the closing note");
 	assert.equal(seen.some((row) => row.includes("ctrl+o")), false, "the thread names no expand key");
+	view.dispose();
+});
+
+test("AgentsView drops cached thread rows when the card style changes", (t) => {
+	// A completed item keeps its object identity, so the view serves its rows
+	// from the render cache while those rows read cardStyle() at render time:
+	// a /gentle:customize change must reset that cache like a width change.
+	const previous = cardStyle();
+	t.after(() => setCardStyle(previous));
+	// The two styles only differ visibly behind a tone background, the way the
+	// overlay paints a float card.
+	const cardTheme: AgentsViewTheme = { fg: plainTheme.fg, bg: (_role: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m` };
+	const { store, view } = harness(8, "s", () => false, cardTheme);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "echo hi" }, output: "output 0", running: false, isError: false },
+	] });
+	setCardStyle(CARD_STYLE.FLOAT);
+	const text = () => stripAnsi(view.render(60).join("\n"));
+	assert.equal(text().includes("▎"), true, "the float style opens the card with its own rule");
+	setCardStyle(CARD_STYLE.NEON);
+	assert.equal(text().includes("╭"), true, "a style change reaches the completed item on the next frame");
+	assert.equal(text().includes("▎"), false, "the float opener is gone once the outlined style applies");
 	view.dispose();
 });
 

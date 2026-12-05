@@ -148,10 +148,13 @@ test("renderThreadItem renders actual sanitized retention markers and the error 
 	if (item?.kind !== "tool") throw new Error("expected the actual tool event to create a tool item");
 	assert.equal(item.output.includes("\u001b"), false, "applyTaskEvent sanitizes terminal escapes before rendering");
 	assert.equal(item.output.startsWith("…"), true, "the existing retention marker reaches the view unchanged");
-	const lines = renderThreadItem(item, taggedTheme, 60).map(stripAnsi);
+	// The escape check reads the raw rows: a stripped copy could never show a
+	// leaked sequence; the stripped rows serve the visible-text assertions.
+	const frame = renderThreadItem(item, taggedTheme, 60);
+	const lines = frame.map(stripAnsi);
 	assert.equal(lines[0].startsWith("[error]╭"), true, "an errored tool draws its card in the error tone");
 	assert.equal(lines.some((line) => line.includes("…")), true, "the renderer retains the protocol marker rather than inventing one");
-	assert.equal(lines.every((line) => !line.includes("\u001b")), true, "terminal escapes never reach the frame");
+	assert.equal(frame.every((row) => !row.includes("\u001b")), true, "terminal escapes never reach the frame");
 });
 
 test("the generic head sanitizes argument keys the way the protocol sanitizes tool names", () => {
@@ -303,8 +306,14 @@ test("renderThreadItem defaults tools to a three-row collapsed preview with the 
 	// The ctrl+o toggle landed with branch 07: every folded row stays one key away.
 	const expanded = renderThreadItem(tool, plainTheme, 40, { showToolOutput: true }).map(stripAnsi);
 	for (let index = 0; index < 11; index += 1) {
-		const label = `output line ${index}`;
-		assert.equal(expanded.some((row) => row.includes(label)), true, `${label} stays reachable once expanded`);
+		// Each label must end at its own index, so the label of index 1 is
+		// not satisfied by the label of index 10 alone.
+		const shows = (row: string, index: number): boolean => {
+			const label = `output line ${index}`;
+			const at = row.indexOf(label);
+			return at >= 0 && !/[0-9]/.test(row.charAt(at + label.length));
+		};
+		assert.equal(expanded.some((row) => shows(row, index)), true, `output line ${index} stays reachable once expanded`);
 	}
 	assert.equal(expanded.some((line) => line.includes("ctrl+o to collapse")), true, "an expanded card offers the collapse hint on its head rule");
 	assert.equal(expanded.at(-1)?.startsWith("╰"), true, "the expanded tool closes with its bottom rule");
@@ -556,3 +565,62 @@ test("renderThreadItem expands every retained output line across terminal widths
 	assert.equal(thinking.some((line) => /two/.test(line)), true);
 });
 
+test("a generic error followed by blank lines keeps its diagnostic in the collapsed tail", () => {
+	// The collapsed error tail is counted back from the last non-blank line:
+	// `failed` and ten trailing newlines preview the diagnostic, not ten empty
+	// rows, and the padding folds behind the expand row.
+	const NL = String.fromCharCode(10);
+	const call = { kind: "tool" as const, callId: "c", name: "tools_search", args: {}, output: `failed${NL.repeat(10)}`, running: false, isError: true };
+	const collapsed = renderThreadItem(call, taggedTheme, 60).map(stripAnsi);
+	assert.equal(collapsed.some((row) => row.trim() === "[error]failed"), true, "the diagnostic stays visible behind the blank padding");
+	assert.equal(collapsed.filter((row) => row.trim() === "").length, 2, "only the Box padding rows are blank");
+	assert.equal(collapsed.some((row) => row.trim() === "[muted]... (10 more lines, ctrl+o to expand)"), true, "the padding folds behind the expand row");
+	const padded = renderThreadItem({ ...call, output: [...Array.from({ length: 12 }, (_, index) => `err line ${index}`), "", "", ""].join(NL) }, taggedTheme, 60).map(stripAnsi);
+	assert.equal(padded.some((row) => row.trim() === "[error]err line 2"), true, "the ten lines before the padding preview");
+	assert.equal(padded.some((row) => row.trim() === "[error]err line 1"), false, "the head of the output still folds away");
+	assert.equal(padded.some((row) => row.trim() === "[muted]... (5 more lines, ctrl+o to expand)"), true, "the padding counts as folded lines");
+	// Expanded output keeps every line, the blank padding included.
+	const expanded = renderThreadItem(call, taggedTheme, 60, { showToolOutput: true }).map(stripAnsi);
+	assert.equal(expanded.filter((row) => row.trim() === "[error]").length, 10, "expanded output keeps every blank line in the error role");
+	assert.equal(expanded.some((row) => row.trim() === "[error]failed"), true, "the diagnostic stays reachable once expanded");
+});
+
+test("renderThreadItem honors showThinkingItems per block over the global thinking state", () => {
+	// A block resolves its own `thinking:<index>` override first; an unmapped
+	// block follows the global showThinking.
+	const label = " Thinking...".padEnd(40);
+	const revealed = new Map<string, boolean>([["thinking:0", true]]);
+	const shown = renderThreadItem({ kind: "thinking", text: "revealed reasoning" }, plainTheme, 40, { showThinking: false, showThinkingItems: revealed, thinkingKey: "thinking:0" }).map(stripAnsi);
+	assert.equal(shown.some((row) => /revealed reasoning/.test(row)), true, "a true override shows its block under a hidden global state");
+	assert.equal(shown.some((row) => row.includes("Thinking...")), false, "the revealed block drops the collapsed label");
+	assert.deepEqual(renderThreadItem({ kind: "thinking", text: "sibling reasoning" }, plainTheme, 40, { showThinking: false, showThinkingItems: revealed, thinkingKey: "thinking:1" }).map(stripAnsi), [label], "an unmapped sibling still follows the hidden global state");
+	const concealed = new Map<string, boolean>([["thinking:0", false]]);
+	const hidden = renderThreadItem({ kind: "thinking", text: "concealed reasoning" }, plainTheme, 40, { showThinking: true, showThinkingItems: concealed, thinkingKey: "thinking:0" }).map(stripAnsi);
+	assert.deepEqual(hidden, [label], "a false override hides its block under a shown global state");
+	const sibling = renderThreadItem({ kind: "thinking", text: "sibling reasoning" }, plainTheme, 40, { showThinking: true, showThinkingItems: concealed, thinkingKey: "thinking:1" }).map(stripAnsi);
+	assert.equal(sibling.some((row) => /sibling reasoning/.test(row)), true, "an unmapped sibling still follows the shown global state");
+	assert.equal(sibling.some((row) => row.includes("Thinking...")), false, "the sibling drops the collapsed label");
+});
+
+test("markdown blocks keep leading indentation, so an indented code block stays a code block", () => {
+	// Four leading spaces open an indented code block; trimming the text before
+	// parsing turned it into a paragraph. The blank-only check stays.
+	const NL = String.fromCharCode(10);
+	const text = renderThreadItem({ kind: "text", text: "    const kept = 1;" }, taggedTheme, 40).map(stripAnsi);
+	assert.equal(text.length, 3, "an indented first line renders as a fenced code block");
+	assert.equal(text.some((row) => row.includes("[mdCodeBlock]const kept = 1;")), true, "the line renders in the codeBlock role");
+	assert.equal(text.filter((row) => row.includes("[mdCodeBlockBorder]```")).length, 2, "fenced like every code block");
+	assert.equal(renderThreadItem({ kind: "text", text: `${NL}    const kept = 1;` }, taggedTheme, 40).map(stripAnsi).some((row) => row.includes("[mdCodeBlock]const kept = 1;")), true, "a leading blank line does not cost the block its indentation");
+	assert.equal(renderThreadItem({ kind: "thinking", text: "    const kept = 1;" }, taggedTheme, 40, { showThinking: true }).map(stripAnsi).some((row) => row.includes("[mdCodeBlock]const kept = 1;")), true, "a shown thinking block keeps its indentation the same way");
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "  two-space indent" }, plainTheme, 40), ["   two-space indent".padEnd(40)], "an ordinary indented paragraph keeps its leading spaces");
+});
+
+test("markdown blocks still render nothing for blank-only text and no rows for the blank lines around the content", () => {
+	// Blank lines at either end add nothing, exactly as before the first
+	// content line kept its indentation.
+	const NL = String.fromCharCode(10);
+	assert.deepEqual(renderThreadItem({ kind: "text", text: `${NL}   ${NL}` }, plainTheme, 40), [], "blank-only text renders nothing");
+	assert.deepEqual(renderThreadItem({ kind: "text", text: `alpha${NL}` }, plainTheme, 40), [" alpha".padEnd(40)], "a trailing newline adds no row");
+	assert.deepEqual(renderThreadItem({ kind: "text", text: `${NL}${NL}alpha${NL}${NL}` }, plainTheme, 40), [" alpha".padEnd(40)], "blank lines around the content add no rows");
+	assert.deepEqual(renderThreadItem({ kind: "thinking", text: `${NL}alpha${NL}` }, plainTheme, 40, { showThinking: true }), [" alpha".padEnd(40)], "a shown thinking block adds no rows for them either");
+});

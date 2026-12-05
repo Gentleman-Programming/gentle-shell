@@ -746,6 +746,9 @@ export class AgentsView {
 	private subscribeSelected(): void {
 		const task = this.selectedTask();
 		if (task?.id === this.subscribedTaskId) return;
+		// A scrollbar grab belongs to the transcript it was pressed on: once
+		// another transcript is selected, no captured drag may move it.
+		this.scrollbarDrag = undefined;
 		this.unsubscribeTask?.();
 		this.unsubscribeTask = undefined;
 		this.subscribedTaskId = task?.id;
@@ -966,6 +969,10 @@ export class AgentsView {
 		// starts the drag: the click must not arm it again once the release ended it.
 		if (event.type === "press") {
 			if (event.button !== "left") return undefined;
+			// No scroll range (the frame draws no thumb): a press there must neither
+			// grab the pointer nor leave Follow, so output that later overflows keeps
+			// arriving in view. A release still ends a grab that outlived the range.
+			if (bar.total <= Math.max(1, bar.rows - 1)) return undefined;
 			const thumb = this.scrollbarThumb(bar);
 			const index = Math.max(0, Math.min(Math.max(0, bar.rows - 2), event.y - bar.top - 1));
 			const onThumb = index >= thumb.start && index < thumb.start + thumb.size;
@@ -979,6 +986,9 @@ export class AgentsView {
 			return { handled: true, capture: true, render: true };
 		}
 		if (event.type === "drag") {
+		// Only a press on the bar arms the drag: a text-selection or
+		// right-button drag that wanders into the column moves nothing.
+		if (this.scrollbarDrag === undefined) return undefined;
 			this.scrollToPointer(bar, event.y);
 			return { handled: true, render: true };
 		}

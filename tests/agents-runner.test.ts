@@ -1071,6 +1071,21 @@ test("childArguments forwards composed global rules for an empty agent definitio
 	assert.equal(childArguments(empty, undefined, undefined).includes("--append-system-prompt"), false, "an empty definition without global rules appends no prompt");
 });
 
+test("relative agent home pins read global rules from the child working directory", async () => {
+	const root = fs.mkdtempSync(join(process.cwd(), "tmp", "relative-agent-home-"));
+	fs.mkdirSync(join(root, "agent"));
+	fs.writeFileSync(join(root, "agent", "SUBAGENTS.md"), "Child rules.");
+	for (const key of ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR"]) {
+		const h = harness();
+		const task = h.runner.run(request({ cwd: root, env: { [key]: "agent" } }));
+		await tick();
+		const args = h.spawnOptions[0].args;
+		assert.equal(args[args.indexOf("--append-system-prompt") + 1], "You map things.\n\n---\n\nChild rules.");
+		h.runner.cancel(task.id);
+		await tick();
+	}
+});
+
 test("each subagent launch appends the global subagents.md after the agent definition, rereading it per spawn", async (t) => {
 	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));

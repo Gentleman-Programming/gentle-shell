@@ -360,8 +360,9 @@ test("renderThreadItem mirrors the Card content preference for command-only tool
 
 	test("a minimal multi-line bash card titles with its first command line and counts no folded lines", (t) => {
 		// The main transcript counts the command lines folded behind a collapsed minimal
-		// card's title because its expand key reveals them; the overlay has no expand
-		// key, so the same count would advertise rows nothing on this surface shows.
+		// card's title because its expand key reveals them; the overlay's heading
+		// carries its own (honest) expand hint, so the same count would double-advertise
+		// rows the title itself keeps hidden.
 		setCardStyle("neon");
 		const previous = cardContent();
 		t.after(() => setCardContent(previous));
@@ -371,10 +372,50 @@ test("renderThreadItem mirrors the Card content preference for command-only tool
 		const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command }, output: "done", running: false, isError: false };
 		const heading = renderThreadItem(call, plainTheme, 60).map(stripAnsi)[0] ?? "";
 		assert.doesNotMatch(heading, /… [+][0-9]+ lines?/, "the overlay heading counts no folded command lines: no key here reveals them");
-		assert.match(heading, /^╭─ [$] printf first ─+╮$/, "the heading is the first command line, without its cd hop");
+		assert.match(heading, /^╭─ [$] printf first .+ctrl\+o to expand ╮$/, "the heading is the first command line, without its cd hop, and its honest expand hint");
 		const mainTranscript = stripAnsi(formatToolCall("bash", { command }, plainTheme, { width: 40 }));
 		assert.match(mainTranscript, /^printf first … [+][2] lines$/, "the default summary keeps its fold count: the main transcript expands the card to reveal those lines");
 	});
+
+
+test("ctrl+o expands a minimal multi-line bash card to its whole command above its output", (t) => {
+	// CodeRabbit F46: the collapsed heading names the key that reveals the folded
+	// command lines, so the expanded card shows every one of them, the way the main
+	// transcript does, above the result the same key reveals.
+	setCardStyle("neon");
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.MINIMAL);
+	const NL = String.fromCharCode(10);
+	const command = ["printf first", "printf second"].join(NL);
+	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command }, output: "ok", running: false, isError: false };
+	const collapsed = renderThreadItem(call, plainTheme, 60).map(stripAnsi);
+	assert.equal(collapsed.length, 2, "the collapsed minimal card stays its heading and bottom rule alone");
+	assert.match(collapsed[0], /^╭─ [$] printf first .+ctrl[+]o to expand ╮$/, "the collapsed heading keeps its first-line summary and its expand hint");
+	assert.equal(collapsed.some((row) => row.includes("printf second")), false, "the folded command line stays hidden while collapsed");
+	const expanded = renderThreadItem(call, plainTheme, 60, { showToolOutput: true }).map(stripAnsi);
+	assert.match(expanded[0], /^╭─ [$] printf first .+ctrl[+]o to collapse ╮$/, "the expanded heading keeps the first command line and offers the collapse hint");
+	const commandRow = expanded.findIndex((row) => /^│ printf second[ ]+│$/.test(row));
+	const outputRow = expanded.findIndex((row) => /^│ ok[ ]+│$/.test(row));
+	assert.ok(commandRow > 0, "ctrl+o reveals the folded command line as a card row");
+	assert.ok(outputRow > commandRow, "the command rows precede the output the same key reveals");
+	assert.equal(expanded.at(-1)?.startsWith("╰"), true, "the expanded card closes with its bottom rule");
+	assert.equal(stripAnsi(formatToolCall("bash", { command }, plainTheme)), command, "the expanded title is the whole command the formatter returns without a summary: what the main transcript expands to");
+	// The per-card expanded state reaches the title, and an explicit false
+	// override keeps the command folded under a global expanded state.
+	const rows = renderThreadItem(call, plainTheme, 60, { expandedTools: new Map<string, boolean>([["c", true]]) }).map(stripAnsi);
+	assert.deepEqual(rows, expanded, "the expandedTools entry of the card reveals the same command");
+	const folded = renderThreadItem(call, plainTheme, 60, { showToolOutput: true, expandedTools: new Map<string, boolean>([["c", false]]) }).map(stripAnsi);
+	assert.equal(folded.some((row) => row.includes("printf second")), false, "an explicit false override keeps the command folded");
+	for (const width of [20, 40, 60, 80]) {
+		const lines = renderThreadItem(call, plainTheme, width, { showToolOutput: true });
+		const plain = lines.map(stripAnsi);
+		for (const text of ["printf first", "printf second", "ok"]) {
+			assert.equal(plain.some((row) => row.includes(text)), true, text + " stays visible once expanded at width " + width);
+		}
+		for (const line of lines) assert.ok(visibleWidth(line) <= width, stripAnsi(line) + " exceeds width " + width);
+	}
+});
 
 
 test("renderThreadItem draws the codemode card with its λ Code head and keeps quiet tool cards", () => {

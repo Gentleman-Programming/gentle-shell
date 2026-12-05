@@ -1,5 +1,5 @@
 import { highlightCode } from '@earendil-works/pi-coding-agent';
-import { Markdown, Text, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@earendil-works/pi-tui';
+import { Markdown, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@earendil-works/pi-tui';
 import { paintSurfaceRow, surfaceOpener, type CardTheme } from './shell-card.ts';
 import { sanitizeTerminalText } from './terminal-theme.ts';
 import { THREAD_ITEM, type ThreadItem, type ToolItem } from './agents-protocol.ts';
@@ -59,7 +59,10 @@ function markdownThemeFor(theme: AgentsThreadTheme): MarkdownTheme {
 /** One frameless markdown block in the main transcript's shape: a 1-column left margin, no card, no label row. */
 function markdownBlock(text: string, theme: AgentsThreadTheme, width: number, style?: DefaultTextStyleLike): string[] {
 	if (text.trim().length === 0) return [];
-	return [...new Markdown(text.trim(), 1, 0, markdownThemeFor(theme), style).render(width)];
+	// Markdown pads by its paddingX verbatim, so the one-column margin shrinks
+	// where the width cannot hold it, the way Text.render reduces its padding.
+	const paddingX = Math.min(1, Math.max(0, Math.floor((width - 1) / 2)));
+	return [...new Markdown(text.trim(), paddingX, 0, markdownThemeFor(theme), style).render(width)];
 }
 
 /** Frameless wrapped text at the transcript margin, painted in `role`. */
@@ -136,7 +139,12 @@ function renderGenericTool(item: ToolItem, theme: AgentsThreadTheme, width: numb
 	const open = surfaceOpener(theme, genericBackgroundRole(item));
 	const boxed = (row: string): string => {
 		const room = Math.max(0, width - visibleWidth(row));
-		return paintSurfaceRow(row + " ".repeat(room), open);
+		const filled = row + " ".repeat(room);
+		// wrapTextWithAnsi keeps a glyph wider than its wrap width on a row of
+		// its own (a two-column 界 at a one-column width), so the padding column
+		// can still push a row past the width: that row is clipped to the width.
+		const fitted = visibleWidth(filled) > width ? truncateToWidth(filled, width, "", true) : filled;
+		return paintSurfaceRow(fitted, open);
 	};
 	const blank = boxed("");
 	// The Box padding column only where the width leaves one outside the

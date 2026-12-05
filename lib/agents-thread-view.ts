@@ -65,7 +65,7 @@ function markdownBlock(text: string, theme: AgentsThreadTheme, width: number, st
 	// Markdown pads by its paddingX verbatim, so the one-column margin shrinks
 	// where the width cannot hold it, the way Text.render reduces its padding.
 	const paddingX = Math.min(1, Math.max(0, Math.floor((width - 1) / 2)));
-	return [...new Markdown(text.trim(), paddingX, 0, markdownThemeFor(theme), style).render(width)];
+	return [...new Markdown(text.replace(/^\s*\n/, "").trimEnd(), paddingX, 0, markdownThemeFor(theme), style).render(width)];
 }
 
 /** Frameless wrapped text at the transcript margin, painted in `role`. */

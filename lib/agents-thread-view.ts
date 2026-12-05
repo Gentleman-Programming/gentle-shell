@@ -116,7 +116,9 @@ function headSummaryRoom(inner: number, glyph: string): number {
 // same roles, kept to the one heading row an overlay card spends on a title.
 function toolTitle(item: ToolItem, theme: AgentsThreadTheme, room: number): string {
 	// Only a tool in TOOL_GLYPH reaches here, and those are the formatter's tools.
-	const title = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room });
+	// The overlay has no expand key, so a minimal card's heading counts no folded
+	// command lines: nothing here could ever reveal the rows the count names.
+	const title = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room, foldCount: false });
 	return truncateToWidth(title, room, "…");
 }
 

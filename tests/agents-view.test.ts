@@ -1043,8 +1043,10 @@ test("AgentsView scrollbar press on the thumb grabs it without moving the transc
 	assert.deepEqual(view.handleMouse(mouse(77, 4, 80, 8, "press")), { handled: true, capture: true, render: true }, "pressing the thumb grabs it and captures the drag");
 	assert.equal(thumbDragging(view), true, "the grab is armed while the button is held");
 	assert.deepEqual(view.render(80).map(stripAnsi), before, "the frame stays where it was: the rounded thumb index never re-derives the position");
+	assert.deepEqual(view.handleMouse(mouse(50, 4, 80, 8, "drag")), { handled: true, render: true }, "horizontal movement keeps the capture");
+	assert.deepEqual(view.render(80).map(stripAnsi), before, "horizontal movement keeps the original viewport");
 	assert.deepEqual(view.handleMouse(mouse(50, 3, 80, 8, "drag")), { handled: true, render: true }, "the captured drag follows the pointer");
-	assert.match(stripAnsi(view.render(80)[2]), /line 33/, "one row up from the press moves the viewport with the thumb");
+	assert.match(stripAnsi(view.render(80)[2]), /line 17/, "one row up from the press moves from the press position by one track-row displacement");
 	assert.equal(view.handleMouse(mouse(50, 3, 80, 8, "release"))?.handled, true, "release ends the drag");
 	assert.deepEqual(view.handleMouse(mouse(77, 2, 80, 8, "press")), { handled: true, capture: true, render: true }, "a press on the track still jumps");
 	assert.match(stripAnsi(view.render(80)[2]), /line 0/, "the track press moves the viewport to the pointer");

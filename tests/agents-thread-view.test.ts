@@ -31,6 +31,39 @@ test("initial indented markdown code keeps its code block styling", () => {
 	}
 });
 
+test("regression: collapsed default multiline bash keeps one heading", (t) => {
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.DEFAULT);
+	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command: ["printf first", "printf second"].join(String.fromCharCode(10)) }, output: "ok", running: false, isError: false };
+	const collapsed = renderThreadItem(call, plainTheme, 80);
+	const expanded = renderThreadItem(call, plainTheme, 80, { showToolOutput: true });
+	assert.ok(collapsed.some((row) => row.includes("printf first")));
+	assert.ok(!collapsed.some((row) => row.includes("printf second")));
+	assert.ok(expanded.some((row) => row.includes("printf second")));
+});
+
+test("regression: expanded generic argument values sanitize controls and retain formatting", () => {
+	const esc = String.fromCharCode(27);
+	const bel = String.fromCharCode(7);
+	const value = "first" + esc + "[31mred" + esc + "]52;c;payload" + bel + String.fromCharCode(10) + "next" + String.fromCharCode(9) + "end";
+	const call = { kind: "tool" as const, callId: "c", name: "search", args: { query: value }, output: "", running: false, isError: false };
+	const rows = renderThreadItem(call, plainTheme, 80, { showToolOutput: true });
+	assert.ok(rows.every((row) => !row.includes(esc) && !row.includes(bel)));
+	assert.ok(rows.some((row) => row.includes("query: firstred")));
+	assert.ok(rows.some((row) => row.includes("    next   end")));
+});
+
+test("regression: minimal bash summaries clip whole graphemes", (t) => {
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.MINIMAL);
+	const title = formatToolCall("bash", { command: "echo " + "❤️".repeat(20) }, plainTheme, { width: 20 });
+	assert.ok(visibleWidth(title) <= 20);
+	assert.ok(title.endsWith("…"));
+	assert.equal(formatToolCall("bash", { command: "echo ok" }, plainTheme, { width: 20 }), "echo ok");
+});
+
 test("renderThreadItem renders text, thinking, and notes in the transcript's frameless shapes", () => {
 	const text = textRows({ kind: "text", text: "alpha\n\n  code" });
 	assert.equal(text.some((line) => /(^|\s)alpha(\s|$)/.test(line)), true, "assistant text keeps its own markdown paragraph");

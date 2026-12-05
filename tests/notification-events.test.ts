@@ -47,7 +47,12 @@ test("attention uses only correlated active edges, not generic dialog events", (
 	const main = new MainNotificationRun(() => 10);
 	const run = main.begin("s");
 	assert.equal(main.blocked("s", run.runId, { active: true })?.event, "agent.attention");
+	// An overlapping interval (e.g. a relayed child dialog) neither re-alerts nor clears the first.
 	assert.equal(main.blocked("s", run.runId, { active: true }), undefined);
+	assert.equal(main.blocked("s", run.runId, { active: false }), undefined);
+	assert.equal(main.blocked("s", run.runId, { active: true }), undefined);
+	assert.equal(main.blocked("s", run.runId, { active: false }), undefined);
+	assert.equal(main.blocked("s", run.runId, { active: false }), undefined);
 	assert.equal(main.blocked("s", run.runId, { active: false }), undefined);
 	assert.equal(main.blocked("other", run.runId, { active: true }), undefined);
 	assert.equal(main.blocked("s", run.runId, { type: "ui_prompt_start" }), undefined);

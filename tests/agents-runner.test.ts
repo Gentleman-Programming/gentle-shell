@@ -9,7 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { AGENT_MODE, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
 import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, childArguments, composeChildInstructions, globalAgentInstructions, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { PATH_CONSENT_TITLE } from "../lib/path-consent-fence.ts";
@@ -928,6 +928,106 @@ test("AgentRunner marks only the package-owned generic agents' children to drop 
 // no extension paths upstream, so this shape never comes from the launcher.
 test("childArguments passes --no-extensions alone for a takeover with no paths (shape rejected upstream by the injection parser)", () => {
 	assert.deepEqual(childArguments(request({ noExtensions: true, extensionPaths: [] })), ["--mode", "rpc", "--session-dir", "/sessions", "--no-extensions", "--model", "openai-codex/gpt-5.6-terra:high", "--tools", "read,grep,subagent_parent_message", "--append-system-prompt", "You map things."]);
+});
+
+// The global agents.md rides every subagent launch: the runner composes the
+// agent definition with pi's global context file, read fresh per spawn.
+test("globalAgentInstructions reads SUBAGENTS.md from the agent home, strips the BOM, and returns undefined without a candidate", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), String.fromCharCode(0xfeff) + "Subagent rules.");
+	fs.writeFileSync(join(root, "AGENTS.md"), "Agent rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "Subagent rules.", "the BOM is stripped and only SUBAGENTS.md is composed");
+	fs.rmSync(join(root, "SUBAGENTS.md"));
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), undefined, "a home without a candidate composes nothing");
+});
+
+test("globalAgentInstructions honors GENTLE_PI_AGENT_HOME over PI_CODING_AGENT_DIR", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const gentle = join(root, "gentle");
+	const coding = join(root, "coding");
+	fs.mkdirSync(gentle);
+	fs.mkdirSync(coding);
+	fs.writeFileSync(join(gentle, "SUBAGENTS.md"), "Gentle home rules.");
+	fs.writeFileSync(join(coding, "SUBAGENTS.md"), "Coding dir rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: gentle, PI_CODING_AGENT_DIR: coding }), "Gentle home rules.");
+	assert.equal(globalAgentInstructions({ PI_CODING_AGENT_DIR: coding }), "Coding dir rules.");
+});
+
+test("globalAgentInstructions resolves an unpinned home from the env itself, never from this host's home", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	fs.mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+	fs.writeFileSync(join(home, ".pi", "agent", "SUBAGENTS.md"), "Env home rules.");
+	assert.equal(globalAgentInstructions({ HOME: home }), "Env home rules.");
+	assert.equal(globalAgentInstructions({ HOME: "" }), undefined, "an empty home names no home");
+	assert.equal(globalAgentInstructions({}), undefined, "an env naming no home and no pin composes nothing");
+});
+
+test("globalAgentInstructions returns undefined for an unreadable global file", async (t) => {
+	if (process.platform === "win32" || process.getuid?.() === 0) {
+		t.skip("file modes do not make a file unreadable on Windows or for root");
+		return;
+	}
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), "Unreadable rules.");
+	fs.chmodSync(join(root, "SUBAGENTS.md"), 0);
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), undefined);
+});
+
+test("composeChildInstructions joins the definition and the global rules with a --- separator", () => {
+	assert.equal(composeChildInstructions("You map things.", undefined), "You map things.");
+	assert.equal(composeChildInstructions("You map things.", " \n\t\n "), "You map things.", "blank global rules leave the definition unchanged");
+	assert.equal(composeChildInstructions("", "Global rules."), "Global rules.");
+	assert.equal(composeChildInstructions("You map things.", "Global rules."), "You map things.\n\n---\n\nGlobal rules.");
+});
+
+test("childArguments prefers the composed instructions inline and the transport path over both", () => {
+	const composed = "You map things.\n\n---\n\nGlobal rules.";
+	const inline = childArguments(request(), undefined, composed);
+	assert.equal(inline[inline.indexOf("--append-system-prompt") + 1], composed);
+	const transported = childArguments(request(), "/tmp/agent-instructions.md", composed);
+	assert.equal(transported[transported.indexOf("--append-system-prompt") + 1], "/tmp/agent-instructions.md");
+});
+
+test("each subagent launch appends the global subagents.md after the agent definition, rereading it per spawn", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), "Global rule: first revision.");
+	const h = harness();
+	const first = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const firstPrompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(firstPrompt, "You map things.\n\n---\n\nGlobal rule: first revision.");
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), "Global rule: second revision.");
+	const second = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const secondPrompt = h.spawnOptions[1].args[h.spawnOptions[1].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(secondPrompt, "You map things.\n\n---\n\nGlobal rule: second revision.", "the global file is reread on every spawn");
+	h.runner.cancel(first.id);
+	h.runner.cancel(second.id);
+	await tick();
+});
+
+test("a composed prompt over the inline threshold is transported by file with both blocks", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const global = "Global rule: " + "g".repeat(2500);
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), global);
+	const h = harness();
+	const task = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	const composed = "You map things.\n\n---\n\n" + global;
+	assert.notEqual(prompt, composed, "the composed prompt is not passed inline in argv");
+	assert.ok(existsSync(prompt), "the instructions transport file exists");
+	assert.equal(readFileSync(prompt, "utf8"), composed, "the transport file carries the definition and the global rules");
+	h.children[0].exit(0);
+	await h.runner.waitFor(task.id);
+	assert.ok(!existsSync(prompt), "the transport file is cleaned up on child exit");
 });
 
 test("childArguments dynamically expands mcp sentinel into codemode, tool_search, and active mcp tools (#1686)", () => {

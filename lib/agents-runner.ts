@@ -2,7 +2,7 @@ import { pickModel, sharedCooldown, shouldFallBack, type ModelCooldown } from ".
 import type { FallbackChain } from "./model-fallback-store.ts";
 import { fallbackContinuePrompt } from "./model-fallback-notice.ts";
 import { isSessionChangeEvidence, type SessionChangeEvidence } from "./session-changes.ts";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
@@ -11,7 +11,7 @@ import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath } from "node:url";
 import { withoutInteractiveHost } from "./rpc-host.ts";
 import { PATH_CONSENT_TITLE } from "./path-consent-fence.ts";
-import { gentlePiConfigHome } from "./agent-home.ts";
+import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
@@ -410,7 +410,55 @@ function dropsSkillsCatalog(agent: TaskRequest["agent"]): boolean {
 		basename(dirname(agent.filePath)) === "agents" && basename(agent.filePath) === `${agent.name}.md`;
 }
 
-export function childArguments(request: TaskRequest, instructionsPath?: string): string[] {
+// The global context file pi's child loads from its agent home (the
+// resource-loader candidate order). Composing it into every subagent launch
+// appends the global rules next to the agent definition, so the definition
+// files on disk are never modified and a global edit applies on the next
+// spawn: the file is read per call, never cached.
+const GLOBAL_CONTEXT_FILE_CANDIDATES = ["SUBAGENTS.md", "SUBAGENTS.MD"];
+
+const BYTE_ORDER_MARK = String.fromCharCode(0xfeff);
+
+function stripByteOrderMark(text: string): string {
+	return text.startsWith(BYTE_ORDER_MARK) ? text.slice(1) : text;
+}
+
+// A pinned agent home follows resolveGentlePiAgentHome (GENTLE_PI_AGENT_HOME
+// over PI_CODING_AGENT_DIR): the home the parent itself discovered agents in.
+// Without a pin the child resolves its own home from the env it receives, so
+// the fallback joins the env's HOME/USERPROFILE instead of this host's
+// homedir(); an env naming neither a pin nor a home is a hermetic launch and
+// composes nothing, which also keeps this host's real home out of argv.
+// Missing, non-regular, or unreadable candidates are skipped exactly like
+// pi's loader skips them: fail open, never throw.
+export function globalAgentInstructions(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
+	const agentDir = env.GENTLE_PI_AGENT_HOME || env.PI_CODING_AGENT_DIR
+		? resolveGentlePiAgentHome(env)
+		: home
+			? join(home, ".pi", "agent")
+			: undefined;
+	if (agentDir === undefined) return undefined;
+	for (const filename of GLOBAL_CONTEXT_FILE_CANDIDATES) {
+		try {
+			const path = join(agentDir, filename);
+			if (!statSync(path).isFile()) continue;
+			return stripByteOrderMark(readFileSync(path, "utf8"));
+		} catch { /* unreadable: pi's loader warns and tries the next candidate */ }
+	}
+	return undefined;
+}
+
+// `<definition>\n\n---\n\n<global rules>` keeps the agent definition and the
+// global rules readable as two blocks. Blank or missing global rules leave
+// the definition unchanged; an empty definition forwards the global rules alone.
+export function composeChildInstructions(base: string, global: string | undefined): string {
+	if (global === undefined || global.trim().length === 0) return base;
+	if (base.length === 0) return global;
+	return `${base}\n\n---\n\n${global}`;
+}
+
+export function childArguments(request: TaskRequest, instructionsPath?: string, composedInstructions?: string): string[] {
 	const args = ["--mode", "rpc", "--session-dir", request.sessionDir];
 	const extensionPaths = [...new Set(request.extensionPaths ?? [])];
 	for (const packagePath of requestedWebPackagePaths(request)) {
@@ -429,7 +477,7 @@ export function childArguments(request: TaskRequest, instructionsPath?: string):
 	if (instructionsPath) {
 		args.push("--append-system-prompt", instructionsPath);
 	} else if (request.agent.instructions.length > 0) {
-		args.push("--append-system-prompt", request.agent.instructions);
+		args.push("--append-system-prompt", composedInstructions ?? request.agent.instructions);
 	}
 	return args;
 }
@@ -803,15 +851,18 @@ export class AgentRunner {
 		else delete env[REQUESTED_TOOLS_ENV];
 		if (dropsSkillsCatalog(request.agent)) env[CHILD_SKILLS_CATALOG_ENV] = "1";
 		else delete env[CHILD_SKILLS_CATALOG_ENV];
+		// The global agents.md rides every launch next to the agent definition,
+		// read per call so a global edit applies to the next spawn.
+		const composedInstructions = composeChildInstructions(request.agent.instructions, globalAgentInstructions(request.env));
 		let instructionsTransportDir: string | undefined;
 		let instructionsTransportPath: string | undefined;
-		if (Buffer.byteLength(request.agent.instructions, "utf8") > MAX_INLINE_INSTRUCTIONS_BYTES) {
+		if (Buffer.byteLength(composedInstructions, "utf8") > MAX_INLINE_INSTRUCTIONS_BYTES) {
 			try {
 				const prefix = (request.agent.name || "instructions").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, MAX_TRANSPORT_PREFIX_CHARS);
 				instructionsTransportDir = mkdtempSync(join(tmpdir(), `gentle-pi-subagent-${prefix}-`));
 				try { chmodSync(instructionsTransportDir, DIR_MODE); } catch { /* best effort */ }
 				instructionsTransportPath = join(instructionsTransportDir, "instructions.md");
-				writeFileSync(instructionsTransportPath, request.agent.instructions, { mode: FILE_MODE, encoding: "utf8" });
+				writeFileSync(instructionsTransportPath, composedInstructions, { mode: FILE_MODE, encoding: "utf8" });
 				try { chmodSync(instructionsTransportPath, FILE_MODE); } catch { /* best effort */ }
 			} catch (error) {
 				if (instructionsTransportDir) {
@@ -842,7 +893,7 @@ export class AgentRunner {
 		const launch = this.launchRequest(id, request);
 		try {
 			const pi = this.deps.resolvePi?.() ?? this.deps.pi;
-			child = this.deps.spawn(pi.command, [...pi.args, ...childArguments(launch.request, instructionsTransportPath)], {
+			child = this.deps.spawn(pi.command, [...pi.args, ...childArguments(launch.request, instructionsTransportPath, composedInstructions)], {
 				cwd: request.cwd,
 				env,
 				detached,

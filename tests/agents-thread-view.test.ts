@@ -86,6 +86,21 @@ test("regression: minimal bash summaries clip whole graphemes", (t) => {
 	assert.equal(formatToolCall("bash", { command: "echo ok" }, plainTheme, { width: 20 }), "echo ok");
 });
 
+test("default multiline bash cards fold only the later command lines", (t) => {
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.DEFAULT);
+	const command = ["printf first", "printf second"].join(String.fromCharCode(10));
+	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command }, output: "done", running: false, isError: false };
+	const collapsed = renderThreadItem(call, plainTheme, 80).map(stripAnsi);
+	assert.ok(collapsed.some((row) => row.includes("printf first")));
+	assert.ok(!collapsed.some((row) => row.includes("printf second")));
+	const expanded = renderThreadItem(call, plainTheme, 80, { showToolOutput: true }).map(stripAnsi);
+	assert.ok(expanded.some((row) => row.includes("printf first")));
+	assert.ok(expanded.some((row) => row.includes("printf second")));
+	assert.ok(expanded.some((row) => row.includes("done")));
+});
+
 test("renderThreadItem renders text, thinking, and notes in the transcript's frameless shapes", () => {
 	const text = textRows({ kind: "text", text: "alpha\n\n  code" });
 	assert.equal(text.some((line) => /(^|\s)alpha(\s|$)/.test(line)), true, "assistant text keeps its own markdown paragraph");

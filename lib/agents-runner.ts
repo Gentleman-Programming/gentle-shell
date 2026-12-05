@@ -384,7 +384,7 @@ function requestedWebPackagePaths(request: TaskRequest): string[] {
 		let agentDir = request.env.PI_CODING_AGENT_DIR;
 		if (!agentDir || /^~(?:$|[/\\])/.test(agentDir)) {
 			const home = (process.platform === "win32" ? request.env.USERPROFILE : request.env.HOME) || userInfo().homedir;
-			agentDir = agentDir ? agentDir.replace(/^~/, home) : join(home, ".pi", "agent");
+			agentDir = agentDir ? agentDir.replace(/^~/, () => home) : join(home, ".pi", "agent");
 		}
 		const manager = new DefaultPackageManager({
 			cwd: request.cwd,

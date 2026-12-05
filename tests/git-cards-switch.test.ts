@@ -154,8 +154,9 @@ test("a failed bounded fallback keeps the shared last-good Changes frame", async
 	f.failures.add(WT);
 	await f.cards.refreshDiff(() => Promise.reject(new Error("MAIN scan rejected")));
 	assert.deepEqual(f.calls.map(call => call.args[0]), ["diff", "status"]);
-	assert.match(f.render().join("\n"), /No changes\./);
-	assert.equal(f.publishes(), before);
+	assert.match(f.render().join("\n"), /Counts unavailable/);
+	assert.doesNotMatch(f.render().join("\n"), /No changes\./);
+	assert.equal(f.publishes(), before + 1);
 });
 
 test("initial pending is not an error or a reusable settled snapshot", async () => {
@@ -224,6 +225,7 @@ test("Changes warns only for counts Git could not establish", async () => {
 		]) {
 			await cards.refreshDiff();
 			assert.equal(summary(), "+25 -0 · partial counts", "only complete matched numstat contributes to the summary");
+			if (numstat.truncated) assert.equal(cards.model?.files.find(file => file.path === "text.ts")?.added, 99, "the file overlay seed still receives legacy counts");
 		}
 		porcelain = "?? notes.txt\0";
 		await cards.refreshDiff();
@@ -232,6 +234,53 @@ test("Changes warns only for counts Git could not establish", async () => {
 		await cards.refreshDiff();
 		assert.equal(summary(), "+0 -0");
 		assert.match(rows()[2], /No changes\./);
+	} finally { cards.dispose(); }
+});
+
+test("quoted Git paths contribute to direct and shared totals without changing legacy file counts", async () => {
+	const run: GitRunner = async ([command]) => ({ code: 0, stdout: command === "diff"
+		? '1\t0\t"caf\\303\\251.txt"\n2\t0\t"notes\\t=>.txt"\n'
+		: command === "status" ? " M café.txt\0 M notes\t=>.txt\0" : command === "worktree" ? `worktree ${WT}\0\0` : "abc\n" });
+	const tracker = new WorktreeChangesTracker(run, () => run, undefined, () => [WT]);
+	const cards = new SidebarGitCards({ git: () => run, untrackedLines: () => async () => 0, fileRevision: () => undefined, publish() {} }, { history: false, diff: true });
+	try {
+		cards.enter(WT);
+		await cards.refreshDiff();
+		assert.equal(cards.changesRows(theme, 50, 6)[1].trim(), "+3 -0");
+		assert.equal(cards.model?.added, 0, "the overlay seed still has legacy path matching");
+		const capture = Promise.withResolvers<ChangesModel | undefined>();
+		const update = cards.refreshDiff(() => capture.promise);
+		await tracker.refresh({ root: WT, maxBytes: 1024, resolve: capture.resolve });
+		await update;
+		assert.equal(cards.changesRows(theme, 50, 6)[1].trim(), "+3 -0");
+		assert.equal(tracker.model.added, 0, "MAIN totals retain legacy path matching");
+	} finally { cards.dispose(); }
+});
+
+test("failed warm status invalidates the GIT summary but preserves rows and retries", async () => {
+	let failure: Awaited<ReturnType<GitRunner>> | Error | undefined;
+	const cards = new SidebarGitCards({
+		git: () => async ([command]) => {
+			if (command === "diff") return { code: 0, stdout: "1\t0\ta.txt\n" };
+			if (failure instanceof Error) throw failure;
+			return failure ?? { code: 0, stdout: " M a.txt\0" };
+		},
+		untrackedLines: () => async () => 0, fileRevision: () => undefined, publish() {},
+	}, { history: false, diff: true });
+	const rows = () => cards.changesRows(theme, 45, 8);
+	try {
+		cards.enter(WT);
+		await cards.refreshDiff();
+		assert.equal(rows()[1].trim(), "+1 -0");
+		for (const outcome of [{ code: 1, stdout: "" }, { code: 0, truncated: true, stdout: " M phantom.txt\0" }, new Error("status read rejected")]) {
+			failure = outcome;
+			await cards.refreshDiff(async () => undefined);
+			assert.equal(rows()[1].trim(), "Counts unavailable");
+			assert.match(rows()[2], /a\.txt .*\[diff\]/, "last-good file actions remain available");
+			failure = undefined;
+			await cards.refreshDiff();
+			assert.equal(rows()[1].trim(), "+1 -0", "retry restores the complete total");
+		}
 	} finally { cards.dispose(); }
 });
 

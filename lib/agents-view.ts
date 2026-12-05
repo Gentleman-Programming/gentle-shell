@@ -3,6 +3,8 @@ import { measureAgentsViewLayout, type AgentsViewLayout } from "./agents-view-la
 import { HOVER_ROLE, paintHoverable } from "./shell-hover.ts";
 import { emptyThread, isFinished, TASK_STATUS, type TaskRecord, type TaskStore, type TaskThread, type ThreadItem } from "./agents-protocol.ts";
 import { renderThreadItem, type AgentsThreadTheme } from "./agents-thread-view.ts";
+import { cardContent } from "./card-content-policy.ts";
+import { cardStyle } from "./shell-card.ts";
 import { formatElapsed } from "./agents-widget.ts";
 import { createNativePointerScope, type NativePointerRegion } from "./native-pointer-region.ts";
 import { formatCost, formatTokens } from "./shell-bar.ts";
@@ -204,8 +206,7 @@ export class AgentsView {
 	private subscribedTaskId: string | undefined;
 	private readonly unsubscribeSummary: () => void;
 	private cache = new WeakMap<ThreadItem, string[]>();
-	private cacheWidth = -1;
-	private cacheStyle: ReturnType<typeof cardStyle> | undefined;
+	private cacheKey = "";
 
 	private lastThreadLines = 0;
 	private scrollbarDrag: number | undefined;
@@ -389,24 +390,33 @@ export class AgentsView {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (this.closed) return undefined;
+		// A release ends a captured drag before any geometry check: a task update
+		// during the drag clears the pointer layout, and the release may land on
+		// a header control. The drag's own movement still needs the layout.
+		if (event.type === "release" && this.scrollbarDrag !== undefined) {
+			this.scrollbarDrag = undefined;
+			this.deps.requestRender();
+			return { handled: true, render: true };
+		}
 		const live = this.layout(event.width);
 		const liveHeight = live.mode === "fallback" ? Math.min(1, live.height) : live.height;
 		if (event.width !== live.width || event.height !== liveHeight) return undefined;
 		const layout = this.pointerLayout;
 		if (!layout || (layout.sourceHeight !== undefined && layout.sourceHeight !== live.height) || event.width !== layout.width || event.height !== layout.height || live.mode !== layout.mode || layout.narrowView !== this.narrowView || event.x < 0 || event.y < 0 || event.x >= layout.width || event.y >= layout.height) return undefined;
-		if (event.y === 0) {
-			if (this.isInButton(event.x, layout.modeButton)) return this.modeRegion.handleMouse(event);
-			if (this.isInButton(event.x, layout.closeButton)) return this.closeRegion.handleMouse(event);
-		}
 		const bar = layout.scrollbar;
 		if (bar) {
-			// A captured drag keeps moving the thumb even when the pointer leaves
-			// the column; a fresh press must land on the bar itself.
-			const dragging = this.scrollbarDrag !== undefined && (event.type === "drag" || event.type === "release");
+			// A captured drag owns the pointer ahead of the header controls and keeps
+			// moving the thumb even when the pointer leaves the column; without a
+			// capture the pointer must land on the bar itself.
+			const dragging = this.scrollbarDrag !== undefined && event.type === "drag";
 			if (dragging || (event.x === bar.x && event.y > bar.top && event.y < bar.top + bar.rows)) {
 				const result = this.scrollbarPointer(event, layout);
 				if (result) return result;
 			}
+		}
+		if (event.y === 0) {
+			if (this.isInButton(event.x, layout.modeButton)) return this.modeRegion.handleMouse(event);
+			if (this.isInButton(event.x, layout.closeButton)) return this.closeRegion.handleMouse(event);
 		}
 		if (event.y >= 1 && event.y < 1 + layout.bodyRows) {
 			const row = event.y - 1;
@@ -765,13 +775,12 @@ export class AgentsView {
 	}
 
 	private threadLines(thread: TaskThread, width: number): string[] {
-		// Rows read cardStyle() while they render, so a /gentle:customize change
-		// must drop the cache exactly as a width change does.
-		const style = cardStyle();
-		if (this.cacheWidth !== width || this.cacheStyle !== style) {
+		// Rows depend on the width and on the card preferences, which a
+		// /gentle:customize change switches under an item that keeps its identity.
+		const key = `${width}:${cardStyle()}:${cardContent()}`;
+		if (this.cacheKey !== key) {
 			this.cache = new WeakMap();
-			this.cacheWidth = width;
-			this.cacheStyle = style;
+			this.cacheKey = key;
 		}
 		const lines: string[] = [];
 		if (thread.dropped > 0) lines.push(this.deps.theme.fg(ROLE.META, `… ${thread.dropped} earlier items not kept`));
@@ -832,7 +841,11 @@ export class AgentsView {
 	private scrollBy(delta: number): void {
 		const task = this.selectedTask();
 		const layout = this.layout();
-		const lines = task ? this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), layout.threadWidth) : [];
+		// Scroll limits count the rows at the width render() displays the thread
+		// in: wrapped text takes more rows there than at the pane's full width.
+		const area = this.threadArea(layout);
+		const width = area === undefined ? layout.threadWidth : this.threadTextWidth(layout, area);
+		const lines = task ? this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width) : [];
 		const maxScroll = Math.max(0, lines.length - Math.max(0, layout.bodyRows - 1));
 		this.follow = false;
 		// Clamp the current visible position before moving, including after resize.
@@ -893,13 +906,10 @@ export class AgentsView {
 	private scrollbarPointer(event: TuiMouseEvent, layout: PointerLayout): TuiMouseEventResult | undefined {
 		const bar = layout.scrollbar;
 		if (!bar) return undefined;
-		if (event.type === "release") {
-			if (this.scrollbarDrag === undefined) return undefined;
-			this.scrollbarDrag = undefined;
-			this.deps.requestRender();
-			return { handled: true, render: true };
-		}
-		if (event.type === "press" || event.type === "click") {
+		// pi-tui follows a stationary press and release with a synthesized click at
+		// the same cell. The press already moved the transcript, so only a press
+		// starts the drag: the click must not arm it again once the release ended it.
+		if (event.type === "press") {
 			if (event.button !== "left") return undefined;
 			const thumb = this.scrollbarThumb(bar);
 			const index = Math.max(0, Math.min(Math.max(0, bar.rows - 2), event.y - bar.top - 1));

@@ -45,6 +45,50 @@ function clickLabel(view: AgentsView, label: string, width = 60): void {
 	assert.equal(view.handleMouse(mouse(x, y, width, frame.length, "click"))?.handled, true);
 }
 
+test("multiline bash cards expand by click without output", (t) => {
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.MINIMAL);
+	const { store, view } = harness(16);
+	const command = ["printf first", "printf second"].join(String.fromCharCode(10));
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "c", name: "bash", args: { command }, output: "", running: false, isError: false },
+	] });
+	const before = view.render(80).map(stripAnsi);
+	const y = before.findIndex((row) => row.includes("printf first"));
+	assert.ok(y >= 0);
+	assert.ok(before.some((row) => row.includes("ctrl+o to expand")));
+	assert.ok(!before.some((row) => row.includes("printf second")));
+	assert.equal(view.handleMouse(mouse(50, y, 80, before.length, "click"))?.handled, true);
+	const expanded = view.render(80).map(stripAnsi);
+	assert.ok(expanded.some((row) => row.includes("printf second")));
+	assert.ok(expanded.some((row) => row.includes("ctrl+o to collapse")));
+	assert.equal(view.handleMouse(mouse(50, y, 80, expanded.length, "click"))?.handled, true);
+	assert.ok(!view.render(80).some((row) => stripAnsi(row).includes("printf second")));
+	view.dispose();
+});
+
+test("clicks after scrolling use the last displayed card map", () => {
+	const { store, view } = harness(20);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "first", name: "bash", args: { command: "first" }, output: ["one", "two", "three", "four", "five"].join(String.fromCharCode(10)), running: false, isError: false },
+		{ kind: "tool" as const, callId: "second", name: "bash", args: { command: "second" }, output: "second output", running: false, isError: false },
+	] });
+	view.handleInput("F");
+	view.handleInput(String.fromCharCode(27) + "[H");
+	const frame = view.render(80).map(stripAnsi);
+	const first = frame.findIndex((row) => row.includes("bash $ first"));
+	const second = frame.findIndex((row) => row.includes("bash $ second"));
+	assert.ok(first >= 0 && second > first);
+	assert.equal(view.handleMouse(mouse(5, first, 80, frame.length, "click"))?.handled, true);
+	view.handleInput(String.fromCharCode(27) + "[5~");
+	assert.equal(view.handleMouse(mouse(5, second, 80, frame.length, "click"))?.handled, true);
+	const result = view.render(80).map(stripAnsi);
+	assert.ok(result.some((row) => row.includes("bash $ first") && row.includes("ctrl+o to collapse")));
+	assert.ok(result.some((row) => row.includes("bash $ second") && row.includes("ctrl+o to collapse")));
+	view.dispose();
+});
+
 test("narrow navigation enters a direct child, retains manual thread position, and Escape backs out", () => {
 	const { store, view, events } = harness(8);
 	store.add(task("a"));

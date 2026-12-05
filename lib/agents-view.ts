@@ -2,7 +2,7 @@ import { Key, matchesKey, truncateToWidth, visibleWidth, type Component, type Tu
 import { measureAgentsViewLayout, type AgentsViewLayout } from "./agents-view-layout.ts";
 import { HOVER_ROLE, paintHoverable } from "./shell-hover.ts";
 import { emptyThread, isFinished, TASK_STATUS, THREAD_ITEM, type TaskRecord, type TaskStore, type TaskThread, type ThreadItem } from "./agents-protocol.ts";
-import { renderThreadItem, type AgentsThreadTheme } from "./agents-thread-view.ts";
+import { expandableTool, renderThreadItem, type AgentsThreadTheme } from "./agents-thread-view.ts";
 import { cardContent } from "./card-content-policy.ts";
 import { cardStyle } from "./shell-card.ts";
 import { formatElapsed } from "./agents-widget.ts";
@@ -805,7 +805,7 @@ export class AgentsView {
 		return `Orchestrator ${group.sessionId.slice(0, 8)}`;
 	}
 
-	private threadLines(taskId: string, thread: TaskThread, width: number): string[] {
+	private threadLines(taskId: string, thread: TaskThread, width: number, publish = false): string[] {
 		// Rows depend on the width, the card preferences (a /gentle:customize
 		// change switches them under an item that keeps its identity), and the
 		// visibility toggles with their per-card and per-block overrides, which
@@ -844,15 +844,15 @@ export class AgentsView {
 				rendered = renderThreadItem(item, this.deps.theme, width, itemOptions);
 				this.cache.set(item, rendered);
 			}
-			// Every row of a tool card with output and of every thinking block
+			// Every row of a tool card with expandable content and of every thinking block
 			// is clickable, row by row; text, notes and separators stay inert.
 			// The click target carries the same key the block rendered under.
-			const card = item.kind === THREAD_ITEM.TOOL && item.output.length > 0
+			const card = item.kind === THREAD_ITEM.TOOL && expandableTool(item)
 				? { callId: item.callId }
 				: thinkingKey === undefined ? undefined : { thinking: thinkingKey };
 			push(rendered, card);
 		}
-		this.threadRowCards = cards;
+		if (publish) this.threadRowCards = cards;
 		return lines;
 	}
 
@@ -865,7 +865,7 @@ export class AgentsView {
 		}
 		const theme = this.deps.theme;
 		const header = theme.fg(ROLE.META, truncateToWidth(taskHeader(task, this.deps.now()), width, "…"));
-		const lines = this.threadLines(task.id, this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width);
+		const lines = this.threadLines(task.id, this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width, true);
 		this.lastThreadLines = lines.length;
 		if (lines.length === 0) return [header, theme.fg(ROLE.EMPTY, task.error ?? EMPTY_THREAD)];
 		const visible = Math.max(0, rows - 1);

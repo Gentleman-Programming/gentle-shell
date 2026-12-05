@@ -156,11 +156,13 @@ function toolTitle(item: ToolItem, theme: AgentsThreadTheme, room: number, expan
 	return truncateToWidth(first, room, "…");
 }
 
-// The expand key rides the top rule like the main transcript's tools, but only
-// when there is output to show: a running call with no result yet has nothing
-// to toggle.
+// Cards with output or folded bash commands can reveal more content.
+export function expandableTool(item: ToolItem): boolean {
+	return item.output.length > 0 || (item.name === "bash" && typeof item.args?.command === "string" && item.args.command.trimEnd().includes(String.fromCharCode(10)));
+}
+
 function expandHint(item: ToolItem, expanded: boolean): string | undefined {
-	return item.output.length === 0 ? undefined : expanded ? COLLAPSE_HINT : EXPAND_HINT;
+	return !expandableTool(item) ? undefined : expanded ? COLLAPSE_HINT : EXPAND_HINT;
 }
 
 // Pi's replaceTabs (render-utils.js): tabs render as three spaces inside

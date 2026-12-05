@@ -955,14 +955,24 @@ test("globalAgentInstructions honors GENTLE_PI_AGENT_HOME over PI_CODING_AGENT_D
 	assert.equal(globalAgentInstructions({ PI_CODING_AGENT_DIR: coding }), "Coding dir rules.");
 });
 
+test("globalAgentInstructions expands a ~/ pin against the env's home like the web-package lookup", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	fs.mkdirSync(join(home, "agent-home"), { recursive: true });
+	fs.writeFileSync(join(home, "agent-home", "SUBAGENTS.md"), "Tilde rules.");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, GENTLE_PI_AGENT_HOME: "~/agent-home" }), "Tilde rules.");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" }), "Tilde rules.");
+});
+
 test("globalAgentInstructions resolves an unpinned home from the env itself, never from this host's home", async (t) => {
 	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 	const home = join(root, "home");
 	fs.mkdirSync(join(home, ".pi", "agent"), { recursive: true });
 	fs.writeFileSync(join(home, ".pi", "agent", "SUBAGENTS.md"), "Env home rules.");
-	assert.equal(globalAgentInstructions({ HOME: home }), "Env home rules.");
-	assert.equal(globalAgentInstructions({ HOME: "" }), undefined, "an empty home names no home");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home }), "Env home rules.");
+	assert.equal(globalAgentInstructions({ HOME: "", USERPROFILE: "" }), undefined, "an empty home names no home");
 	assert.equal(globalAgentInstructions({}), undefined, "an env naming no home and no pin composes nothing");
 });
 
@@ -991,6 +1001,13 @@ test("childArguments prefers the composed instructions inline and the transport 
 	assert.equal(inline[inline.indexOf("--append-system-prompt") + 1], composed);
 	const transported = childArguments(request(), "/tmp/agent-instructions.md", composed);
 	assert.equal(transported[transported.indexOf("--append-system-prompt") + 1], "/tmp/agent-instructions.md");
+});
+
+test("childArguments forwards composed global rules for an empty agent definition and appends nothing without them", () => {
+	const empty = request({ agent: { ...explorer, instructions: "" } });
+	const composed = childArguments(empty, undefined, "Global rules.");
+	assert.equal(composed[composed.indexOf("--append-system-prompt") + 1], "Global rules.");
+	assert.equal(childArguments(empty, undefined, undefined).includes("--append-system-prompt"), false, "an empty definition without global rules appends no prompt");
 });
 
 test("each subagent launch appends the global subagents.md after the agent definition, rereading it per spawn", async (t) => {

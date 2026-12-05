@@ -1480,18 +1480,30 @@ test("Diff toggle refreshes selected root without frame queries", async t => {
 test("Git selector switches history and changes without hidden or frame Git calls", async t => {
  const home = scopedDoubleEscCancelConfigHome(t);
  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
- const calls: Array<{ root: string; args: string[] }> = [];
- let extra = false, hold = false, releaseLate: (() => void) | undefined, renders = 0, holdRoot = "/repo";
+ const calls: Array<{ root: string; args: string[]; limit?: number }> = [];
+ let tracked = "worktree.ts";
+ let extra = false, deferCount = false, hold = false, releaseLate: (() => void) | undefined, renders = 0, holdRoot = "/repo";
  let initialHeld = false, releaseInitial!: () => void;
  const initialLoad = new Promise<void>(resolve => { releaseInitial = resolve; });
  const { pi, handlers } = fakePi();
  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
   activeProfile: () => undefined, rootExists: () => true,
+  changesLineCache: () => ({
+   beginScan: () => async inventories => {
+    for (const { files } of inventories) for (const file of files) {
+     if (file.status !== "untracked") continue;
+     if (deferCount) file.countsUnavailable = "deferred";
+     else { file.added = 3; file.diffRevision = "12:123"; }
+    }
+   },
+   retainRoots: () => {},
+  }),
   gitRunner: (root, limit) => async args => {
-   calls.push({ root, args });
+   calls.push({ root, args, limit });
    if (!initialHeld && limit && root === "/repo" && args[0] === "status") { initialHeld = true; await initialLoad; }
-   if (hold && limit && root === holdRoot && args[0] === "status") { hold = false; await new Promise<void>(resolve => { releaseLate = resolve; }); }
-   const output = args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0worktree /sibling\0\0" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc\n") : args[0] === "symbolic-ref" ? (root === "/main" ? "main\n" : "feature\n") : args[0] === "-c" ? `* \x1eabc\x1f\x1ffeat: ${root} history\x1e\n` : args[0] === "status" ? ` M ${root === "/main" ? "main" : "worktree"}.ts\0${extra && root === "/repo" ? "?? created.ts\0" : ""}` : args[0] === "diff" ? `${root === "/main" ? "7\t3\tmain" : "1\t0\tworktree"}.ts\n` : "";
+   const file = root === "/main" ? "main.ts" : tracked;
+   const output = args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0worktree /sibling\0\0" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc\n") : args[0] === "symbolic-ref" ? (root === "/main" ? "main\n" : "feature\n") : args[0] === "-c" ? `* \x1eabc\x1f\x1ffeat: ${root} history\x1e\n` : args[0] === "status" ? `${file ? ` M ${file}\0` : ""}${extra && root === "/repo" ? "?? created.ts\0" : ""}` : args[0] === "diff" && file ? `${root === "/main" ? "7\t3" : "1\t0"}\t${file}\n` : "";
+   if (hold && Boolean(limit) === (holdRoot === "/main") && root === holdRoot && args[0] === "status") { hold = false; await new Promise<void>(resolve => { releaseLate = resolve; }); }
    return { code: 0, stdout: output };
   },
  });
@@ -1527,6 +1539,38 @@ test("Git selector switches history and changes without hidden or frame Git call
   }
   assert.match(rows().join("\n"), /WORKTREE/); assert.match(rows().join("\n"), /worktree\.ts/, diagnostics()); assert.match(rows().join("\n"), /\/repo history/, diagnostics());
   assert.match(rows().join("\n"), /\+1 -0 · partial counts/, "worktree totals are labeled partial");
+  tracked = "shared.ts";
+  const turnArgs = [
+   ["worktree", "list", "--porcelain", "-z"],
+   ["rev-parse", "--verify", "-q", "HEAD"],
+   ["diff", "--numstat", "HEAD"],
+   ["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+   ["symbolic-ref", "--quiet", "--short", "HEAD"],
+   ["rev-parse", "--verify", "-q", "HEAD"],
+   ["-c", "color.ui=false", "log", "--graph", "--no-color", "--max-count=50", "--format=%x1e%h%x1f%D%x1f%s%x1e", "HEAD"],
+  ];
+  const sharedTurn = async (turnContext = ctx) => {
+   calls.length = 0;
+   await fire(handlers, "agent_end", turnContext); await changesSettled();
+   const byArgv = (a: string[], b: string[]) => JSON.stringify(a).localeCompare(JSON.stringify(b));
+   assert.deepEqual(calls.map(call => call.args).sort(byArgv), [...turnArgs].sort(byArgv), "settled same-root turn runs seven Git commands");
+   assert.ok(calls.every(call => call.root === "/repo"));
+   assert.equal(calls.filter(call => call.limit && ["diff", "status"].includes(call.args[0])).length, 0);
+   frame(); // The host consumes the invalidated rail on the next frame.
+  };
+  await sharedTurn();
+  assert.match(rows().join("\n"), /shared\.ts/);
+  assert.match(rows().join("\n"), /\+1 -0 · partial counts/);
+  assert.match(rows().join("\n"), /\/repo history/);
+  assert.doesNotMatch(rows().join("\n"), /worktree\.ts|\/repo\/shared\.ts/);
+  const sharedRenders = renders;
+  await sharedTurn();
+  assert.equal(renders, sharedRenders, "unchanged shared turn does not request a render");
+  tracked = "";
+  await sharedTurn();
+  assert.match(rows().join("\n"), /No changes\./);
+  assert.doesNotMatch(rows().join("\n"), /shared\.ts|Counts unavailable/);
+  tracked = "worktree.ts";
   extra = true;
   const otherSession = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "other-session" } } as ExtensionContext;
   const beforeOtherSession = calls.length;
@@ -1534,13 +1578,17 @@ test("Git selector switches history and changes without hidden or frame Git call
   assert.equal(calls.length, beforeOtherSession, "another session cannot scan the selected root");
   assert.doesNotMatch(rows().join("\n"), /created\.ts/);
   // Pi creates a new context wrapper for each event in the same session.
-  await fire(handlers, "agent_end", { ...ctx }); await changesSettled();
-  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
-  frame(); assert.match(rows().join("\n"), /created\.ts/, "turn end refreshes the visible selected worktree with a fresh context");
-  await fire(handlers, "agent_end", ctx); await changesSettled();
+  await sharedTurn({ ...ctx });
+  assert.match(rows().join("\n"), /created\.ts.*\+3 \[diff\]/, "turn end adopts completed untracked counts with a fresh context");
   const beforeUnchanged = renders;
+  await sharedTurn();
+  assert.equal(renders, beforeUnchanged, "unchanged untracked turn does not request a render");
+  deferCount = true;
+  calls.length = 0;
   await fire(handlers, "agent_end", ctx); await changesSettled();
-  assert.equal(renders, beforeUnchanged, "unchanged turn does not request a render");
+  assert.deepEqual(calls.filter(call => call.limit && ["diff", "status"].includes(call.args[0])).map(call => call.args[0]), ["diff", "status"], "deferred untracked counts keep the bounded direct reader");
+  frame(); assert.match(rows().join("\n"), /created\.ts/);
+  extra = false; tracked = "late.ts";
   hold = true; await fire(handlers, "agent_end", ctx);
   for (let i = 0; i < 100 && !releaseLate; i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(releaseLate);
@@ -1559,7 +1607,7 @@ test("Git selector switches history and changes without hidden or frame Git call
   assert.match(rows().join("\n"), /\+7 -3 · partial counts/, "selected main root supplies totals");
   const beforeLate = renders; releaseLate!(); await changesSettled();
   assert.equal(renders, beforeLate, "stale root result does not render");
-  frame(); assert.doesNotMatch(rows().join("\n"), /created\.ts|worktree\.ts/);
+  frame(); assert.doesNotMatch(rows().join("\n"), /created\.ts|worktree\.ts|late\.ts/);
   assert.equal(calls.some(call => call.root === "/sibling"), false);
   calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
   navClick("MAIN"); frame(); calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
@@ -1570,9 +1618,15 @@ test("Git selector switches history and changes without hidden or frame Git call
   holdRoot = "/main";
   for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("main.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.match(stripAnsi(frame().lines.join("\n")), /\[MAIN\]/);
+  calls.length = 0;
   hold = true; releaseLate = undefined; await fire(handlers, "agent_end", ctx);
   for (let i = 0; i < 100 && !releaseLate; i++) await new Promise(resolve => setTimeout(resolve, 5));
-  assert.ok(releaseLate); footer.dispose();
+  assert.ok(releaseLate);
+  assert.deepEqual(calls.filter(call => call.root === "/main" && ["diff", "status"].includes(call.args[0])), [
+   { root: "/main", args: ["diff", "--numstat", "HEAD"], limit: 1024 * 1024 },
+   { root: "/main", args: ["status", "--porcelain=v1", "--untracked-files=all", "-z"], limit: 1024 * 1024 },
+  ], "selected but unregistered root keeps the bounded direct reader");
+  footer.dispose();
   const afterDispose = renders; releaseLate!(); await changesSettled();
   assert.equal(renders, afterDispose, "disposed sidebar discards late results");
  } finally { releaseInitial(); releaseLate?.(); footer.dispose(); await fire(handlers, "session_shutdown", ctx); }

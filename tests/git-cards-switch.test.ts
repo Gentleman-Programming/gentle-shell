@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SidebarGitCards } from "../lib/git-cards.ts";
-import { changesModel, type ChangesModel, type GitRunner } from "../lib/shell-changes.ts";
+import { CHANGE_STATUS, WorktreeChangesTracker, changesModel, type ChangedFile, type ChangesModel, type GitRunner } from "../lib/shell-changes.ts";
+import { shellUntrackedLines } from "../lib/shell-untracked-lines.ts";
 
 // The GIT cards must paint the last good frame while a root switch is still
 // loading, exactly like SidebarTree.setRoot: a switch never flashes a loading
@@ -61,6 +62,63 @@ function fixture(settings = { history: true, diff: true }) {
 	const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
 	return { cards, calls, hold, release, render, settle, extra, failures, rejections, holdHistory, releaseHistory: () => releaseHistory?.(), publishes: () => publishes, failRepaint, delivered: () => delivered };
 }
+
+test("shared Changes recounts a same-size untracked rewrite with restored mtime", async () => {
+	let bytes = Buffer.from("aaaa\n");
+	let ctimeNs = 2_000_001n;
+	const reads: string[] = [];
+	const io = {
+		lstat: async () => ({ isFile: () => true, size: bytes.length, mtimeMs: 1, mtimeNs: 1_000_000n, ctimeNs, dev: 1n, ino: 1n }),
+		read: async (path: string, length: number, offset: number) => {
+			reads.push(path);
+			return bytes.subarray(offset, offset + length);
+		},
+	};
+	const gitCalls: string[] = [];
+	const git: GitRunner = async ([cmd]) => {
+		gitCalls.push(cmd);
+		return { code: 0, stdout: cmd === "worktree" ? `worktree ${MAIN}\0\0` : cmd === "rev-parse" ? "abc\n" : cmd === "status" ? "?? created.ts\0" : "" };
+	};
+	const tracker = new WorktreeChangesTracker(git, () => git, undefined, () => [MAIN], undefined, shellUntrackedLines(io));
+	const cards = new SidebarGitCards({
+		git: () => git,
+		untrackedLines: root => async path => {
+			const file: ChangedFile = { path, status: CHANGE_STATUS.UNTRACKED, added: 0, deleted: 0 };
+			await shellUntrackedLines(io).beginScan()([{ root, files: [file] }]);
+			return file.added;
+		},
+		fileRevision: () => undefined,
+		publish() {},
+	}, { history: false, diff: true });
+	const row = () => cards.changesRows(theme, 80, 8).find(line => line.includes("created.ts"));
+	cards.enter(MAIN);
+	await cards.refreshDiff();
+	assert.match(row() ?? "", /created\.ts.*\+1 \[diff\]/);
+	const sharedTurn = async () => {
+		reads.length = gitCalls.length = 0;
+		const capture = Promise.withResolvers<ChangesModel | undefined>();
+		const refresh = tracker.refresh({ root: MAIN, maxBytes: 1_000_000, resolve: capture.resolve });
+		await Promise.all([refresh, cards.refreshDiff(() => capture.promise)]);
+		assert.deepEqual(gitCalls, ["worktree", "rev-parse", "diff", "status"]);
+	};
+	await sharedTurn();
+	assert.match(row() ?? "", /created\.ts.*\+1 \[diff\]/);
+	assert.deepEqual(reads, ["/main/created.ts"]);
+	await sharedTurn();
+	assert.deepEqual(reads, []);
+
+	bytes = Buffer.from("a\na\n\n");
+	ctimeNs++; // One nanosecond later; size, mtime and inode are identical.
+	await sharedTurn();
+	assert.match(row() ?? "", /created\.ts.*\+3 \[diff\]/);
+	assert.deepEqual(reads, ["/main/created.ts"]);
+	await sharedTurn();
+	assert.deepEqual(reads, []);
+	const sharedRow = row();
+	await cards.refreshDiff();
+	assert.equal(row(), sharedRow, "the isolated direct reader agrees with the grouped count");
+	assert.deepEqual(reads, ["/main/created.ts"]);
+});
 
 test("a newer direct refresh wins over a held shared turn on the same root", async () => {
 	const f = fixture({ history: false, diff: true });

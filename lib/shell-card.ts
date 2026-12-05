@@ -271,9 +271,9 @@ export function cardRunningLine(tone: CardTone, theme: CardTheme, width: number)
 /**
  * The columns a continuing tool top gives the first line of its heading, and
  * the hint that line still shows. The hint is reserved only while it leaves
- * twelve heading columns; otherwise the heading takes the whole room. Both the
- * main transcript's quiet cards (cardTopRows) and the Agents overlay's thread
- * cards budget a title here, so a call keeps the same heading on either surface.
+ * twelve heading columns; otherwise the heading takes the whole room. The
+ * main transcript's quiet cards (cardTopRows) budget a title here. The Agents
+ * overlay's thread cards size their heading with headingFits, a separate rule.
  */
 export function cardTopTitleRoom(glyph: string | undefined, width: number, hint?: string, subtitle?: string): { room: number; hint: string | undefined } {
 	// Reserve the hint before wrapping, plus one rule column and enough heading

@@ -12,6 +12,7 @@ import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type Ta
 import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
+import { PATH_CONSENT_TITLE } from "../lib/path-consent-fence.ts";
 
 // Gentle Agents runner: every subagent is a child `pi --mode rpc` process.
 // The host only parses JSON lines, applies deltas to the store, answers
@@ -1732,6 +1733,79 @@ test("AgentRunner answers dialogs through askUser in task mode and cancels them 
 	assert.deepEqual(children[1].written.at(-1), { type: "extension_ui_response", id: "u2", cancelled: true });
 	assert.equal(store.get(background.id)?.status, TASK_STATUS.RUNNING);
 	assert.equal(store.get(task.id)?.status, TASK_STATUS.RUNNING, "answered questions do not leave the task waiting");
+});
+
+// #3612 S1: the outside-path confirmation of a background child reaches the host,
+// which shows it when it has a UI; the child waits for the answer.
+test("AgentRunner relays a background child's outside-path confirmation through askUser and still cancels its other dialogs", async () => {
+	const { runner, children, asks } = harness({ answer: { confirmed: true } });
+	const background = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	children[0].emit({ type: "extension_ui_request", id: "path", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /outside/notes.md" });
+	children[0].emit({ type: "extension_ui_request", id: "other", method: "confirm", title: "Delete?" });
+	await tick();
+	await tick();
+	assert.deepEqual(asks, [{ taskId: background.id, method: "confirm" }]);
+	const responses = children[0].written.filter((command) => command.type === "extension_ui_response");
+	assert.deepEqual(responses.find((command) => command.id === "path"), { type: "extension_ui_response", id: "path", confirmed: true });
+	assert.deepEqual(responses.find((command) => command.id === "other"), { type: "extension_ui_response", id: "other", cancelled: true });
+	runner.cancel(background.id);
+});
+
+test("AgentRunner relays for a background child only a confirm with the exact outside-path title (#3612)", async () => {
+	const { runner, children, asks } = harness({ answer: { confirmed: true } });
+	const background = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	const lookalikes: Array<[string, Record<string, unknown>]> = [
+		["select", { method: "select", title: PATH_CONSENT_TITLE, options: ["Yes", "No"] }],
+		["input", { method: "input", title: PATH_CONSENT_TITLE }],
+		["editor", { method: "editor", title: PATH_CONSENT_TITLE }],
+		["glyph", { method: "confirm", title: `❀ ${PATH_CONSENT_TITLE}` }],
+		["trailing", { method: "confirm", title: `${PATH_CONSENT_TITLE} ` }],
+		["lowercase", { method: "confirm", title: PATH_CONSENT_TITLE.toLowerCase() }],
+		["untitled", { method: "confirm" }],
+	];
+	children[0].emit({ type: "extension_ui_request", id: "exact", method: "confirm", title: PATH_CONSENT_TITLE, message: "read: /outside/notes.md" });
+	for (const [id, ask] of lookalikes) children[0].emit({ type: "extension_ui_request", id, message: "read: /outside/notes.md", ...ask });
+	await tick();
+	await tick();
+	assert.deepEqual(asks, [{ taskId: background.id, method: "confirm" }]);
+	const responses = children[0].written.filter((command) => command.type === "extension_ui_response");
+	assert.deepEqual(responses.find((command) => command.id === "exact"), { type: "extension_ui_response", id: "exact", confirmed: true });
+	for (const [id] of lookalikes) assert.deepEqual(responses.find((command) => command.id === id), { type: "extension_ui_response", id, cancelled: true }, id);
+	runner.cancel(background.id);
+});
+
+test("AgentRunner cancels a relayed outside-path confirmation when askUser throws, and answers nothing after the task is cancelled (#3612)", async () => {
+	const children: FakeChild[] = [];
+	let answer!: (value: { confirmed: boolean }) => void;
+	const askUser: RunnerHooks["askUser"] = async (_taskId, ask) => {
+		if (ask.id === "throws") throw new Error("fixture UI failed");
+		return new Promise((resolve) => { answer = resolve; });
+	};
+	const runner = new AgentRunner(new TaskStore(), { maxConcurrency: 2, stallTimeoutMs: 10_000 }, {
+		spawn: () => { const fake = fakeChild(); children.push(fake); return fake.child; },
+		now: () => 1,
+		schedule: () => () => {},
+		pi: { command: "pi", args: [] },
+	}, { askUser });
+	const failing = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	const cancelled = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	children[0].emit({ type: "extension_ui_request", id: "throws", method: "confirm", title: PATH_CONSENT_TITLE });
+	children[1].emit({ type: "extension_ui_request", id: "pending", method: "confirm", title: PATH_CONSENT_TITLE });
+	await tick();
+	await tick();
+	const responses = (child: FakeChild) => child.written.filter((command) => command.type === "extension_ui_response");
+	assert.deepEqual(responses(children[0]), [{ type: "extension_ui_response", id: "throws", cancelled: true }]);
+	assert.deepEqual(responses(children[1]), [], "the child waits while the human decides");
+	runner.cancel(cancelled.id);
+	await tick();
+	answer({ confirmed: true });
+	await tick();
+	await tick();
+	assert.deepEqual(responses(children[1]), [], "a cancelled task gets no late answer");
+	runner.cancel(failing.id);
 });
 
 test("AgentRunner cancels and fails when the child exits early", async () => {

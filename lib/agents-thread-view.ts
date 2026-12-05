@@ -1,5 +1,6 @@
 import { highlightCode } from "@earendil-works/pi-coding-agent";
 import { Markdown, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { CARD_CONTENT, cardContent } from "./card-content-policy.ts";
 import { CARD_TONE, cardBottom, cardInnerWidth, cardLine, cardRunningLine, cardTopRows, cardTopTitleRoom, floatRows, paintSurfaceRow, surfaceOpener, type CardTheme, type CardTone } from "./shell-card.ts";
 import { formatToolCall, type QuietToolName } from "./tool-call-title.ts";
 import { sanitizeTerminalText } from "./terminal-theme.ts";
@@ -18,6 +19,17 @@ export interface AgentsThreadTheme extends CardTheme {
 	italic?(text: string): string;
 	strikethrough?(text: string): string;
 	underline?(text: string): string;
+}
+
+/** Which parts of the transcript the reader currently wants to see. `showToolOutput: true` expands every tool body to its full output; `expandedTools` maps a single tool card's callId to that card's state, outranking the global flag. `showThinkingItems` maps one thinking block's `thinking:<index>` key to its visibility, outranking `showThinking` for that block alone. */
+export interface ThreadRenderOptions {
+	showThinking?: boolean;
+	/** Per-thinking-block visibility overrides, keyed `thinking:<index>`. */
+	showThinkingItems?: ReadonlyMap<string, boolean>;
+	/** The `thinking:<index>` key of the thinking item currently being rendered. */
+	thinkingKey?: string;
+	showToolOutput?: boolean;
+	expandedTools?: ReadonlyMap<string, boolean>;
 }
 
 interface DefaultTextStyleLike {
@@ -88,14 +100,23 @@ const TOOL_GLYPH: Record<string, string> = {
 	write: "+",
 };
 
+const PREVIEW_LINE_LIMIT = 3;
+// The tools whose cards draw the command alone while the Card content
+// preference is minimal — the same set the main transcript's quiet tools use.
+const COMMAND_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "bash", "grep", "find", "ls", "edit", "write"]);
+// The one row a hidden thinking block keeps, mirroring the main transcript's
+// collapsed-thinking label (pi assistant-message.js).
+const HIDDEN_THINKING_LABEL = "Thinking...";
+const COLLAPSE_HINT = "ctrl+o to collapse";
+const EXPAND_HINT = "ctrl+o to expand";
 // Pi's generic tool row (render-utils.js): the collapsed args summary clips
-// at 100 characters, and the output sits inside one Box(1,1) block whose rows
-// carry a state-dependent background, exactly the roles pi's
+// at 100 characters, and the body previews its first ten lines
+// (tool-execution.js FALLBACK_PREVIEW_LINES) inside one Box(1,1) block whose
+// rows carry a state-dependent background, exactly the roles pi's
 // ToolExecutionComponent picks (updateDisplay): pending while the call runs,
-// error when it failed, success once it finished. Pi previews the first ten
-// lines behind a ctrl+o expand row; the overlay has no expand key, so every
-// line stays rendered and reachable through the scrolling the thread has.
+// error when it failed, success once it finished.
 const COLLAPSED_ARGS_CHARS = 100;
+const GENERIC_PREVIEW_LINES = 10;
 const GENERIC_RUNNING_TEXT = "running…";
 
 // The Box background role pi's generic tool block uses for `item`'s call state.
@@ -106,9 +127,9 @@ function genericBackgroundRole(item: ToolItem): string {
 
 // The heading room comes from the main transcript's own budget for a
 // continuing tool top (cardTopTitleRoom), so the overlay titles a call with
-// exactly the columns its rule keeps.
-function headSummaryRoom(inner: number, glyph: string): number {
-	return cardTopTitleRoom(glyph, inner).room;
+// exactly the columns its rule keeps and drops the hint under the same rule.
+function headSummaryRoom(inner: number, glyph: string, hint?: string): number {
+	return cardTopTitleRoom(glyph, inner, hint).room;
 }
 
 // The heading the main transcript's quiet cards give the same call: their
@@ -120,6 +141,13 @@ function toolTitle(item: ToolItem, theme: AgentsThreadTheme, room: number): stri
 	// command lines: nothing here could ever reveal the rows the count names.
 	const title = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room, foldCount: false });
 	return truncateToWidth(title, room, "…");
+}
+
+// The expand key rides the top rule like the main transcript's tools, but only
+// when there is output to show: a running call with no result yet has nothing
+// to toggle.
+function expandHint(item: ToolItem, expanded: boolean): string | undefined {
+	return item.output.length === 0 ? undefined : expanded ? COLLAPSE_HINT : EXPAND_HINT;
 }
 
 // Pi's replaceTabs (render-utils.js): tabs render as three spaces inside
@@ -156,14 +184,19 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 	return [`${title} ${theme.fg("muted", preview)}`];
 }
 
-// Pi's generic result fallback (tool-execution.js): the output lines in the
-// toolOutput role, in the error role for a failed call. Unlike the ten-line
-// preview behind a ctrl+o row, every line stays rendered: the overlay has no
-// expand key, so a fold row would hide the rest of a long result for good.
-function genericToolBody(item: ToolItem, theme: AgentsThreadTheme): string[] {
+// Pi's generic result fallback (tool-execution.js): the first ten output
+// lines in the toolOutput role with a muted expand row for the rest; an
+// errored call keeps its output tail visible in the error role instead.
+function genericToolBody(item: ToolItem, theme: AgentsThreadTheme, expanded: boolean): string[] {
 	if (item.output.length === 0) return item.running ? [theme.fg("muted", GENERIC_RUNNING_TEXT)] : [];
-	const role = item.isError ? "error" : "toolOutput";
-	return item.output.split("\n").map((line) => theme.fg(role, replaceTabs(line)));
+	const lines = item.output.split("\n").map(replaceTabs);
+	if (expanded) return lines.map((line) => theme.fg(item.isError ? "error" : "toolOutput", line));
+	const shown = item.isError ? lines.slice(-GENERIC_PREVIEW_LINES) : lines.slice(0, GENERIC_PREVIEW_LINES);
+	const rows = shown.map((line) => theme.fg(item.isError ? "error" : "toolOutput", line));
+	const hidden = lines.length - shown.length;
+	if (hidden <= 0) return rows;
+	const more = theme.fg("muted", `... (${hidden} more lines, ${EXPAND_HINT})`);
+	return item.isError ? [more, ...rows] : [...rows, more];
 }
 
 // One pi generic tool block (tool-execution.js): the rows sit inside a
@@ -171,7 +204,7 @@ function genericToolBody(item: ToolItem, theme: AgentsThreadTheme): string[] {
 // carries the theme's toolPendingBg background when the theme can paint it.
 function renderGenericTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean): string[] {
 	const inner = Math.max(1, width - 2);
-	const rows = [...genericToolHead(item, theme, expanded), ...genericToolBody(item, theme)]
+	const rows = [...genericToolHead(item, theme, expanded), ...genericToolBody(item, theme, expanded)]
 		.flatMap((row) => row.split("\n").flatMap((line) => (line === "" ? [""] : wrapTextWithAnsi(line, inner))));
 	const open = surfaceOpener(theme, genericBackgroundRole(item));
 	const boxed = (row: string): string => {
@@ -190,33 +223,35 @@ function renderGenericTool(item: ToolItem, theme: AgentsThreadTheme, width: numb
 	return [blank, ...rows.map((line) => boxed(`${pad}${line}`)), blank];
 }
 
-function toolBodyRows(item: ToolItem, theme: AgentsThreadTheme, tone: CardTone, inner: number): string[] {
+function toolBodyRows(item: ToolItem, theme: AgentsThreadTheme, tone: CardTone, inner: number, expanded: boolean): string[] {
 	const lines = item.output.split("\n");
 	while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
 	if (lines.length === 0) return item.running ? [cardRunningLine(tone, theme, inner)] : [];
-	// Every retained row stays rendered, like the generic block: the overlay has
-	// no expand key, so neither a preview tail nor the hidden result of a minimal
-	// card could ever be revealed again.
+	// Minimal command-only cards hide their collapsed result: the command in
+	// the head is the card, one expand key away, exactly like the main
+	// transcript. Errors keep their tail so a red card always says why.
+	if (!expanded && !item.isError && cardContent() === CARD_CONTENT.MINIMAL && COMMAND_ONLY_TOOLS.has(item.name)) return [];
 	// The main transcript wraps each row to the card's content columns and only
 	// tails the wrapped rows when collapsed, so wrapping never cuts output.
 	const wrapped = lines.flatMap((line) => (line === "" ? [""] : wrapTextWithAnsi(line.trimEnd(), cardInnerWidth(inner))));
 	// quiet-tools' body roles: an error reads in the error role at every
 	// state, a partial (still running) stream keeps its rows muted, and a
-	// completed call reads its whole result in toolOutput.
-	const role = item.isError ? "error" : item.running ? "muted" : "toolOutput";
-	return wrapped.map((row) => cardLine(theme.fg(role, row), tone, theme, inner));
+	// completed call shows toolOutput only once expanded.
+	const role = item.isError ? "error" : item.running ? "muted" : expanded ? "toolOutput" : "muted";
+	return (expanded ? wrapped : wrapped.slice(-PREVIEW_LINE_LIMIT)).map((row) => cardLine(theme.fg(role, row), tone, theme, inner));
 }
 
 function renderTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean): string[] {
 	// The codemode card mirrors the main context's own card head exactly
 	// (codemode-renderer.ts): glyph λ, title "Code", and the info tone on a
-	// finished call, over the overlay's own body rows.
+	// finished call, over the overlay's existing body and preview behavior.
 	if (item.name === "codemode") {
 		const tone: CardTone = item.isError ? CARD_TONE.ERROR : item.running ? CARD_TONE.WARNING : CARD_TONE.INFO;
 		return floatRows(tone, theme, width, (inner) => {
+			const hint = expandHint(item, expanded);
 			return {
-				head: cardTopRows({ title: "Code", glyph: "λ", body: [], tone }, theme, inner),
-				body: toolBodyRows(item, theme, tone, inner),
+				head: cardTopRows({ title: "Code", glyph: "λ", body: [], tone }, theme, inner, hint),
+				body: toolBodyRows(item, theme, tone, inner, expanded),
 				bottom: cardBottom(tone, theme, inner),
 				afterHeading: true,
 			};
@@ -230,9 +265,10 @@ function renderTool(item: ToolItem, theme: AgentsThreadTheme, width: number, exp
 	if (glyph === undefined) return renderGenericTool(item, theme, width, expanded);
 	const tone: CardTone = item.isError ? CARD_TONE.ERROR : item.running ? CARD_TONE.WARNING : CARD_TONE.SUCCESS;
 	return floatRows(tone, theme, width, (inner) => {
+		const hint = expandHint(item, expanded);
 		return {
-			head: cardTopRows({ title: toolTitle(item, theme, headSummaryRoom(inner, glyph)), glyph, body: [], tone }, theme, inner),
-			body: toolBodyRows(item, theme, tone, inner),
+			head: cardTopRows({ title: toolTitle(item, theme, headSummaryRoom(inner, glyph, hint)), glyph, body: [], tone }, theme, inner, hint),
+			body: toolBodyRows(item, theme, tone, inner, expanded),
 			bottom: cardBottom(tone, theme, inner),
 			afterHeading: true,
 		};
@@ -240,22 +276,33 @@ function renderTool(item: ToolItem, theme: AgentsThreadTheme, width: number, exp
 }
 
 /** Render already-sanitized, bounded protocol items in the main transcript's shapes. */
-export function renderThreadItem(item: ThreadItem, theme: AgentsThreadTheme, width: number): string[] {
+export function renderThreadItem(item: ThreadItem, theme: AgentsThreadTheme, width: number, options: ThreadRenderOptions = {}): string[] {
 	if (width <= 0) return [];
 	switch (item.kind) {
 		case THREAD_ITEM.TEXT:
 			return markdownBlock(item.text, theme, width);
-		case THREAD_ITEM.THINKING:
+		case THREAD_ITEM.THINKING: {
+			// A block's own override outranks the global state, exactly like
+			// pi's per-run thinkingVisibilityOverrides over hideThinkingBlock.
+			const override = options.thinkingKey === undefined ? undefined : options.showThinkingItems?.get(options.thinkingKey);
+			const shown = override ?? options.showThinking !== false;
+			if (!shown) {
+				// Hidden thinking keeps exactly one label row, the main
+				// transcript's collapsed-thinking recipe: the label in the
+				// thinkingText role, italic only when the theme has the style.
+				const label = theme.fg("thinkingText", HIDDEN_THINKING_LABEL);
+				return [...new Text(theme.italic ? theme.italic(label) : label, 1, 0).render(width)];
+			}
 			return markdownBlock(item.text, theme, width, {
-				color: (text: string) => theme.fg('thinkingText', text),
+				color: (text) => theme.fg("thinkingText", text),
 				italic: true,
 			});
+		}
 		case THREAD_ITEM.NOTE:
-			return plainBlock(item.text, theme, 'muted', width);
+			return plainBlock(item.text, theme, "muted", width);
 		case THREAD_ITEM.TOOL:
-			return renderTool(item, theme, width, false);
+			return renderTool(item, theme, width, options.expandedTools?.get(item.callId) ?? options.showToolOutput === true);
 		default:
 			return [];
 	}
 }
-

@@ -6,14 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import shell, { shellGitRunner } from "../extensions/gentle-shell.ts";
 import { SESSION_CHANGE_ENTRY } from "../lib/session-changes.ts";
-import { SESSION_WORKTREE_ENTRY } from "../lib/session-worktree-registry.ts";
+import { SESSION_WORKTREE_ENTRY, resolveSessionWorktreeWithGit } from "../lib/session-worktree-registry.ts";
 
 // /gentle:changes shows the current Git state (working tree vs HEAD, untracked
 // included) of the session's repository and of every worktree its subagents
 // used. Captured write/edit evidence only names roots; Git names the files.
 
 type Runner = (root: string) => (args: string[]) => Promise<{ stdout: string; code: number }>;
-function fixture(entries: any[] = [], options: { root?: string; sessionId?: string; gitRunner?: Runner; pollMs?: number } = {}) {
+function fixture(entries: any[] = [], options: { root?: string; sessionId?: string; gitRunner?: Runner; pollMs?: number; resolveWorktree?: (path: string, cwd: string) => { root: string; commonDir: string } | undefined } = {}) {
 	const handlers = new Map<string, Function[]>(), listeners = new Map<string, Function[]>();
 	const commands = new Map<string, any>(), widgets = new Map<string, any>();
 	let gitCalls = 0;
@@ -28,7 +28,7 @@ function fixture(entries: any[] = [], options: { root?: string; sessionId?: stri
 	const ctx: any = { hasUI:true, cwd:root, sessionManager:{getSessionId:()=>sessionId,getEntries:()=>entries},
 		ui: { setFooter() {}, getEditorComponent:()=>({}), setWorkingVisible() {}, setWidget:(key,value)=>value===undefined?widgets.delete(key):widgets.set(key,value), notify:(text,level)=>{ notices.push(text); levels.push(level); },
 			custom:(factory:any)=>new Promise(resolve=>{ overlay.close=()=>resolve(null); overlay.view=factory({terminal:{rows:40,columns:200},requestRender(){}},{fg:(_c:string,t:string)=>t,bold:(t:string)=>t},{},resolve); }) } };
-	shell(pi,{GENTLE_PI_SHELL_CHANGES_POLL_MS:String(options.pollMs ?? 60_000)}, {resolveWorktree:()=>({root,commonDir:root+"/.git"}),devBinary:()=>undefined,
+	shell(pi,{GENTLE_PI_SHELL_CHANGES_POLL_MS:String(options.pollMs ?? 60_000)}, {resolveWorktree:options.resolveWorktree??(()=>({root,commonDir:root+"/.git"})),devBinary:()=>undefined,
 		gitRunner:(cwd)=>async(args)=>{gitCalls++; return options.gitRunner ? options.gitRunner(cwd)(args) : await new Promise<any>(()=>{});} });
 	const fire=async(key,event={})=>{for(const fn of handlers.get(key)??[]) await fn(event,ctx);};
 	// Opens the panel and closes it again: its groups (root, branch, files)
@@ -255,5 +255,42 @@ test("a repository rooted at HOME is never scanned by Changes", async (t) => {
 	assert.equal(await f.panel(), undefined);
 	assert.equal(f.gitCalls(), 0);
 	assert.doesNotMatch(f.notices.join("\n"), /Git status failed|Could not read/, "a filtered home root is not a failed scan");
+	await f.fire("session_shutdown");
+});
+
+function gitRepoAt(root: string) {
+	mkdirSync(root, { recursive: true });
+	const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+	git("init", "-q", "--initial-branch=main");
+	writeFileSync(join(root, "app.ts"), "base\n");
+	git("add", "app.ts"); git("commit", "-q", "-m", "base");
+	writeFileSync(join(root, "app.ts"), "edited\n");
+	return git;
+}
+
+test("a non-Git umbrella folder lists its nested repositories grouped per repo", async (t) => {
+	const umbrella = realpathSync(mkdtempSync(join(tmpdir(), "gentle-changes-umbrella-")));
+	t.after(() => rmSync(umbrella, { recursive: true, force: true }));
+	gitRepoAt(join(umbrella, "frontend")); gitRepoAt(join(umbrella, "backend"));
+	const f = fixture([], { root: umbrella, gitRunner: real, resolveWorktree: resolveSessionWorktreeWithGit });
+	await f.fire("session_start");
+	assert.equal(f.gitCalls(), 0, "session_start never runs Git");
+	await f.fire("agent_end"); await settle();
+	assert.equal(f.widgets.has("gentle-shell-changes"), true);
+	const panel = await f.panel();
+	assert.deepEqual(panel!.trees.map(tree => [tree.root, tree.files]), [[join(umbrella, "backend"), ["app.ts"]], [join(umbrella, "frontend"), ["app.ts"]]]);
+	assert.equal(f.entries.some(entry => entry.customType === SESSION_WORKTREE_ENTRY), false, "discovered repositories are display roots, never registered");
+	await f.fire("session_shutdown");
+});
+
+test("inside a Git repository a nested repository is not discovered", async (t) => {
+	const repo = tempRepo(t);
+	writeFileSync(join(repo.root, "file.ts"), "dirty\n");
+	gitRepoAt(join(repo.root, "child"));
+	const f = fixture([], { root: repo.root, gitRunner: real, resolveWorktree: resolveSessionWorktreeWithGit });
+	await f.fire("session_start");
+	await f.fire("agent_end"); await settle();
+	const panel = await f.panel();
+	assert.deepEqual(panel!.trees.map(tree => [tree.root, tree.files]), [[repo.root, ["file.ts"]]]);
 	await f.fire("session_shutdown");
 });

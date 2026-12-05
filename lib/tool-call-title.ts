@@ -58,12 +58,22 @@ function bashSummary(command: string, width: number): string {
 }
 
 // Clips plain text to `width` columns with a trailing ellipsis and no SGR reset,
-// so the caller's title style still covers the suffix that follows.
+// so the caller's title style still covers the suffix that follows. The scan
+// walks the text once and stops before the glyph that would overflow the room,
+// instead of re-copying and re-measuring the whole string per removed character.
 function clipPlain(text: string, width: number): string {
 	if (visibleWidth(text) <= width) return text;
-	let clipped = Array.from(text);
-	while (clipped.length > 0 && visibleWidth(clipped.join("")) > width - 1) clipped = clipped.slice(0, -1);
-	return `${clipped.join("")}…`;
+	const glyphs = Array.from(text);
+	const room = Math.max(0, width - 1);
+	let kept = 0;
+	let keptWidth = 0;
+	while (kept < glyphs.length) {
+		const glyphWidth = visibleWidth(glyphs[kept]!);
+		if (keptWidth + glyphWidth > room) break;
+		keptWidth += glyphWidth;
+		kept += 1;
+	}
+	return `${glyphs.slice(0, kept).join("")}…`;
 }
 
 export function formatToolCall(toolName: QuietToolName, args: Record<string, unknown>, theme: ToolCallTitleTheme, summary?: { width: number }): string {

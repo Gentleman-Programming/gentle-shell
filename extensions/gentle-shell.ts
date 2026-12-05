@@ -160,7 +160,7 @@ import { buildProfileCards, type ProfileCardId, type ProfileCardsFrame, type Pro
 import { buildEngramCards, deriveEngramCloudSnapshot, engramCardsDigest, engramDashboardUrl, parseEngramEnrollment, parseEngramHealth, parseEngramObservationList, parseEngramStats, type EngramCardId, type EngramObservationSnapshot, type EngramCardsSnapshot } from "../lib/engram-cards.ts";
 import { ENGRAM_DEFAULT_PORT } from "../lib/gentle-shell-bundled.ts";
 import { discoverSidebarGitRoots, type SidebarGitRoots } from "../lib/sidebar-git-roots.ts";
-import { chromeSurface, panelSheetBackHit, renderPanelSheet, renderWorkRow, setChromeSurface, workRowLead } from "../lib/shell-panel.ts";
+import { chromeSurface, panelSheetBackHit, renderPanelHeader, renderPanelRow, renderPanelSheet, renderWorkRow, setChromeSurface, workRowLead } from "../lib/shell-panel.ts";
 import { installPagePaint, type PageTheme } from "../lib/shell-page.ts";
 import { layoutSchematic } from "../lib/visual-layout-preview.ts";
 import { collectSessionStats, type SessionStats } from "../lib/shell-stats.ts";
@@ -2647,8 +2647,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	let refreshSidebarHistory: (() => Promise<void>) | undefined;
 	let refreshSidebarDiff: (() => Promise<void>) | undefined;
 	let refreshSidebarTree: (() => void) | undefined;
-	let toggleSidebarDiff: (() => void) | undefined;
-	let toggleSidebarHistory: (() => void) | undefined;
+	let configureSidebarTabs: (() => void) | undefined;
 	let review: ReviewSidebarSnapshot | undefined;
 	let runningJobs: RunningJobDisplay[] | undefined;
 	let jobsCollapsed = false;
@@ -2881,17 +2880,16 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			disposeFooter?.();
 			sidebarTui = tui;
 			if (tui.terminal) sidebarState(tui).visibility = { todo: visualSettings.visibility.todo };
-			// Sidebar identities are needed only when installing an actual rail.
 			const treeRoot = ctx.sessionManager.getCwd();
-			const gitRoot = tui.terminal ? worktreeOrNone(ctx.cwd, ctx.cwd)?.root : undefined;
-			const treeGitRoot = tui.terminal && treeRoot !== ctx.cwd ? worktreeOrNone(treeRoot, treeRoot)?.root : gitRoot;
-			const hasGitRoot = gitRoot !== undefined;
 			renderHost = { requestRender: () => tui.requestRender(), invalidateSidebar: () => invalidateSidebar(tui) };
-			let gitActive = false, aliveGit = true, generation = 0, diffOpening = false;
+			let gitActive = false, footerAlive = true, generation = 0, diffOpening = false;
 			let roots: SidebarGitRoots | undefined;
+			let discoveryPending = false;
 			let selectedRoot = ctx.cwd;
-			const valid = (version: number) => aliveGit && gitActive && generation === version && currentContext === ctx && changes === tracker;
-			const guardedGit = (root: string, version: number): GitRunner => async args => valid(version) ? git.run(root, 1024 * 1024)(args) : { code: 128, stdout: "" };
+			const liveRail = () => footerAlive && currentContext === ctx && changes === tracker && sidebarState(tui).ownsHost?.();
+			const gitEnabled = () => tabsSettings.policy === "on" && tabsSettings.git === "on" && (tabsSettings.gitHistory === "on" || tabsSettings.diff === "on");
+			const valid = (version: number) => gitActive && generation === version && gitEnabled() && liveRail();
+			const guardedGit = (root: string, version: number): GitRunner => async args => valid(version) ? git.run(root, 1024 * 1024)(args) : failedGitRead();
 			// The GIT history and changes cards are one root-keyed state machine: a
 			// MAIN/WORKTREE switch keeps the last good frame painted until the newly
 			// selected root's history and diff have answered, then swaps it with a
@@ -2908,13 +2906,39 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				offsetRoot = root;
 			};
 			const gitCardsState = new SidebarGitCards({
-				git: root => git.run(root, 1024 * 1024),
+				git: root => guardedGit(root, generation),
 				untrackedLines, fileRevision,
-				publish: () => { if (!aliveGit) return; syncGitOffsets(); invalidateSidebar(tui); tui.requestRender(); },
+				publish: () => { if (!valid(generation)) return; syncGitOffsets(); invalidateSidebar(tui); tui.requestRender(); },
 			}, { history: tabsSettings.gitHistory === "on", diff: tabsSettings.diff === "on" });
-			const configureGitCards = () => gitCardsState.configure({ history: tabsSettings.gitHistory === "on", diff: tabsSettings.diff === "on" });
-			toggleSidebarHistory = configureGitCards;
-			toggleSidebarDiff = configureGitCards;
+			const leaveGit = () => {
+				if (!gitActive) return;
+				gitActive = false; generation++; discoveryPending = false; gitCardsState.leave();
+			};
+			const discoverGit = () => {
+				if (discoveryPending || !valid(generation)) return;
+				const version = ++generation;
+				discoveryPending = true;
+				// Rediscovery keeps the last good frame and any surviving selection.
+				const reentry = roots?.state === "ready";
+				const stillActive = () => {
+					if (valid(version)) return true;
+					// Layout can become ineligible before it delivers onDestination.
+					if (generation === version) leaveGit();
+					return false;
+				};
+				void Promise.resolve().then(async () => {
+					if (!stillActive()) return;
+					const result = await discoverSidebarGitRoots(guardedGit(ctx.cwd, version));
+					if (!stillActive()) return;
+					discoveryPending = false;
+					if (result.state === "ready") {
+						if (!reentry || (selectedRoot !== result.main && selectedRoot !== result.wt)) selectedRoot = result.wt;
+						roots = result;
+						gitCardsState.enter(selectedRoot);
+					} else if (!reentry) roots = result;
+					invalidateSidebar(tui); tui.requestRender();
+				}).catch(() => { /* A detached host repaint failure is not a failed Git read. */ });
+			};
 			const refreshHistoryCards = () => gitCardsState.refreshHistory();
 			const refreshDiffCards = () => gitCardsState.refreshDiff();
 			refreshSidebarHistory = refreshHistoryCards;
@@ -2972,8 +2996,14 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			const gitCards: SidebarRail = {
 				surface: "panel",
 				// The selector and offsets follow the painted root during a deferred switch.
-				digest: () => JSON.stringify([gitRail.digest?.(), roots, selectedRoot, diffOffset, diffCollapsed, diffHovered, visualSettings.density]),
+				digest: () => JSON.stringify([gitRail.digest?.(), roots, discoveryPending, selectedRoot, diffOffset, diffCollapsed, diffHovered, visualSettings.density]),
 				render(width) {
+					if (roots?.state !== "ready") {
+						const header = renderPanelHeader(theme, width, { title: "Git", open: true });
+						const row = (text: string) => renderPanelRow(width, theme.fg("muted", text));
+						return discoveryPending || !roots ? [header, row("Detecting Git worktree…")]
+							: [header, row("Git worktree unavailable."), row("Click to retry after running git init.")];
+					}
 					const showGit = tabsSettings.gitHistory === "on", showDiff = tabsSettings.diff === "on";
 					const bothOpen = showGit && showDiff && !historyCollapsed && !diffCollapsed;
 					// The separating row between the two equal-weight cards reserves one
@@ -3008,6 +3038,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				// The separating row belongs to neither card: the history group ends
 				// before it, so both cards keep equal spans and the tinted paint fills it.
 				cardGroups: () => {
+					if (roots?.state !== "ready") return { groups: [{ start: 0, end: discoveryPending || !roots ? 2 : 3 }] };
 					const tintedGap = tabsSettings.gitHistory === "on" && tabsSettings.diff === "on" && !historyCollapsed && !diffCollapsed && chromeSurface() !== "transparent";
 					// The separating row belongs to neither card: the history group ends
 					// before it, so both cards keep equal spans and the tinted paint fills it.
@@ -3015,6 +3046,12 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				},
 				invalidate() {},
 				handleMouse(event) {
+					if (!valid(generation)) return undefined;
+					if (roots?.state !== "ready") {
+						if (discoveryPending || roots?.state !== "error" || event.type !== "click" || event.button !== "left") return undefined;
+						discoverGit();
+						return { handled: true, render: true };
+					}
 					if (selectorVisible() && event.y === 0) {
 						if (event.type !== "click" || event.button !== "left" || roots?.state !== "ready") return undefined;
 						if (event.width < 16 + selectorInset()) return undefined;
@@ -3314,18 +3351,35 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			let treeViewport = 1;
 			let disposeTreePreview: (() => void) | undefined;
 			const openTreeFile = (root: string) => (path: string) => { disposeTreePreview?.(); void showTreeFileOverlay(ctx, root, path, dispose => { disposeTreePreview = dispose; }, deps.treeReadFile ?? readTreeFilePreview).catch(() => ctx.ui.notify("Could not open file preview", "warning")); };
-			let treeRoots: SidebarGitRoots | undefined, treeSelectedRoot = treeRoot, treeActive = false, treeEpoch = 0;
+			let treeRoots: Extract<SidebarGitRoots, { state: "ready" }> | undefined, treeSelectedRoot = treeRoot, treeActive = false, treeEpoch = 0;
 			// One model owns every root: it keeps each root's snapshot, holds the
 			// previous root painted until a root never visited answers, and reads it
 			// once. The host only names the selected root.
-			const tree = new SidebarTree(treeRoot, theme, () => { invalidateSidebar(tui); tui.requestRender(); }, deps.treeReadDirectory, (path, root) => openTreeFile(root)(path));
-			const treeSession = new SidebarTreeSession(tree, treeGitRoot ?? treeRoot, treeGitRoot ? git.run(treeGitRoot, 1024 * 1024) : undefined);
+			const treeEnabled = () => tabsSettings.policy === "on" && tabsSettings.tree === "on";
+			const validTree = (epoch: number) => treeActive && epoch === treeEpoch && treeEnabled() && liveRail();
+			const tree = new SidebarTree(treeRoot, theme, () => {
+				if (!validTree(treeEpoch)) return;
+				try { invalidateSidebar(tui); tui.requestRender(); }
+				catch { /* A host repaint must not reject a settled TREE read. */ }
+			}, deps.treeReadDirectory, (path, root) => openTreeFile(root)(path));
+			const treeSession = new SidebarTreeSession(tree, treeRoot);
+			const treeGit = (root: string, epoch: number): GitRunner => async args => validTree(epoch) ? git.run(root, 1024 * 1024)(args) : failedGitRead();
+			const leaveTree = () => {
+				if (!treeActive) return;
+				treeActive = false; treeEpoch++; treeSession.setActive(false);
+			};
 			const selectTreeRoot = (root: string) => {
-				if (root === treeSelectedRoot) return;
+				if (root === treeSelectedRoot || !validTree(treeEpoch)) return;
 				treeSelectedRoot = root;
-				treeSession.setRoot(root, git.run(root, 1024 * 1024));
+				treeSession.setRoot(root, treeGit(root, treeEpoch));
 				invalidateSidebar(tui); tui.requestRender();
 			};
+			const configureTabs = () => {
+				if (!gitEnabled()) leaveGit();
+				if (!treeEnabled()) leaveTree();
+				gitCardsState.configure({ history: tabsSettings.gitHistory === "on", diff: tabsSettings.diff === "on" });
+			};
+			configureSidebarTabs = configureTabs;
 			const refreshTree = () => treeSession.refresh();
 			refreshSidebarTree = refreshTree;
 			// Use the same logical width for the loose selector's paint and hits.
@@ -3752,23 +3806,34 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				},
 			});
 			const statsRail: SidebarRail = Object.assign(statsRegion, { surface: statsCard.surface, digest: statsCard.digest, cardGroups: statsCard.cardGroups });
-			const uninstall = installSidebar(tui, theme, () => visualSettings.statusPlacement, () => visualSettings.headerPlacement, () => visualSettings.density, () => tabsSettings.policy === "on" ? [...(tabsSettings.main === "on" ? [{ id: "main", label: "MAIN" }] : []), ...(hasGitRoot && tabsSettings.git === "on" && (tabsSettings.gitHistory === "on" || tabsSettings.diff === "on") ? [{ id: "git", label: "GIT", rail: gitCards }] : []), ...(tabsSettings.tree === "on" ? [{ id: "tree", label: "TREE", rail: treeRail }] : []), ...(tabsSettings.profile === "on" ? [{ id: "profile", label: "PROF", rail: profileRail }] : []), ...(tabsSettings.mem === "on" && (tabsSettings.memLocal === "on" || tabsSettings.memCloud === "on") ? [{ id: "mem", label: "MEM", rail: engramRail }] : []), ...(tabsSettings.stats === "on" ? [{ id: "stats", label: "STAT", rail: statsRail }] : [])] : [], id => {
+			const uninstall = installSidebar(tui, theme, () => visualSettings.statusPlacement, () => visualSettings.headerPlacement, () => visualSettings.density, () => tabsSettings.policy === "on" ? [...(tabsSettings.main === "on" ? [{ id: "main", label: "MAIN" }] : []), ...(gitEnabled() ? [{ id: "git", label: "GIT", rail: gitCards }] : []), ...(treeEnabled() ? [{ id: "tree", label: "TREE", rail: treeRail }] : []), ...(tabsSettings.profile === "on" ? [{ id: "profile", label: "PROF", rail: profileRail }] : []), ...(tabsSettings.mem === "on" && (tabsSettings.memLocal === "on" || tabsSettings.memCloud === "on") ? [{ id: "mem", label: "MEM", rail: engramRail }] : []), ...(tabsSettings.stats === "on" ? [{ id: "stats", label: "STAT", rail: statsRail }] : [])] : [], id => {
 				if (id !== "profile" || profileWidth !== tui.terminal?.columns) profileRegion.clearHover();
 				profileWidth = tui.terminal?.columns;
 				if (id === "tree" && !treeActive) {
 					treeActive = true; const epoch = ++treeEpoch;
-					queueMicrotask(() => {
-						if (!treeActive || epoch !== treeEpoch) return;
+					const stillActive = () => {
+						if (validTree(epoch)) return true;
+						if (treeEpoch === epoch) leaveTree();
+						return false;
+					};
+					void Promise.resolve().then(async () => {
+						if (!stillActive()) return;
+						// Refresh the validated selection even if rediscovery fails. A fresh
+						// TREE has no runner until discovery validates its first root.
+						const cached = treeRoots !== undefined;
+						if (cached) treeSession.setRoot(treeSelectedRoot, treeGit(treeSelectedRoot, epoch));
 						treeSession.setActive(true);
-						if (!treeGitRoot) return;
-						void discoverSidebarGitRoots(async args => treeActive && epoch === treeEpoch ? git.run(treeRoot, 1024 * 1024)(args) : { code: 128, stdout: "" }).then(result => {
-							if (!treeActive || epoch !== treeEpoch) return;
-							treeRoots = result;
-							if (result.state === "ready") selectTreeRoot(treeSelectedRoot === result.main ? result.main : result.wt);
-							invalidateSidebar(tui); tui.requestRender();
-						});
-					});
-				} else if (id !== "tree" && treeActive) { treeActive = false; treeEpoch++; treeSession.setActive(false); }
+						const result = await discoverSidebarGitRoots(treeGit(treeRoot, epoch));
+						if (!stillActive() || result.state !== "ready") return;
+						treeRoots = result;
+						const root = treeSelectedRoot === result.main ? result.main : result.wt;
+						if (!cached || root !== treeSelectedRoot) {
+							treeSelectedRoot = root;
+							treeSession.setRoot(root, treeGit(root, epoch));
+						}
+						invalidateSidebar(tui); tui.requestRender();
+					}).catch(() => { /* Do not let a detached TREE repaint reject. */ });
+				} else if (id !== "tree") leaveTree();
 				// STAT detects ecosystem versions on activation; leaving invalidates the
 				// epoch so a stale health response never repaints an inactive tab.
 				if (id === "stats") {
@@ -3790,34 +3855,22 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 						engramTimer.unref?.();
 					}
 				} else if (engramActivation) stopEngram();
-				const active = id === "git";
-				if (active === gitActive) return;
-				gitActive = active;
-				if (!active) { generation++; gitCardsState.leave(); return; }
-				const version = ++generation;
-				// Re-entry runs discovery once to reconcile metadata and keeps a
-				// surviving selection; only a removed selection falls back to the
-				// surviving root before the cards are shown.
-				const reentry = roots?.state === "ready";
-				void discoverSidebarGitRoots(guardedGit(ctx.cwd, version)).then(result => {
-					if (!valid(version)) return;
-					if (result.state === "ready") {
-						if (selectedRoot !== result.main && selectedRoot !== result.wt) selectedRoot = result.wt;
-						if (!reentry) selectedRoot = result.wt;
-						roots = result;
-					} else if (!reentry) roots = result;
-					if (!reentry || result.state === "ready") gitCardsState.enter(selectedRoot);
-					invalidateSidebar(tui); tui.requestRender();
-				});
+				if (id !== "git") leaveGit();
+				else if (!gitActive && liveRail()) { gitActive = true; discoverGit(); }
 			}, (id, height) => {
 				if (id === "tree") {
-					if (height !== treeViewport) { treeViewport = height; invalidateSidebar(tui); queueMicrotask(() => tui.requestRender()); }
+					if (height !== treeViewport) {
+						treeViewport = height; invalidateSidebar(tui);
+						const epoch = treeEpoch;
+						queueMicrotask(() => { if (validTree(epoch)) tui.requestRender(); });
+					}
 					return;
 				}
 				if (id !== "git" || height === historyViewport) return;
 				historyViewport = Math.max(1, height);
 				historyOffset = Math.min(historyOffset, maxHistoryOffset());
-				queueMicrotask(() => tui.requestRender());
+				const version = generation;
+				queueMicrotask(() => { if (valid(version)) tui.requestRender(); });
 			});
 			// A light theme paints the whole fullscreen frame (prose, gaps, the
 			// column beside the rail) instead of leaving the terminal's dark cells.
@@ -3855,8 +3908,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			const dispose = () => {
 				if (disposed) return;
 				disposed = true;
-				aliveGit = false; gitActive = false; generation++; gitCardsState.dispose();
-				treeActive = false; treeEpoch++; disposeTreePreview?.(); treeSession.dispose();
+				footerAlive = false; gitCardsState.dispose();
+				disposeTreePreview?.(); treeSession.dispose();
 				statsActive = false; statsEpoch++;
 				stopEngram();
 				if (refreshSidebarTree === refreshTree) refreshSidebarTree = undefined;
@@ -3870,7 +3923,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				profileRegion.dispose();
 				uninstall();
 				if (refreshSidebarHistory === refreshHistoryCards) refreshSidebarHistory = undefined;
-				if (refreshSidebarDiff === refreshDiffCards) { refreshSidebarDiff = undefined; toggleSidebarDiff = undefined; toggleSidebarHistory = undefined; }
+				if (refreshSidebarDiff === refreshDiffCards) refreshSidebarDiff = undefined;
+				if (configureSidebarTabs === configureTabs) configureSidebarTabs = undefined;
 				unpaintPage();
 				part.dispose();
 				if (sidebarTui === tui) { sidebarTui = undefined; renderHost = undefined; groupedChangesOwner = () => false; }
@@ -4432,8 +4486,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				const current = resolveSidebarTabs(animationOptions);
 				writeSidebarTabs(destination ? current.policy : policy, animationOptions, { main: destination === "main" ? policy : current.main, git: destination === "git" ? policy : current.git, gitHistory: destination === "gitHistory" ? policy : current.gitHistory, diff: destination === "diff" ? policy : current.diff, tree: destination === "tree" ? policy : current.tree, profile: destination === "profile" ? policy : current.profile, mem: destination === "mem" ? policy : current.mem, memLocal: destination === "memLocal" ? policy : current.memLocal, memCloud: destination === "memCloud" ? policy : current.memCloud, stats: destination === "stats" ? policy : current.stats });
 				tabsSettings = resolveSidebarTabs(animationOptions);
-				if (destination === "diff" && current.diff !== tabsSettings.diff) toggleSidebarDiff?.();
-				if (destination === "gitHistory" && current.gitHistory !== tabsSettings.gitHistory) toggleSidebarHistory?.();
+				configureSidebarTabs?.();
 				if (sidebarTui) { invalidateSidebar(sidebarTui); sidebarTui.requestRender(); }
 			};
 			// Every destination the rail can show, in rail order. STAT closes the row:
@@ -4442,7 +4495,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			const tabName = (destination: SidebarTabsDestination) => destination === "stats" ? "STAT" : destination.toUpperCase();
 			for (const [label, policy] of [["shown", "on"], ["hidden", "off"]] as const) add(
 				() => `Tabs: ${label}`, pending, () => saveTabs(policy),
-				() => { const result = resolveSidebarTabs(animationOptions); return { title: "Tabs · global", sample: result.malformed ? "Malformed or unreadable Tabs preference; not overwritten." : `Preference: ${result.policy}. Destinations appear only when real content is available.` }; },
+				() => { const result = resolveSidebarTabs(animationOptions); return { title: "Tabs · global", sample: result.malformed ? "Malformed or unreadable Tabs preference; not overwritten." : `Preference: ${result.policy}. Enabled destinations appear in the fullscreen rail.` }; },
 				explicitChoice("Tabs", label, () => resolveSidebarTabs(animationOptions).policy === policy),
 			);
 			rows.push({ category, label: "Configure tabs", indent: 2, visible: () => { const result = resolveSidebarTabs(animationOptions); return !result.malformed && result.policy === "on"; }, action: () => {}, children: [

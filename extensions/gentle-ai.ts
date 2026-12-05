@@ -152,6 +152,7 @@ import {
 	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
 import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
+import { leftBehindProfileNotice } from "../lib/session-profile-new-notice.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
@@ -13061,20 +13062,15 @@ function createGentleAiExtensionForTesting(
 			}
 		} catch { /* The startup state stays unknown. */ }
 		const left = takeSessionProfileLeftByNew(ctx.sessionManager?.getSessionFile?.());
-		const dropped = event.reason === "new" ? left : undefined;
-		// A follow session never freezes; it uses the current defaults instead.
-		const follows = dropped !== undefined && startupProfile === undefined && profileFollowEnabled(permissionEnvironment);
-		let followed: { name?: string } | undefined;
-		try {
-			if (follows) followed = { name: resolveInheritedProfile({ cwd: ctx.sessionManager.getCwd(), configHome: gentleAiConfigHome() })?.name };
-		} catch { /* The current defaults stay unknown. */ }
-		const startedOn = startupProfile && startupProfile !== "none" ? startupProfile.name : followed?.name;
-		if (dropped !== undefined && dropped !== startedOn && permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
-			const known = startupProfile !== undefined || followed !== undefined;
-			const uses = startedOn !== undefined ? `"${startedOn}"` : known ? "no profile" : "its default profile";
-			const note = `Session profile "${dropped}" applied only to the previous session; this new session uses ${uses}. To use "${dropped}" here, open /gentle:profiles and choose Use in this session.`;
-			if (ctx.hasUI) ctx.ui.notify(note, "info");
-			else console.error(note);
+		const leftBehind = event.reason !== "new" || permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1" ? undefined : leftBehindProfileNotice({
+			dropped: left,
+			startup: startupProfile,
+			follow: profileFollowEnabled(permissionEnvironment),
+			resolveFollowDefault: () => resolveInheritedProfile({ cwd: ctx.sessionManager.getCwd(), configHome: gentleAiConfigHome() })?.name,
+		});
+		if (leftBehind !== undefined) {
+			if (ctx.hasUI) ctx.ui.notify(leftBehind, "info");
+			else console.error(leftBehind);
 		}
 		// A3: only this session's own start applies its frozen full definition.
 		// The workflow mode remains live; launches still receive role routing only.

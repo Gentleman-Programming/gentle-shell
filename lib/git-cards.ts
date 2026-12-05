@@ -124,7 +124,12 @@ export class SidebarGitCards {
 		this.active = true;
 		this.selected = root;
 		const card = this.card(root);
-		if (this.painted === root) { this.load(card); return; }
+		if (this.painted === root) {
+			this.load(card);
+			// With neither reader enabled, no completion can retry a repaint.
+			if (!this.settings.history && !this.settings.diff) this.publish();
+			return;
+		}
 		if (this.painted === undefined) { this.painted = root; this.pending = root; this.load(card); this.publish(); return; }
 		this.switchTo(card);
 	}
@@ -166,10 +171,12 @@ export class SidebarGitCards {
 		if (!tracker) return;
 		const model = await tracker.refresh();
 		if (epoch !== card.diffEpoch || !this.live(card)) return;
-		if (model.digest === card.model?.digest && tracker.statusRead === card.statusRead) return;
-		card.model = model;
-		card.statusRead = tracker.statusRead;
-		this.settle(card);
+		if (model.digest !== card.model?.digest || tracker.statusRead !== card.statusRead) {
+			card.model = model;
+			card.statusRead = tracker.statusRead;
+		}
+		// An unchanged capture can still have an undelivered repaint.
+		this.settle(card, true);
 	}
 
 	dispose(): void {
@@ -327,12 +334,12 @@ export class SidebarGitCards {
 			card.model = tracker.model;
 			card.statusRead = tracker.statusRead;
 			card.diffLoaded = true;
-			this.settle(card);
-		}).catch(() => {
+			this.settle(card, true);
+		}, () => {
 			if (epoch !== card.diffEpoch) return;
 			card.statusRead = false;
 			card.diffLoaded = true;
-			this.settle(card);
+			this.settle(card, true);
 		});
 	}
 
@@ -344,26 +351,30 @@ export class SidebarGitCards {
 	 * A load answered. While a switch is deferred nothing paints; once both
 	 * loads answered the frame swaps with one publish.
 	 */
-	private settle(card: Card): void {
+	private settle(card: Card, containRepaintError = false): void {
 		if (!this.live(card)) return;
 		if (this.pending === card.root) {
 			if (!this.complete(card)) return;
 			this.pending = undefined;
 			this.show(card);
-			this.publish();
-			return;
-		}
-		if (this.painted === card.root) {
+		} else {
+			if (this.painted !== card.root) return;
 			if (this.complete(card)) card.painted = true;
-			this.publish();
 		}
+		this.publish(containRepaintError);
 	}
 
 	/** Publish only what would repaint differently, so loads coalesce into one frame. */
-	private publish(): void {
+	private publish(containRepaintError = false): void {
 		const digest = this.digest();
 		if (digest === this.published) return;
+		try {
+			this.deps.publish();
+		} catch (error) {
+			// An async reader has already settled; a host failure must not turn it into a failed read.
+			if (!containRepaintError) throw error;
+			return;
+		}
 		this.published = digest;
-		this.deps.publish();
 	}
 }

@@ -152,7 +152,8 @@ function toolTitle(item: ToolItem, theme: AgentsThreadTheme, room: number, expan
 		const [first = "", ...rest] = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme).split("\n");
 		return [truncateToWidth(first, room, "…"), ...rest].join("\n");
 	}
-	return truncateToWidth(formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room, foldCount: false }), room, "…");
+	const [first = ""] = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room, foldCount: false }).split("\n");
+	return truncateToWidth(first, room, "…");
 }
 
 // The expand key rides the top rule like the main transcript's tools, but only

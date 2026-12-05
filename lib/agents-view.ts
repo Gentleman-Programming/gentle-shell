@@ -228,7 +228,7 @@ export class AgentsView {
 	private thinkingOverridesVersion = 0;
 
 	private lastThreadLines = 0;
-	private scrollbarDrag: number | undefined;
+	private scrollbarDrag: { grab: number; y: number; scroll: number; onThumb: boolean } | undefined;
 	private peers: SessionGroup[] = [];
 	private remoteThreads = new Map<string, TaskThread>();
 	private presenceCursor?: PresenceCursor;
@@ -981,7 +981,7 @@ export class AgentsView {
 			// rows in a four-row viewport: 50 reads as index 2, which re-derives as
 			// 67). The drag then moves the thumb by the pointer's displacement.
 			// Grabbing the track centres the thumb on the pointer instead.
-			this.scrollbarDrag = onThumb ? index - thumb.start : Math.floor(thumb.size / 2);
+			this.scrollbarDrag = { grab: onThumb ? index - thumb.start : Math.floor(thumb.size / 2), y: event.y, scroll: this.scroll, onThumb };
 			if (!onThumb) this.scrollToPointer(bar, event.y);
 			return { handled: true, capture: true, render: true };
 		}
@@ -989,7 +989,15 @@ export class AgentsView {
 		// Only a press on the bar arms the drag: a text-selection or
 		// right-button drag that wanders into the column moves nothing.
 		if (this.scrollbarDrag === undefined) return undefined;
-			this.scrollToPointer(bar, event.y);
+			if (this.scrollbarDrag.onThumb) {
+				const maxScroll = Math.max(0, bar.total - Math.max(1, bar.rows - 1));
+				const span = Math.max(1, bar.rows - 1 - this.scrollbarThumb(bar).size);
+				this.follow = false;
+				this.scroll = Math.max(0, Math.min(maxScroll, Math.round(this.scrollbarDrag.scroll + (event.y - this.scrollbarDrag.y) * maxScroll / span)));
+				this.deps.requestRender();
+			} else {
+				this.scrollToPointer(bar, event.y);
+			}
 			return { handled: true, render: true };
 		}
 		return undefined;
@@ -1000,7 +1008,7 @@ export class AgentsView {
 		const visible = Math.max(1, bar.rows - 1);
 		const thumb = this.scrollbarThumb(bar);
 		const maxScroll = Math.max(0, bar.total - visible);
-		const grab = this.scrollbarDrag ?? Math.floor(thumb.size / 2);
+		const grab = this.scrollbarDrag?.grab ?? Math.floor(thumb.size / 2);
 		const start = Math.max(0, Math.min(Math.max(0, track - thumb.size), y - bar.top - 1 - grab));
 		const span = Math.max(1, track - thumb.size);
 		this.follow = false;

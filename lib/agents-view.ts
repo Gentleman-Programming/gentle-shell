@@ -217,7 +217,7 @@ export class AgentsView {
 	// Per-tool expansions (callId to that card's state) that outrank the global
 	// showToolOutput until ctrl+o resets them; the version counter feeds the
 	// render cache key so a toggled card never keeps stale rows.
-	private readonly toolOverrides = new Map<string, boolean>();
+	private readonly toolOverrides = new Map<string, Map<string, boolean>>();
 	private toolOverridesVersion = 0;
 	// Per-thinking-block visibility, keyed `thinking:<task id>:<position>`: the
 	// position counts an item from the start of its untrimmed thread, so another
@@ -815,7 +815,7 @@ export class AgentsView {
 			this.cache = new WeakMap();
 			this.cacheKey = key;
 		}
-		const options = { showThinking: this.showThinking, showThinkingItems: this.thinkingOverrides, showToolOutput: this.showToolOutput, expandedTools: this.toolOverrides };
+		const options = { showThinking: this.showThinking, showThinkingItems: this.thinkingOverrides, showToolOutput: this.showToolOutput, expandedTools: this.toolOverrides.get(taskId) };
 		const lines: string[] = [];
 		const cards: Array<{ callId: string } | { thinking: string } | undefined> = [];
 		// A hidden item leaves no gap of its own behind, and main-transcript
@@ -944,6 +944,20 @@ export class AgentsView {
 		this.toolOverrides.clear();
 		this.toolOverridesVersion += 1;
 		this.deps.requestRender();
+	}
+
+	// Card overrides live under the selected task's id, so an expansion choice
+	// never reaches another task's card that reuses a callId. No selected task
+	// means no card to toggle, and the click path already returned.
+	private taskToolOverrides(): Map<string, boolean> | undefined {
+		const task = this.selectedTask();
+		if (task === undefined) return undefined;
+		let overrides = this.toolOverrides.get(task.id);
+		if (overrides === undefined) {
+			overrides = new Map();
+			this.toolOverrides.set(task.id, overrides);
+		}
+		return overrides;
 	}
 
 	// ctrl+home/ctrl+end: the two positions every pager offers. The end re-arms
@@ -1265,8 +1279,12 @@ export class AgentsView {
 			this.thinkingOverrides.set(card.thinking, !shown);
 			this.thinkingOverridesVersion += 1;
 		} else {
-			const expanded = this.toolOverrides.get(card.callId) ?? this.showToolOutput;
-			this.toolOverrides.set(card.callId, !expanded);
+			// A callId identifies a card inside one task's thread, so the choice
+			// belongs to the selected task: a sibling reusing the id keeps its own
+			// collapsed state.
+			const overrides = this.taskToolOverrides();
+			const expanded = overrides?.get(card.callId) ?? this.showToolOutput;
+			overrides?.set(card.callId, !expanded);
 			this.toolOverridesVersion += 1;
 		}
 		this.deps.requestRender();

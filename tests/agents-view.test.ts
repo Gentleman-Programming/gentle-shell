@@ -189,6 +189,10 @@ test("fullscreen retains every semantic block and hides Stop for unowned active 
 	store.restore(task("a"), thread);
 	view.render(60);
 	view.handleInput("F");
+	// The overlay opens collapsed; both toggles reveal the retained blocks the
+	// wheel-through below asserts on.
+	view.handleInput("\x14");
+	view.handleInput("\x0f");
 	for (let i = 0; i < 12; i++) view.handleInput("\x1b[5~");
 	const seen = new Set<string>();
 	for (let i = 0; i < 50; i++) {
@@ -205,9 +209,9 @@ test("fullscreen retains every semantic block and hides Stop for unowned active 
 });
 
 test("AgentsView scrolling reaches every retained row of a long quiet-tool result, minimal cards included", (t) => {
-	// The overlay has no expand key (handleInput knows no ctrl+o), so a thread
-	// must render every retained output row for its scrolling to reach them,
-	// where the main transcript hides a minimal card result behind ctrl+o.
+	// The main transcript hides a minimal card result behind ctrl+o, and so does
+	// the overlay since the ctrl+o toggle landed with branch 07: a collapsed
+	// minimal card names the key, and scrolling reaches every row once expanded.
 	const previous = cardContent();
 	t.after(() => setCardContent(previous));
 	setCardContent(CARD_CONTENT.MINIMAL);
@@ -220,6 +224,8 @@ test("AgentsView scrolling reaches every retained row of a long quiet-tool resul
 	store.restore(task("a"), thread);
 	view.render(60);
 	view.handleInput("F");
+	assert.equal(view.render(60).map(stripAnsi).some((row) => row.includes("ctrl+o to expand")), true, "the collapsed minimal card names its expand key");
+	view.handleInput("\x0f");
 	const reached = new Set<number>();
 	const seen: string[] = [];
 	for (let page = 0; page < 20; page += 1) {
@@ -230,7 +236,7 @@ test("AgentsView scrolling reaches every retained row of a long quiet-tool resul
 	}
 	for (let index = 0; index < 40; index += 1) assert.equal(reached.has(index), true, `output ${index} is reachable by scrolling the thread`);
 	assert.equal(seen.some((row) => row.includes("answer retained")) && seen.some((row) => row.includes("final retained note")), true, "scrolling spans the whole thread, from the answer to the closing note");
-	assert.equal(seen.some((row) => row.includes("ctrl+o")), false, "the thread names no expand key");
+	assert.equal(seen.some((row) => row.includes("ctrl+o to collapse")), true, "the expanded thread names the collapse key");
 	view.dispose();
 });
 
@@ -289,15 +295,22 @@ test("renderThreadItem renders labeled text, thinking, tool-output, and note blo
 	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command: "ls  -la" }, output, running: true, isError: false };
 	const tool = renderThreadItem(call, plainTheme, 40).map(stripAnsi);
 	assert.match(tool[0], /╭─ \$ bash \$ ls  -la/, "the tool card headlines with its glyph, verb, and command, verbatim like the main transcript");
-	assert.doesNotMatch(tool.join("\n"), /ctrl[+]o/, "the card names no expand key: the overlay has none");
-	assert.equal(tool.length, 12, "head, all ten output rows, and the closing rule");
-	assert.match(tool[1], /line 0/);
-	assert.match(tool[10], /line 9/);
+	assert.match(tool[0], /ctrl\+o to expand/, "a collapsed card offers the expand hint on its head rule");
+	assert.equal(tool.length, 5, "head, three preview rows, and the closing rule");
+	assert.match(tool[1], /line 7/);
+	assert.match(tool[3], /line 9/);
+	assert.doesNotMatch(tool.join("\n"), /line 0/, "earlier output rows stay folded behind the preview");
+	// The ctrl+o toggle landed with branch 07: the folded rows stay one key away.
+	const expanded = renderThreadItem(call, plainTheme, 40, { showToolOutput: true }).map(stripAnsi);
+	assert.equal(expanded.length, 12, "head, all ten output rows, and the closing rule once expanded");
+	assert.match(expanded[1], /line 0/);
+	assert.match(expanded[10], /line 9/);
+	assert.match(expanded[0], /ctrl\+o to collapse/, "an expanded card offers the collapse hint on its head rule");
 	assert.equal(tool.at(-1)?.startsWith("╰"), true, "the tool closes with a bottom rule");
 	// A long output line wraps instead of being clipped, so nothing is hidden.
 	const wide = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: {}, output: "alpha beta gamma delta", running: false, isError: false }, plainTheme, 12).map(stripAnsi);
 	assert.ok(wide.some((row) => row.includes("delta")), "a long output line wraps, so its tail stays on screen");
-	assert.ok(wide.some((row) => row.includes("alpha")), "the wrapped head of a long line stays reachable with its tail: no preview folds it away");
+	assert.doesNotMatch(wide.join("\n"), /alpha/, "the collapsed card folds the wrapped line's head behind its preview");
 	assert.deepEqual(renderThreadItem({ kind: "note", text: "error: boom" }, plainTheme, 30), [" error: boom                  "]);
 	assert.equal(taskHeader(task("a"), 61_000), "explore · running · gpt-5.6-terra · 34k · $0.270 · 1m00s");
 });
@@ -984,11 +997,11 @@ test("AgentsView drops cached thread rows when the card style or content prefere
 	setCardContent(CARD_CONTENT.MINIMAL);
 	assert.equal(text().includes("$ bash $"), false, "a content change drops the cached rows that still carried the verb");
 	assert.equal(text().includes("╭─ $ echo hi"), true, "the minimal content reaches the completed item on the next frame");
-	// The tail-following viewport shows the float card's body rows, so the style
-	// shows through them; its titled head sits above the window.
+	// A minimal card hides its collapsed body, so the style shows through the
+	// card's head row: the ctrl+o toggle landed with branch 07.
 	setCardStyle(CARD_STYLE.FLOAT);
-	assert.equal(text().includes("▎ line 1"), true, "a style change reaches the completed item on the next frame");
-	assert.equal(text().includes("│ line 1"), false, "the outlined body rows are gone once the float style applies");
+	assert.equal(text().includes("▎ $ echo hi"), true, "a style change reaches the completed item on the next frame");
+	assert.equal(text().includes("╭─ $ echo hi"), false, "the outlined head row is gone once the float style applies");
 	view.dispose();
 });
 
@@ -1075,4 +1088,75 @@ test("AgentsView routes a captured scrollbar drag and its release ahead of the h
 	assert.equal(thumbDragging(view), false, "the thumb rests once the release arrived");
 	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "no drag survives the release");
 	view.dispose();
+});
+
+test("ctrl+t reveals and re-hides thinking blocks, leaving one Thinking... row while hidden", () => {
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "secret reasoning" },
+		{ kind: "text" as const, text: "visible answer\n" },
+		{ kind: "note" as const, text: "kept note" },
+	] });
+	const initialLines = view.render(80).map(stripAnsi);
+	const initial = initialLines.join("\n");
+	assert.doesNotMatch(initial, /secret reasoning/, "the overlay opens with thinking hidden");
+	assert.equal((initial.match(/Thinking\.\.\./g) ?? []).length, 1, "hidden thinking keeps exactly one label row");
+	assert.match(initialLines[2] ?? "", /Thinking\.\./, "the label row sits at the transcript margin like every frameless row");
+	assert.match(initial, /visible answer/, "text items stay visible");
+	assert.match(initial, /kept note/, "note items stay visible");
+	assert.match(initial, /Subagent explore/, "the task list row is untouched");
+	view.handleInput("\x14");
+	const shown = stripAnsi(view.render(80).join("\n"));
+	assert.match(shown, /secret reasoning/, "ctrl+t reveals the thinking block");
+	assert.doesNotMatch(shown, /Thinking\.\./, "the label row is gone once the reasoning itself shows");
+	view.handleInput("\x14");
+	const hidden = stripAnsi(view.render(80).join("\n"));
+	assert.doesNotMatch(hidden, /secret reasoning/, "ctrl+t hides the thinking block again");
+	assert.match(hidden, /Thinking\.\./, "the single label row returns");
+	assert.equal(view.selectedTask()?.id, "a", "the toggle never changes the selection");
+	view.dispose();
+});
+
+test("ctrl+o expands the tool output body from its preview and collapses it back", () => {
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "call", name: "bash", args: {}, output: Array.from({ length: 8 }, (_, index) => `secret stdout ${index}`).join("\n"), running: false, isError: false },
+	] });
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	const initial = text();
+	assert.doesNotMatch(initial, /secret stdout 0/, "the overlay opens with the early output rows folded behind the preview");
+	assert.match(initial, /secret stdout 7/, "the preview keeps the output tail, so the body is never lost");
+	assert.match(initial, /ctrl\+o to expand/, "a collapsed tool card says how to restore its output");
+	assert.match(initial, /\$ bash/, "the tool card head stays visible");
+	view.handleInput("\x0f");
+	const expanded = text();
+	assert.match(expanded, /secret stdout 0/, "ctrl+o expands the full output under its tool card");
+	assert.match(expanded, /ctrl\+o to collapse/, "an expanded tool card says how to fold its output");
+	view.handleInput("\x0f");
+	const collapsed = text();
+	assert.doesNotMatch(collapsed, /secret stdout 0/, "the early output rows fold away again");
+	assert.match(collapsed, /secret stdout 7/, "the preview tail returns");
+	assert.match(collapsed, /ctrl\+o to expand/);
+	view.dispose();
+});
+
+test("AgentsView footer hints no longer advertise the ctrl+o tools toggle", () => {
+	const { store, view } = harness(8);
+	store.add(task("active"));
+		const footer = stripAnsi(view.render(220).find((line) => stripAnsi(line).includes("ctrl+t thinking")) ?? "");
+	assert.ok(footer.length > 0, "the footer with the thinking hint is rendered");
+	assert.equal(footer.includes("ctrl+o tools"), false, "the tool-output toggle leaves the footer hints");
+	assert.equal(footer.includes("ctrl+t thinking"), true, "the thinking hint stays");
+});
+
+test("AgentsView footer hints place ctrl+home top and ctrl+end bottom right after ctrl+t thinking", () => {
+	const { store, view } = harness(8);
+	store.add(task("active"));
+		const footer = stripAnsi(view.render(220).find((line) => stripAnsi(line).includes("ctrl+t thinking")) ?? "");
+	const thinking = footer.indexOf("ctrl+t thinking");
+	const top = footer.indexOf("ctrl+home top");
+	const bottom = footer.indexOf("ctrl+end bottom");
+	assert.ok(thinking >= 0, "the thinking hint is rendered");
+	assert.ok(top > thinking, "ctrl+home top follows the thinking hint");
+	assert.ok(bottom > top, "ctrl+end bottom follows ctrl+home top");
 });

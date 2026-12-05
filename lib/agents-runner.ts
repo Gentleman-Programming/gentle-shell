@@ -423,6 +423,16 @@ function stripByteOrderMark(text: string): string {
 	return text.startsWith(BYTE_ORDER_MARK) ? text.slice(1) : text;
 }
 
+// A `~/` pin reaches resolveGentlePiAgentHome unchanged, so joining it would
+// look for a literal `~` directory and skip the global file. Expand the
+// leading tilde with the same home lookup the web-package pin uses
+// (requestedWebPackagePaths, above); an absolute pin stays untouched.
+function expandPinnedAgentHome(agentDir: string, env: NodeJS.ProcessEnv): string {
+	if (!/^~(?:$|[/\\])/.test(agentDir)) return agentDir;
+	const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) || userInfo().homedir;
+	return agentDir.replace(/^~/, home);
+}
+
 // A pinned agent home follows resolveGentlePiAgentHome (GENTLE_PI_AGENT_HOME
 // over PI_CODING_AGENT_DIR): the home the parent itself discovered agents in.
 // Without a pin the child resolves its own home from the env it receives, so
@@ -434,7 +444,7 @@ function stripByteOrderMark(text: string): string {
 export function globalAgentInstructions(env: NodeJS.ProcessEnv = process.env): string | undefined {
 	const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
 	const agentDir = env.GENTLE_PI_AGENT_HOME || env.PI_CODING_AGENT_DIR
-		? resolveGentlePiAgentHome(env)
+		? expandPinnedAgentHome(resolveGentlePiAgentHome(env), env)
 		: home
 			? join(home, ".pi", "agent")
 			: undefined;
@@ -476,8 +486,9 @@ export function childArguments(request: TaskRequest, instructionsPath?: string, 
 	if (tools !== undefined) args.push("--tools", tools);
 	if (instructionsPath) {
 		args.push("--append-system-prompt", instructionsPath);
-	} else if (request.agent.instructions.length > 0) {
-		args.push("--append-system-prompt", composedInstructions ?? request.agent.instructions);
+	} else {
+		const inline = composedInstructions ?? request.agent.instructions;
+		if (inline.length > 0) args.push("--append-system-prompt", inline);
 	}
 	return args;
 }

@@ -441,10 +441,11 @@ for (const marker of [undefined, "0", "true", " 1"]) {
 	});
 }
 
-for (const [label, value] of [["malformed JSON", "{"], ["relative paths", JSON.stringify(["repo", "repo/notes.md"])], ["a string", "ROOT"], ["an object", "OBJECT"], ["null", "null"]] as const) {
+for (const [label, value] of [["malformed JSON", "{"], ["relative paths", "REL"], ["a string", "ROOT"], ["an object", "OBJECT"], ["null", "null"]] as const) {
 	test(`handed-over variables holding ${label} grant a child nothing (#3612)`, async t => {
 		const base = outsideBase(t), root = join(base, "repo"), file = join(root, "notes.md");
-		const encoded = value === "ROOT" ? JSON.stringify(file) : value === "OBJECT" ? JSON.stringify({ 0: file, path: root }) : value;
+		// Relative to this process, so dropping the isAbsolute filter would resolve them onto the real target.
+		const encoded = value === "REL" ? JSON.stringify([relative(process.cwd(), root), relative(process.cwd(), file)]) : value === "ROOT" ? JSON.stringify(file) : value === "OBJECT" ? JSON.stringify({ 0: file, path: root }) : value;
 		const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1", ...Object.fromEntries(handedOverKeys.map(key => [key, encoded])) });
 		assert.deepEqual(await f.call("read", { path: file }), declined);
 		assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), declined);

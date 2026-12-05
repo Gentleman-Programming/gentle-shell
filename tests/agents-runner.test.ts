@@ -1090,6 +1090,37 @@ test("each subagent launch appends the global subagents.md after the agent defin
 	await tick();
 });
 
+test("each subagent launch composes the global subagents.md without the child-managed blocks, like the child's own context-file filter", async (t) => {
+	// extensions/child-context.ts drops the orchestrator, agent-routing, and
+	// engram-protocol blocks from the context files the child loads; the
+	// composed --append-system-prompt is injected context too and must not
+	// carry them around that filter (gentle-shell#1587).
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const writeGlobal = (lines: string[]) => fs.writeFileSync(join(root, "SUBAGENTS.md"), lines.join("\n") + "\n");
+	writeGlobal([
+		"Shared rule for every agent.",
+		"<!-- gentle-ai:orchestrator -->",
+		"Orchestrator-only routing rule.",
+		"<!-- /gentle-ai:orchestrator -->",
+		"<!-- gentle-ai:engram-protocol -->",
+		"Memory ceremony.",
+		"<!-- /gentle-ai:engram-protocol -->",
+		"Report back with a summary.",
+	]);
+	const h = harness();
+	const task = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(prompt, "You map things.\n\n---\n\nShared rule for every agent.\nReport back with a summary.\n", "the child receives the shared rules without the orchestrator and engram-protocol blocks");
+	h.runner.cancel(task.id);
+	await tick();
+	writeGlobal(["Plain rules."]);
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "Plain rules.\n", "a file without managed markers composes unchanged");
+	writeGlobal(["<!-- gentle-ai:orchestrator -->", "Unclosed block."]);
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "<!-- gentle-ai:orchestrator -->\nUnclosed block.\n", "a malformed marker fails open: the file composes as written");
+});
+
 test("a composed prompt over the inline threshold is transported by file with both blocks", async (t) => {
 	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -974,6 +974,33 @@ test("AgentsView scrollbar drag starts on press only, so a stationary click leav
 	view.dispose();
 });
 
+test("AgentsView scrollbar press on the thumb grabs it without moving the transcript, while a track press still jumps", () => {
+	// With 104 rows in the four-row viewport a position of 50 rounds to thumb
+	// index 2, and a position re-derived from that index reads 67: the press
+	// records the grab offset and leaves the frame alone; only a track press
+	// centres the thumb on the pointer. The drag then moves the thumb by the
+	// pointer's displacement from the press.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 104; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `line ${index}${NL}` }, 2000);
+	view.render(80);
+	view.handleInput("F");
+	for (let index = 0; index < 50; index += 1) view.handleInput(`${ESC}[A`);
+	const before = view.render(80).map(stripAnsi);
+	assert.match(before[2], /line 50/, "the premise: the viewport sits 50 rows above the tail");
+	assert.equal(before[4][77], "█", "the premise: that position rounds the thumb to track index 2, the fullscreen pane's column 77");
+	assert.deepEqual(view.handleMouse(mouse(77, 4, 80, 8, "press")), { handled: true, capture: true, render: true }, "pressing the thumb grabs it and captures the drag");
+	assert.equal(thumbDragging(view), true, "the grab is armed while the button is held");
+	assert.deepEqual(view.render(80).map(stripAnsi), before, "the frame stays where it was: the rounded thumb index never re-derives the position");
+	assert.deepEqual(view.handleMouse(mouse(50, 3, 80, 8, "drag")), { handled: true, render: true }, "the captured drag follows the pointer");
+	assert.match(stripAnsi(view.render(80)[2]), /line 33/, "one row up from the press moves the viewport with the thumb");
+	assert.equal(view.handleMouse(mouse(50, 3, 80, 8, "release"))?.handled, true, "release ends the drag");
+	assert.deepEqual(view.handleMouse(mouse(77, 2, 80, 8, "press")), { handled: true, capture: true, render: true }, "a press on the track still jumps");
+	assert.match(stripAnsi(view.render(80)[2]), /line 0/, "the track press moves the viewport to the pointer");
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "release"))?.handled, true, "release ends the track press");
+	view.dispose();
+});
+
 test("AgentsView ends a captured scrollbar drag on release even after a task update cleared the pointer layout", () => {
 	// A selected-task update drops the pointer geometry until the next frame; a
 	// release arriving in that window must still end the drag.

@@ -268,18 +268,29 @@ export function cardRunningLine(tone: CardTone, theme: CardTheme, width: number)
 	return cardLine(theme.fg(RUNNING_ROLE, RUNNING_TEXT), tone, theme, width);
 }
 
+/**
+ * The columns a continuing tool top gives the first line of its heading, and
+ * the hint that line still shows. The hint is reserved only while it leaves
+ * twelve heading columns; otherwise the heading takes the whole room. Both the
+ * main transcript's quiet cards (cardTopRows) and the Agents overlay's thread
+ * cards budget a title here, so a call keeps the same heading on either surface.
+ */
+export function cardTopTitleRoom(glyph: string | undefined, width: number, hint?: string, subtitle?: string): { room: number; hint: string | undefined } {
+	// Reserve the hint before wrapping, plus one rule column and enough heading
+	// space to retain identity. This policy belongs only to continuing tool tops.
+	const available = Math.floor(width) - 6 - visibleWidth(`${glyph ?? CARD_GLYPH} `) - (subtitle ? visibleWidth(subtitle) + 3 : 0);
+	const hintWidth = hint ? visibleWidth(hint) + 2 : 0;
+	const shownHint = hint && available - hintWidth >= 12 ? hint : undefined;
+	return { room: Math.max(1, available - (shownHint ? hintWidth : 0)), hint: shownHint };
+}
+
 /** Quiet calls may continue long or multiline headings inside the same frame. */
 export function cardTopRows(card: Card, theme: CardTheme, width: number, hint?: string): string[] {
 	const target = Math.max(0, Math.floor(width));
 	if (target === 0) return [];
 	if (target < 8) return [cardTop(card, theme, target, hint)];
 	const [first = "", ...rest] = card.title.split("\n");
-	// Reserve the hint before wrapping, plus one rule column and enough heading
-	// space to retain identity. This policy belongs only to continuing tool tops.
-	const available = target - 6 - visibleWidth(`${card.glyph ?? CARD_GLYPH} `) - (card.subtitle ? visibleWidth(card.subtitle) + 3 : 0);
-	const hintWidth = hint ? visibleWidth(hint) + 2 : 0;
-	const shownHint = hint && available - hintWidth >= 12 ? hint : undefined;
-	const room = Math.max(1, available - (shownHint ? hintWidth : 0));
+	const { room, hint: shownHint } = cardTopTitleRoom(card.glyph, target, hint, card.subtitle);
 	const [head = "", ...overflow] = wrapTextWithAnsi(first, room);
 	return [
 		cardTop({ ...card, title: head }, theme, target, shownHint),

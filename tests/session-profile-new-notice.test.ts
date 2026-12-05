@@ -6,26 +6,40 @@ import { leftBehindProfileNotice } from "../lib/session-profile-new-notice.ts";
 const live = { origin: "global" as const, name: "live", modelProfiles: {} };
 const notice = (uses: string) =>
 	`Session profile "team" applied only to the previous session; this new session uses ${uses}. To use "team" here, open /gentle:profiles and choose Use in this session.`;
-const never = () => assert.fail("the follow-mode default is resolved only for a follow session without a startup state");
+// The helper swallows resolver errors on purpose, so laziness is checked by counting calls after it returns.
+function unusedResolver() {
+	let calls = 0;
+	return { resolveFollowDefault: () => { calls++; return "live"; }, assertUnused: () => assert.equal(calls, 0, "the follow-mode default is resolved only for a follow session without a startup state") };
+}
 
 test("#3720: nothing was left behind, so there is no notice", () => {
-	assert.equal(leftBehindProfileNotice({ dropped: undefined, startup: live, follow: false, resolveFollowDefault: never }), undefined);
+	const resolver = unusedResolver();
+	assert.equal(leftBehindProfileNotice({ dropped: undefined, startup: live, follow: false, resolveFollowDefault: resolver.resolveFollowDefault }), undefined);
+	resolver.assertUnused();
 });
 
 test("#3720: a different startup profile is named", () => {
-	assert.equal(leftBehindProfileNotice({ dropped: "team", startup: live, follow: false, resolveFollowDefault: never }), notice('"live"'));
+	const resolver = unusedResolver();
+	assert.equal(leftBehindProfileNotice({ dropped: "team", startup: live, follow: false, resolveFollowDefault: resolver.resolveFollowDefault }), notice('"live"'));
+	resolver.assertUnused();
 });
 
 test("#3720: the same startup profile needs no notice", () => {
-	assert.equal(leftBehindProfileNotice({ dropped: "live", startup: live, follow: false, resolveFollowDefault: never }), undefined);
+	const resolver = unusedResolver();
+	assert.equal(leftBehindProfileNotice({ dropped: "live", startup: live, follow: false, resolveFollowDefault: resolver.resolveFollowDefault }), undefined);
+	resolver.assertUnused();
 });
 
 test("#3720: a session that started with no profile says so", () => {
-	assert.equal(leftBehindProfileNotice({ dropped: "team", startup: "none", follow: false, resolveFollowDefault: never }), notice("no profile"));
+	const resolver = unusedResolver();
+	assert.equal(leftBehindProfileNotice({ dropped: "team", startup: "none", follow: false, resolveFollowDefault: resolver.resolveFollowDefault }), notice("no profile"));
+	resolver.assertUnused();
 });
 
 test("#3720: an unknown startup state outside follow mode names the default", () => {
-	assert.equal(leftBehindProfileNotice({ dropped: "team", startup: undefined, follow: false, resolveFollowDefault: never }), notice("its default profile"));
+	const resolver = unusedResolver();
+	assert.equal(leftBehindProfileNotice({ dropped: "team", startup: undefined, follow: false, resolveFollowDefault: resolver.resolveFollowDefault }), notice("its default profile"));
+	resolver.assertUnused();
 });
 
 test("#3720: follow mode compares with the current default", () => {

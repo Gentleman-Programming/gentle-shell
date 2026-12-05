@@ -14,7 +14,8 @@ Branch `fix/subagent-path-consent`. High risk: item 2 (permissions/guards).
 
 - T1 — S1-S4 — gentle-ai-worker — commit: 55fd98dd4 (parent spot check: 575/575 in the 4 focused suites)
 - T2 — S1-S4 — gentle-ai-verify (Risk: item 2) — commit: n/a (PASS S1-S4 on 55fd98dd4, no blockers)
-- T3 — S2-S3 — gentle-ai-worker + parent — verifier probes as regression tests, docs wording, truthful foreign-clone consent text — commit: see git log
+- T3 — S2-S3 — gentle-ai-worker + parent — verifier probes as regression tests, docs wording, truthful foreign-clone consent text — commits: ba5cca311, 786af165d
+- T4 — S2-S3 — gentle-ai-verify scoped re-verify of ba5cca311 (Risk: item 2) — PASS, no blockers; its A2/A3 probes added in 786af165d
 
 ## Log
 
@@ -24,3 +25,4 @@ Branch `fix/subagent-path-consent`. High risk: item 2 (permissions/guards).
 - L4 (decisions, verbatim answers): background → "Mostrarte el diálogo si hay UI (Recomendado)"; inheritance → "Lectura + escritura en lo aprobado (Recomendado)".
 - L5 (worker evidence, S4): the running runtime is installed gentle-pi 5.1.0, which predates `isParentScratchReadTarget` (#3668, 2d5ec89a6, not in any tag). On this branch both task and background children nest their TMPDIR under the parent scratch and read it (tests "a task/background child's TMPDIR nests under the parent session scratch..."). No code change for S4; the task-mode pass in L2 came from a relayed confirmation.
 - L6 (verify): PASS S1-S4, no blockers. Advisories: askUser failing with PARENT_ASKS=1 still reads "not confirmed" (Pi RPC maps cancel to false); docs/permission-modes.md wording; foreign-clone consent text did not say it now opens write for later subagents. S4 real-case (live background explorer) needs a manual rerun with this branch installed.
+- L7 (re-verify T4): PASS S2-S3 on ba5cca311, mutation-tested (M1-M9 caught). A3: the relative-path hand-over test did not catch dropping the isAbsolute filter; strengthened in 786af165d (mutation now fails 1/1). A2: foreign-clone consent text now pinned. A1 (not caused by this change): tests/gentle-agents.test.ts:6078 fails with a very long TMPDIR. PR #3719.

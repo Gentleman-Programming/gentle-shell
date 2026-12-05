@@ -6,6 +6,7 @@ import { renderThreadItem } from "../lib/agents-thread-view.ts";
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
 import { CARD_TONE, cardTopRows, cardTopTitleRoom, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
+import { formatToolCall } from "../lib/tool-call-title.ts";
 
 // The agents thread view mirrors the main conversation transcript's reading
 // shapes: assistant text and shown thinking are frameless markdown rows on a
@@ -297,6 +298,25 @@ test("renderThreadItem keeps the output of a minimal command-only card reachable
 	assert.equal(preview.some((row) => row.includes("line 5")), true, "the default preference keeps its output tail");
 	assert.equal(preview.some((row) => row.includes("line 0")), true, "and its output head: the default card is no preview either");
 });
+
+
+	test("a minimal multi-line bash card titles with its first command line and counts no folded lines", (t) => {
+		// The main transcript counts the command lines folded behind a collapsed minimal
+		// card's title because its expand key reveals them; the overlay has no expand
+		// key, so the same count would advertise rows nothing on this surface shows.
+		setCardStyle("neon");
+		const previous = cardContent();
+		t.after(() => setCardContent(previous));
+		setCardContent(CARD_CONTENT.MINIMAL);
+		const NL = String.fromCharCode(10);
+		const command = ["cd lib && printf first", "printf second", "printf third"].join(NL);
+		const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command }, output: "done", running: false, isError: false };
+		const heading = renderThreadItem(call, plainTheme, 60).map(stripAnsi)[0] ?? "";
+		assert.doesNotMatch(heading, /… [+][0-9]+ lines?/, "the overlay heading counts no folded command lines: no key here reveals them");
+		assert.match(heading, /^╭─ [$] printf first ─+╮$/, "the heading is the first command line, without its cd hop");
+		const mainTranscript = stripAnsi(formatToolCall("bash", { command }, plainTheme, { width: 40 }));
+		assert.match(mainTranscript, /^printf first … [+][2] lines$/, "the default summary keeps its fold count: the main transcript expands the card to reveal those lines");
+	});
 
 
 test("renderThreadItem draws the codemode card with its λ Code head and keeps quiet tool cards", () => {

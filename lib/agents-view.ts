@@ -837,7 +837,7 @@ export class AgentsView {
 		return Math.max(1, this.bodyRows() - 1);
 	}
 
-	private scrollBy(delta: number): void {
+	private scrollBy(delta: number, follow = false): void {
 		const task = this.selectedTask();
 		const layout = this.layout();
 		// Scroll limits count the rows at the width render() displays the thread
@@ -846,7 +846,7 @@ export class AgentsView {
 		const width = area === undefined ? layout.threadWidth : this.threadTextWidth(layout, area);
 		const lines = task ? this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width) : [];
 		const maxScroll = Math.max(0, lines.length - Math.max(0, layout.bodyRows - 1));
-		this.follow = false;
+		this.follow = follow;
 		// Clamp the current visible position before moving, including after resize.
 		this.scroll = Math.max(0, Math.min(maxScroll, Math.min(this.scroll, maxScroll) + delta));
 		this.deps.requestRender();
@@ -861,8 +861,7 @@ export class AgentsView {
 	}
 
 	private scrollToEnd(): void {
-		this.follow = true;
-		this.deps.requestRender();
+		this.scrollBy(Number.POSITIVE_INFINITY, true);
 	}
 
 	// The pane that shows the selected task's transcript, or undefined when the

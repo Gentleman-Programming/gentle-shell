@@ -13,6 +13,7 @@ import { withoutInteractiveHost } from "./rpc-host.ts";
 import { PATH_CONSENT_TITLE } from "./path-consent-fence.ts";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
+import { stripOrchestratorOnlyBlocks } from "./child-context-files.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
 import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
@@ -451,7 +452,10 @@ function expandPinnedAgentHome(agentDir: string, env: NodeJS.ProcessEnv, cwd: st
 // A `~` pin whose home lookup throws composes nothing the same way, so a
 // launch never fails on the home behind a pin.
 // Missing, non-regular, or unreadable candidates are skipped exactly like
-// pi's loader skips them: fail open, never throw.
+// pi's loader skips them: fail open, never throw. The composed text is
+// injected context like the child's context files, so it takes the same
+// managed-block filter (extensions/child-context.ts): a file without markers
+// comes back unchanged and malformed markers fail open.
 export function globalAgentInstructions(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): string | undefined {
 	const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
 	const agentDir = env.GENTLE_PI_AGENT_HOME || env.PI_CODING_AGENT_DIR
@@ -464,7 +468,7 @@ export function globalAgentInstructions(env: NodeJS.ProcessEnv = process.env, cw
 		try {
 			const path = resolve(cwd, agentDir, filename);
 			if (!statSync(path).isFile()) continue;
-			return stripByteOrderMark(readFileSync(path, "utf8"));
+			return stripOrchestratorOnlyBlocks(stripByteOrderMark(readFileSync(path, "utf8")));
 		} catch { /* unreadable: pi's loader warns and tries the next candidate */ }
 	}
 	return undefined;

@@ -8,7 +8,6 @@ import { cardStyle } from "./shell-card.ts";
 import { formatElapsed } from "./agents-widget.ts";
 import { createNativePointerScope, type NativePointerRegion } from "./native-pointer-region.ts";
 import { formatCost, formatTokens } from "./shell-bar.ts";
-import { cardStyle } from "./shell-card.ts";
 import { PresenceCursor, readActivity, type Header, type Target } from "./orchestrator-presence.ts";
 
 // Gentle Agents overlay: tasks on the left, the selected task's thread on
@@ -907,16 +906,20 @@ export class AgentsView {
 		const bar = layout.scrollbar;
 		if (!bar) return undefined;
 		// pi-tui follows a stationary press and release with a synthesized click at
-		// the same cell. The press already moved the transcript, so only a press
+		// the same cell. A track press already moved the transcript, so only a press
 		// starts the drag: the click must not arm it again once the release ended it.
 		if (event.type === "press") {
 			if (event.button !== "left") return undefined;
 			const thumb = this.scrollbarThumb(bar);
 			const index = Math.max(0, Math.min(Math.max(0, bar.rows - 2), event.y - bar.top - 1));
 			const onThumb = index >= thumb.start && index < thumb.start + thumb.size;
-			// Grabbing the thumb keeps its offset; grabbing the track centres it.
+			// Grabbing the thumb keeps its offset and leaves the transcript where it
+			// is: the thumb's row is a rounded position that does not map back (104
+			// rows in a four-row viewport: 50 reads as index 2, which re-derives as
+			// 67). The drag then moves the thumb by the pointer's displacement.
+			// Grabbing the track centres the thumb on the pointer instead.
 			this.scrollbarDrag = onThumb ? index - thumb.start : Math.floor(thumb.size / 2);
-			this.scrollToPointer(bar, event.y);
+			if (!onThumb) this.scrollToPointer(bar, event.y);
 			return { handled: true, capture: true, render: true };
 		}
 		if (event.type === "drag") {

@@ -2844,7 +2844,7 @@ test("default Node spawn adapter distinguishes IPC-only and permission-capable c
 			const scratch = captured[index]?.options.env.TMPDIR;
 			assert.match(scratch ?? "", /[\\/]ga[A-Za-z0-9]{6}$/, "each child receives its own TMPDIR");
 			const scratchEnv = process.platform === "win32" ? { TMPDIR: scratch, TMP: scratch, TEMP: scratch } : { TMPDIR: scratch };
-			assert.deepEqual(captured[index]?.options.env, { PATH: "/bin", FIXTURE: fixture, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_OWNED_IPC: ownedIpc, ...(permissionChannel ? { GENTLE_PI_AGENTS_PARENT_PERMISSION_FD: "3" } : {}), [REQUESTED_TOOLS_ENV]: "read,grep,subagent_parent_message", ...scratchEnv });
+			assert.deepEqual(captured[index]?.options.env, { PATH: "/bin", FIXTURE: fixture, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_OWNED_IPC: ownedIpc, ...(permissionChannel ? { GENTLE_PI_AGENTS_PARENT_PERMISSION_FD: "3" } : {}), [REQUESTED_TOOLS_ENV]: "read,grep,subagent_parent_message", GENTLE_PI_PATH_CONSENT_PARENT_ASKS: "1", ...scratchEnv });
 			assert.equal(captured[index]?.options.shell, undefined, "the adapter does not invoke a shell");
 			assert.equal(captured[index]?.options.windowsHide, true, "the adapter always hides a Windows console");
 			assert.equal(captured[index]?.options.detached, process.platform !== "win32", "the adapter forwards the runner's platform selection");
@@ -3012,6 +3012,8 @@ test("foreign clone tool requires consent before queueing and never enters paren
 		assert.equal(runtime.children.length, 3, "later launches wait in the runner queue");
 		await run.execute("same-clone", { agent: "explore", task: "Map parent", workspace_root: parent, mode: "background" }, undefined, undefined, ctx);
 		assert.equal(typeof (runnerRun.mock.calls.at(-1)?.arguments[0] as { authorizeParentStandingReviewPermission?: unknown }).authorizeParentStandingReviewPermission, "function", "same-clone child retains parent review permission channel");
+		// #3612 S3: the repository the human approved reaches later children for reads and writes.
+		assert.deepEqual(JSON.parse((runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS ?? "null"), [foreign]);
 		const { ctx: successor } = fakeContext();
 		successor.sessionManager.getCwd = () => parent;
 		await h.fire("session_start", successor);
@@ -4899,6 +4901,38 @@ test("the Stale agent result card previews its truthful warning when collapsed",
 	assert.match(render(entry, { expanded: true }, plainTheme).render(80).map(stripAnsi).join("\n"), /subagent_status and subagent_result/);
 	assert.deepEqual(render(entry, { expanded: false }, plainTheme).render(0), []);
 });
+
+// #3612 S1: the launch returns at once, the human sees the dialog, and the child
+// waits for the answer; a headless parent still cancels it.
+for (const hasUI of [true, false]) {
+	test(`a background child's outside-path confirmation ${hasUI ? "reaches the host UI while the child waits" : "is cancelled without a host UI"}`, async () => {
+		const { pi, tools, fire } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		let answer!: (value: boolean) => void;
+		const { ctx, dialogs } = fakeContext(fakeTui, () => new Promise<boolean>((resolve) => { answer = resolve; }));
+		(ctx as { hasUI: boolean }).hasUI = hasUI;
+		await fire("session_start", ctx);
+		await tools.get("subagent_run")!.execute("bg", { agent: "explore", task: "Read the clone", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		const child = harness.children[0];
+		child.emit({ type: "extension_ui_request", id: "p1", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /outside/notes.md" });
+		await tick();
+		await tick();
+		const responses = () => child.written.filter((command) => command.type === "extension_ui_response");
+		if (hasUI) {
+			assert.deepEqual(dialogs, ["confirm:❀ Allow access outside the session worktree?:read: /outside/notes.md"]);
+			assert.deepEqual(responses(), [], "the child waits for the human");
+			answer(true);
+			await tick();
+			assert.deepEqual(responses(), [{ type: "extension_ui_response", id: "p1", confirmed: true }]);
+		} else {
+			assert.deepEqual(dialogs.filter((dialog) => dialog.startsWith("confirm:")), []);
+			assert.deepEqual(responses(), [{ type: "extension_ui_response", id: "p1", cancelled: true }]);
+		}
+		await fire("session_shutdown", ctx);
+	});
+}
 
 test("a task-mode child's dialog reaches the host UI and the answer goes back to the child", async () => {
 	const { pi, tools, fire } = fakePi();

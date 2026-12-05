@@ -10,17 +10,18 @@ import { Type } from "typebox";
 import { createChildContextExtension } from "../extensions/child-context.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import skillRegistry from "../extensions/skill-registry.ts";
-import { hidePiSkillCatalog, isReadOnlyPathTool, isTempTarget, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
+import { hidePiSkillCatalog, isReadOnlyPathTool, isTempTarget, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_READ_ROOTS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_TARGETS_ENV } from "../lib/path-consent-fence.ts";
 import type { PermissionMode } from "../lib/permission-mode-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 
 const prompt = (tool: string, path: string) => ["Allow access outside the session worktree?", `${tool}: ${path} (${isReadOnlyPathTool(tool)
 	? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
-	: "approval covers only this target for the rest of the session"})`];
+	: "approval covers only this target, here and in subagents, for the rest of the session"})`];
 const outsideDir = join(parse(process.cwd()).root, "__gentle_path_consent_fixture__");
 const outside = join(outsideDir, "notes.md");
 const declined = { block: true, reason: "Gentle AI safety policy blocked the path access because it was not confirmed." };
 const headless = (path: string) => ({ block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${path}. Ask the user for an explicit safer plan.` });
+const noHuman = (path: string) => ({ block: true, reason: `Gentle AI safety policy blocked the path access because no human could be asked to confirm it: ${path}. The parent session must approve this path first, or launch the subagent with access to it.` });
 
 function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: boolean; approve?: boolean; confirm?: () => Promise<boolean>; skills?: boolean; childCatalogHidden?: boolean; classify?: () => "allow" | "deny"; env?: NodeJS.ProcessEnv } = {}) {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "path-consent-")));
@@ -331,7 +332,7 @@ test("an approved write target is no read root (#3633)", async t => {
 });
 
 test("a child reads under the roots its parent handed over without asking; writes and other paths still ask (#3633)", async t => {
-	const env = { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([outsideDir, "relative", 7]) };
+	const env = { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1", [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([outsideDir, "relative", 7]) };
 	const f = fixture(t, { env });
 	for (const tool of ["read", "grep", "find", "ls"]) assert.equal(await f.call(tool, { path: outside }), undefined);
 	const beside = `${outsideDir}-neighbor`;
@@ -345,6 +346,50 @@ test("a primary session ignores handed-over read roots (#3633)", async t => {
 	const f = fixture(t, { env: { [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([outsideDir]) } });
 	assert.deepEqual(await f.call("read", { path: outside }), declined);
 	assert.deepEqual(f.prompts, [prompt("read", outside)]);
+});
+
+// #3612 S3: the exact targets the human approved in the parent and the repository
+// roots approved for a launch hold in the child for every tool, writes included.
+const repositoryRoot = join(parse(outside).root, "__gentle_path_consent_repository_fixture__");
+const handedOver = { [PATH_CONSENT_TARGETS_ENV]: JSON.stringify([outside, "relative"]), [PATH_CONSENT_ROOTS_ENV]: JSON.stringify([repositoryRoot, 7]) };
+
+test("a child writes the exact targets and inside the repository roots its parent approved; other paths still ask (#3612)", async t => {
+	const f = fixture(t, { env: { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1", ...handedOver } });
+	const inside = join(repositoryRoot, "src", "index.ts");
+	for (const path of [outside, inside]) for (const [tool, input] of inputs(path)) assert.equal(await f.call(tool, input), undefined, `${tool} ${path}`);
+	const neighbor = join(outsideDir, "other.md"), beside = `${repositoryRoot}-neighbor`;
+	assert.deepEqual(await f.call("write", { path: neighbor, content: "fixture" }), declined);
+	assert.deepEqual(await f.call("edit", { path: beside, edits: [] }), declined);
+	const sensitive = join(repositoryRoot, ".en" + "v");
+	assert.deepEqual(await f.call("read", { path: sensitive }), { block: true, reason: `Gentle AI safety policy blocked access to sensitive path: ${sensitive}. Ask the user for an explicit safer plan.` });
+	assert.deepEqual(f.prompts, [prompt("write", neighbor), prompt("edit", beside)]);
+});
+
+test("a primary session ignores handed-over targets and repository roots (#3612)", async t => {
+	const f = fixture(t, { env: handedOver });
+	const inside = join(repositoryRoot, "src", "index.ts");
+	assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), declined);
+	assert.deepEqual(await f.call("write", { path: inside, content: "fixture" }), declined);
+	assert.deepEqual(f.prompts, [prompt("write", outside), prompt("write", inside)]);
+});
+
+// #3612 S2: a child whose parent cannot show the dialog says so instead of
+// reporting a refusal nobody gave; a human's "no" keeps its own reason.
+test("a child whose parent cannot ask a human is refused with that reason and no dialog (#3612)", async t => {
+	const f = fixture(t, { approve: true, env: { GENTLE_PI_AGENTS_CHILD: "1" } });
+	assert.deepEqual(await f.call("read", { path: outside }), noHuman(outside));
+	assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), noHuman(outside));
+	assert.deepEqual(f.prompts, []);
+	assert.deepEqual(f.permissionEvents, []);
+});
+
+test("a child whose parent relays the confirmation proceeds on approval and keeps the declined reason (#3612)", async t => {
+	let approve = false;
+	const f = fixture(t, { confirm: async () => approve, env: { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1" } });
+	assert.deepEqual(await f.call("read", { path: outside }), declined);
+	approve = true;
+	assert.equal(await f.call("read", { path: outside }), undefined);
+	assert.deepEqual(f.prompts, [prompt("read", outside), prompt("read", outside)]);
 });
 
 test("a relative dangling symlink to an outside file requests consent (#1659)", { skip: process.platform === "win32" }, async t => {

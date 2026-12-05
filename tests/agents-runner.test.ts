@@ -1734,6 +1734,23 @@ test("AgentRunner answers dialogs through askUser in task mode and cancels them 
 	assert.equal(store.get(task.id)?.status, TASK_STATUS.RUNNING, "answered questions do not leave the task waiting");
 });
 
+// #3612 S1: the outside-path confirmation of a background child reaches the host,
+// which shows it when it has a UI; the child waits for the answer.
+test("AgentRunner relays a background child's outside-path confirmation through askUser and still cancels its other dialogs", async () => {
+	const { runner, children, asks } = harness({ answer: { confirmed: true } });
+	const background = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	children[0].emit({ type: "extension_ui_request", id: "path", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /outside/notes.md" });
+	children[0].emit({ type: "extension_ui_request", id: "other", method: "confirm", title: "Delete?" });
+	await tick();
+	await tick();
+	assert.deepEqual(asks, [{ taskId: background.id, method: "confirm" }]);
+	const responses = children[0].written.filter((command) => command.type === "extension_ui_response");
+	assert.deepEqual(responses.find((command) => command.id === "path"), { type: "extension_ui_response", id: "path", confirmed: true });
+	assert.deepEqual(responses.find((command) => command.id === "other"), { type: "extension_ui_response", id: "other", cancelled: true });
+	runner.cancel(background.id);
+});
+
 test("AgentRunner cancels and fails when the child exits early", async () => {
 	const { store, runner, children } = harness({ maxConcurrency: 3 });
 	const cancelled = runner.run(request());

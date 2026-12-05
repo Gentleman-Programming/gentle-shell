@@ -12,16 +12,20 @@ import type { GitRunner } from "../lib/shell-changes.ts";
 const theme = { fg: (_role: string, text: string) => text, bold: (text: string) => text };
 const MAIN = "/main", WT = "/wt";
 
-function fixture() {
+function fixture(settings = { history: true, diff: true }) {
 	const holds = new Map<string, Promise<void>>();
 	const releases = new Map<string, () => void>();
 	const calls: Array<{ root: string; args: string[] }> = [];
 	const extra = new Set<string>();
 	const failures = new Set<string>();
+	const rejections = new Set<string>();
 	const historyHolds = new Map<string, Promise<void>>();
 	let releaseHistory: (() => void) | undefined;
 	const holdHistory = (root: string) => historyHolds.set(root, new Promise<void>(resolve => { releaseHistory = resolve; }));
 	let publishes = 0;
+	let delivered: string | undefined;
+	let repaintError: Error | undefined;
+	const failRepaint = () => repaintError = new Error("repaint failed");
 	const hold = (root: string) => { holds.set(root, new Promise<void>(resolve => releases.set(root, resolve))); };
 	const release = (root: string) => { const resolve = releases.get(root); holds.delete(root); releases.delete(root); resolve?.(); };
 	const git = (root: string): GitRunner => async args => {
@@ -29,6 +33,7 @@ function fixture() {
 		const gate = holds.get(root);
 		if (gate) await gate;
 		if (args[0] === "symbolic-ref") await historyHolds.get(root);
+		if (rejections.has(root)) throw new Error("reader failed");
 		if (failures.has(root)) return { code: 128, stdout: "" };
 		const name = root === MAIN ? "main" : "wt";
 		if (args[0] === "symbolic-ref") return { code: 0, stdout: `${name}\n` };
@@ -42,11 +47,19 @@ function fixture() {
 		git,
 		untrackedLines: () => async () => 0,
 		fileRevision: () => undefined,
-		publish: () => { publishes++; },
-	}, { history: true, diff: true });
+		publish: () => {
+			if (repaintError) {
+				const error = repaintError;
+				repaintError = undefined;
+				throw error;
+			}
+			publishes++;
+			delivered = cards.digest();
+		},
+	}, settings);
 	const render = () => [...cards.historyRows(theme, 80, 4), ...cards.changesRows(theme, 80, 4)];
 	const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
-	return { cards, calls, hold, release, render, settle, extra, failures, holdHistory, releaseHistory: () => releaseHistory?.(), publishes: () => publishes };
+	return { cards, calls, hold, release, render, settle, extra, failures, rejections, holdHistory, releaseHistory: () => releaseHistory?.(), publishes: () => publishes, failRepaint, delivered: () => delivered };
 }
 
 test("initial pending is not an error or a reusable settled snapshot", async () => {
@@ -80,6 +93,98 @@ test("an answered initial failure is visible and history refresh can recover", a
 	// A failed initial status read stays unavailable until a later change adds
 	// a retry scan; refresh intentionally skips a failed initial start.
 	assert.match(f.render().join("\n"), /Counts unavailable/);
+});
+
+test("an unchanged diff refresh retries an undelivered initial capture without losing its counts", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.hold(WT);
+	f.cards.enter(WT);
+	const loading = f.delivered();
+	assert.match(f.render().join("\n"), /Loading changes…/);
+	f.failRepaint();
+	f.release(WT);
+	await f.settle();
+	assert.strictEqual(f.delivered(), loading, "the host did not receive the settled frame");
+	assert.equal(f.cards.statusRead, true, "a repaint failure is not a status read failure");
+	assert.match(f.render().join("\n"), /partial counts/);
+
+	await assert.doesNotReject(f.cards.refreshDiff());
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.equal(f.publishes(), 2);
+	await f.cards.refreshDiff();
+	assert.equal(f.publishes(), 2, "a delivered frame is not published again");
+});
+
+test("an unchanged history refresh retries an undelivered root switch", async () => {
+	const f = fixture();
+	f.cards.enter(WT);
+	await f.settle();
+	const lastGood = f.delivered();
+	const published = f.publishes();
+	f.holdHistory(MAIN);
+	f.cards.select(MAIN);
+	await f.settle();
+	assert.equal(f.cards.paintedRoot, WT, "the diff alone cannot complete the root switch");
+	assert.strictEqual(f.delivered(), lastGood);
+	f.failRepaint();
+	f.releaseHistory();
+	await f.settle();
+	assert.equal(f.cards.paintedRoot, MAIN);
+	assert.match(f.render().join("\n"), /main history/);
+	assert.strictEqual(f.delivered(), lastGood, "the host still has the previous root's frame");
+
+	await assert.doesNotReject(f.cards.refreshHistory());
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.match(f.render().join("\n"), /main\.ts/);
+	assert.equal(f.publishes(), published + 1);
+	await f.cards.refreshHistory();
+	assert.equal(f.publishes(), published + 1);
+});
+
+test("synchronous repaint errors propagate and re-entry without readers retries delivery", () => {
+	const f = fixture({ history: false, diff: false });
+	const failure = f.failRepaint();
+	assert.throws(() => f.cards.enter(WT), error => error === failure);
+	assert.equal(f.publishes(), 0);
+	assert.equal(f.delivered(), undefined);
+	f.cards.leave();
+	f.cards.enter(WT);
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.deepEqual(f.calls, [], "repainting on re-entry doesn't need any new Git data");
+	f.cards.leave();
+	f.cards.enter(WT);
+	assert.equal(f.publishes(), 1);
+});
+
+test("a failed diff load and its failed repaint do not reject a waiting refresh", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.hold(WT);
+	f.cards.enter(WT);
+	const waiting = f.cards.refreshDiff();
+	f.failRepaint();
+	f.rejections.add(WT);
+	f.release(WT);
+	await assert.doesNotReject(waiting);
+	assert.equal(f.cards.statusRead, false);
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.match(f.render().join("\n"), /Counts unavailable/);
+	assert.equal(f.publishes(), 2, "the waiting refresh retries the failed settled repaint");
+});
+
+test("refreshDiff contains repaint failure and retries on an identical scan", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.cards.enter(WT);
+	await f.settle();
+	const before = f.delivered();
+	const published = f.publishes();
+	f.extra.add(WT);
+	f.failRepaint();
+	await assert.doesNotReject(f.cards.refreshDiff());
+	assert.strictEqual(f.delivered(), before);
+	assert.match(f.render().join("\n"), /created\.ts/);
+	await assert.doesNotReject(f.cards.refreshDiff());
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.equal(f.publishes(), published + 1);
 });
 
 test("disabling an unanswered card settles the selected root barrier", async () => {

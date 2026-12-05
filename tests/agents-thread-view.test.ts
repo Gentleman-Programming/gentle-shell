@@ -163,8 +163,39 @@ test("the generic tool block stays inside the width down to one column", () => {
 	}
 	assert.deepEqual(renderThreadItem(call, plainTheme, 2), ["  ", " x", " y", "  "], "two columns keep the Box padding column");
 	assert.deepEqual(renderThreadItem(call, plainTheme, 3), ["   ", " x ", " y ", "   "], "three columns keep the padding column and the right rail");
+	// A glyph wider than the wrap width survives wrapTextWithAnsi on a row of
+	// its own, so the Box padding column could push that row past the width:
+	// the completed row is clipped to the width, while a glyph that fits beside
+	// the padding column still renders.
+	const wide = { ...call, name: "界", output: "界" };
+	for (const width of [1, 2, 3]) {
+		const lines = renderThreadItem(wide, plainTheme, width);
+		for (const line of lines) assert.ok(visibleWidth(line) <= width, `"${line}" exceeds width ${width}`);
+	}
+	assert.equal(renderThreadItem(wide, plainTheme, 3).filter((line) => line === " 界").length, 2, "three columns hold the two-column glyph of the head and the output beside the padding column");
+	assert.ok(renderThreadItem(wide, plainTheme, 2).every((line) => stripAnsi(line).trim() === ""), "at two columns a glyph that cannot fit beside the padding column leaves its rows blank");
 });
 
+test("markdown blocks shrink the one-column margin to the width like a Text block does", () => {
+	// Text.render caps its horizontal padding at floor((width - 1) / 2) so content
+	// and padding always fit the width; Markdown pads by its paddingX verbatim, so
+	// the block passes it the same capped value instead of a one-column margin that
+	// makes a one-character row three columns wide (" x ") at every width.
+	const blocks = [{ kind: "text", text: "x" }, { kind: "thinking", text: "x" }] as const;
+	for (const item of blocks) {
+		for (const width of [1, 2, 3]) {
+			const lines = renderThreadItem(item, plainTheme, width);
+			for (const line of lines) assert.ok(visibleWidth(line) <= width, `${item.kind} "${line}" exceeds width ${width}`);
+		}
+	}
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "x" }, plainTheme, 1), ["x"], "one column is all content");
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "x" }, plainTheme, 2), ["x "], "two columns cannot hold a margin on both sides of a character");
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "x" }, plainTheme, 3), [" x "], "three columns keep the one-column margin");
+	assert.deepEqual(renderThreadItem({ kind: "thinking", text: "x" }, plainTheme, 2), ["x "], "shown thinking follows the same rule");
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "ab cd" }, plainTheme, 2), ["ab", "cd"], "two columns wrap words across the whole width");
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "x" }, plainTheme, 40), [" x" + " ".repeat(38)], "ordinary widths keep the one-column margin");
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "   " }, plainTheme, 1), [], "blank text still renders nothing at any width");
+});
 test("markdown blocks forward the strikethrough and underline painters the main context uses", () => {
 	// pi forwards theme.strikethrough and theme.underline to its markdown;
 	// pi-tui strikes ~~text~~ and underlines links and level-one headings.

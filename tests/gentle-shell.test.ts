@@ -510,7 +510,7 @@ async function lazySidebarGit(t: TestContext, main: "on" | "off", runner: (cwd: 
 const sidebarTop = ["rev-parse", "--show-toplevel"];
 const sidebarList = ["worktree", "list", "--porcelain", "-z"];
 const gitReply = (stdout = "", code = 0) => ({ code, stdout });
-const lazySidebarReply = (cwd: string, args: string[]) => gitReply(args[1] === "--show-toplevel" ? `${cwd}\n` : args[0] === "worktree" ? `worktree ${cwd}\0\0` : args[0] === "symbolic-ref" ? "main\n" : args[0] === "-c" ? "* \x1eabc\x1f\x1fdiscovered history\x1e\n" : args[0] === "status" ? " M working.ts\0" : "");
+const lazySidebarReply = (cwd: string, args: string[]) => gitReply(args[1] === "--show-toplevel" ? `${cwd}\n` : args[0] === "worktree" ? `worktree ${cwd}\0\0` : args[0] === "symbolic-ref" ? "main\n" : args[0] === "-c" ? "* \x1eabc\x1f\x1fdiscovered history\x1e\n" : args[0] === "status" ? " M working.ts\0" : args[0] === "diff" ? "1\t0\tworking.ts\n" : "");
 
 test("lazy sidebar Git mount leaves both metadata paths idle until selected", async t => {
  const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => lazySidebarReply(cwd, args), "on");
@@ -600,6 +600,7 @@ test("lazy sidebar Git only tab waits for metadata and retries in place after gi
  await settle();
  assert.match(sidebar.text(), /discovered history/);
  assert.match(sidebar.text(), /working\.ts/);
+ assert.match(sidebar.text(), /\+1 -0 +│/, "the recovered Changes card has a complete count");
  assert.doesNotMatch(sidebar.text(), /unavailable|Detecting Git worktree/);
  assert.deepEqual(sidebar.calls.slice(0, 3), [["/repo", sidebarTop], ["/repo", sidebarTop], ["/repo", sidebarList]]);
  assert.equal(sidebar.calls.filter(([, args]) => args[0] === "status").length, 1);

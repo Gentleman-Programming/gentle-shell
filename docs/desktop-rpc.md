@@ -1190,7 +1190,7 @@ Any other key (including a Pi-style `sessionPath`), a missing or empty `id`, or 
 
 ### `get_changes`
 
-Reads the session's uncommitted changes from the same owner `/gentle:changes` uses: the shell's `WorktreeChangesTracker` over the session's roots (its own repository and every worktree its subagents used), each against its `HEAD`, untracked files included. Params must be an empty object.
+Reads the session's uncommitted changes from the same owner `/gentle:changes` uses: the shell's `WorktreeChangesTracker` over the session's roots (its own repository and every worktree its subagents used), each against its `HEAD`, untracked files included. Params must be an empty object. When the session's directory is not inside a Git repository, the repositories one level below it (at most 16, symlinks, dot-directories and `node_modules` skipped) are listed too, as display roots.
 
 ```json
 { "schema": "gentle-shell.desktop-rpc/v1", "requestId": "desktop-70", "method": "get_changes", "params": {} }

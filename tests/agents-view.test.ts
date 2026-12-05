@@ -784,6 +784,23 @@ test("AgentsView rejects cached-height pointer input before the live resize rend
 	view.dispose();
 });
 
+test("End followed by Up before rendering scrolls one row above the tail", () => {
+	const { store, view, renders } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `step ${index}\n` }, 2000);
+	view.handleInput("F");
+	view.render(80);
+	view.handleInput("\x1b[H");
+	const beforeEnd = renders();
+	view.handleInput("\x1b[F");
+	assert.equal(renders() - beforeEnd, 1);
+	view.handleInput("\x1b[A");
+	const actual = stripAnsi(view.render(80).join("\n"));
+	assert.match(actual, /step 10/);
+	assert.doesNotMatch(actual, /step 11/);
+	view.dispose();
+});
+
 test("ctrl+home jumps to the transcript top, ctrl+end returns to the tail and re-arms follow", () => {
 	const { store, view } = harness(8);
 	store.add(task("a"));

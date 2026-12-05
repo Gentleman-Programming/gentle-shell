@@ -595,7 +595,7 @@ test("renderThreadItem expands every retained output line across terminal widths
 	for (const width of [20, 30, 40, 60, 80, 120]) {
 		const lines = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: { command: "echo hi" }, output, running: false, isError: false }, plainTheme, width, { showToolOutput: true }).map(stripAnsi);
 		for (let index = 0; index < 11; index += 1) {
-			assert.equal(lines.some((line) => line.includes(`output line ${index}`)), true, `output line ${index} remains visible at width ${width}`);
+			assert.equal(new RegExp(`output line ${index}(?![0-9])`).test(lines.join("\n")), true, `output line ${index} remains visible at width ${width}`);
 		}
 		// The collapse hint only rides the rule when it fits, exactly as the
 		// main transcript's keyHint reservation behaves on a narrow frame.

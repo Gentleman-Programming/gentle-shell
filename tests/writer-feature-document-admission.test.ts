@@ -20,7 +20,7 @@ function workspace(withDocument: boolean): string {
 	const root = mkdtempSync(join(tmpdir(), "writer-admission-"));
 	if (withDocument) {
 		mkdirSync(join(root, "odd", "tasks"), { recursive: true });
-		writeFileSync(join(root, "odd", "tasks", "ledger.md"), "# Ledger\n");
+		writeFileSync(join(root, "odd", "tasks", "ledger.md"), "# Ledger\n\n## Tasks\n\n- T1 S1\n- T2 S1\n- T3 S1\n- T4 S1\n"); // #3721: verifier admission needs the named task
 	}
 	return root;
 }

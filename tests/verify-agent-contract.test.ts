@@ -92,7 +92,8 @@ test("T11: probes stay inside the authorized commands or the scratch copy, and v
 
 test("gentle-shell#3082: verification inputs bind to named commits, not live files", () => {
 	containsAll(verify, [
-		"Bind verification inputs to the commits the parent named (baseline and candidate), not to live workspace files",
+		// gentle-shell#3721: the candidate may be an isolated worktree, as in the handoff and the input check.
+		"Bind verification inputs to the baseline commit and the candidate the parent named, not to live workspace files",
 		"report a preparation failure naming the path and both versions",
 		"mutable progress bookkeeping (task documents, receipts, trackers) is never source drift",
 		"never verify the live copy silently instead",

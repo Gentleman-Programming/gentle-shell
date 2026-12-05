@@ -15,6 +15,11 @@ const HIGH_RISK_ITEM_LINE = /(?:^[ \t]*(?:[-*+][ \t]+)?|[.!?][ \t]+)Risk:[ \t]*i
 export const VERIFIER_RISK_REJECTION =
 	"An independent verifier runs only for a change that declares a named high-risk item (`Risk: item N` from the Task Size list in the task). A supported `Risk: item N` declaration starts a line (optionally after a list marker like `- `) or a sentence (after `.`, `!` or `?` and a space), for example `Risk: item 2 (authorization tokens)`; a declaration after another separator such as `; ` or `,` is not recognized. No supported `Risk: item N` declaration was recognized in the launch `task` or `context`: run its focused test and suite inline yourself now; do not retry the launch, and never add a Risk line or create a feature document only to get a verifier admitted.";
 
+// gentle-shell#3721: a `Spec:` line that names an existing document but a task it does not contain points the verifier
+// at work that cannot be verified; it gets its own rejection instead of the Risk one.
+export const VERIFIER_SPEC_TASK_REJECTION =
+	"The `Spec:` line names a task that its feature document does not contain, so the verifier would have no spec to check. Name a task the document lists (`Spec: odd/tasks/<feature>.md, T<n>`), or declare the change's high-risk item (`Risk: item N`); do not retry the same launch.";
+
 // The first high-risk item a text declares with the admission grammar, or undefined when it declares none.
 export function declaredHighRiskItem(text: string): number | undefined {
 	const match = HIGH_RISK_ITEM_LINE.exec(text);
@@ -34,7 +39,7 @@ export function rejectUnriskedVerifierLaunch(
 	if (!isVerifierLaunch(input)) return undefined;
 	const values = [input.task, input.context];
 	if (values.some(value => typeof value === "string" && HIGH_RISK_ITEM_LINE.test(value))) return undefined;
-	if (namesExistingFeatureDocumentTask(values, options.root)) return undefined;
+	if (namesExistingFeatureDocumentTask(values, options.root, { taskInDocument: true })) return undefined;
 	if (contextBackstopReached(options.contextUsage, options.env)) return undefined;
-	return { block: true, reason: VERIFIER_RISK_REJECTION };
+	return { block: true, reason: namesExistingFeatureDocumentTask(values, options.root) ? VERIFIER_SPEC_TASK_REJECTION : VERIFIER_RISK_REJECTION };
 }

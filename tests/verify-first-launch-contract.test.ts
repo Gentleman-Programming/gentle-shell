@@ -64,7 +64,7 @@ test("S3: setup failures do not trigger repair loops or automatic relaunch", () 
 	], "verifier setup");
 	assert.ok(!verify.includes("Do not retry setup"), "verifier self-correction replaces the blanket no-retry rule");
 	containsAll(verification, [
-		"A verifier's self-fix of its own setup error (one correction in the same verification) needs no decision; if it made none, relaunch once with the corrected command, unasked.",
+		"A verifier's self-fix of its own setup error (one correction in the same verification) needs no decision;",
 		"If setup still fails or lacks prerequisites, stop verifying: name the blocker and exact unrun checks as unverified",
 		"never repair helpers more or auto-relaunch for it",
 		"Setup/infrastructure failures aren't code findings.",
@@ -72,6 +72,29 @@ test("S3: setup failures do not trigger repair loops or automatic relaunch", () 
 		"Auxiliary verifier tooling defects have a separate correction bound: one fix per failing check, a second only if it still fails after a real fix.",
 		"If still failing, report `status: partial` with command and output. Setup failure never resets it.",
 	], "parent setup");
+});
+
+// gentle-shell#3698: a verifier admitted without the inputs it binds to found the gap mid-setup and was relaunched with
+// the same handoff. The parent checks the handoff before launching, the verifier returns missing inputs before any
+// setup, and the unasked relaunch needs a corrected command or the missing inputs.
+test("#3698: the parent checks the verify handoff before launching", () => {
+	containsAll(verification, [
+		"the baseline commit, the candidate commit, and the probe command forms",
+		"its exact failing command, error text, tool versions and configuration. Launch when complete.",
+	], "verify handoff preflight");
+});
+
+test("#3698: a verifier missing a required input returns it before any setup", () => {
+	containsAll(verify, [
+		"Before any setup, check that the handoff names the baseline and candidate, the spec reference or Risk item, and the probe command forms. If any is missing, return one `missing input` result naming each one: create no scratch, run no probes and make no partial verdicts.",
+	], "verifier input check");
+	assert.ok(verify.indexOf("Before any setup, check that the handoff") < verify.indexOf("Before isolated setup, establish the required payload"), "the input check comes before setup");
+});
+
+test("#3698: the unasked relaunch needs a corrected command or the missing inputs", () => {
+	containsAll(verification, [
+		"if it made none, relaunch once with the corrected command or missing inputs, unasked.",
+	], "parent relaunch");
 });
 
 test("S3: parent setup rule keeps the human-requested relaunch after a repaired prerequisite", () => {

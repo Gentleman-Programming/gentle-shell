@@ -22,6 +22,15 @@ function textRows(item: Parameters<typeof renderThreadItem>[0], theme = plainThe
 	return plain.filter((line) => line.trim().length > 0);
 }
 
+test("initial indented markdown code keeps its code block styling", () => {
+	for (const text of ["    alpha()\n    beta()", "\n\n    alpha()\n    beta()"]) {
+		const rows = renderThreadItem({ kind: "text", text }, taggedTheme, 40).join("\n");
+		assert.match(rows, /\[mdCodeBlock\]/);
+		assert.match(rows, /alpha\(\)/);
+		assert.match(rows, /beta\(\)/);
+	}
+});
+
 test("renderThreadItem renders text, thinking, and notes in the transcript's frameless shapes", () => {
 	const text = textRows({ kind: "text", text: "alpha\n\n  code" });
 	assert.equal(text.some((line) => /(^|\s)alpha(\s|$)/.test(line)), true, "assistant text keeps its own markdown paragraph");

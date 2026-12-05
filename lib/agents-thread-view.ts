@@ -74,10 +74,14 @@ function markdownThemeFor(theme: AgentsThreadTheme): MarkdownTheme {
 /** One frameless markdown block in the main transcript's shape: a 1-column left margin, no card, no label row. */
 function markdownBlock(text: string, theme: AgentsThreadTheme, width: number, style?: DefaultTextStyleLike): string[] {
 	if (text.trim().length === 0) return [];
+	// Blank lines at either end carry no block structure, so they add no rows;
+	// the first content line keeps its indentation, because four leading
+	// spaces open an indented code block that a trim() turned into a paragraph.
+	const body = text.replace(/^(?:[ \t\r]*\n)+/, "").trimEnd();
 	// Markdown pads by its paddingX verbatim, so the one-column margin shrinks
 	// where the width cannot hold it, the way Text.render reduces its padding.
 	const paddingX = Math.min(1, Math.max(0, Math.floor((width - 1) / 2)));
-	return [...new Markdown(text.replace(/^\s*\n/, "").trimEnd(), paddingX, 0, markdownThemeFor(theme), style).render(width)];
+	return [...new Markdown(body, paddingX, 0, markdownThemeFor(theme), style).render(width)];
 }
 
 /** Frameless wrapped text at the transcript margin, painted in `role`. */
@@ -191,7 +195,11 @@ function genericToolBody(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 	if (item.output.length === 0) return item.running ? [theme.fg("muted", GENERIC_RUNNING_TEXT)] : [];
 	const lines = item.output.split("\n").map(replaceTabs);
 	if (expanded) return lines.map((line) => theme.fg(item.isError ? "error" : "toolOutput", line));
-	const shown = item.isError ? lines.slice(-GENERIC_PREVIEW_LINES) : lines.slice(0, GENERIC_PREVIEW_LINES);
+	// The error tail is counted back from its last non-blank line, so blank
+	// padding after the diagnostic never displaces it from the collapsed preview.
+	let end = lines.length;
+	while (end > 0 && lines[end - 1] === "") end -= 1;
+	const shown = item.isError ? lines.slice(Math.max(0, end - GENERIC_PREVIEW_LINES), end) : lines.slice(0, GENERIC_PREVIEW_LINES);
 	const rows = shown.map((line) => theme.fg(item.isError ? "error" : "toolOutput", line));
 	const hidden = lines.length - shown.length;
 	if (hidden <= 0) return rows;

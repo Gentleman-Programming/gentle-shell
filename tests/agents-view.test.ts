@@ -1160,3 +1160,92 @@ test("AgentsView footer hints place ctrl+home top and ctrl+end bottom right afte
 	assert.ok(top > thinking, "ctrl+home top follows the thinking hint");
 	assert.ok(bottom > top, "ctrl+end bottom follows ctrl+home top");
 });
+
+test("AgentsView ends a scrollbar grab once another transcript is selected, so the stale drag never moves it", () => {
+	// The grab belongs to the transcript it was pressed on. An update to that
+	// same transcript keeps the grab; selecting another task ends it, and no
+	// captured drag reaches the newly rendered thread.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	store.add(task("b", { agent: "b", createdAt: 900, lastActivityAt: 900 }));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `drag ${index}${NL}` }, 2000);
+	for (let index = 0; index < 14; index += 1) store.apply("b", { type: TASK_EVENT.TEXT, text: `other ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `same ${NL}` }, 2000);
+	assert.equal(thumbDragging(view), true, "an update to the same transcript keeps the grab");
+	view.handleInput("j");
+	assert.equal(view.selectedTask()?.id, "b", "j selects the next task mid-drag");
+	assert.equal(thumbDragging(view), false, "the new transcript shows no dragged thumb");
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "the stale captured drag does not reach the new transcript");
+	assert.match(stripAnsi(view.render(80).join(NL)), /other 13/, "the new transcript still shows its tail");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release")), undefined, "no grab remains for the release to end");
+	view.dispose();
+});
+
+test("End establishes the tail before the next scroll input, so PageUp straight after End pages up from the tail", () => {
+	// ctrl+end re-arms Follow without a frame in between; the next scroll
+	// input starts from the tail that End resolved, not from the offset the
+	// last frame painted, and End alone still follows new output.
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `step ${index}${NL}` }, 2000);
+	const text = () => stripAnsi(view.render(80).join(NL));
+	view.handleInput(`${ESC}[1;5H`);
+	assert.match(text(), /step 0/, "the premise: ctrl+home leaves the viewport at the top");
+	view.handleInput(`${ESC}[1;5F`);
+	view.handleInput(`${ESC}[5~`);
+	const paged = text();
+	assert.match(paged, /step 7/, "PageUp straight after End shows the row one page above the tail");
+	assert.doesNotMatch(paged, /step 11/, "the tail row sits one page below the viewport");
+	assert.doesNotMatch(paged, /step 0/, "the viewport did not stay at the top");
+	view.handleInput(`${ESC}[1;5F`);
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `late event${NL}` }, 2000);
+	assert.match(text(), /late event/, "End by itself still follows new output");
+	view.dispose();
+});
+
+test("AgentsView ignores a scrollbar press while the transcript fits, and a release still ends a grab that outlived the overflow", () => {
+	// No thumb is drawn when everything fits, so a press on the track neither
+	// grabs the pointer nor leaves Follow: output that overflows later keeps
+	// arriving in view. A grab taken while the transcript overflowed still
+	// ends on release once everything fits.
+	const short = harness(8, "s", undefined, thumbTheme);
+	short.store.add(task("a"));
+	short.view.render(80);
+	assert.equal(short.view.handleMouse(mouse(78, 3, 80, 8, "press")), undefined, "a press on a track without a thumb is inert");
+	assert.equal(thumbDragging(short.view), false, "no grab was started");
+	for (let index = 0; index < 14; index += 1) short.store.apply("a", { type: TASK_EVENT.TEXT, text: `late ${index}${NL}` }, 2000);
+	assert.match(stripAnsi(short.view.render(80).join(NL)), /late 13/, "Follow stayed armed, so the output that now overflows shows its tail");
+	short.view.dispose();
+	let rows = 8;
+	const { store, view } = harness(() => rows, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `fits ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar while the transcript overflows");
+	rows = 24;
+	const frame = view.render(80);
+	assert.equal(stripAnsi(frame.join(NL)).includes("█"), false, "no thumb is drawn once everything fits");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, frame.length, "release"))?.handled, true, "the release still ends the grab that outlived the overflow");
+	assert.equal(thumbDragging(view), false, "the next frame shows no active drag");
+	view.dispose();
+});
+
+test("AgentsView ignores a drag that enters the scrollbar column without a press on the bar", () => {
+	// A text-selection drag, or a right-button drag, can wander into the
+	// scrollbar column: with no press on the bar there is no grab, so the
+	// transcript keeps its frame and Follow stays armed.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `drag ${index}${NL}` }, 2000);
+	const before = view.render(80);
+	assert.equal(thumbDragging(view), false, "the premise: nothing is being dragged");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "drag")), undefined, "a left-button drag without a press on the bar is inert");
+	assert.equal(view.handleMouse({ ...mouse(78, 3, 80, 8, "drag"), button: "right" }), undefined, "a right-button drag is inert too");
+	assert.equal(thumbDragging(view), false, "no drag started");
+	assert.deepEqual(view.render(80), before, "the transcript keeps its frame");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `late event${NL}` }, 2000);
+	assert.match(stripAnsi(view.render(80).join(NL)), /late event/, "Follow stayed armed");
+	view.dispose();
+});

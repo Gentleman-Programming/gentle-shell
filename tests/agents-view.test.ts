@@ -4,6 +4,7 @@ import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 import { renderThreadItem } from "../lib/agents-thread-view.ts";
 import { AgentsView, taskHeader } from "../lib/agents-view.ts";
+import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 
 // Gentle Agents overlay: list left, selected thread right, tail-following,
@@ -202,6 +203,36 @@ test("fullscreen retains every semantic block and hides Stop for unowned active 
 	view.dispose();
 });
 
+test("AgentsView scrolling reaches every retained row of a long quiet-tool result, minimal cards included", (t) => {
+	// The overlay has no expand key (handleInput knows no ctrl+o), so a thread
+	// must render every retained output row for its scrolling to reach them,
+	// where the main transcript hides a minimal card result behind ctrl+o.
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.MINIMAL);
+	const { store, view } = harness(8, "s", () => false);
+	const thread = { ...emptyThread(), items: [
+		{ kind: "text" as const, text: "answer retained" },
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "echo hi" }, output: Array.from({ length: 40 }, (_, index) => `output ${index}`).join("\n"), running: false, isError: false },
+		{ kind: "note" as const, text: "final retained note" },
+	] };
+	store.restore(task("a"), thread);
+	view.render(60);
+	view.handleInput("F");
+	const reached = new Set<number>();
+	const seen: string[] = [];
+	for (let page = 0; page < 20; page += 1) {
+		const frame = view.render(60).map(stripAnsi);
+		seen.push(...frame);
+		for (const line of frame) for (const match of line.matchAll(/output ([0-9]+)/g)) reached.add(Number(match[1]));
+		view.handleInput("\x1b[5~");
+	}
+	for (let index = 0; index < 40; index += 1) assert.equal(reached.has(index), true, `output ${index} is reachable by scrolling the thread`);
+	assert.equal(seen.some((row) => row.includes("answer retained")) && seen.some((row) => row.includes("final retained note")), true, "scrolling spans the whole thread, from the answer to the closing note");
+	assert.equal(seen.some((row) => row.includes("ctrl+o")), false, "the thread names no expand key");
+	view.dispose();
+});
+
 test("narrow unknown origins stay isolated rather than sharing an inferred orchestrator", () => {
 	const { store, view } = harness(8);
 	store.add(task("a", { parentSessionId: "", agent: "alpha" }));
@@ -235,16 +266,15 @@ test("renderThreadItem renders labeled text, thinking, tool-output, and note blo
 	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command: "ls  -la" }, output, running: true, isError: false };
 	const tool = renderThreadItem(call, plainTheme, 40).map(stripAnsi);
 	assert.match(tool[0], /╭─ \$ bash \$ ls  -la/, "the tool card headlines with its glyph, verb, and command, verbatim like the main transcript");
-	assert.match(tool[0], /ctrl\+o to expand/, "a collapsed card offers the expand hint on its head rule");
-	assert.equal(tool.length, 5, "head, three preview rows, and the closing rule");
-	assert.match(tool[1], /line 7/);
-	assert.match(tool[3], /line 9/);
-	assert.doesNotMatch(tool.join("\n"), /line 0/, "earlier output rows stay folded behind the preview");
+	assert.doesNotMatch(tool.join("\n"), /ctrl[+]o/, "the card names no expand key: the overlay has none");
+	assert.equal(tool.length, 12, "head, all ten output rows, and the closing rule");
+	assert.match(tool[1], /line 0/);
+	assert.match(tool[10], /line 9/);
 	assert.equal(tool.at(-1)?.startsWith("╰"), true, "the tool closes with a bottom rule");
 	// A long output line wraps instead of being clipped, so nothing is hidden.
 	const wide = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: {}, output: "alpha beta gamma delta", running: false, isError: false }, plainTheme, 12).map(stripAnsi);
 	assert.ok(wide.some((row) => row.includes("delta")), "a long output line wraps, so its tail stays on screen");
-	assert.doesNotMatch(wide.join("\n"), /alpha/, "the collapsed card folds the wrapped line's head behind its preview");
+	assert.ok(wide.some((row) => row.includes("alpha")), "the wrapped head of a long line stays reachable with its tail: no preview folds it away");
 	assert.deepEqual(renderThreadItem({ kind: "note", text: "error: boom" }, plainTheme, 30), [" error: boom                  "]);
 	assert.equal(taskHeader(task("a"), 61_000), "explore · running · gpt-5.6-terra · 34k · $0.270 · 1m00s");
 });

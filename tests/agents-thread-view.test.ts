@@ -234,19 +234,42 @@ test("renderThreadItem draws the per-tool glyph and summary on the card head", (
 });
 
 
-test("renderThreadItem defaults tools to a three-row collapsed preview with the expand hint", () => {
+test("a tool named after an inherited Object property renders the generic row, never the quiet card path", () => {
 	setCardStyle("neon");
-	const tool = { kind: "tool", callId: "c", name: "bash", args: { command: "echo hi" }, output: Array.from({ length: 11 }, (_, index) => `output line ${index}`).join("\n"), running: false, isError: false } as const;
-	const collapsed = renderThreadItem(tool, plainTheme, 40).map(stripAnsi);
-	const previews = collapsed.filter((line) => line.includes("output line"));
-	assert.equal(previews.length <= 3, true, `collapsed output shows at most three rows, saw ${previews.length}`);
-	assert.equal(collapsed.some((line) => line.includes("ctrl+o to expand")), true, "a collapsed card offers the expand hint on its head rule");
-	assert.equal(collapsed.some((line) => line.includes("output line 10")), true, "the preview keeps the output tail");
-	assert.equal(collapsed.some((line) => line.includes("output line 4")), false, "earlier rows stay folded behind the hint");
+	// TOOL_GLYPH is a plain object: only an own-property lookup keeps a tool
+	// named `constructor` or `toString` off the card path, where formatToolCall
+	// has no title for it and the heading clip would read undefined.
+	for (const name of ["constructor", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "__proto__"]) {
+		const call = { kind: "tool" as const, callId: "c", name, args: { input: 1 }, output: "done", running: false, isError: false };
+		const rows = renderThreadItem(call, taggedTheme, 60).map(stripAnsi);
+		assert.equal(rows[0].trim(), "", `${name} opens with the padding row of the generic Box block`);
+		assert.equal(rows[1].trim(), `[toolTitle]${name} [muted]input=1`, `${name} headlines with its plain name and collapsed args`);
+		assert.equal(rows.some((row) => row.trim() === "[toolOutput]done"), true, `${name} keeps its output in the generic toolOutput role`);
+		assert.doesNotMatch(rows.join("\n"), /╭|╰|✿|▎/, `${name} draws no Gentle card chrome`);
+	}
 });
 
 
-test("renderThreadItem mirrors the Card content preference for command-only tools", (t) => {
+test("a quiet card keeps every retained output row reachable and names no expand key", () => {
+	// The thread scrolls, but no key expands a tool row (AgentsView.handleInput
+	// knows no ctrl+o), so a three-row preview would hide the rest of a long
+	// result for good.
+	setCardStyle("neon");
+	const tool = { kind: "tool", callId: "c", name: "bash", args: { command: "echo hi" }, output: Array.from({ length: 11 }, (_, index) => `output line ${String(index).padStart(2, "0")}`).join("\n"), running: false, isError: false } as const;
+	const rows = renderThreadItem(tool, plainTheme, 40).map(stripAnsi);
+	for (let index = 0; index < 11; index += 1) {
+		const label = `output line ${String(index).padStart(2, "0")}`;
+		assert.equal(rows.some((row) => row.includes(label)), true, `${label} stays reachable: the overlay has no expand key`);
+	}
+	assert.doesNotMatch(rows.join("\n"), /ctrl[+]o|more lines/, "no expand hint and no fold row while the overlay has no expand key");
+	assert.equal(rows.at(-1)?.startsWith("╰"), true, "the tool closes with its bottom rule");
+});
+
+
+test("renderThreadItem keeps the output of a minimal command-only card reachable and still titles it with the bare command", (t) => {
+	// The main transcript hides a minimal command-only result behind its expand
+	// key; the overlay has none, so the rows stay rendered for the scrolling
+	// the thread has.
 	setCardStyle("neon");
 	const previous = cardContent();
 	t.after(() => setCardContent(previous));
@@ -254,16 +277,16 @@ test("renderThreadItem mirrors the Card content preference for command-only tool
 	const output = Array.from({ length: 6 }, (_, index) => `line ${index}`).join("\n");
 	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command: "echo hi" }, output, running: false, isError: false };
 	const collapsed = renderThreadItem(call, plainTheme, 40).map(stripAnsi);
-	assert.equal(collapsed.length, 2, "a minimal collapsed command-only card is its head and bottom rule alone");
+	assert.equal(collapsed.length, 8, "a minimal command-only card is its head, all six output rows, and the bottom rule: the overlay has no expand key");
 	assert.match(collapsed[0], /╭─ \$ echo hi/, "minimal bash titles with the bare command");
-	assert.match(collapsed[0], /ctrl\+o to expand/, "the expand hint still rides the head rule");
-	assert.doesNotMatch(collapsed.join("\n"), /line [0-5]/, "no preview rows are drawn while collapsed");
+	assert.doesNotMatch(collapsed.join("\n"), /ctrl[+]o/, "the card names no expand key: the overlay has none");
+	assert.equal(collapsed.some((row) => row.includes("line 0")) && collapsed.some((row) => row.includes("line 5")), true, "a minimal card keeps its whole result reachable");
 	const errored = { ...call, isError: true, output: Array.from({ length: 6 }, (_, index) => `err ${index}`).join("\n") };
 	const errorRows = renderThreadItem(errored, plainTheme, 40).map(stripAnsi);
-	assert.match(errorRows.join("\n"), /err 5/, "an errored tool keeps its bounded output tail");
-	assert.doesNotMatch(errorRows.join("\n"), /err 0/, "the error tail stays bounded to the preview");
+	assert.match(errorRows.join("\n"), /err 5/, "an errored tool keeps its output tail");
+	assert.match(errorRows.join("\n"), /err 0/, "and its output head: no preview bounds the error");
 	assert.match(renderThreadItem({ ...call, output: "", running: true }, plainTheme, 40).map(stripAnsi).join("\n"), /running…/, "a running call keeps its running row");
-	assert.doesNotMatch(renderThreadItem({ ...call, name: "read", args: { path: "tmp/x.txt" } }, plainTheme, 40).map(stripAnsi).join("\n"), /line [0-5]/, "every command-only tool drops its preview, read included");
+	assert.match(renderThreadItem({ ...call, name: "read", args: { path: "tmp/x.txt" } }, plainTheme, 40).map(stripAnsi).join("\n"), /line [0-5]/, "every command-only tool keeps its result reachable, read included");
 	const unknown = renderThreadItem({ ...call, name: "custom-tool", args: {} }, plainTheme, 40).map(stripAnsi);
 	assert.equal(unknown.some((row) => row.includes("line 5")), true, "an unknown tool keeps its output visible under minimal");
 	assert.equal(unknown.some((row) => row.includes("line 0")), true, "the generic preview shows the output's first ten lines, not a card tail");
@@ -271,8 +294,8 @@ test("renderThreadItem mirrors the Card content preference for command-only tool
 	setCardContent(CARD_CONTENT.DEFAULT);
 	const preview = renderThreadItem(call, plainTheme, 40).map(stripAnsi);
 	assert.match(preview[0], /╭─ \$ bash \$ echo hi/, "the default preference restores the bash verb prefix");
-	assert.equal(preview.some((row) => row.includes("line 5")), true, "the default preference keeps the three-row preview");
-	assert.equal(preview.some((row) => row.includes("line 2")), false, "the default preview keeps only the output tail");
+	assert.equal(preview.some((row) => row.includes("line 5")), true, "the default preference keeps its output tail");
+	assert.equal(preview.some((row) => row.includes("line 0")), true, "and its output head: the default card is no preview either");
 });
 
 
@@ -296,11 +319,12 @@ test("quiet card body roles mirror quiet-tools: error always, partial muted, com
 	const tagged = { fg: (color: string, text: string) => `[${color}]${text}` };
 	const base = { kind: "tool" as const, callId: "c", name: "bash", args: { command: "echo hi" }, output: "alpha\nbeta\ngamma\ndelta\nepsilon", running: false, isError: false };
 	const errored = renderThreadItem({ ...base, isError: true }, tagged, 60).map(stripAnsi);
-	assert.ok(errored.some((row) => row.includes("[error]epsilon")), "an errored collapsed card previews its tail in the error role");
-	assert.ok(!errored.some((row) => row.includes("alpha")), "the folded rows of an error never render");
-	const preview = renderThreadItem(base, tagged, 60).map(stripAnsi);
-	assert.ok(preview.some((row) => row.includes("[muted]epsilon")), "the completed collapsed preview stays muted");
-	assert.ok(!preview.some((row) => row.includes("alpha")), "the preview keeps only the output tail");
+	assert.ok(errored.some((row) => row.includes("[error]epsilon")), "an errored card keeps its output tail in the error role");
+	assert.ok(errored.some((row) => row.includes("[error]alpha")), "and its output head: every retained row of an error reads in the error role");
+	assert.ok(renderThreadItem({ ...base, running: true }, tagged, 60).map(stripAnsi).some((row) => row.includes("[muted]alpha")), "a partial stream keeps its rows muted");
+	const completed = renderThreadItem(base, tagged, 60).map(stripAnsi);
+	assert.ok(completed.some((row) => row.includes("[toolOutput]epsilon")), "a completed card reads its result in toolOutput, the role the main transcript gives a full result");
+	assert.ok(completed.some((row) => row.includes("[toolOutput]alpha")), "and its output head: the whole retained result stays reachable");
 });
 
 
@@ -371,11 +395,12 @@ test("a titled call with output keeps its heading at width 20 in both styles ins
 });
 
 
-test("a titled call budgets its heading room exactly like cardTopRows, keeping or dropping the hint by the same rule", (t) => {
+test("a titled call budgets its heading room exactly like cardTopRows, with or without output", (t) => {
 	// A command long enough to hit the room at every width: the columns of it on
 	// the overlay's head row are the room less the `bash $ ` prefix and the
 	// ellipsis of its one-line title, while cardTopRows wraps the command and
-	// its head row carries the room itself.
+	// its head row carries the room itself. The overlay names no expand key, so
+	// output never reserves hint columns on its head rule.
 	const ESC = String.fromCharCode(27);
 	const floatTheme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => ESC + "[48;5;22m" + text + ESC + "[49m" };
 	const styles = [
@@ -383,7 +408,6 @@ test("a titled call budgets its heading room exactly like cardTopRows, keeping o
 		{ style: "float" as const, theme: floatTheme, headRow: 1, inner: (width: number) => width - 2 },
 	];
 	const command = "x".repeat(120);
-	const hint = "ctrl+o to expand";
 	const commandColumns = (head: string): number => /x+/.exec(stripAnsi(head))?.[0].length ?? 0;
 	t.after(() => setCardStyle("neon"));
 	const mismatches: string[] = [];
@@ -391,20 +415,18 @@ test("a titled call budgets its heading room exactly like cardTopRows, keeping o
 		setCardStyle(style);
 		for (const width of [80, 40, 20]) {
 			for (const output of ["", "done"]) {
-				const shown = output === "" ? undefined : hint;
 				const inner = toInner(width);
-				const label = `${style} width ${width}${shown ? " with hint" : ""}`;
+				const label = `${style} width ${width}${output ? " with output" : ""}`;
 				const overlayHead = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: { command }, output, running: false, isError: false }, theme, width)[headRow];
-				const ruleHead = cardTopRows({ title: command, glyph: "$", body: [], tone: CARD_TONE.SUCCESS }, theme, inner, shown)[0];
+				const ruleHead = cardTopRows({ title: command, glyph: "$", body: [], tone: CARD_TONE.SUCCESS }, theme, inner)[0];
 				const overlayRoom = commandColumns(overlayHead) + visibleWidth("bash $ …");
-				const budget = cardTopTitleRoom("$", inner, shown);
+				const budget = cardTopTitleRoom("$", inner);
 				if (budget.room !== overlayRoom) mismatches.push(`${label}: cardTopTitleRoom budgets ${budget.room} columns`);
-				if ((budget.hint !== undefined) !== overlayHead.includes("ctrl+o")) mismatches.push(`${label}: cardTopTitleRoom and the overlay keep the hint unlike`);
 				if (overlayRoom !== commandColumns(ruleHead)) mismatches.push(`${label}: the overlay budgets ${overlayRoom} columns, cardTopRows ${commandColumns(ruleHead)}`);
-				if (overlayHead.includes("ctrl+o") !== ruleHead.includes("ctrl+o")) mismatches.push(`${label}: the hint rides one surface only`);
+				if (overlayHead.includes("ctrl+o")) mismatches.push(`${label}: the overlay names an expand key it does not have`);
 				if (visibleWidth(overlayHead) !== width) mismatches.push(`${label}: the head row is ${visibleWidth(overlayHead)} wide`);
 			}
 		}
 	}
-	assert.deepEqual(mismatches, [], "the overlay and cardTopRows give a title the same room and hint");
+	assert.deepEqual(mismatches, [], "the overlay and cardTopRows give a title the same room, and the overlay names no hint");
 });

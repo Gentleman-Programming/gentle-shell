@@ -832,6 +832,21 @@ test("response buffering is disabled by default and absent for tasks cancelled b
 	assert.equal(h.store.get(task.id)?.tokens, 7);
 });
 
+for (const allowed of [["read", "grep", "find"], []]) {
+	test(`child launch excludes the YAML deny-all marker and allows only ${[...allowed, "subagent_parent_message"].join(",")}`, async () => {
+		const h = harness();
+		const task = h.runner.run(request({ agent: { ...explorer, tools: ['"*": false', ...allowed] } }));
+		await tick();
+		const { args, env } = h.spawnOptions[0];
+		const expected = [...allowed, "subagent_parent_message"].join(",");
+		assert.ok(args.includes("--tools"), "a marker-only list must not enable Pi defaults");
+		assert.equal(args[args.indexOf("--tools") + 1], expected);
+		assert.equal(env[REQUESTED_TOOLS_ENV], expected);
+		h.runner.cancel(task.id);
+		await tick();
+	});
+}
+
 test("childArguments builds an rpc launch with model, thinking, tools, session dir, and instructions", () => {
 	const args = childArguments(request());
 	assert.deepEqual(args.slice(0, 2), ["--mode", "rpc"]);

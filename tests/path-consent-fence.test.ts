@@ -392,6 +392,95 @@ test("a child whose parent relays the confirmation proceeds on approval and keep
 	assert.deepEqual(f.prompts, [prompt("read", outside), prompt("read", outside)]);
 });
 
+// #3612 regression probes: outside paths live in their own mkdtemp, beyond the fixture TMPDIR.
+function outsideBase(t: test.TestContext): string {
+	const base = realpathSync(mkdtempSync(join(tmpdir(), "path-consent-outside-")));
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	return base;
+}
+
+function probeFixture(t: test.TestContext, base: string, env: NodeJS.ProcessEnv, options: { approve?: boolean } = {}) {
+	const f = fixture(t, { ...options, env });
+	isolateFixedTempRoots(t, f.temp, base, f.repo);
+	return f;
+}
+
+const sensitiveBlock = (path: string) => ({ block: true, reason: `Gentle AI safety policy blocked access to sensitive path: ${path}. Ask the user for an explicit safer plan.` });
+const handedOverKeys = [PATH_CONSENT_TARGETS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_READ_ROOTS_ENV] as const;
+
+test("sensitive files under an inherited repository root stay blocked for every file tool, with no dialog (#3612)", async t => {
+	const base = outsideBase(t), root = join(base, "repo");
+	const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1", [PATH_CONSENT_ROOTS_ENV]: JSON.stringify([root]) }, { approve: true });
+	assert.equal(await f.call("write", { path: join(root, "notes.md"), content: "fixture" }), undefined, "the inherited root is in force");
+	for (const path of [join(root, ".en" + "v"), join(root, ".ssh", "config"), join(root, "sub", ".en" + "v.local")]) {
+		for (const [tool, input] of inputs(path)) assert.deepEqual(await f.call(tool, input), sensitiveBlock(path), `${tool} ${path}`);
+	}
+	assert.deepEqual(f.prompts, []);
+	assert.deepEqual(f.permissionEvents, []);
+});
+
+test("a symlink inside an inherited root that points outside it asks again (#3612)", { skip: process.platform === "win32" }, async t => {
+	const base = outsideBase(t), root = join(base, "repo"), elsewhere = join(base, "elsewhere");
+	for (const dir of [root, elsewhere]) mkdirSync(dir);
+	const real = join(elsewhere, "notes.md");
+	writeFileSync(real, "fixture");
+	symlinkSync(real, join(root, "link.md"), "file");
+	const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1", [PATH_CONSENT_ROOTS_ENV]: JSON.stringify([root]), [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([root]) });
+	assert.deepEqual(await f.call("read", { path: join(root, "link.md") }), declined);
+	assert.deepEqual(await f.call("write", { path: join(root, "link.md"), content: "fixture" }), declined);
+	assert.deepEqual(f.prompts, [prompt("read", real), prompt("write", real)]);
+});
+
+for (const marker of [undefined, "0", "true", " 1"]) {
+	test(`a primary session with GENTLE_PI_AGENTS_CHILD=${JSON.stringify(marker)} ignores every handed-over variable (#3612)`, async t => {
+		const base = outsideBase(t), root = join(base, "repo"), file = join(root, "notes.md");
+		const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: marker, [PATH_CONSENT_TARGETS_ENV]: JSON.stringify([file]), [PATH_CONSENT_ROOTS_ENV]: JSON.stringify([root]), [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([root]), [PATH_CONSENT_PARENT_ASKS_ENV]: "1" });
+		assert.deepEqual(await f.call("read", { path: file }), declined);
+		assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), declined);
+		assert.deepEqual(f.prompts, [prompt("read", file), prompt("write", file)]);
+	});
+}
+
+for (const [label, value] of [["malformed JSON", "{"], ["relative paths", JSON.stringify(["repo", "repo/notes.md"])], ["a string", "ROOT"], ["an object", "OBJECT"], ["null", "null"]] as const) {
+	test(`handed-over variables holding ${label} grant a child nothing (#3612)`, async t => {
+		const base = outsideBase(t), root = join(base, "repo"), file = join(root, "notes.md");
+		const encoded = value === "ROOT" ? JSON.stringify(file) : value === "OBJECT" ? JSON.stringify({ 0: file, path: root }) : value;
+		const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1", ...Object.fromEntries(handedOverKeys.map(key => [key, encoded])) });
+		assert.deepEqual(await f.call("read", { path: file }), declined);
+		assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), declined);
+		assert.deepEqual(f.prompts, [prompt("read", file), prompt("write", file)]);
+	});
+}
+
+test("an inherited exact target does not cover what is under it, for read or write (#3612)", async t => {
+	const base = outsideBase(t), dir = join(base, "approved"), under = join(dir, "notes.md");
+	const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1", [PATH_CONSENT_TARGETS_ENV]: JSON.stringify([dir]) });
+	assert.equal(await f.call("ls", { path: dir }), undefined, "the exact target itself is granted");
+	assert.deepEqual(await f.call("read", { path: under }), declined);
+	assert.deepEqual(await f.call("write", { path: under, content: "fixture" }), declined);
+	assert.deepEqual(f.prompts, [prompt("read", under), prompt("write", under)]);
+});
+
+for (const asks of [undefined, "0", "true", "", " 1"]) {
+	test(`a child with PARENT_ASKS=${JSON.stringify(asks)} is refused with the no-human reason, while granted paths still pass (#3612)`, async t => {
+		const base = outsideBase(t), granted = join(base, "granted.md"), readRoot = join(base, "read-root"), other = join(base, "other.md");
+		const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: asks, [PATH_CONSENT_TARGETS_ENV]: JSON.stringify([granted]), [PATH_CONSENT_READ_ROOTS_ENV]: JSON.stringify([readRoot]) }, { approve: true });
+		assert.deepEqual(await f.call("read", { path: other }), noHuman(other));
+		assert.deepEqual(await f.call("write", { path: other, content: "fixture" }), noHuman(other));
+		assert.equal(await f.call("write", { path: granted, content: "fixture" }), undefined);
+		assert.equal(await f.call("read", { path: join(readRoot, "notes.md") }), undefined);
+		assert.deepEqual(f.prompts, []);
+		assert.deepEqual(f.permissionEvents, []);
+	});
+}
+
+test("a child whose parent relays the confirmation keeps the declined reason for an outside path (#3612)", async t => {
+	const base = outsideBase(t), other = join(base, "other.md");
+	const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1" });
+	assert.deepEqual(await f.call("read", { path: other }), declined);
+	assert.deepEqual(f.prompts, [prompt("read", other)]);
+});
+
 test("a relative dangling symlink to an outside file requests consent (#1659)", { skip: process.platform === "win32" }, async t => {
 	const f = fixture(t);
 	const dangling = join(parse(outside).root, "__gentle_path_consent_dangling_fixture__.md");

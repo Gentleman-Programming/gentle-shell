@@ -12,8 +12,9 @@ Branch `fix/subagent-path-consent`. High risk: item 2 (permissions/guards).
 
 ## Tasks
 
-- T1 — S1-S4 — gentle-ai-worker — commit: pending
-- T2 — S1-S4 — gentle-ai-verify (Risk: item 2) — commit: n/a
+- T1 — S1-S4 — gentle-ai-worker — commit: 55fd98dd4 (parent spot check: 575/575 in the 4 focused suites)
+- T2 — S1-S4 — gentle-ai-verify (Risk: item 2) — commit: n/a (PASS S1-S4 on 55fd98dd4, no blockers)
+- T3 — S2-S3 — gentle-ai-worker + parent — verifier probes as regression tests, docs wording, truthful foreign-clone consent text — commit: see git log
 
 ## Log
 
@@ -21,3 +22,5 @@ Branch `fix/subagent-path-consent`. High risk: item 2 (permissions/guards).
 - L2 (context): a background `gentle-ai-explore` could not read the parent's `fetch_content` clone under the session scratch: "Gentle AI safety policy blocked the path access because it was not confirmed." No dialog was shown.
 - L3 (evidence): `lib/agents-runner.ts` `answer()` relays child dialogs only for `request.mode === "task"`; background answers `{ cancelled: true }`. Parent write approvals are never exported to children.
 - L4 (decisions, verbatim answers): background → "Mostrarte el diálogo si hay UI (Recomendado)"; inheritance → "Lectura + escritura en lo aprobado (Recomendado)".
+- L5 (worker evidence, S4): the running runtime is installed gentle-pi 5.1.0, which predates `isParentScratchReadTarget` (#3668, 2d5ec89a6, not in any tag). On this branch both task and background children nest their TMPDIR under the parent scratch and read it (tests "a task/background child's TMPDIR nests under the parent session scratch..."). No code change for S4; the task-mode pass in L2 came from a relayed confirmation.
+- L6 (verify): PASS S1-S4, no blockers. Advisories: askUser failing with PARENT_ASKS=1 still reads "not confirmed" (Pi RPC maps cancel to false); docs/permission-modes.md wording; foreign-clone consent text did not say it now opens write for later subagents. S4 real-case (live background explorer) needs a manual rerun with this branch installed.

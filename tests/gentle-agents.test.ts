@@ -3308,6 +3308,56 @@ test("foreign clone rejects aliases, absent UI, decline and changed session befo
 	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
 });
 
+// #3612 S3: only a repository the human approved reaches later children, and only
+// while the session that approved it is the current one.
+test("an approved repository_root reaches later children of the session; a refused, non-canonical or stale one does not", async (t) => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-roots-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const h = fakePi(), runtime = deps();
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		const runnerRun = t.mock.method(AgentRunner.prototype, "run");
+		gentleAgents(h.pi, {}, runtime.deps);
+		let decision!: (answer: boolean) => void;
+		const { ctx, dialogs } = fakeContext(fakeTui, () => new Promise(resolve => { decision = resolve; }));
+		ctx.sessionManager.getCwd = () => parent;
+		let id = "original";
+		ctx.sessionManager.getSessionId = () => id;
+		await h.fire("session_start", ctx);
+		const run = h.tools.get("subagent_run")!;
+		const foreignArgs = (path: string) => ({ agent: "explore", task: "Map", repository_root: path, mode: "background" });
+		const launchedRoots = async (callId: string) => {
+			await run.execute(callId, { agent: "explore", task: "Map the parent", mode: "background" }, undefined, undefined, ctx);
+			const roots = (runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS;
+			return roots === undefined ? undefined : JSON.parse(roots);
+		};
+		const confirms = () => dialogs.filter(dialog => dialog.startsWith("confirm:")).length;
+
+		await assert.rejects(run.execute("alias", foreignArgs(`${foreign}/.`), undefined, undefined, ctx), /canonical independent Git repository/);
+		assert.equal(confirms(), 0, "a non-canonical root never reaches the human");
+		assert.equal(await launchedRoots("after-alias"), undefined);
+
+		const refused = run.execute("refused", foreignArgs(foreign), undefined, undefined, ctx);
+		await tick(); decision(false);
+		await assert.rejects(refused, /interactive/);
+		assert.equal(await launchedRoots("after-refusal"), undefined);
+
+		const approved = run.execute("approved", foreignArgs(foreign), undefined, undefined, ctx);
+		await tick(); decision(true);
+		await approved;
+		assert.deepEqual(JSON.parse((runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS ?? "null"), [foreign]);
+		assert.deepEqual(await launchedRoots("later-same-clone"), [foreign]);
+		assert.deepEqual(await launchedRoots("another-same-clone"), [foreign]);
+		assert.equal(confirms(), 2);
+
+		id = "replacement";
+		assert.equal(await launchedRoots("after-session-change"), undefined);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
 test("explicit child roots launch and continue in the actual cwd, persist without shell, and reject other clones", async () => {
 	const h = fakePi();
 	const runtime = deps();

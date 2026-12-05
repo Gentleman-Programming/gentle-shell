@@ -1,13 +1,17 @@
-import { highlightCode } from '@earendil-works/pi-coding-agent';
-import { Markdown, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from '@earendil-works/pi-tui';
-import { paintSurfaceRow, surfaceOpener, type CardTheme } from './shell-card.ts';
-import { sanitizeTerminalText } from './terminal-theme.ts';
-import { THREAD_ITEM, type ThreadItem, type ToolItem } from './agents-protocol.ts';
+import { highlightCode } from "@earendil-works/pi-coding-agent";
+import { Markdown, Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type MarkdownTheme } from "@earendil-works/pi-tui";
+import { CARD_CONTENT, cardContent } from "./card-content-policy.ts";
+import { CARD_TONE, cardBottom, cardInnerWidth, cardLine, cardRunningLine, cardTopRows, cardTopTitleRoom, floatRows, paintSurfaceRow, surfaceOpener, type CardTheme, type CardTone } from "./shell-card.ts";
+import { formatToolCall, type QuietToolName } from "./tool-call-title.ts";
+import { sanitizeTerminalText } from "./terminal-theme.ts";
+import { THREAD_ITEM, type ThreadItem, type ToolItem } from "./agents-protocol.ts";
 
 // Transcript items render exactly the way the main conversation transcript
 // does: assistant text and shown thinking are frameless Markdown blocks on the
 // same one-column margin, notes are frameless muted text, and each tool call
-// renders pi's generic row shape.
+// is the Gentle conversation card built from the shared shell-card chrome.
+// The card style is read at render time, so a /gentle:customize change shows
+// up on the next frame.
 
 export interface AgentsThreadTheme extends CardTheme {
 	/** Pi themes carry text styles; markdown only styles what the theme has. */
@@ -72,6 +76,25 @@ function plainBlock(text: string, theme: AgentsThreadTheme, role: string, width:
 	return [...new Text(theme.fg(role, trimmed), 1, 0).render(width)];
 }
 
+// Per-tool glyphs, the same identities the quiet tool cards in the main
+// transcript use; a tool without an entry here renders pi's generic row
+// shape instead of a Gentle card.
+const TOOL_GLYPH: Record<string, string> = {
+	read: "≡",
+	bash: "$",
+	grep: "⌕",
+	find: "⌖",
+	ls: "☷",
+	edit: "✎",
+	write: "+",
+};
+
+const PREVIEW_LINE_LIMIT = 3;
+// The tools whose cards draw the command alone while the Card content
+// preference is minimal — the same set the main transcript's quiet tools use.
+const COMMAND_ONLY_TOOLS: ReadonlySet<string> = new Set(["read", "bash", "grep", "find", "ls", "edit", "write"]);
+const COLLAPSE_HINT = "ctrl+o to collapse";
+const EXPAND_HINT = "ctrl+o to expand";
 // Pi's generic tool row (render-utils.js): the collapsed args summary clips
 // at 100 characters, and the output sits inside one Box(1,1) block whose rows
 // carry a state-dependent background, exactly the roles pi's
@@ -86,6 +109,29 @@ const GENERIC_RUNNING_TEXT = "running…";
 function genericBackgroundRole(item: ToolItem): string {
 	if (item.running) return "toolPendingBg";
 	return item.isError ? "toolErrorBg" : "toolSuccessBg";
+}
+
+// The heading room comes from the main transcript's own budget for a
+// continuing tool top (cardTopTitleRoom), so the overlay titles a call with
+// exactly the columns its rule keeps and drops the hint under the same rule.
+function headSummaryRoom(inner: number, glyph: string, hint?: string): number {
+	return cardTopTitleRoom(glyph, inner, hint).room;
+}
+
+// The heading the main transcript's quiet cards give the same call: their
+// shared formatter paints the verb, the path and the call's details in the
+// same roles, kept to the one heading row an overlay card spends on a title.
+function toolTitle(item: ToolItem, theme: AgentsThreadTheme, room: number): string {
+	// Only a tool in TOOL_GLYPH reaches here, and those are the formatter's tools.
+	const title = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room });
+	return truncateToWidth(title, room, "…");
+}
+
+// The expand key rides the top rule like the main transcript's tools, but only
+// when there is output to show: a running call with no result yet has nothing
+// to toggle.
+function expandHint(item: ToolItem, expanded: boolean): string | undefined {
+	return item.output.length === 0 ? undefined : expanded ? COLLAPSE_HINT : EXPAND_HINT;
 }
 
 // Pi's replaceTabs (render-utils.js): tabs render as three spaces inside
@@ -153,6 +199,56 @@ function renderGenericTool(item: ToolItem, theme: AgentsThreadTheme, width: numb
 	return [blank, ...rows.map((line) => boxed(`${pad}${line}`)), blank];
 }
 
+function toolBodyRows(item: ToolItem, theme: AgentsThreadTheme, tone: CardTone, inner: number, expanded: boolean): string[] {
+	const lines = item.output.split("\n");
+	while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+	if (lines.length === 0) return item.running ? [cardRunningLine(tone, theme, inner)] : [];
+	// Minimal command-only cards hide their collapsed result: the command in
+	// the head is the card, one expand key away, exactly like the main
+	// transcript. Errors keep their tail so a red card always says why.
+	if (!expanded && !item.isError && cardContent() === CARD_CONTENT.MINIMAL && COMMAND_ONLY_TOOLS.has(item.name)) return [];
+	// The main transcript wraps each row to the card's content columns and only
+	// tails the wrapped rows when collapsed, so wrapping never cuts output.
+	const wrapped = lines.flatMap((line) => (line === "" ? [""] : wrapTextWithAnsi(line.trimEnd(), cardInnerWidth(inner))));
+	// quiet-tools' body roles: an error reads in the error role at every
+	// state, a partial (still running) stream keeps its rows muted, and a
+	// completed call shows toolOutput only once expanded.
+	const role = item.isError ? "error" : item.running ? "muted" : expanded ? "toolOutput" : "muted";
+	return (expanded ? wrapped : wrapped.slice(-PREVIEW_LINE_LIMIT)).map((row) => cardLine(theme.fg(role, row), tone, theme, inner));
+}
+
+function renderTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean): string[] {
+	// The codemode card mirrors the main context's own card head exactly
+	// (codemode-renderer.ts): glyph λ, title "Code", and the info tone on a
+	// finished call, over the overlay's existing body and preview behavior.
+	if (item.name === "codemode") {
+		const tone: CardTone = item.isError ? CARD_TONE.ERROR : item.running ? CARD_TONE.WARNING : CARD_TONE.INFO;
+		return floatRows(tone, theme, width, (inner) => {
+			const hint = expandHint(item, expanded);
+			return {
+				head: cardTopRows({ title: "Code", glyph: "λ", body: [], tone }, theme, inner, hint),
+				body: toolBodyRows(item, theme, tone, inner, expanded),
+				bottom: cardBottom(tone, theme, inner),
+				afterHeading: true,
+			};
+		});
+	}
+	const glyph = TOOL_GLYPH[item.name];
+	// Every other non-quiet tool (MCP tools, tools_search, unknown names)
+	// renders pi's generic row shape instead of a Gentle card.
+	if (glyph === undefined) return renderGenericTool(item, theme, width, expanded);
+	const tone: CardTone = item.isError ? CARD_TONE.ERROR : item.running ? CARD_TONE.WARNING : CARD_TONE.SUCCESS;
+	return floatRows(tone, theme, width, (inner) => {
+		const hint = expandHint(item, expanded);
+		return {
+			head: cardTopRows({ title: toolTitle(item, theme, headSummaryRoom(inner, glyph, hint)), glyph, body: [], tone }, theme, inner, hint),
+			body: toolBodyRows(item, theme, tone, inner, expanded),
+			bottom: cardBottom(tone, theme, inner),
+			afterHeading: true,
+		};
+	});
+}
+
 /** Render already-sanitized, bounded protocol items in the main transcript's shapes. */
 export function renderThreadItem(item: ThreadItem, theme: AgentsThreadTheme, width: number): string[] {
 	if (width <= 0) return [];
@@ -167,7 +263,7 @@ export function renderThreadItem(item: ThreadItem, theme: AgentsThreadTheme, wid
 		case THREAD_ITEM.NOTE:
 			return plainBlock(item.text, theme, 'muted', width);
 		case THREAD_ITEM.TOOL:
-			return renderGenericTool(item, theme, width, false);
+			return renderTool(item, theme, width, false);
 		default:
 			return [];
 	}

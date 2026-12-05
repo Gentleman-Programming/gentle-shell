@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SidebarGitCards } from "../lib/git-cards.ts";
-import type { GitRunner } from "../lib/shell-changes.ts";
+import { changesModel, type ChangesModel, type GitRunner } from "../lib/shell-changes.ts";
 
 // The GIT cards must paint the last good frame while a root switch is still
 // loading, exactly like SidebarTree.setRoot: a switch never flashes a loading
@@ -61,6 +61,44 @@ function fixture(settings = { history: true, diff: true }) {
 	const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
 	return { cards, calls, hold, release, render, settle, extra, failures, rejections, holdHistory, releaseHistory: () => releaseHistory?.(), publishes: () => publishes, failRepaint, delivered: () => delivered };
 }
+
+test("a newer direct refresh wins over a held shared turn on the same root", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.cards.enter(WT); await f.settle();
+	const held = Promise.withResolvers<ChangesModel | undefined>();
+	const started = Promise.withResolvers<string>();
+	const stale = f.cards.refreshDiff(root => { started.resolve(root); return held.promise; });
+	assert.equal(await Promise.race([started.promise, Promise.resolve(undefined)]), WT);
+	f.extra.add(WT);
+	await f.cards.refreshDiff();
+	assert.match(f.render().join("\n"), /created\.ts/);
+	const before = f.publishes();
+	held.resolve(changesModel([]));
+	await stale;
+	assert.match(f.render().join("\n"), /created\.ts/);
+	assert.equal(f.publishes(), before);
+});
+
+test("a failed bounded fallback keeps the shared last-good Changes frame", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.cards.enter(WT); await f.settle();
+	f.hold(WT); f.calls.length = 0;
+	const oldDirect = f.cards.refreshDiff();
+	await f.settle();
+	assert.deepEqual(f.calls.map(call => call.args[0]), ["diff", "status"]);
+	f.calls.length = 0;
+	await f.cards.refreshDiff(() => Promise.resolve(changesModel([])));
+	assert.deepEqual(f.calls, []);
+	assert.match(f.render().join("\n"), /No changes\./);
+	const before = f.publishes();
+	f.release(WT); await oldDirect;
+	assert.match(f.render().join("\n"), /No changes\./);
+	f.failures.add(WT);
+	await f.cards.refreshDiff(() => Promise.reject(new Error("MAIN scan rejected")));
+	assert.deepEqual(f.calls.map(call => call.args[0]), ["diff", "status"]);
+	assert.match(f.render().join("\n"), /No changes\./);
+	assert.equal(f.publishes(), before);
+});
 
 test("initial pending is not an error or a reusable settled snapshot", async () => {
 	const f = fixture();

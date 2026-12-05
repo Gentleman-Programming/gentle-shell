@@ -20,7 +20,7 @@ import { resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles
 import * as os from "node:os";
 import { dirname, join, resolve, basename } from "node:path";
 import { buildShellHeaderModel, renderShellBar, renderShellBelowInputFloat, renderShellBottomOnlyBar, renderShellHeaderChrome, renderShellSidebarBar, renderShellStatusBar, renderShellStatusSections, renderShellChromeBar, renderShellChromePad, renderShellTitleRow, type StatusSection, type StatusTarget, keepNativeWorkingRow, shellEnabled, shellHeaderUsageHit, shellJobsCount, type ShellBarModel, type ShellBarTheme } from "../lib/shell-bar.ts";
-import { CHANGE_STATUS, DIFF_MAX_BYTES, ChangesTracker, WorktreeChangesTracker, changesDigest, renderChangesWidget, type ChangedFile, type ChangesModel, type FileRevision, type GitRunner, type LineCounter, type UntrackedLineCounts, type WorktreeChanges } from "../lib/shell-changes.ts";
+import { CHANGE_STATUS, DIFF_MAX_BYTES, ChangesTracker, WorktreeChangesTracker, changesDigest, renderChangesWidget, type ChangedFile, type ChangesModel, type FileRevision, type GitRunner, type LineCounter, type RootChangesCapture, type UntrackedLineCounts, type WorktreeChanges } from "../lib/shell-changes.ts";
 import { WorktreeChangesView } from "../lib/shell-changes-view.ts";
 import { changeDirectoryInsideRoot, loadFileDiff, repositoryGitDirectories, runFileDiff } from "../lib/change-diff.ts";
 import { DESKTOP_CHANGES_SERVICE_CHANNEL, DESKTOP_CHANGES_SERVICE_SCHEMA, projectDesktopChanges, projectDesktopDiff, type DesktopChangesService } from "../lib/desktop-rpc-changes.ts";
@@ -1690,6 +1690,7 @@ const CHANGES_COMMAND_NAME = "gentle:changes";
 const IMAGES_COMMAND_NAME = "gentle:images";
 const CHANGES_POLL_DEFAULT_MS = 2000;
 const GIT_TIMEOUT_MS = 5000;
+const SIDEBAR_GIT_MAX_BYTES = 1024 * 1024;
 const COMMANDS_COMMAND_NAME = "gentle:commands";
 
 // If taskkill cannot run (AppLocker, a broken PATH) the direct child can exit
@@ -2645,7 +2646,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	let currentContext: ExtensionContext | undefined;
 	let disposeFooter: (() => void) | undefined;
 	let refreshSidebarHistory: (() => Promise<void>) | undefined;
-	let refreshSidebarDiff: (() => Promise<void>) | undefined;
+	let refreshSidebarDiff: SidebarGitCards["refreshDiff"] | undefined;
 	let refreshSidebarTree: (() => void) | undefined;
 	let configureSidebarTabs: (() => void) | undefined;
 	let review: ReviewSidebarSnapshot | undefined;
@@ -2699,23 +2700,32 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			? join(resolveGentlePiAgentHome(env), "cache", "gentle-shell-untracked-lines") : undefined);
 		return new WorktreeChangesTracker(git(ctx.cwd), (root) => git(root), undefined, roots, fileRevision, deps.changesLineCache(directory));
 	};
-	const refreshChangesTracker = async (tracker: WorktreeChangesTracker, fromIdle = false) => {
+	const refreshChangesTracker = async (tracker: WorktreeChangesTracker, fromIdle = false, rootCapture?: RootChangesCapture) => {
 		// Opening the panel (or another explicit refresh) can cover a waiting
 		// idle scan. Concurrent callers still share the tracker's in-flight scan.
 		const idle = changes === tracker ? changesIdle : undefined;
 		const turn = idle?.scanStarted();
-		const model = await tracker.refresh();
+		const model = await tracker.refresh(rootCapture);
 		idle?.scanFinished(tracker.untrackedCountsPendingFiles, model, tracker.failedRoots.length, fromIdle ? turn : undefined);
 		return model;
 	};
-	const refreshChanges = async (ctx: ExtensionContext, tracker: WorktreeChangesTracker, fromIdle: boolean) => {
-		const model = await refreshChangesTracker(tracker, fromIdle);
-		if (changes === tracker) applyChanges(ctx, model);
+	const refreshChanges = async (ctx: ExtensionContext, tracker: WorktreeChangesTracker, fromIdle: boolean, rootCapture?: RootChangesCapture) => {
+		try {
+			const model = await refreshChangesTracker(tracker, fromIdle, rootCapture);
+			if (changes === tracker) applyChanges(ctx, model);
+		} catch (error) {
+			// Also release the waiter if the idle/host path threw before scanning.
+			rootCapture?.resolve(undefined);
+			throw error;
+		}
 	};
-	const queueChangesRefresh = (ctx: ExtensionContext, fromIdle = false) => {
+	const queueChangesRefresh = (ctx: ExtensionContext, fromIdle = false, rootCapture?: RootChangesCapture) => {
 		const tracker = changes;
-		if (!tracker || !ctx.hasUI || registry?.sessionId !== ctx.sessionManager.getSessionId()) return;
-		trackChangeRefresh(refreshChanges(ctx, tracker, fromIdle));
+		if (!tracker || !ctx.hasUI || registry?.sessionId !== ctx.sessionManager.getSessionId()) {
+			rootCapture?.resolve(undefined);
+			return;
+		}
+		trackChangeRefresh(refreshChanges(ctx, tracker, fromIdle, rootCapture));
 		// MAIN publishes from its own scan; Git History may finish later.
 		if (!fromIdle && refreshSidebarHistory) trackChangeRefresh(refreshSidebarHistory());
 	};
@@ -2889,7 +2899,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			const liveRail = () => footerAlive && currentContext === ctx && changes === tracker && sidebarState(tui).ownsHost?.();
 			const gitEnabled = () => tabsSettings.policy === "on" && tabsSettings.git === "on" && (tabsSettings.gitHistory === "on" || tabsSettings.diff === "on");
 			const valid = (version: number) => gitActive && generation === version && gitEnabled() && liveRail();
-			const guardedGit = (root: string, version: number): GitRunner => async args => valid(version) ? git.run(root, 1024 * 1024)(args) : failedGitRead();
+			const guardedGit = (root: string, version: number): GitRunner => async args => valid(version) ? git.run(root, SIDEBAR_GIT_MAX_BYTES)(args) : failedGitRead();
 			// The GIT history and changes cards are one root-keyed state machine: a
 			// MAIN/WORKTREE switch keeps the last good frame painted until the newly
 			// selected root's history and diff have answered, then swaps it with a
@@ -2940,7 +2950,14 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				}).catch(() => { /* A detached host repaint failure is not a failed Git read. */ });
 			};
 			const refreshHistoryCards = () => gitCardsState.refreshHistory();
-			const refreshDiffCards = () => gitCardsState.refreshDiff();
+			const refreshDiffCards: SidebarGitCards["refreshDiff"] = capture => {
+				const version = generation;
+				if (!valid(version)) return Promise.resolve();
+				return gitCardsState.refreshDiff(capture && (async root => {
+					const model = await capture(root);
+					return valid(version) ? model : undefined;
+				}));
+			};
 			refreshSidebarHistory = refreshHistoryCards;
 			refreshSidebarDiff = refreshDiffCards;
 			let historyViewport = 1, historyCardViewport = 1, historyCollapsed = false, historyHovered = false;
@@ -4823,9 +4840,16 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		// Pi creates a new context for each event; the registry owns the active session.
 		const activeSession = registry?.sessionId === ctx.sessionManager.getSessionId();
 		if (activeSession) changesIdle?.turnEnded();
+		// Only an already-painted Changes card asks synchronously for this turn's
+		// root. MAIN and History otherwise follow their independent refresh paths.
+		let rootCapture: RootChangesCapture | undefined;
+		if (activeSession && refreshSidebarDiff) trackChangeRefresh(refreshSidebarDiff(root => {
+			const { promise, resolve } = Promise.withResolvers<ChangesModel | undefined>();
+			rootCapture = { root, maxBytes: SIDEBAR_GIT_MAX_BYTES, resolve };
+			return promise;
+		}));
 		// A slow or failing Git never holds the turn end.
-		queueChangesRefresh(ctx);
-		if (activeSession && refreshSidebarDiff) trackChangeRefresh(refreshSidebarDiff());
+		queueChangesRefresh(ctx, false, rootCapture);
 		void refreshUsage(ctx, false);
 	});
 }

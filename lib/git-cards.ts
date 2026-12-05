@@ -55,6 +55,7 @@ type Card = {
 	diffLoaded: boolean;
 	historyEpoch: number;
 	diffEpoch: number;
+	diffRequest: number;
 	/** The card has been on screen at least once, so its cached frame is a last-good frame. */
 	painted: boolean;
 };
@@ -160,17 +161,27 @@ export class SidebarGitCards {
 	}
 
 	/** Steady-state diff refresh (turn end), after the selected root's first scan. */
-	async refreshDiff(): Promise<void> {
+	async refreshDiff(capture?: (root: string) => Promise<ChangesModel | undefined>): Promise<void> {
 		if (this.disposed || !this.active || !this.settings.diff) return;
 		const card = this.cards.get(this.selected);
 		if (!card) return;
 		const epoch = card.diffEpoch;
-		await card.start;
-		if (epoch !== card.diffEpoch || !this.live(card)) return;
+		const request = ++card.diffRequest;
+		const current = () => epoch === card.diffEpoch && request === card.diffRequest && this.live(card);
+		let shared: ChangesModel | undefined;
+		if (capture && card.diffLoaded && card.painted) {
+			try { shared = await capture(card.root); } catch { /* Use the bounded reader. */ }
+			// A delayed share must not launch fallback or repaint over a newer turn.
+			if (!current()) return;
+		} else {
+			await card.start;
+			if (epoch !== card.diffEpoch || !this.live(card)) return;
+		}
 		const tracker = card.tracker;
 		if (!tracker) return;
-		const model = await tracker.refresh();
-		if (epoch !== card.diffEpoch || !this.live(card)) return;
+		if (shared) tracker.adopt(shared);
+		const model = shared ?? await tracker.refresh();
+		if (!current()) return;
 		if (model.digest !== card.model?.digest || tracker.statusRead !== card.statusRead) {
 			card.model = model;
 			card.statusRead = tracker.statusRead;
@@ -259,7 +270,7 @@ export class SidebarGitCards {
 	private card(root: string): Card {
 		let card = this.cards.get(root);
 		if (!card) {
-			card = { root, graph: PLACEHOLDER_HISTORY, revision: 0, frame: new SidebarGitFrameCache(), statusRead: false, historyLoaded: false, diffLoaded: false, historyEpoch: 0, diffEpoch: 0, painted: false };
+			card = { root, graph: PLACEHOLDER_HISTORY, revision: 0, frame: new SidebarGitFrameCache(), statusRead: false, historyLoaded: false, diffLoaded: false, historyEpoch: 0, diffEpoch: 0, diffRequest: 0, painted: false };
 			this.cards.set(root, card);
 		}
 		return card;

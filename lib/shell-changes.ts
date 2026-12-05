@@ -233,6 +233,13 @@ export interface WorktreeChanges {
 	model: ChangesModel;
 }
 
+/** A one-shot result for the selected GIT root, requested only at turn end. */
+export type RootChangesCapture = {
+	root: string;
+	maxBytes: number;
+	resolve(model: ChangesModel | undefined): void;
+};
+
 // -z avoids Git's quoting of paths containing whitespace or newlines.
 export function parseWorktrees(text: string): Array<{ root: string; branch?: string }> {
 	return text.split("\0\0").flatMap((record) => {
@@ -342,21 +349,30 @@ export class WorktreeChangesTracker {
 		return this.untrackedLines?.close?.();
 	}
 
-	async refresh(): Promise<ChangesModel> {
-		// A scan can take longer than the polling interval in a large clone.
-		// Share it rather than extending it indefinitely with queued polls.
-		if (this.inFlight) return this.inFlight;
-		this.inFlight = this.capture(this.untrackedLines?.beginScan());
+	async refresh(rootCapture?: RootChangesCapture): Promise<ChangesModel> {
+		// MAIN coalesces polls, but a new turn must not borrow an older capture.
+		if (this.inFlight) {
+			rootCapture?.resolve(undefined);
+			return this.inFlight;
+		}
 		try {
+			this.inFlight = this.capture(this.untrackedLines?.beginScan(), rootCapture);
 			return await this.inFlight;
+		} catch (error) {
+			rootCapture?.resolve(undefined);
+			throw error;
 		} finally {
 			this.inFlight = undefined;
 		}
 	}
 
-	private async capture(scanUntracked?: UntrackedLineScan): Promise<ChangesModel> {
+	private async capture(scanUntracked?: UntrackedLineScan, rootCapture?: RootChangesCapture): Promise<ChangesModel> {
 		// Discovery labels registered roots; it never grants visibility to siblings.
 		const roots = new Set(this.registeredRoots());
+		if (rootCapture && !roots.has(rootCapture.root)) {
+			rootCapture.resolve(undefined);
+			rootCapture = undefined;
+		}
 		this.untrackedLines?.retainRoots(roots);
 		// No root to scan means no Git at all, not even branch discovery.
 		if (roots.size === 0) {
@@ -403,7 +419,10 @@ export class WorktreeChangesTracker {
 				// change scan above failing -- that must label the root
 				// UNKNOWN_BRANCH, not drop real, already-captured changes.
 				const branch = files.length ? (known ? known.branch : await foreignRootBranch(this.gitForRoot(root)).catch(() => UNKNOWN_BRANCH)) : undefined;
-				return { root, branch, files };
+				const compatibleGit = rootCapture?.root === root && head?.code === 0 && !gitReadFailure(numstat)
+					&& Buffer.byteLength(numstat.stdout) <= rootCapture.maxBytes
+					&& Buffer.byteLength(porcelain.stdout) <= rootCapture.maxBytes;
+				return { root, branch, files, compatibleGit };
 			} catch (error) {
 				// A root the caller stops registering mid-scan (e.g. a removed
 				// worktree) triggers the rescan below without it, not a failure.
@@ -418,7 +437,7 @@ export class WorktreeChangesTracker {
 		const latest = new Set(this.registeredRoots());
 		// A root admitted during status must not wait for a later poll (which may
 		// be disabled). Ordinary overlapping polls still share exactly one scan.
-		if (latest.size !== roots.size || [...latest].some((root) => !roots.has(root))) return this.capture(scanUntracked);
+		if (latest.size !== roots.size || [...latest].some((root) => !roots.has(root))) return this.capture(scanUntracked, rootCapture);
 		const trees: WorktreeChanges[] = inventories.filter(({ files }) => files.length > 0).map(({ root, branch, files }) => ({
 			root, ...(branch ? { branch } : {}), model: changesModel(files),
 		}));
@@ -429,6 +448,14 @@ export class WorktreeChangesTracker {
 		this.scannedRootCount = roots.size;
 		this.untrackedCountsPendingFiles = scanUntracked === undefined ? 0 : trees.reduce((sum, tree) => sum + tree.model.files.reduce((n, file) => n + (file.countsUnavailable ? 1 : 0), 0), 0);
 		this.untrackedCountsPending = this.untrackedCountsPendingFiles > 0;
+		if (rootCapture) {
+			// The batch uses the same untracked reader as GIT, but may defer
+			// counts under its shared budget. Check only after enrichment.
+			const captured = inventories.find(tree => tree.compatibleGit);
+			const complete = captured?.files.every(file => !file.countsUnavailable
+				&& (file.status !== CHANGE_STATUS.UNTRACKED || scanUntracked !== undefined));
+			rootCapture.resolve(complete ? trees.find(tree => tree.root === rootCapture.root)?.model ?? emptyChanges() : undefined);
+		}
 		return this.model;
 	}
 }
@@ -479,6 +506,7 @@ export class ChangesTracker {
 	private available = false;
 	private inFlight: Promise<ChangesModel> | undefined;
 	private queued = false;
+	private adopted = 0;
 
 	constructor(git: GitRunner, countLines: LineCounter = noLines, revision?: FileRevision) {
 		this.git = git;
@@ -515,11 +543,19 @@ export class ChangesTracker {
 		}
 	}
 
+	/** Use a compatible capture as last-good, superseding an older direct read. */
+	adopt(model: ChangesModel): void {
+		this.adopted++;
+		this.available = true;
+		this.current = model;
+	}
+
 	private async runRefresh(): Promise<ChangesModel> {
 		do {
 			this.queued = false;
+			const adopted = this.adopted;
 			const files = await this.capture();
-			if (files) this.current = changesModel(files);
+			if (files && adopted === this.adopted) this.current = changesModel(files);
 		} while (this.queued);
 		return this.current;
 	}

@@ -4,6 +4,7 @@ import { realpath } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
+import { isInteractiveRpcHost } from "./rpc-host.ts";
 
 export const REVIEW_SESSION_PERMISSION_REGISTRY_SCHEMA = "gentle-pi.review-session-standing-permission/v1";
 export const REVIEW_SESSION_PERMISSION_REGISTRY_SYMBOL = Symbol.for(REVIEW_SESSION_PERMISSION_REGISTRY_SCHEMA);
@@ -143,10 +144,10 @@ export function resolveCanonicalGitRepositoryIdentitySync(
 	}
 }
 
-// The TUI and an RPC host with UI (the desktop app) both answer the consent
-// dialog themselves; print and JSON output modes have no one to ask.
-function hasInteractiveHost(context: ReviewSessionContext): boolean {
-	if (context.mode !== undefined) return context.mode === "tui" || context.mode === "rpc";
+// The TUI and the desktop app's interactive RPC host both answer the consent
+// dialog themselves; plain RPC, print and JSON runs have no one to ask.
+function hasInteractiveHost(context: ReviewSessionContext, processEnv: NodeJS.ProcessEnv): boolean {
+	if (context.mode !== undefined) return context.mode === "tui" || isInteractiveRpcHost(context.mode, processEnv);
 	try {
 		// Pi 0.85 exposes ctx.mode in the documented SDK surface, while its
 		// compatibility runner omits that property. In the latter, the real TUI
@@ -163,7 +164,7 @@ export async function captureReviewSessionIdentity(
 	resolveRoot: (cwd: string) => Promise<string | undefined> = resolveCanonicalGitWorktreeRoot,
 	resolveRepositoryIdentity: (cwd: string) => Promise<string | undefined> = resolveCanonicalGitRepositoryIdentity,
 ): Promise<ReviewSessionIdentity | undefined> {
-	if (processEnv.GENTLE_PI_AGENTS_CHILD === "1" || context.hasUI !== true || !hasInteractiveHost(context)) return undefined;
+	if (processEnv.GENTLE_PI_AGENTS_CHILD === "1" || context.hasUI !== true || !hasInteractiveHost(context, processEnv)) return undefined;
 	const sessionManager = context.sessionManager;
 	if (typeof sessionManager !== "object" || sessionManager === null) return undefined;
 	const sessionId = exactSessionId(sessionManager);

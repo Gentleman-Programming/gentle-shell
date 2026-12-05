@@ -92,11 +92,22 @@ test("T11: probes stay inside the authorized commands or the scratch copy, and v
 
 test("gentle-shell#3082: verification inputs bind to named commits, not live files", () => {
 	containsAll(verify, [
-		"Bind verification inputs to the commits the parent named (baseline and candidate), not to live workspace files",
+		// gentle-shell#3721: the candidate may be an isolated worktree, as in the handoff and the input check.
+		"Bind verification inputs to the baseline commit and the candidate the parent named, not to live workspace files",
 		"report a preparation failure naming the path and both versions",
 		"mutable progress bookkeeping (task documents, receipts, trackers) is never source drift",
 		"never verify the live copy silently instead",
 	], "input identity boundary");
+});
+
+// gentle-shell#3721: an uncommitted candidate (its isolated worktree, accepted since #3707) differs from its committed
+// version by definition, so the drift rule names what it compares against and never stops a permitted candidate.
+test("#3721: drift is checked against a committed candidate; an uncommitted worktree candidate is not drift", () => {
+	containsAll(verify, [
+		"A committed candidate is checked against its commit: if a file the probes need differs live from that commit, report a preparation failure naming the path and both versions.",
+		"An uncommitted candidate is the isolated worktree the parent named: its uncommitted changes are the candidate, not drift;",
+	], "candidate drift rule");
+	assert.ok(!verify.includes("If a file the probes need differs live from its committed version"), "the drift rule names the candidate it compares against");
 });
 
 test("gentle-shell#3082: a safety-guard denial is reportable evidence in the handoff", () => {

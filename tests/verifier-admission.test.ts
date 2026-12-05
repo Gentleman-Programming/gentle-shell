@@ -5,7 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
-import { rejectUnriskedVerifierLaunch } from "../lib/verifier-admission.ts";
+import { rejectUndocumentedWriterLaunch } from "../lib/bounded-writer-admission.ts";
+import { rejectUnriskedVerifierLaunch, VERIFIER_SPEC_TASK_REJECTION } from "../lib/verifier-admission.ts";
 
 // odd/tasks/verifier-admission.md S2: a bench gate run launched `gentle-ai-verify` on a small, not high-risk task
 // although the prompt's Verification rule reserves the independent verifier for a named high-risk item. The runtime
@@ -18,7 +19,7 @@ function workspace(withDocument: boolean): string {
 	const root = mkdtempSync(join(tmpdir(), "verifier-admission-"));
 	if (withDocument) {
 		mkdirSync(join(root, "odd", "tasks"), { recursive: true });
-		writeFileSync(join(root, "odd", "tasks", "ledger.md"), "# Ledger\n");
+		writeFileSync(join(root, "odd", "tasks", "ledger.md"), "# Ledger\n\n## Tasks\n\n- T1 S1 inline\n- T2 S3 inline\n");
 	}
 	return root;
 }
@@ -97,6 +98,33 @@ test("S3: a task of an existing feature document admits the verifier; a missing 
 	const input = { agent: "gentle-ai-verify", task: 'Spec: odd/tasks/ledger.md (read until "## Log"). Verify T2; S3.' };
 	assert.equal(rejectUnriskedVerifierLaunch(input, { root: documented, contextUsage: quiet }), undefined);
 	assert.ok(rejectUnriskedVerifierLaunch(input, { root: bare, contextUsage: quiet })?.block, "a missing document does not admit");
+});
+
+// gentle-shell#3721 (follow-up to #3698/#3707): a `Spec:` line admits the verifier only when the document has the
+// task it names, so a launch pointing at a missing task is rejected before it runs instead of failing in setup.
+test("#3721: a Spec: task absent from the document does not admit the verifier", (t) => {
+	const root = workspace(true);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const input = { agent: "gentle-ai-verify", task: "Spec: odd/tasks/ledger.md, T9, S4\nVerify it." };
+	assert.deepEqual(rejectUnriskedVerifierLaunch(input, { root, contextUsage: quiet }), { block: true, reason: VERIFIER_SPEC_TASK_REJECTION });
+	assert.equal(rejectUnriskedVerifierLaunch({ ...input, task: `${input.task}\nRisk: item 2 (tokens)` }, { root, contextUsage: quiet }), undefined, "a Risk line still admits on its own");
+});
+
+test("#3721: a task named in any document format admits the verifier", (t) => {
+	const root = workspace(true);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	for (const body of ["- [x] **T2** S3 done", "| T2 | S3 | inline |", "T2: wire the ledger", "### T2\nWire it."]) {
+		writeFileSync(join(root, "odd", "tasks", "ledger.md"), `# Ledger\n\n${body}\n`);
+		assert.equal(rejectUnriskedVerifierLaunch({ agent: "gentle-ai-verify", task: "Spec: odd/tasks/ledger.md, T2, S3" }, { root, contextUsage: quiet }), undefined, body);
+	}
+	writeFileSync(join(root, "odd", "tasks", "ledger.md"), "# Ledger\n\n- T21 S3\n");
+	assert.ok(rejectUnriskedVerifierLaunch({ agent: "gentle-ai-verify", task: "Spec: odd/tasks/ledger.md, T2, S3" }, { root, contextUsage: quiet })?.block, "T21 is not T2");
+});
+
+test("#3721: writer admission still accepts the same Spec: lines", (t) => {
+	const root = workspace(true);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	assert.equal(rejectUndocumentedWriterLaunch({ agent: "gentle-ai-worker", task: "Spec: odd/tasks/ledger.md, T9, S4" }, { root, contextUsage: quiet }), undefined);
 });
 
 test("S3: the measured context backstop admits the verifier", (t) => {

@@ -1392,6 +1392,34 @@ test("after an individual click expansion, ctrl+o resets every card to the globa
 	view.dispose();
 });
 
+test("a card expansion belongs to one task, so a sibling reusing the callId stays collapsed", () => {
+	// A callId names a card inside one task's thread: two tasks carrying the
+	// same callId are different cards and must not share an expansion choice.
+	const { store, view } = harness(16);
+	const card = (label: string) => ({ kind: "tool" as const, callId: "call", name: "bash", args: {}, output: Array.from({ length: 4 }, (_, index) => `${label} out ${index}`).join("\n"), running: false, isError: false });
+	store.restore(task("a"), { ...emptyThread(), items: [card("alpha")] });
+	store.restore(task("b"), { ...emptyThread(), items: [card("beta")] });
+	if (view.selectedTask()?.id !== "a") view.handleInput("j");
+	assert.equal(view.selectedTask()?.id, "a");
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	const clickCard = (label: string): void => {
+		const lines = view.render(80).map(stripAnsi);
+		const row = lines.findIndex((line) => line.includes(label));
+		assert.ok(row >= 1, `a ${label} row is on screen`);
+		assert.equal(view.handleMouse(mouse(40, row, 80, lines.length, "click"))?.handled, true);
+	};
+	clickCard("alpha out");
+	assert.match(text(), /alpha out 0/, "the selected task's card expands");
+	view.handleInput("j");
+	assert.equal(view.selectedTask()?.id, "b");
+	assert.doesNotMatch(text(), /beta out 0/, "the sibling task's card reusing the callId stays collapsed");
+	assert.match(text(), /beta out 3/, "the sibling keeps its preview tail");
+	view.handleInput("k");
+	assert.equal(view.selectedTask()?.id, "a");
+	assert.match(text(), /alpha out 0/, "the first task's own choice survives the visit to its sibling");
+	view.dispose();
+});
+
 test("clicking a tool card in the fullscreen details view toggles that card", () => {
 	const { store, view } = harness(16);
 	store.restore(task("a"), { ...emptyThread(), items: [

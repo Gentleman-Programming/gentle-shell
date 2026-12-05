@@ -138,13 +138,21 @@ function headSummaryRoom(inner: number, glyph: string, hint?: string): number {
 
 // The heading the main transcript's quiet cards give the same call: their
 // shared formatter paints the verb, the path and the call's details in the
-// same roles, kept to the one heading row an overlay card spends on a title.
-function toolTitle(item: ToolItem, theme: AgentsThreadTheme, room: number): string {
+// same roles: kept to the one heading row an overlay card spends on a title,
+// the remaining command lines continued inside an expanded frame.
+function toolTitle(item: ToolItem, theme: AgentsThreadTheme, room: number, expanded: boolean): string {
 	// Only a tool in TOOL_GLYPH reaches here, and those are the formatter's tools.
-	// The overlay has no expand key, so a minimal card's heading counts no folded
-	// command lines: nothing here could ever reveal the rows the count names.
-	const title = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room, foldCount: false });
-	return truncateToWidth(title, room, "…");
+	// A collapsed minimal card heads with its first command line and counts no
+	// folded lines: the hint on its rule already names the key that reveals them.
+	if (expanded) {
+		// The expanded card keeps that promise: the formatter returns the whole
+		// command without a summary, the first line keeps to the heading room like
+		// every overlay title, and cardTopRows continues the remaining lines inside
+		// the frame exactly like the main transcript does.
+		const [first = "", ...rest] = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme).split("\n");
+		return [truncateToWidth(first, room, "…"), ...rest].join("\n");
+	}
+	return truncateToWidth(formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room, foldCount: false }), room, "…");
 }
 
 // The expand key rides the top rule like the main transcript's tools, but only
@@ -275,7 +283,7 @@ function renderTool(item: ToolItem, theme: AgentsThreadTheme, width: number, exp
 	return floatRows(tone, theme, width, (inner) => {
 		const hint = expandHint(item, expanded);
 		return {
-			head: cardTopRows({ title: toolTitle(item, theme, headSummaryRoom(inner, glyph, hint)), glyph, body: [], tone }, theme, inner, hint),
+			head: cardTopRows({ title: toolTitle(item, theme, headSummaryRoom(inner, glyph, hint), expanded), glyph, body: [], tone }, theme, inner, hint),
 			body: toolBodyRows(item, theme, tone, inner, expanded),
 			bottom: cardBottom(tone, theme, inner),
 			afterHeading: true,

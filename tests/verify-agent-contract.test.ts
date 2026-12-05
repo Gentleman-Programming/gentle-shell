@@ -100,6 +100,16 @@ test("gentle-shell#3082: verification inputs bind to named commits, not live fil
 	], "input identity boundary");
 });
 
+// gentle-shell#3721: an uncommitted candidate (its isolated worktree, accepted since #3707) differs from its committed
+// version by definition, so the drift rule names what it compares against and never stops a permitted candidate.
+test("#3721: drift is checked against a committed candidate; an uncommitted worktree candidate is not drift", () => {
+	containsAll(verify, [
+		"A committed candidate is checked against its commit: if a file the probes need differs live from that commit, report a preparation failure naming the path and both versions.",
+		"An uncommitted candidate is the isolated worktree the parent named: its uncommitted changes are the candidate, not drift;",
+	], "candidate drift rule");
+	assert.ok(!verify.includes("If a file the probes need differs live from its committed version"), "the drift rule names the candidate it compares against");
+});
+
 test("gentle-shell#3082: a safety-guard denial is reportable evidence in the handoff", () => {
 	containsAll(verify, [
 		"A safety-guard denial is not an infrastructure failure",

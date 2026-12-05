@@ -83,7 +83,6 @@ const CLOSE_BUTTON = "[× Close]";
 // At the 60-cell split boundary these four controls fit before any hints.
 const STOP_BUTTON = "[Stop]";
 const SCOPE_BUTTON = "[Scope]";
-
 // A visible scrollbar needs its own column beside the transcript, with one
 // blank column between the content and the track.
 const SCROLLBAR_MIN_WIDTH = 14;
@@ -132,7 +131,6 @@ interface PointerLayout extends AgentsViewLayout {
 	sourceHeight?: number;
 	closeButton?: PointerButtonLayout;
 	modeButton?: PointerButtonLayout;
-
 	scrollbar?: PointerScrollbar;
 	actions?: Array<PointerButtonLayout & { region: NativePointerRegion }>;
 }
@@ -226,7 +224,11 @@ export class AgentsView {
 	// counter feeds the render cache key the same way.
 	private readonly thinkingOverrides = new Map<string, boolean>();
 	private thinkingOverridesVersion = 0;
-
+	// Transcript click hit-testing: one entry per rendered thread line — a tool
+	// card by callId or a thinking block by its `thinking:<index>` key — and
+	// the window start body row r>=1 maps to (flat line start + r - 1).
+	private threadRowCards: Array<{ callId: string } | { thinking: string } | undefined> = [];
+	private threadRowStart = 0;
 	private lastThreadLines = 0;
 	private scrollbarDrag: { grab: number; y: number; scroll: number; onThumb: boolean } | undefined;
 	private peers: SessionGroup[] = [];
@@ -443,7 +445,8 @@ export class AgentsView {
 			const row = event.y - 1;
 			if (layout.mode === "narrow" && event.x >= layout.listX && event.x < layout.listX + layout.listWidth) {
 				if (event.type === "wheel") return this.narrowView === "list" ? this.listRegion.handleMouse(event) : this.threadRegion.handleMouse(event);
-				const visible = this.narrowView === "list" ? this.visibleRows()[this.listScroll + row] : undefined;
+				if (this.narrowView === "details") return this.clickThreadCard(event, layout, row);
+				const visible = this.visibleRows()[this.listScroll + row];
 				return visible ? this.taskRegion(row).handleMouse(event) : undefined;
 			}
 			if (layout.mode === "panes" && event.x >= layout.listX && event.x < layout.listX + layout.listWidth) {
@@ -452,6 +455,8 @@ export class AgentsView {
 				return visible ? this.taskRegion(row).handleMouse(event) : undefined;
 			}
 			if (layout.mode === "panes" && event.x >= layout.threadX && event.x < layout.threadX + layout.threadWidth && event.type === "wheel") return this.threadRegion.handleMouse(event);
+			const card = this.clickThreadCard(event, layout, row);
+			if (card) return card;
 		}
 		if (event.y === layout.footerY) {
 			for (const action of layout.actions ?? []) if (this.isInButton(event.x, action)) return action.region.handleMouse(event);
@@ -810,24 +815,48 @@ export class AgentsView {
 		}
 		const options = { showThinking: this.showThinking, showThinkingItems: this.thinkingOverrides, showToolOutput: this.showToolOutput, expandedTools: this.toolOverrides };
 		const lines: string[] = [];
-		if (thread.dropped > 0) lines.push(this.deps.theme.fg(ROLE.META, `… ${thread.dropped} earlier items not kept`));
+		const cards: Array<{ callId: string } | { thinking: string } | undefined> = [];
+		// A hidden item leaves no gap of its own behind, and main-transcript
+		// blocks sit one blank row apart, never glued together.
+		const push = (block: string[], card: { callId: string } | { thinking: string } | undefined): void => {
+			if (block.length === 0) return;
+			if (lines.length > 0) {
+				lines.push("");
+				cards.push(undefined);
+			}
+			lines.push(...block);
+			for (let index = 0; index < block.length; index += 1) cards.push(card);
+		};
+		if (thread.dropped > 0) push([this.deps.theme.fg(ROLE.META, `… ${thread.dropped} earlier items not kept`)], undefined);
 		for (const [index, item] of thread.items.entries()) {
 			let rendered = this.cache.get(item);
 			if (!rendered) {
 				// A thinking block resolves its own override through its
-				// `thinking:\` key; every other item shares the options.
+				// `thinking:<index>` key; every other item shares the options.
 				const itemOptions = item.kind === THREAD_ITEM.THINKING ? { ...options, thinkingKey: `thinking:${index}` } : options;
 				rendered = renderThreadItem(item, this.deps.theme, width, itemOptions);
 				this.cache.set(item, rendered);
 			}
-			lines.push(...rendered);
+			// Every row of a tool card with output and of every thinking block
+			// is clickable, row by row; text, notes and separators stay inert.
+			const card = item.kind === THREAD_ITEM.TOOL && item.output.length > 0
+				? { callId: item.callId }
+				: item.kind === THREAD_ITEM.THINKING
+					? { thinking: `thinking:${index}` }
+					: undefined;
+			push(rendered, card);
 		}
+		this.threadRowCards = cards;
 		return lines;
 	}
 
 	private threadWindow(rows: number, width: number): string[] {
 		const task = this.selectedTask();
-		if (!task) return [this.deps.theme.fg(ROLE.EMPTY, "Select a task to inspect its thread")];
+		if (!task) {
+			// Nothing is displayed in this pane, so stale card rows must not stay clickable.
+			this.threadRowCards = [];
+			return [this.deps.theme.fg(ROLE.EMPTY, "Select a task to inspect its thread")];
+		}
 		const theme = this.deps.theme;
 		const header = theme.fg(ROLE.META, truncateToWidth(taskHeader(task, this.deps.now()), width, "…"));
 		const lines = this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width);
@@ -838,6 +867,8 @@ export class AgentsView {
 		if (this.follow) this.scroll = maxScroll;
 		// A taller/wider presentation may clamp its window, not the saved position.
 		const start = Math.min(this.scroll, maxScroll);
+		// The click hit-test maps body row r>=1 to flat line start + r - 1.
+		this.threadRowStart = start;
 		return [header, ...lines.slice(start, start + visible)];
 	}
 
@@ -1207,6 +1238,30 @@ export class AgentsView {
 		const delta = event.wheelDelta ?? 0;
 		if (delta === 0) return { handled: true, render: false };
 		this.scrollBy(delta);
+		return { handled: true, render: true };
+	}
+
+	// A left click inside the transcript's text columns toggles the tool card
+	// or thinking block it lands on; the scrollbar column, the frame, and
+	// every non-card row stay inert exactly as before.
+	private clickThreadCard(event: TuiMouseEvent, layout: AgentsViewLayout, row: number): TuiMouseEventResult | undefined {
+		if (event.type !== "click" || event.button !== "left") return undefined;
+		const area = this.threadArea(layout);
+		if (area === undefined) return undefined;
+		if (event.x < layout.threadX || event.x >= layout.threadX + this.threadTextWidth(layout, area)) return undefined;
+		// Body row 0 is the task header line; body row r>=1 shows flat line start + r - 1.
+		const card = this.threadRowCards[this.threadRowStart + row - 1];
+		if (card === undefined) return undefined;
+		if ("thinking" in card) {
+			const shown = this.thinkingOverrides.get(card.thinking) ?? this.showThinking;
+			this.thinkingOverrides.set(card.thinking, !shown);
+			this.thinkingOverridesVersion += 1;
+		} else {
+			const expanded = this.toolOverrides.get(card.callId) ?? this.showToolOutput;
+			this.toolOverrides.set(card.callId, !expanded);
+			this.toolOverridesVersion += 1;
+		}
+		this.deps.requestRender();
 		return { handled: true, render: true };
 	}
 }

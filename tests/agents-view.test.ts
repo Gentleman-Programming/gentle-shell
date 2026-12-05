@@ -4,6 +4,7 @@ import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 import { renderThreadItem } from "../lib/agents-thread-view.ts";
 import { AgentsView, taskHeader, type AgentsViewTheme } from "../lib/agents-view.ts";
+import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
@@ -1397,5 +1398,218 @@ test("AgentsView ignores a drag that enters the scrollbar column without a press
 	assert.deepEqual(view.render(80), before, "the transcript keeps its frame");
 	store.apply("a", { type: TASK_EVENT.TEXT, text: `late event${NL}` }, 2000);
 	assert.match(stripAnsi(view.render(80).join(NL)), /late event/, "Follow stayed armed");
+	view.dispose();
+});
+
+test("clicking a tool card row expands only that card, and clicking again collapses it back", () => {
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "one", name: "bash", args: {}, output: Array.from({ length: 4 }, (_, index) => `first out ${index}`).join("\n"), running: false, isError: false },
+		{ kind: "tool" as const, callId: "two", name: "bash", args: {}, output: Array.from({ length: 4 }, (_, index) => `second out ${index}`).join("\n"), running: false, isError: false },
+	] });
+	const frame = () => view.render(80).map(stripAnsi);
+	const initial = frame();
+	assert.doesNotMatch(initial.join("\n"), /first out 0/, "the first card starts folded behind its preview");
+	const firstCardRow = initial.findIndex((line) => line.includes("first out"));
+	assert.ok(firstCardRow >= 1, "a body row of the first card is on screen");
+	const separatorRow = firstCardRow + 4;
+	assert.equal(initial[separatorRow].slice(29, 77).trim().length, 0, "the row below the first card is the blank separator");
+	assert.equal(view.handleMouse(mouse(40, separatorRow, 80, initial.length, "click")), undefined, "blank separator rows stay inert");
+	assert.equal(view.handleMouse(mouse(40, firstCardRow, 80, initial.length, "click"))?.handled, true, "a left click on the card's rows toggles it");
+	const expanded = frame();
+	assert.match(expanded.join("\n"), /first out 0/, "an early output row of the clicked card appears");
+	assert.match(expanded.join("\n"), /ctrl\+o to collapse/, "the clicked card offers the collapse hint");
+	assert.match(expanded.join("\n"), /second out 3/, "the second card keeps its collapsed preview tail");
+	assert.doesNotMatch(expanded.join("\n"), /second out 0/, "the second card stays collapsed");
+	assert.match(expanded.join("\n"), /ctrl\+o to expand/, "the second card keeps the expand hint");
+	assert.equal(view.handleMouse({ ...mouse(40, firstCardRow, 80, initial.length, "click"), button: "right" }), undefined, "right clicks on card rows stay inert");
+	const again = frame();
+	const cardRow = again.findIndex((line) => line.includes("first out"));
+	assert.ok(cardRow >= 1);
+	assert.equal(view.handleMouse(mouse(40, cardRow, 80, again.length, "click"))?.handled, true, "clicking a row of the expanded card collapses it");
+	const collapsed = frame();
+	assert.doesNotMatch(collapsed.join("\n"), /first out 0/, "clicking again folds the card back behind its preview");
+	assert.match(collapsed.join("\n"), /first out 3/, "the preview tail returns");
+	view.dispose();
+});
+
+test("after an individual click expansion, ctrl+o resets every card to the global state", () => {
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "one", name: "bash", args: {}, output: Array.from({ length: 4 }, (_, index) => `first out ${index}`).join("\n"), running: false, isError: false },
+		{ kind: "tool" as const, callId: "two", name: "bash", args: {}, output: Array.from({ length: 4 }, (_, index) => `second out ${index}`).join("\n"), running: false, isError: false },
+	] });
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	const clickFirstCard = (): void => {
+		const lines = view.render(80).map(stripAnsi);
+		const row = lines.findIndex((line) => line.includes("first out"));
+		assert.ok(row >= 1, "a first-card row is on screen");
+		assert.equal(view.handleMouse(mouse(40, row, 80, lines.length, "click"))?.handled, true);
+	};
+	clickFirstCard();
+	assert.match(text(), /first out 0/, "the clicked card is expanded on its own");
+	assert.doesNotMatch(text(), /second out 0/, "the other card stays collapsed");
+	clickFirstCard();
+	assert.doesNotMatch(text(), /first out 0/, "the clicked card is individually collapsed");
+	view.handleInput("\x0f");
+	assert.match(text(), /first out 0/, "ctrl+o reclaims the individually collapsed card into the expanded global state");
+	assert.match(text(), /second out 0/, "ctrl+o resets every card to the global state");
+	view.handleInput("\x0f");
+	assert.doesNotMatch(text(), /first out 0/);
+	assert.doesNotMatch(text(), /second out 0/, "the second flip collapses both cards again");
+	view.dispose();
+});
+
+test("clicking a tool card in the fullscreen details view toggles that card", () => {
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "call", name: "bash", args: {}, output: Array.from({ length: 4 }, (_, index) => `tail out ${index}`).join("\n"), running: false, isError: false },
+	] });
+	view.render(80);
+	view.handleInput("F");
+	const lines = view.render(80).map(stripAnsi);
+	assert.match(lines.join("\n"), /ctrl\+o to expand/, "the card starts collapsed in the details view");
+	const cardRow = lines.findIndex((line) => line.includes("tail out"));
+	assert.ok(cardRow >= 1, "a card body row is on screen");
+	assert.equal(view.handleMouse(mouse(40, cardRow, 80, lines.length, "click"))?.handled, true, "the details pane's transcript columns toggle the card");
+	assert.match(view.render(80).map(stripAnsi).join("\n"), /tail out 0/, "the expanded body appears in the fullscreen view");
+	view.dispose();
+});
+
+test("a card-style change re-renders the transcript tool cards on the next frame without closing the overlay", () => {
+	const previous = cardStyle();
+	const ESC = String.fromCharCode(27);
+	const bgTheme = {
+		fg: (_color: string, text: string) => text,
+		bg: (_color: string, text: string) => ESC + "[45m" + text + ESC + "[49m",
+	};
+	const { store, view, events } = harness(16, "s", undefined, bgTheme);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "text" as const, text: "style text\n" },
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "echo hi" }, output: "style 4\nstyle 5\n", running: false, isError: false },
+	] });
+	setCardStyle(CARD_STYLE.FLOAT);
+	view.render(80);
+	const floatRows = view.render(80).map(stripAnsi);
+	setCardStyle(CARD_STYLE.NEON);
+	view.render(80);
+	const neonRows = view.render(80).map(stripAnsi);
+	const body = (rows: string[]) => rows.slice(2, rows.length - 2).join("\n");
+	const textRow = (rows: string[]) => rows.find((line) => line.includes("style text"));
+	assert.notEqual(body(neonRows), body(floatRows), "the style change re-renders the tool cards on the next frame while the overlay stays open");
+	assert.ok(textRow(floatRows) !== undefined && textRow(neonRows) !== undefined, "the frameless text block stays on screen in both styles");
+	assert.equal(textRow(neonRows), textRow(floatRows), "frameless text blocks render identically in both card styles");
+	assert.match(body(floatRows), /\$ bash \$ echo hi[\s\S]*style 4[\s\S]*style 5/, "the transcript body is still on screen in the new style");
+	assert.match(body(floatRows), /▎/, "the float style paints its accent bars");
+	assert.doesNotMatch(body(floatRows), /╰─/, "the float style drops the rounded closing rule");
+	assert.match(body(neonRows), /╰─/, "the outlined style closes its card with a rounded rule");
+	assert.doesNotMatch(body(neonRows), /▎/, "the outlined style has no accent bars");
+	assert.deepEqual(events, [], "a style change never closes the overlay");
+	setCardStyle(previous);
+});
+
+test("a Card content change re-renders the transcript tool cards on the next frame", (t) => {
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.DEFAULT);
+	const { store, view, events } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "echo hi" }, output: Array.from({ length: 6 }, (_, index) => `cache out ${index}`).join("\n"), running: false, isError: false },
+	] });
+	const preview = view.render(80).map(stripAnsi);
+	assert.match(preview.join("\n"), /bash \$ echo hi/, "the default preference titles bash with its verb prefix");
+	assert.match(preview.join("\n"), /cache out 5/, "the default preference keeps the three-row preview tail");
+	assert.doesNotMatch(preview.join("\n"), /cache out 0/, "the default preview folds the early rows");
+	setCardContent(CARD_CONTENT.MINIMAL);
+	const minimal = view.render(80).map(stripAnsi);
+	assert.doesNotMatch(minimal.join("\n"), /bash \$ echo hi/, "the minimal preference titles bash with the bare command");
+	assert.match(minimal.join("\n"), /\$ echo hi/);
+	assert.match(minimal.join("\n"), /ctrl\+o to expand/, "the minimal card keeps its expand hint");
+	assert.doesNotMatch(minimal.join("\n"), /cache out 5/, "the minimal preference drops the preview rows on the next frame");
+	assert.deepEqual(events, [], "a content change never closes the overlay");
+	view.dispose();
+});
+
+test("clicking a Thinking... label row reveals that block alone, and clicking its shown rows hides it again", () => {
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "first reasoning" },
+		{ kind: "text" as const, text: "visible answer\n" },
+		{ kind: "thinking" as const, text: "second reasoning" },
+	] });
+	const frame = () => view.render(80).map(stripAnsi);
+	const initial = frame();
+	assert.equal((initial.join("\n").match(/Thinking\.\.\./g) ?? []).length, 2, "both thinking blocks start collapsed");
+	const firstLabel = initial.findIndex((line) => line.includes("Thinking..."));
+	assert.ok(firstLabel >= 1, "a collapsed thinking label row is on screen");
+	assert.equal(view.handleMouse(mouse(40, firstLabel, 80, initial.length, "click"))?.handled, true, "a left click on the label row reveals that block");
+	const shown = frame();
+	assert.match(shown.join("\n"), /first reasoning/, "the clicked block reveals its reasoning");
+	assert.doesNotMatch(shown.join("\n"), /second reasoning/, "the second block keeps its reasoning hidden");
+	assert.equal((shown.join("\n").match(/Thinking\.\.\./g) ?? []).length, 1, "the second block keeps its own label row");
+	const reasoningRow = shown.findIndex((line) => line.includes("first reasoning"));
+	assert.ok(reasoningRow >= 1, "a shown reasoning row is on screen");
+	assert.equal(view.handleMouse(mouse(40, reasoningRow, 80, shown.length, "click"))?.handled, true, "a left click on a shown row hides the block again");
+	const hidden = frame();
+	assert.doesNotMatch(hidden.join("\n"), /first reasoning/, "the clicked block collapsed back to its label row");
+	assert.equal((hidden.join("\n").match(/Thinking\.\.\./g) ?? []).length, 2, "both labels are back");
+	const textRow = hidden.findIndex((line) => line.includes("visible answer"));
+	assert.ok(textRow >= 1, "a text row is on screen");
+	assert.equal(view.handleMouse(mouse(40, textRow, 80, hidden.length, "click")), undefined, "text rows stay inert");
+	const separator = hidden.findIndex((line, index) => index > 1 && line.slice(29, 77).trim().length === 0);
+	assert.ok(separator >= 1, "a blank separator row is on screen");
+	assert.equal(view.handleMouse(mouse(40, separator, 80, hidden.length, "click")), undefined, "blank separator rows stay inert");
+	view.handleInput("\x14");
+	const global = frame();
+	assert.match(global.join("\n"), /first reasoning/, "ctrl+t still flips every block globally");
+	assert.match(global.join("\n"), /second reasoning/, "the global flip reclaims any individual choice");
+	view.handleInput("\x14");
+	const reset = frame();
+	assert.doesNotMatch(reset.join("\n"), /first reasoning/, "the second global flip hides every block again");
+	assert.doesNotMatch(reset.join("\n"), /second reasoning/);
+	view.dispose();
+});
+
+test("real-shaped clicks through the native fullscreen interaction toggle thinking blocks, tool cards, and the pre-existing controls", () => {
+	// The overlay mounts the view inside a NativeFullscreenInteraction, and pi's
+	// alt screen dispatches real mouse events to that interaction with the
+	// overlay frame's bounds (the fullscreen overlay is terminal-sized), local
+	// x/y and button "left"; pi itself synthesizes the click on release, so a
+	// plain press stays inert. This pins the mounting path the view-level tests
+	// bypass: every toggle must keep working through interaction.handleMouse.
+	const { store, view, events } = harness(40);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "first reasoning" },
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "echo hi" }, output: "alpha\nbeta\ngamma\ndelta", running: false, isError: false },
+		{ kind: "text" as const, text: "visible answer\n" },
+	] });
+	const interaction = createNativeFullscreenInteraction({ keyboardTarget: view, requestRender: () => {}, mouseObserver: view.mouseObserver() });
+	interaction.addChild(view);
+	const frame = () => interaction.render(80).map(stripAnsi);
+	const click = (x: number, y: number) => interaction.handleMouse(mouse(x, y, 80, 40, "click"));
+
+	const initial = frame();
+	assert.equal(initial.length, 40, "the fullscreen overlay renders one row per terminal row");
+	const labelRow = initial.findIndex((line) => line.includes("Thinking..."));
+	assert.ok(labelRow >= 1, "a collapsed thinking label row is on screen");
+	assert.equal(interaction.handleMouse(mouse(60, labelRow, 80, 40, "press")), undefined, "a press stays inert: pi synthesizes the click on release itself");
+	assert.equal(click(60, labelRow)?.handled, true, "a real-shaped click on the label row reveals that block through the interaction");
+	assert.match(frame().join("\n"), /first reasoning/, "the clicked block reveals its reasoning through the interaction");
+	const reasoningRow = frame().findIndex((line) => line.includes("first reasoning"));
+	assert.equal(click(60, reasoningRow)?.handled, true, "a real-shaped click on a shown row hides the block again");
+	assert.doesNotMatch(frame().join("\n"), /first reasoning/, "the block collapsed back to its label row");
+
+	const collapsed = frame();
+	const toolRow = collapsed.findIndex((line) => line.includes("bash"));
+	assert.ok(toolRow >= 1, "a tool card row is on screen");
+	assert.doesNotMatch(collapsed.join("\n"), /alpha/, "the collapsed card keeps only its preview tail");
+	assert.equal(click(60, toolRow)?.handled, true, "a real-shaped click on the tool card expands it through the interaction");
+	assert.match(frame().join("\n"), /alpha/, "the clicked card shows its early output");
+
+	assert.equal(click(4, 1)?.handled, true, "a task-row click through the interaction still selects the task");
+	assert.equal(view.selectedTask()?.id, "a", "the task-row click keeps the selection");
+	assert.equal(click(5, 38)?.handled, true, "a footer Follow click through the interaction still works");
+	assert.deepEqual(events, [], "the pre-existing pointer controls fire no side effects here");
+	assert.equal(click(60, 40), undefined, "a click below the rendered frame stays inert");
 	view.dispose();
 });

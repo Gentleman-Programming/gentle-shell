@@ -1814,3 +1814,20 @@ test("a finished card restored from the session history keeps its expand hint ev
 		}
 	}
 });
+
+test("quiet grep, find and ls titles paint the searched path in the accent role", () => {
+	const tools = registeredQuietTools();
+	// statusTheme closes every role, so the unpainted ` in ` separator stays
+	// visible between the pattern's and the path's accent spans of a finished call. The tags
+	// count as columns for a stub theme, so the head renders wide enough to
+	// keep every part on its rule.
+	const cases = [
+		["grep", "⌕", { pattern: "TODO", path: "src", glob: "*.ts", limit: 5 }, "<toolTitle>grep</toolTitle> <accent>/TODO/</accent> in <accent>src</accent><toolOutput> (*.ts)</toolOutput><toolOutput> limit 5</toolOutput>"],
+		["find", "⌖", { pattern: "*.ts", path: "src" }, "<toolTitle>find</toolTitle> <accent>*.ts</accent> in <accent>src</accent>"],
+		["ls", "☷", { path: "src", limit: 3 }, "<toolTitle>ls</toolTitle> <accent>src</accent><toolOutput> limit 3</toolOutput>"],
+	] as const;
+	for (const [toolName, glyph, args, title] of cases) {
+		const head = frameLines(tools.get(toolName).renderCall(args, statusTheme, routineRenderContext({ args, isPartial: false })), 200)[0];
+		assert.ok(head.includes(`<success>${glyph} ${title}</success>`), `${toolName} paints its path in accent: expected "${title}" in "${head}"`);
+	}
+});

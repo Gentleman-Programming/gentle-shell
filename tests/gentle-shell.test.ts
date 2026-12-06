@@ -2073,13 +2073,39 @@ test("GentlePromptEditor gives extension shortcuts precedence over selection cho
 			editor.handleInput("\x7f");
 			assert.equal(editor.getText(), "abc\nde", "the draft was not selected");
 		}
-		// alt+e is the dedicated select-all chord while alt+a belongs to Agents.
+		// gentle-shell#3690: alt+e is macOS Option+E, the acute-accent dead key, so
+		// it never selects; the composed vowel lands at the cursor.
 		editor.setText("abc\ndef");
 		editor.handleInput("\x1be");
-		assert.match(editor.render(40).join("\n"), /\x1b\[7mabc/);
-		editor.handleInput("\x7f");
-		assert.equal(editor.getText(), "");
+		assert.doesNotMatch(editor.render(40).join("\n"), /\x1b\[7mabc/);
+		editor.handleInput("é");
+		assert.equal(editor.getText(), "abc\ndefé");
 	} finally { editor.dispose(); }
+});
+
+// gentle-shell#3690: the full prompt editor, with Vim editing off and on (Vim insert mode bypasses the selection
+// engine), never selects the draft on Option+E, so the composed accent lands at the cursor.
+test("#3690: Option+E in the prompt editor keeps the draft with Vim off and on", () => {
+	for (const vim of [false, true]) {
+		for (const optionE of ["\x1be", "\x1b[101;3u", "\x1b[101;3:1u"]) {
+			const editor = new GentlePromptEditor(fakeTui as never, editorTheme as never, fakeKeybindings as never, {
+				fg: (_role: string, text: string) => text, bold: (text: string) => text, requestRender() {}, pending: () => false, now: () => 0,
+				doubleEscCancelEnabled: () => false, dispatchQueuedText() {}, tuiVersion: () => INSTALLED_PI,
+			});
+			try {
+				if (vim) editor.setVimPolicy("on");
+				const policy = vim ? "on" : "off";
+				// The Vim case must really run Vim: an adapter failure turns the policy off.
+				assert.equal(editor.effectiveVimPolicy, policy, `vim=${vim} is active before the input`);
+				editor.setText("Hola, la AI es");
+				editor.handleInput(optionE);
+				assert.equal(editor.effectiveVimPolicy, policy, `vim=${vim} ${JSON.stringify(optionE)} keeps the policy`);
+				assert.doesNotMatch(editor.render(80).join("\n"), /\x1b\[7m/, `vim=${vim} ${JSON.stringify(optionE)} selects nothing`);
+				editor.handleInput("ú");
+				assert.equal(editor.getText(), "Hola, la AI esú", `vim=${vim} ${JSON.stringify(optionE)}`);
+			} finally { editor.dispose(); }
+		}
+	}
 });
 
 test("GentlePromptEditor keeps alt+a select-all when no extension claims it", () => {

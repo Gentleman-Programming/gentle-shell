@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord, type ThreadLimits } from "../lib/agents-protocol.ts";
 import { renderThreadItem } from "../lib/agents-thread-view.ts";
@@ -347,9 +351,10 @@ test("renderThreadItem renders labeled text, thinking, tool-output, and note blo
 	assert.doesNotMatch(tool.join("\n"), /line 0/, "earlier output rows stay folded behind the preview");
 	// The ctrl+o toggle landed with branch 07: the folded rows stay one key away.
 	const expanded = renderThreadItem(call, plainTheme, 40, { showToolOutput: true }).map(stripAnsi);
-	assert.equal(expanded.length, 12, "head, all ten output rows, and the closing rule once expanded");
-	assert.match(expanded[1], /line 0/);
-	assert.match(expanded[10], /line 9/);
+	assert.equal(expanded.length, 13, "head, the wrapped remainder of its command, all ten output rows, and the closing rule once expanded");
+	assert.match(expanded[1], /^│ -la +│$/, "the command past the heading room continues inside the frame instead of being dropped");
+	assert.match(expanded[2], /line 0/);
+	assert.match(expanded[11], /line 9/);
 	assert.match(expanded[0], /ctrl\+o to collapse/, "an expanded card offers the collapse hint on its head rule");
 	assert.equal(tool.at(-1)?.startsWith("╰"), true, "the tool closes with a bottom rule");
 	// A long output line wraps instead of being clipped, so nothing is hidden.
@@ -1732,4 +1737,177 @@ test("a clicked thinking block keeps its override when front retention drops ear
 	clickThreadRow(view, "Thinking...");
 	assert.match(text(), /kept reasoning/, "a further click reveals the same block again");
 	view.dispose();
+});
+
+// Writes a presence pair directly (the shape projectActivity publishes) so a
+// test controls the content of a peer thread and the timing of every poll,
+// without the publisher debounce.
+function publishPeerThread(profile: string, session: { sessionId: string; incarnation: string }, thread: { version: number; dropped: number; items: Array<Record<string, unknown>> }): void {
+	const root = join(profile, "gentle-agents", "presence");
+	mkdirSync(root, { recursive: true, mode: 0o700 });
+	const sessionHash = createHash("sha256").update(session.sessionId).digest("hex");
+	const summary = { id: "peer-task", agent: "worker", label: "peer task", status: TASK_STATUS.RUNNING, model: "test-model", createdAt: 1000, startedAt: 1000, endedAt: null, lastActivityAt: 1000 };
+	const bytes = Buffer.from(JSON.stringify({ schema: 1, sessionHash, incarnation: session.incarnation, generation: 1, activity: { tasks: [{ summary, thread }] } }), "utf8");
+	const header = { schema: 1, sessionHash, incarnation: session.incarnation, label: "peer", heartbeat: Date.now(), generation: 1, counts: { running: 1, queued: 0, waiting: 0, finished: 0 }, digest: createHash("sha256").update(bytes).digest("hex"), unavailable: null };
+	// Header last: readers validate the activity bytes against the header digest.
+	const stem = sessionHash + "." + session.incarnation;
+	writeFileSync(join(root, stem + ".activity.json"), bytes);
+	writeFileSync(join(root, stem + ".header.json"), JSON.stringify(header));
+}
+
+// The transcript text of a frame row at a width that draws the scrollbar: the
+// columns after the list separator, before the track and the closing frame.
+function threadPaneText(row: string): string {
+	return stripAnsi(row).slice(row.indexOf("│", 1) + 2, -3).trim();
+}
+
+// Resolves once `probe` returns a value, polling on real timers: a presence
+// poll lands through the timer of the view itself.
+function until<T>(probe: () => T | undefined, description: string, timeoutMs = 5_000): Promise<T> {
+	const deadline = Date.now() + timeoutMs;
+	return new Promise<T>((resolve, reject) => {
+		const step = (): void => {
+			const found = probe();
+			if (found !== undefined) return resolve(found);
+			if (Date.now() > deadline) return reject(new Error(`timed out waiting for ${description}`));
+			setTimeout(step, 5);
+		};
+		step();
+	});
+}
+
+test("clicking a generic card whose collapsed arguments fold expands it to one row per argument, and clicking again folds it", () => {
+	// CodeRabbit U26: only output or a folded bash command made a card
+	// expandable, so a generic call whose argument pairs clip in its head had
+	// no click target: the click did nothing while ctrl+o revealed the tail.
+	const query = "x".repeat(140);
+	// The card rows run to the blank padding row that closes the block.
+	const cardText = (rows: string[], from: number): string => {
+		let end = from;
+		while (end < rows.length && threadPaneText(rows[end]) !== "") end += 1;
+		return rows.slice(from, end).map(threadPaneText).join("");
+	};
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "search", name: "tools_search", args: { query }, output: "", running: false, isError: false },
+	] });
+	const frame = (): string[] => view.render(160).map(stripAnsi);
+	const initial = frame();
+	const head = initial.findIndex((line) => line.includes("tools_search"));
+	assert.ok(head >= 1, "the generic card is on screen");
+	assert.equal(initial[head].includes("..."), true, "the premise: the collapsed head clips its argument pairs");
+	assert.equal(initial.join(NL).includes("query: "), false, "the premise: the whole argument is hidden while collapsed");
+	assert.equal(view.handleMouse(mouse(49, head, 160, initial.length, "click"))?.handled, true, "a left click on a row of the generic card toggles it");
+	const expanded = frame();
+	const title = expanded.findIndex((line) => threadPaneText(line) === "tools_search");
+	assert.ok(title >= 1, "the expanded head is the bare tool name");
+	const argument = expanded.findIndex((line) => threadPaneText(line) === "query:");
+	assert.ok(argument > title, "the argument follows the head at full length, one row per argument");
+	assert.ok(cardText(initial, head).split("x").length - 1 < query.length, "the premise: the collapsed head clips the value");
+	assert.equal(cardText(expanded, argument).split("x").length - 1, query.length, "the whole value is reachable once expanded, one row per argument");
+	assert.equal(expanded.join(NL).includes("query="), false, "the collapsed pairs are gone while expanded");
+	assert.equal(view.handleMouse(mouse(49, argument, 160, expanded.length, "click"))?.handled, true, "a left click on an expanded argument row toggles the card back");
+	assert.deepEqual(frame(), initial, "the card folds back to its clipped head");
+	view.dispose();
+});
+
+test("a generic card whose arguments fit its collapsed head and that has no output stays inert", () => {
+	// CodeRabbit U26: nothing is hidden behind such a head, so the overlay
+	// records no click target for it.
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "search", name: "tools_search", args: { query: "review", limit: 5 }, output: "", running: false, isError: false },
+	] });
+	const frame = (): string[] => view.render(160).map(stripAnsi);
+	const initial = frame();
+	const head = initial.findIndex((line) => line.includes("tools_search"));
+	assert.ok(head >= 1, "the generic card is on screen");
+	assert.equal(initial[head].includes("query=") && initial[head].includes("review"), true, "the premise: the whole argument fits the head");
+	assert.equal(view.handleMouse(mouse(49, head, 160, initial.length, "click")), undefined, "a left click toggles nothing");
+	assert.deepEqual(frame(), initial, "the frame is unchanged");
+	view.dispose();
+});
+
+test("a quiet card without output or a folded command stays inert however long its argument is", () => {
+	// The quiet cards keep their own rule, which never counted an argument.
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "read", name: "read", args: { path: "p".repeat(160) }, output: "", running: false, isError: false },
+		{ kind: "tool" as const, callId: "bash", name: "bash", args: { command: "echo one line" }, output: "", running: false, isError: false },
+	] });
+	const frame = (): string[] => view.render(160).map(stripAnsi);
+	const initial = frame();
+	for (const label of ["read", "echo one line"]) {
+		const row = initial.findIndex((line) => line.includes(label));
+		assert.ok(row >= 1, label + " is on screen");
+		assert.equal(view.handleMouse(mouse(49, row, 160, initial.length, "click")), undefined, label + ": a left click toggles nothing");
+	}
+	assert.deepEqual(frame(), initial, "the frame is unchanged");
+	view.dispose();
+});
+
+test("ctrl+o renders an expanded generic argument of two hundred thousand rows without overflowing the call-argument limit", () => {
+	// CodeRabbit U27: the RPC reader bounds tool output, not an argument
+	// string. Expanded, one row renders per argument line, and appending those
+	// rows through a spread threw RangeError before the frame could return (the
+	// call-argument limit of this Node sits between 120,000 and 125,000).
+	const rows = 200_000;
+	const value = Array.from({ length: rows }, (_, index) => `arg line ${index}`).join(NL);
+	const { store, view } = harness(8);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "search", name: "tools_search", args: { query: value }, output: "", running: false, isError: false },
+	] });
+	const text = (): string => view.render(80).map(stripAnsi).join(NL);
+	assert.match(text(), /tools_search/, "the collapsed card shows its clipped head");
+	view.handleInput(String.fromCharCode(15));
+	let expanded: string[] = [];
+	assert.doesNotThrow(() => { expanded = view.render(80); }, "an expanded block beyond the call-argument limit still renders");
+	assert.equal(expanded.some((row) => threadPaneText(row) === `arg line ${rows - 1}`), true, "Follow keeps the last expanded row in view");
+	view.handleInput(`${ESC}[1;5H`);
+	assert.match(text(), /query: arg line 0/, "ctrl+home reaches the first expanded row");
+	view.handleInput(String.fromCharCode(15));
+	assert.doesNotMatch(text(), /query: arg line 0/, "ctrl+o folds the card back behind its clipped head");
+	view.dispose();
+});
+
+test("a peer thinking block that front retention moved into the slot of a revealed block renders under its own state, not the cached revealed rows", async (t) => {
+	// CodeRabbit U28: every presence poll re-reads a peer thread, and an item
+	// equal to the prior object at the same index reused that object, and with
+	// it the render cache. Front retention moves every surviving item to another
+	// index, so an identically worded block that slid into the slot of a
+	// revealed block inherited the revealed rows while carrying its own click
+	// key: the rows showed, and the first click re-revealed instead of
+	// collapsing. A changed dropped count now keeps every item a fresh identity.
+	// Presence rejects symlinked profile ancestors, and macOS tmpdir() lives
+	// under the /var -> /private/var symlink, so the fixture uses the canonical path.
+	const profile = mkdtempSync(join(realpathSync(tmpdir()), "agents-view-retention-"));
+	const view = new AgentsView({ theme: plainTheme, rows: 16, store: new TaskStore(), sessionId: "local", now: () => 61_000, onCancel: () => {}, onOpen: () => {}, onClose: () => {}, requestRender: () => {}, presence: { profile } });
+	t.after(() => view.dispose());
+	t.after(() => rmSync(profile, { recursive: true, force: true }));
+	const session = { sessionId: "peer session", incarnation: randomUUID() };
+	const block = { kind: "thinking", text: "same reasoning" };
+	const answer = { kind: "text", text: "peer answer" + NL };
+	publishPeerThread(profile, session, { version: 1, dropped: 0, items: [block, block, answer] });
+	const text = (): string => view.render(80).map(stripAnsi).join(NL);
+	const labels = (): number => text().split("Thinking...").length - 1;
+	// The all-sessions scope lists the peer; the selection keeps its row, the
+	// local heading, so the peer task is selected through the list.
+	view.handleInput("a");
+	await until(() => (text().includes("Subagent worker") ? true : undefined), "the peer task in the list");
+	clickLabel(view, "Subagent worker", 80);
+	await until(() => (labels() === 2 ? true : undefined), "the two hidden blocks of the peer");
+	assert.doesNotMatch(text(), /same reasoning/, "the premise: both blocks start hidden");
+	clickThreadRow(view, "Thinking...");
+	assert.match(text(), /same reasoning/, "the premise: a click reveals the first block");
+	assert.equal(labels(), 1, "the premise: the second block keeps its label row");
+	publishPeerThread(profile, session, { version: 2, dropped: 1, items: [block, answer] });
+	await until(() => (text().includes("1 earlier items not kept") ? true : undefined), "the trimmed poll");
+	assert.doesNotMatch(text(), /same reasoning/, "the surviving block keeps the hidden default: the revealed rows of the dropped block are not reused");
+	assert.equal(labels(), 1, "the surviving block shows its own label row");
+	clickThreadRow(view, "Thinking...");
+	assert.match(text(), /same reasoning/, "a click reveals the surviving block on its own");
+	assert.equal(labels(), 0, "its label row is gone while it shows");
+	clickThreadRow(view, "same reasoning");
+	assert.doesNotMatch(text(), /same reasoning/, "a click on its shown rows collapses it again");
+	assert.equal(labels(), 1, "its label row returns");
 });

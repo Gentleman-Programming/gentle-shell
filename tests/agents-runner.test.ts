@@ -977,6 +977,26 @@ test("globalAgentInstructions keeps a home literal when it carries a replacement
 	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" }), "Literal rules.");
 });
 
+test("childArguments forwards the installed web package for a tilde pin whose home carries a replacement pattern", async (t) => {
+	// The web-package lookup expands a `~/` pin against the env home the way
+	// globalAgentInstructions does, with a replacement function: a home that
+	// contains `$&` is a path, so the pin resolves under that home and the
+	// installed package rides --extension.
+	const root = fs.mkdtempSync(join(tmpdir(), "web-package-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home $& dir");
+	const installed = join(home, "agent-home", "npm", "node_modules", "pi-web-access");
+	fs.mkdirSync(installed, { recursive: true });
+	fs.writeFileSync(join(installed, "package.json"), JSON.stringify({ name: "pi-web-access", version: "0.0.0" }));
+	// A string replacement would reinsert the matched tilde in place of `$&`: that
+	// directory does not exist, so only the literal home finds the package.
+	assert.equal(existsSync(join(root, "home ~ dir", "agent-home")), false, "the premise: the tilde-reinserted home is no directory");
+	const web = { ...explorer, tools: ["web_enable", "web_search", "source_check", "fetch_content", "get_search_content"] };
+	const args = childArguments(request({ agent: web, extensionPaths: ["/pkg"], env: { HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" } }));
+	const extensions = args.filter((arg, index) => args[index - 1] === "--extension");
+	assert.deepEqual(extensions, ["/pkg", fs.realpathSync(installed)], "the installed web package is included in --extension under its real path, after the injected paths");
+});
+
 test("globalAgentInstructions resolves a relative pin against the task cwd, not this process", async (t) => {
 	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -198,6 +198,7 @@ test("S8: the helper prepares every Git workspace with linked dependencies; tar 
 		"Optional `include` names only required untracked source.",
 		"are linked, not copied, and listed in the receipt's `linkedDependencies`",
 		"Linked dependencies are shared with the workspace: no probe may install into, generate code into, or delete from them (package installs, `prisma generate`); report such a probe unverified with its exact command, and point tool caches (`XDG_CACHE_HOME` and the like) inside the scratch.",
+		"The clones have no remote; never push or fetch toward the workspace.",
 		"A Python virtual environment (`pyvenv.cfg`) is mirrored down to its interpreter directory and `site-packages`, where each editable install naming the workspace is rewritten to name the same path in the scratch tree (listed in the receipt's `retargetedEditables`; one that cannot be rewritten is a setup blocker): run Python as the scratch tree's `.venv/bin/python` (`.venv\\Scripts\\python.exe` on Windows), with `-m` for tools, never through activation scripts or console-script launchers, which name the workspace interpreter.",
 		"When the receipt's `dependencyManifestChanges` is non-empty, baseline and candidate share dependencies installed for the candidate: report every baseline-vs-candidate difference that depends on them unverified.",
 		"Each initialized submodule is a `git clone --shared` at the commit the index records (an uninitialized one stays an empty directory), listed in the receipt's `submodules`; its uncommitted changes are not copied, so for a submodule with `drift` true report every check that depends on it unverified.",
@@ -220,6 +221,7 @@ test("S8: the helper prepares every Git workspace with linked dependencies; tar 
 		"With `baseline`, `$s/baseline` holds that commit and the verifier runs baseline commands there.",
 		"are linked, not copied",
 		"Linked dependencies are shared with the workspace, so no probe may install into, generate code into, or delete from them (package installs, `prisma generate`)",
+		"has no remote, so no probe can push or fetch toward the workspace",
 		"each editable install whose `.pth` path line or `__editable__` finder string literal names the workspace is rewritten to name the same path in the scratch tree, listed in the receipt's `retargetedEditables`; an editable install that names the workspace any other way is a setup blocker naming the file.",
 		"Probes run Python through that interpreter path (`-m` for tools), never through activation scripts or console-script launchers, which name the workspace interpreter.",
 		"when it is non-empty, baseline-vs-candidate differences that depend on those dependencies are unverified",
@@ -252,7 +254,7 @@ test("S10 / #3304: on Windows the probe env -i also passes the parent's system r
 // with no verdict; a stuck command is now restarted once and then reported unverified.
 test("S18: every probe runs through the packaged probe runner and a budget stop returns a verdict", () => {
 	containsAll(verify, [
-		"Run every probe through the packaged probe runner inside your clean environment: `node \"$GENTLE_PI_VERIFIER_PROBE_RUNNER\" --window 300 -- '<exact command>'`",
+		"Run every probe command (tests, builds, CLI runs and spec examples) through the packaged probe runner inside your clean environment: `node \"$GENTLE_PI_VERIFIER_PROBE_RUNNER\" --window 300 -- '<exact command>'`",
 		"kills and restarts a stuck one once",
 		"exit 124 with `stoppedBy` `stuck` or `budget` leaves that check unverified with its exact command, never passed",
 		"Never add your own timeout loop or further retries.",

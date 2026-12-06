@@ -52,7 +52,9 @@ try {
 	scratch = realpathSync(scratchArg);
 	const scratchPath = scratchArg.replace(win32 ? /[\\/]+$/ : /\/+$/, "");
 	const scratchStat = lstatSync(scratchPath);
-	if (scratchStat.isSymbolicLink() || !scratchStat.isDirectory() || !inside(realpathSync(tmpdir()), scratch) || inside(source, scratch) || inside(scratch, source) || source === scratch || readdirSync(scratch).length) fail("scratch must be an empty real directory under system temp, outside source");
+	// BSD mktemp -d ignores TMPDIR (#3385): any system temp root is accepted, not only os.tmpdir().
+	const tempRoots = [tmpdir(), ...(win32 ? [] : ["/tmp", "/var/tmp"])].flatMap(root => { try { return [realpathSync(root)]; } catch { return []; } });
+	if (scratchStat.isSymbolicLink() || !scratchStat.isDirectory() || !tempRoots.some(root => inside(root, scratch)) || inside(source, scratch) || inside(scratch, source) || source === scratch || readdirSync(scratch).length) fail("scratch must be an empty real directory under system temp, outside source");
 	const dotGit = lstatSync(join(source, ".git"));
 	if (dotGit.isSymbolicLink() || !(dotGit.isDirectory() || dotGit.isFile()) ||
 		realpathSync(git(source, ["rev-parse", "--show-toplevel"]).trim()) !== source) fail("unsupported repository: ordinary Git directory or registered linked worktree required");
@@ -126,7 +128,8 @@ try {
 
 	// Unstaged tracked changes: Git materializes the index; only the differing working bytes are copied.
 	// A gitlink path is a submodule directory: its own changes are never copied, only reported as drift.
-	for (const path of names(git(source, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"]))) {
+	// diff-files never refreshes the index (`git diff` rewrites it for a touched file); a stat-only change is copied.
+	for (const path of names(git(source, ["diff-files", "--name-only", "-z", "--no-renames"]))) {
 		if (skippedSensitive.has(path) || gitlinks.has(path)) continue;
 		const absolute = resolveInput(path), stat = statAt(absolute);
 		if (!stat) removed.push(path);
@@ -165,7 +168,8 @@ try {
 	if (Number(capacity.bavail) * Number(capacity.bsize) < payloadBytes || (Number(capacity.ffree) > 0 && Number(capacity.ffree) < files.size)) fail("insufficient scratch capacity for required regular-file payload");
 
 	// --shared reads the source objects through alternates; refs, config, index and stash stay independent.
-	const clone = (from, dir) => git(scratch, ["clone", "--shared", "--no-checkout", "--template=", "--", from, dir]);
+	// Without a remote, no probe can push or fetch toward the source.
+	const clone = (from, dir) => { git(scratch, ["clone", "--shared", "--no-checkout", "--template=", "--", from, dir]); git(dir, ["remote", "remove", "origin"]); };
 	// Writes never pass through a link the preparer created (a dependency link leads into the source).
 	const target = (root, path) => {
 		for (let current = dirname(join(root, path)); current !== root; current = dirname(current)) {

@@ -300,6 +300,21 @@ test("S21: a handoff the preflight cannot parse is never blocked", (t) => {
 	assert.deepEqual(preflightVerifierLaunch(verify("Baseline: 1234567abc"), { cwd: outside, env: process.env }), [], "outside a repository a commit cannot be judged");
 });
 
+// T3 (L18): spec ids, single-word script names, plain numbers and another repository's commit were blocked.
+for (const task of ["Risk: item 2. Checks: `S1`, `S3` and `S7`.", "Risk: item 2. Commands: run `test:unit` then `lint` via pnpm.", "Risk: item 4. The baseline 1500000 ops/s must hold; candidate is 2000000 ops/s."]) { test(`S21: a valid handoff is admitted: ${task}`, () => { assert.deepEqual(preflightVerifierLaunch({ agent: "gentle-ai-verify", task }, { cwd: process.cwd(), env: process.env }), []); }); }
+
+test("S21: a commit of another repository named by absolute path is not checked in the launch cwd", (t) => {
+	const repo = repository(), foreign = repository();
+	t.after(() => { for (const dir of [repo.root, foreign.root]) rmSync(dir, { recursive: true, force: true }); });
+	// Both fixtures may share identical commits; this one exists only in the foreign repository.
+	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "foreign only"], { cwd: foreign.root, env: gitEnv });
+	const foreignOnly = execFileSync("git", ["rev-parse", "HEAD"], { cwd: foreign.root, env: gitEnv, encoding: "utf8" }).trim();
+	assert.deepEqual(preflightVerifierLaunch(verify(`Risk: item 2\nRepository: ${foreign.root}\nBaseline: ${foreignOnly}`), { cwd: repo.root, env: process.env }), []);
+	const own = preflightVerifierLaunch(verify(`Risk: item 2\nRepository: ${repo.root}\nCandidate: ${foreignOnly}`), { cwd: repo.root, env: process.env });
+	assert.equal(own.length, 1, "the launch cwd itself is still checked");
+	assert.ok(own[0].startsWith(`candidate commit ${foreignOnly} does not resolve in ${repo.root}`), own[0]);
+});
+
 test("S21: other agents are never preflighted", () => {
 	for (const agent of ["gentle-ai-worker", "gentle-ai-explore", "jd-judge-a", "verify"]) {
 		assert.deepEqual(preflightVerifierLaunch({ agent, task: "Baseline: 0badc0de1234567\nProbe: `pnpm test`" }, { cwd: tmpdir(), env: { PATH: "" } }), [], agent);

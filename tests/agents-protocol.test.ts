@@ -13,6 +13,8 @@ import {
 	TERMINAL_RETENTION,
 	THREAD_ITEM,
 	isFinished,
+	redactedLine,
+	redactedTail,
 	type TaskRecord,
 } from "../lib/agents-protocol.ts";
 
@@ -78,6 +80,25 @@ test("terminal error detail is one bounded line with secrets, URLs and home path
 	assert.ok(long.detail?.startsWith("request too large word"));
 	assert.ok(long.detail?.endsWith("…"));
 	assert.equal(/[\r\n]/.test(long.diagnostic ?? ""), false);
+});
+
+// T3 (L18): provider token shapes and secret labels followed by a space reached the detail and the running-command tail.
+for (const token of /* fixtures assembled at runtime so secret scanners never see a token-shaped literal */ ["github" + "_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz", "npm" + "_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "glpat" + "-ABCDEFGHIJ1234567890", "xo" + "xb-1234567890-0987654321-ABCDEFGHIJKLmnopqrstuv"]) { test(`S15/S19: ${token.slice(0, 6)} tokens are redacted`, () => { assert.ok(!redactedLine(`429 from provider: ${token} retry`, 300).includes(token.slice(-12))); assert.ok(!redactedTail(`a\n${token}\nb`, 5, 600).includes(token.slice(-12))); }); }
+
+test("S15/S19: a secret label followed by a space redacts its value and leaves ordinary prose intact", () => {
+	const cases: Array<[string, string]> = [
+		["auth failed: aws_secret_access_key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY rejected", "auth failed: aws_secret_access_key [redacted] rejected"],
+		["401 API key abcd1234efgh5678 is invalid", "401 API key [redacted] is invalid"],
+		["401 api key: never-copy-1 is invalid", "401 api key: [redacted] is invalid"],
+		["login with password hunter22 failed", "login with password [redacted] failed"],
+		["token ghx-never-copy-9 expired", "token [redacted] expired"],
+		["401 Invalid API key provided; the token expired, rotate the secret manager password soon", "401 Invalid API key provided; the token expired, rotate the secret manager password soon"],
+		["400 prompt is too long: 210000 tokens > 200000 maximum", "400 prompt is too long: 210000 tokens > 200000 maximum"],
+	];
+	for (const [input, expected] of cases) {
+		assert.equal(redactedLine(input, 300), expected, input);
+		assert.equal(redactedTail(`a\n${input}`, 5, 600), `a\n${expected}`, input);
+	}
 });
 
 test("terminal error categories never carry provider secrets into the event or the task (#2322)", () => {

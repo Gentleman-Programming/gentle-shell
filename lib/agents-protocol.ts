@@ -283,15 +283,19 @@ function terminalErrorCategory(message: { errorMessage?: unknown; rawStopReason?
 
 const ERROR_DETAIL_MAX = 300;
 const REDACTED = "[redacted]";
-const SECRET_KEY = "(?:token|secret|password|passwd|authorization|cookie|private[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|[a-z0-9]+[_-](?:token|secret|key))";
+const SECRET_KEY = "(?:token|secret|password|passwd|authorization|cookie|private[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|api[ _-]?key|[a-z0-9]+[_-](?:token|secret|key))";
+// A secret label followed only by whitespace (`API key <value>`); its value is redacted only when it carries a digit or
+// symbol, so prose such as `the token expired` or `Invalid API key provided` stays intact.
+const SPACED_SECRET = "(?:[a-z0-9]+[_-])*(?:api[ _-]?key|apikey|secret[_-]access[_-]key|secret|access[_-]?token|password|passwd|token|private[_-]?key)";
 // Order matters: whole URLs and labeled credentials go before the shapes they contain.
 const DETAIL_REDACTIONS: ReadonlyArray<readonly [RegExp, string]> = [
 	[/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[url]"],
 	[new RegExp(`("${SECRET_KEY}"\\s*:\\s*)"(?:\\\\.|[^"\\\\])*"`, "gi"), `$1"${REDACTED}"`],
 	[new RegExp(`\\b(${SECRET_KEY})(\\s*:\\s*)(?:(?:Bearer|Basic|Token)\\s+)?[^\\s,;]+`, "gi"), `$1$2${REDACTED}`],
+	[new RegExp(`\\b(${SPACED_SECRET})[ \\t]+(?=[^\\s,;]*[\\d_/+=-])[^\\s,;]{6,}`, "gi"), `$1 ${REDACTED}`],
 	[/\b(Bearer|Basic)\s+[^\s,;]+/gi, `$1 ${REDACTED}`],
 	[/\b([A-Za-z_][\w.-]*)=[^\s&,;]+/g, `$1=${REDACTED}`],
-	[/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|\bgh[pousr]_[A-Za-z0-9_]{8,}|\bAKIA[A-Z0-9]{16}\b|\bAIza[A-Za-z0-9_-]{20,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED],
+	[/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|\bgh[pousr]_[A-Za-z0-9_]{8,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bnpm_[A-Za-z0-9]{36}\b|\bglpat-[A-Za-z0-9_-]{20,}|\bxox[abposr]-[A-Za-z0-9-]{10,}|\bAKIA[A-Z0-9]{16}\b|\bAIza[A-Za-z0-9_-]{20,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED],
 	[/(?:\/Users|\/home|\b[A-Za-z]:\\Users)[\\/][^\\/\s]+/g, "~"],
 ];
 

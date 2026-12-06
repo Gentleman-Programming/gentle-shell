@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { namesExistingFeatureDocumentTask } from "./bounded-writer-admission.ts";
 import { contextBackstopReached, type MeasuredContext } from "./context-backstop.ts";
@@ -53,8 +53,11 @@ export const VERIFIER_PREPARER_PATH = fileURLToPath(new URL("../scripts/prepare-
 
 // `Baseline: <id>`, `baseline commit <id>`, `candidate worktree <path>`, `base is <id>`: the first token after the label.
 const COMMIT_LABEL = /\b(baseline|base|candidate)\b(?:[ \t]+(?:commit|ref|sha|revision|worktree|checkout|tree))?[ \t]*(?:[:=]|\bis\b|\bat\b)?[ \t]*`?([^\s`,;()]+)/gi;
-// A hex id of 7-64 characters with a digit, so an all-letter word such as `defaced` is never taken for a commit.
-const COMMIT_ID = /^(?=[0-9a-f]*\d)[0-9a-f]{7,64}$/i;
+// A hex id of 7-64 characters with a digit and a letter, so neither an all-letter word such as `defaced` nor a number
+// such as `1500000` is taken for a commit.
+const COMMIT_ID = /^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}$/i;
+// An absolute POSIX or Windows path in the handoff; a commit named next to one may belong to that other repository.
+const ABSOLUTE_PATH = /(?:^|[\s`'"(=])((?:\/|[A-Za-z]:[\\/])[^\s`'"(),;]+)/g;
 // `Probe commands:`, `Command:`, `Checks (tests, CLI):` — a colon label naming the probe command forms.
 const PROBE_LABEL = /\b(?:probes?|commands?|checks?)(?:[ \t]+(?:probes?|commands?|checks?|forms?))*(?:[ \t]*\([^)\n]*\))?[ \t]*:/i;
 const LIST_ITEM = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
@@ -101,7 +104,21 @@ function probeCommands(text: string): string[] {
 			if (span) commands.push(span[1]);
 		}
 	});
-	return commands;
+	// A single word (`S1`, `lint`, `test:unit`) names a check or script, not a command, unless it is a path.
+	return commands.filter(command => /^(?:\.{1,2})?\//.test(command.trim()) || command.trim().split(/\s+/).length >= 2);
+}
+
+// Whether the handoff names an existing directory outside the launch cwd, so its commits may belong to another repository.
+function namesOutsideDirectory(text: string, cwd: string): boolean {
+	const real = (path: string) => { try { return realpathSync.native(path); } catch { return resolve(path); } };
+	const root = real(cwd);
+	for (const [, raw] of text.matchAll(ABSOLUTE_PATH)) {
+		const path = raw.replace(/[.:!?]+$/, "");
+		try { if (!statSync(path).isDirectory()) continue; } catch { continue; }
+		const rel = relative(root, real(path));
+		if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return true;
+	}
+	return false;
 }
 
 // The first executable a command runs, skipping `VAR=val`, `env` and similar prefixes, and builtin segments such as
@@ -155,7 +172,7 @@ export function preflightVerifierLaunch(
 	// An environment without PATH at all cannot be judged (no real launch has one); an empty PATH finds nothing.
 	const pathKnown = envValue(options.env, "PATH") !== undefined;
 	const gitOnPath = !pathKnown || onPath("git", options.env, exists);
-	if (pathKnown && gitOnPath) {
+	if (pathKnown && gitOnPath && !namesOutsideDirectory(text, options.cwd)) {
 		const checked = new Set<string>();
 		for (const [, label, raw] of text.matchAll(COMMIT_LABEL)) {
 			const id = raw.replace(/[.:!?]+$/, "");

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { createServer } from "node:net";
@@ -11,9 +11,13 @@ const helper = new URL("../scripts/prepare-verifier.mjs", import.meta.url);
 // S9 / #3435: Git for Windows rejects NUL; /dev/null works on every platform.
 const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 const win32 = process.platform === "win32";
-// S2/S7: what preparation must never change in the source repository (fsmonitor disabled so reading cannot run it).
+// Native realpath expands Windows 8.3 short names (C:\Users\RUNNER~1) and Git's forward slashes into the long form
+// the preparer and Git report; the JS realpathSync keeps the short form.
+const nativePath = (path: string) => realpathSync.native(path);
+// S2/S7: what preparation must never change in the source repository (fsmonitor disabled so reading cannot run it,
+// optional locks off so this status read never refreshes the index it compares).
 const sourceState = (dir: string) => {
-	const g = (...args: string[]) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args], { cwd: dir, env, encoding: "utf8" });
+	const g = (...args: string[]) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args], { cwd: dir, env: { ...env, GIT_OPTIONAL_LOCKS: "0" }, encoding: "utf8" });
 	return [g("status", "--porcelain=v1"), readFileSync(join(g("rev-parse", "--absolute-git-dir").trim(), "index")).toString("hex"),
 		g("for-each-ref"), g("config", "--list"), g("worktree", "list", "--porcelain")];
 };
@@ -275,6 +279,21 @@ test("#3009: scratch permits linked ancestors but rejects the final directory li
 	assert.deepEqual(f.snapshot(), before);
 });
 
+// gentle-shell#3385: BSD mktemp -d ignores TMPDIR and lands under /tmp (or os.tmpdir()), so any system temp root is accepted.
+test("#3385: a scratch under /tmp is accepted while TMPDIR points elsewhere", { skip: win32 }, t => {
+	const f = fixture(t), elsewhere = join(f.root, "tmpdir"), scratch = mkdtempSync(join(realpathSync("/tmp"), "gentle-verifier-3385-"));
+	t.after(() => rmSync(scratch, { recursive: true, force: true }));
+	mkdirSync(elsewhere);
+	const result = spawnSync(process.execPath, [fileURLToPath(helper), f.source, scratch, JSON.stringify({ include: ["selected [x].cjs"], checks: ["node probe.cjs"] })],
+		{ env: { ...env, TMPDIR: elsewhere }, encoding: "utf8" });
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(JSON.parse(result.stdout).status, "ready");
+	assert.equal(spawnSync(process.execPath, ["probe.cjs"], { cwd: join(scratch, "work") }).status, 0);
+});
+
+// S2 (T3, L18): `git diff` refreshed and rewrote the source index for a touched but unchanged tracked file.
+test("S2: a touched but unchanged tracked file never rewrites the source index and prepares ready", t => { const f = fixture(t), path = join(f.source, "probe.cjs"), later = new Date(Date.now() + 5000); utimesSync(path, later, later); const index = readFileSync(join(f.source, ".git", "index")); const result = f.prepare([]); assert.equal(result.receipt.status, "ready", result.receipt.reason); assert.deepEqual(readFileSync(join(f.source, ".git", "index")), index); });
+
 // gentle-shell#3401: the sensitive-path policy governs what the preparer stages.
 const addTracked = (f: ReturnType<typeof fixture>, files: Record<string, string>) => {
 	for (const [path, text] of Object.entries(files)) {
@@ -397,7 +416,7 @@ test("#3231: a linked worktree prepares its own HEAD, index and inputs without s
 	assert.equal(work("ls-files", "--stage"), l.wt("ls-files", "--stage"));
 	assert.equal(work("cat-file", "-t", l.f.baseline), "commit");
 	assert.equal(readFileSync(join(result.work, "app.cjs"), "utf8"), "module.exports = 3;\n");
-	assert.equal(work("rev-parse", "--absolute-git-dir"), join(realpathSync(result.work), ".git"));
+	assert.equal(nativePath(work("rev-parse", "--absolute-git-dir")), join(nativePath(result.work), ".git"));
 	assert.equal(work("rev-parse", "--git-common-dir"), ".git");
 	assert.deepEqual(l.snapshot(), before);
 	assertIsolated(result.work, l.worktree);
@@ -500,7 +519,7 @@ test("S4: pnpm-style links resolve, workspace packages retarget into the scratch
 	const result = f.prepare([]);
 	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
 	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules", "packages/pkg/node_modules"]);
-	const work = realpathSync(result.work);
+	const work = nativePath(result.work);
 	const probe = spawnSync(process.execPath, ["-e", "console.log(JSON.stringify([require('foo'), require('@ws/pkg'), require.resolve('@ws/pkg'), require('local-dep')]))"], { cwd: work, encoding: "utf8" });
 	assert.equal(probe.status, 0, probe.stderr);
 	assert.deepEqual(JSON.parse(probe.stdout), ["foo", "live:inner", join(work, "packages/pkg/index.js"), 42]);
@@ -617,7 +636,7 @@ test("S11 / #3583: an initialized submodule is a shared clone at the recorded co
 	assert.equal(readFileSync(join(result.work, "a.txt"), "utf8"), "a\n");
 	const sub = join(result.work, "external", "sub"), deep = join(sub, "deep");
 	assert.equal(head(sub), s.subHead);
-	assert.equal(realpathSync(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: sub, env, encoding: "utf8" }).trim()), realpathSync(sub));
+	assert.equal(nativePath(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: sub, env, encoding: "utf8" }).trim()), nativePath(sub));
 	assert.ok(existsSync(join(sub, ".git", "objects", "info", "alternates")));
 	assert.equal(readFileSync(join(sub, "lib.txt"), "utf8"), "lib v1\n");
 	assert.equal(head(deep), s.nestedHead);
@@ -648,6 +667,32 @@ test("S11 / #3583: a source submodule HEAD away from the recorded commit is drif
 	assert.equal(result.status, 0, result.stdout + result.stderr);
 	assert.deepEqual(result.receipt.submodules[0], { path: "external/sub", commit: s.subHead, drift: true });
 	assert.equal(head(join(result.work, "external", "sub")), s.subHead);
+});
+
+test("S2: a touched but unchanged file in a source submodule rewrites neither index and is no drift", t => {
+	const s = submoduleFixture(t), later = new Date(Date.now() + 5000);
+	for (const path of [join(s.repo, "a.txt"), join(s.source, "lib.txt")]) utimesSync(path, later, later);
+	const indexes = [s.repo, s.source].map(dir => join(s.git(dir, "rev-parse", "--absolute-git-dir"), "index"));
+	const before = indexes.map(path => readFileSync(path));
+	const result = run(s.repo, s.plan);
+	assert.equal(result.receipt.status, "ready", result.receipt.reason);
+	assert.deepEqual(result.receipt.submodules[0], { path: "external/sub", commit: s.subHead, drift: false });
+	assert.deepEqual(indexes.map(path => readFileSync(path)), before);
+});
+
+// S2 (T3, L18): a clone whose origin is the source would let `git push origin` from the scratch write source refs.
+test("S2: every clone has no remote, so a probe cannot push or fetch toward the source", t => {
+	const s = submoduleFixture(t), baseline = s.git(s.repo, "rev-parse", "HEAD"), refs = [s.repo, s.source].map(dir => s.git(dir, "for-each-ref"));
+	const result = run(s.repo, { ...s.plan, baseline });
+	assert.equal(result.receipt.status, "ready", result.receipt.reason);
+	const clones = [result.work, join(result.work, "external", "sub"), join(result.work, "external", "sub", "deep"), result.receipt.baselineWork, join(result.receipt.baselineWork, "external", "sub")];
+	for (const clone of clones) {
+		assert.equal(execFileSync("git", ["remote"], { cwd: clone, env, encoding: "utf8" }), "", clone);
+		assert.notEqual(spawnSync("git", ["push", "origin", "HEAD:refs/heads/x"], { cwd: clone, env, encoding: "utf8" }).status, 0, clone);
+		assert.notEqual(spawnSync("git", ["fetch", "origin"], { cwd: clone, env, encoding: "utf8" }).status, 0, clone);
+		assert.ok(existsSync(join(clone, ".git", "objects", "info", "alternates")), clone);
+	}
+	assert.deepEqual([s.repo, s.source].map(dir => s.git(dir, "for-each-ref")), refs);
 });
 
 test("S11 / #3583: an uninitialized submodule is the empty directory Git leaves", t => {
@@ -701,7 +746,7 @@ test("S6: the baseline tree holds the baseline commit, skips sensitive files and
 	const result = f.prepare(["selected [x].cjs"], undefined, [], baseline);
 	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
 	const baselineWork = result.receipt.baselineWork;
-	assert.equal(baselineWork, join(realpathSync(result.scratch), "baseline"));
+	assert.equal(baselineWork, join(nativePath(result.scratch), "baseline"));
 	assert.equal(result.receipt.baseline, baseline);
 	assert.equal(result.receipt.head, f.git("rev-parse", "HEAD"));
 	assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: baselineWork, env, encoding: "utf8" }).trim(), baseline);
@@ -752,7 +797,7 @@ function editableFixture(t: any, style: "path" | "finder" | "unparseable") {
 	const venv = spawnSync(pythonCommand!, ["-m", "venv", "--without-pip", ".venv"], { cwd: f.source, encoding: "utf8" });
 	assert.equal(venv.status, 0, venv.stderr);
 	const purelib = execFileSync(venvPython(f.source), ["-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], { encoding: "utf8" }).trim();
-	const sitePackages = relative(realpathSync(join(f.source, ".venv")), realpathSync(purelib)).split(sep).join("/");
+	const sitePackages = relative(nativePath(join(f.source, ".venv")), nativePath(purelib)).split(sep).join("/");
 	const sourceSrc = join(f.source, "src"), files: Record<string, string> = {};
 	if (style === "path") files["_proj.pth"] = `${sourceSrc}\n`;
 	else {
@@ -765,7 +810,7 @@ function editableFixture(t: any, style: "path" | "finder" | "unparseable") {
 		const result = spawnSync(venvPython(dir), ["-I", "-c", "import proj, sys; print(proj.VALUE); print(proj.__file__); print(sys.prefix)"], { cwd: dir, encoding: "utf8" });
 		assert.equal(result.status, 0, result.stderr);
 		const [value, file, prefix] = result.stdout.trim().split(/\r?\n/);
-		return { value, file: realpathSync(file), prefix: realpathSync(prefix) };
+		return { value, file: nativePath(file), prefix: nativePath(prefix) };
 	};
 	return { f, baseline, purelib, sitePackages, files, editable, probe };
 }
@@ -781,7 +826,7 @@ for (const style of ["path", "finder"] as const) {
 		assert.deepEqual(result.receipt.retargetedEditables, p.editable);
 		assert.ok(result.receipt.linkedDependencies.includes(".venv"));
 		for (const [dir, value] of [[result.work, "candidate"], [result.receipt.baselineWork, "baseline"]]) {
-			const tree = realpathSync(dir), imported = p.probe(dir);
+			const tree = nativePath(dir), imported = p.probe(dir);
 			assert.equal(imported.value, value);
 			assert.equal(imported.file, join(tree, "src", "proj", "__init__.py"));
 			assert.equal(imported.prefix, join(tree, ".venv"));

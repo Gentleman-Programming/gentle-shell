@@ -1122,8 +1122,8 @@ test("AgentsView scrollbar press on the thumb grabs it without moving the transc
 });
 
 test("AgentsView clamps the drag baseline of a thumb grab to the range a resize left on screen", () => {
-	// 104 rows sit at the tail with Follow off (Up, then Down from the tail)
-	// when the terminal grows from 8 to 58 rows: the frame now shows 54 of
+	// 104 rows sit at the tail with Follow off (a thumb press leaves Follow
+	// there) when the terminal grows from 8 to 58 rows: the frame now shows 54 of
 	// them, so it clamps to row 50, while the saved position stays at 100 for
 	// the day the terminal shrinks again. A thumb press made there takes the
 	// displayed position as its drag baseline, so one row up moves the
@@ -1135,13 +1135,18 @@ test("AgentsView clamps the drag baseline of a thumb grab to the range a resize 
 	for (let index = 0; index < 104; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `line ${index}${NL}` }, 2000);
 	view.render(80);
 	view.handleInput("F");
-	view.handleInput(`${ESC}[A`);
-	view.handleInput(`${ESC}[B`);
+	view.render(80);
+	// Reaching the tail by scrolling re-arms Follow (the tail rule), so the saved
+	// position survives through a thumb press instead: the press leaves Follow
+	// off with the viewport still at the tail. Fullscreen draws the bar in
+	// column 77, with the thumb resting on the last track row.
+	assert.deepEqual(view.handleMouse(mouse(77, 5, 80, 8, "press")), { handled: true, capture: true, render: true }, "the thumb press grabs it and leaves Follow off");
+	assert.equal(view.handleMouse(mouse(77, 5, 80, 8, "release"))?.handled, true, "the release ends that press");
 	assert.match(stripAnsi(view.render(80)[2]), /line 100/, "the premise: the viewport is back at the tail with Follow off");
 	rows = 58;
 	const resized = view.render(80);
 	assert.match(stripAnsi(resized[2]), /line 50/, "the premise: the resized frame shows the position clamped to the range it displays");
-	const thumb = resized.findIndex((row) => stripAnsi(row)[77] === "█");
+	const thumb = resized.findIndex((row) => stripAnsi(row)[77] === "┃");
 	assert.ok(thumb >= 0, "the premise: the resized frame draws its thumb");
 	assert.deepEqual(view.handleMouse(mouse(77, thumb, 80, 58, "press")), { handled: true, capture: true, render: true }, "the thumb press grabs it");
 	rows = 8;
@@ -1165,9 +1170,8 @@ test("AgentsView thumb press leaves Follow, so output arriving before a same-row
 	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `drag ${index}${NL}` }, 2000);
 	view.render(80);
 	assert.match(stripAnsi(view.render(80)[5]), /drag 13/, "the premise: Follow shows the tail");
-	assert.equal(stripAnsi(view.render(80)[5])[78], "█", "the premise: at offset 10 the thumb rests on the last track row");
+	assert.equal(stripAnsi(view.render(80)[5])[78], "┃", "the premise: at offset 10 the thumb rests on the last track row");
 	assert.deepEqual(view.handleMouse(mouse(78, 5, 80, 8, "press")), { handled: true, capture: true, render: true }, "the thumb press grabs it");
-	assert.equal(thumbDragging(view), true, "the premise: the thumb is the grab");
 	for (let index = 14; index < 24; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `late ${index}${NL}` }, 2000);
 	const held = view.render(80).map(stripAnsi);
 	assert.match(held[2], /drag 10/, "output arriving under the grab leaves the viewport where it was grabbed: Follow is off");
@@ -1188,14 +1192,14 @@ test("AgentsView thumb drag that reaches an end of the track lands on the matchi
 	view.render(80);
 	view.handleInput("F");
 	for (let index = 0; index < 50; index += 1) view.handleInput(`${ESC}[A`);
-	assert.equal(stripAnsi(view.render(80)[4])[77], "█", "the premise: offset 50 rests the thumb on track index 2");
+	assert.equal(stripAnsi(view.render(80)[4])[77], "┃", "the premise: offset 50 rests the thumb on track index 2");
 	assert.deepEqual(view.handleMouse(mouse(77, 4, 80, 8, "press")), { handled: true, capture: true, render: true }, "the thumb press grabs it");
 	assert.deepEqual(view.handleMouse(mouse(77, 5, 80, 8, "drag")), { handled: true, render: true }, "a drag to the last track row");
 	assert.match(stripAnsi(view.render(80)[2]), /line 100/, "the last track row reaches the tail");
-	assert.equal(stripAnsi(view.render(80)[5])[77], "█", "the thumb rests under the pointer");
+	assert.equal(stripAnsi(view.render(80)[5])[77], "┃", "the thumb rests under the pointer");
 	assert.deepEqual(view.handleMouse(mouse(77, 2, 80, 8, "drag")), { handled: true, render: true }, "a drag to the first track row");
 	assert.match(stripAnsi(view.render(80)[2]), /line 0/, "the first track row reaches the top");
-	assert.equal(stripAnsi(view.render(80)[2])[77], "█", "the thumb rests under the pointer again");
+	assert.equal(stripAnsi(view.render(80)[2])[77], "┃", "the thumb rests under the pointer again");
 	assert.deepEqual(view.handleMouse(mouse(77, 4, 80, 8, "drag")), { handled: true, render: true }, "a drag back to the pressed row");
 	assert.match(stripAnsi(view.render(80)[2]), /line 50/, "between the ends the displacement from the press still applies");
 	view.dispose();
@@ -1319,10 +1323,10 @@ test("AgentsView ends a scrollbar grab once another transcript is selected, so t
 	view.render(80);
 	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
 	store.apply("a", { type: TASK_EVENT.TEXT, text: `same ${NL}` }, 2000);
-	assert.equal(thumbDragging(view), true, "an update to the same transcript keeps the grab");
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 2, 80, 8, "drag")), { handled: true, render: true }, "an update to the same transcript keeps the grab: the captured drag still moves it");
 	view.handleInput("j");
 	assert.equal(view.selectedTask()?.id, "b", "j selects the next task mid-drag");
-	assert.equal(thumbDragging(view), false, "the new transcript shows no dragged thumb");
 	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "the stale captured drag does not reach the new transcript");
 	assert.match(stripAnsi(view.render(80).join(NL)), /other 13/, "the new transcript still shows its tail");
 	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release")), undefined, "no grab remains for the release to end");

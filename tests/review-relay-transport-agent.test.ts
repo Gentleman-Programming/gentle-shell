@@ -340,9 +340,15 @@ test("capture forwards no selection when the lens has no configured model, leavi
 	t.after(() => rmSync(configHome, { recursive: true, force: true }));
 	const previousConfigHome = process.env.GENTLE_PI_CONFIG_HOME;
 	process.env.GENTLE_PI_CONFIG_HOME = configHome;
+	// The global routing also reads the agent home (subagents.json, agent
+	// frontmatter); an empty one keeps the host's routing out of the lens.
+	const previousAgentHome = process.env.GENTLE_PI_AGENT_HOME;
+	process.env.GENTLE_PI_AGENT_HOME = configHome;
 	t.after(() => {
 		if (previousConfigHome === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
 		else process.env.GENTLE_PI_CONFIG_HOME = previousConfigHome;
+		if (previousAgentHome === undefined) delete process.env.GENTLE_PI_AGENT_HOME;
+		else process.env.GENTLE_PI_AGENT_HOME = previousAgentHome;
 	});
 	const { native } = transportAwareNative();
 	const relayed: ReviewHostRelayRequest[] = [];

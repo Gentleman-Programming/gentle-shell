@@ -146,7 +146,14 @@ test("separate extension loaders share only the active session's ODD phase and r
 
 // The label follows the primary session's own tool activity without any
 // gentle_odd_phase call; an explicit report still refines it.
-test("tool activity in the primary session drives the working label across extension loaders", async () => {
+test("tool activity in the primary session drives the working label across extension loaders", async (t) => {
+	// The Gentle Shell desktop app exports GENTLE_SHELL_INTERACTIVE_HOST=1, which turns the
+	// RPC context below into an interactive host; this test pins the headless subagent case.
+	const hostInteractive = process.env.GENTLE_SHELL_INTERACTIVE_HOST;
+	delete process.env.GENTLE_SHELL_INTERACTIVE_HOST;
+	t.after(() => {
+		if (hostInteractive !== undefined) process.env.GENTLE_SHELL_INTERACTIVE_HOST = hostInteractive;
+	});
 	const aiLoader = createJiti(import.meta.url, { moduleCache: false });
 	const shellLoader = createJiti(import.meta.url, { moduleCache: false });
 	const { createGentleAiExtension } = await aiLoader.import<typeof import("../extensions/gentle-ai.ts")>("../extensions/gentle-ai.ts");

@@ -6,6 +6,7 @@ import {
  mkdirSync,
  mkdtempSync,
  readFileSync,
+ realpathSync,
  renameSync,
  rmSync,
  writeFileSync,
@@ -953,7 +954,8 @@ for (const active of ["live", undefined] as const)
   assert.ok(frozen, "own start froze the session's inherited routing");
   assert.equal(frozen.profile?.name, active);
   f.settingsUnchanged();
-  const foreign = join(f.root, "foreign");
+  // repository_root must be canonical; macOS tmpdir() is a symlink (/var -> /private/var).
+  const foreign = join(realpathSync(f.root), "foreign");
   execFileSync("git", ["init", "--quiet", `--template=${join(f.root, "git-template")}`, foreign]);
   const foreignIdentity = resolveSessionWorktree(foreign, f.root)!;
   assert.ok(foreignIdentity);

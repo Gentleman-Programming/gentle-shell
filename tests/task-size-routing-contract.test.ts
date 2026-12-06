@@ -186,7 +186,7 @@ const MODULE_BUDGETS: Record<string, number> = {
 	// authorized, so uncommitted work stays verifiable (8,943 -> 9,004 B).
 	// #3526 seam check under the suite-cost threshold, #3400 user-requested correction past the cap, #3027 explicit
 	// attempt after a transient provider failure (9,004 -> 9,695 B).
-	"orchestrator-verification.md": 9_695,
+	"orchestrator-verification.md": 9_846, // +151 B: S21 launch preflight sentence
 	// Writer-rule fix (size threshold, one behavior per unit) and C3 (writer prompts name the helpers and
 	// invariants to reuse): 4,500 -> 5,300 B.
 	// Pain-point iteration S10 (C7): writer handoffs keep test scratch outside the worktree (5,300 -> 5,500 B).

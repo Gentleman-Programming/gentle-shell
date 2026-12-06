@@ -8,8 +8,9 @@
 // reviewer completion: it resolves
 // the caller's "provider/id" selection through pi's live model registry,
 // authenticates through the registry's own resolver, and completes exactly
-// one frozen prompt as a single user message — no systemPrompt, no tools, no
-// session, and none of pi's tool/skill/prompt extension hooks. Extension
+// one frozen prompt as a single user message under one fixed reviewer system
+// prompt (INPROCESS_REVIEWER_SYSTEM_PROMPT) — no tools, no session, and none
+// of pi's own system prompt or tool/skill/prompt extension hooks. Extension
 // *providers* are the opposite: they are explicitly in scope. Reading the
 // earlier "no extension hooks" wording as "no extension providers" is what
 // produced gentle-shell#1304, where every extension-registered model was
@@ -141,6 +142,11 @@ export const INPROCESS_REVIEWER_OUTPUT_MAX_BYTES = 4 * 1024 * 1024;
 // per-provider mapping, so this module never second-guesses either.
 const THINKING_LABELS = new Set<ThinkingLevel>(["minimal", "low", "medium", "high", "xhigh", "max"]);
 const ERROR_EXCERPT_MAX_CHARS = 512;
+
+// gentle-shell#3522: with no system prompt, a bridge's agent preset
+// (pi-claude-bridge's default `claude_code`) made the tool-less validator
+// answer its "when you can run commands" recipe in prose instead of JSON.
+export const INPROCESS_REVIEWER_SYSTEM_PROMPT = "You have no tools and cannot run commands. Answer only with what the user message asks for.";
 
 function parseSelection(selection: string): { provider: string; modelId: string } | undefined {
 	if (typeof selection !== "string" || selection.length === 0 || !SAFE_MODEL_ID_PATTERN.test(selection)) return undefined;
@@ -529,6 +535,7 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 			requestedReasoning = reasoning.reasoning;
 
 			const context: Context = {
+				systemPrompt: INPROCESS_REVIEWER_SYSTEM_PROMPT,
 				messages: [
 					{
 						role: "user",

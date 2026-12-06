@@ -9,6 +9,7 @@ import {
 	INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE,
 	INPROCESS_REVIEWER_FAILURE,
 	INPROCESS_REVIEWER_OUTPUT_MAX_BYTES,
+	INPROCESS_REVIEWER_SYSTEM_PROMPT,
 	classifyEmptyOutput,
 	runInProcessReviewer,
 	openCodeSessionAttributionHeaders,
@@ -649,7 +650,13 @@ test("host deadline cleans caller/provider listeners and its timer after success
 // Exact Context passed to complete
 // ---------------------------------------------------------------------------
 
-test("passes exactly one user message with the verbatim prompt, no systemPrompt, no tools", async () => {
+// #3522: with no system prompt, a bridge that puts an agent preset in front
+// (pi-claude-bridge's default `claude_code`) ran the reviewer as a tool-using
+// coding agent; the validator prompt's "when you can run commands" recipe
+// then drew prose instead of its JSON object. The fixed reviewer system
+// prompt states the completion's real conditions; the user message stays the
+// verbatim provider prompt.
+test("passes exactly one user message with the verbatim prompt, the fixed tool-less reviewer system prompt, no tools", async () => {
 	const { complete, calls } = capturingComplete(assistantText("looks fine"));
 	const prompt = Buffer.from("frozen prompt bytes", "utf8");
 	await runInProcessReviewer(baseRequest({ prompt }), {
@@ -659,9 +666,10 @@ test("passes exactly one user message with the verbatim prompt, no systemPrompt,
 	});
 	assert.equal(calls.length, 1);
 	assert.deepEqual(calls[0]!.context, {
+		systemPrompt: INPROCESS_REVIEWER_SYSTEM_PROMPT,
 		messages: [{ role: "user", content: [{ type: "text", text: "frozen prompt bytes" }], timestamp: 12_345 }],
 	});
-	assert.ok(!("systemPrompt" in calls[0]!.context));
+	assert.equal(INPROCESS_REVIEWER_SYSTEM_PROMPT, "You have no tools and cannot run commands. Answer only with what the user message asks for.");
 	assert.ok(!("tools" in calls[0]!.context));
 });
 
@@ -1033,6 +1041,7 @@ test("forwards the same context and options to the composed provider as to deps.
 	});
 	expectText(outcome);
 	assert.deepEqual(calls[0]!.context, {
+		systemPrompt: INPROCESS_REVIEWER_SYSTEM_PROMPT,
 		messages: [{ role: "user", content: [{ type: "text", text: "frozen prompt bytes" }], timestamp: 12_345 }],
 	});
 	assert.equal(calls[0]!.options?.apiKey, "test-key", "registry-resolved credentials still travel on options");

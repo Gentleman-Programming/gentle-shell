@@ -5,6 +5,7 @@ import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.
 import { isDeepStrictEqual } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "../lib/append-system-prompt.ts";
+import { withBlockingUi } from "../lib/prompt-queue.ts";
 import { filterChildSessionContextFiles, type ContextFileOptions } from "../lib/child-context-files.ts";
 import { dataArgumentRanges, recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
 import { defaultTempScratchFs, isTempScratchRemoval, type TempScratchFs } from "../lib/yolo-temp-scratch.ts";
@@ -1929,6 +1930,8 @@ Run the authorized next step now. Do in-scope implementation, docs and verificat
 
 Read short replies ("yes", "go ahead", "eso mismo") against the preceding proposal. Act within scope on clear, informed approval of a concrete change without asking again. Preference alone is not approval. Ask one focused question if change intent is unclear. Contextual approval never substitutes for provider-owned consent, exact-token authorization, or separate publishing and destructive-action permission.
 
+A pending human decision goes first: an automatic verification, check or continuation waits; ask the question, then re-read the state after the answer.
+
 After resolving an incident or subdecision, automatically resume safe, necessary in-scope work on the original authorized objective. Recover proportionately and respect explicit user dispositions. Do not infer permission for publishing, destructive actions, unrelated scope or native consent.
 
 Explicit limits: A limit is explicit, set by the human, a tool or native review, and binds only the work it names. Never reset, widen or dodge a limit, even in a new session. Do not add retry allowances. An explicit user stop applies only to the work it names. Treat it as an exhausted limit. Honor one-run, no-retry and diagnostic-only limits. Correct checks within their correction limit. Never weaken checks or override final outcomes.
@@ -2878,42 +2881,6 @@ function createHerdrConfirmationLifecycle(events: ExtensionAPI["events"]): Herdr
 			emitEffectiveBlocker();
 		},
 	};
-}
-
-const HERDR_BLOCKING_UI_METHODS = new Set<PropertyKey>(["confirm", "select", "input", "editor", "custom"]);
-
-/**
- * Projects every human-facing dialog opened through this context's UI as one
- * Herdr blocker interval. Only `ui` is replaced; every other property reads the
- * original context so its liveness getters keep their own receiver.
- */
-function withHerdrBlockingUi<T extends ExtensionContext>(ctx: T, herdrLifecycle: HerdrConfirmationLifecycle, source: HerdrBlockerSource): T {
-	let wrappedUi: ExtensionContext["ui"] | undefined;
-	let wrappedTarget: ExtensionContext["ui"] | undefined;
-	return new Proxy(ctx, {
-		get(target, property) {
-			const value: unknown = Reflect.get(target, property, target);
-			if (property !== "ui" || value === null || typeof value !== "object") return value;
-			const ui = value as ExtensionContext["ui"];
-			if (wrappedUi !== undefined && wrappedTarget === ui) return wrappedUi;
-			wrappedTarget = ui;
-			wrappedUi = new Proxy(ui, {
-				get(uiTarget, uiProperty) {
-					const member = Reflect.get(uiTarget, uiProperty, uiTarget);
-					if (!HERDR_BLOCKING_UI_METHODS.has(uiProperty) || typeof member !== "function") return member;
-					return async (...args: unknown[]) => {
-						herdrLifecycle.begin(source);
-						try {
-							return await Reflect.apply(member, uiTarget, args);
-						} finally {
-							herdrLifecycle.settle(source);
-						}
-					};
-				},
-			});
-			return wrappedUi;
-		},
-	});
 }
 
 // gentle-shell#2172: YOLO waives reversible delivery, not only one bare push.
@@ -8545,6 +8512,7 @@ async function executeNativeAbandon(
 	nativeReviewCli: NativeReviewCli | null,
 	signal: AbortSignal | undefined,
 	context: ExtensionContext | undefined,
+	candidateViews: CandidateViewRegistry | null,
 ): Promise<Record<string, unknown>> {
 	const operation = REVIEW_CONTROLLER_OPERATION.ABANDON;
 	const nativeOperation = "review abandon";
@@ -8618,7 +8586,9 @@ async function executeNativeAbandon(
 	if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 	try {
 		const result = await nativeReviewCli.abandon({ ...request, maintainerAuthorization: authorization, ...(signal === undefined ? {} : { signal }) });
-		return { operation, native_operation: nativeOperation, result: result.record, mutation_performed: true, mutation_outcome: "committed", next_action: "inspect" };
+		// #3482: an abandoned lineage must not stay the current dispatch binding of its root.
+		const candidateViewCleanup = deferredPostBurnCleanup(POST_BURN_CLEANUP.candidateView, () => candidateViews?.cleanupTerminal(request.lineage, "abandoned", cwd));
+		return { operation, native_operation: nativeOperation, result: result.record, mutation_performed: true, mutation_outcome: "committed", next_action: "inspect", ...(candidateViewCleanup === undefined ? {} : { candidate_view_cleanup: candidateViewCleanup }) };
 	} catch (error) {
 		return nativeOperationFailure(operation, error);
 	}
@@ -10615,12 +10585,14 @@ function selectExactReviewCapture(
 	if (status.nextTransition?.kind !== "collect") {
 		return captureBindingRejected("current STATUS does not offer a collect transition");
 	}
-	const matches = (status.nextTransition.collect?.inputs ?? []).filter((input) => canonicalReviewCaptureBinding(input) === canonicalBinding);
-	if (matches.length !== 1) {
-		return captureBindingRejected(matches.length === 0
-			? "collectBinding is missing or stale for current STATUS"
-			: "collectBinding matches more than one current STATUS input");
+	const currentBindings = (status.nextTransition.collect?.inputs ?? []).map(canonicalReviewCaptureBinding);
+	const matches = (status.nextTransition.collect?.inputs ?? []).filter((_input, index) => currentBindings[index] === canonicalBinding);
+	if (matches.length === 0) {
+		// #3677: digests tell a mistyped binding from provider drift; admission still needs an exact match.
+		const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+		return { ...captureBindingRejected("collectBinding is missing or stale for current STATUS"), binding_mismatch: { received_sha256: digest(canonicalBinding), current_sha256: currentBindings.map(digest) } };
 	}
+	if (matches.length !== 1) return captureBindingRejected("collectBinding matches more than one current STATUS input");
 	const input = matches[0]!;
 	const inputLineageId = exactCollectArgument(input, "lineage");
 	const inputTargetIdentity = exactCollectArgument(input, "target");
@@ -11179,7 +11151,7 @@ async function executeReviewControllerOperationImpl(
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.ABANDON) {
 		const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
-		return await executeNativeAbandon(input, parameters.lineageId, defaultCwd, nativeReviewCli, signal, context);
+		return await executeNativeAbandon(input, parameters.lineageId, defaultCwd, nativeReviewCli, signal, context, candidateViews);
 	}
 	if (
 		parameters.operation === REVIEW_CONTROLLER_OPERATION.INSPECT &&
@@ -12838,7 +12810,7 @@ function createGentleAiExtensionForTesting(
 		async execute(_toolCallId, parameters, signal, _onUpdate, ctx) {
 			if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 			// Every review authorization dialog blocks the agent on the human.
-			ctx = withHerdrBlockingUi(ctx, herdrLifecycle, "review-authorization");
+			ctx = withBlockingUi(ctx, active => active ? herdrLifecycle.begin("review-authorization") : herdrLifecycle.settle("review-authorization"));
 			await authorizeDestructiveReviewOperation(parameters, ctx);
 			const sessionKey = pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey);
 			const retainedSelections = processRetainedNativeStatusSelections.get(sessionKey)

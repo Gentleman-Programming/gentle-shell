@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -257,6 +258,45 @@ test("capture route recovery revalidates a single forecast after route loss", as
 	assert.equal(relays, 1);
 	assert.equal(harness.statusCalls.length, 3);
 	assert.ok(harness.statusCalls.every((request) => request.agent === "pi"));
+});
+
+// #3677: a one-byte transcription error in a kilobytes-long binding read as "stale" and the caller
+// abandoned a lineage whose slot was still offered. The rejection now echoes both digests.
+test("a mistyped collectBinding is rejected with the received and current digests, and the exact binding still runs after the forecast (#3677)", async (t) => {
+	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
+	const cwd = repository(t), lineageId = "mistyped-binding", input = relayCollectInput(lineageId, "review-readability", 0);
+	const current = finalizeStatus(lineageId, [input]);
+	const harness = nativeHarness([current, current, current, current]);
+	let relays = 0;
+	__testing.setReviewHostRelayRunnerForTesting(async () => {
+		relays += 1;
+		return { promptByteLength: 64, resultByteLength: 32, submission: '{"admission_decision":"completed"}' };
+	});
+	const status = await __testing.executeReviewControllerOperation({ operation: "status", lineageId }, cwd, harness.native, undefined, null) as { collectBindings: { collectBinding: string }[] };
+	const exact = status.collectBindings[0]!.collectBinding;
+	const forecast = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: exact }, cwd, harness.native, undefined, null);
+	assert.equal(forecast.outcome, "reviewer-model-run-forecast");
+	const mistyped = exact.replace("gentle-ai.review-artifact-subject/v2", "gentle-ai/review-artifact-subject/v2");
+	assert.equal(mistyped.length, exact.length);
+	const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+	const rejected = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: mistyped, reviewerRunAcknowledged: true }, cwd, harness.native, undefined, null);
+	const { blocker: _blocker, ...rejection } = rejected;
+	assert.deepEqual(rejection, {
+		tool: "gentle_review_capture",
+		status: "blocked",
+		outcome: "capture-binding-rejected",
+		reason: "collectBinding is missing or stale for current STATUS",
+		binding_mismatch: {
+			received_sha256: digest(mistyped),
+			current_sha256: [digest(exact)],
+		},
+		mutation_performed: false,
+		mutation_outcome: "none",
+	});
+	assert.equal(relays, 0);
+	const captured = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: exact, reviewerRunAcknowledged: true }, cwd, harness.native, undefined, null);
+	assert.equal(captured.status, "captured", JSON.stringify(captured));
+	assert.equal(relays, 1);
 });
 
 test("capture route recovery revalidates a complete group after forecast eviction", async (t) => {

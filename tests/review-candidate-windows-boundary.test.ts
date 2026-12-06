@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -47,21 +49,16 @@ test("real Windows ACL batches handle Unicode paths and re-read a changed ancest
 	assert.doesNotThrow(() => f.view.verify());
 });
 
-test("real Windows cleanup observes DACL changes made by the Git callback before further actions", { skip: process.platform !== "win32" }, t => {
+test("real Windows cleanup observes DACL changes made by the makeWritable callback before removing the view", { skip: process.platform !== "win32" }, t => {
 	const f = fixture(t);
 	const parent = dirname(f.view.root);
-	let changed = false; let writable = 0; let removals = 0; let lockToken: string | undefined;
+	let changed = false; let lockToken: string | undefined;
 	try {
-		assert.throws(() => removeCandidateOwner(f.owner, args => {
-			if (args[0] === "worktree" && args[1] === "remove") removals++;
-			const output = f.git(...args);
-			if (!changed && args[0] === "worktree" && args[1] === "list") {
-				lockToken = readFileSync(`${f.view.root}.reaper-lock`, "utf8");
-				f.icacls(parent, "/grant", "*S-1-1-0:(OI)(CI)F"); changed = true;
-			}
-			return output;
-		}, () => { writable++; }));
-		assert.equal(changed, true); assert.equal(writable, 0); assert.equal(removals, 0);
+		assert.throws(() => removeCandidateOwner(f.owner, args => f.git(...args), () => {
+			lockToken = readFileSync(`${f.view.root}.reaper-lock`, "utf8");
+			f.icacls(parent, "/grant", "*S-1-1-0:(OI)(CI)F"); changed = true;
+		}));
+		assert.equal(changed, true);
 		assert.ok(existsSync(f.view.root)); assert.ok(existsSync(f.marker));
 	} finally {
 		if (changed) f.icacls(parent, "/remove:g", "*S-1-1-0");
@@ -94,12 +91,17 @@ test("real Windows cleanup rechecks marker and lock after makeWritable without d
 	}
 });
 
-test("real Windows cleanup preserves the worktree after Git failure and parent replacement", { skip: process.platform !== "win32" }, t => {
+test("real Windows cleanup preserves the view after a removal failure and parent replacement", { skip: process.platform !== "win32" }, t => {
 	const f = fixture(t);
-	assert.throws(() => removeCandidateOwner(f.owner, args => {
-		if (args[0] === "worktree" && args[1] === "remove") throw new Error("controlled Git failure");
-		return f.git(...args);
-	}, () => {}), /controlled Git failure/);
+	const rmSyncOriginal = fs.rmSync;
+	t.mock.method(fs, "rmSync", (path: Parameters<typeof fs.rmSync>[0], options?: Parameters<typeof fs.rmSync>[1]) => {
+		if (path === f.view.root) throw new Error("controlled removal failure");
+		return rmSyncOriginal(path, options);
+	});
+	syncBuiltinESMExports();
+	try {
+		assert.throws(() => removeCandidateOwner(f.owner, args => f.git(...args), () => {}), /controlled removal failure/);
+	} finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 	assert.ok(existsSync(f.view.root)); assert.ok(existsSync(f.marker));
 	const parent = dirname(f.view.root); const saved = `${parent}.saved`;
 	const expectedParent = join(f.commonDir, "gentle-ai", "candidate-views");

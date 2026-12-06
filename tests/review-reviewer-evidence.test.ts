@@ -208,6 +208,16 @@ test("relay preserves reviewer evidence through prepare and submission without a
 	assert.doesNotMatch(JSON.stringify((result as any).reviewerEvidence), /PRIVATE|headers|apiKey|prompt|submission|findings/);
 });
 
+test("#1483/#1259: an empty length stop reaches the relay envelope with the requested output ceiling and submits nothing", async t => {
+	const fixture = relayFixture(t);
+	await assert.rejects(prepareReviewHostRelaySlot(fixture, (req, dependencies) => runInProcessReviewer(req, { ...dependencies, complete: async () => assistant({ content: [], stopReason: "length" }) as never })), error => {
+		assert.ok(error instanceof ReviewHostRelayError); assert.equal(error.kind, REVIEW_HOST_RELAY_FAILURE.REVIEWER_EMPTY_OUTPUT); assert.equal(error.mutationOutcome, "none");
+		assert.equal(error.reviewerEvidence?.stopReason, "length"); assert.equal(error.reviewerEvidence?.requestedMaxTokens, 100);
+		assert.equal(error.reviewerEvidence?.reviewerModel, "fixture/fixture-model"); return true;
+	});
+	assert.equal(existsSync(join(fixture.targetCwd!, "submitted.raw")), false);
+});
+
 test("relay auth throw and admission refusal retain host evidence while preserving failure classification", async t => {
 	const fixture = relayFixture(t);
 	await assert.rejects(prepareReviewHostRelaySlot(fixture, (req, dependencies) => runInProcessReviewer(req, { ...dependencies, registry: { find: () => model as never, getApiKeyAndHeaders: async () => { throw new Error("fixture auth throw"); } } })), error => {

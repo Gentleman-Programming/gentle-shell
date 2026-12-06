@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import childProcess from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -24,7 +24,7 @@ import {
 	resolveCanonicalCandidateBase,
 	type NativeCandidateProjectionDescriptor,
 } from "../lib/review-candidate-view.ts";
-import { assertCandidateOwnerParent, assertTrustedWindowsOwner, prepareCandidateOwnerParent, setWindowsAclAuthorityForTesting, validatePrivateWindowsDacl, validatePrivateWindowsOwner, WindowsDaclValidationError, WindowsOwnerValidationError } from "../lib/review-candidate-view-owner.ts";
+import { assertCandidateOwnerParent, assertTrustedWindowsOwner, prepareCandidateOwnerParent, removeCandidateOwner, setWindowsAclAuthorityForTesting, sweepCandidateOwners, validatePrivateWindowsDacl, validatePrivateWindowsOwner, WindowsDaclValidationError, WindowsOwnerValidationError, type CandidateViewOwner } from "../lib/review-candidate-view-owner.ts";
 
 function git(cwd: string, ...arguments_: string[]): string {
 	return execFileSync("git", arguments_, { cwd, encoding: "utf8" }).trim();
@@ -44,6 +44,44 @@ function repository(t: test.TestContext): string {
 }
 
 function ownerMarker(root: string): string { return `${root}.owner.json`; }
+
+// The candidate root a view's isolated clone is created at, when `arguments_` is that clone.
+function candidateRoot(arguments_: readonly string[]): string | undefined {
+	return arguments_[0] === "clone" ? arguments_.at(-1) : undefined;
+}
+
+interface CandidateRemovalObserver { failing: boolean; noop: boolean; removals: string[]; after?: (path: string) => void }
+
+// A candidate view is removed as a directory; observe (or fault) that removal without touching
+// any other recursive removal, such as fixture teardown.
+function observeCandidateRemoval(t: test.TestContext, initial: Partial<CandidateRemovalObserver> = {}): CandidateRemovalObserver {
+	const state: CandidateRemovalObserver = { failing: false, noop: false, removals: [], ...initial };
+	const original = fs.rmSync;
+	t.mock.method(fs, "rmSync", (path: Parameters<typeof fs.rmSync>[0], options?: Parameters<typeof fs.rmSync>[1]) => {
+		if (typeof path !== "string" || !/[\\/]candidate-views[\\/]/.test(path)) return original(path, options);
+		state.removals.push(path);
+		if (state.failing) throw Object.assign(new Error("fixture removal failure"), { code: "EBUSY" });
+		if (state.noop) return;
+		original(path, options);
+		state.after?.(path);
+	});
+	syncBuiltinESMExports();
+	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+	return state;
+}
+
+// A candidate view as older versions created it: a linked worktree of the contributor repository.
+function legacyCandidateView(cwd: string, owner: Partial<CandidateViewOwner> = {}): { root: string; marker: string; owner: CandidateViewOwner } {
+	const commonDir = realpathSync(join(cwd, ".git"));
+	const parent = join(commonDir, "gentle-ai", "candidate-views");
+	mkdirSync(parent, { recursive: true, mode: 0o700 });
+	if (process.platform !== "win32") { chmodSync(join(commonDir, "gentle-ai"), 0o700); chmodSync(parent, 0o700); }
+	const uuid = randomUUID(), root = join(parent, uuid);
+	git(cwd, "worktree", "add", "--detach", "--no-checkout", root, "HEAD");
+	const record: CandidateViewOwner = { version: 1, uuid, token: randomUUID(), pid: process.pid, host: null, root, commonDir, ...owner };
+	writeFileSync(ownerMarker(root), JSON.stringify(record), { mode: 0o600 });
+	return { root, marker: ownerMarker(root), owner: record };
+}
 
 function mockWindowsAcl(t: test.TestContext): void {
 	setWindowsAclAuthorityForTesting(() => {});
@@ -68,7 +106,7 @@ function mockOwnerProbe(t: test.TestContext, code?: string): void {
 	});
 }
 
-test("candidate ownership is private and durable before worktree add; ordinary cleanup removes its marker", (t) => {
+test("candidate ownership is private and durable before the view is cloned; ordinary cleanup removes its marker", (t) => {
 	const cwd = repository(t);
 	let observed = false;
 	let syncs = 0;
@@ -77,8 +115,8 @@ test("candidate ownership is private and durable before worktree add; ordinary c
 	syncBuiltinESMExports();
 	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") {
-			const root = args[args.length - 2]!;
+		const root = candidateRoot(args);
+		if (root !== undefined) {
 			const marker = ownerMarker(root);
 			const owner = JSON.parse(readFileSync(marker, "utf8"));
 			assert.equal(owner.root, root);
@@ -107,21 +145,6 @@ test("private candidate owner accepts safe Windows artifacts", (t) => {
 	} finally {
 		view.cleanup();
 	}
-});
-
-test("private candidate owner accepts a canonical Windows worktree registration spelling", { skip: process.platform !== "win32" }, (t) => {
-	let root: string | undefined;
-	const registry = new CandidateViewRegistry((file, arguments_, options) => {
-		const output = execFileSync(file, arguments_, options);
-		if (root !== undefined && arguments_[0] === "worktree" && arguments_[1] === "list" && typeof output === "string") {
-			return output.replace(`worktree ${root}\0`, `worktree \\\\?\\${root}\0`);
-		}
-		return output;
-	}, "win32");
-	const view = registry.create({ contributorRoot: repository(t) });
-	root = view.root;
-	view.cleanup();
-	assert.equal(existsSync(root), false);
 });
 
 test("private candidate owner rejects an untrusted conditional Windows allow ACE", () => {
@@ -323,7 +346,7 @@ function publicationFailure(t: test.TestContext, phase: "write" | "fsync" | "dir
 	syncBuiltinESMExports();
 	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") adds++;
+		if (candidateRoot(args) !== undefined) adds++;
 		return execFileSync(file, args, options);
 	}, "win32");
 	assert.throws(
@@ -353,7 +376,7 @@ test("candidate owner publication never removes a replaced marker", (t) => {
 	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	let adds = 0;
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") adds++;
+		if (candidateRoot(args) !== undefined) adds++;
 		return execFileSync(file, args, options);
 	}, "win32");
 	assert.throws(() => registry.create({ contributorRoot: cwd }), CandidateViewError);
@@ -400,7 +423,7 @@ test("candidate owner publication preserves a replaced marker with 64-bit identi
 	syncBuiltinESMExports();
 	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") adds++;
+		if (candidateRoot(args) !== undefined) adds++;
 		return execFileSync(file, args, options);
 	}, "win32");
 	assert.throws(() => registry.create({ contributorRoot: cwd }), (error: unknown) => error instanceof CandidateViewError && error.reason === "candidate-owner-preparation-failed");
@@ -420,7 +443,7 @@ test("public POSIX candidate-views parent reports bounded privacy guidance witho
 	chmodSync(parent, 0o777);
 	let adds = 0;
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") adds++;
+		if (candidateRoot(args) !== undefined) adds++;
 		return execFileSync(file, args, options);
 	});
 	assert.throws(() => registry.create({ contributorRoot: cwd }), (error: unknown) => {
@@ -456,7 +479,7 @@ test("POSIX chmod-ineffective parent reports filesystem capability guidance befo
 	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	let adds = 0;
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") adds++;
+		if (candidateRoot(args) !== undefined) adds++;
 		return execFileSync(file, args, options);
 	});
 	assert.throws(() => registry.create({ contributorRoot: cwd }), (error: unknown) => {
@@ -487,7 +510,7 @@ test("inconclusive private-mode probe keeps bounded privacy guidance instead of 
 	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	let adds = 0;
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") adds++;
+		if (candidateRoot(args) !== undefined) adds++;
 		return execFileSync(file, args, options);
 	});
 	assert.throws(() => registry.create({ contributorRoot: cwd }), (error: unknown) => {
@@ -603,7 +626,7 @@ test("marked registered definitively dead candidate is reclaimed before another 
 	next.cleanup();
 });
 
-for (const scenario of ["self", "live", "EPERM", "unknown", "malformed", "foreign-host", "unknown-host", "invalid-pid", "extra-key", "legacy", "unregistered", "root-symlink", "marker-symlink", "parent-symlink", "escape", "unknown-lock", "public-marker", "locked", "backlink", "admin-symlink", "missing-root"] as const) {
+for (const scenario of ["self", "live", "EPERM", "unknown", "malformed", "foreign-host", "unknown-host", "invalid-pid", "extra-key", "legacy", "unregistered", "root-symlink", "marker-symlink", "parent-symlink", "escape", "unknown-lock", "public-marker", "metadata-symlink", "foreign-gitdir", "missing-root"] as const) {
 	test(`orphan sweep preserves ${scenario} ownership`, (t) => {
 		const { cwd, view, marker, owner } = orphanFixture(t);
 		mockOwnerProbe(t, scenario === "live" ? undefined : scenario === "EPERM" ? "EPERM" : scenario === "unknown" ? "EIO" : "ESRCH");
@@ -616,17 +639,18 @@ for (const scenario of ["self", "live", "EPERM", "unknown", "malformed", "foreig
 		writeFileSync(marker, scenario === "malformed" ? "{" : JSON.stringify(owner));
 		if (scenario === "legacy") rmSync(marker);
 		if (scenario === "public-marker") chmodSync(marker, 0o644);
-		if (scenario === "locked") git(cwd, "worktree", "lock", view.root);
-		if (scenario === "backlink" || scenario === "admin-symlink") {
-			const admin = readFileSync(join(view.root, ".git"), "utf8").slice(8).trim();
-			if (scenario === "backlink") writeFileSync(join(admin, "gitdir"), `${cwd}/.git\n`);
-			else { renameSync(admin, `${admin}.saved`); symlinkSync(`${admin}.saved`, admin); }
+		if (scenario === "metadata-symlink" || scenario === "foreign-gitdir") {
+			chmodSync(view.root, 0o755);
+			renameSync(join(view.root, ".git"), join(view.root, ".git.saved"));
+			if (scenario === "metadata-symlink") symlinkSync(join(view.root, ".git.saved"), join(view.root, ".git"));
+			else writeFileSync(join(view.root, ".git"), `gitdir: ${join(cwd, ".git")}\n`);
 		}
 		if (scenario === "missing-root") renameSync(view.root, `${view.root}.saved`);
 		if (scenario === "unknown-lock") writeFileSync(`${view.root}.reaper-lock`, "unknown");
 		if (scenario === "unregistered") {
+			// A root without Git metadata is not provably a view: an orphan sweep never deletes it.
 			execFileSync("chmod", ["-R", "u+rwx", view.root]);
-			git(cwd, "worktree", "remove", "--force", view.root);
+			rmSync(view.root, { recursive: true, force: true });
 			mkdirSync(view.root);
 			writeFileSync(join(view.root, "preserve.txt"), "unregistered");
 		}
@@ -647,50 +671,65 @@ for (const scenario of ["self", "live", "EPERM", "unknown", "malformed", "foreig
 test("reaper lock excludes concurrent sweeps and rechecks marker identity before removal", (t) => {
 	const { cwd, view, marker, owner } = orphanFixture(t);
 	mockOwnerProbe(t, "ESRCH");
-	let lists = 0;
-	const racing = new CandidateViewRegistry((file, args, options) => {
-		if (args.includes("list")) {
-			lists++;
-			new CandidateViewRegistry().sweepOrphans(cwd);
-			if (lists === 2) writeFileSync(marker, JSON.stringify({ ...owner, token: "00000000-0000-4000-8000-000000000000" }));
-		}
-		return execFileSync(file, args, options);
+	const commonDir = realpathSync(join(cwd, ".git"));
+	const gitAt = (args: readonly string[]) => git(commonDir, ...args);
+	let boundaries = 0;
+	sweepCandidateOwners(commonDir, gitAt, () => {
+		boundaries++;
+		new CandidateViewRegistry().sweepOrphans(cwd);
+		writeFileSync(marker, JSON.stringify({ ...owner, token: "00000000-0000-4000-8000-000000000000" }));
 	});
-	racing.sweepOrphans(cwd);
-	assert.ok(lists >= 2);
+	assert.equal(boundaries, 1);
 	assert.equal(existsSync(view.root), true);
 	assert.equal(existsSync(`${view.root}.reaper-lock`), false);
 });
 
-test("failed Git removal preserves owned candidate and marker without recursive fallback", (t) => {
+test("failed Git removal of an older worktree-backed view preserves it and its marker without recursive fallback", (t) => {
 	const cwd = repository(t);
-	const registry = new CandidateViewRegistry((file, args, options) => {
+	const legacy = legacyCandidateView(cwd);
+	const commonDir = realpathSync(join(cwd, ".git"));
+	assert.throws(() => removeCandidateOwner(legacy.owner, (args) => {
 		if (args.includes("remove")) throw new Error("fixture removal failure");
-		return execFileSync(file, args, options);
-	});
+		return git(commonDir, ...args);
+	}, () => {}), /fixture removal failure/);
+	assert.equal(existsSync(legacy.root), true);
+	assert.equal(existsSync(legacy.marker), true);
+	removeCandidateOwner(legacy.owner, (args) => git(commonDir, ...args), () => {});
+	assert.equal(existsSync(legacy.root), false);
+	assert.equal(git(cwd, "worktree", "list", "--porcelain").includes(legacy.root), false);
+});
+
+test("failed directory removal preserves owned candidate and marker", (t) => {
+	const cwd = repository(t);
+	const registry = new CandidateViewRegistry();
 	const view = registry.create({ contributorRoot: cwd });
-	assert.throws(() => view.cleanup());
+	const removal = observeCandidateRemoval(t, { failing: true });
+	assert.throws(() => view.cleanup(), /fixture removal failure/);
+	assert.deepEqual(removal.removals, [view.root]);
 	assert.equal(existsSync(view.root), true);
 	assert.equal(existsSync(ownerMarker(view.root)), true);
+	removal.failing = false;
+	view.cleanup();
+	assert.equal(existsSync(view.root), false);
 });
 
 test("failed removal during cleanupTerminal still drops the burned lineage binding and stays retryable (#3482)", (t) => {
 	const rootA = repository(t);
 	const rootB = repository(t);
+	const removal = observeCandidateRemoval(t);
+	const registry = new CandidateViewRegistry();
 	let failRemove = true;
-	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (failRemove && args[0] === "worktree" && args[1] === "remove") throw new Error("fixture removal failure");
-		return execFileSync(file, args, options);
-	});
-	t.after(() => { failRemove = false; registry.cleanupAll(); });
+	t.after(() => { failRemove = false; removal.failing = false; registry.cleanupAll(); });
 	const viewA = registry.create({ contributorRoot: rootA });
 	const viewB = registry.create({ contributorRoot: rootB });
 	registry.bindCurrent({ token: viewA.token, lineageId: "burned-lineage", selectedLenses: ["review-risk"] });
+	removal.failing = failRemove;
 	assert.throws(() => registry.cleanupTerminal("burned-lineage", "approved", rootA));
 	assert.equal(registry.hasCurrentBinding(rootA), false);
 	registry.bindCurrent({ token: viewB.token, lineageId: "next-lineage", selectedLenses: ["review-risk"] });
 	assert.equal(registry.currentLineageId(), "next-lineage");
 	failRemove = false;
+	removal.failing = false;
 	registry.cleanupTerminal("burned-lineage", "approved", rootA);
 	assert.equal(existsSync(viewA.root), false);
 	registry.cleanupTerminal("next-lineage", "approved", rootB);
@@ -709,21 +748,63 @@ test("cleanup of an older record does not drop a newer binding on the same root 
 	registry.cleanupTerminal("newer-lineage", "approved", root);
 });
 
-test("failed creation retains a recoverable marker when Git removal also fails", (t) => {
+// #3482: reviews open in two roots leave two current bindings. The refusal named a field the
+// dispatch rejected; subagent_run's own root selector now picks the binding and stays on the input.
+test("review lens dispatch selects the current binding of its subagent_run root when several roots are bound (#3482)", (t) => {
+	const rootA = repository(t), rootB = repository(t);
+	const registry = new CandidateViewRegistry();
+	t.after(() => registry.cleanupAll());
+	const viewA = registry.create({ contributorRoot: rootA }), viewB = registry.create({ contributorRoot: rootB });
+	registry.bindCurrent({ token: viewA.token, lineageId: "lineage-a", selectedLenses: ["review-risk"] });
+	registry.bindCurrent({ token: viewB.token, lineageId: "lineage-b", selectedLenses: ["review-risk"] });
+	const lens = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({ agent: "review-risk", task: "review", mode: "task", ...extra });
+	assert.throws(() => injectReviewCandidateView(lens(), registry), (error: unknown) => error instanceof CandidateViewError && error.reason === "current-binding-root-ambiguous" &&
+		error.message === "review subagent dispatch has multiple current lineage bindings across target roots; pass the target root as subagent_run workspace_root (repository_root for another clone)");
+	const toB = lens({ repository_root: rootB });
+	injectReviewCandidateView(toB, registry);
+	assert.ok((toB.task as string).includes(`Controller-owned review lineage: \`lineage-b\`.\nAuthorized review actors: review-risk.\nRead ONLY the absolute frozen candidate view at \`${viewB.root}\`.`), toB.task as string);
+	assert.equal(toB.repository_root, rootB, "subagent_run still validates the selected root");
+	const toA = lens({ workspace_root: rootA });
+	injectReviewCandidateView(toA, registry);
+	assert.ok((toA.task as string).includes(`Controller-owned review lineage: \`lineage-a\`.\nAuthorized review actors: review-risk.\nRead ONLY the absolute frozen candidate view at \`${viewA.root}\`.`), toA.task as string);
+	assert.throws(() => injectReviewCandidateView(lens({ workspace_root: rootA, repository_root: rootB }), registry), /one of workspace_root or repository_root/);
+	assert.throws(() => injectReviewCandidateView(lens({ workspace_root: "relative/root" }), registry), /absolute path/);
+	assert.throws(() => injectReviewCandidateView(lens({ cwd: rootA }), registry), /unsupported input field/);
+});
+
+test("failed creation retains a recoverable marker when the view removal also fails", (t) => {
 	const cwd = repository(t);
 	let root = "";
+	const removal = observeCandidateRemoval(t, { failing: true });
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") root = args[args.length - 2]!;
-		if (args.includes("remove") || (args[0] === "read-tree" && options.cwd === root)) throw new Error("fixture failure");
+		root = candidateRoot(args) ?? root;
+		if (args[0] === "read-tree" && options.cwd === root) throw new Error("fixture failure");
 		return execFileSync(file, args, options);
 	});
 	assert.throws(() => registry.create({ contributorRoot: cwd }));
 	assert.equal(existsSync(root), true);
+	assert.equal(existsSync(join(cwd, ".git", "worktrees")), false);
+	removal.failing = false;
 	const owner = JSON.parse(readFileSync(ownerMarker(root), "utf8"));
 	writeFileSync(ownerMarker(root), JSON.stringify({ ...owner, pid: 2147483000 }));
 	mockOwnerProbe(t, "ESRCH");
 	new CandidateViewRegistry().sweepOrphans(cwd);
 	assert.equal(existsSync(root), false);
+	assert.equal(existsSync(ownerMarker(root)), false);
+});
+
+test("failed creation removes the partial view and its marker", (t) => {
+	const cwd = repository(t);
+	let root = "";
+	const registry = new CandidateViewRegistry((file, args, options) => {
+		root = candidateRoot(args) ?? root;
+		if (args[0] === "read-tree" && options.cwd === root) throw new Error("fixture failure");
+		return execFileSync(file, args, options);
+	});
+	assert.throws(() => registry.create({ contributorRoot: cwd }));
+	assert.notEqual(root, "");
+	assert.equal(existsSync(root), false);
+	assert.equal(existsSync(ownerMarker(root)), false);
 });
 
 test("materialization rejects a symlinked owner ancestor without creating an external store", (t) => {
@@ -735,14 +816,14 @@ test("materialization rejects a symlinked owner ancestor without creating an ext
 	assert.equal(existsSync(join(outside, "candidate-views")), false);
 });
 
-test("owner fsync failure prevents worktree registration", (t) => {
+test("owner fsync failure prevents the view clone", (t) => {
 	const cwd = repository(t);
 	let adds = 0;
 	t.mock.method(fs, "fsyncSync", () => { throw new Error("fixture fsync failure"); });
 	syncBuiltinESMExports();
 	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	const registry = new CandidateViewRegistry((file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add") adds++;
+		if (candidateRoot(args) !== undefined) adds++;
 		return execFileSync(file, args, options);
 	});
 	assert.throws(
@@ -809,48 +890,53 @@ test("ordinary cleanup preserves mismatched owner and cleanupAll continues other
 	assert.equal(existsSync(first.root), false);
 });
 
-for (const race of ["root", "registration", "lock"] as const) {
-	test(`orphan reaper preserves a ${race} replacement at the Git race boundary`, (t) => {
+for (const race of ["root", "lock"] as const) {
+	test(`orphan reaper preserves a ${race} replacement at the removal race boundary`, (t) => {
 		const { cwd, view, marker } = orphanFixture(t);
 		mockOwnerProbe(t, "ESRCH");
-		let lists = 0;
-		const registry = new CandidateViewRegistry((file, args, options) => {
-			const result = execFileSync(file, args, options);
-			if (args.includes("list") && ++lists === 2) {
-				if (race === "root") { renameSync(view.root, `${view.root}.saved`); mkdirSync(view.root); }
-				if (race === "registration") return String(result).replace(`worktree ${view.root}`, `worktree ${view.root}.other`);
-				if (race === "lock") writeFileSync(`${view.root}.reaper-lock`, "replacement");
-			}
-			return result;
+		const commonDir = realpathSync(join(cwd, ".git"));
+		const removal = observeCandidateRemoval(t);
+		sweepCandidateOwners(commonDir, (args) => git(commonDir, ...args), () => {
+			if (race === "root") { renameSync(view.root, `${view.root}.saved`); mkdirSync(view.root); }
+			if (race === "lock") writeFileSync(`${view.root}.reaper-lock`, "replacement");
 		});
-		registry.sweepOrphans(cwd);
+		assert.deepEqual(removal.removals, []);
 		assert.equal(existsSync(view.root), true);
 		assert.equal(existsSync(marker), true);
 		if (race === "lock") assert.equal(readFileSync(`${view.root}.reaper-lock`, "utf8"), "replacement");
 	});
 }
 
+test("orphan reaper preserves an older worktree-backed view whose registration changes at the Git race boundary", (t) => {
+	const { cwd, marker: currentMarker } = orphanFixture(t);
+	const { host } = JSON.parse(readFileSync(currentMarker, "utf8")) as CandidateViewOwner;
+	if (host === null) { t.skip("no local boot provenance; dead owners cannot be proven"); return; }
+	const legacy = legacyCandidateView(cwd, { pid: 2147483001, host });
+	mockOwnerProbe(t, "ESRCH");
+	const commonDir = realpathSync(join(cwd, ".git"));
+	let racing = false, removals = 0;
+	sweepCandidateOwners(commonDir, (args) => {
+		if (args.includes("remove")) removals++;
+		const result = git(commonDir, ...args);
+		return racing && args.includes("list") ? result.replace(`worktree ${legacy.root}`, `worktree ${legacy.root}.other`) : result;
+	}, () => { racing = true; });
+	assert.equal(racing, true);
+	assert.equal(removals, 0);
+	assert.equal(existsSync(legacy.root), true);
+	assert.equal(existsSync(legacy.marker), true);
+	git(cwd, "worktree", "remove", "--force", legacy.root);
+});
+
 test("ordinary cleanup preserves a replaced root with 64-bit identity precision loss", (t) => {
 	mockWindowsAcl(t);
 	const cwd = repository(t), high = 2n ** 53n;
 	const originalLstat = fs.lstatSync;
-	let root = "", replaced = false, lists = 0, removes = 0;
-	const registry = new CandidateViewRegistry((file, args, options) => {
-		// Never allow Git to delete the replacement, even on the failing implementation.
-		if (args[0] === "worktree" && args[1] === "remove") { removes++; return ""; }
-		const result = execFileSync(file, args, options);
-		if (root && args[0] === "worktree" && args[1] === "list" && ++lists === 2) {
-			const pointer = readFileSync(join(root, ".git"));
-			renameSync(root, `${root}.saved`);
-			mkdirSync(root);
-			writeFileSync(join(root, ".git"), pointer);
-			writeFileSync(join(root, "replacement.txt"), "replacement");
-			replaced = true;
-		}
-		return result;
-	});
+	let root = "", replaced = false;
+	const registry = new CandidateViewRegistry();
 	const view = registry.create({ contributorRoot: cwd });
 	root = view.root;
+	const owner = JSON.parse(readFileSync(ownerMarker(root), "utf8")) as CandidateViewOwner;
+	const commonDir = realpathSync(join(cwd, ".git"));
 	t.mock.method(fs, "lstatSync", (path: Parameters<typeof fs.lstatSync>[0], ...args: unknown[]) => {
 		const stat = (originalLstat as (...arguments_: unknown[]) => ReturnType<typeof fs.lstatSync>)(path, ...args);
 		if (path !== root) return stat;
@@ -861,30 +947,32 @@ test("ordinary cleanup preserves a replaced root with 64-bit identity precision 
 		});
 	});
 	syncBuiltinESMExports();
-	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
-	assert.throws(() => view.cleanup());
+	const removal = observeCandidateRemoval(t);
+	assert.throws(() => removeCandidateOwner(owner, (args) => git(commonDir, ...args), () => {
+		renameSync(root, `${root}.saved`);
+		mkdirSync(root);
+		mkdirSync(join(root, ".git"));
+		writeFileSync(join(root, "replacement.txt"), "replacement");
+		replaced = true;
+	}), /identity changed/);
 	assert.equal(replaced, true);
 	assert.equal(readFileSync(join(root, "replacement.txt"), "utf8"), "replacement");
 	assert.equal(existsSync(`${root}.saved`), true);
 	assert.equal(existsSync(ownerMarker(root)), true);
 	assert.equal(existsSync(`${root}.reaper-lock`), false);
-	assert.equal(removes, 0, "distinct 64-bit directory identities must stop cleanup before Git removal");
+	assert.deepEqual(removal.removals, [], "distinct 64-bit directory identities must stop cleanup before removal");
 });
 
-test("ordinary cleanup never unlinks a replaced sidecar after Git removal", (t) => {
+test("ordinary cleanup never unlinks a replaced sidecar after the view removal", (t) => {
 	const cwd = repository(t);
-	let marker = "";
-	const registry = new CandidateViewRegistry((file, args, options) => {
-		const result = execFileSync(file, args, options);
-		if (args[0] === "worktree" && args[1] === "remove") {
-			const bytes = readFileSync(marker);
-			renameSync(marker, `${marker}.saved`);
-			writeFileSync(marker, bytes, { mode: 0o600 });
-		}
-		return result;
-	});
+	const registry = new CandidateViewRegistry();
 	const view = registry.create({ contributorRoot: cwd });
-	marker = ownerMarker(view.root);
+	const marker = ownerMarker(view.root);
+	observeCandidateRemoval(t, { after: () => {
+		const bytes = readFileSync(marker);
+		renameSync(marker, `${marker}.saved`);
+		writeFileSync(marker, bytes, { mode: 0o600 });
+	} });
 	assert.throws(() => view.cleanup(), /ownership changed/i);
 	assert.equal(existsSync(marker), true);
 });
@@ -1437,7 +1525,8 @@ test("candidate view recursively protects nested content and worktree metadata, 
 	try {
 		assert.equal(lstatSync(join(view.root, "nested")).mode & 0o222, 0);
 		assert.equal(lstatSync(join(view.root, "nested", "deeper")).mode & 0o222, 0);
-		assert.equal(lstatSync(join(view.root, ".git")).mode & 0o222, 0);
+		assert.equal(lstatSync(join(view.root, ".git")).isDirectory(), true, "the view owns an isolated Git directory");
+		assert.equal(existsSync(join(contributorRoot, ".git", "worktrees")), false);
 		chmodSync(view.root, 0o755);
 		chmodSync(join(view.root, "nested"), 0o755);
 		chmodSync(join(view.root, "nested", "deeper"), 0o755);
@@ -1681,10 +1770,10 @@ test("candidate view cleanup is confined and idempotent", (t) => {
 	assert.equal(lstatSync(view.root, { throwIfNoEntry: false }), undefined);
 });
 
-test("candidate cleanup preserves a root when Git reports success without deleting it", (t) => {
-	const registry = new CandidateViewRegistry((file, arguments_, options) =>
-		arguments_[0] === "worktree" && arguments_[1] === "remove" ? "" : execFileSync(file, arguments_, options));
+test("candidate cleanup preserves a root when its removal reports success without deleting it", (t) => {
+	const registry = new CandidateViewRegistry();
 	const view = registry.create({ contributorRoot: repository(t) });
+	observeCandidateRemoval(t, { noop: true });
 	assert.equal(lstatSync(view.root).mode & 0o222, 0);
 	assert.throws(() => view.cleanup(), /incomplete/);
 	assert.throws(() => view.cleanup(), /incomplete/);
@@ -2503,7 +2592,7 @@ interface CandidateViewRegistryInternals {
 function bindingFailureRegistry(t: test.TestContext): { registry: CandidateViewRegistry; materializedRoot: () => string | undefined; internals: CandidateViewRegistryInternals } {
 	let root: string | undefined;
 	const registry = new CandidateViewRegistry((file, arguments_, options) => {
-		if (arguments_[0] === "worktree" && arguments_[1] === "add") root = arguments_[arguments_.indexOf("--no-checkout") + 1];
+		root = candidateRoot(arguments_) ?? root;
 		return execFileSync(file, arguments_, options);
 	});
 	t.after(() => registry.cleanupAll());
@@ -2582,17 +2671,12 @@ function materializationFailureRegistry(t: test.TestContext, failureAt: number):
 	const removalAttempts = new Map<string, number>();
 	let materializations = 0;
 	let failPending = true;
+	observeCandidateRemoval(t, { after: (root) => removalAttempts.set(root, (removalAttempts.get(root) ?? 0) + 1) });
 	const registry = new CandidateViewRegistry((file, arguments_, options) => {
-		if (arguments_[0] === "worktree" && arguments_[1] === "add") {
-			const root = arguments_[arguments_.indexOf("--no-checkout") + 1];
-			assert.equal(typeof root, "string", "worktree add must name its candidate root");
+		const root = candidateRoot(arguments_);
+		if (root !== undefined) {
 			roots.push(root);
 			materializations += 1;
-		}
-		if (arguments_[0] === "worktree" && arguments_[1] === "remove") {
-			const root = arguments_[arguments_.indexOf("--force") + 1];
-			assert.equal(typeof root, "string", "worktree remove must name its candidate root");
-			removalAttempts.set(root, (removalAttempts.get(root) ?? 0) + 1);
 		}
 		if (failPending && materializations === failureAt && options.cwd === roots.at(-1) && arguments_[0] === "read-tree") {
 			failPending = false;
@@ -3115,8 +3199,9 @@ test("candidate view materializes an unborn staged repository without mutating t
 	} finally {
 		view.cleanup();
 	}
-	// Cleanup removed the orphan worktree; no worktree lingers and no commit appeared.
-	assert.equal(git(contributorRoot, "worktree", "list").split("\n").filter((line) => line.includes("gentle-ai-candidate")).length, 0);
+	// The view never registered anything in the source; no commit or ref appeared.
+	assert.equal(existsSync(join(contributorRoot, ".git", "worktrees")), false);
+	assert.equal(git(contributorRoot, "for-each-ref"), "");
 	assert.equal(git(contributorRoot, "rev-list", "--all").length, 0);
 });
 
@@ -3214,64 +3299,41 @@ test("candidate view treats an unborn sha256 repository base as the repository-n
 	}
 });
 
-test("candidate view unborn worktree falls back when --orphan is unsupported, preserving isolation, no phantom commit, and contributor immutability", (t) => {
+test("candidate view clone failure propagates a sanitized git-failure and creates nothing in the source", (t) => {
 	const contributorRoot = unbornRepository(t);
-	const indexBefore = readFileSync(join(contributorRoot, ".git", "index"));
-	// Intercept --orphan with status 129 (Git < 2.42 unknown option).
-	const executor: CandidateGitExecutor = (file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add" && args.includes("--orphan")) throw Object.assign(new Error("unknown option"), { status: 129 });
-		return execFileSync(file, args, options);
-	};
-	const view = new CandidateViewRegistry(executor).create({ contributorRoot });
-	try {
-		assert.equal(readFileSync(join(view.root, "staged.txt"), "utf8"), "first staged\n");
-		assert.deepEqual(view.paths, ["staged.txt"]);
-		assert.equal(view.baseTree, emptyTreeOf(contributorRoot));
-		// No phantom commit; contributor index untouched.
-		assert.throws(() => git(contributorRoot, "rev-parse", "--verify", "HEAD"), /fatal/i);
-		assert.equal(git(contributorRoot, "rev-list", "--all").length, 0);
-		assert.deepEqual(readFileSync(join(contributorRoot, ".git", "index")), indexBefore);
-	} finally {
-		view.cleanup();
-	}
-	assert.equal(git(contributorRoot, "worktree", "list").split("\n").filter((line) => line.includes("gentle-ai-candidate")).length, 0);
-	assert.equal(git(contributorRoot, "rev-list", "--all").length, 0);
-});
-
-test("candidate view unborn worktree propagates a non-usage --orphan failure instead of falling back", (t) => {
-	const contributorRoot = unbornRepository(t);
-	// A non-129 status must not trigger the fallback.
 	const calls: string[][] = [];
 	const executor: CandidateGitExecutor = (file, args, options) => {
 		calls.push([...args]);
-		if (args[0] === "worktree" && args[1] === "add" && args.includes("--orphan")) throw Object.assign(new Error("genuine failure"), { status: 128 });
+		if (candidateRoot(args) !== undefined) throw Object.assign(new Error("genuine failure"), { status: 128, stderr: Buffer.from(`fatal: could not read ${realpathSync(contributorRoot)}\n`) });
 		return execFileSync(file, args, options);
 	};
 	let failure: unknown;
 	try { new CandidateViewRegistry(executor).create({ contributorRoot }); } catch (error) { failure = error; }
-	assert.ok(failure instanceof CandidateViewError, "a non-usage --orphan failure must propagate");
+	assert.ok(failure instanceof CandidateViewError, "a clone failure must propagate");
 	assert.equal((failure as CandidateViewError).reason, "candidate-view-git-failure");
-	assert.ok(!calls.some((args) => args[0] === "commit-tree"), "the fallback must not create a temporary commit");
-	assert.ok(!calls.some((args) => args[0] === "worktree" && args.includes("--detach")), "the fallback must not add a detached worktree");
+	const diagnostics = (failure as CandidateViewError).diagnostics as { git_subcommand?: string; stderr?: string };
+	assert.equal(diagnostics.git_subcommand, "clone");
+	assert.equal(diagnostics.stderr, "fatal: could not read <candidate-view>");
+	assert.ok(!calls.some((args) => args[0] === "commit-tree" || (args[0] === "worktree" && args[1] === "add")), "materialization never creates a commit or a worktree");
+	assert.equal(existsSync(join(contributorRoot, ".git", "worktrees")), false);
+	assert.equal(git(contributorRoot, "rev-list", "--all").length, 0);
 });
 
-test("candidate view cleans up a partially registered unborn fallback worktree when a later step fails", (t) => {
+test("candidate view removes a partially materialized unborn view when a later step fails", (t) => {
 	const contributorRoot = unbornRepository(t);
-	// Force the --orphan path to take the pre-2.42 fallback, then fail the
-	// symbolic-ref rewrite that follows `worktree add --no-checkout --detach`.
-	// The worktree is already registered with Git at that point; the cleanup
-	// boundary must remove both the registered worktree and its directory.
+	// The clone exists when read-tree fails inside it; the cleanup boundary must remove it.
+	let root = "";
 	const executor: CandidateGitExecutor = (file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add" && args.includes("--orphan")) throw Object.assign(new Error("unknown option"), { status: 129 });
-		if (args[0] === "symbolic-ref") throw Object.assign(new Error("symbolic-ref failed"), { status: 1 });
+		root = candidateRoot(args) ?? root;
+		if (args[0] === "read-tree" && options.cwd === root) throw Object.assign(new Error("read-tree failed"), { status: 1 });
 		return execFileSync(file, args, options);
 	};
 	let failure: unknown;
 	try { new CandidateViewRegistry(executor).create({ contributorRoot }); } catch (error) { failure = error; }
-	assert.ok(failure instanceof CandidateViewError, "the symbolic-ref failure must propagate");
+	assert.ok(failure instanceof CandidateViewError, "the read-tree failure must propagate");
 	assert.equal((failure as CandidateViewError).reason, "candidate-view-git-failure");
-	// No registered/admin worktree remains.
-	assert.equal(git(contributorRoot, "worktree", "list").split("\n").filter((line) => line.includes("gentle-ai-candidate")).length, 0);
+	assert.notEqual(root, "");
+	assert.equal(existsSync(join(contributorRoot, ".git", "worktrees")), false);
 	// No candidate directory remains under the candidate-view parent.
 	const parent = join(realpathSync(git(contributorRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")), "gentle-ai", "candidate-views");
 	const leftover = existsSync(parent) ? readdirSync(parent).filter((entry) => lstatSync(join(parent, entry)).isDirectory()) : [];
@@ -3287,7 +3349,10 @@ function stagedFinalizeDescriptor(cwd: string, path: string, content: string): N
 }
 
 function candidateViewWorktreeCount(cwd: string): number {
-	return git(cwd, "worktree", "list").split("\n").filter((line) => line.includes("candidate-views")).length;
+	// Views are isolated clones under the candidate-views parent; none is ever a registered worktree.
+	assert.equal(git(cwd, "worktree", "list").includes("candidate-views"), false);
+	const parent = join(cwd, ".git", "gentle-ai", "candidate-views");
+	return existsSync(parent) ? readdirSync(parent).filter((name) => lstatSync(join(parent, name)).isDirectory()).length : 0;
 }
 
 test("gentle-pi#185: a forecast-restored FINALIZE worktree does not leak across the next restore for the same lineage", (t) => {
@@ -3335,9 +3400,9 @@ test("gentle-pi#185 review correction: a restore whose materialization fails lea
 	const cwd = repository(t);
 	const lineageId = "forecast-lineage-185-rollback";
 	const descriptor = stagedFinalizeDescriptor(cwd, "tracked.txt", "forecast change\n");
-	let worktreeAdds = 0;
+	let clones = 0;
 	const executor: CandidateGitExecutor = (file, args, options) => {
-		if (args[0] === "worktree" && args[1] === "add" && ++worktreeAdds === 2) throw Object.assign(new Error("simulated worktree add failure"), { status: 128 });
+		if (candidateRoot(args) !== undefined && ++clones === 2) throw Object.assign(new Error("simulated clone failure"), { status: 128 });
 		return execFileSync(file, args, options);
 	};
 	const registry = new CandidateViewRegistry(executor);

@@ -268,9 +268,14 @@ export class AgentsView {
 									// args, so compare against the stored sanitized form.
 									const sanitized = item.kind === "tool" ? { ...item, args: {} } : item;
 									const previous = prior?.items[index];
-									// Reuse the prior object when content is render-equivalent so the
-									// WeakMap render cache hits; any delta keeps a fresh identity.
-									return previous !== undefined && sameItemValue(previous, sanitized) ? previous : sanitized;
+									// Reuse the prior object when content is render-equivalent at the same
+									// position of the untrimmed thread, so the WeakMap render cache hits;
+									// any delta keeps a fresh identity. Front retention moves every surviving
+									// item to another index, so a changed dropped count is a changed
+									// position: an identically worded block that slid into the slot of a
+									// revealed peer must not inherit the rows cached under that peer.
+									const samePosition = prior?.dropped === thread.dropped;
+									return samePosition && previous !== undefined && sameItemValue(previous, sanitized) ? previous : sanitized;
 								}) as ThreadItem[] });
 							return task;
 						});
@@ -826,8 +831,13 @@ export class AgentsView {
 				lines.push("");
 				cards.push(undefined);
 			}
-			lines.push(...block);
-			for (let index = 0; index < block.length; index += 1) cards.push(card);
+			// One row and its hit target per iteration: a block of some hundred
+			// thousand rows (an expanded generic argument) overflows the call-argument
+			// limit of the engine through a spread.
+			for (const row of block) {
+				lines.push(row);
+				cards.push(card);
+			}
 		};
 		if (thread.dropped > 0) push([this.deps.theme.fg(ROLE.META, `… ${thread.dropped} earlier items not kept`)], undefined);
 		for (const [index, item] of thread.items.entries()) {

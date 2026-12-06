@@ -146,19 +146,30 @@ function toolTitle(item: ToolItem, theme: AgentsThreadTheme, room: number, expan
 	// folded lines: the hint on its rule already names the key that reveals them.
 	if (expanded) {
 		// The expanded card keeps that promise: the formatter returns the whole
-		// command without a summary, the first line keeps to the heading room like
-		// every overlay title, and cardTopRows continues the remaining lines inside
-		// the frame exactly like the main transcript does.
-		const [first = "", ...rest] = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme).split("\n");
-		return [truncateToWidth(first, room, "…"), ...rest].join("\n");
+		// command without a summary, and cardTopRows starts the first line in the
+		// heading room like every overlay title while wrapping what exceeds it,
+		// and the remaining lines, into the body rows of the frame exactly like
+		// the main transcript does. Clipping the first line here would drop its
+		// suffix before that wrap, out of reach of both the click and the key.
+		return formatToolCall(item.name as QuietToolName, item.args ?? {}, theme);
 	}
 	const [first = ""] = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme, { width: room, foldCount: false }).split("\n");
 	return truncateToWidth(first, room, "…");
 }
 
-// Cards with output or folded bash commands can reveal more content.
+// Cards with output, a folded bash command, or a generic head whose collapsed
+// argument pairs clip can reveal more content; anything else is inert.
 export function expandableTool(item: ToolItem): boolean {
-	return item.output.length > 0 || (item.name === "bash" && typeof item.args?.command === "string" && item.args.command.trimEnd().includes(String.fromCharCode(10)));
+	if (item.output.length > 0) return true;
+	// The codemode card and the quiet cards fold only what their body reveals:
+	// for a quiet card that is the later lines of a bash command, never an
+	// argument the head clips.
+	if (item.name === "codemode" || Object.hasOwn(TOOL_GLYPH, item.name)) return item.name === "bash" && typeof item.args?.command === "string" && item.args.command.trimEnd().includes(String.fromCharCode(10));
+	// The generic head clips its collapsed pairs at COLLAPSED_ARGS_CHARS, so the
+	// tail of the arguments stays hidden until the card expands.
+	if (item.args == null) return false;
+	const entries = genericArgEntries(item.args);
+	return entries.length > 0 && genericArgPairs(entries).length > COLLAPSED_ARGS_CHARS;
 }
 
 function expandHint(item: ToolItem, expanded: boolean): string | undefined {
@@ -171,6 +182,23 @@ function replaceTabs(text: string): string {
 	return text.replace(/\t/g, "   ");
 }
 
+// The argument entries a generic head lists. The protocol keeps the argument
+// object as the child sent it, so a key is sanitized here like the protocol
+// sanitizes the tool name, and so is each collapsed value: JSON.stringify
+// escapes the C0 controls but passes DEL and the C1 bytes through to the
+// summary.
+function genericArgEntries(args: unknown): Array<[string, unknown]> {
+	return typeof args === "object" && args !== null && !Array.isArray(args)
+		? Object.entries(args).map(([key, value]): [string, unknown] => [sanitizeTerminalText(key), value])
+		: [["args", args]];
+}
+
+// The collapsed `key=value` pairs of a generic call, the string the head of
+// pi clips at COLLAPSED_ARGS_CHARS.
+function genericArgPairs(entries: ReadonlyArray<readonly [string, unknown]>): string {
+	return entries.map(([key, value]) => `${key}=${sanitizeTerminalText(JSON.stringify(value) ?? String(value))}`).join(" ");
+}
+
 // Pi's formatToolCallWithArgs (render-utils.js): the bold tool name in the
 // toolTitle role, then the collapsed `key=value` pairs clipped to 100
 // characters, or one `  key: value` row per argument when expanded.
@@ -178,13 +206,7 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 	const title = theme.fg("toolTitle", theme.bold ? theme.bold(item.name) : item.name);
 	const args = item.args;
 	if (args == null) return [title];
-	// The protocol keeps the argument object as the child sent it, so a key is
-	// sanitized here like the protocol sanitizes the tool name, and so is each
-	// collapsed value: JSON.stringify escapes the C0 controls but passes DEL
-	// and the C1 bytes through to the summary.
-	const entries: Array<[string, unknown]> = typeof args === "object" && args !== null && !Array.isArray(args)
-		? Object.entries(args).map(([key, value]): [string, unknown] => [sanitizeTerminalText(key), value])
-		: [["args", args]];
+	const entries = genericArgEntries(args);
 	if (entries.length === 0) return [title];
 	if (expanded) {
 		return [title, ...entries.map(([key, value]) => {
@@ -194,7 +216,7 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 			return theme.fg("muted", `  ${key}: ${replaceTabs(text).split("\n").join("\n    ")}`);
 		})];
 	}
-	const pairs = entries.map(([key, value]) => `${key}=${sanitizeTerminalText(JSON.stringify(value) ?? String(value))}`).join(" ");
+	const pairs = genericArgPairs(entries);
 	const preview = pairs.length > COLLAPSED_ARGS_CHARS ? `${pairs.slice(0, COLLAPSED_ARGS_CHARS - 3)}...` : pairs;
 	return [`${title} ${theme.fg("muted", preview)}`];
 }

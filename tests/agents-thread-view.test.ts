@@ -488,6 +488,40 @@ test("ctrl+o expands a minimal multi-line bash card to its whole command above i
 });
 
 
+test("an expanded bash card keeps the overflow of its first command line inside the frame", (t) => {
+	// CodeRabbit U25: the expanded heading clipped its first command line to
+	// the heading room before cardTopRows could wrap it, so the clipped suffix
+	// was reachable by neither a click nor ctrl+o. The whole title now reaches
+	// cardTopRows: one heading row, the overflow continued as card rows.
+	setCardStyle("neon");
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	const NL = String.fromCharCode(10);
+	const words = Array.from({ length: 10 }, (_, index) => `word${index}`);
+	const command = [`echo ${words.join(" ")}`, "echo short"].join(NL);
+	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command }, output: "", running: false, isError: false };
+	const headingRow = new RegExp("^╭─ .+ctrl[+]o to (expand|collapse) ╮$");
+	for (const [content, heading] of [[CARD_CONTENT.MINIMAL, "$ echo"], [CARD_CONTENT.DEFAULT, "$ bash $ echo"]] as const) {
+		setCardContent(content);
+		const collapsed = renderThreadItem(call, plainTheme, 60).map(stripAnsi);
+		assert.equal(collapsed.length, 2, `${content}: the collapsed card is one heading row and its bottom rule`);
+		assert.match(collapsed[0], headingRow, `${content}: the heading keeps to one row with its hint`);
+		assert.ok(collapsed[0].startsWith(`╭─ ${heading} word0 word1 `), `${content}: the heading starts the first command line`);
+		assert.ok(collapsed[0].includes("…"), `${content}: the collapsed heading clips the first line`);
+		assert.equal(collapsed.join(NL).includes("word9"), false, `${content}: the clipped suffix stays hidden while collapsed`);
+		assert.equal(collapsed.join(NL).includes("echo short"), false, `${content}: the second line stays folded while collapsed`);
+		const lines = renderThreadItem(call, plainTheme, 60, { showToolOutput: true });
+		const expanded = lines.map(stripAnsi);
+		assert.match(expanded[0], headingRow, `${content}: the expanded heading keeps to one row with its hint`);
+		for (const text of [...words, "echo short"]) {
+			assert.equal(expanded.some((row) => row.includes(text)), true, `${content}: ${text} stays reachable once expanded`);
+		}
+		assert.equal(expanded.some((row) => row.startsWith("│") && row.includes("word9")), true, `${content}: the overflow of the first line continues inside the frame`);
+		assert.equal(expanded.at(-1)?.startsWith("╰"), true, `${content}: the expanded card closes with its bottom rule`);
+		for (const line of lines) assert.ok(visibleWidth(line) <= 60, `${content}: ${stripAnsi(line)} fits the width`);
+	}
+});
+
 test("renderThreadItem draws the codemode card with its λ Code head and keeps quiet tool cards", () => {
 	setCardStyle("neon");
 	const tagged = { fg: (color: string, text: string) => `[${color}]${text}` };

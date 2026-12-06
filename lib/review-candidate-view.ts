@@ -379,8 +379,8 @@ function git(cwd: string, arguments_: readonly string[], env: NodeJS.ProcessEnv 
 
 // Command-scope configuration for every Git command that writes or reads the candidate view, as
 // scripts/prepare-verifier.mjs does: hooks and fsmonitor never run and line endings are never converted.
-function candidateViewConfig(environment: NodeJS.ProcessEnv, platform: NodeJS.Platform): NodeJS.ProcessEnv {
-	const settings: [string, string][] = [["core.hooksPath", ""], ["core.fsmonitor", "false"], ["core.autocrlf", "false"]];
+function candidateViewConfig(environment: NodeJS.ProcessEnv, platform: NodeJS.Platform, extra: [string, string][] = []): NodeJS.ProcessEnv {
+	const settings: [string, string][] = [["core.hooksPath", ""], ["core.fsmonitor", "false"], ["core.autocrlf", "false"], ...extra];
 	// The view no longer inherits the source config, where Windows users enable long paths (#1619).
 	if (platform === "win32") settings.push(["core.longpaths", "true"]);
 	const result: NodeJS.ProcessEnv = { ...environment, GIT_CONFIG_COUNT: String(settings.length) };
@@ -390,10 +390,12 @@ function candidateViewConfig(environment: NodeJS.ProcessEnv, platform: NodeJS.Pl
 
 // Commands inside the view read no global or system configuration (filters, autocrlf, hooks) and
 // no inherited GIT_* redirection, so only the frozen candidate decides what is materialized.
-function candidateViewEnvironment(platform: NodeJS.Platform): NodeJS.ProcessEnv {
+// The view is a directory this process created, so it is trusted by name: without the contributor's global
+// safe.directory, Git's ownership check would otherwise refuse it on FAT, exFAT or network shares (native review R3-001).
+function candidateViewEnvironment(platform: NodeJS.Platform, root: string): NodeJS.ProcessEnv {
 	const isolated = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 	// Git for Windows rejects NUL as GIT_CONFIG_GLOBAL (#3435) and maps /dev/null like every other platform.
-	return candidateViewConfig({ ...isolated, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }, platform);
+	return candidateViewConfig({ ...isolated, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }, platform, [["safe.directory", root.split("\\").join("/")]]);
 }
 
 function isWithin(parent: string, path: string): boolean {
@@ -491,8 +493,8 @@ function splitNulTerminated(raw: Buffer, errorMessage: string): Buffer[] {
 	return tokens;
 }
 
-function parseTree(cwd: string, tree: string, executor: CandidateGitExecutor): ParsedCandidateTree {
-	const raw = candidateGit(cwd, ["ls-tree", "-r", "-z", tree], process.env, "buffer", executor) as Buffer;
+function parseTree(cwd: string, tree: string, executor: CandidateGitExecutor, environment: NodeJS.ProcessEnv = process.env): ParsedCandidateTree {
+	const raw = candidateGit(cwd, ["ls-tree", "-r", "-z", tree], environment, "buffer", executor) as Buffer;
 	const entries: CandidateTreeEntry[] = [];
 	const gitlinks: CandidateGitlink[] = [];
 	const paths = new Set<string>();
@@ -1059,14 +1061,14 @@ function materializeCandidateView(request: CreateCandidateViewRequest, executor:
 		// alternates and owns its refs, config, index and HEAD, so nothing is registered in the
 		// source `.git/worktrees` and no source-side prune can leave it with a dangling gitdir. A
 		// failed clone removes its own destination; any later failure is removed by the catch below.
-		const viewEnvironment = candidateViewEnvironment(platform);
+		const viewEnvironment = candidateViewEnvironment(platform, root);
 		try {
 			// The clone reads the source with the contributor's own Git configuration (ownership and safe.directory).
 			git(contributorRoot, ["clone", "--shared", "--no-checkout", "--template=", "--", contributorRoot, root], candidateViewConfig(process.env, platform), executor);
 			// An unborn repository keeps the clone's unborn HEAD: no commit, ref or branch is created.
 			if (!unborn) git(root, ["update-ref", "--no-deref", "HEAD", candidateCommit.commit], viewEnvironment, executor);
 			git(root, ["read-tree", candidateTree], viewEnvironment, executor);
-			const tree = parseTree(root, candidateTree, executor);
+			const tree = parseTree(root, candidateTree, executor, viewEnvironment);
 			checkoutMaterializedEntries(root, tree.entries, executor, platform, viewEnvironment);
 			const symlinkHashes = materializeSymlinkEntries(root, tree.entries, executor, viewEnvironment);
 			const entries = tree.entries.map((entry) => {
@@ -1121,7 +1123,7 @@ function assertRecordSafe(record: CandidateViewRecord, platform: NodeJS.Platform
 	}
 	const metadata = lstatSync(join(root, ".git"), { throwIfNoEntry: false });
 	if (!metadata?.isDirectory() || metadata.isSymbolicLink()) throw new CandidateViewError("candidate view metadata is missing or unsafe");
-	const viewEnvironment = candidateViewEnvironment(platform);
+	const viewEnvironment = candidateViewEnvironment(platform, root);
 	if (gitPathTokens(root, ["ls-files", "--others", "--exclude-standard", "-z"], record.gitExecutor, viewEnvironment).length !== 0) throw new CandidateViewError("candidate view contains injected untracked entries");
 	const tree = git(root, ["write-tree"], viewEnvironment, record.gitExecutor);
 	if (tree !== record.candidateTree) throw new CandidateViewError("candidate view index no longer matches its frozen tree");

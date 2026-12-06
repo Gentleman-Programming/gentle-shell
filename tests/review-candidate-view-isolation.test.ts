@@ -210,3 +210,27 @@ test("S1: the orphan sweep removes leftover candidate-view worktrees of dead own
 	assert.equal(listed.includes(realpathSync(userWorktree)), true, "a user worktree is never touched");
 	git(cwd, "worktree", "remove", "--force", live);
 });
+
+// Native review R3-001: without the contributor's global safe.directory, Git's ownership check refuses a view on
+// FAT, exFAT or network shares; every command inside the view trusts exactly the view root.
+test("S1: every Git command inside the view trusts exactly the view root as safe.directory", (t) => {
+	const cwd = repository(t);
+	const seen: { cwd: string; trusted: string[] }[] = [];
+	const registry = new CandidateViewRegistry((file, args, options) => {
+		const env = options.env ?? {};
+		const trusted = Array.from({ length: Number(env.GIT_CONFIG_COUNT ?? 0) }, (_, i) => i)
+			.filter(i => env[`GIT_CONFIG_KEY_${i}`] === "safe.directory").map(i => String(env[`GIT_CONFIG_VALUE_${i}`]));
+		seen.push({ cwd: String(options.cwd), trusted });
+		return execFileSync(file, args, options);
+	});
+	const view = registry.create({ contributorRoot: cwd });
+	try {
+		view.verify();
+		const inside = seen.filter(entry => realpathSync(entry.cwd) === realpathSync(view.root));
+		assert.ok(inside.length > 0, "commands ran inside the view");
+		for (const entry of inside) assert.deepEqual(entry.trusted, [view.root.split("\\").join("/")], JSON.stringify(entry));
+		assert.ok(seen.filter(entry => realpathSync(entry.cwd) === realpathSync(cwd)).every(entry => entry.trusted.length === 0), "the contributor keeps its own configuration");
+	} finally {
+		view.cleanup();
+	}
+});

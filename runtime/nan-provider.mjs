@@ -240,7 +240,7 @@ async function fetchUsageCredits(options
 /**
  * Names the credit-billed plans from the documented allowance constants
  * (nan.builders openapi.json / getting-started: Inference 14,000, Premium 40,000;
- * Community buys packs without a plan allowance). `null` credits means quota-per-model
+ * Community and pack-only accounts both show a zero allowance, so zero stays unnamed). `null` credits means quota-per-model
  * billing, which is the Gentle plan's mode. Other values stay unnamed; the number couples
  * to NaN's published constants and changing them degrades to "Unknown plan" again.
  */
@@ -249,7 +249,6 @@ export function nanPlanFromUsageCredits(credits                                )
 	if (typeof credits.allowance !== "number") return undefined;
 	if (credits.allowance === 14_000) return "Inference";
 	if (credits.allowance === 40_000) return "Premium";
-	if (credits.allowance === 0) return "Community";
 	return undefined;
 }
 
@@ -397,6 +396,8 @@ function createCatalogConfig(options                     = {})
 	let catalog = cloneCatalog(OFFLINE_MODELS);
 	let catalogKey                    ;
 	let verified = false;
+	// Full discovered ids: knownChatModels drops unknown ones, which would fake an exact Gentle pair.
+	let discoveredIds                    = [];
 	let planFromUsage                    ;
 	let credentialRevision = 0;
 	const fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -406,7 +407,7 @@ function createCatalogConfig(options                     = {})
 		getModels: () => cloneCatalog(catalog),
 		verified: () => verified,
 		// Verified Gentle ids win; otherwise the documented /v1/usage constants name the plan.
-		plan: () => (verified ? nanPlanLabel(catalog.map((model) => model.id)) : undefined) ?? planFromUsage,
+		plan: () => (verified ? nanPlanLabel(discoveredIds) : undefined) ?? planFromUsage,
 		refreshModels: async (context                      ) => {
 			const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
 			if (apiKey !== catalogKey) {
@@ -415,6 +416,7 @@ function createCatalogConfig(options                     = {})
 				credentialRevision++;
 				catalog = cloneCatalog(OFFLINE_MODELS);
 				verified = false;
+				discoveredIds = [];
 				planFromUsage = undefined;
 			}
 			const revision = credentialRevision;
@@ -445,7 +447,7 @@ function createCatalogConfig(options                     = {})
 			}
 
 			await context.publish({ update: () => {
-				if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); verified = true; }
+				if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); discoveredIds = [...ids]; verified = true; }
 			} });
 		},
 	};

@@ -697,7 +697,7 @@ test("the usage endpoint names the credit-billed plans from its allowances", () 
 	assert.equal(nanPlanFromUsageCredits(null), "Gentle plan");
 	assert.equal(nanPlanFromUsageCredits({ allowance: 14_000 }), "Inference");
 	assert.equal(nanPlanFromUsageCredits({ allowance: 40_000 }), "Premium");
-	assert.equal(nanPlanFromUsageCredits({ allowance: 0 }), "Community");
+	assert.equal(nanPlanFromUsageCredits({ allowance: 0 }), undefined);
 	assert.equal(nanPlanFromUsageCredits({ allowance: 12_345 }), undefined);
 	assert.equal(nanPlanFromUsageCredits({}), undefined);
 });
@@ -717,7 +717,7 @@ test("the provider resolves its name from both reports, verified ids first", asy
 	const rows: Array<[unknown, string]> = [
 		[{ credits: { allowance: 40_000 } }, "NaN · Premium"],
 		[{ credits: { allowance: 14_000 } }, "NaN · Inference"],
-		[{ credits: { allowance: 0 } }, "NaN · Community"],
+		[{ credits: { allowance: 0 } }, "NaN · Unknown plan"],
 		[{ credits: null }, "NaN · Gentle plan"],
 		[{ credits: { allowance: 500 } }, "NaN · Unknown plan"],
 	];
@@ -730,4 +730,18 @@ test("the provider resolves its name from both reports, verified ids first", asy
 	const silent = mk(500);
 	await silent.refreshModels!(refreshContext({ type: "api_key", key: "test-secret" }));
 	assert.equal(silent.name, "NaN · Unknown plan");
+});
+
+test("the Gentle pair plus an unknown id is not the Gentle plan, while the exact pair is", async () => {
+	const mk = (ids: string[]) => createNativeProvider({
+		fetchImpl: async (input) => String(input).endsWith("/usage")
+			? jsonResponse({ error: "denied" }, 401)
+			: jsonResponse({ data: ids.map((id) => ({ id })) }),
+	});
+	const extra = mk(["deepseek-v4-flash", "glm5.3-flash", "brand-new-model"]);
+	await extra.refreshModels!(refreshContext({ type: "api_key", key: "test-secret" }));
+	assert.equal(extra.name, "NaN · Unknown plan");
+	const exact = mk(["deepseek-v4-flash", "glm5.3-flash"]);
+	await exact.refreshModels!(refreshContext({ type: "api_key", key: "test-secret" }));
+	assert.equal(exact.name, "NaN · Gentle plan");
 });

@@ -1874,6 +1874,16 @@ test("a minimal bash title clips complete graphemes, so a two-column emoji glyph
 	}
 });
 
+test("a minimal bash title shows the empty-command placeholder for a blank command, without a fold count", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// A whitespace-only command has no first line: counting from it would fold
+	// the blank remainder and title the card with a bare ` … +1 line`.
+	const summary = formatToolCall("bash", { command: "   " }, passthroughTheme, { width: 40 });
+	assert.equal(summary, "...", "a blank command titles with the empty-command placeholder alone");
+	assert.ok(!summary.includes("+1 line"), "nothing folds behind a blank command");
+	assert.ok(visibleWidth(summary) <= 40, `"${summary}" measures ${visibleWidth(summary)}`);
+});
+
 test("a minimal bash title clips variation-selector and joined emoji as single glyphs, with an ASCII control", (t) => {
 	useCardContent(t, CARD_CONTENT.MINIMAL);
 	// `❤️` is `❤` plus U+FE0F, `👨‍👩‍👧` joins three emoji with ZWJ, `👍🏽` carries a
@@ -1897,6 +1907,29 @@ test("a minimal bash title clips variation-selector and joined emoji as single g
 	for (const [width, command, title] of cases) {
 		const summary = formatToolCall("bash", { command }, passthroughTheme, { width });
 		assert.equal(summary, title, `${width} columns title "${command}" without splitting a glyph`);
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
+	}
+});
+
+test("a minimal bash title leaves out the folded-line count when the row cannot fit it beside the command", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// ` … +1 line` measures ten columns and ` … +3 lines` eleven. A row that
+	// cannot hold the count after at least one column of the command keeps
+	// the command alone, clipped as before, instead of overflowing with a
+	// count it cannot fit; where the count fits it stays complete and the
+	// command yields to it.
+	const NL = String.fromCharCode(10);
+	const cases = [
+		[8, ["a", "b"], "a"],
+		[10, ["a", "b"], "a"],
+		[11, ["a", "b"], "a … +1 line"],
+		[11, ["a", "b", "c", "d"], "a"],
+		[12, ["a", "b", "c", "d"], "a … +3 lines"],
+		[15, ["echo a", "b"], "echo… … +1 line"],
+	] as const;
+	for (const [width, lines, title] of cases) {
+		const summary = formatToolCall("bash", { command: lines.join(NL) }, passthroughTheme, { width });
+		assert.equal(summary, title, `${width} columns title ${lines.length} command lines within the row`);
 		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
 	}
 });

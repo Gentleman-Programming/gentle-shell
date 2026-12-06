@@ -58,7 +58,7 @@ const COMMIT_LABEL = /\b(baseline|base|candidate)\b(?:[ \t]+(?:commit|ref|sha|re
 const COMMIT_ID = /^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}$/i;
 // An absolute POSIX or Windows path in the handoff; a commit named next to one may belong to that other repository.
 const ABSOLUTE_PATH = /(?:^|[\s`'"(=])((?:\/|[A-Za-z]:[\\/])[^\s`'"(),;]+)/g;
-// `Probe commands:`, `Command:`, `Checks (tests, CLI):` — a colon label naming the probe command forms.
+// `Probe:`, `Probe commands:`, `Probes (tests, CLI):` — a colon label naming the probe command forms.
 // Only an explicit probe label at the start of a line names command forms; generic "Checks:"/"Commands:" labels name
 // behaviors and scripts as often as commands, so they are never read as executables (native review R3-001).
 const PROBE_LABEL = /^[ \t]*(?:[-*+][ \t]+)?probes?(?:[ \t]+(?:commands?|command[ \t]+forms?|forms?))?(?:[ \t]*\([^)\n]*\))?[ \t]*:/i;
@@ -89,7 +89,7 @@ function onPath(name: string, env: Env, exists: (path: string) => boolean): bool
 		.some(dir => extensions.some(extension => exists(join(dir, name + extension))));
 }
 
-// The probe command forms in backticks after a probe/command/check colon label: the spans after it on its line, or,
+// The probe command forms in backticks after a probe colon label: the spans after it on its line, or,
 // when the label ends its line, the first span of each list item below it.
 function probeCommands(text: string): string[] {
 	const commands: string[] = [];

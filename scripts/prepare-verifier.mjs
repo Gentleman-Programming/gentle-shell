@@ -32,12 +32,12 @@ const remaining = () => { const ms = MAX_MS - (performance.now() - started); if 
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 // Git for Windows rejects NUL as GIT_CONFIG_GLOBAL (#3435) and maps /dev/null like every other platform.
 Object.assign(env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "file", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" });
-const git = (cwd, args, input, encoding = "utf8", maxBuffer = 64 * 1024 * 1024) => execFileSync("git", ["-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args], {
-	cwd, env, input, encoding, timeout: remaining(), maxBuffer, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+const git = (cwd, args, input) => execFileSync("git", ["-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args], {
+	cwd, env, input, encoding: "utf8", timeout: remaining(), maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
 });
 const names = text => text.split("\0").filter(Boolean);
 const statAt = path => { try { return lstatSync(path); } catch (error) { if (error.code === "ENOENT") return undefined; throw error; } };
-const toPosix = path => path.split(sep).join("/");
+const under = (dirs, path) => dirs.some(dir => path === dir || path.startsWith(`${dir}/`));
 
 try {
 	const [sourceArg, scratchArg, planArg, ...extra] = process.argv.slice(2);
@@ -52,7 +52,6 @@ try {
 	scratch = realpathSync(scratchArg);
 	const scratchPath = scratchArg.replace(win32 ? /[\\/]+$/ : /\/+$/, "");
 	const scratchStat = lstatSync(scratchPath);
-	// BSD mktemp -d ignores TMPDIR (#3385): any system temp root is accepted, not only os.tmpdir().
 	// BSD mktemp on macOS ignores TMPDIR and uses the per-user temp directory (#3385).
 	const darwinTemp = () => { try { return [execFileSync("getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8", timeout: 5000 }).trim()].filter(Boolean); } catch { return []; } };
 	const tempRoots = [tmpdir(), ...(win32 ? [] : ["/tmp", "/var/tmp"]), ...(process.platform === "darwin" ? darwinTemp() : [])].flatMap(root => { try { return [realpathSync(root)]; } catch { return []; } });
@@ -80,12 +79,12 @@ try {
 		/^extensions\.partialclone=/mi.test(config) || enabled("^core\\.sparsecheckout$") || enabled("^remote\\..*\\.promisor$") || git(source, ["for-each-ref", "--format=%(refname)", "refs/replace"]).trim()) fail("unsupported shallow, shared, sparse, partial or replaced Git history");
 	if (plan.baseline !== undefined && (typeof plan.baseline !== "string" || !/^[a-f0-9]{40,64}$/.test(plan.baseline))) fail("baseline must be a full commit object ID");
 	const indexPath = join(gitDir, "index"), indexHash = hash(readFileSync(indexPath));
-	const staged = git(source, ["ls-files", "--stage", "-z"]);
+	const staged = git(source, ["ls-files", "--stage", "-z"]), stagedEntries = names(staged);
 	// Regular files and symlinks are materialized by Git and gitlinks become submodule clones; unmerged entries have no faithful scratch form.
-	if (names(staged).some(entry => !/^(100644|100755|120000|160000) [a-f0-9]+ 0\t/.test(entry))) fail("unsupported index: conflicts");
+	if (stagedEntries.some(entry => !/^(100644|100755|120000|160000) [a-f0-9]+ 0\t/.test(entry))) fail("unsupported index: conflicts");
 	if (names(git(source, ["ls-files", "-v", "-z"])).some(entry => !entry.startsWith("H "))) fail("unsupported index flags: sparse or assume-unchanged entries");
-	const tracked = names(staged).map(entry => entry.slice(entry.indexOf("\t") + 1));
-	const gitlinks = new Set(names(staged).filter(entry => entry.startsWith("160000 ")).map(entry => entry.slice(entry.indexOf("\t") + 1)));
+	const tracked = stagedEntries.map(entry => entry.slice(entry.indexOf("\t") + 1));
+	const gitlinks = new Set(stagedEntries.filter(entry => entry.startsWith("160000 ")).map(entry => entry.slice(entry.indexOf("\t") + 1)));
 	// The tool guard's sensitive-path policy governs staging too. Naming a sensitive path is refused
 	// before any clone; tracked sensitive files are skipped and reported, never blocked.
 	const namedSensitive = [...include, ...explicitDependencies].filter(path => typeof path === "string" && isSensitiveRepositoryPath(path));
@@ -95,7 +94,7 @@ try {
 		remaining();
 		if (typeof path !== "string" || !path || path.includes("\\") || path.split("/").some(part => !part || part === "." || part === ".." || part.toLowerCase() === ".git") || isAbsolute(path)) fail("unsupported input path: use literal repository-relative paths outside .git");
 		const absolute = join(source, path);
-		if (!inside(source, absolute)) fail("unsupported input outside repository");
+		if (!inside(source, absolute)) fail("unsupported input outside repository"); // trust boundary, kept even though the path checks above make it unreachable
 		// Check each ancestor before following directories, including dependency junctions.
 		for (let current = dirname(absolute); current !== source; current = dirname(current)) {
 			if (statAt(current)?.isSymbolicLink()) fail("unsupported linked input; provide an independent regular-file dependency payload");
@@ -117,7 +116,7 @@ try {
 		const found = [];
 		for (const path of [...new Set([...ignored.filter(path => DEPENDENCY_DIRS.has(path.split("/").at(-1))), ...explicit])].sort()) {
 			if (isSensitiveRepositoryPath(prefix + path)) skippedSensitive.add(prefix + path);
-			else if (!found.some(dependency => path.startsWith(`${dependency}/`))) found.push(path);
+			else if (!under(found, path)) found.push(path);
 		}
 		return found;
 	};
@@ -126,7 +125,6 @@ try {
 		if (!stat?.isDirectory() || stat.isSymbolicLink() || tracked.some(entry => entry === path || entry.startsWith(`${path}/`))) fail(`dependency must be an existing ignored directory without tracked files: ${path}`);
 	}
 	const dependencies = dependencyDirectories(source, "", explicitDependencies), linkedDependencies = new Set(dependencies);
-	const inDependency = path => dependencies.some(dependency => path === dependency || path.startsWith(`${dependency}/`));
 
 	// Unstaged tracked changes: Git materializes the index; only the differing working bytes are copied.
 	// A gitlink path is a submodule directory: its own changes are never copied, only reported as drift.
@@ -142,10 +140,10 @@ try {
 	function collect(path) {
 		const absolute = resolveInput(path), stat = statAt(absolute);
 		if (!stat) fail(`required input missing: ${path}`);
-		if (inDependency(path)) return; // present through the dependency link
+		if (under(dependencies, path)) return; // present through the dependency link
 		if (stat.isSymbolicLink()) {
 			let target;
-			try { target = realpathSync(absolute); } catch { target = undefined; }
+			try { target = realpathSync(absolute); } catch { /* dangling */ }
 			if (!target || !(target === source || inside(source, target))) fail(`unsupported linked input outside the repository: ${path}; name dependency directories in dependencies`);
 			links.set(path, readlinkSync(absolute));
 			return;
@@ -258,7 +256,6 @@ try {
 	// A Python virtual environment is mirrored down to site-packages: editable installs naming the source tree are
 	// rewritten to name the scratch tree, and their compiled finders are left for Python to rebuild in the scratch.
 	const mirror = (root, repository, owned, prefix) => {
-		const inOwned = path => owned.some(dependency => path === dependency || path.startsWith(`${dependency}/`));
 		const top = join(root, ...prefix.split("/").filter(Boolean).map(() => ".."));
 		const walk = (path, venv) => {
 			mkdirSync(target(root, `${path}/.`), { recursive: true });
@@ -277,9 +274,9 @@ try {
 				let to = absolute;
 				if (stat.isSymbolicLink()) {
 					try { to = realpathSync(absolute); } catch { continue; } // a dangling dependency link resolves nowhere
-					const repositoryPath = toPosix(relative(repository, to));
+					const repositoryPath = relative(repository, to).split(sep).join("/");
 					// Inside a venv, a link into the venv itself (lib64 -> lib) reaches the mirrored scratch directories.
-					if (inside(repository, to) && (!inOwned(repositoryPath) || (venv !== undefined && inside(join(repository, venv), to)))) to = join(root, repositoryPath);
+					if (inside(repository, to) && (!under(owned, repositoryPath) || (venv !== undefined && inside(join(repository, venv), to)))) to = join(root, repositoryPath);
 				}
 				link(to, join(root, relativePath));
 			}
@@ -318,8 +315,9 @@ try {
 		[...files.values()].some(file => hash(readFileSync(file.absolute)) !== file.digest) || removed.some(path => statAt(join(source, path))) ||
 		[...links].some(([path, to]) => { const stat = statAt(join(source, path)); return !stat?.isSymbolicLink() || readlinkSync(join(source, path)) !== to; })) fail("source/index changed or copied index differs; no probes permitted");
 	remaining();
-	console.log(JSON.stringify({ status: "ready", work, ...(baselineWork ? { baselineWork } : {}), head, baseline: plan.baseline ?? head, fileCount: files.size + links.size, payloadBytes,
-		linkedDependencies: [...linkedDependencies].sort(), retargetedEditables: [...retargetedEditables].sort(), submodules, ...(dependencyManifestChanges ? { dependencyManifestChanges } : {}),
+	// JSON.stringify omits undefined fields, so baselineWork and dependencyManifestChanges appear only with a baseline.
+	console.log(JSON.stringify({ status: "ready", work, baselineWork, head, baseline: plan.baseline ?? head, fileCount: files.size + links.size, payloadBytes,
+		linkedDependencies: [...linkedDependencies].sort(), retargetedEditables: [...retargetedEditables].sort(), submodules, dependencyManifestChanges,
 		durationMs: performance.now() - started, excludedRuntimeArtifacts, skippedSensitive: [...skippedSensitive].sort(), probesRun: 0 }));
 } catch (error) {
 	console.log(JSON.stringify({ status: "setup-failed", scratch, reason: error instanceof Error ? error.message : String(error),

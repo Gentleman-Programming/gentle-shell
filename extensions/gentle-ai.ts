@@ -65,7 +65,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { PROVIDER_REVIEW_ROLES, builtinAgentDirectories, discoverAgents, loadAgentsConfig, unmatchedProfileKeys } from "../lib/agents-config.ts";
-import { nanPlanFromDisplayName, nanPlanSuggestion, NAN_PROVIDER_ID, type NanPlanSuggestion } from "../lib/nan-provider.ts";
+import { nanPlanFromDisplayName, nanPlanSuggestion, NAN_PROVIDER_ID, NAN_UNVERIFIED_SUFFIX, type NanPlanSuggestion } from "../lib/nan-provider.ts";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -5151,6 +5151,8 @@ class RoutingTablePanel implements OverlayComponent {
 				if (this.nanPlan === undefined) return;
 				const suggestions = this.nanSuggestions();
 				for (const { key, suggestion } of suggestions) this.draft[key] = { ...suggestion };
+				// Close the menu so the drafted rows are visible, not dimmed behind it.
+				this.closeOverlay();
 				const models = [...new Set(suggestions.map(({ suggestion }) => suggestion.model.replace(`${NAN_PROVIDER_ID}/`, "")))].join(" and ");
 				this.say(`Drafted for the ${nanPlanName(this.nanPlan)}: ${models}. Review every row, then Save, Session or Global.`);
 				return;
@@ -6122,6 +6124,9 @@ function nanPlanName(plan: string): string {
 	return plan.endsWith(" plan") ? plan : `${plan} plan`;
 }
 
+/** Shown when NaN model discovery failed, so the NaN rows come from the packaged list, not this key. */
+const NAN_UNVERIFIED_NOTICE = "NaN models are unverified: this key could not confirm its catalog, so suggestions are off. Manual selection still works.";
+
 /** Names the plan the provider proved, without doubling "plan" in the Gentle plan's own name. */
 function nanPlanNotice(plan: string): string {
 	return `${nanPlanName(plan)} detected. Menu \u2192 \u2018Suggest for my plan\u2019 drafts a model and effort for every agent.`;
@@ -6151,13 +6156,15 @@ async function showRoutingTablePanel(
 	} catch { /* Unknown catalog entries do not claim Fast compatibility. */ }
 	let nanPlan: string | undefined;
 	let nanAvailableModelIds: string[] = [];
+	let nanCatalogUnverified = false;
 	try {
 		nanPlan = nanPlanFromDisplayName(ctx.modelRegistry.getProviderDisplayName(NAN_PROVIDER_ID));
 	} catch { /* Without a name, the plan stays unproven. */ }
 	try {
 		const nanModels = (await ctx.modelRegistry.getAvailable()).filter((model) => model.provider === NAN_PROVIDER_ID);
 		// An unverified catalog is the packaged list, not what this key can call: suggest nothing from it.
-		if (!nanModels.some((model) => model.name.endsWith(" (unverified)"))) nanAvailableModelIds = nanModels.map((model) => model.id);
+		nanCatalogUnverified = nanModels.some((model) => model.name.endsWith(NAN_UNVERIFIED_SUFFIX));
+		if (!nanCatalogUnverified) nanAvailableModelIds = nanModels.map((model) => model.id);
 	} catch { /* Without a catalog, the plan has nothing to suggest. */ }
 	const agents = modelAssignmentNames(ctx.cwd);
 	const nanCanSuggest = nanPlanSuggestions(nanPlan, [PROFILE_ORCHESTRATOR_KEY, ...agents], nanAvailableModelIds).length > 0;
@@ -6178,7 +6185,11 @@ async function showRoutingTablePanel(
 					feedback: request.feedback,
 					thinkingSupport,
 					fastModels,
-					notices: [...(request.notices ?? []), ...(nanCanSuggest && nanPlan !== undefined ? [nanPlanNotice(nanPlan)] : [])],
+					notices: [
+						...(request.notices ?? []),
+						...(nanCanSuggest && nanPlan !== undefined ? [nanPlanNotice(nanPlan)] : []),
+						...(nanCatalogUnverified ? [NAN_UNVERIFIED_NOTICE] : []),
+					],
 					nanPlan,
 					nanAvailableModelIds,
 					switchProfile: request.switchProfile,

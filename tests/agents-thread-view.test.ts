@@ -54,6 +54,28 @@ test("regression: expanded generic argument values sanitize controls and retain 
 	assert.ok(rows.some((row) => row.includes("    next   end")));
 });
 
+test("regression: an expanded generic argument value leaks no control byte and keeps its formatting", () => {
+	// The expanded row shows a string value as the child sent it, so the
+	// sanitizer meets the raw bytes: beyond the ESC forms above, the DEL and
+	// C1 bytes that no JSON.stringify pass would have escaped. Line breaks
+	// and tabs are formatting, not escapes, and survive.
+	const DEL = String.fromCharCode(0x7f);
+	const OSC = String.fromCharCode(0x9d);
+	const ST = String.fromCharCode(0x9c);
+	const NL = String.fromCharCode(10);
+	const TAB = String.fromCharCode(9);
+	const value = [`first${OSC}52;c;payload${ST}red${DEL}`, `next${TAB}end`].join(NL);
+	const call = { kind: "tool" as const, callId: "c", name: "search", args: { query: value }, output: "", running: false, isError: false };
+	const rows = renderThreadItem(call, plainTheme, 80, { showToolOutput: true });
+	const controls = rows.flatMap((row) => Array.from(row)).filter((glyph) => {
+		const code = glyph.codePointAt(0) ?? 0;
+		return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+	});
+	assert.deepEqual(controls, [], "no control byte from an argument value reaches the frame");
+	assert.ok(rows.some((row) => row.includes("query: firstred")), "the value renders with its escape sequences stripped");
+	assert.ok(rows.some((row) => row.includes("    next   end")), "the line break opens an indented row and the tab renders as three spaces");
+});
+
 test("regression: minimal bash summaries clip whole graphemes", (t) => {
 	const previous = cardContent();
 	t.after(() => setCardContent(previous));

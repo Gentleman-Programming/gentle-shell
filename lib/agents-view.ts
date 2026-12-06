@@ -981,7 +981,14 @@ export class AgentsView {
 			// rows in a four-row viewport: 50 reads as index 2, which re-derives as
 			// 67). The drag then moves the thumb by the pointer's displacement.
 			// Grabbing the track centres the thumb on the pointer instead.
-			this.scrollbarDrag = { grab: onThumb ? index - thumb.start : Math.floor(thumb.size / 2), y: event.y, scroll: this.scroll, onThumb };
+			// A resize can leave this.scroll beyond the range the frame shows, so the
+			// baseline is clamped to that range: the first drag responds at once,
+			// while the saved position itself is kept. The grab also leaves Follow:
+			// output arriving before the drag must not move the viewport out from
+			// under the baseline.
+			const maxScroll = Math.max(0, bar.total - Math.max(1, bar.rows - 1));
+			this.scrollbarDrag = { grab: onThumb ? index - thumb.start : Math.floor(thumb.size / 2), y: event.y, scroll: Math.min(this.scroll, maxScroll), onThumb };
+			this.follow = false;
 			if (!onThumb) this.scrollToPointer(bar, event.y);
 			return { handled: true, capture: true, render: true };
 		}
@@ -992,8 +999,14 @@ export class AgentsView {
 			if (this.scrollbarDrag.onThumb) {
 				const maxScroll = Math.max(0, bar.total - Math.max(1, bar.rows - 1));
 				const span = Math.max(1, bar.rows - 1 - this.scrollbarThumb(bar).size);
+				const moved = event.y - this.scrollbarDrag.y;
+				const row = event.y - bar.top - 1;
+				// A drag that reaches an end of the track lands on the scroll position
+				// of that end, where the displacement alone stops short of it; a drag
+				// that has not moved vertically keeps the position it grabbed.
+				const end = moved === 0 ? undefined : row <= 0 ? 0 : row >= bar.rows - 2 ? maxScroll : undefined;
 				this.follow = false;
-				this.scroll = Math.max(0, Math.min(maxScroll, Math.round(this.scrollbarDrag.scroll + (event.y - this.scrollbarDrag.y) * maxScroll / span)));
+				this.scroll = end ?? Math.max(0, Math.min(maxScroll, Math.round(this.scrollbarDrag.scroll + moved * maxScroll / span)));
 				this.deps.requestRender();
 			} else {
 				this.scrollToPointer(bar, event.y);

@@ -3,13 +3,13 @@ import test from "node:test";
 import fs, { existsSync, readFileSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { AGENT_MODE, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
 import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, VERDICT_GRACE_MS, VERIFY_BUDGET_MESSAGE, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { PATH_CONSENT_TITLE } from "../lib/path-consent-fence.ts";
@@ -35,7 +35,7 @@ interface Harness {
 	advance(ms: number): void;
 }
 
-function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}): Harness {
+function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; verifyBudgetMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}): Harness {
 	const children: FakeChild[] = [];
 	const timers: Harness["timers"] = [];
 	const asks: Harness["asks"] = [];
@@ -76,7 +76,7 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 		pi: { command: "pi", args: [] },
 	};
 	const store = new TaskStore();
-	const runner = new AgentRunner(store, { maxConcurrency: options.maxConcurrency ?? 2, stallTimeoutMs: options.stallTimeoutMs ?? 10_000, toolStallTimeoutMs: options.toolStallTimeoutMs, cleanupTimeoutMs: options.cleanupTimeoutMs, drainTimeoutMs: options.drainTimeoutMs }, deps, {
+	const runner = new AgentRunner(store, { maxConcurrency: options.maxConcurrency ?? 2, stallTimeoutMs: options.stallTimeoutMs ?? 10_000, toolStallTimeoutMs: options.toolStallTimeoutMs, verifyBudgetMs: options.verifyBudgetMs, cleanupTimeoutMs: options.cleanupTimeoutMs, drainTimeoutMs: options.drainTimeoutMs }, deps, {
 		askUser: async (taskId, ask) => {
 			asks.push({ taskId, method: ask.method });
 			return options.answer ?? { value: "yes" };
@@ -1533,6 +1533,27 @@ test("AgentRunner classifies terminal assistant outcomes only after settlement",
 		assert.equal(finished.status, scenario.status, scenario.name);
 		if (scenario.error) assert.match(finished.error ?? "", scenario.error);
 		else assert.equal(finished.result, "final report");
+		assert.equal(JSON.stringify(finished).includes("never-copy"), false, `${scenario.name} never copies the secret`);
+	}
+});
+
+// #3027: the terminal failure names the provider's own cause, sanitized and bounded.
+test("AgentRunner fails a provider error with its sanitized cause, never its secrets (#3027)", async () => {
+	const cases = [
+		["WebSocket error: read ECONNRESET secret=never-copy", "assistant reported an error (network): WebSocket error: read ECONNRESET secret=[redacted]"],
+		["503 Service Unavailable", "assistant reported an error (provider_unavailable): 503 Service Unavailable"],
+		["413 request too large for https://api.example/v1?key=never-copy", "assistant reported an error (invalid_request): 413 request too large for [url]"],
+	] as const;
+	for (const [errorMessage, expected] of cases) {
+		const { runner, children } = harness();
+		const task = runner.run(request());
+		await tick();
+		children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
+		children[0].emit({ type: "agent_settled" });
+		const finished = await runner.waitFor(task.id);
+		assert.equal(finished.status, TASK_STATUS.FAILED);
+		assert.equal(finished.error, expected);
+		assert.equal(JSON.stringify(finished).includes("never-copy"), false);
 	}
 });
 
@@ -2447,6 +2468,65 @@ test("each child gets its own TMPDIR under the parent's temp dir, removed with i
 	assert.equal(existsSync(childTmp), false, "the child's TMPDIR and everything mktemp created in it are removed");
 });
 
+// #3357: the owner can check the live task's scratch assignment; a removed or
+// replaced directory is never presented as the original one.
+test("liveScratch returns the live task's own scratch, unavailable once removed or replaced, undefined when finished (#3357)", async () => {
+	const launch = async () => {
+		const fake = fakeChild();
+		let childTmp = "";
+		const runner = scratchRunner((env) => { childTmp = env.TMPDIR ?? ""; return fake.child; });
+		const task = runner.run(request({ env: { ...process.env, TMPDIR: tmpdir() } }));
+		assert.equal(runner.liveScratch(task.id), undefined, "a queued task has no live assignment");
+		await tick();
+		return { fake, runner, task, childTmp };
+	};
+
+	const live = await launch();
+	assert.deepEqual(live.runner.liveScratch(live.task.id), { path: live.childTmp });
+	assert.equal(live.runner.liveScratch("no-such-task"), undefined);
+	live.fake.exit(0);
+	await live.runner.waitFor(live.task.id);
+	assert.equal(live.runner.liveScratch(live.task.id), undefined, "a finished task exposes nothing");
+
+	const removed = await launch();
+	fs.rmSync(removed.childTmp, { recursive: true, force: true });
+	assert.deepEqual(removed.runner.liveScratch(removed.task.id), { unavailable: "the scratch directory was removed" });
+	removed.fake.exit(0);
+	await removed.runner.waitFor(removed.task.id);
+
+	const replaced = await launch();
+	// Hold the original inode open so the new directory cannot reuse its number.
+	const held = process.platform === "win32" ? undefined : fs.openSync(replaced.childTmp, "r");
+	try {
+		fs.rmSync(replaced.childTmp, { recursive: true, force: true });
+		fs.mkdirSync(replaced.childTmp);
+		assert.deepEqual(replaced.runner.liveScratch(replaced.task.id), { unavailable: "the scratch directory was replaced after launch" });
+	} finally {
+		if (held !== undefined) fs.closeSync(held);
+	}
+	replaced.fake.exit(0);
+	await replaced.runner.waitFor(replaced.task.id);
+	assert.equal(existsSync(replaced.childTmp), false, "the runtime still removes the path at the end");
+});
+
+test("liveScratch names a live task without an allocated scratch as unavailable (#3357)", async () => {
+	const fake = fakeChild();
+	const blocker = fs.mkdtempSync(join(tmpdir(), "ga-file-"));
+	try {
+		// A TMPDIR that is a file makes mkdtemp fail, so no scratch is allocated.
+		const file = join(blocker, "not-a-dir");
+		fs.writeFileSync(file, "");
+		const runner = scratchRunner(() => fake.child);
+		const task = runner.run(request({ env: { TMPDIR: file } }));
+		await tick();
+		assert.deepEqual(runner.liveScratch(task.id), { unavailable: "no scratch directory was allocated for this task" });
+		fake.exit(0);
+		await runner.waitFor(task.id);
+	} finally {
+		fs.rmSync(blocker, { recursive: true, force: true });
+	}
+});
+
 test("a child TMPDIR is removed when spawn throws", async () => {
 	let childTmp = "";
 	const runner = scratchRunner((env) => { childTmp = env.TMPDIR ?? ""; throw new Error("spawn failed intentionally"); });
@@ -2813,4 +2893,199 @@ test("a task cancelled after Pi accepted the new model records that model", asyn
 	const done = await h.runner.waitFor(task.id);
 	assert.equal(done.model, "fb-za/two");
 	assert.equal(done.fallbackFrom, "fb-z/one");
+});
+
+// S19: a message to a child stuck in a command reaches it. Pi's `steer` waits
+// for the running tool, so an urgent message aborts the run and arrives as the
+// next prompt once the child is idle; the abort never ends the task.
+const verifier: AgentDefinition = { ...explorer, name: "gentle-ai-verify" };
+const holdAbort = { state: {}, hold: (command: Record<string, unknown>) => command.type === "abort" };
+
+function abortRun(child: FakeChild, callId = "t1"): void {
+	child.emit({ type: "tool_execution_end", toolCallId: callId, isError: true, result: { content: [{ type: "text", text: "Command aborted" }] } });
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "aborted" }] });
+	child.emit({ type: "agent_settled", aborted: true });
+}
+
+function answerAbort(child: FakeChild): void {
+	const abort = child.written.find((command) => command.type === "abort");
+	assert.ok(abort, "the runner asked the child to abort its run");
+	child.emit({ type: "response", id: abort.id, command: "abort", success: true });
+}
+
+test("S19: an urgent message interrupts the running tool, arrives as the next prompt and the task keeps running", async () => {
+	const h = harness(holdAbort);
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
+	await tick();
+	assert.equal(h.runner.interrupt(task.id, "Stop and report what you have"), "interrupted");
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
+	assert.equal(child.written.some((command) => command.type === "steer"), false, "an urgent message never waits behind the running tool");
+	abortRun(child);
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "prompt").length, 1, "the message waits until the aborted run is idle");
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING, "the interrupt-originated abort is not a terminal outcome");
+	answerAbort(child);
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, "Stop and report what you have");
+	const running = h.store.get(task.id)!;
+	assert.equal(running.status, TASK_STATUS.RUNNING);
+	assert.equal(running.error, null);
+	assert.ok(h.store.thread(task.id).items.some((item) => item.kind === THREAD_ITEM.NOTE && item.text === "interrupted bash to deliver an urgent message"));
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Partial report." }] }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "Partial report.");
+});
+
+test("S19: an urgent message without a tool in flight is steered, and a plain abort still ends the task", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	assert.equal(h.runner.interrupt(task.id, "Also check lib/"), "steered");
+	await tick();
+	assert.equal(child.written.some((command) => command.type === "abort"), false);
+	assert.equal(child.written.filter((command) => command.type === "steer").at(-1)?.message, "Also check lib/");
+	assert.equal(h.runner.interrupt("no-such-task", "x"), undefined);
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "aborted" }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED, "an abort the parent did not request keeps its terminal outcome");
+	assert.equal(done.error, "assistant aborted");
+});
+
+test("S19: the running tool reports its start, a bounded redacted command and the redacted tail of its output", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	assert.equal(h.runner.runningTool(task.id), undefined, "no tool in flight");
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: `API_TOKEN=sk-live-abcdefghijklmnop pnpm test \\\n  --reporter dot ${"x".repeat(300)}` } });
+	await tick();
+	const started = h.runner.runningTool(task.id)!;
+	assert.equal(started.name, "bash");
+	assert.equal(typeof started.startedAt, "number");
+	assert.equal(started.tail, "");
+	assert.equal(started.command.length, 200);
+	assert.match(started.command, /^API_TOKEN=\[redacted\] pnpm test \\ --reporter dot x+…$/);
+	assert.doesNotMatch(started.command, /sk-live/);
+	const output = ["one", "two", "three", "four", "five", "six", "Authorization: Bearer abc.def.ghi", "", "done 7/9"].join("\n");
+	child.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: output }] } });
+	await tick();
+	assert.equal(h.runner.runningTool(task.id)?.tail, "four\nfive\nsix\nAuthorization: [redacted]\ndone 7/9");
+	child.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: "y".repeat(2000) }] } });
+	await tick();
+	assert.equal(h.runner.runningTool(task.id)?.tail.length, 600, "the tail is bounded");
+	child.emit({ type: "tool_execution_start", toolCallId: "t2", toolName: "read", args: { path: "lib/a.ts" } });
+	child.emit({ type: "tool_execution_end", toolCallId: "t1", isError: false });
+	await tick();
+	assert.equal(h.runner.runningTool(task.id)?.command, '{"path":"lib/a.ts"}', "a tool without a command shows its arguments");
+	child.emit({ type: "tool_execution_end", toolCallId: "t2", isError: false });
+	await tick();
+	assert.equal(h.runner.runningTool(task.id), undefined);
+	assert.doesNotMatch(JSON.stringify(h.store.get(task.id)), /API_TOKEN|reporter dot|done 7\/9/, "the task record persists no running-tool command or output");
+	h.runner.cancel(task.id);
+	await h.runner.waitFor(task.id);
+});
+
+test("S18: at the verification budget the verifier is interrupted and asked for its verdict, which completes the task", async () => {
+	const budget = 60 * 60_000;
+	const h = harness({ ...holdAbort, verifyBudgetMs: budget, stallTimeoutMs: 2 * budget, toolStallTimeoutMs: 2 * budget });
+	const task = h.runner.run(request({ agent: verifier }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "pnpm test" } });
+	await tick();
+	h.advance(budget);
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "abort").length, 1, "the budget interrupts the running probe");
+	abortRun(child);
+	answerAbort(child);
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, VERIFY_BUDGET_MESSAGE);
+	assert.equal(VERIFY_BUDGET_MESSAGE, "Verification budget exhausted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.");
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "partial: unit passed, e2e unrun" }] }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "partial: unit passed, e2e unrun");
+	assert.ok(h.timers.filter((timer) => timer.ms === VERDICT_GRACE_MS).every((timer) => timer.cancelled), "the grace ends with the task");
+});
+
+test("S18: a verifier that gives no verdict within the grace times out with its last answer kept", async () => {
+	const budget = 60 * 60_000;
+	const h = harness({ ...holdAbort, verifyBudgetMs: budget, stallTimeoutMs: 2 * budget, toolStallTimeoutMs: 2 * budget });
+	const task = h.runner.run(request({ agent: verifier }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Unit tests passed; running e2e." } });
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "pnpm e2e" } });
+	await tick();
+	h.advance(budget);
+	await tick();
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING, "the budget asks for a verdict before stopping");
+	assert.equal(VERDICT_GRACE_MS, 3 * 60_000);
+	h.advance(VERDICT_GRACE_MS);
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.TIMED_OUT);
+	assert.equal(done.error, "verification budget of 60 min exhausted; no verdict 3 min after asking for one");
+	assert.equal(done.result, "Unit tests passed; running e2e.", "the last answer text is kept as the result");
+});
+
+test("S18: a verifier's tool stall interrupts the probe and asks for a verdict instead of a silent kill", async () => {
+	const h = harness({ ...holdAbort, stallTimeoutMs: FOUR_MIN_MS, toolStallTimeoutMs: 30 * 60_000 });
+	const task = h.runner.run(request({ agent: verifier }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "pnpm test" } });
+	await tick();
+	const toolTimer = h.timers.filter((timer) => timer.ms === 30 * 60_000 && !timer.cancelled).at(-1)!;
+	toolTimer.fn();
+	await tick();
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+	assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
+	assert.ok(h.store.thread(task.id).items.some((item) => item.kind === THREAD_ITEM.NOTE && item.text === "interrupted bash to deliver an urgent message"));
+	const grace = h.timers.filter((timer) => timer.ms === VERDICT_GRACE_MS && !timer.cancelled);
+	assert.equal(grace.length, 1);
+	grace[0].fn();
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.TIMED_OUT);
+	assert.equal(done.error, 'stalled for 30 min with tool "bash" still running after: bash; no verdict 3 min after the interrupt');
+});
+
+test("S18: the verification budget and verdict grace apply to gentle-ai-verify only", async () => {
+	const budget = 60 * 60_000;
+	const h = harness({ verifyBudgetMs: budget, stallTimeoutMs: FOUR_MIN_MS, toolStallTimeoutMs: 30 * 60_000 });
+	const task = h.runner.run(request());
+	await tick();
+	assert.equal(h.timers.filter((timer) => timer.ms === budget).length, 0, "no budget for other agents");
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "pnpm test" } });
+	await tick();
+	h.timers.filter((timer) => timer.ms === 30 * 60_000 && !timer.cancelled).at(-1)!.fn();
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.TIMED_OUT);
+	assert.equal(done.error, 'stalled for 30 min with tool "bash" still running after: bash');
+	assert.equal(h.children[0].written.some((command) => command.type === "abort"), false);
+});
+
+test("S18: runner exposes the packaged probe runner only to the verifier", async () => {
+	for (const agent of [verifier, explorer]) {
+		const h = harness();
+		const task = h.runner.run(request({ agent, env: { GENTLE_PI_VERIFIER_PROBE_RUNNER: "/stale/runner" } }));
+		await tick();
+		const runner = h.spawnOptions[0].env.GENTLE_PI_VERIFIER_PROBE_RUNNER;
+		if (agent === verifier) {
+			assert.ok(runner && isAbsolute(runner));
+			assert.equal(basename(runner), "run-probe.mjs");
+			assert.equal(basename(dirname(runner)), "scripts");
+			assert.equal(dirname(runner), dirname(h.spawnOptions[0].env.GENTLE_PI_VERIFIER_PREPARER!));
+		} else assert.equal(runner, undefined);
+		h.runner.cancel(task.id);
+		await tick();
+	}
 });

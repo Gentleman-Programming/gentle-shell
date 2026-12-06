@@ -41,22 +41,37 @@ export interface PromptQueue {
 	readonly pending: boolean;
 	/**
 	 * Runs `ask` after every earlier decision settles, with `ctx` through `withBlockingUi`: a decision answered without
-	 * a dialog (a live grant) emits nothing.
+	 * a dialog (a live grant) emits nothing. A `signal` that is or becomes aborted before the decision's turn rejects it
+	 * at once with `signal.reason`: `ask` never runs and the queue continues.
 	 */
-	decide<C extends { ui?: object }, T>(label: string, ctx: C, ask: (ctx: C) => Promise<T>): Promise<T>;
+	decide<C extends { ui?: object }, T>(label: string, ctx: C, ask: (ctx: C) => Promise<T>, signal?: AbortSignal): Promise<T>;
 }
 
-/** `onIdle` runs each time the last pending decision settles. */
+/** `onIdle` runs each time the last pending decision settles; its errors never change a decision's result. */
 export function createPromptQueue(emitBlocked: (event: PromptBlockedEvent) => void, onIdle: () => void): PromptQueue {
 	let tail: Promise<unknown> = Promise.resolve();
 	let pending = 0;
 	return {
 		get pending() { return pending > 0; },
-		decide(label, ctx, ask) {
+		decide(label, ctx, ask, signal) {
 			pending += 1;
-			const result = tail.then(() => ask(withBlockingUi(ctx, active => emitBlocked(active ? { active: true, label } : { active: false }))));
-			tail = result.then(() => undefined, () => undefined);
-			return result.finally(() => { if (--pending === 0) onIdle(); });
+			let abandon!: (reason: unknown) => void;
+			const abandoned = new Promise<never>((_resolve, reject) => { abandon = reject; });
+			const onAbort = () => abandon(signal!.reason);
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
+			// The turn stays in line even when abandoned, so a later decision never overtakes an earlier one.
+			const turn = tail.then(() => {
+				signal?.removeEventListener("abort", onAbort);
+				if (signal?.aborted) throw signal.reason;
+				return ask(withBlockingUi(ctx, active => emitBlocked(active ? { active: true, label } : { active: false })));
+			});
+			tail = turn.then(() => undefined, () => undefined);
+			const result = signal ? Promise.race([turn, abandoned]) : turn;
+			return result.finally(() => {
+				if (--pending !== 0) return;
+				try { onIdle(); } catch { /* An idle listener never turns a settled decision into a failure. */ }
+			});
 		},
 	};
 }

@@ -744,20 +744,21 @@ export function agentResultPreview(text: string): string {
 }
 
 // Host-side answer to a child's dialog: the same ctx.ui the human already
-// uses, so a subagent's question looks like any other pi dialog.
-export async function answerThroughUi(ui: ExtensionContext["ui"] | undefined, ask: AskRequest, raw: Record<string, unknown>): Promise<AskAnswer> {
+// uses, so a subagent's question looks like any other pi dialog. `signal` dismisses
+// the dialog (Pi's editor takes no signal, so an open editor waits for the human).
+export async function answerThroughUi(ui: ExtensionContext["ui"] | undefined, ask: AskRequest, raw: Record<string, unknown>, signal?: AbortSignal): Promise<AskAnswer> {
 	if (!ui) return { cancelled: true };
 	const title = `${AGENTS_GLYPH} ${ask.title}`;
 	switch (ask.method) {
 		case "select": {
 			const options = Array.isArray(raw.options) ? raw.options.map(String) : [];
-			const value = await ui.select(title, options);
+			const value = await ui.select(title, options, { signal });
 			return value === undefined ? { cancelled: true } : { value };
 		}
 		case "confirm":
-			return { confirmed: await ui.confirm(title, typeof raw.message === "string" ? raw.message : "") };
+			return { confirmed: await ui.confirm(title, typeof raw.message === "string" ? raw.message : "", { signal }) };
 		case "input": {
-			const value = await ui.input(title, typeof raw.placeholder === "string" ? raw.placeholder : undefined);
+			const value = await ui.input(title, typeof raw.placeholder === "string" ? raw.placeholder : undefined, { signal });
 			return value === undefined ? { cancelled: true } : { value };
 		}
 		case "editor": {
@@ -2134,7 +2135,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	const runner = new AgentRunner(store, loadAgentsConfig({ cwd: process.cwd(), home: deps.home, agentHome }), deps, {
-		askUser: (_taskId, ask, raw) => decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => answerThroughUi(queued.ui, ask, raw)),
+		// R4-001: a child that becomes terminal dismisses its shown dialog or skips its queued one.
+		askUser: (taskId, ask, raw) => {
+			const childEnded = new AbortController();
+			const current = store.get(taskId);
+			if (!current || isFinished(current.status)) childEnded.abort();
+			const unsubscribe = childEnded.signal.aborted ? () => {} : store.subscribe(taskId, task => { if (isFinished(task.status)) childEnded.abort(); });
+			return decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => answerThroughUi(queued.ui, ask, raw, childEnded.signal), childEnded.signal).finally(unsubscribe);
+		},
 		onNotification: (task, message) => {
 			if (activeSessionId() !== task.parentSessionId || isFinished(task.status)) return false;
 			messages.enqueueNotification(task, message, deps.now());
@@ -2733,7 +2741,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				const canonicalParent = resolveSessionWorktree(parentCwd, parentCwd);
 				const spelling = nativeRootSpelling(selectedRoot);
 				if (!identity || (canonicalParent && identity.commonDir === canonicalParent.commonDir) || spelling !== identity.root || !isAbsolute(spelling) || realpathSync(spelling) !== spelling) throw new Error("repository_root must select a canonical independent Git repository.");
-				await decisions.decide("Foreign clone consent", ctx, queued => foreignGrants.authorize(queued, identity, { continuation: resume !== undefined, signal }));
+				await decisions.decide("Foreign clone consent", ctx, queued => foreignGrants.authorize(queued, identity, { continuation: resume !== undefined, signal }), signal);
 				// #3612: the human approved this repository; later children may read and write it.
 				recordRepositoryRootGrant(ctx.sessionManager, ctx.sessionManager.getSessionId(), identity.root);
 				foreignIdentity = identity;
@@ -3403,7 +3411,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					} else {
 						const labels = recipientSelectionLabels(agentHome, candidates, activations);
 						if (!ctx.hasUI) return text(`Several recipient orchestrators are available. Ask the user to choose one of these recipient labels; do not ask for a session ID:\n${labels.map((label) => `- ${label}`).join("\n")}\nSending still requires interactive human consent.`, { gentleAgents: { candidates: candidates.map((candidate, index) => ({ label: labels[index]!, sessionId: candidate.sessionId })) } });
-						const selected = await decisions.decide("Recipient selection awaiting input", ctx, queued => queued.ui.select("Select recipient orchestrator", labels, { signal }));
+						const selected = await decisions.decide("Recipient selection awaiting input", ctx, queued => queued.ui.select("Select recipient orchestrator", labels, { signal }), signal);
 						if (selected === undefined || activeTransportFor(ctx) !== transport || signal?.aborted) return text("Message selection was cancelled.", { error: "cancelled" });
 						const index = labels.indexOf(selected);
 						if (index < 0) return text("Message selection was cancelled.", { error: "cancelled" });
@@ -3418,7 +3426,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (recipient === undefined || !validTransportSessionId(recipient)) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
 			if (recipient === transport.sessionId) return text("Error: cannot send a message to the active session.", { error: "self" });
 			try {
-				await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal }));
+				await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal }), signal);
 			} catch (error) {
 				if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 				return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });

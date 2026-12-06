@@ -77,3 +77,43 @@ test("the wrapped context keeps every other property of the original context", a
 	assert.equal(await queue.decide("Read", ctx, async c => c.sessionManager), "live");
 	assert.equal(reads, 1, "a liveness getter is read through, not snapshotted");
 });
+
+test("R3-001: a queued decision whose caller aborts before its turn rejects at once, never asks, emits no edge, and the queue continues", async () => {
+	const events: unknown[] = [];
+	let idle = 0;
+	const queue = createPromptQueue(event => events.push(event), () => { idle++; });
+	const { ui, shown, answers } = fakeUi();
+	const settledBy = (promise: Promise<unknown>) => Promise.race([promise.then(() => "resolved", (error: unknown) => error), tick().then(() => "still pending")]);
+	const first = queue.decide("First", { ui }, c => c.ui.select("first", []));
+	let asked = 0;
+	const caller = new AbortController();
+	const aborted = queue.decide("Aborted", { ui }, c => { asked++; return c.ui.select("aborted", []); }, caller.signal);
+	const preAborted = AbortSignal.abort();
+	const late = queue.decide("Already aborted", { ui }, c => { asked++; return c.ui.select("late", []); }, preAborted);
+	const third = queue.decide("Third", { ui }, c => c.ui.select("third", []));
+	assert.equal(await settledBy(late), preAborted.reason, "an already aborted caller is rejected without waiting for its turn");
+	await tick();
+	caller.abort();
+	assert.equal(await settledBy(aborted), caller.signal.reason, "the caller's abort rejects the queued decision before the earlier one is answered");
+	assert.deepEqual(shown, ["first"]);
+	assert.equal(queue.pending, true, "the shown and the later decision are still pending");
+	answers[0]!("Deny");
+	assert.equal(await first, "Deny");
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["first", "third"], "the queue continues past the aborted decisions");
+	answers[1]!("Allow once");
+	assert.equal(await third, "Allow once");
+	assert.equal(asked, 0, "an aborted decision never runs its ask");
+	assert.deepEqual(events, [{ active: true, label: "First" }, { active: false }, { active: true, label: "Third" }, { active: false }], "an aborted decision emits no Herdr edge");
+	assert.equal(queue.pending, false);
+	assert.equal(idle, 1);
+});
+
+test("R3-003: a throwing idle listener never changes a decision's result", async () => {
+	const queue = createPromptQueue(() => {}, () => { throw new Error("listener failed"); });
+	const { ui } = fakeUi();
+	assert.equal(await queue.decide("Granted", { ui }, async () => "granted"), "granted");
+	await assert.rejects(queue.decide("Denied", { ui }, async () => { throw new Error("denied"); }), /^Error: denied$/);
+	assert.equal(queue.pending, false);
+});

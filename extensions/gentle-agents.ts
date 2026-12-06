@@ -1685,6 +1685,19 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		return parentRunActive ? "run" : "hold";
 	};
+	// Child content waits for a turn boundary only while the host still runs the
+	// parent. Pi settles a run even when its agent_end never reached extensions
+	// (#1517), so the counter defers to the host: an idle parent has no boundary
+	// coming and gets the content at once. A context that cannot answer keeps
+	// the counter's decision.
+	const awaitsTurnBoundary = (): boolean => {
+		if (activeAgentRuns === 0) return false;
+		try {
+			if (!parentCtx?.isIdle()) return true;
+		} catch { return true; }
+		activeAgentRuns = 0;
+		return false;
+	};
 
 	const endPromptStart = () => {
 		promptStarting = false;
@@ -2014,7 +2027,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		refreshJobStatus();
 		requestRender();
-		if (activeAgentRuns === 0) flushAll();
+		if (!awaitsTurnBoundary()) flushAll();
 	};
 	const settleJob = (job: JobRecord) => {
 		if (job.status !== "running") {
@@ -2035,7 +2048,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		messages.invalidateTask(task.id);
 		completions.enqueue(task, deps.now());
 		completionsMaybePending = true;
-		if (activeAgentRuns === 0) flushAll();
+		if (!awaitsTurnBoundary()) flushAll();
 	};
 
 	// `agent_start`/`agent_end` bracket a parent agent run; `turn_end` fires at
@@ -2114,7 +2127,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		onNotification: (task, message) => {
 			if (activeSessionId() !== task.parentSessionId || isFinished(task.status)) return false;
 			messages.enqueueNotification(task, message, deps.now());
-			if (activeAgentRuns === 0) flushMessages();
+			if (!awaitsTurnBoundary()) flushMessages();
 			return true;
 		},
 		onQuery: (task, requestId, message) => {
@@ -2123,7 +2136,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (task.mode === AGENT_MODE.TASK) yieldedTaskIds.add(task.id);
 			try {
 				messages.enqueueQuery(task, requestId, message, deps.now());
-				if (activeAgentRuns === 0) flushMessages(true);
+				if (!awaitsTurnBoundary()) flushMessages(true);
 				const queries = herdrQueries.get(task.id) ?? new Set<string>();
 				queries.add(requestId); herdrQueries.set(task.id, queries);
 				emitHerdrTasks(task.parentSessionId);

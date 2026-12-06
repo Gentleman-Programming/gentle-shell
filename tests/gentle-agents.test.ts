@@ -7445,6 +7445,43 @@ test("between agent_end and agent_settled the parent run is still active, so chi
 	await fire("session_shutdown", ctx);
 });
 
+// #1517: Pi settles a run even when its agent_end never reached extensions
+// (a failed run whose failure events threw). The host is idle again and no
+// further turn boundary is coming, so child content that settles afterwards
+// must reach the parent at once instead of waiting for a boundary.
+for (const kind of ["completion", "notification"] as const) {
+	test(`#1517 a ${kind} after a run that settled without agent_end reaches the idle parent at once`, async () => {
+		const { pi, tools, fire, sent, userMessages, delivery } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		await fire("session_start", ctx);
+		await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Missed agent_end", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		await fire("agent_start", ctx);
+		await fire("agent_settled", ctx);
+		if (kind === "completion") {
+			harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+			harness.children[0].emit({ type: "agent_settled" });
+		} else {
+			harness.children[0].message({ id: "n1", kind: "notification", message: "progress" });
+		}
+		await tick();
+		const type = kind === "completion" ? "gentle-agents.result" : "gentle-agents.message";
+		assert.deepEqual(sent.map((entry) => [entry.message.customType, entry.options]), [[type, { triggerTurn: false }]], "the content is stored for the idle parent without a later boundary");
+		assert.equal(userMessages.length, 1, "the idle parent is woken once");
+		assert.deepEqual(delivery, [`custom:${type}`, "user"]);
+		await fire("agent_start", ctx);
+		await fire("turn_end", ctx);
+		await fire("agent_end", ctx);
+		await fire("agent_settled", ctx);
+		await tick();
+		assert.equal(sent.length, 1, "later boundaries never replay it");
+		assert.equal(userMessages.length, 1, "later boundaries never repeat the wake");
+		await fire("session_shutdown", ctx);
+	});
+}
+
 // sendUserMessage is fire-and-forget: an input handler can swallow the wake,
 // or the host can reject it, and neither emits an extension event. A wake
 // that never starts a run must not suppress later wakes beyond a bounded grace.

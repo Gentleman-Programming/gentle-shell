@@ -2083,6 +2083,27 @@ test("GentlePromptEditor gives extension shortcuts precedence over selection cho
 	} finally { editor.dispose(); }
 });
 
+// gentle-shell#3690: the full prompt editor, with Vim editing off and on (Vim insert mode bypasses the selection
+// engine), never selects the draft on Option+E, so the composed accent lands at the cursor.
+test("#3690: Option+E in the prompt editor keeps the draft with Vim off and on", () => {
+	for (const vim of [false, true]) {
+		for (const optionE of ["\x1be", "\x1b[101;3u", "\x1b[101;3:1u"]) {
+			const editor = new GentlePromptEditor(fakeTui as never, editorTheme as never, fakeKeybindings as never, {
+				fg: (_role: string, text: string) => text, bold: (text: string) => text, requestRender() {}, pending: () => false, now: () => 0,
+				doubleEscCancelEnabled: () => false, dispatchQueuedText() {}, tuiVersion: () => INSTALLED_PI,
+			});
+			try {
+				if (vim) editor.setVimPolicy("on");
+				editor.setText("Hola, la AI es");
+				editor.handleInput(optionE);
+				assert.doesNotMatch(editor.render(80).join("\n"), /\x1b\[7m/, `vim=${vim} ${JSON.stringify(optionE)} selects nothing`);
+				editor.handleInput("ú");
+				assert.equal(editor.getText(), "Hola, la AI esú", `vim=${vim} ${JSON.stringify(optionE)}`);
+			} finally { editor.dispose(); }
+		}
+	}
+});
+
 test("GentlePromptEditor keeps alt+a select-all when no extension claims it", () => {
 	const { pi, handlers } = fakePi(); gentleShell(pi, {});
 	const { ctx, ui } = fakeContext(); const editor = installedPrompt(ctx, ui, handlers);

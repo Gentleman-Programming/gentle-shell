@@ -3411,7 +3411,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					} else {
 						const labels = recipientSelectionLabels(agentHome, candidates, activations);
 						if (!ctx.hasUI) return text(`Several recipient orchestrators are available. Ask the user to choose one of these recipient labels; do not ask for a session ID:\n${labels.map((label) => `- ${label}`).join("\n")}\nSending still requires interactive human consent.`, { gentleAgents: { candidates: candidates.map((candidate, index) => ({ label: labels[index]!, sessionId: candidate.sessionId })) } });
-						const selected = await decisions.decide("Recipient selection awaiting input", ctx, queued => queued.ui.select("Select recipient orchestrator", labels, { signal }), signal);
+						const selected = await decisions.decide("Recipient selection awaiting input", ctx, queued => queued.ui.select("Select recipient orchestrator", labels, { signal }), signal)
+							.catch(error => { if (signal?.aborted) return undefined; throw error; });
 						if (selected === undefined || activeTransportFor(ctx) !== transport || signal?.aborted) return text("Message selection was cancelled.", { error: "cancelled" });
 						const index = labels.indexOf(selected);
 						if (index < 0) return text("Message selection was cancelled.", { error: "cancelled" });

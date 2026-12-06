@@ -87,8 +87,8 @@ const SCOPE_BUTTON = "[Scope]";
 // A visible scrollbar needs its own column beside the transcript, with one
 // blank column between the content and the track.
 const SCROLLBAR_MIN_WIDTH = 14;
-const SCROLLBAR_TRACK = "┃";
-const SCROLLBAR_THUMB = "█";
+const SCROLLBAR_TRACK = "│";
+const SCROLLBAR_THUMB = "┃";
 const KEYS = [
 	["j/k", "task"],
 	["ctrl+j/k", "scroll"],

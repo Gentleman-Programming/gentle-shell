@@ -2,7 +2,7 @@ import { pickModel, sharedCooldown, shouldFallBack, type ModelCooldown } from ".
 import type { FallbackChain } from "./model-fallback-store.ts";
 import { fallbackContinuePrompt } from "./model-fallback-notice.ts";
 import { isSessionChangeEvidence, type SessionChangeEvidence } from "./session-changes.ts";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
@@ -238,6 +238,8 @@ interface LiveTask {
 	instructionsTransportDir?: string;
 	/** The child's own TMPDIR, removed when the child ends unless its exit is unconfirmed. */
 	scratchDir?: string;
+	/** The identity of scratchDir when it was created, so a replaced directory is never reported as it (#3357). */
+	scratchIdentity?: { realPath: string; dev: number; ino: number };
 	cleanupDeadlineAt: number | undefined;
 	/** The child's last reported background-job state, if any (#2266). */
 	childJobState?: { running: number; pending: boolean };
@@ -656,6 +658,30 @@ export class AgentRunner {
 		return task;
 	}
 
+	/**
+	 * The scratch directory assigned to a live task of this runner, never
+	 * persisted (#3357). Undefined when the task is not live here; the path only
+	 * while it is still the very directory created at launch.
+	 */
+	liveScratch(id: string): { path: string } | { unavailable: string } | undefined {
+		const live = this.live.get(id);
+		const task = this.store.get(id);
+		if (!live || live.terminal || !task || isFinished(task.status)) return undefined;
+		if (!live.scratchDir) return { unavailable: "no scratch directory was allocated for this task" };
+		if (!live.scratchIdentity) return { unavailable: "the scratch directory identity was not recorded at launch" };
+		let current: { realPath: string; dev: number; ino: number; directory: boolean };
+		try {
+			const stat = statSync(live.scratchDir);
+			current = { realPath: realpathSync(live.scratchDir), dev: stat.dev, ino: stat.ino, directory: stat.isDirectory() };
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { unavailable: "the scratch directory was removed" };
+			return { unavailable: `the scratch directory cannot be checked: ${(error as NodeJS.ErrnoException).code ?? "error"}` };
+		}
+		const original = live.scratchIdentity;
+		if (!current.directory || current.dev !== original.dev || current.ino !== original.ino || current.realPath !== original.realPath) return { unavailable: "the scratch directory was replaced after launch" };
+		return { path: live.scratchDir };
+	}
+
 	waitFor(id: string): Promise<TaskRecord> {
 		const current = this.store.get(id);
 		if (!current) return Promise.reject(new Error(`no task ${id}`));
@@ -827,6 +853,7 @@ export class AgentRunner {
 		// instead of asking the parent. Best effort: without it the child keeps
 		// the inherited TMPDIR.
 		let scratchDir: string | undefined;
+		let scratchIdentity: LiveTask["scratchIdentity"];
 		try {
 			const inherited = request.env.TMPDIR?.trim();
 			// A relative TMPDIR would resolve against this process, not the child cwd.
@@ -837,6 +864,10 @@ export class AgentRunner {
 			try { chmodSync(scratchDir, DIR_MODE); } catch { /* best effort */ }
 			env.TMPDIR = scratchDir;
 			if (this.processControl.platform === "win32") { env.TMP = scratchDir; env.TEMP = scratchDir; }
+			try {
+				const created = statSync(scratchDir);
+				scratchIdentity = { realPath: realpathSync(scratchDir), dev: created.dev, ino: created.ino };
+			} catch { /* Without an identity the assignment is reported unavailable, never guessed. */ }
 		} catch { scratchDir = undefined; }
 		let child: ChildLike;
 		const launch = this.launchRequest(id, request);
@@ -860,7 +891,7 @@ export class AgentRunner {
 		}
 		launch.announce?.();
 		const processGroup = detached && typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
-		const live: LiveTask = { child, sawRunEvent: false, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
+		const live: LiveTask = { child, sawRunEvent: false, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, scratchIdentity, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
 		if (request.prepareResponseObservations) {
 			let ready = false;
 			live.observationPreparation = () => ready;

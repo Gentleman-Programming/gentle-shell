@@ -81,6 +81,8 @@ export interface AgentEndEvent {
 	diagnostic?: string;
 	/** Present only when outcome is "error". */
 	errorCategory?: TerminalErrorCategory;
+	/** The provider's error text, sanitized to one bounded line; only with outcome "error" (#3027). */
+	detail?: string;
 }
 export interface AgentSettledEvent { type: typeof TASK_EVENT.AGENT_SETTLED }
 export interface ErrorEvent { type: typeof TASK_EVENT.ERROR; message: string }
@@ -279,6 +281,33 @@ function terminalErrorCategory(message: { errorMessage?: unknown; rawStopReason?
 	return TERMINAL_ERROR_CATEGORY.UNAVAILABLE;
 }
 
+const ERROR_DETAIL_MAX = 300;
+const REDACTED = "[redacted]";
+const SECRET_KEY = "(?:token|secret|password|passwd|authorization|cookie|private[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|api[_-]?key|[a-z0-9]+[_-](?:token|secret|key))";
+// Order matters: whole URLs and labeled credentials go before the shapes they contain.
+const DETAIL_REDACTIONS: ReadonlyArray<readonly [RegExp, string]> = [
+	[/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "[url]"],
+	[new RegExp(`("${SECRET_KEY}"\\s*:\\s*)"(?:\\\\.|[^"\\\\])*"`, "gi"), `$1"${REDACTED}"`],
+	[new RegExp(`\\b(${SECRET_KEY})(\\s*:\\s*)(?:(?:Bearer|Basic|Token)\\s+)?[^\\s,;]+`, "gi"), `$1$2${REDACTED}`],
+	[/\b(Bearer|Basic)\s+[^\s,;]+/gi, `$1 ${REDACTED}`],
+	[/\b([A-Za-z_][\w.-]*)=[^\s&,;]+/g, `$1=${REDACTED}`],
+	[/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|\bgh[pousr]_[A-Za-z0-9_]{8,}|\bAKIA[A-Z0-9]{16}\b|\bAIza[A-Za-z0-9_-]{20,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, REDACTED],
+	[/(?:\/Users|\/home|\b[A-Za-z]:\\Users)[\\/][^\\/\s]+/g, "~"],
+];
+
+/** The provider's own error text as one bounded line with credentials, URLs and home paths redacted (#3027). */
+function terminalErrorDetail(errorMessage: unknown): string | undefined {
+	if (typeof errorMessage !== "string") return undefined;
+	let text = errorMessage.slice(0, ERROR_SCAN_MAX);
+	// A cut token may be a partial secret no pattern recognizes: drop it.
+	if (errorMessage.length > ERROR_SCAN_MAX) text = text.slice(0, Math.max(0, text.search(/\s\S*$/)));
+	text = clean(text);
+	for (const [pattern, replacement] of DETAIL_REDACTIONS) text = text.replace(pattern, replacement);
+	text = text.replace(/\s+/g, " ").trim();
+	if (text.length === 0) return undefined;
+	return text.length <= ERROR_DETAIL_MAX ? text : `${text.slice(0, ERROR_DETAIL_MAX - 1)}${ELLIPSIS}`;
+}
+
 /** The closed error category of a failed assistant message; undefined unless it stopped with an error. */
 export function assistantErrorCategory(message: { stopReason?: unknown; errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown } | undefined): TerminalErrorCategory | undefined {
 	return message && clean(message.stopReason).toLowerCase() === "error" ? terminalErrorCategory(message) : undefined;
@@ -290,11 +319,14 @@ function terminalAssistant(messages: unknown): Omit<AgentEndEvent, "type"> {
 		const message = messages[index] as { role?: string; content?: unknown; stopReason?: unknown; errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown };
 		if (message?.role !== "assistant") continue;
 		const stopReason = clean(message.stopReason).toLowerCase();
-		// Do not preserve unbounded provider error payloads. Only a category from
-		// the closed vocabulary leaves this function, never the scanned text.
+		// Never an unbounded provider payload: a closed category plus, when the
+		// provider said why, one sanitized bounded line of its text (#3027).
 		if (stopReason === "error") {
 			const errorCategory = terminalErrorCategory(message);
-			return { text: "", outcome: "error", diagnostic: `assistant reported an error (${errorCategory})`, errorCategory };
+			const detail = terminalErrorDetail(message.errorMessage);
+			return detail === undefined
+				? { text: "", outcome: "error", diagnostic: `assistant reported an error (${errorCategory})`, errorCategory }
+				: { text: "", outcome: "error", diagnostic: `assistant reported an error (${errorCategory}): ${detail}`, errorCategory, detail };
 		}
 		if (stopReason === "aborted") return { text: "", outcome: "aborted", diagnostic: "assistant aborted" };
 		const text = contentText(message.content);

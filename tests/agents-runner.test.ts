@@ -1533,6 +1533,27 @@ test("AgentRunner classifies terminal assistant outcomes only after settlement",
 		assert.equal(finished.status, scenario.status, scenario.name);
 		if (scenario.error) assert.match(finished.error ?? "", scenario.error);
 		else assert.equal(finished.result, "final report");
+		assert.equal(JSON.stringify(finished).includes("never-copy"), false, `${scenario.name} never copies the secret`);
+	}
+});
+
+// #3027: the terminal failure names the provider's own cause, sanitized and bounded.
+test("AgentRunner fails a provider error with its sanitized cause, never its secrets (#3027)", async () => {
+	const cases = [
+		["WebSocket error: read ECONNRESET secret=never-copy", "assistant reported an error (network): WebSocket error: read ECONNRESET secret=[redacted]"],
+		["503 Service Unavailable", "assistant reported an error (provider_unavailable): 503 Service Unavailable"],
+		["413 request too large for https://api.example/v1?key=never-copy", "assistant reported an error (invalid_request): 413 request too large for [url]"],
+	] as const;
+	for (const [errorMessage, expected] of cases) {
+		const { runner, children } = harness();
+		const task = runner.run(request());
+		await tick();
+		children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
+		children[0].emit({ type: "agent_settled" });
+		const finished = await runner.waitFor(task.id);
+		assert.equal(finished.status, TASK_STATUS.FAILED);
+		assert.equal(finished.error, expected);
+		assert.equal(JSON.stringify(finished).includes("never-copy"), false);
 	}
 });
 
@@ -2445,6 +2466,65 @@ test("each child gets its own TMPDIR under the parent's temp dir, removed with i
 	fake.exit(0);
 	await runner.waitFor(task.id);
 	assert.equal(existsSync(childTmp), false, "the child's TMPDIR and everything mktemp created in it are removed");
+});
+
+// #3357: the owner can check the live task's scratch assignment; a removed or
+// replaced directory is never presented as the original one.
+test("liveScratch returns the live task's own scratch, unavailable once removed or replaced, undefined when finished (#3357)", async () => {
+	const launch = async () => {
+		const fake = fakeChild();
+		let childTmp = "";
+		const runner = scratchRunner((env) => { childTmp = env.TMPDIR ?? ""; return fake.child; });
+		const task = runner.run(request({ env: { ...process.env, TMPDIR: tmpdir() } }));
+		assert.equal(runner.liveScratch(task.id), undefined, "a queued task has no live assignment");
+		await tick();
+		return { fake, runner, task, childTmp };
+	};
+
+	const live = await launch();
+	assert.deepEqual(live.runner.liveScratch(live.task.id), { path: live.childTmp });
+	assert.equal(live.runner.liveScratch("no-such-task"), undefined);
+	live.fake.exit(0);
+	await live.runner.waitFor(live.task.id);
+	assert.equal(live.runner.liveScratch(live.task.id), undefined, "a finished task exposes nothing");
+
+	const removed = await launch();
+	fs.rmSync(removed.childTmp, { recursive: true, force: true });
+	assert.deepEqual(removed.runner.liveScratch(removed.task.id), { unavailable: "the scratch directory was removed" });
+	removed.fake.exit(0);
+	await removed.runner.waitFor(removed.task.id);
+
+	const replaced = await launch();
+	// Hold the original inode open so the new directory cannot reuse its number.
+	const held = process.platform === "win32" ? undefined : fs.openSync(replaced.childTmp, "r");
+	try {
+		fs.rmSync(replaced.childTmp, { recursive: true, force: true });
+		fs.mkdirSync(replaced.childTmp);
+		assert.deepEqual(replaced.runner.liveScratch(replaced.task.id), { unavailable: "the scratch directory was replaced after launch" });
+	} finally {
+		if (held !== undefined) fs.closeSync(held);
+	}
+	replaced.fake.exit(0);
+	await replaced.runner.waitFor(replaced.task.id);
+	assert.equal(existsSync(replaced.childTmp), false, "the runtime still removes the path at the end");
+});
+
+test("liveScratch names a live task without an allocated scratch as unavailable (#3357)", async () => {
+	const fake = fakeChild();
+	const blocker = fs.mkdtempSync(join(tmpdir(), "ga-file-"));
+	try {
+		// A TMPDIR that is a file makes mkdtemp fail, so no scratch is allocated.
+		const file = join(blocker, "not-a-dir");
+		fs.writeFileSync(file, "");
+		const runner = scratchRunner(() => fake.child);
+		const task = runner.run(request({ env: { TMPDIR: file } }));
+		await tick();
+		assert.deepEqual(runner.liveScratch(task.id), { unavailable: "no scratch directory was allocated for this task" });
+		fake.exit(0);
+		await runner.waitFor(task.id);
+	} finally {
+		fs.rmSync(blocker, { recursive: true, force: true });
+	}
 });
 
 test("a child TMPDIR is removed when spawn throws", async () => {

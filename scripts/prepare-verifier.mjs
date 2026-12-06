@@ -21,7 +21,8 @@ const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const inside = (root, path) => { const rel = relative(root, path); return rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
 const remaining = () => { const ms = MAX_MS - (performance.now() - started); if (ms <= 0) fail(`preparation deadline exceeded (${MAX_MS}ms)`); return Math.ceil(ms); };
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
-Object.assign(env, { GIT_CONFIG_GLOBAL: win32 ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "file", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" });
+// Git for Windows rejects NUL as GIT_CONFIG_GLOBAL (#3435) and maps /dev/null like every other platform.
+Object.assign(env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "file", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" });
 const git = (cwd, args, input, encoding = "utf8", maxBuffer = 64 * 1024 * 1024) => execFileSync("git", ["-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args], {
 	cwd, env, input, encoding, timeout: remaining(), maxBuffer, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
 });
@@ -67,10 +68,11 @@ try {
 	if (plan.baseline !== undefined && (typeof plan.baseline !== "string" || !/^[a-f0-9]{40,64}$/.test(plan.baseline))) fail("baseline must be a full commit object ID");
 	const indexPath = join(gitDir, "index"), indexHash = hash(readFileSync(indexPath));
 	const staged = git(source, ["ls-files", "--stage", "-z"]);
-	// Regular files and symlinks are materialized by Git; submodules and unmerged entries have no faithful scratch form.
-	if (names(staged).some(entry => !/^(100644|100755|120000) [a-f0-9]+ 0\t/.test(entry))) fail("unsupported index: submodules or conflicts");
+	// Regular files and symlinks are materialized by Git and gitlinks become submodule clones; unmerged entries have no faithful scratch form.
+	if (names(staged).some(entry => !/^(100644|100755|120000|160000) [a-f0-9]+ 0\t/.test(entry))) fail("unsupported index: conflicts");
 	if (names(git(source, ["ls-files", "-v", "-z"])).some(entry => !entry.startsWith("H "))) fail("unsupported index flags: sparse or assume-unchanged entries");
 	const tracked = names(staged).map(entry => entry.slice(entry.indexOf("\t") + 1));
+	const gitlinks = new Set(names(staged).filter(entry => entry.startsWith("160000 ")).map(entry => entry.slice(entry.indexOf("\t") + 1)));
 	// The tool guard's sensitive-path policy governs staging too. Naming a sensitive path is refused
 	// before any clone; tracked sensitive files are skipped and reported, never blocked.
 	const namedSensitive = [...include, ...explicitDependencies].filter(path => typeof path === "string" && isSensitiveRepositoryPath(path));
@@ -95,23 +97,28 @@ try {
 	}
 
 	// Dependency directories: ignored directories with a known install name, plus the plan's explicit ones.
-	const ignoredDirectories = names(git(source, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"]))
-		.filter(path => path.endsWith("/")).map(path => path.slice(0, -1));
+	// `prefix` names a submodule's path in the superproject, so reported paths stay superproject-relative.
+	const dependencyDirectories = (repository, prefix, explicit = []) => {
+		const ignored = names(git(repository, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"]))
+			.filter(path => path.endsWith("/")).map(path => path.slice(0, -1));
+		const found = [];
+		for (const path of [...new Set([...ignored.filter(path => DEPENDENCY_DIRS.has(path.split("/").at(-1))), ...explicit])].sort()) {
+			if (isSensitiveRepositoryPath(prefix + path)) skippedSensitive.add(prefix + path);
+			else if (!found.some(dependency => path.startsWith(`${dependency}/`))) found.push(path);
+		}
+		return found;
+	};
 	for (const path of explicitDependencies) {
 		const stat = statAt(resolveInput(path));
 		if (!stat?.isDirectory() || stat.isSymbolicLink() || tracked.some(entry => entry === path || entry.startsWith(`${path}/`))) fail(`dependency must be an existing ignored directory without tracked files: ${path}`);
 	}
-	const candidates = [...new Set([...ignoredDirectories.filter(path => DEPENDENCY_DIRS.has(path.split("/").at(-1))), ...explicitDependencies])].sort();
-	const dependencies = [];
-	for (const path of candidates) {
-		if (isSensitiveRepositoryPath(path)) skippedSensitive.add(path);
-		else if (!dependencies.some(dependency => path.startsWith(`${dependency}/`))) dependencies.push(path);
-	}
+	const dependencies = dependencyDirectories(source, "", explicitDependencies), linkedDependencies = new Set(dependencies);
 	const inDependency = path => dependencies.some(dependency => path === dependency || path.startsWith(`${dependency}/`));
 
 	// Unstaged tracked changes: Git materializes the index; only the differing working bytes are copied.
+	// A gitlink path is a submodule directory: its own changes are never copied, only reported as drift.
 	for (const path of names(git(source, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"]))) {
-		if (skippedSensitive.has(path)) continue;
+		if (skippedSensitive.has(path) || gitlinks.has(path)) continue;
 		const absolute = resolveInput(path), stat = statAt(absolute);
 		if (!stat) removed.push(path);
 		else if (stat.isSymbolicLink()) links.set(path, readlinkSync(absolute));
@@ -149,7 +156,7 @@ try {
 	if (Number(capacity.bavail) * Number(capacity.bsize) < payloadBytes || (Number(capacity.ffree) > 0 && Number(capacity.ffree) < files.size)) fail("insufficient scratch capacity for required regular-file payload");
 
 	// --shared reads the source objects through alternates; refs, config, index and stash stay independent.
-	const clone = dir => git(scratch, ["clone", "--shared", "--no-checkout", "--template=", "--", source, dir]);
+	const clone = (from, dir) => git(scratch, ["clone", "--shared", "--no-checkout", "--template=", "--", from, dir]);
 	// Writes never pass through a link the preparer created (a dependency link leads into the source).
 	const target = (root, path) => {
 		for (let current = dirname(join(root, path)); current !== root; current = dirname(current)) {
@@ -158,15 +165,39 @@ try {
 		mkdirSync(dirname(join(root, path)), { recursive: true });
 		return join(root, path);
 	};
-	const materialize = (dir, entries) => {
+	// `repository` is the source checkout `dir` mirrors; `record` collects the candidate tree's submodules for the receipt.
+	const materialize = (dir, entries, repository, prefix, record) => {
 		// Without entries the index already holds the tree to materialize (the baseline's read-tree HEAD).
 		if (entries !== undefined) { git(dir, ["read-tree", "--empty"]); if (entries) git(dir, ["update-index", "-z", "--index-info"], entries); }
-		const paths = names(git(dir, ["ls-files", "-z"]));
-		const hidden = paths.filter(isSensitiveRepositoryPath), shown = paths.filter(path => !isSensitiveRepositoryPath(path));
-		for (const path of hidden) skippedSensitive.add(path);
-		if (shown.length) git(dir, ["checkout-index", "-f", "-z", "--stdin"], shown.join("\0") + "\0");
+		const index = names(git(dir, ["ls-files", "--stage", "-z"])).map(entry => entry.match(/^(\d{6}) ([a-f0-9]+) \d\t(.*)$/s));
+		const hidden = index.filter(([, , , path]) => isSensitiveRepositoryPath(prefix + path)), shown = index.filter(entry => !hidden.includes(entry));
+		for (const [, , , path] of hidden) skippedSensitive.add(prefix + path);
+		// Gitlinks are never handed to checkout-index: each becomes its own clone below.
+		const regular = shown.filter(([, mode]) => mode !== "160000").map(([, , , path]) => path);
+		if (regular.length) git(dir, ["checkout-index", "-f", "-z", "--stdin"], regular.join("\0") + "\0");
 		// Tracked sensitive paths stay in the index and HEAD (receipt contract) but are hidden from the scratch working tree.
-		if (hidden.length) git(dir, ["update-index", "--skip-worktree", "-z", "--stdin"], hidden.join("\0") + "\0");
+		if (hidden.length) git(dir, ["update-index", "--skip-worktree", "-z", "--stdin"], hidden.map(([, , , path]) => path).join("\0") + "\0");
+		for (const [, mode, commit, path] of shown) if (mode === "160000") submodule(dir, path, commit, repository, prefix, record);
+	};
+	// An initialized source submodule is shared-cloned at the commit the index records; an uninitialized one is the
+	// empty directory Git leaves. Its unstaged changes are not copied: drift reports them.
+	const submodule = (dir, path, commit, repository, prefix, record) => {
+		const from = join(repository, path), at = target(dir, path), name = prefix + path, dotGit = statAt(join(from, ".git"));
+		let initialized = false;
+		if (statAt(from)?.isDirectory() && dotGit && !dotGit.isSymbolicLink() && (dotGit.isDirectory() || dotGit.isFile())) {
+			try { initialized = realpathSync(git(from, ["rev-parse", "--show-toplevel"]).trim()) === realpathSync(from); }
+			catch { fail(`submodule ${name}: source is not a readable Git repository`); }
+		}
+		if (!initialized) { mkdirSync(at, { recursive: true }); record?.push({ path: name, commit, drift: false }); return; }
+		try { git(from, ["cat-file", "-e", `${commit}^{commit}`]); } catch { fail(`submodule ${name}: recorded commit ${commit} is not in the source submodule`); }
+		record?.push({ path: name, commit, drift: git(from, ["rev-parse", "HEAD"]).trim() !== commit || git(from, ["status", "--porcelain"]) !== "" });
+		clone(from, at);
+		git(at, ["update-ref", "--no-deref", "HEAD", commit]);
+		git(at, ["read-tree", "HEAD"]);
+		materialize(at, undefined, from, `${name}/`, record);
+		const own = dependencyDirectories(from, `${name}/`);
+		for (const dependency of own) linkedDependencies.add(`${name}/${dependency}`);
+		mirror(at, from, own, `${name}/`);
 	};
 	const link = (to, at) => {
 		const directory = statAt(to) ? statSync(to).isDirectory() : false;
@@ -175,31 +206,32 @@ try {
 	};
 	// Each dependency directory becomes a real directory whose entries link to the source entries. A link that
 	// leads back into the repository outside every dependency (a workspace package) is retargeted into the scratch tree.
-	const mirror = root => {
+	const mirror = (root, repository, owned, prefix) => {
+		const inOwned = path => owned.some(dependency => path === dependency || path.startsWith(`${dependency}/`));
 		const walk = path => {
 			mkdirSync(target(root, `${path}/.`), { recursive: true });
-			for (const entry of readdirSync(join(source, path)).sort()) {
+			for (const entry of readdirSync(join(repository, path)).sort()) {
 				remaining();
-				const relativePath = `${path}/${entry}`, absolute = join(source, relativePath), stat = lstatSync(absolute);
-				if (isSensitiveRepositoryPath(relativePath)) { skippedSensitive.add(relativePath); continue; }
+				const relativePath = `${path}/${entry}`, absolute = join(repository, relativePath), stat = lstatSync(absolute);
+				if (isSensitiveRepositoryPath(prefix + relativePath)) { skippedSensitive.add(prefix + relativePath); continue; }
 				if (stat.isDirectory() && entry.startsWith("@")) { walk(relativePath); continue; }
 				let to = absolute;
 				if (stat.isSymbolicLink()) {
 					try { to = realpathSync(absolute); } catch { continue; } // a dangling dependency link resolves nowhere
-					const repositoryPath = toPosix(relative(source, to));
-					if (inside(source, to) && !inDependency(repositoryPath)) to = join(root, repositoryPath);
+					const repositoryPath = toPosix(relative(repository, to));
+					if (inside(repository, to) && !inOwned(repositoryPath)) to = join(root, repositoryPath);
 				}
 				link(to, join(root, relativePath));
 			}
 		};
-		for (const dependency of dependencies) walk(dependency);
+		for (const dependency of owned) walk(dependency);
 	};
 
-	const work = join(scratch, "work");
-	clone(work);
+	const work = join(scratch, "work"), submodules = [];
+	clone(source, work);
 	if (git(work, ["rev-parse", "HEAD"]).trim() !== head) fail("source HEAD changed during preparation");
 	if (plan.baseline) git(work, ["cat-file", "-e", `${plan.baseline}^{commit}`]);
-	materialize(work, staged);
+	materialize(work, staged, source, "", submodules);
 	for (const path of removed) if (statAt(join(work, path))) unlinkSync(join(work, path));
 	for (const [path, to] of links) { const at = target(work, path); if (statAt(at)) unlinkSync(at); symlinkSync(to, at); }
 	for (const [path, file] of files) {
@@ -210,15 +242,15 @@ try {
 		writeFileSync(at, bytes, { mode: file.mode });
 		if (!win32) chmodSync(at, file.mode & 0o7777);
 	}
-	mirror(work);
+	mirror(work, source, dependencies, "");
 	let baselineWork, dependencyManifestChanges;
 	if (plan.baseline) {
 		baselineWork = join(scratch, "baseline");
-		clone(baselineWork);
+		clone(source, baselineWork);
 		git(baselineWork, ["update-ref", "--no-deref", "HEAD", plan.baseline]);
 		git(baselineWork, ["read-tree", "HEAD"]);
-		materialize(baselineWork);
-		mirror(baselineWork);
+		materialize(baselineWork, undefined, source, "");
+		mirror(baselineWork, source, dependencies, "");
 		// Both trees share the installed dependencies; name the manifests that differ so baseline results are read with that in mind.
 		dependencyManifestChanges = names(git(work, ["diff", "--name-only", "-z", "--no-renames", plan.baseline, "--"])).filter(path => DEPENDENCY_MANIFEST.test(path)).sort();
 	}
@@ -227,7 +259,7 @@ try {
 		[...links].some(([path, to]) => { const stat = statAt(join(source, path)); return !stat?.isSymbolicLink() || readlinkSync(join(source, path)) !== to; })) fail("source/index changed or copied index differs; no probes permitted");
 	remaining();
 	console.log(JSON.stringify({ status: "ready", work, ...(baselineWork ? { baselineWork } : {}), head, baseline: plan.baseline ?? head, fileCount: files.size + links.size, payloadBytes,
-		linkedDependencies: dependencies, ...(dependencyManifestChanges ? { dependencyManifestChanges } : {}),
+		linkedDependencies: [...linkedDependencies].sort(), submodules, ...(dependencyManifestChanges ? { dependencyManifestChanges } : {}),
 		durationMs: performance.now() - started, excludedRuntimeArtifacts, skippedSensitive: [...skippedSensitive].sort(), probesRun: 0 }));
 } catch (error) {
 	console.log(JSON.stringify({ status: "setup-failed", scratch, reason: error instanceof Error ? error.message : String(error),

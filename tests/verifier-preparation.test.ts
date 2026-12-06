@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const helper = new URL("../scripts/prepare-verifier.mjs", import.meta.url);
-const env = { ...process.env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+// S9 / #3435: Git for Windows rejects NUL; /dev/null works on every platform.
+const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 const win32 = process.platform === "win32";
 // S2/S7: what preparation must never change in the source repository (fsmonitor disabled so reading cannot run it).
 const sourceState = (dir: string) => {
@@ -321,8 +322,9 @@ test("#3401 S3: a repository tracking a fixture key file prepares ready (gentle-
 test("#3401: an ordinary repository's receipt gains only an empty skippedSensitive", t => {
 	const result = fixture(t).prepare(["selected [x].cjs"]);
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(Object.keys(result.receipt).sort(), ["baseline", "baselineWork", "dependencyManifestChanges", "durationMs", "excludedRuntimeArtifacts", "fileCount", "head", "linkedDependencies", "payloadBytes", "probesRun", "skippedSensitive", "status", "work"]);
+	assert.deepEqual(Object.keys(result.receipt).sort(), ["baseline", "baselineWork", "dependencyManifestChanges", "durationMs", "excludedRuntimeArtifacts", "fileCount", "head", "linkedDependencies", "payloadBytes", "probesRun", "skippedSensitive", "status", "submodules", "work"]);
 	assert.deepEqual(result.receipt.skippedSensitive, []);
+	assert.deepEqual(result.receipt.submodules, []);
 });
 
 test("#3401 S4: a directory in include skips untracked and ignored sensitive files and reports them", t => {
@@ -479,7 +481,10 @@ test("S1: unstaged deletion, mode change and staged-vs-working differences are r
 	assert.equal(spawnSync(process.execPath, ["probe.cjs"], { cwd: result.work }).status, 0);
 });
 
-test("S4: pnpm-style links resolve, workspace packages retarget into the scratch, nested installs are mirrored", { skip: win32 }, t => {
+// Directory links in fixtures: a junction with an absolute target on Windows (no privilege needed), a relative symlink elsewhere.
+const directoryLink = (to: string, at: string) => win32 ? symlinkSync(join(at, "..", to), at, "junction") : symlinkSync(to, at);
+
+test("S4: pnpm-style links resolve, workspace packages retarget into the scratch, nested installs are mirrored", t => {
 	const f = fixture(t), s = f.source;
 	addTracked(f, { "packages/pkg/index.js": "module.exports = 'base:' + require('inner');\n" });
 	f.git("commit", "-qm", "workspace package", "--", "packages/pkg/index.js");
@@ -488,9 +493,9 @@ test("S4: pnpm-style links resolve, workspace packages retarget into the scratch
 	writeFileSync(join(s, "packages/pkg/node_modules/inner/index.js"), "module.exports = 'inner';\n");
 	mkdirSync(join(s, "node_modules/.pnpm/foo@1/node_modules/foo"), { recursive: true });
 	writeFileSync(join(s, "node_modules/.pnpm/foo@1/node_modules/foo/index.js"), "module.exports = 'foo';\n");
-	symlinkSync(".pnpm/foo@1/node_modules/foo", join(s, "node_modules/foo"));
+	directoryLink(".pnpm/foo@1/node_modules/foo", join(s, "node_modules/foo"));
 	mkdirSync(join(s, "node_modules/@ws"));
-	symlinkSync("../../packages/pkg", join(s, "node_modules/@ws/pkg"));
+	directoryLink("../../packages/pkg", join(s, "node_modules/@ws/pkg"));
 	const result = f.prepare([]);
 	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
 	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules", "packages/pkg/node_modules"]);
@@ -550,10 +555,139 @@ test("S5: a tracked symlink is present in the scratch as that symlink", { skip: 
 	assert.equal(readFileSync(join(result.work, "link.cjs"), "utf8"), "module.exports = 3;\n");
 });
 
-test("S5: a submodule gitlink entry fails with a concrete reason", t => {
-	const f = fixture(t);
-	f.git("update-index", "--add", "--cacheinfo", `160000,${f.baseline},sub`);
-	refused(f.prepare([]), "unsupported index: submodules or conflicts");
+test("S5/S11: unmerged index entries fail with a concrete reason", t => {
+	const f = fixture(t), blob = f.git("rev-parse", "HEAD:app.cjs");
+	execFileSync("git", ["update-index", "--index-info"], { cwd: f.source, env, input: `0 ${"0".repeat(blob.length)}\tapp.cjs\n100644 ${blob} 1\tapp.cjs\n100644 ${blob} 2\tapp.cjs\n100644 ${blob} 3\tapp.cjs\n` });
+	assert.match(f.git("ls-files", "--unmerged"), /app\.cjs/);
+	const before = f.snapshot();
+	refused(f.prepare([]), "unsupported index: conflicts");
+	assert.deepEqual(f.snapshot(), before);
+});
+
+test("S9 / #3435: the preparer sets GIT_CONFIG_GLOBAL to /dev/null on every platform and prepares with it", t => {
+	const text = readFileSync(helper, "utf8");
+	assert.match(text, /GIT_CONFIG_GLOBAL: "\/dev\/null"/);
+	assert.doesNotMatch(text, /"NUL"/);
+	const f = fixture(t), scratch = mkdtempSync(join(f.root, "copy-"));
+	// The rejected Windows spelling in the parent env is replaced by the preparer's own value, never inherited.
+	const result = spawnSync(process.execPath, [fileURLToPath(helper), f.source, scratch, JSON.stringify({ include: ["selected [x].cjs"], checks: ["node probe.cjs"] })],
+		{ env: { ...env, GIT_CONFIG_GLOBAL: "NUL" }, encoding: "utf8" });
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(JSON.parse(result.stdout).status, "ready");
+	assert.equal(spawnSync(process.execPath, ["probe.cjs"], { cwd: join(scratch, "work") }).status, 0);
+});
+
+// S11 / gentle-shell#3583: gitlinks are cloned at the commit the superproject index records; the source is never written.
+function submoduleFixture(t: any) {
+	const root = mkdtempSync(join(tmpdir(), "gentle-verifier-sub-")), secret = ".e" + "nv";
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const author = { GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "core.autocrlf=false", ...args], { cwd, env: { ...env, ...author }, encoding: "utf8" }).trim();
+	const nested = join(root, "nested"), sub = join(root, "sub"), repo = join(root, "repo");
+	git(root, "init", "-q", "nested");
+	writeFileSync(join(nested, "n.txt"), "nested\n");
+	git(nested, "add", "n.txt"); git(nested, "commit", "-qm", "n");
+	git(root, "init", "-q", "sub");
+	git(sub, "commit", "-q", "--allow-empty", "-m", "s");
+	writeFileSync(join(sub, "lib.txt"), "lib v1\n");
+	writeFileSync(join(sub, ".gitignore"), "node_modules/\n");
+	writeFileSync(join(sub, secret), "DUMMY=1\n");
+	git(sub, "add", "-f", "lib.txt", ".gitignore", secret);
+	git(sub, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "../nested", "deep");
+	git(sub, "commit", "-qm", "lib");
+	git(root, "init", "-q", "repo");
+	writeFileSync(join(repo, "a.txt"), "a\n");
+	git(repo, "add", "a.txt");
+	git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "../sub", "external/sub");
+	git(repo, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", "--recursive");
+	git(repo, "commit", "-qm", "init");
+	const source = join(repo, "external", "sub");
+	mkdirSync(join(source, "node_modules", "dep"), { recursive: true });
+	writeFileSync(join(source, "node_modules", "dep", "index.js"), "module.exports = 'dep';\n");
+	const plan = { include: ["a.txt"], checks: ["cat a.txt"] };
+	return { root, repo, source, secret, git, plan, subHead: git(source, "rev-parse", "HEAD"), nestedHead: git(join(source, "deep"), "rev-parse", "HEAD") };
+}
+const head = (dir: string) => execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, env, encoding: "utf8" }).trim();
+
+test("S11 / #3583: an initialized submodule is a shared clone at the recorded commit, nested submodules too", t => {
+	const s = submoduleFixture(t), result = run(s.repo, s.plan);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(result.receipt.status, "ready");
+	assert.equal(readFileSync(join(result.work, "a.txt"), "utf8"), "a\n");
+	const sub = join(result.work, "external", "sub"), deep = join(sub, "deep");
+	assert.equal(head(sub), s.subHead);
+	assert.equal(realpathSync(execFileSync("git", ["rev-parse", "--show-toplevel"], { cwd: sub, env, encoding: "utf8" }).trim()), realpathSync(sub));
+	assert.ok(existsSync(join(sub, ".git", "objects", "info", "alternates")));
+	assert.equal(readFileSync(join(sub, "lib.txt"), "utf8"), "lib v1\n");
+	assert.equal(head(deep), s.nestedHead);
+	assert.equal(readFileSync(join(deep, "n.txt"), "utf8"), "nested\n");
+	assert.deepEqual(result.receipt.submodules, [{ path: "external/sub", commit: s.subHead, drift: false }, { path: "external/sub/deep", commit: s.nestedHead, drift: false }]);
+	assert.equal(existsSync(join(sub, s.secret)), false);
+	assert.deepEqual(result.receipt.skippedSensitive, [`external/sub/${s.secret}`]);
+	assert.deepEqual(result.receipt.linkedDependencies, ["external/sub/node_modules"]);
+	assert.equal(readFileSync(join(sub, "node_modules", "dep", "index.js"), "utf8"), "module.exports = 'dep';\n");
+	assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: result.work, env, encoding: "utf8" }), "");
+});
+
+test("S11 / #3583: unstaged changes inside a source submodule are reported as drift, never copied", t => {
+	const s = submoduleFixture(t);
+	writeFileSync(join(s.source, "lib.txt"), "lib live\n");
+	const result = run(s.repo, s.plan);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(result.receipt.status, "ready");
+	assert.deepEqual(result.receipt.submodules, [{ path: "external/sub", commit: s.subHead, drift: true }, { path: "external/sub/deep", commit: s.nestedHead, drift: false }]);
+	assert.equal(readFileSync(join(result.work, "external", "sub", "lib.txt"), "utf8"), "lib v1\n");
+	assert.equal(readFileSync(join(s.source, "lib.txt"), "utf8"), "lib live\n");
+});
+
+test("S11 / #3583: a source submodule HEAD away from the recorded commit is drift", t => {
+	const s = submoduleFixture(t);
+	s.git(s.source, "commit", "-q", "--allow-empty", "-m", "moved");
+	const result = run(s.repo, s.plan);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.deepEqual(result.receipt.submodules[0], { path: "external/sub", commit: s.subHead, drift: true });
+	assert.equal(head(join(result.work, "external", "sub")), s.subHead);
+});
+
+test("S11 / #3583: an uninitialized submodule is the empty directory Git leaves", t => {
+	const s = submoduleFixture(t), clone = join(s.root, "clone");
+	s.git(s.root, "clone", "-q", s.repo, clone);
+	assert.deepEqual(readdirSync(join(clone, "external", "sub")), []);
+	const result = run(clone, s.plan);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(result.receipt.status, "ready");
+	assert.deepEqual(readdirSync(join(result.work, "external", "sub")), []);
+	assert.deepEqual(result.receipt.submodules, [{ path: "external/sub", commit: s.subHead, drift: false }]);
+	assert.equal(readFileSync(join(result.work, "a.txt"), "utf8"), "a\n");
+});
+
+test("S11 / #3583: a recorded commit missing from the source submodule fails with a concrete reason", t => {
+	const s = submoduleFixture(t), missing = "1".repeat(s.subHead.length);
+	s.git(s.repo, "update-index", "--cacheinfo", `160000,${missing},external/sub`);
+	const result = run(s.repo, s.plan);
+	assert.equal(result.status, 1);
+	assert.equal(result.receipt.status, "setup-failed");
+	assert.equal(result.receipt.reason, `submodule external/sub: recorded commit ${missing} is not in the source submodule`);
+	assert.equal(result.receipt.probesRun, 0);
+	assert.deepEqual(result.receipt.unrunChecks, ["cat a.txt"]);
+});
+
+test("S11 / #3583: the baseline tree clones each submodule at the baseline's recorded commit", t => {
+	const s = submoduleFixture(t), baseline = s.git(s.repo, "rev-parse", "HEAD");
+	writeFileSync(join(s.source, "lib.txt"), "lib v2\n");
+	s.git(s.source, "commit", "-qam", "v2");
+	const bumped = s.git(s.source, "rev-parse", "HEAD");
+	s.git(s.repo, "add", "external/sub"); s.git(s.repo, "commit", "-qm", "bump");
+	const result = run(s.repo, { ...s.plan, baseline });
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	const baselineSub = join(result.receipt.baselineWork, "external", "sub"), workSub = join(result.work, "external", "sub");
+	assert.equal(head(baselineSub), s.subHead);
+	assert.equal(readFileSync(join(baselineSub, "lib.txt"), "utf8"), "lib v1\n");
+	assert.equal(readFileSync(join(baselineSub, "deep", "n.txt"), "utf8"), "nested\n");
+	assert.equal(readFileSync(join(baselineSub, "node_modules", "dep", "index.js"), "utf8"), "module.exports = 'dep';\n");
+	assert.equal(head(workSub), bumped);
+	assert.equal(readFileSync(join(workSub, "lib.txt"), "utf8"), "lib v2\n");
+	assert.deepEqual(result.receipt.submodules, [{ path: "external/sub", commit: bumped, drift: false }, { path: "external/sub/deep", commit: s.nestedHead, drift: false }]);
 });
 
 test("S6: the baseline tree holds the baseline commit, skips sensitive files and names changed manifests", t => {

@@ -199,7 +199,8 @@ test("S8: the helper prepares every Git workspace with linked dependencies; tar 
 		"are linked, not copied, and listed in the receipt's `linkedDependencies`",
 		"Linked dependencies are shared with the workspace: no probe may install into, generate code into, or delete from them (package installs, `prisma generate`); report such a probe unverified with its exact command, and point tool caches (`XDG_CACHE_HOME` and the like) inside the scratch.",
 		"When the receipt's `dependencyManifestChanges` is non-empty, baseline and candidate share dependencies installed for the candidate: report every baseline-vs-candidate difference that depends on them unverified.",
-		"submodules, unmerged entries, unsupported history or inputs outside the repository are setup blockers",
+		"Each initialized submodule is a `git clone --shared` at the commit the index records (an uninitialized one stays an empty directory), listed in the receipt's `submodules`; its uncommitted changes are not copied, so for a submodule with `drift` true report every check that depends on it unverified.",
+		"Unmerged entries, unsupported history or inputs outside the repository are setup blockers.",
 		"Limits are 20000 files and 256MiB, counting only bytes copied from the live workspace (unstaged tracked changes and `include`), within a 300-second budget.",
 		"The runtime deletes the scratch, clones included, when you end.",
 		"missing helper never permits a metadata-free fallback in a Git workspace",
@@ -207,7 +208,7 @@ test("S8: the helper prepares every Git workspace with linked dependencies; tar 
 	], "verifier shared-clone preparation");
 	const copyRule = verify.split("\n").find((line) => SCRATCH_COPY.test(line)) ?? "";
 	assert.ok(copyRule.indexOf("Only for a workspace that is not a Git repository") >= 0 && copyRule.indexOf("Only for a workspace that is not a Git repository") < copyRule.search(SCRATCH_COPY), "the tar copy is scoped to a non-Git workspace");
-	for (const removed of ["512MiB staged-patch buffer", "60-second", "links, submodules", "For checks independent of Git metadata", "For checks requiring Git publication/index semantics", "Include required untracked source and ignored dependencies explicitly"]) {
+	for (const removed of ["512MiB staged-patch buffer", "60-second", "links, submodules", "submodules, unmerged entries", "For checks independent of Git metadata", "For checks requiring Git publication/index semantics", "Include required untracked source and ignored dependencies explicitly"]) {
 		assert.ok(!verify.includes(removed), `verify still carries the retired copy wording: ${removed}`);
 	}
 	const docs = read("docs/delegated-verification.md");
@@ -222,8 +223,10 @@ test("S8: the helper prepares every Git workspace with linked dependencies; tar 
 		"Limits are 20000 files and 256MiB, counting only bytes copied from the live workspace (unstaged tracked changes and `include`), never tracked files Git materializes, and a 300-second checked preparation budget.",
 		"the runtime deletes the verifier's scratch, clones included, when the verifier ends",
 		"The Bash `pipefail` tar copy is retained only for a workspace that is not a Git repository.",
+		"Each initialized submodule (nested ones too) is a `git clone --shared` of the source submodule at the commit the index records, and an uninitialized one is an empty directory",
+		"Unmerged entries, shallow/shared/sparse/partial/replaced history and inputs outside the root are setup blockers",
 	], "delegated verification preparation docs");
-	for (const removed of ["512MiB staged-patch buffer", "60-second", "It rejects links, submodules", "for probes independent of Git metadata"]) {
+	for (const removed of ["512MiB staged-patch buffer", "60-second", "It rejects links, submodules", "submodules, unmerged entries", "for probes independent of Git metadata"]) {
 		assert.ok(!docs.includes(removed), `docs still carry the retired copy wording: ${removed}`);
 	}
 });

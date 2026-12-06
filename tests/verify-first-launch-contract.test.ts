@@ -125,7 +125,7 @@ test("S3: scratch preparation establishes capacity and a complete payload before
 		"A smaller copy is permitted only when it includes all source, test/build files, baseline material, and dependencies needed for every authorized probe.",
 		"If a prerequisite cannot be established, report it as missing instead of blindly copying or omitting required inputs",
 		"If setup fails before probes, preserve the failed attempt and report zero tests run",
-		"never `git worktree`, `git stash`, or a symlink into the workspace",
+		"never run `git worktree` or `git stash` yourself or create a link into the workspace (the helper's dependency links are the only ones)",
 		"No network, no installs, no writes outside the scratch directory",
 		"under the system temp directory, never inside the workspace",
 	], "scratch isolation remains required");
@@ -146,7 +146,7 @@ test("S5: documentation identifies the instruction as policy rather than runtime
 test("S4: successful setup retains independent probes, isolation, consent and finding correction", () => {
 	containsAll(verify, [
 		"independent probes required by the risk tier",
-		"never `git worktree`, `git stash`, or a symlink into the workspace",
+		"never run `git worktree` or `git stash` yourself or create a link into the workspace (the helper's dependency links are the only ones)",
 		"No network, no installs, no writes outside the scratch directory",
 		"one correction batch and one recheck limited to the reported blockers",
 	], "verification safeguards");
@@ -181,9 +181,65 @@ test("T16: verify probes on its first launch inside a fresh mktemp scratch copy 
 test("T16/W1: the scratch copy method cannot write outside the scratch directory", () => {
 	containsAll(verify, [
 		"copy the workspace files without `.git`",
-		"never `git worktree`, `git stash`, or a symlink into the workspace",
+		"never run `git worktree` or `git stash` yourself or create a link into the workspace (the helper's dependency links are the only ones)",
 		"set `HOME` and `TMPDIR` inside the scratch directory",
 	], "scratch copy method");
+});
+
+// Verifier shared-clone preparation (odd/tasks/verifier-shared-preparation.md S8): the helper prepares every Git
+// workspace through a shared clone with linked dependencies; the tar copy is only for a non-Git workspace, and
+// the old copy limits (512MiB staged-patch buffer, 60-second budget, links rejected) are gone.
+test("S8: the helper prepares every Git workspace with linked dependencies; tar only outside Git", () => {
+	containsAll(verify, [
+		"For every Git workspace, prepare with the packaged helper exposed by `GENTLE_PI_VERIFIER_PREPARER`.",
+		`'{"checks":["exact authorized command"],"baseline":"full-commit-object-id"}'`,
+		"`$s/work` is a `git clone --shared` holding HEAD, the index, staged and unstaged tracked bytes and tracked symlinks, with its own refs, config, index and stash",
+		"with `baseline`, `$s/baseline` holds that commit: run baseline commands there",
+		"Optional `include` names only required untracked source.",
+		"are linked, not copied, and listed in the receipt's `linkedDependencies`",
+		"Linked dependencies are shared with the workspace: no probe may install into, generate code into, or delete from them (package installs, `prisma generate`); report such a probe unverified with its exact command, and point tool caches (`XDG_CACHE_HOME` and the like) inside the scratch.",
+		"When the receipt's `dependencyManifestChanges` is non-empty, baseline and candidate share dependencies installed for the candidate: report every baseline-vs-candidate difference that depends on them unverified.",
+		"submodules, unmerged entries, unsupported history or inputs outside the repository are setup blockers",
+		"Limits are 20000 files and 256MiB, counting only bytes copied from the live workspace (unstaged tracked changes and `include`), within a 300-second budget.",
+		"The runtime deletes the scratch, clones included, when you end.",
+		"missing helper never permits a metadata-free fallback in a Git workspace",
+		"Only for a workspace that is not a Git repository, build it: copy the workspace files without `.git`",
+	], "verifier shared-clone preparation");
+	const copyRule = verify.split("\n").find((line) => SCRATCH_COPY.test(line)) ?? "";
+	assert.ok(copyRule.indexOf("Only for a workspace that is not a Git repository") >= 0 && copyRule.indexOf("Only for a workspace that is not a Git repository") < copyRule.search(SCRATCH_COPY), "the tar copy is scoped to a non-Git workspace");
+	for (const removed of ["512MiB staged-patch buffer", "60-second", "links, submodules", "For checks independent of Git metadata", "For checks requiring Git publication/index semantics", "Include required untracked source and ignored dependencies explicitly"]) {
+		assert.ok(!verify.includes(removed), `verify still carries the retired copy wording: ${removed}`);
+	}
+	const docs = read("docs/delegated-verification.md");
+	containsAll(docs, [
+		"For every Git workspace, the verifier prepares with the packaged `scripts/prepare-verifier.mjs`",
+		"optional `include` (only required untracked source: tracked files, including staged and unstaged changes, come automatically)",
+		"`$s/work` is a `git clone --shared` of the workspace: it reads Git objects through alternates, while its refs, config, index and stash stay independent",
+		"With `baseline`, `$s/baseline` holds that commit and the verifier runs baseline commands there.",
+		"are linked, not copied",
+		"Linked dependencies are shared with the workspace, so no probe may install into, generate code into, or delete from them (package installs, `prisma generate`)",
+		"when it is non-empty, baseline-vs-candidate differences that depend on those dependencies are unverified",
+		"Limits are 20000 files and 256MiB, counting only bytes copied from the live workspace (unstaged tracked changes and `include`), never tracked files Git materializes, and a 300-second checked preparation budget.",
+		"the runtime deletes the verifier's scratch, clones included, when the verifier ends",
+		"The Bash `pipefail` tar copy is retained only for a workspace that is not a Git repository.",
+	], "delegated verification preparation docs");
+	for (const removed of ["512MiB staged-patch buffer", "60-second", "It rejects links, submodules", "for probes independent of Git metadata"]) {
+		assert.ok(!docs.includes(removed), `docs still carry the retired copy wording: ${removed}`);
+	}
+});
+
+// S10 / #3304: the clean probe env dropped Windows system roots (`ProgramFiles` and the like), so
+// `docker compose` (a CLI plugin under %ProgramFiles%), `cmd` and other system tools broke.
+const WINDOWS_ROOTS = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ProgramData"];
+test("S10 / #3304: on Windows the probe env -i also passes the parent's system roots; the clean env rule stays", () => {
+	const pitfalls = verify.split("\n").find((line) => line.includes("Setup pitfalls:")) ?? "";
+	containsAll(pitfalls, [
+		"`env -i` with an explicit `PATH`, `HOME`, `TMPDIR`, `NODE_COMPILE_CACHE`, and `NO_UPDATE_NOTIFIER=1` for every probe",
+		"on Windows also pass the parent's",
+		...WINDOWS_ROOTS.map((name) => `\`${name}\``),
+	], "verify Windows system roots");
+	const docs = read("docs/delegated-verification.md");
+	containsAll(docs, ["On Windows the verifier's clean probe environment (`env -i`) also passes the parent's", ...WINDOWS_ROOTS.map((name) => `\`${name}\``)], "docs Windows system roots");
 });
 
 // gentle-shell#2818: the prompt asked for a copy without `.git` but named only

@@ -965,6 +965,19 @@ test("globalAgentInstructions expands a ~/ pin against the env's home like the w
 	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" }), "Tilde rules.");
 });
 
+// `$&` in a replacement string is the matched text: a home that contains it
+// would expand the pin into a `~` directory and skip the global file. The home
+// is a path, never a pattern.
+test("globalAgentInstructions expands a ~/ pin into a home that contains $& literally, not as a replacement pattern", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home$&x");
+	fs.mkdirSync(join(home, "agent-home"), { recursive: true });
+	fs.writeFileSync(join(home, "agent-home", "SUBAGENTS.md"), "Dollar rules.");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, GENTLE_PI_AGENT_HOME: "~/agent-home" }), "Dollar rules.", "GENTLE_PI_AGENT_HOME keeps a $& home literal");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" }), "Dollar rules.", "PI_CODING_AGENT_DIR keeps a $& home literal");
+});
+
 test("globalAgentInstructions resolves an unpinned home from the env itself, never from this host's home", async (t) => {
 	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));

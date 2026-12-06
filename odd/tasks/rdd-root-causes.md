@@ -14,9 +14,9 @@ Fix the open native-review (RDD) issue classes by root, reusing what the verifie
 ## Tasks
 
 - T1 S1 candidate view shared clone + sanitized checkout-index cause — worker — pending
-- T2 S2+S3 relay liveness + evidence — worker — pending
-- T3 S6 consent queue — worker — pending
-- T4 S4 lens output limit — worker after T2 — pending
+- T2 S2+S3 relay liveness + evidence — worker — commit: 08f79c94b (redaction; #3522/#1083 already addressed by #2676 stream windows)
+- T3 S6 consent queue — worker — commits: 5d12ce1d6, f31639096 (#3631 primary prompt rule)
+- T4 S4 lens output limit — worker — commit: 0eecfe8c1 (explicit maxTokens + evidence; #3288 is provider-owned: gentle-ai follow-up to report effective budget and measured size in lens_context_budget_exceeded)
 - T5 S5 lineage traps — worker after T1 — pending
 - T6 Independent verification (Risk: item 2 review authority/isolation, item 4 concurrency) — gentle-ai-verify — pending
 - T7 PR, CI (incl. Windows), merge, ask reporters to confirm — parent — pending

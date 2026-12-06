@@ -89,12 +89,21 @@ function clonePolicyPath(cwd: string): string {
 	return assertManagedStorePathV1(authority.common_directory, join(authority.common_directory, "gentle-pi", "review-consent", "policy.json"));
 }
 
-/** A policy that can approve reviews must be a regular file nobody else can write. */
+/**
+ * A policy that can approve reviews must be a regular file owned by the current user
+ * that nobody else can write. Another account owning the file could rewrite it even
+ * when its mode has no group or other write bits.
+ */
+export function isTrustedPolicyFileStat(info: { isFile(): boolean; mode: number; uid: number }, currentUid: number | undefined): boolean {
+	if (!info.isFile()) return false;
+	if ((info.mode & 0o022) !== 0) return false;
+	return currentUid === undefined || info.uid === currentUid;
+}
+
 function trustedPolicyFile(path: string): boolean {
 	try {
-		const info = lstatSync(path);
-		if (!info.isFile()) return false;
-		return process.platform === "win32" || (info.mode & 0o022) === 0;
+		if (process.platform === "win32") return lstatSync(path).isFile();
+		return isTrustedPolicyFileStat(lstatSync(path), typeof process.getuid === "function" ? process.getuid() : undefined);
 	} catch { return false; }
 }
 

@@ -12940,7 +12940,11 @@ function createGentleAiExtensionForTesting(
 									: await presentReviewConsentUi(ctx, eligiblePending.consent);
 					if (selection !== undefined) {
 						const confirmedIdentity = await capturePermissionIdentity(ctx, permissionWorkspaceRoot);
-						if (initialEpoch !== undefined && confirmedIdentity !== undefined && sameReviewSessionIdentity(initialIdentity, confirmedIdentity) && reviewSessionPermissionEpoch(confirmedIdentity) === initialEpoch) {
+						// The policy was read before that await; a switch to manual (or any other edit) while it was pending must not
+						// still apply the earlier automatic answer, so the policy is read again and must decide the same action.
+						const policyUnchanged = policyAction === "ask" || permissionWorkspaceRoot === undefined ||
+							reviewConsentActionForRisk(resolveReviewConsentPolicy(permissionWorkspaceRoot), eligiblePending.consent.riskLevel) === policyAction;
+						if (initialEpoch !== undefined && policyUnchanged && confirmedIdentity !== undefined && sameReviewSessionIdentity(initialIdentity, confirmedIdentity) && reviewSessionPermissionEpoch(confirmedIdentity) === initialEpoch) {
 							const answer = selection.kind === "provider" ? selection.answer : "granted";
 							details = await answerPendingConsent(answer);
 							// Record only an answer the native side actually applied (an approved start or a decline), never a gated or failed one.

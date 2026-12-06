@@ -105,7 +105,7 @@ An allow verdict only returns control to the original executor and remaining gua
 
 - Existing hard denials, recognized destructive-operation confirmations, configured restrictions, sensitive paths, and explicit user constraints remain applicable.
 - Auto cannot modify the permission store through the protected model tool paths to grant itself more authority.
-- User-question tools, native review/maintenance consent, opaque-token decisions and delegation-control tools retain their independent contracts. The classifier does not answer them. The only way the review question is answered without you is the opt-in [review consent policy](#review-consent-policy), which is independent of the permission mode.
+- User-question tools, native review/maintenance consent, opaque-token decisions and delegation-control tools retain their independent contracts. The classifier does not answer them. Without an active review session permission, the only way the review question is answered without you is the opt-in [review consent policy](#review-consent-policy), which is independent of the permission mode. When a review session permission is active, the host answers it and the policy is skipped.
 - The mode does not choose an unknown remote destination, account or credential, or authorize ambient credential discovery.
 - Calls that execute outside Pi's intercepted tool pipeline are outside this hook's coverage. A custom tool is inspected by its name and arguments, not by executing or proving its implementation.
 

@@ -11,6 +11,7 @@ import {
 	writeReviewConsentPolicy,
 	REVIEW_CONSENT_POLICY_FILE,
 	REVIEW_CONSENT_POLICY_SCHEMA,
+	isTrustedPolicyFileStat,
 } from "../lib/review-consent-policy.ts";
 
 function git(cwd: string, ...args: string[]): string {
@@ -180,4 +181,12 @@ test("writing the policy never follows a planted temp symlink", (t) => {
 	writeReviewConsentPolicy("global", root, "unattended", options);
 	assert.equal(readFileSync(victim, "utf8"), "keep\n");
 	assert.equal(resolveReviewConsentPolicy(root, options).preset, "unattended");
+});
+
+test("a policy file owned by another account is never trusted, even with a private mode", () => {
+	const file = { isFile: () => true, mode: 0o100644 };
+	assert.equal(isTrustedPolicyFileStat({ ...file, uid: 1000 }, 1000), true);
+	assert.equal(isTrustedPolicyFileStat({ ...file, uid: 1001 }, 1000), false);
+	assert.equal(isTrustedPolicyFileStat({ ...file, mode: 0o100664, uid: 1000 }, 1000), false);
+	assert.equal(isTrustedPolicyFileStat({ isFile: () => false, mode: 0o100600, uid: 1000 }, 1000), false);
 });

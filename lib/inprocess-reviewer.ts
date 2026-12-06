@@ -216,18 +216,24 @@ export function classifyEmptyOutput(assistant: Pick<AssistantMessage, "stopReaso
  * outcome, never a candidate issue, and this message is what a blocked capture
  * returns as its `reason`.
  */
-function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage): string {
+function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage, requestedMaxTokens: number | undefined): string {
 	const output = reportedCounter(assistant.usage?.output);
 	const reasoning = reportedCounter(assistant.usage?.reasoning);
-	const facts = [
+	const facts = (ceiling: number | undefined) => [
 		`stopReason: ${assistant.stopReason}`,
+		...(ceiling === undefined ? [] : [`requestedMaxTokens: ${ceiling}`]),
 		...(output === undefined ? [] : [`output: ${output}`]),
 		...(reasoning === undefined ? [] : [`reasoning: ${reasoning}`]),
 	].join("; ");
 	if (cause === INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET) {
-		return `Reviewer model ${reviewerModel} exhausted its ${output}-token output budget on reasoning before emitting a verdict for ${routingKey} (${facts}). Route this lens to a reviewer model with a sufficient output ceiling, raise the output budget, or reduce reasoning. No candidate issue is inferred from this generation failure.`;
+		// A stop below the requested ceiling is the provider's, not the budget's
+		// (#1483): the produced count is not the bound, so do not call it one.
+		if (requestedMaxTokens !== undefined && output !== undefined && output < requestedMaxTokens) {
+			return `Reviewer model ${reviewerModel} spent all ${output} output tokens on reasoning and the provider ended the completion below the requested ${requestedMaxTokens}-token output ceiling, before emitting a verdict for ${routingKey} (${facts(requestedMaxTokens)}). Raising the output budget does not help here; route this lens to another reviewer model or reduce reasoning. No candidate issue is inferred from this generation failure.`;
+		}
+		return `Reviewer model ${reviewerModel} exhausted its ${output}-token output budget on reasoning before emitting a verdict for ${routingKey} (${facts(requestedMaxTokens)}). Route this lens to a reviewer model with a sufficient output ceiling, raise the output budget, or reduce reasoning. No candidate issue is inferred from this generation failure.`;
 	}
-	return `The provider returned no completion for ${routingKey} from reviewer model ${reviewerModel} (${facts}). Retry the slot. No candidate issue is inferred from this generation failure.`;
+	return `The provider returned no completion for ${routingKey} from reviewer model ${reviewerModel} (${facts(undefined)}). Retry the slot. No candidate issue is inferred from this generation failure.`;
 }
 
 /** Completion diagnostics are facts only; never copy provider text, errors, or payloads. */
@@ -431,6 +437,8 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 	let authStarted: number | undefined, completionStarted: number | undefined;
 	let authDurationMs: number | undefined, completionDurationMs: number | undefined;
 	let finalEvidence: Record<string, unknown> | undefined;
+	// Request facts (#1259, #1607): the ceiling asked for and the reasoning label forwarded.
+	let requestedMaxTokens: number | undefined, requestedReasoning: ThinkingLevel | undefined;
 	/** Capture allowlisted facts at one instant, including unfinished phase durations. */
 	const snapshot = (): Record<string, unknown> => {
 		const evidence: Record<string, unknown> = { phase };
@@ -442,6 +450,8 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 		duration("durationMs", now - began);
 		duration("authDurationMs", authDurationMs ?? (authStarted === undefined ? undefined : now - authStarted));
 		duration("completionDurationMs", completionDurationMs ?? (completionStarted === undefined ? undefined : now - completionStarted));
+		if (requestedMaxTokens !== undefined) evidence.requestedMaxTokens = requestedMaxTokens;
+		if (requestedReasoning !== undefined) evidence.reasoning = requestedReasoning;
 		if (resolvedModel !== undefined) {
 			if (typeof resolvedModel.provider === "string" && typeof resolvedModel.id === "string") {
 				evidence.reviewerModel = `${resolvedModel.provider}/${resolvedModel.id}`.slice(0, 512);
@@ -508,6 +518,16 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 			// matching pi's core merge order for explicit header sources.
 			const attributionHeaders = openCodeSessionAttributionHeaders(requestModel, request.sessionId);
 
+			// The answer's output ceiling is requested explicitly from the model
+			// registry's own limit (#1607), never left implicit: pi-ai keeps it as the
+			// response ceiling (fitted to the context window) and, where the protocol
+			// has a thinking budget, reserves answer tokens beneath it. Recording it is
+			// what makes a `length` stop interpretable (#1259). A model with no usable
+			// limit keeps the transport default and records no requested ceiling.
+			const modelMaxTokens = requestModel.maxTokens;
+			requestedMaxTokens = Number.isSafeInteger(modelMaxTokens) && modelMaxTokens > 0 ? modelMaxTokens : undefined;
+			requestedReasoning = reasoning.reasoning;
+
 			const context: Context = {
 				messages: [
 					{
@@ -532,6 +552,7 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				...(auth.apiKey === undefined ? {} : { apiKey: auth.apiKey }),
 				...(auth.env === undefined ? {} : { env: auth.env }),
 				...(auth.headers === undefined && attributionHeaders === undefined ? {} : { headers: attributionHeaders === undefined ? auth.headers : { ...attributionHeaders, ...auth.headers } }),
+				...(requestedMaxTokens === undefined ? {} : { maxTokens: requestedMaxTokens }),
 				...(reasoning.reasoning === undefined ? {} : { reasoning: reasoning.reasoning }),
 				...(request.transport === undefined ? {} : { transport: request.transport }),
 				...(request.tier !== undefined && supportsOpenAIFast(requestModel)
@@ -590,7 +611,7 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				// message, so no other empty shape changes its refusal.
 				return finish(cause === undefined
 					? refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, `Reviewer produced no text for ${request.routingKey} (stopReason: ${stopReason ?? "unknown"}).`)
-					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant), { cause }));
+					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant, requestedMaxTokens), { cause }));
 			}
 
 			const textBytes = Buffer.byteLength(text, "utf8");

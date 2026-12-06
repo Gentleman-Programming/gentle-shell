@@ -53,7 +53,9 @@ try {
 	const scratchPath = scratchArg.replace(win32 ? /[\\/]+$/ : /\/+$/, "");
 	const scratchStat = lstatSync(scratchPath);
 	// BSD mktemp -d ignores TMPDIR (#3385): any system temp root is accepted, not only os.tmpdir().
-	const tempRoots = [tmpdir(), ...(win32 ? [] : ["/tmp", "/var/tmp"])].flatMap(root => { try { return [realpathSync(root)]; } catch { return []; } });
+	// BSD mktemp on macOS ignores TMPDIR and uses the per-user temp directory (#3385).
+	const darwinTemp = () => { try { return [execFileSync("getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8", timeout: 5000 }).trim()].filter(Boolean); } catch { return []; } };
+	const tempRoots = [tmpdir(), ...(win32 ? [] : ["/tmp", "/var/tmp"]), ...(process.platform === "darwin" ? darwinTemp() : [])].flatMap(root => { try { return [realpathSync(root)]; } catch { return []; } });
 	if (scratchStat.isSymbolicLink() || !scratchStat.isDirectory() || !tempRoots.some(root => inside(root, scratch)) || inside(source, scratch) || inside(scratch, source) || source === scratch || readdirSync(scratch).length) fail("scratch must be an empty real directory under system temp, outside source");
 	const dotGit = lstatSync(join(source, ".git"));
 	if (dotGit.isSymbolicLink() || !(dotGit.isDirectory() || dotGit.isFile()) ||

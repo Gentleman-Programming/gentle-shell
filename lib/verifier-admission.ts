@@ -108,17 +108,17 @@ function probeCommands(text: string): string[] {
 	return commands.filter(command => /^(?:\.{1,2})?\//.test(command.trim()) || command.trim().split(/\s+/).length >= 2);
 }
 
-// Whether the handoff names an existing directory outside the launch cwd, so its commits may belong to another repository.
-function namesOutsideDirectory(text: string, cwd: string): boolean {
+// Existing directories the handoff names outside the launch cwd: a commit may belong to one of those repositories.
+function outsideDirectories(text: string, cwd: string): string[] {
 	const real = (path: string) => { try { return realpathSync.native(path); } catch { return resolve(path); } };
-	const root = real(cwd);
+	const root = real(cwd), found: string[] = [];
 	for (const [, raw] of text.matchAll(ABSOLUTE_PATH)) {
 		const path = raw.replace(/[.:!?]+$/, "");
 		try { if (!statSync(path).isDirectory()) continue; } catch { continue; }
 		const rel = relative(root, real(path));
-		if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return true;
+		if ((rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) && !found.includes(path)) found.push(path);
 	}
-	return false;
+	return found;
 }
 
 // The first executable a command runs, skipping `VAR=val`, `env` and similar prefixes, and builtin segments such as
@@ -172,7 +172,8 @@ export function preflightVerifierLaunch(
 	// An environment without PATH at all cannot be judged (no real launch has one); an empty PATH finds nothing.
 	const pathKnown = envValue(options.env, "PATH") !== undefined;
 	const gitOnPath = !pathKnown || onPath("git", options.env, exists);
-	if (pathKnown && gitOnPath && !namesOutsideDirectory(text, options.cwd)) {
+	if (pathKnown && gitOnPath) {
+		const elsewhere = outsideDirectories(text, options.cwd);
 		const checked = new Set<string>();
 		for (const [, label, raw] of text.matchAll(COMMIT_LABEL)) {
 			const id = raw.replace(/[.:!?]+$/, "");
@@ -183,6 +184,8 @@ export function preflightVerifierLaunch(
 			// Only Git's own verdict that the object is not a commit counts; a non-repository, an ambiguous short id or a
 			// spawn failure cannot be judged.
 			if (result.error || result.status === 0 || !/Not a valid object name/.test(result.stderr) || /ambiguous/i.test(result.stderr)) continue;
+			// A commit of another repository the handoff names resolves there; a directory that is not a repository resolves nothing.
+			if (elsewhere.some(directory => run("git", ["cat-file", "-e", `${id}^{commit}`], directory).status === 0)) continue;
 			missing.push(`${kind} commit ${id} does not resolve in ${options.cwd} (\`git cat-file -e ${id}^{commit}\` failed)`);
 		}
 	}

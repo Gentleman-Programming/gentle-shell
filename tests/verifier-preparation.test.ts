@@ -291,6 +291,17 @@ test("#3385: a scratch under /tmp is accepted while TMPDIR points elsewhere", { 
 	assert.equal(spawnSync(process.execPath, ["probe.cjs"], { cwd: join(scratch, "work") }).status, 0);
 });
 
+// #3385 on macOS: /usr/bin/mktemp -d uses the per-user temp directory even when TMPDIR points elsewhere.
+test("#3385: a scratch made by BSD /usr/bin/mktemp -d is accepted while TMPDIR points elsewhere", { skip: process.platform !== "darwin" }, t => {
+	const f = fixture(t), elsewhere = join(f.root, "elsewhere"), scratch = execFileSync("/usr/bin/mktemp", ["-d"], { encoding: "utf8" }).trim();
+	t.after(() => rmSync(scratch, { recursive: true, force: true }));
+	mkdirSync(elsewhere);
+	const result = spawnSync(process.execPath, [fileURLToPath(helper), f.source, scratch, JSON.stringify({ include: ["selected [x].cjs"], checks: ["node probe.cjs"] })],
+		{ env: { ...env, TMPDIR: elsewhere }, encoding: "utf8" });
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(JSON.parse(result.stdout).status, "ready");
+});
+
 // S2 (T3, L18): `git diff` refreshed and rewrote the source index for a touched but unchanged tracked file.
 test("S2: a touched but unchanged tracked file never rewrites the source index and prepares ready", t => { const f = fixture(t), path = join(f.source, "probe.cjs"), later = new Date(Date.now() + 5000); utimesSync(path, later, later); const index = readFileSync(join(f.source, ".git", "index")); const result = f.prepare([]); assert.equal(result.receipt.status, "ready", result.receipt.reason); assert.deepEqual(readFileSync(join(f.source, ".git", "index")), index); });
 

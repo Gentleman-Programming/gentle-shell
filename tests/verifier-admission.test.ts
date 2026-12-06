@@ -341,3 +341,12 @@ test("S21: the hook blocks a risked launch with missing inputs, after an unchang
 	const explore = await toolCallThroughHook("subagent_run", { agent: "gentle-ai-explore", mode: "task", task: "Baseline: 0badc0de1234567" }, repo.root, 0, { PATH: "" });
 	assert.equal(explore?.block, undefined, "another agent is never preflighted");
 });
+
+// T3 recheck: naming any existing directory outside cwd (a scratch hint like /tmp) must not switch off commit checks.
+test("S21: a missing baseline is still blocked when the handoff names an unrelated directory outside cwd", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const missing = preflightVerifierLaunch(verify(`Risk: item 2\nBaseline: deadbeef1234567890abcdef1234567890abcdef\nCandidate: ${repo.candidate}\nCreate the scratch under ${tmpdir()}.`), { cwd: repo.root, env: process.env });
+	assert.equal(missing.length, 1, missing.join("\n"));
+	assert.ok(missing[0].startsWith("baseline commit deadbeef1234567890abcdef1234567890abcdef does not resolve"), missing[0]);
+});

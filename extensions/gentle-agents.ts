@@ -46,7 +46,7 @@ import { requireSessionProfileAuthority } from "../lib/session-profile-authority
 import { resolveBackgroundSubagentsPolicy } from "../lib/background-subagents-policy.ts";
 import { installBackgroundCacheWarming } from "../lib/background-cache-warming.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, TASK_EVENT, TASK_STATUS, TaskStore, type AskRequest, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type RunningTool, type TaskRequest } from "../lib/agents-runner.ts";
 import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
 import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
 import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
@@ -74,7 +74,7 @@ import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { HERDR_BUSY_CHANNEL, nextHerdrBusyAction, type HerdrBusyEmitted } from "../lib/herdr-busy.ts";
 import { HERDR_DESKTOP_TASKS, HERDR_DESKTOP_TASKS_REQUEST, HERDR_DESKTOP_TASK_FINISHED, HERDR_DESKTOP_JOBS, HERDR_DESKTOP_JOB_SETTLED, HERDR_DESKTOP_CONSULT, HERDR_DESKTOP_SEND, HERDR_DESKTOP_INBOUND, type HerdrDesktopInbound, type HerdrDesktopJobSettled } from "../lib/herdr-desktop-events.ts";
-import { AGENTS_GLYPH, agentsCardTone, agentsSpend, agentsSummary, renderAgentsAlert, renderAgentsCard, renderAgentsSection, widgetExpiryMs, widgetRows } from "../lib/agents-widget.ts";
+import { AGENTS_GLYPH, agentsCardTone, agentsSpend, agentsSummary, formatElapsed, renderAgentsAlert, renderAgentsCard, renderAgentsSection, widgetExpiryMs, widgetRows } from "../lib/agents-widget.ts";
 import { CARD_TONE, cachedCard, cardAwaitingResult, cardBodyRows, cardBottom, cardInnerWidth, cardRunningLine, cardTop, floatRows, headingFits, markCardResult, panelHeaderRow, panelInnerWidth, renderCard, type CardRowContext, type CardTheme, type CardTone } from "../lib/shell-card.ts";
 import { openInExternalEditor } from "./gentle-shell.ts";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
@@ -515,10 +515,16 @@ function taskDetails(task: TaskRecord): Record<string, unknown> {
 	return { gentleAgents: { taskId: task.id, agent: task.agent, status: task.status, mode: task.mode, cwd: task.cwd, label: task.label, turns: task.turns, toolCalls: task.toolCalls, lastStep: task.lastStep, model: task.model, ...(task.thinking ? { thinking: task.thinking } : {}), ...(task.error ? { error: task.error } : {}) } };
 }
 
-export function describeTask(task: TaskRecord): string {
+export function describeTask(task: TaskRecord, liveLines: readonly string[] = []): string {
 	const head = `${task.id} · ${task.agent} · ${task.status} · ${task.mode}`;
 	const detail = task.error ? `\n${task.error}` : "";
-	return `${head} · cwd: ${task.cwd} · ${task.turns} turns · ${task.toolCalls} tool calls · last: ${task.lastStep}${detail}`;
+	return `${head} · cwd: ${task.cwd} · ${task.turns} turns · ${task.toolCalls} tool calls · last: ${task.lastStep}${detail}${liveLines.map((line) => `\n${line}`).join("")}`;
+}
+
+// S19: which command a live task runs, since when, and its latest output (bounded and redacted by the runner).
+function runningToolLine(tool: RunningTool, now: number): string {
+	const output = tool.tail ? `last output:\n${tool.tail.split("\n").map((line) => `  ${line}`).join("\n")}` : "no output yet";
+	return `running: ${tool.name} · "${tool.command}" · since ${formatElapsed(now - tool.startedAt)} · ${output}`;
 }
 
 function finishedText(task: TaskRecord): string {
@@ -3493,9 +3499,20 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 	);
 
+	// Live-only lines of a task, never persisted: the running tool (S19) and, for
+	// the owning session alone, the scratch assignment (S16, #3357).
+	const liveTaskLines = (task: TaskRecord, withScratch: boolean): string[] => {
+		const lines: string[] = [];
+		const scratch = withScratch && ownedTaskIds.has(task.id) && task.parentSessionId === activeSessionId() ? runner.liveScratch(task.id) : undefined;
+		if (scratch) lines.push("path" in scratch ? `scratch: ${scratch.path}` : `scratch: unavailable (${scratch.unavailable})`);
+		const running = runner.runningTool(task.id);
+		if (running) lines.push(runningToolLine(running, deps.now()));
+		return lines;
+	};
+
 	tool("status", "Report the status of one subagent task.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
 		const task = await resolveTask(String(params.task_id));
-		return task ? text(describeTask(task), taskDetails(task)) : unknownTask(params.task_id, ctx);
+		return task ? text(describeTask(task, liveTaskLines(task, true)), taskDetails(task)) : unknownTask(params.task_id, ctx);
 	});
 
 	tool("result", "Return the final answer of a finished subagent task, or its current state if it is still running.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
@@ -3520,7 +3537,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			}
 		}
 		const reconciledTasks = store.list(sessionId);
-		return text(reconciledTasks.length === 0 ? "No subagent tasks in this session." : reconciledTasks.map(describeTask).join("\n"));
+		return text(reconciledTasks.length === 0 ? "No subagent tasks in this session." : reconciledTasks.map((task) => describeTask(task, liveTaskLines(task, false))).join("\n"));
 	});
 
 	tool("reply", "Reply once to a child query; a late reply arrives as a message.", { required: ["task_id", "request_id", "message"], properties: { task_id: { type: "string" }, request_id: { type: "string" }, message: { type: "string" } } }, async (params, ctx) => {
@@ -3543,9 +3560,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		return runner.cancel(id, "cancelled by the cancel tool") ? text(`Cancelled task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
-	tool("send_message", "Steer a running subagent with a message delivered before its next model call.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" } } }, async (params) => {
+	tool("send_message", "Steer a running subagent with a message delivered before its next model call. A plain message waits for a running tool call to finish; set urgent to interrupt that tool call (for example a stuck command) and deliver the message as the subagent's next prompt.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" }, urgent: { type: "boolean", description: "Interrupt the running tool call to deliver the message now." } } }, async (params) => {
 		const id = String(params.task_id);
-		return runner.steer(id, String(params.message ?? "")) ? text(`Message queued for task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
+		const message = String(params.message ?? "");
+		if (params.urgent === true) {
+			const running = runner.runningTool(id);
+			const delivery = runner.interrupt(id, message);
+			if (delivery === "interrupted") return text(`Interrupted ${running?.name ?? "the running tool"} in task ${id}; the message is delivered as its next prompt.`);
+			if (delivery === "steered") return text(`Message queued for task ${id}.`);
+			return text(`Error: task ${id} is not running.`, { error: "not running" });
+		}
+		return runner.steer(id, message) ? text(`Message queued for task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
 	tool(

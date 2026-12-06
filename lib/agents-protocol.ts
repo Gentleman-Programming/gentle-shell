@@ -295,17 +295,33 @@ const DETAIL_REDACTIONS: ReadonlyArray<readonly [RegExp, string]> = [
 	[/(?:\/Users|\/home|\b[A-Za-z]:\\Users)[\\/][^\\/\s]+/g, "~"],
 ];
 
-/** The provider's own error text as one bounded line with credentials, URLs and home paths redacted (#3027). */
-function terminalErrorDetail(errorMessage: unknown): string | undefined {
-	if (typeof errorMessage !== "string") return undefined;
-	let text = errorMessage.slice(0, ERROR_SCAN_MAX);
+/** The head of `value` as one line of at most `max` characters, with credentials, URLs and home paths redacted. */
+export function redactedLine(value: string, max: number): string {
+	let text = value.slice(0, ERROR_SCAN_MAX);
 	// A cut token may be a partial secret no pattern recognizes: drop it.
-	if (errorMessage.length > ERROR_SCAN_MAX) text = text.slice(0, Math.max(0, text.search(/\s\S*$/)));
+	if (value.length > ERROR_SCAN_MAX) text = text.slice(0, Math.max(0, text.search(/\s\S*$/)));
 	text = clean(text);
 	for (const [pattern, replacement] of DETAIL_REDACTIONS) text = text.replace(pattern, replacement);
 	text = text.replace(/\s+/g, " ").trim();
-	if (text.length === 0) return undefined;
-	return text.length <= ERROR_DETAIL_MAX ? text : `${text.slice(0, ERROR_DETAIL_MAX - 1)}${ELLIPSIS}`;
+	return text.length <= max ? text : `${text.slice(0, max - 1)}${ELLIPSIS}`;
+}
+
+/** The last `maxLines` non-empty lines of `value`, at most `maxChars` characters, redacted like `redactedLine` (S19). */
+export function redactedTail(value: string, maxLines: number, maxChars: number): string {
+	let text = value.slice(-ERROR_SCAN_MAX);
+	// A cut token may be a partial secret no pattern recognizes: drop it.
+	if (value.length > ERROR_SCAN_MAX) { const start = text.search(/\s/); text = start < 0 ? "" : text.slice(start); }
+	text = clean(text);
+	for (const [pattern, replacement] of DETAIL_REDACTIONS) text = text.replace(pattern, replacement);
+	const tail = text.split(/\r?\n/).map((line) => line.replace(/\s+/g, " ").trim()).filter((line) => line.length > 0).slice(-maxLines).join("\n");
+	return tail.length <= maxChars ? tail : `${ELLIPSIS}${tail.slice(tail.length - maxChars + 1)}`;
+}
+
+/** The provider's own error text as one bounded line with credentials, URLs and home paths redacted (#3027). */
+function terminalErrorDetail(errorMessage: unknown): string | undefined {
+	if (typeof errorMessage !== "string") return undefined;
+	const text = redactedLine(errorMessage, ERROR_DETAIL_MAX);
+	return text.length === 0 ? undefined : text;
 }
 
 /** The closed error category of a failed assistant message; undefined unless it stopped with an error. */

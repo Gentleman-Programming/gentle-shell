@@ -905,7 +905,9 @@ export class AgentsView {
 		const thumb = this.scrollbarThumb(bar);
 		const index = row - bar.top;
 		if (index < thumb.start || index >= thumb.start + thumb.size) return theme.fg(ROLE.META, SCROLLBAR_TRACK);
-		return theme.fg(this.scrollbarDrag === undefined ? ROLE.SELECTED : "warning", SCROLLBAR_THUMB);
+		// The thumb keeps its selected colour while it is dragged: the main
+		// context's active thumb changes neither colour nor weight.
+		return theme.fg(ROLE.SELECTED, SCROLLBAR_THUMB);
 	}
 
 	private scrollbarPointer(event: TuiMouseEvent, layout: PointerLayout): TuiMouseEventResult | undefined {

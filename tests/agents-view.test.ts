@@ -969,8 +969,8 @@ test("AgentsView scrollbar press grabs the track, drag keeps moving under captur
 	view.dispose();
 });
 
-// Only the warning role paints, as a real zero-width SGR, so a frame keeps its
-// columns while the thumb's dragging colour stays visible in its bytes.
+// Only the warning role paints, as a real zero-width SGR, so the pin test
+// below can see that a grabbed thumb never carries it.
 const ESC = String.fromCharCode(27);
 const WARNING_SGR = `${ESC}[33m`;
 const DRAGGING_THUMB = `${WARNING_SGR}┃`;
@@ -980,6 +980,20 @@ const thumbTheme = { fg: (color: string, text: string) => (color === "warning" ?
 function thumbDragging(view: AgentsView): boolean {
 	return view.render(80).some((row) => row.includes(DRAGGING_THUMB));
 }
+
+test("AgentsView keeps the scrollbar thumb one colour while it is dragged", () => {
+	// The main context's thumb changes neither colour nor weight while it is
+	// active, so the overlay's grabbed thumb keeps the selected colour: the
+	// warning role never paints the scrollbar.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `hold ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
+	assert.equal(thumbDragging(view), false, "the grabbed thumb paints no warning colour: it keeps the selected colour");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release"))?.handled, true, "release ends the drag");
+	view.dispose();
+});
 
 test("AgentsView counts scroll limits at the displayed transcript width, so Up and Down move one wrapped row from the tail", () => {
 	// At width 80 the fullscreen pane is 76 columns. The scrollbar takes two and
@@ -1044,11 +1058,8 @@ test("AgentsView scrollbar drag starts on press only, so a stationary click leav
 	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `click ${index}${NL}` }, 2000);
 	view.render(80);
 	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
-	assert.equal(thumbDragging(view), true, "the thumb drags while the button is held");
 	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release"))?.handled, true, "release ends the drag");
-	assert.equal(thumbDragging(view), false, "the thumb rests once the release arrived");
 	view.handleMouse(mouse(78, 3, 80, 8, "click"));
-	assert.equal(thumbDragging(view), false, "the synthesized click restarts no drag after the release");
 	const frame = view.render(80);
 	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "no drag follows a completed click");
 	assert.deepEqual(view.render(80), frame, "and the transcript stays where the gesture left it");
@@ -1071,7 +1082,6 @@ test("AgentsView scrollbar press on the thumb grabs it without moving the transc
 	assert.match(before[2], /line 50/, "the premise: the viewport sits 50 rows above the tail");
 	assert.equal(before[4][77], "┃", "the premise: that position rounds the thumb to track index 2, the fullscreen pane's column 77");
 	assert.deepEqual(view.handleMouse(mouse(77, 4, 80, 8, "press")), { handled: true, capture: true, render: true }, "pressing the thumb grabs it and captures the drag");
-	assert.equal(thumbDragging(view), true, "the grab is armed while the button is held");
 	assert.deepEqual(view.render(80).map(stripAnsi), before, "the frame stays where it was: the rounded thumb index never re-derives the position");
 	assert.deepEqual(view.handleMouse(mouse(50, 3, 80, 8, "drag")), { handled: true, render: true }, "the captured drag follows the pointer");
 	assert.match(stripAnsi(view.render(80)[2]), /line 33/, "one row up from the press moves the viewport with the thumb");
@@ -1090,10 +1100,8 @@ test("AgentsView ends a captured scrollbar drag on release even after a task upd
 	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `late ${index}${NL}` }, 2000);
 	view.render(80);
 	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
-	assert.equal(thumbDragging(view), true, "the thumb drags while the button is held");
 	store.apply("a", { type: TASK_EVENT.TEXT, text: `late update${NL}` }, 2000);
 	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release"))?.handled, true, "the release ends the drag although the update dropped the pointer layout");
-	assert.equal(thumbDragging(view), false, "the next frame shows no active drag");
 	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "no drag survives the release once the next frame exists");
 	view.dispose();
 });
@@ -1115,7 +1123,6 @@ test("AgentsView routes a captured scrollbar drag and its release ahead of the h
 	assert.match(stripAnsi(view.render(80)[2] ?? ""), /over 0/, "a drag up to the header scrolls the transcript to its top");
 	assert.deepEqual(view.handleMouse(mouse(closeX, 0, 80, 8, "release")), { handled: true, render: true }, "the release over the Close button ends the drag");
 	assert.deepEqual(events, [], "a release is no click: Close never fires");
-	assert.equal(thumbDragging(view), false, "the thumb rests once the release arrived");
 	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "no drag survives the release");
 	view.dispose();
 });

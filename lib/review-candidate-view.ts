@@ -43,6 +43,7 @@ export type CandidateViewGitFailureCategory = (typeof CANDIDATE_VIEW_GIT_FAILURE
 const CANDIDATE_GIT_SUBCOMMAND = {
 	ADD: "add",
 	CHECKOUT_INDEX: "checkout-index",
+	CLONE: "clone",
 	DIFF: "diff",
 	FOR_EACH_REF: "for-each-ref",
 	LOG: "log",
@@ -256,6 +257,9 @@ export interface CandidateViewDiagnostic {
 	message: string;
 	/** Bounded, control-character-free Git stderr, present only for git-failure. */
 	stderr?: string;
+	/** Git's exit status or terminating signal, present only for git-failure when the process reported one (#1619). */
+	exit_status?: number;
+	signal?: string;
 }
 
 export class CandidateViewError extends Error {
@@ -276,6 +280,7 @@ function candidateGitSubcommand(arguments_: readonly string[]): CandidateGitSubc
 	switch (arguments_[index]) {
 		case CANDIDATE_GIT_SUBCOMMAND.ADD: return CANDIDATE_GIT_SUBCOMMAND.ADD;
 		case CANDIDATE_GIT_SUBCOMMAND.CHECKOUT_INDEX: return CANDIDATE_GIT_SUBCOMMAND.CHECKOUT_INDEX;
+		case CANDIDATE_GIT_SUBCOMMAND.CLONE: return CANDIDATE_GIT_SUBCOMMAND.CLONE;
 		case CANDIDATE_GIT_SUBCOMMAND.DIFF: return CANDIDATE_GIT_SUBCOMMAND.DIFF;
 		case CANDIDATE_GIT_SUBCOMMAND.FOR_EACH_REF: return CANDIDATE_GIT_SUBCOMMAND.FOR_EACH_REF;
 		case CANDIDATE_GIT_SUBCOMMAND.LOG: return CANDIDATE_GIT_SUBCOMMAND.LOG;
@@ -313,7 +318,7 @@ function sanitizeCandidateViewDiagnostic(diagnostics: CandidateViewDiagnostic | 
 		if (diagnostics.code === "candidate-owner-parent-chmod-ineffective" && diagnostics.message === CANDIDATE_OWNER_PARENT_CHMOD_INEFFECTIVE_MESSAGE) return Object.freeze({ code: diagnostics.code, message: CANDIDATE_OWNER_PARENT_CHMOD_INEFFECTIVE_MESSAGE });
 		return undefined;
 	}
-	const { phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, stderr } = diagnostics;
+	const { phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, stderr, exit_status, signal } = diagnostics;
 	if (
 		phase !== CANDIDATE_VIEW_DIAGNOSTIC_PHASE ||
 		!Object.values(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY).includes(category) ||
@@ -322,8 +327,11 @@ function sanitizeCandidateViewDiagnostic(diagnostics: CandidateViewDiagnostic | 
 		max_buffer_bytes !== CANDIDATE_GIT_MAX_BUFFER_BYTES ||
 		message !== candidateGitDiagnosticMessage(category, git_subcommand, timeout_ms)
 	) return undefined;
-	const safeStderr = category === CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE && typeof stderr === "string" ? sanitizeCandidateGitStderr(stderr) : undefined;
-	return Object.freeze({ phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, ...(safeStderr === undefined ? {} : { stderr: safeStderr }) });
+	const gitFailure = category === CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE;
+	const safeStderr = gitFailure && typeof stderr === "string" ? sanitizeCandidateGitStderr(stderr) : undefined;
+	const safeExitStatus = gitFailure && Number.isSafeInteger(exit_status) && exit_status! >= 0 ? exit_status : undefined;
+	const safeSignal = gitFailure && typeof signal === "string" && /^SIG[A-Z0-9]{1,16}$/.test(signal) ? signal : undefined;
+	return Object.freeze({ phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, ...(safeStderr === undefined ? {} : { stderr: safeStderr }), ...(safeExitStatus === undefined ? {} : { exit_status: safeExitStatus }), ...(safeSignal === undefined ? {} : { signal: safeSignal }) });
 }
 
 const CANDIDATE_GIT_STDERR_MAX_CHARS = 1024;
@@ -341,8 +349,13 @@ function sanitizeCandidateGitStderr(raw: string | Buffer, cwd?: string): string 
 	return text.length > CANDIDATE_GIT_STDERR_MAX_CHARS ? `${text.slice(0, CANDIDATE_GIT_STDERR_MAX_CHARS)}...` : text;
 }
 
-function candidateGitFailure(category: CandidateViewGitFailureCategory, arguments_: readonly string[], timeoutMs: number, stderr?: string): CandidateViewError {
-	const diagnostics = { ...candidateGitDiagnostic(category, arguments_, timeoutMs), ...(stderr === undefined ? {} : { stderr }) };
+function candidateGitFailure(category: CandidateViewGitFailureCategory, arguments_: readonly string[], timeoutMs: number, stderr?: string, exit?: { status?: unknown; signal?: unknown }): CandidateViewError {
+	const diagnostics = {
+		...candidateGitDiagnostic(category, arguments_, timeoutMs),
+		...(stderr === undefined ? {} : { stderr }),
+		...(typeof exit?.status === "number" ? { exit_status: exit.status } : {}),
+		...(typeof exit?.signal === "string" ? { signal: exit.signal } : {}),
+	};
 	return new CandidateViewError(diagnostics.message, `candidate-view-${category}`, diagnostics);
 }
 
@@ -362,13 +375,38 @@ function candidateGit(cwd: string, arguments_: readonly string[], env: NodeJS.Pr
 		const detail = error as NodeJS.ErrnoException & { killed?: boolean };
 		if (detail.code === "ENOBUFS" || detail.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.OUTPUT_LIMIT, arguments_, timeoutMs);
 		if (detail.code === "ETIMEDOUT" || detail.killed === true) throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.TIMEOUT, arguments_, timeoutMs);
-		const stderr = (error as { stderr?: string | Buffer }).stderr;
-		throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE, arguments_, timeoutMs, stderr === undefined ? undefined : sanitizeCandidateGitStderr(stderr, cwd));
+		const { stderr, status, signal } = error as { stderr?: string | Buffer; status?: unknown; signal?: unknown };
+		throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE, arguments_, timeoutMs, stderr === undefined ? undefined : sanitizeCandidateGitStderr(stderr, cwd), { status, signal });
 	}
 }
 
 function git(cwd: string, arguments_: readonly string[], env: NodeJS.ProcessEnv = process.env, executor: CandidateGitExecutor = defaultCandidateGitExecutor): string {
 	return (candidateGit(cwd, arguments_, env, "utf8", executor) as string).trim();
+}
+
+// Command-scope configuration for every Git command that writes or reads the candidate view, as
+// scripts/prepare-verifier.mjs does: hooks and fsmonitor never run and line endings are never converted.
+function candidateViewConfig(environment: NodeJS.ProcessEnv, platform: NodeJS.Platform): NodeJS.ProcessEnv {
+	const settings: [string, string][] = [["core.hooksPath", ""], ["core.fsmonitor", "false"], ["core.autocrlf", "false"]];
+	// The view no longer inherits the source config, where Windows users enable long paths (#1619).
+	if (platform === "win32") settings.push(["core.longpaths", "true"]);
+	const result: NodeJS.ProcessEnv = { ...environment, GIT_CONFIG_COUNT: String(settings.length) };
+	settings.forEach(([key, value], index) => { result[`GIT_CONFIG_KEY_${index}`] = key; result[`GIT_CONFIG_VALUE_${index}`] = value; });
+	return result;
+}
+
+// The clone reads the source repository with the contributor's own Git configuration (ownership
+// and safe.directory decisions stay the same as every other contributor-side command).
+function candidateCloneEnvironment(platform: NodeJS.Platform): NodeJS.ProcessEnv {
+	return candidateViewConfig(process.env, platform);
+}
+
+// Commands inside the view read no global or system configuration (filters, autocrlf, hooks) and
+// no inherited GIT_* redirection, so only the frozen candidate decides what is materialized.
+function candidateViewEnvironment(platform: NodeJS.Platform): NodeJS.ProcessEnv {
+	const isolated = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
+	// Git for Windows rejects NUL as GIT_CONFIG_GLOBAL (#3435) and maps /dev/null like every other platform.
+	return candidateViewConfig({ ...isolated, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }, platform);
 }
 
 function isWithin(parent: string, path: string): boolean {
@@ -671,10 +709,10 @@ function makeReadonly(root: string, entries: readonly CandidateViewEntry[]): voi
 	for (const entry of entries) {
 		if (entry.mode !== "120000") chmodSync(join(root, entry.path), entry.mode === "100755" ? 0o555 : 0o444);
 	}
-	const gitFile = join(root, ".git");
-	const metadata = lstatSync(gitFile);
-	if (!metadata.isFile() || metadata.isSymbolicLink()) throw new CandidateViewError("candidate worktree metadata is unsafe");
-	chmodSync(gitFile, 0o444);
+	// The clone's own Git directory stays writable for Git's index lock; the frozen tree and
+	// content checks in assertRecordSafe detect any change made through it.
+	const metadata = lstatSync(join(root, ".git"));
+	if (!metadata.isDirectory() || metadata.isSymbolicLink()) throw new CandidateViewError("candidate view metadata is unsafe");
 	for (const directory of candidateDirectories(root, entries)) chmodSync(directory, 0o555);
 }
 
@@ -884,11 +922,11 @@ export function isProviderCandidateBaseTree(contributorRoot: string, objectId: s
 	return probe.status === 0 && probe.stdout === "tree";
 }
 
-function materializeSymlinkEntries(root: string, entries: readonly CandidateTreeEntry[], executor: CandidateGitExecutor): ReadonlyMap<string, string> {
+function materializeSymlinkEntries(root: string, entries: readonly CandidateTreeEntry[], executor: CandidateGitExecutor, environment: NodeJS.ProcessEnv): ReadonlyMap<string, string> {
 	// Validate every original blob before any symlink is created. In particular,
 	// never use Git's core.symlinks-dependent regular-file checkout for mode 120000.
 	const links = entries.filter((entry) => entry.mode === "120000").map((entry) => {
-		const bytes = candidateGit(root, ["cat-file", "blob", entry.objectId], process.env, "buffer", executor) as Buffer;
+		const bytes = candidateGit(root, ["cat-file", "blob", entry.objectId], environment, "buffer", executor) as Buffer;
 		assertSafeSymlinkTarget(root, entry.path, bytes);
 		return { path: entry.path, target: bytes.toString("utf8") };
 	});
@@ -906,14 +944,14 @@ function materializeSymlinkEntries(root: string, entries: readonly CandidateTree
 	return new Map(links.map((link) => [link.path, createHash("sha256").update(Buffer.from(link.target, "utf8")).digest("hex")]));
 }
 
-function checkoutMaterializedEntries(root: string, entries: readonly CandidateTreeEntry[], executor: CandidateGitExecutor, platform: NodeJS.Platform): void {
+function checkoutMaterializedEntries(root: string, entries: readonly CandidateTreeEntry[], executor: CandidateGitExecutor, platform: NodeJS.Platform, environment: NodeJS.ProcessEnv): void {
 	// Windows rejects paths past MAX_PATH unless Git is told to use long paths; the owned view root is nested deep under the Git common directory.
 	const prefix = platform === "win32" ? ["-c", "core.longpaths=true"] : [];
 	let batch: string[] = [];
 	let bytes = 0;
 	const flush = (): void => {
 		if (batch.length === 0) return;
-		git(root, [...prefix, "checkout-index", "-f", "--", ...batch], process.env, executor);
+		git(root, [...prefix, "checkout-index", "-f", "--", ...batch], environment, executor);
 		batch = []; bytes = 0;
 	};
 	for (const entry of entries) {
@@ -923,37 +961,6 @@ function checkoutMaterializedEntries(root: string, entries: readonly CandidateTr
 		batch.push(entry.path); bytes += size;
 	}
 	flush();
-}
-
-// Creates an unborn worktree (symbolic HEAD pointing at a branch with no
-// commits, no ref written, no phantom commit). Git 2.42+ supports --orphan
-// directly; older Git lacks the flag and reports an unsupported-option usage
-// error (exit status 129). Only that exact status triggers the fallback: a
-// temporary empty-tree commit seeds a detached --no-checkout worktree, then
-// a symbolic-ref rewrite makes HEAD unborn. The temporary commit is never
-// referenced by any ref and is GC-able, so it is not a phantom commit. The
-// fallback uses a deterministic author/committer identity and timestamp in a
-// copied environment so it does not depend on user.name/user.email or the
-// ambient date. Contributor HEAD, branch, refs, and index are never touched.
-function addUnbornWorktree(cwd: string, root: string, branch: string, env: NodeJS.ProcessEnv, executor: CandidateGitExecutor): void {
-	const primary = probeCandidateGit(cwd, ["worktree", "add", "--orphan", "-b", branch, root], env, executor);
-	if (primary.status === 0) return;
-	// Only the unsupported-option usage status (129, pre-2.42 Git lacking --orphan)
-	// triggers the fallback. Every other status propagates as a git-failure.
-	if (primary.status !== 129 || existsSync(root)) throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE, ["worktree", "add", "--orphan", "-b", branch, root], resolveCandidateGitTimeoutMs(env));
-	const fallbackEnv = {
-		...env,
-		GIT_AUTHOR_NAME: "gentle-ai-candidate",
-		GIT_AUTHOR_EMAIL: "gentle-ai-candidate@example.invalid",
-		GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
-		GIT_COMMITTER_NAME: "gentle-ai-candidate",
-		GIT_COMMITTER_EMAIL: "gentle-ai-candidate@example.invalid",
-		GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
-	};
-	const emptyTree = git(cwd, ["mktree"], fallbackEnv, executor);
-	const tempCommit = git(cwd, ["commit-tree", "-m", "gentle-ai-candidate", emptyTree], fallbackEnv, executor);
-	git(cwd, ["worktree", "add", "--no-checkout", "--detach", root, tempCommit], env, executor);
-	git(root, ["symbolic-ref", "HEAD", `refs/heads/${branch}`], env, executor);
 }
 
 function normalizeIntendedUntracked(paths: readonly string[] | undefined): readonly string[] | undefined {
@@ -1061,23 +1068,19 @@ function materializeCandidateView(request: CreateCandidateViewRequest, executor:
 		} catch (error) {
 			throw candidateOwnerPreparationError(error);
 		}
-		// The worktree is created under the same try/catch cleanup boundary as
-		// the read-tree materialization that follows. addUnbornWorktree's
-		// fallback path can register a worktree with `worktree add` and then
-		// fail on a later step (for example `symbolic-ref`); moving creation
-		// here ensures any such partial registration is removed by the catch
-		// below instead of leaking a registered/admin worktree and directory.
+		// The view is an isolated shared-object clone (#3374): it reads the source objects through
+		// alternates and owns its refs, config, index and HEAD, so nothing is registered in the
+		// source `.git/worktrees` and no source-side prune can leave it with a dangling gitdir. A
+		// failed clone removes its own destination; any later failure is removed by the catch below.
+		const viewEnvironment = candidateViewEnvironment(platform);
 		try {
-			// An unborn repository has no commit to detach a worktree at. addUnbornWorktree
-			// creates an orphan worktree (unborn branch, no commit, no ref) to host the
-			// materialized candidate tree without a phantom commit, with a fallback for
-			// Git versions older than 2.42 that do not support --orphan.
-			if (unborn) addUnbornWorktree(contributorRoot, root, `gentle-ai-candidate-${randomUUID()}`, process.env, executor);
-			else git(contributorRoot, ["worktree", "add", "--detach", "--no-checkout", root, candidateCommit.commit], process.env, executor);
-			git(root, ["read-tree", candidateTree], process.env, executor);
+			git(contributorRoot, ["clone", "--shared", "--no-checkout", "--template=", "--", contributorRoot, root], candidateCloneEnvironment(platform), executor);
+			// An unborn repository keeps the clone's unborn HEAD: no commit, ref or branch is created.
+			if (!unborn) git(root, ["update-ref", "--no-deref", "HEAD", candidateCommit.commit], viewEnvironment, executor);
+			git(root, ["read-tree", candidateTree], viewEnvironment, executor);
 			const tree = parseTree(root, candidateTree, executor);
-			checkoutMaterializedEntries(root, tree.entries, executor, platform);
-			const symlinkHashes = materializeSymlinkEntries(root, tree.entries, executor);
+			checkoutMaterializedEntries(root, tree.entries, executor, platform, viewEnvironment);
+			const symlinkHashes = materializeSymlinkEntries(root, tree.entries, executor, viewEnvironment);
 			const entries = tree.entries.map((entry) => {
 				const contentHash = entryContentHash(root, entry);
 				if (entry.mode === "120000" && contentHash !== symlinkHashes.get(entry.path)) throw new CandidateViewError("candidate view symlink does not match its frozen blob");
@@ -1088,7 +1091,7 @@ function materializeCandidateView(request: CreateCandidateViewRequest, executor:
 			makeReadonly(root, entries);
 			return { owner, token: basename(root), root: realpathSync(root), parent, contributorRoot, commonDir: canonicalCommonDir, baseCommit, baseTree: base.tree, ...(providerBaseTree === undefined ? {} : { providerBaseTree }), candidateTree, committedOnly, intendedUntracked, entries, gitlinks: tree.gitlinks, scope, gitExecutor: executor };
 		} catch (error) {
-			try { removeCandidateOwner(owner, (args) => git(canonicalCommonDir, args, process.env, executor), makeWritableForCleanup, false, platform); } catch { /* Preserve the marker and any partial worktree for conservative recovery. */ }
+			try { removeCandidateOwner(owner, (args) => git(canonicalCommonDir, args, process.env, executor), makeWritableForCleanup, false, platform); } catch { /* Preserve the marker and any partial view for conservative recovery. */ }
 			throw error;
 		}
 	} finally {
@@ -1128,10 +1131,12 @@ function assertRecordSafe(record: CandidateViewRecord, platform: NodeJS.Platform
 		}
 		if (!metadata.isDirectory() || metadata.isSymbolicLink() || (metadata.mode & 0o222) !== 0) throw new CandidateViewError("candidate view directory is unsafe or writable");
 	}
-	const gitFile = lstatSync(join(root, ".git"));
-	if (!gitFile.isFile() || gitFile.isSymbolicLink() || (gitFile.mode & 0o222) !== 0) throw new CandidateViewError("candidate worktree metadata is unsafe or writable");
-	if (gitPathTokens(root, ["ls-files", "--others", "--exclude-standard", "-z"], record.gitExecutor).length !== 0) throw new CandidateViewError("candidate view contains injected untracked entries");
-	const tree = git(root, ["write-tree"], process.env, record.gitExecutor);
+	const metadata = lstatSync(join(root, ".git"), { throwIfNoEntry: false });
+	if (!metadata?.isDirectory() || metadata.isSymbolicLink()) throw new CandidateViewError("candidate view metadata is missing or unsafe");
+	const viewEnvironment = candidateViewEnvironment(platform);
+	const untracked = candidateGit(root, ["ls-files", "--others", "--exclude-standard", "-z"], viewEnvironment, "buffer", record.gitExecutor) as Buffer;
+	if (splitNulTerminated(untracked, "candidate scope Git output is not NUL-terminated").length !== 0) throw new CandidateViewError("candidate view contains injected untracked entries");
+	const tree = git(root, ["write-tree"], viewEnvironment, record.gitExecutor);
 	if (tree !== record.candidateTree) throw new CandidateViewError("candidate view index no longer matches its frozen tree");
 	for (const gitlink of record.gitlinks) {
 		if (!isSafeCandidatePath(gitlink.path) || gitlink.mode !== "160000" || !isCanonicalObjectId(gitlink.objectId)) throw new CandidateViewError("candidate view gitlink metadata is unsafe");
@@ -1309,6 +1314,14 @@ export class CandidateViewRegistry {
 				this.forget(candidate);
 				this.current.set(existing.contributorRoot, { lineageId: request.lineageId, token: existingToken });
 				return;
+			}
+			// #3374: a bound view that no longer verifies (left broken by a failed reviewer) is
+			// recreated from its frozen identity: the fresh view of the exact same candidate takes
+			// over the lineage instead of every following START failing on the stale binding.
+			if (existing !== undefined && existing.lineageId === request.lineageId && !existingSafe && candidateRecordsShareIdentity(existing, candidate)) {
+				this.lineages.delete(key!);
+				if (this.current.get(existing.contributorRoot)?.token === existingToken) this.current.delete(existing.contributorRoot);
+				try { this.remove(existing); this.forget(existing); } catch { /* The unbound record stays registered so cleanupAll can retry its removal. */ }
 			}
 		}
 		const record = this.bindRecord(request.token, request.lineageId, selectedLenses);

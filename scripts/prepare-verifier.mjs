@@ -4,7 +4,7 @@
 // Never runs probes or removes failed scratch.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statfsSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync as realpathJs, statfsSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isSensitiveRepositoryPath } from "../runtime/sensitive-paths.mjs";
@@ -22,6 +22,8 @@ const SITE_PACKAGES = /^(lib\/python3[^/]*|Lib)\/site-packages$/;
 // A plain single- or double-quoted Python string literal (no prefix such as r or f).
 const PY_STRING = /(?<!\w)(['"])((?:\\.|(?!\1)[^\\\n])*)\1/g;
 const win32 = process.platform === "win32";
+// Native realpath expands Windows 8.3 short names (C:\\Users\\RUNNER~1) the way Git reports paths; the JS one keeps them.
+const realpathSync = path => realpathJs.native(path);
 let plan, scratch, payloadBytes = 0;
 const fail = reason => { throw new Error(reason); };
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");

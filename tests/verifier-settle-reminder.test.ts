@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -85,7 +86,7 @@ interface SettleResult { entries?: Array<{ type: string; customType?: string; co
 // Process-wide per-session maps key on the session id, so each hooked session gets its own.
 let hookedSessions = 0;
 
-function hookedExtension(processEnv: NodeJS.ProcessEnv = {}) {
+function hookedExtension(processEnv: NodeJS.ProcessEnv = {}, cwd = tmpdir()) {
 	const handlers = new Map<string, Handler[]>();
 	const sent: unknown[] = [];
 	const pi = {
@@ -98,9 +99,9 @@ function hookedExtension(processEnv: NodeJS.ProcessEnv = {}) {
 	createGentleAiExtension({ nativeReviewCli: null, processEnv })(pi);
 	const sessionId = `session-${++hookedSessions}`;
 	const ctx = {
-		cwd: tmpdir(), hasUI: false, ui: { confirm: async () => true, notify() {}, setStatus() {} },
+		cwd, hasUI: false, ui: { confirm: async () => true, notify() {}, setStatus() {} },
 		getContextUsage: () => ({ tokens: 0, contextWindow: 272_000, percent: 0 }),
-		sessionManager: { getSessionId: () => sessionId, getCwd: () => tmpdir(), getEntries: () => [], getBranch: () => [] },
+		sessionManager: { getSessionId: () => sessionId, getCwd: () => cwd, getEntries: () => [], getBranch: () => [] },
 	} as unknown as ExtensionContext;
 	const emit = async (name: string, event: unknown) => {
 		let last: unknown;
@@ -340,6 +341,42 @@ test("#3697: the settle hook reminds after a successful primary source write", a
 	assert.equal(reminder?.display, true);
 	assert.equal(reminder?.content, RISK_LINE_REMINDER_TEXT);
 	assert.equal(await session.settle("Done."), undefined, "one Risk-line reminder per prompt");
+});
+
+// A named continuation can write after `agent_end` paired off its subagent depth; until `agent_settled` its
+// writes are still the named run's, never the primary prompt's.
+test("#3697: a named run's write after agent_end does not arm the primary Risk-line reminder", async () => {
+	const session = hookedExtension();
+	await session.input();
+	await session.agentStart({ agentName: "gentle-ai-worker" });
+	await session.agentEnd();
+	await session.toolResult("write", { path: "src/worker.ts", content: "x" });
+	assert.equal(await session.settle("Worker done."), undefined);
+	await session.settled();
+	await session.agentStart();
+	assert.equal(await session.settle("Done."), undefined, "the named run's write is not the primary prompt's");
+	await session.toolResult("write", { path: "src/app.ts", content: "x" });
+	assert.equal((await session.settle("Done."))?.entries?.at(-1)?.content, RISK_LINE_REMINDER_TEXT, "a primary write is still eligible");
+});
+
+// The classification reads the path relative to the owning worktree root, not the session cwd: from a subdirectory,
+// `example.ts` under docs/ is documentation and `../src/a.ts` is source.
+test("#3697: paths are classified relative to the worktree root when the session runs in a subdirectory", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "settle-worktree-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	execFileSync("git", ["init", "-q", root]);
+	for (const dir of ["docs", "src"]) mkdirSync(join(root, dir));
+	const docs = hookedExtension({}, join(root, "docs"));
+	await docs.input();
+	await docs.toolResult("write", { path: "example.ts", content: "x" });
+	assert.equal(await docs.settle("Done."), undefined, "docs/example.ts is documentation");
+	await docs.input("Again.");
+	await docs.toolResult("write", { path: "../src/a.ts", content: "x" });
+	assert.equal((await docs.settle("Done."))?.entries?.at(-1)?.content, RISK_LINE_REMINDER_TEXT, "src/a.ts written from docs/ is source");
+	const src = hookedExtension({}, join(root, "src"));
+	await src.input();
+	await src.toolResult("write", { path: "b.ts", content: "x" });
+	assert.equal((await src.settle("Done."))?.entries?.at(-1)?.content, RISK_LINE_REMINDER_TEXT, "src/b.ts written inside src/ is source");
 });
 
 test("#3697: the settle hook does not remind for a child session, a failed write, a docs write, or a Risk line", async () => {

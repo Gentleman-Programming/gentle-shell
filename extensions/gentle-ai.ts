@@ -13499,9 +13499,16 @@ function createGentleAiExtensionForTesting(
 			if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1") return undefined;
 			try { return withNotice(await commitSliceToolResult(event, ctx.cwd)); } catch { return withNotice(undefined); }
 		}
-		// #3697: a successful source write by the primary session itself arms the Risk-line settle reminder.
-		if (primary && event.isError === false && (event.toolName === "write" || event.toolName === "edit") && isRecord(event.input) && typeof event.input.path === "string" && event.input.path.trim()) {
-			verifierSettleReminders.recordWrite(sessionKey, relative(ctx.cwd, resolve(ctx.cwd, event.input.path)));
+		// #3697: a successful source write by the primary session itself arms the Risk-line settle reminder. A named run
+		// owns its writes until `agent_settled`, even after `agent_end` paired its subagent depth off.
+		if (primary && (verifierSettleNamedRuns.get(sessionKey) ?? 0) <= 0 && event.isError === false && (event.toolName === "write" || event.toolName === "edit") && isRecord(event.input) && typeof event.input.path === "string" && event.input.path.trim()) {
+			// Classify the path relative to its worktree root (the file's, else the session's), so a session in a
+			// subdirectory still sees `docs/` or `src/`; outside Git the session cwd is the root.
+			let target = resolve(ctx.cwd, event.input.path);
+			try { target = realpathSync(target); } catch { /* Keep the resolved path. */ }
+			let root = ctx.cwd;
+			try { root = resolveSessionWorktree(event.input.path, ctx.cwd)?.root ?? resolveSessionWorktree(ctx.cwd, ctx.cwd)?.root ?? ctx.cwd; } catch { /* Outside Git: keep the cwd. */ }
+			verifierSettleReminders.recordWrite(sessionKey, relative(root, target));
 		}
 		await recordWriteResult(event, ctx);
 		return withNotice(undefined);

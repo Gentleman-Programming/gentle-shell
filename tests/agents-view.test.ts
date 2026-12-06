@@ -880,6 +880,49 @@ test("PgUp and PgDn page the transcript by one page from its tail", () => {
 	view.dispose();
 });
 
+test("a wheel-down at the transcript tail keeps follow on, so a later event stays in view", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `wheel ${index}\n` }, 2000);
+	const lines = view.render(80);
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	assert.match(text(), /wheel 11/, "the tail is visible before the wheel");
+	assert.equal(view.handleMouse(mouse(50, 2, 80, lines.length, "wheel", 1))?.handled, true, "the thread wheel is handled at the tail");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: "after wheel\n" }, 2000);
+	assert.match(text(), /after wheel/, "a wheel-down at the tail is a visual no-op that leaves follow armed");
+	view.dispose();
+});
+
+test("scrolling back down to the transcript tail re-arms follow without the Follow key", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `return ${index}\n` }, 2000);
+	view.render(80);
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	view.handleInput("\x1b[5~");
+	assert.doesNotMatch(text(), /return 11/, "page up leaves the tail");
+	view.handleInput("\x1b[6~");
+	assert.match(text(), /return 11/, "page down returns to the tail");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: "after return\n" }, 2000);
+	assert.match(text(), /after return/, "reaching the tail by scrolling re-arms follow");
+	view.dispose();
+});
+
+test("a wheel-up away from the transcript tail still leaves follow off", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `away ${index}\n` }, 2000);
+	const lines = view.render(80);
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	assert.equal(view.handleMouse(mouse(50, 2, 80, lines.length, "wheel", -1))?.handled, true, "the thread wheel is handled");
+	assert.match(text(), /away 10/, "the wheel moved one row above the tail");
+	assert.doesNotMatch(text(), /away 11/, "the tail row is left");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: "after away\n" }, 2000);
+	assert.doesNotMatch(text(), /after away/, "a position above the tail keeps follow off");
+	assert.match(text(), /away 10/, "the viewport stays where the wheel left it");
+	view.dispose();
+});
+
 test("AgentsView draws a scrollbar column beside the transcript with a thumb only when it overflows", () => {
 	const { store, view } = harness(8);
 	store.add(task("a"));

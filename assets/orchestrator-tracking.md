@@ -24,7 +24,7 @@ Return concise findings, recommendation, tradeoffs, open questions, and implemen
 
 The step 3 assumption challenge is independent and allowed even in a small security-critical change. Name the premise, evidence, and consequence; do not start a debate loop. Deterministic failures need fixes, not model debate. The native RDD refuter owns native review claims; never duplicate or bypass it with this challenge.
 
-Before building, validate any consequential premise whose failure would invalidate the approach. Reuse relevant findings from sibling investigations instead of repeating the same exploration; verify only what is stale or materially different. During iteration, run focused checks for the behavior being changed, then run the applicable full suite at closure.
+Before building, validate any consequential premise whose failure would invalidate the approach. Reuse relevant findings from sibling investigations instead of repeating the same exploration; verify only what is stale or materially different. During iteration, run focused checks for the behavior being changed, then run the applicable full suite at closure. Record the observed suite duration on its first run in a session; above about 5 minutes, units run only touched packages or files and the full suite runs once at feature closure, or in CI when CI covers it. Never run two broad suites at once in one workspace or machine: a parent background check waits for or replaces the writer's final run. The closing report states suite cost.
 
 #### Checks and candidate consent
 

@@ -169,7 +169,8 @@ const MODULE_BUDGETS: Record<string, number> = {
 	// P5b (C3, C5, X2): contradictions and step 3 / Phase reporting restatements removed; 1.4.0 commit-boundary rules kept (12,850 -> 10,324 B).
 	// cost-speed P6 (X9): Task Size is named as the always-on section, not `orchestrator.md`, so full delegation can load
 	// this module without reaching the organic core (10,324 -> 10,308 B).
-	"orchestrator-tracking.md": 10_308,
+	// #3526 (verifier-shared-preparation S13): cost-aware full suite rules (10,308 -> 10,678 B).
+	"orchestrator-tracking.md": 10_678,
 	// gentle-shell#1731 T3: parallel review protocol; lazy (delegation or high risk only), core and normative rule untouched.
 	// gentle-shell#1731 T11/T12: verify-per-unit timing and the every-S# verify handoff (6,000 -> 6,400 B).
 	// gentle-shell#1731 T15: one end-of-feature verify for same-model inline deliveries (6,400 -> 6,500 B).
@@ -183,7 +184,9 @@ const MODULE_BUDGETS: Record<string, number> = {
 	// gentle-shell#3698: the verify handoff names the candidate commit and launches only when complete, and the unasked
 	// relaunch carries the corrected command or missing inputs; every other sentence is pinned (8,900 -> 8,943 B); the candidate may be an isolated worktree when no commit is
 	// authorized, so uncommitted work stays verifiable (8,943 -> 9,004 B).
-	"orchestrator-verification.md": 9_004,
+	// #3526 seam check under the suite-cost threshold, #3400 user-requested correction past the cap, #3027 explicit
+	// attempt after a transient provider failure (9,004 -> 9,695 B).
+	"orchestrator-verification.md": 9_695,
 	// Writer-rule fix (size threshold, one behavior per unit) and C3 (writer prompts name the helpers and
 	// invariants to reuse): 4,500 -> 5,300 B.
 	// Pain-point iteration S10 (C7): writer handoffs keep test scratch outside the worktree (5,300 -> 5,500 B).

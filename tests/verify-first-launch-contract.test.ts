@@ -248,6 +248,19 @@ test("S10 / #3304: on Windows the probe env -i also passes the parent's system r
 	containsAll(docs, ["On Windows the verifier's clean probe environment (`env -i`) also passes the parent's", ...WINDOWS_ROOTS.map((name) => `\`${name}\``)], "docs Windows system roots");
 });
 
+// S18 (Discord, L11): probes ran without any bound, so a hung command left the verifier
+// with no verdict; a stuck command is now restarted once and then reported unverified.
+test("S18: every probe runs through the packaged probe runner and a budget stop returns a verdict", () => {
+	containsAll(verify, [
+		"Run every probe through the packaged probe runner inside your clean environment: `node \"$GENTLE_PI_VERIFIER_PROBE_RUNNER\" --window 300 -- '<exact command>'`",
+		"kills and restarts a stuck one once",
+		"exit 124 with `stoppedBy` `stuck` or `budget` leaves that check unverified with its exact command, never passed",
+		"Never add your own timeout loop or further retries.",
+		"When told \"Verification budget exhausted\", stop probing and return your verdict now: what passed, what failed, and the exact checks left unrun.",
+	], "verify probe runner");
+	containsAll(read("docs/delegated-verification.md"), ["`GENTLE_PI_VERIFIER_PROBE_RUNNER`", "a stuck one is killed and restarted once"], "docs probe runner");
+});
+
 // gentle-shell#2818: the prompt asked for a copy without `.git` but named only
 // `cp -a --reflink=auto`, which cannot exclude anything. Verifiers then ran
 // `rm -rf "$s/work/.git"` (blocked by child safety) or `cp --exclude` (no such

@@ -2094,8 +2094,12 @@ test("#3690: Option+E in the prompt editor keeps the draft with Vim off and on",
 			});
 			try {
 				if (vim) editor.setVimPolicy("on");
+				const policy = vim ? "on" : "off";
+				// The Vim case must really run Vim: an adapter failure turns the policy off.
+				assert.equal(editor.effectiveVimPolicy, policy, `vim=${vim} is active before the input`);
 				editor.setText("Hola, la AI es");
 				editor.handleInput(optionE);
+				assert.equal(editor.effectiveVimPolicy, policy, `vim=${vim} ${JSON.stringify(optionE)} keeps the policy`);
 				assert.doesNotMatch(editor.render(80).join("\n"), /\x1b\[7m/, `vim=${vim} ${JSON.stringify(optionE)} selects nothing`);
 				editor.handleInput("ú");
 				assert.equal(editor.getText(), "Hola, la AI esú", `vim=${vim} ${JSON.stringify(optionE)}`);

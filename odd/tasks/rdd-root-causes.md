@@ -13,12 +13,12 @@ Fix the open native-review (RDD) issue classes by root, reusing what the verifie
 
 ## Tasks
 
-- T1 S1 candidate view shared clone + sanitized checkout-index cause — worker — pending
+- T1 S1 candidate view shared clone + sanitized checkout-index cause — worker — commit: 56b9de4e4 (rebased; was 6b6fd5fa8)
 - T2 S2+S3 relay liveness + evidence — worker — commit: 08f79c94b (redaction; #3522/#1083 already addressed by #2676 stream windows)
 - T3 S6 consent queue — worker — commits: 5d12ce1d6, f31639096 (#3631 primary prompt rule)
 - T4 S4 lens output limit — worker — commit: 0eecfe8c1 (explicit maxTokens + evidence; #3288 is provider-owned: gentle-ai follow-up to report effective budget and measured size in lens_context_budget_exceeded)
-- T5 S5 lineage traps — worker after T1 — pending
-- T6 Independent verification (Risk: item 2 review authority/isolation, item 4 concurrency) — gentle-ai-verify — pending
+- T5 S5 lineage traps — worker — commit: a46ad83a1 (#3677 digests, #3482 root selection + ABANDON release). #2379 and #1596 have no Pi-side root: provider follow-ups in gentle-ai #5881 (frozen committed range only resumed for correction_required/approved-pending, not `reviewing` or recover successors), #2440 (status_continuation --base-ref carries a tree id) and #6086 (bound STATUS after a refuter closing in correction_required returns stop corrupted_or_unverifiable_authority); ABANDON already gives correction_required an audited exit
+- T6 Independent verification — gentle-ai-verify — done on 3e5a28269: S1-S4, S6 met (POSIX); S5 met for #3677/#3482, #2379/#1596 recorded as provider follow-ups; Windows (#3676, #670, #1619) proven by CI only
 - T7 PR, CI (incl. Windows), merge, ask reporters to confirm — parent — pending
 
 ## Log
@@ -33,5 +33,6 @@ Fix the open native-review (RDD) issue classes by root, reusing what the verifie
 - L10 (user) "lo que quise decir es que en el work/gentle-pi te traigas lo ultimo de main junto con los cambios que hiciste asi hago reload y lo podemos probar" -> after the pass: rebase both branches on the latest origin/main and check out the combined branch in /Users/alanbuscaglia/work/gentle-pi for a reload.
 - L11 Evidence: simplification pass: src vs 782f002bd +348/-127 (net +221) -> +241/-147 (net +94); every issue outcome kept; remaining additions are each issue's minimum (prompt queue needed while Pi 1.2-1.3 are supported: dialog stacking landed in Pi 1.4.0).
 - L12 Evidence (live, after installing 5.1.0-main.55b7de62088b with the fixed reviewer system prompt): the same stuck review-validator slot of lineage review-c4eaa2bde8c9c581 answered in 57s (stopReason stop, 4795 text chars, requestedMaxTokens 128000, reasoning high), was admitted, and the lineage closed approved. Before the fix the same slot failed 3 times (prose without JSON; two stream-idle stalls of 150-203s). #3522 root cause confirmed.
+- L13 Evidence (T6 verifier): per-S# verdicts above; advisories kept as follow-ups: nested decide() would deadlock (no caller nests), dialogs of finished children keep holding wakes until answered, gentle-ai.ts dialogs outside the queue (Pi 1.2-1.3 only), recorded requestedMaxTokens is the pre-clamp registry value.
 - L5 Evidence: all listed issues OPEN on 2026-12-06 (gh).
 - L6 Evidence (T2 worker): the reviewer is in-process since #311 (lib/inprocess-reviewer.ts); review-host-relay.ts:487/:501 SIGKILL is the gentle-ai materialize/submit child (120s), and the reviewer stream already has output-liveness windows (#2676, lib/reviewer-stream.ts: first-output/stream-idle 120s -> pi-timed-out + timeoutPhase). Model/usage on success and empty refusal already pinned (tests/review-reviewer-evidence.test.ts). Parent decision: no new `stalled` kind, no process-liveness extraction; deliver S3 secret redaction in PROVIDER_FAILED messages; check #3522/#1083 against current behavior and fix only a concrete remaining gap.

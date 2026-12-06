@@ -9,6 +9,7 @@ import { cardBody, cardHint, cardTitle, cardTone } from "./gentle-card-text.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
+import { formatToolCall } from "../lib/tool-call-title.ts";
 import piPretty from "../extensions/pi-pretty.ts";
 import productionQuietTools, {
 	createQuietToolRenderer,
@@ -1812,5 +1813,123 @@ test("a finished card restored from the session history keeps its expand hint ev
 			const streaming = tools.get(name).renderCall(args, passthroughTheme, routineRenderContext({ args, isPartial: true, executionStarted: false })).render(120).map(stripAnsi).join("\n");
 			assert.doesNotMatch(streaming, /to expand/, `${level} ${name}: a call still streaming has nothing to expand yet`);
 		}
+	}
+});
+
+test("quiet grep, find and ls titles paint the searched path in the accent role", () => {
+	const tools = registeredQuietTools();
+	// statusTheme closes every role, so the unpainted ` in ` separator stays
+	// visible between the pattern's and the path's accent spans of a finished call. The tags
+	// count as columns for a stub theme, so the head renders wide enough to
+	// keep every part on its rule.
+	const cases = [
+		["grep", "⌕", { pattern: "TODO", path: "src", glob: "*.ts", limit: 5 }, "<toolTitle>grep</toolTitle> <accent>/TODO/</accent> in <accent>src</accent><toolOutput> (*.ts)</toolOutput><toolOutput> limit 5</toolOutput>"],
+		["find", "⌖", { pattern: "*.ts", path: "src" }, "<toolTitle>find</toolTitle> <accent>*.ts</accent> in <accent>src</accent>"],
+		["ls", "☷", { path: "src", limit: 3 }, "<toolTitle>ls</toolTitle> <accent>src</accent><toolOutput> limit 3</toolOutput>"],
+	] as const;
+	for (const [toolName, glyph, args, title] of cases) {
+		const head = frameLines(tools.get(toolName).renderCall(args, statusTheme, routineRenderContext({ args, isPartial: false })), 200)[0];
+		assert.ok(head.includes(`<success>${glyph} ${title}</success>`), `${toolName} paints its path in accent: expected "${title}" in "${head}"`);
+	}
+});
+
+test("a theme without bold still titles every quiet tool call in the toolTitle role", (t) => {
+	// A level another test left behind must not decide how bash is titled.
+	useCardContent(t, CARD_CONTENT.DEFAULT);
+	// Pi themes carry bold; a surface that paints only the fg roles (the
+	// Agents overlay's thread cards) still gets the verb inside toolTitle.
+	const theme = {
+		fg(color: string, value: string) {
+			return `<${color}>${value}</${color}>`;
+		},
+	};
+	const cases = [
+		["read", { path: "src/a.ts", offset: 3, limit: 4 }, "<toolTitle>read</toolTitle> <accent>src/a.ts</accent><warning>:3-6</warning>"],
+		["bash", { command: "printf hi", timeout: 5 }, "<toolTitle>bash $ printf hi</toolTitle><muted> (timeout 5s)</muted>"],
+		["grep", { pattern: "TODO", path: "src" }, "<toolTitle>grep</toolTitle> <accent>/TODO/</accent> in <accent>src</accent>"],
+		["find", { pattern: "*.ts", path: "src" }, "<toolTitle>find</toolTitle> <accent>*.ts</accent> in <accent>src</accent>"],
+		["ls", { path: "src" }, "<toolTitle>ls</toolTitle> <accent>src</accent>"],
+		["edit", { path: "src/a.ts" }, "<toolTitle>edit</toolTitle> <accent>src/a.ts</accent>"],
+		["write", { path: "src/b.ts" }, "<toolTitle>write</toolTitle> <accent>src/b.ts</accent>"],
+	] as const;
+	for (const [toolName, args, title] of cases) {
+		assert.equal(formatToolCall(toolName, args, theme), title, `${toolName}: the verb is titled without bold`);
+	}
+});
+
+test("a minimal bash title clips complete graphemes, so a two-column emoji glyph never overflows its row", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// `©️` is `©` plus U+FE0F: two codepoints that render as one two-column
+	// glyph, so a clip that measures codepoints keeps it one column over.
+	const cases = [
+		[9, "printf ©️abcdef", "printf …"],
+		[10, "printf ©️abcdef", "printf ©️…"],
+		[11, "printf ©️abcdef", "printf ©️a…"],
+		[10, "printf abcdefghij", "printf ab…"],
+	] as const;
+	for (const [width, command, title] of cases) {
+		const summary = formatToolCall("bash", { command }, passthroughTheme, { width });
+		assert.equal(summary, title, `${width} columns clip "${command}" before the glyph that overflows`);
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
+	}
+});
+
+test("a minimal bash title shows the empty-command placeholder for a blank command, without a fold count", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// A whitespace-only command has no first line: counting from it would fold
+	// the blank remainder and title the card with a bare ` … +1 line`.
+	const summary = formatToolCall("bash", { command: "   " }, passthroughTheme, { width: 40 });
+	assert.equal(summary, "...", "a blank command titles with the empty-command placeholder alone");
+	assert.ok(!summary.includes("+1 line"), "nothing folds behind a blank command");
+	assert.ok(visibleWidth(summary) <= 40, `"${summary}" measures ${visibleWidth(summary)}`);
+});
+
+test("a minimal bash title clips variation-selector and joined emoji as single glyphs, with an ASCII control", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// `❤️` is `❤` plus U+FE0F, `👨‍👩‍👧` joins three emoji with ZWJ, `👍🏽` carries a
+	// skin-tone modifier and `🇦🇷` pairs two regional indicators: several codepoints
+	// that render as one two-column glyph, so a scan that measures codepoints
+	// splits the cluster, drops its selector or overflows the row. The ASCII row
+	// is the control: one column per glyph, the same clip.
+	const cases = [
+		[10, "printf ❤️abcdef", "printf ❤️…"],
+		[11, "printf ❤️abcdef", "printf ❤️a…"],
+		[15, "printf ❤️abcdef", "printf ❤️abcdef"],
+		[10, "echo ❤️abcdefghij", "echo ❤️ab…"],
+		[10, "printf 👨‍👩‍👧abcdef", "printf 👨‍👩‍👧…"],
+		[11, "printf 👨‍👩‍👧abcdef", "printf 👨‍👩‍👧a…"],
+		[10, "printf 👍🏽abcdef", "printf 👍🏽…"],
+		[11, "printf 👍🏽abcdef", "printf 👍🏽a…"],
+		[10, "printf 🇦🇷abcdef", "printf 🇦🇷…"],
+		[11, "printf 🇦🇷abcdef", "printf 🇦🇷a…"],
+		[12, "printf abcdefghij", "printf abcd…"],
+	] as const;
+	for (const [width, command, title] of cases) {
+		const summary = formatToolCall("bash", { command }, passthroughTheme, { width });
+		assert.equal(summary, title, `${width} columns title "${command}" without splitting a glyph`);
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
+	}
+});
+
+test("a minimal bash title leaves out the folded-line count when the row cannot fit it beside the command", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// ` … +1 line` measures ten columns and ` … +3 lines` eleven. A row that
+	// cannot hold the count after at least one column of the command keeps
+	// the command alone, clipped as before, instead of overflowing with a
+	// count it cannot fit; where the count fits it stays complete and the
+	// command yields to it.
+	const NL = String.fromCharCode(10);
+	const cases = [
+		[8, ["a", "b"], "a"],
+		[10, ["a", "b"], "a"],
+		[11, ["a", "b"], "a … +1 line"],
+		[11, ["a", "b", "c", "d"], "a"],
+		[12, ["a", "b", "c", "d"], "a … +3 lines"],
+		[15, ["echo a", "b"], "echo… … +1 line"],
+	] as const;
+	for (const [width, lines, title] of cases) {
+		const summary = formatToolCall("bash", { command: lines.join(NL) }, passthroughTheme, { width });
+		assert.equal(summary, title, `${width} columns title ${lines.length} command lines within the row`);
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
 	}
 });

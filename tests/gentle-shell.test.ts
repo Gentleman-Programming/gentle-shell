@@ -10761,6 +10761,13 @@ test("MEM polls only while visible and discards responses from earlier activatio
 		if (oldBin === undefined) delete process.env.ENGRAM_BIN; else process.env.ENGRAM_BIN = oldBin;
 		if (oldData === undefined) delete process.env.ENGRAM_DATA_DIR; else process.env.ENGRAM_DATA_DIR = oldData;
 	});
+	// Remove real filesystem scheduling from the manually stepped poll rounds.
+	const fsPromises = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+	const originalReadFile = fsPromises.readFile;
+	const cloudRead = t.mock.method(fsPromises, "readFile", ((path: unknown, ...args: unknown[]) =>
+		path === join(home, "cloud.json") ? Promise.resolve("{}") : Reflect.apply(originalReadFile, fsPromises, [path, ...args])) as typeof originalReadFile);
+	syncBuiltinESMExports();
+	t.after(() => { cloudRead.mock.restore(); syncBuiltinESMExports(); });
 	const requests: Array<{ path: string; signal?: AbortSignal | null; finish(body: unknown): void }> = [];
 	let requestStarted: (() => void) | undefined;
 	const waitForRequests = async (count: number) => {
@@ -10846,14 +10853,30 @@ test("MEM polls only while visible and discards responses from earlier activatio
 		assert.doesNotMatch(memoRows(), /99 observations/);
 
 		assert.ok(tick);
+		const previousClock = Date.now;
+		t.mock.method(Date, "now", () => previousClock() + 2_000);
 		tick();
 		await waitForRequests(11);
+		finishBatch(8, 42);
+		await settle();
+		assert.equal(renders, freshRenders, "identical visible data does not request a repaint on a later tick");
+		assert.match(memoRows(), /42 observations/);
+
+		tick();
+		await waitForRequests(14);
+		finishBatch(11, 43);
+		await settle();
+		assert.equal(renders, freshRenders + 1, "a new observation count still requests a repaint");
+		assert.match(memoRows(), /43 observations/);
+
+		tick();
+		await waitForRequests(17);
 		footer.dispose();
 		const disposedRenders = renders;
-		finishBatch(8, 77);
+		finishBatch(14, 77);
 		tick();
 		await settle();
-		assert.equal(requests.length, 11, "disposed MEM cannot start another probe");
+		assert.equal(requests.length, 17, "disposed MEM cannot start another probe");
 		assert.equal(renders, disposedRenders, "disposal prevents a late repaint");
 	} finally {
 		footer.dispose();

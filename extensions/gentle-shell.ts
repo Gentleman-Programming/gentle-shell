@@ -3543,6 +3543,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			// is read, matching the paint-only contract of the other cards.
 			const engramPort = Number(process.env.ENGRAM_PORT) > 0 ? Number(process.env.ENGRAM_PORT) : ENGRAM_DEFAULT_PORT;
 			let engramSnapshot: EngramCardsSnapshot | undefined;
+			let engramSnapshotDigest: string | undefined;
 			let engramTimer: ReturnType<typeof setInterval> | undefined;
 			type EngramActivation = { controller: AbortController; polling: boolean; refreshQueued: boolean };
 			let engramActivation: EngramActivation | undefined;
@@ -3552,6 +3553,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				if (engramTimer) clearInterval(engramTimer);
 				engramTimer = undefined;
 				engramSnapshot = undefined;
+				engramSnapshotDigest = undefined;
 				// An explicit enrollment can finish while a poll is busy. If the
 				// tab closes before the queued refresh, recheck on the next entry.
 				if (activation?.refreshQueued) engramEnrollmentTried = false;
@@ -3615,7 +3617,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				if (health !== null) engramDaemonSeen = true;
 				engramProbes += 1;
 				const counts = parseEngramStats(stats);
-				engramSnapshot = {
+				const snapshot: EngramCardsSnapshot = {
 					// Availability: sticky once the daemon answers; a few failed probes
 					// mean Engram is not running, so the local card vanishes (L18).
 					daemonAvailable: engramDaemonSeen || engramProbes < 3 ? engramDaemonSeen ? true : undefined : false,
@@ -3629,6 +3631,10 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 					cloud: deriveEngramCloudSnapshot(server, (sync && typeof sync === "object" ? sync : null) as { enabled?: unknown; phase?: unknown; reason_code?: unknown; reason_message?: unknown; last_error?: unknown; last_sync_at?: unknown; deferred_count?: unknown } | null, engramEnrolled),
 					now: Date.now(),
 				};
+				engramSnapshot = snapshot;
+				const digest = engramCardsDigest(snapshot);
+				if (digest === engramSnapshotDigest) return;
+				engramSnapshotDigest = digest;
 				invalidateSidebar(tui); tui.requestRender();
 			};
 			const pollEngram = async (activation: EngramActivation) => {
@@ -3704,7 +3710,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				// The snapshot digest already hashes every painted field; collapsed,
 				// hover and the preference-derived hidden set ride alongside like the
 				// profile card's own state.
-				digest: () => JSON.stringify([engramSnapshot ? engramCardsDigest(engramSnapshot) : "", visualSettings.density, [...engramCollapsed], engramHover, [...engramHidden()]]),
+				digest: () => JSON.stringify([engramSnapshotDigest ?? "", visualSettings.density, [...engramCollapsed], engramHover, [...engramHidden()]]),
 				surface: "panel",
 				cardGroups: width => ({ groups: engramFrame?.width === width ? engramFrame.frame.groups : [] }),
 				render(width) {

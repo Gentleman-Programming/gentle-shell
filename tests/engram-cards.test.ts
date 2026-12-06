@@ -253,3 +253,24 @@ test("engramCardsDigest changes only when painted data changes", () => {
 	assert.notEqual(engramCardsDigest({ ...enrolled, daemonAvailable: false }), base);
 	assert.notEqual(engramCardsDigest({ ...enrolled, cloud: { ...enrolled.cloud!, sync: "pending" } }), base);
 });
+
+test("engramCardsDigest tracks displayed ages, not clock ticks", () => {
+	const cases: Array<[EngramCardsSnapshot, RegExp, RegExp]> = [
+		[{ local: { online: true, port: 7437 }, latest: [{ title: "Recent note", type: "note", createdAt: NOW }] }, /Recent note.*just now/, /Recent note.*1m ago/],
+		[{ daemonAvailable: false, cloud: { server: "https://example.invalid", sync: "synced", lastSyncAt: NOW, deferred: 0 } }, /Last sync just now/, /Last sync 1m ago/],
+	];
+	for (const [snapshot, beforeText, afterText] of cases) {
+		const before = { ...snapshot, now: NOW + 1_000 };
+		const same = { ...snapshot, now: NOW + 59_999 };
+		const after = { ...snapshot, now: NOW + 60_000 };
+		const frame = (value: EngramCardsSnapshot) => buildEngramCards(value, theme, 60);
+		assert.deepEqual(frame(same), frame(before));
+		assert.equal(engramCardsDigest(same), engramCardsDigest(before));
+		assert.notEqual(engramCardsDigest(after), engramCardsDigest(before));
+		assert.notEqual(engramCardsDigest(snapshot), engramCardsDigest(before));
+		assert.match(frame(before).rows.join("\n"), beforeText);
+		assert.match(frame(after).rows.join("\n"), afterText);
+	}
+	const empty: EngramCardsSnapshot = { daemonAvailable: false };
+	assert.equal(engramCardsDigest({ ...empty, now: NOW }), engramCardsDigest({ ...empty, now: NOW + 60_000 }));
+});

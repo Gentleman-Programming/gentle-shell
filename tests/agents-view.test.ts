@@ -995,6 +995,20 @@ test("AgentsView keeps the scrollbar thumb one colour while it is dragged", () =
 	view.dispose();
 });
 
+test("AgentsView paints the scrollbar thumb with the main context's scrollbarThumb token", () => {
+	// The main context's scrollbar reads the theme's scrollbarThumb token, so
+	// the overlay's thumb reads the same one: it follows the active theme
+	// exactly as the main context does, instead of the accent colour.
+	const seen: string[] = [];
+	const tokenTheme = { fg: (color: string, text: string) => { seen.push(color); return text; } };
+	const { store, view } = harness(8, "s", undefined, tokenTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `tone ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.ok(seen.includes("scrollbarThumb"), "the thumb paints through the scrollbarThumb token");
+	view.dispose();
+});
+
 test("AgentsView counts scroll limits at the displayed transcript width, so Up and Down move one wrapped row from the tail", () => {
 	// At width 80 the fullscreen pane is 76 columns. The scrollbar takes two and
 	// Markdown's margin one more, so a 74-column line fits the pane's full width

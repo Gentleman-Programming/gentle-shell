@@ -89,6 +89,8 @@ const SCOPE_BUTTON = "[Scope]";
 const SCROLLBAR_MIN_WIDTH = 14;
 const SCROLLBAR_TRACK = "│";
 const SCROLLBAR_THUMB = "┃";
+// The theme token the thumb paints through: the main context's scrollbar's own.
+const THUMB_ROLE = "scrollbarThumb";
 const KEYS = [
 	["j/k", "task"],
 	["ctrl+j/k", "scroll"],
@@ -905,9 +907,10 @@ export class AgentsView {
 		const thumb = this.scrollbarThumb(bar);
 		const index = row - bar.top;
 		if (index < thumb.start || index >= thumb.start + thumb.size) return theme.fg(ROLE.META, SCROLLBAR_TRACK);
-		// The thumb keeps its selected colour while it is dragged: the main
-		// context's active thumb changes neither colour nor weight.
-		return theme.fg(ROLE.SELECTED, SCROLLBAR_THUMB);
+		// The thumb reads the theme's scrollbarThumb token, the one the main
+		// context's own scrollbar reads, so it follows the active theme exactly
+		// as the main context does and keeps one colour while it is dragged.
+		return theme.fg(THUMB_ROLE, SCROLLBAR_THUMB);
 	}
 
 	private scrollbarPointer(event: TuiMouseEvent, layout: PointerLayout): TuiMouseEventResult | undefined {

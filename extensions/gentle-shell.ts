@@ -2992,7 +2992,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 					if (event.type !== "wheel") return undefined;
 					if (historyCollapsed) return { handled: true };
 					const next = Math.max(0, Math.min(maxHistoryOffset(), historyOffset + (event.wheelDelta ?? 0)));
-					if (next === historyOffset) return { handled: true };
+					// Pi defaults handled wheel events to rendering unless explicitly opted out.
+					if (next === historyOffset) return { handled: true, render: false };
 					historyOffset = next;
 					return { handled: true, render: true };
 				},

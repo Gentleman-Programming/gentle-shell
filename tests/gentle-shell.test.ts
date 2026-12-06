@@ -2073,12 +2073,13 @@ test("GentlePromptEditor gives extension shortcuts precedence over selection cho
 			editor.handleInput("\x7f");
 			assert.equal(editor.getText(), "abc\nde", "the draft was not selected");
 		}
-		// alt+e is the dedicated select-all chord while alt+a belongs to Agents.
+		// gentle-shell#3690: alt+e is macOS Option+E, the acute-accent dead key, so
+		// it never selects; the composed vowel lands at the cursor.
 		editor.setText("abc\ndef");
 		editor.handleInput("\x1be");
-		assert.match(editor.render(40).join("\n"), /\x1b\[7mabc/);
-		editor.handleInput("\x7f");
-		assert.equal(editor.getText(), "");
+		assert.doesNotMatch(editor.render(40).join("\n"), /\x1b\[7mabc/);
+		editor.handleInput("é");
+		assert.equal(editor.getText(), "abc\ndefé");
 	} finally { editor.dispose(); }
 });
 

@@ -752,6 +752,35 @@ test("a provider-failed completion stays distinguishable from a timed-out one an
 	assert.ok(error.elapsedMs !== null && error.elapsedMs >= 0);
 });
 
+// S3 (gentle-pi#1259 / #3561): a provider failure's cause stays visible, but as
+// a sanitized line — credentials, URLs and home paths in the provider's own
+// error text never reach the capture result's `reason`.
+test("a provider-failed reviewer cause is reported with credentials, URLs and home paths redacted", async (t) => {
+	const secret = "401 Unauthorized: Incorrect API key sk-proj-SECRETabcdef123456 for https://api.example.invalid/v1?api_key=SECRETQUERY; Authorization: Bearer SECRETBEARER; config /Users/SECRETUSER/.pi/auth.json";
+	const assistantMessage = (stopReason: "error" | "aborted") => ({ role: "assistant", content: [], api: "openai-responses", provider: "openai", model: "gpt-5", stopReason, errorMessage: secret, timestamp: 0, usage: { input: 1, output: 0 } });
+	const scenarios: Array<[string, (request: InProcessReviewerRequest, deps: InProcessReviewerDeps) => Promise<InProcessReviewerOutcome>]> = [
+		["stopReason error", (request, deps) => runInProcessReviewer(request, { ...deps, complete: (async () => assistantMessage("error")) as never })],
+		["stopReason aborted", (request, deps) => runInProcessReviewer(request, { ...deps, complete: (async () => assistantMessage("aborted")) as never })],
+		["completion throws", (request, deps) => runInProcessReviewer(request, { ...deps, complete: (async () => { throw new Error(secret); }) as never })],
+		["auth throws", (request, deps) => runInProcessReviewer(request, { ...deps, registry: { ...deps.registry, getApiKeyAndHeaders: async () => { throw new Error(secret); } } })],
+	];
+	for (const [name, reviewer] of scenarios) {
+		const fixture = harness(t);
+		const capture = join(fixture.directory, "submitted.raw");
+		const error = await rejectsWithRelayError(
+			runRelay(fixture, { environment: { ...fixture.environment, RELAY_FAKE_PROMPT_B64: PROMPT_BYTES.toString("base64"), RELAY_FAKE_SUBMIT_CAPTURE: capture } }, reviewer as typeof runInProcessReviewer),
+			REVIEW_HOST_RELAY_FAILURE.PI_FAILED,
+			"pi",
+		);
+		assert.match(error.message, /401 Unauthorized: Incorrect API key/, `${name}: the provider's cause stays visible`);
+		assert.match(error.message, /\[redacted\]/, `${name}: redaction is visible`);
+		assert.doesNotMatch(error.message, /SECRET/, `${name}: no credential, URL or home path survives`);
+		assert.doesNotMatch(JSON.stringify(error.reviewerEvidence ?? {}), /SECRET/, `${name}: evidence carries no provider text`);
+		assert.equal(error.mutationOutcome, "none", name);
+		assert.equal(existsSync(capture), false, `${name}: nothing is submitted`);
+	}
+});
+
 test("submission refusal is a typed error whose outcome is unknown pending STATUS", async (t) => {
 	const fixture = harness(t, { RELAY_FAKE_SUBMIT_MODE: "refuse" });
 	const error = await rejectsWithRelayError(runRelay(fixture), REVIEW_HOST_RELAY_FAILURE.SUBMISSION_REFUSED, "submit");

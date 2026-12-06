@@ -25,6 +25,7 @@ import type { Api, AssistantMessage, Context, Model, ProviderEnv, ProviderHeader
 import type { completeSimple } from "@earendil-works/pi-ai/compat";
 import { SAFE_MODEL_ID_PATTERN, type ServiceTier } from "./model-routing-authority.ts";
 import { applyOpenAITier, supportsOpenAIFast } from "./openai-fast-tier.ts";
+import { redactedLine } from "./agents-protocol.ts";
 import { readReviewerStream, type ReviewerStream, type ReviewerProgressObserver } from "./reviewer-stream.ts";
 
 // ---------------------------------------------------------------------------
@@ -164,10 +165,9 @@ function resolveReasoning(thinking: string | undefined, model: Model<Api>): Reas
 	return model.reasoning === false ? { ok: true } : { ok: true, reasoning: thinking as ThinkingLevel };
 }
 
-function sanitizeErrorExcerpt(error: unknown): string {
-	const raw = error instanceof Error ? error.message : String(error);
-	const collapsed = raw.replace(/\s+/g, " ").trim();
-	return collapsed.length <= ERROR_EXCERPT_MAX_CHARS ? collapsed : `${collapsed.slice(0, ERROR_EXCERPT_MAX_CHARS - 1)}…`;
+/** One bounded line of a provider's own error text with credentials, URLs and home paths redacted (S3, #1259). */
+export function sanitizeErrorExcerpt(error: unknown): string {
+	return redactedLine(error instanceof Error ? error.message : String(error), ERROR_EXCERPT_MAX_CHARS);
 }
 
 function refuse(code: InProcessReviewerFailureCode, message: string, evidence?: Record<string, unknown>): Extract<InProcessReviewerOutcome, { kind: "refused" }> {
@@ -564,14 +564,14 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				// own: that is a provider failure, and its partial text is not a review.
 				return finish(refuse(
 					INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
-					`Reviewer completion failed for ${request.routingKey}: the provider reported an aborted completion (${assistant.errorMessage ?? "no provider message"}).`,
+					`Reviewer completion failed for ${request.routingKey}: the provider reported an aborted completion (${sanitizeErrorExcerpt(assistant.errorMessage ?? "no provider message")}).`,
 				));
 			}
 
 			if (assistant.stopReason === "error") {
 				return finish(refuse(
 					INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
-					`Reviewer completion failed for ${request.routingKey}: ${assistant.errorMessage ?? "unknown provider error"}`,
+					`Reviewer completion failed for ${request.routingKey}: ${sanitizeErrorExcerpt(assistant.errorMessage ?? "unknown provider error")}`,
 				));
 			}
 			if (assistant.content.some((part) => part.type === "toolCall")) {

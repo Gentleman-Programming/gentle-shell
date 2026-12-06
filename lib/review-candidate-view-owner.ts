@@ -463,12 +463,9 @@ function dead(owner: CandidateViewOwner): boolean {
 	});
 }
 
-function worktreeRows(git: Git): string[][] {
-	return git(["worktree", "list", "--porcelain", "-z"]).split("\0\0").map((row) => row.split("\0").filter(Boolean)).filter((fields) => fields[0]?.startsWith("worktree ") === true);
-}
-
 function registeredRows(root: string, git: Git, platform: NodeJS.Platform): string[][] {
-	return worktreeRows(git).filter((fields) => samePath(fields[0]!.slice(9), root, platform));
+	return git(["worktree", "list", "--porcelain", "-z"]).split("\0\0").map((row) => row.split("\0").filter(Boolean))
+		.filter((fields) => fields[0]?.startsWith("worktree ") === true && samePath(fields[0].slice(9), root, platform));
 }
 
 // The admin directory a legacy (worktree-backed) candidate view's `.git` file names; it must sit
@@ -499,29 +496,17 @@ function registration(root: string, commonDir: string, git: Git, platform: NodeJ
 	return matching[0]!.join("\0") + pointer;
 }
 
-type CandidateRootKind = "missing" | "clone" | "worktree" | "dangling";
-
-// How an owned root is removed. A current view is an isolated clone (its own `.git` directory),
-// removed as a directory. A view from an older version is a linked worktree: registered ones are
-// removed through Git, and one whose registration vanished (#3374) is a plain directory. A root
-// without Git metadata is removed only by its live owner, never by an orphan sweep.
-function candidateRootKind(root: string, commonDir: string, git: Git, orphan: boolean, platform: NodeJS.Platform): CandidateRootKind {
-	const rootStat = lstatSync(root, { throwIfNoEntry: false });
-	if (rootStat === undefined) {
-		if (orphan) throw new Error("Candidate root is missing");
-		return "missing";
-	}
+// A current view is an isolated clone (its own `.git` directory), removed as a directory; its live owner also
+// removes it once its Git metadata is gone, an orphan sweep never does. A view from an older version is a linked
+// worktree: removed through Git while registered, and as a plain directory once its registration vanished (#3374).
+function removedByGit(root: string, commonDir: string, git: Git, orphan: boolean, platform: NodeJS.Platform): boolean {
 	directory(root);
-	const metadata = lstatSync(join(root, ".git"), { throwIfNoEntry: false });
-	if (metadata === undefined) {
-		if (orphan) throw new Error("Candidate root has no Git metadata");
-		return "clone";
-	}
-	if (metadata.isDirectory() && !metadata.isSymbolicLink()) return "clone";
+	const metadata = lstatSync(join(root, ".git"), { throwIfNoEntry: orphan });
+	if (metadata === undefined || (metadata.isDirectory() && !metadata.isSymbolicLink())) return false;
 	const admin = legacyAdmin(root, commonDir, platform);
-	if (registeredRows(root, git, platform).length > 0) return "worktree";
+	if (registeredRows(root, git, platform).length > 0) return true;
 	if (lstatSync(admin, { throwIfNoEntry: false }) !== undefined) throw new Error("Candidate registration is ambiguous");
-	return "dangling";
+	return false;
 }
 
 export function removeCandidateOwner(owner: CandidateViewOwner, git: Git, makeWritable: (root: string) => void, orphan = false, platform: NodeJS.Platform = process.platform): void {
@@ -544,24 +529,22 @@ export function removeCandidateOwner(owner: CandidateViewOwner, git: Git, makeWr
 	};
 	try {
 		checkOwner();
-		const kind = candidateRootKind(root, commonDir, git, orphan, platform);
-		if (kind !== "missing") {
-			const identity = [directory(parent, true, platform), directory(root), regular(markerPath(root), true, platform)];
-			const registered = kind === "worktree" ? registration(root, commonDir, git, platform) : undefined;
-			checkOwner();
-			checkLock();
-			makeWritable(root);
-			// Git and chmod are race boundaries: repeat path, owner, lock, and exact
-			// registration proofs immediately before removing this root.
-			if ((kind === "worktree" && registration(root, commonDir, git, platform) !== registered) ||
-				JSON.stringify([directory(parent, true, platform), directory(root), regular(markerPath(root), true, platform)]) !== JSON.stringify(identity)) throw new Error("Candidate cleanup identity changed");
-			checkOwner();
-			checkLock();
-			// A registered worktree is removed by Git only: its failure never triggers recursive rm.
-			if (kind === "worktree") git(["worktree", "remove", "--force", root]);
-			else rmSync(root, { recursive: true });
-			if (lstatSync(root, { throwIfNoEntry: false }) || (kind === "worktree" && registeredRows(root, git, platform).length > 0)) throw new Error("Candidate removal is incomplete");
-		}
+		const byGit = removedByGit(root, commonDir, git, orphan, platform);
+		const identity = [directory(parent, true, platform), directory(root), regular(markerPath(root), true, platform)];
+		const registered = byGit ? registration(root, commonDir, git, platform) : undefined;
+		checkOwner();
+		checkLock();
+		makeWritable(root);
+		// Git and chmod are race boundaries: repeat path, owner, lock, and exact
+		// registration proofs immediately before removing this root.
+		if ((byGit && registration(root, commonDir, git, platform) !== registered) ||
+			JSON.stringify([directory(parent, true, platform), directory(root), regular(markerPath(root), true, platform)]) !== JSON.stringify(identity)) throw new Error("Candidate cleanup identity changed");
+		checkOwner();
+		checkLock();
+		// A registered worktree is removed by Git only: its failure never triggers recursive rm.
+		if (byGit) git(["worktree", "remove", "--force", root]);
+		else rmSync(root, { recursive: true });
+		if (lstatSync(root, { throwIfNoEntry: false }) || (byGit && registeredRows(root, git, platform).length > 0)) throw new Error("Candidate removal is incomplete");
 		checkOwner();
 		checkLock();
 		unlinkSync(markerPath(root));
@@ -572,23 +555,6 @@ export function removeCandidateOwner(owner: CandidateViewOwner, git: Git, makeWr
 	}
 }
 
-const prunedLegacyRegistrations = new Set<string>();
-
-// One-time cleanup per common directory and process: candidate views used to be linked worktrees.
-// A registration at the candidate-view path convention whose directory is gone is pruned; every
-// other worktree, and every locked one, is left alone. Existing legacy views are reclaimed by the
-// owner sweep below, which proves their owner dead first.
-function pruneLegacyCandidateRegistrations(commonDir: string, parent: string, git: Git, platform: NodeJS.Platform): void {
-	if (prunedLegacyRegistrations.has(commonDir)) return;
-	prunedLegacyRegistrations.add(commonDir);
-	for (const fields of worktreeRows(git)) {
-		const path = fields[0]!.slice(9);
-		if (!UUID.test(basename(path)) || !samePath(dirname(path), parent, platform) || fields.some((field) => /^locked( |$)/.test(field))) continue;
-		if (lstatSync(path, { throwIfNoEntry: false }) !== undefined) continue;
-		try { git(["worktree", "remove", "--force", path]); } catch { /* A contended registration survives. */ }
-	}
-}
-
 export function sweepCandidateOwners(commonDir: string, git: Git, makeWritable: (root: string) => void, platform: NodeJS.Platform = process.platform): void {
 	// Windows has no localHost() provenance, so dead() cannot authorize reclamation.
 	// Avoid synchronous ACL probes for a sweep that must preserve every owner anyway.
@@ -596,7 +562,6 @@ export function sweepCandidateOwners(commonDir: string, git: Git, makeWritable: 
 	if (platform === "win32") return;
 	try {
 		const parent = assertCandidateOwnerParent(commonDir, platform);
-		try { pruneLegacyCandidateRegistrations(commonDir, parent, git, platform); } catch { /* Best effort, like the sweep. */ }
 		for (const name of readdirSync(parent)) {
 			if (!name.endsWith(".owner.json")) continue;
 			try {

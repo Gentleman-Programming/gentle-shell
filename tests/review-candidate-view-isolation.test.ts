@@ -161,10 +161,8 @@ test("#1619/#3683: a real checkout-index failure reports Git's sanitized stderr"
 	assert.ok(failure instanceof CandidateViewError);
 	assert.equal(failure.reason, "candidate-view-git-failure");
 	assert.equal(failure.message, "candidate-view Git command checkout-index failed; inspect the candidate state before any new START");
-	const diagnostics = failure.diagnostics as { git_subcommand?: string; stderr?: string; exit_status?: number; signal?: string };
+	const diagnostics = failure.diagnostics as { git_subcommand?: string; stderr?: string };
 	assert.equal(diagnostics.git_subcommand, "checkout-index");
-	assert.ok(typeof diagnostics.exit_status === "number" && diagnostics.exit_status > 0, "Git's exit status is reported");
-	assert.equal(diagnostics.signal, undefined);
 	assert.match(diagnostics.stderr ?? "", /(?:File|file) ?name too long/);
 	assert.equal((diagnostics.stderr ?? "").includes(cwd), false, "stderr must not expose local paths");
 	const parent = join(cwd, ".git", "gentle-ai", "candidate-views");
@@ -172,33 +170,8 @@ test("#1619/#3683: a real checkout-index failure reports Git's sanitized stderr"
 	assert.equal(existsSync(join(cwd, ".git", "worktrees")), false);
 });
 
-test("#1619: a Git process killed by a signal reports the signal, and unsafe exit facts are dropped", (t) => {
-	const cwd = repository(t);
-	let failure: unknown;
-	try {
-		new CandidateViewRegistry((file, arguments_, options) => {
-			if (arguments_[0] === "checkout-index") throw Object.assign(new Error("Command failed"), { status: null, signal: "SIGSEGV", stderr: Buffer.from("") });
-			return execFileSync(file, arguments_, options);
-		}).create({ contributorRoot: cwd });
-	} catch (error) { failure = error; }
-	assert.ok(failure instanceof CandidateViewError);
-	const diagnostics = failure.diagnostics as { exit_status?: number; signal?: string; stderr?: string };
-	assert.equal(diagnostics.signal, "SIGSEGV");
-	assert.equal(diagnostics.exit_status, undefined);
-	assert.equal(diagnostics.stderr, undefined);
-	const base = failure.diagnostics as unknown as Record<string, unknown>;
-	const forged = new CandidateViewError("forged", "candidate-view-git-failure", { ...base, exit_status: -1, signal: "SIGSEGV; rm -rf /" } as never);
-	assert.equal((forged.diagnostics as unknown as Record<string, unknown>).exit_status, undefined);
-	assert.equal((forged.diagnostics as unknown as Record<string, unknown>).signal, undefined);
-	const timeout = new CandidateViewError("forged", "candidate-view-timeout", { ...base, category: "timeout", message: `candidate-view Git command checkout-index timed out after ${base.timeout_ms}ms; inspect the candidate state before any new START`, exit_status: 1, signal: "SIGTERM" } as never);
-	assert.equal((timeout.diagnostics as unknown as Record<string, unknown>).category, "timeout");
-	assert.equal((timeout.diagnostics as unknown as Record<string, unknown>).exit_status, undefined, "exit facts belong to git-failure only");
-	assert.equal((timeout.diagnostics as unknown as Record<string, unknown>).signal, undefined);
-});
-
-test("S1: one-time cleanup prunes leftover candidate-view worktrees from older versions and never other worktrees", { skip: process.platform === "win32" }, (t) => {
-	// The host provenance of this machine, taken from a marker the current version writes in
-	// another repository, so the one-time cleanup of the fixture repository has not run yet.
+test("S1: the orphan sweep removes leftover candidate-view worktrees of dead owners from older versions and never other worktrees", { skip: process.platform === "win32" }, (t) => {
+	// The host provenance of this machine, taken from a marker the current version writes in another repository.
 	const probe = new CandidateViewRegistry().create({ contributorRoot: repository(t) });
 	const host = JSON.parse(readFileSync(`${probe.root}.owner.json`, "utf8")).host as string | null;
 	probe.cleanup();
@@ -216,24 +189,18 @@ test("S1: one-time cleanup prunes leftover candidate-view worktrees from older v
 	};
 	const deadPid = 2147483000;
 	const registeredDead = legacy(deadPid);
-	const missingDirectory = legacy(deadPid);
-	const away = scratch(t, "gentle-pi-candidate-moved-");
-	renameSync(missingDirectory, join(away, "moved"));
 	const dangling = legacy(deadPid);
 	rmSync(join(commonDir, "worktrees", dangling.split("/").at(-1)!), { recursive: true, force: true });
 	const live = legacy(process.pid);
 	const userWorktree = join(scratch(t, "gentle-pi-user-worktree-"), "wt");
 	git(cwd, "worktree", "add", "-q", "--detach", userWorktree, "HEAD");
-	const userStale = join(scratch(t, "gentle-pi-user-stale-"), "wt");
-	git(cwd, "worktree", "add", "-q", "--detach", userStale, "HEAD");
-	renameSync(userStale, `${userStale}-moved`);
 	t.mock.method(process, "kill", (pid: number) => {
 		if (pid === deadPid) throw Object.assign(new Error("fixture probe"), { code: "ESRCH" });
 		return true;
 	});
 	new CandidateViewRegistry().sweepOrphans(cwd);
 	const listed = git(cwd, "worktree", "list", "--porcelain");
-	for (const root of [registeredDead, missingDirectory, dangling]) assert.equal(listed.includes(root), false, `${root} is still registered`);
+	for (const root of [registeredDead, dangling]) assert.equal(listed.includes(root), false, `${root} is still registered`);
 	assert.equal(existsSync(registeredDead), false);
 	assert.equal(existsSync(dangling), false, "a dangling legacy view of a dead owner is swept");
 	assert.equal(existsSync(`${registeredDead}.owner.json`), false);
@@ -241,6 +208,5 @@ test("S1: one-time cleanup prunes leftover candidate-view worktrees from older v
 	assert.equal(listed.includes(live), true, "a live owner's legacy view is preserved");
 	assert.equal(existsSync(live), true);
 	assert.equal(listed.includes(realpathSync(userWorktree)), true, "a user worktree is never touched");
-	assert.equal(listed.includes(userStale), true, "a user's stale worktree is never pruned");
 	git(cwd, "worktree", "remove", "--force", live);
 });

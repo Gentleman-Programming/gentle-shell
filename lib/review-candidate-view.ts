@@ -261,9 +261,6 @@ export interface CandidateViewDiagnostic {
 	message: string;
 	/** Bounded, control-character-free Git stderr, present only for git-failure. */
 	stderr?: string;
-	/** Git's exit status or terminating signal, present only for git-failure when the process reported one (#1619). */
-	exit_status?: number;
-	signal?: string;
 }
 
 export class CandidateViewError extends Error {
@@ -322,7 +319,7 @@ function sanitizeCandidateViewDiagnostic(diagnostics: CandidateViewDiagnostic | 
 		if (diagnostics.code === "candidate-owner-parent-chmod-ineffective" && diagnostics.message === CANDIDATE_OWNER_PARENT_CHMOD_INEFFECTIVE_MESSAGE) return Object.freeze({ code: diagnostics.code, message: CANDIDATE_OWNER_PARENT_CHMOD_INEFFECTIVE_MESSAGE });
 		return undefined;
 	}
-	const { phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, stderr, exit_status, signal } = diagnostics;
+	const { phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, stderr } = diagnostics;
 	if (
 		phase !== CANDIDATE_VIEW_DIAGNOSTIC_PHASE ||
 		!Object.values(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY).includes(category) ||
@@ -331,11 +328,8 @@ function sanitizeCandidateViewDiagnostic(diagnostics: CandidateViewDiagnostic | 
 		max_buffer_bytes !== CANDIDATE_GIT_MAX_BUFFER_BYTES ||
 		message !== candidateGitDiagnosticMessage(category, git_subcommand, timeout_ms)
 	) return undefined;
-	const gitFailure = category === CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE;
-	const safeStderr = gitFailure && typeof stderr === "string" ? sanitizeCandidateGitStderr(stderr) : undefined;
-	const safeExitStatus = gitFailure && Number.isSafeInteger(exit_status) && exit_status! >= 0 ? exit_status : undefined;
-	const safeSignal = gitFailure && typeof signal === "string" && /^SIG[A-Z0-9]{1,16}$/.test(signal) ? signal : undefined;
-	return Object.freeze({ phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, ...(safeStderr === undefined ? {} : { stderr: safeStderr }), ...(safeExitStatus === undefined ? {} : { exit_status: safeExitStatus }), ...(safeSignal === undefined ? {} : { signal: safeSignal }) });
+	const safeStderr = category === CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE && typeof stderr === "string" ? sanitizeCandidateGitStderr(stderr) : undefined;
+	return Object.freeze({ phase, category, git_subcommand, timeout_ms, max_buffer_bytes, message, ...(safeStderr === undefined ? {} : { stderr: safeStderr }) });
 }
 
 const CANDIDATE_GIT_STDERR_MAX_CHARS = 1024;
@@ -353,13 +347,8 @@ function sanitizeCandidateGitStderr(raw: string | Buffer, cwd?: string): string 
 	return text.length > CANDIDATE_GIT_STDERR_MAX_CHARS ? `${text.slice(0, CANDIDATE_GIT_STDERR_MAX_CHARS)}...` : text;
 }
 
-function candidateGitFailure(category: CandidateViewGitFailureCategory, arguments_: readonly string[], timeoutMs: number, stderr?: string, exit?: { status?: unknown; signal?: unknown }): CandidateViewError {
-	const diagnostics = {
-		...candidateGitDiagnostic(category, arguments_, timeoutMs),
-		...(stderr === undefined ? {} : { stderr }),
-		...(typeof exit?.status === "number" ? { exit_status: exit.status } : {}),
-		...(typeof exit?.signal === "string" ? { signal: exit.signal } : {}),
-	};
+function candidateGitFailure(category: CandidateViewGitFailureCategory, arguments_: readonly string[], timeoutMs: number, stderr?: string): CandidateViewError {
+	const diagnostics = { ...candidateGitDiagnostic(category, arguments_, timeoutMs), ...(stderr === undefined ? {} : { stderr }) };
 	return new CandidateViewError(diagnostics.message, `candidate-view-${category}`, diagnostics);
 }
 
@@ -379,8 +368,8 @@ function candidateGit(cwd: string, arguments_: readonly string[], env: NodeJS.Pr
 		const detail = error as NodeJS.ErrnoException & { killed?: boolean };
 		if (detail.code === "ENOBUFS" || detail.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.OUTPUT_LIMIT, arguments_, timeoutMs);
 		if (detail.code === "ETIMEDOUT" || detail.killed === true) throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.TIMEOUT, arguments_, timeoutMs);
-		const { stderr, status, signal } = error as { stderr?: string | Buffer; status?: unknown; signal?: unknown };
-		throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE, arguments_, timeoutMs, stderr === undefined ? undefined : sanitizeCandidateGitStderr(stderr, cwd), { status, signal });
+		const stderr = (error as { stderr?: string | Buffer }).stderr;
+		throw candidateGitFailure(CANDIDATE_VIEW_GIT_FAILURE_CATEGORY.GIT_FAILURE, arguments_, timeoutMs, stderr === undefined ? undefined : sanitizeCandidateGitStderr(stderr, cwd));
 	}
 }
 
@@ -397,12 +386,6 @@ function candidateViewConfig(environment: NodeJS.ProcessEnv, platform: NodeJS.Pl
 	const result: NodeJS.ProcessEnv = { ...environment, GIT_CONFIG_COUNT: String(settings.length) };
 	settings.forEach(([key, value], index) => { result[`GIT_CONFIG_KEY_${index}`] = key; result[`GIT_CONFIG_VALUE_${index}`] = value; });
 	return result;
-}
-
-// The clone reads the source repository with the contributor's own Git configuration (ownership
-// and safe.directory decisions stay the same as every other contributor-side command).
-function candidateCloneEnvironment(platform: NodeJS.Platform): NodeJS.ProcessEnv {
-	return candidateViewConfig(process.env, platform);
 }
 
 // Commands inside the view read no global or system configuration (filters, autocrlf, hooks) and
@@ -530,8 +513,8 @@ function parseTree(cwd: string, tree: string, executor: CandidateGitExecutor): P
 	return { entries, gitlinks };
 }
 
-function gitPathTokens(cwd: string, arguments_: readonly string[], executor: CandidateGitExecutor): Buffer[] {
-	const raw = candidateGit(cwd, arguments_, process.env, "buffer", executor) as Buffer;
+function gitPathTokens(cwd: string, arguments_: readonly string[], executor: CandidateGitExecutor, environment: NodeJS.ProcessEnv = process.env): Buffer[] {
+	const raw = candidateGit(cwd, arguments_, environment, "buffer", executor) as Buffer;
 	return splitNulTerminated(raw, "candidate scope Git output is not NUL-terminated");
 }
 
@@ -1078,7 +1061,8 @@ function materializeCandidateView(request: CreateCandidateViewRequest, executor:
 		// failed clone removes its own destination; any later failure is removed by the catch below.
 		const viewEnvironment = candidateViewEnvironment(platform);
 		try {
-			git(contributorRoot, ["clone", "--shared", "--no-checkout", "--template=", "--", contributorRoot, root], candidateCloneEnvironment(platform), executor);
+			// The clone reads the source with the contributor's own Git configuration (ownership and safe.directory).
+			git(contributorRoot, ["clone", "--shared", "--no-checkout", "--template=", "--", contributorRoot, root], candidateViewConfig(process.env, platform), executor);
 			// An unborn repository keeps the clone's unborn HEAD: no commit, ref or branch is created.
 			if (!unborn) git(root, ["update-ref", "--no-deref", "HEAD", candidateCommit.commit], viewEnvironment, executor);
 			git(root, ["read-tree", candidateTree], viewEnvironment, executor);
@@ -1138,8 +1122,7 @@ function assertRecordSafe(record: CandidateViewRecord, platform: NodeJS.Platform
 	const metadata = lstatSync(join(root, ".git"), { throwIfNoEntry: false });
 	if (!metadata?.isDirectory() || metadata.isSymbolicLink()) throw new CandidateViewError("candidate view metadata is missing or unsafe");
 	const viewEnvironment = candidateViewEnvironment(platform);
-	const untracked = candidateGit(root, ["ls-files", "--others", "--exclude-standard", "-z"], viewEnvironment, "buffer", record.gitExecutor) as Buffer;
-	if (splitNulTerminated(untracked, "candidate scope Git output is not NUL-terminated").length !== 0) throw new CandidateViewError("candidate view contains injected untracked entries");
+	if (gitPathTokens(root, ["ls-files", "--others", "--exclude-standard", "-z"], record.gitExecutor, viewEnvironment).length !== 0) throw new CandidateViewError("candidate view contains injected untracked entries");
 	const tree = git(root, ["write-tree"], viewEnvironment, record.gitExecutor);
 	if (tree !== record.candidateTree) throw new CandidateViewError("candidate view index no longer matches its frozen tree");
 	for (const gitlink of record.gitlinks) {

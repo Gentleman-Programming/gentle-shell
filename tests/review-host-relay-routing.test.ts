@@ -261,8 +261,8 @@ test("capture route recovery revalidates a single forecast after route loss", as
 });
 
 // #3677: a one-byte transcription error in a kilobytes-long binding read as "stale" and the caller
-// abandoned a lineage whose slot was still offered. The rejection now shows where the copy differs.
-test("a mistyped collectBinding is rejected with the digests and first difference, and the exact binding still runs after the forecast (#3677)", async (t) => {
+// abandoned a lineage whose slot was still offered. The rejection now echoes both digests.
+test("a mistyped collectBinding is rejected with the received and current digests, and the exact binding still runs after the forecast (#3677)", async (t) => {
 	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
 	const cwd = repository(t), lineageId = "mistyped-binding", input = relayCollectInput(lineageId, "review-readability", 0);
 	const current = finalizeStatus(lineageId, [input]);
@@ -278,7 +278,6 @@ test("a mistyped collectBinding is rejected with the digests and first differenc
 	assert.equal(forecast.outcome, "reviewer-model-run-forecast");
 	const mistyped = exact.replace("gentle-ai.review-artifact-subject/v2", "gentle-ai/review-artifact-subject/v2");
 	assert.equal(mistyped.length, exact.length);
-	const offset = exact.indexOf("gentle-ai.review-artifact-subject/v2") + "gentle-ai".length;
 	const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
 	const rejected = await __testing.executeReviewCaptureOperation({ lineageId, collectBinding: mistyped, reviewerRunAcknowledged: true }, cwd, harness.native, undefined, null);
 	const { blocker: _blocker, ...rejection } = rejected;
@@ -290,9 +289,7 @@ test("a mistyped collectBinding is rejected with the digests and first differenc
 		binding_mismatch: {
 			received_sha256: digest(mistyped),
 			current_sha256: [digest(exact)],
-			first_difference: { current_index: 0, offset, expected: exact.slice(offset - 24, offset + 24), received: mistyped.slice(offset - 24, offset + 24) },
 		},
-		next_action: "Resubmit one collectBinding copied byte-for-byte from the current STATUS collectBindings; offsets index that encoding. A forecast does not consume the slot.",
 		mutation_performed: false,
 		mutation_outcome: "none",
 	});

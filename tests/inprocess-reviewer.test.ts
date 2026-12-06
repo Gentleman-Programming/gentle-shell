@@ -319,7 +319,7 @@ test("attributes an empty verdict to a reviewer model that spent its output budg
 	}));
 	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
 	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET);
-	assert.match(refused.message, /^Reviewer model nan\/glm5\.3 exhausted its 16384-token output budget on reasoning before emitting a verdict for review-risk \(stopReason: length; requestedMaxTokens: 16384; output: 16384; reasoning: 16384\)\./);
+	assert.match(refused.message, /^Reviewer model nan\/glm5\.3 exhausted its 16384-token output budget on reasoning before emitting a verdict for review-risk \(stopReason: length; output: 16384; reasoning: 16384\)\./);
 	assert.match(refused.message, /Route this lens to a reviewer model with a sufficient output ceiling, raise the output budget, or reduce reasoning\./);
 	assert.match(refused.message, /No candidate issue is inferred from this generation failure\./);
 	// The facts that make the attribution checkable stay in the record.
@@ -340,18 +340,17 @@ test("names a provider stop below the requested output ceiling instead of claimi
 		content: [{ type: "thinking", thinking: "x".repeat(1_000) }], stopReason: "length",
 		usage: { input: 14_077, output: 43_908, reasoning: 43_908, cacheRead: 0, cacheWrite: 0, totalTokens: 57_985 } as never,
 	});
-	const { complete, calls } = capturingComplete(assistant);
+	const { complete } = capturingComplete(assistant);
 	const refused = expectRefused(await runInProcessReviewer(baseRequest({ routingKey: "review-reliability", thinking: "medium" }), {
 		registry: { ...fakeRegistry([model]), find: () => model }, complete,
 	}));
-	assert.equal(calls[0]!.options?.maxTokens, 393_216);
 	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
 	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET);
 	assert.equal(refused.evidence?.requestedMaxTokens, 393_216);
 	assert.equal(refused.evidence?.reasoning, "medium");
 	assert.equal(
 		refused.message,
-		"Reviewer model nan/deepseek-v4-flash spent all 43908 output tokens on reasoning and the provider ended the completion below the requested 393216-token output ceiling, before emitting a verdict for review-reliability (stopReason: length; requestedMaxTokens: 393216; output: 43908; reasoning: 43908). Raising the output budget does not help here; route this lens to another reviewer model or reduce reasoning. No candidate issue is inferred from this generation failure.",
+		"Reviewer model nan/deepseek-v4-flash spent 43908 output tokens on reasoning and the provider stopped below the 393216-token output ceiling before emitting a verdict for review-reliability (stopReason: length; output: 43908; reasoning: 43908). Route this lens to another reviewer model or reduce reasoning. No candidate issue is inferred from this generation failure.",
 	);
 });
 
@@ -774,18 +773,18 @@ for (const dispatch of ["composed provider", "compatibility complete"] as const)
 // ---------------------------------------------------------------------------
 // Output budget (S4: #1607, #1483, #1259)
 //
-// The reviewer requests the model registry's own output ceiling explicitly, so
-// the ceiling is a recorded request fact rather than whatever the transport
-// applies, and reasoning never shrinks it.
+// pi-ai already applies the model registry's own output ceiling and reserves
+// answer tokens under a thinking budget; the reviewer records that ceiling as
+// evidence and sends no second copy of it.
 // ---------------------------------------------------------------------------
 
-test("requests the model registry's output ceiling explicitly at every thinking level and records it", async () => {
+test("leaves the output ceiling to pi-ai at every thinking level and records it", async () => {
 	for (const thinking of [undefined, "off", "medium", "high", "max"] as const) {
 		const { complete, calls } = capturingComplete(assistantText("ok"));
 		const outcome = expectText(await runInProcessReviewer(baseRequest({ thinking }), {
 			registry: fakeRegistry([fakeModel({ maxTokens: 32_768 })]), complete,
 		}));
-		assert.equal(calls[0]!.options?.maxTokens, 32_768, String(thinking));
+		assert.equal(Object.hasOwn(calls[0]!.options!, "maxTokens"), false, String(thinking));
 		assert.equal(outcome.evidence?.requestedMaxTokens, 32_768, String(thinking));
 		const forwarded = thinking === undefined || thinking === "off" ? undefined : thinking;
 		assert.equal(calls[0]!.options?.reasoning, forwarded, String(thinking));
@@ -794,13 +793,12 @@ test("requests the model registry's output ceiling explicitly at every thinking 
 	}
 });
 
-test("a model without a usable output ceiling leaves the transport default and records no requested ceiling", async () => {
+test("a model without a usable output ceiling records no ceiling", async () => {
 	for (const maxTokens of [undefined, 0, -1, 1.5, NaN]) {
-		const { complete, calls } = capturingComplete(assistantText("ok"));
+		const { complete } = capturingComplete(assistantText("ok"));
 		const outcome = expectText(await runInProcessReviewer(baseRequest({ thinking: "high" }), {
 			registry: fakeRegistry([fakeModel({ maxTokens: maxTokens as never })]), complete,
 		}));
-		assert.equal(Object.hasOwn(calls[0]!.options!, "maxTokens"), false, String(maxTokens));
 		assert.equal(Object.hasOwn(outcome.evidence!, "requestedMaxTokens"), false, String(maxTokens));
 	}
 });
@@ -815,7 +813,7 @@ test("a truncated completion with text keeps stopReason length next to the reque
 	assert.equal(outcome.evidence?.reasoning, "high");
 });
 
-test("at thinking:high the pi-ai Anthropic transport keeps a non-empty answer budget under the requested ceiling", async () => {
+test("at thinking:high the pi-ai Anthropic transport applies the model ceiling and keeps a non-empty answer budget under it", async () => {
 	const model = fakeModel({ provider: "anthropic", api: "anthropic-messages", id: "claude-fixture", baseUrl: "https://anthropic.invalid", maxTokens: 16_384, contextWindow: 200_000 });
 	const bodies: Array<Record<string, any>> = [];
 	const fetch = (async (_url: unknown, init?: { body?: unknown }) => {

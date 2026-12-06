@@ -983,8 +983,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	let worktreeAuthority: (() => boolean) | undefined;
 	const foreignGrants = new ForeignTargetGrants();
 	// S6 (#1466, #3679, #3657): every human decision this extension raises waits its turn in one queue, and each
-	// dialog that waits for the human reports Herdr blocked on the parent's bus.
-	const decisions = createPromptQueue(event => pi.events.emit(NOTIFICATION_ATTENTION_EVENT, event));
+	// dialog that waits for the human reports Herdr blocked on the parent's bus; an owed wake goes out once none is pending.
+	const decisions = createPromptQueue(event => pi.events.emit(NOTIFICATION_ATTENTION_EVENT, event), () => requestWake());
 	const messagingGrants = new SessionMessagingGrants();
 	const foreignTasks = new Map<string, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
 	const foreignRequests = new WeakMap<TaskRequest, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
@@ -1791,8 +1791,6 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			armDeliveryRetry();
 		}
 	};
-
-	decisions.onIdle(requestWake);
 
 	// `runMode` is how a message joins a run in progress: child content steers
 	// (see the #867 rationale above); an orchestrator session message is a

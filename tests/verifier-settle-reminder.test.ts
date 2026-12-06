@@ -279,17 +279,3 @@ test("S1: a named-agent run stays unreminded across continuation settles until i
 	const result = await session.settle("Implemented.\nRisk: item 3 (shared parser)");
 	assert.equal(result?.continue, true, "the primary run is reminded once the named run settled");
 });
-
-// odd/tasks/rdd-root-causes.md S6 (#3631): an automatic verification never displaces a pending human decision.
-test("S6 #3631: a final message that asks the human a question gets no settle reminder until the answer", async () => {
-	const session = hookedExtension();
-	await session.input();
-	assert.equal(await session.settle("Should I keep the old parser or replace it?\nRisk: item 3"), undefined, "the question goes first");
-	assert.equal(await session.settle("Which option do you prefer?"), undefined);
-	await session.input("Replace it.");
-	assert.equal((await session.settle("Replaced.\nRisk: item 3"))?.continue, true, "the state is read again after the answer");
-	const reminders = createVerifierSettleReminders<string>();
-	reminders.userPrompt("s");
-	assert.equal(reminders.beforeSettle("s", "Keep A or B?\n\nRisk: item 2"), undefined);
-	assert.equal(reminders.beforeSettle("s", "Done. Was that the question?\nNo further steps.\nRisk: item 2"), verifierSettleReminderText(2), "only a closing question is a pending decision");
-});

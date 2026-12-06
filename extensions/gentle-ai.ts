@@ -5,6 +5,7 @@ import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.
 import { isDeepStrictEqual } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "../lib/append-system-prompt.ts";
+import { withBlockingUi } from "../lib/prompt-queue.ts";
 import { filterChildSessionContextFiles, type ContextFileOptions } from "../lib/child-context-files.ts";
 import { dataArgumentRanges, recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
 import { defaultTempScratchFs, isTempScratchRemoval, type TempScratchFs } from "../lib/yolo-temp-scratch.ts";
@@ -2880,42 +2881,6 @@ function createHerdrConfirmationLifecycle(events: ExtensionAPI["events"]): Herdr
 			emitEffectiveBlocker();
 		},
 	};
-}
-
-const HERDR_BLOCKING_UI_METHODS = new Set<PropertyKey>(["confirm", "select", "input", "editor", "custom"]);
-
-/**
- * Projects every human-facing dialog opened through this context's UI as one
- * Herdr blocker interval. Only `ui` is replaced; every other property reads the
- * original context so its liveness getters keep their own receiver.
- */
-function withHerdrBlockingUi<T extends ExtensionContext>(ctx: T, herdrLifecycle: HerdrConfirmationLifecycle, source: HerdrBlockerSource): T {
-	let wrappedUi: ExtensionContext["ui"] | undefined;
-	let wrappedTarget: ExtensionContext["ui"] | undefined;
-	return new Proxy(ctx, {
-		get(target, property) {
-			const value: unknown = Reflect.get(target, property, target);
-			if (property !== "ui" || value === null || typeof value !== "object") return value;
-			const ui = value as ExtensionContext["ui"];
-			if (wrappedUi !== undefined && wrappedTarget === ui) return wrappedUi;
-			wrappedTarget = ui;
-			wrappedUi = new Proxy(ui, {
-				get(uiTarget, uiProperty) {
-					const member = Reflect.get(uiTarget, uiProperty, uiTarget);
-					if (!HERDR_BLOCKING_UI_METHODS.has(uiProperty) || typeof member !== "function") return member;
-					return async (...args: unknown[]) => {
-						herdrLifecycle.begin(source);
-						try {
-							return await Reflect.apply(member, uiTarget, args);
-						} finally {
-							herdrLifecycle.settle(source);
-						}
-					};
-				},
-			});
-			return wrappedUi;
-		},
-	});
 }
 
 // gentle-shell#2172: YOLO waives reversible delivery, not only one bare push.
@@ -10596,25 +10561,6 @@ function captureBindingRejected(reason: string, group = false): Record<string, u
 	};
 }
 
-// #3677: a caller retypes a kilobytes-long opaque binding; one wrong byte read as "stale" and led
-// to abandoning a lineage whose slot was still offered. Digests and the first differing offset
-// (against the closest current binding, in the canonical encoding STATUS publishes) tell a
-// transcription error from provider drift. Diagnostic only: admission still needs an exact match.
-function collectBindingMismatch(received: string, current: readonly string[]): Record<string, unknown> {
-	const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
-	const commonPrefix = (value: string) => { let offset = 0; while (offset < value.length && offset < received.length && value[offset] === received[offset]) offset += 1; return offset; };
-	const nearest = current.map((binding, index) => ({ index, offset: commonPrefix(binding) })).reduce<{ index: number; offset: number } | undefined>((best, next) => best === undefined || next.offset > best.offset ? next : best, undefined);
-	const excerpt = (value: string, offset: number) => value.slice(Math.max(0, offset - 24), offset + 24);
-	return {
-		binding_mismatch: {
-			received_sha256: digest(received),
-			current_sha256: current.map(digest),
-			...(nearest === undefined ? {} : { first_difference: { current_index: nearest.index, offset: nearest.offset, expected: excerpt(current[nearest.index]!, nearest.offset), received: excerpt(received, nearest.offset) } }),
-		},
-		next_action: "Resubmit one collectBinding copied byte-for-byte from the current STATUS collectBindings; offsets index that encoding. A forecast does not consume the slot.",
-	};
-}
-
 interface SelectedReviewCapture {
 	input: ReviewCollectInputV3;
 	binding: ReviewLastEventClosureBinding;
@@ -10642,7 +10588,9 @@ function selectExactReviewCapture(
 	const currentBindings = (status.nextTransition.collect?.inputs ?? []).map(canonicalReviewCaptureBinding);
 	const matches = (status.nextTransition.collect?.inputs ?? []).filter((_input, index) => currentBindings[index] === canonicalBinding);
 	if (matches.length === 0) {
-		return { ...captureBindingRejected("collectBinding is missing or stale for current STATUS"), ...collectBindingMismatch(canonicalBinding, currentBindings) };
+		// #3677: digests tell a mistyped binding from provider drift; admission still needs an exact match.
+		const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+		return { ...captureBindingRejected("collectBinding is missing or stale for current STATUS"), binding_mismatch: { received_sha256: digest(canonicalBinding), current_sha256: currentBindings.map(digest) } };
 	}
 	if (matches.length !== 1) return captureBindingRejected("collectBinding matches more than one current STATUS input");
 	const input = matches[0]!;
@@ -12862,7 +12810,7 @@ function createGentleAiExtensionForTesting(
 		async execute(_toolCallId, parameters, signal, _onUpdate, ctx) {
 			if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 			// Every review authorization dialog blocks the agent on the human.
-			ctx = withHerdrBlockingUi(ctx, herdrLifecycle, "review-authorization");
+			ctx = withBlockingUi(ctx, active => active ? herdrLifecycle.begin("review-authorization") : herdrLifecycle.settle("review-authorization"));
 			await authorizeDestructiveReviewOperation(parameters, ctx);
 			const sessionKey = pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey);
 			const retainedSelections = processRetainedNativeStatusSelections.get(sessionKey)

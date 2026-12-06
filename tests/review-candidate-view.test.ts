@@ -3432,9 +3432,8 @@ test("checkout-index failure carries bounded, sanitized Git stderr without chang
 	assert.ok(failure instanceof CandidateViewError);
 	assert.equal(failure.reason, "candidate-view-git-failure");
 	assert.equal(failure.message, "candidate-view Git command checkout-index failed; inspect the candidate state before any new START");
-	const diagnostics = failure.diagnostics as { stderr?: string; category?: string; git_subcommand?: string; exit_status?: number };
+	const diagnostics = failure.diagnostics as { stderr?: string; category?: string; git_subcommand?: string };
 	assert.equal(diagnostics.category, "git-failure");
-	assert.equal(diagnostics.exit_status, 128);
 	assert.equal(diagnostics.git_subcommand, "checkout-index");
 	assert.ok(diagnostics.stderr?.startsWith("<candidate-view>\nerror: unable to create file deep/"));
 	assert.ok(diagnostics.stderr.length <= 1024 + 3);

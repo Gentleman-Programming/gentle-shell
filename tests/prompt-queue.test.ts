@@ -23,7 +23,7 @@ function fakeUi() {
 
 test("#1466: parallel decisions are shown one at a time, each in turn, none silently blocked", async () => {
 	const events: unknown[] = [];
-	const queue = createPromptQueue(event => events.push(event));
+	const queue = createPromptQueue(event => events.push(event), () => {});
 	const { ui, shown, answers } = fakeUi();
 	const ctx = { ui, hasUI: true };
 	const first = queue.decide("First consent", ctx, c => c.ui.select("first", []));
@@ -46,7 +46,7 @@ test("#1466: parallel decisions are shown one at a time, each in turn, none sile
 
 test("#3679: a decision that opens no dialog emits no Herdr edge, and a failed one still releases the queue", async () => {
 	const events: unknown[] = [];
-	const queue = createPromptQueue(event => events.push(event));
+	const queue = createPromptQueue(event => events.push(event), () => {});
 	const { ui } = fakeUi();
 	assert.equal(await queue.decide("Granted", { ui }, async () => "granted"), "granted");
 	assert.deepEqual(events, []);
@@ -56,10 +56,9 @@ test("#3679: a decision that opens no dialog emits no Herdr edge, and a failed o
 });
 
 test("#3631: automatic work waits for idle and runs once every pending decision settles", async () => {
-	const queue = createPromptQueue(() => {});
-	const { ui, answers } = fakeUi();
 	let idle = 0;
-	queue.onIdle(() => { idle++; });
+	const queue = createPromptQueue(() => {}, () => { idle++; });
+	const { ui, answers } = fakeUi();
 	const pending = queue.decide("Ask", { ui }, c => c.ui.select("ask", []));
 	await tick();
 	assert.equal(queue.pending, true);
@@ -72,7 +71,7 @@ test("#3631: automatic work waits for idle and runs once every pending decision 
 });
 
 test("the wrapped context keeps every other property of the original context", async () => {
-	const queue = createPromptQueue(() => {});
+	const queue = createPromptQueue(() => {}, () => {});
 	let reads = 0;
 	const ctx = { ui: fakeUi().ui, get sessionManager() { reads++; return "live"; } };
 	assert.equal(await queue.decide("Read", ctx, async c => c.sessionManager), "live");

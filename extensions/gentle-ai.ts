@@ -13499,6 +13499,10 @@ function createGentleAiExtensionForTesting(
 			if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1") return undefined;
 			try { return withNotice(await commitSliceToolResult(event, ctx.cwd)); } catch { return withNotice(undefined); }
 		}
+		// #3697: a successful source write by the primary session itself arms the Risk-line settle reminder.
+		if (primary && event.isError === false && (event.toolName === "write" || event.toolName === "edit") && isRecord(event.input) && typeof event.input.path === "string" && event.input.path.trim()) {
+			verifierSettleReminders.recordWrite(sessionKey, relative(ctx.cwd, resolve(ctx.cwd, event.input.path)));
+		}
 		await recordWriteResult(event, ctx);
 		return withNotice(undefined);
 	});

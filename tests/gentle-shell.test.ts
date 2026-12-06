@@ -1892,7 +1892,9 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
    const before = stripAnsi(frame().lines.join("\n"));
    const headerLine = before.split("\n").findIndex(line => /▾ GIT/.test(line));
    const tabsLine = before.split("\n").findIndex(line => /\[GIT\]/.test(line));
-   assert.equal(scroll.handleMouse({ ...event("wheel", heading() + 1, 3), x: 0 })?.handled, true);
+   assert.deepEqual(scroll.handleMouse(event("wheel", heading() + 1, -3)), { handled: true, render: false });
+   assert.equal(stripAnsi(frame().lines.join("\n")), before);
+   assert.deepEqual(scroll.handleMouse({ ...event("wheel", heading() + 1, 3), x: 0 }), { handled: true, render: true });
    const after = stripAnsi(frame().lines.join("\n"));
    assert.match(after, /history 3/, `${surface}/${style}: border wheel scrolls history`);
    assert.equal(scroll.scrollTop, 0, `${surface}/${style}: outer rail stays fixed`);
@@ -1902,6 +1904,8 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
    assert.equal(scroll.handleMouse({ ...event("wheel", heading() + 1, 999), x: 49 })?.handled, true);
    const last = stripAnsi(frame().lines.join("\n"));
    assert.match(last, /history 49/, `${surface}/${style}: last commit is reachable`);
+   assert.deepEqual(scroll.handleMouse(event("wheel", heading() + 1, 3)), { handled: true, render: false });
+   assert.equal(stripAnsi(frame().lines.join("\n")), last);
    assert.equal(scroll.scrollTop, 0);
    assert.equal(scroll.handleMouse(event("wheel", heading(), -999))?.handled, true);
    assert.match(stripAnsi(frame().lines.join("\n")), /history 0/);

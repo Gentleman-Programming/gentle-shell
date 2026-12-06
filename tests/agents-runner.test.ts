@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs, { existsSync, readFileSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { AGENT_MODE, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
 import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, childArguments, composeChildInstructions, globalAgentInstructions, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { PATH_CONSENT_TITLE } from "../lib/path-consent-fence.ts";
@@ -930,6 +930,321 @@ test("childArguments passes --no-extensions alone for a takeover with no paths (
 	assert.deepEqual(childArguments(request({ noExtensions: true, extensionPaths: [] })), ["--mode", "rpc", "--session-dir", "/sessions", "--no-extensions", "--model", "openai-codex/gpt-5.6-terra:high", "--tools", "read,grep,subagent_parent_message", "--append-system-prompt", "You map things."]);
 });
 
+// The global agents.md rides every subagent launch: the runner composes the
+// agent definition with pi's global context file, read fresh per spawn.
+test("globalAgentInstructions reads SUBAGENTS.md from the agent home, strips the BOM, and returns undefined without a candidate", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), String.fromCharCode(0xfeff) + "Subagent rules.");
+	fs.writeFileSync(join(root, "AGENTS.md"), "Agent rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "Subagent rules.", "the BOM is stripped and only SUBAGENTS.md is composed");
+	fs.rmSync(join(root, "SUBAGENTS.md"));
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), undefined, "a home without a candidate composes nothing");
+});
+
+test("globalAgentInstructions honors GENTLE_PI_AGENT_HOME over PI_CODING_AGENT_DIR", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const gentle = join(root, "gentle");
+	const coding = join(root, "coding");
+	fs.mkdirSync(gentle);
+	fs.mkdirSync(coding);
+	fs.writeFileSync(join(gentle, "SUBAGENTS.md"), "Gentle home rules.");
+	fs.writeFileSync(join(coding, "SUBAGENTS.md"), "Coding dir rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: gentle, PI_CODING_AGENT_DIR: coding }), "Gentle home rules.");
+	assert.equal(globalAgentInstructions({ PI_CODING_AGENT_DIR: coding }), "Coding dir rules.");
+});
+
+test("globalAgentInstructions expands a ~/ pin against the env's home like the web-package lookup", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	fs.mkdirSync(join(home, "agent-home"), { recursive: true });
+	fs.writeFileSync(join(home, "agent-home", "SUBAGENTS.md"), "Tilde rules.");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, GENTLE_PI_AGENT_HOME: "~/agent-home" }), "Tilde rules.");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" }), "Tilde rules.");
+});
+
+test("globalAgentInstructions keeps a home literal when it carries a replacement pattern", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	// `$&` inside a path is part of the path: expanding the tilde with a
+	// replacement string would reinsert the matched `~` and lose the file.
+	const home = join(root, "home $& dir");
+	fs.mkdirSync(join(home, "agent-home"), { recursive: true });
+	fs.writeFileSync(join(home, "agent-home", "SUBAGENTS.md"), "Literal rules.");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, GENTLE_PI_AGENT_HOME: "~/agent-home" }), "Literal rules.");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" }), "Literal rules.");
+});
+
+test("childArguments forwards the installed web package for a tilde pin whose home carries a replacement pattern", async (t) => {
+	// The web-package lookup expands a `~/` pin against the env home the way
+	// globalAgentInstructions does, with a replacement function: a home that
+	// contains `$&` is a path, so the pin resolves under that home and the
+	// installed package rides --extension.
+	const root = fs.mkdtempSync(join(tmpdir(), "web-package-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home $& dir");
+	const installed = join(home, "agent-home", "npm", "node_modules", "pi-web-access");
+	fs.mkdirSync(installed, { recursive: true });
+	fs.writeFileSync(join(installed, "package.json"), JSON.stringify({ name: "pi-web-access", version: "0.0.0" }));
+	// A string replacement would reinsert the matched tilde in place of `$&`: that
+	// directory does not exist, so only the literal home finds the package.
+	assert.equal(existsSync(join(root, "home ~ dir", "agent-home")), false, "the premise: the tilde-reinserted home is no directory");
+	const web = { ...explorer, tools: ["web_enable", "web_search", "source_check", "fetch_content", "get_search_content"] };
+	const args = childArguments(request({ agent: web, extensionPaths: ["/pkg"], env: { HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" } }));
+	const extensions = args.filter((arg, index) => args[index - 1] === "--extension");
+	assert.deepEqual(extensions, ["/pkg", fs.realpathSync(installed)], "the installed web package is included in --extension under its real path, after the injected paths");
+});
+
+test("globalAgentInstructions resolves a relative pin against the task cwd, not this process", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "workspace");
+	fs.mkdirSync(join(cwd, "pinned-home"), { recursive: true });
+	fs.writeFileSync(join(cwd, "pinned-home", "SUBAGENTS.md"), "Relative rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: "./pinned-home" }, cwd), "Relative rules.", "a relative pin is the task's own path");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: "./pinned-home" }, root), undefined, "another cwd finds no pin and composes nothing");
+});
+
+test("each subagent launch resolves a relative agent-home pin from the task cwd", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "workspace");
+	fs.mkdirSync(join(cwd, "pinned-home"), { recursive: true });
+	fs.writeFileSync(join(cwd, "pinned-home", "SUBAGENTS.md"), "Relative rules.");
+	const h = harness();
+	const task = h.runner.run(request({ cwd, env: { GENTLE_PI_AGENT_HOME: "./pinned-home" } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(prompt, "You map things.\n\n---\n\nRelative rules.", "the spawn composes the pin from the task cwd");
+	h.runner.cancel(task.id);
+	await tick();
+});
+
+test("globalAgentInstructions resolves an unpinned home from the env itself, never from this host's home", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home");
+	fs.mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+	fs.writeFileSync(join(home, ".pi", "agent", "SUBAGENTS.md"), "Env home rules.");
+	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home }), "Env home rules.");
+	assert.equal(globalAgentInstructions({ HOME: "", USERPROFILE: "" }), undefined, "an empty home names no home");
+	assert.equal(globalAgentInstructions({}), undefined, "an env naming no home and no pin composes nothing");
+});
+
+test("globalAgentInstructions returns undefined for an unreadable global file", async (t) => {
+	if (process.platform === "win32" || process.getuid?.() === 0) {
+		t.skip("file modes do not make a file unreadable on Windows or for root");
+		return;
+	}
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), "Unreadable rules.");
+	fs.chmodSync(join(root, "SUBAGENTS.md"), 0);
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), undefined);
+});
+
+test("globalAgentInstructions composes nothing, and the launch still spawns, when a tilde pin's home lookup throws", async (t) => {
+	// Fail only the passwd lookup; the ESM named import is refreshed via syncBuiltinESMExports.
+	t.mock.method(os, "userInfo", () => {
+		throw new Error("ENOENT: no passwd entry for this uid, simulated");
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	let composed: string | undefined;
+	assert.doesNotThrow(() => { composed = globalAgentInstructions({ GENTLE_PI_AGENT_HOME: "~/agent-home" }); }, "a failed home lookup never leaves the composition");
+	assert.equal(composed, undefined, "a tilde pin whose home cannot be looked up composes nothing");
+	const h = harness();
+	const task = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: "~/agent-home" } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(prompt, "You map things.", "the launch composes the definition alone instead of failing");
+	assert.notEqual(h.store.get(task.id)?.status, TASK_STATUS.FAILED, "the task is not settled as failed by the lookup");
+	h.runner.cancel(task.id);
+	await tick();
+});
+
+test("composeChildInstructions joins the definition and the global rules with a --- separator", () => {
+	assert.equal(composeChildInstructions("You map things.", undefined), "You map things.");
+	assert.equal(composeChildInstructions("You map things.", " \n\t\n "), "You map things.", "blank global rules leave the definition unchanged");
+	assert.equal(composeChildInstructions("", "Global rules."), "Global rules.");
+	assert.equal(composeChildInstructions("You map things.", "Global rules."), "You map things.\n\n---\n\nGlobal rules.");
+});
+
+test("childArguments prefers the composed instructions inline and the transport path over both", () => {
+	const composed = "You map things.\n\n---\n\nGlobal rules.";
+	const inline = childArguments(request(), undefined, composed);
+	assert.equal(inline[inline.indexOf("--append-system-prompt") + 1], composed);
+	const transported = childArguments(request(), "/tmp/agent-instructions.md", composed);
+	assert.equal(transported[transported.indexOf("--append-system-prompt") + 1], "/tmp/agent-instructions.md");
+});
+
+test("childArguments forwards composed global rules for an empty agent definition and appends nothing without them", () => {
+	const empty = request({ agent: { ...explorer, instructions: "" } });
+	const composed = childArguments(empty, undefined, "Global rules.");
+	assert.equal(composed[composed.indexOf("--append-system-prompt") + 1], "Global rules.");
+	assert.equal(childArguments(empty, undefined, undefined).includes("--append-system-prompt"), false, "an empty definition without global rules appends no prompt");
+});
+
+test("relative agent home pins read global rules from the child working directory", async () => {
+	const root = fs.mkdtempSync(join(tmpdir(), "relative-agent-home-"));
+	fs.mkdirSync(join(root, "agent"));
+	fs.writeFileSync(join(root, "agent", "SUBAGENTS.md"), "Child rules.");
+	for (const key of ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR"]) {
+		const h = harness();
+		const task = h.runner.run(request({ cwd: root, env: { [key]: "agent" } }));
+		await tick();
+		const args = h.spawnOptions[0].args;
+		assert.equal(args[args.indexOf("--append-system-prompt") + 1], "You map things.\n\n---\n\nChild rules.");
+		h.runner.cancel(task.id);
+		await tick();
+	}
+});
+
+test("each subagent launch appends the global subagents.md after the agent definition, rereading it per spawn", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), "Global rule: first revision.");
+	const h = harness();
+	const first = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const firstPrompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(firstPrompt, "You map things.\n\n---\n\nGlobal rule: first revision.");
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), "Global rule: second revision.");
+	const second = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const secondPrompt = h.spawnOptions[1].args[h.spawnOptions[1].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(secondPrompt, "You map things.\n\n---\n\nGlobal rule: second revision.", "the global file is reread on every spawn");
+	h.runner.cancel(first.id);
+	h.runner.cancel(second.id);
+	await tick();
+});
+
+test("each subagent launch composes the global subagents.md without the child-managed blocks, like the child's own context-file filter", async (t) => {
+	// extensions/child-context.ts drops the orchestrator, agent-routing, and
+	// engram-protocol blocks from the context files the child loads; the
+	// composed --append-system-prompt is injected context too and must not
+	// carry them around that filter (gentle-shell#1587).
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const writeGlobal = (lines: string[]) => fs.writeFileSync(join(root, "SUBAGENTS.md"), lines.join("\n") + "\n");
+	writeGlobal([
+		"Shared rule for every agent.",
+		"<!-- gentle-ai:orchestrator -->",
+		"Orchestrator-only routing rule.",
+		"<!-- /gentle-ai:orchestrator -->",
+		"<!-- gentle-ai:engram-protocol -->",
+		"Memory ceremony.",
+		"<!-- /gentle-ai:engram-protocol -->",
+		"Report back with a summary.",
+	]);
+	const h = harness();
+	const task = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(prompt, "You map things.\n\n---\n\nShared rule for every agent.\nReport back with a summary.\n", "the child receives the shared rules without the orchestrator and engram-protocol blocks");
+	h.runner.cancel(task.id);
+	await tick();
+	writeGlobal(["Plain rules."]);
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "Plain rules.\n", "a file without managed markers composes unchanged");
+	writeGlobal(["<!-- gentle-ai:orchestrator -->", "Unclosed block."]);
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "<!-- gentle-ai:orchestrator -->\nUnclosed block.\n", "a malformed marker fails open: the file composes as written");
+});
+
+test("a composed prompt over the inline threshold is transported by file with both blocks", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const global = "Global rule: " + "g".repeat(2500);
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), global);
+	const h = harness();
+	const task = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	const composed = "You map things.\n\n---\n\n" + global;
+	assert.notEqual(prompt, composed, "the composed prompt is not passed inline in argv");
+	assert.ok(existsSync(prompt), "the instructions transport file exists");
+	assert.equal(readFileSync(prompt, "utf8"), composed, "the transport file carries the definition and the global rules");
+	h.children[0].exit(0);
+	await h.runner.waitFor(task.id);
+	assert.ok(!existsSync(prompt), "the transport file is cleaned up on child exit");
+});
+
+test("each subagent launch hands a relative agent-home pin to the child as the absolute path it composed from", async (t) => {
+	// The parent's working directory is not the task's: a pin left relative in
+	// the child env would resolve against whatever directory the child starts in.
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "workspace");
+	fs.mkdirSync(join(cwd, "pinned-home"), { recursive: true });
+	fs.writeFileSync(join(cwd, "pinned-home", "SUBAGENTS.md"), "Relative rules.");
+	for (const key of ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR"]) {
+		const h = harness();
+		const task = h.runner.run(request({ cwd, env: { [key]: "./pinned-home" } }));
+		await tick();
+		assert.equal(h.spawnOptions[0].env[key], join(cwd, "pinned-home"), key + " reaches the child as the absolute path the parent composed from");
+		h.runner.cancel(task.id);
+		await tick();
+	}
+});
+
+test("a composed prompt that names an existing file in the child's cwd rides the transport file, so the child reads the literal text", async (t) => {
+	// --append-system-prompt takes text or a path, and pi checks for an existing
+	// file first: passed inline, a one-line global text would load the file it
+	// names instead of itself. The transport path names a file the parent wrote.
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "workspace");
+	fs.mkdirSync(cwd);
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), "rules.md");
+	fs.writeFileSync(join(cwd, "rules.md"), "The file the child would load instead of the global text.");
+	const h = harness();
+	const task = h.runner.run(request({ agent: { ...explorer, instructions: "" }, cwd, env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.notEqual(prompt, "rules.md", "the global text is not passed inline, where the child would resolve it as a file");
+	assert.ok(existsSync(prompt), "the --append-system-prompt value names the transport file the child reads");
+	assert.equal(readFileSync(prompt, "utf8"), "rules.md", "the transport file carries the global text literally, not the file it names");
+	h.children[0].exit(0);
+	await h.runner.waitFor(task.id);
+	assert.ok(!existsSync(prompt), "the transport file is cleaned up on child exit");
+});
+
+
+// The uppercase candidate is a documented fallback, so two homes must
+// keep resolving through it: one holding only SUBAGENTS.MD, and one whose
+// SUBAGENTS.md is a directory (pi's loader skips a candidate that is
+// not a regular file and tries the next name). Both skip where the filesystem
+// cannot tell the two names apart.
+function distinctCaseFilesystem(): boolean {
+	const probe = fs.mkdtempSync(join(tmpdir(), "global-agents-case-"));
+	try {
+		fs.writeFileSync(join(probe, "SUBAGENTS.md"), "probe");
+		return !existsSync(join(probe, "SUBAGENTS.MD"));
+	} finally {
+		fs.rmSync(probe, { recursive: true, force: true });
+	}
+}
+
+test("globalAgentInstructions falls back to the uppercase SUBAGENTS.MD when it is the only candidate", async (t) => {
+	if (!distinctCaseFilesystem()) { t.skip("the filesystem cannot distinguish SUBAGENTS.md from SUBAGENTS.MD"); return; }
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(join(root, "SUBAGENTS.MD"), "Uppercase rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "Uppercase rules.", "a home with only the uppercase candidate composes its text");
+});
+
+test("globalAgentInstructions falls back to the uppercase SUBAGENTS.MD when SUBAGENTS.md is a directory", async (t) => {
+	if (!distinctCaseFilesystem()) { t.skip("the filesystem cannot distinguish SUBAGENTS.md from SUBAGENTS.MD"); return; }
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.mkdirSync(join(root, "SUBAGENTS.md"));
+	fs.writeFileSync(join(root, "SUBAGENTS.MD"), "Uppercase rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "Uppercase rules.", "a directory named SUBAGENTS.md is skipped like pi's loader skips it, and the uppercase file composes its text");
+});
 test("childArguments dynamically expands mcp sentinel into codemode, tool_search, and active mcp tools (#1686)", () => {
 	const activeMcpTools = [
 		"mcp__context7__resolve_library_id",

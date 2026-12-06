@@ -14,6 +14,13 @@ const started = performance.now(), MAX_BYTES = 256 * 1024 * 1024, MAX_FILES = 20
 const DEPENDENCY_DIRS = new Set(["node_modules", ".venv", "venv", "vendor"]);
 // Manifests and lockfiles whose change means the shared installed dependencies may not match the baseline.
 const DEPENDENCY_MANIFEST = /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|Pipfile(\.lock)?|composer\.(json|lock)|Gemfile(\.lock)?)$/;
+// Inside a Python virtual environment (a dependency directory holding pyvenv.cfg) these directories are mirrored
+// as real directories: the interpreter directory, so Python finds the scratch pyvenv.cfg next to its unresolved
+// path, and site-packages, where editable installs name the source tree by absolute path.
+const VENV_MIRRORED = /^(bin|Scripts|lib|Lib|lib\/python3[^/]*|(lib\/python3[^/]*|Lib)\/site-packages(\/__pycache__)?)$/;
+const SITE_PACKAGES = /^(lib\/python3[^/]*|Lib)\/site-packages$/;
+// A plain single- or double-quoted Python string literal (no prefix such as r or f).
+const PY_STRING = /(?<!\w)(['"])((?:\\.|(?!\1)[^\\\n])*)\1/g;
 const win32 = process.platform === "win32";
 let plan, scratch, payloadBytes = 0;
 const fail = reason => { throw new Error(reason); };
@@ -199,6 +206,40 @@ try {
 		for (const dependency of own) linkedDependencies.add(`${name}/${dependency}`);
 		mirror(at, from, own, `${name}/`);
 	};
+	// Every spelling of the source path an editable install may carry; a mention not followed by a name character
+	// (so `repo-other` is no mention) that survives retargeting cannot be retargeted safely.
+	const aliases = [...new Set([source, resolve(sourceArg)])];
+	const mentions = new RegExp(`(${[...new Set(aliases.flatMap(alias => [alias, alias.replaceAll("\\", "\\\\"), alias.replaceAll("\\", "/")]))]
+		.map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_.\\- ])`, win32 ? "iu" : "u");
+	const retargetedEditables = new Set();
+	// An editable install names the source tree in a .pth path line or a plain string literal of a .pth import line or
+	// an __editable__ finder module; each such path is rewritten to the same path under `top` (the scratch tree).
+	const retargetEditable = (text, pth, top) => {
+		const retarget = value => {
+			if (!isAbsolute(value)) return undefined;
+			let real = resolve(value);
+			try { real = realpathSync(real); } catch { /* a missing path still retargets by its spelling */ }
+			for (const full of [real, resolve(value)]) for (const alias of aliases) {
+				const rel = relative(alias, full);
+				if (rel === "" || inside(alias, full)) return join(top, rel);
+			}
+			return undefined;
+		};
+		const literals = line => line.replace(PY_STRING, (whole, quote, body) => {
+			let plain = true;
+			const value = body.replace(/\\(.)/g, (escape, char) => { if (!"\\'\"".includes(char)) plain = false; return char; });
+			const to = plain && retarget(value);
+			return to ? `'${to.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'` : whole;
+		});
+		if (!pth) return literals(text);
+		// site.py reads a .pth line by line: `import` lines run, `#` lines are comments, any other line is a path.
+		return text.split("\n").map(line => {
+			const body = line.endsWith("\r") ? line.slice(0, -1) : line, end = line.slice(body.length);
+			if (/^import[ \t]/.test(body)) return literals(body) + end;
+			const to = !body.startsWith("#") && retarget(body.trimEnd());
+			return to ? to + end : line;
+		}).join("\n");
+	};
 	const link = (to, at) => {
 		const directory = statAt(to) ? statSync(to).isDirectory() : false;
 		try { symlinkSync(to, at, win32 ? (directory ? "junction" : "file") : undefined); }
@@ -206,25 +247,36 @@ try {
 	};
 	// Each dependency directory becomes a real directory whose entries link to the source entries. A link that
 	// leads back into the repository outside every dependency (a workspace package) is retargeted into the scratch tree.
+	// A Python virtual environment is mirrored down to site-packages: editable installs naming the source tree are
+	// rewritten to name the scratch tree, and their compiled finders are left for Python to rebuild in the scratch.
 	const mirror = (root, repository, owned, prefix) => {
 		const inOwned = path => owned.some(dependency => path === dependency || path.startsWith(`${dependency}/`));
-		const walk = path => {
+		const top = join(root, ...prefix.split("/").filter(Boolean).map(() => ".."));
+		const walk = (path, venv) => {
 			mkdirSync(target(root, `${path}/.`), { recursive: true });
+			const within = venv === undefined ? undefined : path.slice(venv.length + 1);
 			for (const entry of readdirSync(join(repository, path)).sort()) {
 				remaining();
 				const relativePath = `${path}/${entry}`, absolute = join(repository, relativePath), stat = lstatSync(absolute);
 				if (isSensitiveRepositoryPath(prefix + relativePath)) { skippedSensitive.add(prefix + relativePath); continue; }
-				if (stat.isDirectory() && entry.startsWith("@")) { walk(relativePath); continue; }
+				if (stat.isDirectory() && (entry.startsWith("@") || (within !== undefined && VENV_MIRRORED.test(within ? `${within}/${entry}` : entry)))) { walk(relativePath, venv); continue; }
+				if (within !== undefined && /\/__pycache__$/.test(within) && entry.startsWith("__editable__")) continue;
+				if (stat.isFile() && SITE_PACKAGES.test(within ?? "") && /^__editable__.*\.py$|\.pth$/.test(entry)) {
+					const text = readFileSync(absolute, "utf8"), rewritten = retargetEditable(text, entry.endsWith(".pth"), top);
+					if (mentions.test(rewritten)) fail(`editable install cannot be retargeted into the scratch: ${prefix + relativePath} names the source repository outside a path line or plain string literal`);
+					if (rewritten !== text) { writeFileSync(join(root, relativePath), rewritten); retargetedEditables.add(prefix + relativePath); continue; }
+				}
 				let to = absolute;
 				if (stat.isSymbolicLink()) {
 					try { to = realpathSync(absolute); } catch { continue; } // a dangling dependency link resolves nowhere
 					const repositoryPath = toPosix(relative(repository, to));
-					if (inside(repository, to) && !inOwned(repositoryPath)) to = join(root, repositoryPath);
+					// Inside a venv, a link into the venv itself (lib64 -> lib) reaches the mirrored scratch directories.
+					if (inside(repository, to) && (!inOwned(repositoryPath) || (venv !== undefined && inside(join(repository, venv), to)))) to = join(root, repositoryPath);
 				}
 				link(to, join(root, relativePath));
 			}
 		};
-		for (const dependency of owned) walk(dependency);
+		for (const dependency of owned) walk(dependency, statAt(join(repository, dependency, "pyvenv.cfg"))?.isFile() ? dependency : undefined);
 	};
 
 	const work = join(scratch, "work"), submodules = [];
@@ -259,7 +311,7 @@ try {
 		[...links].some(([path, to]) => { const stat = statAt(join(source, path)); return !stat?.isSymbolicLink() || readlinkSync(join(source, path)) !== to; })) fail("source/index changed or copied index differs; no probes permitted");
 	remaining();
 	console.log(JSON.stringify({ status: "ready", work, ...(baselineWork ? { baselineWork } : {}), head, baseline: plan.baseline ?? head, fileCount: files.size + links.size, payloadBytes,
-		linkedDependencies: [...linkedDependencies].sort(), submodules, ...(dependencyManifestChanges ? { dependencyManifestChanges } : {}),
+		linkedDependencies: [...linkedDependencies].sort(), retargetedEditables: [...retargetedEditables].sort(), submodules, ...(dependencyManifestChanges ? { dependencyManifestChanges } : {}),
 		durationMs: performance.now() - started, excludedRuntimeArtifacts, skippedSensitive: [...skippedSensitive].sort(), probesRun: 0 }));
 } catch (error) {
 	console.log(JSON.stringify({ status: "setup-failed", scratch, reason: error instanceof Error ? error.message : String(error),

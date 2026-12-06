@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -322,9 +322,10 @@ test("#3401 S3: a repository tracking a fixture key file prepares ready (gentle-
 test("#3401: an ordinary repository's receipt gains only an empty skippedSensitive", t => {
 	const result = fixture(t).prepare(["selected [x].cjs"]);
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(Object.keys(result.receipt).sort(), ["baseline", "baselineWork", "dependencyManifestChanges", "durationMs", "excludedRuntimeArtifacts", "fileCount", "head", "linkedDependencies", "payloadBytes", "probesRun", "skippedSensitive", "status", "submodules", "work"]);
+	assert.deepEqual(Object.keys(result.receipt).sort(), ["baseline", "baselineWork", "dependencyManifestChanges", "durationMs", "excludedRuntimeArtifacts", "fileCount", "head", "linkedDependencies", "payloadBytes", "probesRun", "retargetedEditables", "skippedSensitive", "status", "submodules", "work"]);
 	assert.deepEqual(result.receipt.skippedSensitive, []);
 	assert.deepEqual(result.receipt.submodules, []);
+	assert.deepEqual(result.receipt.retargetedEditables, []);
 });
 
 test("#3401 S4: a directory in include skips untracked and ignored sensitive files and reports them", t => {
@@ -711,4 +712,95 @@ test("S6: the baseline tree holds the baseline commit, skips sensitive files and
 	assert.deepEqual(result.receipt.skippedSensitive, [secret]);
 	assert.ok(existsSync(join(baselineWork, "node_modules", "local-dep", "index.js")));
 	assert.deepEqual(result.receipt.dependencyManifestChanges, ["package.json"]);
+});
+
+// S17 / #3438: a Python virtual environment imports the project from the scratch tree, never from the workspace.
+const pythonCommand = (win32 ? ["python", "python3"] : ["python3", "python"]).find(command => spawnSync(command, ["-c", "import sys; assert sys.version_info >= (3, 8)"], { encoding: "utf8" }).status === 0);
+const venvPython = (dir: string) => join(dir, ".venv", ...(win32 ? ["Scripts", "python.exe"] : ["bin", "python"]));
+const pyString = (value: string) => `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+const finderModule = (mapping: string) => `import sys
+from importlib.util import spec_from_file_location
+from pathlib import Path
+
+MAPPING = {'proj': ${mapping}}
+NAMESPACES = {}
+PATH_PLACEHOLDER = '__editable__.proj-0.0.0.finder' + ".__path_hook__"
+
+
+class _EditableFinder:
+    @classmethod
+    def find_spec(cls, fullname, path=None, target=None):
+        if fullname in MAPPING:
+            pkg = Path(MAPPING[fullname])
+            return spec_from_file_location(fullname, pkg / "__init__.py", submodule_search_locations=[str(pkg)])
+        return None
+
+
+def install():
+    if not any(finder == _EditableFinder for finder in sys.meta_path):
+        sys.meta_path.append(_EditableFinder)
+`;
+// A src-layout project with a no-network venv and an editable install in the given style: a .pth path line
+// (hatchling/uv_build) or setuptools' __editable__ finder pair. The candidate's value is unstaged.
+function editableFixture(t: any, style: "path" | "finder" | "unparseable") {
+	const f = fixture(t);
+	appendFileSync(join(f.source, ".git", "info", "exclude"), ".venv/\n__pycache__/\n");
+	addTracked(f, { "src/proj/__init__.py": "VALUE = 'baseline'\n" });
+	f.git("commit", "-qm", "python project", "--", "src/proj/__init__.py");
+	const baseline = f.git("rev-parse", "HEAD");
+	writeFileSync(join(f.source, "src", "proj", "__init__.py"), "VALUE = 'candidate'\n");
+	const venv = spawnSync(pythonCommand!, ["-m", "venv", "--without-pip", ".venv"], { cwd: f.source, encoding: "utf8" });
+	assert.equal(venv.status, 0, venv.stderr);
+	const purelib = execFileSync(venvPython(f.source), ["-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], { encoding: "utf8" }).trim();
+	const sitePackages = relative(realpathSync(join(f.source, ".venv")), realpathSync(purelib)).split(sep).join("/");
+	const sourceSrc = join(f.source, "src"), files: Record<string, string> = {};
+	if (style === "path") files["_proj.pth"] = `${sourceSrc}\n`;
+	else {
+		files["__editable__.proj.pth"] = "import __editable___proj_finder; __editable___proj_finder.install()\n";
+		files["__editable___proj_finder.py"] = finderModule(style === "finder" ? pyString(join(sourceSrc, "proj")) : `r${pyString(join(sourceSrc, "proj"))}`);
+	}
+	for (const [name, text] of Object.entries(files)) writeFileSync(join(purelib, name), text);
+	const editable = Object.keys(files).filter(name => style === "path" || name.endsWith(".py")).map(name => `.venv/${sitePackages}/${name}`);
+	const probe = (dir: string) => {
+		const result = spawnSync(venvPython(dir), ["-I", "-c", "import proj, sys; print(proj.VALUE); print(proj.__file__); print(sys.prefix)"], { cwd: dir, encoding: "utf8" });
+		assert.equal(result.status, 0, result.stderr);
+		const [value, file, prefix] = result.stdout.trim().split(/\r?\n/);
+		return { value, file: realpathSync(file), prefix: realpathSync(prefix) };
+	};
+	return { f, baseline, purelib, sitePackages, files, editable, probe };
+}
+
+for (const style of ["path", "finder"] as const) {
+	test(`S17 / #3438: an editable install (${style}) imports the candidate from the scratch venv and the baseline from the baseline venv`, { skip: !pythonCommand && "python unavailable" }, t => {
+		const p = editableFixture(t, style), before = p.f.snapshot();
+		assert.equal(p.probe(p.f.source).value, "candidate", "the fixture's editable install imports the workspace source");
+		const sourceFiles = Object.fromEntries(Object.keys(p.files).map(name => [name, readFileSync(join(p.purelib, name), "utf8")]));
+		const result = p.f.prepare([], undefined, [], p.baseline);
+		assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+		assert.equal(result.receipt.status, "ready");
+		assert.deepEqual(result.receipt.retargetedEditables, p.editable);
+		assert.ok(result.receipt.linkedDependencies.includes(".venv"));
+		for (const [dir, value] of [[result.work, "candidate"], [result.receipt.baselineWork, "baseline"]]) {
+			const tree = realpathSync(dir), imported = p.probe(dir);
+			assert.equal(imported.value, value);
+			assert.equal(imported.file, join(tree, "src", "proj", "__init__.py"));
+			assert.equal(imported.prefix, join(tree, ".venv"));
+			const sitePackages = join(tree, ".venv", ...p.sitePackages.split("/"));
+			assert.ok(lstatSync(sitePackages).isDirectory() && !lstatSync(sitePackages).isSymbolicLink(), "site-packages is a real directory");
+			for (const path of p.editable) assert.ok(!readFileSync(join(tree, path), "utf8").includes(p.f.source), path);
+		}
+		assert.deepEqual(Object.fromEntries(Object.keys(p.files).map(name => [name, readFileSync(join(p.purelib, name), "utf8")])), sourceFiles);
+		assert.deepEqual(p.f.snapshot(), before);
+	});
+}
+
+test("S17 / #3438: an editable finder naming the workspace outside a plain string literal fails with the file named", { skip: !pythonCommand && "python unavailable" }, t => {
+	const p = editableFixture(t, "unparseable"), before = p.f.snapshot();
+	const result = p.f.prepare([]);
+	assert.equal(result.status, 1);
+	assert.equal(result.receipt.status, "setup-failed");
+	assert.equal(result.receipt.reason, `editable install cannot be retargeted into the scratch: ${p.editable[0]} names the source repository outside a path line or plain string literal`);
+	assert.equal(result.receipt.probesRun, 0);
+	assert.deepEqual(result.receipt.unrunChecks, ["node probe.cjs"]);
+	assert.deepEqual(p.f.snapshot(), before);
 });

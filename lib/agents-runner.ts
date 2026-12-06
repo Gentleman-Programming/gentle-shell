@@ -456,11 +456,12 @@ function stripByteOrderMark(text: string): string {
 // A `~/` pin reaches resolveGentlePiAgentHome unchanged, so joining it would
 // look for a literal `~` directory and skip the global file. Expand the
 // leading tilde with the same home lookup the web-package pin uses
-// (requestedWebPackagePaths, above); an absolute pin stays untouched.
+// (requestedWebPackagePaths, above), with a replacement function: a home that
+// contains `$&` is a path, never a pattern; an absolute pin stays untouched.
 function expandPinnedAgentHome(agentDir: string, env: NodeJS.ProcessEnv): string {
 	if (!/^~(?:$|[/\\])/.test(agentDir)) return agentDir;
 	const home = (process.platform === "win32" ? env.USERPROFILE : env.HOME) || userInfo().homedir;
-	return agentDir.replace(/^~/, home);
+	return agentDir.replace(/^~/, () => home);
 }
 
 // A pinned agent home follows resolveGentlePiAgentHome (GENTLE_PI_AGENT_HOME

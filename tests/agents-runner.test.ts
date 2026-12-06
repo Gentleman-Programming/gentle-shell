@@ -1072,7 +1072,7 @@ test("childArguments forwards composed global rules for an empty agent definitio
 });
 
 test("relative agent home pins read global rules from the child working directory", async () => {
-	const root = fs.mkdtempSync(join(process.cwd(), "tmp", "relative-agent-home-"));
+	const root = fs.mkdtempSync(join(tmpdir(), "relative-agent-home-"));
 	fs.mkdirSync(join(root, "agent"));
 	fs.writeFileSync(join(root, "agent", "SUBAGENTS.md"), "Child rules.");
 	for (const key of ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR"]) {

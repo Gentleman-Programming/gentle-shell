@@ -52,7 +52,7 @@ export function rejectUnriskedVerifierLaunch(
 export const VERIFIER_PREPARER_PATH = fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url));
 
 // `Baseline: <id>`, `baseline commit <id>`, `candidate worktree <path>`, `base is <id>`: the first token after the label.
-const COMMIT_LABEL = /\b(baseline|base|candidate)\b(?:[ \t]+(?:commit|ref|sha|revision|worktree|checkout|tree))?[ \t]*(?:[:=]|\bis\b|\bat\b)?[ \t]*`?([^\s`,;()]+)/gi;
+const COMMIT_LABEL = /\b(baseline|base|candidate)\b(?:[ \t]+(?:commit|ref|sha|revision|worktree|checkout))?[ \t]*(?:[:=]|\bis\b|\bat\b)?[ \t]*`?([^\s`,;()]+)/gi;
 // A hex id of 7-64 characters with a digit and a letter, so neither an all-letter word such as `defaced` nor a number
 // such as `1500000` is taken for a commit.
 const COMMIT_ID = /^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}$/i;
@@ -157,7 +157,7 @@ function firstExecutable(command: string): { name: string; afterCd: boolean } | 
 
 function defaultRun(env: Env): Run {
 	return (command, args, cwd) => {
-		const result = spawnSync(command, args, { cwd, env: { ...env, LC_ALL: "C", LANGUAGE: "C" }, encoding: "utf8", stdio: ["ignore", "ignore", "pipe"] });
+		const result = spawnSync(command, args, { cwd, env: { ...env, LC_ALL: "C", LANGUAGE: "C", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" }, encoding: "utf8", stdio: ["ignore", "ignore", "pipe"], timeout: 5000 });
 		return { status: result.status, stderr: result.stderr ?? "", error: result.error };
 	};
 }

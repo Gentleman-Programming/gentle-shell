@@ -369,3 +369,11 @@ test("S21: only probe labels name executables; single identifiers and project-lo
 	assert.deepEqual(preflightVerifierLaunch(verify("Risk: item 3\nProbe commands: `vitest run`"), { cwd: repo.root, env }),
 		["probe executable `vitest` (from `vitest run`) is not on PATH or in the repository"], "a probe label still checks a missing tool");
 });
+
+// Native review R3-002 (1): "Candidate tree: <tree id>" names a tree, not a commit, so it is never checked as one.
+test("S21: a labelled candidate tree id is not checked as a commit", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const tree = execFileSync("git", ["rev-parse", `${repo.candidate}^{tree}`], { cwd: repo.root, env: gitEnv, encoding: "utf8" }).trim();
+	assert.deepEqual(preflightVerifierLaunch(verify(`Risk: item 2\nBaseline: ${repo.baseline}\nCandidate tree: ${tree}`), { cwd: repo.root, env: process.env }), []);
+});

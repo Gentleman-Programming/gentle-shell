@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createPromptQueue } from "../lib/prompt-queue.ts";
+
+// odd/tasks/rdd-root-causes.md S6 (#1466, #3679, #3657, #3631): human decisions go through one queue.
+
+const deferred = <T>() => {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>(done => { resolve = done; });
+	return { promise, resolve };
+};
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+function fakeUi() {
+	const shown: string[] = [];
+	const answers: Array<(value: string | undefined) => void> = [];
+	const ui = {
+		select: (title: string, _options: string[]) => { shown.push(title); const d = deferred<string | undefined>(); answers.push(d.resolve); return d.promise; },
+		notify: () => {},
+	};
+	return { ui, shown, answers };
+}
+
+test("#1466: parallel decisions are shown one at a time, each in turn, none silently blocked", async () => {
+	const events: unknown[] = [];
+	const queue = createPromptQueue(event => events.push(event));
+	const { ui, shown, answers } = fakeUi();
+	const ctx = { ui, hasUI: true };
+	const first = queue.decide("First consent", ctx, c => c.ui.select("first", []));
+	const second = queue.decide("Second consent", ctx, c => c.ui.select("second", []));
+	await tick();
+	assert.deepEqual(shown, ["first"], "the second prompt waits for the first");
+	assert.equal(queue.pending, true);
+	answers[0]!("Deny");
+	assert.equal(await first, "Deny");
+	await tick();
+	assert.deepEqual(shown, ["first", "second"], "the second prompt is shown after the first is answered");
+	answers[1]!("Allow once");
+	assert.equal(await second, "Allow once");
+	assert.equal(queue.pending, false);
+	assert.deepEqual(events, [
+		{ active: true, label: "First consent" }, { active: false },
+		{ active: true, label: "Second consent" }, { active: false },
+	], "#3679: every waiting dialog is one Herdr blocked interval");
+});
+
+test("#3679: a decision that opens no dialog emits no Herdr edge, and a failed one still releases the queue", async () => {
+	const events: unknown[] = [];
+	const queue = createPromptQueue(event => events.push(event));
+	const { ui } = fakeUi();
+	assert.equal(await queue.decide("Granted", { ui }, async () => "granted"), "granted");
+	assert.deepEqual(events, []);
+	await assert.rejects(queue.decide("Fails", { ui }, async () => { throw new Error("denied"); }), /denied/);
+	assert.equal(await queue.decide("Next", { ui }, async () => "next"), "next");
+	assert.equal(queue.pending, false);
+});
+
+test("#3631: automatic work waits for idle and runs once every pending decision settles", async () => {
+	const queue = createPromptQueue(() => {});
+	const { ui, answers } = fakeUi();
+	let idle = 0;
+	queue.onIdle(() => { idle++; });
+	const pending = queue.decide("Ask", { ui }, c => c.ui.select("ask", []));
+	await tick();
+	assert.equal(queue.pending, true);
+	assert.equal(idle, 0);
+	answers[0]!("Yes");
+	await pending;
+	await tick();
+	assert.equal(queue.pending, false);
+	assert.equal(idle, 1);
+});
+
+test("the wrapped context keeps every other property of the original context", async () => {
+	const queue = createPromptQueue(() => {});
+	let reads = 0;
+	const ctx = { ui: fakeUi().ui, get sessionManager() { reads++; return "live"; } };
+	assert.equal(await queue.decide("Read", ctx, async c => c.sessionManager), "live");
+	assert.equal(reads, 1, "a liveness getter is read through, not snapshotted");
+});

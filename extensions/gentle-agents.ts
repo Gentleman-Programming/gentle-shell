@@ -15,6 +15,7 @@ import { grantedChildPaths, PATH_CONSENT_PARENT_ASKS_ENV, recordRepositoryRootGr
 import { SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, SessionWorktreeRegistry, nativeRootSpelling, resolveSessionWorktree, type WorktreeResolver } from "../lib/session-worktree-registry.ts";
 import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
+import { createPromptQueue } from "../lib/prompt-queue.ts";
 import { MESSAGING_REASON_MAX_UTF8_BYTES, MESSAGING_REASON_MIN_CHARACTERS, normalizeMessagingReason, SessionMessagingGrants } from "../lib/session-messaging-grants.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -82,7 +83,7 @@ import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
 import { allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
 import { CHILD_METRICS_EVENT, CHILD_METRICS_REVOKED, childEvent, launchSelection, type LaunchSelection } from "../lib/runtime-metrics-children.ts";
 import { runtimeMetricsEnvAllows, type RuntimeMetricsPolicyDeps } from "../lib/runtime-metrics-policy.ts";
-import { publishTaskStatusChanges } from "../lib/notification-events.ts";
+import { NOTIFICATION_ATTENTION_EVENT, publishTaskStatusChanges } from "../lib/notification-events.ts";
 import { appendSystemPromptOnce } from "../lib/append-system-prompt.ts";
 import { codemodeReaches, COORDINATION_TOOLS_ROUTE, hideBehindCodemode } from "../lib/hidden-tools.ts";
 
@@ -981,6 +982,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	let worktreeManager: ExtensionContext["sessionManager"] | undefined;
 	let worktreeAuthority: (() => boolean) | undefined;
 	const foreignGrants = new ForeignTargetGrants();
+	// S6 (#1466, #3679, #3657): every human decision this extension raises waits its turn in one queue, and each
+	// dialog that waits for the human reports Herdr blocked on the parent's bus.
+	const decisions = createPromptQueue(event => pi.events.emit(NOTIFICATION_ATTENTION_EVENT, event));
 	const messagingGrants = new SessionMessagingGrants();
 	const foreignTasks = new Map<string, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
 	const foreignRequests = new WeakMap<TaskRequest, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
@@ -1751,7 +1755,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 	const dispatchWake = () => {
 		wakeQueued = false;
-		if (!wakeOwed || promptStarting) return;
+		// S6 (#3631): an automatic turn never displaces a pending human decision; the wake stays owed until it settles.
+		if (!wakeOwed || promptStarting || decisions.pending) return;
 		let route: ParentRoute;
 		try { route = parentRoute(); } catch { return; }
 		// A run in progress already carries the stored content; a parent busy
@@ -1786,6 +1791,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			armDeliveryRetry();
 		}
 	};
+
+	decisions.onIdle(requestWake);
 
 	// `runMode` is how a message joins a run in progress: child content steers
 	// (see the #867 rationale above); an orchestrator session message is a
@@ -2129,7 +2136,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	const runner = new AgentRunner(store, loadAgentsConfig({ cwd: process.cwd(), home: deps.home, agentHome }), deps, {
-		askUser: (_taskId, ask, raw) => answerThroughUi(ui, ask, raw),
+		askUser: (_taskId, ask, raw) => decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => answerThroughUi(queued.ui, ask, raw)),
 		onNotification: (task, message) => {
 			if (activeSessionId() !== task.parentSessionId || isFinished(task.status)) return false;
 			messages.enqueueNotification(task, message, deps.now());
@@ -2728,7 +2735,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				const canonicalParent = resolveSessionWorktree(parentCwd, parentCwd);
 				const spelling = nativeRootSpelling(selectedRoot);
 				if (!identity || (canonicalParent && identity.commonDir === canonicalParent.commonDir) || spelling !== identity.root || !isAbsolute(spelling) || realpathSync(spelling) !== spelling) throw new Error("repository_root must select a canonical independent Git repository.");
-				await foreignGrants.authorize(ctx, identity, { continuation: resume !== undefined, signal });
+				await decisions.decide("Foreign clone consent", ctx, queued => foreignGrants.authorize(queued, identity, { continuation: resume !== undefined, signal }));
 				// #3612: the human approved this repository; later children may read and write it.
 				recordRepositoryRootGrant(ctx.sessionManager, ctx.sessionManager.getSessionId(), identity.root);
 				foreignIdentity = identity;
@@ -3398,7 +3405,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					} else {
 						const labels = recipientSelectionLabels(agentHome, candidates, activations);
 						if (!ctx.hasUI) return text(`Several recipient orchestrators are available. Ask the user to choose one of these recipient labels; do not ask for a session ID:\n${labels.map((label) => `- ${label}`).join("\n")}\nSending still requires interactive human consent.`, { gentleAgents: { candidates: candidates.map((candidate, index) => ({ label: labels[index]!, sessionId: candidate.sessionId })) } });
-						const selected = await ctx.ui.select("Select recipient orchestrator", labels, { signal });
+						const selected = await decisions.decide("Recipient selection awaiting input", ctx, queued => queued.ui.select("Select recipient orchestrator", labels, { signal }));
 						if (selected === undefined || activeTransportFor(ctx) !== transport || signal?.aborted) return text("Message selection was cancelled.", { error: "cancelled" });
 						const index = labels.indexOf(selected);
 						if (index < 0) return text("Message selection was cancelled.", { error: "cancelled" });
@@ -3413,7 +3420,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (recipient === undefined || !validTransportSessionId(recipient)) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
 			if (recipient === transport.sessionId) return text("Error: cannot send a message to the active session.", { error: "self" });
 			try {
-				await messagingGrants.authorize(ctx, recipient, { message, reason, signal });
+				await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal }));
 			} catch (error) {
 				if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 				return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });

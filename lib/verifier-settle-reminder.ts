@@ -26,6 +26,13 @@ export function finalAssistantText(messages: readonly unknown[]): string | undef
 	return undefined;
 }
 
+// S6 (#3631): a final message that closes with a question to the human leaves a decision pending. Risk lines are the
+// run's declaration, not its closing words.
+function asksHuman(finalText: string): boolean {
+	const closing = finalText.split("\n").map(line => line.trim()).filter(line => line !== "" && !/^Risk:/.test(line)).at(-1);
+	return closing?.endsWith("?") ?? false;
+}
+
 interface PromptState {
 	verifierAttempted: boolean;
 	reminded: boolean;
@@ -54,7 +61,9 @@ export function createVerifierSettleReminders<K>() {
 		// The reminder to append at this settle, or undefined when none is due.
 		beforeSettle(key: K, finalText: string | undefined): string | undefined {
 			const current = state(key);
-			if (current.reminded || current.verifierAttempted || finalText === undefined) return undefined;
+			// An automatic verification never displaces a pending human decision: the question goes first, and the next
+			// prompt's settle reads the state again after the answer.
+			if (current.reminded || current.verifierAttempted || finalText === undefined || asksHuman(finalText)) return undefined;
 			const item = declaredHighRiskItem(finalText);
 			if (item === undefined) return undefined;
 			current.reminded = true;

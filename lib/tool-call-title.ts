@@ -63,7 +63,7 @@ function bashSummary(command: string, width: number): string {
 // instead of re-copying and re-measuring the whole string per removed character.
 function clipPlain(text: string, width: number): string {
 	if (visibleWidth(text) <= width) return text;
-	const glyphs = Array.from(text);
+	const glyphs = Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), ({ segment }) => segment);
 	const room = Math.max(0, width - 1);
 	let kept = 0;
 	let keptWidth = 0;

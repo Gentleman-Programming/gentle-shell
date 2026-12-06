@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -9,6 +9,31 @@ import test from "node:test";
 
 const helper = new URL("../scripts/prepare-verifier.mjs", import.meta.url);
 const env = { ...process.env, GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+const win32 = process.platform === "win32";
+// S2/S7: what preparation must never change in the source repository (fsmonitor disabled so reading cannot run it).
+const sourceState = (dir: string) => {
+	const g = (...args: string[]) => execFileSync("git", ["-c", "core.fsmonitor=false", ...args], { cwd: dir, env, encoding: "utf8" });
+	return [g("status", "--porcelain=v1"), readFileSync(join(g("rev-parse", "--absolute-git-dir").trim(), "index")).toString("hex"),
+		g("for-each-ref"), g("config", "--list"), g("worktree", "list", "--porcelain")];
+};
+const run = (dir: string, plan: object) => {
+	const scratch = mkdtempSync(join(dir, "..", "copy-")), before = sourceState(dir);
+	const result = spawnSync(process.execPath, [fileURLToPath(helper), dir, scratch, JSON.stringify(plan)], { env, encoding: "utf8" });
+	assert.deepEqual(sourceState(dir), before, "preparation never writes to the source repository");
+	return { ...result, scratch, work: join(scratch, "work"), receipt: result.stdout ? JSON.parse(result.stdout) : undefined };
+};
+// S2: the scratch shares objects through alternates, but its refs, config, stash and index stay its own.
+const assertIsolated = (work: string, source: string) => {
+	assert.ok(existsSync(join(work, ".git", "objects", "info", "alternates")));
+	const before = sourceState(source);
+	const w = (...args: string[]) => execFileSync("git", args, { cwd: work, env, encoding: "utf8" });
+	writeFileSync(join(work, "app.cjs"), "isolated mutation\n");
+	w("branch", "scratch-only");
+	w("config", "scratch.only", "true");
+	w("-c", "user.name=Scratch", "-c", "user.email=scratch@example.invalid", "stash", "push", "-q");
+	assert.match(w("stash", "list"), /stash@\{0\}/);
+	assert.deepEqual(sourceState(source), before);
+};
 function fixture(t: any) {
 	const root = mkdtempSync(join(tmpdir(), "gentle-verifier-prep-")), source = join(root, "source");
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -35,9 +60,11 @@ function fixture(t: any) {
 	mkdirSync(join(source, "node_modules", "local-dep"), { recursive: true });
 	writeFileSync(join(source, "node_modules", "local-dep", "index.js"), "module.exports = 42;\n");
 	const snapshot = () => [git("status", "--porcelain=v1"), readFileSync(join(source, ".git", "index")).toString("hex"), readFileSync(join(source, "app.cjs"), "utf8")];
-	const prepare = (include: string[], scratch = mkdtempSync(join(root, "copy-")), runtimeArtifacts: string[] = [], requestedBaseline = baseline) => {
+	const prepare = (include: string[], scratch = mkdtempSync(join(root, "copy-")), runtimeArtifacts: string[] = [], requestedBaseline = baseline, extra: object = {}) => {
+		const before = sourceState(source);
 		const result = spawnSync(process.execPath, [fileURLToPath(helper), source, scratch,
-			JSON.stringify({ include, baseline: requestedBaseline, runtimeArtifacts, checks: ["node probe.cjs"] })], { env, encoding: "utf8" });
+			JSON.stringify({ include, baseline: requestedBaseline, runtimeArtifacts, checks: ["node probe.cjs"], ...extra })], { env, encoding: "utf8" });
+		assert.deepEqual(sourceState(source), before, "preparation never writes to the source repository");
 		return { ...result, scratch, work: join(scratch, "work"), receipt: result.stdout ? JSON.parse(result.stdout) : undefined };
 	};
 	return { root, source, git, baseline, snapshot, prepare };
@@ -59,9 +86,9 @@ test("#3009: actual preparer preserves Git publication, baseline, index and requ
 	const probe = spawnSync(process.execPath, ["probe.cjs"], { cwd: result.work, encoding: "utf8" });
 	assert.equal(probe.status, 0, probe.stderr);
 	assert.deepEqual(f.snapshot(), before);
-	writeFileSync(join(result.work, "app.cjs"), "isolated mutation\n");
+	assertIsolated(result.work, f.source);
 	assert.deepEqual(f.snapshot(), before);
-	assert.equal(existsSync(join(result.work, ".git", "objects", "info", "alternates")), false);
+	assert.equal(existsSync(join(f.source, ".git", "worktrees")), false);
 });
 
 test("#3009: the documented Bash call creates its own scratch before preparation", { skip: process.platform === "win32" }, t => {
@@ -81,10 +108,11 @@ test("#3009: the documented Bash call creates its own scratch before preparation
 
 test("#3009: omission controls fail the actual check; oversized payload fails preparation", t => {
 	const f = fixture(t);
-	for (const include of [["selected [x].cjs"], ["node_modules/local-dep"]]) {
-		const result = f.prepare(include);
+	// Dependencies are linked automatically (S4); the untracked input still has to be named.
+	for (const [include, passes] of [[["selected [x].cjs"], true], [[], false], [["node_modules/local-dep"], false]] as const) {
+		const result = f.prepare([...include]);
 		assert.equal(result.status, 0, result.stderr);
-		assert.notEqual(spawnSync(process.execPath, ["probe.cjs"], { cwd: result.work }).status, 0);
+		assert.equal(spawnSync(process.execPath, ["probe.cjs"], { cwd: result.work }).status === 0, passes, include.join(","));
 	}
 	writeFileSync(join(f.source, "large.bin"), "");
 	truncateSync(join(f.source, "large.bin"), 256 * 1024 * 1024 + 1);
@@ -109,12 +137,15 @@ test("#3009: missing inputs and unsafe selections fail before probes and preserv
 	assert.deepEqual(f.snapshot(), before);
 });
 
-test("#3009: dependency links and nonempty scratch fail without writes", t => {
-	const f = fixture(t), before = f.snapshot();
-	symlinkSync(join(f.source, "node_modules", "local-dep"), join(f.source, "linked-dep"), process.platform === "win32" ? "junction" : "dir");
+test("#3009: include links outside the repository and nonempty scratch fail without writes", t => {
+	const f = fixture(t), before = f.snapshot(), outside = join(f.root, "outside-dep");
+	mkdirSync(outside); writeFileSync(join(outside, "index.js"), "module.exports = 42;\n");
+	symlinkSync(outside, join(f.source, "linked-dep"), win32 ? "junction" : "dir");
 	const linked = f.prepare(["linked-dep"]);
 	assert.notEqual(linked.status, 0);
-	assert.match(linked.receipt.reason, /unsupported/);
+	assert.match(linked.receipt.reason, /unsupported linked input outside the repository/);
+	assert.equal(linked.receipt.probesRun, 0);
+	assert.equal(existsSync(linked.work), false);
 	const scratch = mkdtempSync(join(f.root, "occupied-"));
 	writeFileSync(join(scratch, "keep"), "keep\n");
 	const occupied = f.prepare([], scratch);
@@ -135,7 +166,16 @@ test("#3009: unselected live socket is identified and excluded", { skip: process
 	assert.ok(existsSync(socket));
 });
 
-test("#3009: tracked replacements never silently omit links or expand unselected directories", t => {
+test("#3009: an include link inside the repository is reproduced as that link", { skip: win32 }, t => {
+	const f = fixture(t);
+	symlinkSync("node_modules/local-dep", join(f.source, "linked-dep"));
+	const result = f.prepare(["linked-dep"]);
+	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+	assert.equal(readlinkSync(join(result.work, "linked-dep")), "node_modules/local-dep");
+	assert.equal(readFileSync(join(result.work, "linked-dep", "index.js"), "utf8"), "module.exports = 42;\n");
+});
+
+test("#3009: tracked replacements never expand unselected directories; a replacing link is reproduced", t => {
 	for (const replacement of ["directory", "dangling-link"]) {
 		const f = fixture(t), path = join(f.source, "app.cjs");
 		unlinkSync(path);
@@ -143,10 +183,16 @@ test("#3009: tracked replacements never silently omit links or expand unselected
 		else symlinkSync("missing-target", path);
 		const index = readFileSync(join(f.source, ".git", "index"));
 		const result = f.prepare([]);
-		assert.notEqual(result.status, 0);
-		assert.match(result.receipt.reason, /unsupported/);
-		assert.equal(result.receipt.probesRun, 0);
-		assert.equal(existsSync(result.work), false);
+		if (replacement === "directory") {
+			assert.notEqual(result.status, 0);
+			assert.match(result.receipt.reason, /unsupported/);
+			assert.equal(result.receipt.probesRun, 0);
+			assert.equal(existsSync(result.work), false);
+		} else {
+			assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+			assert.equal(result.receipt.status, "ready");
+			assert.equal(readlinkSync(join(result.work, "app.cjs")), readlinkSync(path));
+		}
 		assert.deepEqual(readFileSync(join(f.source, ".git", "index")), index);
 	}
 });
@@ -275,7 +321,7 @@ test("#3401 S3: a repository tracking a fixture key file prepares ready (gentle-
 test("#3401: an ordinary repository's receipt gains only an empty skippedSensitive", t => {
 	const result = fixture(t).prepare(["selected [x].cjs"]);
 	assert.equal(result.status, 0, result.stderr);
-	assert.deepEqual(Object.keys(result.receipt).sort(), ["baseline", "durationMs", "excludedRuntimeArtifacts", "fileCount", "head", "payloadBytes", "probesRun", "skippedSensitive", "status", "work"]);
+	assert.deepEqual(Object.keys(result.receipt).sort(), ["baseline", "baselineWork", "dependencyManifestChanges", "durationMs", "excludedRuntimeArtifacts", "fileCount", "head", "linkedDependencies", "payloadBytes", "probesRun", "skippedSensitive", "status", "work"]);
 	assert.deepEqual(result.receipt.skippedSensitive, []);
 });
 
@@ -332,12 +378,7 @@ const linkedWorktree = (t: any) => {
 	writeFileSync(join(worktree, "selected [x].cjs"), "module.exports = 7;\n");
 	const gitDir = wt("rev-parse", "--absolute-git-dir");
 	const snapshot = () => [f.snapshot(), wt("status", "--porcelain=v1"), readFileSync(join(gitDir, "index")).toString("hex")];
-	const prepare = (include: string[]) => {
-		const scratch = mkdtempSync(join(f.root, "copy-"));
-		const result = spawnSync(process.execPath, [fileURLToPath(helper), worktree, scratch,
-			JSON.stringify({ include, baseline: f.baseline, checks: ["node probe.cjs"] })], { env, encoding: "utf8" });
-		return { ...result, scratch, work: join(scratch, "work"), receipt: result.stdout ? JSON.parse(result.stdout) : undefined };
-	};
+	const prepare = (include: string[]) => run(worktree, { include, baseline: f.baseline, checks: ["node probe.cjs"] });
 	return { f, worktree, wt, gitDir, snapshot, prepare };
 };
 
@@ -355,7 +396,8 @@ test("#3231: a linked worktree prepares its own HEAD, index and inputs without s
 	assert.equal(readFileSync(join(result.work, "app.cjs"), "utf8"), "module.exports = 3;\n");
 	assert.equal(work("rev-parse", "--absolute-git-dir"), join(realpathSync(result.work), ".git"));
 	assert.equal(work("rev-parse", "--git-common-dir"), ".git");
-	assert.equal(existsSync(join(result.work, ".git", "objects", "info", "alternates")), false);
+	assert.deepEqual(l.snapshot(), before);
+	assertIsolated(result.work, l.worktree);
 	assert.deepEqual(l.snapshot(), before);
 });
 
@@ -404,4 +446,135 @@ test("#3231: a common sparse checkout overridden to false for the linked worktre
 	const result = l.prepare(["app.cjs", "selected [x].cjs"]);
 	assert.equal(result.status, 0, result.stdout + result.stderr);
 	assert.equal(result.receipt.status, "ready");
+});
+
+// Shared-clone preparation: Git materializes tracked files, dependencies are linked, only live bytes are copied.
+test("S1: tracked files are materialized by Git and never counted against the copy caps", t => {
+	const f = fixture(t), big = join(f.source, "big.bin");
+	writeFileSync(big, ""); truncateSync(big, 257 * 1024 * 1024);
+	f.git("add", "big.bin"); f.git("commit", "-qm", "large tracked file", "--", "big.bin");
+	const result = f.prepare(["selected [x].cjs"]);
+	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+	assert.equal(result.receipt.status, "ready");
+	assert.equal(statSync(join(result.work, "big.bin")).size, 257 * 1024 * 1024);
+	// Only the unstaged app.cjs bytes and the included file are copied from the live workspace.
+	assert.equal(result.receipt.fileCount, 2);
+	assert.equal(result.receipt.payloadBytes, statSync(join(f.source, "app.cjs")).size + statSync(join(f.source, "selected [x].cjs")).size);
+});
+
+test("S1: unstaged deletion, mode change and staged-vs-working differences are reproduced", t => {
+	const f = fixture(t);
+	addTracked(f, { "gone.txt": "gone\n", "tool.sh": "echo tool\n" });
+	f.git("commit", "-qm", "more tracked", "--", "gone.txt", "tool.sh");
+	unlinkSync(join(f.source, "gone.txt"));
+	if (!win32) chmodSync(join(f.source, "tool.sh"), 0o755);
+	const result = f.prepare(["selected [x].cjs"]);
+	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+	const work = (...args: string[]) => execFileSync("git", args, { cwd: result.work, env, encoding: "utf8" });
+	assert.equal(work("status", "--porcelain=v1", "--untracked-files=no"), execFileSync("git", ["status", "--porcelain=v1", "--untracked-files=no"], { cwd: f.source, env, encoding: "utf8" }));
+	assert.equal(existsSync(join(result.work, "gone.txt")), false);
+	if (!win32) assert.equal(statSync(join(result.work, "tool.sh")).mode & 0o777, 0o755);
+	assert.equal(work("show", ":app.cjs"), "module.exports = 2;\n");
+	assert.equal(readFileSync(join(result.work, "app.cjs"), "utf8"), "module.exports = 3;\n");
+	assert.equal(spawnSync(process.execPath, ["probe.cjs"], { cwd: result.work }).status, 0);
+});
+
+test("S4: pnpm-style links resolve, workspace packages retarget into the scratch, nested installs are mirrored", { skip: win32 }, t => {
+	const f = fixture(t), s = f.source;
+	addTracked(f, { "packages/pkg/index.js": "module.exports = 'base:' + require('inner');\n" });
+	f.git("commit", "-qm", "workspace package", "--", "packages/pkg/index.js");
+	writeFileSync(join(s, "packages/pkg/index.js"), "module.exports = 'live:' + require('inner');\n");
+	mkdirSync(join(s, "packages/pkg/node_modules/inner"), { recursive: true });
+	writeFileSync(join(s, "packages/pkg/node_modules/inner/index.js"), "module.exports = 'inner';\n");
+	mkdirSync(join(s, "node_modules/.pnpm/foo@1/node_modules/foo"), { recursive: true });
+	writeFileSync(join(s, "node_modules/.pnpm/foo@1/node_modules/foo/index.js"), "module.exports = 'foo';\n");
+	symlinkSync(".pnpm/foo@1/node_modules/foo", join(s, "node_modules/foo"));
+	mkdirSync(join(s, "node_modules/@ws"));
+	symlinkSync("../../packages/pkg", join(s, "node_modules/@ws/pkg"));
+	const result = f.prepare([]);
+	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules", "packages/pkg/node_modules"]);
+	const work = realpathSync(result.work);
+	const probe = spawnSync(process.execPath, ["-e", "console.log(JSON.stringify([require('foo'), require('@ws/pkg'), require.resolve('@ws/pkg'), require('local-dep')]))"], { cwd: work, encoding: "utf8" });
+	assert.equal(probe.status, 0, probe.stderr);
+	assert.deepEqual(JSON.parse(probe.stdout), ["foo", "live:inner", join(work, "packages/pkg/index.js"), 42]);
+	for (const dir of ["node_modules", "node_modules/@ws", "packages/pkg/node_modules"]) assert.ok(lstatSync(join(work, dir)).isDirectory(), dir);
+	for (const entry of ["node_modules/foo", "node_modules/@ws/pkg", "packages/pkg/node_modules/inner"]) assert.ok(lstatSync(join(work, entry)).isSymbolicLink(), entry);
+});
+
+test("S4: an explicit ignored dependency directory is linked", t => {
+	const f = fixture(t);
+	mkdirSync(join(f.source, ".git", "info"), { recursive: true });
+	appendFileSync(join(f.source, ".git", "info", "exclude"), "deps-cache/\n");
+	mkdirSync(join(f.source, "deps-cache"));
+	writeFileSync(join(f.source, "deps-cache", "lib.js"), "module.exports = 'cache';\n");
+	const result = f.prepare([], undefined, [], f.baseline, { dependencies: ["deps-cache"] });
+	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+	assert.deepEqual(result.receipt.linkedDependencies, ["deps-cache", "node_modules"]);
+	assert.ok(lstatSync(join(result.work, "deps-cache")).isDirectory());
+	if (!win32) assert.ok(lstatSync(join(result.work, "deps-cache", "lib.js")).isSymbolicLink());
+	assert.equal(readFileSync(join(result.work, "deps-cache", "lib.js"), "utf8"), "module.exports = 'cache';\n");
+});
+
+test("S4: an explicit dependency that is tracked or missing fails before probes", t => {
+	const f = fixture(t);
+	addTracked(f, { "lib/x.js": "module.exports = 1;\n" });
+	for (const dependency of ["lib", "missing-cache"]) {
+		const result = f.prepare([], undefined, [], f.baseline, { dependencies: [dependency] });
+		assert.equal(result.status, 1);
+		assert.match(result.receipt.reason, /dependency must be an existing ignored directory/);
+		assert.equal(result.receipt.probesRun, 0);
+		assert.equal(existsSync(result.work), false);
+	}
+});
+
+test("S4: a sensitive entry inside a dependency directory is never linked and is reported", t => {
+	const f = fixture(t), sensitive = ["node_modules", ".e" + "nv"];
+	mkdirSync(join(f.source, ...sensitive));
+	writeFileSync(join(f.source, ...sensitive, "token"), "DUMMY=1\n");
+	const result = f.prepare([]);
+	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+	assert.deepEqual(result.receipt.skippedSensitive, [sensitive.join("/")]);
+	assert.equal(existsSync(join(result.work, ...sensitive)), false);
+	assert.ok(existsSync(join(result.work, "node_modules", "local-dep", "index.js")));
+});
+
+test("S5: a tracked symlink is present in the scratch as that symlink", { skip: win32 }, t => {
+	const f = fixture(t);
+	symlinkSync("app.cjs", join(f.source, "link.cjs"));
+	f.git("add", "link.cjs");
+	const result = f.prepare([]);
+	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+	assert.ok(lstatSync(join(result.work, "link.cjs")).isSymbolicLink());
+	assert.equal(readlinkSync(join(result.work, "link.cjs")), "app.cjs");
+	assert.equal(readFileSync(join(result.work, "link.cjs"), "utf8"), "module.exports = 3;\n");
+});
+
+test("S5: a submodule gitlink entry fails with a concrete reason", t => {
+	const f = fixture(t);
+	f.git("update-index", "--add", "--cacheinfo", `160000,${f.baseline},sub`);
+	refused(f.prepare([]), "unsupported index: submodules or conflicts");
+});
+
+test("S6: the baseline tree holds the baseline commit, skips sensitive files and names changed manifests", t => {
+	const f = fixture(t), secret = ".e" + "nv";
+	addTracked(f, { [secret]: "DUMMY=1\n", "package.json": "{\"version\":1}\n" });
+	f.git("commit", "-qm", "manifest", "--", secret, "package.json");
+	const baseline = f.git("rev-parse", "HEAD");
+	writeFileSync(join(f.source, "package.json"), "{\"version\":2}\n");
+	f.git("commit", "-qm", "bump", "--", "package.json");
+	const result = f.prepare(["selected [x].cjs"], undefined, [], baseline);
+	assert.equal(result.status, 0, result.receipt?.reason ?? result.stderr);
+	const baselineWork = result.receipt.baselineWork;
+	assert.equal(baselineWork, join(realpathSync(result.scratch), "baseline"));
+	assert.equal(result.receipt.baseline, baseline);
+	assert.equal(result.receipt.head, f.git("rev-parse", "HEAD"));
+	assert.equal(execFileSync("git", ["rev-parse", "HEAD"], { cwd: baselineWork, env, encoding: "utf8" }).trim(), baseline);
+	assert.equal(readFileSync(join(baselineWork, "app.cjs"), "utf8"), "module.exports = 1;\n");
+	assert.equal(readFileSync(join(baselineWork, "package.json"), "utf8"), "{\"version\":1}\n");
+	assert.equal(readFileSync(join(result.work, "app.cjs"), "utf8"), "module.exports = 3;\n");
+	assert.equal(existsSync(join(baselineWork, secret)), false);
+	assert.deepEqual(result.receipt.skippedSensitive, [secret]);
+	assert.ok(existsSync(join(baselineWork, "node_modules", "local-dep", "index.js")));
+	assert.deepEqual(result.receipt.dependencyManifestChanges, ["package.json"]);
 });

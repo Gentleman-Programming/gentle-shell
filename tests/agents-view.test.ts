@@ -1828,20 +1828,47 @@ test("a generic card whose arguments fit its collapsed head and that has no outp
 	view.dispose();
 });
 
-test("a quiet card without output or a folded command stays inert however long its argument is", () => {
-	// The quiet cards keep their own rule, which never counted an argument.
+test("a quiet card whose collapsed heading clips its title expands by click, and a short title stays inert", () => {
+	// CodeRabbit: a quiet card without output or a folded command recorded no
+	// click target, so the tail of a long read path or bash command that its
+	// heading clips was reachable by ctrl+o alone. Clickability now follows the
+	// title that fits the heading: a clipped title makes the card expandable,
+	// and a short title with nothing hidden stays inert.
+	const path = "q".repeat(160);
+	const command = `echo ${"z".repeat(160)}`;
 	const { store, view } = harness(16);
 	store.restore(task("a"), { ...emptyThread(), items: [
-		{ kind: "tool" as const, callId: "read", name: "read", args: { path: "p".repeat(160) }, output: "", running: false, isError: false },
-		{ kind: "tool" as const, callId: "bash", name: "bash", args: { command: "echo one line" }, output: "", running: false, isError: false },
+		{ kind: "tool" as const, callId: "read", name: "read", args: { path }, output: "", running: false, isError: false },
+		{ kind: "tool" as const, callId: "bash", name: "bash", args: { command }, output: "", running: false, isError: false },
+		{ kind: "tool" as const, callId: "short", name: "bash", args: { command: "echo one line" }, output: "", running: false, isError: false },
 	] });
 	const frame = (): string[] => view.render(160).map(stripAnsi);
+	// The rows of one card, from its heading to the blank row after its block.
+	const cardText = (rows: string[], from: number): string => {
+		let end = from;
+		while (end < rows.length && threadPaneText(rows[end]) !== "") end += 1;
+		return rows.slice(from, end).map(threadPaneText).join("");
+	};
+	const count = (text: string, glyph: string): number => text.split(glyph).length - 1;
 	const initial = frame();
-	for (const label of ["read", "echo one line"]) {
+	for (const [label, glyph, length] of [["read", "q", path.length], ["echo zzzz", "z", 160]] as const) {
 		const row = initial.findIndex((line) => line.includes(label));
-		assert.ok(row >= 1, label + " is on screen");
-		assert.equal(view.handleMouse(mouse(49, row, 160, initial.length, "click")), undefined, label + ": a left click toggles nothing");
+		assert.ok(row >= 1, `${label} is on screen`);
+		assert.equal(initial[row].includes("…"), true, `${label}: the premise: the collapsed heading clips its title`);
+		assert.ok(count(cardText(initial, row), glyph) < length, `${label}: the premise: the clipped tail stays hidden while collapsed`);
+		assert.equal(view.handleMouse(mouse(49, row, 160, initial.length, "click"))?.handled, true, `${label}: a left click on the clipped heading expands the card`);
+		const expanded = frame();
+		// The one expanded card is the one whose heading offers the collapse hint.
+		const heading = expanded.findIndex((line) => line.includes("ctrl+o to collapse"));
+		assert.ok(heading >= 1, `${label}: the expanded card is on screen`);
+		assert.equal(count(cardText(expanded, heading), glyph), length, `${label}: the whole title is reachable once expanded, wrapped inside the frame`);
+		assert.equal(initial[row].includes("ctrl+o to expand"), true, `${label}: the collapsed heading names the key that reveals the clipped tail`);
+		assert.equal(view.handleMouse(mouse(49, heading, 160, expanded.length, "click"))?.handled, true, `${label}: a second click folds the card`);
+		assert.deepEqual(frame(), initial, `${label}: the card folds back to its clipped heading`);
 	}
+	const short = initial.findIndex((line) => line.includes("echo one line"));
+	assert.ok(short >= 1, "the short command is on screen");
+	assert.equal(view.handleMouse(mouse(49, short, 160, initial.length, "click")), undefined, "a short title with nothing hidden stays inert");
 	assert.deepEqual(frame(), initial, "the frame is unchanged");
 	view.dispose();
 });
@@ -1867,6 +1894,38 @@ test("ctrl+o renders an expanded generic argument of two hundred thousand rows w
 	assert.match(text(), /query: arg line 0/, "ctrl+home reaches the first expanded row");
 	view.handleInput(String.fromCharCode(15));
 	assert.doesNotMatch(text(), /query: arg line 0/, "ctrl+o folds the card back behind its clipped head");
+	view.dispose();
+});
+
+test("a generic argument JSON.stringify cannot serialize, or whose text exceeds the formatting limit, renders as a placeholder in both visibility states and keeps the output visible", () => {
+	// CodeRabbit: the RPC reader bounds tool output, not an argument. The
+	// collapsed head and the expanded rows both serialized the whole value, so
+	// a serialization failure kept the selected transcript from returning a
+	// frame, where the previous renderer still showed the tool and its output:
+	// a RangeError on a value nested too deeply where JSON.stringify recurses
+	// (it serializes any depth on this Node), a TypeError on a circular value.
+	// A value whose text exceeds the limit renders as the placeholder as well.
+	let nested: unknown = "leaf";
+	for (let depth = 0; depth < 100_000; depth += 1) nested = { nested };
+	const circular: Record<string, unknown> = {};
+	circular.self = circular;
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "deep", name: "tools_search", args: { query: nested }, output: "deep output", running: false, isError: false },
+		{ kind: "tool" as const, callId: "cycle", name: "tools_search", args: { query: circular }, output: "cycle output", running: false, isError: false },
+	] });
+	const frame = (): string => view.render(160).map(stripAnsi).join(NL);
+	let collapsed = "";
+	assert.doesNotThrow(() => { collapsed = frame(); }, "arguments JSON.stringify cannot serialize, or cannot serialize within the limit, still render collapsed");
+	assert.equal(collapsed.split("query=(argument too large)").length - 1, 2, "each collapsed head shows the placeholder in place of its value");
+	assert.match(collapsed, /deep output/, "the output of the deeply nested call stays visible");
+	assert.match(collapsed, /cycle output/, "the output of the circular call stays visible");
+	view.handleInput(String.fromCharCode(15));
+	let expanded = "";
+	assert.doesNotThrow(() => { expanded = frame(); }, "the same values still render expanded");
+	assert.equal(expanded.split("query: (argument too large)").length - 1, 2, "each expanded argument row shows the placeholder");
+	assert.match(expanded, /deep output/, "the output of the deeply nested call stays visible once expanded");
+	assert.match(expanded, /cycle output/, "the output of the circular call stays visible once expanded");
 	view.dispose();
 });
 

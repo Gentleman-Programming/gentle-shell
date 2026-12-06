@@ -855,7 +855,7 @@ export class AgentsView {
 			// Every row of a tool card with expandable content and of every thinking block
 			// is clickable, row by row; text, notes and separators stay inert.
 			// The click target carries the same key the block rendered under.
-			const card = item.kind === THREAD_ITEM.TOOL && expandableTool(item)
+			const card = item.kind === THREAD_ITEM.TOOL && expandableTool(item, this.deps.theme, width)
 				? { callId: item.callId }
 				: thinkingKey === undefined ? undefined : { thinking: thinkingKey };
 			push(rendered, card);

@@ -29,6 +29,14 @@ export interface ChangesModel {
 	deleted: number;
 	/** Stored once per model build; the footer memo reads it every keystroke. */
 	digest?: string;
+	/** Verified line totals for the Git card; other Changes consumers keep their legacy totals. */
+	gitCounts?: GitLineCounts;
+}
+
+interface GitLineCounts {
+	added: number;
+	deleted: number;
+	missing: number;
 }
 
 export interface ChangesSnapshot {
@@ -80,11 +88,37 @@ function count(value: string): number {
 }
 
 export function parseNumstat(text: string): NumstatEntry[] {
+	return readNumstat(text);
+}
+
+const QUOTED_GIT_PATH = '"(?:[^"\\\\]|\\\\.)*"';
+const QUOTED_RENAME_TARGET = new RegExp(`^(?:${QUOTED_GIT_PATH}|[^"].*) => (${QUOTED_GIT_PATH})$`);
+const QUOTED_RENAME_SOURCE = new RegExp(`^${QUOTED_GIT_PATH} => (.*)$`);
+const GIT_PATH_ESCAPE: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, "\\": 92 };
+
+// --numstat uses C-quoted paths by default; porcelain -z uses raw UTF-8.
+// Decode only for GIT summary evidence, leaving the legacy numeric model alone.
+function numstatEvidencePath(path: string): string {
+	if (!path.includes('"')) return renamedPath(path);
+	const target = QUOTED_RENAME_TARGET.exec(path)?.[1] ?? QUOTED_RENAME_SOURCE.exec(path)?.[1] ?? path;
+	if (!target.startsWith('"') || !target.endsWith('"')) return renamedPath(target);
+	const chunks = [...target.slice(1, -1).matchAll(/\\([0-7]{3}|[abtnvfr"\\])|[^\\]+/g)];
+	return Buffer.concat(chunks.map(([text, escape]) => escape === undefined ? Buffer.from(text)
+		: Buffer.from([escape.length === 3 ? Number.parseInt(escape, 8) : GIT_PATH_ESCAPE[escape]]))).toString();
+}
+
+type NumericCounts = Pick<ChangedFile, "added" | "deleted">;
+type CountEvidence = Map<ChangedFile, NumericCounts>;
+
+function readNumstat(text: string, countedPaths?: Map<string, NumericCounts>): NumstatEntry[] {
 	const entries: NumstatEntry[] = [];
 	for (const line of text.split("\n")) {
 		const [added, deleted, ...rest] = line.split("\t");
 		if (added === undefined || deleted === undefined || rest.length === 0) continue;
-		entries.push({ path: renamedPath(rest.join("\t")), added: count(added), deleted: count(deleted) });
+		const raw = rest.join("\t");
+		const numbers = { added: count(added), deleted: count(deleted) };
+		if (countedPaths && /^\d+$/.test(added) && /^\d+$/.test(deleted)) countedPaths.set(numstatEvidencePath(raw), numbers);
+		entries.push({ path: renamedPath(raw), ...numbers });
 	}
 	return entries;
 }
@@ -109,13 +143,21 @@ export function parsePorcelain(text: string): Map<string, ChangeStatus> {
 }
 
 export function snapshotChanges(snapshot: ChangesSnapshot): ChangedFile[] {
-	const counts = new Map(parseNumstat(snapshot.numstat).map((entry) => [entry.path, entry]));
+	return inventoryChanges(snapshot);
+}
+
+function inventoryChanges(snapshot: ChangesSnapshot, known?: CountEvidence, numstatValid = true): ChangedFile[] {
+	const countedPaths = known && numstatValid ? new Map<string, NumericCounts>() : undefined;
+	const counts = new Map(readNumstat(snapshot.numstat, countedPaths).map((entry) => [entry.path, entry]));
 	const files: ChangedFile[] = [];
 	for (const [path, status] of parsePorcelain(snapshot.porcelain)) {
 		// Dependency backups are local artifacts; tracked files remain visible.
 		if (status === CHANGE_STATUS.UNTRACKED && /(?:^|\/)node_modules\.backup-[^/]+\//.test(path)) continue;
 		const entry = counts.get(path);
-		files.push({ path, added: entry?.added ?? 0, deleted: entry?.deleted ?? 0, status });
+		const file = { path, added: entry?.added ?? 0, deleted: entry?.deleted ?? 0, status };
+		files.push(file);
+		const verified = status === CHANGE_STATUS.UNTRACKED ? undefined : countedPaths?.get(path);
+		if (verified) known?.set(file, verified);
 	}
 	return files;
 }
@@ -128,6 +170,18 @@ export function changesModel(changed: ChangedFile[]): ChangesModel {
 		deleted: files.reduce((total, file) => total + file.deleted, 0),
 		digest: changesDigest({ files, added: 0, deleted: 0 }),
 	};
+}
+
+function gitLineCounts(files: ChangedFile[], known: CountEvidence): GitLineCounts {
+	const result = { added: 0, deleted: 0, missing: 0 };
+	for (const file of files) {
+		const counts = known.get(file);
+		if (counts) {
+			result.added += counts.added;
+			result.deleted += counts.deleted;
+		} else result.missing++;
+	}
+	return result;
 }
 
 // The footer Status memo asks "did any change move?" on every keystroke, so
@@ -217,8 +271,10 @@ export interface GitResult {
 
 export type GitRunner = (args: string[]) => Promise<GitResult>;
 export type LineCounter = (path: string) => Promise<number>;
+/** Unlike the legacy line counter, undefined means no confirmed textual count. */
+export type GitLineCounter = (path: string) => Promise<number | undefined>;
 /** Enriches all roots' untracked inventories under one shared scan budget. */
-export type UntrackedLineScan = (inventories: readonly { root: string; files: ChangedFile[] }[]) => Promise<void>;
+export type UntrackedLineScan = (inventories: readonly { root: string; files: ChangedFile[] }[], known?: Set<ChangedFile>) => Promise<void>;
 export interface UntrackedLineCounts {
 	beginScan(): UntrackedLineScan;
 	retainRoots(roots: ReadonlySet<string>): void;
@@ -389,6 +445,7 @@ export class WorktreeChangesTracker {
 		// Roots scan in parallel so one slow root does not delay the others.
 		const failed = new Map<string, string>();
 		const unborn: string[] = [];
+		const knownCounts: CountEvidence | undefined = rootCapture ? new Map() : undefined;
 		const scanned = await Promise.all([...roots].map(async (root) => {
 			const known = metadata.get(root);
 			const fail = (reason: string) => { failed.set(root, reason); return undefined; };
@@ -408,7 +465,8 @@ export class WorktreeChangesTracker {
 				// As before this change, a numstat that answered badly does not hide the
 				// root: status is the inventory, so its files stay listed and only the
 				// counts numstat would have given are missing.
-				const files = await captureChangesFiles({ numstat: numstat.stdout, porcelain: porcelain.stdout }, this.linesForRoot(root), this.revisionForRoot(root), scanUntracked !== undefined);
+				const files = await captureChangesFiles({ numstat: numstat.stdout, porcelain: porcelain.stdout }, this.linesForRoot(root), this.revisionForRoot(root), scanUntracked !== undefined,
+					root === rootCapture?.root ? knownCounts : undefined, !gitReadFailure(numstat));
 				// A root missing from this discovery scan belongs to a different Git
 				// clone entirely (e.g. an inner repository nested inside an outer
 				// one) -- worktree list can never describe a foreign clone, so ask
@@ -433,7 +491,9 @@ export class WorktreeChangesTracker {
 			}
 		}));
 		const inventories = scanned.filter((tree) => tree !== undefined);
-		await scanUntracked?.(inventories);
+		const knownUntracked = knownCounts ? new Set<ChangedFile>() : undefined;
+		await scanUntracked?.(inventories, knownUntracked);
+		if (knownUntracked) for (const file of knownUntracked) knownCounts?.set(file, file);
 		const latest = new Set(this.registeredRoots());
 		// A root admitted during status must not wait for a later poll (which may
 		// be disabled). Ordinary overlapping polls still share exactly one scan.
@@ -454,7 +514,10 @@ export class WorktreeChangesTracker {
 			const captured = inventories.find(tree => tree.compatibleGit);
 			const complete = captured?.files.every(file => !file.countsUnavailable
 				&& (file.status !== CHANGE_STATUS.UNTRACKED || scanUntracked !== undefined));
-			rootCapture.resolve(complete ? trees.find(tree => tree.root === rootCapture.root)?.model ?? emptyChanges() : undefined);
+			rootCapture.resolve(complete && captured && knownCounts ? {
+				...(trees.find(tree => tree.root === rootCapture.root)?.model ?? emptyChanges()),
+				gitCounts: gitLineCounts(captured.files, knownCounts),
+			} : undefined);
 		}
 		return this.model;
 	}
@@ -481,15 +544,18 @@ function readChangesGit(git: GitRunner) {
 	return Promise.all([git(NUMSTAT_ARGS), git(PORCELAIN_ARGS)]);
 }
 
-async function captureChangesFiles(snapshot: ChangesSnapshot, countLines: LineCounter, revision: FileRevision | undefined, deferUntracked = false): Promise<ChangedFile[]> {
-	const files = snapshotChanges(snapshot);
+async function captureChangesFiles(snapshot: ChangesSnapshot, countLines: GitLineCounter, revision: FileRevision | undefined, deferUntracked = false, known?: CountEvidence, numstatValid = true): Promise<ChangedFile[]> {
+	const files = inventoryChanges(snapshot, known, numstatValid);
 	// The batched inventory counter obtains untracked revisions from lstat.
 	await eachLimited(deferUntracked ? files.filter((file) => file.status !== CHANGE_STATUS.UNTRACKED) : files, FILE_WORK_CONCURRENCY, async (file) => {
 		const [added, fileRevision] = await Promise.all([
-			file.status === CHANGE_STATUS.UNTRACKED ? countLines(file.path).catch(() => 0) : undefined,
+			file.status === CHANGE_STATUS.UNTRACKED ? countLines(file.path).catch(() => undefined) : undefined,
 			revision?.(file.path).catch(() => undefined),
 		]);
-		if (added !== undefined) file.added = added;
+		if (file.status === CHANGE_STATUS.UNTRACKED) {
+			file.added = added ?? 0;
+			if (added !== undefined) known?.set(file, file);
+		}
 		if (fileRevision) file.diffRevision = fileRevision;
 	});
 	return files;
@@ -500,33 +566,36 @@ async function captureChangesFiles(snapshot: ChangesSnapshot, countLines: LineCo
 // exactly one more.
 export class ChangesTracker {
 	private readonly git: GitRunner;
-	private readonly countLines: LineCounter;
+	private readonly countLines: GitLineCounter;
 	private readonly revision: FileRevision | undefined;
+	private readonly reportGitCounts: boolean;
 	private current: ChangesModel = emptyChanges();
 	private available = false;
+	private currentStatusRead = false;
 	private inFlight: Promise<ChangesModel> | undefined;
 	private queued = false;
 	private adopted = 0;
 
-	constructor(git: GitRunner, countLines: LineCounter = noLines, revision?: FileRevision) {
+	constructor(git: GitRunner, countLines: GitLineCounter = noLines, revision?: FileRevision, reportGitCounts = false) {
 		this.git = git;
 		this.countLines = countLines;
 		this.revision = revision;
+		this.reportGitCounts = reportGitCounts;
 	}
 
 	get model(): ChangesModel {
 		return this.current;
 	}
 
-	/** False when the last start could not read `git status`. */
+	/** The GIT card also marks a failed warm status read without dropping its inventory. */
 	get statusRead(): boolean {
-		return this.available;
+		return this.reportGitCounts ? this.currentStatusRead : this.available;
 	}
 
 	async start(): Promise<void> {
-		const files = await this.capture();
-		this.available = files !== undefined;
-		this.current = files ? changesModel(files) : emptyChanges();
+		const model = await this.capture();
+		this.available = this.currentStatusRead = model !== undefined;
+		this.current = model ?? emptyChanges();
 	}
 
 	async refresh(): Promise<ChangesModel> {
@@ -546,7 +615,7 @@ export class ChangesTracker {
 	/** Use a compatible capture as last-good, superseding an older direct read. */
 	adopt(model: ChangesModel): void {
 		this.adopted++;
-		this.available = true;
+		this.available = this.currentStatusRead = true;
 		this.current = model;
 	}
 
@@ -554,15 +623,25 @@ export class ChangesTracker {
 		do {
 			this.queued = false;
 			const adopted = this.adopted;
-			const files = await this.capture();
-			if (files && adopted === this.adopted) this.current = changesModel(files);
+			let model: ChangesModel | undefined;
+			try { model = await this.capture(); } catch (error) {
+				if (!this.reportGitCounts) throw error;
+			}
+			if (adopted !== this.adopted) continue;
+			this.currentStatusRead = model !== undefined;
+			if (model) this.current = model;
 		} while (this.queued);
 		return this.current;
 	}
 
-	private async capture(): Promise<ChangedFile[] | undefined> {
+	private async capture(): Promise<ChangesModel | undefined> {
 		const [numstat, porcelain] = await readChangesGit(this.git);
-		if (porcelain.code !== 0) return undefined;
-		return captureChangesFiles({ numstat: numstat.stdout, porcelain: porcelain.stdout }, this.countLines, this.revision);
+		if (porcelain.code !== 0 || (this.reportGitCounts && gitReadFailure(porcelain))) return undefined;
+		const known: CountEvidence | undefined = this.reportGitCounts ? new Map() : undefined;
+		const numstatValid = !gitReadFailure(numstat);
+		const files = await captureChangesFiles({ numstat: numstat.stdout, porcelain: porcelain.stdout }, this.countLines, this.revision, false, known, numstatValid);
+		const model = changesModel(files);
+		if (known) model.gitCounts = gitLineCounts(files, known);
+		return model;
 	}
 }

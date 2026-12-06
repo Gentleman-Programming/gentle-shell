@@ -20,7 +20,7 @@ import { resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles
 import * as os from "node:os";
 import { dirname, join, resolve, basename } from "node:path";
 import { buildShellHeaderModel, renderShellBar, renderShellBelowInputFloat, renderShellBottomOnlyBar, renderShellHeaderChrome, renderShellSidebarBar, renderShellStatusBar, renderShellStatusSections, renderShellChromeBar, renderShellChromePad, renderShellTitleRow, type StatusSection, type StatusTarget, keepNativeWorkingRow, shellEnabled, shellHeaderUsageHit, shellJobsCount, type ShellBarModel, type ShellBarTheme } from "../lib/shell-bar.ts";
-import { CHANGE_STATUS, DIFF_MAX_BYTES, ChangesTracker, WorktreeChangesTracker, changesDigest, renderChangesWidget, type ChangedFile, type ChangesModel, type FileRevision, type GitRunner, type LineCounter, type RootChangesCapture, type UntrackedLineCounts, type WorktreeChanges } from "../lib/shell-changes.ts";
+import { CHANGE_STATUS, DIFF_MAX_BYTES, ChangesTracker, WorktreeChangesTracker, changesDigest, renderChangesWidget, type ChangedFile, type ChangesModel, type FileRevision, type GitLineCounter, type GitRunner, type RootChangesCapture, type UntrackedLineCounts, type WorktreeChanges } from "../lib/shell-changes.ts";
 import { WorktreeChangesView } from "../lib/shell-changes-view.ts";
 import { changeDirectoryInsideRoot, loadFileDiff, repositoryGitDirectories, runFileDiff } from "../lib/change-diff.ts";
 import { DESKTOP_CHANGES_SERVICE_CHANNEL, DESKTOP_CHANGES_SERVICE_SCHEMA, projectDesktopChanges, projectDesktopDiff, type DesktopChangesService } from "../lib/desktop-rpc-changes.ts";
@@ -1781,10 +1781,11 @@ export { loadFileDiff };
 export { shellUntrackedLines };
 // The GIT card and its file overlay still use the single-file counter seam.
 // Use the same bounded, non-following reader as the session inventory.
-const untrackedLines = (root: string): LineCounter => async (path) => {
+const untrackedLines = (root: string): GitLineCounter => async (path) => {
 	const file: ChangedFile = { path, status: CHANGE_STATUS.UNTRACKED, added: 0, deleted: 0 };
-	await shellUntrackedLines().beginScan()([{ root, files: [file] }]);
-	return file.added;
+	const known = new Set<ChangedFile>();
+	await shellUntrackedLines().beginScan()([{ root, files: [file] }], known);
+	return known.has(file) ? file.added : undefined;
 };
 // Same-count edits still change size or mtime, so an open diff reloads.
 const fileRevision = (root: string): FileRevision => async (path) => {

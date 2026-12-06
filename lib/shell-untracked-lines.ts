@@ -109,7 +109,7 @@ export function shellUntrackedLines(io: ShellUntrackedLineIo = fileIo, budget = 
 				inFlight++;
 				return true;
 			};
-			return async (inventories) => {
+			return async (inventories, known) => {
 				const uncounted: CountCandidate[] = [];
 				const counted: CountCandidate[] = [];
 				const snapshots = await Promise.all(inventories.map(({ root }) => byRoot.has(root) ? undefined : cache?.load(root)));
@@ -139,6 +139,8 @@ export function shellUntrackedLines(io: ShellUntrackedLineIo = fileIo, budget = 
 					const identity = cacheIdentity(info);
 					if (identity !== undefined && last?.identity === identity && last.size === size) {
 						file.added = last.added;
+						// With nonzero size, a cached zero comes only from the binary path.
+						if (size === 0 || last.added > 0) known?.add(file);
 						live.set(file.path, last);
 						return;
 					}
@@ -181,6 +183,7 @@ export function shellUntrackedLines(io: ShellUntrackedLineIo = fileIo, budget = 
 							file.added = countNewlines(head) + (end === head ? 0 : countNewlines(end)) + (end[end.length - 1] === 0x0a ? 0 : 1);
 						}
 					}
+					if (size === 0 || file.added > 0) known?.add(file);
 					if (identity !== undefined) live.set(file.path, { size, mtimeMs, identity, added: file.added });
 				};
 				// Start with files that have no answer across all registered roots,

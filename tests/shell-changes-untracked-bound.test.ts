@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { shellUntrackedLines } from "../extensions/gentle-shell.ts";
-import { DIFF_MAX_BYTES, WorktreeChangesTracker } from "../lib/shell-changes.ts";
+import { DIFF_MAX_BYTES, WorktreeChangesTracker, type ChangesModel } from "../lib/shell-changes.ts";
 
 function fixture(budget?: number) {
 	type FixtureFile = { bytes: Buffer; size: number; mtimeMs: number; ctimeNs: bigint; ino: bigint; regular: boolean; readable: boolean };
@@ -65,6 +65,29 @@ test("untracked binaries report zero while empty, CRLF, invalid UTF-8 and unterm
 	const totals = new Map<string, number>();
 	for (const [path, bytes] of reads) totals.set(path, (totals.get(path) ?? 0) + bytes);
 	assert.deepEqual([...totals].sort(), [["binary", 4], ["bound", DIFF_MAX_BYTES], ["crlf", 6], ["failed", 2], ["invalid-utf8", 2], ["unterminated", 5]]);
+});
+
+test("a shared Git count distinguishes empty text from uncounted files, including cache hits", async () => {
+	const { put, reads, tracker } = fixture();
+	put("empty.txt", "");
+	put("text.txt", "a\nb\n");
+	put("binary.dat", Buffer.from([0, 1]));
+	put("missing.txt", "a\n", { readable: false });
+	put("oversize.txt", "", { size: DIFF_MAX_BYTES + 1 });
+	put("special.txt", "", { regular: false });
+	async function shared() {
+		const { promise, resolve } = Promise.withResolvers<ChangesModel | undefined>();
+		await tracker.refresh({ root: "/repo", maxBytes: DIFF_MAX_BYTES, resolve });
+		return promise;
+	}
+	const first = await shared();
+	assert.deepEqual(first?.gitCounts, { added: 5, deleted: 1, missing: 4 });
+	assert.equal(first?.files.length, 7, "unknown counts do not remove files or mark MAIN pending");
+	assert.equal(tracker.untrackedCountsPending, false);
+	reads.length = 0;
+	const warm = await shared();
+	assert.deepEqual(warm?.gitCounts, first?.gitCounts);
+	assert.deepEqual(reads, [["missing.txt", 2]], "cached binary and empty text retain distinct evidence without rereads");
 });
 
 test("a binary with NUL at byte 8000 needs only its header and never counts as pending", async () => {

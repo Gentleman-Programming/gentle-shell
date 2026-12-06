@@ -341,14 +341,15 @@ test("AgentsView keys move the selection, scroll, follow, cancel, open, and clos
 	view.handleInput("o");
 	assert.deepEqual(events, ["cancel:a", "open:a"]);
 	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `l${index}\n` }, 2000);
+	view.render(80);
 	view.handleInput("\x1b[5~");
-	assert.match(stripAnsi(view.render(80)[2]), /  l0 +[┃█]│$/, "page up leaves follow mode and shows the top frameless row");
-	assert.match(stripAnsi(view.render(80)[3]), /  l1 +[┃█]│$/, "page up leaves follow mode and shows the second frameless row");
+	assert.match(stripAnsi(view.render(80)[2]), /  l4 +[┃█]│$/, "page up leaves follow mode one page above the tail");
+	assert.match(stripAnsi(view.render(80)[3]), /  l5 +[┃█]│$/, "page up leaves follow mode and shows the row below it");
 	view.handleInput("\x0a");
-	assert.match(stripAnsi(view.render(80)[2]), /  l4 +[┃█]│$/, "ctrl+j scrolls one page down across the frameless rows");
+	assert.match(stripAnsi(view.render(80)[2]), /  l8 +[┃█]│$/, "ctrl+j scrolls one page down back to the tail");
 	view.handleInput("\x0b");
-	assert.match(stripAnsi(view.render(80)[2]), /  l0 +[┃█]│$/, "ctrl+k scrolls one page up to the top frameless row");
-	assert.match(stripAnsi(view.render(80)[3]), /  l1 +[┃█]│$/, "ctrl+k restores the second frameless row");
+	assert.match(stripAnsi(view.render(80)[2]), /  l4 +[┃█]│$/, "ctrl+k scrolls one page up to the row above the tail page");
+	assert.match(stripAnsi(view.render(80)[3]), /  l5 +[┃█]│$/, "ctrl+k restores the row below it");
 	view.handleInput("f");
 	assert.match(stripAnsi(view.render(80)[2]), /  l8 +[┃█]│$/, "f follows the tail again");
 	view.handleInput("\x1b");
@@ -772,7 +773,7 @@ test("AgentsView rejects cached-height pointer input before the live resize rend
 	});
 	store.add(task("a"));
 	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `l${index}\n` }, 2000);
-	view.handleInput("\x1b[5~");
+	view.handleInput("\x1b[1;5H");
 	const oldFrame = view.render(80);
 	assert.match(stripAnsi(oldFrame[3] ?? ""), /l1/, "manual scrolling establishes a stable pre-resize position");
 	rows = 6;
@@ -798,6 +799,26 @@ test("End followed by Up before rendering scrolls one row above the tail", () =>
 	const actual = stripAnsi(view.render(80).join("\n"));
 	assert.match(actual, /step 10/);
 	assert.doesNotMatch(actual, /step 11/);
+	view.dispose();
+});
+
+test("Up after End moves one row above the tail the thread grew to since the last frame", () => {
+	// End re-arms follow at the tail the last frame painted. A TEXT event that
+	// lands before the next frame grows the tail, and Up starts from that tail,
+	// not from the offset End stored.
+	const ESC = String.fromCharCode(27);
+	const NL = String.fromCharCode(10);
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `step ${index}${NL}` }, 2000);
+	view.handleInput("F");
+	view.render(80);
+	view.handleInput(`${ESC}[F`);
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `late step${NL}` }, 2000);
+	view.handleInput(`${ESC}[A`);
+	const actual = stripAnsi(view.render(80).join(NL));
+	assert.match(actual, /step 11/, "Up lands one row above the tail the thread grew to");
+	assert.doesNotMatch(actual, /late step/, "the grown tail itself is left behind");
 	view.dispose();
 });
 

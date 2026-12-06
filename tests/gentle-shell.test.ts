@@ -7,8 +7,8 @@ import { join } from "node:path";
 import test, { after, afterEach, type TestContext } from "node:test";
 import { initTheme, type ExtensionAPI, type ExtensionContext, type SlashCommandInfo, type SourceInfo } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, matchesKey, stripTerminalSequences as stripAnsi, TuiAltScreen, TuiMainScreen, VStack, visibleWidth, type Terminal, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import installGentleShell, { backgroundChangeRefreshesSettled, buildShellBarModel, createFooterStatusMemo, createActiveProfileReader, changesShortcut, devBinaryCard, extractQueuedText, fetchCodexUsage, fetchNanUsage, loadFileDiff, shellGitRunner, openInExternalEditor, usageShortcut, GentlePromptEditor } from "../extensions/gentle-shell.ts";
-import { CODEX_USAGE_URL, NAN_QUOTA_URL, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../lib/shell-usage.ts";
+import installGentleShell, { backgroundChangeRefreshesSettled, buildShellBarModel, createFooterStatusMemo, createActiveProfileReader, changesShortcut, devBinaryCard, extractQueuedText, fetchAnthropicUsage, fetchCodexUsage, fetchNanUsage, loadFileDiff, shellGitRunner, openInExternalEditor, usageShortcut, GentlePromptEditor } from "../extensions/gentle-shell.ts";
+import { ANTHROPIC_USAGE_URL, CODEX_USAGE_URL, NAN_QUOTA_URL, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../lib/shell-usage.ts";
 import { bindSessionProfile, clearSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
@@ -8628,4 +8628,108 @@ test("on a transparent rail hovering a section card's title paints it in the hov
 		assert.equal((plain(row).match(/[▾▸✿]/g) ?? []).length, 1, `${style}: one glyph, the section's own`);
 		await fire(handlers, "session_shutdown", ctx);
 	}
+});
+
+const ANTHROPIC_OAUTH_TOKEN = "sk-ant-oat01-test-token";
+const anthropicUsagePayload = (fiveHour: number) => ({
+	five_hour: { utilization: fiveHour, resets_at: "2026-09-05T18:00:00.000000+00:00" },
+	seven_day: { utilization: 12, resets_at: "2026-09-10T17:00:00.000000+00:00" },
+	seven_day_opus: null,
+});
+
+test("fetchAnthropicUsage sends only a subscription OAuth token and parses its windows", async () => {
+	const { fetchFn, calls } = fakeFetch(anthropicUsagePayload(40));
+	const usage = await fetchAnthropicUsage(ANTHROPIC_OAUTH_TOKEN, fetchFn, 1_788_600_000_000);
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].url, "https://api.anthropic.com/api/oauth/usage");
+	assert.equal(calls[0].url, ANTHROPIC_USAGE_URL);
+	assert.equal(calls[0].headers.Authorization, `Bearer ${ANTHROPIC_OAUTH_TOKEN}`);
+	assert.equal(calls[0].headers["anthropic-beta"], "oauth-2025-04-20");
+	assert.deepEqual(usage, {
+		provider: "anthropic",
+		plan: undefined,
+		limits: [{
+			name: "claude",
+			limitReached: false,
+			windows: [
+				{ label: "5h", usedPercent: 40, windowSeconds: 18_000, resetAt: Date.parse("2026-09-05T18:00:00Z") },
+				{ label: "week", usedPercent: 12, windowSeconds: 604_800, resetAt: Date.parse("2026-09-10T17:00:00Z") },
+			],
+		}],
+		fetchedAt: 1_788_600_000_000,
+	});
+
+	const other = fakeFetch(anthropicUsagePayload(40));
+	for (const credential of ["sk-ant-api03-key", JWT, undefined]) {
+		assert.equal(await fetchAnthropicUsage(credential, other.fetchFn, 0), undefined);
+	}
+	assert.equal(other.calls.length, 0, "an API key or foreign credential must not be sent anywhere");
+	assert.equal(await fetchAnthropicUsage(ANTHROPIC_OAUTH_TOKEN, fakeFetch(anthropicUsagePayload(40), false).fetchFn, 0), undefined);
+	assert.equal(await fetchAnthropicUsage(ANTHROPIC_OAUTH_TOKEN, fakeFetch({ five_hour: null }).fetchFn, 0), undefined);
+	const throwing = (async () => { throw new TypeError("network down"); }) as typeof fetch;
+	assert.equal(await fetchAnthropicUsage(ANTHROPIC_OAUTH_TOKEN, throwing, 0), undefined);
+});
+
+test("the usage panel refresh fetches Anthropic subscription usage every time it is asked", async () => {
+	let fiveHour = 40;
+	const calls: string[] = [];
+	const fetchFn = (async (url: string | URL) => {
+		calls.push(String(url));
+		return { ok: true, json: async () => anthropicUsagePayload(fiveHour) } as Response;
+	}) as typeof fetch;
+	const { pi, handlers, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
+	const { ctx, ui } = fakeContext({ token: ANTHROPIC_OAUTH_TOKEN });
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "anthropic", id: "claude-opus-5-5" });
+	await fire(handlers, "session_start", ctx);
+	await settle();
+	assert.deepEqual(calls, [ANTHROPIC_USAGE_URL], "session start fetches the subscription windows");
+	const opened = commands.get("gentle:usage")!.handler("", ctx);
+	await settle();
+	assert.ok(openPanelLines(ui).some((line) => line.includes("5h") && line.includes("40%")));
+	fiveHour = 55;
+	ui.overlayView!.handleInput("r");
+	await settle();
+	await settle();
+	assert.equal(calls.length, 3, "opening the panel and each r refresh reach the endpoint");
+	ui.overlayView!.handleInput("r");
+	await settle();
+	await settle();
+	assert.equal(calls.length, 4, "a second r refresh is not a no-op");
+	assert.ok(openPanelLines(ui).some((line) => line.includes("5h") && line.includes("55%")), "the refreshed snapshot replaces the old one");
+	assert.equal(openPanelLines(ui).some((line) => line.includes("fetch failed")), false);
+	ui.closeOverlay?.();
+	await opened;
+});
+
+test("an Anthropic refresh without a subscription token keeps the pending note and drops an earlier failure", async () => {
+	let ok = false;
+	const calls: string[] = [];
+	const fetchFn = (async (url: string | URL) => {
+		calls.push(String(url));
+		return { ok, json: async () => anthropicUsagePayload(40) } as Response;
+	}) as typeof fetch;
+	const { pi, handlers, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: fetchFn, now: () => 1_788_600_000_000 });
+	const { ctx, ui } = fakeContext({ token: ANTHROPIC_OAUTH_TOKEN });
+	let token = ANTHROPIC_OAUTH_TOKEN;
+	(ctx as unknown as { modelRegistry: unknown }).modelRegistry = { isUsingOAuth: () => true, getApiKeyForProvider: async () => token };
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "anthropic", id: "claude-opus-5-5" });
+	await fire(handlers, "session_start", ctx);
+	await settle();
+	const opened = commands.get("gentle:usage")!.handler("", ctx);
+	await settle();
+	await settle();
+	assert.ok(openPanelLines(ui).some((line) => line.includes("fetch failed")), "a failed subscription fetch says so");
+	token = "sk-ant-api03-key";
+	const before = calls.length;
+	ui.overlayView!.handleInput("r");
+	await settle();
+	await settle();
+	assert.equal(calls.length, before, "an API key is never sent to the usage endpoint");
+	const lines = openPanelLines(ui);
+	assert.equal(lines.some((line) => line.includes("fetch failed")), false, "the earlier failure no longer stands");
+	assert.ok(lines.some((line) => line.includes("usage arrives with the first response")), "Claude is back to its pending note");
+	ui.closeOverlay?.();
+	await opened;
 });

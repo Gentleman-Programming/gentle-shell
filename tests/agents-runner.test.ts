@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs, { existsSync, readFileSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -965,6 +965,31 @@ test("globalAgentInstructions expands a ~/ pin against the env's home like the w
 	assert.equal(globalAgentInstructions({ HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: "~/agent-home" }), "Tilde rules.");
 });
 
+test("globalAgentInstructions resolves a relative pin against the task cwd, not this process", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "workspace");
+	fs.mkdirSync(join(cwd, "pinned-home"), { recursive: true });
+	fs.writeFileSync(join(cwd, "pinned-home", "SUBAGENTS.md"), "Relative rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: "./pinned-home" }, cwd), "Relative rules.", "a relative pin is the task's own path");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: "./pinned-home" }, root), undefined, "another cwd finds no pin and composes nothing");
+});
+
+test("each subagent launch resolves a relative agent-home pin from the task cwd", async (t) => {
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "workspace");
+	fs.mkdirSync(join(cwd, "pinned-home"), { recursive: true });
+	fs.writeFileSync(join(cwd, "pinned-home", "SUBAGENTS.md"), "Relative rules.");
+	const h = harness();
+	const task = h.runner.run(request({ cwd, env: { GENTLE_PI_AGENT_HOME: "./pinned-home" } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(prompt, "You map things.\n\n---\n\nRelative rules.", "the spawn composes the pin from the task cwd");
+	h.runner.cancel(task.id);
+	await tick();
+});
+
 // `$&` in a replacement string is the matched text: a home that contains it
 // would expand the pin into a `~` directory and skip the global file. The home
 // is a path, never a pattern.
@@ -999,6 +1024,29 @@ test("globalAgentInstructions returns undefined for an unreadable global file", 
 	fs.writeFileSync(join(root, "SUBAGENTS.md"), "Unreadable rules.");
 	fs.chmodSync(join(root, "SUBAGENTS.md"), 0);
 	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), undefined);
+});
+
+test("globalAgentInstructions composes nothing, and the launch still spawns, when a tilde pin's home lookup throws", async (t) => {
+	// Fail only the passwd lookup; the ESM named import is refreshed via syncBuiltinESMExports.
+	t.mock.method(os, "userInfo", () => {
+		throw new Error("ENOENT: no passwd entry for this uid, simulated");
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	let composed: string | undefined;
+	assert.doesNotThrow(() => { composed = globalAgentInstructions({ GENTLE_PI_AGENT_HOME: "~/agent-home" }); }, "a failed home lookup never leaves the composition");
+	assert.equal(composed, undefined, "a tilde pin whose home cannot be looked up composes nothing");
+	const h = harness();
+	const task = h.runner.run(request({ env: { GENTLE_PI_AGENT_HOME: "~/agent-home" } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.equal(prompt, "You map things.", "the launch composes the definition alone instead of failing");
+	assert.notEqual(h.store.get(task.id)?.status, TASK_STATUS.FAILED, "the task is not settled as failed by the lookup");
+	h.runner.cancel(task.id);
+	await tick();
 });
 
 test("composeChildInstructions joins the definition and the global rules with a --- separator", () => {
@@ -1055,6 +1103,46 @@ test("a composed prompt over the inline threshold is transported by file with bo
 	assert.notEqual(prompt, composed, "the composed prompt is not passed inline in argv");
 	assert.ok(existsSync(prompt), "the instructions transport file exists");
 	assert.equal(readFileSync(prompt, "utf8"), composed, "the transport file carries the definition and the global rules");
+	h.children[0].exit(0);
+	await h.runner.waitFor(task.id);
+	assert.ok(!existsSync(prompt), "the transport file is cleaned up on child exit");
+});
+
+test("each subagent launch hands a relative agent-home pin to the child as the absolute path it composed from", async (t) => {
+	// The parent's working directory is not the task's: a pin left relative in
+	// the child env would resolve against whatever directory the child starts in.
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "workspace");
+	fs.mkdirSync(join(cwd, "pinned-home"), { recursive: true });
+	fs.writeFileSync(join(cwd, "pinned-home", "SUBAGENTS.md"), "Relative rules.");
+	for (const key of ["GENTLE_PI_AGENT_HOME", "PI_CODING_AGENT_DIR"]) {
+		const h = harness();
+		const task = h.runner.run(request({ cwd, env: { [key]: "./pinned-home" } }));
+		await tick();
+		assert.equal(h.spawnOptions[0].env[key], join(cwd, "pinned-home"), key + " reaches the child as the absolute path the parent composed from");
+		h.runner.cancel(task.id);
+		await tick();
+	}
+});
+
+test("a composed prompt that names an existing file in the child's cwd rides the transport file, so the child reads the literal text", async (t) => {
+	// --append-system-prompt takes text or a path, and pi checks for an existing
+	// file first: passed inline, a one-line global text would load the file it
+	// names instead of itself. The transport path names a file the parent wrote.
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "workspace");
+	fs.mkdirSync(cwd);
+	fs.writeFileSync(join(root, "SUBAGENTS.md"), "rules.md");
+	fs.writeFileSync(join(cwd, "rules.md"), "The file the child would load instead of the global text.");
+	const h = harness();
+	const task = h.runner.run(request({ agent: { ...explorer, instructions: "" }, cwd, env: { GENTLE_PI_AGENT_HOME: root } }));
+	await tick();
+	const prompt = h.spawnOptions[0].args[h.spawnOptions[0].args.indexOf("--append-system-prompt") + 1];
+	assert.notEqual(prompt, "rules.md", "the global text is not passed inline, where the child would resolve it as a file");
+	assert.ok(existsSync(prompt), "the --append-system-prompt value names the transport file the child reads");
+	assert.equal(readFileSync(prompt, "utf8"), "rules.md", "the transport file carries the global text literally, not the file it names");
 	h.children[0].exit(0);
 	await h.runner.waitFor(task.id);
 	assert.ok(!existsSync(prompt), "the transport file is cleaned up on child exit");

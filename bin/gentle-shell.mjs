@@ -2236,7 +2236,7 @@ async function main() {
 		// The tower server is long-lived: keep its version folder from being pruned.
 		await holdBundledVersion(resolveBundledInstall({ packageRoot, platform: process.platform, fs: bundledFs }));
 		const { runTower } = await import("../runtime/tower-open.mjs");
-		process.exitCode = await runTower({ env: process.env, open: tower.open, port: tower.port, json: tower.json === true,
+		process.exitCode = await runTower({ env: process.env, open: tower.open, port: tower.port, json: tower.json === true, lan: tower.lan === true,
 			stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
 		return;
 	}

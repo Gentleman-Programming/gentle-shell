@@ -78,7 +78,11 @@ const CANDIDATE_CONTEXT_MODE = {
 	DELETED: "deleted",
 } as const;
 export type CandidateContextMode = (typeof CANDIDATE_CONTEXT_MODE)[keyof typeof CANDIDATE_CONTEXT_MODE];
-const SUBAGENT_RUN_KEYS = new Set(["agent", "agents", "task", "context", "mode"]);
+// #3482: subagent_run's own root selectors name the root whose current lineage binding a review
+// lens dispatch belongs to when reviews are open in several roots. They stay on the input, so
+// subagent_run still validates that root (same clone, or consent for another clone).
+const SUBAGENT_RUN_ROOT_KEYS = ["workspace_root", "repository_root"] as const;
+const SUBAGENT_RUN_KEYS = new Set(["agent", "agents", "task", "context", "mode", ...SUBAGENT_RUN_ROOT_KEYS]);
 
 interface CandidateTreeEntry {
 	path: string;
@@ -1700,7 +1704,7 @@ export class CandidateViewRegistry {
 			throw new CandidateViewError("review subagent dispatch has no current controller-owned candidate view lineage binding", "current-binding-missing");
 		}
 		if (this.current.size !== 1) {
-			if (this.current.size > 1) throw new CandidateViewError("review subagent dispatch has multiple current lineage bindings across target roots; pass an explicit workspaceRoot", "current-binding-root-ambiguous");
+			if (this.current.size > 1) throw new CandidateViewError("review subagent dispatch has multiple current lineage bindings across target roots; pass the target root as subagent_run workspace_root (repository_root for another clone)", "current-binding-root-ambiguous");
 			const failure = [...this.lastHydrationFailures.values()][0];
 			if (failure !== undefined) {
 				throw new CandidateViewError(
@@ -1777,11 +1781,11 @@ export class CandidateViewRegistry {
 	}
 
 	cleanupTerminal(lineageId: string, state: string, contributorRoot?: string): void {
-		if (state !== "approved" && state !== "escalated") return;
+		if (state !== "approved" && state !== "escalated" && state !== "abandoned") return;
 		const key = this.uniqueKey(this.lineages, lineageId, contributorRoot);
 		const token = key === undefined ? undefined : this.lineages.get(key);
 		if (token) this.cleanup(token);
-		if (state === "escalated" && key !== undefined) this.projections.delete(key);
+		if (state !== "approved" && key !== undefined) this.projections.delete(key);
 	}
 
 	private remove(record: CandidateViewRecord): void {
@@ -2056,9 +2060,13 @@ export function injectReviewCandidateView(input: unknown, candidateViews: Candid
 	if (mutable.context !== undefined && (typeof mutable.context !== "string" || mutable.context.length > MAX_SUBAGENT_CONTEXT_LENGTH)) throw new CandidateViewError("review subagent dispatch context is malformed or exceeds the bounded contract");
 	if (mutable.mode !== "task") throw new CandidateViewError("review subagent dispatch requires mode task");
 	if (candidateViews === null) throw new CandidateViewError("review subagent dispatch has no controller-owned candidate view registry");
+	const roots = SUBAGENT_RUN_ROOT_KEYS.map((key) => mutable[key]).filter((value) => value !== undefined && value !== "");
+	if (roots.length > 1) throw new CandidateViewError("review subagent dispatch accepts one of workspace_root or repository_root, not both");
+	if (roots.some((value) => typeof value !== "string" || !isAbsolute(value))) throw new CandidateViewError("review subagent dispatch root selector must be an absolute path");
+	const root = roots[0] as string | undefined;
 	const reviewAgents = requested as ReviewLens[];
-	const lineageId = candidateViews.currentLineageId();
-	const views = candidateViews.resolveCurrentForLenses(reviewAgents);
+	const lineageId = candidateViews.currentLineageId(root);
+	const views = candidateViews.resolveCurrentForLenses(reviewAgents, root);
 	const view = views[0];
 	if (!view || views.some((candidate) => candidate.root !== view.root || candidate.candidateTree !== view.candidateTree || JSON.stringify(candidate.paths) !== JSON.stringify(view.paths) || JSON.stringify(candidate.modes) !== JSON.stringify(view.modes) || !gitlinkMapsEqual(candidate.gitlinks, view.gitlinks) || JSON.stringify(candidate.deletedPaths) !== JSON.stringify(view.deletedPaths))) {
 		throw new CandidateViewError("review subagent dispatch does not resolve one exact frozen candidate view");

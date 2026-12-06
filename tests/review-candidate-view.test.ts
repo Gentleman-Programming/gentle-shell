@@ -748,6 +748,30 @@ test("cleanup of an older record does not drop a newer binding on the same root 
 	registry.cleanupTerminal("newer-lineage", "approved", root);
 });
 
+// #3482: reviews open in two roots leave two current bindings. The refusal named a field the
+// dispatch rejected; subagent_run's own root selector now picks the binding and stays on the input.
+test("review lens dispatch selects the current binding of its subagent_run root when several roots are bound (#3482)", (t) => {
+	const rootA = repository(t), rootB = repository(t);
+	const registry = new CandidateViewRegistry();
+	t.after(() => registry.cleanupAll());
+	const viewA = registry.create({ contributorRoot: rootA }), viewB = registry.create({ contributorRoot: rootB });
+	registry.bindCurrent({ token: viewA.token, lineageId: "lineage-a", selectedLenses: ["review-risk"] });
+	registry.bindCurrent({ token: viewB.token, lineageId: "lineage-b", selectedLenses: ["review-risk"] });
+	const lens = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({ agent: "review-risk", task: "review", mode: "task", ...extra });
+	assert.throws(() => injectReviewCandidateView(lens(), registry), (error: unknown) => error instanceof CandidateViewError && error.reason === "current-binding-root-ambiguous" &&
+		error.message === "review subagent dispatch has multiple current lineage bindings across target roots; pass the target root as subagent_run workspace_root (repository_root for another clone)");
+	const toB = lens({ repository_root: rootB });
+	injectReviewCandidateView(toB, registry);
+	assert.ok((toB.task as string).includes(`Controller-owned review lineage: \`lineage-b\`.\nAuthorized review actors: review-risk.\nRead ONLY the absolute frozen candidate view at \`${viewB.root}\`.`), toB.task as string);
+	assert.equal(toB.repository_root, rootB, "subagent_run still validates the selected root");
+	const toA = lens({ workspace_root: rootA });
+	injectReviewCandidateView(toA, registry);
+	assert.ok((toA.task as string).includes(`Controller-owned review lineage: \`lineage-a\`.\nAuthorized review actors: review-risk.\nRead ONLY the absolute frozen candidate view at \`${viewA.root}\`.`), toA.task as string);
+	assert.throws(() => injectReviewCandidateView(lens({ workspace_root: rootA, repository_root: rootB }), registry), /one of workspace_root or repository_root/);
+	assert.throws(() => injectReviewCandidateView(lens({ workspace_root: "relative/root" }), registry), /absolute path/);
+	assert.throws(() => injectReviewCandidateView(lens({ cwd: rootA }), registry), /unsupported input field/);
+});
+
 test("failed creation retains a recoverable marker when the view removal also fails", (t) => {
 	const cwd = repository(t);
 	let root = "";

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
+import { CandidateViewRegistry } from "../lib/review-candidate-view.ts";
 import {
 	gentleAiProcessEnvironment,
 	NativeReviewCliError,
@@ -402,6 +403,27 @@ test("ABANDON derives its discarded-work inputs from fresh native inventory", as
 	assert.deepEqual(calls[0]?.capturedLensResults, ["00-review-risk", "01-review-resilience"]);
 	assert.equal(calls[0]?.findingsPresent, true);
 	assert.equal(calls[0]?.maintainerAuthorization, `gentle-ai.review-abandon-authorization/v2\nlineage=stranded\nrevision=${SHA}\nsnapshot_identity=${SHA2}\nreason=operator_disposition\ncaptured_lens_results=00-review-risk,01-review-resilience\nfindings_present=true\nactor=maintainer`);
+});
+
+// #3482: an abandoned lineage never reached cleanupTerminal, so its dispatch binding stayed current
+// and a review in another root could not dispatch its lenses without a root selector.
+test("a committed ABANDON drops the abandoned lineage's dispatch binding (#3482)", async (t) => {
+	const repo = realpathSync(mkdtempSync(join(tmpdir(), "gentle-abandon-binding-")));
+	t.after(() => rmSync(repo, { recursive: true, force: true }));
+	execFileSync("git", ["init", "-q", repo]);
+	execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base"], { cwd: repo });
+	const registry = new CandidateViewRegistry();
+	t.after(() => registry.cleanupAll());
+	const view = registry.create({ contributorRoot: repo });
+	registry.bindCurrent({ token: view.token, lineageId: "stranded", selectedLenses: ["review-risk"] });
+	const calls: Array<Record<string, unknown>> = [];
+	const declined = await __testing.executeReviewControllerOperation({ operation: "abandon", lineageId: "stranded", input: JSON.stringify({ actor: "maintainer", reason: "operator_disposition" }) }, repo, abandonedInventoryNative(calls), undefined, registry, interactiveContext(false)).catch((error: unknown) => error);
+	assert.match(String(declined), /not explicitly authorized/);
+	assert.equal(registry.currentLineageId(repo), "stranded", "an unauthorized ABANDON keeps the binding");
+	const result = await __testing.executeReviewControllerOperation({ operation: "abandon", lineageId: "stranded", input: JSON.stringify({ actor: "maintainer", reason: "operator_disposition" }) }, repo, abandonedInventoryNative(calls), undefined, registry, interactiveContext(true));
+	assert.equal(result.mutation_outcome, "committed");
+	assert.equal(registry.hasCurrentBinding(repo), false);
+	assert.equal(existsSync(view.root), false);
 });
 
 test("ABANDON accepts the top-level lineageId and requests only actor and reason", async () => {

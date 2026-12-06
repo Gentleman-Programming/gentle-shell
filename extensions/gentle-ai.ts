@@ -8547,6 +8547,7 @@ async function executeNativeAbandon(
 	nativeReviewCli: NativeReviewCli | null,
 	signal: AbortSignal | undefined,
 	context: ExtensionContext | undefined,
+	candidateViews: CandidateViewRegistry | null,
 ): Promise<Record<string, unknown>> {
 	const operation = REVIEW_CONTROLLER_OPERATION.ABANDON;
 	const nativeOperation = "review abandon";
@@ -8620,7 +8621,9 @@ async function executeNativeAbandon(
 	if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 	try {
 		const result = await nativeReviewCli.abandon({ ...request, maintainerAuthorization: authorization, ...(signal === undefined ? {} : { signal }) });
-		return { operation, native_operation: nativeOperation, result: result.record, mutation_performed: true, mutation_outcome: "committed", next_action: "inspect" };
+		// #3482: an abandoned lineage must not stay the current dispatch binding of its root.
+		const candidateViewCleanup = deferredPostBurnCleanup(POST_BURN_CLEANUP.candidateView, () => candidateViews?.cleanupTerminal(request.lineage, "abandoned", cwd));
+		return { operation, native_operation: nativeOperation, result: result.record, mutation_performed: true, mutation_outcome: "committed", next_action: "inspect", ...(candidateViewCleanup === undefined ? {} : { candidate_view_cleanup: candidateViewCleanup }) };
 	} catch (error) {
 		return nativeOperationFailure(operation, error);
 	}
@@ -10593,6 +10596,25 @@ function captureBindingRejected(reason: string, group = false): Record<string, u
 	};
 }
 
+// #3677: a caller retypes a kilobytes-long opaque binding; one wrong byte read as "stale" and led
+// to abandoning a lineage whose slot was still offered. Digests and the first differing offset
+// (against the closest current binding, in the canonical encoding STATUS publishes) tell a
+// transcription error from provider drift. Diagnostic only: admission still needs an exact match.
+function collectBindingMismatch(received: string, current: readonly string[]): Record<string, unknown> {
+	const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+	const commonPrefix = (value: string) => { let offset = 0; while (offset < value.length && offset < received.length && value[offset] === received[offset]) offset += 1; return offset; };
+	const nearest = current.map((binding, index) => ({ index, offset: commonPrefix(binding) })).reduce<{ index: number; offset: number } | undefined>((best, next) => best === undefined || next.offset > best.offset ? next : best, undefined);
+	const excerpt = (value: string, offset: number) => value.slice(Math.max(0, offset - 24), offset + 24);
+	return {
+		binding_mismatch: {
+			received_sha256: digest(received),
+			current_sha256: current.map(digest),
+			...(nearest === undefined ? {} : { first_difference: { current_index: nearest.index, offset: nearest.offset, expected: excerpt(current[nearest.index]!, nearest.offset), received: excerpt(received, nearest.offset) } }),
+		},
+		next_action: "Resubmit one collectBinding copied byte-for-byte from the current STATUS collectBindings; offsets index that encoding. A forecast does not consume the slot.",
+	};
+}
+
 interface SelectedReviewCapture {
 	input: ReviewCollectInputV3;
 	binding: ReviewLastEventClosureBinding;
@@ -10617,12 +10639,12 @@ function selectExactReviewCapture(
 	if (status.nextTransition?.kind !== "collect") {
 		return captureBindingRejected("current STATUS does not offer a collect transition");
 	}
-	const matches = (status.nextTransition.collect?.inputs ?? []).filter((input) => canonicalReviewCaptureBinding(input) === canonicalBinding);
-	if (matches.length !== 1) {
-		return captureBindingRejected(matches.length === 0
-			? "collectBinding is missing or stale for current STATUS"
-			: "collectBinding matches more than one current STATUS input");
+	const currentBindings = (status.nextTransition.collect?.inputs ?? []).map(canonicalReviewCaptureBinding);
+	const matches = (status.nextTransition.collect?.inputs ?? []).filter((_input, index) => currentBindings[index] === canonicalBinding);
+	if (matches.length === 0) {
+		return { ...captureBindingRejected("collectBinding is missing or stale for current STATUS"), ...collectBindingMismatch(canonicalBinding, currentBindings) };
 	}
+	if (matches.length !== 1) return captureBindingRejected("collectBinding matches more than one current STATUS input");
 	const input = matches[0]!;
 	const inputLineageId = exactCollectArgument(input, "lineage");
 	const inputTargetIdentity = exactCollectArgument(input, "target");
@@ -11181,7 +11203,7 @@ async function executeReviewControllerOperationImpl(
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.ABANDON) {
 		const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
-		return await executeNativeAbandon(input, parameters.lineageId, defaultCwd, nativeReviewCli, signal, context);
+		return await executeNativeAbandon(input, parameters.lineageId, defaultCwd, nativeReviewCli, signal, context, candidateViews);
 	}
 	if (
 		parameters.operation === REVIEW_CONTROLLER_OPERATION.INSPECT &&

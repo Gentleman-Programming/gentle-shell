@@ -136,8 +136,9 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 	const args = item.args;
 	if (args == null) return [title];
 	// The protocol keeps the argument object as the child sent it, so a key is
-	// sanitized here like the protocol sanitizes the tool name; the collapsed
-	// pairs rely on JSON.stringify to escape control characters in each value.
+	// sanitized here like the protocol sanitizes the tool name, and so is each
+	// collapsed value: JSON.stringify escapes the C0 controls but passes DEL
+	// and the C1 bytes through to the summary.
 	const entries: Array<[string, unknown]> = typeof args === "object" && args !== null && !Array.isArray(args)
 		? Object.entries(args).map(([key, value]): [string, unknown] => [sanitizeTerminalText(key), value])
 		: [["args", args]];
@@ -150,7 +151,7 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 			return theme.fg("muted", `  ${key}: ${replaceTabs(text).split("\n").join("\n    ")}`);
 		})];
 	}
-	const pairs = entries.map(([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`).join(" ");
+	const pairs = entries.map(([key, value]) => `${key}=${sanitizeTerminalText(JSON.stringify(value) ?? String(value))}`).join(" ");
 	const preview = pairs.length > COLLAPSED_ARGS_CHARS ? `${pairs.slice(0, COLLAPSED_ARGS_CHARS - 3)}...` : pairs;
 	return [`${title} ${theme.fg("muted", preview)}`];
 }

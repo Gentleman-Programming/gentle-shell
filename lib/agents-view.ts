@@ -846,9 +846,13 @@ export class AgentsView {
 		const width = area === undefined ? layout.threadWidth : this.threadTextWidth(layout, area);
 		const lines = task ? this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width) : [];
 		const maxScroll = Math.max(0, lines.length - Math.max(0, layout.bodyRows - 1));
+		// A followed viewport sits at the tail whatever offset the last frame
+		// painted: End and Follow re-arm it between frames, so a scroll from
+		// Follow moves one delta from the tail, not from the stale offset.
+		const current = this.follow ? maxScroll : this.scroll;
 		this.follow = follow;
 		// Clamp the current visible position before moving, including after resize.
-		this.scroll = Math.max(0, Math.min(maxScroll, Math.min(this.scroll, maxScroll) + delta));
+		this.scroll = Math.max(0, Math.min(maxScroll, Math.min(current, maxScroll) + delta));
 		this.deps.requestRender();
 	}
 

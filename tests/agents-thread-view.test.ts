@@ -152,6 +152,19 @@ test("the generic head sanitizes argument keys the way the protocol sanitizes to
 	assert.equal(rows[1].trim(), 'tools_search query="review" limit=5', "the key renders with its escape sequence stripped and ordinary keys unchanged");
 });
 
+test("the generic head sanitizes collapsed argument values the way it sanitizes keys", () => {
+	// JSON.stringify escapes the C0 controls in a value but writes DEL and the
+	// C1 bytes as they are, so the serialized pair needs the same strip as the key.
+	const DEL = String.fromCharCode(0x7f);
+	const OSC = String.fromCharCode(0x9d);
+	const ST = String.fromCharCode(0x9c);
+	const value = `ab${DEL}cd${OSC}52;c;YWJj${ST}ef`;
+	const call = { kind: "tool" as const, callId: "c", name: "tools_search", args: { query: value, limit: 5 }, output: "", running: true, isError: false };
+	const rows = renderThreadItem(call, plainTheme, 160);
+	assert.equal(rows.some((row) => [DEL, OSC, ST].some((byte) => row.includes(byte))), false, "no DEL or C1 byte from an argument value reaches the frame");
+	assert.equal(rows[1].trim(), 'tools_search query="abcdef" limit=5', "the value renders with its controls stripped and ordinary pairs unchanged");
+});
+
 test("a settled generic tool keeps every output line reachable and names no expand key", () => {
 	// The thread scrolls, but no key expands a tool row, so a preview limit
 	// would hide the rest of a long result for good.

@@ -1148,6 +1148,38 @@ test("a composed prompt that names an existing file in the child's cwd rides the
 	assert.ok(!existsSync(prompt), "the transport file is cleaned up on child exit");
 });
 
+
+// The uppercase candidate is a documented fallback, so two homes must
+// keep resolving through it: one holding only SUBAGENTS.MD, and one whose
+// SUBAGENTS.md is a directory (pi's loader skips a candidate that is
+// not a regular file and tries the next name). Both skip where the filesystem
+// cannot tell the two names apart.
+function distinctCaseFilesystem(): boolean {
+	const probe = fs.mkdtempSync(join(tmpdir(), "global-agents-case-"));
+	try {
+		fs.writeFileSync(join(probe, "SUBAGENTS.md"), "probe");
+		return !existsSync(join(probe, "SUBAGENTS.MD"));
+	} finally {
+		fs.rmSync(probe, { recursive: true, force: true });
+	}
+}
+
+test("globalAgentInstructions falls back to the uppercase SUBAGENTS.MD when it is the only candidate", async (t) => {
+	if (!distinctCaseFilesystem()) { t.skip("the filesystem cannot distinguish SUBAGENTS.md from SUBAGENTS.MD"); return; }
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.writeFileSync(join(root, "SUBAGENTS.MD"), "Uppercase rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "Uppercase rules.", "a home with only the uppercase candidate composes its text");
+});
+
+test("globalAgentInstructions falls back to the uppercase SUBAGENTS.MD when SUBAGENTS.md is a directory", async (t) => {
+	if (!distinctCaseFilesystem()) { t.skip("the filesystem cannot distinguish SUBAGENTS.md from SUBAGENTS.MD"); return; }
+	const root = fs.mkdtempSync(join(tmpdir(), "global-agents-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	fs.mkdirSync(join(root, "SUBAGENTS.md"));
+	fs.writeFileSync(join(root, "SUBAGENTS.MD"), "Uppercase rules.");
+	assert.equal(globalAgentInstructions({ GENTLE_PI_AGENT_HOME: root }), "Uppercase rules.", "a directory named SUBAGENTS.md is skipped like pi's loader skips it, and the uppercase file composes its text");
+});
 test("childArguments dynamically expands mcp sentinel into codemode, tool_search, and active mcp tools (#1686)", () => {
 	const activeMcpTools = [
 		"mcp__context7__resolve_library_id",

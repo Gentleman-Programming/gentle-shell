@@ -4629,6 +4629,8 @@ class RoutingTablePanel implements OverlayComponent {
 	private readonly fastModels: ReadonlySet<string>;
 	/** Configuration problems the screen must not hide: pins that do not resolve, keys no agent matches. */
 	private notices: string[];
+	/** Provider-wide notices (NaN plan, unverified catalog); a profile switch must not drop them. */
+	private readonly providerNotices: readonly string[];
 	/** The plan NaN's display name proved, and the NaN models this key can call; both gate suggestions. */
 	private readonly nanPlan: string | undefined;
 	private readonly nanAvailableModelIds: readonly string[];
@@ -4650,6 +4652,7 @@ class RoutingTablePanel implements OverlayComponent {
 			thinkingSupport?: Record<string, readonly ThinkingLevel[]>;
 			fastModels?: string[];
 			notices?: string[];
+			providerNotices?: string[];
 			switchProfile?: RoutingProfileSwitcher;
 			fallbacks?: RoutingFallbacks;
 			modeDraft?: OrchestratorMode;
@@ -4663,6 +4666,7 @@ class RoutingTablePanel implements OverlayComponent {
 		this.thinkingSupport = options.thinkingSupport ?? {};
 		this.fastModels = new Set(options.fastModels ?? []);
 		this.notices = options.notices ?? [];
+		this.providerNotices = options.providerNotices ?? [];
 		this.nanPlan = options.nanPlan;
 		this.nanAvailableModelIds = options.nanAvailableModelIds ?? [];
 		this.file = options.file ?? bootstrapProfilesFile(cloneModelConfig(draft));
@@ -5660,7 +5664,8 @@ class RoutingTablePanel implements OverlayComponent {
 		const width = Math.max(10, inner - 3);
 		const lines: string[] = [];
 		let shown = 0;
-		for (const notice of this.notices) {
+		const allNotices = [...this.notices, ...this.providerNotices];
+		for (const notice of allNotices) {
 			const wrapped: string[] = [];
 			let current = "";
 			for (const word of sanitizeTerminalText(notice).split(/\s+/).filter(Boolean)) {
@@ -5677,7 +5682,7 @@ class RoutingTablePanel implements OverlayComponent {
 			wrapped.forEach((line, index) => lines.push(`${index === 0 ? " ⚠ " : "   "}${line}`));
 			shown += 1;
 		}
-		const hidden = this.notices.length - shown;
+		const hidden = allNotices.length - shown;
 		if (hidden > 0) lines.push(`   ${hidden} more problem${hidden === 1 ? "" : "s"} not shown.`);
 		return lines;
 	}
@@ -6185,8 +6190,8 @@ async function showRoutingTablePanel(
 					feedback: request.feedback,
 					thinkingSupport,
 					fastModels,
-					notices: [
-						...(request.notices ?? []),
+					notices: request.notices,
+					providerNotices: [
 						...(nanCanSuggest && nanPlan !== undefined ? [nanPlanNotice(nanPlan)] : []),
 						...(nanCatalogUnverified ? [NAN_UNVERIFIED_NOTICE] : []),
 					],

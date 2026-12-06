@@ -19,8 +19,9 @@ const quota = read("assets/orchestrator-quota-recovery.md");
 const fullDelegation = read("assets/orchestrator-full-delegation.md");
 const modes = [
 	// gentle-shell#3698: the verify-handoff preflight adds 123 B to orchestrator-verification.md (organic 26,906 -> 26,997 B; full-delegation 30,400 -> 30,473 B).
-	{ name: "organic", cap: 26_997, route: /fix inline if small and understood, or relaunch with changed scope, hypothesis or handoff plus new evidence/ },
-	{ name: "full-delegation", cap: 30_473, route: /never edit: launch a new bounded writer with the diagnosis, new evidence and changed scope or hypothesis/ },
+	// #3526/#3400/#3027 (verifier-shared-preparation S13-S15) add 691 B to orchestrator-verification.md (organic 26,997 -> 27,688 B; full-delegation 30,473 -> 31,164 B).
+	{ name: "organic", cap: 27_839, route: /fix inline if small and understood, or relaunch with changed scope, hypothesis or handoff plus new evidence/ },
+	{ name: "full-delegation", cap: 31_315, route: /never edit: launch a new bounded writer with the diagnosis, new evidence and changed scope or hypothesis/ },
 ] as const;
 
 // Probe what the parent receives, not a model's adherence to the instructions.

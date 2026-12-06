@@ -7445,6 +7445,43 @@ test("between agent_end and agent_settled the parent run is still active, so chi
 	await fire("session_shutdown", ctx);
 });
 
+// #1517: Pi settles a run even when its agent_end never reached extensions
+// (a failed run whose failure events threw). The host is idle again and no
+// further turn boundary is coming, so child content that settles afterwards
+// must reach the parent at once instead of waiting for a boundary.
+for (const kind of ["completion", "notification"] as const) {
+	test(`#1517 a ${kind} after a run that settled without agent_end reaches the idle parent at once`, async () => {
+		const { pi, tools, fire, sent, userMessages, delivery } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		await fire("session_start", ctx);
+		await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Missed agent_end", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		await fire("agent_start", ctx);
+		await fire("agent_settled", ctx);
+		if (kind === "completion") {
+			harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+			harness.children[0].emit({ type: "agent_settled" });
+		} else {
+			harness.children[0].message({ id: "n1", kind: "notification", message: "progress" });
+		}
+		await tick();
+		const type = kind === "completion" ? "gentle-agents.result" : "gentle-agents.message";
+		assert.deepEqual(sent.map((entry) => [entry.message.customType, entry.options]), [[type, { triggerTurn: false }]], "the content is stored for the idle parent without a later boundary");
+		assert.equal(userMessages.length, 1, "the idle parent is woken once");
+		assert.deepEqual(delivery, [`custom:${type}`, "user"]);
+		await fire("agent_start", ctx);
+		await fire("turn_end", ctx);
+		await fire("agent_end", ctx);
+		await fire("agent_settled", ctx);
+		await tick();
+		assert.equal(sent.length, 1, "later boundaries never replay it");
+		assert.equal(userMessages.length, 1, "later boundaries never repeat the wake");
+		await fire("session_shutdown", ctx);
+	});
+}
+
 // sendUserMessage is fire-and-forget: an input handler can swallow the wake,
 // or the host can reject it, and neither emits an extension event. A wake
 // that never starts a run must not suppress later wakes beyond a bounded grace.
@@ -9702,6 +9739,98 @@ test("cross-session coordination tools are hidden behind codemode and named by a
 		const direct = { appendSystemPrompt: "", selectedTools: registered };
 		await fire("before_agent_start", ctx, { type: "before_agent_start", prompt: "hi", systemPrompt: "", systemPromptOptions: direct });
 		assert.doesNotMatch(direct.appendSystemPrompt, route);
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// S19: a message reaches a child stuck in a command, and the parent sees which
+// command runs, since when and its latest output (redacted).
+async function runningExplore() {
+	const { pi, tools, fire } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	const started = await tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Long job", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	const status = async () => (await tools.get("subagent_status")!.execute("status", { task_id: id }, undefined, undefined, ctx)) as { content: Array<{ text: string }>; details: Record<string, unknown> };
+	return { tools, fire, ctx, id, child: harness.children[0], status };
+}
+
+test("S19: subagent_send_message with urgent interrupts the running tool; without it the message is still steered", async () => {
+	const { tools, fire, ctx, id, child } = await runningExplore();
+	try {
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
+		await tick();
+		const send = tools.get("subagent_send_message")!;
+		assert.equal((send.parameters as { properties: Record<string, { type: string }> }).properties.urgent?.type, "boolean");
+		assert.match((send as unknown as { description: string }).description, /urgent/);
+		const queued = await send.execute("plain", { task_id: id, message: "Also check lib/" }, undefined, undefined, ctx);
+		assert.equal(queued.content[0].text, `Message queued for task ${id}.`);
+		await tick();
+		assert.deepEqual(child.written.filter((command) => command.type === "steer" || command.type === "abort").map((command) => command.type), ["steer"], "a plain message keeps today's steer");
+		const urgent = await send.execute("urgent", { task_id: id, message: "Stop and report now", urgent: true }, undefined, undefined, ctx);
+		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt.`);
+		await tick();
+		assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
+		assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, "Stop and report now");
+		const status = await tools.get("subagent_status")!.execute("status", { task_id: id }, undefined, undefined, ctx);
+		assert.match(status.content[0].text, new RegExp(`^${id} · explore · running`));
+		const missing = await send.execute("missing", { task_id: "nope", message: "x", urgent: true }, undefined, undefined, ctx);
+		assert.equal(missing.content[0].text, "Error: task nope is not running.");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+test("S19: subagent_status shows the running tool, its redacted command, the elapsed time and the redacted latest output", async () => {
+	const { fire, ctx, child, status } = await runningExplore();
+	try {
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "GITHUB_TOKEN=ghp_abcdefghijklmnop pnpm test" } });
+		await tick();
+		assert.match((await status()).content[0].text, /\nrunning: bash · "GITHUB_TOKEN=\[redacted\] pnpm test" · since \d+s · no output yet$/);
+		child.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: "ok 1\nok 2\npassword: hunter2\n" }] } });
+		await tick();
+		const text = (await status()).content[0].text;
+		assert.match(text, /\nrunning: bash · "GITHUB_TOKEN=\[redacted\] pnpm test" · since \d+s · last output:\n  ok 1\n  ok 2\n  password: \[redacted\]$/);
+		assert.doesNotMatch(text, /ghp_|hunter2/);
+		child.emit({ type: "tool_execution_end", toolCallId: "t1", isError: false });
+		await tick();
+		assert.doesNotMatch((await status()).content[0].text, /running: /, "no line once the tool ended");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// S16 (#3357): the owning parent can check the live task's scratch assignment;
+// other sessions, task listings and finished tasks never expose it.
+test("S16: subagent_status names the live scratch only for the owning session's running task", async () => {
+	const { tools, fire, ctx, id, child, status } = await runningExplore();
+	try {
+		const first = await status();
+		const path = /\nscratch: (.+)$/m.exec(first.content[0].text)?.[1];
+		assert.ok(path && isAbsolute(path) && existsSync(path), "the owner sees the live assignment");
+		assert.equal(JSON.stringify(first.details).includes(path), false, "details never carry the path");
+		const listed = (await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx)).content[0].text;
+		assert.equal(listed.includes(path) || listed.includes("scratch:"), false, "task listings never expose the path");
+		const own = ctx.sessionManager.getSessionId;
+		ctx.sessionManager.getSessionId = () => "another-session";
+		try {
+			assert.doesNotMatch((await status()).content[0].text, /scratch:/, "another session never sees it");
+		} finally {
+			ctx.sessionManager.getSessionId = own;
+		}
+		rmSync(path, { recursive: true, force: true });
+		assert.match((await status()).content[0].text, /\nscratch: unavailable \(the scratch directory was removed\)$/m);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		await tick();
+		const finished = (await status()).content[0].text;
+		assert.match(finished, /· completed ·/);
+		assert.doesNotMatch(finished, /scratch:/, "a finished task exposes nothing");
 	} finally {
 		await fire("session_shutdown", ctx);
 	}

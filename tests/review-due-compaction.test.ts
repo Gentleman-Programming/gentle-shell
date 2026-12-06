@@ -27,5 +27,6 @@ test("S1-S2: compact tracking preserves proof, risk floor and human control", ()
 });
 
 test("S2: delivered tracking fits both existing ceilings", () => {
-	assert.ok(Buffer.byteLength(text) <= Math.min(10_324, 10_308));
+	// #3526 (verifier-shared-preparation S13): cost-aware full suite rules raise the tracking ceiling to 10,678 B.
+	assert.ok(Buffer.byteLength(text) <= 10_678);
 });

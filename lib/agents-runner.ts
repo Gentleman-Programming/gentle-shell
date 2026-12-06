@@ -2,7 +2,7 @@ import { pickModel, sharedCooldown, shouldFallBack, type ModelCooldown } from ".
 import type { FallbackChain } from "./model-fallback-store.ts";
 import { fallbackContinuePrompt } from "./model-fallback-notice.ts";
 import { isSessionChangeEvidence, type SessionChangeEvidence } from "./session-changes.ts";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
@@ -17,7 +17,7 @@ import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
 import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
 import { ParentStandingReviewPermissionBroker } from "./review-session-standing-permission-ipc.ts";
-import { isFinished, normalizeRpcEvent, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
+import { isFinished, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
 
@@ -79,6 +79,8 @@ export interface RunnerLimits {
 	// Longer ceiling used while an announced tool call is in flight. Optional so
 	// callers that only bound silence keep the idle budget as the tool ceiling.
 	toolStallTimeoutMs?: number;
+	// Total run time of a gentle-ai-verify child before it is asked for its verdict (S18); none when absent.
+	verifyBudgetMs?: number;
 	// Bounded asynchronous cleanup window allowed after settlement before escalating to SIGTERM/SIGKILL.
 	cleanupTimeoutMs?: number;
 	// One bounded drain granted when agent_settled arrives while a child background job still runs.
@@ -214,9 +216,27 @@ interface PendingReply {
 	resolve(value: boolean): void;
 }
 
+/** S19: a tool call the child announced and has not ended; bounded, redacted, never persisted. */
+export interface RunningTool {
+	name: string;
+	startedAt: number;
+	/** The command (or the arguments) as one redacted line of at most 200 characters. */
+	command: string;
+	/** The last lines of its partial output, redacted: at most 5 lines and 600 characters. */
+	tail: string;
+}
+
 interface LiveTask {
 	child: ChildLike;
 	sawRunEvent: boolean;
+	/** A gentle-ai-verify child: bounded by the verification budget and asked for a verdict before it is stopped (S18). */
+	verifier: boolean;
+	/** Urgent messages waiting for the aborted run to go idle (S19); while set, that run's aborted end never ends the task. */
+	interrupt?: { messages: string[] };
+	/** The verifier was already asked for its verdict; the grace timer then owns the stop. */
+	verdictDemanded?: boolean;
+	/** Cancels the pending verification budget timer, or the verdict grace once it started. */
+	cancelVerdict: () => void;
 	/** The category of the last failed final response, for the fallback decision. */
 	errorCategory?: TerminalErrorCategory;
 	/** Models this run already used or tried, so a chain never loops. */
@@ -238,6 +258,8 @@ interface LiveTask {
 	instructionsTransportDir?: string;
 	/** The child's own TMPDIR, removed when the child ends unless its exit is unconfirmed. */
 	scratchDir?: string;
+	/** The identity of scratchDir when it was created, so a replaced directory is never reported as it (#3357). */
+	scratchIdentity?: { realPath: string; dev: number; ino: number };
 	cleanupDeadlineAt: number | undefined;
 	/** The child's last reported background-job state, if any (#2266). */
 	childJobState?: { running: number; pending: boolean };
@@ -252,8 +274,8 @@ interface LiveTask {
 	mutationStarts: Map<string, { toolName: "write" | "edit"; toolCallId: string; path: string }>;
 	// Tool calls the child announced and has not ended yet. A call in flight is
 	// live work, so the watchdog gives it the tool ceiling instead of the idle
-	// silence budget. Keyed by call id, holding the announced tool name.
-	inFlightTools: Map<string, string>;
+	// silence budget. Keyed by call id, in announcement order.
+	inFlightTools: Map<string, RunningTool>;
 	argumentProgress: ToolArgumentProgress;
 	// Bounded ring buffer of the child's raw stderr output, capped to the last
 	// STDERR_TAIL_MAX characters. Only surfaced on the stall and pre-settle exit
@@ -272,6 +294,14 @@ const IPC_MARKER = "GENTLE_PI_AGENTS_OWNED_IPC";
 /** Forwarded to the child only when a declared `bash_background` admitted its policy (#2266). */
 export const CHILD_JOBS_ENV = "GENTLE_PI_AGENTS_CHILD_JOBS";
 const PARENT_NOTIFICATION_TOOL = "subagent_parent_message";
+const VERIFIER_AGENT = "gentle-ai-verify";
+/** What a verifier is told when its total budget runs out (S18). */
+export const VERIFY_BUDGET_MESSAGE = "Verification budget exhausted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.";
+/** How long an interrupted verifier has to return its verdict before it is stopped (S18). */
+export const VERDICT_GRACE_MS = 3 * 60_000;
+const RUNNING_COMMAND_MAX = 200;
+const RUNNING_TAIL_LINES = 5;
+const RUNNING_TAIL_MAX = 600;
 /** The exact --tools list, so the child can report requested names Pi dropped silently (#1690). */
 export const REQUESTED_TOOLS_ENV = "GENTLE_PI_AGENTS_REQUESTED_TOOLS";
 /** Set only for the package-owned generic agents: the child drops Pi's skills catalog. */
@@ -656,6 +686,30 @@ export class AgentRunner {
 		return task;
 	}
 
+	/**
+	 * The scratch directory assigned to a live task of this runner, never
+	 * persisted (#3357). Undefined when the task is not live here; the path only
+	 * while it is still the very directory created at launch.
+	 */
+	liveScratch(id: string): { path: string } | { unavailable: string } | undefined {
+		const live = this.live.get(id);
+		const task = this.store.get(id);
+		if (!live || live.terminal || !task || isFinished(task.status)) return undefined;
+		if (!live.scratchDir) return { unavailable: "no scratch directory was allocated for this task" };
+		if (!live.scratchIdentity) return { unavailable: "the scratch directory identity was not recorded at launch" };
+		let current: { realPath: string; dev: number; ino: number; directory: boolean };
+		try {
+			const stat = statSync(live.scratchDir);
+			current = { realPath: realpathSync(live.scratchDir), dev: stat.dev, ino: stat.ino, directory: stat.isDirectory() };
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { unavailable: "the scratch directory was removed" };
+			return { unavailable: `the scratch directory cannot be checked: ${(error as NodeJS.ErrnoException).code ?? "error"}` };
+		}
+		const original = live.scratchIdentity;
+		if (!current.directory || current.dev !== original.dev || current.ino !== original.ino || current.realPath !== original.realPath) return { unavailable: "the scratch directory was replaced after launch" };
+		return { path: live.scratchDir };
+	}
+
 	waitFor(id: string): Promise<TaskRecord> {
 		const current = this.store.get(id);
 		if (!current) return Promise.reject(new Error(`no task ${id}`));
@@ -750,6 +804,68 @@ export class AgentRunner {
 		return true;
 	}
 
+	/**
+	 * An urgent message (S19). Pi's `steer` waits for the running tool, so with a
+	 * tool in flight the run is aborted (Pi aborts its tools too) and the message
+	 * becomes the child's next prompt once it is idle; that abort never ends the
+	 * task. Without a tool in flight the message is steered. Undefined when the
+	 * task is not running here.
+	 */
+	interrupt(id: string, message: string): "interrupted" | "steered" | undefined {
+		const live = this.live.get(id);
+		const task = this.store.get(id);
+		if (!live || live.terminal || !task || isFinished(task.status)) return undefined;
+		if (live.interrupt) {
+			live.interrupt.messages.push(message);
+			return "interrupted";
+		}
+		const tool = live.inFlightTools.values().next().value;
+		if (!tool) return this.steer(id, message) ? "steered" : undefined;
+		const interrupt = { messages: [message] };
+		live.interrupt = interrupt;
+		this.store.apply(id, { type: TASK_EVENT.NOTE, text: `interrupted ${tool.name} to deliver an urgent message` }, this.deps.now());
+		// Pi answers `abort` only once the run is idle, after its agent_end and agent_settled.
+		void this.send(id, { type: "abort" }).then((response) => {
+			if (this.live.get(id) !== live || live.terminal || live.interrupt !== interrupt) return;
+			live.interrupt = undefined;
+			const text = interrupt.messages.join("\n\n");
+			if (response.success === false) {
+				this.steer(id, text);
+				return;
+			}
+			void this.send(id, { type: "prompt", message: text }).then((prompted) => {
+				if (prompted.success === false) this.requestStop(id, TASK_STATUS.FAILED, `could not deliver an urgent message: ${String(prompted.error ?? "prompt rejected")}`);
+			});
+		});
+		return "interrupted";
+	}
+
+	/** S19: the oldest tool call still in flight in a live task of this runner. */
+	runningTool(id: string): RunningTool | undefined {
+		const live = this.live.get(id);
+		if (!live || live.terminal) return undefined;
+		const tool = live.inFlightTools.values().next().value;
+		return tool ? { ...tool } : undefined;
+	}
+
+	/**
+	 * S18: asks the verifier for its verdict instead of killing it silently, then
+	 * stops it after a grace, keeping its last answer text as the result.
+	 */
+	private demandVerdict(id: string, live: LiveTask, message: string, reason: string): void {
+		live.verdictDemanded = true;
+		live.cancelVerdict();
+		this.interrupt(id, message);
+		live.cancelVerdict = this.deps.schedule(() => {
+			if (this.live.get(id) !== live || live.terminal) return;
+			if (!this.store.get(id)?.result) {
+				const answer = this.store.thread(id).items.findLast((item) => item.kind === THREAD_ITEM.TEXT);
+				if (answer?.kind === THREAD_ITEM.TEXT) this.store.update(id, { result: answer.text });
+			}
+			this.requestStop(id, TASK_STATUS.TIMED_OUT, reason);
+		}, VERDICT_GRACE_MS);
+	}
+
 	private pump(): void {
 		while (this.live.size < this.limits.maxConcurrency && this.queue.length > 0) {
 			const entry = this.queue.shift();
@@ -784,8 +900,13 @@ export class AgentRunner {
 		// Do not forward stale legacy child selection or authorization.
 		delete env.GENTLE_PI_SDD_REMEDIATION_PLAN;
 		delete env.GENTLE_PI_RESEARCH_SELECTION;
-		if (request.agent.name === "gentle-ai-verify") env.GENTLE_PI_VERIFIER_PREPARER = fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url));
-		else delete env.GENTLE_PI_VERIFIER_PREPARER;
+		if (request.agent.name === VERIFIER_AGENT) {
+			env.GENTLE_PI_VERIFIER_PREPARER = fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url));
+			env.GENTLE_PI_VERIFIER_PROBE_RUNNER = fileURLToPath(new URL("../scripts/run-probe.mjs", import.meta.url));
+		} else {
+			delete env.GENTLE_PI_VERIFIER_PREPARER;
+			delete env.GENTLE_PI_VERIFIER_PROBE_RUNNER;
+		}
 		const tools = requestedTools(request);
 		if (request.agent.tools.includes("bash_background")) {
 			const policy = resolveBackgroundSubagentsPolicy(request.cwd, { env: request.env, gentlePiConfigHome: gentlePiConfigHome(request.env) });
@@ -827,6 +948,7 @@ export class AgentRunner {
 		// instead of asking the parent. Best effort: without it the child keeps
 		// the inherited TMPDIR.
 		let scratchDir: string | undefined;
+		let scratchIdentity: LiveTask["scratchIdentity"];
 		try {
 			const inherited = request.env.TMPDIR?.trim();
 			// A relative TMPDIR would resolve against this process, not the child cwd.
@@ -837,6 +959,10 @@ export class AgentRunner {
 			try { chmodSync(scratchDir, DIR_MODE); } catch { /* best effort */ }
 			env.TMPDIR = scratchDir;
 			if (this.processControl.platform === "win32") { env.TMP = scratchDir; env.TEMP = scratchDir; }
+			try {
+				const created = statSync(scratchDir);
+				scratchIdentity = { realPath: realpathSync(scratchDir), dev: created.dev, ino: created.ino };
+			} catch { /* Without an identity the assignment is reported unavailable, never guessed. */ }
 		} catch { scratchDir = undefined; }
 		let child: ChildLike;
 		const launch = this.launchRequest(id, request);
@@ -860,7 +986,7 @@ export class AgentRunner {
 		}
 		launch.announce?.();
 		const processGroup = detached && typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
-		const live: LiveTask = { child, sawRunEvent: false, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
+		const live: LiveTask = { child, sawRunEvent: false, verifier: request.agent.name === VERIFIER_AGENT, cancelVerdict: () => {}, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, scratchIdentity, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
 		if (request.prepareResponseObservations) {
 			let ready = false;
 			live.observationPreparation = () => ready;
@@ -899,6 +1025,13 @@ export class AgentRunner {
 		}
 		child.stdin.on("error", () => {});
 		this.armStall(id, live);
+		const budget = this.limits.verifyBudgetMs;
+		if (live.verifier && budget) {
+			live.cancelVerdict = this.deps.schedule(() => {
+				if (this.live.get(id) !== live || live.terminal || live.verdictDemanded) return;
+				this.demandVerdict(id, live, VERIFY_BUDGET_MESSAGE, `verification budget of ${Math.round(budget / 60_000)} min exhausted; no verdict ${VERDICT_GRACE_MS / 60_000} min after asking for one`);
+			}, budget);
+		}
 		const lines = new JsonLines((value) => this.receive(id, request, value));
 		child.stdout.setEncoding("utf8");
 		child.stdout.on("data", (chunk: string) => lines.push(chunk));
@@ -949,7 +1082,7 @@ export class AgentRunner {
 	// A finished tool call returns the task to idle silence.
 	private armStall(id: string, live: LiveTask): void {
 		live.cancelStall();
-		const tool = live.inFlightTools.values().next().value;
+		const tool = live.inFlightTools.values().next().value?.name;
 		const base = tool === undefined ? this.limits.stallTimeoutMs : Math.max(this.limits.toolStallTimeoutMs ?? this.limits.stallTimeoutMs, this.limits.stallTimeoutMs);
 		const now = this.deps.now();
 		let queryWait = 0;
@@ -962,6 +1095,11 @@ export class AgentRunner {
 			if (tool === undefined) {
 				const boundary = lastStep === "prompt accepted" && !live.sawRunEvent ? `; no first run event received for model: ${this.store.get(id)?.model}` : "";
 				this.requestStop(id, TASK_STATUS.TIMED_OUT, `stalled for ${minutes} min after: ${lastStep}${boundary}${this.stderrSuffix(live)}`);
+			}
+			else if (live.verifier && !live.verdictDemanded) {
+				// S18: a stuck probe is interrupted and the verifier asked for its verdict, never killed silently.
+				this.demandVerdict(id, live, `The probe running in tool "${tool}" made no progress for ${minutes} min and was interrupted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.`,
+					`stalled for ${minutes} min with tool "${tool}" still running after: ${lastStep}; no verdict ${VERDICT_GRACE_MS / 60_000} min after the interrupt${this.stderrSuffix(live)}`);
 			}
 			else this.requestStop(id, TASK_STATUS.TIMED_OUT, `stalled for ${minutes} min with tool "${tool}" still running after: ${lastStep}${this.stderrSuffix(live)}`);
 		}, budget);
@@ -1248,11 +1386,18 @@ export class AgentRunner {
 				}
 				continue; // Separate from store persistence, UI totals and notifications.
 			}
+			// The run an urgent message aborted ends without ending the task (S19).
+			if (live.interrupt && ((event.type === TASK_EVENT.AGENT_END && event.outcome === "aborted") || event.type === TASK_EVENT.AGENT_SETTLED)) continue;
 			live.sawRunEvent = true;
 			if (event.type === TASK_EVENT.AGENT_END) live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
 			this.store.apply(id, event, this.deps.now());
+			if (event.type === TASK_EVENT.TOOL_UPDATE) {
+				const running = live.inFlightTools.get(event.callId);
+				if (running) running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
+			}
 			if (event.type === TASK_EVENT.TOOL_START && event.callId) {
-				live.inFlightTools.set(event.callId, event.name);
+				const shown = typeof event.args.command === "string" ? event.args.command : JSON.stringify(event.args);
+				live.inFlightTools.set(event.callId, { name: event.name, startedAt: this.deps.now(), command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "" });
 				live.mutationStarts.delete(event.callId);
 				if ((event.name === "write" || event.name === "edit") && typeof event.args.path === "string" && event.args.path.trim()) {
 					live.mutationStarts.set(event.callId, { toolName: event.name, toolCallId: event.callId, path: event.args.path });
@@ -1470,6 +1615,7 @@ export class AgentRunner {
 		live.permissionBroker?.close();
 		this.closeIpc(live);
 		live.cancelStall();
+		live.cancelVerdict();
 		live.cancelGrace();
 		live.drain?.cancel();
 		live.drain = undefined;

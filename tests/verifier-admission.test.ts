@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
-import { rejectUnriskedVerifierLaunch } from "../lib/verifier-admission.ts";
+import { preflightVerifierLaunch, rejectUnriskedVerifierLaunch, VERIFIER_PREPARER_PATH, VERIFIER_RISK_REJECTION } from "../lib/verifier-admission.ts";
 
 // odd/tasks/verifier-admission.md S2: a bench gate run launched `gentle-ai-verify` on a small, not high-risk task
 // although the prompt's Verification rule reserves the independent verifier for a named high-risk item. The runtime
@@ -200,4 +201,179 @@ test("S2/S3/S4: delegated-verification documents placement, assessment≠admissi
 	assert.match(section, /The rejection is launch-scoped, not feature-scoped/);
 	assert.match(section, /requires the user's explicit decision in a new prompt/);
 	assert.match(section, /Inline tests, the writer's self-verification, and a user's visual approval never replace the missing independent verification/);
+});
+
+// odd/tasks/verifier-shared-preparation.md S21 (zhalker: "El orquestador deberia conocer las limitaciones del verify antes
+// y ofrecerle las herramientas necesarias y si no puede, el verify debería comunicarselo"): before launch the runtime
+// checks the baseline and candidate commits, the preparer helper, git, node and the probe executables, and returns
+// `missing input` naming each item without launching the subagent.
+const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+
+function repository(): { root: string; baseline: string; candidate: string } {
+	const root = mkdtempSync(join(tmpdir(), "verifier-preflight-"));
+	const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: root, env: gitEnv, encoding: "utf8" }).trim();
+	git("init", "-q");
+	git("commit", "-q", "--allow-empty", "-m", "baseline");
+	const baseline = git("rev-parse", "HEAD");
+	git("commit", "-q", "--allow-empty", "-m", "candidate");
+	return { root, baseline, candidate: git("rev-parse", "HEAD") };
+}
+
+// A PATH holding only the named executables (empty files marked executable).
+function fakePath(...names: string[]): string {
+	const dir = mkdtempSync(join(tmpdir(), "verifier-preflight-path-"));
+	for (const name of names) {
+		writeFileSync(join(dir, name), "");
+		chmodSync(join(dir, name), 0o755);
+	}
+	return dir;
+}
+
+const verify = (task: string) => ({ agent: "gentle-ai-verify", mode: "task", task });
+const realPath = { PATH: process.env.PATH, PATHEXT: process.env.PATHEXT };
+
+test("S21: a handoff whose baseline and candidate resolve and whose tools exist is admitted", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const env = process.env;
+	assert.deepEqual(preflightVerifierLaunch(verify(`Risk: item 2\nBaseline: ${repo.baseline}\nCandidate: ${repo.candidate.slice(0, 12)}.`), { cwd: repo.root, env }), []);
+	assert.deepEqual(preflightVerifierLaunch(verify(`Risk: item 2\nBaseline commit \`${repo.baseline}\`, candidate worktree ${repo.root}`), { cwd: repo.root, env }), [], "an existing candidate worktree path is a complete candidate");
+	assert.deepEqual(preflightVerifierLaunch({ agent: "gentle-ai-verify", task: "Risk: item 2", context: `base: ${repo.baseline}\nProbe commands: \`git status\`, \`node --test tests/a.test.ts\`` }, { cwd: repo.root, env }), [], "the context carries the handoff");
+});
+
+test("S21: a labelled commit that does not resolve is a missing input naming it", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const missing = preflightVerifierLaunch(verify(`Risk: item 2\nBaseline: ${repo.baseline}\nCandidate: 0badc0de1234567`), { cwd: repo.root, env: process.env });
+	assert.deepEqual(missing, [`candidate commit 0badc0de1234567 does not resolve in ${repo.root} (\`git cat-file -e 0badc0de1234567^{commit}\` failed)`]);
+});
+
+test("S21: git and node missing from PATH are missing inputs naming each", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const missing = preflightVerifierLaunch(verify(`Risk: item 2\nBaseline: ${repo.baseline}`), { cwd: repo.root, env: { PATH: "" } });
+	assert.deepEqual(missing, ["`git` is not on PATH", "`node` is not on PATH"], "commits are not checked without git, and nothing else is reported");
+});
+
+test("S21: a probe executable absent from PATH is a missing input naming it", (t) => {
+	const repo = repository();
+	const without = fakePath("git", "node");
+	const withPnpm = fakePath("git", "node", "pnpm");
+	t.after(() => { for (const dir of [repo.root, without, withPnpm]) rmSync(dir, { recursive: true, force: true }); });
+	const task = "Risk: item 2\nProbe commands: `pnpm test`, `CI=1 env -i HOME=/tmp pnpm run typecheck`, `cd packages/a && pnpm vitest`, `cd docs`";
+	assert.deepEqual(preflightVerifierLaunch(verify(task), { cwd: repo.root, env: { PATH: without } }), ["probe executable `pnpm` (from `pnpm test`) is not on PATH or in the repository"], "each executable is named once");
+	assert.deepEqual(preflightVerifierLaunch(verify(task), { cwd: repo.root, env: { PATH: [withPnpm, without].join(delimiter) } }), []);
+	const listed = "Risk: item 2\nProbe commands:\n- `pnpm test`\n- `./scripts/check.sh`\n";
+	assert.deepEqual(preflightVerifierLaunch(verify(listed), { cwd: repo.root, env: { PATH: without } }), [
+		"probe executable `pnpm` (from `pnpm test`) is not on PATH or in the repository",
+		"probe executable `./scripts/check.sh` (from `./scripts/check.sh`) is not on PATH or in the repository",
+	], "a label ending its line covers the list below it");
+	mkdirSync(join(repo.root, "scripts"));
+	writeFileSync(join(repo.root, "scripts", "check.sh"), "");
+	assert.deepEqual(preflightVerifierLaunch(verify("Probe: `./scripts/check.sh --fast`"), { cwd: repo.root, env: { PATH: without } }), [], "a repository-relative executable resolves");
+});
+
+test("S21: the packaged preparer helper missing is a missing input naming it", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	assert.match(VERIFIER_PREPARER_PATH, /scripts[\\/]prepare-verifier\.mjs$/);
+	const missing = preflightVerifierLaunch(verify("Risk: item 2"), { cwd: repo.root, env: process.env, exists: path => path !== VERIFIER_PREPARER_PATH });
+	assert.deepEqual(missing, [`the verifier preparer helper ${VERIFIER_PREPARER_PATH} is missing`]);
+});
+
+test("S21: a handoff the preflight cannot parse is never blocked", (t) => {
+	const repo = repository();
+	const path = fakePath("git", "node");
+	t.after(() => { rmSync(repo.root, { recursive: true, force: true }); rmSync(path, { recursive: true, force: true }); });
+	for (const task of [
+		"Verify the parser change; the baseline is the previous release and the candidate is my working tree.",
+		"Baseline: main\nCandidate: HEAD~1\nCandidate: origin/feature",
+		"Check that `parseConfig` handles empty input and the command `--help` prints usage.",
+		"Probe commands: `$(npm bin)/vitest`, `\"pnpm\" test`, `eval pnpm test`",
+		"Baseline: defaced (all letters), base64 encoded, database: 1a2b3c4d",
+	]) {
+		assert.deepEqual(preflightVerifierLaunch(verify(`Risk: item 2\n${task}`), { cwd: repo.root, env: { PATH: path } }), [], task);
+	}
+	assert.deepEqual(preflightVerifierLaunch(verify("Baseline: 0badc0de1234567\nProbe: `pnpm test`"), { cwd: repo.root, env: {} }), [], "an environment without PATH cannot be judged");
+	const outside = mkdtempSync(join(tmpdir(), "verifier-preflight-plain-"));
+	t.after(() => rmSync(outside, { recursive: true, force: true }));
+	assert.deepEqual(preflightVerifierLaunch(verify("Baseline: 1234567abc"), { cwd: outside, env: process.env }), [], "outside a repository a commit cannot be judged");
+});
+
+// T3 (L18): spec ids, single-word script names, plain numbers and another repository's commit were blocked.
+for (const task of ["Risk: item 2. Checks: `S1`, `S3` and `S7`.", "Risk: item 2. Commands: run `test:unit` then `lint` via pnpm.", "Risk: item 4. The baseline 1500000 ops/s must hold; candidate is 2000000 ops/s."]) { test(`S21: a valid handoff is admitted: ${task}`, () => { assert.deepEqual(preflightVerifierLaunch({ agent: "gentle-ai-verify", task }, { cwd: process.cwd(), env: process.env }), []); }); }
+
+test("S21: a commit of another repository named by absolute path is not checked in the launch cwd", (t) => {
+	const repo = repository(), foreign = repository();
+	t.after(() => { for (const dir of [repo.root, foreign.root]) rmSync(dir, { recursive: true, force: true }); });
+	// Both fixtures may share identical commits; this one exists only in the foreign repository.
+	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "foreign only"], { cwd: foreign.root, env: gitEnv });
+	const foreignOnly = execFileSync("git", ["rev-parse", "HEAD"], { cwd: foreign.root, env: gitEnv, encoding: "utf8" }).trim();
+	assert.deepEqual(preflightVerifierLaunch(verify(`Risk: item 2\nRepository: ${foreign.root}\nBaseline: ${foreignOnly}`), { cwd: repo.root, env: process.env }), []);
+	const own = preflightVerifierLaunch(verify(`Risk: item 2\nRepository: ${repo.root}\nCandidate: ${foreignOnly}`), { cwd: repo.root, env: process.env });
+	assert.equal(own.length, 1, "the launch cwd itself is still checked");
+	assert.ok(own[0].startsWith(`candidate commit ${foreignOnly} does not resolve in ${repo.root}`), own[0]);
+});
+
+test("S21: other agents are never preflighted", () => {
+	for (const agent of ["gentle-ai-worker", "gentle-ai-explore", "jd-judge-a", "verify"]) {
+		assert.deepEqual(preflightVerifierLaunch({ agent, task: "Baseline: 0badc0de1234567\nProbe: `pnpm test`" }, { cwd: tmpdir(), env: { PATH: "" } }), [], agent);
+	}
+});
+
+test("S21: the hook blocks a risked launch with missing inputs, after an unchanged risk rejection", async (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const task = "Verify it.\nBaseline: 0badc0de1234567";
+	const unrisked = await toolCallThroughHook("subagent_run", verify(task), repo.root, 20_000, { PATH: "" });
+	assert.deepEqual(unrisked, { block: true, reason: VERIFIER_RISK_REJECTION }, "the risk rejection comes first and is unchanged");
+	const missing = await toolCallThroughHook("subagent_run", { ...verify(`${task}\nRisk: item 3 (shared parser)`), workspace_root: repo.root }, tmpdir(), 20_000, realPath);
+	assert.equal(missing?.block, true);
+	assert.equal(missing?.reason, [
+		"missing input:",
+		`- baseline commit 0badc0de1234567 does not resolve in ${repo.root} (\`git cat-file -e 0badc0de1234567^{commit}\` failed)`,
+		"The verifier was not launched. Fix each item (name an existing commit or worktree, make the tool available on PATH, or correct the probe command) and relaunch, or ask the human for it.",
+	].join("\n"));
+	const noTools = await toolCallThroughHook("subagent_run", verify("Verify it.\nRisk: item 3"), repo.root, 20_000, { PATH: "" });
+	assert.match(noTools?.reason ?? "", /^missing input:\n- `git` is not on PATH\n- `node` is not on PATH\n/);
+	const admitted = await toolCallThroughHook("subagent_run", verify(`Verify it.\nRisk: item 3\nBaseline: ${repo.baseline}\nCandidate: ${repo.candidate}`), repo.root, 20_000, realPath);
+	assert.equal(admitted?.block, undefined, "a complete handoff launches");
+	const explore = await toolCallThroughHook("subagent_run", { agent: "gentle-ai-explore", mode: "task", task: "Baseline: 0badc0de1234567" }, repo.root, 0, { PATH: "" });
+	assert.equal(explore?.block, undefined, "another agent is never preflighted");
+});
+
+// T3 recheck: naming any existing directory outside cwd (a scratch hint like /tmp) must not switch off commit checks.
+test("S21: a missing baseline is still blocked when the handoff names an unrelated directory outside cwd", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const missing = preflightVerifierLaunch(verify(`Risk: item 2\nBaseline: deadbeef1234567890abcdef1234567890abcdef\nCandidate: ${repo.candidate}\nCreate the scratch under ${tmpdir()}.`), { cwd: repo.root, env: process.env });
+	assert.equal(missing.length, 1, missing.join("\n"));
+	assert.ok(missing[0].startsWith("baseline commit deadbeef1234567890abcdef1234567890abcdef does not resolve"), missing[0]);
+});
+// Native review R3-001: generic "Checks:"/"Commands:" labels, single identifiers and project-local tools were read as
+// probe executables and blocked ordinary risked handoffs.
+test("S21: only probe labels name executables; single identifiers and project-local tools are admitted", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const without = fakePath("git", "node");
+	mkdirSync(join(repo.root, "node_modules", ".bin"), { recursive: true });
+	writeFileSync(join(repo.root, "node_modules", ".bin", "tsc"), "");
+	chmodSync(join(repo.root, "node_modules", ".bin", "tsc"), 0o755);
+	const env = { PATH: without };
+	for (const task of [
+		"Risk: item 3\nChecks: `parseConfig` rejects empty input",
+		"Risk: item 3\nChecks:\n- `parseConfig` rejects empty input\n- `GET /health` answers 200",
+		"Risk: item 3\nSpot-checks: `vitest run` on the parser",
+		"Risk: item 3\nProbe commands: `tsc --noEmit`",
+	]) assert.deepEqual(preflightVerifierLaunch(verify(task), { cwd: repo.root, env }), [], task);
+	assert.deepEqual(preflightVerifierLaunch(verify("Risk: item 3\nProbe commands: `vitest run`"), { cwd: repo.root, env }),
+		["probe executable `vitest` (from `vitest run`) is not on PATH or in the repository"], "a probe label still checks a missing tool");
+});
+
+// Native review R3-002 (1): "Candidate tree: <tree id>" names a tree, not a commit, so it is never checked as one.
+test("S21: a labelled candidate tree id is not checked as a commit", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const tree = execFileSync("git", ["rev-parse", `${repo.candidate}^{tree}`], { cwd: repo.root, env: gitEnv, encoding: "utf8" }).trim();
+	assert.deepEqual(preflightVerifierLaunch(verify(`Risk: item 2\nBaseline: ${repo.baseline}\nCandidate tree: ${tree}`), { cwd: repo.root, env: process.env }), []);
 });

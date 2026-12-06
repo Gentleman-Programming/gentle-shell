@@ -263,7 +263,7 @@ test("S21: a probe executable absent from PATH is a missing input naming it", (t
 	const task = "Risk: item 2\nProbe commands: `pnpm test`, `CI=1 env -i HOME=/tmp pnpm run typecheck`, `cd packages/a && pnpm vitest`, `cd docs`";
 	assert.deepEqual(preflightVerifierLaunch(verify(task), { cwd: repo.root, env: { PATH: without } }), ["probe executable `pnpm` (from `pnpm test`) is not on PATH or in the repository"], "each executable is named once");
 	assert.deepEqual(preflightVerifierLaunch(verify(task), { cwd: repo.root, env: { PATH: [withPnpm, without].join(delimiter) } }), []);
-	const listed = "Risk: item 2\nChecks:\n- `pnpm test`\n- `./scripts/check.sh`\n";
+	const listed = "Risk: item 2\nProbe commands:\n- `pnpm test`\n- `./scripts/check.sh`\n";
 	assert.deepEqual(preflightVerifierLaunch(verify(listed), { cwd: repo.root, env: { PATH: without } }), [
 		"probe executable `pnpm` (from `pnpm test`) is not on PATH or in the repository",
 		"probe executable `./scripts/check.sh` (from `./scripts/check.sh`) is not on PATH or in the repository",
@@ -349,4 +349,23 @@ test("S21: a missing baseline is still blocked when the handoff names an unrelat
 	const missing = preflightVerifierLaunch(verify(`Risk: item 2\nBaseline: deadbeef1234567890abcdef1234567890abcdef\nCandidate: ${repo.candidate}\nCreate the scratch under ${tmpdir()}.`), { cwd: repo.root, env: process.env });
 	assert.equal(missing.length, 1, missing.join("\n"));
 	assert.ok(missing[0].startsWith("baseline commit deadbeef1234567890abcdef1234567890abcdef does not resolve"), missing[0]);
+});
+// Native review R3-001: generic "Checks:"/"Commands:" labels, single identifiers and project-local tools were read as
+// probe executables and blocked ordinary risked handoffs.
+test("S21: only probe labels name executables; single identifiers and project-local tools are admitted", (t) => {
+	const repo = repository();
+	t.after(() => rmSync(repo.root, { recursive: true, force: true }));
+	const without = fakePath("git", "node");
+	mkdirSync(join(repo.root, "node_modules", ".bin"), { recursive: true });
+	writeFileSync(join(repo.root, "node_modules", ".bin", "tsc"), "");
+	chmodSync(join(repo.root, "node_modules", ".bin", "tsc"), 0o755);
+	const env = { PATH: without };
+	for (const task of [
+		"Risk: item 3\nChecks: `parseConfig` rejects empty input",
+		"Risk: item 3\nChecks:\n- `parseConfig` rejects empty input\n- `GET /health` answers 200",
+		"Risk: item 3\nSpot-checks: `vitest run` on the parser",
+		"Risk: item 3\nProbe commands: `tsc --noEmit`",
+	]) assert.deepEqual(preflightVerifierLaunch(verify(task), { cwd: repo.root, env }), [], task);
+	assert.deepEqual(preflightVerifierLaunch(verify("Risk: item 3\nProbe commands: `vitest run`"), { cwd: repo.root, env }),
+		["probe executable `vitest` (from `vitest run`) is not on PATH or in the repository"], "a probe label still checks a missing tool");
 });

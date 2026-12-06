@@ -59,7 +59,11 @@ const COMMIT_ID = /^(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,64}$/i;
 // An absolute POSIX or Windows path in the handoff; a commit named next to one may belong to that other repository.
 const ABSOLUTE_PATH = /(?:^|[\s`'"(=])((?:\/|[A-Za-z]:[\\/])[^\s`'"(),;]+)/g;
 // `Probe commands:`, `Command:`, `Checks (tests, CLI):` — a colon label naming the probe command forms.
-const PROBE_LABEL = /\b(?:probes?|commands?|checks?)(?:[ \t]+(?:probes?|commands?|checks?|forms?))*(?:[ \t]*\([^)\n]*\))?[ \t]*:/i;
+// Only an explicit probe label at the start of a line names command forms; generic "Checks:"/"Commands:" labels name
+// behaviors and scripts as often as commands, so they are never read as executables (native review R3-001).
+const PROBE_LABEL = /^[ \t]*(?:[-*+][ \t]+)?probes?(?:[ \t]+(?:commands?|command[ \t]+forms?|forms?))?(?:[ \t]*\([^)\n]*\))?[ \t]*:/i;
+// Project-local tool directories a probe may run from without being on PATH.
+const PROJECT_BINS = ["node_modules/.bin", ".venv/bin", "venv/bin", ".venv/Scripts", "venv/Scripts", "vendor/bin"];
 const LIST_ITEM = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
 const PLAIN_WORD = /^[\w@%+=:,./~-]+$/;
 // Builtins that make up a whole segment (`cd x && ...`); the executable follows in a later segment.
@@ -199,7 +203,7 @@ export function preflightVerifierLaunch(
 		named.add(executable.name);
 		const found = /[\\/]/.test(executable.name)
 			? executable.afterCd || exists(resolve(options.cwd, executable.name))
-			: onPath(executable.name, options.env, exists) || exists(join(options.cwd, executable.name));
+			: onPath(executable.name, options.env, exists) || exists(join(options.cwd, executable.name)) || PROJECT_BINS.some(bin => exists(join(options.cwd, bin, executable.name)));
 		if (!found) missing.push(`probe executable \`${executable.name}\` (from \`${command}\`) is not on PATH or in the repository`);
 	}
 	return missing;

@@ -309,6 +309,23 @@ test("markdown blocks shrink the one-column margin to the width like a Text bloc
 	assert.deepEqual(renderThreadItem({ kind: "text", text: "x" }, plainTheme, 40), [" x" + " ".repeat(38)], "ordinary widths keep the one-column margin");
 	assert.deepEqual(renderThreadItem({ kind: "text", text: "   " }, plainTheme, 1), [], "blank text still renders nothing at any width");
 });
+test("markdown and plain rows clip a glyph wider than the width, like the generic tool rows do", () => {
+	// CodeRabbit: Markdown wraps a two-column 界 onto a row of its own, so at
+	// width 3 (one content column beside the margin) and width 1 the row is
+	// wider than pi-tui's render(width) contract allows, and a Text note row
+	// overflows the same way. Like a generic tool row, each row is clipped to
+	// the width: the glyph stays where it fits, and a row that cannot hold it
+	// stays blank.
+	for (const item of [{ kind: "text", text: "界" }, { kind: "note", text: "界" }] as const) {
+		for (const width of [3, 1]) {
+			const lines = renderThreadItem(item, plainTheme, width);
+			assert.ok(lines.length > 0, `${item.kind}: the block renders a row at width ${width}`);
+			for (const line of lines) assert.ok(visibleWidth(line) <= width, `${item.kind} "${line}" exceeds width ${width}`);
+		}
+		assert.ok(renderThreadItem(item, plainTheme, 3).some((line) => stripAnsi(line) === " 界"), `${item.kind}: three columns keep the margin and the glyph`);
+		assert.ok(renderThreadItem(item, plainTheme, 1).every((line) => stripAnsi(line).trim() === ""), `${item.kind}: one column cannot hold the glyph, so its rows stay blank`);
+	}
+});
 test("markdown blocks forward the strikethrough and underline painters the main context uses", () => {
 	// pi forwards theme.strikethrough and theme.underline to its markdown;
 	// pi-tui strikes ~~text~~ and underlines links and level-one headings.
@@ -595,9 +612,11 @@ test("a long painted quiet card head truncates ANSI-safely to its single heading
 	assert.equal(rows.length, 2, "a long title adds no heading rows: the head and the closing rule alone");
 	const head = rows[0];
 	assert.equal(visibleWidth(head), 40, "the head row fills exactly the terminal width");
-	assert.equal(stripAnsi(head), "╭─ ≡ read tmp/long-segment/long-segm… ─╮", "the painted read head clips at the heading room and ends with an ellipsis");
+	// A clipped quiet title makes the card expandable, so its heading carries the
+	// expand hint and clips at the room left of it.
+	assert.equal(stripAnsi(head), "╭─ ≡ read tmp/long… ─ ctrl+o to expand ╮", "the painted read head clips at the heading room and ends with an ellipsis");
 	assert.ok(head.includes(ESC + "[33m" + ESC + "[1mread"), "the verb keeps its toolTitle color and bold style");
-	assert.ok(head.includes(ESC + "[35mtmp/long-segment/"), "the path keeps its accent color");
+	assert.ok(head.includes(ESC + "[35mtmp/long"), "the path keeps its accent color");
 	const afterEscapes = head.split(ESC).slice(1);
 	assert.ok(afterEscapes.length > 0 && afterEscapes.every((rest) => rest.startsWith("[") && /^[0-9;]*m/.test(rest.slice(1))), "every escape sequence stays whole");
 });
@@ -645,7 +664,9 @@ test("a titled call budgets its heading room exactly like cardTopRows, keeping o
 		setCardStyle(style);
 		for (const width of [80, 40, 20]) {
 			for (const output of ["", "done"]) {
-				const shown = output === "" ? undefined : hint;
+				// A clipped title makes the card expandable with or without output, so
+				// the hint rides the rule in both cases.
+				const shown = hint;
 				const inner = toInner(width);
 				const label = `${style} width ${width}${shown ? " with hint" : ""}`;
 				const overlayHead = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: { command }, output, running: false, isError: false }, theme, width)[headRow];

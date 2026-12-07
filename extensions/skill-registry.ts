@@ -18,9 +18,10 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "../lib/append-system-prompt.ts";
 import { setPathConsentSkills } from "../lib/path-consent-fence.ts";
+import { piSettingsDisabledSkillPaths } from "../lib/pi-settings.ts";
 import { isHomeOrBroadUserDirectory } from "../lib/bounded-writer-admission.ts";
 import { resolveSessionWorktree } from "../lib/session-worktree-registry.ts";
 
@@ -1004,7 +1005,15 @@ export default function (pi: ExtensionAPI) {
 			const { entries } = await scanDisk(resolve(ctx.cwd));
 			const resolved = lastResolvedSkills.map((skill) => toResolvedEntry(skill, ctx.cwd))
 				.filter((entry): entry is SkillEntry => entry !== undefined);
-			const effective = mergeResolvedWithLoose(resolved, entries, ctx.cwd, lastResolvedSkills.map((skill) => skill.filePath));
+			// Skills the user excluded in Pi settings never reach Pi's resolved
+			// batch, so suppress them explicitly or a loose root re-advertises them.
+			const suppressedPaths = [
+				...lastResolvedSkills.map((skill) => skill.filePath),
+				...await piSettingsDisabledSkillPaths({
+					agentHome: getAgentDir(), cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted?.() === true,
+				}),
+			];
+			const effective = mergeResolvedWithLoose(resolved, entries, ctx.cwd, suppressedPaths);
 			const piListed = piRendersAvailableSkills(options as { selectedTools?: unknown });
 			const advertised = unlistedEntries(effective, piListed ? resolved : []);
 			appendEffectivePrompt(options, ctx.cwd, advertised, piListed);

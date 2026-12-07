@@ -68,6 +68,7 @@ function noProfile(manager: SessionProfileLifecycleManager): boolean {
  */
 export function readSessionProfileAuthority(
  manager: SessionProfileLifecycleManager,
+ observed?: { outcome?: SessionProfileAppendOutcome },
 ): SessionProfileAuthority {
  try {
   const id = manager.getSessionId(),
@@ -91,12 +92,15 @@ export function readSessionProfileAuthority(
    return { available: false };
   if (empty) {
    if (owned) clearSessionProfileBinding(id);
+   if (observed && owned) observed.outcome = owned;
    return {
     available: true,
     binding: owned ? undefined : readSessionProfileBinding(id),
    };
   }
-  return publishSessionProfileOutcome(manager, outcome);
+  const authority = publishSessionProfileOutcome(manager, outcome);
+  if (observed && owned) observed.outcome = owned;
+  return authority;
  } catch {
   try {
    clearSessionProfileBinding(manager.getSessionId());

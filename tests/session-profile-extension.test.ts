@@ -35,6 +35,8 @@ import { resolveSessionWorktree } from "../lib/session-worktree-registry.ts";
 import { fakeChild } from "./agents-fake-child.ts";
 import { PROFILE_TIER_EVENT } from "../lib/openai-fast-tier.ts";
 import { readSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
+import { readSessionProfileAuthority } from "../lib/session-profile-authority.ts";
+import type { SessionProfileAppendOutcome } from "../lib/session-profile-append-controller.ts";
 import { discoverDesktopProfilesService } from "../lib/desktop-rpc-profiles.ts";
 import { SESSION_PROFILE_CUSTOM_TYPE } from "../lib/session-profile-persistence.ts";
 import { localProfilePinPath, repoProfileDeclarationPath, setProfilePinWorktreeResolverForTesting, writeProfilePinSync } from "../lib/agent-profile-pin.ts";
@@ -397,6 +399,16 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
    await bind(next.session);
    t.after(() => next.session.dispose());
    return next.session;
+  },
+  async openAtWithBranchReads(file: string) {
+   const manager = SessionManager.open(file);
+   const getBranch = manager.getBranch.bind(manager);
+   let reads = 0;
+   manager.getBranch = (...args) => { reads++; return getBranch(...args); };
+   const next = await make(manager, { type: "session_start", reason: "startup" }, null);
+   await bind(next.session);
+   t.after(() => next.session.dispose());
+   return { session: next.session, reads };
   },
   /** Open an existing session file, as a later process does. */
   async openAt(file: string) {
@@ -899,6 +911,83 @@ test("A3 opening the recorded session writes no second record and never re-switc
  assert.equal(f.authCalls(), auth, "S6: a resume never applies the orchestrator again");
  assert.equal(readSessionProfileBinding(resumed.sessionManager.getSessionId())?.origin, "global", "the record still resolves the profile");
  f.settingsUnchanged();
+});
+
+test("resuming a saved profile avoids redundant authority and warning refreshes", async (t) => {
+ const f = await fixture(t, false, false, "live", { env: {} });
+ f.manager.appendMessage({ role: "user", content: "first", timestamp: 2 });
+ const file = f.manager.getSessionFile()!;
+ const { session, reads } = await f.openAtWithBranchReads(file);
+ // Behavior: the resumed session still resolves its recorded profile and a
+ // readable record raises no unreadable-record warning.
+ assert.deepEqual(readSessionProfileAuthority(session.sessionManager), {
+  available: true,
+  binding: readSessionProfileBinding(session.sessionManager.getSessionId()),
+ });
+ assert.equal(readSessionProfileBinding(session.sessionManager.getSessionId())?.name, "live");
+ assert.equal(f.notices.some((n) => unreadableRecordNotice.test(n.text)), false);
+ // Internal budget guard, not a behavior contract: the startup authority read
+ // and its warning share one refresh (15 branch reads before the reuse). Raise
+ // it only with evidence that a new read is required for correctness.
+ assert.ok(reads <= 11, `expected at most 11 branch reads on resume, got ${reads}`);
+});
+
+const unreadableRecordNotice = /^el Gentleman: the session profile record at /;
+
+/** The exact startup warning for the newest profile record of `file`, located by
+ * its branch offset and its line in the saved session file. */
+function unreadableRecordWarning(file: string, branch: readonly { type: string; customType?: string; id: string }[], kind: string) {
+ const entry = branch.findLastIndex((e) => e.type === "custom" && e.customType?.startsWith("gentle-pi.session-profile/"));
+ const line = readFileSync(file, "utf8").split("\n").findIndex((text) => text.includes(`"id":"${branch[entry].id}"`)) + 1;
+ assert.ok(entry >= 0 && line > 0, "the unreadable record is on the branch and in the file");
+ return {
+  text: `el Gentleman: the session profile record at ${file} entry ${entry} (line ${line}) is ${kind}. Subagent launches are blocked until it is replaced. Select a profile with Enter or run /gentle:profiles clear.`,
+  severity: "warning",
+ };
+}
+
+// T4/S3 (R3-warning-reuse-unproved): the startup warning reads the outcome the
+// authority read captured; an unreadable record must still warn exactly once.
+for (const [customType, status, kind] of [
+ [SESSION_PROFILE_CUSTOM_TYPE, "invalid", "invalid"],
+ ["gentle-pi.session-profile/v99", "unsupported", "from a newer version"],
+] as const)
+ test(`resuming a saved session with an ${status} profile record still warns through the reused outcome`, async (t) => {
+  const f = await fixture(t, false, false, "live", { env: {} });
+  f.manager.appendMessage({ role: "user", content: "first", timestamp: 2 });
+  f.manager.appendCustomEntry(customType, { invalid: true });
+  const file = f.manager.getSessionFile()!;
+  const before = f.notices.length;
+  const { session } = await f.openAtWithBranchReads(file);
+  const manager = session.sessionManager;
+  assert.deepEqual(
+   f.notices.slice(before).filter((n) => unreadableRecordNotice.test(n.text)),
+   [unreadableRecordWarning(file, manager.getBranch(), kind)],
+  );
+  // The authority read that feeds the warning captures this record's outcome.
+  const observed: { outcome?: SessionProfileAppendOutcome } = {};
+  assert.deepEqual(readSessionProfileAuthority(manager, observed), { available: false });
+  assert.equal(observed.outcome?.state.status, status);
+  assert.equal(readSessionProfileBinding(manager.getSessionId()), undefined, "no fallback profile is published");
+ });
+
+// T4/S3: session_tree reads authority without capturing an outcome, so its
+// warning can only come from the `outcome ?? readCurrentSessionProfileOutcome`
+// fallback re-read.
+test("tree navigation onto an invalid profile record still warns through the fallback re-read", async (t) => {
+ const f = await fixture(t, false, false, "live", { env: {} });
+ f.manager.appendMessage({ role: "user", content: "first", timestamp: 2 });
+ const invalid = f.manager.appendCustomEntry(SESSION_PROFILE_CUSTOM_TYPE, { invalid: true });
+ f.manager.appendCustomEntry("ordinary", {});
+ const file = f.manager.getSessionFile()!;
+ const before = f.notices.length;
+ await f.runtime.session.navigateTree(invalid);
+ assert.ok(f.events.includes("tree"), "the tree navigation ran");
+ assert.deepEqual(
+  f.notices.slice(before).filter((n) => unreadableRecordNotice.test(n.text)),
+  [unreadableRecordWarning(file, f.manager.getBranch(), "invalid")],
+ );
+ assert.deepEqual(readSessionProfileAuthority(f.manager), { available: false });
 });
 
 // A3 S5/S6: the record is what a resumed process reads for the Fast tier, while

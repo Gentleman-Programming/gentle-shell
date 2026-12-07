@@ -264,24 +264,35 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		scrollbarTrackStyle: (text) => theme.fg("border", text),
 		scrollbarThumbStyle: (text) => theme.fg("accent", text),
 	});
-	const tabGeometry = (items: readonly SidebarDestination[]) => {
+	const tabGeometry = (items: readonly SidebarDestination[], width: number) => {
+		const labelWidths = items.map(item => visibleWidth(item.label));
+		const minimum = labelWidths.reduce((sum, labelWidth) => sum + labelWidth + 2, 0);
+		if (width < minimum) return [];
+		// Prefer equal segments. When a long label would not fit, reserve label
+		// widths first and distribute the remaining space instead.
+		const equal = labelWidths.every(labelWidth => labelWidth + 2 <= Math.floor(width / items.length));
+		const available = equal ? width : width - minimum;
 		let start = 0;
-		return items.map(item => { const tab = { ...item, start, end: start + visibleWidth(item.label) + 2 }; start = tab.end + 3; return tab; });
+		return items.map((item, i) => {
+			const labelWidth = labelWidths[i]!;
+			const share = Math.floor((i + 1) * available / items.length) - Math.floor(i * available / items.length);
+			const end = start + share + (equal ? 0 : labelWidth + 2);
+			const tab = { ...item, start, end, labelWidth };
+			start = end;
+			return tab;
+		});
 	};
 	const navigation: Component = {
 		render(width) {
 			if (!prepared || prepared.destinations.length < 2) return [];
-			const tabs = tabGeometry(prepared.destinations);
-			if (tabs.at(-1)!.end > width) return [];
+			const tabs = tabGeometry(prepared.destinations, width);
+			if (tabs.length === 0) return [];
 			const active = prepared.destination;
 			const surface = surfaceOpener(theme, "toolSuccessBg") || surfaceOpener(theme, "userMessageBg") || surfaceOpener(theme, "selectedBg");
-			let start = 0;
-			const labels = tabs.map((tab, i) => {
-				// Split the gap at its midpoint; the first and last fills meet the rail edges.
-				const next = tabs[i + 1];
-				const end = next ? Math.floor((tab.end + next.start) / 2) : width;
-				const text = " ".repeat(tab.start + 1 - start) + tab.label + " ".repeat(end - tab.end + 1);
-				start = end;
+			const labels = tabs.map(tab => {
+				const padding = tab.end - tab.start - tab.labelWidth;
+				const left = Math.floor(padding / 2);
+				const text = " ".repeat(left) + tab.label + " ".repeat(padding - left);
 				if (tab.id !== active) return theme.fg("userMessageText", text);
 				const label = theme.fg("accent", theme.bold(text));
 				return surface ? `\x1b[7m${label}\x1b[27m` : label;
@@ -292,8 +303,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		handleMouse(event) {
 			const current = prepared;
 			if (event.type !== "click" || event.button !== "left" || event.y !== 0 || !current || current.destinations.length < 2 || !sameDestinations(current.destinations, destinations()) || stopped || failed || !state.active || !state.ownsHost?.() || current.width !== tui.terminal.columns || current.root !== host.layoutRoot || current.revision !== cache.revision) return undefined;
-			const tabs = tabGeometry(current.destinations);
-			if (tabs.at(-1)!.end > event.width) return undefined;
+			const tabs = tabGeometry(current.destinations, event.width);
 			const hit = tabs.find(tab => event.x >= tab.start && event.x < tab.end);
 			if (!hit) return undefined;
 			if (selected !== hit.id) { selected = hit.id; onDestination(selected); setSidebarHover(tui); scroll.scrollTo(0); tui.requestRender(); }

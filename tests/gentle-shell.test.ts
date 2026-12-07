@@ -482,7 +482,9 @@ test("GIT tab loads bounded HEAD history only while selected", async t => {
   const initial = frame(); assert.match(stripAnsi(initial.lines.join("\n")), / MAIN (?= {2}).*GIT/);
   assert.equal(calls.filter(c => c.args[0] === "-c").length, 0);
   const nav = boxes(initial.root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setImmediate(resolve));
   assert.match(stripAnsi(frame().lines.join("\n")), /real history/);
   assert.match(stripAnsi(frame().lines.join("\n")), /▾ CHANGES/);
@@ -611,7 +613,9 @@ test("PROFILE tab paints read-only cards only when its policy key is on", async 
 		assert.doesNotMatch(tab, / GIT (?= {2})/);
 		const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width).join("\n")).includes("PROF"));
 		assert.ok(nav, "PROF tab appears with its policy key on");
-		nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+		const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("PROF");
+		assert.ok(tabX >= 0, "PROF tab is visible");
+		nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
 		frame();
 		const cards = stripAnsi(frame().lines.join("\n"));
 		assert.match(cards, /╭─[^\n]*PROFILE/);
@@ -654,8 +658,10 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 	const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 	const rows = (): string[] => scroll().render(50);
 	const text = () => rows().map(stripAnsi).join("\n");
-	const select = (x: number) => {
+	const select = (label: "MAIN" | "PROF") => {
 		const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+		const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+		assert.ok(x >= 0, `${label} tab is visible`);
 		nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
 	};
 	const mouse = (type: string) => scroll().handleMouse({ type, button: type === "move" ? "none" : "left", x: 4, y: rows().findIndex(row => stripAnsi(row).includes("QUOTAS")), width: 50, height: 55 });
@@ -664,7 +670,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 	};
 	try {
 		const baseline = fetches;
-		select(10);
+		select("PROF");
 		assert.match(text(), /Run \/gentle:usage to fetch/);
 		assert.match(text(), /PROFILE[\s\S]*MODEL[\s\S]*QUOTAS[\s\S]*ROUTING/);
 		await response(25);
@@ -684,7 +690,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 		mouse("move"); mouse("click");
 		assert.doesNotMatch(text(), /codex 5h/);
 		assert.match(text(), /No routing rows/, "quotas folds independently");
-		select(2); select(10);
+		select("MAIN"); select("PROF");
 		assert.doesNotMatch(text(), /codex 5h/, "collapse survives tab switches");
 		mouse("click");
 		assert.deepEqual(rows(), original);
@@ -708,7 +714,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 		now += 60000;
 		assert.match(text(), /Fixture plan · updated 1m ago/, "null resets still advance cache age");
 		const settledCalls = sourceCalls;
-		select(2); select(10); mouse("move"); mouse("click"); mouse("click"); rows();
+		select("MAIN"); select("PROF"); mouse("move"); mouse("click"); mouse("click"); rows();
 		await settle();
 		assert.equal(sourceCalls, settledCalls, "PROFILE interactions never invoke registered sources either");
 		assert.equal(fetches, baseline);
@@ -720,7 +726,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 			(ctx.ui.theme as unknown as { sourcePath: string }).sourcePath = sourcePath;
 			const themedFooter = (ui.footerFactory as any)(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
 			try {
-				select(10);
+				select("PROF");
 				assert.ok(rows().some(row => stripAnsi(row).includes(filled.repeat(2))), "new footer respects changed gauge glyphs");
 				assert.doesNotMatch(text(), /[▰▱]/);
 				assert.equal(fetches, baseline);
@@ -748,12 +754,14 @@ test("PROFILE quota hint click fetches the scoped providers and a profile change
 		const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 		const rows = (): string[] => scroll().render(50);
 		const text = () => rows().map(stripAnsi).join("\n");
-		const select = (x: number) => {
+		const select = (label: "MAIN" | "PROF") => {
 			const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROFILE (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+			const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+			assert.ok(x >= 0, `${label} tab is visible`);
 			nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
 		};
 		const click = (y: number) => scroll().handleMouse({ type: "click", button: "left", x: 4, y, width: 50, height: 55 });
-		select(10);
+		select("PROF");
 		assert.match(text(), /Run \/gentle:usage to fetch/);
 		const baseline = fetches;
 		now += 5 * 60_000 + 1_000;
@@ -790,12 +798,14 @@ test("PROFILE profile-card body clicks request the profiles modal, header clicks
 		const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 		const rows = (): string[] => scroll().render(50);
 		const text = () => rows().map(stripAnsi).join("\n");
-		const select = (x: number) => {
+		const select = (label: "MAIN" | "PROF") => {
 			const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROFILE (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+			const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+			assert.ok(x >= 0, `${label} tab is visible`);
 			nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
 		};
 		const click = (y: number) => scroll().handleMouse({ type: "click", button: "left", x: 4, y, width: 50, height: 55 });
-		select(10);
+		select("PROF");
 		assert.match(text(), /PROFILE/);
 		const emitted: string[] = [];
 		let lastProfilesPayload: { role?: string } | undefined;
@@ -871,7 +881,9 @@ test("PROFILE long routes fill the useful composed frame width without consuming
 				const frame = () => renderLayoutFrame(root, 160, 60, () => {});
 				const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
 				const nav = boxes(frame().root).find(box => / MAIN (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
-				nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, width: 50, height: 3, screenX: 120, screenY: 0, shift: false, alt: false, ctrl: false });
+				const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("PROF");
+				assert.ok(tabX >= 0, "PROF tab is visible");
+				nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, width: 50, height: 3, screenX: nav.rect.x + tabX, screenY: 0, shift: false, alt: false, ctrl: false });
 				const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 				const rows: string[] = scroll.render(50);
 				const route = rows.find(row => stripAnsi(row).includes("explore →"));
@@ -912,10 +924,12 @@ test("PROFILE follows MAIN spacing across surfaces, styles and live densities", 
 				const frame = () => renderLayoutFrame(root, 160, 60, () => {});
 				const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
 				const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
-				const select = (x: number) => {
+				const select = (label: "MAIN" | "PROF") => {
 					const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
 					assert.ok(nav);
-					nav.component.handleMouse({ type: "click", button: "left", x, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+					const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+					assert.ok(x >= 0, `${label} tab is visible`);
+					nav.component.handleMouse({ type: "click", button: "left", x, y: 0, screenX: nav.rect.x + x, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
 				};
 				const gapBefore = (rows: string[], title: string) => {
 					const end = rows.findIndex(row => new RegExp(`(?:▾|╭|▎).*${title}`).test(stripAnsi(row)));
@@ -930,10 +944,10 @@ test("PROFILE follows MAIN spacing across surfaces, styles and live densities", 
 				await overlayReady;
 				for (const density of ["compact", "comfortable", "minimal", "compact"] as const) {
 					await customizeAction(ui, `Density: ${density}`);
-					select(2);
+					select("MAIN");
 					const mainGap = gapBefore(scroll().render(50), "INTEGRATIONS");
 					assert.equal(mainGap, surface === "transparent" && style === CARD_STYLE.FLOAT || density === "comfortable" ? 1 : 0, scroll().render(50).map(stripAnsi).join("\n"));
-					select(10);
+					select("PROF");
 					const rows: string[] = scroll().render(50);
 					assert.equal(gapBefore(rows, "MODEL"), mainGap, `${surface}/${style}/${density}: PROFILE → MODEL matches MAIN`);
 					assert.equal(gapBefore(rows, "QUOTAS"), mainGap, `${surface}/${style}/${density}: MODEL → QUOTAS matches MAIN`);
@@ -970,8 +984,10 @@ test("PROFILE headings hover and independently collapse through the public scrol
 			const frame = () => renderLayoutFrame(root, host.terminal.columns, host.terminal.rows, () => {});
 			const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 			const rows = (): string[] => scroll().render(50);
-			const select = (x: number) => {
+			const select = (label: "MAIN" | "PROF") => {
 				const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+				const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+				assert.ok(x >= 0, `${label} tab is visible`);
 				nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3, screenX: x, screenY: 0, shift: false, alt: false, ctrl: false });
 			};
 			const heading = (title: string) => rows().findIndex(row => new RegExp(`(?:▾|▸|╭|▎).*${title}`).test(stripAnsi(row)));
@@ -980,7 +996,7 @@ test("PROFILE headings hover and independently collapse through the public scrol
 				return view.handleMouse({ type, button, x, y: y - view.scrollTop, width: 50, height: 55, screenX: x, screenY: y, shift: false, alt: false, ctrl: false });
 			};
 			try {
-				select(10);
+				select("PROF");
 				const original = rows();
 				mouse(heading("PROFILE"), "move", "none");
 				const hovered = rows()[heading("PROFILE")];
@@ -999,14 +1015,14 @@ test("PROFILE headings hover and independently collapse through the public scrol
 				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /45%/);
 				mouse(heading("ROUTING"));
 				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /No routing rows/);
-				select(2); select(10);
+				select("MAIN"); select("PROF");
 				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /team \(session\)|45%|No routing rows/);
 				mouse(heading("QUOTAS"));
 				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /Run \/gentle:usage to fetch/);
 				for (const title of ["PROFILE", "MODEL", "QUOTAS", "ROUTING"]) mouse(heading(title));
 				assert.deepEqual(rows(), original, "expanding restores the exact frame");
 				mouse(heading("MODEL"), "move", "none");
-				select(2); select(10);
+				select("MAIN"); select("PROF");
 				assert.deepEqual(rows(), original, "leaving clears hover, not collapse state");
 				mouse(heading("MODEL"), "move", "none");
 				host.terminal.columns = 170; frame();
@@ -1048,7 +1064,9 @@ test("turn end during initial Diff load waits and refreshes the selected root", 
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); for (let i = 0; i < 100 && !held; i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(held); changed = true; await fire(handlers, "agent_end", ctx);
   release(); await changesSettled();
@@ -1074,7 +1092,9 @@ test("Git history checkbox controls reads and ignores stale results", async t =>
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   for (let i = 0; i < 10; i++) { frame(); await new Promise(resolve => setImmediate(resolve)); }
   assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /fresh history/);
   assert.match(stripAnsi(frame().lines.join("\n")), /preserved\.ts/);
@@ -1130,7 +1150,9 @@ test("Diff toggle refreshes selected root without frame queries", async t => {
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
   pending = commands.get("gentle:customize")!.handler("", ctx); await overlayReady;
   assert.ok(findCustomizeRow(ui, "Configure tabs")); ui.overlayView!.handleInput("\r");
@@ -1384,7 +1406,9 @@ test("Git root switch paints the last good cards until the other root answers", 
   };
   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
   assert.ok(nav, "the layout exposes the MAIN tab");
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   await waitFor("worktree.ts");
   const wheel = (y: number) => scroll().handleMouse({ type: "wheel", button: "none", wheelDelta: 3, x: 5, y, screenX: 5, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false });
   wheel(rows().findIndex((row: string) => row.includes("worktree history")));
@@ -1503,7 +1527,9 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
    const frame = () => renderLayoutFrame(root, 160, 24, () => {});
    const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
    const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
-   nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+   const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+   assert.ok(tabX >= 0, "GIT tab is visible");
+   nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
    frame(); await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setImmediate(resolve));
    const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
    const heading = () => scroll.render(50).map(stripAnsi).findIndex((row: string) => /GIT[^\n]*feature/.test(row));
@@ -1579,7 +1605,9 @@ test("Changes reports unavailable counts and keeps small viewport fold and file 
   const frame = () => renderLayoutFrame(root, 160, 12, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(release);
   const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
@@ -1619,7 +1647,9 @@ test("the two GIT cards sit side by side with a full-width separating row, never
 		const frame = () => renderLayoutFrame(root, 160, 24, () => {});
 		const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
 		const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
-		nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+		const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+		assert.ok(tabX >= 0, "GIT tab is visible");
+		nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
 		frame(); await fire(handlers, "agent_end", ctx); await changesSettled();
 		for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("f00.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
 		const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
@@ -1649,7 +1679,9 @@ test("Git and Diff share the viewport, route border wheels independently, and fo
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); await fire(handlers, "agent_end", ctx); await changesSettled();
   for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("f00.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
   const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
@@ -10250,7 +10282,9 @@ test("TREE production panel owns one chrome and preserves logical mouse rows", a
     const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
     const frame = () => renderLayoutFrame(root, 160, host.terminal.rows, () => {});
     const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   ") && typeof (box.component as any).getContentWidth !== "function")!;
-    nav.component.handleMouse?.({ type: "click", button: "left", x: 10, y: 0, width: 50, height: 2 } as TuiMouseEvent);
+    const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("TREE");
+    assert.ok(tabX >= 0, "TREE tab is visible");
+    nav.component.handleMouse?.({ type: "click", button: "left", x: tabX, y: 0, width: 50, height: 2 } as TuiMouseEvent);
     frame(); await settle(); frame(); frame();
     const scrollBox = boxes(frame().root).find(box => typeof (box.component as any).getContentWidth === "function")!;
     const scroll = scrollBox.component as any;

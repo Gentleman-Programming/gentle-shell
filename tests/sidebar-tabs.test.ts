@@ -38,7 +38,7 @@ function fixture(t: TestContext, enabled = true, header: "top" | "split" | "belo
 	const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
 	const scroll = () => boxes(frame().root).find(box => box.component instanceof ScrollView)!.component as ScrollView;
 	const navigation = () => {
-		const leaf = boxes(frame().root).find(box => box.children.length === 0 && /^ MAIN /.test(strip(box.component.render(box.rect.width)[0] ?? "")));
+		const leaf = boxes(frame().root).find(box => box.children.length === 0 && /^ +MAIN /.test(strip(box.component.render(box.rect.width)[0] ?? "")));
 		assert.ok(leaf, "the layout exposes a navigation leaf");
 		return leaf.component;
 	};
@@ -63,7 +63,7 @@ test("TREE selection preserves transparent card clicks and resize lifecycle", as
  const frame = () => renderLayoutFrame(root, host.terminal.columns, 20, () => {});
  let current = frame(); assert.deepEqual(reads, []);
  const nav = boxes(current.root).find(box => strip(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN "))!;
- nav.component.handleMouse?.({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+ nav.component.handleMouse?.({ type: "click", button: "left", x: 30, y: 0, screenX: 140, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
  frame(); await new Promise(resolve => setImmediate(resolve)); current = frame();
  const scroll = boxes(current.root).find(box => box.component instanceof ScrollView)!.component as ScrollView;
  const y = scroll.render(50).map(strip).findIndex(row => row.includes("folder")); assert.ok(y >= 0);
@@ -92,7 +92,7 @@ test("tabs reclaim one viewport row for MAIN, GIT and TREE without changing no-t
  assert.equal(noTabs.rect.y, 0); assert.equal(noTabs.rect.height, 20);
  assert.match(untabbed.lines.map(strip).join("\n"), /MAIN CONTENT/);
  items = [{ id: "main", label: "MAIN" }, { id: "git", label: "GIT", rail: git }, { id: "tree", label: "TREE", rail: tree }];
- for (const [name, x] of [["MAIN", 2], ["GIT", 10], ["TREE", 18]] as const) {
+ for (const [name, x] of [["MAIN", 2], ["GIT", 20], ["TREE", 49]] as const) {
   let current = frame();
   const nav = boxes(current.root).find(box => box.children.length === 0 && strip(box.component.render(box.rect.width)[0] ?? "").includes("MAIN"))!;
   assert.equal(nav.component.handleMouse?.({ type: "click", button: "left", x, y: 0, screenX: nav.rect.x + x, screenY: nav.rect.y, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false })?.handled, true);
@@ -139,7 +139,7 @@ test("destination lifecycle follows selection, resize and disposal", t => {
  const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
  const first = frame();
  const nav = boxes(first.root).find(box => strip(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN "))!.component;
- nav.handleMouse?.({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+ nav.handleMouse?.({ type: "click", button: "left", x: 30, y: 0, screenX: 140, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
  frame(); assert.equal(events.at(-1), true);
  host.terminal.columns = 139; frame(); assert.equal(events.at(-1), false);
  dispose();
@@ -200,9 +200,9 @@ test("generic destinations retain ordering and only active content is evaluated"
 	assert.match(initial.lines.map(strip).join("\n"), / TREE\s+STATS/);
 	assert.match(initial.lines.map(strip).join("\n"), /TREE BODY/);
 	assert.deepEqual([counts.statsDigest, counts.statsRender], [0, 0]);
-	const nav = boxes(initial.root).find(box => strip(box.component.render(box.rect.width)[0] ?? "").includes(" TREE     STATS "))!.component;
+	const nav = boxes(initial.root).find(box => /^ +TREE +STATS +$/.test(strip(box.component.render(box.rect.width)[0] ?? "")))!.component;
 	const click = (x: number) => nav.handleMouse?.({ type: "click", button: "left", x, y: 0, screenX: 110 + x, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
-	assert.equal(click(11)?.handled, true);
+	assert.equal(click(25)?.handled, true);
 	assert.match(frame().lines.map(strip).join("\n"), /STATS BODY/);
 	const before = { ...counts }; frame();
 	assert.equal(counts.treeDigest, before.treeDigest); assert.equal(counts.treeRender, before.treeRender);
@@ -230,7 +230,7 @@ test("six compact destination labels fit the rail and every tab remains selectab
 	const frame = () => renderLayoutFrame(root, 160, 20, () => {});
 	for (const label of labels) {
 		const current = frame();
-		const nav = boxes(current.root).find(box => box.children.length === 0 && strip(box.component.render(box.rect.width)[0] ?? "").startsWith(" MAIN "));
+		const nav = boxes(current.root).find(box => box.children.length === 0 && strip(box.component.render(box.rect.width)[0] ?? "").trimStart().startsWith("MAIN "));
 		assert.ok(nav, "navigation remains visible");
 		const [row] = nav.component.render(nav.rect.width);
 		const plain = strip(row!);
@@ -242,12 +242,24 @@ test("six compact destination labels fit the rail and every tab remains selectab
 		const index = labels.indexOf(label);
 		const painted = nav.component.render(50)[0]!.match(/^(.*?)\x1b\[7m(.*?)\x1b\[27m/);
 		assert.ok(painted, "the selected tab has an accent fill");
-		const start = index === 0 ? 0 : position - 3;
-		const end = index === labels.length - 1 ? 50 : position + label.length + 2;
+		const start = Math.floor(index * 50 / labels.length);
+		const end = Math.floor((index + 1) * 50 / labels.length);
 		assert.equal(strip(painted[1]!).length, start);
 		assert.equal(strip(painted[2]!), plain.slice(start, end));
 		assert.match(strip(next.lines.join("\n")), new RegExp(`${label} BODY`));
 	}
+});
+
+test("two visible tabs split the full width into centered, clickable segments", t => {
+	const f = fixture(t);
+	const nav = f.navigation();
+	const plain = `${" ".repeat(10)}MAIN${" ".repeat(22)}GIT${" ".repeat(11)}`;
+	assert.deepEqual(nav.render(50).map(strip), [plain, ""]);
+	assert.equal(f.click(nav, 49)?.handled, true, "right edge selects GIT");
+	assert.match(f.frame().lines.map(strip).join("\n"), /git body/);
+	assert.equal(strip(nav.render(50)[0]!.split("\x1b[7m")[0]!).length, 25);
+	assert.equal(f.click(nav, 24)?.handled, true, "last cell of the first segment selects MAIN");
+	assert.match(f.frame().lines.map(strip).join("\n"), /TODOS/);
 });
 
 test("navigation uses the completed tool background, keeps the accent fill and leaves one blank row", t => {
@@ -256,10 +268,10 @@ test("navigation uses the completed tool background, keeps the accent fill and l
 		setChromeSurface(surface);
 		const f = fixture(t);
 		const nav = f.navigation();
-		assert.deepEqual(nav.render(50), [`\x1b[48;5;53m\x1b[7m\x1b[35m MAIN  \x1b[39m\x1b[27m\x1b[37m   GIT ${" ".repeat(36)}\x1b[39m\x1b[49m`, ""]);
-		assert.equal(f.click(nav, 10)?.handled, true);
+		assert.deepEqual(nav.render(50), [`\x1b[48;5;53m\x1b[7m\x1b[35m${" ".repeat(10)}MAIN${" ".repeat(11)}\x1b[39m\x1b[27m\x1b[37m${" ".repeat(11)}GIT${" ".repeat(11)}\x1b[39m\x1b[49m`, ""]);
+		assert.equal(f.click(nav, 30)?.handled, true);
 		assert.equal(f.frame().lines.length, 20);
-		assert.deepEqual(nav.render(50), [`\x1b[48;5;53m\x1b[37m MAIN  \x1b[39m\x1b[7m\x1b[35m   GIT ${" ".repeat(36)}\x1b[39m\x1b[27m\x1b[49m`, ""]);
+		assert.deepEqual(nav.render(50), [`\x1b[48;5;53m\x1b[37m${" ".repeat(10)}MAIN${" ".repeat(11)}\x1b[39m\x1b[7m\x1b[35m${" ".repeat(11)}GIT${" ".repeat(11)}\x1b[39m\x1b[27m\x1b[49m`, ""]);
 	}
 });
 
@@ -271,12 +283,12 @@ test("tab clicks switch destinations, reset scroll and reject previous content b
 	const y = rows.findIndex(row => row.includes("task"));
 	assert.equal(f.click(scroll, 4, y)?.handled, true);
 	assert.equal(f.received.at(-1)?.[0], "main");
-	assert.equal(f.click(navigation, 7), undefined, "inter-tab spacing is inert");
-	assert.equal(f.click(navigation, 10, 1), undefined, "click below the tab row is inert");
+	assert.equal(f.click(navigation, 50), undefined, "the column past the bar is inert");
+	assert.equal(f.click(navigation, 30, 1), undefined, "click below the tab row is inert");
 	scroll.updateLayout(40, 10, () => {});
 	scroll.scrollBy(5);
 	assert.equal(scroll.scrollTop, 5, "control actually scrolled before switching");
-	assert.equal(f.click(navigation, 10)?.handled, true);
+	assert.equal(f.click(navigation, 30)?.handled, true);
 	assert.equal(f.click(scroll, 4, y), undefined, "old MAIN hit map cannot dispatch");
 	const switched = f.frame().lines.join("\n");
 	assert.match(switched, /git body/); assert.doesNotMatch(switched, /ctrl\+shift\+t|cost/);
@@ -292,11 +304,11 @@ test("tab clicks switch destinations, reset scroll and reject previous content b
 });
 
 test("provider removal and resize make cached navigation and GIT hits inert, then restore MAIN", t => {
-	const f = fixture(t); const nav = f.navigation(); f.click(nav, 10);
+	const f = fixture(t); const nav = f.navigation(); f.click(nav, 30);
 	const scroll = f.scroll(); const y = scroll.render(50).findIndex(row => row.includes("git body"));
 	f.removeGit();
 	assert.equal(f.click(scroll, 4, y), undefined);
-	assert.equal(f.click(nav, 10), undefined);
+	assert.equal(f.click(nav, 30), undefined);
 	assert.doesNotMatch(f.frame().lines.join("\n"), /GIT|FIXTURE/);
 	assert.match(f.frame().lines.join("\n"), /TODOS/);
 	f.host.terminal.columns = 139;

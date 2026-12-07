@@ -1,0 +1,234 @@
+# Linking intercom peers on a LAN
+
+Two Gentle Shell machines on the same network can talk to each other's sessions
+without a relay, a shared account, or a service in the middle. You link them
+once, explicitly, by pairing a credential on one machine and pointing it at an
+address you typed yourself. After that, each machine can list the other's
+opted-in sessions and send messages into them.
+
+This guide covers the peer link: what it allows, how to set it up, which
+guarantees it gives, and what it does not do yet. It describes the LAN intercom
+foundation (#3664). Where an exact command or flag is not final, the step says
+so: the command lands with the implementation rather than being guessed here.
+For the measured feasibility evidence behind the model, see
+[LAN intercom: security boundary](lan-intercom-security.md).
+
+## What linking does, and what it never does
+
+| A linked peer can | A linked peer cannot |
+| --- | --- |
+| List the active sessions on the other machine that opted in, as `machine / alias` | See a session that did not opt in |
+| Send a message to one of those sessions | Start, steer, close, or otherwise control a session, or a turn inside one |
+| Receive a reply sent back through the same link | Read transcripts, history, thinking, or tool output |
+| | Open a terminal, read or write files, or administer the machine |
+
+The link is one credential per peer, and it carries exactly two operations:
+list and send. A session on the other machine appears only if it opted in on its
+own machine; a session that did not opt in is neither visible nor reachable,
+whether or not the two machines can reach each other over the network.
+
+A message you send does not run anything on the other side. It waits in that
+session's passive inbox until the receiving session reads its inbox locally —
+see [Message lifecycle](#message-lifecycle-admitted-is-not-read-is-not-replied).
+The transport never becomes a remote control for the other machine.
+
+## Linking two machines
+
+Throughout this section, machine **B** receives and machine **A** connects to
+it. The operation is symmetric: to link both directions, repeat it with the
+roles swapped, or pair two peers so each side has its own credential.
+
+### 1. Decide the address B will listen on
+
+Pick one explicit `host:port` — the LAN address of B and a port you chose. The
+bridge binds that exact TCP address. Do not bind a subnet-wide address such as
+`0.0.0.0` and do not open a UDP port: intercom mode has no discovery listener,
+so nothing needs to answer on UDP. Reachability is a deliberate choice per peer,
+not a default.
+
+Where the address is written is a decision for the deployment, not for this
+guide; what matters is that it is an address you typed, not one learned from the
+network.
+
+### 2. Start B's listener
+
+Start the intercom bridge on B with that address. The bridge is an HTTPS
+listener built on the vendored `serve` TLS and HTTP helpers, and it exposes a
+GET route that lists opted-in activations plus a POST route that delivers to the
+passive inbox. The exact command and route paths land with the implementation.
+
+The listener's TLS identity is a self-signed certificate created on first run
+and kept owner-only (`0600`) in B's serve directory. B's identity for a peer is
+not a hostname and not a CA chain: it is the base64url SHA-256 fingerprint of
+that certificate.
+
+### 3. Generate a pairing code on B
+
+A pairing code is short, single-use, and short-lived (five minutes in the
+vendored auth module). It is Crockford base32, so it is case-insensitive and
+`O`/`I`/`L` are read as `0`/`1`/`1`; separators and spaces are ignored. Codes
+are kept only as hashes in memory and are removed after the first redemption
+attempt that names them. The exact command lands with the implementation.
+
+The code is the secret you move between the machines by hand. B never broadcasts
+it, and nothing about it is derived from the network.
+
+### 4. Redeem the code on A
+
+On A, redeem the code to create the peer link. The result is stored as a peer
+entry: the machine alias, the explicit `host:port`, and the credential issued by
+B. Peer config lives in `<agentHome>/gentle-agents/intercom-peers.json`; the
+credential is never written into a repository, a committed config file, or a
+shell history you share. Failed redemption is rate-limited by the vendored auth
+module, so a mistyped or expired code fails rather than being guessed. The exact
+command lands with the implementation.
+
+### 5. Verify the TLS fingerprint out-of-band
+
+Redeeming a code tells you that a server knows the code. It does not, on its
+own, tell you which machine you reached, so confirm the identity through a
+channel the network cannot influence: read the fingerprint from B itself (its
+`serve` TLS identity reports it, so another terminal on B is enough) and compare
+it with the fingerprint A saw in the handshake. If they differ, stop and
+re-pair; do not send a message.
+
+The vendored TLS helpers support both halves of this. A client can read the
+fingerprint a server presents before trusting it (`peekFingerprint`), and the
+pairing proof binds a pairing code to that fingerprint
+(`scrypt`, then `HMAC-SHA256(fingerprint ‖ nonce)`), so a server that never saw
+the code cannot answer it. After pairing, A pins the fingerprint it accepted:
+`connectPinned` ends the handshake before a request byte is sent
+(`fingerprint_mismatch`) if the certificate changed. A changed address on B does
+not replace its certificate, because peers pin the fingerprint, not the names.
+
+### 6. Confirm the link from a session on A
+
+From a session on A, the orchestrator session list shows the other machine's
+opted-in sessions as `machine / alias`, for example `workbox / Backend`. Pick
+one and send with the normal message tool; the destination resolves through the
+link.
+
+If B's session is not listed, check, in this order: that it opted in, that B's
+listener is running on the configured address, that A's peer entry has the
+right `host:port`, and that the fingerprint still matches.
+
+## Security model
+
+### Reachability and authorization are separate controls
+
+Binding a TCP port and letting a source address reach it decides only who can
+knock. It grants nothing. Every list and send is authenticated first: no
+credential is rejected as unauthorized (`401`), and a valid credential without
+the intercom scope is rejected as forbidden (`403`), whatever address it came
+from. This is
+why an allow rule covering a subnet is not a substitute for a scope, and why a
+scope is not a reason to expose the port to a whole subnet. Use both, narrowly.
+
+### The intercom scope
+
+The pairing issues a revocable credential whose only scope is `intercom`, and
+that scope grants exactly two operations: list the opted-in sessions on the
+listening machine, and send a message to one of them. It does not grant session
+operations, terminal, file access, history, administration, or any other
+existing `serve` route. A credential presented to a route outside the intercom
+scope is refused, not narrowed.
+
+### Credentials, storage, and revocation
+
+- On the listening side, only a SHA-256 hash of each issued token is stored, in
+  an owner-only devices file; the token itself is never written down there.
+- On the connecting side, the credential is part of the peer entry in
+  `<agentHome>/gentle-agents/intercom-peers.json`, under the agent home and
+  owner-only. It is never stored in a repository.
+- Revocation takes effect at once: the device record is deleted, its outstanding
+  tickets die, and any of its live streams are closed. The next list or send
+  from that peer fails; nothing is queued for it, and re-linking requires a new
+  pairing code.
+- Linking is per pair of machines. There is no shared secret, no account, and no
+  central authority that could authorize a third machine.
+
+### What the receiving side enforces, not the message
+
+The origin of a remote message is recorded by the receiving runtime in trusted
+metadata, not in the message text: a peer cannot imitate the marks that tell a
+session a message came from outside. Authorization is checked against that
+metadata by the runtime, independently of what the model is shown, because text
+a peer composes is never a policy input.
+
+## Message lifecycle: admitted is not read is not replied
+
+The three states are distinct, and conflating them is the usual source of
+confusion:
+
+1. **Admitted** — the bridge authenticated the sender, resolved the destination
+   to one exact activation, and queued the message in that activation's passive
+   inbox. Admission is a queue status: `admitted`, or `inactive`,
+   `invalid-message`, or `full` when the destination is gone, the payload is not
+   acceptable, or the queue is at its bound. It is never an acknowledgement that
+   a session received anything, and it never starts a turn.
+2. **Read** — the receiving session drains its inbox through its local read
+   path, which surfaces the payload to the model in that session. Only that
+   local path drains the queue; the delivery path never does. A remote message
+   never starts or steers a turn, never wakes an idle session, and is not user
+   authorization: the model is shown a message from outside, not an instruction
+   from the person at the keyboard.
+3. **Replied** — a reply is a new message sent back through the link, with its
+   own ID and a reference to the original. It is not the delivery
+   acknowledgement of your message. Both directions use the same send path, so a
+   reply is bounded and admitted by the same rules as any other message.
+
+The inbox is bounded: currently 32 queued messages and 4096 bytes per message
+(UTF-8, non-empty after trimming). Past those bounds a message is rejected as
+`invalid-message` or `full` rather than truncated or retried forever.
+
+A destination is an activation, not a name. If the session you listed closed, or
+a different session took over the same alias, delivery is rejected as stale
+instead of being handed to the replacement. That is why a send can fail after a
+list that succeeded a minute earlier: sending to whoever now holds the name is
+worse than not sending.
+
+## Limitations
+
+- **LAN only.** There is no relay, no NAT traversal, and no internet path. Both
+  machines have to reach each other directly, on an address you configure.
+- **No UDP discovery, by design.** A discovery responder answers any client on
+  the subnet without authentication and reveals hostname, port, and TLS
+  fingerprint; rate limits reduce how often it answers, not what it exposes.
+  Intercom mode therefore has no UDP listener at all, and the peer address is
+  something you type. Identity is verified out-of-band instead of trusted from
+  discovery, and discovery would not have removed the reachable TCP identity
+  surface anyway.
+- **No relay and no store-and-forward.** A message is delivered to a live
+  activation or rejected. If B is off, the send fails; nothing is held for later.
+  The inbox is in memory for the life of the activation, so queued messages do
+  not survive a close or a restart.
+- **An unlinked client can do nothing.** Without a credential it cannot list
+  sessions or send a message; at most it can reach a TCP port. A credential
+  issued by a different machine does not work here either. There is no anonymous
+  read path in intercom mode and no "trusted subnet" shortcut.
+- **Not a general remote interface.** No session control, no history, no
+  terminal, no files, no administration. If you need those, they are a different
+  feature with a different authorization decision.
+- **Foundation scope.** The link, the scope, the passive inbox, and the
+  no-discovery policy are in place; bidirectional verification on a physical LAN
+  is recorded as separate evidence, so this guide does not claim end-to-end LAN
+  support beyond what that evidence shows.
+
+## Provenance and credit
+
+The bridge does not depend on the draft `serve` pull request. The auth, TLS, and
+HTTP helpers it uses were vendored into this repository so the bridge is
+self-contained: `lib/serve-auth.ts` (device pairing, scoped tokens), `lib/serve-tls.ts`
+(self-signed identity, fingerprint pinning, pairing proof), and `lib/serve-http.ts`
+(bodies, JSON responses, SSE, scope checks). Original code and authorship are
+**Ismael Osuna**'s; the vendoring commit keeps that authorship
+(`110935fb3`), and the pairing/TLS/HTTP behavior described above is his design.
+The passive inbox the bridge delivers into is `lib/passive-intercom-inbox.ts`
+(`1fef9d707`).
+
+## See also
+
+- [LAN intercom: security boundary and feasibility](lan-intercom-security.md) —
+  what was measured on hardware, and the gates that remain.
+- [Gentle Agents activity](gentle-agents-activity.md) — the local orchestrator
+  session list and presence model the remote list extends.

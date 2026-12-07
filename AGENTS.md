@@ -17,11 +17,11 @@ Prerequisites, once per machine: install the CodeRabbit CLI, sign in with
 # Review the work that is not committed yet, including new files
 coderabbit review --agent --uncommitted --include-untracked
 
-# Review the committed slice against the base branch
-coderabbit review --agent --committed --base main
+# Review the committed slice against the branch this PR targets
+coderabbit review --agent --committed --base "$(gh pr view --json baseRefName -q .baseRefName)"
 
 # The same slice, but fail the command on a major or critical finding
-coderabbit review --agent --committed --base main --gate major
+coderabbit review --agent --committed --base "$(gh pr view --json baseRefName -q .baseRefName)" --gate major
 
 # Read back the most recent stored result for this branch and directory
 coderabbit review findings
@@ -32,7 +32,9 @@ coderabbit usage
 
 Without a scope flag the command reviews tracked changes, including unstaged
 edits, so pass `--committed --base <branch>` whenever the gate has to describe
-the committed slice alone.
+the committed slice alone. Use the base the pull request actually targets —
+`main` here, but another branch when the PR was opened against it — because a
+wrong base gates commits outside the slice or misses the slice's own changes.
 
 `--agent` prints one JSON object per line, which is what an agent should parse.
 Without it the output is plain text for a human.

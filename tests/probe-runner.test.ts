@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
@@ -15,9 +15,9 @@ const q = (path: string) => `"${path.replaceAll("\\", "/")}"`;
 
 type Run = { code: number | null; stdout: string; stderr: string; elapsedMs: number; receipt?: Record<string, unknown> };
 
-function start(args: string[], command: string) {
+function start(args: string[], command: string, env: NodeJS.ProcessEnv = process.env) {
 	const began = Date.now();
-	const child = spawn(process.execPath, [runner, ...args, "--", command], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+	const child = spawn(process.execPath, [runner, ...args, "--", command], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 	let stdout = "", stderr = "";
 	child.stdout.on("data", chunk => { stdout += chunk; });
 	child.stderr.on("data", chunk => { stderr += chunk; });
@@ -145,3 +145,74 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
 		await assertGone(recordedPids(dir));
 	});
 }
+
+// S23 (Josh, Windows: first probe start failed with exit 134 and empty system variables): the runner itself
+// builds the clean probe environment instead of the model assembling `env -i`.
+const WINDOWS_ROOTS = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ProgramData"];
+// Variables the shell (bash: PWD, SHLVL, _) or macOS (__CF_USER_TEXT_ENCODING) add on their own.
+const SHELL_ADDED = new Set(["PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"]);
+const parentWithSecret = { ...process.env, SECRET_X: "must-not-leak" };
+const samePath = (path: string) => (win32 ? resolve(path).toLowerCase() : resolve(path));
+function scratchDir(t: test.TestContext) {
+	const dir = mkdtempSync(join(tmpdir(), "gentle-pi-probe-scratch-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+const printEnv = `console.log(JSON.stringify(process.env));`;
+
+test("S23: with --scratch the probe starts with only the runner-built clean environment plus --env pairs", async t => {
+	const scratch = scratchDir(t);
+	const { command } = probe(t, printEnv);
+	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch, "--env", "FOO=bar", "--env", "WITH_EQ=a=b"], command, parentWithSecret).done;
+	assert.equal(run.code, 0, run.stderr);
+	assert.equal(run.receipt?.cleanEnv, true);
+	assert.equal(run.receipt?.finished, true);
+	const env = JSON.parse(run.stdout.split("\n")[0]) as Record<string, string>;
+	assert.equal(env.SECRET_X, undefined, "a parent variable leaked into the probe");
+	assert.equal(env.FOO, "bar");
+	assert.equal(env.WITH_EQ, "a=b");
+	assert.equal(env.NO_UPDATE_NOTIFIER, "1");
+	assert.equal(samePath(env.HOME), samePath(join(scratch, "home")));
+	assert.equal(samePath(env.TMPDIR), samePath(join(scratch, "tmp")));
+	assert.equal(samePath(env.NODE_COMPILE_CACHE), samePath(join(scratch, "node-compile-cache")));
+	assert.ok(existsSync(env.HOME) && existsSync(env.TMPDIR), "HOME and TMPDIR exist");
+	if (win32) {
+		// Git Bash adds its own variables and PATH entries, so Windows checks the required ones by name.
+		for (const name of ["TMP", "TEMP"]) assert.equal(samePath(env[name]), samePath(join(scratch, "tmp")), name);
+		assert.equal(samePath(env.USERPROFILE), samePath(join(scratch, "home")));
+		for (const name of WINDOWS_ROOTS) if (process.env[name] !== undefined) assert.equal(env[name], process.env[name], name);
+		assert.ok(env.PATH, "PATH");
+		return;
+	}
+	assert.equal(env.PATH, process.env.PATH);
+	const allowed = ["FOO", "HOME", "NODE_COMPILE_CACHE", "NO_UPDATE_NOTIFIER", "PATH", "TMPDIR", "WITH_EQ"];
+	assert.deepEqual(Object.keys(env).filter(name => !SHELL_ADDED.has(name)).sort(), allowed);
+});
+
+test("S23: an invalid --env name or --scratch is rejected with exit 2 before any probe runs", async t => {
+	const scratch = scratchDir(t);
+	const { dir, command } = probe(t, `import { writeFileSync } from "node:fs"; writeFileSync($DIR + "/ran", "");`);
+	const cases: [string[], RegExp][] = [
+		[["--scratch", scratch, "--env", "1BAD=x"], /invalid --env "1BAD=x": expected NAME=value with NAME matching/],
+		[["--scratch", scratch, "--env", "NOVALUE"], /invalid --env "NOVALUE"/],
+		[["--scratch", scratch, "--env", "BAD-NAME=x"], /invalid --env "BAD-NAME=x"/],
+		[["--scratch", "relative/dir"], /--scratch must be an existing absolute directory: relative\/dir/],
+		[["--scratch", join(scratch, "missing")], /--scratch must be an existing absolute directory/],
+		[["--env", "FOO=bar"], /--env requires --scratch/],
+	];
+	for (const [args, message] of cases) {
+		const run = await start(args, command).done;
+		assert.equal(run.code, 2, args.join(" "));
+		assert.match(run.stderr, message);
+		assert.equal(run.stdout, "", args.join(" "));
+	}
+	assert.equal(existsSync(join(dir, "ran")), false, "no probe ran");
+});
+
+test("without --scratch the probe still inherits the runner's environment and the receipt has no cleanEnv", async t => {
+	const { command } = probe(t, printEnv);
+	const run = await start(["--window", "5", "--budget", "20"], command, parentWithSecret).done;
+	assert.equal(run.code, 0, run.stderr);
+	assert.equal(JSON.parse(run.stdout.split("\n")[0]).SECRET_X, "must-not-leak");
+	assert.equal(run.receipt?.cleanEnv, undefined);
+});

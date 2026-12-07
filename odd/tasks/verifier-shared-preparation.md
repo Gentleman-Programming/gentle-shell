@@ -30,6 +30,8 @@ Replace the verifier's copy-based isolation (full `--no-local` clone plus byte c
 
 - S22 Discord (zhalker, 2026-12-07): "la nueva update prepara un entorno aislado de Git y para ellos elimina las variables GIT_* y con ello se borran los safe.directory que autorizo para los proyectos. Como eso no llega al preparador, no puede arrancar siquiera. ¿Sería posible solo de algún modo seguro que el preparador obtenga de una fuente confiable la autorización de safe.directory?" (repositories on SMB shares he cannot clone locally). The preparer forwards exactly the `safe.directory` values the user already trusts in Git's protected scopes (system, global, command; read with the caller's own environment, `git config --show-scope --get-all safe.directory`) to its Git commands through command-scope config (`GIT_CONFIG_COUNT`), which Git honors for safe.directory; repository-scope values are never forwarded and nothing else from global/system config is read.
 
+- S23 Discord (Josh, 2026-12-07, Windows, main cb5f46795ff9): "Hubo un fallo inicial de arranque en Windows (exit code 134, variables de sistema vacías), pero el propio verificador consiguió resolverlo y continuar." The clean probe environment is built by `scripts/run-probe.mjs` itself, never by the model: the runner starts each probe with only `PATH`, `HOME` and `TMPDIR` (HOME/TMPDIR inside the scratch), `NODE_COMPILE_CACHE` inside the scratch and `NO_UPDATE_NOTIFIER=1`, plus on Windows the parent's `SystemRoot`, `windir`, `ComSpec`, `PATHEXT`, `SystemDrive`, `ProgramFiles`, `ProgramFiles(x86)`, `ProgramW6432`, `CommonProgramFiles`, `CommonProgramFiles(x86)`, `CommonProgramW6432`, `ProgramData`; explicit `--env NAME=value` pairs the handoff authorizes are added. The prompt stops asking the model to assemble `env -i`.
+
 ## Tasks
 
 - T1 S1-S7 preparer rewrite + tests (`scripts/prepare-verifier.mjs`, `tests/verifier-preparation.test.ts`) — worker — commit: 31ece7ad6
@@ -44,6 +46,7 @@ Replace the verifier's copy-based isolation (full `--no-local` clone plus byte c
 - T12 S18 probe time bounds + liveness/restart, S19 mid-command steering + running-command visibility, S21 launch preflight — workers — commits: 612d53a6a, 261b7cdc7, 7566e26c5, 198765131, 49577bf6b (also S16 status wiring)
 - Delivery: draft PR #3732 (12 commits, ~2400 authored lines; single PR chosen for one release)
 - T15 S22 forward protected safe.directory into the preparer — worker — pending
+- T16 S23 clean probe env inside the runner — worker — pending
 - T7 Release per gentle-pi-release skill (L5) — dropped by L13
 - T13 Merge PR #3732 after verify + CI green — parent — pending
 - T14 Comment on each issue asking reporters to confirm on main — parent — pending
@@ -71,4 +74,5 @@ Replace the verifier's copy-based isolation (full `--no-local` clone plus byte c
 - L19 Evidence (T3 recheck on 2af9cd9b8): S2 index + no-remote met; S15/S19 met (advisory: label + hyphenated word over-redacts); S21 regression (any outside directory disabled commit checks) and #3385 still failing with real /usr/bin/mktemp (DARWIN_USER_TEMP_DIR). Second correction (same blockers still failing) applied inline with RED observed: per-directory commit resolution; darwin per-user temp root.
 - L20 Delivery: PR #3732 squash-merged as 856f0ab (CI 9/9 incl. Windows; native review approved for 00305b9dd and 612d53a6a, the rest under budget). 13 issues asked to confirm on main. Follow-up RDD work shipped in #3734 (208d316); gentle-ai follow-ups #6404, #6405, comments on #6332, #6086.
 - L21 (user) "tengo comentarios sobre los cambios de verify que hicimos, muchos dicen que se arreglo todo pero tambien esta este caso" + zhalker's report (S22). Parent evidence: git 2.53 honors `-c safe.directory=` and `GIT_CONFIG_COUNT` safe.directory (command scope); `GIT_TEST_ASSUME_DIFFERENT_OWNER=1` reproduces "detected dubious ownership"; `git config --show-scope --get-all safe.directory` lists global/command values.
+- L22 (user) shared Josh's field report (Windows, pnpm, main cb5f46795ff9: verification completed; first start exit 134 with empty system variables, self-recovered); chose "Sí, moverlo al runner".
 - L4 Evidence: on this repo (154MiB packs) `clone --no-local --no-checkout` 2.47s / 84MB vs `clone --shared --no-checkout` 0.04s / 356KB; `checkout-index -a` 0.2s.

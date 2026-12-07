@@ -107,7 +107,7 @@ An allow verdict only returns control to the original executor and remaining gua
 
 - Existing hard denials, recognized destructive-operation confirmations, configured restrictions, sensitive paths, and explicit user constraints remain applicable.
 - Auto cannot modify the permission store through the protected model tool paths to grant itself more authority.
-- User-question tools, native review/maintenance consent, opaque-token decisions and delegation-control tools retain their independent contracts. The classifier does not answer them.
+- User-question tools, native review/maintenance consent, opaque-token decisions and delegation-control tools retain their independent contracts. The classifier does not answer them. Without an active review session permission, the only way the review question is answered without you is the opt-in [review consent policy](#review-consent-policy), which is independent of the permission mode. When a review session permission is active, the host answers it and the policy is skipped.
 - The mode does not choose an unknown remote destination, account or credential, or authorize ambient credential discovery.
 - Calls that execute outside Pi's intercepted tool pipeline are outside this hook's coverage. A custom tool is inspected by its name and arguments, not by executing or proving its implementation.
 
@@ -153,3 +153,27 @@ Auto is contextual permission checking, **not an operating-system sandbox or a g
 The design follows Claude Code's general Auto approach, not a claim of identical proprietary classifier behavior. Offline tests establish gating, cancellation, precedence and SDK integration mechanics—not real-provider classification accuracy.
 
 Reference: [Claude Code permission modes](https://code.claude.com/docs/en/permission-modes) and [Anthropic's Auto mode engineering article](https://www.anthropic.com/engineering/claude-code-auto-mode).
+
+## Review consent policy
+
+Super Yolo does not answer the RDD review question, and it does not change. If an unattended session should not stop on that question, set the **review consent policy** in `/gentle:rdd`. It only applies to interactive sessions: headless/RPC and child sessions do not use this policy, so setting it does not stop them from pausing for review consent. It is independent of the permission mode, off by default, and only decides who answers the existing review consent question for a candidate.
+
+| Preset | Medium risk | High risk |
+| --- | --- | --- |
+| `manual` (default) | ask | ask |
+| `risk-based` | approve | ask |
+| `unattended` (explicit opt-in) | approve | approve |
+
+- **Scope and source.** Choose it for this repository or machine-wide. A repository choice beats the machine-wide one, and `/gentle:rdd` (and the RDD row in `/gentle:customize`) names the deciding source once a policy is configured. "Use the machine-wide setting for this repository" clears the repository choice. Nothing changes for anyone who never configures it. A repository choice lives in that clone's Git common directory and never applies to another repository; a malformed policy file asks.
+- **Same path.** An automatic answer replays the same consent envelope through the same `answer-consent` step as a manual one, applies to that candidate only (no session grant is created) and is recorded in the result as `review_consent_policy` plus a notice.
+- **Unknown risk always asks.** A risk level that is not exactly `medium` or `high` is never answered automatically.
+- **What stays human.** Maintenance and recovery authorization, abandonment and other opaque-token decisions are never answered by the policy, and the RDD kill switch (`/gentle:rdd`, `gentle-ai review mode disable`) and an explicit decline still work.
+- **Approving a review is not delivery.** It approves running the review for that candidate. It never approves its findings, a commit, a push, a pull request or a release, which keep their own approval.
+- A policy file can also set the `custom` preset to decline a level automatically; the selector only offers the three presets. The file needs `schema` and one action per risk level, for example:
+
+  ```json
+  {"schema":"gentle-pi.review-consent-policy/v1","preset":"custom","levels":{"medium":"approve","high":"decline"}}
+  ```
+
+  Each level takes one of `ask`, `approve` or `decline`. A file missing `schema` or a level is malformed and asks.
+- **Where the file lives.** For one repository: `<git-common-dir>/gentle-pi/review-consent/policy.json`. Machine-wide: `<gentlePiConfigHome>/review-consent-policy.json`. The repository file beats the machine-wide one. On POSIX the file must be a regular file (not a symlink) owned by the current user, with no group or other write bits (for example `chmod 600`). Anything else is ignored and the policy asks. On Windows only the regular-file check applies.

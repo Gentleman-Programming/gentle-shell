@@ -1,7 +1,7 @@
 import { Container, ScrollView, VStack, truncateToWidth, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { setSidebarHover, sidebarState, type SidebarRail } from "./shell-sidebar.ts";
 import type { ShellBarTheme } from "./shell-bar.ts";
-import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, type CardStyle, type CardTheme } from "./shell-card.ts";
+import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, surfaceOpener, type CardStyle, type CardTheme } from "./shell-card.ts";
 import { chromeSurface, PANEL_ROW_INDENT, panelSurfaceOpener, sectionGap } from "./shell-panel.ts";
 import { renderSidebarBanner } from "./shell-sidebar-banner.ts";
 import type { Density, HeaderPlacement, StatusPlacement } from "./visual-customization-policy.ts";
@@ -264,26 +264,46 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		scrollbarTrackStyle: (text) => theme.fg("border", text),
 		scrollbarThumbStyle: (text) => theme.fg("accent", text),
 	});
-	const tabGeometry = (items: readonly SidebarDestination[]) => {
+	const tabGeometry = (items: readonly SidebarDestination[], width: number) => {
+		const labelWidths = items.map(item => visibleWidth(item.label));
+		const minimum = labelWidths.reduce((sum, labelWidth) => sum + labelWidth + 2, 0);
+		if (width < minimum) return [];
+		// Prefer equal segments. When a long label would not fit, reserve label
+		// widths first and distribute the remaining space instead.
+		const equal = labelWidths.every(labelWidth => labelWidth + 2 <= Math.floor(width / items.length));
+		const available = equal ? width : width - minimum;
 		let start = 0;
-		return items.map(item => { const tab = { ...item, start, end: start + visibleWidth(item.label) + 2 }; start = tab.end + 3; return tab; });
+		return items.map((item, i) => {
+			const labelWidth = labelWidths[i]!;
+			const share = Math.floor((i + 1) * available / items.length) - Math.floor(i * available / items.length);
+			const end = start + share + (equal ? 0 : labelWidth + 2);
+			const tab = { ...item, start, end, labelWidth };
+			start = end;
+			return tab;
+		});
 	};
 	const navigation: Component = {
 		render(width) {
 			if (!prepared || prepared.destinations.length < 2) return [];
-			const tabs = tabGeometry(prepared.destinations);
-			if (tabs.at(-1)!.end > width) return [];
-			const active = tabs.find(tab => tab.id === prepared!.destination)!;
-			const labels = tabs.map(tab => theme.fg(tab.id === active.id ? "accent" : "muted", tab.id === active.id ? `[${tab.label}]` : ` ${tab.label} `)).join("   ");
-			const rule = theme.fg("border", "─".repeat(active.start)) + theme.fg("accent", "─".repeat(active.end - active.start)) + theme.fg("border", "─".repeat(width - active.end));
-			return [labels + " ".repeat(width - visibleWidth(labels)), rule].map(row => paintSurfaceRow(row, panelSurfaceOpener(theme)));
+			const tabs = tabGeometry(prepared.destinations, width);
+			if (tabs.length === 0) return [];
+			const active = prepared.destination;
+			const surface = surfaceOpener(theme, "toolSuccessBg") || surfaceOpener(theme, "userMessageBg") || surfaceOpener(theme, "selectedBg");
+			const labels = tabs.map(tab => {
+				const padding = tab.end - tab.start - tab.labelWidth;
+				const left = Math.floor(padding / 2);
+				const text = " ".repeat(left) + tab.label + " ".repeat(padding - left);
+				if (tab.id !== active) return theme.fg("userMessageText", text);
+				const label = theme.fg("accent", theme.bold(text));
+				return surface ? `\x1b[7m${label}\x1b[27m` : label;
+			}).join("");
+			return [paintSurfaceRow(labels, surface), ""];
 		},
 		invalidate() {},
 		handleMouse(event) {
 			const current = prepared;
 			if (event.type !== "click" || event.button !== "left" || event.y !== 0 || !current || current.destinations.length < 2 || !sameDestinations(current.destinations, destinations()) || stopped || failed || !state.active || !state.ownsHost?.() || current.width !== tui.terminal.columns || current.root !== host.layoutRoot || current.revision !== cache.revision) return undefined;
-			const tabs = tabGeometry(current.destinations);
-			if (tabs.at(-1)!.end > event.width) return undefined;
+			const tabs = tabGeometry(current.destinations, event.width);
 			const hit = tabs.find(tab => event.x >= tab.start && event.x < tab.end);
 			if (!hit) return undefined;
 			if (selected !== hit.id) { selected = hit.id; onDestination(selected); setSidebarHover(tui); scroll.scrollTo(0); tui.requestRender(); }

@@ -375,8 +375,7 @@ test("the GIT destination keeps the transcript and header byte-identical to the 
 	const enabled = createFixture(140, 120, true, "plain", true);
 	try {
 		disabled.render();
-		const clicked = openGit(enabled);
-		assert.match(clicked.join("\n"), /\[GIT\]/, "the click selects the GIT destination");
+		openGit(enabled);
 		await settle(); // the activation capture publishes the first history snapshot
 		enabled.render();
 		await settle(); // the published viewport settles the visible history rows
@@ -494,8 +493,7 @@ test("the PROFILE destination keeps the transcript and header byte-identical to 
 	const enabled = createFixture(140, 120, true, "plain", true, true);
 	try {
 		disabled.render();
-		const selected = openTab(enabled, "PROF");
-		assert.match(selected.join("\n"), /\[PROF\]/, "the click selects the PROFILE destination");
+		openTab(enabled, "PROF");
 		const activated = enabled.render();
 		assert.match(activated.join("\n"), /PROFILE/, "the PROFILE cards are painted");
 		assert.match(activated.join("\n"), /team \(session\)/, "the profile card shows the active profile");

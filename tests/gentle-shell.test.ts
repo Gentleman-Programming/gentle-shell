@@ -449,7 +449,7 @@ test("legacy preview environment variable does not enable demo tabs", async () =
 			const first = frame();
 			const text = stripAnsi(first.lines.join("\n"));
 			assert.match(text, /TRANSCRIPT/);
-			assert.doesNotMatch(text, /\[MAIN\]|\[GIT\]|GIT PREVIEW|Demo only/);
+			assert.doesNotMatch(text, / MAIN (?= {2})| GIT (?= {2})|GIT PREVIEW|Demo only/);
 		} finally {
 			footer.dispose();
 			await fire(handlers, "session_shutdown", ctx);
@@ -516,7 +516,7 @@ test("lazy sidebar Git mount leaves both metadata paths idle until selected", as
  const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => lazySidebarReply(cwd, args), "on");
  assert.deepEqual(sidebar.resolutions, sidebar.baseline, "footer mount must not add synchronous resolver calls");
  assert.deepEqual(sidebar.calls, []);
- for (let i = 0; i < 3; i++) assert.match(sidebar.text(), /\[MAIN\].*GIT.*TREE/);
+ for (let i = 0; i < 3; i++) assert.match(sidebar.text(), / MAIN +GIT +TREE /);
  await settle();
  assert.deepEqual(sidebar.calls, [], "repeated inactive frames never start sidebar Git");
  assert.equal(sidebar.click("TREE")?.handled, true);
@@ -531,11 +531,11 @@ test("lazy TREE status contains a host repaint exception and still paints the re
  let finish!: (result: ReturnType<typeof gitReply>) => void;
  const status = new Promise<ReturnType<typeof gitReply>>(resolve => { finish = resolve; });
  const sidebar = await lazySidebarGit(t, "off", async (cwd, args) => args[0] === "status" ? status : lazySidebarReply(cwd, args), "on");
- assert.match(sidebar.text(), /\[GIT\].*TREE/);
+ assert.match(sidebar.text(), / GIT +TREE /);
  assert.equal(sidebar.click("TREE")?.handled, true);
  sidebar.frame(); await settle();
  assert.deepEqual(sidebar.calls.map(([, args]) => args[0]), ["rev-parse", "worktree", "status"]);
- assert.match(sidebar.text(), /\[MAIN\]/, "metadata discovery and the TREE viewport have already settled");
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mMAIN\x1b\[24m/, "metadata discovery and the TREE viewport have already settled");
  assert.doesNotMatch(sidebar.text(), /removed\.ts/);
  await settle();
  sidebar.throwOnNextPaint();
@@ -556,16 +556,16 @@ test("lazy TREE re-entry refreshes the validated selection through transient met
  }, "on");
  assert.equal(sidebar.click("TREE")?.handled, true);
  sidebar.frame(); await settle();
- assert.match(sidebar.text(), /\[WORKTREE\]/);
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
  assert.match(sidebar.text(), /first\.ts.*D/);
  assert.equal(sidebar.click("MAIN")?.handled, true);
  phase = "offline";
  sidebar.calls.length = 0;
  assert.equal(sidebar.click("TREE")?.handled, true);
  sidebar.frame(); await settle();
- assert.match(sidebar.text(), /\[WORKTREE\]/);
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
  finish(gitReply("", 128)); await settle();
- assert.match(sidebar.text(), /\[WORKTREE\]/, "transient failure retains the validated selector");
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/, "transient failure retains the validated selector");
  assert.match(sidebar.text(), /refreshed\.ts.*D/);
  assert.doesNotMatch(sidebar.text(), /first\.ts/);
  assert.deepEqual(sidebar.calls.filter(([, args]) => args[0] === "status").map(([cwd]) => cwd), ["/browse"], "the cached selection is queried exactly once");
@@ -573,7 +573,7 @@ test("lazy TREE re-entry refreshes the validated selection through transient met
  phase = "replacement";
  assert.equal(sidebar.click("TREE")?.handled, true);
  sidebar.frame(); await settle();
- assert.match(sidebar.text(), /\[WORKTREE\]/);
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
  assert.match(sidebar.text(), /replacement\.ts.*D/, "successful rediscovery moves to the new worktree");
  assert.doesNotMatch(sidebar.text(), /refreshed\.ts/);
 });
@@ -617,7 +617,7 @@ test("lazy sidebar Git contains a settlement repaint failure without discarding 
  finish(gitReply("worktree /main\0\0worktree /repo\0\0"));
  await settle();
  assert.equal(sidebar.paintErrors(), 1);
- assert.match(sidebar.text(), /\[WORKTREE\]/);
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
  assert.match(sidebar.text(), /discovered history/);
  assert.doesNotMatch(sidebar.text(), /Git worktree unavailable/);
 });
@@ -650,7 +650,7 @@ test("lazy sidebar Git stops a pending discovery when Tabs are hidden before the
  finish(gitReply("/repo\n")); await settle();
  assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
  assert.equal(sidebar.renders(), renders);
- assert.doesNotMatch(sidebar.text(), /Detecting Git worktree|\[GIT\]/);
+ assert.doesNotMatch(sidebar.text(), /Detecting Git worktree| MAIN +GIT /);
 });
 
 for (const end of ["leave and re-enter", "replace before mount", "dispose and remount"] as const) {
@@ -708,10 +708,12 @@ test("GIT tab loads bounded HEAD history only while selected", async t => {
  try {
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-  const initial = frame(); assert.match(stripAnsi(initial.lines.join("\n")), /\[MAIN\].*GIT/);
+  const initial = frame(); assert.match(stripAnsi(initial.lines.join("\n")), / MAIN (?= {2}).*GIT/);
   assert.equal(calls.filter(c => c.args[0] === "-c").length, 0);
-  const nav = boxes(initial.root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const nav = boxes(initial.root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setImmediate(resolve));
   assert.match(stripAnsi(frame().lines.join("\n")), /real history/);
   assert.match(stripAnsi(frame().lines.join("\n")), /▾ CHANGES/);
@@ -806,7 +808,10 @@ test("Sidebar mounts, queries Git, and handles root switching using session git 
 		// Switch tree root to MAIN via click
 		const treeRailBox = boxes(frame().root).find((box: any) => typeof box.component.handleMouse === "function" && stripAnsi(box.component.render(box.rect.width).join("\n")).includes("feature.txt"));
 		assert.ok(treeRailBox, "tree selector rail box found");
-		treeRailBox.component.handleMouse({ type: "click", button: "left", x: 4, y: 0, screenX: treeRailBox.rect.x + 4, screenY: treeRailBox.rect.y, width: treeRailBox.rect.width, height: treeRailBox.rect.height, shift: false, alt: false, ctrl: false });
+		const selector = stripAnsi(treeRailBox.component.render(treeRailBox.rect.width)[0]);
+		const mainX = selector.indexOf("MAIN");
+		assert.ok(mainX >= 0, "MAIN is available in the root selector");
+		assert.equal(treeRailBox.component.handleMouse({ type: "click", button: "left", x: mainX, y: 0, screenX: treeRailBox.rect.x + mainX, screenY: treeRailBox.rect.y, width: treeRailBox.rect.width, height: treeRailBox.rect.height, shift: false, alt: false, ctrl: false })?.handled, true);
 		for (let i = 0; i < 20; i++) {
 			await new Promise((resolve) => setTimeout(resolve, 20));
 			frame();
@@ -833,11 +838,13 @@ test("PROFILE tab paints read-only cards only when its policy key is on", async 
 		const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
 		// The tab renders with its key on; GIT is off in this fixture.
 		const tab = stripAnsi(frame().lines.join("\n"));
-		assert.match(tab, /\[MAIN\].*PROF/);
-		assert.doesNotMatch(tab, /\[GIT\]/);
+		assert.match(tab, / MAIN (?= {2}).*PROF/);
+		assert.doesNotMatch(tab, / GIT (?= {2})/);
 		const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width).join("\n")).includes("PROF"));
 		assert.ok(nav, "PROF tab appears with its policy key on");
-		nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+		const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("PROF");
+		assert.ok(tabX >= 0, "PROF tab is visible");
+		nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
 		frame();
 		const cards = stripAnsi(frame().lines.join("\n"));
 		assert.match(cards, /╭─[^\n]*PROFILE/);
@@ -884,8 +891,10 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 	const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 	const rows = (): string[] => scroll().render(50);
 	const text = () => rows().map(stripAnsi).join("\n");
-	const select = (x: number) => {
-		const nav = boxes(frame().root).find(box => /\[MAIN\]|\[PROF\]/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+	const select = (label: "MAIN" | "PROF") => {
+		const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+		const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+		assert.ok(x >= 0, `${label} tab is visible`);
 		nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
 	};
 	const mouse = (type: string) => scroll().handleMouse({ type, button: type === "move" ? "none" : "left", x: 4, y: rows().findIndex(row => stripAnsi(row).includes("QUOTAS")), width: 50, height: 55 });
@@ -894,7 +903,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 	};
 	try {
 		const baseline = fetches;
-		select(10);
+		select("PROF");
 		assert.match(text(), /Run \/gentle:usage to fetch/);
 		assert.match(text(), /PROFILE[\s\S]*MODEL[\s\S]*QUOTAS[\s\S]*ROUTING/);
 		await response(25);
@@ -928,7 +937,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 		mouse("move"); mouse("click");
 		assert.doesNotMatch(text(), /codex 5h/);
 		assert.match(text(), /No routing rows/, "quotas folds independently");
-		select(2); select(10);
+		select("MAIN"); select("PROF");
 		assert.doesNotMatch(text(), /codex 5h/, "collapse survives tab switches");
 		mouse("click");
 		assert.deepEqual(rows(), original);
@@ -952,7 +961,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 		now += 60000;
 		assert.match(text(), /Fixture plan · updated 1m ago/, "null resets still advance cache age");
 		const settledCalls = sourceCalls;
-		select(2); select(10); mouse("move"); mouse("click"); mouse("click"); rows();
+		select("MAIN"); select("PROF"); mouse("move"); mouse("click"); mouse("click"); rows();
 		await settle();
 		assert.equal(sourceCalls, settledCalls, "PROFILE interactions never invoke registered sources either");
 		assert.equal(fetches, baseline);
@@ -964,7 +973,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 			(ctx.ui.theme as unknown as { sourcePath: string }).sourcePath = sourcePath;
 			const themedFooter = (ui.footerFactory as any)(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
 			try {
-				select(10);
+				select("PROF");
 				assert.ok(rows().some(row => stripAnsi(row).includes(filled.repeat(2))), "new footer respects changed gauge glyphs");
 				assert.doesNotMatch(text(), /[▰▱]/);
 				assert.equal(fetches, baseline);
@@ -992,12 +1001,14 @@ test("PROFILE quota hint click fetches the scoped providers and a profile change
 		const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 		const rows = (): string[] => scroll().render(50);
 		const text = () => rows().map(stripAnsi).join("\n");
-		const select = (x: number) => {
-			const nav = boxes(frame().root).find(box => /\[MAIN\]|\[PROFILE\]/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+		const select = (label: "MAIN" | "PROF") => {
+			const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROFILE (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+			const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+			assert.ok(x >= 0, `${label} tab is visible`);
 			nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
 		};
 		const click = (y: number) => scroll().handleMouse({ type: "click", button: "left", x: 4, y, width: 50, height: 55 });
-		select(10);
+		select("PROF");
 		assert.match(text(), /Run \/gentle:usage to fetch/);
 		const baseline = fetches;
 		now += 5 * 60_000 + 1_000;
@@ -1034,12 +1045,14 @@ test("PROFILE profile-card body clicks request the profiles modal, header clicks
 		const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 		const rows = (): string[] => scroll().render(50);
 		const text = () => rows().map(stripAnsi).join("\n");
-		const select = (x: number) => {
-			const nav = boxes(frame().root).find(box => /\[MAIN\]|\[PROFILE\]/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+		const select = (label: "MAIN" | "PROF") => {
+			const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROFILE (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+			const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+			assert.ok(x >= 0, `${label} tab is visible`);
 			nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
 		};
 		const click = (y: number) => scroll().handleMouse({ type: "click", button: "left", x: 4, y, width: 50, height: 55 });
-		select(10);
+		select("PROF");
 		assert.match(text(), /PROFILE/);
 		const emitted: string[] = [];
 		let lastProfilesPayload: { role?: string } | undefined;
@@ -1114,8 +1127,10 @@ test("PROFILE long routes fill the useful composed frame width without consuming
 			try {
 				const frame = () => renderLayoutFrame(root, 160, 60, () => {});
 				const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
-				const nav = boxes(frame().root).find(box => /\[MAIN\]/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
-				nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, width: 50, height: 3, screenX: 120, screenY: 0, shift: false, alt: false, ctrl: false });
+				const nav = boxes(frame().root).find(box => / MAIN (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+				const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("PROF");
+				assert.ok(tabX >= 0, "PROF tab is visible");
+				nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, width: 50, height: 3, screenX: nav.rect.x + tabX, screenY: 0, shift: false, alt: false, ctrl: false });
 				const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 				const rows: string[] = scroll.render(50);
 				const route = rows.find(row => stripAnsi(row).includes("explore →"));
@@ -1156,10 +1171,12 @@ test("PROFILE follows MAIN spacing across surfaces, styles and live densities", 
 				const frame = () => renderLayoutFrame(root, 160, 60, () => {});
 				const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
 				const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
-				const select = (x: number) => {
-					const nav = boxes(frame().root).find(box => /\[MAIN\]|\[PROF\]/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+				const select = (label: "MAIN" | "PROF") => {
+					const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
 					assert.ok(nav);
-					nav.component.handleMouse({ type: "click", button: "left", x, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+					const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+					assert.ok(x >= 0, `${label} tab is visible`);
+					nav.component.handleMouse({ type: "click", button: "left", x, y: 0, screenX: nav.rect.x + x, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
 				};
 				const gapBefore = (rows: string[], title: string) => {
 					const end = rows.findIndex(row => new RegExp(`(?:▾|╭|▎).*${title}`).test(stripAnsi(row)));
@@ -1174,10 +1191,10 @@ test("PROFILE follows MAIN spacing across surfaces, styles and live densities", 
 				await overlayReady;
 				for (const density of ["compact", "comfortable", "minimal", "compact"] as const) {
 					await customizeAction(ui, `Density: ${density}`);
-					select(2);
+					select("MAIN");
 					const mainGap = gapBefore(scroll().render(50), "INTEGRATIONS");
 					assert.equal(mainGap, surface === "transparent" && style === CARD_STYLE.FLOAT || density === "comfortable" ? 1 : 0, scroll().render(50).map(stripAnsi).join("\n"));
-					select(10);
+					select("PROF");
 					const rows: string[] = scroll().render(50);
 					assert.equal(gapBefore(rows, "MODEL"), mainGap, `${surface}/${style}/${density}: PROFILE → MODEL matches MAIN`);
 					assert.equal(gapBefore(rows, "QUOTAS"), mainGap, `${surface}/${style}/${density}: MODEL → QUOTAS matches MAIN`);
@@ -1214,8 +1231,10 @@ test("PROFILE headings hover and independently collapse through the public scrol
 			const frame = () => renderLayoutFrame(root, host.terminal.columns, host.terminal.rows, () => {});
 			const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
 			const rows = (): string[] => scroll().render(50);
-			const select = (x: number) => {
-				const nav = boxes(frame().root).find(box => /\[MAIN\]|\[PROF\]/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+			const select = (label: "MAIN" | "PROF") => {
+				const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+				const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+				assert.ok(x >= 0, `${label} tab is visible`);
 				nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3, screenX: x, screenY: 0, shift: false, alt: false, ctrl: false });
 			};
 			const heading = (title: string) => rows().findIndex(row => new RegExp(`(?:▾|▸|╭|▎).*${title}`).test(stripAnsi(row)));
@@ -1224,7 +1243,7 @@ test("PROFILE headings hover and independently collapse through the public scrol
 				return view.handleMouse({ type, button, x, y: y - view.scrollTop, width: 50, height: 55, screenX: x, screenY: y, shift: false, alt: false, ctrl: false });
 			};
 			try {
-				select(10);
+				select("PROF");
 				const original = rows();
 				mouse(heading("PROFILE"), "move", "none");
 				const hovered = rows()[heading("PROFILE")];
@@ -1243,14 +1262,14 @@ test("PROFILE headings hover and independently collapse through the public scrol
 				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /45%/);
 				mouse(heading("ROUTING"));
 				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /No routing rows/);
-				select(2); select(10);
+				select("MAIN"); select("PROF");
 				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /team \(session\)|45%|No routing rows/);
 				mouse(heading("QUOTAS"));
 				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /Run \/gentle:usage to fetch/);
 				for (const title of ["PROFILE", "MODEL", "QUOTAS", "ROUTING"]) mouse(heading(title));
 				assert.deepEqual(rows(), original, "expanding restores the exact frame");
 				mouse(heading("MODEL"), "move", "none");
-				select(2); select(10);
+				select("MAIN"); select("PROF");
 				assert.deepEqual(rows(), original, "leaving clears hover, not collapse state");
 				mouse(heading("MODEL"), "move", "none");
 				host.terminal.columns = 170; frame();
@@ -1291,8 +1310,10 @@ test("turn end during initial Diff load waits and refreshes the selected root", 
  try {
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); for (let i = 0; i < 100 && !held; i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(held); changed = true; await fire(handlers, "agent_end", ctx);
   release(); await changesSettled();
@@ -1347,7 +1368,7 @@ for (const trigger of ["agent_end", "session_worktree_register"] as const) {
    const frame = () => renderLayoutFrame(root, 160, 24, () => {});
    const rows = () => stripAnsi(frame().lines.join("\n"));
    const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
-   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"))!;
+   const nav = boxes(frame().root).find(box => / MAIN +GIT /.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")));
    assert.ok(nav);
    const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
    assert.ok(x >= 0);
@@ -1404,8 +1425,10 @@ test("Git history checkbox controls reads and ignores stale results", async t =>
  try {
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   for (let i = 0; i < 10; i++) { frame(); await new Promise(resolve => setImmediate(resolve)); }
   assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /fresh history/);
   assert.match(stripAnsi(frame().lines.join("\n")), /preserved\.ts/);
@@ -1460,8 +1483,10 @@ test("Diff toggle refreshes selected root without frame queries", async t => {
  try {
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
   pending = commands.get("gentle:customize")!.handler("", ctx); await overlayReady;
   assert.ok(findCustomizeRow(ui, "Configure tabs")); ui.overlayView!.handleInput("\r");
@@ -1540,7 +1565,7 @@ test("Git selector switches history and changes without hidden or frame Git call
   };
   calls.length = 0; for (let i = 0; i < 4; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
   assert.equal(navClick("GIT")?.handled, true); frame(); for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
-  assert.match(stripAnsi(frame().lines.join("\n")), /\[GIT\]/, "navigation must select Git before checking its contents");
+  assert.match(stripAnsi(frame().lines.join("\n")), / GIT (?= {2})/, "navigation must select Git before checking its contents");
   const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
   const rows = () => scroll.render(50).map(stripAnsi);
   const diagnostics = () => JSON.stringify({ rows: rows(), calls }, null, 2);
@@ -1616,7 +1641,7 @@ test("Git selector switches history and changes without hidden or frame Git call
   const selector = rows().findIndex((line: string) => line.includes("WORKTREE"));
   assert.doesNotMatch(rows()[selector], /[╭╮▾▸✿]/, "selector is a standalone row, not a card header");
   const selectorRow = rows()[selector];
-  assert.equal(selectorRow.indexOf("MAIN"), 50 - (selectorRow.indexOf("WORKTREE") + "WORKTREE".length), "root labels have symmetric rail insets");
+  assert.match(selectorRow, /^ +MAIN │ WORKTREE *$/, "root choices sit together outside the cards");
   const mainX = rows()[selector].indexOf("MAIN");
   scroll.handleMouse({ type: "click", button: "left", x: mainX, y: selector, screenX: 110 + mainX, screenY: selector, width: 50, height: 20, shift: false, alt: false, ctrl: false });
   frame(); for (let i = 0; i < 100 && !rows().join("\n").includes("main.ts"); i++) { await new Promise(resolve => setTimeout(resolve, 10)); frame(); }
@@ -1637,7 +1662,7 @@ test("Git selector switches history and changes without hidden or frame Git call
   // Re-entry keeps the selected root (MAIN) and its painted cards.
   holdRoot = "/main";
   for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("main.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
-  assert.match(stripAnsi(frame().lines.join("\n")), /\[MAIN\]/);
+  assert.match(scroll.render(50).join("\n"), /\x1b\[4mMAIN\x1b\[24m/, "re-entry keeps the painted MAIN root");
   calls.length = 0;
   hold = true; releaseLate = undefined; await fire(handlers, "agent_end", ctx);
   for (let i = 0; i < 100 && !releaseLate; i++) await new Promise(resolve => setTimeout(resolve, 5));
@@ -1705,7 +1730,7 @@ test("GIT tab re-entry reconciles roots without resetting a surviving selection"
   // Let any re-entry discovery and reload settle before proving it never ran.
   for (let i = 0; i < 10; i++) { frame(); await new Promise(resolve => setTimeout(resolve, 5)); }
   const text = rows().join("\n");
-  assert.match(text, /\[MAIN\]/, "re-entry preserves the selected root");
+  assert.match(scroll().render(50).join("\n"), /\x1b\[4mMAIN\x1b\[24m/, "re-entry preserves the selected root");
   assert.match(text, /main history/);
   assert.doesNotMatch(text, /worktree\.ts|worktree history/);
   assert.equal(calls.filter(call => call.args[0] === "worktree").length, discoveries + 1, "re-entry reconciles root metadata");
@@ -1725,7 +1750,7 @@ test("GIT tab re-entry reconciles roots without resetting a surviving selection"
   navClick("MAIN"); frame(); navClick("GIT"); frame();
   await waitFor("history unavailable");
   await waitFor("Counts unavailable");
-  assert.match(rows().join("\n"), /\[MAIN\]/);
+  assert.match(scroll().render(50).join("\n"), /\x1b\[4mMAIN\x1b\[24m/);
  } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
 });
 
@@ -1768,8 +1793,11 @@ test("Git root switch paints the last good cards until the other root answers", 
    const x = rows()[y]!.indexOf(label);
    return scroll().handleMouse({ type: "click", button: "left", x, y, screenX: x, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false });
   };
-  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  assert.ok(nav, "the layout exposes the MAIN tab");
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   await waitFor("worktree.ts");
   const wheel = (y: number) => scroll().handleMouse({ type: "wheel", button: "none", wheelDelta: 3, x: 5, y, screenX: 5, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false });
   wheel(rows().findIndex((row: string) => row.includes("worktree history")));
@@ -1783,7 +1811,8 @@ test("Git root switch paints the last good cards until the other root answers", 
   const intermediate: string[] = [];
   for (let i = 0; i < 6; i++) { frame(); intermediate.push(rows().join("\n")); await new Promise(resolve => setImmediate(resolve)); }
   for (const text of intermediate) {
-   assert.match(text, /\[WORKTREE\]/, "selector names the painted root, not the pending request");
+   assert.match(text, /MAIN │ WORKTREE/);
+   assert.match(scroll().render(50).join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/, "selector names the painted root, not the pending request");
    assert.doesNotMatch(text, /history unavailable|Counts unavailable/, text);
    assert.match(text, /worktree history/, "the last good history frame keeps painting");
    assert.equal(text, scrolled, "selector and both scroll offsets stay with the painted frame");
@@ -1813,13 +1842,13 @@ test("Git root switch paints the last good cards until the other root answers", 
  } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
 });
 
-test("Git root selector aligns with adjacent card edges and keeps click bounds", async t => {
+test("Git root selector stays outside and right-aligned for both card styles, including Changes only", async t => {
  const previousStyle = cardStyle(); const previousSurface = chromeSurface();
  t.after(() => { setCardStyle(previousStyle); setChromeSurface(previousSurface); });
- for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {
+ for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) for (const gitHistory of ["on", "off"] as const) {
   const home = scopedDoubleEscCancelConfigHome(t);
   writeCardStyle(style, { gentlePiConfigHome: home });
-  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
+  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory, diff: "on" }));
   writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface }, { gentlePiConfigHome: home });
   const { pi, handlers } = fakePi();
   gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, rootExists: () => true, gitRunner: () => async args => ({ code: 0, stdout: args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0worktree /sibling\0\0" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc\n") : args[0] === "symbolic-ref" ? "feature\n" : args[0] === "-c" ? "* \x1eabc\x1f\x1fhistory\x1e\n" : "" }) });
@@ -1831,7 +1860,7 @@ test("Git root selector aligns with adjacent card edges and keeps click bounds",
   try {
    const frame = () => renderLayoutFrame(root, host.terminal.columns, 24, () => {});
    const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
+   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
    const navRow = stripAnsi(nav.component.render(nav.rect.width)[0]);
    nav.component.handleMouse({ type: "click", button: "left", x: navRow.indexOf("GIT"), y: 0, screenX: 0, screenY: 0, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false });
    for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("WORKTREE"); i++) await new Promise(resolve => setTimeout(resolve, 5));
@@ -1842,21 +1871,29 @@ test("Git root selector aligns with adjacent card edges and keeps click bounds",
    const first = rows()[y]; const main = first.indexOf("MAIN"), wt = first.indexOf("WORKTREE");
    // Neon exposes both borders; float exposes its right edge via the painted
    // background reset. Tinted panels instead use their full rendered row.
-   const rawCard = scroll.render(50).slice(y + 1).find((row: string) => surface === "transparent" ? /[╭▎]/.test(stripAnsi(row)) : stripAnsi(row).includes("GIT"));
+   const heading = gitHistory === "on" ? "GIT" : "CHANGES";
+   const rawCard = scroll.render(50).slice(y + 1).find((row: string) => stripAnsi(row).includes(heading));
    assert.ok(rawCard, `${surface}/${style}: adjacent card`);
    const card = stripAnsi(rawCard);
    const left = surface === "transparent" ? Math.max(card.indexOf("╭"), card.indexOf("▎")) : 0;
    const floatEnd = rawCard.lastIndexOf("\x1b[49m");
    const right = surface === "transparent" ? (card.includes("╮") ? card.indexOf("╮") : stripAnsi(rawCard.slice(0, floatEnd)).length - 1) : card.length - 1;
    assert.ok(left >= 0 && right > left, `${surface}/${style}: actual card edges`);
-   assert.equal((main - 1) - left, right - (wt + 8), `${surface}/${style} border inset`);
+   assert.equal(first.slice(0, right).trim(), "MAIN │ WORKTREE", `${surface}/${style}/${gitHistory} selector above the card`);
+   const rightInset = surface === "tinted" ? 1 : style === CARD_STYLE.NEON ? 2 : 3;
+   assert.equal(right - (wt + 8), rightInset, `${surface}/${style} selector inset from the adjacent card edge`);
+   if (gitHistory === "off") assert.doesNotMatch(rows().join("\n"), /▾ GIT/);
    assert.equal(click(main - 1), undefined); assert.equal(click(wt + 8), undefined);
+   for (let x = main + 4; x < wt; x++) assert.equal(click(x), undefined, "separator is not a click target");
    assert.equal(click(main)?.handled, true); frame();
    for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
    frame();
-   const second = rows()[y]; assert.equal(second.indexOf("MAIN"), main); assert.equal(second.indexOf("WORKTREE"), wt);
-   assert.match(second, /\[MAIN\]/); assert.equal(click(wt + 7)?.handled, true); frame(); assert.match(rows()[y], /\[WORKTREE\]/);
-   host.terminal.columns = 139; assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /\[WORKTREE\]/);
+   assert.equal(rows()[y], first, "selection does not move either label");
+   assert.match(scroll.render(50)[y], /\x1b\[4mMAIN\x1b\[24m/);
+   assert.equal(click(wt + 7)?.handled, true); frame();
+   assert.match(scroll.render(50)[y], /\x1b\[4mWORKTREE\x1b\[24m/);
+   assert.doesNotMatch(scroll.render(50)[y], /\x1b\[4mMAIN\x1b\[24m/);
+   host.terminal.columns = 139; assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /MAIN │ WORKTREE/);
   } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
  }
 });
@@ -1878,8 +1915,10 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
   try {
    const frame = () => renderLayoutFrame(root, 160, 24, () => {});
    const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-   nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+   const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+   assert.ok(tabX >= 0, "GIT tab is visible");
+   nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
    frame(); await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setImmediate(resolve));
    const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
    const heading = () => scroll.render(50).map(stripAnsi).findIndex((row: string) => /GIT[^\n]*feature/.test(row));
@@ -1896,7 +1935,7 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
    // not part of either card's span.
    const separator = 1;
    assert.ok(Math.abs(cardSpan - separator - (available - cardSpan)) <= 1, `${surface}/${style}: unequal card spans ${cardSpan - separator}/${available - cardSpan}`);
-   assert.ok(geometryRows.length <= 19, `${surface}/${style}: no viewport overflow`);
+   assert.ok(geometryRows.length <= scroll.viewportHeight, `${surface}/${style}: no viewport overflow`);
    assert.match(stripAnsi(frame().lines.join("\n")), /history 0/, surface);
    assert.doesNotMatch(frame().lines.join("\n"), /\x1b\[33mGIT/, surface);
    assert.equal(scroll.handleMouse(event("move", heading()))?.handled, true);
@@ -1909,7 +1948,8 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
    assert.doesNotMatch(frame().lines.join("\n"), /\x1b\[33mGIT/, surface);
    const before = stripAnsi(frame().lines.join("\n"));
    const headerLine = before.split("\n").findIndex(line => /▾ GIT/.test(line));
-   const tabsLine = before.split("\n").findIndex(line => /\[GIT\]/.test(line));
+   const tabsLine = before.split("\n").findIndex(line => / MAIN +GIT /.test(line));
+   assert.ok(tabsLine >= 0, "navigation is visible above both cards");
    assert.deepEqual(scroll.handleMouse(event("wheel", heading() + 1, -3)), { handled: true, render: false });
    assert.equal(stripAnsi(frame().lines.join("\n")), before);
    assert.deepEqual(scroll.handleMouse({ ...event("wheel", heading() + 1, 3), x: 0 }), { handled: true, render: true });
@@ -1917,7 +1957,7 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
    assert.match(after, /history 3/, `${surface}/${style}: border wheel scrolls history`);
    assert.equal(scroll.scrollTop, 0, `${surface}/${style}: outer rail stays fixed`);
    assert.equal(after.split("\n").findIndex(line => /▾ GIT/.test(line)), headerLine);
-   assert.equal(after.split("\n").findIndex(line => /\[GIT\]/.test(line)), tabsLine);
+   assert.equal(after.split("\n").findIndex(line => / MAIN +GIT /.test(line)), tabsLine);
    assert.doesNotMatch(after, /[▐█]/, `${surface}/${style}: no outer scrollbar`);
    assert.equal(scroll.handleMouse({ ...event("wheel", heading() + 1, 999), x: 49 })?.handled, true);
    const last = stripAnsi(frame().lines.join("\n"));
@@ -1959,8 +1999,10 @@ test("Changes reports unavailable counts and keeps small viewport fold and file 
  try {
   const frame = () => renderLayoutFrame(root, 160, 12, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(release);
   const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
@@ -1999,8 +2041,10 @@ test("the two GIT cards sit side by side with a full-width separating row, never
 	try {
 		const frame = () => renderLayoutFrame(root, 160, 24, () => {});
 		const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-		const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-		nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+		const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+		const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+		assert.ok(tabX >= 0, "GIT tab is visible");
+		nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
 		frame(); await fire(handlers, "agent_end", ctx); await changesSettled();
 		for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("f00.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
 		const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
@@ -2029,8 +2073,10 @@ test("Git and Diff share the viewport, route border wheels independently, and fo
  try {
   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
-  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]"));
-  nav.component.handleMouse({ type: "click", button: "left", x: 10, y: 0, screenX: 120, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
   frame(); await fire(handlers, "agent_end", ctx); await changesSettled();
   for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("f00.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
   const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
@@ -2128,7 +2174,7 @@ test("disabled destinations fall back to MAIN without changing saved preferences
  try {
   const text = stripAnsi(renderLayoutFrame(root, 160, 24, () => {}).lines.join("\n"));
   assert.match(text, /INTEGRATIONS/);
-  assert.doesNotMatch(text, /\[MAIN\]|\[GIT\]/);
+  assert.doesNotMatch(text, / MAIN (?= {2})| GIT (?= {2})/);
   assert.equal(readFileSync(path, "utf8"), saved);
  } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
 });
@@ -2151,7 +2197,7 @@ test("a worktree resolver that throws at startup does not change GIT eligibility
 	const noGitRoot = await frameFor(() => undefined);
 	const throwing = await frameFor(() => { throw new Error("git is not installed"); });
 	assert.match(throwing, /CHANGES/);
-	assert.match(noGitRoot, /\[MAIN\].*GIT/, "GIT eligibility comes from configuration, not the resolver");
+	assert.match(noGitRoot, / MAIN +GIT /, "GIT eligibility comes from configuration, not the resolver");
 	assert.equal(throwing, noGitRoot, "a throwing resolver leaves the same inactive sidebar");
 });
 
@@ -2170,7 +2216,7 @@ test("live Tabs choices preserve production fallback", async (t) => {
 		const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, fixtureTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
 		try {
 			const text = () => stripAnsi(renderLayoutFrame(root, 160, 24, () => {}).lines.join("\n"));
-			const check = () => assert.doesNotMatch(text(), /\[MAIN\]|\[GIT\]|GIT PREVIEW/);
+			const check = () => assert.doesNotMatch(text(), / MAIN (?= {2})| GIT (?= {2})|GIT PREVIEW/);
 			check();
 			const pending = commands.get("gentle:customize")!.handler("", ctx); await overlayReady;
 			for (const [choice, policy] of [["shown", "on"], ["hidden", "off"]] as const) {
@@ -2178,7 +2224,7 @@ test("live Tabs choices preserve production fallback", async (t) => {
 				await customizeAction(ui, `Tabs: ${choice}`);
 				assert.equal(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).policy, policy);
 				assert.ok(renders > before, "the installed sidebar requests a live redraw");
-				if (policy === "on") assert.match(text(), /\[MAIN\].*GIT/);
+				if (policy === "on") assert.match(text(), / MAIN (?= {2}).*GIT/);
 				else check();
 			}
 			ui.overlayView!.handleInput("\x1b"); await pending;
@@ -5550,8 +5596,8 @@ test("Tabs survive fresh instances and profile changes without exposing empty pr
 			{ getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
 		const text = stripAnsi(renderLayoutFrame(root, 160, 24, () => {}).lines.join("\n"));
 		assert.match(text, /TRANSCRIPT/);
-		if (policy === "on") assert.match(text, /\[MAIN\].*GIT/);
-		else assert.doesNotMatch(text, /\[MAIN\]|\[GIT\]/);
+		if (policy === "on") assert.match(text, / MAIN (?= {2}).*GIT/);
+		else assert.doesNotMatch(text, / MAIN (?= {2})| GIT (?= {2})/);
 		assert.doesNotMatch(text, /GIT PREVIEW|Demo only/);
 		footer.dispose(); await fire(setup.handlers, "session_shutdown", ctx);
 		const fresh = fakePi();
@@ -10629,8 +10675,10 @@ test("TREE production panel owns one chrome and preserves logical mouse rows", a
    try {
     const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
     const frame = () => renderLayoutFrame(root, 160, host.terminal.rows, () => {});
-    const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("[MAIN]") && typeof (box.component as any).getContentWidth !== "function")!;
-    nav.component.handleMouse?.({ type: "click", button: "left", x: 10, y: 0, width: 50, height: 2 } as TuiMouseEvent);
+    const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   ") && typeof (box.component as any).getContentWidth !== "function")!;
+    const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("TREE");
+    assert.ok(tabX >= 0, "TREE tab is visible");
+    nav.component.handleMouse?.({ type: "click", button: "left", x: tabX, y: 0, width: 50, height: 2 } as TuiMouseEvent);
     frame(); await settle(); frame(); frame();
     const scrollBox = boxes(frame().root).find(box => typeof (box.component as any).getContentWidth === "function")!;
     const scroll = scrollBox.component as any;
@@ -10662,8 +10710,10 @@ test("TREE production panel owns one chrome and preserves logical mouse rows", a
     assert.equal(renders, beforeEdges.renders); assert.deepEqual(rows(), shown);
     const selectorY = shown.findIndex(row => row.includes("WORKTREE"));
     assert.equal(selectorY, 0, "selector remains outside the group");
+    assert.match(shown[0]!, /^ +MAIN │ WORKTREE *$/);
     const mainX = shown[0]!.indexOf("MAIN"), wtX = shown[0]!.indexOf("WORKTREE");
     assert.equal(mouse(mainX - 1, selectorY), undefined);
+    for (let x = mainX + 4; x < wtX; x++) assert.equal(mouse(x, selectorY), undefined);
     assert.equal(mouse(wtX + 8, selectorY), undefined);
     const headerY = shown.findIndex(row => row.includes("REPO") && !row.includes("WORKTREE"));
     const beforeHeader = reads.length; mouse(8, headerY); assert.equal(reads.length, beforeHeader);
@@ -10685,14 +10735,15 @@ test("TREE production panel owns one chrome and preserves logical mouse rows", a
     assert.equal(scroll.scrollTop, 0, "wheel on selector scrolls TREE, not the surrounding rail");
     mouse(8, selectorY, -100); rows();
     assert.equal(mouse(mainX, selectorY)?.handled, true); await settle();
-    shown = rows(); assert.match(shown[0]!, /\[WORKTREE\]/, "pending selection still names the painted root");
+    shown = rows(); assert.match(scroll.render(50)[0], /\x1b\[4mWORKTREE\x1b\[24m/, "pending selection still names the painted root");
     assert.equal(reads.at(-1), "/main"); assert.ok(finishMain);
     mouse(8, shown.findIndex(row => row.includes("a.ts"))); await settle();
     assert.deepEqual(previews.at(-1), ["/repo", "/repo/a.ts"], "pending-root click opens painted path and root");
     ui.closeOverlay?.(); await settle();
     const beforeMain = renders; finishMain!([entry("a.ts")]); await settle();
     assert.ok(renders > beforeMain, "root completion invalidates the prepared layout");
-    shown = rows(); assert.match(shown[0]!, /\[MAIN\]/);
+    shown = rows(); assert.match(scroll.render(50)[0], /\x1b\[4mMAIN\x1b\[24m/);
+    assert.doesNotMatch(scroll.render(50)[0], /\x1b\[4mWORKTREE/);
     assert.equal(shown[0]!.indexOf("MAIN"), mainX); assert.equal(shown[0]!.indexOf("WORKTREE"), wtX);
     mouse(8, shown.findIndex(row => row.includes("a.ts"))); await settle();
     assert.deepEqual(previews.at(-1), ["/main", "/main/a.ts"]); ui.closeOverlay?.(); await settle();
@@ -10715,7 +10766,7 @@ test("TREE production panel owns one chrome and preserves logical mouse rows", a
      assert.equal(tiny.rect.height, height, "actual integrated viewport height");
      assert.equal(scroll.scrollTop, 0);
      assert.ok(tinyRows.length <= height, `${height}: ${JSON.stringify(tinyRows)}`);
-     assert.match(tinyRows[0]!, /\[MAIN\]/, "selector spends the first viewport row");
+     assert.match(scroll.render(50)[0], /\x1b\[4mMAIN\x1b\[24m/, "selector spends the first viewport row");
      if (height === 1) {
       assert.equal(tinyRows.length, 1); assert.doesNotMatch(tinyRows.join("\n"), /╭|╰|▎|a\.ts/, "empty group paints no phantom chrome");
      }
@@ -10725,7 +10776,7 @@ test("TREE production panel owns one chrome and preserves logical mouse rows", a
  }
 });
 
-test("Git and TREE selectors and cards share geometry", async t => {
+test("Git and TREE selectors share geometry while switching roots independently", async t => {
  const priorStyle = cardStyle(), priorSurface = chromeSurface(); t.after(() => { setCardStyle(priorStyle); setChromeSurface(priorSurface); });
  for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {
   const home = scopedDoubleEscCancelConfigHome(t); writeCardStyle(style, {gentlePiConfigHome:home});
@@ -10755,12 +10806,13 @@ test("Git and TREE selectors and cards share geometry", async t => {
      let row=rows()[y]; const mainX=row.indexOf("MAIN"), wtX=row.indexOf("WORKTREE");
      assert.equal(click(mainX-1,y),undefined); assert.equal(click(wtX+8,y),undefined);
      assert.equal(click(root === "MAIN" ? mainX : wtX+7,y)?.handled,true);
-     for(let i=0;i<100;i++){frame(); row=rows()[y]; if(row.includes(`[${root}]`) && (label !== "TREE" || rows().join("\n").includes(`00-${root.toLowerCase()}-only.ts`))) break; await new Promise(resolve=>setTimeout(resolve,5));}
-     assert.ok(row.includes(`[${root}]`),`${label}/${root}: ${row}`);
+     const active = () => scroll.render(50)[y].includes(`\x1b[4m${root}\x1b[24m`);
+     for(let i=0;i<100;i++){frame(); if(active() && (label !== "TREE" || rows().join("\n").includes(`00-${root.toLowerCase()}-only.ts`))) break; await new Promise(resolve=>setTimeout(resolve,5));}
+     assert.ok(active(),`${label}/${root}: ${scroll.render(50)[y]}`);
      if(label === "TREE") assert.ok(rows().join("\n").includes(`00-${root.toLowerCase()}-only.ts`), `${root}: selected root content visible`);
      const rawRows=scroll.render(50); const rawCard=rawRows.slice(y+1).find((value:string)=>/[╭▎]/.test(stripAnsi(value)) || (surface === "tinted" && stripAnsi(value).includes(label === "TREE" ? root : "GIT"))); assert.ok(rawCard,JSON.stringify(rows()));
      const card=stripAnsi(rawCard); const left=surface === "tinted" ? 0 : Math.max(card.indexOf("╭"),card.indexOf("▎")); const right=surface === "tinted" ? card.length-1 : card.includes("╮") ? card.indexOf("╮") : stripAnsi(rawCard.slice(0,rawCard.lastIndexOf("\x1b[49m"))).length-1;
-     assert.ok(left>=0 && right>left); results.push({main:mainX,wt:wtX,cardLeft:left,cardRight:right,cardWidth:right-left+1});
+     assert.ok(left>=0 && right>left); results.push({main:mainX,worktree:wtX,cardLeft:left,cardRight:right,cardWidth:right-left+1});
     }
     return results;
    };

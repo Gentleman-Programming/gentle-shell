@@ -35,7 +35,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isIndexedSkillTarget, isParentScratchReadTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -334,7 +334,7 @@ import {
 	reviewContractTooOldRemediation,
 } from "../lib/review-integration-v2.ts";
 import { reconcileUnknownReviewLastEventCapture } from "../lib/review-last-event-controller.ts";
-import { registerYoloSessionPolicy, updateYoloPrompt } from "../lib/yolo-session-policy.ts";
+import { isSuperYoloSession, PARENT_SUPER_YOLO_ENV, registerYoloSessionPolicy, updateYoloPrompt } from "../lib/yolo-session-policy.ts";
 import { RDD_MODE_CONTROL_CHANNEL, type RddModeControl } from "../lib/rdd-mode-control.ts";
 import { AutoPermissionRuntime, updateAutoPrompt, type AutoRuntimeClassifier } from "../lib/auto-permission-runtime.ts";
 import { AutoPermissionClassifier } from "../lib/auto-permission-classifier.ts";
@@ -12349,6 +12349,9 @@ function createGentleAiExtensionForTesting(
 	const candidateViews = dependencies.candidateViews === undefined ? new CandidateViewRegistry() : dependencies.candidateViews;
 	const herdrLifecycle = createHerdrConfirmationLifecycle(pi.events);
 	const permissionEnvironment = dependencies.processEnv ?? process.env;
+	// Super Yolo reaches subagents: read once at startup from the environment the
+	// launching parent built, so nothing the child runs later can turn it on.
+	const parentSuperYolo = permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1" && permissionEnvironment[PARENT_SUPER_YOLO_ENV] === "1";
 	let autoPermissions: AutoPermissionRuntime | undefined;
 	const yolo = registerYoloSessionPolicy(pi, permissionEnvironment, { onChange: () => autoPermissions?.cancelPending() });
 	let classifier: AutoPermissionClassifier | undefined;
@@ -13503,8 +13506,6 @@ function createGentleAiExtensionForTesting(
 			return { block: true, reason: "Gentle AI safety policy blocked the path access because its target changed during Auto classification. Retry to request fresh consent." };
 		};
 		if (isWithinPath(root, target) || isTempTarget(target, permissionEnvironment)) return gateWithTargetRecheck();
-		if (toolName === "read" && isIndexedSkillTarget(ctx, target)) return gateWithTargetRecheck();
-		if (isParentScratchReadTarget(toolName, target, permissionEnvironment)) return gateWithTargetRecheck();
 		if (worktree && sessionId && typeof manager.getEntries === "function"
 			&& new SessionWorktreeRegistry(pi, manager, sessionCwd).roots().some(root => isWithinPath(root, target))) return gateWithTargetRecheck();
 		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, toolName, target)) return gateWithTargetRecheck();
@@ -13518,10 +13519,7 @@ function createGentleAiExtensionForTesting(
 		let changed = false;
 		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async () => {
 			try {
-				const scope = isReadOnlyPathTool(toolName)
-					? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
-					: "approval covers only this target, here and in subagents, for the rest of the session";
-				const message = `${toolName}: ${displayedTarget} (${scope})`;
+				const message = `${toolName}: ${displayedTarget} (approval covers only this target, here and in subagents, for the rest of the session)`;
 				if ((await ctx.ui.confirm(PATH_CONSENT_TITLE, message)) !== true) return false;
 			} catch { return false; }
 			try {
@@ -13554,7 +13552,10 @@ function createGentleAiExtensionForTesting(
 		// bump) before the guarded region below captures its own epoch.
 		const settledMode = primaryToolCall ? await yolo.mode(ctx, { toolCallId: event.toolCallId }) : "normal";
 		const yoloActive = primaryToolCall && settledMode === "yolo";
-		const superYoloActive = primaryToolCall && settledMode === "super-yolo";
+		// Super Yolo reaches subagents: a child process from its launch environment,
+		// an in-process subagent from the session it runs in.
+		const superYoloActive = primaryToolCall ? settledMode === "super-yolo"
+			: permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1" ? parentSuperYolo : isSuperYoloSession(ctx.sessionManager);
 		const sensitivePathDenied = evaluateSensitivePathTool(
 			event.toolName,
 			event.input,
@@ -13610,7 +13611,8 @@ function createGentleAiExtensionForTesting(
 			try { return await auto.check(event, ctx, primaryToolCall); }
 			catch { return { block: true, reason: "Auto permission checking failed. This action was not run; do not bypass the check." }; }
 		};
-		if (!superYoloActive && (!yoloActive || event.toolName === "write" || event.toolName === "edit") && isRecord(event.input)) {
+		// Read-only path tools never ask, in any mode or agent; only write and edit outside the worktree do.
+		if (!superYoloActive && (event.toolName === "write" || event.toolName === "edit") && isRecord(event.input)) {
 			const path = toolWorktreePath(event.toolName, event.input);
 			if (path !== undefined) return confirmOutsidePath(event.toolName, event.input, path, ctx, gate, settledMode === "auto");
 		}

@@ -17,7 +17,7 @@ export const SUPER_YOLO_STATUS_TEXT = "💥 SUPER YOLO ON — no permission prom
 export const SUPER_YOLO_DIRECTIVE = `<gentle-super-yolo-session>
 SUPER YOLO session standing permission is ON, authorized by the human for this live primary session and canonical workspace. No permission questions are asked in this mode: proceed through ordinary and destructive shell work (including rm, resets, force operations and configured-guard confirmations) without confirmation dialogs, and make implementation and delivery choices directly.
 The ONLY hard line is private material: never read, print, copy, transmit or commit secrets or private credentials — .env files, .ssh, keychains, *.pem/*.key/*.p12/*.pfx, auth.json, secrets/ directories, cloud credential files. Running a project command that makes another program load those files is allowed; opening, printing, copying or transmitting their contents is not. If a task seems to need them, stop and ask the human.
-This does NOT override explicit human restrictions in the live conversation, and never auto-answers permission-mode selections, ask_user tools, provider consent, maintenance/recovery authorization or opaque-token decisions. Children remain bounded by their delegated task; they receive no independent delivery grant or Super Yolo inheritance.
+This does NOT override explicit human restrictions in the live conversation, and never auto-answers permission-mode selections, ask_user tools, provider consent, maintenance/recovery authorization or opaque-token decisions. Children remain bounded by their delegated task and receive no independent delivery grant; subagents launched in this mode ask no permission questions either, and private material stays blocked for them.
 </gentle-super-yolo-session>`;
 export const YOLO_DIRECTIVE = `<gentle-yolo-session>
 YOLO session standing permission is ON, authorized by the human for this live primary session and canonical workspace (directly or through a trusted global default).
@@ -26,6 +26,19 @@ Quoted, cited, logged or analyzed destructive text is not an execution: the mand
 This does NOT override explicit human restrictions, repository policy, project trust, configured confirmations or blocks, or the authorized task scope. Ask before scope expansion, privacy-sensitive disclosure, genuinely unresolved consequential product choices, or ambiguous destinations or credentials. Never invent destinations or credentials.
 Destructive/data-loss confirmations remain mandatory and independent. Never auto-answer ask_user tools, provider consent, maintenance/recovery authorization or opaque-token decisions. Review standing permission and RDD are unchanged. Children remain bounded by their delegated task; they receive no independent delivery grant or YOLO inheritance.
 </gentle-yolo-session>`;
+
+// Super Yolo reaches subagents: set by a launching parent settled in Super Yolo.
+export const PARENT_SUPER_YOLO_ENV = "GENTLE_PI_PARENT_SUPER_YOLO";
+// Shared across extension entries (Pi loads each with its own module instance):
+// the session id each session manager is settled in Super Yolo for.
+const superYoloSessionsKey = Symbol.for("gentle-pi.super-yolo-sessions");
+const superYoloSessions = ((globalThis as typeof globalThis & { [superYoloSessionsKey]?: WeakMap<object, string> })[superYoloSessionsKey] ??= new WeakMap());
+
+/** Whether this session manager's live session is settled in Super Yolo. */
+export function isSuperYoloSession(manager: object | undefined): boolean {
+	const id = manager ? superYoloSessions.get(manager) : undefined;
+	try { return id !== undefined && id === (manager as { getSessionId?: () => unknown }).getSessionId?.(); } catch { return false; }
+}
 
 /** Legacy standalone API; separate from review grants and their registry. */
 export class YoloSessionPolicy {
@@ -198,8 +211,14 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 		try { ctx.ui.setStatus(MODE_STATUS_KEY, modeText); } catch { painted = false; /* display only */ }
 		if (painted) published.set(ctx, { yolo, modeText });
 	};
+	// The session manager this controller last shared as settled in Super Yolo.
+	let sharedSuperYolo: object | undefined;
 	const changed = (ctx: ExtensionContext): void => {
-		generation += 1; publish(ctx);
+		generation += 1;
+		if (sharedSuperYolo) superYoloSessions.delete(sharedSuperYolo);
+		sharedSuperYolo = binding && liveMode === "super-yolo" ? binding.manager : undefined;
+		if (sharedSuperYolo && binding) superYoloSessions.set(sharedSuperYolo, binding.id);
+		publish(ctx);
 		try { options.onChange?.(); } catch { /* observer is not authority */ }
 		for (const refresh of [...observers]) { try { refresh(); } catch { /* display only */ } }
 	};

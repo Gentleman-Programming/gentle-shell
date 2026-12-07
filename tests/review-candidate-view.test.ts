@@ -389,8 +389,8 @@ test("candidate owner publication never removes a replaced marker", (t) => {
 
 test("candidate owner publication preserves a replaced marker with 64-bit identity precision loss", (t) => {
 	mockWindowsAcl(t);
-	// The registry canonicalizes the contributor root (e.g. /var -> /private/var on macOS).
-	const cwd = repository(t), parent = join(realpathSync(cwd), ".git", "gentle-ai", "candidate-views");
+	// The registry canonicalizes the contributor root natively (/var -> /private/var on macOS, 8.3 short names on Windows).
+	const cwd = repository(t), parent = join(realpathSync.native(cwd), ".git", "gentle-ai", "candidate-views");
 	const originalLstat = fs.lstatSync, fsync = fs.fsyncSync, write = fs.writeFileSync;
 	// Modeled identities, not measured NTFS values: distinct 64-bit indices round to one Number.
 	const high = 2n ** 53n;

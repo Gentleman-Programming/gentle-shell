@@ -99,6 +99,43 @@ test("a repeated lookup reuses the replayed timings until the session changes", 
 	assert.equal(walked, grown, "copying the array is not a change");
 });
 
+test("the replayed timings are rebuilt when the length changes under the same last entry", () => {
+	// The last entry keeps its identity here, so only the length comparison can
+	// notice that the session changed: this pins the cache key, not just the
+	// identity check that any append would already break.
+	const last = entry({ toolCallId: "call-2", startedAt: 3_000, endedAt: 4_000 });
+	let stored: GentleAiTimingEntry[] = [last];
+	const ledger = new GentleAiElapsedTimingLedger({ getEntries: () => stored });
+	assert.equal(ledger.lookup("call-1"), undefined);
+	stored = [entry({ toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 }), last];
+	assert.deepEqual(ledger.lookup("call-1"), { toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 });
+	stored = stored.slice(1);
+	assert.equal(ledger.lookup("call-1"), undefined, "a shrunk session must not serve a stale record");
+});
+
+test("a reader that materialises fresh entry objects rebuilds instead of serving stale timings", () => {
+	let data: unknown[] = [{ toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 }];
+	// Same content on every call, new objects each time: the identity check fails
+	// and the walk simply repeats, which is the cost it paid before the cache.
+	const ledger = new GentleAiElapsedTimingLedger({
+		getEntries: () => data.map((value) => ({ ...entry(value) })),
+	});
+	assert.deepEqual(ledger.lookup("call-1"), { toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 });
+	data = [{ toolCallId: "call-1", startedAt: 1_000, endedAt: 9_000 }];
+	assert.deepEqual(ledger.lookup("call-1"), { toolCallId: "call-1", startedAt: 1_000, endedAt: 9_000 });
+});
+
+test("a lookup hands out a frozen record so a caller cannot poison the next pass", () => {
+	const stored = [entry({ toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 })];
+	const ledger = new GentleAiElapsedTimingLedger({ getEntries: () => stored });
+	const record = ledger.lookup("call-1");
+	assert.ok(record !== undefined && Object.isFrozen(record));
+	assert.throws(() => {
+		(record as { endedAt?: number }).endedAt = 1;
+	}, TypeError);
+	assert.deepEqual(ledger.lookup("call-1"), { toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 });
+});
+
 test("extension events persist the coordinator outer call timing and ignore foreign tools", async () => {
  const { createGentleAiExtension } = await import("../extensions/gentle-ai.ts");
  const entries: Array<{ type: string; customType: string; data: unknown }> = [];

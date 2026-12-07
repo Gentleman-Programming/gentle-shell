@@ -54,6 +54,18 @@ export function readGentleAiTimings(entries: readonly GentleAiTimingEntry[]): Ma
 
 // No global store: the owning extension binds its own Pi API, and reading all
 // entries also catches a launch that happened while the shell was absent.
+/**
+ * The replayed map is reused across render passes, so every caller receives the
+ * same record instances. Freezing them keeps a mutating caller from poisoning a
+ * later lookup; the cost is one pass over the records the walk already built.
+ */
+function frozen(
+	timings: Map<string, GentleAiTimingRecord>,
+): Map<string, GentleAiTimingRecord> {
+	for (const record of timings.values()) Object.freeze(record);
+	return timings;
+}
+
 export class GentleAiElapsedTimingLedger implements GentleAiTimingLookup {
 	private readonly recorded = new Set<string>();
 	private readonly session: GentleAiTimingSessionReader;
@@ -84,7 +96,7 @@ export class GentleAiElapsedTimingLedger implements GentleAiTimingLookup {
 			this.replayed.length !== entries.length ||
 			this.replayed.last !== last
 		)
-			this.replayed = { length: entries.length, last, timings: readGentleAiTimings(entries) };
+			this.replayed = { length: entries.length, last, timings: frozen(readGentleAiTimings(entries)) };
 		return this.replayed.timings;
 	}
 

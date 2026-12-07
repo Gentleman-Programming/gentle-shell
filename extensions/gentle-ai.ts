@@ -9959,6 +9959,7 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 	const entry = config[routingKey];
 	let model = typeof entry === "object" && entry !== null && typeof (entry as AgentRoutingEntry).model === "string" && (entry as AgentRoutingEntry).model!.length > 0 ? (entry as AgentRoutingEntry).model : undefined;
 	let thinking = typeof entry === "object" && entry !== null && typeof (entry as AgentRoutingEntry).thinking === "string" ? (entry as AgentRoutingEntry).thinking : undefined;
+	let routingSource = source;
 	if (model === undefined && isProviderReviewRole(routingKey)) {
 		// These roles default to the orchestrator: the session profile's own one
 		// first, so a session that switched profile never reviews on the model it
@@ -9967,6 +9968,7 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 		if (orchestrator?.model !== undefined) {
 			model = orchestrator.model;
 			thinking ??= orchestrator.thinking;
+			routingSource = source === undefined ? undefined : `${source} (orchestrator entry)`;
 		}
 	}
 	if (model === undefined && isProviderReviewRole(routingKey)) {
@@ -9974,6 +9976,7 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 		if (persisted.status === "valid" && persisted.entry?.model !== undefined) {
 			model = persisted.entry.model;
 			thinking ??= persisted.entry.thinking;
+			routingSource = source === undefined ? undefined : "Pi persisted default (settings.json)";
 		}
 	}
 	return {
@@ -9981,7 +9984,7 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 		...(thinking === undefined ? {} : { thinking }),
 		...(entry?.tier === undefined ? {} : { tier: entry.tier }),
 		routingKey,
-		...(source === undefined ? {} : { routingSource: source, routingEntryMissing: typeof entry !== "object" || entry === null }),
+		...(routingSource === undefined ? {} : { routingSource, routingEntryMissing: typeof entry !== "object" || entry === null }),
 	};
 }
 

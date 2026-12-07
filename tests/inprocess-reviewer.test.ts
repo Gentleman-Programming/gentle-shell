@@ -314,13 +314,14 @@ test("attributes an empty verdict to a reviewer model that spent its output budg
 		stopReason: "length", errorMessage: "PRIVATE ERROR",
 		usage: { input: 901, output: 16_384, reasoning: 16_384, cacheRead: 0, cacheWrite: 0, totalTokens: 17_285 } as never,
 	});
-	const refused = expectRefused(await runInProcessReviewer(baseRequest(), {
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ thinking: "high", routingSource: "frozen session profile" }), {
 		registry: { ...fakeRegistry([model]), find: () => model }, complete: async () => assistant,
 	}));
 	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
 	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET);
 	assert.match(refused.message, /^Reviewer model nan\/glm5\.3 exhausted its 16384-token output budget on reasoning before emitting a verdict for review-risk \(stopReason: length; output: 16384; reasoning: 16384\)\./);
-	assert.match(refused.message, /Route this lens to a reviewer model with a sufficient output ceiling, raise the output budget, or reduce reasoning\./);
+	// The remedy names the effort in effect and where it is set, so the operator edits the routing the reviewer actually read.
+	assert.match(refused.message, /Lower the reasoning effort for review-risk \(now high, set in frozen session profile\), or route this lens to a reviewer model with a larger output ceiling\./);
 	assert.match(refused.message, /No candidate issue is inferred from this generation failure\./);
 	// The facts that make the attribution checkable stay in the record.
 	assert.equal(refused.evidence?.reviewerModel, "nan/glm5.3");
@@ -350,7 +351,7 @@ test("names a provider stop below the requested output ceiling instead of claimi
 	assert.equal(refused.evidence?.reasoning, "medium");
 	assert.equal(
 		refused.message,
-		"Reviewer model nan/deepseek-v4-flash spent 43908 output tokens on reasoning and the provider stopped below the 393216-token output ceiling before emitting a verdict for review-reliability (stopReason: length; output: 43908; reasoning: 43908). Route this lens to another reviewer model or reduce reasoning. No candidate issue is inferred from this generation failure.",
+		"Reviewer model nan/deepseek-v4-flash spent 43908 output tokens on reasoning and the provider stopped below the 393216-token output ceiling before emitting a verdict for review-reliability (stopReason: length; output: 43908; reasoning: 43908). Route this lens to another reviewer model or lower its reasoning effort (now medium). No candidate issue is inferred from this generation failure.",
 	);
 });
 

@@ -4298,6 +4298,10 @@ test("A3 provider review roles keep the explicit session binding ahead of the fr
 	assert.equal(__testing.reviewHostRelaySelection("review-validator", routing).selection, "openai/validator");
 	assert.deepEqual(__testing.reviewHostRelaySelection("risk", routing), { routingKey: "review-risk" }, "lens roles stay fail-closed");
 	assert.equal(__testing.reviewHostRelaySelection("review-refuter", {}).selection, "nan/flash", "without a session orchestrator the persisted default still applies");
+	// A role that fell back names where its effort really came from, not the lens routing it lacked.
+	assert.equal(__testing.reviewHostRelaySelection("review-refuter", routing, "session profile binding").routingSource, "session profile binding (orchestrator entry)");
+	assert.equal(__testing.reviewHostRelaySelection("review-refuter", {}, "session profile binding").routingSource, "Pi persisted default (settings.json)");
+	assert.equal(__testing.reviewHostRelaySelection("review-validator", routing, "session profile binding").routingSource, "session profile binding");
 	bindSessionProfile("bound-session", "sol", {});
 	const withoutOrchestrator = __testing.readReviewerModelConfig(fixture.root, "bound-session");
 	for (const role of ["review-refuter", "review-validator"]) {

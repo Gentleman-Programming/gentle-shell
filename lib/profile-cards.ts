@@ -41,6 +41,12 @@ function compactReset(resetAt: number | null, now: number): string {
 	return `${Math.floor(seconds / 86_400)}d ${Math.floor((seconds % 86_400) / 3_600)}h`;
 }
 
+/** Time-dependent PROFILE labels, before routing, width or collapse hides any rows. */
+export function profileQuotaTimeKey(usage: ProviderUsage, now: number): string[] {
+	// Grouping only reorders the input limits; it adds no windows or reset times.
+	return [updatedAgo(usage.fetchedAt, now), ...usage.limits.flatMap(limit => limit.windows.map(window => compactReset(window.resetAt, now)))];
+}
+
 export type ProfileCardId = "profile" | "model" | "quotas" | "routing";
 export type ProfileCardsState = { collapsed?: ReadonlySet<ProfileCardId>; hovered?: ProfileCardId };
 export type ProfileCardsFrame = {

@@ -869,12 +869,16 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface: "tinted", density: "compact" }, { gentlePiConfigHome: home });
 	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
 	const { pi, handlers } = fakePi();
-	let fetches = 0, now = 1_788_600_000_000, renders = 0;
+	let fetches = 0, now = 1_788_600_010_000, renders = 0, quotaPaints = 0;
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { now: () => now, fetch: (async () => { fetches++; return { ok: false } as Response; }) as typeof fetch });
 	const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx); await settle();
 	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
 	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
-	const footer = (ui.footerFactory as any)(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	const quotaTheme = { ...plainTheme, fg(color: string, value: string) {
+		if (color === "text" && value.startsWith("openai-codex · updated ")) quotaPaints++;
+		return plainTheme.fg(color, value);
+	} };
+	const footer = (ui.footerFactory as any)(host, quotaTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
 	const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
 	const frame = () => renderLayoutFrame(root, 160, 60, () => {});
 	const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
@@ -886,7 +890,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 	};
 	const mouse = (type: string) => scroll().handleMouse({ type, button: type === "move" ? "none" : "left", x: 4, y: rows().findIndex(row => stripAnsi(row).includes("QUOTAS")), width: 50, height: 55 });
 	const response = async (percent: number) => {
-		for (const handler of handlers.get("after_provider_response") ?? []) await handler({ headers: { "x-codex-primary-used-percent": String(percent), "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": String((now + 3600000) / 1000) } }, ctx);
+		for (const handler of handlers.get("after_provider_response") ?? []) await handler({ headers: { "x-codex-primary-used-percent": String(percent), "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": String((now + 3_602_000) / 1000) } }, ctx);
 	};
 	try {
 		const baseline = fetches;
@@ -899,12 +903,26 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 		await response(75);
 		assert.ok(renders > before, "existing response notification requests repaint");
 		assert.match(text(), /codex 5h\s+[▰▱]+\s+75%/, "same fetchedAt and row count still invalidates the composed frame");
-		now += 120000;
+		const quotaFrame = () => { host.requestRender(); return stripAnsi(frame().lines.join("\n")); };
+		assert.match(quotaFrame(), /75% · 1h 0m/);
+		const warmPaints = quotaPaints;
+		assert.ok(warmPaints > 0, "the theme observes PROFILE provider header paints");
+		now += 1_000;
+		assert.match(quotaFrame(), /75% · 1h 0m/);
+		assert.equal(quotaPaints, warmPaints, "a requested frame with unchanged quota labels does not repaint QUOTAS");
+		now += 2_000;
+		assert.match(quotaFrame(), /75% · 60m/, "the first frame past the reset-label boundary shows the new label");
+		assert.equal(quotaPaints, warmPaints + 1, "the changed label rebuilds QUOTAS once");
+		assert.match(quotaFrame(), /75% · 60m/);
+		assert.equal(quotaPaints, warmPaints + 1, "another frame reuses the rebuilt card");
+		now += 117_000;
 		assert.match(text(), /58m/, "cached reset label advances without polling");
 		now += 86400000;
 		assert.match(text(), /75% · now/, "stale snapshot remains readable");
 		assert.match(text(), /updated 1442m ago/);
-		now += 60000;
+		now += 59_000;
+		assert.match(text(), /updated 1442m ago/, "cache age is measured from the reading, not the wall-clock minute");
+		now += 1_000;
 		assert.match(text(), /updated 1443m ago/, "expired resets still advance cache age");
 		const original = rows();
 		mouse("move"); mouse("click");

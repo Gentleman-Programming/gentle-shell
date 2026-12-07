@@ -427,6 +427,86 @@ test("exact selected disk content mismatch and changed source during read are in
  });
  assert.equal(changing.refresh().status, "indeterminate");
 });
+// T5/S1: one refresh observes the branch once before the disk read and once
+// after it; the read before can never differ from the capture it follows.
+test("a saved-session refresh reads the branch once before and once after the disk read", () => {
+ const f = fixture();
+ f.mode = "disk";
+ f.controller.bind("saved", {});
+ const getBranch = f.source.getBranch;
+ const reads: string[] = [];
+ let fileRead = false;
+ f.source.getBranch = () => {
+  reads.push(fileRead ? "after" : "before");
+  return getBranch();
+ };
+ const controller = createSessionProfileAppendController(f.source, f.append, {
+  readFile: () => {
+   fileRead = true;
+   return f.readFile();
+  },
+ });
+ const result = controller.refresh();
+ assert.equal(result.status, "persisted");
+ bound(result, "saved");
+ assert.deepEqual(reads, ["before", "after"]);
+});
+// T5/S3: an unobservable post-read capture fails closed on the saved path and
+// revokes a pending preflush selection when the file is missing.
+test("a throwing post-read capture is indeterminate and revokes pending", () => {
+ const f = fixture();
+ const getBranch = f.source.getBranch;
+ let reads = 0,
+  failAt = 0;
+ f.source.getBranch = () => {
+  if (++reads === failAt) throw new Error("branch");
+  return getBranch();
+ };
+ assert.equal(f.controller.bind("pending", {}).status, "not-persisted");
+ reads = 0;
+ failAt = 2;
+ assert.deepEqual(f.controller.refresh(), {
+  status: "indeterminate",
+  state: { status: "indeterminate", reason: "unobservable-source" },
+ });
+ failAt = 0;
+ assert.equal(f.controller.refresh().status, "indeterminate");
+ f.save();
+ reads = 0;
+ failAt = 2;
+ assert.equal(f.controller.refresh().status, "indeterminate");
+});
+// T5/S3: the single post-read observation still compares session, file and
+// the complete branch content, not only its IDs or length.
+for (const change of ["session", "file", "branch"] as const) {
+ test(`a ${change} change during the disk read is source-changed`, () => {
+  const f = fixture();
+  f.mode = "disk";
+  f.controller.bind("saved", {});
+  f.rows.push({
+   type: "custom",
+   customType: "ordinary",
+   data: { value: "before" },
+   id: "ordinary",
+   parentId: f.rows.at(-1).id,
+   timestamp: "now",
+  });
+  f.save();
+  const controller = createSessionProfileAppendController(f.source, f.append, {
+   readFile: () => {
+    const text = f.readFile();
+    if (change === "session") f.id = "changed";
+    if (change === "file") f.file = "other.jsonl";
+    if (change === "branch") f.rows.at(-1).data.value = "after";
+    return text;
+   },
+  });
+  assert.deepEqual(controller.refresh(), {
+   status: "indeterminate",
+   state: { status: "indeterminate", reason: "source-changed" },
+  });
+ });
+}
 test("no-advance failed clear preserves a prior tombstone and never reports success", () => {
  const f = fixture();
  f.mode = "disk";

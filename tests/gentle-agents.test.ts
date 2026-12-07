@@ -38,6 +38,7 @@ import { bindSessionProfile, resetSessionProfileBindingsForTesting } from "../li
 import { taskHeader } from "../lib/agents-view.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { CHILD_METRICS_EVENT } from "../lib/runtime-metrics-children.ts";
+import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { isolatedConfigEnv, keymapsConfigHome, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
 
@@ -3314,6 +3315,75 @@ test("foreign selector rejects RPC and retired SDD selections before consent", a
 		assert.equal(childHost.tools.has("subagent_run"), false, "child-originated foreign launches have no delegation tool");
 		assert.equal(dialogs.length, 0);
 		assert.equal(runtime.children.length, 0);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
+test("foreign selector allows interactive RPC host through consent while rejecting headless RPC, child, non-UI, print and declined consent", async () => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-interactive-rpc-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const base = { agent: "explore", task: "Map", repository_root: foreign, mode: "background" };
+
+		// 1. Headless RPC with hasUI=true (no GENTLE_SHELL_INTERACTIVE_HOST) must be rejected before consent.
+		const headless = fakePi(), headlessRuntime = deps();
+		headlessRuntime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(headless.pi, {}, headlessRuntime.deps);
+		const headlessUi = fakeContext(fakeTui, async () => true);
+		headlessUi.ctx.sessionManager.getCwd = () => parent;
+		await headless.fire("session_start", headlessUi.ctx);
+		headlessUi.ctx.mode = "rpc";
+		headlessUi.ctx.hasUI = true;
+		await assert.rejects(headless.tools.get("subagent_run")!.execute("rpc-headless", base, undefined, undefined, headlessUi.ctx), /interactive parent session/);
+		assert.equal(headlessUi.dialogs.length, 0);
+		assert.equal(headlessRuntime.spawned.length, 0);
+		await headless.fire("session_shutdown", headlessUi.ctx);
+
+		// 2. Child process with interactive host flag set must remain blocked.
+		const childHost = fakePi();
+		gentleAgents(childHost.pi, { GENTLE_PI_AGENTS_CHILD: "1", [INTERACTIVE_HOST_ENV]: "1" }, deps().deps);
+		assert.equal(childHost.tools.has("subagent_run"), false);
+		const childGuard = fakePi(), childGuardRuntime = deps();
+		childGuardRuntime.deps.resolveWorktree = resolveSessionWorktree;
+		childGuardRuntime.deps.env = { ...childGuardRuntime.deps.env, GENTLE_PI_AGENTS_CHILD: "1", [INTERACTIVE_HOST_ENV]: "1" };
+		gentleAgents(childGuard.pi, { [INTERACTIVE_HOST_ENV]: "1" }, childGuardRuntime.deps);
+		const childUi = fakeContext(fakeTui, async () => true);
+		childUi.ctx.sessionManager.getCwd = () => parent;
+		await childGuard.fire("session_start", childUi.ctx);
+		childUi.ctx.mode = "rpc";
+		childUi.ctx.hasUI = true;
+		await assert.rejects(childGuard.tools.get("subagent_run")!.execute("rpc-child", base, undefined, undefined, childUi.ctx), /interactive parent session/);
+		assert.equal(childUi.dialogs.length, 0);
+		assert.equal(childGuardRuntime.spawned.length, 0);
+		await childGuard.fire("session_shutdown", childUi.ctx);
+
+		// 3. Interactive RPC host: reject print and hasUI=false, honor declined consent without side effects, and allow approved consent.
+		const h = fakePi(), runtime = deps();
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		runtime.deps.env = { ...runtime.deps.env, [INTERACTIVE_HOST_ENV]: "1" };
+		gentleAgents(h.pi, { [INTERACTIVE_HOST_ENV]: "1" }, runtime.deps);
+		let allowConsent = false;
+		const { ctx, dialogs } = fakeContext(fakeTui, async () => allowConsent);
+		ctx.sessionManager.getCwd = () => parent;
+		await h.fire("session_start", ctx);
+		const run = h.tools.get("subagent_run")!;
+		ctx.mode = "print";
+		await assert.rejects(run.execute("print", { ...base, mode: "task" }, undefined, undefined, ctx), /interactive parent session/);
+		ctx.mode = "rpc";
+		ctx.hasUI = false;
+		await assert.rejects(run.execute("rpc-no-ui", base, undefined, undefined, ctx), /interactive parent session/);
+		assert.equal(dialogs.length, 0);
+		ctx.hasUI = true;
+		await assert.rejects(run.execute("rpc-declined", base, undefined, undefined, ctx), /interactive human consent/);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:")).length, 1);
+		assert.equal(runtime.spawned.length, 0);
+		allowConsent = true;
+		const launched = await run.execute("rpc-interactive", base, undefined, undefined, ctx);
+		assert.equal((launched.details.gentleAgents as { cwd: string }).cwd, foreign);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:")).length, 2, "declined consent must not record a grant");
+		assert.equal(runtime.spawned.length, 1);
 		await h.fire("session_shutdown", ctx);
 	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
 });

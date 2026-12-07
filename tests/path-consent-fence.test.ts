@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, parse, relative } from "node:path";
 import test from "node:test";
 import { runToolCall, type RunToolCallOptions } from "@earendil-works/pi-agent-core";
@@ -61,16 +61,16 @@ function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: 
 		model: { id: "fixture", provider: "fixture" }, signal: new AbortController().signal,
 		ui: { confirm: async (...args: string[]) => { prompts.push(args); return options.confirm ? options.confirm() : options.approve === true; }, setStatus() {}, setWidget() {} },
 	} as unknown as ExtensionContext;
-	async function emit(name: string, event: unknown) {
+	async function emit(name: string, event: unknown, on: ExtensionContext = ctx) {
 		for (const fn of handlers.get(name) ?? []) {
-			const verdict = await fn(event, ctx);
+			const verdict = await fn(event, on);
 			if (verdict !== undefined) return verdict;
 		}
 		return undefined;
 	}
 	let callId = 0;
 	return { dir, repo, config, temp, git, manager, ctx, pi, env, prompts, permissionEvents, emit, classifications: () => classifications,
-		call: (toolName: string, input: unknown) => emit("tool_call", { type: "tool_call", toolName, input, toolCallId: `path-${++callId}` }),
+		call: (toolName: string, input: unknown, on?: ExtensionContext) => emit("tool_call", { type: "tool_call", toolName, input, toolCallId: `path-${++callId}` }, on),
 	};
 }
 
@@ -135,6 +135,21 @@ test("an in-process subagent reads outside without asking and still asks to writ
 	assert.deepEqual(f.prompts, [prompt("write", outside)]);
 });
 
+// S1 matrix: every mode × every subagent kind reads outside without a question.
+for (const mode of ["normal", "auto", "yolo", "super-yolo"] as const) {
+	for (const kind of ["in-process", "relayed", "headless"] as const) {
+		test(`${mode}: a ${kind} subagent's read-only tools outside the worktree never ask (S1)`, async t => {
+			const f = fixture(t, { mode, classify: () => "allow", ...kind === "in-process" ? {}
+				: kind === "relayed" ? { env: { GENTLE_PI_AGENTS_CHILD: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1" } }
+				: { hasUI: false, env: { GENTLE_PI_AGENTS_CHILD: "1" } } });
+			if (kind === "in-process") await f.emit("before_agent_start", namedAgentStart);
+			for (const [tool, input] of readOnlyInputs(outside)) assert.equal(await f.call(tool, input), undefined, tool);
+			assert.deepEqual(f.prompts, []);
+			assert.deepEqual(f.permissionEvents, []);
+		});
+	}
+}
+
 for (const relayed of [false, true]) {
 	test(`a ${relayed ? "relayed-UI" : "headless"} child process reads outside without asking and still asks to write (S1)`, async t => {
 		const f = fixture(t, relayed
@@ -173,7 +188,7 @@ for (const relayed of [false, true]) {
 
 for (const [label, env] of [
 	["a child without the flag", { GENTLE_PI_AGENTS_CHILD: "1" }],
-	...["0", "true", " 1", ""].map(value => [`a child with the flag ${JSON.stringify(value)}`, { GENTLE_PI_AGENTS_CHILD: "1", [PARENT_SUPER_YOLO_ENV]: value }] as const),
+	...["0", "true", " 1", "", "1 ", "01", "yes", "TRUE"].map(value => [`a child with the flag ${JSON.stringify(value)}`, { GENTLE_PI_AGENTS_CHILD: "1", [PARENT_SUPER_YOLO_ENV]: value }] as const),
 	["a primary session with the flag", { GENTLE_PI_AGENTS_CHILD: "0", [PARENT_SUPER_YOLO_ENV]: "1" }],
 ] as const) {
 	test(`${label} keeps asking to write outside and to run a guarded command (S2)`, async t => {
@@ -202,6 +217,34 @@ test("an in-process subagent of a Super Yolo session writes outside and runs a g
 	assert.equal(await f.call("bash", { command: guardedCommand }), undefined);
 	const secret = join(outsideDir, ".en" + "v");
 	assert.deepEqual(await f.call("read", { path: secret }), sensitiveBlock(secret));
+	assert.deepEqual(f.prompts, []);
+});
+
+test("an in-process subagent of another session is not Super Yolo (S2)", async t => {
+	const f = fixture(t, { mode: "super-yolo" });
+	assert.equal(await f.call("ls", {}), undefined, "the primary session settles Super Yolo");
+	const other = { ...f.ctx, sessionManager: SessionManager.inMemory(f.repo) } as ExtensionContext;
+	await f.emit("before_agent_start", namedAgentStart, other);
+	assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }, other), declined);
+	assert.deepEqual(f.prompts, [prompt("write", outside)]);
+});
+
+// S3: built at runtime so no literal secret path sits in this file.
+const secretPaths = () => [join(outsideDir, "auth" + ".json"), join(homedir(), ".s" + "sh", "id_" + "rsa"), join(outsideDir, "sec" + "rets", "notes.md")];
+
+for (const child of [false, true]) {
+	test(`a Super Yolo ${child ? "child" : "primary session"} still denies auth.json, ~/.ssh/id_rsa and secrets/ for every file tool (S3)`, async t => {
+		const f = fixture(t, child ? { env: { GENTLE_PI_AGENTS_CHILD: "1", [PARENT_SUPER_YOLO_ENV]: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1" } } : { mode: "super-yolo" });
+		for (const path of secretPaths()) for (const [tool, input] of inputs(path)) assert.deepEqual(await f.call(tool, input), sensitiveBlock(path), `${tool} ${path}`);
+		assert.deepEqual(f.prompts, []);
+		assert.deepEqual(f.permissionEvents, []);
+	});
+}
+
+test("a Super Yolo child keeps the child block on recognized destructive commands (S2)", async t => {
+	const f = fixture(t, { env: { GENTLE_PI_AGENTS_CHILD: "1", [PARENT_SUPER_YOLO_ENV]: "1", [PATH_CONSENT_PARENT_ASKS_ENV]: "1" } });
+	const command = ["git", "reset", "--" + "hard"].join(" ");
+	assert.deepEqual(await f.call("bash", { command }), { block: true, reason: "Gentle AI child safety blocked a recognized destructive command. Return an explicit safer plan to the parent; children cannot authorize data loss." });
 	assert.deepEqual(f.prompts, []);
 });
 

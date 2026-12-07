@@ -9594,8 +9594,10 @@ function reviewWorkspaceGitIdentity(cwd: string): { toplevel: string; commonDir:
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 	const git = (...arguments_: string[]): string =>
 		execFileSync("git", arguments_, { cwd, env, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
-	const toplevel = realpathSync(git("rev-parse", "--show-toplevel"));
-	const commonDir = realpathSync(resolve(cwd, git("rev-parse", "--git-common-dir")));
+	// Native realpath, like the candidate registry's root keys: the JS one keeps
+	// Windows 8.3 short names, so one root could compare as two (#3482).
+	const toplevel = realpathSync.native(git("rev-parse", "--show-toplevel"));
+	const commonDir = realpathSync.native(resolve(cwd, git("rev-parse", "--git-common-dir")));
 	return { toplevel, commonDir };
 }
 
@@ -9624,7 +9626,7 @@ function resolveReviewControllerWorkspaceRoot(
 	}
 	let resolved: string;
 	try {
-		resolved = realpathSync(selected);
+		resolved = realpathSync.native(selected);
 		if (!lstatSync(resolved).isDirectory()) throw new Error("not a directory");
 	} catch {
 		throw new Error(`Review controller workspaceRoot ${selected} is not an existing directory; create or adopt the worktree before binding review operations to it`);

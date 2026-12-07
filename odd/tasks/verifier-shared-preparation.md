@@ -34,6 +34,10 @@ Replace the verifier's copy-based isolation (full `--no-local` clone plus byte c
 
 - S24 Discord (Josh, 2026-12-07, Windows, gentle-pi 5.1.0-main.09cf5497e02e): "El candidato histórico está en `.worktrees/verify-t5a-3648238`. Ese worktree no tiene Vitest ni TypeScript en sus propios `node_modules`. El preflight funciona porque Node encuentra las dependencias en el worktree principal… el preparador actualizado solo acepta dependencias dentro del repositorio de origen" and an earlier run failed isolated with `MODULE_NOT_FOUND` for Vitest. When the source is a linked worktree, every ignored dependency directory of the main worktree (same clone, same relative path) that the linked worktree lacks is mirrored into the scratch exactly like the worktree's own, and listed in `linkedDependencies`; a dependency directory the linked worktree has itself wins. Nothing outside the clone's main worktree is linked.
 
+- S25 Native review of #3768 (R3-001): when a linked worktree has its own root dependency directory but lacks a nested one (a monorepo package's `node_modules`), the fallback mirrors the main worktree's nested directory; its pnpm links into the main worktree's root store must resolve to the main worktree's store entries, never to a different version in the linked worktree's own root, and the case is covered by a test.
+- S26 Native review of #3768 (R3-002): when the source is a linked worktree but its main worktree cannot be resolved (bare repository, missing or unusable entry, Git failure), preparation still succeeds as before and the receipt says so (one short field or reason naming that the main-worktree dependency fallback was unavailable and why), so a later `MODULE_NOT_FOUND` is explainable from the receipt.
+- S27 Native review of #3768 (R3-003): a setup failure caused by a file mirrored from the main worktree (e.g. an editable install that cannot be retargeted) names that the file belongs to the main worktree, with its path there.
+
 ## Tasks
 
 - T1 S1-S7 preparer rewrite + tests (`scripts/prepare-verifier.mjs`, `tests/verifier-preparation.test.ts`) — worker — commit: 31ece7ad6
@@ -50,6 +54,7 @@ Replace the verifier's copy-based isolation (full `--no-local` clone plus byte c
 - T15 S22 forward protected safe.directory into the preparer — worker — pending
 - T16 S23 clean probe env inside the runner — worker — pending
 - T17 S24 linked worktree falls back to the main worktree's dependency dirs — worker — pending
+- T18 S25-S27 worktree fallback follow-ups — worker — implemented, uncommitted
 - T7 Release per gentle-pi-release skill (L5) — dropped by L13
 - T13 Merge PR #3732 after verify + CI green — parent — pending
 - T14 Comment on each issue asking reporters to confirm on main — parent — pending
@@ -79,4 +84,5 @@ Replace the verifier's copy-based isolation (full `--no-local` clone plus byte c
 - L21 (user) "tengo comentarios sobre los cambios de verify que hicimos, muchos dicen que se arreglo todo pero tambien esta este caso" + zhalker's report (S22). Parent evidence: git 2.53 honors `-c safe.directory=` and `GIT_CONFIG_COUNT` safe.directory (command scope); `GIT_TEST_ASSUME_DIFFERENT_OWNER=1` reproduces "detected dubious ownership"; `git config --show-scope --get-all safe.directory` lists global/command values.
 - L22 (user) shared Josh's field report (Windows, pnpm, main cb5f46795ff9: verification completed; first start exit 134 with empty system variables, self-recovered); chose "Sí, moverlo al runner".
 - L23 (user) forwarded Josh's report: correction e4ab8d7 verified; original 3648238 in `.worktrees/verify-t5a-3648238` failed (MODULE_NOT_FOUND vitest; preparer rejects `..` dependency paths). Parent repro on main 5778f49a0: from a linked worktree without node_modules (Node resolves deps from the main worktree above it) the preparer returns `ready` with `linkedDependencies: []`, the probe fails `Cannot find module`, and `dependencies: ["../../node_modules"]` is refused as "unsupported input path".
+- L24 (user) "Vamos con esos" (the three #3768 review follow-ups).
 - L4 Evidence: on this repo (154MiB packs) `clone --no-local --no-checkout` 2.47s / 84MB vs `clone --shared --no-checkout` 0.04s / 356KB; `checkout-index -a` 0.2s.

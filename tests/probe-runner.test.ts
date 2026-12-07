@@ -214,6 +214,17 @@ test("S24: toolchain locations under the real home reach the probe; unset ones w
 	assert.equal(env.SECRET_X, undefined);
 });
 
+test("S24: without a home the runner forwards no default toolchain location and still runs the probe", async t => {
+	const scratch = scratchDir(t);
+	const { command } = probe(t, printEnv);
+	const parent: NodeJS.ProcessEnv = { ...parentWithSecret };
+	for (const name of [...TOOLCHAIN_LOCATIONS, "HOME", "USERPROFILE"]) delete parent[name];
+	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch], command, parent).done;
+	assert.equal(run.code, 0, run.stderr);
+	const env = JSON.parse(run.stdout.split("\n")[0]) as Record<string, string>;
+	for (const name of TOOLCHAIN_LOCATIONS) assert.equal(env[name], undefined, name);
+});
+
 test("S23: an invalid --env name or --scratch is rejected with exit 2 before any probe runs", async t => {
 	const scratch = scratchDir(t);
 	const { dir, command } = probe(t, `import { writeFileSync } from "node:fs"; writeFileSync($DIR + "/ran", "");`);

@@ -26,7 +26,7 @@
 // When a CPU read fails the receipt says cpuSignal "unavailable" and liveness uses output only.
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { constants, homedir } from "node:os";
+import { constants } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 
 const USAGE = "usage: run-probe.mjs [--window <seconds>=300] [--budget <seconds>=1800] [--restarts <n>=1] [--scratch <dir> [--env NAME=value]...] -- <command>";
@@ -84,9 +84,12 @@ function cleanEnv(scratch, pairs) {
 		Object.assign(env, { TMP: tmp, TEMP: tmp, USERPROFILE: home });
 		for (const name of WINDOWS_ROOTS) if (process.env[name] !== undefined) env[name] = process.env[name];
 	}
+	// The runner's own home; without one, only locations the runner has set are forwarded.
+	const realHome = process.env[win32 ? "USERPROFILE" : "HOME"];
 	for (const [name, dir] of Object.entries(TOOLCHAIN_LOCATIONS)) {
-		const value = process.env[name] ?? (dir && join(homedir(), dir));
-		if (process.env[name] !== undefined || (value && existsSync(value))) env[name] = value;
+		const fallback = dir && realHome ? join(realHome, dir) : undefined;
+		if (process.env[name] !== undefined) env[name] = process.env[name];
+		else if (fallback && existsSync(fallback)) env[name] = fallback;
 	}
 	for (const [name, value] of pairs) env[name] = value;
 	return env;

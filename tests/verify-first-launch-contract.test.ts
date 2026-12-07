@@ -53,6 +53,7 @@ test("S2: preparation failure reports a concrete blocker and exact unrun checks"
 	containsAll(verify, [
 		"At a second failure, or at any missing or unavailable prerequisite of the preparation itself (network, space, permission), stop setup",
 		"is not a setup prerequisite: when it is missing in the probe environment, report each check that needs it unverified",
+		"Those toolchain locations are the user's own: no probe may install or download into them",
 		"report one concrete setup blocker and the exact checks left unrun as unverified, not passed",
 		"list every scratch directory you created by exact path",
 	], "setup failure");

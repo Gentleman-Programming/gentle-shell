@@ -12,6 +12,7 @@ import { recordReviewMutation } from "../lib/review-reminder-receipt.ts";
 import { SESSION_CHANGE_RELAY } from "../lib/session-changes.ts";
 import { publishForeignSessionChange } from "../lib/session-change-capture.ts";
 import { grantedChildPaths, PATH_CONSENT_PARENT_ASKS_ENV, recordRepositoryRootGrant } from "../lib/path-consent-fence.ts";
+import { isSuperYoloSession, PARENT_SUPER_YOLO_ENV } from "../lib/yolo-session-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, SessionWorktreeRegistry, nativeRootSpelling, resolveSessionWorktree, type WorktreeResolver } from "../lib/session-worktree-registry.ts";
 import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
@@ -2840,7 +2841,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const parentRepositoryIdentity = resolveCanonicalGitRepositoryIdentitySync(parentWorktreeRoot);
 		const childEnv = { ...deps.env };
 		delete childEnv[CHILD_TIER_ENV];
-		// #3633, #3612: what the human approved in this session reaches the child.
+		// #3612: what the human approved in this session reaches the child.
 		for (const [key, paths] of Object.entries(grantedChildPaths(ctx.sessionManager))) {
 			delete childEnv[key];
 			if (paths.length > 0) childEnv[key] = JSON.stringify(paths);
@@ -2848,6 +2849,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// #3612: with a UI here, the child's outside-path confirmation reaches the human.
 		delete childEnv[PATH_CONSENT_PARENT_ASKS_ENV];
 		if (ctx.hasUI) childEnv[PATH_CONSENT_PARENT_ASKS_ENV] = "1";
+		// Super Yolo reaches subagents: only this session's settled mode sets it, never an inherited value.
+		delete childEnv[PARENT_SUPER_YOLO_ENV];
+		if (isSuperYoloSession(ctx.sessionManager)) childEnv[PARENT_SUPER_YOLO_ENV] = "1";
 		const childModel = profile.model ?? ctx.model;
 		if (profile.tier && childModel?.provider && childModel.id) {
 			childEnv[CHILD_TIER_ENV] = JSON.stringify({ tier: profile.tier, model: `${childModel.provider}/${childModel.id}` });

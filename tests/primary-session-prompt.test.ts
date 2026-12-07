@@ -117,25 +117,25 @@ test("a routing block whose ODD protocol section changed shape fails closed", ()
 	assert.throws(() => __testing.readMirroredOddProtocolSteps(tempRoutingMirror(withoutSection)), unexpectedShape);
 });
 
-// Issue #2935: the confinement clause must deliver the resolved-skill-read
-// exception in every mode without loosening the rest of the boundary.
-test("Safety clause allows the task's exact resolved skill reads in every mode without new write rights", () => {
+// Issue #2935, path-consent-reads-and-children S1/S4: reads outside the root need no
+// question (skill files included); only writes outside it ask.
+test("Safety clause lets reads outside the root pass without a question and keeps asking before writes", () => {
 	const line = renderPrimaryPrompt().split("\n").find(candidate => candidate.startsWith("- Keep session work inside the project root"));
 	assert.ok(line, "confinement clause is delivered");
 	for (const clause of [
-		"reading the task's exact resolved skill files needs no per-file question in any mode",
+		"reads outside need no question",
 		"Grants are per-target, per-session, never blanket: in-project scripts naming outside paths are not standing consent",
-		"ask before any read or write outside it, naming the absolute path",
+		"ask before any write outside it, naming the absolute path",
 		"registered same-clone worktrees",
 	]) assert.ok(line.includes(clause), `missing delivered clause: ${clause}`);
 });
 
 // fix/temp-dir-exemption (user decision): the OS temp directory needs no outside-root question, deletion there
 // is limited to what the session or its tools created, and every other outside-root access still asks first.
-test("Safety clause exempts the OS temp directory and keeps the ask-first rule for every other outside path", () => {
+test("Safety clause exempts the OS temp directory and keeps the ask-first rule for every other outside write", () => {
 	const line = renderPrimaryPrompt().split("\n").find(candidate => candidate.startsWith("- Keep session work inside the project root"));
 	assert.ok(line, "confinement clause is delivered");
 	assert.ok(line.includes("Reading or writing the OS temp directory (session `TMPDIR`, `/tmp`, `/var/tmp`) needs none either; without asking, delete there only what this session or its tools created."), "missing the temp-directory exemption");
 	assert.ok(!line.includes("session scratch"), "the temp exemption must not name session scratch, which also covers clones and worktrees outside the temp directory");
-	assert.ok(line.startsWith("- Keep session work inside the project root and registered same-clone worktrees; ask before any read or write outside it, naming the absolute path. Exception: reading the task's exact resolved skill files needs no per-file question in any mode."), "the ask-first outside-root rule changed");
+	assert.ok(line.startsWith("- Keep session work inside the project root and registered same-clone worktrees; ask before any write outside it, naming the absolute path; reads outside need no question."), "the ask-first outside-root rule changed");
 });

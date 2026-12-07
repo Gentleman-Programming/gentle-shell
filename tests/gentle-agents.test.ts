@@ -31,6 +31,8 @@ import { stripAnsi } from "../lib/terminal-theme.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { CHILD_QUERY_TIMEOUT_MS } from "../lib/agents-messaging.ts";
 import { AgentRunner, REQUESTED_TOOLS_ENV, type TaskRequest } from "../lib/agents-runner.ts";
+import { writePermissionModePolicy } from "../lib/permission-mode-policy.ts";
+import { PARENT_SUPER_YOLO_ENV, registerYoloSessionPolicy } from "../lib/yolo-session-policy.ts";
 import { bindSessionRepositoryPreparation } from "../lib/bounded-writer-admission.ts";
 import { bindSessionProfile, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { taskHeader } from "../lib/agents-view.ts";
@@ -301,6 +303,53 @@ for (const scenario of ["background", "task", "append-failure", "overflow", "byt
 		}
 	});
 }
+
+// path-consent-reads-and-children S2: a launch from a session settled in Super Yolo tells the
+// child so; the launcher never forwards a value from its own environment.
+for (const [mode, inherited] of [["super-yolo", undefined], ["normal", undefined], ["yolo", undefined], ["normal", "1"]] as const) {
+	test(`subagent_run hands Super Yolo to the child only from a launching session settled in it: ${mode}${inherited ? " with an inherited value" : ""}`, async t => {
+		const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+		const modeHome = mkdtempSync(join(tmpdir(), "super-yolo-launch-"));
+		t.after(() => rmSync(modeHome, TEST_DIR_REMOVAL));
+		writePermissionModePolicy(mode, { gentlePiConfigHome: modeHome });
+		const yolo = registerYoloSessionPolicy({ registerCommand() {}, events: { on() {}, emit() {} } } as unknown as ExtensionAPI, { GENTLE_PI_CONFIG_HOME: modeHome }, { resolveIdentity: async () => "clone" });
+		assert.equal(await yolo.mode(ctx), mode, "the launching session settles its mode first, as session_start does");
+		if (inherited) runtime.deps.env = { ...runtime.deps.env, [PARENT_SUPER_YOLO_ENV]: inherited };
+		gentleAgents(h.pi, {}, runtime.deps);
+		await h.fire("session_start", ctx);
+		const run = t.mock.method(AgentRunner.prototype, "run", (request: TaskRequest) => ({ id: "launched", agent: "explore", label: "Map", mode: request.mode,
+			status: TASK_STATUS.COMPLETED, cwd, prompt: request.prompt, parentSessionId: request.parentSessionId,
+			createdAt: 1, startedAt: 1, endedAt: 2, model: "fixture", thinking: undefined, sessionPath: null, error: null, result: "Done", lastStep: "Done",
+			lastActivityAt: 2, turns: 1, toolCalls: 0, tokens: 0, cost: 0 }));
+		await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		assert.equal(run.mock.callCount(), 1);
+		assert.equal((run.mock.calls[0]!.arguments[0] as TaskRequest).env[PARENT_SUPER_YOLO_ENV], mode === "super-yolo" ? "1" : undefined);
+		yolo.reset(ctx);
+		await h.fire("session_shutdown", ctx);
+	});
+}
+
+test("subagent_run stops handing Super Yolo to the next child once the session switches to normal (S2)", async t => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	const modeHome = mkdtempSync(join(tmpdir(), "super-yolo-switch-"));
+	t.after(() => rmSync(modeHome, TEST_DIR_REMOVAL));
+	writePermissionModePolicy("super-yolo", { gentlePiConfigHome: modeHome });
+	const yolo = registerYoloSessionPolicy({ registerCommand() {}, events: { on() {}, emit() {} } } as unknown as ExtensionAPI, { GENTLE_PI_CONFIG_HOME: modeHome }, { resolveIdentity: async () => "clone" });
+	assert.equal(await yolo.mode(ctx), "super-yolo");
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	const run = t.mock.method(AgentRunner.prototype, "run", (request: TaskRequest) => ({ id: "launched", agent: "explore", label: "Map", mode: request.mode,
+		status: TASK_STATUS.COMPLETED, cwd, prompt: request.prompt, parentSessionId: request.parentSessionId,
+		createdAt: 1, startedAt: 1, endedAt: 2, model: "fixture", thinking: undefined, sessionPath: null, error: null, result: "Done", lastStep: "Done",
+		lastActivityAt: 2, turns: 1, toolCalls: 0, tokens: 0, cost: 0 }));
+	const launch = () => h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+	await launch();
+	assert.equal(await yolo.setMode("normal", ctx), true);
+	await launch();
+	assert.deepEqual(run.mock.calls.map(call => (call.arguments[0] as TaskRequest).env[PARENT_SUPER_YOLO_ENV]), ["1", undefined]);
+	yolo.reset(ctx);
+	await h.fire("session_shutdown", ctx);
+});
 
 test("orchestrator_session_id accepts a JSON-string state with actionable errors", async t => {
 	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();

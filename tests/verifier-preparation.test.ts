@@ -687,7 +687,8 @@ test("S26: a linked worktree of a bare clone prepares ready and the receipt says
 	assert.equal(result.status, 0, result.stdout + result.stderr);
 	assert.equal(result.receipt.status, "ready");
 	assert.deepEqual(result.receipt.linkedDependencies, []);
-	assert.equal(result.receipt.mainWorktreeFallback, "unavailable: fatal: this operation must be run in a work tree");
+	// Git's own text varies by version and locale; the stable contract is the prefix and a non-empty reason.
+	assert.match(result.receipt.mainWorktreeFallback, /^unavailable: \S/);
 });
 
 test("S27: an editable install in the main worktree's venv that cannot be retargeted names the file in the main worktree", t => {

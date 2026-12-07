@@ -58,6 +58,7 @@ export class GentleAiElapsedTimingLedger implements GentleAiTimingLookup {
 	private readonly recorded = new Set<string>();
 	private readonly session: GentleAiTimingSessionReader;
 	private readonly host?: GentleAiTimingAppendHost;
+	private replayed?: { length: number; last: GentleAiTimingEntry | undefined; timings: Map<string, GentleAiTimingRecord> };
 
 	constructor(session: GentleAiTimingSessionReader, host?: GentleAiTimingAppendHost) {
 		this.session = session;
@@ -65,7 +66,26 @@ export class GentleAiElapsedTimingLedger implements GentleAiTimingLookup {
 	}
 
 	lookup(toolCallId: string): GentleAiTimingRecord | undefined {
-		return readGentleAiTimings(this.session.getEntries()).get(toolCallId);
+		return this.timings().get(toolCallId);
+	}
+
+	/** Replaying walks every entry of the session, and a card without a durable
+	 * record asks for its timings on every render pass. The walk is reused while
+	 * the session keeps the same size and last entry, and repeated whenever it
+	 * grows, shrinks or is replaced: timing entries are append-only, so a change
+	 * always shows up there and no separate invalidation can drift from it. A
+	 * reader that materialises fresh entry objects on every call compares unequal
+	 * and simply rebuilds, the cost it already paid before. */
+	private timings(): Map<string, GentleAiTimingRecord> {
+		const entries = this.session.getEntries();
+		const last = entries.length === 0 ? undefined : entries[entries.length - 1];
+		if (
+			this.replayed === undefined ||
+			this.replayed.length !== entries.length ||
+			this.replayed.last !== last
+		)
+			this.replayed = { length: entries.length, last, timings: readGentleAiTimings(entries) };
+		return this.replayed.timings;
 	}
 
 	recordStart(toolCallId: string, startedAt: number): void {

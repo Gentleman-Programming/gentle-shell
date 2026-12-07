@@ -67,6 +67,38 @@ test("a fresh ledger restores timings recorded by a previous one", () => {
 	assert.deepEqual(second.lookup("call-1"), { toolCallId: "call-1", startedAt: 1_000 });
 });
 
+test("a repeated lookup reuses the replayed timings until the session changes", () => {
+	// A card without a durable record asks for its timings on every render pass,
+	// and replaying walks every entry of the session. Count the walk directly.
+	let walked = 0;
+	const counting = (data: unknown): GentleAiTimingEntry => {
+		const record = entry(data);
+		return {
+			get type() {
+				walked++;
+				return record.type;
+			},
+			customType: record.customType,
+			data: record.data,
+		};
+	};
+	let stored: GentleAiTimingEntry[] = [counting({ toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 })];
+	const ledger = new GentleAiElapsedTimingLedger({ getEntries: () => stored });
+	assert.deepEqual(ledger.lookup("call-1"), { toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 });
+	const afterFirst = walked;
+	assert.deepEqual(ledger.lookup("call-1"), { toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 });
+	assert.equal(walked, afterFirst, "a repeated render pass must not walk the session again");
+	// A later record reaches the ledger without any explicit invalidation.
+	stored = [...stored, counting({ toolCallId: "call-2", startedAt: 3_000, endedAt: 4_000 })];
+	assert.deepEqual(ledger.lookup("call-2"), { toolCallId: "call-2", startedAt: 3_000, endedAt: 4_000 });
+	assert.ok(walked > afterFirst, "the walk runs again once the session grows");
+	// A replaced array with the same entries keeps the replayed map valid.
+	const grown = walked;
+	stored = stored.slice();
+	assert.deepEqual(ledger.lookup("call-1"), { toolCallId: "call-1", startedAt: 1_000, endedAt: 2_000 });
+	assert.equal(walked, grown, "copying the array is not a change");
+});
+
 test("extension events persist the coordinator outer call timing and ignore foreign tools", async () => {
  const { createGentleAiExtension } = await import("../extensions/gentle-ai.ts");
  const entries: Array<{ type: string; customType: string; data: unknown }> = [];

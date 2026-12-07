@@ -154,7 +154,7 @@ Reference: [Claude Code permission modes](https://code.claude.com/docs/en/permis
 
 ## Review consent policy
 
-Super Yolo does not answer the RDD review question, and it does not change. If an unattended session should not stop on that question, set the **review consent policy** in `/gentle:rdd`. It is independent of the permission mode, off by default, and only decides who answers the existing review consent question for a candidate.
+Super Yolo does not answer the RDD review question, and it does not change. If an unattended session should not stop on that question, set the **review consent policy** in `/gentle:rdd`. It only applies to interactive sessions: headless/RPC and child sessions do not use this policy, so setting it does not stop them from pausing for review consent. It is independent of the permission mode, off by default, and only decides who answers the existing review consent question for a candidate.
 
 | Preset | Medium risk | High risk |
 | --- | --- | --- |
@@ -167,4 +167,10 @@ Super Yolo does not answer the RDD review question, and it does not change. If a
 - **Unknown risk always asks.** A risk level that is not exactly `medium` or `high` is never answered automatically.
 - **What stays human.** Maintenance and recovery authorization, abandonment and other opaque-token decisions are never answered by the policy, and the RDD kill switch (`/gentle:rdd`, `gentle-ai review mode disable`) and an explicit decline still work.
 - **Approving a review is not delivery.** It approves running the review for that candidate. It never approves its findings, a commit, a push, a pull request or a release, which keep their own approval.
-- A policy file can also set `{"preset":"custom","levels":{"medium":"ask|approve|decline","high":"ask|approve|decline"}}` to decline a level automatically; the selector only offers the three presets.
+- A policy file can also set the `custom` preset to decline a level automatically; the selector only offers the three presets. The file needs `schema` and one action per risk level, for example:
+
+  ```json
+  {"schema":"gentle-pi.review-consent-policy/v1","preset":"custom","levels":{"medium":"approve","high":"decline"}}
+  ```
+
+  Each level takes one of `ask`, `approve` or `decline`. A file missing `schema` or a level is malformed and asks.

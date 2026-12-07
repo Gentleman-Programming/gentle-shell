@@ -18,10 +18,10 @@ Prerequisites, once per machine: install the CodeRabbit CLI, sign in with
 coderabbit review --agent --uncommitted --include-untracked
 
 # Review the committed slice against the branch this PR targets
-coderabbit review --agent --committed --base <base-branch>
+coderabbit review --agent --committed --base main
 
 # The same slice, but fail the command on a major or critical finding
-coderabbit review --agent --committed --base <base-branch> --gate major
+coderabbit review --agent --committed --base main --gate major
 
 # Read back the most recent stored result for this branch and directory
 coderabbit review findings
@@ -31,12 +31,12 @@ coderabbit usage
 ```
 
 Without a scope flag the command reviews tracked changes, including unstaged
-edits, so pass `--committed --base <base-branch>` whenever the gate has to
-describe the committed slice alone. `<base-branch>` is the base the pull request
-actually targets — `main` here, another branch when the PR was opened against it
-— so state it from the target you already chose instead of resolving it again
-through a remote read. A wrong base gates commits outside the slice or misses
-the slice's own changes.
+edits, so pass `--committed --base <branch>` whenever the gate has to describe
+the committed slice alone. The examples above run as written and use `main`;
+replace that word with the base the pull request actually targets when it is
+another branch, since a wrong base gates commits outside the slice or misses the
+slice's own changes. Never paste a metavariable such as `<branch>` into the
+shell: Bash reads the angle brackets as redirection.
 
 `--agent` prints one JSON object per line, which is what an agent should parse.
 Without it the output is plain text for a human.

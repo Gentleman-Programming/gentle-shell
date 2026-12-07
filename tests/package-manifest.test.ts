@@ -1944,9 +1944,9 @@ test("pi-pretty wrapper uses cached ESM loading for compiled and pnpm symlink in
 	assert.match(wrapper, /quietToolsEnabled/);
 });
 
-test("Gentle Shell v5.2.0 package manifest declares the release version", () => {
+test("Gentle Shell v5.2.1 package manifest declares the release version", () => {
 	const packageJson = readPackageJson();
-	assert.equal(packageJson.version, "5.2.0", "the release manifest must be explicitly pinned to v5.2.0");
+	assert.equal(packageJson.version, "5.2.1", "the release manifest must be explicitly pinned to v5.2.1");
 	assert.equal(packageJson.scripts?.test, "node scripts/run-test-suite.mjs");
 	assert.ok(packageJson.files?.includes("assets/"));
 	assert.ok(packageJson.files?.includes("contracts/"));

@@ -258,7 +258,7 @@ This installs the current npm release from the `latest` dist-tag. For a reproduc
 
 ### Source checkout
 
-This checkout declares `gentle-pi` `5.2.0` in [`package.json`](../package.json), with a package-local Gentle AI `v5.2.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
+This checkout declares `gentle-pi` `5.2.1` in [`package.json`](../package.json), with a package-local Gentle AI `v5.2.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
 
 ### Pi compatibility
 

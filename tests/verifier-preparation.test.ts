@@ -608,6 +608,48 @@ test("S9 / #3435: the preparer sets GIT_CONFIG_GLOBAL to /dev/null on every plat
 	assert.equal(spawnSync(process.execPath, ["probe.cjs"], { cwd: join(scratch, "work") }).status, 0);
 });
 
+// S22: a source owned by another user (SMB shares) is refused with "detected dubious ownership" unless safe.directory
+// trusts it. Git's GIT_TEST_ASSUME_DIFFERENT_OWNER simulates that owner; the preparer strips GIT_* from its own env,
+// so a git shim first on PATH sets it only for git commands started inside the source repository.
+test("S22: only safe.directory entries from protected scopes let the preparer open a foreign-owned source", { skip: win32 }, t => {
+	const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+	const f = fixture(t), source = nativePath(f.source), shims = join(f.root, "shims"), globalConfig = join(f.root, "global.gitconfig");
+	mkdirSync(shims);
+	writeFileSync(join(shims, "git"), `#!/bin/sh\ncase "$(pwd -P)/" in '${source}/'*) GIT_TEST_ASSUME_DIFFERENT_OWNER=1; export GIT_TEST_ASSUME_DIFFERENT_OWNER;; esac\nexec '${realGit}' "$@"\n`);
+	chmodSync(join(shims, "git"), 0o755);
+	const prepare = (extra: NodeJS.ProcessEnv) => {
+		const scratch = mkdtempSync(join(f.root, "copy-")), before = sourceState(f.source);
+		const result = spawnSync(process.execPath, [fileURLToPath(helper), f.source, scratch, JSON.stringify({ include: ["selected [x].cjs"], checks: ["node probe.cjs"] })],
+			{ env: { ...env, PATH: `${shims}:${process.env.PATH}`, ...extra }, encoding: "utf8" });
+		assert.deepEqual(sourceState(f.source), before, "preparation never writes to the source repository");
+		return { ...result, receipt: JSON.parse(result.stdout), work: join(scratch, "work") };
+	};
+	const ready = (result: ReturnType<typeof prepare>) => {
+		assert.equal(result.status, 0, result.stdout + result.stderr);
+		assert.equal(result.receipt.status, "ready");
+		assert.equal(spawnSync(process.execPath, ["probe.cjs"], { cwd: result.work }).status, 0);
+	};
+	const refusedOwnership = (result: ReturnType<typeof prepare>) => {
+		assert.equal(result.status, 1, result.stdout + result.stderr);
+		assert.equal(result.receipt.status, "setup-failed");
+		assert.match(result.receipt.reason, /detected dubious ownership/);
+		assert.equal(result.receipt.probesRun, 0);
+		assert.deepEqual(result.receipt.unrunChecks, ["node probe.cjs"]);
+	};
+	// Without any trust the shim reproduces the user's failure.
+	refusedOwnership(prepare({}));
+	// The user's global safe.directory naming the source is honored.
+	writeFileSync(globalConfig, `[safe]\n\tdirectory = ${source}\n`);
+	ready(prepare({ GIT_CONFIG_GLOBAL: globalConfig }));
+	// The wildcard is forwarded verbatim; Git does the matching.
+	writeFileSync(globalConfig, "[safe]\n\tdirectory = *\n");
+	ready(prepare({ GIT_CONFIG_GLOBAL: globalConfig }));
+	// A value only in the repository's own config is never forwarded, even when the caller's GIT_DIR exposes it.
+	f.git("config", "safe.directory", source);
+	refusedOwnership(prepare({}));
+	refusedOwnership(prepare({ GIT_DIR: join(source, ".git") }));
+});
+
 // S11 / gentle-shell#3583: gitlinks are cloned at the commit the superproject index records; the source is never written.
 function submoduleFixture(t: any) {
 	const root = mkdtempSync(join(tmpdir(), "gentle-verifier-sub-")), secret = ".e" + "nv";

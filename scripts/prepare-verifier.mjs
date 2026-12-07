@@ -29,9 +29,21 @@ const fail = reason => { throw new Error(reason); };
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const inside = (root, path) => { const rel = relative(root, path); return rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
 const remaining = () => { const ms = MAX_MS - (performance.now() - started); if (ms <= 0) fail(`preparation deadline exceeded (${MAX_MS}ms)`); return Math.ceil(ms); };
+// S22: a source another user owns (an SMB share) needs the safe.directory entries the user already trusts. Read them
+// with the caller's own environment outside any repository and keep only protected scopes (never local/worktree);
+// unset (exit 1) or any failure forwards none. Nothing else is read from global or system config.
+const trustedDirectories = () => {
+	try {
+		return execFileSync("git", ["config", "--show-scope", "--get-all", "safe.directory"], { cwd: realpathSync(tmpdir()), encoding: "utf8", timeout: remaining(), stdio: ["ignore", "pipe", "ignore"], windowsHide: true })
+			.split("\n").flatMap(line => { const [scope, ...value] = line.split("\t"); return ["system", "global", "command"].includes(scope) ? [value.join("\t")] : []; });
+	} catch { return []; }
+};
+const trusted = trustedDirectories();
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 // Git for Windows rejects NUL as GIT_CONFIG_GLOBAL (#3435) and maps /dev/null like every other platform.
 Object.assign(env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "file", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" });
+// Command-scope config reaches every Git command the preparer runs, and their children, verbatim (Git does the matching).
+Object.assign(env, { GIT_CONFIG_COUNT: String(trusted.length) }, ...trusted.map((value, i) => ({ [`GIT_CONFIG_KEY_${i}`]: "safe.directory", [`GIT_CONFIG_VALUE_${i}`]: value })));
 const git = (cwd, args, input) => execFileSync("git", ["-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args], {
 	cwd, env, input, encoding: "utf8", timeout: remaining(), maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
 });
@@ -68,7 +80,8 @@ try {
 	const linked = dotGit.isFile() && dirname(gitDir) === join(commonDir, "worktrees") && registeredBack(join(gitDir, "gitdir"));
 	if (!ordinary && !linked) fail("unsupported repository: ordinary Git directory or registered linked worktree required");
 	const head = git(source, ["rev-parse", "--verify", "HEAD^{commit}"]).trim();
-	// Global and system config are disabled in env, so --list reads only repository and per-worktree config.
+	// Global and system config are disabled in env, so --list reads only repository and per-worktree config
+	// (plus the forwarded command-scope safe.directory entries).
 	const config = git(source, ["config", "--list"]);
 	// Git also reads yes, on and 1 as true, and a later scope (config.worktree) overrides an earlier one:
 	// read each matching key's effective value through --get instead of matching every listed spelling.

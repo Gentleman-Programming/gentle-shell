@@ -401,8 +401,8 @@ test("#3401 S6: a sensitive file present only in Git history is staged as histor
 });
 
 // gentle-shell#3231: a linked worktree of an isolated clone prepares like its own single-root checkout.
-const linkedWorktree = (t: any) => {
-	const f = fixture(t), worktree = join(f.root, "linked");
+const linkedWorktree = (t: any, at = "linked") => {
+	const f = fixture(t), worktree = join(f.root, at);
 	f.git("worktree", "add", "-q", "-b", "feature", worktree);
 	const wt = (...args: string[]) => execFileSync("git", args, { cwd: worktree, env, encoding: "utf8" }).trim();
 	writeFileSync(join(worktree, "app.cjs"), "module.exports = 4;\n"); wt("add", "app.cjs"); wt("commit", "-qm", "feature");
@@ -573,6 +573,91 @@ test("S4: a sensitive entry inside a dependency directory is never linked and is
 	assert.deepEqual(result.receipt.skippedSensitive, [sensitive.join("/")]);
 	assert.equal(existsSync(join(result.work, ...sensitive)), false);
 	assert.ok(existsSync(join(result.work, "node_modules", "local-dep", "index.js")));
+});
+
+// S24: a linked worktree under the main worktree (`.worktrees/wt`) without its own node_modules, as Josh's checkout.
+// The scratch lives outside the main worktree, so Node cannot reach the main node_modules by walking up.
+const nestedWorktree = (t: any) => {
+	const l = linkedWorktree(t, join("source", ".worktrees", "wt"));
+	const prepare = (include: string[]) => {
+		const scratch = mkdtempSync(join(l.f.root, "copy-")), before = [sourceState(l.f.source), sourceState(l.worktree)];
+		const result = spawnSync(process.execPath, [fileURLToPath(helper), l.worktree, scratch, JSON.stringify({ include, baseline: l.f.baseline, checks: ["node probe.cjs"] })], { env, encoding: "utf8" });
+		assert.deepEqual([sourceState(l.f.source), sourceState(l.worktree)], before, "preparation never writes to either worktree");
+		return { ...result, work: join(scratch, "work"), receipt: result.stdout ? JSON.parse(result.stdout) : undefined };
+	};
+	return { ...l, prepare };
+};
+const nodeIn = (dir: string, code: string) => spawnSync(process.execPath, ["-e", code], { cwd: dir, encoding: "utf8" });
+
+test("S24: a linked worktree without node_modules links the main worktree's into work and baseline; neither worktree changes", t => {
+	const l = nestedWorktree(t), before = l.snapshot();
+	assert.equal(existsSync(join(l.worktree, "node_modules")), false);
+	const result = l.prepare(["selected [x].cjs"]);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(result.receipt.status, "ready");
+	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules"]);
+	for (const tree of [result.work, result.receipt.baselineWork]) {
+		assert.ok(lstatSync(join(tree, "node_modules")).isDirectory(), tree);
+		const probe = nodeIn(tree, "console.log(require('local-dep'))");
+		assert.equal(probe.stdout.trim(), "42", probe.stderr);
+	}
+	const probe = spawnSync(process.execPath, ["probe.cjs"], { cwd: result.work, encoding: "utf8" });
+	assert.equal(probe.status, 0, probe.stderr);
+	assert.deepEqual(l.snapshot(), before);
+});
+
+test("S24: the linked worktree's own node_modules wins over the main worktree's", t => {
+	const l = nestedWorktree(t);
+	mkdirSync(join(l.worktree, "node_modules", "local-dep"), { recursive: true });
+	writeFileSync(join(l.worktree, "node_modules", "local-dep", "index.js"), "module.exports = 99;\n");
+	mkdirSync(join(l.f.source, "node_modules", "main-only"));
+	writeFileSync(join(l.f.source, "node_modules", "main-only", "index.js"), "module.exports = 1;\n");
+	const result = l.prepare([]);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules"]);
+	assert.equal(nodeIn(result.work, "console.log(require('local-dep'))").stdout.trim(), "99");
+	assert.notEqual(nodeIn(result.work, "require('main-only')").status, 0, "the main worktree's entries are not merged in");
+});
+
+test("S24: a workspace link in the main worktree's node_modules retargets into the scratch tree", t => {
+	const l = nestedWorktree(t), main = l.f.source;
+	mkdirSync(join(main, "packages/pkg"), { recursive: true });
+	writeFileSync(join(main, "packages/pkg/index.js"), "module.exports = 'main';\n");
+	mkdirSync(join(main, "node_modules/@ws"));
+	directoryLink("../../packages/pkg", join(main, "node_modules/@ws/pkg"));
+	mkdirSync(join(l.worktree, "packages/pkg"), { recursive: true });
+	writeFileSync(join(l.worktree, "packages/pkg/index.js"), "module.exports = 'candidate';\n");
+	l.wt("add", "packages/pkg/index.js");
+	const result = l.prepare([]);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	const work = nativePath(result.work), probe = nodeIn(work, "console.log(JSON.stringify([require('@ws/pkg'), require.resolve('@ws/pkg')]))");
+	assert.equal(probe.status, 0, probe.stderr);
+	assert.deepEqual(JSON.parse(probe.stdout), ["candidate", join(work, "packages/pkg/index.js")]);
+});
+
+test("S24: a sensitive entry inside the main worktree's node_modules is never linked and is reported", t => {
+	const l = nestedWorktree(t), sensitive = ["node_modules", ".e" + "nv"];
+	mkdirSync(join(l.f.source, ...sensitive));
+	writeFileSync(join(l.f.source, ...sensitive, "token"), "DUMMY=1\n");
+	const result = l.prepare([]);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.deepEqual(result.receipt.skippedSensitive, [sensitive.join("/")]);
+	for (const tree of [result.work, result.receipt.baselineWork]) assert.equal(existsSync(join(tree, ...sensitive)), false);
+	assert.ok(existsSync(join(result.work, "node_modules", "local-dep", "index.js")));
+});
+
+test("S24 / S17: an editable install in the main worktree's venv is retargeted into the scratch tree", t => {
+	const l = nestedWorktree(t), main = nativePath(l.f.source), site = join(".venv", "lib", "python3.12", "site-packages");
+	mkdirSync(join(main, ".git", "info"), { recursive: true });
+	appendFileSync(join(main, ".git", "info", "exclude"), ".venv/\n");
+	mkdirSync(join(main, site), { recursive: true });
+	writeFileSync(join(main, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+	writeFileSync(join(main, site, "proj.pth"), join(main, "src") + "\n");
+	const result = l.prepare([]);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.deepEqual(result.receipt.linkedDependencies, [".venv", "node_modules"]);
+	assert.deepEqual(result.receipt.retargetedEditables, [".venv/lib/python3.12/site-packages/proj.pth"]);
+	assert.equal(readFileSync(join(result.work, site, "proj.pth"), "utf8"), join(nativePath(result.work), "src") + "\n");
 });
 
 test("S5: a tracked symlink is present in the scratch as that symlink", { skip: win32 }, t => {

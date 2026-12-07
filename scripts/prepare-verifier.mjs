@@ -138,6 +138,21 @@ try {
 		if (!stat?.isDirectory() || stat.isSymbolicLink() || tracked.some(entry => entry === path || entry.startsWith(`${path}/`))) fail(`dependency must be an existing ignored directory without tracked files: ${path}`);
 	}
 	const dependencies = dependencyDirectories(source, "", explicitDependencies), linkedDependencies = new Set(dependencies);
+	// S24: tools in a linked worktree find dependencies the worktree lacks in the main worktree by walking up. The main
+	// worktree is the first `git worktree list` entry whose own Git directory is the common directory (never a bare
+	// one); each of its dependency directories the linked worktree has no path for, tracked or not, is mirrored from it.
+	const mainWorktree = () => {
+		try {
+			const listed = git(source, ["worktree", "list", "--porcelain"]).match(/^worktree (.*)$/m)[1], main = realpathSync(listed);
+			if (main !== source && statSync(main).isDirectory() && realpathSync(git(main, ["rev-parse", "--show-toplevel"]).trim()) === main &&
+				realpathSync(git(main, ["rev-parse", "--absolute-git-dir"]).trim()) === commonDir) return { main, listed };
+		} catch { /* no usable main worktree: nothing to fall back to */ }
+		return undefined;
+	};
+	const fallback = linked ? mainWorktree() : undefined;
+	const fallbackDependencies = fallback ? dependencyDirectories(fallback.main, "")
+		.filter(path => !existsSync(join(source, path)) && !under(dependencies, path) && !tracked.some(entry => under([path], entry) || under([entry], path))) : [];
+	for (const path of fallbackDependencies) linkedDependencies.add(path);
 
 	// Unstaged tracked changes: Git materializes the index; only the differing working bytes are copied.
 	// A gitlink path is a submodule directory: its own changes are never copied, only reported as drift.
@@ -227,13 +242,17 @@ try {
 	};
 	// Every spelling of the source path an editable install may carry; a mention not followed by a name character
 	// (so `repo-other` is no mention) that survives retargeting cannot be retargeted safely.
-	const aliases = [...new Set([source, resolve(sourceArg)])];
-	const mentions = new RegExp(`(${[...new Set(aliases.flatMap(alias => [alias, alias.replaceAll("\\", "\\\\"), alias.replaceAll("\\", "/")]))]
-		.map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_.\\- ])`, win32 ? "iu" : "u");
+	// `tree` is the checkout a mirrored venv belongs to: the source, or the main worktree for S24 fallbacks.
+	const editableTree = (...paths) => {
+		const aliases = [...new Set(paths)];
+		return { aliases, mentions: new RegExp(`(${[...new Set(aliases.flatMap(alias => [alias, alias.replaceAll("\\", "\\\\"), alias.replaceAll("\\", "/")]))]
+			.map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_.\\- ])`, win32 ? "iu" : "u") };
+	};
+	const sourceTree = editableTree(source, resolve(sourceArg));
 	const retargetedEditables = new Set();
 	// An editable install names the source tree in a .pth path line or a plain string literal of a .pth import line or
 	// an __editable__ finder module; each such path is rewritten to the same path under `top` (the scratch tree).
-	const retargetEditable = (text, pth, top) => {
+	const retargetEditable = (text, pth, top, { aliases }) => {
 		const retarget = value => {
 			if (!isAbsolute(value)) return undefined;
 			let real = resolve(value);
@@ -268,7 +287,7 @@ try {
 	// leads back into the repository outside every dependency (a workspace package) is retargeted into the scratch tree.
 	// A Python virtual environment is mirrored down to site-packages: editable installs naming the source tree are
 	// rewritten to name the scratch tree, and their compiled finders are left for Python to rebuild in the scratch.
-	const mirror = (root, repository, owned, prefix) => {
+	const mirror = (root, repository, owned, prefix, tree = sourceTree) => {
 		const top = join(root, ...prefix.split("/").filter(Boolean).map(() => ".."));
 		const walk = (path, venv) => {
 			mkdirSync(target(root, `${path}/.`), { recursive: true });
@@ -280,8 +299,8 @@ try {
 				if (stat.isDirectory() && (entry.startsWith("@") || (within !== undefined && VENV_MIRRORED.test(within ? `${within}/${entry}` : entry)))) { walk(relativePath, venv); continue; }
 				if (within !== undefined && /\/__pycache__$/.test(within) && entry.startsWith("__editable__")) continue;
 				if (stat.isFile() && SITE_PACKAGES.test(within ?? "") && /^__editable__.*\.py$|\.pth$/.test(entry)) {
-					const text = readFileSync(absolute, "utf8"), rewritten = retargetEditable(text, entry.endsWith(".pth"), top);
-					if (mentions.test(rewritten)) fail(`editable install cannot be retargeted into the scratch: ${prefix + relativePath} names the source repository outside a path line or plain string literal`);
+					const text = readFileSync(absolute, "utf8"), rewritten = retargetEditable(text, entry.endsWith(".pth"), top, tree);
+					if (tree.mentions.test(rewritten)) fail(`editable install cannot be retargeted into the scratch: ${prefix + relativePath} names the source repository outside a path line or plain string literal`);
 					if (rewritten !== text) { writeFileSync(join(root, relativePath), rewritten); retargetedEditables.add(prefix + relativePath); continue; }
 				}
 				let to = absolute;
@@ -313,6 +332,8 @@ try {
 		if (!win32) chmodSync(at, file.mode & 0o7777);
 	}
 	mirror(work, source, dependencies, "");
+	const fallbackTree = fallback && editableTree(fallback.main, resolve(fallback.listed));
+	if (fallback) mirror(work, fallback.main, fallbackDependencies, "", fallbackTree);
 	let baselineWork, dependencyManifestChanges;
 	if (plan.baseline) {
 		baselineWork = join(scratch, "baseline");
@@ -321,6 +342,7 @@ try {
 		git(baselineWork, ["read-tree", "HEAD"]);
 		materialize(baselineWork, undefined, source, "");
 		mirror(baselineWork, source, dependencies, "");
+		if (fallback) mirror(baselineWork, fallback.main, fallbackDependencies, "", fallbackTree);
 		// Both trees share the installed dependencies; name the manifests that differ so baseline results are read with that in mind.
 		dependencyManifestChanges = names(git(work, ["diff", "--name-only", "-z", "--no-renames", plan.baseline, "--"])).filter(path => DEPENDENCY_MANIFEST.test(path)).sort();
 	}

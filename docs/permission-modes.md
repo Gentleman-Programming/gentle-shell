@@ -174,3 +174,4 @@ Super Yolo does not answer the RDD review question, and it does not change. If a
   ```
 
   Each level takes one of `ask`, `approve` or `decline`. A file missing `schema` or a level is malformed and asks.
+- **Where the file lives.** For one repository: `<git-common-dir>/gentle-pi/review-consent/policy.json`. Machine-wide: `<gentlePiConfigHome>/review-consent-policy.json`. The repository file beats the machine-wide one. On POSIX the file must be a regular file (not a symlink) owned by the current user, with no group or other write bits (for example `chmod 600`). Anything else is ignored and the policy asks. On Windows only the regular-file check applies.

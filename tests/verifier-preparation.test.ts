@@ -596,6 +596,7 @@ test("S24: a linked worktree without node_modules links the main worktree's into
 	assert.equal(result.status, 0, result.stdout + result.stderr);
 	assert.equal(result.receipt.status, "ready");
 	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules"]);
+	assert.equal("mainWorktreeFallback" in result.receipt, false, "a resolved main worktree adds no receipt field");
 	for (const tree of [result.work, result.receipt.baselineWork]) {
 		assert.ok(lstatSync(join(tree, "node_modules")).isDirectory(), tree);
 		const probe = nodeIn(tree, "console.log(require('local-dep'))");
@@ -658,6 +659,48 @@ test("S24 / S17: an editable install in the main worktree's venv is retargeted i
 	assert.deepEqual(result.receipt.linkedDependencies, [".venv", "node_modules"]);
 	assert.deepEqual(result.receipt.retargetedEditables, [".venv/lib/python3.12/site-packages/proj.pth"]);
 	assert.equal(readFileSync(join(result.work, site, "proj.pth"), "utf8"), join(nativePath(result.work), "src") + "\n");
+});
+
+test("S25: a nested node_modules mirrored from the main worktree resolves into the main worktree's store, not the linked worktree's own", t => {
+	const l = nestedWorktree(t), main = l.f.source;
+	for (const [tree, version] of [[l.worktree, 1], [main, 2]] as const) {
+		mkdirSync(join(tree, `node_modules/.pnpm/foo@${version}/node_modules/foo`), { recursive: true });
+		writeFileSync(join(tree, `node_modules/.pnpm/foo@${version}/node_modules/foo/index.js`), `module.exports = ${version};\n`);
+		directoryLink(`.pnpm/foo@${version}/node_modules/foo`, join(tree, "node_modules/foo"));
+	}
+	addTracked(l.f, { "packages/app/package.json": "{}\n" });
+	mkdirSync(join(main, "packages/app/node_modules"), { recursive: true });
+	directoryLink("../../../node_modules/.pnpm/foo@2/node_modules/foo", join(main, "packages/app/node_modules/foo"));
+	const result = l.prepare([]);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules", "packages/app/node_modules"]);
+	const probe = nodeIn(join(result.work, "packages/app"), "console.log(require('foo'))");
+	assert.equal(probe.stdout.trim(), "2", probe.stderr);
+	assert.equal(nodeIn(result.work, "console.log(require('foo'))").stdout.trim(), "1", "the linked worktree's own root still wins at the root");
+});
+
+test("S26: a linked worktree of a bare clone prepares ready and the receipt says why the main-worktree fallback was unavailable", t => {
+	const f = fixture(t), bare = join(f.root, "bare.git"), worktree = join(f.root, "bare-wt");
+	execFileSync("git", ["clone", "-q", "--bare", f.source, bare], { env });
+	execFileSync("git", ["worktree", "add", "-q", worktree], { cwd: bare, env });
+	const result = run(worktree, { include: [], checks: ["node probe.cjs"] });
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(result.receipt.status, "ready");
+	assert.deepEqual(result.receipt.linkedDependencies, []);
+	assert.equal(result.receipt.mainWorktreeFallback, "unavailable: fatal: this operation must be run in a work tree");
+});
+
+test("S27: an editable install in the main worktree's venv that cannot be retargeted names the file in the main worktree", t => {
+	const l = nestedWorktree(t), main = nativePath(l.f.source), site = ".venv/lib/python3.12/site-packages";
+	appendFileSync(join(main, ".git", "info", "exclude"), ".venv/\n");
+	mkdirSync(join(main, site), { recursive: true });
+	writeFileSync(join(main, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+	writeFileSync(join(main, site, "__editable___proj_finder.py"), finderModule(`r${pyString(join(main, "src", "proj"))}`));
+	const result = l.prepare([]);
+	assert.equal(result.status, 1);
+	assert.equal(result.receipt.status, "setup-failed");
+	assert.equal(result.receipt.reason, `editable install cannot be retargeted into the scratch: ${site}/__editable___proj_finder.py in the main worktree ${main} names that worktree outside a path line or plain string literal`);
+	assert.equal(result.receipt.probesRun, 0);
 });
 
 test("S5: a tracked symlink is present in the scratch as that symlink", { skip: win32 }, t => {

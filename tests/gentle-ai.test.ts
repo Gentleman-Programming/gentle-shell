@@ -4302,6 +4302,9 @@ test("A3 provider review roles keep the explicit session binding ahead of the fr
 	assert.equal(__testing.reviewHostRelaySelection("review-refuter", routing, "session profile binding").routingSource, "session profile binding (orchestrator entry)");
 	assert.equal(__testing.reviewHostRelaySelection("review-refuter", {}, "session profile binding").routingSource, "Pi persisted default (settings.json)");
 	assert.equal(__testing.reviewHostRelaySelection("review-validator", routing, "session profile binding").routingSource, "session profile binding");
+	// A role with its own effort but no model borrows only the model: the effort's source stays its own routing.
+	const ownEffort = __testing.reviewHostRelaySelection("review-refuter", { ...routing, "review-refuter": { thinking: "low" } }, "session profile binding");
+	assert.deepEqual([ownEffort.selection, ownEffort.thinking, ownEffort.routingSource], ["openai/sol", "low", "session profile binding"]);
 	bindSessionProfile("bound-session", "sol", {});
 	const withoutOrchestrator = __testing.readReviewerModelConfig(fixture.root, "bound-session");
 	for (const role of ["review-refuter", "review-validator"]) {

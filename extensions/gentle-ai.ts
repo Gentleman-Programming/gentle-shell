@@ -9967,16 +9967,22 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 		const orchestrator = readProfileOrchestrator(config);
 		if (orchestrator?.model !== undefined) {
 			model = orchestrator.model;
-			thinking ??= orchestrator.thinking;
-			routingSource = source === undefined ? undefined : `${source} (orchestrator entry)`;
+			// The source names where the effort came from, so it moves only when the fallback supplies it.
+			if (thinking === undefined && orchestrator.thinking !== undefined) {
+				thinking = orchestrator.thinking;
+				routingSource = source === undefined ? undefined : `${source} (orchestrator entry)`;
+			}
 		}
 	}
 	if (model === undefined && isProviderReviewRole(routingKey)) {
 		const persisted = readOrchestratorSettings(orchestratorSettingsPath());
 		if (persisted.status === "valid" && persisted.entry?.model !== undefined) {
 			model = persisted.entry.model;
-			thinking ??= persisted.entry.thinking;
-			routingSource = source === undefined ? undefined : "Pi persisted default (settings.json)";
+			// The source names where the effort came from, so it moves only when the fallback supplies it.
+			if (thinking === undefined && persisted.entry.thinking !== undefined) {
+				thinking = persisted.entry.thinking;
+				routingSource = source === undefined ? undefined : "Pi persisted default (settings.json)";
+			}
 		}
 	}
 	return {

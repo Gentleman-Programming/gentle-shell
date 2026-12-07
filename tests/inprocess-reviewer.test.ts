@@ -321,7 +321,7 @@ test("attributes an empty verdict to a reviewer model that spent its output budg
 	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET);
 	assert.match(refused.message, /^Reviewer model nan\/glm5\.3 exhausted its 16384-token output budget on reasoning before emitting a verdict for review-risk \(stopReason: length; output: 16384; reasoning: 16384\)\./);
 	// The remedy names the effort in effect and where it is set, so the operator edits the routing the reviewer actually read.
-	assert.match(refused.message, /Lower the reasoning effort for review-risk \(now high, set in frozen session profile\), or route this lens to a reviewer model with a larger output ceiling\./);
+	assert.match(refused.message, /Lower the reasoning effort for review-risk \(now high; routing from frozen session profile\), or route this lens to a reviewer model with a larger output ceiling\./);
 	assert.match(refused.message, /No candidate issue is inferred from this generation failure\./);
 	// The facts that make the attribution checkable stay in the record.
 	assert.equal(refused.evidence?.reviewerModel, "nan/glm5.3");
@@ -335,6 +335,19 @@ test("attributes an empty verdict to a reviewer model that spent its output budg
 // #1483 (Angelbyte96, pi-ai 1.8.0): the request carried max_tokens ≈ 393k, yet the
 // turn ended with `length` after ~44k reasoning tokens and no text. Reporting the
 // produced count as "its output budget" sends the operator to the wrong knob.
+test("a reviewer that exhausts its budget with no effort set is not told its effort is off", async () => {
+	const model = fakeModel({ provider: "nan", id: "glm5.3", maxTokens: 16_384 });
+	const assistant = assistantText("", {
+		content: [{ type: "thinking", thinking: "x".repeat(100) }], stopReason: "length",
+		usage: { input: 901, output: 16_384, reasoning: 16_384, cacheRead: 0, cacheWrite: 0, totalTokens: 17_285 } as never,
+	});
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ routingSource: "repository profile pin" }), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: async () => assistant,
+	}));
+	assert.match(refused.message, /Lower the reasoning effort for review-risk \(none set, so the model's default applies; routing from repository profile pin\), or route this lens/);
+	assert.doesNotMatch(refused.message, /now off/);
+});
+
 test("names a provider stop below the requested output ceiling instead of claiming the budget was exhausted", async () => {
 	const model = fakeModel({ provider: "nan", id: "deepseek-v4-flash", maxTokens: 393_216, contextWindow: 1_000_000 });
 	const assistant = assistantText("", {

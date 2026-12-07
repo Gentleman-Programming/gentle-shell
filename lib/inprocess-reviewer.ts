@@ -224,9 +224,11 @@ export function classifyEmptyOutput(assistant: Pick<AssistantMessage, "stopReaso
  * outcome, never a candidate issue, and this message is what a blocked capture
  * returns as its `reason`.
  */
-function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage, requestedMaxTokens: number | undefined, effort: string, routingSource: string | undefined): string {
+function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage, requestedMaxTokens: number | undefined, effort: string | undefined, routingSource: string | undefined): string {
 	// The effort in effect and where it is set, so the remedy points at the routing the reviewer actually read.
-	const effortInEffect = routingSource === undefined ? `now ${effort}` : `now ${effort}, set in ${routingSource}`;
+	// With no effort set the model still reasons, at its own default, so it is never called "off".
+	const effortState = effort === undefined ? "none set, so the model's default applies" : `now ${effort}`;
+	const effortInEffect = routingSource === undefined ? effortState : `${effortState}; routing from ${routingSource}`;
 	const output = reportedCounter(assistant.usage?.output);
 	const reasoning = reportedCounter(assistant.usage?.reasoning);
 	const facts = [
@@ -616,7 +618,7 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				// message, so no other empty shape changes its refusal.
 				return finish(cause === undefined
 					? refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, `Reviewer produced no text for ${request.routingKey} (stopReason: ${stopReason ?? "unknown"}).`)
-					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant, requestedMaxTokens, requestedReasoning ?? "off", request.routingSource), { cause }));
+					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant, requestedMaxTokens, requestedReasoning, request.routingSource), { cause }));
 			}
 
 			const textBytes = Buffer.byteLength(text, "utf8");

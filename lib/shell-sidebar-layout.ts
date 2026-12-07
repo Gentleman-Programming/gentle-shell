@@ -1,7 +1,7 @@
 import { Container, ScrollView, VStack, truncateToWidth, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { setSidebarHover, sidebarState, type SidebarRail } from "./shell-sidebar.ts";
 import type { ShellBarTheme } from "./shell-bar.ts";
-import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, type CardStyle, type CardTheme } from "./shell-card.ts";
+import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, surfaceOpener, type CardStyle, type CardTheme } from "./shell-card.ts";
 import { chromeSurface, PANEL_ROW_INDENT, panelSurfaceOpener, sectionGap } from "./shell-panel.ts";
 import { renderSidebarBanner } from "./shell-sidebar-banner.ts";
 import type { Density, HeaderPlacement, StatusPlacement } from "./visual-customization-policy.ts";
@@ -273,10 +273,20 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			if (!prepared || prepared.destinations.length < 2) return [];
 			const tabs = tabGeometry(prepared.destinations);
 			if (tabs.at(-1)!.end > width) return [];
-			const active = tabs.find(tab => tab.id === prepared!.destination)!;
-			const labels = tabs.map(tab => theme.fg(tab.id === active.id ? "accent" : "muted", tab.id === active.id ? `[${tab.label}]` : ` ${tab.label} `)).join("   ");
-			const rule = theme.fg("border", "─".repeat(active.start)) + theme.fg("accent", "─".repeat(active.end - active.start)) + theme.fg("border", "─".repeat(width - active.end));
-			return [labels + " ".repeat(width - visibleWidth(labels)), rule].map(row => paintSurfaceRow(row, panelSurfaceOpener(theme)));
+			const active = prepared.destination;
+			const surface = surfaceOpener(theme, "toolSuccessBg") || surfaceOpener(theme, "userMessageBg") || surfaceOpener(theme, "selectedBg");
+			let start = 0;
+			const labels = tabs.map((tab, i) => {
+				// Split the gap at its midpoint; the first and last fills meet the rail edges.
+				const next = tabs[i + 1];
+				const end = next ? Math.floor((tab.end + next.start) / 2) : width;
+				const text = " ".repeat(tab.start + 1 - start) + tab.label + " ".repeat(end - tab.end + 1);
+				start = end;
+				if (tab.id !== active) return theme.fg("userMessageText", text);
+				const label = theme.fg("accent", theme.bold(text));
+				return surface ? `\x1b[7m${label}\x1b[27m` : label;
+			}).join("");
+			return [paintSurfaceRow(labels, surface), ""];
 		},
 		invalidate() {},
 		handleMouse(event) {

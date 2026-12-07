@@ -2959,14 +2959,30 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			// Transparent cards render loose rows at the card's inner width, from
 			// the rail's left edge. Match the right inset at that width locally.
 			const selectorInset = () => visualSettings.surface === "transparent" ? 50 - (panelInnerWidth(theme, 50) + 2) : 0;
-			const selector = (width: number) => {
-				const inset = selectorInset();
-				if (!selectorVisible() || roots?.state !== "ready" || width < 16 + inset) return "";
-				const paintedRoot = gitCardsState.paintedRoot ?? selectedRoot;
-				const left = paintedRoot === roots.main ? "[MAIN]" : " MAIN ";
-				const right = paintedRoot === roots.wt ? "[WORKTREE]" : " WORKTREE ";
-				return " ".repeat(inset) + theme.fg(paintedRoot === roots.main ? "accent" : "muted", left) + " ".repeat(width - inset - left.length - right.length) + theme.fg(paintedRoot === roots.wt ? "accent" : "muted", right);
+			const rootLabels = { main: "MAIN", separator: " │ ", worktree: "WORKTREE" } as const;
+			const rootSelectorColumns = (width: number, distinct: boolean) => {
+				const worktree = distinct ? width - rootLabels.worktree.length - 1 : undefined;
+				const main = worktree === undefined ? width - rootLabels.main.length - 1 : worktree - rootLabels.separator.length - rootLabels.main.length;
+				return main >= selectorInset() ? { main, worktree } : undefined;
 			};
+			const renderRootSelector = (width: number, main: string, worktree: string, paintedRoot: string | undefined) => {
+				const columns = rootSelectorColumns(width, main !== worktree);
+				if (!columns) return "";
+				const label = (text: string, root: string) => paintedRoot === root
+					? theme.fg("text", `\x1b[4m${theme.bold(text)}\x1b[24m`)
+					: theme.fg("muted", text);
+				const trailing = columns.worktree === undefined ? "" : theme.fg("muted", rootLabels.separator) + label(rootLabels.worktree, worktree);
+				return " ".repeat(columns.main) + label(rootLabels.main, main) + trailing + " ";
+			};
+			const hitRootSelector = (width: number, x: number, main: string, worktree: string) => {
+				const columns = rootSelectorColumns(width, main !== worktree);
+				if (!columns) return undefined;
+				if (x >= columns.main && x < columns.main + rootLabels.main.length) return main;
+				if (columns.worktree !== undefined && x >= columns.worktree && x < columns.worktree + rootLabels.worktree.length) return worktree;
+				return undefined;
+			};
+			const selector = (width: number) => roots?.state === "ready" && selectorVisible()
+				? renderRootSelector(width, roots.main, roots.wt, gitCardsState.paintedRoot ?? selectedRoot) : "";
 			const gitCards: SidebarRail = {
 				surface: "panel",
 				// The selector and offsets follow the painted root during a deferred switch.
@@ -3015,9 +3031,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				handleMouse(event) {
 					if (selectorVisible() && event.y === 0) {
 						if (event.type !== "click" || event.button !== "left" || roots?.state !== "ready") return undefined;
-						if (event.width < 16 + selectorInset()) return undefined;
-						const main = selectorInset() + 1, wt = event.width - 9;
-						const root = event.x >= main && event.x < main + 4 ? roots.main : event.x >= wt && event.x < wt + 8 ? roots.wt : undefined;
+						const root = hitRootSelector(event.width, event.x, roots.main, roots.wt);
 						if (!root) return undefined;
 						if (root !== selectedRoot) { selectedRoot = root; gitCardsState.select(root); invalidateSidebar(tui); tui.requestRender(); }
 						return { handled: true, render: true };
@@ -3327,7 +3341,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			const refreshTree = () => treeSession.refresh();
 			refreshSidebarTree = refreshTree;
 			// Use the same logical width for the loose selector's paint and hits.
-			const treeSelectorVisible = (width: number) => treeRoots?.state === "ready" && width >= 16 + selectorInset();
+			const treeSelectorVisible = (width: number) => treeRoots?.state === "ready" && rootSelectorColumns(width, treeRoots.main !== treeRoots.wt) !== undefined;
 			let treeRows = 0;
 			const treeRail: SidebarRail = {
 				surface: "panel",
@@ -3335,11 +3349,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 					const selector = treeSelectorVisible(width);
 					const rows = tree.renderSidebar(width, Math.max(0, treeViewport - Number(selector)));
 					if (selector && treeRoots?.state === "ready") {
-						const selected = tree.paintedRoot;
-						const left = selected === treeRoots.main ? "[MAIN]" : " MAIN ";
-						const right = treeRoots.main === treeRoots.wt ? "" : selected === treeRoots.wt ? "[WORKTREE]" : " WORKTREE ";
-						const inset = selectorInset();
-						rows.unshift(" ".repeat(inset) + theme.fg(selected === treeRoots.main ? "accent" : "muted", left) + " ".repeat(Math.max(0, width - inset - left.length - right.length)) + theme.fg(selected === treeRoots.wt ? "accent" : "muted", right));
+						rows.unshift(renderRootSelector(width, treeRoots.main, treeRoots.wt, tree.paintedRoot));
 					}
 					treeRows = rows.length;
 					return rows;
@@ -3349,7 +3359,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				handleMouse: event => {
 					const selector = treeSelectorVisible(event.width);
 					if (selector && event.y === 0 && event.type === "click" && event.button === "left" && treeRoots?.state === "ready") {
-						const root = event.x >= selectorInset() + 1 && event.x < selectorInset() + 5 ? treeRoots.main : treeRoots.main !== treeRoots.wt && event.x >= event.width - 9 && event.x < event.width - 1 ? treeRoots.wt : undefined;
+						const root = hitRootSelector(event.width, event.x, treeRoots.main, treeRoots.wt);
 						if (!root) return undefined;
 						selectTreeRoot(root);
 						return { handled: true, render: true };

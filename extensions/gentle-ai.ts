@@ -35,7 +35,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathGrants, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -12521,7 +12521,6 @@ function createGentleAiExtensionForTesting(
 		rddOffReviewLoadout = false;
 		auto.reset();
 		clearPathGrants(context.sessionManager);
-		clearPathConsentSkills(context);
 		yolo.reset(context);
 		reviewSidebar.reset();
 		statusTiming.reset();
@@ -13203,7 +13202,6 @@ function createGentleAiExtensionForTesting(
 	};
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		indexPiSkillPaths(ctx, event.systemPromptOptions);
 		const isNamedAgent = isNamedAgentStartEvent(event);
 		const isChildSession = permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1";
 		const isPrimarySession = !isNamedAgent && !isChildSession;
@@ -13508,7 +13506,7 @@ function createGentleAiExtensionForTesting(
 		if (isWithinPath(root, target) || isTempTarget(target, permissionEnvironment)) return gateWithTargetRecheck();
 		if (worktree && sessionId && typeof manager.getEntries === "function"
 			&& new SessionWorktreeRegistry(pi, manager, sessionCwd).roots().some(root => isWithinPath(root, target))) return gateWithTargetRecheck();
-		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, toolName, target)) return gateWithTargetRecheck();
+		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, target)) return gateWithTargetRecheck();
 		const displayedTarget = sanitizeTerminalText(target);
 		if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") return { block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${displayedTarget}. Ask the user for an explicit safer plan.` };
 		// #3612: a child's dialog reaches a human only through a parent with a UI;
@@ -13534,7 +13532,7 @@ function createGentleAiExtensionForTesting(
 			: "Gentle AI safety policy blocked the path access because it was not confirmed." };
 		const denied = await gateWithTargetRecheck();
 		if (denied) return denied;
-		recordPathGrant(manager, sessionId, toolName, target);
+		recordPathGrant(manager, sessionId, target);
 		return undefined;
 	}
 

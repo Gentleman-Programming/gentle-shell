@@ -2841,7 +2841,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const parentRepositoryIdentity = resolveCanonicalGitRepositoryIdentitySync(parentWorktreeRoot);
 		const childEnv = { ...deps.env };
 		delete childEnv[CHILD_TIER_ENV];
-		// #3633, #3612: what the human approved in this session reaches the child.
+		// #3612: what the human approved in this session reaches the child.
 		for (const [key, paths] of Object.entries(grantedChildPaths(ctx.sessionManager))) {
 			delete childEnv[key];
 			if (paths.length > 0) childEnv[key] = JSON.stringify(paths);

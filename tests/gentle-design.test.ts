@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import gentleDesign, { DESIGN_COMMAND_NAME } from "../extensions/gentle-design.ts";
@@ -77,6 +77,14 @@ function writeDesign(cwd: string, slug: string, title: string, mtimeSeconds?: nu
 	writeFileSync(join(cwd, "design", slug, "01-a.html"), "<h1>A</h1>");
 	if (mtimeSeconds !== undefined) utimesSync(manifest, mtimeSeconds, mtimeSeconds);
 }
+
+// Gentle Shell exports GENTLE_DESIGN_OPEN_BROWSER=0, and the canvas reads process.env when
+// no env is passed; tests that want it pass an explicit env, so the host's value never leaks.
+const hostOpenBrowser = process.env.GENTLE_DESIGN_OPEN_BROWSER;
+delete process.env.GENTLE_DESIGN_OPEN_BROWSER;
+after(() => {
+	if (hostOpenBrowser !== undefined) process.env.GENTLE_DESIGN_OPEN_BROWSER = hostOpenBrowser;
+});
 
 const unexpectedServer = async (): Promise<DesignCanvasServer> => { throw new Error("no canvas server expected"); };
 const unexpectedBrowser = async (): Promise<OpenInBrowserResult> => { throw new Error("no browser expected"); };

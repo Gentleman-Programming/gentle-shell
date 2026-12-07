@@ -25,9 +25,10 @@ const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 // Pi models text/image inputs only; documented audio/video inputs are not advertised.
 // Reasoning and answer share the output budget. DeepSeek Flash uses its exact published
 // 393,216 budget and GLM 5.3 Flash its exact published 131,072 (NaN lowers anything
-// above); Qwen 3.8 Flash retains 131,000 and Gemma 4 and Qwen 3.6 retain 65,536. The
-// November larger models now publish Max answer caps (Kimi K3.1 Pro 1M, Qwen 3.8 Max
-// 131K, DeepSeek V4 Pro 393K, Hy4 64K); glm5.3 publishes no maximum and keeps 32,768.
+// above); Qwen 3.8 Flash retains 131,000 and Gemma 4, Qwen 3.6 and Qwen 4 35B A3B
+// retain 65,536. The larger models publish Max answer caps (Kimi K3.1 Pro 1M, Qwen 3.8
+// Max and Qwen 4 Max 131K, DeepSeek V4 Pro 393K, Hy4 and Hy4 Flash 64K); glm5.3
+// publishes no maximum, keeps 32,768, and is text-only (no image input).
 // Pi requires explicit xhigh/max mappings to offer those levels; missing ordinary
 // levels pass through. GLM always reasons, while none disables all other models.
 const GLM_THINKING_LEVEL_MAP                                         = {
@@ -50,7 +51,7 @@ export function isNanAdaptiveReasoningModel(model                               
 
 const CHAT_MODELS                       = ([
 	{
-		id: "glm5.3", name: "GLM 5.3", input: ["text", "image"], contextWindow: 1_000_000,
+		id: "glm5.3", name: "GLM 5.3", input: ["text"], contextWindow: 1_000_000,
 		thinkingLevelMap: GLM_THINKING_LEVEL_MAP,
 	},
 	{
@@ -72,12 +73,8 @@ const CHAT_MODELS                       = ([
 		thinkingLevelMap: MIMO_THINKING_LEVEL_MAP,
 	},
 	{
-		id: "gemma4", name: "Gemma 4", input: ["text", "image"], contextWindow: 262_000,
-		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 65_536,
-	},
-	{
-		id: "qwen3.6", name: "Qwen 3.6", input: ["text", "image"], contextWindow: 262_000,
-		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 65_536,
+		id: "hy4-flash", name: "Hy4 Flash", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 64_000,
 	},
 	{
 		id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro", input: ["text", "image"], contextWindow: 1_000_000,
@@ -88,12 +85,28 @@ const CHAT_MODELS                       = ([
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 131_000,
 	},
 	{
+		id: "qwen4-max", name: "Qwen 4 Max", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 131_000,
+	},
+	{
 		id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", input: ["text"], contextWindow: 1_000_000,
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 393_000,
 	},
 	{
 		id: "hy4", name: "Hy4", input: ["text", "image"], contextWindow: 1_000_000,
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 64_000,
+	},
+	{
+		id: "qwen4-35b-a3b", name: "Qwen 4 35B A3B", input: ["text", "image"], contextWindow: 262_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 65_536,
+	},
+	{
+		id: "gemma4", name: "Gemma 4", input: ["text", "image"], contextWindow: 262_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 65_536,
+	},
+	{
+		id: "qwen3.6", name: "Qwen 3.6", input: ["text", "image"], contextWindow: 262_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 65_536,
 	},
 ]                                        ).map((model) => ({
 	...model,

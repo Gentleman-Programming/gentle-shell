@@ -77,6 +77,8 @@ export interface AgentsConfig {
 	modelProfiles: Record<string, ModelProfile>;
 	stallTimeoutMs: number;
 	toolStallTimeoutMs: number;
+	/** Total run time of a `gentle-ai-verify` child before it is asked for its verdict (`verify_budget_minutes`). */
+	verifyBudgetMs: number;
 	maxConcurrency: number;
 	historyMaxTasks: number;
 	/** UTF-8 bytes of a child report delivered into the parent's context (`report_max_bytes`); subagent_result always returns the full text. */
@@ -117,6 +119,7 @@ export interface Frontmatter {
 
 const DEFAULT_STALL_TIMEOUT_MS = 4 * 60_000;
 const DEFAULT_TOOL_STALL_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_VERIFY_BUDGET_MINUTES = 60;
 const DEFAULT_MAX_CONCURRENCY = 5;
 const DEFAULT_HISTORY_MAX_TASKS = 200;
 const THINKING_LEVELS: readonly string[] = ROUTING_THINKING_LEVELS;
@@ -359,6 +362,7 @@ export function parseAgentsConfig(global: RawConfig, project: RawConfig): Agents
 		// longer ceiling; the idle budget still bounds a genuinely quiet child and
 		// remains the hard floor for this one.
 		toolStallTimeoutMs: Math.max(positiveInteger(merged.tool_stall_timeout_ms, DEFAULT_TOOL_STALL_TIMEOUT_MS), stallTimeoutMs),
+		verifyBudgetMs: positiveInteger(merged.verify_budget_minutes, DEFAULT_VERIFY_BUDGET_MINUTES) * 60_000,
 		maxConcurrency: positiveInteger(merged.max_concurrency, DEFAULT_MAX_CONCURRENCY),
 		historyMaxTasks: positiveInteger(merged.history_max_tasks, DEFAULT_HISTORY_MAX_TASKS),
 		reportMaxBytes: positiveInteger(merged.report_max_bytes, DEFAULT_REPORT_MAX_BYTES),

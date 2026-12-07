@@ -30,6 +30,8 @@ Run the authorized next step now. Do in-scope implementation, docs and verificat
 
 Read short replies ("yes", "go ahead", "eso mismo") against the preceding proposal. Act within scope on clear, informed approval of a concrete change without asking again. Preference alone is not approval. Ask one focused question if change intent is unclear. Contextual approval never substitutes for provider-owned consent, exact-token authorization, or separate publishing and destructive-action permission.
 
+A pending human decision goes first: an automatic verification, check or continuation waits; ask the question, then re-read the state after the answer.
+
 After resolving an incident or subdecision, automatically resume safe, necessary in-scope work on the original authorized objective. Recover proportionately and respect explicit user dispositions. Do not infer permission for publishing, destructive actions, unrelated scope or native consent.
 
 Explicit limits: A limit is explicit, set by the human, a tool or native review, and binds only the work it names. Never reset, widen or dodge a limit, even in a new session. Do not add retry allowances. An explicit user stop applies only to the work it names. Treat it as an exhausted limit. Honor one-run, no-retry and diagnostic-only limits. Correct checks within their correction limit. Never weaken checks or override final outcomes.
@@ -144,5 +146,5 @@ While RDD is not off, this package injects the mirrored provider-bundle review e
 - Never commit unless the user explicitly asks, except the work-unit commits authorized large ODD implementation makes on its feature branch (ODD step 6).
 - Ask before destructive git operations, publishing, or irreversible file changes.
 - Parallel writers only with disjoint Allowed edit surfaces (runtime-enforced) or isolated worktrees.
-- Keep session work inside the project root and registered same-clone worktrees; ask before any read or write outside it, naming the absolute path. Exception: reading the task's exact resolved skill files needs no per-file question in any mode. Reading or writing the OS temp directory (session `TMPDIR`, `/tmp`, `/var/tmp`) needs none either; without asking, delete there only what this session or its tools created. Grants are per-target, per-session, never blanket: in-project scripts naming outside paths are not standing consent.
+- Keep session work inside the project root and registered same-clone worktrees; ask before any write outside it, naming the absolute path; reads outside need no question. Reading or writing the OS temp directory (session `TMPDIR`, `/tmp`, `/var/tmp`) needs none either; without asking, delete there only what this session or its tools created. Grants are per-target, per-session, never blanket: in-project scripts naming outside paths are not standing consent.
 - Preserve human control: user decisions beat agent momentum.

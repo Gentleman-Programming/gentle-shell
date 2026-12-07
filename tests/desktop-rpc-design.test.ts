@@ -149,6 +149,8 @@ test("createDesignCanvas reports state and observes actual open/refresh/stop tra
 				show: (slug) => { void slug; return pages.connected; },
 			} as DesignCanvasServer),
 			openBrowser: async () => ({ opened: true }),
+			// Never inherit the host's GENTLE_DESIGN_OPEN_BROWSER (Gentle Shell exports 0).
+			env: {},
 		},
 	);
 	canvas.observe((transition) => transitions.push(transition));
@@ -202,6 +204,7 @@ test("failed and no-op canvas actions emit no transition", async () => {
 		{
 			startServer: async () => ({ port: 4100, token: "tok", url: "http://127.0.0.1:4100/tok/", close: async () => {}, connectedClients: () => 0, show: () => 0 } as DesignCanvasServer),
 			openBrowser: async () => ({ opened: false, error: "spawn xdg-open ENOENT" }),
+			env: {},
 		},
 	);
 	canvas.observe((transition) => transitions.push(transition));
@@ -219,7 +222,7 @@ test("failed and no-op canvas actions emit no transition", async () => {
 	// A server that cannot start is also failed and emits nothing.
 	const broken = createDesignCanvas(
 		() => ({ queued: false }),
-		{ startServer: async () => { throw new Error("bind EADDRINUSE private-port"); }, openBrowser: async () => ({ opened: true }) },
+		{ startServer: async () => { throw new Error("bind EADDRINUSE private-port"); }, openBrowser: async () => ({ opened: true }), env: {} },
 	);
 	const brokenTransitions: DesignCanvasTransition[] = [];
 	broken.observe((transition) => brokenTransitions.push(transition));

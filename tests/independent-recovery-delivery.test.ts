@@ -90,7 +90,7 @@ test("S3-S5 parsed worker and verifier contracts retain confinement and proof li
   assert.match(verify.instructions, /second failure, or at any missing or unavailable prerequisite[^\n]*stop setup/);
   assert.match(verify.instructions, /setup fails before probes[^\n]*zero tests run/);
   assert.match(verify.instructions, /No further setup retries and no repair-helper loops/);
-  for (const guard of ["system temp directory", "a symlink into the workspace", "No network, no installs, no writes outside", "NODE_COMPILE_CACHE", "NO_UPDATE_NOTIFIER=1"]) assert.ok(verify.instructions.includes(guard), guard);
+  for (const guard of ["system temp directory", "create a link into the workspace (the helper's dependency links are the only ones)", "No network, no installs, no writes outside", "NODE_COMPILE_CACHE", "NO_UPDATE_NOTIFIER=1"]) assert.ok(verify.instructions.includes(guard), guard);
 });
 
 test("S2-S5 user recovery docs retain the independent-proof and native-authority boundaries", () => {

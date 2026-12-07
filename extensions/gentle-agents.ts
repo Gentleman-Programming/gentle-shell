@@ -11,10 +11,12 @@ import { Type } from "typebox";
 import { recordReviewMutation } from "../lib/review-reminder-receipt.ts";
 import { SESSION_CHANGE_RELAY } from "../lib/session-changes.ts";
 import { publishForeignSessionChange } from "../lib/session-change-capture.ts";
-import { grantedReadRoots, PATH_CONSENT_READ_ROOTS_ENV } from "../lib/path-consent-fence.ts";
+import { grantedChildPaths, PATH_CONSENT_PARENT_ASKS_ENV, recordRepositoryRootGrant } from "../lib/path-consent-fence.ts";
+import { isSuperYoloSession, PARENT_SUPER_YOLO_ENV } from "../lib/yolo-session-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, SessionWorktreeRegistry, nativeRootSpelling, resolveSessionWorktree, type WorktreeResolver } from "../lib/session-worktree-registry.ts";
 import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
+import { createPromptQueue } from "../lib/prompt-queue.ts";
 import { MESSAGING_REASON_MAX_UTF8_BYTES, MESSAGING_REASON_MIN_CHARACTERS, normalizeMessagingReason, SessionMessagingGrants } from "../lib/session-messaging-grants.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -46,7 +48,7 @@ import { requireSessionProfileAuthority } from "../lib/session-profile-authority
 import { resolveBackgroundSubagentsPolicy } from "../lib/background-subagents-policy.ts";
 import { installBackgroundCacheWarming } from "../lib/background-cache-warming.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, TASK_EVENT, TASK_STATUS, TaskStore, type AskRequest, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type RunningTool, type TaskRequest } from "../lib/agents-runner.ts";
 import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
 import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
 import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
@@ -74,7 +76,7 @@ import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { HERDR_BUSY_CHANNEL, nextHerdrBusyAction, type HerdrBusyEmitted } from "../lib/herdr-busy.ts";
 import { HERDR_DESKTOP_TASKS, HERDR_DESKTOP_TASKS_REQUEST, HERDR_DESKTOP_TASK_FINISHED, HERDR_DESKTOP_JOBS, HERDR_DESKTOP_JOB_SETTLED, HERDR_DESKTOP_CONSULT, HERDR_DESKTOP_SEND, HERDR_DESKTOP_INBOUND, type HerdrDesktopInbound, type HerdrDesktopJobSettled } from "../lib/herdr-desktop-events.ts";
-import { AGENTS_GLYPH, agentsCardTone, agentsSpend, agentsSummary, renderAgentsAlert, renderAgentsCard, renderAgentsSection, widgetExpiryMs, widgetRows } from "../lib/agents-widget.ts";
+import { AGENTS_GLYPH, agentsCardTone, agentsSpend, agentsSummary, formatElapsed, renderAgentsAlert, renderAgentsCard, renderAgentsSection, widgetExpiryMs, widgetRows } from "../lib/agents-widget.ts";
 import { CARD_TONE, cachedCard, cardAwaitingResult, cardBodyRows, cardBottom, cardInnerWidth, cardRunningLine, cardTop, floatRows, headingFits, markCardResult, panelHeaderRow, panelInnerWidth, renderCard, type CardRowContext, type CardTheme, type CardTone } from "../lib/shell-card.ts";
 import { openInExternalEditor } from "./gentle-shell.ts";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
@@ -82,7 +84,7 @@ import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
 import { allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
 import { CHILD_METRICS_EVENT, CHILD_METRICS_REVOKED, childEvent, launchSelection, type LaunchSelection } from "../lib/runtime-metrics-children.ts";
 import { runtimeMetricsEnvAllows, type RuntimeMetricsPolicyDeps } from "../lib/runtime-metrics-policy.ts";
-import { publishTaskStatusChanges } from "../lib/notification-events.ts";
+import { NOTIFICATION_ATTENTION_EVENT, publishTaskStatusChanges } from "../lib/notification-events.ts";
 import { appendSystemPromptOnce } from "../lib/append-system-prompt.ts";
 import { codemodeReaches, COORDINATION_TOOLS_ROUTE, hideBehindCodemode } from "../lib/hidden-tools.ts";
 
@@ -515,10 +517,16 @@ function taskDetails(task: TaskRecord): Record<string, unknown> {
 	return { gentleAgents: { taskId: task.id, agent: task.agent, status: task.status, mode: task.mode, cwd: task.cwd, label: task.label, turns: task.turns, toolCalls: task.toolCalls, lastStep: task.lastStep, model: task.model, ...(task.thinking ? { thinking: task.thinking } : {}), ...(task.error ? { error: task.error } : {}) } };
 }
 
-export function describeTask(task: TaskRecord): string {
+export function describeTask(task: TaskRecord, liveLines: readonly string[] = []): string {
 	const head = `${task.id} · ${task.agent} · ${task.status} · ${task.mode}`;
 	const detail = task.error ? `\n${task.error}` : "";
-	return `${head} · cwd: ${task.cwd} · ${task.turns} turns · ${task.toolCalls} tool calls · last: ${task.lastStep}${detail}`;
+	return `${head} · cwd: ${task.cwd} · ${task.turns} turns · ${task.toolCalls} tool calls · last: ${task.lastStep}${detail}${liveLines.map((line) => `\n${line}`).join("")}`;
+}
+
+// S19: which command a live task runs, since when, and its latest output (bounded and redacted by the runner).
+function runningToolLine(tool: RunningTool, now: number): string {
+	const output = tool.tail ? `last output:\n${tool.tail.split("\n").map((line) => `  ${line}`).join("\n")}` : "no output yet";
+	return `running: ${tool.name} · "${tool.command}" · since ${formatElapsed(now - tool.startedAt)} · ${output}`;
 }
 
 function finishedText(task: TaskRecord): string {
@@ -737,20 +745,21 @@ export function agentResultPreview(text: string): string {
 }
 
 // Host-side answer to a child's dialog: the same ctx.ui the human already
-// uses, so a subagent's question looks like any other pi dialog.
-export async function answerThroughUi(ui: ExtensionContext["ui"] | undefined, ask: AskRequest, raw: Record<string, unknown>): Promise<AskAnswer> {
+// uses, so a subagent's question looks like any other pi dialog. `signal` dismisses
+// the dialog (Pi's editor takes no signal, so an open editor waits for the human).
+export async function answerThroughUi(ui: ExtensionContext["ui"] | undefined, ask: AskRequest, raw: Record<string, unknown>, signal?: AbortSignal): Promise<AskAnswer> {
 	if (!ui) return { cancelled: true };
 	const title = `${AGENTS_GLYPH} ${ask.title}`;
 	switch (ask.method) {
 		case "select": {
 			const options = Array.isArray(raw.options) ? raw.options.map(String) : [];
-			const value = await ui.select(title, options);
+			const value = await ui.select(title, options, { signal });
 			return value === undefined ? { cancelled: true } : { value };
 		}
 		case "confirm":
-			return { confirmed: await ui.confirm(title, typeof raw.message === "string" ? raw.message : "") };
+			return { confirmed: await ui.confirm(title, typeof raw.message === "string" ? raw.message : "", { signal }) };
 		case "input": {
-			const value = await ui.input(title, typeof raw.placeholder === "string" ? raw.placeholder : undefined);
+			const value = await ui.input(title, typeof raw.placeholder === "string" ? raw.placeholder : undefined, { signal });
 			return value === undefined ? { cancelled: true } : { value };
 		}
 		case "editor": {
@@ -975,6 +984,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	let worktreeManager: ExtensionContext["sessionManager"] | undefined;
 	let worktreeAuthority: (() => boolean) | undefined;
 	const foreignGrants = new ForeignTargetGrants();
+	// S6 (#1466, #3679, #3657): every human decision this extension raises waits its turn in one queue, and each
+	// dialog that waits for the human reports Herdr blocked on the parent's bus; an owed wake goes out once none is pending.
+	const decisions = createPromptQueue(event => pi.events.emit(NOTIFICATION_ATTENTION_EVENT, event), () => requestWake());
 	const messagingGrants = new SessionMessagingGrants();
 	const foreignTasks = new Map<string, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
 	const foreignRequests = new WeakMap<TaskRequest, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
@@ -1685,6 +1697,19 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		return parentRunActive ? "run" : "hold";
 	};
+	// Child content waits for a turn boundary only while the host still runs the
+	// parent. Pi settles a run even when its agent_end never reached extensions
+	// (#1517), so the counter defers to the host: an idle parent has no boundary
+	// coming and gets the content at once. A context that cannot answer keeps
+	// the counter's decision.
+	const awaitsTurnBoundary = (): boolean => {
+		if (activeAgentRuns === 0) return false;
+		try {
+			if (!parentCtx?.isIdle()) return true;
+		} catch { return true; }
+		activeAgentRuns = 0;
+		return false;
+	};
 
 	const endPromptStart = () => {
 		promptStarting = false;
@@ -1732,7 +1757,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 	const dispatchWake = () => {
 		wakeQueued = false;
-		if (!wakeOwed || promptStarting) return;
+		// S6 (#3631): an automatic turn never displaces a pending human decision; the wake stays owed until it settles.
+		if (!wakeOwed || promptStarting || decisions.pending) return;
 		let route: ParentRoute;
 		try { route = parentRoute(); } catch { return; }
 		// A run in progress already carries the stored content; a parent busy
@@ -2014,7 +2040,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		refreshJobStatus();
 		requestRender();
-		if (activeAgentRuns === 0) flushAll();
+		if (!awaitsTurnBoundary()) flushAll();
 	};
 	const settleJob = (job: JobRecord) => {
 		if (job.status !== "running") {
@@ -2035,7 +2061,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		messages.invalidateTask(task.id);
 		completions.enqueue(task, deps.now());
 		completionsMaybePending = true;
-		if (activeAgentRuns === 0) flushAll();
+		if (!awaitsTurnBoundary()) flushAll();
 	};
 
 	// `agent_start`/`agent_end` bracket a parent agent run; `turn_end` fires at
@@ -2110,11 +2136,18 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	const runner = new AgentRunner(store, loadAgentsConfig({ cwd: process.cwd(), home: deps.home, agentHome }), deps, {
-		askUser: (_taskId, ask, raw) => answerThroughUi(ui, ask, raw),
+		// R4-001: a child that becomes terminal dismisses its shown dialog or skips its queued one.
+		askUser: (taskId, ask, raw) => {
+			const childEnded = new AbortController();
+			const current = store.get(taskId);
+			if (!current || isFinished(current.status)) childEnded.abort();
+			const unsubscribe = childEnded.signal.aborted ? () => {} : store.subscribe(taskId, task => { if (isFinished(task.status)) childEnded.abort(); });
+			return decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => answerThroughUi(queued.ui, ask, raw, childEnded.signal), childEnded.signal).finally(unsubscribe);
+		},
 		onNotification: (task, message) => {
 			if (activeSessionId() !== task.parentSessionId || isFinished(task.status)) return false;
 			messages.enqueueNotification(task, message, deps.now());
-			if (activeAgentRuns === 0) flushMessages();
+			if (!awaitsTurnBoundary()) flushMessages();
 			return true;
 		},
 		onQuery: (task, requestId, message) => {
@@ -2123,7 +2156,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (task.mode === AGENT_MODE.TASK) yieldedTaskIds.add(task.id);
 			try {
 				messages.enqueueQuery(task, requestId, message, deps.now());
-				if (activeAgentRuns === 0) flushMessages(true);
+				if (!awaitsTurnBoundary()) flushMessages(true);
 				const queries = herdrQueries.get(task.id) ?? new Set<string>();
 				queries.add(requestId); herdrQueries.set(task.id, queries);
 				emitHerdrTasks(task.parentSessionId);
@@ -2709,7 +2742,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				const canonicalParent = resolveSessionWorktree(parentCwd, parentCwd);
 				const spelling = nativeRootSpelling(selectedRoot);
 				if (!identity || (canonicalParent && identity.commonDir === canonicalParent.commonDir) || spelling !== identity.root || !isAbsolute(spelling) || realpathSync(spelling) !== spelling) throw new Error("repository_root must select a canonical independent Git repository.");
-				await foreignGrants.authorize(ctx, identity, { continuation: resume !== undefined, signal });
+				await decisions.decide("Foreign clone consent", ctx, queued => foreignGrants.authorize(queued, identity, { continuation: resume !== undefined, signal }), signal);
+				// #3612: the human approved this repository; later children may read and write it.
+				recordRepositoryRootGrant(ctx.sessionManager, ctx.sessionManager.getSessionId(), identity.root);
 				foreignIdentity = identity;
 				foreignParent = canonicalParent;
 				target = identity.root;
@@ -2806,10 +2841,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const parentRepositoryIdentity = resolveCanonicalGitRepositoryIdentitySync(parentWorktreeRoot);
 		const childEnv = { ...deps.env };
 		delete childEnv[CHILD_TIER_ENV];
-		// #3633: read roots the human approved in this session reach the child.
-		const readRoots = grantedReadRoots(ctx.sessionManager);
-		delete childEnv[PATH_CONSENT_READ_ROOTS_ENV];
-		if (readRoots.length > 0) childEnv[PATH_CONSENT_READ_ROOTS_ENV] = JSON.stringify(readRoots);
+		// #3612: what the human approved in this session reaches the child.
+		for (const [key, paths] of Object.entries(grantedChildPaths(ctx.sessionManager))) {
+			delete childEnv[key];
+			if (paths.length > 0) childEnv[key] = JSON.stringify(paths);
+		}
+		// #3612: with a UI here, the child's outside-path confirmation reaches the human.
+		delete childEnv[PATH_CONSENT_PARENT_ASKS_ENV];
+		if (ctx.hasUI) childEnv[PATH_CONSENT_PARENT_ASKS_ENV] = "1";
+		// Super Yolo reaches subagents: only this session's settled mode sets it, never an inherited value.
+		delete childEnv[PARENT_SUPER_YOLO_ENV];
+		if (isSuperYoloSession(ctx.sessionManager)) childEnv[PARENT_SUPER_YOLO_ENV] = "1";
 		const childModel = profile.model ?? ctx.model;
 		if (profile.tier && childModel?.provider && childModel.id) {
 			childEnv[CHILD_TIER_ENV] = JSON.stringify({ tier: profile.tier, model: `${childModel.provider}/${childModel.id}` });
@@ -3373,7 +3415,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					} else {
 						const labels = recipientSelectionLabels(agentHome, candidates, activations);
 						if (!ctx.hasUI) return text(`Several recipient orchestrators are available. Ask the user to choose one of these recipient labels; do not ask for a session ID:\n${labels.map((label) => `- ${label}`).join("\n")}\nSending still requires interactive human consent.`, { gentleAgents: { candidates: candidates.map((candidate, index) => ({ label: labels[index]!, sessionId: candidate.sessionId })) } });
-						const selected = await ctx.ui.select("Select recipient orchestrator", labels, { signal });
+						const selected = await decisions.decide("Recipient selection awaiting input", ctx, queued => queued.ui.select("Select recipient orchestrator", labels, { signal }), signal)
+							.catch(error => { if (signal?.aborted) return undefined; throw error; });
 						if (selected === undefined || activeTransportFor(ctx) !== transport || signal?.aborted) return text("Message selection was cancelled.", { error: "cancelled" });
 						const index = labels.indexOf(selected);
 						if (index < 0) return text("Message selection was cancelled.", { error: "cancelled" });
@@ -3388,7 +3431,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (recipient === undefined || !validTransportSessionId(recipient)) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
 			if (recipient === transport.sessionId) return text("Error: cannot send a message to the active session.", { error: "self" });
 			try {
-				await messagingGrants.authorize(ctx, recipient, { message, reason, signal });
+				await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal }), signal);
 			} catch (error) {
 				if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 				return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
@@ -3474,9 +3517,20 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 	);
 
+	// Live-only lines of a task, never persisted: the running tool (S19) and, for
+	// the owning session alone, the scratch assignment (S16, #3357).
+	const liveTaskLines = (task: TaskRecord, withScratch: boolean): string[] => {
+		const lines: string[] = [];
+		const scratch = withScratch && ownedTaskIds.has(task.id) && task.parentSessionId === activeSessionId() ? runner.liveScratch(task.id) : undefined;
+		if (scratch) lines.push("path" in scratch ? `scratch: ${scratch.path}` : `scratch: unavailable (${scratch.unavailable})`);
+		const running = runner.runningTool(task.id);
+		if (running) lines.push(runningToolLine(running, deps.now()));
+		return lines;
+	};
+
 	tool("status", "Report the status of one subagent task.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
 		const task = await resolveTask(String(params.task_id));
-		return task ? text(describeTask(task), taskDetails(task)) : unknownTask(params.task_id, ctx);
+		return task ? text(describeTask(task, liveTaskLines(task, true)), taskDetails(task)) : unknownTask(params.task_id, ctx);
 	});
 
 	tool("result", "Return the final answer of a finished subagent task, or its current state if it is still running.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
@@ -3501,7 +3555,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			}
 		}
 		const reconciledTasks = store.list(sessionId);
-		return text(reconciledTasks.length === 0 ? "No subagent tasks in this session." : reconciledTasks.map(describeTask).join("\n"));
+		return text(reconciledTasks.length === 0 ? "No subagent tasks in this session." : reconciledTasks.map((task) => describeTask(task, liveTaskLines(task, false))).join("\n"));
 	});
 
 	tool("reply", "Reply once to a child query; a late reply arrives as a message.", { required: ["task_id", "request_id", "message"], properties: { task_id: { type: "string" }, request_id: { type: "string" }, message: { type: "string" } } }, async (params, ctx) => {
@@ -3524,9 +3578,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		return runner.cancel(id, "cancelled by the cancel tool") ? text(`Cancelled task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
-	tool("send_message", "Steer a running subagent with a message delivered before its next model call.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" } } }, async (params) => {
+	tool("send_message", "Steer a running subagent with a message delivered before its next model call. A plain message waits for a running tool call to finish; set urgent to interrupt that tool call (for example a stuck command) and deliver the message as the subagent's next prompt.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" }, urgent: { type: "boolean", description: "Interrupt the running tool call to deliver the message now." } } }, async (params) => {
 		const id = String(params.task_id);
-		return runner.steer(id, String(params.message ?? "")) ? text(`Message queued for task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
+		const message = String(params.message ?? "");
+		if (params.urgent === true) {
+			const running = runner.runningTool(id);
+			const delivery = runner.interrupt(id, message);
+			if (delivery === "interrupted") return text(`Interrupted ${running?.name ?? "the running tool"} in task ${id}; the message is delivered as its next prompt.`);
+			if (delivery === "steered") return text(`Message queued for task ${id}.`);
+			return text(`Error: task ${id} is not running.`, { error: "not running" });
+		}
+		return runner.steer(id, message) ? text(`Message queued for task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
 	tool(

@@ -5,6 +5,7 @@ import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.
 import { isDeepStrictEqual } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "../lib/append-system-prompt.ts";
+import { withBlockingUi } from "../lib/prompt-queue.ts";
 import { filterChildSessionContextFiles, type ContextFileOptions } from "../lib/child-context-files.ts";
 import { dataArgumentRanges, recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
 import { defaultTempScratchFs, isTempScratchRemoval, type TempScratchFs } from "../lib/yolo-temp-scratch.ts";
@@ -20,7 +21,7 @@ import { blockChildDestructiveCommand } from "./child-safety.ts";
 import { evaluateExecutionSurfaceTool } from "../lib/execution-surface-guard.ts";
 import { allowedEditSurfaces as hasTaskScopedAllowedEditSurfaces, bindSessionRepositoryPreparation, captureBoundSessionRepositoryAuthority, isHomeOrBroadUserDirectory, prepareBoundSessionRepository, rejectUndocumentedWriterLaunch, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sourcePathWithinProject } from "../lib/bounded-writer-admission.ts";
 import { sameMessageToolCalls } from "../lib/writer-batch-admission.ts";
-import { rejectUnriskedVerifierLaunch } from "../lib/verifier-admission.ts";
+import { preflightVerifierLaunch, rejectUnriskedVerifierLaunch, verifierMissingInputReason } from "../lib/verifier-admission.ts";
 import { VERIFIER_SETTLE_REMINDER_TYPE, createVerifierSettleReminders, finalAssistantText } from "../lib/verifier-settle-reminder.ts";
 import { trackCodexTurnContinuation } from "../lib/codex-turn-continuation.ts";
 import { consumeReviewMutation, pendingReviewMutation, pendingReviewMutationProfiles, recordReviewMutation, type ReceiptSession } from "../lib/review-reminder-receipt.ts";
@@ -35,7 +36,7 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathConsentSkills, clearPathGrants, indexPiSkillPaths, isGrantedPathTarget, isIndexedSkillTarget, isParentScratchReadTarget, isReadOnlyPathTool, isTempTarget, isWithinPath, recordPathGrant } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathGrants, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -152,12 +153,12 @@ import {
 	type ProfilePinSource,
 	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
-import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone } from "../lib/session-profile-binding.ts";
+import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
 import type { SessionProfileAppendOutcome, SessionProfileAttachment } from "../lib/session-profile-append-controller.ts";
-import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator, type SessionProfileReadMode } from "../lib/session-profile-freeze.ts";
+import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveInheritedProfile, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator, type SessionProfileReadMode } from "../lib/session-profile-freeze.ts";
 import {
 	applyOrchestratorSettings,
 	readOrchestratorSettings,
@@ -334,7 +335,7 @@ import {
 	reviewContractTooOldRemediation,
 } from "../lib/review-integration-v2.ts";
 import { reconcileUnknownReviewLastEventCapture } from "../lib/review-last-event-controller.ts";
-import { registerYoloSessionPolicy, updateYoloPrompt } from "../lib/yolo-session-policy.ts";
+import { isSuperYoloSession, PARENT_SUPER_YOLO_ENV, registerYoloSessionPolicy, updateYoloPrompt } from "../lib/yolo-session-policy.ts";
 import { RDD_MODE_CONTROL_CHANNEL, type RddModeControl } from "../lib/rdd-mode-control.ts";
 import { AutoPermissionRuntime, updateAutoPrompt, type AutoRuntimeClassifier } from "../lib/auto-permission-runtime.ts";
 import { AutoPermissionClassifier } from "../lib/auto-permission-classifier.ts";
@@ -1931,6 +1932,8 @@ Run the authorized next step now. Do in-scope implementation, docs and verificat
 
 Read short replies ("yes", "go ahead", "eso mismo") against the preceding proposal. Act within scope on clear, informed approval of a concrete change without asking again. Preference alone is not approval. Ask one focused question if change intent is unclear. Contextual approval never substitutes for provider-owned consent, exact-token authorization, or separate publishing and destructive-action permission.
 
+A pending human decision goes first: an automatic verification, check or continuation waits; ask the question, then re-read the state after the answer.
+
 After resolving an incident or subdecision, automatically resume safe, necessary in-scope work on the original authorized objective. Recover proportionately and respect explicit user dispositions. Do not infer permission for publishing, destructive actions, unrelated scope or native consent.
 
 Explicit limits: A limit is explicit, set by the human, a tool or native review, and binds only the work it names. Never reset, widen or dodge a limit, even in a new session. Do not add retry allowances. An explicit user stop applies only to the work it names. Treat it as an exhausted limit. Honor one-run, no-retry and diagnostic-only limits. Correct checks within their correction limit. Never weaken checks or override final outcomes.
@@ -2880,42 +2883,6 @@ function createHerdrConfirmationLifecycle(events: ExtensionAPI["events"]): Herdr
 			emitEffectiveBlocker();
 		},
 	};
-}
-
-const HERDR_BLOCKING_UI_METHODS = new Set<PropertyKey>(["confirm", "select", "input", "editor", "custom"]);
-
-/**
- * Projects every human-facing dialog opened through this context's UI as one
- * Herdr blocker interval. Only `ui` is replaced; every other property reads the
- * original context so its liveness getters keep their own receiver.
- */
-function withHerdrBlockingUi<T extends ExtensionContext>(ctx: T, herdrLifecycle: HerdrConfirmationLifecycle, source: HerdrBlockerSource): T {
-	let wrappedUi: ExtensionContext["ui"] | undefined;
-	let wrappedTarget: ExtensionContext["ui"] | undefined;
-	return new Proxy(ctx, {
-		get(target, property) {
-			const value: unknown = Reflect.get(target, property, target);
-			if (property !== "ui" || value === null || typeof value !== "object") return value;
-			const ui = value as ExtensionContext["ui"];
-			if (wrappedUi !== undefined && wrappedTarget === ui) return wrappedUi;
-			wrappedTarget = ui;
-			wrappedUi = new Proxy(ui, {
-				get(uiTarget, uiProperty) {
-					const member = Reflect.get(uiTarget, uiProperty, uiTarget);
-					if (!HERDR_BLOCKING_UI_METHODS.has(uiProperty) || typeof member !== "function") return member;
-					return async (...args: unknown[]) => {
-						herdrLifecycle.begin(source);
-						try {
-							return await Reflect.apply(member, uiTarget, args);
-						} finally {
-							herdrLifecycle.settle(source);
-						}
-					};
-				},
-			});
-			return wrappedUi;
-		},
-	});
 }
 
 // gentle-shell#2172: YOLO waives reversible delivery, not only one bare push.
@@ -8561,6 +8528,7 @@ async function executeNativeAbandon(
 	nativeReviewCli: NativeReviewCli | null,
 	signal: AbortSignal | undefined,
 	context: ExtensionContext | undefined,
+	candidateViews: CandidateViewRegistry | null,
 ): Promise<Record<string, unknown>> {
 	const operation = REVIEW_CONTROLLER_OPERATION.ABANDON;
 	const nativeOperation = "review abandon";
@@ -8634,7 +8602,9 @@ async function executeNativeAbandon(
 	if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 	try {
 		const result = await nativeReviewCli.abandon({ ...request, maintainerAuthorization: authorization, ...(signal === undefined ? {} : { signal }) });
-		return { operation, native_operation: nativeOperation, result: result.record, mutation_performed: true, mutation_outcome: "committed", next_action: "inspect" };
+		// #3482: an abandoned lineage must not stay the current dispatch binding of its root.
+		const candidateViewCleanup = deferredPostBurnCleanup(POST_BURN_CLEANUP.candidateView, () => candidateViews?.cleanupTerminal(request.lineage, "abandoned", cwd));
+		return { operation, native_operation: nativeOperation, result: result.record, mutation_performed: true, mutation_outcome: "committed", next_action: "inspect", ...(candidateViewCleanup === undefined ? {} : { candidate_view_cleanup: candidateViewCleanup }) };
 	} catch (error) {
 		return nativeOperationFailure(operation, error);
 	}
@@ -9640,8 +9610,10 @@ function reviewWorkspaceGitIdentity(cwd: string): { toplevel: string; commonDir:
 	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 	const git = (...arguments_: string[]): string =>
 		execFileSync("git", arguments_, { cwd, env, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
-	const toplevel = realpathSync(git("rev-parse", "--show-toplevel"));
-	const commonDir = realpathSync(resolve(cwd, git("rev-parse", "--git-common-dir")));
+	// Native realpath, like the candidate registry's root keys: the JS one keeps
+	// Windows 8.3 short names, so one root could compare as two (#3482).
+	const toplevel = realpathSync.native(git("rev-parse", "--show-toplevel"));
+	const commonDir = realpathSync.native(resolve(cwd, git("rev-parse", "--git-common-dir")));
 	return { toplevel, commonDir };
 }
 
@@ -9670,7 +9642,7 @@ function resolveReviewControllerWorkspaceRoot(
 	}
 	let resolved: string;
 	try {
-		resolved = realpathSync(selected);
+		resolved = realpathSync.native(selected);
 		if (!lstatSync(resolved).isDirectory()) throw new Error("not a directory");
 	} catch {
 		throw new Error(`Review controller workspaceRoot ${selected} is not an existing directory; create or adopt the worktree before binding review operations to it`);
@@ -10005,6 +9977,7 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 	const entry = config[routingKey];
 	let model = typeof entry === "object" && entry !== null && typeof (entry as AgentRoutingEntry).model === "string" && (entry as AgentRoutingEntry).model!.length > 0 ? (entry as AgentRoutingEntry).model : undefined;
 	let thinking = typeof entry === "object" && entry !== null && typeof (entry as AgentRoutingEntry).thinking === "string" ? (entry as AgentRoutingEntry).thinking : undefined;
+	let routingSource = source;
 	if (model === undefined && isProviderReviewRole(routingKey)) {
 		// These roles default to the orchestrator: the session profile's own one
 		// first, so a session that switched profile never reviews on the model it
@@ -10012,14 +9985,22 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 		const orchestrator = readProfileOrchestrator(config);
 		if (orchestrator?.model !== undefined) {
 			model = orchestrator.model;
-			thinking ??= orchestrator.thinking;
+			// The source names where the effort came from, so it moves only when the fallback supplies it.
+			if (thinking === undefined && orchestrator.thinking !== undefined) {
+				thinking = orchestrator.thinking;
+				routingSource = source === undefined ? undefined : `${source} (orchestrator entry)`;
+			}
 		}
 	}
 	if (model === undefined && isProviderReviewRole(routingKey)) {
 		const persisted = readOrchestratorSettings(orchestratorSettingsPath());
 		if (persisted.status === "valid" && persisted.entry?.model !== undefined) {
 			model = persisted.entry.model;
-			thinking ??= persisted.entry.thinking;
+			// The source names where the effort came from, so it moves only when the fallback supplies it.
+			if (thinking === undefined && persisted.entry.thinking !== undefined) {
+				thinking = persisted.entry.thinking;
+				routingSource = source === undefined ? undefined : "Pi persisted default (settings.json)";
+			}
 		}
 	}
 	return {
@@ -10027,7 +10008,7 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 		...(thinking === undefined ? {} : { thinking }),
 		...(entry?.tier === undefined ? {} : { tier: entry.tier }),
 		routingKey,
-		...(source === undefined ? {} : { routingSource: source, routingEntryMissing: typeof entry !== "object" || entry === null }),
+		...(routingSource === undefined ? {} : { routingSource, routingEntryMissing: typeof entry !== "object" || entry === null }),
 	};
 }
 
@@ -10631,12 +10612,14 @@ function selectExactReviewCapture(
 	if (status.nextTransition?.kind !== "collect") {
 		return captureBindingRejected("current STATUS does not offer a collect transition");
 	}
-	const matches = (status.nextTransition.collect?.inputs ?? []).filter((input) => canonicalReviewCaptureBinding(input) === canonicalBinding);
-	if (matches.length !== 1) {
-		return captureBindingRejected(matches.length === 0
-			? "collectBinding is missing or stale for current STATUS"
-			: "collectBinding matches more than one current STATUS input");
+	const currentBindings = (status.nextTransition.collect?.inputs ?? []).map(canonicalReviewCaptureBinding);
+	const matches = (status.nextTransition.collect?.inputs ?? []).filter((_input, index) => currentBindings[index] === canonicalBinding);
+	if (matches.length === 0) {
+		// #3677: digests tell a mistyped binding from provider drift; admission still needs an exact match.
+		const digest = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+		return { ...captureBindingRejected("collectBinding is missing or stale for current STATUS"), binding_mismatch: { received_sha256: digest(canonicalBinding), current_sha256: currentBindings.map(digest) } };
 	}
+	if (matches.length !== 1) return captureBindingRejected("collectBinding matches more than one current STATUS input");
 	const input = matches[0]!;
 	const inputLineageId = exactCollectArgument(input, "lineage");
 	const inputTargetIdentity = exactCollectArgument(input, "target");
@@ -11195,7 +11178,7 @@ async function executeReviewControllerOperationImpl(
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.ABANDON) {
 		const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
-		return await executeNativeAbandon(input, parameters.lineageId, defaultCwd, nativeReviewCli, signal, context);
+		return await executeNativeAbandon(input, parameters.lineageId, defaultCwd, nativeReviewCli, signal, context, candidateViews);
 	}
 	if (
 		parameters.operation === REVIEW_CONTROLLER_OPERATION.INSPECT &&
@@ -12403,6 +12386,9 @@ function createGentleAiExtensionForTesting(
 		void handleProfilesCommand(ctx, pi, "", request.role);
 	});
 	const permissionEnvironment = dependencies.processEnv ?? process.env;
+	// Super Yolo reaches subagents: read once at startup from the environment the
+	// launching parent built, so nothing the child runs later can turn it on.
+	const parentSuperYolo = permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1" && permissionEnvironment[PARENT_SUPER_YOLO_ENV] === "1";
 	let autoPermissions: AutoPermissionRuntime | undefined;
 	const yolo = registerYoloSessionPolicy(pi, permissionEnvironment, { onChange: () => autoPermissions?.cancelPending() });
 	let classifier: AutoPermissionClassifier | undefined;
@@ -12560,6 +12546,10 @@ function createGentleAiExtensionForTesting(
 	});
 	function shutdownSession(event: SessionShutdownEvent, context: ExtensionContext): void {
 		if (sessionProfiles.isCurrent(context.sessionManager)) {
+			// gentle-shell#3639: /new is a clean start and does not inherit a
+			// session-scoped profile; remember the choice so the new session can say so.
+			const binding = readSessionProfileBinding(context.sessionManager.getSessionId());
+			rememberSessionProfileLeftByNew(event.reason === "new" && binding?.origin === "user" ? binding.name : undefined, event.targetSessionFile);
 			clearSessionProfileBinding(context.sessionManager.getSessionId());
 			sessionProfiles.shutdown(context.sessionManager, event);
 		}
@@ -12568,7 +12558,6 @@ function createGentleAiExtensionForTesting(
 		rddOffReviewLoadout = false;
 		auto.reset();
 		clearPathGrants(context.sessionManager);
-		clearPathConsentSkills(context);
 		yolo.reset(context);
 		reviewSidebar.reset();
 		statusTiming.reset();
@@ -12863,7 +12852,7 @@ function createGentleAiExtensionForTesting(
 		async execute(_toolCallId, parameters, signal, _onUpdate, ctx) {
 			if (signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 			// Every review authorization dialog blocks the agent on the human.
-			ctx = withHerdrBlockingUi(ctx, herdrLifecycle, "review-authorization");
+			ctx = withBlockingUi(ctx, active => active ? herdrLifecycle.begin("review-authorization") : herdrLifecycle.settle("review-authorization"));
 			await authorizeDestructiveReviewOperation(parameters, ctx);
 			const sessionKey = pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey);
 			const retainedSelections = processRetainedNativeStatusSelections.get(sessionKey)
@@ -13085,6 +13074,22 @@ function createGentleAiExtensionForTesting(
 				appendSessionProfileStartupRecord(profileSession.attachment, startupProfile, ctx.sessionManager, permissionEnvironment);
 			}
 		} catch { /* The startup state stays unknown. */ }
+		const left = takeSessionProfileLeftByNew(ctx.sessionManager?.getSessionFile?.());
+		const dropped = event.reason === "new" ? left : undefined;
+		// A follow session never freezes; it uses the current defaults instead.
+		const follows = dropped !== undefined && startupProfile === undefined && profileFollowEnabled(permissionEnvironment);
+		let followed: { name?: string } | undefined;
+		try {
+			if (follows) followed = { name: resolveInheritedProfile({ cwd: ctx.sessionManager.getCwd(), configHome: gentleAiConfigHome() })?.name };
+		} catch { /* The current defaults stay unknown. */ }
+		const startedOn = startupProfile && startupProfile !== "none" ? startupProfile.name : followed?.name;
+		if (dropped !== undefined && dropped !== startedOn && permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
+			const known = startupProfile !== undefined || followed !== undefined;
+			const uses = startedOn !== undefined ? `"${startedOn}"` : known ? "no profile" : "its default profile";
+			const note = `Session profile "${dropped}" applied only to the previous session; this new session uses ${uses}. To use "${dropped}" here, open /gentle:profiles and choose Use in this session.`;
+			if (ctx.hasUI) ctx.ui.notify(note, "info");
+			else console.error(note);
+		}
 		// A3: only this session's own start applies its frozen full definition.
 		// The workflow mode remains live; launches still receive role routing only.
 		if (startupProfile && startupProfile !== "none" && permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1" && !profileFollowEnabled(permissionEnvironment)) {
@@ -13237,7 +13242,6 @@ function createGentleAiExtensionForTesting(
 	};
 
 	pi.on("before_agent_start", async (event, ctx) => {
-		indexPiSkillPaths(ctx, event.systemPromptOptions);
 		const isNamedAgent = isNamedAgentStartEvent(event);
 		const isChildSession = permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1";
 		const isPrimarySession = !isNamedAgent && !isChildSession;
@@ -13540,23 +13544,21 @@ function createGentleAiExtensionForTesting(
 			return { block: true, reason: "Gentle AI safety policy blocked the path access because its target changed during Auto classification. Retry to request fresh consent." };
 		};
 		if (isWithinPath(root, target) || isTempTarget(target, permissionEnvironment)) return gateWithTargetRecheck();
-		if (toolName === "read" && isIndexedSkillTarget(ctx, target)) return gateWithTargetRecheck();
-		if (isParentScratchReadTarget(toolName, target, permissionEnvironment)) return gateWithTargetRecheck();
 		if (worktree && sessionId && typeof manager.getEntries === "function"
 			&& new SessionWorktreeRegistry(pi, manager, sessionCwd).roots().some(root => isWithinPath(root, target))) return gateWithTargetRecheck();
-		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, toolName, target)) return gateWithTargetRecheck();
+		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, target)) return gateWithTargetRecheck();
 		const displayedTarget = sanitizeTerminalText(target);
 		if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") return { block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${displayedTarget}. Ask the user for an explicit safer plan.` };
+		// #3612: a child's dialog reaches a human only through a parent with a UI;
+		// otherwise it would be cancelled and read as a refusal nobody gave.
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1" && permissionEnvironment[PATH_CONSENT_PARENT_ASKS_ENV] !== "1") return { block: true, reason: `Gentle AI safety policy blocked the path access because no human could be asked to confirm it: ${displayedTarget}. The parent session must approve this path first, or launch the subagent with access to it.` };
 		if (!sessionId || !manager) return { block: true, reason: "Session identity is unavailable; access outside the session worktree is blocked." };
 		const epoch = reminderEpoch, modeEpoch = yolo.epoch();
 		let changed = false;
 		const approved = await requestToolConfirmation(pi.events, herdrLifecycle, toolName, async () => {
 			try {
-				const scope = isReadOnlyPathTool(toolName)
-					? "approval covers this exact path for every tool, and everything under it for read-only tools here and in subagents, for the rest of the session"
-					: "approval covers only this target for the rest of the session";
-				const message = `${toolName}: ${displayedTarget} (${scope})`;
-				if ((await ctx.ui.confirm("Allow access outside the session worktree?", message)) !== true) return false;
+				const message = `${toolName}: ${displayedTarget} (approval covers only this target, here and in subagents, for the rest of the session)`;
+				if ((await ctx.ui.confirm(PATH_CONSENT_TITLE, message)) !== true) return false;
 			} catch { return false; }
 			try {
 				changed = ctx.signal?.aborted === true || epoch !== reminderEpoch || modeEpoch !== yolo.epoch()
@@ -13570,7 +13572,7 @@ function createGentleAiExtensionForTesting(
 			: "Gentle AI safety policy blocked the path access because it was not confirmed." };
 		const denied = await gateWithTargetRecheck();
 		if (denied) return denied;
-		recordPathGrant(manager, sessionId, toolName, target);
+		recordPathGrant(manager, sessionId, target);
 		return undefined;
 	}
 
@@ -13588,7 +13590,10 @@ function createGentleAiExtensionForTesting(
 		// bump) before the guarded region below captures its own epoch.
 		const settledMode = primaryToolCall ? await yolo.mode(ctx, { toolCallId: event.toolCallId }) : "normal";
 		const yoloActive = primaryToolCall && settledMode === "yolo";
-		const superYoloActive = primaryToolCall && settledMode === "super-yolo";
+		// Super Yolo reaches subagents: a child process from its launch environment,
+		// an in-process subagent from the session it runs in.
+		const superYoloActive = primaryToolCall ? settledMode === "super-yolo"
+			: permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1" ? parentSuperYolo : isSuperYoloSession(ctx.sessionManager);
 		const sensitivePathDenied = evaluateSensitivePathTool(
 			event.toolName,
 			event.input,
@@ -13624,6 +13629,9 @@ function createGentleAiExtensionForTesting(
 				if (undocumentedWriter) return undocumentedWriter;
 				const unriskedVerifier = rejectUnriskedVerifierLaunch(event.input, { root, contextUsage: ctx.getContextUsage?.(), env: permissionEnvironment });
 				if (unriskedVerifier) return unriskedVerifier;
+				// S21: a risked verifier launch whose inputs or tools are missing is returned as `missing input`, unlaunched.
+				const missingVerifierInput = preflightVerifierLaunch(event.input, { cwd: selected ? target : root, env: permissionEnvironment });
+				if (missingVerifierInput.length > 0) return { block: true, reason: verifierMissingInputReason(missingVerifierInput) };
 			}
 			try {
 				injectReviewCandidateView(event.input, candidateViews);
@@ -13641,7 +13649,8 @@ function createGentleAiExtensionForTesting(
 			try { return await auto.check(event, ctx, primaryToolCall); }
 			catch { return { block: true, reason: "Auto permission checking failed. This action was not run; do not bypass the check." }; }
 		};
-		if (!superYoloActive && (!yoloActive || event.toolName === "write" || event.toolName === "edit") && isRecord(event.input)) {
+		// Read-only path tools never ask, in any mode or agent; only write and edit outside the worktree do.
+		if (!superYoloActive && (event.toolName === "write" || event.toolName === "edit") && isRecord(event.input)) {
 			const path = toolWorktreePath(event.toolName, event.input);
 			if (path !== undefined) return confirmOutsidePath(event.toolName, event.input, path, ctx, gate, settledMode === "auto");
 		}

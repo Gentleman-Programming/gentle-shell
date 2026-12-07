@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -152,6 +152,8 @@ const WINDOWS_ROOTS = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDriv
 // Variables the shell (bash: PWD, SHLVL, _) or macOS (__CF_USER_TEXT_ENCODING) add on their own.
 const SHELL_ADDED = new Set(["PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"]);
 const parentWithSecret = { ...process.env, SECRET_X: "must-not-leak" };
+// S24: the toolchain location variables the runner forwards.
+const TOOLCHAIN_LOCATIONS = ["RUSTUP_HOME", "CARGO_HOME", "GOPATH", "GOMODCACHE", "GOROOT", "JAVA_HOME", "GRADLE_USER_HOME", "DENO_DIR", "PUB_CACHE", "GEM_HOME", "GEM_PATH", "RBENV_ROOT", "PYENV_ROOT", "VOLTA_HOME", "ASDF_DATA_DIR", "MISE_DATA_DIR"];
 const samePath = (path: string) => (win32 ? resolve(path).toLowerCase() : resolve(path));
 function scratchDir(t: test.TestContext) {
 	const dir = mkdtempSync(join(tmpdir(), "gentle-pi-probe-scratch-"));
@@ -163,7 +165,10 @@ const printEnv = `console.log(JSON.stringify(process.env));`;
 test("S23: with --scratch the probe starts with only the runner-built clean environment plus --env pairs", async t => {
 	const scratch = scratchDir(t);
 	const { command } = probe(t, printEnv);
-	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch, "--env", "FOO=bar", "--env", "WITH_EQ=a=b"], command, parentWithSecret).done;
+	// A home without toolchain directories, so only the base variables are expected.
+	const home = scratchDir(t), parent = { ...parentWithSecret, HOME: home, USERPROFILE: home };
+	for (const name of TOOLCHAIN_LOCATIONS) delete parent[name];
+	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch, "--env", "FOO=bar", "--env", "WITH_EQ=a=b"], command, parent).done;
 	assert.equal(run.code, 0, run.stderr);
 	assert.equal(run.receipt?.cleanEnv, true);
 	assert.equal(run.receipt?.finished, true);
@@ -187,6 +192,24 @@ test("S23: with --scratch the probe starts with only the runner-built clean envi
 	assert.equal(env.PATH, process.env.PATH);
 	const allowed = ["FOO", "HOME", "NODE_COMPILE_CACHE", "NO_UPDATE_NOTIFIER", "PATH", "TMPDIR", "WITH_EQ"];
 	assert.deepEqual(Object.keys(env).filter(name => !SHELL_ADDED.has(name)).sort(), allowed);
+});
+
+test("S24: toolchain locations under the real home reach the probe; unset ones without a directory stay out", async t => {
+	const scratch = scratchDir(t), home = scratchDir(t);
+	for (const dir of [".rustup", ".cargo", "go"]) mkdirSync(join(home, dir));
+	const { command } = probe(t, printEnv);
+	const parent = { ...parentWithSecret, HOME: home, USERPROFILE: home, JAVA_HOME: "/opt/jdk", GRADLE_USER_HOME: undefined, PYENV_ROOT: undefined };
+	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch, "--env", "CARGO_HOME=/override"], command, parent).done;
+	assert.equal(run.code, 0, run.stderr);
+	const env = JSON.parse(run.stdout.split("\n")[0]) as Record<string, string>;
+	assert.equal(samePath(env.HOME), samePath(join(scratch, "home")), "HOME stays in the scratch");
+	assert.equal(samePath(env.RUSTUP_HOME), samePath(join(home, ".rustup")));
+	assert.equal(samePath(env.GOPATH), samePath(join(home, "go")));
+	assert.equal(env.JAVA_HOME, "/opt/jdk", "a location the runner has set is forwarded as is");
+	assert.equal(env.CARGO_HOME, "/override", "--env still wins");
+	assert.equal(env.GRADLE_USER_HOME, undefined, "no directory, nothing forwarded");
+	assert.equal(env.PYENV_ROOT, undefined);
+	assert.equal(env.SECRET_X, undefined);
 });
 
 test("S23: an invalid --env name or --scratch is rejected with exit 2 before any probe runs", async t => {

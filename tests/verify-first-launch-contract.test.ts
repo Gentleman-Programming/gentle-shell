@@ -51,7 +51,8 @@ test("S1: verifier makes one isolated preparation attempt before checks", () => 
 
 test("S2: preparation failure reports a concrete blocker and exact unrun checks", () => {
 	containsAll(verify, [
-		"At a second failure, or at any missing or unavailable prerequisite (a tool, network, space, permission), stop setup",
+		"At a second failure, or at any missing or unavailable prerequisite of the preparation itself (network, space, permission), stop setup",
+		"is not a setup prerequisite: when it is missing in the probe environment, report each check that needs it unverified",
 		"report one concrete setup blocker and the exact checks left unrun as unverified, not passed",
 		"list every scratch directory you created by exact path",
 	], "setup failure");
@@ -245,7 +246,7 @@ const WINDOWS_ROOTS = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDriv
 test("S10 / S23: the probe runner builds the clean env, keeping Windows system roots; the model never assembles env -i", () => {
 	const runnerLine = verify.split("\n").find((line) => line.includes("$GENTLE_PI_VERIFIER_PROBE_RUNNER")) ?? "";
 	containsAll(runnerLine, [
-		"It starts every probe from a clean environment so parent-session variables do not leak (only `PATH`; `HOME`, `TMPDIR` and `NODE_COMPILE_CACHE` inside `$s`; Windows system roots; `NO_UPDATE_NOTIFIER=1` for every probe); never wrap it in `env -i`.",
+		"It starts every probe from a clean environment so parent-session variables do not leak (only `PATH`; `HOME`, `TMPDIR` and `NODE_COMPILE_CACHE` inside `$s`; the real locations of installed toolchains and package caches such as `RUSTUP_HOME`, `CARGO_HOME` and `GOPATH`; Windows system roots; `NO_UPDATE_NOTIFIER=1` for every probe); never wrap it in `env -i`.",
 		"adding `--env NAME=value` only for variables the handoff authorizes",
 	], "verify runner-built clean env");
 	assert.ok(!verify.includes("`env -i` with an explicit"), "the prompt no longer asks the model to assemble env -i");

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SidebarGitCards } from "../lib/git-cards.ts";
-import type { GitRunner } from "../lib/shell-changes.ts";
+import { CHANGE_STATUS, WorktreeChangesTracker, changesModel, type ChangedFile, type ChangesModel, type GitRunner } from "../lib/shell-changes.ts";
+import { shellUntrackedLines } from "../lib/shell-untracked-lines.ts";
 
 // The GIT cards must paint the last good frame while a root switch is still
 // loading, exactly like SidebarTree.setRoot: a switch never flashes a loading
@@ -12,16 +13,20 @@ import type { GitRunner } from "../lib/shell-changes.ts";
 const theme = { fg: (_role: string, text: string) => text, bold: (text: string) => text };
 const MAIN = "/main", WT = "/wt";
 
-function fixture() {
+function fixture(settings = { history: true, diff: true }) {
 	const holds = new Map<string, Promise<void>>();
 	const releases = new Map<string, () => void>();
 	const calls: Array<{ root: string; args: string[] }> = [];
 	const extra = new Set<string>();
 	const failures = new Set<string>();
+	const rejections = new Set<string>();
 	const historyHolds = new Map<string, Promise<void>>();
 	let releaseHistory: (() => void) | undefined;
 	const holdHistory = (root: string) => historyHolds.set(root, new Promise<void>(resolve => { releaseHistory = resolve; }));
 	let publishes = 0;
+	let delivered: string | undefined;
+	let repaintError: Error | undefined;
+	const failRepaint = () => repaintError = new Error("repaint failed");
 	const hold = (root: string) => { holds.set(root, new Promise<void>(resolve => releases.set(root, resolve))); };
 	const release = (root: string) => { const resolve = releases.get(root); holds.delete(root); releases.delete(root); resolve?.(); };
 	const git = (root: string): GitRunner => async args => {
@@ -29,6 +34,7 @@ function fixture() {
 		const gate = holds.get(root);
 		if (gate) await gate;
 		if (args[0] === "symbolic-ref") await historyHolds.get(root);
+		if (rejections.has(root)) throw new Error("reader failed");
 		if (failures.has(root)) return { code: 128, stdout: "" };
 		const name = root === MAIN ? "main" : "wt";
 		if (args[0] === "symbolic-ref") return { code: 0, stdout: `${name}\n` };
@@ -42,12 +48,116 @@ function fixture() {
 		git,
 		untrackedLines: () => async () => 0,
 		fileRevision: () => undefined,
-		publish: () => { publishes++; },
-	}, { history: true, diff: true });
+		publish: () => {
+			if (repaintError) {
+				const error = repaintError;
+				repaintError = undefined;
+				throw error;
+			}
+			publishes++;
+			delivered = cards.digest();
+		},
+	}, settings);
 	const render = () => [...cards.historyRows(theme, 80, 4), ...cards.changesRows(theme, 80, 4)];
 	const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
-	return { cards, calls, hold, release, render, settle, extra, failures, holdHistory, releaseHistory: () => releaseHistory?.(), publishes: () => publishes };
+	return { cards, calls, hold, release, render, settle, extra, failures, rejections, holdHistory, releaseHistory: () => releaseHistory?.(), publishes: () => publishes, failRepaint, delivered: () => delivered };
 }
+
+test("shared Changes recounts a same-size untracked rewrite with restored mtime", async () => {
+	let bytes = Buffer.from("aaaa\n");
+	let ctimeNs = 2_000_001n;
+	const reads: string[] = [];
+	const io = {
+		lstat: async () => ({ isFile: () => true, size: bytes.length, mtimeMs: 1, mtimeNs: 1_000_000n, ctimeNs, dev: 1n, ino: 1n }),
+		read: async (path: string, length: number, offset: number) => {
+			reads.push(path);
+			return bytes.subarray(offset, offset + length);
+		},
+	};
+	const gitCalls: string[] = [];
+	const git: GitRunner = async ([cmd]) => {
+		gitCalls.push(cmd);
+		return { code: 0, stdout: cmd === "worktree" ? `worktree ${MAIN}\0\0` : cmd === "rev-parse" ? "abc\n" : cmd === "status" ? "?? created.ts\0" : "" };
+	};
+	const tracker = new WorktreeChangesTracker(git, () => git, undefined, () => [MAIN], undefined, shellUntrackedLines(io));
+	const cards = new SidebarGitCards({
+		git: () => git,
+		untrackedLines: root => async path => {
+			const file: ChangedFile = { path, status: CHANGE_STATUS.UNTRACKED, added: 0, deleted: 0 };
+			await shellUntrackedLines(io).beginScan()([{ root, files: [file] }]);
+			return file.added;
+		},
+		fileRevision: () => undefined,
+		publish() {},
+	}, { history: false, diff: true });
+	const row = () => cards.changesRows(theme, 80, 8).find(line => line.includes("created.ts"));
+	cards.enter(MAIN);
+	await cards.refreshDiff();
+	assert.match(row() ?? "", /created\.ts.*\+1 \[diff\]/);
+	const sharedTurn = async () => {
+		reads.length = gitCalls.length = 0;
+		const capture = Promise.withResolvers<ChangesModel | undefined>();
+		const refresh = tracker.refresh({ root: MAIN, maxBytes: 1_000_000, resolve: capture.resolve });
+		await Promise.all([refresh, cards.refreshDiff(() => capture.promise)]);
+		assert.deepEqual(gitCalls, ["worktree", "rev-parse", "diff", "status"]);
+	};
+	await sharedTurn();
+	assert.match(row() ?? "", /created\.ts.*\+1 \[diff\]/);
+	assert.deepEqual(reads, ["/main/created.ts"]);
+	await sharedTurn();
+	assert.deepEqual(reads, []);
+
+	bytes = Buffer.from("a\na\n\n");
+	ctimeNs++; // One nanosecond later; size, mtime and inode are identical.
+	await sharedTurn();
+	assert.match(row() ?? "", /created\.ts.*\+3 \[diff\]/);
+	assert.deepEqual(reads, ["/main/created.ts"]);
+	await sharedTurn();
+	assert.deepEqual(reads, []);
+	const sharedRow = row();
+	await cards.refreshDiff();
+	assert.equal(row(), sharedRow, "the isolated direct reader agrees with the grouped count");
+	assert.deepEqual(reads, ["/main/created.ts"]);
+});
+
+test("a newer direct refresh wins over a held shared turn on the same root", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.cards.enter(WT); await f.settle();
+	const held = Promise.withResolvers<ChangesModel | undefined>();
+	const started = Promise.withResolvers<string>();
+	const stale = f.cards.refreshDiff(root => { started.resolve(root); return held.promise; });
+	assert.equal(await Promise.race([started.promise, Promise.resolve(undefined)]), WT);
+	f.extra.add(WT);
+	await f.cards.refreshDiff();
+	assert.match(f.render().join("\n"), /created\.ts/);
+	const before = f.publishes();
+	held.resolve(changesModel([]));
+	await stale;
+	assert.match(f.render().join("\n"), /created\.ts/);
+	assert.equal(f.publishes(), before);
+});
+
+test("a failed bounded fallback keeps the shared last-good Changes frame", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.cards.enter(WT); await f.settle();
+	f.hold(WT); f.calls.length = 0;
+	const oldDirect = f.cards.refreshDiff();
+	await f.settle();
+	assert.deepEqual(f.calls.map(call => call.args[0]), ["diff", "status"]);
+	f.calls.length = 0;
+	await f.cards.refreshDiff(() => Promise.resolve(changesModel([])));
+	assert.deepEqual(f.calls, []);
+	assert.match(f.render().join("\n"), /No changes\./);
+	const before = f.publishes();
+	f.release(WT); await oldDirect;
+	assert.match(f.render().join("\n"), /No changes\./);
+	f.failures.add(WT);
+	await f.cards.refreshDiff(() => Promise.reject(new Error("MAIN scan rejected")));
+	assert.deepEqual(f.calls.map(call => call.args[0]), ["diff", "status"]);
+	assert.match(f.render().join("\n"), /Counts unavailable/);
+	assert.doesNotMatch(f.render().join("\n"), /No changes\./);
+	assert.equal(f.publishes(), before + 1);
+});
 
 test("initial pending is not an error or a reusable settled snapshot", async () => {
 	const f = fixture();
@@ -80,6 +190,190 @@ test("an answered initial failure is visible and history refresh can recover", a
 	// A failed initial status read stays unavailable until a later change adds
 	// a retry scan; refresh intentionally skips a failed initial start.
 	assert.match(f.render().join("\n"), /Counts unavailable/);
+});
+
+test("Changes warns only for counts Git could not establish", async () => {
+	let porcelain = " M text.ts\0";
+	let numstat: Awaited<ReturnType<GitRunner>> = { code: 0, stdout: "0\t0\ttext.ts\n" };
+	let renders = 0;
+	const cards = new SidebarGitCards({
+		git: () => async args => args[0] === "diff" ? numstat : { code: 0, stdout: porcelain },
+		untrackedLines: () => async () => 25,
+		fileRevision: () => undefined,
+		publish: () => { renders++; },
+	}, { history: false, diff: true });
+	const rows = () => cards.changesRows(theme, 45, 8);
+	const summary = () => rows()[1].trim();
+	try {
+		cards.enter(MAIN);
+		await cards.refreshDiff();
+		assert.equal(summary(), "+0 -0", "a numeric zero is a complete count");
+		const complete = rows(), before = renders;
+		numstat = { code: 0, stdout: "-\t-\ttext.ts\n" };
+		await cards.refreshDiff();
+		assert.equal(summary(), "Counts unavailable");
+		assert.match(rows()[2], /text\.ts .*\[diff\]/);
+		assert.notStrictEqual(rows(), complete, "count evidence invalidates a same-totals frame");
+		assert.equal(renders, before + 1);
+		porcelain += "?? notes.txt\0";
+		await cards.refreshDiff();
+		assert.equal(summary(), "+25 -0 · partial counts");
+		for (numstat of [
+			{ code: 1, stdout: "99\t9\ttext.ts\n" },
+			{ code: 0, truncated: true, stdout: "99\t9\ttext.ts\n" },
+			{ code: 0, stdout: "99\t9\tother.ts\n" },
+		]) {
+			await cards.refreshDiff();
+			assert.equal(summary(), "+25 -0 · partial counts", "only complete matched numstat contributes to the summary");
+			if (numstat.truncated) assert.equal(cards.model?.files.find(file => file.path === "text.ts")?.added, 99, "the file overlay seed still receives legacy counts");
+		}
+		porcelain = "?? notes.txt\0";
+		await cards.refreshDiff();
+		assert.equal(summary(), "+25 -0");
+		porcelain = "";
+		await cards.refreshDiff();
+		assert.equal(summary(), "+0 -0");
+		assert.match(rows()[2], /No changes\./);
+	} finally { cards.dispose(); }
+});
+
+test("quoted Git paths contribute to direct and shared totals without changing legacy file counts", async () => {
+	const run: GitRunner = async ([command]) => ({ code: 0, stdout: command === "diff"
+		? '1\t0\t"caf\\303\\251.txt"\n2\t0\t"notes\\t=>.txt"\n'
+		: command === "status" ? " M café.txt\0 M notes\t=>.txt\0" : command === "worktree" ? `worktree ${WT}\0\0` : "abc\n" });
+	const tracker = new WorktreeChangesTracker(run, () => run, undefined, () => [WT]);
+	const cards = new SidebarGitCards({ git: () => run, untrackedLines: () => async () => 0, fileRevision: () => undefined, publish() {} }, { history: false, diff: true });
+	try {
+		cards.enter(WT);
+		await cards.refreshDiff();
+		assert.equal(cards.changesRows(theme, 50, 6)[1].trim(), "+3 -0");
+		assert.equal(cards.model?.added, 0, "the overlay seed still has legacy path matching");
+		const capture = Promise.withResolvers<ChangesModel | undefined>();
+		const update = cards.refreshDiff(() => capture.promise);
+		await tracker.refresh({ root: WT, maxBytes: 1024, resolve: capture.resolve });
+		await update;
+		assert.equal(cards.changesRows(theme, 50, 6)[1].trim(), "+3 -0");
+		assert.equal(tracker.model.added, 0, "MAIN totals retain legacy path matching");
+	} finally { cards.dispose(); }
+});
+
+test("failed warm status invalidates the GIT summary but preserves rows and retries", async () => {
+	let failure: Awaited<ReturnType<GitRunner>> | Error | undefined;
+	const cards = new SidebarGitCards({
+		git: () => async ([command]) => {
+			if (command === "diff") return { code: 0, stdout: "1\t0\ta.txt\n" };
+			if (failure instanceof Error) throw failure;
+			return failure ?? { code: 0, stdout: " M a.txt\0" };
+		},
+		untrackedLines: () => async () => 0, fileRevision: () => undefined, publish() {},
+	}, { history: false, diff: true });
+	const rows = () => cards.changesRows(theme, 45, 8);
+	try {
+		cards.enter(WT);
+		await cards.refreshDiff();
+		assert.equal(rows()[1].trim(), "+1 -0");
+		for (const outcome of [{ code: 1, stdout: "" }, { code: 0, truncated: true, stdout: " M phantom.txt\0" }, new Error("status read rejected")]) {
+			failure = outcome;
+			await cards.refreshDiff(async () => undefined);
+			assert.equal(rows()[1].trim(), "Counts unavailable");
+			assert.match(rows()[2], /a\.txt .*\[diff\]/, "last-good file actions remain available");
+			failure = undefined;
+			await cards.refreshDiff();
+			assert.equal(rows()[1].trim(), "+1 -0", "retry restores the complete total");
+		}
+	} finally { cards.dispose(); }
+});
+
+test("an unchanged diff refresh retries an undelivered initial capture without losing its counts", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.hold(WT);
+	f.cards.enter(WT);
+	const loading = f.delivered();
+	assert.match(f.render().join("\n"), /Loading changes…/);
+	f.failRepaint();
+	f.release(WT);
+	await f.settle();
+	assert.strictEqual(f.delivered(), loading, "the host did not receive the settled frame");
+	assert.equal(f.cards.statusRead, true, "a repaint failure is not a status read failure");
+	assert.equal(f.cards.changesRows(theme, 80, 4)[1].trim(), "+3 -1");
+
+	await assert.doesNotReject(f.cards.refreshDiff());
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.equal(f.publishes(), 2);
+	await f.cards.refreshDiff();
+	assert.equal(f.publishes(), 2, "a delivered frame is not published again");
+});
+
+test("an unchanged history refresh retries an undelivered root switch", async () => {
+	const f = fixture();
+	f.cards.enter(WT);
+	await f.settle();
+	const lastGood = f.delivered();
+	const published = f.publishes();
+	f.holdHistory(MAIN);
+	f.cards.select(MAIN);
+	await f.settle();
+	assert.equal(f.cards.paintedRoot, WT, "the diff alone cannot complete the root switch");
+	assert.strictEqual(f.delivered(), lastGood);
+	f.failRepaint();
+	f.releaseHistory();
+	await f.settle();
+	assert.equal(f.cards.paintedRoot, MAIN);
+	assert.match(f.render().join("\n"), /main history/);
+	assert.strictEqual(f.delivered(), lastGood, "the host still has the previous root's frame");
+
+	await assert.doesNotReject(f.cards.refreshHistory());
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.match(f.render().join("\n"), /main\.ts/);
+	assert.equal(f.publishes(), published + 1);
+	await f.cards.refreshHistory();
+	assert.equal(f.publishes(), published + 1);
+});
+
+test("synchronous repaint errors propagate and re-entry without readers retries delivery", () => {
+	const f = fixture({ history: false, diff: false });
+	const failure = f.failRepaint();
+	assert.throws(() => f.cards.enter(WT), error => error === failure);
+	assert.equal(f.publishes(), 0);
+	assert.equal(f.delivered(), undefined);
+	f.cards.leave();
+	f.cards.enter(WT);
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.deepEqual(f.calls, [], "repainting on re-entry doesn't need any new Git data");
+	f.cards.leave();
+	f.cards.enter(WT);
+	assert.equal(f.publishes(), 1);
+});
+
+test("a failed diff load and its failed repaint do not reject a waiting refresh", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.hold(WT);
+	f.cards.enter(WT);
+	const waiting = f.cards.refreshDiff();
+	f.failRepaint();
+	f.rejections.add(WT);
+	f.release(WT);
+	await assert.doesNotReject(waiting);
+	assert.equal(f.cards.statusRead, false);
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.match(f.render().join("\n"), /Counts unavailable/);
+	assert.equal(f.publishes(), 2, "the waiting refresh retries the failed settled repaint");
+});
+
+test("refreshDiff contains repaint failure and retries on an identical scan", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.cards.enter(WT);
+	await f.settle();
+	const before = f.delivered();
+	const published = f.publishes();
+	f.extra.add(WT);
+	f.failRepaint();
+	await assert.doesNotReject(f.cards.refreshDiff());
+	assert.strictEqual(f.delivered(), before);
+	assert.match(f.render().join("\n"), /created\.ts/);
+	await assert.doesNotReject(f.cards.refreshDiff());
+	assert.equal(f.delivered(), f.cards.digest());
+	assert.equal(f.publishes(), published + 1);
 });
 
 test("disabling an unanswered card settles the selected root barrier", async () => {
@@ -266,14 +560,14 @@ test("Changes rows never show a zero count; the header keeps the full totals", a
 	const text = [...cards.historyRows(theme, 80, 2), ...cards.changesRows(theme, 80, 8)].join("\n");
 	assert.doesNotMatch(text, /[-+]0\b/, "no zero part in any file row");
 	for (const row of text.split("\n")) {
-		if (!row.includes("[diff]") || row.includes("partial counts") || row.includes("▾")) continue;
+		if (!row.includes("[diff]") || row.includes("▾")) continue;
 		assert.ok(row.endsWith("[diff]"), `the diff tag sits flush on the right margin of every row: ${JSON.stringify(row)}`);
 	}
 	assert.match(text, /\+34 \[diff\]/, "added only shows its +");
 	assert.match(text, /-5 \[diff\]/, "deleted only shows its -");
 	assert.match(text, /\+2 -1 \[diff\]/, "mixed keeps both");
 	assert.match(text, /new\.ts\s+\[diff\]/, "the untracked row shows no numbers");
-	assert.match(text, /\+36 -6 · partial counts/, "the header keeps the full totals");
+	assert.equal(cards.changesRows(theme, 40, 9)[1].trim(), "+36 -6", "the header keeps the full totals");
 });
 
 for (const role of ["accent", "muted", "text", "success", "error", "warning", "bold"]) test(`changes cache follows mutable ${role} styles behind the same functions`, async () => {
@@ -420,10 +714,11 @@ test("digest-less changes models stay uncached and preserve sanitized exact-widt
 	model.files[0].path = "dir/unsafe\x1b[31m\n\tname.ts";
 	model.files[0].added = 7;
 	model.added = 7;
+	model.gitCounts!.added = 7;
 	const rows = f.cards.changesRows(theme, 40, 4);
 	assert.notStrictEqual(rows, cached);
 	assert.notStrictEqual(f.cards.changesRows(theme, 40, 4), rows, "no digest means no frame reuse");
-	assert.match(rows[1], /\+7 -1 · partial counts/);
+	assert.equal(rows[1].trim(), "+7 -1");
 	assert.match(rows[2], /unsafe  name\.ts/);
 	assert.doesNotMatch(rows[2], /\x1b|\n|\t/);
 	assert.ok(rows[2].endsWith("+7 -1 [diff]"));

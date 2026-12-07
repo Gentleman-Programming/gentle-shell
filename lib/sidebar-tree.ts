@@ -239,7 +239,8 @@ export class SidebarTree {
   if (this.disposed || !this.geometryValid) return undefined;
   if (event.type === "wheel") {
    const next = Math.max(0, Math.min(Math.max(0, this.bodyCount - this.bodyCapacity), this.viewOffset + (event.wheelDelta ?? 0)));
-   if (next !== this.viewOffset) { this.setViewOffset(next); this.geometryValid = false; this.changed(); }
+   if (next === this.viewOffset) return { handled: true, render: false };
+   this.setViewOffset(next); this.geometryValid = false; this.changed();
    return { handled: true, render: true };
   }
   if (event.type !== "click" || event.button !== "left") return undefined;

@@ -457,6 +457,234 @@ test("legacy preview environment variable does not enable demo tabs", async () =
 	}
 });
 
+async function lazySidebarGit(t: TestContext, main: "on" | "off", runner: (cwd: string, args: string[]) => Promise<{ code: number; stdout: string }>, tree: "on" | "off" = "off") {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main, git: "on", gitHistory: "on", diff: "on", tree }));
+ const { pi, handlers, commands } = fakePi();
+ const { ctx, ui, overlayReady } = fakeContext();
+ Object.assign(ctx.sessionManager, { getCwd: () => "/browse" });
+ const resolutions: string[] = [], calls: Array<[string, string[]]> = [];
+ let renders = 0, rejectPaint = false, paintErrors = 0;
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, {
+  activeProfile: () => undefined,
+  scheduleChangesIdle: () => ({ cancel() {}, unref() {} }),
+  resolveWorktree: path => { resolutions.push(path); return main === "on" ? { root: path, commonDir: "/repo/.git" } : undefined; },
+  gitRunner: (cwd, limit) => async args => {
+   if (limit !== 1024 * 1024) return { code: 128, stdout: "" };
+   calls.push([cwd, args]);
+   return runner(cwd, args);
+  },
+  treeReadDirectory: async () => [{ name: "working.ts", isDirectory: () => false, isSymbolicLink: () => false }],
+ });
+ await fire(handlers, "session_start", ctx);
+ const baseline = [...resolutions];
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {
+  renders++;
+  if (rejectPaint) { rejectPaint = false; paintErrors++; throw new Error("fixture: settlement repaint"); }
+ } };
+ const mount = () => (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, footerData);
+ const footer = mount();
+ t.after(async () => { footer.dispose(); await fire(handlers, "session_shutdown", ctx); });
+ const frame = () => renderLayoutFrame(root, host.terminal.columns, host.terminal.rows, () => {});
+ const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+ const click = (label: string) => {
+  for (const { component, rect } of boxes(frame().root)) {
+   const rows = component.render(rect.width).map(stripAnsi);
+   const y = rows.findIndex(row => row.includes(label));
+   if (y < 0 || !component.handleMouse) continue;
+   const x = rows[y]!.indexOf(label);
+   const result = component.handleMouse({ type: "click", button: "left", x, y, screenX: rect.x + x, screenY: rect.y + y, width: rect.width, height: rect.height, shift: false, alt: false, ctrl: false });
+   if (result?.handled) return result;
+  }
+ };
+ const customizeTabs = async (visible: "shown" | "hidden") => {
+  const pending = commands.get("gentle:customize")!.handler("", ctx);
+  await overlayReady;
+  await customizeAction(ui, `Tabs: ${visible}`);
+  ui.overlayView!.handleInput("\x1b"); await pending;
+ };
+ return { frame, click, baseline, resolutions, calls, ctx, host, handlers, mount, footer, customizeTabs, renders: () => renders, paintErrors: () => paintErrors, throwOnNextPaint: () => { rejectPaint = true; }, text: () => stripAnsi(frame().lines.join("\n")) };
+}
+
+const sidebarTop = ["rev-parse", "--show-toplevel"];
+const sidebarList = ["worktree", "list", "--porcelain", "-z"];
+const gitReply = (stdout = "", code = 0) => ({ code, stdout });
+const lazySidebarReply = (cwd: string, args: string[]) => gitReply(args[1] === "--show-toplevel" ? `${cwd}\n` : args[0] === "worktree" ? `worktree ${cwd}\0\0` : args[0] === "symbolic-ref" ? "main\n" : args[0] === "-c" ? "* \x1eabc\x1f\x1fdiscovered history\x1e\n" : args[0] === "status" ? " M working.ts\0" : args[0] === "diff" ? "1\t0\tworking.ts\n" : "");
+
+test("lazy sidebar Git mount leaves both metadata paths idle until selected", async t => {
+ const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => lazySidebarReply(cwd, args), "on");
+ assert.deepEqual(sidebar.resolutions, sidebar.baseline, "footer mount must not add synchronous resolver calls");
+ assert.deepEqual(sidebar.calls, []);
+ for (let i = 0; i < 3; i++) assert.match(sidebar.text(), / MAIN +GIT +TREE /);
+ await settle();
+ assert.deepEqual(sidebar.calls, [], "repeated inactive frames never start sidebar Git");
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls.map(([cwd, args]) => [cwd, args[0]]), [["/browse", "rev-parse"], ["/browse", "worktree"], ["/browse", "status"]], "TREE attaches status even when the resolved and browse roots are equal");
+ assert.match(sidebar.text(), /working\.ts/);
+ sidebar.frame(); await settle();
+ assert.equal(sidebar.calls.length, 3);
+});
+
+test("lazy TREE status contains a host repaint exception and still paints the result", async t => {
+ let finish!: (result: ReturnType<typeof gitReply>) => void;
+ const status = new Promise<ReturnType<typeof gitReply>>(resolve => { finish = resolve; });
+ const sidebar = await lazySidebarGit(t, "off", async (cwd, args) => args[0] === "status" ? status : lazySidebarReply(cwd, args), "on");
+ assert.match(sidebar.text(), / GIT +TREE /);
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls.map(([, args]) => args[0]), ["rev-parse", "worktree", "status"]);
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mMAIN\x1b\[24m/, "metadata discovery and the TREE viewport have already settled");
+ assert.doesNotMatch(sidebar.text(), /removed\.ts/);
+ await settle();
+ sidebar.throwOnNextPaint();
+ finish(gitReply(" D removed.ts\0")); await settle();
+ assert.equal(sidebar.paintErrors(), 1);
+ assert.match(sidebar.text(), /removed\.ts.*D/);
+});
+
+test("lazy TREE re-entry refreshes the validated selection through transient metadata failure", async t => {
+ let finish!: (result: ReturnType<typeof gitReply>) => void;
+ const metadata = new Promise<ReturnType<typeof gitReply>>(resolve => { finish = resolve; });
+ let phase: "initial" | "offline" | "replacement" = "initial";
+ const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => {
+  if (args[1] === "--show-toplevel") return phase === "offline" ? metadata : gitReply(phase === "initial" ? "/browse\n" : "/replacement\n");
+  if (args[0] === "worktree") return gitReply(`worktree /main\0\0worktree ${phase === "initial" ? "/browse" : "/replacement"}\0\0`);
+  if (args[0] === "status") return gitReply(` D ${cwd === "/replacement" ? "replacement" : phase === "initial" ? "first" : "refreshed"}.ts\0`);
+  return gitReply();
+ }, "on");
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
+ assert.match(sidebar.text(), /first\.ts.*D/);
+ assert.equal(sidebar.click("MAIN")?.handled, true);
+ phase = "offline";
+ sidebar.calls.length = 0;
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
+ finish(gitReply("", 128)); await settle();
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/, "transient failure retains the validated selector");
+ assert.match(sidebar.text(), /refreshed\.ts.*D/);
+ assert.doesNotMatch(sidebar.text(), /first\.ts/);
+ assert.deepEqual(sidebar.calls.filter(([, args]) => args[0] === "status").map(([cwd]) => cwd), ["/browse"], "the cached selection is queried exactly once");
+ assert.equal(sidebar.click("MAIN")?.handled, true);
+ phase = "replacement";
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
+ assert.match(sidebar.text(), /replacement\.ts.*D/, "successful rediscovery moves to the new worktree");
+ assert.doesNotMatch(sidebar.text(), /refreshed\.ts/);
+});
+
+test("lazy sidebar Git only tab waits for metadata and retries in place after git init", async t => {
+ let finish!: (result: { code: number; stdout: string }) => void;
+ let initialized = false;
+ const first = new Promise<{ code: number; stdout: string }>(resolve => { finish = resolve; });
+ const sidebar = await lazySidebarGit(t, "off", async (cwd, args) => !initialized && args[1] === "--show-toplevel" ? first : lazySidebarReply(cwd, args));
+ sidebar.host.terminal.columns = 139;
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls, []);
+ sidebar.host.terminal.columns = 160;
+ assert.match(sidebar.text(), /Detecting Git worktree…/);
+ for (let i = 0; i < 3; i++) sidebar.frame();
+ await settle();
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]], "pending discovery cannot scan the guessed cwd");
+ finish(gitReply("", 128)); await settle();
+ assert.match(sidebar.text(), /Git worktree unavailable\./);
+ assert.match(sidebar.text(), /Click to retry after running git init\./);
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]], "failed top-level discovery cannot list worktrees or scan cards");
+ initialized = true;
+ assert.equal(sidebar.click("Click to retry")?.handled, true);
+ await settle();
+ assert.match(sidebar.text(), /discovered history/);
+ assert.match(sidebar.text(), /working\.ts/);
+ assert.match(sidebar.text(), /\+1 -0 +│/, "the recovered Changes card has a complete count");
+ assert.doesNotMatch(sidebar.text(), /unavailable|Detecting Git worktree/);
+ assert.deepEqual(sidebar.calls.slice(0, 3), [["/repo", sidebarTop], ["/repo", sidebarTop], ["/repo", sidebarList]]);
+ assert.equal(sidebar.calls.filter(([, args]) => args[0] === "status").length, 1);
+});
+
+test("lazy sidebar Git contains a settlement repaint failure without discarding successful metadata", async t => {
+ let finish!: (result: { code: number; stdout: string }) => void;
+ const list = new Promise<{ code: number; stdout: string }>(resolve => { finish = resolve; });
+ const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => args[0] === "worktree" ? list : lazySidebarReply(cwd, args));
+ assert.equal(sidebar.click("GIT")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop], ["/repo", sidebarList]]);
+ sidebar.throwOnNextPaint();
+ finish(gitReply("worktree /main\0\0worktree /repo\0\0"));
+ await settle();
+ assert.equal(sidebar.paintErrors(), 1);
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
+ assert.match(sidebar.text(), /discovered history/);
+ assert.doesNotMatch(sidebar.text(), /Git worktree unavailable/);
+});
+
+test("lazy sidebar Git re-entry retries a failed discovery", async t => {
+ let initialized = false;
+ const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => initialized ? lazySidebarReply(cwd, args) : gitReply("", 128));
+ assert.equal(sidebar.click("GIT")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.text(), /Git worktree unavailable\./);
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
+ assert.equal(sidebar.click("MAIN")?.handled, true);
+ initialized = true;
+ assert.equal(sidebar.click("GIT")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.text(), /discovered history/);
+ assert.deepEqual(sidebar.calls.slice(0, 3), [["/repo", sidebarTop], ["/repo", sidebarTop], ["/repo", sidebarList]]);
+});
+
+test("lazy sidebar Git stops a pending discovery when Tabs are hidden before the next frame", async t => {
+ let finish!: (result: { code: number; stdout: string }) => void;
+ const pending = new Promise<{ code: number; stdout: string }>(resolve => { finish = resolve; });
+ const sidebar = await lazySidebarGit(t, "on", async () => pending);
+ assert.equal(sidebar.click("GIT")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
+ await sidebar.customizeTabs("hidden");
+ await settle();
+ const renders = sidebar.renders();
+ finish(gitReply("/repo\n")); await settle();
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
+ assert.equal(sidebar.renders(), renders);
+ assert.doesNotMatch(sidebar.text(), /Detecting Git worktree| MAIN +GIT /);
+});
+
+for (const end of ["leave and re-enter", "replace before mount", "dispose and remount"] as const) {
+ test(`lazy sidebar Git drops stale metadata on ${end}`, async t => {
+  let finish!: (result: { code: number; stdout: string }) => void, tops = 0;
+  const first = new Promise<{ code: number; stdout: string }>(resolve => { finish = resolve; });
+  const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => args[1] === "--show-toplevel" && ++tops === 1 ? first : lazySidebarReply(cwd, args));
+  assert.equal(sidebar.click("GIT")?.handled, true);
+  sidebar.frame(); await settle();
+  assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
+  if (end === "leave and re-enter") {
+   assert.equal(sidebar.click("MAIN")?.handled, true);
+   assert.equal(sidebar.click("GIT")?.handled, true);
+   await settle();
+   assert.match(sidebar.text(), /discovered history/);
+  } else if (end === "replace before mount") {
+   const replacement = fakeContext();
+   assert.equal(replacement.ctx.sessionManager.getSessionId(), sidebar.ctx.sessionManager.getSessionId());
+   await fire(sidebar.handlers, "session_start", replacement.ctx);
+  } else {
+   sidebar.footer.dispose();
+   const remount = sidebar.mount(); t.after(() => remount.dispose());
+   assert.equal(sidebar.click("GIT")?.handled, true);
+   sidebar.frame(); await settle();
+   assert.match(sidebar.text(), /discovered history/);
+  }
+  await settle(); // Drain viewport repaints scheduled by the last frame.
+  const calls = [...sidebar.calls], renders = sidebar.renders();
+  finish(gitReply("/stale\n")); await settle();
+  assert.deepEqual(sidebar.calls, calls, "the stale top-level result cannot request a worktree list");
+  assert.equal(sidebar.renders(), renders, "the stale attempt cannot repaint");
+ });
+}
+
 test("GIT tab loads bounded HEAD history only while selected", async t => {
  const home = scopedDoubleEscCancelConfigHome(t);
  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
@@ -467,7 +695,8 @@ test("GIT tab loads bounded HEAD history only while selected", async t => {
   gitRunner: (cwd, limit) => async args => {
    calls.push({ cwd, limit, args });
    if (args[0] === "symbolic-ref") return { code: 0, stdout: "feature\n" };
-   if (args[0] === "rev-parse") return { code: 0, stdout: "abc\n" };
+   if (args[0] === "rev-parse") return { code: 0, stdout: args[1] === "--show-toplevel" ? `${cwd}\n` : "abc\n" };
+   if (args[0] === "worktree") return { code: 0, stdout: `worktree ${cwd}\0\0` };
    if (args[0] === "-c") return { code: 0, stdout: "* \x1eabc\x1fHEAD -> feature\x1ffeat: real history\x1e\n" };
    return { code: 0, stdout: "" };
   },
@@ -647,12 +876,16 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface: "tinted", density: "compact" }, { gentlePiConfigHome: home });
 	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
 	const { pi, handlers } = fakePi();
-	let fetches = 0, now = 1_788_600_000_000, renders = 0;
+	let fetches = 0, now = 1_788_600_010_000, renders = 0, quotaPaints = 0;
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { now: () => now, fetch: (async () => { fetches++; return { ok: false } as Response; }) as typeof fetch });
 	const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx); await settle();
 	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
 	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
-	const footer = (ui.footerFactory as any)(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	const quotaTheme = { ...plainTheme, fg(color: string, value: string) {
+		if (color === "text" && value.startsWith("openai-codex · updated ")) quotaPaints++;
+		return plainTheme.fg(color, value);
+	} };
+	const footer = (ui.footerFactory as any)(host, quotaTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
 	const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
 	const frame = () => renderLayoutFrame(root, 160, 60, () => {});
 	const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
@@ -666,7 +899,7 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 	};
 	const mouse = (type: string) => scroll().handleMouse({ type, button: type === "move" ? "none" : "left", x: 4, y: rows().findIndex(row => stripAnsi(row).includes("QUOTAS")), width: 50, height: 55 });
 	const response = async (percent: number) => {
-		for (const handler of handlers.get("after_provider_response") ?? []) await handler({ headers: { "x-codex-primary-used-percent": String(percent), "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": String((now + 3600000) / 1000) } }, ctx);
+		for (const handler of handlers.get("after_provider_response") ?? []) await handler({ headers: { "x-codex-primary-used-percent": String(percent), "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": String((now + 3_602_000) / 1000) } }, ctx);
 	};
 	try {
 		const baseline = fetches;
@@ -679,12 +912,26 @@ test("PROFILE quotas repaint cached providers at identical timestamps without fe
 		await response(75);
 		assert.ok(renders > before, "existing response notification requests repaint");
 		assert.match(text(), /codex 5h\s+[▰▱]+\s+75%/, "same fetchedAt and row count still invalidates the composed frame");
-		now += 120000;
+		const quotaFrame = () => { host.requestRender(); return stripAnsi(frame().lines.join("\n")); };
+		assert.match(quotaFrame(), /75% · 1h 0m/);
+		const warmPaints = quotaPaints;
+		assert.ok(warmPaints > 0, "the theme observes PROFILE provider header paints");
+		now += 1_000;
+		assert.match(quotaFrame(), /75% · 1h 0m/);
+		assert.equal(quotaPaints, warmPaints, "a requested frame with unchanged quota labels does not repaint QUOTAS");
+		now += 2_000;
+		assert.match(quotaFrame(), /75% · 60m/, "the first frame past the reset-label boundary shows the new label");
+		assert.equal(quotaPaints, warmPaints + 1, "the changed label rebuilds QUOTAS once");
+		assert.match(quotaFrame(), /75% · 60m/);
+		assert.equal(quotaPaints, warmPaints + 1, "another frame reuses the rebuilt card");
+		now += 117_000;
 		assert.match(text(), /58m/, "cached reset label advances without polling");
 		now += 86400000;
 		assert.match(text(), /75% · now/, "stale snapshot remains readable");
 		assert.match(text(), /updated 1442m ago/);
-		now += 60000;
+		now += 59_000;
+		assert.match(text(), /updated 1442m ago/, "cache age is measured from the reading, not the wall-clock minute");
+		now += 1_000;
 		assert.match(text(), /updated 1443m ago/, "expired resets still advance cache age");
 		const original = rows();
 		mouse("move"); mouse("click");
@@ -1075,6 +1322,93 @@ test("turn end during initial Diff load waits and refreshes the selected root", 
  } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
 });
 
+for (const trigger of ["agent_end", "session_worktree_register"] as const) {
+ test(trigger === "agent_end" ? "turn end publishes MAIN Changes while Git History is pending" : "worktree registration still refreshes Git History", async t => {
+  const home = scopedDoubleEscCancelConfigHome(t);
+  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "on", diff: "on" }));
+  const { pi, handlers, tools } = fakePi();
+  let updated = false;
+  const historyRoots: string[] = [];
+  let releaseHistory!: () => void;
+  const historyGate = new Promise<void>(resolve => { releaseHistory = resolve; });
+  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, {
+   activeProfile: () => undefined,
+   scheduleChangesIdle: () => ({ cancel() {}, unref() {} }),
+   gitRunner: (root, limit) => async args => {
+    switch (args[0]) {
+     case "worktree": return { code: 0, stdout: "worktree /repo\0branch refs/heads/main\0\0worktree /linked\0branch refs/heads/linked\0\0" };
+     case "symbolic-ref": return { code: 0, stdout: "main\n" };
+     case "rev-parse": return { code: 0, stdout: args[1] === "--show-toplevel" ? "/repo\n" : "abc\n" };
+     case "-c": {
+      historyRoots.push(root);
+      const subject = updated ? "updated history" : "initial history";
+      if (updated) await historyGate;
+      return { code: 0, stdout: `* \x1eabc\x1f\x1f${subject}\x1e\n` };
+     }
+     case "status": return { code: 0, stdout: updated && !limit && root === "/repo" ? " M changed.ts\0" : "" };
+     case "diff": return { code: 0, stdout: updated && !limit && root === "/repo" ? "4\t0\tchanged.ts\n" : "" };
+     default: return { code: 0, stdout: "" };
+    }
+   },
+  });
+  const { ctx, ui } = fakeContext();
+  let publishChanges!: () => void;
+  const changesPublished = new Promise<void>(resolve => { publishChanges = resolve; });
+  const setWidget = ctx.ui.setWidget.bind(ctx.ui);
+  ctx.ui.setWidget = (...args: Parameters<typeof setWidget>) => {
+   setWidget(...args);
+   if (args[0] === "gentle-shell-changes" && args[1]) publishChanges();
+  };
+  await fire(handlers, "session_start", ctx);
+  const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+  const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+  const footer = (ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, footerData);
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+   const rows = () => stripAnsi(frame().lines.join("\n"));
+   const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+   const nav = boxes(frame().root).find(box => / MAIN +GIT /.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")));
+   assert.ok(nav);
+   const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+   assert.ok(x >= 0);
+   assert.equal(nav.component.handleMouse?.({ type: "click", button: "left", x, y: 0, screenX: nav.rect.x + x, screenY: nav.rect.y, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false })?.handled, true);
+   frame(); // Assign the Git rail's viewport before reading its card body.
+   await new Promise(resolve => setImmediate(resolve));
+   assert.match(rows(), /initial history/);
+   assert.deepEqual(historyRoots, ["/repo"]);
+   assert.equal(ui.widgets.has("gentle-shell-changes"), false);
+
+   updated = true;
+   if (trigger === "agent_end") {
+    await Promise.race([fire(handlers, trigger, ctx).then(() => changesPublished), new Promise<never>((_, reject) => {
+     watchdog = setTimeout(() => reject(new Error("MAIN Changes did not publish while Git History was held")), 1000);
+    })]);
+    const widget = ui.widgets.get("gentle-shell-changes") as (tui: unknown, theme: ShellBarTheme) => { render(width: number): string[] };
+    assert.match(widget({}, plainTheme).render(140).join("\n"), /1 file · \+4 −0/);
+   } else {
+    assert.deepEqual(await tools.get(trigger)!.execute("register", { path: "/linked" }, undefined, undefined, ctx), {
+     content: [{ type: "text", text: "Registered session worktree: /linked" }], details: { root: "/linked", sessionId: "shell-session" },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+   }
+   assert.deepEqual(historyRoots, ["/repo", "/repo"], "the trigger refreshes the selected root exactly once");
+   assert.match(rows(), /initial history/);
+   assert.doesNotMatch(rows(), /updated history/);
+   releaseHistory();
+   await changesSettled();
+   assert.match(rows(), /updated history/, "the held History response still publishes");
+   assert.doesNotMatch(rows(), /initial history/);
+  } finally {
+   clearTimeout(watchdog);
+   releaseHistory();
+   await changesSettled();
+   footer.dispose();
+   await fire(handlers, "session_shutdown", ctx);
+  }
+ });
+}
+
 test("Git history checkbox controls reads and ignores stale results", async t => {
  const home = scopedDoubleEscCancelConfigHome(t);
  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "off", diff: "on" }));
@@ -1082,7 +1416,7 @@ test("Git history checkbox controls reads and ignores stale results", async t =>
  const { pi, handlers, commands } = fakePi();
  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
   activeProfile: () => undefined, rootExists: () => true,
-  gitRunner: () => async args => { calls.push(args); if (hold && args[0] === "-c") { hold = false; await new Promise<void>(resolve => { release = resolve; }); return { code: 0, stdout: "* \x1eabc\x1f\x1fstale history\x1e\n" }; } return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0\0" : args[0] === "symbolic-ref" ? "main" : args[0] === "rev-parse" ? "abc" : args[0] === "-c" ? "* \x1eabc\x1f\x1ffresh history\x1e\n" : args[0] === "status" ? " M preserved.ts\0" : "" }; },
+  gitRunner: () => async args => { calls.push(args); if (hold && args[0] === "-c") { hold = false; await new Promise<void>(resolve => { release = resolve; }); return { code: 0, stdout: "* \x1eabc\x1f\x1fstale history\x1e\n" }; } return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0\0" : args[0] === "symbolic-ref" ? "main" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc") : args[0] === "-c" ? "* \x1eabc\x1f\x1ffresh history\x1e\n" : args[0] === "status" ? " M preserved.ts\0" : "" }; },
  });
  const { ctx, ui, overlayReady } = fakeContext(); await fire(handlers, "session_start", ctx);
  const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
@@ -1190,18 +1524,30 @@ test("Diff toggle refreshes selected root without frame queries", async t => {
 test("Git selector switches history and changes without hidden or frame Git calls", async t => {
  const home = scopedDoubleEscCancelConfigHome(t);
  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
- const calls: Array<{ root: string; args: string[] }> = [];
- let extra = false, hold = false, releaseLate: (() => void) | undefined, renders = 0, holdRoot = "/repo";
+ const calls: Array<{ root: string; args: string[]; limit?: number }> = [];
+ let tracked = "worktree.ts";
+ let extra = false, deferCount = false, hold = false, releaseLate: (() => void) | undefined, renders = 0, holdRoot = "/repo";
  let initialHeld = false, releaseInitial!: () => void;
  const initialLoad = new Promise<void>(resolve => { releaseInitial = resolve; });
  const { pi, handlers } = fakePi();
  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
   activeProfile: () => undefined, rootExists: () => true,
+  changesLineCache: () => ({
+   beginScan: () => async (inventories, known) => {
+    for (const { files } of inventories) for (const file of files) {
+     if (file.status !== "untracked") continue;
+     if (deferCount) file.countsUnavailable = "deferred";
+     else { file.added = 3; file.diffRevision = "12:123"; known?.add(file); }
+    }
+   },
+   retainRoots: () => {},
+  }),
   gitRunner: (root, limit) => async args => {
-   calls.push({ root, args });
+   calls.push({ root, args, limit });
    if (!initialHeld && limit && root === "/repo" && args[0] === "status") { initialHeld = true; await initialLoad; }
-   if (hold && limit && root === holdRoot && args[0] === "status") { hold = false; await new Promise<void>(resolve => { releaseLate = resolve; }); }
-   const output = args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0worktree /sibling\0\0" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc\n") : args[0] === "symbolic-ref" ? (root === "/main" ? "main\n" : "feature\n") : args[0] === "-c" ? `* \x1eabc\x1f\x1ffeat: ${root} history\x1e\n` : args[0] === "status" ? ` M ${root === "/main" ? "main" : "worktree"}.ts\0${extra && root === "/repo" ? "?? created.ts\0" : ""}` : args[0] === "diff" ? `${root === "/main" ? "7\t3\tmain" : "1\t0\tworktree"}.ts\n` : "";
+   const file = root === "/main" ? "main.ts" : tracked;
+   const output = args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0worktree /sibling\0\0" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc\n") : args[0] === "symbolic-ref" ? (root === "/main" ? "main\n" : "feature\n") : args[0] === "-c" ? `* \x1eabc\x1f\x1ffeat: ${root} history\x1e\n` : args[0] === "status" ? `${file ? ` M ${file}\0` : ""}${extra && root === "/repo" ? "?? created.ts\0" : ""}` : args[0] === "diff" && file ? `${root === "/main" ? "7\t3" : "1\t0"}\t${file}\n` : "";
+   if (hold && Boolean(limit) === (holdRoot === "/main") && root === holdRoot && args[0] === "status") { hold = false; await new Promise<void>(resolve => { releaseLate = resolve; }); }
    return { code: 0, stdout: output };
   },
  });
@@ -1236,7 +1582,39 @@ test("Git selector switches history and changes without hidden or frame Git call
    await new Promise(resolve => setTimeout(resolve, 5)); frame();
   }
   assert.match(rows().join("\n"), /WORKTREE/); assert.match(rows().join("\n"), /worktree\.ts/, diagnostics()); assert.match(rows().join("\n"), /\/repo history/, diagnostics());
-  assert.match(rows().join("\n"), /\+1 -0 · partial counts/, "worktree totals are labeled partial");
+  assert.match(rows().join("\n"), /\+1 -0 *(?:│|\n|$)/, "worktree totals need no warning when complete");
+  tracked = "shared.ts";
+  const turnArgs = [
+   ["worktree", "list", "--porcelain", "-z"],
+   ["rev-parse", "--verify", "-q", "HEAD"],
+   ["diff", "--numstat", "HEAD"],
+   ["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+   ["symbolic-ref", "--quiet", "--short", "HEAD"],
+   ["rev-parse", "--verify", "-q", "HEAD"],
+   ["-c", "color.ui=false", "log", "--graph", "--no-color", "--max-count=50", "--format=%x1e%h%x1f%D%x1f%s%x1e", "HEAD"],
+  ];
+  const sharedTurn = async (turnContext = ctx) => {
+   calls.length = 0;
+   await fire(handlers, "agent_end", turnContext); await changesSettled();
+   const byArgv = (a: string[], b: string[]) => JSON.stringify(a).localeCompare(JSON.stringify(b));
+   assert.deepEqual(calls.map(call => call.args).sort(byArgv), [...turnArgs].sort(byArgv), "settled same-root turn runs seven Git commands");
+   assert.ok(calls.every(call => call.root === "/repo"));
+   assert.equal(calls.filter(call => call.limit && ["diff", "status"].includes(call.args[0])).length, 0);
+   frame(); // The host consumes the invalidated rail on the next frame.
+  };
+  await sharedTurn();
+  assert.match(rows().join("\n"), /shared\.ts/);
+  assert.match(rows().join("\n"), /\+1 -0 *(?:│|\n|$)/);
+  assert.match(rows().join("\n"), /\/repo history/);
+  assert.doesNotMatch(rows().join("\n"), /worktree\.ts|\/repo\/shared\.ts/);
+  const sharedRenders = renders;
+  await sharedTurn();
+  assert.equal(renders, sharedRenders, "unchanged shared turn does not request a render");
+  tracked = "";
+  await sharedTurn();
+  assert.match(rows().join("\n"), /No changes\./);
+  assert.doesNotMatch(rows().join("\n"), /shared\.ts|Counts unavailable/);
+  tracked = "worktree.ts";
   extra = true;
   const otherSession = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "other-session" } } as ExtensionContext;
   const beforeOtherSession = calls.length;
@@ -1244,13 +1622,18 @@ test("Git selector switches history and changes without hidden or frame Git call
   assert.equal(calls.length, beforeOtherSession, "another session cannot scan the selected root");
   assert.doesNotMatch(rows().join("\n"), /created\.ts/);
   // Pi creates a new context wrapper for each event in the same session.
-  await fire(handlers, "agent_end", { ...ctx }); await changesSettled();
-  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
-  frame(); assert.match(rows().join("\n"), /created\.ts/, "turn end refreshes the visible selected worktree with a fresh context");
-  await fire(handlers, "agent_end", ctx); await changesSettled();
+  await sharedTurn({ ...ctx });
+  assert.match(rows().join("\n"), /created\.ts.*\+3 \[diff\]/, "turn end adopts completed untracked counts with a fresh context");
+  assert.match(rows().join("\n"), /\+4 -0 *(?:│|\n|$)/, "completed counts stay unqualified on the shared path");
   const beforeUnchanged = renders;
+  await sharedTurn();
+  assert.equal(renders, beforeUnchanged, "unchanged untracked turn does not request a render");
+  deferCount = true;
+  calls.length = 0;
   await fire(handlers, "agent_end", ctx); await changesSettled();
-  assert.equal(renders, beforeUnchanged, "unchanged turn does not request a render");
+  assert.deepEqual(calls.filter(call => call.limit && ["diff", "status"].includes(call.args[0])).map(call => call.args[0]), ["diff", "status"], "deferred untracked counts keep the bounded direct reader");
+  frame(); assert.match(rows().join("\n"), /created\.ts/);
+  extra = false; tracked = "late.ts";
   hold = true; await fire(handlers, "agent_end", ctx);
   for (let i = 0; i < 100 && !releaseLate; i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(releaseLate);
@@ -1266,10 +1649,10 @@ test("Git selector switches history and changes without hidden or frame Git call
   const mainSelectedRow = rows()[selector];
   assert.equal(mainSelectedRow.indexOf("MAIN"), selectorRow.indexOf("MAIN"), "MAIN remains stationary on selection");
   assert.equal(mainSelectedRow.indexOf("WORKTREE"), selectorRow.indexOf("WORKTREE"), "WORKTREE remains stationary on selection");
-  assert.match(rows().join("\n"), /\+7 -3 · partial counts/, "selected main root supplies totals");
+  assert.match(rows().join("\n"), /\+7 -3 *(?:│|\n|$)/, "selected main root supplies complete totals");
   const beforeLate = renders; releaseLate!(); await changesSettled();
   assert.equal(renders, beforeLate, "stale root result does not render");
-  frame(); assert.doesNotMatch(rows().join("\n"), /created\.ts|worktree\.ts/);
+  frame(); assert.doesNotMatch(rows().join("\n"), /created\.ts|worktree\.ts|late\.ts/);
   assert.equal(calls.some(call => call.root === "/sibling"), false);
   calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
   navClick("MAIN"); frame(); calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
@@ -1279,10 +1662,16 @@ test("Git selector switches history and changes without hidden or frame Git call
   // Re-entry keeps the selected root (MAIN) and its painted cards.
   holdRoot = "/main";
   for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("main.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
-  assert.match(stripAnsi(frame().lines.join("\n")), / MAIN (?= {2})/);
+  assert.match(scroll.render(50).join("\n"), /\x1b\[4mMAIN\x1b\[24m/, "re-entry keeps the painted MAIN root");
+  calls.length = 0;
   hold = true; releaseLate = undefined; await fire(handlers, "agent_end", ctx);
   for (let i = 0; i < 100 && !releaseLate; i++) await new Promise(resolve => setTimeout(resolve, 5));
-  assert.ok(releaseLate); footer.dispose();
+  assert.ok(releaseLate);
+  assert.deepEqual(calls.filter(call => call.root === "/main" && ["diff", "status"].includes(call.args[0])), [
+   { root: "/main", args: ["diff", "--numstat", "HEAD"], limit: 1024 * 1024 },
+   { root: "/main", args: ["status", "--porcelain=v1", "--untracked-files=all", "-z"], limit: 1024 * 1024 },
+  ], "selected but unregistered root keeps the bounded direct reader");
+  footer.dispose();
   const afterDispose = renders; releaseLate!(); await changesSettled();
   assert.equal(renders, afterDispose, "disposed sidebar discards late results");
  } finally { releaseInitial(); releaseLate?.(); footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
@@ -1517,7 +1906,7 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
   writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
   writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface }, { gentlePiConfigHome: home });
   const { pi, handlers } = fakePi();
-  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, gitRunner: () => async args => ({ code: 0, stdout: args[0] === "symbolic-ref" ? "feature" : args[0] === "rev-parse" ? "abc" : args[0] === "-c" ? Array.from({ length: 50 }, (_, i) => `* \x1eabc\x1f\x1ffeat: history ${i}\x1e`).join("\n") : "" }) });
+  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, gitRunner: () => async args => ({ code: 0, stdout: args[0] === "symbolic-ref" ? "feature" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc") : args[0] === "worktree" ? "worktree /repo\0\0" : args[0] === "-c" ? Array.from({ length: 50 }, (_, i) => `* \x1eabc\x1f\x1ffeat: history ${i}\x1e`).join("\n") : "" }) });
   const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
   const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
   const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
@@ -1534,6 +1923,7 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
    const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
    const heading = () => scroll.render(50).map(stripAnsi).findIndex((row: string) => /GIT[^\n]*feature/.test(row));
    const event = (type: string, y: number, delta = 0) => ({ type, button: type === "click" ? "left" : "none", x: 8, y, screenX: 118, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false, wheelDelta: delta });
+   frame(); // Account for both cards' chrome after replacing the discovery frame.
    const geometryRows = scroll.render(50).map(stripAnsi);
    const gitRow = geometryRows.findIndex((line: string) => /▾ GIT/.test(line));
    const diffRow = geometryRows.findIndex((line: string) => /▾ CHANGES/.test(line));
@@ -1558,17 +1948,22 @@ test("Git heading folds after history scroll on tinted and transparent rails", a
    assert.doesNotMatch(frame().lines.join("\n"), /\x1b\[33mGIT/, surface);
    const before = stripAnsi(frame().lines.join("\n"));
    const headerLine = before.split("\n").findIndex(line => /▾ GIT/.test(line));
-   const tabsLine = before.split("\n").findIndex(line => / GIT (?= {2})/.test(line));
-   assert.equal(scroll.handleMouse({ ...event("wheel", heading() + 1, 3), x: 0 })?.handled, true);
+   const tabsLine = before.split("\n").findIndex(line => / MAIN +GIT /.test(line));
+   assert.ok(tabsLine >= 0, "navigation is visible above both cards");
+   assert.deepEqual(scroll.handleMouse(event("wheel", heading() + 1, -3)), { handled: true, render: false });
+   assert.equal(stripAnsi(frame().lines.join("\n")), before);
+   assert.deepEqual(scroll.handleMouse({ ...event("wheel", heading() + 1, 3), x: 0 }), { handled: true, render: true });
    const after = stripAnsi(frame().lines.join("\n"));
    assert.match(after, /history 3/, `${surface}/${style}: border wheel scrolls history`);
    assert.equal(scroll.scrollTop, 0, `${surface}/${style}: outer rail stays fixed`);
    assert.equal(after.split("\n").findIndex(line => /▾ GIT/.test(line)), headerLine);
-   assert.equal(after.split("\n").findIndex(line => / GIT (?= {2})/.test(line)), tabsLine);
+   assert.equal(after.split("\n").findIndex(line => / MAIN +GIT /.test(line)), tabsLine);
    assert.doesNotMatch(after, /[▐█]/, `${surface}/${style}: no outer scrollbar`);
    assert.equal(scroll.handleMouse({ ...event("wheel", heading() + 1, 999), x: 49 })?.handled, true);
    const last = stripAnsi(frame().lines.join("\n"));
    assert.match(last, /history 49/, `${surface}/${style}: last commit is reachable`);
+   assert.deepEqual(scroll.handleMouse(event("wheel", heading() + 1, 3)), { handled: true, render: false });
+   assert.equal(stripAnsi(frame().lines.join("\n")), last);
    assert.equal(scroll.scrollTop, 0);
    assert.equal(scroll.handleMouse(event("wheel", heading(), -999))?.handled, true);
    assert.match(stripAnsi(frame().lines.join("\n")), /history 0/);
@@ -1594,7 +1989,7 @@ test("Changes reports unavailable counts and keeps small viewport fold and file 
   gitRunner: () => async args => {
    if (args[0] === "status") { await new Promise<void>(resolve => { release = resolve; }); return { code: 0, stdout: " M binary.dat\0" }; }
    if (args[0] === "diff") return { code: 1, stdout: "" };
-   return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0\0" : "abc" };
+   return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0\0" : args[1] === "--show-toplevel" ? "/repo\n" : "abc" };
   },
  });
  const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
@@ -1617,12 +2012,12 @@ test("Changes reports unavailable counts and keeps small viewport fold and file 
   assert.doesNotMatch(rows().join("\n"), /Counts unavailable/);
   release();
   for (let i = 0; i < 100 && !rows().join("\n").includes("binary.dat"); i++) { await new Promise(resolve => setTimeout(resolve, 5)); frame(); }
-  assert.match(rows().join("\n"), /\+0 -0 · partial counts/);
+  assert.match(rows().join("\n"), /Counts unavailable/);
   assert.match(rows().join("\n"), /binary\.dat.*\[diff\]/);
-  assert.equal(click(rows().findIndex((line: string) => line.includes("partial counts")))?.handled, true);
+  assert.equal(click(rows().findIndex((line: string) => line.includes("▾ CHANGES")) + 1)?.handled, true);
   assert.equal(ui.overlayView, undefined);
   assert.equal(click(rows().findIndex((line: string) => line.includes("▾ CHANGES")))?.handled, true); frame();
-  assert.doesNotMatch(rows().join("\n"), /binary\.dat|partial counts/);
+  assert.doesNotMatch(rows().join("\n"), /binary\.dat|Counts unavailable/);
   assert.equal(click(rows().findIndex((line: string) => line.includes("▸ CHANGES")))?.handled, true); frame();
   assert.equal(click(rows().findIndex((line: string) => line.includes("binary.dat")))?.handled, true);
   assert.ok(ui.overlayView); ui.closeOverlay?.();
@@ -1637,7 +2032,7 @@ test("the two GIT cards sit side by side with a full-width separating row, never
 	// between the two cards is the separating row this test pins.
 	const snapshots = [{ numstat: Array.from({ length: 30 }, (_, i) => `2\t1\tdir/f${String(i).padStart(2, "0")}.ts`).join("\n"), porcelain: Array.from({ length: 30 }, (_, i) => `${i === 0 ? "A " : " M"} dir/f${String(i).padStart(2, "0")}.ts\x00`).join("") }];
 	const { pi, handlers } = fakePi(snapshots);
-	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { rootExists: () => true, resolveWorktree: () => ({ root: "/repo", commonDir: "/repo/.git" }) as never, gitRunner: () => async args => ({ code: 0, stdout: args[0] === "worktree" ? "worktree /repo\x00branch refs/heads/main\x00\x00worktree /other\x00branch refs/heads/other\x00\x00" : args[0] === "status" ? snapshots[0]!.porcelain : args[0] === "diff" ? snapshots[0]!.numstat : args[0] === "symbolic-ref" ? "main" : `* \x1e8d2f1aa\x1f\x1ffix: commit ${args[0]}\x1e\n${Array.from({ length: 29 }, (_, i) => `* \x1e${(0x8d2f1a0 + i).toString(16)}\x1f\x1ffix: keep the rail ${i}\x1e`).join("\n")}` }) });
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { rootExists: () => true, resolveWorktree: () => ({ root: "/repo", commonDir: "/repo/.git" }) as never, gitRunner: () => async args => ({ code: 0, stdout: args[1] === "--show-toplevel" ? "/repo\n" : args[0] === "worktree" ? "worktree /repo\x00branch refs/heads/main\x00\x00worktree /other\x00branch refs/heads/other\x00\x00" : args[0] === "status" ? snapshots[0]!.porcelain : args[0] === "diff" ? snapshots[0]!.numstat : args[0] === "symbolic-ref" ? "main" : `* \x1e8d2f1aa\x1f\x1ffix: commit ${args[0]}\x1e\n${Array.from({ length: 29 }, (_, i) => `* \x1e${(0x8d2f1a0 + i).toString(16)}\x1f\x1ffix: keep the rail ${i}\x1e`).join("\n")}` }) });
 	const { ctx, ui } = fakeContext({ entries: [{ type: "custom", customType: "gentle-pi.session-worktree/v1", data: { sessionId: "shell-session", root: "/other", evidence: "test" } }] }); await fire(handlers, "session_start", ctx);
 	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
 	const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
@@ -1669,7 +2064,7 @@ test("Git and Diff share the viewport, route border wheels independently, and fo
  const { pi, handlers } = fakePi(snapshots);
  const calls: string[] = [];
  let holdStatus = false, releaseStatus: (() => void) | undefined;
- gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, rootExists: () => true, resolveWorktree: () => ({ root: "/repo", commonDir: "/repo/.git" }) as never, gitRunner: root => async args => { calls.push(`${root}:${args[0]}`); const porcelain = snapshots[0]!.porcelain; if (holdStatus && args[0] === "status") { holdStatus = false; await new Promise<void>(resolve => { releaseStatus = resolve; }); } return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0branch refs/heads/main\0\0worktree /other\0branch refs/heads/other\0\0" : args[0] === "status" ? porcelain : args[0] === "diff" ? snapshots[0]!.numstat : args[0] === "symbolic-ref" ? "main" : "abc" }; } });
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, rootExists: () => true, resolveWorktree: () => ({ root: "/repo", commonDir: "/repo/.git" }) as never, gitRunner: root => async args => { calls.push(`${root}:${args[0]}`); const porcelain = snapshots[0]!.porcelain; if (holdStatus && args[0] === "status") { holdStatus = false; await new Promise<void>(resolve => { releaseStatus = resolve; }); } return { code: 0, stdout: args[1] === "--show-toplevel" ? "/repo\n" : args[0] === "worktree" ? "worktree /repo\0branch refs/heads/main\0\0worktree /other\0branch refs/heads/other\0\0" : args[0] === "status" ? porcelain : args[0] === "diff" ? snapshots[0]!.numstat : args[0] === "symbolic-ref" ? "main" : "abc" }; } });
  const { ctx, ui } = fakeContext({ entries: [{ type: "custom", customType: "gentle-pi.session-worktree/v1", data: { sessionId: "shell-session", root: "/other", evidence: "test" } }] }); await fire(handlers, "session_start", ctx);
  const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
  const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
@@ -1689,8 +2084,8 @@ test("Git and Diff share the viewport, route border wheels independently, and fo
   const heading = () => rows().findIndex((line: string) => /▾ CHANGES/.test(line));
   const mouse = (type: string, x: number, y: number, wheelDelta = 0) => ({ type, button: type === "click" ? "left" : "none", x, y, screenX: 110 + x, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false, wheelDelta });
   assert.match(rows().join("\n"), /▾ CHANGES/);
-  assert.match(rows().join("\n"), /\+60 -30 · partial counts/);
-  const summaryRow = rows().findIndex((line: string) => line.includes("partial counts"));
+  assert.match(rows().join("\n"), /\+60 -30 *(?:│|\n|$)/);
+  const summaryRow = heading() + 1;
   assert.equal(scroll.handleMouse(mouse("click", 8, summaryRow))?.handled, true);
   assert.equal(ui.overlayView, undefined, "summary does not open a file");
   assert.match(rows().join("\n"), /A dir\/f00\.ts +\+2 -1 \[diff\]/);
@@ -1784,7 +2179,7 @@ test("disabled destinations fall back to MAIN without changing saved preferences
  } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
 });
 
-test("a worktree resolver that throws at startup behaves like no Git root", async (t) => {
+test("a worktree resolver that throws at startup does not change GIT eligibility", async (t) => {
 	const home = scopedDoubleEscCancelConfigHome(t);
 	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
 	const frameFor = async (resolveWorktree: () => undefined): Promise<string> => {
@@ -1800,11 +2195,10 @@ test("a worktree resolver that throws at startup behaves like no Git root", asyn
 		finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
 	};
 	const noGitRoot = await frameFor(() => undefined);
-	// A resolver failure is the same as no Git root: startup must finish.
 	const throwing = await frameFor(() => { throw new Error("git is not installed"); });
 	assert.match(throwing, /CHANGES/);
-	assert.doesNotMatch(noGitRoot, / MAIN (?= {2})| GIT (?= {2})/, "a single destination shows no tab bar");
-	assert.equal(throwing, noGitRoot, "a throwing resolver leaves the same sidebar as no Git root");
+	assert.match(noGitRoot, / MAIN +GIT /, "GIT eligibility comes from configuration, not the resolver");
+	assert.equal(throwing, noGitRoot, "a throwing resolver leaves the same inactive sidebar");
 });
 
 test("live Tabs choices preserve production fallback", async (t) => {
@@ -10437,6 +10831,13 @@ test("MEM polls only while visible and discards responses from earlier activatio
 		if (oldBin === undefined) delete process.env.ENGRAM_BIN; else process.env.ENGRAM_BIN = oldBin;
 		if (oldData === undefined) delete process.env.ENGRAM_DATA_DIR; else process.env.ENGRAM_DATA_DIR = oldData;
 	});
+	// Remove real filesystem scheduling from the manually stepped poll rounds.
+	const fsPromises = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+	const originalReadFile = fsPromises.readFile;
+	const cloudRead = t.mock.method(fsPromises, "readFile", ((path: unknown, ...args: unknown[]) =>
+		path === join(home, "cloud.json") ? Promise.resolve("{}") : Reflect.apply(originalReadFile, fsPromises, [path, ...args])) as typeof originalReadFile);
+	syncBuiltinESMExports();
+	t.after(() => { cloudRead.mock.restore(); syncBuiltinESMExports(); });
 	const requests: Array<{ path: string; signal?: AbortSignal | null; finish(body: unknown): void }> = [];
 	let requestStarted: (() => void) | undefined;
 	const waitForRequests = async (count: number) => {
@@ -10522,14 +10923,30 @@ test("MEM polls only while visible and discards responses from earlier activatio
 		assert.doesNotMatch(memoRows(), /99 observations/);
 
 		assert.ok(tick);
+		const previousClock = Date.now;
+		t.mock.method(Date, "now", () => previousClock() + 2_000);
 		tick();
 		await waitForRequests(11);
+		finishBatch(8, 42);
+		await settle();
+		assert.equal(renders, freshRenders, "identical visible data does not request a repaint on a later tick");
+		assert.match(memoRows(), /42 observations/);
+
+		tick();
+		await waitForRequests(14);
+		finishBatch(11, 43);
+		await settle();
+		assert.equal(renders, freshRenders + 1, "a new observation count still requests a repaint");
+		assert.match(memoRows(), /43 observations/);
+
+		tick();
+		await waitForRequests(17);
 		footer.dispose();
 		const disposedRenders = renders;
-		finishBatch(8, 77);
+		finishBatch(14, 77);
 		tick();
 		await settle();
-		assert.equal(requests.length, 11, "disposed MEM cannot start another probe");
+		assert.equal(requests.length, 17, "disposed MEM cannot start another probe");
 		assert.equal(renders, disposedRenders, "disposal prevents a late repaint");
 	} finally {
 		footer.dispose();

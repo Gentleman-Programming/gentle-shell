@@ -183,9 +183,16 @@ export function deriveEngramCloudSnapshot(
 	return cloud;
 }
 
+const LATEST_LIMIT = 5;
+const relativeAge = (timestamp: number, now: number | undefined): string => now === undefined ? "" : updatedAgo(timestamp, now).replace(/^updated /, "");
+const cloudSyncAge = (cloud: EngramCloudSnapshot, now: number | undefined): string =>
+	cloud.sync === "synced" && cloud.lastSyncAt !== undefined ? relativeAge(cloud.lastSyncAt, now) : "";
+
 /** Stable digest of the data that changes the painting, for the host's per-change memo. */
 export function engramCardsDigest(snapshot: EngramCardsSnapshot): string {
-	return JSON.stringify([snapshot.daemonAvailable, snapshot.local, snapshot.observations, snapshot.sessions, snapshot.project, snapshot.today, snapshot.week, snapshot.latest, snapshot.cloud, snapshot.now ?? null]);
+	const observationAges = snapshot.daemonAvailable === false ? undefined : snapshot.latest?.slice(0, LATEST_LIMIT).map(item => relativeAge(item.createdAt, snapshot.now));
+	const syncAge = snapshot.cloud ? cloudSyncAge(snapshot.cloud, snapshot.now) : "";
+	return JSON.stringify([snapshot.daemonAvailable, snapshot.local, snapshot.observations, snapshot.sessions, snapshot.project, snapshot.today, snapshot.week, snapshot.latest, snapshot.cloud, observationAges, syncAge]);
 }
 
 const SYNC_LABEL: Record<EngramCloudSync, string> = {
@@ -196,7 +203,6 @@ const SYNC_LABEL: Record<EngramCloudSync, string> = {
 	error: "Error",
 };
 const ONLINE = "●";
-const LATEST_LIMIT = 5;
 const DASH = "↗ dashboard";
 
 /** MEM-tab rows: the local Engram card and, when configured, the cloud card. */
@@ -250,9 +256,8 @@ export function buildEngramCards(snapshot: EngramCardsSnapshot, theme: EngramCar
 			}
 			if (snapshot.latest?.length) {
 				frame.rows.push(renderPanelRow(width, theme.fg("accent", "LATEST OBSERVATIONS")));
-				const now = snapshot.now;
 				for (const item of snapshot.latest.slice(0, LATEST_LIMIT)) {
-					const age = now === undefined ? "" : updatedAgo(item.createdAt, now).replace(/^updated /, "");
+					const age = relativeAge(item.createdAt, snapshot.now);
 					// The title budget accounts for the age column, so fitPanelLine never
 					// clips: the shared clip appends an ellipsis the cards must not show.
 					const titleRoom = Math.max(1, width - visibleWidth(age) - (age ? 1 : 0) - PANEL_ROW_INDENT);
@@ -266,7 +271,8 @@ export function buildEngramCards(snapshot: EngramCardsSnapshot, theme: EngramCar
 	if (!hidden.has("cloud") && cloud) {
 		// The daemon's last-sync timestamp is global: it only reads as this
 		// project's progress while the project itself is synced (L24).
-		const ago = cloud.lastSyncAt !== undefined && snapshot.now !== undefined && cloud.sync === "synced" ? `Last sync ${updatedAgo(cloud.lastSyncAt, snapshot.now).replace(/^updated /, "")}` : "";
+		const syncAge = cloudSyncAge(cloud, snapshot.now);
+		const ago = syncAge ? `Last sync ${syncAge}` : "";
 		const syncRow = cloud.sync === "synced" && cloud.deferred === 0 ? `${ago || `Sync: ${SYNC_LABEL[cloud.sync]}`} · nothing pending`
 			: ago || `Sync: ${SYNC_LABEL[cloud.sync]}`;
 		const body = [renderPanelRow(width, label(syncRow))];

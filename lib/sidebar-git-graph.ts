@@ -11,10 +11,10 @@ const clean = (text: string) => sanitizeTerminalText(text).replace(/[\r\n\t]/g, 
 export async function readSidebarGitGraph(git: GitRunner): Promise<SidebarGitGraph> {
  try {
   const symbolic = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
-  if (symbolic.truncated || (symbolic.code !== 0 && symbolic.code !== 1)) return { state: "error" };
+  if (symbolic.truncated || symbolic.timedOut || (symbolic.code !== 0 && symbolic.code !== 1)) return { state: "error" };
   const branch = symbolic.code === 0 ? clean(symbolic.stdout).trim() : "detached";
   const head = await git(["rev-parse", "--verify", "-q", "HEAD"]);
-  if (head.truncated) return { state: "error" };
+  if (head.truncated || head.timedOut) return { state: "error" };
   if (head.code !== 0) return symbolic.code === 0 && head.code === 1 ? { state: "unborn", branch } : { state: "error" };
   const log = await git(["-c", "color.ui=false", "log", "--graph", "--no-color", "--max-count=50", "--format=%x1e%h%x1f%D%x1f%s%x1e", "HEAD"]);
   if (log.code !== 0 || log.truncated) return { state: "error" };

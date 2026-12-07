@@ -26,6 +26,34 @@ test("reads only bounded HEAD history and rejects partial output", async () => {
  assert.deepEqual(await readSidebarGitGraph(async args => ({ code: 0, stdout: args[0] === "symbolic-ref" ? "main" : "partial", truncated: args[0] === "-c" })), { state: "error" });
 });
 
+for (const command of ["symbolic-ref", "rev-parse"]) test(`a timed-out ${command} renders history unavailable`, async () => {
+ const calls: string[] = [];
+ const graph = await readSidebarGitGraph(async ([name]) => {
+  calls.push(name);
+  if (name === command) return { code: 1, stdout: "", timedOut: true };
+  return { code: 0, stdout: name === "symbolic-ref" ? "main\n" : name === "rev-parse" ? "abc\n" : "* history\n" };
+ });
+ assert.deepEqual(graph, { state: "error" });
+ assert.match(renderSidebarGitGraph(graph, { fg: (_role, text) => text }, 80, 3)[0]!, /history unavailable/);
+ assert.deepEqual(calls, command === "symbolic-ref" ? [command] : ["symbolic-ref", command]);
+});
+
+test("detached HEAD and an unborn branch remain distinct without timeouts", async () => {
+ for (const detached of [true, false]) {
+  const calls: string[] = [];
+  const graph = await readSidebarGitGraph(async ([name]) => {
+   calls.push(name);
+   if (name === "symbolic-ref") return detached ? { code: 1, stdout: "" } : { code: 0, stdout: "main\n" };
+   if (name === "rev-parse") return detached ? { code: 0, stdout: "abc\n" } : { code: 1, stdout: "" };
+   return { code: 0, stdout: "* history\n" };
+  });
+  assert.deepEqual(graph, detached ? { state: "ready", branch: "detached", lines: ["* history"] } : { state: "unborn", branch: "main" });
+  assert.deepEqual(calls, detached ? ["symbolic-ref", "rev-parse", "-c"] : ["symbolic-ref", "rev-parse"]);
+  const rows = renderSidebarGitGraph(graph, { fg: (_role, text) => text }, 80, 3).join("\n");
+  assert.match(rows, detached ? /detached[\s\S]*history/ : /main[\s\S]*No commits yet/);
+ }
+});
+
 test("graph rendering sanitizes input, clips widths, bounds viewport and caches theme", () => {
  let color = 32;
  const theme = { fg: (_role: string, text: string) => `\x1b[${color}m${text}\x1b[0m` };

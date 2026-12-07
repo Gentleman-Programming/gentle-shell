@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { join } from "node:path";
 import { CHANGE_STATUS, DIFF_MAX_BYTES, FILE_WORK_CONCURRENCY, eachLimited, type ChangedFile, type UntrackedLineCounts } from "./shell-changes.ts";
@@ -14,6 +14,10 @@ interface FileInfo {
 	isFile(): boolean;
 	size: number;
 	mtimeMs: number;
+	mtimeNs?: bigint;
+	ctimeNs?: bigint;
+	dev?: bigint;
+	ino?: bigint;
 }
 
 interface ShellUntrackedLineIo {
@@ -21,15 +25,30 @@ interface ShellUntrackedLineIo {
 	read(path: string, limit: number, start: number, expected: FileInfo): Promise<Buffer>;
 }
 
+function fileInfo(info: BigIntStats): FileInfo {
+	const { size, mtimeNs, ctimeNs, dev, ino } = info;
+	// Match numeric Stats.mtimeMs without rounding the epoch nanoseconds first.
+	const mtimeMs = Number(mtimeNs / 1_000_000_000n) * 1_000 + Number(mtimeNs % 1_000_000_000n) / 1_000_000;
+	return { isFile: () => info.isFile(), size: Number(size), mtimeMs, mtimeNs, ctimeNs, dev, ino };
+}
+
+function cacheIdentity({ mtimeNs, ctimeNs, dev, ino }: FileInfo): string | undefined {
+	// A platform may report zero for unavailable change time or inode.
+	// Without a usable identity, count from disk but never reuse the result.
+	if (mtimeNs === undefined || ctimeNs === undefined || ctimeNs <= 0n || dev === undefined || ino === undefined || ino <= 0n) return;
+	return `${dev}:${ino}:${ctimeNs}:${mtimeNs}`;
+}
+
 const fileIo: ShellUntrackedLineIo = {
-	lstat,
+	async lstat(path) { return fileInfo(await lstat(path, { bigint: true })); },
 	async read(path, limit, start, expected) {
 		// A path can change after lstat. Don't follow a replacement symlink or
 		// block opening a FIFO; check the opened file and bound the actual read.
 		const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		try {
-			const info = await file.stat();
-			if (!info.isFile() || info.size !== expected.size || info.mtimeMs !== expected.mtimeMs) return Buffer.alloc(0);
+			const info = await file.stat({ bigint: true });
+			if (!info.isFile() || info.size !== BigInt(expected.size) || info.mtimeNs !== expected.mtimeNs
+				|| info.ctimeNs !== expected.ctimeNs || info.dev !== expected.dev || info.ino !== expected.ino) return Buffer.alloc(0);
 			const bytes = Buffer.allocUnsafe(limit);
 			let offset = 0;
 			while (offset < limit) {
@@ -90,7 +109,7 @@ export function shellUntrackedLines(io: ShellUntrackedLineIo = fileIo, budget = 
 				inFlight++;
 				return true;
 			};
-			return async (inventories) => {
+			return async (inventories, known) => {
 				const uncounted: CountCandidate[] = [];
 				const counted: CountCandidate[] = [];
 				const snapshots = await Promise.all(inventories.map(({ root }) => byRoot.has(root) ? undefined : cache?.load(root)));
@@ -117,8 +136,11 @@ export function shellUntrackedLines(io: ShellUntrackedLineIo = fileIo, budget = 
 					const { size, mtimeMs } = info;
 					file.diffRevision = `${size}:${mtimeMs}`;
 					if (!info.isFile() || size > DIFF_MAX_BYTES) return;
-					if (last?.size === size && last.mtimeMs === mtimeMs) {
+					const identity = cacheIdentity(info);
+					if (identity !== undefined && last?.identity === identity && last.size === size) {
 						file.added = last.added;
+						// With nonzero size, a cached zero comes only from the binary path.
+						if (size === 0 || last.added > 0) known?.add(file);
 						live.set(file.path, last);
 						return;
 					}
@@ -161,7 +183,8 @@ export function shellUntrackedLines(io: ShellUntrackedLineIo = fileIo, budget = 
 							file.added = countNewlines(head) + (end === head ? 0 : countNewlines(end)) + (end[end.length - 1] === 0x0a ? 0 : 1);
 						}
 					}
-					live.set(file.path, { size, mtimeMs, added: file.added });
+					if (size === 0 || file.added > 0) known?.add(file);
+					if (identity !== undefined) live.set(file.path, { size, mtimeMs, identity, added: file.added });
 				};
 				// Start with files that have no answer across all registered roots,
 				// so even a constantly edited file cannot starve a deferred one.

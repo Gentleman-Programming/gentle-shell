@@ -1,6 +1,6 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { PANEL_ROW_INDENT, renderPanelHeader, renderPanelRow } from "./shell-panel.ts";
-import { ChangesTracker, type ChangesModel, type FileRevision, type GitRunner, type LineCounter } from "./shell-changes.ts";
+import { ChangesTracker, type ChangesModel, type FileRevision, type GitLineCounter, type GitRunner } from "./shell-changes.ts";
 import { renderSidebarGitGraph, SidebarGitFrameCache, SidebarGitHistory, type GraphTheme, type SidebarGitGraph } from "./sidebar-git-graph.ts";
 import { sanitizeTerminalText } from "./terminal-theme.ts";
 
@@ -16,7 +16,7 @@ export type GitCardsSettings = { history: boolean; diff: boolean };
 export type GitCardsDeps = {
 	/** The bounded Git runner for one root; the caller owns the buffer bound. */
 	git(root: string): GitRunner;
-	untrackedLines(root: string): LineCounter;
+	untrackedLines(root: string): GitLineCounter;
 	fileRevision(root: string): FileRevision | undefined;
 	/** Ask the host to repaint after the painted cards actually changed. */
 	publish(): void;
@@ -27,6 +27,7 @@ const CHANGES_FRAME_ROLES = ["accent", "muted", "text", "success", "error", "war
 
 type ChangesFrame = {
 	digest: string | undefined;
+	counts: ChangesModel["gitCounts"];
 	statusRead: boolean;
 	placeholderSettled: boolean;
 	width: number;
@@ -55,6 +56,7 @@ type Card = {
 	diffLoaded: boolean;
 	historyEpoch: number;
 	diffEpoch: number;
+	diffRequest: number;
 	/** The card has been on screen at least once, so its cached frame is a last-good frame. */
 	painted: boolean;
 };
@@ -101,7 +103,7 @@ export class SidebarGitCards {
 	/** Everything the painted cards depend on; the host folds it into its rail digest. */
 	digest(): string {
 		const card = this.paintedCard();
-		return JSON.stringify([this.painted, card?.revision, card?.model?.digest, card?.statusRead, card && (card.painted || card.diffLoaded), this.settings.history, this.settings.diff]);
+		return JSON.stringify([this.painted, card?.revision, card?.model?.digest, card?.model?.gitCounts, card?.statusRead, card && (card.painted || card.diffLoaded), this.settings.history, this.settings.diff]);
 	}
 
 	configure(settings: GitCardsSettings): void {
@@ -124,7 +126,12 @@ export class SidebarGitCards {
 		this.active = true;
 		this.selected = root;
 		const card = this.card(root);
-		if (this.painted === root) { this.load(card); return; }
+		if (this.painted === root) {
+			this.load(card);
+			// With neither reader enabled, no completion can retry a repaint.
+			if (!this.settings.history && !this.settings.diff) this.publish();
+			return;
+		}
 		if (this.painted === undefined) { this.painted = root; this.pending = root; this.load(card); this.publish(); return; }
 		this.switchTo(card);
 	}
@@ -155,21 +162,35 @@ export class SidebarGitCards {
 	}
 
 	/** Steady-state diff refresh (turn end), after the selected root's first scan. */
-	async refreshDiff(): Promise<void> {
+	async refreshDiff(capture?: (root: string) => Promise<ChangesModel | undefined>): Promise<void> {
 		if (this.disposed || !this.active || !this.settings.diff) return;
 		const card = this.cards.get(this.selected);
 		if (!card) return;
 		const epoch = card.diffEpoch;
-		await card.start;
-		if (epoch !== card.diffEpoch || !this.live(card)) return;
+		const request = ++card.diffRequest;
+		const current = () => epoch === card.diffEpoch && request === card.diffRequest && this.live(card);
+		let shared: ChangesModel | undefined;
+		if (capture && card.diffLoaded && card.painted) {
+			try { shared = await capture(card.root); } catch { /* Use the bounded reader. */ }
+			// A delayed share must not launch fallback or repaint over a newer turn.
+			if (!current()) return;
+		} else {
+			await card.start;
+			if (epoch !== card.diffEpoch || !this.live(card)) return;
+		}
 		const tracker = card.tracker;
 		if (!tracker) return;
-		const model = await tracker.refresh();
-		if (epoch !== card.diffEpoch || !this.live(card)) return;
-		if (model.digest === card.model?.digest && tracker.statusRead === card.statusRead) return;
-		card.model = model;
-		card.statusRead = tracker.statusRead;
-		this.settle(card);
+		if (shared) tracker.adopt(shared);
+		const model = shared ?? await tracker.refresh();
+		if (!current()) return;
+		const next = model.gitCounts, previous = card.model?.gitCounts;
+		if (model.digest !== card.model?.digest || tracker.statusRead !== card.statusRead
+			|| next?.added !== previous?.added || next?.deleted !== previous?.deleted || next?.missing !== previous?.missing) {
+			card.model = model;
+			card.statusRead = tracker.statusRead;
+		}
+		// An unchanged capture can still have an undelivered repaint.
+		this.settle(card, true);
 	}
 
 	dispose(): void {
@@ -194,19 +215,20 @@ export class SidebarGitCards {
 		const files = card?.model?.files ?? [];
 		const statusRead = card?.statusRead ?? false;
 		const digest = card?.model?.digest;
+		const counts = card?.model?.gitCounts;
 		const placeholderSettled = !!card && (card.painted || card.diffLoaded);
 		// Models without a digest must remain live. A theme can change its palette without changing identity.
 		const signature = card && (!card.model || digest !== undefined)
 			? JSON.stringify([...CHANGES_FRAME_ROLES.map(role => theme.fg(role, "·")), theme.bold?.("·") ?? "·"])
 			: undefined;
 		const frame = card?.changesFrame;
-		if (signature !== undefined && frame && frame.digest === digest && frame.statusRead === statusRead
+		if (signature !== undefined && frame && frame.digest === digest && frame.counts === counts && frame.statusRead === statusRead
 			&& frame.placeholderSettled === placeholderSettled && frame.width === width && frame.viewport === viewport
 			&& frame.offset === offset && frame.collapsed === collapsed && frame.hovered === hovered
 			&& frame.theme === theme && frame.signature === signature) return frame.rows;
 		const finish = (rows: string[]): string[] => {
 			if (card) card.changesFrame = signature === undefined ? undefined
-				: { digest, statusRead, placeholderSettled, width, viewport, offset, collapsed, hovered, theme, signature, rows };
+				: { digest, counts, statusRead, placeholderSettled, width, viewport, offset, collapsed, hovered, theme, signature, rows };
 			return rows;
 		};
 		const rows = [renderPanelHeader(theme, width, { title: "Changes", count: `${files.length}`, open: !collapsed, hovered })];
@@ -217,10 +239,10 @@ export class SidebarGitCards {
 		// the default ✿ glyph with a clipped count.
 		const fit = (row: string) => renderPanelRow(width, row);
 		if (collapsed || viewport <= 1) return finish(rows);
-		// The shared tracker does not distinguish failed numstat or binary counts
-		// from zero, so its sums are necessarily provisional.
-		rows.push(fit(card?.model && statusRead
-			? truncateToWidth(`${theme.fg("success", `+${card.model.added}`)} ${theme.fg("error", `-${card.model.deleted}`)} ${theme.fg("muted", "· partial counts")}`, width, "…")
+		const missing = counts?.missing ?? files.length;
+		const added = counts?.added ?? 0, deleted = counts?.deleted ?? 0;
+		rows.push(fit(card?.model && statusRead && (missing === 0 || missing < files.length)
+			? truncateToWidth(`${theme.fg("success", `+${added}`)} ${theme.fg("error", `-${deleted}`)}${missing ? ` ${theme.fg("muted", "· partial counts")}` : ""}`, width, "…")
 			: theme.fg("muted", placeholderSettled ? "Counts unavailable" : "Loading changes…")));
 		if (viewport > 2 && !files.length && statusRead) { rows.push(fit(theme.fg("muted", "No changes."))); return finish(rows); }
 		for (const file of files.slice(offset, offset + Math.max(0, viewport - 2))) {
@@ -252,7 +274,7 @@ export class SidebarGitCards {
 	private card(root: string): Card {
 		let card = this.cards.get(root);
 		if (!card) {
-			card = { root, graph: PLACEHOLDER_HISTORY, revision: 0, frame: new SidebarGitFrameCache(), statusRead: false, historyLoaded: false, diffLoaded: false, historyEpoch: 0, diffEpoch: 0, painted: false };
+			card = { root, graph: PLACEHOLDER_HISTORY, revision: 0, frame: new SidebarGitFrameCache(), statusRead: false, historyLoaded: false, diffLoaded: false, historyEpoch: 0, diffEpoch: 0, diffRequest: 0, painted: false };
 			this.cards.set(root, card);
 		}
 		return card;
@@ -320,6 +342,7 @@ export class SidebarGitCards {
 			async args => epoch === card.diffEpoch && this.live(card) ? this.deps.git(card.root)(args) : { code: 128, stdout: "" },
 			this.deps.untrackedLines(card.root),
 			this.deps.fileRevision(card.root),
+			true,
 		);
 		card.tracker = tracker;
 		card.start = tracker.start().then(() => {
@@ -327,12 +350,12 @@ export class SidebarGitCards {
 			card.model = tracker.model;
 			card.statusRead = tracker.statusRead;
 			card.diffLoaded = true;
-			this.settle(card);
-		}).catch(() => {
+			this.settle(card, true);
+		}, () => {
 			if (epoch !== card.diffEpoch) return;
 			card.statusRead = false;
 			card.diffLoaded = true;
-			this.settle(card);
+			this.settle(card, true);
 		});
 	}
 
@@ -344,26 +367,30 @@ export class SidebarGitCards {
 	 * A load answered. While a switch is deferred nothing paints; once both
 	 * loads answered the frame swaps with one publish.
 	 */
-	private settle(card: Card): void {
+	private settle(card: Card, containRepaintError = false): void {
 		if (!this.live(card)) return;
 		if (this.pending === card.root) {
 			if (!this.complete(card)) return;
 			this.pending = undefined;
 			this.show(card);
-			this.publish();
-			return;
-		}
-		if (this.painted === card.root) {
+		} else {
+			if (this.painted !== card.root) return;
 			if (this.complete(card)) card.painted = true;
-			this.publish();
 		}
+		this.publish(containRepaintError);
 	}
 
 	/** Publish only what would repaint differently, so loads coalesce into one frame. */
-	private publish(): void {
+	private publish(containRepaintError = false): void {
 		const digest = this.digest();
 		if (digest === this.published) return;
+		try {
+			this.deps.publish();
+		} catch (error) {
+			// An async reader has already settled; a host failure must not turn it into a failed read.
+			if (!containRepaintError) throw error;
+			return;
+		}
 		this.published = digest;
-		this.deps.publish();
 	}
 }

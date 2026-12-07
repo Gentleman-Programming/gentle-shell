@@ -1241,6 +1241,27 @@ test("rail scrollbar stays hidden when the rail does not overflow", (t) => {
 	assert.equal(scroll.isScrollbarVisible, false);
 });
 
+test("rail scrollbar paints its thumb and track with the Pi scrollbarThumb and scrollbarTrack tokens", (t) => {
+	const f = fixture();
+	const painted: string[] = [];
+	const painting = { ...theme, fg: (color: string, text: string) => { painted.push(`${color}:${text}`); return text; } };
+	t.after(installSidebar(f.tui, painting));
+	sidebarPart(f.tui, "todo", { render: () => Array.from({ length: 60 }, (_, i) => `todo row ${i}`), invalidate() {} });
+	renderLayoutFrame(f.root, 140, 20, () => {});
+	rail(f).scrollBy(1);
+	painted.length = 0;
+	const frame = renderLayoutFrame(f.root, 140, 20, () => {});
+	// The transient bar is on screen in this frame, so the entries checked
+	// below are the colours its column was painted with.
+	assert.ok(frame.lines.some((line) => line.includes("┃")), "the thumb is on screen");
+	assert.ok(frame.lines.some((line) => line.includes("│")), "the track is on screen");
+	// The two tokens the Pi fullscreen scrollbar reads: the rail follows the
+	// active theme scrollbar colours instead of accent and border.
+	assert.ok(painted.some((entry) => /^scrollbarThumb:[┃█]$/.test(entry)), `thumb through scrollbarThumb, saw ${JSON.stringify(painted.filter((entry) => /[┃█│]/.test(entry)))}`);
+	assert.ok(painted.includes("scrollbarTrack:│"), "track through scrollbarTrack");
+	assert.ok(!painted.some((entry) => /^accent:[┃█]$/.test(entry)), "no thumb glyph is painted with accent");
+});
+
 test("a status bar part paints one full-width row below the transcript and the rail", (t) => {
 	const f = fixture("fullscreen", 160);
 	let widthSeen = 0;

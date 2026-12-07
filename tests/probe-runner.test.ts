@@ -198,7 +198,9 @@ test("S24: toolchain locations under the real home reach the probe; unset ones w
 	const scratch = scratchDir(t), home = scratchDir(t);
 	for (const dir of [".rustup", ".cargo", "go"]) mkdirSync(join(home, dir));
 	const { command } = probe(t, printEnv);
-	const parent = { ...parentWithSecret, HOME: home, USERPROFILE: home, JAVA_HOME: "/opt/jdk", GRADLE_USER_HOME: undefined, PYENV_ROOT: undefined };
+	const parent: NodeJS.ProcessEnv = { ...parentWithSecret, HOME: home, USERPROFILE: home };
+	for (const name of TOOLCHAIN_LOCATIONS) delete parent[name];
+	parent.JAVA_HOME = "/opt/jdk";
 	const run = await start(["--window", "5", "--budget", "20", "--scratch", scratch, "--env", "CARGO_HOME=/override"], command, parent).done;
 	assert.equal(run.code, 0, run.stderr);
 	const env = JSON.parse(run.stdout.split("\n")[0]) as Record<string, string>;

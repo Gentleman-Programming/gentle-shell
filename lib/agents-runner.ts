@@ -977,6 +977,11 @@ export class AgentRunner {
 				scratchIdentity = { realPath: realpathSync(scratchDir), dev: created.dev, ino: created.ino };
 			} catch { /* Without an identity the assignment is reported unavailable, never guessed. */ }
 		} catch { scratchDir = undefined; }
+		if (request.agent.name === VERIFIER_AGENT) {
+			// A default for local stdio servers, not an override of server env or CLI flags.
+			if (scratchDir && scratchIdentity) env.PLAYWRIGHT_MCP_OUTPUT_DIR = join(scratchDir, ".playwright-mcp");
+			else delete env.PLAYWRIGHT_MCP_OUTPUT_DIR;
+		}
 		let child: ChildLike;
 		const launch = this.launchRequest(id, request);
 		try {

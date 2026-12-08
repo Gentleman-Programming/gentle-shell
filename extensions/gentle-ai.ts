@@ -81,11 +81,11 @@ import type {
 import { Text, isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { resolveGentlePiAgentHome, gentlePiConfigHome } from "../lib/agent-home.ts";
 import {
-	BACKGROUND_SUBAGENTS_FILE,
-	BACKGROUND_SUBAGENTS_SCHEMA,
 	loadBackgroundSubagentsPolicy,
+	migrateBackgroundSubagentsDefaultOn,
 	parseBackgroundSubagentsPolicyFile,
 	resolveBackgroundSubagentsPolicy,
+	writeGlobalBackgroundSubagentsPolicy as writeGlobalPolicyFile,
 	type BackgroundSubagentsPolicy,
 	type BackgroundSubagentsResolution,
 } from "../lib/background-subagents-policy.ts";
@@ -455,7 +455,7 @@ function localAgentOverrideCount(cwd: string, owner: PackageAssetOwner): number 
 }
 
 // ---------------------------------------------------------------------------
-// Background subagents policy — project > global > env > default off
+// Background subagents policy — project > global > env > default on
 //
 // The pure resolver (parseBackgroundSubagentsPolicyFile,
 // resolveBackgroundSubagentsPolicy, loadBackgroundSubagentsPolicy, and their
@@ -484,13 +484,7 @@ function writeGlobalBackgroundSubagentsPolicy(
 	policy: BackgroundSubagentsPolicy,
 	configHome: string = gentleAiConfigHome(),
 ): string {
-	const path = join(configHome, BACKGROUND_SUBAGENTS_FILE);
-	mkdirSync(configHome, { recursive: true });
-	writeFileSync(
-		path,
-		`${JSON.stringify({ schema: BACKGROUND_SUBAGENTS_SCHEMA, policy }, null, 2)}\n`,
-	);
-	return path;
+	return writeGlobalPolicyFile(policy, configHome);
 }
 
 function describeBackgroundSubagentsSource(
@@ -555,7 +549,7 @@ function renderBackgroundSubagentsReport(
 		);
 	}
 	lines.push(
-		"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default off.",
+		"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default on.",
 	);
 	return {
 		message: lines.join("\n"),
@@ -13030,6 +13024,12 @@ function createGentleAiExtensionForTesting(
 	}
 
 	pi.on("session_start", async (event, ctx) => {
+		// Background subagents default on: a primary start switches a global `off`
+		// left by the old opt-in default once (marker-guarded); children never write.
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
+			try { migrateBackgroundSubagentsDefaultOn(gentlePiConfigHome(permissionEnvironment)); }
+			catch { /* The file keeps its previous policy; the marker prevents a retry. */ }
+		}
 		const startupEpoch = reminderEpoch;
 		const profileSessionId = ctx.sessionManager?.getSessionId?.();
 		if (profileSessionId) clearSessionProfileBinding(profileSessionId);

@@ -112,31 +112,29 @@ test("#3009: runner exposes the packaged preparer only to the verifier", async (
 });
 
 for (const mode of [AGENT_MODE.TASK, AGENT_MODE.BACKGROUND]) {
-	for (const policy of [undefined, "off", "malformed"] as const) {
-		test(`background capability admission rejects ${mode} with ${policy ?? "default"} policy`, async (t) => {
+	for (const policy of ["off", "malformed"] as const) {
+		test(`background capability admission rejects ${mode} with ${policy} policy`, async (t) => {
 			const root = fs.mkdtempSync(join(tmpdir(), "admission-"));
 			t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 			const config = join(root, "config");
 			const file = join(config, "background-subagents.json");
 			fs.mkdirSync(config);
 			const raw = policy === "malformed" ? "{broken" : JSON.stringify({ schema: "gentle-pi.background-subagents/v1", policy });
-			if (policy) fs.writeFileSync(file, raw);
+			fs.writeFileSync(file, raw);
 			const h = harness({ maxConcurrency: 1 });
 			let launches = 0;
 			const env = { GENTLE_PI_CONFIG_HOME: config, ...(policy === "malformed" ? { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" } : {}) };
 			const task = h.runner.run(request({ cwd: root, env, mode, agent: { ...explorer, tools: ["read", "bash_background"] }, onLaunch: () => { launches++; } }));
 			await tick();
 			assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
-			const target = policy ? file : join(root, ".pi", "gentle-ai", "background-subagents.json");
-			assert.equal(h.store.get(task.id)?.error, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${target} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
+			assert.equal(h.store.get(task.id)?.error, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${file} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
 			assert.equal(h.children.length, 0);
 			assert.equal(h.spawnOptions.length, 0);
 			assert.equal(h.timers.length, 0);
 			assert.equal(launches, 0);
 			assert.deepEqual(h.finishes, [task.id]);
 			assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
-			assert.equal(existsSync(file), policy !== undefined);
-			if (policy) assert.equal(readFileSync(file, "utf8"), raw);
+			assert.equal(readFileSync(file, "utf8"), raw);
 			const next = h.runner.run(request({ cwd: root, env }));
 			await tick();
 			assert.equal(h.store.get(next.id)?.status, TASK_STATUS.RUNNING);
@@ -149,8 +147,9 @@ for (const mode of [AGENT_MODE.TASK, AGENT_MODE.BACKGROUND]) {
 for (const { tools, policy } of [
 	...[undefined, "off"].flatMap(policy => [["read", "unknown_tool"], []].map(tools => ({ tools, policy }))),
 	{ tools: ["read", "bash_background", "grep"], policy: "on" },
+	{ tools: ["read", "bash_background", "grep"], policy: undefined },
 ]) {
-	test(`background capability admission preserves launch for ${tools.join(",") || "default tools"} with ${policy ?? "default off"} policy`, async (t) => {
+	test(`background capability admission preserves launch for ${tools.join(",") || "default tools"} with ${policy ?? "default on"} policy`, async (t) => {
 		const root = fs.mkdtempSync(join(tmpdir(), "admission-"));
 		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 		const h = harness();

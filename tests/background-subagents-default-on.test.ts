@@ -121,16 +121,50 @@ function startSession(env: NodeJS.ProcessEnv): Promise<unknown> {
 test("a primary session start runs the one-time switch; a child session never writes", async (t) => {
 	const primary = scratch(t);
 	const primaryFile = writePolicy(primary.configHome, policyBody("off"));
-	await startSession({ ...process.env, GENTLE_PI_CONFIG_HOME: primary.configHome, GENTLE_PI_AGENTS_CHILD: undefined });
+	const previousConfigHome = process.env.GENTLE_PI_CONFIG_HOME;
+	t.after(() => {
+		if (previousConfigHome === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
+		else process.env.GENTLE_PI_CONFIG_HOME = previousConfigHome;
+	});
+	process.env.GENTLE_PI_CONFIG_HOME = primary.configHome;
+	await startSession({ ...process.env, GENTLE_PI_AGENTS_CHILD: undefined });
 	assert.deepEqual(JSON.parse(readFileSync(primaryFile, "utf8")).policy, "on");
 	assert.equal(existsSync(join(primary.configHome, BACKGROUND_SUBAGENTS_DEFAULT_ON_MARKER)), true);
 
 	const child = scratch(t);
 	const childFile = writePolicy(child.configHome, policyBody("off"));
 	const before = readFileSync(childFile);
-	await startSession({ ...process.env, GENTLE_PI_CONFIG_HOME: child.configHome, GENTLE_PI_AGENTS_CHILD: "1" });
+	process.env.GENTLE_PI_CONFIG_HOME = child.configHome;
+	await startSession({ ...process.env, GENTLE_PI_AGENTS_CHILD: "1" });
 	assert.deepEqual(readFileSync(childFile), before);
 	assert.deepEqual(readdirSync(child.configHome), [POLICY_FILE]);
+});
+
+// R3-002: tests inject a partial `processEnv` ({}, or only GENTLE_PI_AGENTS_CHILD)
+// while the suite runner pins GENTLE_PI_CONFIG_HOME on process.env only. The
+// switch must follow the config home the policy resolver and the command use
+// (process.env), never fall back to the real home through that partial env.
+test("a session start with a partial injected env switches the pinned config home, never the home directory", async (t) => {
+	const pinned = scratch(t);
+	const home = join(pinned.configHome, "..", "home");
+	const homeFile = writePolicy(join(home, ".pi", "gentle-ai"), policyBody("off"));
+	const pinnedFile = writePolicy(pinned.configHome, policyBody("off"));
+	const previous = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME };
+	t.after(() => {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+	process.env.HOME = home;
+	process.env.USERPROFILE = home;
+	process.env.GENTLE_PI_CONFIG_HOME = pinned.configHome;
+	const homeBefore = readFileSync(homeFile);
+	for (const env of [{}, { GENTLE_PI_AGENTS_CHILD: "0" }]) await startSession(env);
+	assert.deepEqual(readFileSync(homeFile), homeBefore, "the home directory's policy file is untouched");
+	assert.deepEqual(readdirSync(join(home, ".pi", "gentle-ai")), [POLICY_FILE], "no marker lands in the home directory");
+	assert.equal(JSON.parse(readFileSync(pinnedFile, "utf8")).policy, "on");
+	assert.equal(existsSync(join(pinned.configHome, BACKGROUND_SUBAGENTS_DEFAULT_ON_MARKER)), true, "the marker belongs to the pinned config home");
 });
 
 test("an unrecognized env value falls through to the on default", (t) => {

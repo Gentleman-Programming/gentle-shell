@@ -165,9 +165,12 @@ function writePolicyFile(configHome: string, policy: BackgroundSubagentsPolicy):
 }
 
 /**
- * The only writer of the global policy file. It records the marker first, so a
- * choice made under the default-on era (an explicit `off` included) is never
- * re-flipped by the one-time switch, even from a concurrent startup.
+ * Writes the global policy file for an explicit user choice (the
+ * `/gentle:background-subagents` command and the Desktop service) together with
+ * the one-time-switch marker. The marker is recorded first, so a choice made
+ * under the default-on era (an explicit `off` included) is never re-flipped by
+ * `migrateBackgroundSubagentsDefaultOn`, the only other writer, even from a
+ * concurrent startup.
  */
 export function writeGlobalBackgroundSubagentsPolicy(policy: BackgroundSubagentsPolicy, configHome: string): string {
 	mkdirSync(configHome, { recursive: true });

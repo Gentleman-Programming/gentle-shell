@@ -4,7 +4,7 @@
 // delivery router), so this module never sends messages itself.
 
 import { keyHint, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BASH_BACKGROUND_TOOL, MAX_RUNNING_JOBS, MONITOR_TOOL, type JobRecord, type JobRegistry } from "./background-jobs.ts";
+import { BASH_BACKGROUND_TOOL, MAX_RUNNING_JOBS, MONITOR_TOOL, waitForJobStop, type JobRecord, type JobRegistry } from "./background-jobs.ts";
 import { MONITOR_BATCH_MS, MONITOR_FLOOD_LINES, MONITOR_FLOOD_WINDOW_MS, MONITOR_LINES_PER_NOTICE, MONITOR_MAX_TIMEOUT_SECONDS, type MonitorBatch, type MonitorController, type MonitorStopReason } from "./background-monitor.ts";
 import { CARD_TONE, cachedCard, renderCard } from "./shell-card.ts";
 import { sanitizeTerminalText } from "./terminal-theme.ts";
@@ -76,9 +76,9 @@ export function monitorStoppedText(job: JobRecord, reason: MonitorStopReason): s
 	return `Monitor ${quoted(job)} was stopped: it printed more than ${MONITOR_FLOOD_LINES} lines within ${MONITOR_FLOOD_WINDOW_MS / 1000}s (${events}). Narrow the command's filter before watching it again.\n${output}`;
 }
 
-function listLine(job: JobRecord, now: number): string {
+function listLine(job: JobRecord, now: number, stopping: boolean): string {
 	const ended = job.endedAt ?? now;
-	const status = `${job.kind === "monitor" ? "monitor " : ""}${job.status === "exited" ? `exited ${job.exitCode ?? "?"}` : job.status}`;
+	const status = `${job.kind === "monitor" ? "monitor " : ""}${stopping ? "stopping" : job.status === "exited" ? `exited ${job.exitCode ?? "?"}` : job.status}`;
 	return `${job.id} · ${status} · ${job.label} · ${formatJobDuration(ended - job.startedAt)} · ${job.outputPath}`;
 }
 
@@ -170,17 +170,31 @@ export function registerBackgroundJobTools(pi: ExtensionAPI, options: Background
 	pi.registerTool({
 		name: "job_stop",
 		label: "Stop background job",
-		description: "Stop a background job started with bash_background, killing its whole process tree. A stopped job sends no exit notice.",
+		description: "Request cancellation of this session's background job or monitor. Wait briefly for its shell runner to end; this does not verify descendant termination. A stopped job sends no exit notice.",
 		parameters: { type: "object", additionalProperties: false, required: ["job_id"], properties: { job_id: { type: "string" } } } as never,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const id = (params as { job_id?: unknown }).job_id;
 			const job = typeof id === "string" ? owned(ctx, id) : undefined;
 			if (!job) throw new Error(`No background job ${String(id)} in this session. Use job_list to see this session's jobs.`);
-			const wasRunning = job.status === "running";
+			const stopping = registry.isStopping(job.id);
+			if (job.status !== "running" && !stopping) {
+				options.onChange?.({ kind: "stop", job, changed: false });
+				const caveat = job.status === "stopped" ? " Process-tree termination is unconfirmed." : "";
+				return text(`${quoted(job)} was already ${jobOutcome(job)}.${caveat}`, jobDetails(job));
+			}
 			options.monitors?.cancel(job.id);
-			registry.stop(job.id);
-			options.onChange?.({ kind: "stop", job, changed: wasRunning });
-			return text(wasRunning ? `Stopped ${quoted(job)}.` : `${quoted(job)} was already ${jobOutcome(job)}.`, jobDetails(job));
+			const run = registry.requestStop(job.id);
+			if (run) {
+				// Report the real settlement even if it happens after our deadline.
+				await waitForJobStop(run.then(() => {
+					if (!stopping) options.onChange?.({ kind: "stop", job, changed: true });
+				}));
+			}
+			const details = jobDetails(job);
+			if (registry.isStopping(job.id)) {
+				return text(`Stop requested for ${quoted(job)}; the runner has not ended.`, { gentleJobs: { ...details.gentleJobs, status: "stopping" } });
+			}
+			return text(`Stop requested for ${quoted(job)}. The shell runner ended; process-tree termination is unconfirmed.`, details);
 		},
 	});
 
@@ -193,7 +207,7 @@ export function registerBackgroundJobTools(pi: ExtensionAPI, options: Background
 			const jobs = registry.list(options.sessionId(ctx));
 			if (jobs.length === 0) return text("No background jobs in this session.");
 			const now = options.now();
-			return text(jobs.map((job) => listLine(job, now)).join("\n"), { gentleJobs: { count: jobs.length } });
+			return text(jobs.map((job) => listLine(job, now, registry.isStopping(job.id))).join("\n"), { gentleJobs: { count: jobs.length } });
 		},
 	});
 

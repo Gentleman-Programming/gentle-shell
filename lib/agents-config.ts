@@ -483,10 +483,10 @@ export function findUnconfiguredModelProfiles(
 }
 
 export interface UnconfiguredModelFallback {
-	/** The configured model that could not be used because its provider has no credential. */
+	/** The configured model that could not be used because its provider has no credential or could not be resolved to a configured provider. */
 	rejectedModel: ModelRef;
-	/** Provider name of `rejectedModel`. */
-	provider: string;
+	/** Provider name of `rejectedModel`, or `undefined` when `rejectedModel` was providerless. */
+	provider: string | undefined;
 	/** Offending config file path or profile source label, when known. */
 	sourcePath: string | undefined;
 	/** The configured fallback model, or `undefined` when inheriting Pi's default model. */
@@ -506,8 +506,8 @@ export interface ProfileFallbackContext {
 	/**
 	 * Resolves a providerless model id to a configured `ModelRef` matching child
 	 * resolution, or `undefined` when no configured provider uniquely serves it.
-	 * Providerless fallback candidates are skipped when this cannot confirm a
-	 * configured provider.
+	 * Providerless primary and fallback candidates are skipped when this cannot
+	 * confirm a configured provider.
 	 */
 	resolveBareModel?: (id: string) => ModelRef | undefined;
 	/** Global-only `subagents.json` config, used when a project override or pin fails. */
@@ -661,7 +661,7 @@ export function resolveAgentProfileWithFallback(
 ): ResolvedProfileWithFallback {
 	const primary = resolveAgentProfile(agent, config);
 	const rejected = primary.model;
-	if (!rejected?.provider || options.isProviderConfigured(rejected.provider)) {
+	if (rejected === undefined) {
 		return { profile: primary, fallback: undefined };
 	}
 
@@ -674,6 +674,14 @@ export function resolveAgentProfileWithFallback(
 		if (resolved?.provider === undefined) return undefined;
 		return options.isProviderConfigured(resolved.provider) ? resolved : undefined;
 	};
+
+	const resolvedPrimary = resolveCandidate(rejected);
+	if (resolvedPrimary !== undefined) {
+		return {
+			profile: resolvedPrimary === rejected ? primary : { ...primary, model: resolvedPrimary },
+			fallback: undefined,
+		};
+	}
 
 	let sourcePath: string | undefined;
 	if (primary.source.model === PROFILE_SOURCE.PROFILE) {

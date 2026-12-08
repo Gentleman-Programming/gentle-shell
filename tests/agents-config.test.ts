@@ -639,4 +639,60 @@ test("resolveAgentProfileWithFallback skips providerless candidates unless they 
 	});
 	assert.deepEqual(unverifiedBare.profile.model, { provider: "anthropic", id: "claude-sonnet-4" });
 	assert.equal(unverifiedBare.profile.source.model, "default");
+
+	// Providerless primary pin matching only unconfigured `nan` must be rejected and fall back
+	// without re-selecting the same bare unconfigured model from definition/default layers.
+	const projectPath = "/proj/.pi/subagents.json";
+	const globalPath = "/home/.pi/agent/subagents.json";
+	const barePrimaryUnconfigured = parseAgentsConfig(
+		{ default_model: "glm5.3-flash" },
+		{ model_profiles: { "gentle-ai-explore": { model: "glm5.3-flash", effort: "medium" } } },
+	);
+	const barePrimaryFallback = resolveAgentProfileWithFallback(bareUnconfiguredDef, barePrimaryUnconfigured, {
+		isProviderConfigured: (provider) => configured.has(provider),
+		resolveBareModel,
+		projectConfig: barePrimaryUnconfigured,
+		configPaths: { global: globalPath, project: projectPath },
+		sessionDefaultModels: [{ provider: "anthropic", id: "claude-sonnet-4" }],
+	});
+	assert.deepEqual(barePrimaryFallback.profile.model, { provider: "anthropic", id: "claude-sonnet-4" });
+	assert.equal(barePrimaryFallback.profile.thinking, "medium");
+	assert.equal(barePrimaryFallback.profile.source.model, "default");
+	assert.deepEqual(barePrimaryFallback.fallback, {
+		rejectedModel: { provider: undefined, id: "glm5.3-flash" },
+		provider: undefined,
+		sourcePath: projectPath,
+		fallbackModel: { provider: "anthropic", id: "claude-sonnet-4" },
+		fallbackSource: "default",
+	});
+
+	// Providerless primary pin uniquely matching a configured provider is preserved/qualified with no fallback.
+	const barePrimaryConfigured = parseAgentsConfig(
+		undefined,
+		{ model_profiles: { "gentle-ai-explore": { model: "claude-haiku-4-5", effort: "low" } } },
+	);
+	barePrimaryConfigured.modelProfiles["gentle-ai-explore"]!.tier = "fast";
+	const barePrimaryPreserved = resolveAgentProfileWithFallback(bareAgent, barePrimaryConfigured, {
+		isProviderConfigured: (provider) => configured.has(provider),
+		resolveBareModel,
+		projectConfig: barePrimaryConfigured,
+		configPaths: { global: globalPath, project: projectPath },
+		sessionDefaultModels: [{ provider: "anthropic", id: "claude-sonnet-4" }],
+	});
+	assert.deepEqual(barePrimaryPreserved.profile.model, { provider: "anthropic", id: "claude-haiku-4-5" });
+	assert.equal(barePrimaryPreserved.profile.thinking, "low");
+	assert.equal(barePrimaryPreserved.profile.tier, "fast");
+	assert.equal(barePrimaryPreserved.profile.source.model, "profile");
+	assert.equal(barePrimaryPreserved.fallback, undefined);
+
+	// Without `resolveBareModel`, a providerless primary cannot be verified as configured and falls back.
+	const barePrimaryWithoutResolver = resolveAgentProfileWithFallback(bareAgent, barePrimaryConfigured, {
+		isProviderConfigured: (provider) => configured.has(provider),
+		projectConfig: barePrimaryConfigured,
+		configPaths: { global: globalPath, project: projectPath },
+		sessionDefaultModels: [{ provider: "anthropic", id: "claude-sonnet-4" }],
+	});
+	assert.deepEqual(barePrimaryWithoutResolver.profile.model, { provider: "anthropic", id: "claude-sonnet-4" });
+	assert.equal(barePrimaryWithoutResolver.fallback?.provider, undefined);
+	assert.equal(barePrimaryWithoutResolver.fallback?.sourcePath, projectPath);
 });

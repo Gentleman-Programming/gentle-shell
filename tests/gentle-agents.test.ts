@@ -16,7 +16,7 @@ import { createAssistantMessageEventStream, type AssistantMessage } from "@earen
 import { visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { sidebarState } from "../lib/shell-sidebar.ts";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "../lib/child-package-injection.ts";
-import installGentleAgents, { agentRuntimePaths, agentsCollapseKey, agentsEnabled, agentsStopKey, agentsViewKey, agentResultPreview, answerThroughUi, childContextExtensionPaths, completionText, createDefaultSessionTransport, legacySubagentsInstalled, HOLD_RECHECK_MS, INPUT_PROMPT_GRACE_MS, PARENT_WAKE_GRACE_MS, type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
+import installGentleAgents, { AGENTS_UNCONFIGURED_MODEL_FALLBACK_ENTRY, agentRuntimePaths, agentsCollapseKey, agentsEnabled, agentsStopKey, agentsViewKey, agentResultPreview, answerThroughUi, childContextExtensionPaths, completionText, createDefaultSessionTransport, legacySubagentsInstalled, HOLD_RECHECK_MS, INPUT_PROMPT_GRACE_MS, PARENT_WAKE_GRACE_MS, type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
 import { createHerdrDesktopStatusExtension } from "../extensions/gentle-herdr-desktop-status.ts";
 import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener } from "../lib/windows-session-transport.ts";
@@ -10524,6 +10524,140 @@ test("issue #3563: providerless definition model matching only an unconfigured p
 			{ provider: "anthropic", id: "claude-haiku-4-5" },
 			"bare definition model served uniquely by a configured provider must be qualified with that provider",
 		);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: headless launch (hasUI=false) falls back and records a diagnostic session entry without notifying UI", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-noui-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-noui-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-noui-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({ model_profiles: { "gentle-ai-explore": { model: "nan/glm5.3-flash", effort: "medium" } } })}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.hasUI = false;
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "anthropic", id: "claude-sonnet-4" },
+		modelRegistry: {
+			getAvailable: () => [{ provider: "anthropic", id: "claude-sonnet-4" }, { provider: "openai", id: "gpt-5.4" }],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		await h.tools.get("subagent_run")!.execute("run-headless", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+
+		assert.equal(captures.length, 1);
+		assert.deepEqual(captures[0]!.request.model, { provider: "anthropic", id: "claude-sonnet-4" });
+		assert.equal(dialogs.length, 0, "headless launch must not call ctx.ui.notify");
+
+		const diagnostic = h.entries.find((entry) => entry.customType === AGENTS_UNCONFIGURED_MODEL_FALLBACK_ENTRY);
+		assert.ok(diagnostic, "headless launch must record an unconfigured model fallback diagnostic entry");
+		const data = diagnostic.data as Record<string, unknown>;
+		assert.equal(data.agent, "gentle-ai-explore");
+		assert.equal(data.rejectedModel, "nan/glm5.3-flash");
+		assert.equal(data.provider, "nan");
+		assert.equal(data.sourcePath, projectSubagents);
+		assert.equal(data.fallbackModel, "anthropic/claude-sonnet-4");
+		assert.equal(data.fallbackSource, "default");
+		assert.equal(typeof data.at, "number");
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: providerless project pin falls back when unconfigured and is qualified when uniquely configured", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-bare-pin-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-bare-pin-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-bare-pin-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-verify.md"), "---\ndescription: Verify codebase\ntools: [read]\n---\nVerify files.");
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({
+		model_profiles: {
+			"gentle-ai-explore": { model: "glm5.3-flash" },
+			"gentle-ai-verify": { model: "claude-haiku-4-5" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "anthropic", id: "claude-sonnet-4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "nan", id: "glm5.3-flash" },
+				{ provider: "anthropic", id: "claude-haiku-4-5" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-haiku-4-5" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-bare-pin-unconfigured", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4" },
+			"bare project pin matching only unconfigured nan must fall back to the configured session model",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("gentle-ai-explore") && line.includes("glm5.3-flash") && line.includes(projectSubagents) && line.includes("does not resolve to a configured provider") && line.includes("anthropic/claude-sonnet-4")),
+			`expected sensible warning for providerless rejected model; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-bare-pin-configured", { agent: "gentle-ai-verify", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "anthropic", id: "claude-haiku-4-5" },
+			"bare project pin uniquely matching a configured provider must be preserved and qualified",
+		);
+		assert.equal(dialogs.length, 0, "uniquely configured bare project pin must not warn");
 	} finally {
 		await h.fire("session_shutdown", ctx);
 	}

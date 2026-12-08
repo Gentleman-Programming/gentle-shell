@@ -138,6 +138,7 @@ function recipientSelectionLabels(profile: string, candidates: readonly Presence
 	return bases.map((base, index) => `${base} · ${candidates[index]!.sessionId}`);
 }
 export const AGENTS_STALE_RESULT_TYPE = "gentle-agents.stale-result";
+export const AGENTS_UNCONFIGURED_MODEL_FALLBACK_ENTRY = "gentle-agents.unconfigured-model-fallback/v1";
 export const AGENTS_STALE_NOTICE_TYPE = "gentle-agents.stale-notice";
 const RENDER_COALESCE_MS = 400;
 const CLOCK_TICK_MS = 1000;
@@ -409,10 +410,12 @@ function fallbackModelSourceToken(fallbackSource: ProfileSource): string | undef
 function formatUnconfiguredModelFallbackWarning(agentName: string, fallback: UnconfiguredModelFallback): string {
 	const safeAgent = sanitizeTerminalText(agentName);
 	const safeRejected = sanitizeTerminalText(formatModelRef(fallback.rejectedModel));
-	const safeProvider = sanitizeTerminalText(fallback.provider);
 	const origin = fallback.sourcePath ? ` (from ${sanitizeTerminalText(fallback.sourcePath)})` : "";
+	const reason = fallback.provider !== undefined
+		? `uses unconfigured provider "${sanitizeTerminalText(fallback.provider)}"`
+		: "does not resolve to a configured provider";
 	const target = fallback.fallbackModel ? sanitizeTerminalText(formatModelRef(fallback.fallbackModel)) : "session default model";
-	return `Subagent ${safeAgent}: model ${safeRejected}${origin} uses unconfigured provider "${safeProvider}"; falling back to ${target}.`;
+	return `Subagent ${safeAgent}: model ${safeRejected}${origin} ${reason}; falling back to ${target}.`;
 }
 
 function formatUnconfiguredProfilesWarning(entries: ReadonlyArray<UnconfiguredProfileEntry>): string {
@@ -2945,8 +2948,22 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (drift !== undefined) ctx.ui.notify(drift, "info");
 		}
 		const { profile, fallback: unconfiguredFallback } = resolveLaunchProfile(layers, pinnedRouting, providerAuth, sessionDefaultModels);
-		if (unconfiguredFallback !== undefined && ctx.hasUI) {
-			ctx.ui.notify(formatUnconfiguredModelFallbackWarning(agent.name, unconfiguredFallback), "warning");
+		if (unconfiguredFallback !== undefined) {
+			if (ctx.hasUI) {
+				ctx.ui.notify(formatUnconfiguredModelFallbackWarning(agent.name, unconfiguredFallback), "warning");
+			} else {
+				try {
+					pi.appendEntry(AGENTS_UNCONFIGURED_MODEL_FALLBACK_ENTRY, {
+						agent: agent.name,
+						rejectedModel: formatModelRef(unconfiguredFallback.rejectedModel),
+						provider: unconfiguredFallback.provider,
+						sourcePath: unconfiguredFallback.sourcePath,
+						fallbackModel: unconfiguredFallback.fallbackModel ? formatModelRef(unconfiguredFallback.fallbackModel) : undefined,
+						fallbackSource: unconfiguredFallback.fallbackSource,
+						at: deps.now(),
+					});
+				} catch { /* A fallback diagnostic must never block subagent launch. */ }
+			}
 		}
 		// Issue #2196 (PR #2233 maintainer decision): a model_profiles key that
 		// names no discovered agent was silently ignored while the child inherited

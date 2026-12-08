@@ -22,7 +22,7 @@ import {
 	type DesktopUsageService,
 } from "../lib/desktop-rpc-usage.ts";
 import { DesktopUsageBridge, discoverDesktopUsageService } from "../lib/desktop-usage-service.ts";
-import { parseAnthropicHeaders, parseCodexUsage, parseNanQuota, type ProviderUsage } from "../lib/shell-usage.ts";
+import { parseAnthropicHeaders, parseCodexUsage, parseNanQuota, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA, type ProviderUsage } from "../lib/shell-usage.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
 const NOW = 1_788_600_000_000;
@@ -532,7 +532,7 @@ test("discoverDesktopUsageService accepts the versioned adapter and ignores malf
 
 // ---- Real owner service: Claude 5h/7d windows from response headers ----
 
-function gentleShellHarness(t: test.TestContext) {
+function gentleShellHarness(t: test.TestContext, options: { hasUI?: boolean; now?: () => number } = {}) {
 	const home = mkdtempSync(join(tmpdir(), "desktop-usage-owner-"));
 	t.after(() => rmSync(home, { recursive: true, force: true }));
 	const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
@@ -556,14 +556,14 @@ function gentleShellHarness(t: test.TestContext) {
 	} as unknown as ExtensionAPI;
 	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
 		fetch: (async (...args: unknown[]) => { fetchCalls.push(args); throw new Error("network forbidden in test"); }) as unknown as typeof fetch,
-		now: () => NOW,
+		now: options.now ?? (() => NOW),
 		resolveWorktree: () => ({ root: "/repo", commonDir: "/repo/.git" }),
 		gitRunner: () => async () => ({ stdout: "", stderr: "", code: 0, killed: false }),
 		rootExists: () => true,
 	});
 	const ctx = {
 		mode: "rpc",
-		hasUI: true,
+		hasUI: options.hasUI ?? true,
 		cwd: "/repo",
 		model: { id: "claude-opus-5-5", provider: "anthropic", reasoning: true, contextWindow: 272_000 },
 		sessionManager: { getSessionId: () => "session-1", getEntries: () => [], getCwd: () => "/repo", getSessionName: () => "s" },
@@ -624,6 +624,133 @@ test("the real owner answers an out-of-scope refresh without attempting a fetch"
 	assert.equal(read.providers[0].snapshot, undefined);
 	assert.equal(fetchCalls.length, 0, "an out-of-scope refresh never reaches the fetcher");
 	service.dispose();
+});
+
+// ---- Real owner + real bridge: automatic external-source refresh ----
+
+test("an automatic scoped refresh of a USAGE_SOURCE_EVENT source records usage and publishes one rate_limit event", async (t) => {
+	// The advertised rate_limit event covers every recording the owner makes, not
+	// only response-carried headers: a generic external source that enters through
+	// the real registration event is refreshed automatically for the session's own
+	// provider, and that recorded snapshot must reach an already subscribed Desktop
+	// consumer without anyone asking for a manual refresh first.
+	const { pi, handlers, ctx } = gentleShellHarness(t);
+	// The generic provider is the session's own, so the owner's scope targets it.
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "acme-cloud" });
+
+	const bridge = new DesktopUsageBridge(pi, { now: () => NOW });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+
+	let fetches = 0;
+	let firstFetchStarted: () => void = () => {};
+	const firstStarted = new Promise<void>((resolve) => { firstFetchStarted = resolve; });
+	let releaseFirst: (usage: ProviderUsage) => void = () => {};
+	const firstResult = new Promise<ProviderUsage>((resolve) => { releaseFirst = resolve; });
+
+	// The generic source enters through the documented registration event; its
+	// first fetch is held at a barrier so the subscription below cannot race it.
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		pendingNote: "acme quota",
+		fetch: async () => {
+			fetches += 1;
+			if (fetches === 1) {
+				firstFetchStarted();
+				return firstResult;
+			}
+			return acmeUsage(65, NOW);
+		},
+	});
+
+	// An open Desktop usage consumer: the read discovers the real owner through the
+	// real service channel and subscribes its observer before the refresh runs.
+	const pending = await bridge.handle("get_subscription_usage", {});
+	assert.equal(pending.ok, true);
+	assert.deepEqual((pending as { ok: true; data: { providers: DesktopUsageEntry[] } }).data.providers, [
+		{ provider: "acme-cloud", status: "pending" },
+	], "the registered source is visible as a supported, refreshable provider with no snapshot yet");
+	assert.equal(events.length, 0, "a read never emits a rate_limit event");
+
+	// An ordinary turn end refreshes the session scope on its own; no Desktop
+	// refresh request happens anywhere in this test.
+	for (const handler of handlers.get("agent_end") ?? []) await handler({}, ctx);
+	await firstStarted;
+	releaseFirst(acmeUsage(40, NOW));
+	// From the release onward the owner's fetch chain is promise-only, so one
+	// macrotask boundary settles the recording and any event it publishes.
+	await new Promise<void>((resolve) => setImmediate(resolve));
+
+	const recorded = await bridge.handle("get_subscription_usage", {});
+	assert.equal(recorded.ok, true);
+	const providers = (recorded as { ok: true; data: { providers: DesktopUsageEntry[] } }).data.providers;
+	assert.equal(providers.length, 1);
+	assert.equal(providers[0].provider, "acme-cloud");
+	assert.equal(providers[0].status, "ok", "the automatic refresh recorded the external snapshot in the owner store");
+	assert.equal(providers[0].fetchedAt, NOW);
+	assert.deepEqual(providers[0].limits?.[0].windows, [
+		{ label: "week", usedPercent: 40, windowSeconds: 604_800, resetAt: null },
+	]);
+	const automaticEvents = [...events];
+
+	// A manual refresh of changed data still answers with exactly one event, and
+	// that same response is never duplicated through the asynchronous path.
+	const manual = await bridge.handle("refresh_subscription_usage", { provider: "acme-cloud" });
+	assert.equal(manual.ok, true);
+	const manualEvent = (manual as { ok: true; event?: { name: string; data: Record<string, unknown> } }).event;
+	assert.equal(manualEvent?.name, DESKTOP_USAGE_EVENT);
+	assert.equal((manualEvent?.data as { source?: string }).source, "refresh");
+	const manualSnapshots = (manualEvent?.data as { snapshots?: DesktopUsageEntry[] }).snapshots;
+	assert.equal(manualSnapshots?.length, 1, "one event for the manual refresh's changed data");
+	assert.equal(manualSnapshots?.[0].limits?.[0].windows[0].usedPercent, 65);
+	assert.equal(events.length, automaticEvents.length, "the manual response never duplicates its event asynchronously");
+	assert.equal(fetches, 2, "the manual refresh is the only other fetch: the automatic one is not repeated");
+
+	// The regression: the automatic refresh's recording is data the owner already
+	// holds, so it owes the advertised event exactly once, before any manual refresh.
+	assert.equal(
+		automaticEvents.length,
+		1,
+		`the automatic refresh must publish exactly one ${DESKTOP_USAGE_EVENT} event; observed ${automaticEvents.length}`,
+	);
+	assert.equal(automaticEvents[0].event, DESKTOP_USAGE_EVENT);
+	const data = automaticEvents[0].data as { source?: unknown; snapshots?: DesktopUsageEntry[] };
+	assert.equal(data.source, "refresh", "the owner's fetch cycle, never a response header, produced this event");
+	assert.equal(data.snapshots?.length, 1);
+	assert.equal(data.snapshots?.[0].provider, "acme-cloud");
+	assert.equal(data.snapshots?.[0].status, "ok");
+	assert.equal(data.snapshots?.[0].fetchedAt, NOW);
+	assert.deepEqual(data.snapshots?.[0].limits?.[0].windows, [
+		{ label: "week", usedPercent: 40, windowSeconds: 604_800, resetAt: null },
+	]);
+});
+
+test("a response-header recording from the real owner still reaches the bridge as source response", async (t) => {
+	// The automatic-refresh broadcast shares one guarded observer loop with the
+	// header path: the header origin and its wired event stay exactly as before.
+	const { pi, handlers, ctx } = gentleShellHarness(t);
+	const bridge = new DesktopUsageBridge(pi, { now: () => NOW });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true);
+
+	for (const handler of handlers.get("after_provider_response") ?? []) {
+		handler(
+			{ status: 200, headers: { "anthropic-ratelimit-unified-5h-utilization": "0.25", "anthropic-ratelimit-unified-7d-utilization": "0.9" } },
+			ctx,
+		);
+	}
+	assert.equal(events.length, 1, "one header response still publishes exactly one event");
+	assert.equal(events[0].event, DESKTOP_USAGE_EVENT);
+	const data = events[0].data as { source?: unknown; snapshots?: DesktopUsageEntry[] };
+	assert.equal(data.source, "response", "a header recording keeps its response origin");
+	assert.equal(data.snapshots?.length, 1);
+	assert.equal(data.snapshots?.[0].provider, "anthropic");
+	assert.equal(data.snapshots?.[0].status, "ok");
 });
 
 // ---- Transport: capabilities advertise only the wired usage surface ----
@@ -716,4 +843,259 @@ test("get_subscription_usage answers usage_unavailable through the transport wit
 	const response = JSON.parse(widgets[0].lines[0]);
 	assert.equal(response.ok, false);
 	assert.deepEqual(response.error, { code: "usage_unavailable", message: "Usage owner unavailable for this session" });
+});
+
+
+// ---- Automatic external refresh: the behaviors the broadcast must not change ----
+
+function acmeUsage(usedPercent: number, fetchedAt: number): ProviderUsage {
+	return { provider: "acme-cloud", plan: "Acme cloud", limits: [{ name: "acme-cloud", limitReached: false, windows: [{ label: "week", usedPercent, windowSeconds: 604_800, resetAt: null }] }], fetchedAt };
+}
+
+const rateLimitKeys = (data: Record<string, unknown> | undefined) => Object.keys(data ?? {}).sort();
+
+const usedPercents = (entry: DesktopUsageEntry | undefined) => entry?.limits?.[0].windows.map((window) => window.usedPercent);
+
+test("a source registration in an active session refreshes automatically and publishes one refresh event", async (t) => {
+	const { pi, handlers, ctx } = gentleShellHarness(t, { hasUI: false });
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "acme-cloud" });
+	const bridge = new DesktopUsageBridge(pi, { now: () => NOW });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true, "the bridge subscribes to the owner before the registration");
+	for (const handler of handlers.get("session_start") ?? []) await handler({ type: "session_start", sessionId: "session-1" }, ctx);
+	let fetches = 0;
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		fetch: async (_apiKey: string | undefined, _fetch: typeof fetch, now: number) => {
+			fetches += 1;
+			return acmeUsage(40, now);
+		},
+	});
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(fetches, 1, "the registration forces exactly one refresh for the targeted provider");
+	assert.equal(events.length, 1, `the registration's own fetch must publish one event; observed ${events.length}`);
+	assert.equal(events[0].event, DESKTOP_USAGE_EVENT);
+	const data = events[0].data as { source?: unknown; snapshots?: DesktopUsageEntry[] };
+	assert.deepEqual(rateLimitKeys(data), ["snapshots", "source"], "no new rate_limit wire keys");
+	assert.equal(data.source, "refresh", "the owner's fetch cycle, never a response header, produced this event");
+	assert.deepEqual(data.snapshots?.map(usedPercents), [[40]]);
+});
+
+test("a manual delegated refresh never mutes a later owner-initiated refresh", async (t) => {
+	const clock = { now: NOW };
+	const { pi, handlers, ctx } = gentleShellHarness(t, { now: () => clock.now });
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "acme-cloud" });
+	let fetches = 0;
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		fetch: async (_apiKey: string | undefined, _fetch: typeof fetch, now: number) => {
+			fetches += 1;
+			return acmeUsage(fetches === 1 ? 65 : 80, now);
+		},
+	});
+	const bridge = new DesktopUsageBridge(pi, { now: () => clock.now });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true);
+	const manual = await bridge.handle("refresh_subscription_usage", { provider: "acme-cloud" });
+	const manualEvent = (manual as { ok: true; event?: { name: string; data: Record<string, unknown> } }).event;
+	assert.equal(manualEvent?.name, DESKTOP_USAGE_EVENT);
+	assert.deepEqual((manualEvent?.data as { snapshots?: DesktopUsageEntry[] }).snapshots?.map(usedPercents), [[65]]);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(events.length, 0, "the delegated refresh is never also broadcast asynchronously");
+	clock.now += 5 * 60_000 + 1;
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(fetches, 2, "the later turn end past the 5-minute rule refreshes the source again");
+	assert.equal(events.length, 1, `a later owner refresh must still publish; observed ${events.length}`);
+	const data = events[0].data as { source?: unknown; snapshots?: DesktopUsageEntry[] };
+	assert.equal(data.source, "refresh");
+	assert.deepEqual(data.snapshots?.map(usedPercents), [[80]]);
+});
+
+test("an automatic external refresh that fails publishes nothing and records no snapshot", async (t) => {
+	const { pi, handlers, ctx } = gentleShellHarness(t);
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "acme-cloud" });
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		fetch: async () => { throw new Error("acme unavailable"); },
+	});
+	const bridge = new DesktopUsageBridge(pi, { now: () => NOW });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true);
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(events.length, 0, "a failed automatic refresh emits no fabricated snapshot");
+	const after = await bridge.handle("get_subscription_usage", {});
+	const providers = (after as { ok: true; data: { providers: DesktopUsageEntry[] } }).data.providers;
+	assert.equal(providers.length, 1);
+	assert.equal(providers[0].fetchedAt, undefined, "no snapshot bytes may be recorded by a failing refresh");
+	assert.equal(providers[0].limits, undefined);
+});
+
+test("the builtin providers' own refresh cycle still publishes no rate_limit event", async (t) => {
+	const { pi, handlers, ctx } = gentleShellHarness(t);
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "openai-codex" });
+	const bridge = new DesktopUsageBridge(pi, { now: () => NOW });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true);
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(events.length, 0, "codex and NaN keep feeding reads only");
+});
+
+test("an overlapping automatic fetch superseded by a manual refresh publishes no stale event", async (t) => {
+	const { pi, handlers, ctx } = gentleShellHarness(t);
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "acme-cloud" });
+	let fetches = 0;
+	let releaseFirst: (value: ProviderUsage) => void = () => {};
+	const firstResult = new Promise<ProviderUsage>((resolve) => { releaseFirst = resolve; });
+	let firstStarted: () => void = () => {};
+	const started = new Promise<void>((resolve) => { firstStarted = resolve; });
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		fetch: async (_apiKey: string | undefined, _fetch: typeof fetch, now: number) => {
+			fetches += 1;
+			if (fetches === 1) { firstStarted(); return firstResult; }
+			return acmeUsage(70, now);
+		},
+	});
+	const bridge = new DesktopUsageBridge(pi, { now: () => NOW });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true);
+	for (const handler of handlers.get("agent_end") ?? []) void handler({ type: "agent_end" }, ctx);
+	await started;
+	const manual = await bridge.handle("refresh_subscription_usage", { provider: "acme-cloud" });
+	const manualEvent = (manual as { ok: true; event?: { name: string; data: Record<string, unknown> } }).event;
+	assert.equal(manualEvent?.name, DESKTOP_USAGE_EVENT);
+	assert.deepEqual((manualEvent?.data as { snapshots?: DesktopUsageEntry[] }).snapshots?.map(usedPercents), [[70]]);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(events.length, 0, "the delegated refresh stays the single report");
+	releaseFirst(acmeUsage(40, NOW));
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(events.length, 0, "the superseded automatic fetch must not publish a stale event");
+	const final = await bridge.handle("get_subscription_usage", {});
+	const providers = (final as { ok: true; data: { providers: DesktopUsageEntry[] } }).data.providers;
+	assert.deepEqual(providers.map(usedPercents), [[70]], "the newer manual snapshot owns the store");
+});
+
+test("switching the session provider moves the automatic refresh and its event to the new provider", async (t) => {
+	const clock = { now: NOW };
+	const BETA = "beta-cloud";
+	const { pi, handlers, ctx } = gentleShellHarness(t, { now: () => clock.now });
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "acme-cloud" });
+	const bridge = new DesktopUsageBridge(pi, { now: () => clock.now });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true);
+	const calls: Record<string, number> = { "acme-cloud": 0, [BETA]: 0 };
+	pi.events.emit(USAGE_SOURCE_EVENT, { schema: USAGE_SOURCE_SCHEMA, provider: "acme-cloud", fetch: async (_apiKey: string | undefined, _fetch: typeof fetch, now: number) => { calls["acme-cloud"] += 1; return acmeUsage(30, now); } });
+	pi.events.emit(USAGE_SOURCE_EVENT, { schema: USAGE_SOURCE_SCHEMA, provider: BETA, fetch: async (_apiKey: string | undefined, _fetch: typeof fetch, now: number) => { calls[BETA] += 1; return { ...acmeUsage(55, now), provider: BETA }; } });
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.deepEqual(calls, { "acme-cloud": 1, [BETA]: 0 }, "only the session's own provider is refreshed");
+	assert.deepEqual(events.map((entry) => (entry.data as { snapshots: DesktopUsageEntry[] }).snapshots[0].provider), ["acme-cloud"]);
+	Object.assign((ctx as unknown as { model: object }).model, { provider: BETA });
+	clock.now += 5 * 60_000 + 1;
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(calls[BETA], 1, "the switched-to provider is the one refreshed");
+	assert.deepEqual(events.map((entry) => (entry.data as { snapshots: DesktopUsageEntry[] }).snapshots[0].provider), ["acme-cloud", BETA]);
+	assert.equal((events[1].data as { source?: string }).source, "refresh");
+	const read = await bridge.handle("get_subscription_usage", {});
+	assert.deepEqual((read as { ok: true; data: { providers: DesktopUsageEntry[] } }).data.providers.map((entry) => entry.provider), [BETA], "reads follow the switched scope");
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(events.length, 2, "an in-window turn end adds no event");
+});
+
+test("a stale automatic result rejected by the generation guard never publishes", async (t) => {
+	const clock = { now: NOW };
+	const { pi, handlers, ctx } = gentleShellHarness(t, { now: () => clock.now });
+	Object.assign((ctx as unknown as { model: object }).model, { provider: "acme-cloud" });
+	let fetches = 0;
+	let releaseFirst: (value: ProviderUsage) => void = () => {};
+	const firstResult = new Promise<ProviderUsage>((resolve) => { releaseFirst = resolve; });
+	let firstStarted: () => void = () => {};
+	const started = new Promise<void>((resolve) => { firstStarted = resolve; });
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		fetch: async (_apiKey: string | undefined, _fetch: typeof fetch, now: number) => {
+			fetches += 1;
+			if (fetches === 1) { firstStarted(); return firstResult; }
+			return acmeUsage(80, now);
+		},
+	});
+	const bridge = new DesktopUsageBridge(pi, { now: () => clock.now });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true);
+	for (const handler of handlers.get("agent_end") ?? []) void handler({ type: "agent_end" }, ctx);
+	await started;
+	clock.now += 5 * 60_000 + 1;
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(events.length, 1, "the newer automatic refresh publishes its own change");
+	releaseFirst(acmeUsage(40, clock.now));
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.equal(events.length, 1, "the stale older result publishes nothing");
+	const final = await bridge.handle("get_subscription_usage", {});
+	assert.deepEqual((final as { ok: true; data: { providers: DesktopUsageEntry[] } }).data.providers.map(usedPercents), [[80]], "the newer snapshot owns the store");
+});
+
+test("distinct provider ids for the same account stay separate in events and reads", async (t) => {
+	const clock = { now: NOW };
+	const A = "account-primary";
+	const B = "account-secondary";
+	const { pi, handlers, ctx } = gentleShellHarness(t, { now: () => clock.now });
+	Object.assign((ctx as unknown as { model: object }).model, { provider: A });
+	const sameAccount = (provider: string, fetchedAt: number): ProviderUsage => ({ provider, plan: "Pro", limits: [{ name: "same-account", limitReached: false, windows: [{ label: "week", usedPercent: 50, windowSeconds: 604_800, resetAt: null }] }], fetchedAt });
+	const bridge = new DesktopUsageBridge(pi, { now: () => clock.now });
+	bridge.attach(ctx);
+	const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+	bridge.wire((event, data) => events.push({ event, data }));
+	const opened = await bridge.handle("get_subscription_usage", {});
+	assert.equal(opened.ok, true);
+	for (const id of [A, B]) {
+		pi.events.emit(USAGE_SOURCE_EVENT, { schema: USAGE_SOURCE_SCHEMA, provider: id, fetch: async (_apiKey: string | undefined, _fetch: typeof fetch, now: number) => sameAccount(id, now) });
+	}
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.deepEqual(events.map((entry) => (entry.data as { snapshots: DesktopUsageEntry[] }).snapshots[0].provider), [A], "the first id publishes under its own name");
+	Object.assign((ctx as unknown as { model: object }).model, { provider: B });
+	clock.now += 5 * 60_000 + 1;
+	for (const handler of handlers.get("agent_end") ?? []) await handler({ type: "agent_end" }, ctx);
+	await new Promise<void>((resolve) => setImmediate(resolve));
+	assert.deepEqual(events.map((entry) => (entry.data as { snapshots: DesktopUsageEntry[] }).snapshots[0].provider), [A, B], "identical content under another id is a separate provider, never merged");
+	assert.equal((events[1].data as { snapshots: DesktopUsageEntry[] }).snapshots.length, 1);
+	assert.equal((events[1].data as { snapshots: DesktopUsageEntry[] }).snapshots[0].plan, "Pro");
+	const read = await bridge.handle("get_subscription_usage", {});
+	assert.deepEqual(
+		(read as { ok: true; data: { providers: DesktopUsageEntry[] } }).data.providers.map((entry) => [entry.provider, entry.limits?.[0].windows[0].usedPercent]),
+		[[B, 50]],
+		"reads stay scoped to the active provider id",
+	);
 });

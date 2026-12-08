@@ -69,10 +69,10 @@ interface DesktopUsageBridgeOptions {
 
 /**
  * The Desktop domain slice for `get_subscription_usage` and
- * `refresh_subscription_usage`. It is wired to the router's `emit` so header-
- * driven snapshots become `rate_limit` events, and it owns the session-scoped
- * lifecycle: a reset (session replacement or shutdown) disconnects the owner
- * observer and drops stale async outcomes.
+ * `refresh_subscription_usage`. It is wired to the router's `emit` so the
+ * snapshots the existing owner records become `rate_limit` events, and it owns
+ * the session-scoped lifecycle: a reset (session replacement or shutdown)
+ * disconnects the owner observer and drops stale async outcomes.
  */
 export class DesktopUsageBridge {
 	private readonly pi: ExtensionAPI;
@@ -99,7 +99,7 @@ export class DesktopUsageBridge {
 		this.host = context;
 	}
 
-	/** Route header-driven `rate_limit` events through the router's sequencer. */
+	/** Route owner-recorded `rate_limit` events through the router's sequencer. */
 	wire(emit: Emit): void {
 		this.emit = emit;
 	}
@@ -168,17 +168,21 @@ export class DesktopUsageBridge {
 		}
 	}
 
-	/** Header-driven recording: the owner already parsed the headers. */
+	/** One owner recording: a response-carried snapshot or a just-settled
+	 * automatic refresh, never raw header text. */
 	private onRecorded(recorded: DesktopUsageRecordedSnapshot): void {
 		if (this.observeGeneration !== this.generation) return;
 		const emit = this.emit;
 		if (!emit) return;
 		const usage = this.validatedSnapshot(recorded);
 		if (!usage) return;
-		// A response-carried snapshot is fresh by definition; it is never
-		// refreshed, so the status is always `ok` here.
+		// The origin crosses the owner seam, so it is re-validated like every other
+		// field: only the owner's two known origins are projected, and a recording
+		// that names none keeps the contract's `response` default.
+		const source = recorded.source === "refresh" ? "refresh" : "response";
+		// A recorded snapshot is fresh by definition; it is never refreshed here.
 		const entry = projectUsageEntry(recorded.provider, "ok", usage);
-		emit(DESKTOP_USAGE_EVENT, { source: "response", snapshots: [entry] } satisfies DesktopRateLimitEvent);
+		emit(DESKTOP_USAGE_EVENT, { source, snapshots: [entry] } satisfies DesktopRateLimitEvent);
 	}
 
 	/** The owner's snapshot crosses the event bus: re-validate before projecting. */
@@ -215,7 +219,9 @@ export class DesktopUsageBridge {
 		const providers = this.projectRead(service, provider, after, true);
 		// Exactly one rate_limit event per response, carrying every snapshot this
 		// refresh actually changed. A no-op (unsupported, throttled, or failed)
-		// refresh changes nothing and therefore emits no duplicate event.
+		// refresh changes nothing and therefore emits no duplicate event. The owner
+		// suppresses its own broadcast for a delegated refresh, so this answer is
+		// the only report of these recordings.
 		const snapshots = this.changedSnapshots(before, after);
 		const data = { providers } as unknown as Record<string, unknown>;
 		if (snapshots.length === 0) return { ok: true, data };

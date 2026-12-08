@@ -2144,10 +2144,20 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		renderHost?.invalidateSidebar?.();
 		renderHost?.requestRender();
 	};
+	// Every Desktop consumer subscribed through the owner service receives the
+	// recordings the owner makes — response headers and successful automatic
+	// refreshes of a registered source — through this one guarded broadcast,
+	// already parsed. A listener never breaks usage.
+	const desktopUsageObservers = new Set<(recorded: DesktopUsageRecordedSnapshot) => void>();
+	const notifyDesktopRecorded = (recorded: DesktopUsageRecordedSnapshot) => {
+		for (const onSnapshot of [...desktopUsageObservers]) {
+			try { onSnapshot(recorded); } catch { /* a listener never breaks usage */ }
+		}
+	};
 	// One bounded, self-contained refresh per provider. Providers run
 	// concurrently: a stalled credential lookup or fetch for one can never hold
 	// the others — or the overlay opening on them — past its own window.
-	const refreshProvider = async (ctx: ExtensionContext, provider: string, source: UsageSource | undefined, force: boolean, now: number): Promise<boolean> => {
+	const refreshProvider = async (ctx: ExtensionContext, provider: string, source: UsageSource | undefined, force: boolean, now: number, origin: "owner" | "desktop"): Promise<boolean> => {
 		if (!source && provider !== CODEX_PROVIDER && provider !== NAN_PROVIDER) return false;
 		if (!force && now - (usageFetchedAt.get(provider) ?? 0) < USAGE_REFRESH_MS) return false;
 		usageFetchedAt.set(provider, now);
@@ -2209,10 +2219,15 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		}
 		usage.record(settled);
 		usageFailures.delete(provider);
+		// A Desktop request already reports its changes through the bridge.
+		// Only owner-initiated external refreshes need an observer event here.
+		if (source && origin === "owner") {
+			notifyDesktopRecorded({ provider, usage: settled, source: "refresh" });
+		}
 		notifyUsageSettled();
 		return true;
 	};
-	const refreshUsage = async (ctx: ExtensionContext, force: boolean, only?: string) => {
+	const refreshUsage = async (ctx: ExtensionContext, force: boolean, only?: string, origin: "owner" | "desktop" = "owner") => {
 		const scope = resolveUsageScope(ctx);
 		const now = deps.now();
 		// Concurrent per provider; each settle notifies the shell (and repaints
@@ -2222,16 +2237,15 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		await Promise.all(
 			scope
 				.filter((provider) => only === undefined || provider === only)
-				.map((provider) => refreshProvider(ctx, provider, usageSources.get(provider), force, now)),
+				.map((provider) => refreshProvider(ctx, provider, usageSources.get(provider), force, now, origin)),
 		);
 	};
 	// Desktop's usage slice reaches the owner only through this versioned,
 	// adapter-shaped seam — the usage analogue of the YOLO host-ui adapter. It
 	// wraps the existing UsageStore / UsageSourceRegistry / refreshUsage /
 	// after_provider_response closures; there is no second store, fetcher, or
-	// auth resolver. Header-driven snapshots are broadcast to every subscribed
-	// Desktop consumer through the shared observer set below, already parsed.
-	const desktopUsageObservers = new Set<(recorded: DesktopUsageRecordedSnapshot) => void>();
+	// auth resolver. The recordings those closures make already flow through the
+	// shared observer set and its guarded broadcast above.
 	pi.events.on(DESKTOP_USAGE_SERVICE_CHANNEL, (payload: unknown) => {
 		if (!payload || typeof payload !== "object") return;
 		const request = payload as Partial<{ context: ExtensionContext; respond(service: DesktopUsageService): void }>;
@@ -2268,7 +2282,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				// the scope, the credentials, and the fetch window itself. Anthropic
 				// is skipped there because it has no usage endpoint, so a refresh
 				// for it is a truthful no-op rather than a fabricated snapshot.
-				await refreshUsage(ctx, true, provider);
+				await refreshUsage(ctx, true, provider, "desktop");
 				return read(provider);
 			};
 			request.respond({
@@ -2324,9 +2338,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		usageFailures.delete(parsed.provider);
 		// Desktop consumers subscribed through the owner service get the already-
 		// parsed snapshot (Claude's 5h/7d windows included), never header text.
-		for (const onSnapshot of [...desktopUsageObservers]) {
-			try { onSnapshot({ provider: parsed.provider, usage: parsed }); } catch { /* a listener never breaks usage */ }
-		}
+		notifyDesktopRecorded({ provider: parsed.provider, usage: parsed });
 		renderHost?.invalidateSidebar?.();
 		renderHost?.requestRender();
 	});

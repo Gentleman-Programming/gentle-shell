@@ -83,11 +83,15 @@ export interface DesktopUsageOwnerRead {
 	providers: DesktopUsageOwnerEntry[];
 }
 
-/** A header-driven recording handed from the owner's after_provider_response to
- * a subscribed Desktop consumer: the already-parsed snapshot, never header text. */
+/** One recording handed from the owner to a subscribed Desktop consumer: the
+ * already-parsed snapshot, never header text. `source` names which owner path
+ * recorded it — a provider response's headers, or the owner's own fetch cycle
+ * for a registered external source — and defaults to `response` when the
+ * recording path does not name one. */
 export interface DesktopUsageRecordedSnapshot {
 	provider: string;
 	usage: ProviderUsage;
+	source?: "refresh" | "response";
 }
 
 /** The owner-service adapter the bridge discovers. Every method is defensive:
@@ -97,7 +101,9 @@ export interface DesktopUsageService {
 	schema: typeof DESKTOP_USAGE_SERVICE_SCHEMA;
 	read(provider?: string): DesktopUsageOwnerRead;
 	refresh(provider?: string): Promise<DesktopUsageOwnerRead>;
-	/** Subscribe to header-driven recordings. The unsubscribe stops delivery. */
+	/** Subscribe to the owner's recordings — response headers and successful
+	 * automatic refreshes — carrying the origin each one names. The unsubscribe
+	 * stops delivery. */
 	observe(onSnapshot: (recorded: DesktopUsageRecordedSnapshot) => void): () => void;
 	dispose(): void;
 }

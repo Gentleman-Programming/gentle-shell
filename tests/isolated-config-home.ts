@@ -30,18 +30,20 @@ export function removeIsolatedConfigHomes(): void {
 
 /**
  * Pin process.env.GENTLE_PI_CONFIG_HOME to a fresh empty directory for the rest
- * of this test file, unless the runner already pinned one (`pnpm test` does).
+ * of this test file, even when one is inherited (the runner's directory is
+ * shared by every file) or set empty; the original value comes back at the end.
  * For files that start the real extensions with process.env, or spawn children
  * that inherit it: a direct `node --test <file>` run would otherwise let
  * session_start write the developer's real ~/.pi/gentle-ai (R3-002: the
  * background-subagents one-time switch rewrites a global `off` there).
  */
-export function isolateProcessConfigHome(): void {
-	if (process.env.GENTLE_PI_CONFIG_HOME !== undefined) return;
+export function isolateProcessConfigHome(register: (cleanup: () => void) => void = after): void {
+	const original = process.env.GENTLE_PI_CONFIG_HOME;
 	const home = mkdtempSync(join(tmpdir(), "gentle-config-"));
 	process.env.GENTLE_PI_CONFIG_HOME = home;
-	after(() => {
-		if (process.env.GENTLE_PI_CONFIG_HOME === home) delete process.env.GENTLE_PI_CONFIG_HOME;
+	register(() => {
+		if (original === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
+		else process.env.GENTLE_PI_CONFIG_HOME = original;
 		rmSync(home, { recursive: true, force: true });
 	});
 }

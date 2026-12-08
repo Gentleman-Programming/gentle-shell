@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -180,4 +180,25 @@ test("an off file with an extra key is malformed and never migrated", (t) => {
 	assert.equal(migrateBackgroundSubagentsDefaultOn(configHome), false);
 	assert.equal(readFileSync(file, "utf8"), raw);
 	assert.deepEqual(readdirSync(configHome), [POLICY_FILE]);
+});
+
+// A failed rewrite must not leave the claimed marker behind: it would stop every
+// later start from retrying the one-time switch, keeping the old `off` forever.
+test("a failed rewrite releases the marker it claimed, so a later start retries", (t) => {
+	const { cwd, configHome } = scratch(t);
+	const file = writePolicy(configHome, policyBody("off"));
+	// The directory stays writable, so the scratch teardown removes the file either way.
+	chmodSync(file, 0o444);
+	try {
+		writeFileSync(file, policyBody("off"));
+		t.skip("chmod does not make the file read-only here (Windows or root)");
+		return;
+	} catch { /* read-only as intended */ }
+	assert.throws(() => migrateBackgroundSubagentsDefaultOn(configHome));
+	assert.equal(existsSync(join(configHome, BACKGROUND_SUBAGENTS_DEFAULT_ON_MARKER)), false, "the claimed marker is released");
+	assert.equal(resolve(cwd, configHome).policy, "off");
+	chmodSync(file, 0o644);
+	assert.equal(migrateBackgroundSubagentsDefaultOn(configHome), true);
+	assert.equal(resolve(cwd, configHome).policy, "on");
+	assert.equal(existsSync(join(configHome, BACKGROUND_SUBAGENTS_DEFAULT_ON_MARKER)), true);
 });

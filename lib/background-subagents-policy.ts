@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
 
@@ -184,7 +184,8 @@ export function writeGlobalBackgroundSubagentsPolicy(policy: BackgroundSubagents
  * nothing when the marker exists, the global file is absent, malformed or
  * already "on". Project files and the environment variable are explicit
  * per-project or per-run choices and are never touched. The marker is claimed
- * exclusively before the rewrite, so concurrent startups switch at most once.
+ * exclusively before the rewrite, so concurrent startups switch at most once;
+ * a failed rewrite releases that marker and rethrows, so a later start retries.
  * Returns whether it switched the file.
  */
 export function migrateBackgroundSubagentsDefaultOn(configHome: string): boolean {
@@ -202,6 +203,12 @@ export function migrateBackgroundSubagentsDefaultOn(configHome: string): boolean
 	} catch {
 		return false;
 	}
-	writePolicyFile(configHome, "on");
+	try {
+		writePolicyFile(configHome, "on");
+	} catch (error) {
+		// Release only the marker this call claimed, so a later start retries.
+		try { unlinkSync(marker); } catch { /* A leftover marker only skips the retry. */ }
+		throw error;
+	}
 	return true;
 }

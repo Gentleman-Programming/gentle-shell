@@ -919,9 +919,11 @@ export class AgentRunner {
 				// Admission passed: the child registers its own private job tools and is
 				// trusted to report job state for the settlement drain.
 				env[CHILD_JOBS_ENV] = "1";
-			} else if (request.agent.name === VERIFIER_AGENT && installedByPackage(request.agent)) {
+			} else if (request.agent.name === VERIFIER_AGENT && installedByPackage(request.agent) && request.agent.tools.some((tool) => !CHILD_JOB_TOOLS.has(tool))) {
 				// The packaged verifier still runs without its job tools: its prompt
 				// reports every server-dependent probe unverified with its command.
+				// An empty remainder fails below instead: no --tools would give the
+				// child Pi's default tools (edit, write), not an allowlist.
 				request = { ...request, agent: { ...request.agent, tools: request.agent.tools.filter((tool) => !CHILD_JOB_TOOLS.has(tool)) } };
 			} else {
 				const file = policy.source === "global_file" ? policy.globalFile : policy.projectFile;

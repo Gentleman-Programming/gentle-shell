@@ -216,8 +216,11 @@ for (const { tools, forwarded } of [
 // without them, while every other agent keeps the explicit admission failure.
 const VERIFY_TOOLS = ["read", "grep", "find", "bash", "codemode", "bash_background", "job_stop", "job_list"];
 const PACKAGE_VERIFY = { name: "gentle-ai-verify", scope: "global" as const, filePath: "/home/.pi/agent/agents/gentle-ai-verify.md" };
-for (const { label, agentFields, policy, launched, jobs } of [
+for (const { label, agentFields, tools = VERIFY_TOOLS, policy, launched, jobs } of [
 	{ label: "the packaged verifier", agentFields: PACKAGE_VERIFY, policy: "off", launched: true, jobs: false },
+	// Filtering the job tools must never leave an empty list: Pi would then start
+	// the child with its default tools (edit, write) instead of an allowlist.
+	{ label: "a packaged verifier declaring only job tools", agentFields: PACKAGE_VERIFY, tools: ["bash_background", "job_stop", "job_list"], policy: "off", launched: false, jobs: false },
 	{ label: "a project agent named like the verifier", agentFields: { ...PACKAGE_VERIFY, scope: "project" as const, filePath: "/repo/.pi/agents/gentle-ai-verify.md" }, policy: "off", launched: false, jobs: false },
 	{ label: "another agent", agentFields: { name: "explore" }, policy: "off", launched: false, jobs: false },
 	{ label: "the packaged verifier", agentFields: PACKAGE_VERIFY, policy: "on", launched: true, jobs: true },
@@ -227,7 +230,7 @@ for (const { label, agentFields, policy, launched, jobs } of [
 		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 		const h = harness();
 		const env = { GENTLE_PI_CONFIG_HOME: join(root, "config"), GENTLE_PI_BACKGROUND_SUBAGENTS: policy, GENTLE_PI_AGENTS_CHILD_JOBS: "1" };
-		const agent: AgentDefinition = { ...explorer, ...agentFields, tools: VERIFY_TOOLS };
+		const agent: AgentDefinition = { ...explorer, ...agentFields, tools };
 		const task = h.runner.run(request({ cwd: root, env, agent }));
 		await tick();
 		if (!launched) {

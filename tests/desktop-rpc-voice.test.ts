@@ -398,3 +398,22 @@ test("voice_status answers through the transport", async (t) => {
 	assert.equal(response.data.transcribing, false);
 	assert.equal(response.data.installing, false);
 });
+// ---- Live partials (S3) ----
+
+test("live partials travel one-shot in voice_update and clear on stop", async () => {
+	const fixture = makeFixture({ installed: true });
+	await call(fixture, "voice_start");
+	await settle();
+	fixture.sessions[0]!.options.onPartial?.("hola");
+	await settle();
+	const withPartial = updates(fixture).filter((update) => update.partial !== undefined);
+	assert.equal(withPartial.length, 1);
+	assert.equal(withPartial[0]!.partial, "hola");
+	fixture.sessions[0]!.options.onPartial?.("hola mundo");
+	await settle();
+	assert.equal(updates(fixture).filter((update) => update.partial !== undefined).length, 2);
+	await call(fixture, "voice_stop");
+	await settle();
+	assert.equal((await statusOf(fixture)).recording, false);
+	assert.equal(updates(fixture).at(-1)!.partial, undefined);
+});

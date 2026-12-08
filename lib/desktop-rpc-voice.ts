@@ -46,6 +46,8 @@ export interface DesktopVoiceTranscript {
 /** The `voice_update` event payload: status fields plus the one-shot transcript. */
 export interface DesktopVoiceUpdate extends DesktopVoiceStatus {
 	transcript?: DesktopVoiceTranscript;
+	/** Live text so far while recording (S3); one-shot per event, like transcript. */
+	partial?: string;
 }
 
 export const INVALID_VOICE_PARAMS = { code: "invalid_request", message: "Invalid voice parameters" } as const;
@@ -126,6 +128,7 @@ export class DesktopVoiceBridge {
 	private session: VoiceSession | undefined;
 	private stopping = false;
 	private pendingTranscript: DesktopVoiceTranscript | undefined;
+	private pendingPartial: string | undefined;
 	private installTask: Promise<void> | undefined;
 	private installProgress: DesktopVoiceDownload | null = null;
 	private lastError: string | null = null;
@@ -159,6 +162,7 @@ export class DesktopVoiceBridge {
 		this.lastError = null;
 		this.stopping = false;
 		this.pendingTranscript = undefined;
+		this.pendingPartial = undefined;
 	}
 
 	async handle(method: string, params: Record<string, unknown>): Promise<DesktopRpcOutcome | undefined> {
@@ -206,12 +210,16 @@ export class DesktopVoiceBridge {
 				if (!emit) return;
 				const status = await this.status();
 				const transcript = this.pendingTranscript;
-				const payload: DesktopVoiceUpdate = transcript ? { ...status, transcript } : status;
+				const partial = this.pendingPartial;
+				const payload: DesktopVoiceUpdate = { ...status };
+				if (transcript) payload.transcript = transcript;
+				if (partial !== undefined) payload.partial = partial;
 				const key = JSON.stringify(payload);
 				if (key === this.lastEmitted) return;
 				this.lastEmitted = key;
-				// The transcript crosses exactly once, with this event.
+				// The transcript and the live partial cross exactly once, with this event.
 				this.pendingTranscript = undefined;
+				this.pendingPartial = undefined;
 				emit(DESKTOP_VOICE_EVENT, payload as unknown as Record<string, unknown>);
 			})
 			.catch(() => {});
@@ -269,6 +277,10 @@ export class DesktopVoiceBridge {
 			voiceHome: this.options.voiceHome,
 			env: this.options.env,
 			maxRecordingMs: minutes * 60_000,
+			onPartial: (text) => {
+				this.pendingPartial = text;
+				this.queueStatus();
+			},
 			onStateChange: (state) => {
 				this.queueStatus();
 				// The recording limit ends capture by itself: collect the outcome
@@ -316,12 +328,14 @@ export class DesktopVoiceBridge {
 				if (this.session === session) this.session = undefined;
 				this.stopping = false;
 				this.lastError = null;
+				this.pendingPartial = undefined;
 				this.pendingTranscript = { text: transcript.text, truncated: transcript.truncated };
 				this.queueStatus();
 			},
 			(error) => {
 				if (this.session === session) this.session = undefined;
 				this.stopping = false;
+				this.pendingPartial = undefined;
 				this.lastError = stopErrorCode(error);
 				this.queueStatus();
 			},
@@ -332,6 +346,7 @@ export class DesktopVoiceBridge {
 		const session = this.session;
 		this.session = undefined;
 		this.pendingTranscript = undefined;
+		this.pendingPartial = undefined;
 		if (session) await session.cancel().catch(() => {});
 		this.lastError = null;
 		this.queueStatus();

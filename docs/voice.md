@@ -52,10 +52,13 @@ session directly — the TUI command and its push-to-talk are not involved.
 | `voice_cancel` | Discards the recording without transcribing; a no-op when nothing records. |
 
 No voice method blocks the serial Desktop RPC channel on capture or decode.
+While recording, the worker re-decodes the accumulated audio every few seconds
+and each text so far travels as a one-shot `partial` in `voice_update` (the
+start request enables it; the TUI never does, so its behavior is unchanged).
 The `voice_update` event carries the same fields as `voice_status` plus the
-one-shot `transcript`: install progress (throttled), recording state changes,
-the recording-limit auto-stop (which delivers its transcript the same way),
-transcript delivery, and failures. A session reset cancels any recording so no
+one-shot `transcript` and `partial`: install progress (throttled), recording
+state changes, the recording-limit auto-stop (which delivers its transcript
+the same way), transcript delivery, live partials, and failures. A session reset cancels any recording so no
 microphone survives the session; an install in flight survives the reset and
 the next session reads its progress through `voice_status`. The transcript
 crosses only in `voice_update`; the app inserts it into the composer draft and

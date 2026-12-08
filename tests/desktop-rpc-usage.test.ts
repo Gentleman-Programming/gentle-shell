@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -581,7 +581,7 @@ function gentleShellHarness(t: test.TestContext, options: { hasUI?: boolean; now
 			setEditorComponent: () => {},
 		},
 	} as unknown as ExtensionContext;
-	return { pi, handlers, ctx, fetchCalls };
+	return { pi, handlers, ctx, fetchCalls, home };
 }
 
 test("the real owner service delivers Claude 5h/7d windows from response headers as structured rate_limit snapshots", async (t) => {
@@ -1229,6 +1229,58 @@ test("a delegated refresh omits recordings replaced while another provider is pe
 	const event = manual.event?.data as { source: string; snapshots: DesktopUsageEntry[] } | undefined;
 	assert.equal(event?.source, "refresh");
 	assert.deepEqual(event?.snapshots.map((entry) => [entry.provider, usedPercents(entry)]), [[codex.provider, [40]]]);
+});
+
+test("a delegated refresh omits an identical snapshot replaced by an automatic recording", async (t) => {
+	const { pi, handlers, ctx, home } = gentleShellHarness(t, { hasUI: false });
+	Object.assign(ctx.model!, { provider: "acme-cloud" });
+	Object.assign(ctx.sessionManager, { getSessionId: () => "usage-identical-replacement" });
+	writeFileSync(join(home, "profiles.json"), JSON.stringify({
+		kind: "gentle-pi.agent_model_profiles", version: 1, active: "usage-scope",
+		profiles: { "usage-scope": { worker: { model: "beta-cloud/fixture" } } },
+	}));
+	for (const handler of handlers.get("session_start") ?? []) await handler({ type: "session_start", sessionId: "usage-identical-replacement" }, ctx);
+	const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+	const register = (provider: string, fetch: () => Promise<ProviderUsage>) =>
+		pi.events.emit(USAGE_SOURCE_EVENT, { schema: USAGE_SOURCE_SCHEMA, provider, fetch });
+	const betaUsage = (percent: number) => ({ ...acmeUsage(percent, NOW), provider: "beta-cloud" });
+	const cached = acmeUsage(73, NOW);
+	let acmeFetches = 0;
+	let betaFetches = 0;
+	let releaseBeta: (usage: ProviderUsage) => void = () => {};
+	const betaPending = new Promise<ProviderUsage>((resolve) => { releaseBeta = resolve; });
+	t.after(() => releaseBeta(betaUsage(90)));
+	register("acme-cloud", async () => ++acmeFetches === 1 ? acmeUsage(12, NOW) : cached);
+	register("beta-cloud", async () => ++betaFetches === 1 ? betaUsage(20) : betaPending);
+	await flush();
+
+	const bridge = new DesktopUsageBridge(pi, { now: () => NOW });
+	bridge.attach(ctx);
+	const snapshots = (data: { snapshots?: unknown }) => (data.snapshots as DesktopUsageEntry[]).map((entry) => [entry.provider, usedPercents(entry), entry.fetchedAt]);
+	const automatic: unknown[] = [];
+	bridge.wire((event, data) => automatic.push([event, data.source, snapshots(data)]));
+	const read = async (provider?: string) => {
+		const outcome = await bridge.handle("get_subscription_usage", provider === undefined ? {} : { provider });
+		assert.ok(outcome.ok);
+		return (outcome.data.providers as DesktopUsageEntry[]).map(usedPercents);
+	};
+	assert.deepEqual(await read(), [[12], [20]]);
+	const delegated = bridge.handle("refresh_subscription_usage", {});
+	await flush();
+	assert.equal(betaFetches, 2, "Beta's delegated fetch is still pending");
+	assert.deepEqual(await read("acme-cloud"), [[73]], "Acme's delegated fetch has already recorded");
+	assert.deepEqual(automatic, []);
+	register("acme-cloud", async () => cached);
+	await flush();
+	assert.deepEqual(automatic, [[DESKTOP_USAGE_EVENT, "refresh", [["acme-cloud", [73], NOW]]]]);
+
+	releaseBeta(betaUsage(90));
+	const manual = await delegated;
+	assert.ok(manual.ok);
+	assert.deepEqual((manual.data.providers as DesktopUsageEntry[]).map(usedPercents), [[73], [90]]);
+	assert.equal(manual.event?.name, DESKTOP_USAGE_EVENT);
+	assert.equal(manual.event.data.source, "refresh");
+	assert.deepEqual(snapshots(manual.event.data), [["beta-cloud", [90], NOW]], "the identical automatic recording must not be sent again");
 });
 
 // ---- The event entry is the same safe projection a read answers ----

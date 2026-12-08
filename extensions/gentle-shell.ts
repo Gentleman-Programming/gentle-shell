@@ -2291,9 +2291,14 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				// is skipped there because it has no usage endpoint, so a refresh
 				// for it is a truthful no-op rather than a fabricated snapshot.
 				const recorded = await refreshUsage(ctx, true, provider, "desktop");
-				// The bridge reports this invocation's own recordings, never another
-				// invocation's: an empty array is an explicit "recorded nothing".
-				return { ...read(provider), recorded: recorded.map((snapshot) => ({ provider: snapshot.provider, snapshot })) };
+				// A later refresh can replace a recording with the same data and timestamp.
+				// Only the store can distinguish those writes by identity.
+				return {
+					...read(provider),
+					recorded: recorded
+						.filter((snapshot) => usage.get(snapshot.provider) === snapshot)
+						.map((snapshot) => ({ provider: snapshot.provider, snapshot })),
+				};
 			};
 			request.respond({
 				schema: DESKTOP_USAGE_SERVICE_SCHEMA,

@@ -275,7 +275,16 @@ export function bundledPi(install: BundledInstall, input: { platform: string; fs
 // (S2, S6): the startup policy, and ENGRAM_BIN is the Shell-owned guard, so no
 // provider, whatever loaded it, runs an Engram binary against a store; allowed
 // memory reaches the shared server through ENGRAM_URL only.
-export const ENGRAM_COMPANION_SOURCE = "npm:gentle-engram";
+// Exact companion pin paired with the bundled Engram core (see
+// BUNDLED_ENGRAM_CONTRACT below). The Separate installer parses this exact
+// declaration and only accepts a pinned x.y.z version (an unpinned declaration
+// made it silently skip provisioning the Engram core, #3786). Bump it together
+// with the core/contract pairing.
+export const ENGRAM_COMPANION_SOURCE = "npm:gentle-engram@0.8.0";
+// Unversioned companion source Shell registers in its own home so Pi's normal
+// package updates keep the companion current, while ENGRAM_COMPANION_SOURCE
+// remains the exact paired pin the Separate installer provisions from.
+export const ENGRAM_COMPANION_UPDATE_SOURCE = "npm:gentle-engram";
 export const ENGRAM_RECOVERY_NOTICE = "Engram memory disabled: Shell could not verify safe server reuse. Matching versions or updating alone do not prove compatibility. Reuse requires a server on 127.0.0.1:7437 with verified /compatibility evidence; Shell never stops or replaces a server already listening there. Back up existing Engram data before manual changes; do not delete it or bypass the safety check. Shell rechecks on every launch and remains usable without memory.";
 export const ENGRAM_START_FAILED_NOTICE = "Engram memory disabled for this launch: Shell could not start the shared Engram server, or it did not report ready in time. Restart Shell to retry; if another program holds 127.0.0.1:7437, stop it first. Shell remains usable without memory.";
 export const ENGRAM_NEWER_SCHEMA_NOTICE = "Engram memory disabled: ~/.engram was migrated by a newer Engram than Shell's bundled core, so Shell will not start a server on it. Start that newer Engram's server yourself (engram serve); Shell reuses a running server with verified /compatibility evidence. Back up the store; do not delete or downgrade it. Shell remains usable without memory.";

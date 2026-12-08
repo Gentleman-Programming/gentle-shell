@@ -500,3 +500,14 @@ test("a provider-style instance-id spawn against the environment Shell builds fa
 	assert.notEqual(result.status, 0);
 	assert.doesNotMatch(result.stdout, /^[a-f0-9]{32}$/m);
 });
+
+test("ENGRAM_COMPANION_SOURCE carries an exact pin for the Separate installer while ENGRAM_COMPANION_UPDATE_SOURCE stays unversioned", () => {
+	const installerPattern = /^export const ENGRAM_COMPANION_SOURCE = "npm:gentle-engram@((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))";$/m;
+	for (const relativePath of [["lib", "gentle-shell-bundled.ts"], ["runtime", "gentle-shell-bundled.mjs"]]) {
+		const source = readFileSync(join(repository, ...relativePath), "utf8");
+		const match = installerPattern.exec(source);
+		assert.ok(match, `${relativePath.join("/")} must declare an exact pinned ENGRAM_COMPANION_SOURCE`);
+		assert.equal(shell.ENGRAM_COMPANION_SOURCE, `npm:gentle-engram@${match[1]}`);
+	}
+	assert.equal(shell.ENGRAM_COMPANION_UPDATE_SOURCE, "npm:gentle-engram");
+});

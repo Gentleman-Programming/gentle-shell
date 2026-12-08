@@ -75,7 +75,7 @@ import { formatImportPiReport, importPi } from "../runtime/gentle-shell-import-p
 import {
 	BUNDLED_VERIFY_ENV,
 	classifyEngramStartup,
-	ENGRAM_COMPANION_SOURCE,
+	ENGRAM_COMPANION_UPDATE_SOURCE,
 	ENGRAM_DEFAULT_URL,
 	ENGRAM_RECOVERY_NOTICE,
 	ENGRAM_START_FAILED_NOTICE,
@@ -364,12 +364,12 @@ async function migrateManagedEngramCompanion(home, homeHadContentBeforeBootstrap
 		});
 		if (localSelected || currentNpmSources.length !== 1 || currentNpmSources[0] !== LEGACY_ENGRAM_COMPANION_SOURCE) throw new Error("companion selection changed");
 		const manager = new DefaultPackageManager({ cwd: process.cwd(), agentDir: home.dir, settingsManager: settings });
-		manager.addSourceToSettings(ENGRAM_COMPANION_SOURCE);
+		manager.addSourceToSettings(ENGRAM_COMPANION_UPDATE_SOURCE);
 		await settings.flush();
 		const errors = settings.drainErrors();
 		if (errors.length) throw errors[0].error;
 		const persisted = JSON.parse(readJsonIfExists(settingsPath) ?? "{}").packages;
-		if (!Array.isArray(persisted) || !persisted.some((entry) => companionSource(entry) === ENGRAM_COMPANION_SOURCE)) throw new Error("companion selection was not saved");
+		if (!Array.isArray(persisted) || !persisted.some((entry) => companionSource(entry) === ENGRAM_COMPANION_UPDATE_SOURCE)) throw new Error("companion selection was not saved");
 		return { ok: true };
 	} catch (error) {
 		return { ok: false, exitCode: 1, message: `gentle-shell: could not prepare the managed gentle-engram package for updates (${error.message}); review its selection before retrying` };
@@ -461,11 +461,11 @@ async function ensureEngramCompanion(home, runtime, stdio, timeoutMs, homeHadCon
 		return { ok: false, exitCode: 1, message: "gentle-shell: selected gentle-engram lacks engram.startupPolicy=1; update it and recheck (selection preserved)" };
 	}
 	if (local || !ownsCompanionHome(home, homeHadContentBeforeBootstrap)) return { ok: true };
-	process.stderr.write(`gentle-shell: installing policy-capable companion ${ENGRAM_COMPANION_SOURCE} through Pi\n`);
-	const result = await spawnAndWait(runtime.command, [...runtime.args, "install", ENGRAM_COMPANION_SOURCE], buildSetupEnv(home, runtime), stdio, timeoutMs);
+	process.stderr.write(`gentle-shell: installing policy-capable companion ${ENGRAM_COMPANION_UPDATE_SOURCE} through Pi\n`);
+	const result = await spawnAndWait(runtime.command, [...runtime.args, "install", ENGRAM_COMPANION_UPDATE_SOURCE], buildSetupEnv(home, runtime), stdio, timeoutMs);
 	let declared = false;
 	try {
-		declared = JSON.parse(readJsonIfExists(join(home.dir, "settings.json")) ?? "{}").packages?.some((entry) => companionSource(entry) === ENGRAM_COMPANION_SOURCE) === true;
+		declared = JSON.parse(readJsonIfExists(join(home.dir, "settings.json")) ?? "{}").packages?.some((entry) => companionSource(entry) === ENGRAM_COMPANION_UPDATE_SOURCE) === true;
 	} catch { /* Missing or malformed readback cannot establish enforcement. */ }
 	if (!result.ok || result.timedOut || !declared || !supportsEngramStartupPolicy(readJsonIfExists(metadata))) {
 		return { ok: false, exitCode: 1, message: "gentle-shell: companion installation did not establish engram.startupPolicy=1; the Engram guard still keeps unverified stores closed. Repair gentle-engram, then restart Shell." };

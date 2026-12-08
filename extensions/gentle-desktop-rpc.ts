@@ -22,6 +22,7 @@ import { DESKTOP_DESIGN_EVENTS, DESKTOP_DESIGN_METHODS } from "../lib/desktop-rp
 import { DesktopDesignBridge } from "../lib/desktop-design-service.ts";
 import { DESKTOP_JOBS_EVENTS, DESKTOP_JOBS_METHODS } from "../lib/desktop-rpc-jobs.ts";
 import { DesktopJobsBridge } from "../lib/desktop-jobs-service.ts";
+import { DESKTOP_VOICE_EVENTS, DESKTOP_VOICE_METHODS, DesktopVoiceBridge } from "../lib/desktop-rpc-voice.ts";
 import { DESKTOP_AGENTS_EVENTS, DESKTOP_AGENTS_METHODS } from "../lib/desktop-rpc-agents.ts";
 import { DesktopAgentsBridge } from "../lib/desktop-agents-service.ts";
 import { DESKTOP_CHANGES_EVENTS, DESKTOP_CHANGES_METHODS } from "../lib/desktop-rpc-changes.ts";
@@ -108,6 +109,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	const usage = new DesktopUsageBridge(pi);
 	const design = new DesktopDesignBridge(pi);
 	const jobs = new DesktopJobsBridge(pi);
+	const voice = new DesktopVoiceBridge();
 	const agents = new DesktopAgentsBridge(pi);
 	const profiles = new DesktopProfilesBridge(pi);
 	const sessions = new DesktopSessionBridge(pi);
@@ -166,6 +168,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			if (designOutcome !== undefined) return designOutcome;
 			const jobsOutcome = await jobs.handle(method, params);
 			if (jobsOutcome !== undefined) return jobsOutcome;
+			const voiceOutcome = await voice.handle(method, params);
+			if (voiceOutcome !== undefined) return voiceOutcome;
 			const profilesOutcome = await profiles.handle(method, params);
 			if (profilesOutcome !== undefined) return profilesOutcome;
 			const bindingOutcome = await profileBinding.handle(method, params);
@@ -189,9 +193,9 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			return updates.handle(method, params);
 		})();
 	};
-	const events = [...DESKTOP_CONFIG_EVENTS, DESKTOP_PERMISSION_EVENT, ...DESKTOP_USAGE_EVENTS, ...DESKTOP_DESIGN_EVENTS, ...DESKTOP_JOBS_EVENTS, ...DESKTOP_PROFILES_EVENTS, ...DESKTOP_AGENTS_EVENTS, ...DESKTOP_SESSIONS_EVENTS, ...DESKTOP_CHANGES_EVENTS, ...DESKTOP_REVIEW_EVENTS, ...DESKTOP_STATS_EVENTS, ...DESKTOP_UPDATES_EVENTS, ...DESKTOP_AGENT_DEFINITIONS_EVENTS, ...DESKTOP_STATUS_EVENTS, ...DESKTOP_BACKGROUND_SUBAGENTS_EVENTS, ...DESKTOP_PROFILE_BINDING_EVENTS, ...DESKTOP_AUTH_EVENTS];
+	const events = [...DESKTOP_CONFIG_EVENTS, DESKTOP_PERMISSION_EVENT, ...DESKTOP_USAGE_EVENTS, ...DESKTOP_DESIGN_EVENTS, ...DESKTOP_JOBS_EVENTS, ...DESKTOP_VOICE_EVENTS, ...DESKTOP_PROFILES_EVENTS, ...DESKTOP_AGENTS_EVENTS, ...DESKTOP_SESSIONS_EVENTS, ...DESKTOP_CHANGES_EVENTS, ...DESKTOP_REVIEW_EVENTS, ...DESKTOP_STATS_EVENTS, ...DESKTOP_UPDATES_EVENTS, ...DESKTOP_AGENT_DEFINITIONS_EVENTS, ...DESKTOP_STATUS_EVENTS, ...DESKTOP_BACKGROUND_SUBAGENTS_EVENTS, ...DESKTOP_PROFILE_BINDING_EVENTS, ...DESKTOP_AUTH_EVENTS];
 	const router = new DesktopRpcRouter(
-		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS, ...DESKTOP_TELEMETRY_METHODS],
+		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_VOICE_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS, ...DESKTOP_TELEMETRY_METHODS],
 		// `session_snapshot` is advertised only while the feed owner seam is wired.
 		// `telemetry_changed` likewise: only while its state-directory watcher is open.
 		() => [...events, ...(telemetry.wired ? DESKTOP_TELEMETRY_EVENTS : []), ...(sessions.wired ? DESKTOP_SESSION_EVENTS : [])],
@@ -211,6 +215,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		usage.reset();
 		design.reset();
 		jobs.reset();
+		voice.reset();
 		profiles.reset();
 		agents.reset();
 		sessions.reset();
@@ -231,6 +236,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		if (!isInteractiveRpcHost(ctx.mode)) return;
 		design.attach(ctx);
 		jobs.attach(ctx);
+		voice.attach(ctx);
+		voice.wire((event, data) => router.emit(event, data));
 		agents.attach(ctx);
 		sessions.attach(ctx);
 		activePublish = publisher(ctx);
@@ -293,6 +300,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		usage.reset();
 		design.reset();
 		jobs.reset();
+		voice.reset();
 		profiles.reset();
 		agents.reset();
 		sessions.reset();
@@ -328,6 +336,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			usage.attach(ctx);
 			design.attach(ctx);
 			jobs.attach(ctx);
+			voice.attach(ctx);
 			profiles.attach(ctx);
 			agents.attach(ctx);
 			sessions.attach(ctx);

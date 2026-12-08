@@ -10662,3 +10662,80 @@ test("issue #3563: providerless project pin falls back when unconfigured and is 
 		await h.fire("session_shutdown", ctx);
 	}
 });
+
+test("issue #3563: fuzzy bare project pin resolves configured model and still falls back when only unconfigured model matches", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-fuzzy-pin-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-fuzzy-pin-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-fuzzy-pin-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-verify.md"), "---\ndescription: Verify codebase\ntools: [read]\n---\nVerify files.");
+	writeFileSync(join(agentHomeDir, "settings.json"), `${JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.4" })}\n`);
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({
+		model_profiles: {
+			"gentle-ai-explore": { model: "sonnet" },
+			"gentle-ai-verify": { model: "glm5.3" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "openai", id: "gpt-5.4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "nan", id: "glm5.3-flash" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-fuzzy-configured", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4" },
+			"fuzzy bare project pin matching a configured model must resolve instead of falling back to the OpenAI session default",
+		);
+		assert.equal(dialogs.length, 0, "resolved fuzzy bare project pin must not emit a fallback warning");
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-fuzzy-unconfigured", { agent: "gentle-ai-verify", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"fuzzy bare project pin matching only an unconfigured provider must still fall back to the configured session model",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("gentle-ai-verify") && line.includes("glm5.3") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for unconfigured fuzzy selector; got: ${dialogs.join("\n")}`,
+		);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});

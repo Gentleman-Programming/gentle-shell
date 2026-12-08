@@ -314,7 +314,7 @@ async function createProviderAuthChecker(
 		hasConfiguredAuth?: (model: { provider: string; id: string }) => boolean;
 	};
 	let availableProviders: Set<string> | undefined;
-	let availableModels: Array<{ provider: string; id: string }> | undefined;
+	let availableModels: Array<{ provider: string; id: string; name?: string }> | undefined;
 	if (typeof candidate.getAvailable === "function") {
 		try {
 			const raw = candidate.getAvailable();
@@ -326,10 +326,11 @@ async function createProviderAuthChecker(
 					if (!model || typeof model !== "object") continue;
 					const provider = (model as { provider?: unknown }).provider;
 					const id = (model as { id?: unknown }).id;
+					const name = (model as { name?: unknown }).name;
 					if (typeof provider === "string" && provider.length > 0) {
 						availableProviders.add(provider);
 						if (typeof id === "string" && id.length > 0) {
-							availableModels.push({ provider, id });
+							availableModels.push(typeof name === "string" && name.length > 0 ? { provider, id, name } : { provider, id });
 						}
 					}
 				}
@@ -354,19 +355,20 @@ async function createProviderAuthChecker(
 		}
 		return availableProviders !== undefined ? availableProviders.has(provider) : true;
 	};
-	const configuredModels = (): Array<{ provider: string; id: string }> => {
+	const configuredModels = (): Array<{ provider: string; id: string; name?: string }> => {
 		if (availableModels !== undefined) return availableModels;
 		if (typeof candidate.getAll !== "function") return [];
 		try {
 			const raw = candidate.getAll();
 			if (!Array.isArray(raw)) return [];
-			const models: Array<{ provider: string; id: string }> = [];
+			const models: Array<{ provider: string; id: string; name?: string }> = [];
 			for (const model of raw) {
 				if (!model || typeof model !== "object") continue;
 				const provider = (model as { provider?: unknown }).provider;
 				const id = (model as { id?: unknown }).id;
+				const name = (model as { name?: unknown }).name;
 				if (typeof provider === "string" && provider.length > 0 && typeof id === "string" && id.length > 0 && isProviderConfigured(provider)) {
-					models.push({ provider, id });
+					models.push(typeof name === "string" && name.length > 0 ? { provider, id, name } : { provider, id });
 				}
 			}
 			return models;
@@ -377,10 +379,22 @@ async function createProviderAuthChecker(
 	const resolveBareModel = (id: string): ModelRef | undefined => {
 		const lowerId = id.trim().toLowerCase();
 		if (lowerId.length === 0) return undefined;
-		const matches = configuredModels().filter((model) => model.id.toLowerCase() === lowerId);
-		const providers = new Set(matches.map((model) => model.provider));
-		if (providers.size !== 1) return undefined;
-		return { provider: matches[0]!.provider, id: matches[0]!.id };
+		const models = configuredModels();
+		const exactMatches = models.filter((model) => model.id.toLowerCase() === lowerId);
+		if (exactMatches.length > 0) {
+			const providers = new Set(exactMatches.map((model) => model.provider));
+			return providers.size === 1 ? { provider: exactMatches[0]!.provider, id: exactMatches[0]!.id } : undefined;
+		}
+		const fuzzyMatches = models.filter(
+			(model) => model.id.toLowerCase().includes(lowerId) || (model.name?.toLowerCase().includes(lowerId) ?? false),
+		);
+		if (fuzzyMatches.length === 0) return undefined;
+		const aliases = fuzzyMatches.filter((model) => model.id.endsWith("-latest") || !/-\d{8}$/.test(model.id));
+		const best = [...(aliases.length > 0 ? aliases : fuzzyMatches)].sort((a, b) => b.id.localeCompare(a.id))[0];
+		if (!best) return undefined;
+		const tiedProviders = new Set(fuzzyMatches.filter((model) => model.id === best.id).map((model) => model.provider));
+		if (tiedProviders.size !== 1) return undefined;
+		return { provider: best.provider, id: best.id };
 	};
 	return { isProviderConfigured, resolveBareModel };
 }

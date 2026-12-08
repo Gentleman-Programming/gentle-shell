@@ -26,6 +26,36 @@ export interface RemoteIntercomSendInput {
 	/** The activation id the peer listed, never a session name. */
 	to: string;
 	text: string;
+	/** How long a silent peer may hold this send; the default is `INTERCOM_SEND_TIMEOUT_MS`. */
+	timeoutMs?: number;
+}
+
+/** A peer that accepted the connection but stays silent is cut off after this long, not held until the OS gives up. */
+export const INTERCOM_SEND_TIMEOUT_MS = 5_000;
+
+/** The error a timed-out send fails with, so callers can tell a timeout from a refusal. */
+const TIMEOUT_ERROR = Object.assign(new Error("intercom send timed out"), { code: "send_timeout" });
+
+/** Races `promise` against `ms`; a value that arrives late, after the timeout already rejected, is destroyed. */
+function raceTimeout<T extends { destroy(): void }>(promise: Promise<T>, ms: number): Promise<T> {
+	let timedOut = false;
+	return new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => {
+			timedOut = true;
+			reject(TIMEOUT_ERROR);
+		}, ms);
+		promise.then(
+			(value) => {
+				clearTimeout(timer);
+				if (timedOut) value.destroy();
+				else resolve(value);
+			},
+			(error) => {
+				clearTimeout(timer);
+				reject(error);
+			},
+		);
+	});
 }
 
 /** This machine, whose plain-HTTP bridge needs no certificate to pin. */
@@ -39,7 +69,7 @@ function unreachable(peer: IntercomPeer, reason: string): RemoteIntercomSendResu
 }
 
 /** One POST over `socket` when it was pinned, else one plain-HTTP connection; never a second attempt. */
-function postSend(peer: IntercomPeer, body: string, socket: Socket | undefined): Promise<number> {
+function postSend(peer: IntercomPeer, body: string, socket: Socket | undefined, timeoutMs: number): Promise<number> {
 	const { promise, resolve, reject } = Promise.withResolvers<number>();
 	const options = {
 		host: peer.host,
@@ -62,6 +92,9 @@ function postSend(peer: IntercomPeer, body: string, socket: Socket | undefined):
 	};
 	const req = socket === undefined ? httpRequest({ ...options, agent: false }, onResponse) : httpsRequest(options, onResponse);
 	req.once("error", reject);
+	// Covers a peer that completed the handshake but never answers: without this, the
+	// caller hangs until the socket dies on its own.
+	req.setTimeout(timeoutMs, () => req.destroy(TIMEOUT_ERROR));
 	req.end(body);
 	return promise;
 }
@@ -74,6 +107,7 @@ function postSend(peer: IntercomPeer, body: string, socket: Socket | undefined):
  */
 export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput): Promise<RemoteIntercomSendResult> {
 	const { peer, to, text } = input;
+	const timeoutMs = input.timeoutMs ?? INTERCOM_SEND_TIMEOUT_MS;
 	// `to` and `text` travel as JSON: this is exactly what the bridge's body bound measures.
 	const body = JSON.stringify({ to, text });
 	if (Buffer.byteLength(body, "utf8") > INTERCOM_LIMITS.bodyBytes) return { status: "too-large" };
@@ -84,18 +118,20 @@ export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput):
 	let socket: Socket | undefined;
 	if (peer.tlsFingerprint) {
 		try {
-			socket = await connectPinned({ host: peer.host, port: peer.port }, peer.tlsFingerprint);
+			socket = await raceTimeout(connectPinned({ host: peer.host, port: peer.port }, peer.tlsFingerprint), timeoutMs);
 		} catch (error) {
 			const mismatch = typeof error === "object" && error !== null && "code" in error && error.code === "fingerprint_mismatch";
-			return unreachable(peer, mismatch ? "presented a certificate fingerprint that is not the pinned one" : "could not be reached");
+			const timedOut = typeof error === "object" && error !== null && "code" in error && error.code === "send_timeout";
+			return unreachable(peer, mismatch ? "presented a certificate fingerprint that is not the pinned one" : timedOut ? "accepted the connection but did not answer in time" : "could not be reached");
 		}
 	}
 
 	let status: number;
 	try {
-		status = await postSend(peer, body, socket);
-	} catch {
-		return unreachable(peer, "could not be reached");
+		status = await postSend(peer, body, socket, timeoutMs);
+	} catch (error) {
+		const timedOut = typeof error === "object" && error !== null && "code" in error && error.code === "send_timeout";
+		return unreachable(peer, timedOut ? "accepted the connection but did not answer in time" : "could not be reached");
 	} finally {
 		socket?.destroy();
 	}

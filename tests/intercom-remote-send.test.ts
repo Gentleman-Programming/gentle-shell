@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
+import { createServer as createTlsServer } from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
@@ -209,4 +210,50 @@ test("an oversized message is refused locally, so the peer never receives it", a
 	const result = await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "x".repeat(16 * 1024) });
 	assert.equal(expectStatus(result, "too-large").status, "too-large");
 	assert.deepEqual(inbox.drainLocal(), []);
+});
+
+/** A TCP server that accepts connections and then stays silent: the worst a peer can do without closing. */
+async function silentServer(tls: false): Promise<{ port: number; close: () => void }>;
+async function silentServer(tls: true, cert: { certPem: string; keyPem: string }): Promise<{ port: number; close: () => void }>;
+async function silentServer(tls: boolean, cert?: { certPem: string; keyPem: string }): Promise<{ port: number; close: () => void }> {
+	const sockets = new Set<Socket>();
+	const track = (socket: Socket) => {
+		sockets.add(socket);
+		socket.once("close", () => sockets.delete(socket));
+	};
+	const server = tls
+		? createTlsServer({ key: cert!.keyPem, cert: cert!.certPem }, track)
+		: createNetServer(track);
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	return {
+		port: (server.address() as AddressInfo).port,
+		close: () => {
+			for (const socket of sockets) socket.destroy();
+			server.close();
+		},
+	};
+}
+
+test("a peer that accepts the connection but never completes the handshake is cut off by the timeout", { timeout: 3000 }, async () => {
+	const { token } = await fixture();
+	const silent = await silentServer(false);
+	cleanups.push(() => silent.close());
+	const peer: IntercomPeer = { name: PEER_NAME, host: "127.0.0.1", port: silent.port, tlsFingerprint: FINGERPRINT, token: token(["intercom"]) };
+
+	const result = await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "hello", timeoutMs: 200 });
+	const refused = expectStatus(result, "unreachable");
+	assert.match(refused.message, /workbox/);
+	assert.match(refused.message, /in time/, "the failure names the timeout, not a generic refusal");
+});
+
+test("a peer that completes the handshake but never answers the send is cut off by the timeout", { timeout: 3000 }, async () => {
+	const { token } = await fixture();
+	const silent = await silentServer(true, { certPem: CERT.certPem, keyPem: CERT.keyPem });
+	cleanups.push(() => silent.close());
+	const peer: IntercomPeer = { name: PEER_NAME, host: "127.0.0.1", port: silent.port, tlsFingerprint: FINGERPRINT, token: token(["intercom"]) };
+
+	const result = await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "hello", timeoutMs: 200 });
+	const refused = expectStatus(result, "unreachable");
+	assert.match(refused.message, /workbox/);
+	assert.match(refused.message, /in time/);
 });

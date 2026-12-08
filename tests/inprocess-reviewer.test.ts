@@ -1199,3 +1199,69 @@ for (const transport of ["sse", "websocket", "websocket-cached", "auto", undefin
 		});
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Profile fallback chains in the reviewer (#3778): a terminal provider error
+// walks the owner-configured chain step by step; a request-shaped refusal
+// never advances, and an exhausted chain refuses exactly as before (no
+// ambient default: the chain must exist to walk it).
+// ---------------------------------------------------------------------------
+
+function sequenceComplete(results: ReadonlyArray<() => AssistantMessage>): { complete: typeof completeSimple; calls: Model<Api>[] } {
+	const calls: Model<Api>[] = [];
+	const complete = (async (model: Model<Api>, _context: Context, _options?: SimpleStreamOptions) => {
+		calls.push(model);
+		return results[calls.length - 1]?.() ?? assistantText("unexpected extra call");
+	}) as typeof completeSimple;
+	return { complete, calls };
+}
+
+test("a terminal provider error walks the next configured fallback step", async () => {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const flash = fakeModel({ provider: "b-nan", id: "flash-3" });
+	const registry = fakeRegistry([primary, flash]);
+	const quotaError = () => assistantText("", { stopReason: "error", errorMessage: "usage limit reached: five_hour limit" });
+	const verdict = () => assistantText("Verdict: pass", { model: "flash-3", provider: "b-nan" });
+	const { complete, calls } = sequenceComplete([quotaError, verdict]);
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "a-bridge/primary-5", fallbacks: [{ model: "b-nan/flash-3" }] }), { registry, complete });
+	assert.equal(outcome.kind, "text");
+	assert.equal(outcome.text, "Verdict: pass");
+	assert.equal(outcome.reviewerModel, "b-nan/flash-3");
+	assert.deepEqual(calls.map((model) => `${model.provider}/${model.id}`), ["a-bridge/primary-5", "b-nan/flash-3"]);
+});
+
+test("an exhausted chain refuses exactly as before, naming the tried steps", async () => {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const flash = fakeModel({ provider: "b-nan", id: "flash-3" });
+	const registry = fakeRegistry([primary, flash]);
+	const quotaError = () => assistantText("", { stopReason: "error", errorMessage: "usage limit reached: five_hour limit" });
+	const { complete, calls } = sequenceComplete([quotaError, quotaError]);
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "a-bridge/primary-5", fallbacks: [{ model: "b-nan/flash-3" }] }), { registry, complete });
+	assert.equal(outcome.kind, "refused");
+	assert.equal(outcome.code, INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED);
+	assert.equal(calls.length, 2);
+	assert.deepEqual(outcome.evidence?.fallbackTried, ["a-bridge/primary-5", "b-nan/flash-3"]);
+});
+
+test("a request-shaped refusal never advances the chain", async () => {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const flash = fakeModel({ provider: "b-nan", id: "flash-3" });
+	const registry = fakeRegistry([primary, flash]);
+	const tooLong = () => assistantText("", { stopReason: "error", errorMessage: "prompt is too long" });
+	const { complete, calls } = sequenceComplete([tooLong]);
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "a-bridge/primary-5", fallbacks: [{ model: "b-nan/flash-3" }] }), { registry, complete });
+	assert.equal(outcome.kind, "refused");
+	assert.equal(calls.length, 1);
+});
+
+test("without a chain a provider error refuses exactly as before", async () => {
+	const primary = fakeModel({ provider: "a-bridge", id: "primary-5" });
+	const registry = fakeRegistry([primary]);
+	const quotaError = () => assistantText("", { stopReason: "error", errorMessage: "usage limit reached" });
+	const { complete, calls } = sequenceComplete([quotaError]);
+	const outcome = await runInProcessReviewer(baseRequest({ selection: "a-bridge/primary-5" }), { registry, complete });
+	assert.equal(outcome.kind, "refused");
+	assert.equal(outcome.code, INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED);
+	assert.equal(calls.length, 1);
+	assert.equal(outcome.evidence?.fallbackTried, undefined);
+});

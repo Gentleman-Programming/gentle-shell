@@ -3632,10 +3632,10 @@ function readReviewerRouting(cwd: string, sessionId: string | undefined, session
 	// the active profile.
 	const profile =
 		resolution.kind === "explicit" ? resolution.name
+		: resolution.kind === "live" ? (routed === undefined ? undefined : resolveProfilePin({ cwd, configHome: gentleAiConfigHome() })?.profile)
+		: resolution.kind === "follow" ? (routed === undefined ? undefined : resolveInheritedProfile({ cwd, configHome: gentleAiConfigHome() })?.name)
 		: resolution.profile?.name
-			?? (resolution.kind === "follow" && routed !== undefined ? resolveInheritedProfile({ cwd, configHome: gentleAiConfigHome() })?.name
-				: resolution.kind === "inherited" && foreignRepository && routed !== undefined ? resolveInheritedProfile({ cwd, configHome: gentleAiConfigHome() })?.name
-				: undefined);
+			?? (resolution.kind === "inherited" && foreignRepository && routed !== undefined ? resolveInheritedProfile({ cwd, configHome: gentleAiConfigHome() })?.name : undefined);
 	return { config, source, profile };
 }
 

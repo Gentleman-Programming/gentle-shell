@@ -107,6 +107,19 @@ test("gentle-shell#3082: a safety-guard denial is reportable evidence in the han
 	], "denial evidence handoff");
 });
 
+test("S2: browser probes require established output isolation before the first call", () => {
+	containsAll(verify, [
+		"Before the first Playwright MCP call",
+		"local stdio server",
+		"PLAYWRIGHT_MCP_OUTPUT_DIR",
+		"--output-dir",
+		"explicit filenames",
+		"remote, unsupported, or unknown",
+		"skip the browser probe and report it unverified",
+		"including hidden and ignored files",
+	], "browser artifact isolation");
+});
+
 // Discord report after gentle-shell#2946: the verifier could reach Playwright
 // through MCP but had no background job, so it could not keep `pnpm dev`
 // running for its probes. It declares the child job tools and may serve its

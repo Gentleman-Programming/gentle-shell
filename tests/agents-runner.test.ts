@@ -99,6 +99,25 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+test("S2: only a verifier with allocated scratch redirects Playwright MCP output", async () => {
+	for (const [name, tmp] of [["gentle-ai-verify", tmpdir()], ["explore", tmpdir()], ["gentle-ai-verify", import.meta.filename]]) {
+		const h = harness();
+		const parent = { TMPDIR: tmp, PLAYWRIGHT_MCP_OUTPUT_DIR: "/parent-output" };
+		const task = h.runner.run(request({ agent: { ...explorer, name }, env: parent }));
+		await tick();
+		const scratch = h.runner.liveScratch(task.id);
+		const childEnv = h.spawnOptions[0].env;
+		h.runner.cancel(task.id); await tick();
+		if (name !== "gentle-ai-verify") assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, parent.PLAYWRIGHT_MCP_OUTPUT_DIR);
+		else if (tmp === import.meta.filename) assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, undefined);
+		else {
+			assert.ok(scratch && "path" in scratch);
+			assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, join(scratch.path, ".playwright-mcp"));
+		}
+		assert.equal(parent.PLAYWRIGHT_MCP_OUTPUT_DIR, "/parent-output");
+	}
+});
+
 test("#3009: runner exposes the packaged preparer only to the verifier", async () => {
 	for (const name of ["gentle-ai-verify", "explore"]) {
 		const h = harness();

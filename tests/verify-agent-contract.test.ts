@@ -117,7 +117,8 @@ test("verify declares the child job tools and serves only its scratch copy on lo
 	assert.ok(!/\n {2}- monitor\n/.test(frontmatter), "monitor stays parent-only");
 	containsAll(verify, [
 		"start a local dev server or preview as a background job with `bash_background` only from your scratch copy, never from the workspace",
-		"Bind it to loopback (`127.0.0.1` or `localhost`) and reach it only on loopback",
+		"Bind it to loopback (`127.0.0.1` or `localhost`) on a free port of its own, never a port another server already holds",
+		"check that what answers there is the server you started, and reach it only on loopback",
 		"a browser, Playwright, or an MCP tool against that loopback address is allowed",
 		"anything external and every install stay forbidden",
 		"Stop every job you started with `job_stop` before returning and list each one (job id and command) in your result",

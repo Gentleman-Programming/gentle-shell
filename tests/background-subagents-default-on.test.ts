@@ -132,3 +132,18 @@ test("a primary session start runs the one-time switch; a child session never wr
 	assert.deepEqual(readFileSync(childFile), before);
 	assert.deepEqual(readdirSync(child.configHome), [POLICY_FILE]);
 });
+
+test("an unrecognized env value falls through to the on default", (t) => {
+	const { cwd, configHome } = scratch(t);
+	const resolved = resolveBackgroundSubagentsPolicy(cwd, { gentlePiConfigHome: configHome, env: { GENTLE_PI_BACKGROUND_SUBAGENTS: "ON" } });
+	assert.deepEqual([resolved.policy, resolved.source], ["on", "default"]);
+});
+
+test("an off file with an extra key is malformed and never migrated", (t) => {
+	const { configHome } = scratch(t);
+	const raw = JSON.stringify({ schema: "gentle-pi.background-subagents/v1", policy: "off", extra: 1 });
+	const file = writePolicy(configHome, raw);
+	assert.equal(migrateBackgroundSubagentsDefaultOn(configHome), false);
+	assert.equal(readFileSync(file, "utf8"), raw);
+	assert.deepEqual(readdirSync(configHome), [POLICY_FILE]);
+});

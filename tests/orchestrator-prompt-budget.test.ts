@@ -131,9 +131,12 @@ test("fixed harness is independent of ambient background policy", () => {
 const schemaDigests: Record<string, string> = {
 	// #3188: intentional structural change — state also accepts a JSON string
 	// (parsed and validated with the same rules as the object form).
-	orchestrator_session_id: "fdd8a6164daeab8625e2569345af0a8fe35a3407c9911823bca44333160e9c9d",
+	// #3488: intentional structural change — drop `uniqueItems: true` from
+	// workDescriptorSchema (`tags`/`refs`) for OpenAI Responses / Copilot
+	// compatibility; lib/orchestrator-work.ts still enforces uniqueness at runtime.
+	orchestrator_session_id: "d261a9cf5cdf0306b63532c1afb98311499877411cafa0e4293c8e39e45ab49b",
 	orchestrator_list: "fe50d306a023bfaf20fddeb8696a3e62b84534b02efb6d699f9991b129a709fa",
-	subagent_run: "02e15acc80fde692b0e7ceab434c248b733f33783b176606119969952cd16036",
+	subagent_run: "9ca24df487776bf12ed6c29f20755bbc6383702397209c914ac8ff1f70f374d0",
 };
 for (const tool of selected) {
 	test(`${tool.name} schema retains its non-description contract`, () => {
@@ -141,3 +144,48 @@ for (const tool of selected) {
 		assert.equal(digest, schemaDigests[tool.name]);
 	});
 }
+
+function findSchemaKeyPaths(value: unknown, targetKey: string, path: string): string[] {
+	if (Array.isArray(value)) {
+		return value.flatMap((item, index) => findSchemaKeyPaths(item, targetKey, `${path}[${index}]`));
+	}
+	if (!value || typeof value !== "object") return [];
+	const matches: string[] = [];
+	for (const [key, entry] of Object.entries(value)) {
+		const nextPath = `${path}.${key}`;
+		if (key === targetKey) matches.push(nextPath);
+		matches.push(...findSchemaKeyPaths(entry, targetKey, nextPath));
+	}
+	return matches;
+}
+
+// #3488: OpenAI Responses / GitHub Copilot reject tool schemas containing `uniqueItems`
+// (`Unimplemented keys: ["uniqueItems"]`); runtime validation in lib/orchestrator-work.ts
+// enforces uniqueness on `tags` and `refs` instead.
+test("registered gentle-agents tool schemas omit uniqueItems while preserving array bounds (#3488)", () => {
+	assert.ok(tools.has("subagent_run"), "subagent_run must be registered");
+	assert.ok(tools.has("orchestrator_session_id"), "orchestrator_session_id must be registered");
+	const uniqueItemPaths = [...tools.values()].flatMap(tool =>
+		findSchemaKeyPaths(tool.parameters, "uniqueItems", `${tool.name}.parameters`),
+	);
+	assert.deepEqual(uniqueItemPaths, []);
+
+	type ArrayProp = { type?: unknown; maxItems?: unknown; items?: unknown };
+	type WorkProps = { tags?: ArrayProp; refs?: ArrayProp };
+	const subagentWork = (tools.get("subagent_run")!.parameters as { properties: { work: { properties: WorkProps } } }).properties.work.properties;
+	const stateVariants = (tools.get("orchestrator_session_id")!.parameters as { properties: { state: { anyOf: Array<{ properties?: { work?: { properties: WorkProps & { tasks: { additionalProperties: { properties: WorkProps } } } } } }> } } }).properties.state.anyOf;
+	const sessionWork = stateVariants.find(variant => variant.properties?.work)?.properties?.work?.properties;
+	assert.ok(sessionWork, "orchestrator_session_id must expose state.work schema");
+	for (const [label, props] of [
+		["subagent_run.work", subagentWork],
+		["orchestrator_session_id.state.work", sessionWork],
+		["orchestrator_session_id.state.work.tasks", sessionWork.tasks.additionalProperties.properties],
+	] as const) {
+		assert.equal(props.tags?.type, "array", `${label}.tags type`);
+		assert.equal(props.tags?.maxItems, 8, `${label}.tags maxItems`);
+		assert.deepEqual(props.tags?.items, { type: "string", maxLength: 64 }, `${label}.tags items`);
+		assert.equal(props.refs?.type, "array", `${label}.refs type`);
+		assert.equal(props.refs?.maxItems, 8, `${label}.refs maxItems`);
+		assert.equal((props.refs?.items as { type?: unknown })?.type, "object", `${label}.refs items type`);
+	}
+});

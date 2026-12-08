@@ -301,8 +301,8 @@ const workDescriptorSchema = {
 	description: "Non-authoritative, not child context; topic requires area; UTF-8 byte limits. No nested tasks.",
 	properties: {
 		area: { type: "string", maxLength: 64 }, topic: { type: "string", maxLength: 64 },
-		tags: { type: "array", maxItems: 8, uniqueItems: true, items: { type: "string", maxLength: 64 } },
-		refs: { type: "array", maxItems: 8, uniqueItems: true, items: {
+		tags: { type: "array", maxItems: 8, items: { type: "string", maxLength: 64 } },
+		refs: { type: "array", maxItems: 8, items: {
 			type: "object", additionalProperties: false, required: ["kind", "repository", "id"], properties: {
 				kind: { type: "string", enum: ["issue", "pr", "task"] },
 				repository: { type: "string", maxLength: 256, description: "Explicit public host/owner/repo, not URL or inferred identity." },

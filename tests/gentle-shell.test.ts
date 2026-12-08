@@ -13,11 +13,14 @@ import { bindSessionProfile, clearSessionProfileBinding, resetSessionProfileBind
 import { createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 
+isolateProcessConfigHome();
+
 // Fixture sessions share ids across tests; the inherited-profile freeze is
 // process state keyed by session id (gentle-shell#1064 slice 3b-ii).
 afterEach(() => resetFrozenInheritedProfilesForTesting());
 import { buildCommandPaletteGroups } from "../lib/command-palette-catalog.ts";
 import { CHANGE_STATUS, DIFF_MAX_BYTES, DIFF_MAX_LINES, DIFF_TOO_LARGE } from "../lib/shell-changes.ts";
+import { isolateProcessConfigHome } from "./isolated-config-home.ts";
 import { sidebarPart, sidebarState, type SidebarRail } from "../lib/shell-sidebar.ts";
 import { installSidebar } from "../lib/shell-sidebar-layout.ts";
 import { renderTodoCard } from "../lib/shell-todo.ts";

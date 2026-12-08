@@ -81,11 +81,11 @@ import type {
 import { Text, isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { resolveGentlePiAgentHome, gentlePiConfigHome } from "../lib/agent-home.ts";
 import {
-	BACKGROUND_SUBAGENTS_FILE,
-	BACKGROUND_SUBAGENTS_SCHEMA,
 	loadBackgroundSubagentsPolicy,
+	migrateBackgroundSubagentsDefaultOn,
 	parseBackgroundSubagentsPolicyFile,
 	resolveBackgroundSubagentsPolicy,
+	writeGlobalBackgroundSubagentsPolicy,
 	type BackgroundSubagentsPolicy,
 	type BackgroundSubagentsResolution,
 } from "../lib/background-subagents-policy.ts";
@@ -455,7 +455,7 @@ function localAgentOverrideCount(cwd: string, owner: PackageAssetOwner): number 
 }
 
 // ---------------------------------------------------------------------------
-// Background subagents policy — project > global > env > default off
+// Background subagents policy — project > global > env > default on
 //
 // The pure resolver (parseBackgroundSubagentsPolicyFile,
 // resolveBackgroundSubagentsPolicy, loadBackgroundSubagentsPolicy, and their
@@ -478,20 +478,6 @@ const DEFAULT_BACKGROUND_SUBAGENTS_RENDERING: BackgroundSubagentsRendering = {
 	policy: "off",
 	capability: "absent",
 };
-
-/** Write the global policy file, creating the config home when needed. */
-function writeGlobalBackgroundSubagentsPolicy(
-	policy: BackgroundSubagentsPolicy,
-	configHome: string = gentleAiConfigHome(),
-): string {
-	const path = join(configHome, BACKGROUND_SUBAGENTS_FILE);
-	mkdirSync(configHome, { recursive: true });
-	writeFileSync(
-		path,
-		`${JSON.stringify({ schema: BACKGROUND_SUBAGENTS_SCHEMA, policy }, null, 2)}\n`,
-	);
-	return path;
-}
 
 function describeBackgroundSubagentsSource(
 	resolution: BackgroundSubagentsResolution,
@@ -555,7 +541,7 @@ function renderBackgroundSubagentsReport(
 		);
 	}
 	lines.push(
-		"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default off.",
+		"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default on.",
 	);
 	return {
 		message: lines.join("\n"),
@@ -13030,6 +13016,14 @@ function createGentleAiExtensionForTesting(
 	}
 
 	pi.on("session_start", async (event, ctx) => {
+		// Background subagents default on: a primary start switches a global `off`
+		// left by the old opt-in default once (marker-guarded); children never write.
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") {
+			// The config home the policy resolver and this command read (process.env),
+			// not the injected env: a partial one would fall back to the real home.
+			try { migrateBackgroundSubagentsDefaultOn(gentleAiConfigHome()); }
+			catch { /* The file keeps its previous policy; the marker prevents a retry. */ }
+		}
 		const startupEpoch = reminderEpoch;
 		const profileSessionId = ctx.sessionManager?.getSessionId?.();
 		if (profileSessionId) clearSessionProfileBinding(profileSessionId);
@@ -14115,7 +14109,7 @@ function createGentleAiExtensionForTesting(
 				async write(policy) {
 					if (disposed) return { kind: "unavailable" };
 					try {
-						writeGlobalBackgroundSubagentsPolicy(policy);
+						writeGlobalBackgroundSubagentsPolicy(policy, gentleAiConfigHome());
 					} catch {
 						return { kind: "failed" };
 					}
@@ -14224,10 +14218,12 @@ function createGentleAiExtensionForTesting(
 
 	// Mirrors gentle:review-mode: a user-owned switch, never an automated one.
 	// It matters more here than there, because this policy governs whether
-	// background subagents may be launched at all, so nothing in Pi may write
-	// it. The only writer is this handler, reached only by explicit invocation.
+	// background subagents may be launched at all. The global file is written
+	// only by this handler and the Desktop set_background_subagents service, both
+	// on explicit user action, plus the marker-guarded one-time switch of a
+	// global `off` left by the old opt-in default (in the session_start handler).
 	pi.registerCommand("gentle:background-subagents", {
-		description: "Show or set the managed background-subagents policy; no argument opens a selectable menu (status|enable|disable). Every sub-action is user-initiated only; Pi automation never toggles it.",
+		description: "Show or set the managed background-subagents policy; no argument opens a selectable menu (status|enable|disable). Every sub-action is user-initiated only; Pi automation never toggles it, apart from the one-time switch of a global `off` left by the old opt-in default.",
 		// No argument opens a selectable menu when an interactive UI is present;
 		// headless callers and fakes without ui.select keep the status fallback.
 		handler: async (args, ctx) => {
@@ -14243,7 +14239,7 @@ function createGentleAiExtensionForTesting(
 			}
 			try {
 				const wrote: BackgroundSubagentsPolicy | undefined = subAction === "enable" ? "on" : subAction === "disable" ? "off" : undefined;
-				if (wrote !== undefined) writeGlobalBackgroundSubagentsPolicy(wrote);
+				if (wrote !== undefined) writeGlobalBackgroundSubagentsPolicy(wrote, gentleAiConfigHome());
 				const resolution = resolveBackgroundSubagentsPolicy(ctx.cwd);
 				const capability = resolveBackgroundSubagentsCapability(ctx.cwd, readActiveToolNames(pi));
 				const report = renderBackgroundSubagentsReport(resolution, capability, wrote);

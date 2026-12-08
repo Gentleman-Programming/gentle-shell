@@ -1829,7 +1829,7 @@ test("normal and forced installation copy generic agents with complete role cont
 	const previousAgentHome = process.env.GENTLE_PI_AGENT_HOME;
 	const expectedTools = {
 		"gentle-ai-explore": ["read", "grep", "find", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"],
-		"gentle-ai-verify": ["read", "grep", "find", "bash", "codemode"],
+		"gentle-ai-verify": ["read", "grep", "find", "bash", "codemode", "bash_background", "job_stop", "job_list"],
 	} as const;
 
 	try {

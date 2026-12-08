@@ -114,13 +114,20 @@ afterEach(() => resetFrozenInheritedProfilesForTesting());
 // this file's expectations never depend on the developer's own global
 // policy file (a real "on" file on the runner's machine would otherwise
 // flip every unrelated fixture's default mode to background).
+// The built-in default is now on, so this file pins the policy off: its fixtures
+// exercise the task-mode default (tests/background-subagents-default-mode.test.ts
+// owns the default-on mode resolution).
 const previousGentlePiConfigHome = process.env.GENTLE_PI_CONFIG_HOME;
+const previousBackgroundSubagents = process.env.GENTLE_PI_BACKGROUND_SUBAGENTS;
 process.env.GENTLE_PI_CONFIG_HOME = join(root, "gentle-ai-config-home");
+process.env.GENTLE_PI_BACKGROUND_SUBAGENTS = "off";
 after(async () => {
 	try { await stopActiveSessions(); }
 	finally {
 		if (previousGentlePiConfigHome === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
 		else process.env.GENTLE_PI_CONFIG_HOME = previousGentlePiConfigHome;
+		if (previousBackgroundSubagents === undefined) delete process.env.GENTLE_PI_BACKGROUND_SUBAGENTS;
+		else process.env.GENTLE_PI_BACKGROUND_SUBAGENTS = previousBackgroundSubagents;
 		rmSync(root, TEST_DIR_REMOVAL);
 	}
 });

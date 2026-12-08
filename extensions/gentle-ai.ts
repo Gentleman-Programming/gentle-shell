@@ -3623,9 +3623,19 @@ function readReviewerRouting(cwd: string, sessionId: string | undefined, session
 			?? (resolution.profile === undefined ? undefined : readFrozenDefaultOrchestrator(sessionId))
 		: undefined;
 	if (orchestrator !== undefined) config.orchestrator = { ...orchestrator };
-	// The fallback chain reads the same profile the routing resolved, launch-style
-	// (an unnamed resolution leaves the chain readers to fall back to the active profile).
-	const profile = resolution.kind === "explicit" ? resolution.name : resolution.profile?.name;
+	// The fallback chain reads the same profile the routing resolved, launch-style.
+	// The identity must come from the branch that supplied `config` (PR #3779 major:
+	// a session without its own profile reviews a foreign repository pinned to
+	// another profile — that pin supplied the routing, so it supplies the chain
+	// identity too, never the global active profile). An unnamed global-effective
+	// resolution keeps the launch convention: the chain reader then falls back to
+	// the active profile.
+	const profile =
+		resolution.kind === "explicit" ? resolution.name
+		: resolution.profile?.name
+			?? (resolution.kind === "follow" && routed !== undefined ? resolveInheritedProfile({ cwd, configHome: gentleAiConfigHome() })?.name
+				: resolution.kind === "inherited" && foreignRepository && routed !== undefined ? resolveInheritedProfile({ cwd, configHome: gentleAiConfigHome() })?.name
+				: undefined);
 	return { config, source, profile };
 }
 

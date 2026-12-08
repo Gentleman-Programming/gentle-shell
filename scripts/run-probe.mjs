@@ -12,8 +12,8 @@
 // Clean environment (S23): with --scratch (an existing absolute directory) every attempt starts with only PATH,
 // HOME=<scratch>/home and TMPDIR=<scratch>/tmp (both created; on Windows also TMP/TEMP and USERPROFILE),
 // NODE_COMPILE_CACHE=<scratch>/node-compile-cache, NO_UPDATE_NOTIFIER=1, on Windows the parent's system roots
-// (WINDOWS_ROOTS), and each --env pair; the receipt says cleanEnv true. Without --scratch the probe inherits
-// this runner's environment.
+// (WINDOWS_ROOTS), the toolchain locations (TOOLCHAIN_LOCATIONS, S24), and each --env pair; the receipt says
+// cleanEnv true. Without --scratch the probe inherits this runner's environment.
 //
 // Shell: POSIX uses /bin/bash (else bash on PATH, else /bin/sh) with -c. Windows uses Git Bash (Git for Windows
 // install, else bash.exe on PATH except the System32 WSL launcher), the shell of the verifier's bash tool, and
@@ -32,6 +32,10 @@ import { delimiter, isAbsolute, join } from "node:path";
 const USAGE = "usage: run-probe.mjs [--window <seconds>=300] [--budget <seconds>=1800] [--restarts <n>=1] [--scratch <dir> [--env NAME=value]...] -- <command>";
 // System roots, no secrets (S10 #3304): cmd, PATHEXT lookup and CLI plugins under %ProgramFiles% need them.
 const WINDOWS_ROOTS = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ProgramData"];
+// Toolchains, version managers and package caches that default to a directory under the home (S24): with HOME in
+// the scratch they would find nothing (rustup: "no active toolchain"). Each is forwarded with this runner's value,
+// else its default directory under the real home when that exists; names without a default only when set.
+const TOOLCHAIN_LOCATIONS = { RUSTUP_HOME: ".rustup", CARGO_HOME: ".cargo", GOPATH: "go", GOMODCACHE: "", GOROOT: "", JAVA_HOME: "", GRADLE_USER_HOME: ".gradle", DENO_DIR: "", PUB_CACHE: ".pub-cache", GEM_HOME: "", GEM_PATH: "", RBENV_ROOT: ".rbenv", PYENV_ROOT: ".pyenv", VOLTA_HOME: ".volta", ASDF_DATA_DIR: ".asdf", MISE_DATA_DIR: ".local/share/mise" };
 const STOPPED_EXIT = 124, KILL_GRACE_MS = 5000;
 // Less CPU than this in a whole window is shell startup or `ps` rounding, not progress.
 const CPU_PROGRESS_SECONDS = 0.05;
@@ -79,6 +83,13 @@ function cleanEnv(scratch, pairs) {
 	if (win32) {
 		Object.assign(env, { TMP: tmp, TEMP: tmp, USERPROFILE: home });
 		for (const name of WINDOWS_ROOTS) if (process.env[name] !== undefined) env[name] = process.env[name];
+	}
+	// The runner's own home; without one, only locations the runner has set are forwarded.
+	const realHome = process.env[win32 ? "USERPROFILE" : "HOME"];
+	for (const [name, dir] of Object.entries(TOOLCHAIN_LOCATIONS)) {
+		const fallback = dir && realHome ? join(realHome, dir) : undefined;
+		if (process.env[name] !== undefined) env[name] = process.env[name];
+		else if (fallback && existsSync(fallback)) env[name] = fallback;
 	}
 	for (const [name, value] of pairs) env[name] = value;
 	return env;

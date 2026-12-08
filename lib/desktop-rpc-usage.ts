@@ -81,6 +81,22 @@ export interface DesktopUsageOwnerEntry {
 
 export interface DesktopUsageOwnerRead {
 	providers: DesktopUsageOwnerEntry[];
+	/** Present only when a refresh answer reports what that invocation recorded
+	 * itself: one entry per snapshot its own fetch cycle wrote. An empty array is
+	 * an explicit "recorded nothing" — a superseded, failed, or non-fetching
+	 * no-op — and stays distinct from the provider tracking in `providers` (a
+	 * provider with no fetch endpoint is still reported by `supported` and
+	 * `refreshable`, never by an absent record) and from a legacy owner that omits
+	 * the field, where the bridge keeps its before/after comparison. */
+	recorded?: DesktopUsageOwnerRecord[];
+}
+
+/** One snapshot a single refresh invocation recorded. The owner is the only
+ * writer: a record exists only when that invocation's own fetch settled and
+ * mutated the store, so a result is never attributed to another invocation. */
+export interface DesktopUsageOwnerRecord {
+	provider: string;
+	snapshot: ProviderUsage;
 }
 
 /** One recording handed from the owner to a subscribed Desktop consumer: the
@@ -100,6 +116,8 @@ export interface DesktopUsageRecordedSnapshot {
 export interface DesktopUsageService {
 	schema: typeof DESKTOP_USAGE_SERVICE_SCHEMA;
 	read(provider?: string): DesktopUsageOwnerRead;
+	/** Run the owner's own refresh. The answer is its current read plus, from an
+	 * owner that reports its own outcome, the snapshots this invocation recorded. */
 	refresh(provider?: string): Promise<DesktopUsageOwnerRead>;
 	/** Subscribe to the owner's recordings — response headers and successful
 	 * automatic refreshes — carrying the origin each one names. The unsubscribe
@@ -218,6 +236,16 @@ export function parseDesktopUsageOwnerEntry(value: unknown): DesktopUsageOwnerEn
 	if (raw.outOfScope === true) entry.outOfScope = true;
 	if (raw.snapshot !== undefined) entry.snapshot = raw.snapshot as ProviderUsage;
 	return entry;
+}
+
+/** Defensive read of one per-invocation record: its snapshot is re-validated by
+ * the bridge against the record's provider before it is ever projected. */
+export function parseDesktopUsageOwnerRecord(value: unknown): DesktopUsageOwnerRecord | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const raw = value as Record<string, unknown>;
+	if (typeof raw.provider !== "string") return undefined;
+	if (!raw.snapshot || typeof raw.snapshot !== "object") return undefined;
+	return { provider: raw.provider, snapshot: raw.snapshot as ProviderUsage };
 }
 
 /** The rate_limit event payload: the changed snapshots plus which owner path produced them. */

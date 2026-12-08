@@ -2156,10 +2156,12 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	};
 	// One bounded, self-contained refresh per provider. Providers run
 	// concurrently: a stalled credential lookup or fetch for one can never hold
-	// the others — or the overlay opening on them — past its own window.
-	const refreshProvider = async (ctx: ExtensionContext, provider: string, source: UsageSource | undefined, force: boolean, now: number, origin: "owner" | "desktop"): Promise<boolean> => {
-		if (!source && provider !== CODEX_PROVIDER && provider !== NAN_PROVIDER) return false;
-		if (!force && now - (usageFetchedAt.get(provider) ?? 0) < USAGE_REFRESH_MS) return false;
+	// the others — or the overlay opening on them — past its own window. The
+	// answer is the snapshot this invocation itself recorded, if any: a
+	// superseded, failed, or non-fetching provider records nothing.
+	const refreshProvider = async (ctx: ExtensionContext, provider: string, source: UsageSource | undefined, force: boolean, now: number, origin: "owner" | "desktop"): Promise<ProviderUsage | undefined> => {
+		if (!source && provider !== CODEX_PROVIDER && provider !== NAN_PROVIDER) return undefined;
+		if (!force && now - (usageFetchedAt.get(provider) ?? 0) < USAGE_REFRESH_MS) return undefined;
 		usageFetchedAt.set(provider, now);
 		const generation = (usageGenerations.get(provider) ?? 0) + 1;
 		usageGenerations.set(provider, generation);
@@ -2210,12 +2212,12 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		// replaced source's answer belongs to neither. A late success must not
 		// overwrite the newer snapshot, and a late failure must not mark the
 		// provider failed after its replacement succeeded.
-		if (usageGenerations.get(provider) !== generation) return false;
-		if (source && usageSources.get(provider) !== source) return false;
+		if (usageGenerations.get(provider) !== generation) return undefined;
+		if (source && usageSources.get(provider) !== source) return undefined;
 		if (settled === "timeout" || !settled) {
 			usageFailures.add(provider);
 			notifyUsageSettled();
-			return false;
+			return undefined;
 		}
 		usage.record(settled);
 		usageFailures.delete(provider);
@@ -2225,20 +2227,24 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			notifyDesktopRecorded({ provider, usage: settled, source: "refresh" });
 		}
 		notifyUsageSettled();
-		return true;
+		return settled;
 	};
-	const refreshUsage = async (ctx: ExtensionContext, force: boolean, only?: string, origin: "owner" | "desktop" = "owner") => {
+	// The snapshots this invocation recorded, per provider. A delegated Desktop
+	// refresh hands them to the bridge, which attributes its one event to this
+	// invocation alone instead of diffing snapshots other invocations wrote.
+	const refreshUsage = async (ctx: ExtensionContext, force: boolean, only?: string, origin: "owner" | "desktop" = "owner"): Promise<ProviderUsage[]> => {
 		const scope = resolveUsageScope(ctx);
 		const now = deps.now();
 		// Concurrent per provider; each settle notifies the shell (and repaints
 		// the open overlay) on its own, so a fast provider never waits for the
 		// slowest one's window. A discarded late answer notifies nothing: the
 		// refresh that owns the state notifies at its own settle.
-		await Promise.all(
+		const recorded = await Promise.all(
 			scope
 				.filter((provider) => only === undefined || provider === only)
 				.map((provider) => refreshProvider(ctx, provider, usageSources.get(provider), force, now, origin)),
 		);
+		return recorded.filter((usage): usage is ProviderUsage => usage !== undefined);
 	};
 	// Desktop's usage slice reaches the owner only through this versioned,
 	// adapter-shaped seam — the usage analogue of the YOLO host-ui adapter. It
@@ -2276,14 +2282,18 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				// an ambiguous pending, and never attempts the fetch.
 				const scope = resolveUsageScope(ctx);
 				if (provider !== undefined && !scope.includes(provider)) {
-					return read(provider, true);
+					// It recorded nothing because it never fetched; `outOfScope` keeps
+					// saying why, so this is not read as an unsupported provider.
+					return { ...read(provider, true), recorded: [] };
 				}
 				// The same API-key/auth logic the panel uses: refreshUsage resolves
 				// the scope, the credentials, and the fetch window itself. Anthropic
 				// is skipped there because it has no usage endpoint, so a refresh
 				// for it is a truthful no-op rather than a fabricated snapshot.
-				await refreshUsage(ctx, true, provider, "desktop");
-				return read(provider);
+				const recorded = await refreshUsage(ctx, true, provider, "desktop");
+				// The bridge reports this invocation's own recordings, never another
+				// invocation's: an empty array is an explicit "recorded nothing".
+				return { ...read(provider), recorded: recorded.map((snapshot) => ({ provider: snapshot.provider, snapshot })) };
 			};
 			request.respond({
 				schema: DESKTOP_USAGE_SERVICE_SCHEMA,
@@ -2472,7 +2482,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 					now: () => deps.now(),
 					active: () => (ctx.model ? { provider: ctx.model.provider } : undefined),
 					registry: () => usageSources,
-					onRefresh: () => refreshUsage(ctx, true),
+					onRefresh: async () => { await refreshUsage(ctx, true); },
 					onClose: () => withOverlayRepaint(tui, done)(null),
 					requestRender: () => tui.requestRender(),
 					scope: () => ({ providers: usageScope, failed: new Set(usageFailures) }),

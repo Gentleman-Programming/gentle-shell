@@ -1,7 +1,7 @@
 import { fallbackNotice, MODEL_FALLBACK_ENTRY, profileFallbackChain, type FallbackChange } from "../lib/model-fallback-notice.ts";
 import { sharedCooldown } from "../lib/model-fallback-policy.ts";
 import { createOrchestratorFallback } from "../lib/orchestrator-fallback.ts";
-import type { ThinkingLevel } from "../lib/model-routing-authority.ts";
+import { THINKING_LEVELS, type ThinkingLevel } from "../lib/model-routing-authority.ts";
 import { agentsViewKey, agentsCollapseKey, agentsStopKey } from "../lib/agents-keys.ts";
 import { loadKeymaps } from "../lib/keymaps.ts";
 import { CHILD_TIER_ENV } from "../lib/openai-fast-tier.ts";
@@ -376,10 +376,16 @@ async function createProviderAuthChecker(
 			return [];
 		}
 	};
-	const resolveBareModel = (id: string): ModelRef | undefined => {
-		const lowerId = id.trim().toLowerCase();
-		if (lowerId.length === 0) return undefined;
-		const models = configuredModels();
+	// Mirror Pi's resolveText (strict thinkingSuffix): try literal exact and fuzzy
+	// matching on the full selector first so colon-bearing ids and ambiguous ties
+	// win; only when nothing matches, strip a valid case-sensitive thinking suffix
+	// after the last colon and recursively resolve the base within configuredModels().
+	const resolveSelector = (
+		selector: string,
+		models: ReadonlyArray<{ provider: string; id: string; name?: string }>,
+	): ModelRef | undefined => {
+		if (selector.length === 0) return undefined;
+		const lowerId = selector.toLowerCase();
 		const exactMatches = models.filter((model) => model.id.toLowerCase() === lowerId);
 		if (exactMatches.length > 0) {
 			const providers = new Set(exactMatches.map((model) => model.provider));
@@ -388,13 +394,25 @@ async function createProviderAuthChecker(
 		const fuzzyMatches = models.filter(
 			(model) => model.id.toLowerCase().includes(lowerId) || (model.name?.toLowerCase().includes(lowerId) ?? false),
 		);
-		if (fuzzyMatches.length === 0) return undefined;
-		const aliases = fuzzyMatches.filter((model) => model.id.endsWith("-latest") || !/-\d{8}$/.test(model.id));
-		const best = [...(aliases.length > 0 ? aliases : fuzzyMatches)].sort((a, b) => b.id.localeCompare(a.id))[0];
-		if (!best) return undefined;
-		const tiedProviders = new Set(fuzzyMatches.filter((model) => model.id === best.id).map((model) => model.provider));
-		if (tiedProviders.size !== 1) return undefined;
-		return { provider: best.provider, id: best.id };
+		if (fuzzyMatches.length > 0) {
+			const aliases = fuzzyMatches.filter((model) => model.id.endsWith("-latest") || !/-\d{8}$/.test(model.id));
+			const best = [...(aliases.length > 0 ? aliases : fuzzyMatches)].sort((a, b) => b.id.localeCompare(a.id))[0];
+			if (!best) return undefined;
+			const tiedProviders = new Set(fuzzyMatches.filter((model) => model.id === best.id).map((model) => model.provider));
+			return tiedProviders.size === 1 ? { provider: best.provider, id: best.id } : undefined;
+		}
+		const colonIndex = selector.lastIndexOf(":");
+		if (colonIndex <= 0) return undefined;
+		const suffix = selector.slice(colonIndex + 1);
+		if (!(THINKING_LEVELS as readonly string[]).includes(suffix)) return undefined;
+		const base = selector.slice(0, colonIndex);
+		const resolvedBase = resolveSelector(base, models);
+		return resolvedBase ? { provider: resolvedBase.provider, id: `${resolvedBase.id}:${suffix}` } : undefined;
+	};
+	const resolveBareModel = (id: string): ModelRef | undefined => {
+		const trimmed = id.trim();
+		if (trimmed.length === 0) return undefined;
+		return resolveSelector(trimmed, configuredModels());
 	};
 	return { isProviderConfigured, resolveBareModel };
 }

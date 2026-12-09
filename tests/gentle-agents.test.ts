@@ -10739,3 +10739,211 @@ test("issue #3563: fuzzy bare project pin resolves configured model and still fa
 		await h.fire("session_shutdown", ctx);
 	}
 });
+
+test("issue #3563: bare project pin with thinking suffix resolves exact and fuzzy configured models and prefers literal colon ids", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-suffix-pin-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-suffix-pin-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-suffix-pin-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "suffix-exact.md"), "---\ndescription: Exact suffix\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-fuzzy.md"), "---\ndescription: Fuzzy suffix\ntools: [read]\n---\nVerify files.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-literal.md"), "---\ndescription: Literal colon id\ntools: [read]\n---\nCheck literal.");
+	writeFileSync(join(agentHomeDir, "settings.json"), `${JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.4" })}\n`);
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({
+		model_profiles: {
+			"suffix-exact": { model: "claude-sonnet-4:high" },
+			"suffix-fuzzy": { model: "sonnet:high" },
+			"suffix-literal": { model: "weird:high" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "openai", id: "gpt-5.4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "anthropic", id: "weird:high" },
+				{ provider: "openai", id: "weird" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "anthropic", id: "weird:high" },
+				{ provider: "openai", id: "weird" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-exact", { agent: "suffix-exact", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4:high" },
+			"exact bare project pin with valid thinking suffix must qualify the configured model and preserve the suffix",
+		);
+		assert.equal(dialogs.length, 0, "resolved bare project pin with thinking suffix must not warn");
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-fuzzy", { agent: "suffix-fuzzy", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4:high" },
+			"fuzzy bare project pin with valid thinking suffix must resolve base model and preserve the suffix",
+		);
+		assert.equal(dialogs.length, 0, "resolved fuzzy bare project pin with thinking suffix must not warn");
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-literal", { agent: "suffix-literal", task: "Check", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 3);
+		assert.deepEqual(
+			captures[2]!.request.model,
+			{ provider: "anthropic", id: "weird:high" },
+			"literal colon-bearing configured model id must win over stripping the suffix to a base model",
+		);
+		assert.equal(dialogs.length, 0, "literal colon-bearing configured model id must not warn");
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: bare project pin with thinking suffix falls back for unconfigured provider, invalid suffix, or ambiguous literal colon id", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-suffix-fallback-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-suffix-fallback-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-suffix-fallback-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "suffix-unconfigured.md"), "---\ndescription: Unconfigured suffix\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-invalid.md"), "---\ndescription: Invalid suffix\ntools: [read]\n---\nVerify files.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-uppercase.md"), "---\ndescription: Uppercase suffix\ntools: [read]\n---\nCheck case.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-ambiguous.md"), "---\ndescription: Ambiguous literal colon\ntools: [read]\n---\nCheck ambiguity.");
+	writeFileSync(join(agentHomeDir, "settings.json"), `${JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.4" })}\n`);
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({
+		model_profiles: {
+			"suffix-unconfigured": { model: "glm5.3-flash:high" },
+			"suffix-invalid": { model: "claude-sonnet-4:banana" },
+			"suffix-uppercase": { model: "claude-sonnet-4:HIGH" },
+			"suffix-ambiguous": { model: "dup:high" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "openai", id: "gpt-5.4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "nan", id: "glm5.3-flash" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "anthropic", id: "dup:high" },
+				{ provider: "openai", id: "dup:high" },
+				{ provider: "google", id: "dup" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "anthropic", id: "dup:high" },
+				{ provider: "openai", id: "dup:high" },
+				{ provider: "google", id: "dup" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" || provider === "google" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-unconfigured", { agent: "suffix-unconfigured", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"suffixed bare project pin matching only an unconfigured provider must fall back to the session model",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("suffix-unconfigured") && line.includes("glm5.3-flash:high") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for unconfigured suffixed selector; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-invalid", { agent: "suffix-invalid", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"bare project pin with invalid thinking suffix must not strip and must fall back (strict semantics)",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("suffix-invalid") && line.includes("claude-sonnet-4:banana") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for invalid thinking suffix; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-uppercase", { agent: "suffix-uppercase", task: "Check", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 3);
+		assert.deepEqual(
+			captures[2]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"bare project pin with uppercase thinking suffix must not strip and must fall back",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("suffix-uppercase") && line.includes("claude-sonnet-4:HIGH") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for uppercase thinking suffix; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-ambiguous", { agent: "suffix-ambiguous", task: "Check", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 4);
+		assert.deepEqual(
+			captures[3]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"ambiguous literal colon-bearing pin must not fall through to suffix stripping and select a different base model",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("suffix-ambiguous") && line.includes("dup:high") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for ambiguous literal colon id; got: ${dialogs.join("\n")}`,
+		);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});

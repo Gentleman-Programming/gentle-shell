@@ -45,8 +45,8 @@ const TARGET_RATE = 16000;
 const MIN_SECONDS = 0.1;
 // Live partial cadence: a new partial only after this much new audio, and
 // never while a previous decode is still running.
-const PARTIAL_INTERVAL_MS = 2500;
-const PARTIAL_MIN_NEW_SECONDS = 2.5;
+const PARTIAL_INTERVAL_MS = 1500;
+const PARTIAL_MIN_NEW_SECONDS = 1.2;
 const SAFE_SEGMENT = /^[A-Za-z0-9@_][A-Za-z0-9._@+-]*$/;
 // Integer formats are scaled to [-1, 1]; unsigned formats are centred first.
 const SAMPLE_FORMATS = {
@@ -269,6 +269,7 @@ class WorkerSession {
 		this.partialBusy = false;
 		this.lastPartialSamples = 0;
 	}
+
 
 	send(message) {
 		this.io.write(`${JSON.stringify({ schema: SCHEMA, ...message })}\n`);

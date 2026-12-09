@@ -21,7 +21,7 @@ export function updateAutoPrompt(options: AppendableSystemPromptOptions | undefi
 }
 
 type ModeController = {mode(ctx: ExtensionContext, admission?: { toolCallId: string }): Promise<string>; epoch(): number};
-type Verdict = {status: string; decision?: string; reason?: string; code?: string; usage?: unknown; usageKnown?: boolean; actualModel?: unknown; requestedModel?: unknown; diagnostic?: unknown};
+type Verdict = {status: string; decision?: string; reason?: string; code?: string; usage?: unknown; usageKnown?: boolean; actualModel?: unknown; requestedModel?: unknown; diagnostic?: unknown; redactedSource?: string};
 /** Project a closed metadata schema; injected classifiers cannot add payloads to diagnostics. */
 function safeDiagnostic(value: unknown): AutoPermissionDiagnostic | undefined {
  try {
@@ -72,6 +72,11 @@ function middleTruncate(text: string): string {
  return `${head} [${size-Buffer.byteLength(head)-Buffer.byteLength(tailText)} bytes omitted by host] ${tailText}`;
 }
 const PROVIDER_RETRY_DELAYS_MS = [500, 1_500];
+// Fixed sentences only: an injected classifier's source value is never echoed.
+const REDACTED_SOURCES: Record<string,string> = {
+ request: "Source: the user's recent messages.", action: "Source: this action's input.", memory: "Source: the memory context.",
+ cwd: "Source: the working directory path.", evidence: "Source: a local file Auto inspected.",
+};
 const HISTORY_BYTES = 4_000, HISTORY_ENTRIES = 12;
 const UNAVAILABLE_REASONS: Record<string,string> = {
  busy: "The Auto classifier is still settling a previous request. Wait for it to finish before retrying; this is not a safety denial.",
@@ -477,7 +482,9 @@ export class AutoPermissionRuntime {
    if(!["busy","cancelled","revoked"].includes(result.code ?? ""))this.unavailable++;
    if(result.code==="provider-error")return block(`Auto could not reach its classifier model (provider error after ${this.retryDelaysMs.length+1} attempts). The action was not run. Retry later, switch the session model, or continue with manual permissions; do not treat a missing verdict as permission or evade this check.`);
    const diagnostic=["timeout","evidence-limit"].includes(result.code ?? "") ? safeDiagnostic(result.diagnostic) : undefined;
-   const detail=diagnostic ? ` Diagnostic: ${JSON.stringify(diagnostic)}.` : "";
+   const source=result.code==="redacted-context" && typeof result.redactedSource==="string" && Object.hasOwn(REDACTED_SOURCES,result.redactedSource)
+    ? ` ${REDACTED_SOURCES[result.redactedSource]}` : "";
+   const detail=(diagnostic ? ` Diagnostic: ${JSON.stringify(diagnostic)}.` : "")+source;
    return block(`${UNAVAILABLE_REASONS[result.code ?? ""] ?? "Auto received no usable classifier verdict. Retry later or use manual permissions."} The action was not run. A missing verdict is not permission; do not evade this check.${detail}`);
   }
   this.unavailable=0;

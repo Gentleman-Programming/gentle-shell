@@ -77,6 +77,18 @@ test("generic registry context describes any tool without granting permission",a
  assert.equal(f.requests.at(-1).toolContext,undefined,"missing metadata keeps previous classification, never invents evidence");
 });
 
+test("redacted-context names an allowlisted source class and never echoes an unknown one",async t=>{
+ const f=fixture(t);f.input("Run the local build.");
+ f.setResponse({status:"unavailable",code:"redacted-context",redactedSource:"action"});
+ const named=(await f.execute("workspace_query",{query:"parser"})).denied!;
+ assert.equal(named.block,true);
+ assert.ok(named.reason.includes("Source: this action's input."));
+ f.setResponse({status:"unavailable",code:"redacted-context",redactedSource:"PRIVATE"});
+ const unknown=(await f.execute("workspace_query",{query:"parser"})).denied!;
+ assert.equal(unknown.block,true);
+ assert.doesNotMatch(unknown.reason,/Source:|PRIVATE/);
+});
+
 test("verified task memory is classifier context, never a bypass or a forged project", async t=>{
  const f=fixture(t);f.input("Investigate this project and retain task findings, but never save secrets.");
  const input={cwd:f.cwd};

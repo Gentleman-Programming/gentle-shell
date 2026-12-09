@@ -654,10 +654,15 @@ test("approval dialog: approved actions do not count toward the pause", async t=
  assert.equal(f.requests.length,before+1);
 });
 
-test("approval dialog: input is bounded in the message", async t=>{
+test("approval dialog: an input too long to show in full is never offered for approval", async t=>{
+ // The human must see the exact action they approve; a hidden tail could run unseen (review R1-001).
  const f=fixture(t);f.input("Run tests");f.setResponse(DENY);const dialogs=withConfirm(f,true);
- await f.execute("bash",{command:"x".repeat(10000)});
- assert.ok(dialogs[0].message.length<3000);
+ const result=await f.execute("bash",{command:"echo ok; "+"x".repeat(10000)});
+ assert.equal(dialogs.length,0);assert.equal(result.executions,0);
+ assert.match(result.denied!.reason,/Auto denied this action/);
+ await f.execute("bash",{command:"npm test"});
+ assert.equal(dialogs.length,1,"a short input still gets the dialog");
+ assert.ok(dialogs[0].message.includes('"command":"npm test"'));
 });
 
 test("S5: in-project read, grep, find and ls run without the classifier and leave no trace",async t=>{
@@ -804,8 +809,9 @@ test("S5: a directory read that contains the config home or the user's home keep
 
 // T8: approval evidence must never poison later checks or displace the human's messages.
 const realPrepare=()=>{const c=new AutoPermissionClassifier({find(){throw Error("x");},getApiKey(){throw Error("x");}} as any);return (r:any)=>c.run(r);};
-test("approval evidence: format characters and split surrogates never make later checks invalid",async t=>{
- const contents=["Family 👨‍👩‍👧","a".repeat(1987)+"😀".repeat(5)];
+test("approval evidence: format characters and astral characters never make later checks invalid",async t=>{
+ // Inputs longer than the dialog limit are never approved, so approval text is never truncated.
+ const contents=["Family 👨‍👩‍👧","a".repeat(1900)+"😀".repeat(5)];
  for(const content of contents) {
   const f=fixture(t);f.input("Write the notes");
   const prepare=realPrepare(),results:any[]=[];

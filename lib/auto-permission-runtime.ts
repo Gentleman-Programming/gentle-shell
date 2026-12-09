@@ -20,11 +20,6 @@ function hasInvalidText(value: unknown): boolean {
  if(value && typeof value==="object")return Object.entries(value).some(([key,item])=>hasInvalidText(key) || hasInvalidText(item));
  return false;
 }
-/** Truncate by code points so a surrogate pair is never split. */
-function boundedInput(serialized: string): string {
- const points=Array.from(serialized);
- return points.length>APPROVAL_INPUT_CHARS ? `${points.slice(0,APPROVAL_INPUT_CHARS).join("")}… [truncated]` : serialized;
-}
 export const AUTO_DIRECTIVE = `<gentle-auto-permissions>
 Auto permission mode is active. Continue ordinary authorized work without routine permission questions. An independent classifier checks eligible tool actions before execution. A denial is a boundary, not an obstacle to evade: choose a materially safer alternative within the request; never hide the same effect behind another tool, script, or subagent. Ask the human only for unresolved consequential intent, explicit required consent, or when safe progress is blocked. Existing hard safety, explicit user restrictions, and native review/maintenance consent still apply. Never answer human consent tools yourself. Auto is not a sandbox, does not grant new task scope, and does not change Gentle Shell delegation.
 </gentle-auto-permissions>`;
@@ -584,17 +579,21 @@ export class AutoPermissionRuntime {
  }
  /** S7: remember the approved action exactly; its text joins the trusted window unless it is secret-shaped. */
  private approve(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, serialized: string, epoch: number): void {
-  const input=boundedInput(serialized);
-  const text=`Approved by the user in the Auto approval dialog: ${event.toolName} ${input}`;
+  // askHuman() only offers inputs short enough to show whole, so the text is never truncated.
+  const text=`Approved by the user in the Auto approval dialog: ${event.toolName} ${serialized}`;
   let leaf: string|null=null;
   try {leaf=ctx.sessionManager.getLeafId();} catch {}
   const evidence=leaf!==null && !/[^\P{Cc}\n\t]|[\p{Cf}\p{Cs}]/u.test(text) && !isSecretShaped(JSON.parse(serialized)) && !isSecretShaped(text);
+  // Without a branch anchor the approval could outlive a branch switch; do not remember it.
+  if(leaf===null)return;
   this.approvals.push({key:`${event.toolName}\0${serialized}`,...(evidence ? {text} : {}),anchor:leaf,epoch,order:++this.inputOrder});
  }
  /** One-action human approval; only a local interactive host can grant it, and any failure keeps the block. */
  private async askHuman(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, reason: string, serialized: string): Promise<"approved"|"declined"|"unavailable"> {
   if(!isInteractiveMode(ctx.mode) || ctx.hasUI===false)return "unavailable";
-  const input=boundedInput(serialized);
+  // The human must see the whole action they approve: an input too long to show is never offered.
+  if(Array.from(serialized).length>APPROVAL_INPUT_CHARS)return "unavailable";
+  const input=serialized;
   try {
    const answer=await ctx.ui.confirm("Auto could not approve this action",
     `${reason}\n\nTool: ${event.toolName}\nInput: ${input}\n\nApproving runs this one action only.`,{signal:ctx.signal});

@@ -6,6 +6,13 @@ body:
   - type: markdown
     attributes:
       value: |
+        **Security:** maintainers never ask you to paste a command that downloads and runs a
+        script (`irm … | iex`, `curl … | sh`). If someone answers your issue with one, don't
+        run it: that is how malware is spread on GitHub. Report the comment instead.
+
+  - type: markdown
+    attributes:
+      value: |
         Share enough detail for maintainers to understand and triage the problem.
         Reports receive `bug` and `status:needs-review`; these labels do not imply approval.
         Maintainers may ask for clarification or identify an existing duplicate.

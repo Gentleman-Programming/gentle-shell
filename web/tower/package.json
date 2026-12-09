@@ -9,7 +9,7 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"mermaid": "^11.17.2",
+		"mermaid": "^12.4.1",
 		"pixi.js": "^8.23.0"
 	},
 	"devDependencies": {

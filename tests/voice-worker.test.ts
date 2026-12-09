@@ -215,14 +215,14 @@ test("records multichannel audio, resamples it to 16 kHz mono and closes its ret
 	assert.ok(wave!.samples.every((sample) => Math.abs(sample - 0.25) < 1e-6));
 });
 
-test("prefers float input and transcribes on its own when the recording limit is reached", async (t) => {
+test("uses the device native input format and transcribes on its own when the recording limit is reached", async (t) => {
 	const worker = harness(t, { defaults: { sampleRate: 8000, channels: 1, sampleFormat: "i16" }, formats: ["i16", "f32"] });
 	worker.send(startRequest(worker.paths, { maxRecordingMs: 1000 }));
 	await worker.waitFor(() => worker.types().includes("recording"));
 	const [stream] = worker.streams;
-	assert.equal(stream!.options.config.sampleFormat, "f32");
-	stream!.options.onData(new Float32Array(6000).fill(0.5));
-	stream!.options.onData(new Float32Array(6000).fill(0.5));
+	assert.equal(stream!.options.config.sampleFormat, "i16");
+	stream!.options.onData(new Int16Array(6000).fill(16384));
+	stream!.options.onData(new Int16Array(6000).fill(16384));
 	await worker.done;
 	assert.deepEqual(worker.types(), ["recording", "transcribing", "result"]);
 	assert.equal(worker.messages.at(-1)!.truncated, true);
@@ -554,4 +554,28 @@ test("a failing partial decode keeps the session alive until the final decode", 
 	h.send({ schema: SCHEMA, type: "stop" });
 	await h.done;
 	assert.deepEqual(h.messages[h.messages.length - 1], { schema: SCHEMA, type: "error", code: "decode" });
+});
+
+// ---- Device native format (WASAPI silence bug) ----
+
+test("keeps the device native format even when float is listed: some WASAPI devices deliver silence on f32", async (t) => {
+	const worker = harness(t, { defaults: { sampleRate: 48000, channels: 1, sampleFormat: "u8" }, formats: ["u8", "f32"], text: "hola" });
+	worker.send(startRequest(worker.paths));
+	await worker.waitFor(() => worker.types().includes("recording"));
+	assert.equal(worker.streams[0]!.options.config.sampleFormat, "u8");
+	worker.streams[0]!.options.onData(new Uint8Array(48000).fill(192));
+	worker.send({ schema: SCHEMA, type: "stop" });
+	await worker.done;
+	assert.equal(worker.messages.at(-1)!.type, "result");
+	assert.equal(worker.recognizers[0]!.waves[0]!.samples.length, 16000);
+	assert.ok(worker.recognizers[0]!.waves[0]!.samples.every((s) => Math.abs(s - 0.5) < 1e-6));
+});
+
+test("falls back to float when the device default format is not convertible", async (t) => {
+	const worker = harness(t, { defaults: { sampleRate: 48000, channels: 1, sampleFormat: "dsd" }, formats: ["dsd", "f32"] });
+	worker.send(startRequest(worker.paths));
+	await worker.waitFor(() => worker.types().includes("recording"));
+	assert.equal(worker.streams[0]!.options.config.sampleFormat, "f32");
+	worker.send({ schema: SCHEMA, type: "cancel" });
+	await worker.done;
 });

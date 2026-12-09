@@ -7881,7 +7881,7 @@ function isNativeReviewOutcome(value: unknown): value is NativeReviewOutcome {
 }
 
 function parseReviewAssessInput(operation: ReviewControllerOperation, raw: string | undefined): ReviewAssessInput {
-	if (raw === undefined) return {};
+	if (raw === undefined || raw.trim() === "") return {};
 	const value = parseControllerJson(raw, operation);
 	const allowed = new Set(["baseRef", "committedOnly", "writerModelId", "writerEffort", "nativeReviewOutcome", "escalate", "untrackedScope", "expectedUntrackedInventory", "intendedUntracked"]);
 	const unexpected = Object.keys(value).find((key) => !allowed.has(key));
@@ -7974,16 +7974,17 @@ function parseReviewControllerParameters(value: unknown): ReviewControllerParame
 	if (value.operation === REVIEW_CONTROLLER_OPERATION.SELECT_INTENDED_UNTRACKED) {
 		const unexpected = Object.keys(value).find((key) => !["operation", "selectionBinding", "intendedUntracked", "workspaceRoot"].includes(key));
 		if (unexpected !== undefined || typeof value.selectionBinding !== "string" || !Array.isArray(value.intendedUntracked) || (value.workspaceRoot !== undefined && typeof value.workspaceRoot !== "string")) throw new Error("Review intended-untracked selection accepts exactly selectionBinding and intendedUntracked, with optional workspaceRoot");
-		return { operation: value.operation, selectionBinding: value.selectionBinding, intendedUntracked: value.intendedUntracked, ...(typeof value.workspaceRoot === "string" ? { workspaceRoot: value.workspaceRoot } : {}) };
+		return { operation: value.operation, selectionBinding: value.selectionBinding, intendedUntracked: value.intendedUntracked, ...(typeof value.workspaceRoot === "string" && value.workspaceRoot.trim().length > 0 ? { workspaceRoot: value.workspaceRoot } : {}) };
 	}
 	// gentle-pi#706: top-level untrackedScope/intendedUntracked resolve the
 	// intended-untracked stop through inspect alone. intendedUntracked is not a
 	// standalone selector: inspect accepts it only for an explicit select scope.
 	// Flat-schema callers may emit inspect defaults on ASSESS; empty defaults select nothing.
+	const emptyIntendedUntracked = Array.isArray(value.intendedUntracked) && value.intendedUntracked.length === 0;
 	const emptyAssessSelection = value.operation === REVIEW_CONTROLLER_OPERATION.ASSESS &&
-		(!("intendedUntracked" in value) || (Array.isArray(value.intendedUntracked) && value.intendedUntracked.length === 0)) &&
+		(!("intendedUntracked" in value) || emptyIntendedUntracked) &&
 		(value.untrackedScope === undefined || value.untrackedScope === NATIVE_START_UNTRACKED_SCOPE.SELECT || value.untrackedScope === NATIVE_START_UNTRACKED_SCOPE.EXCLUDE);
-	const hasIntendedUntracked = "intendedUntracked" in value && !emptyAssessSelection;
+	const hasIntendedUntracked = "intendedUntracked" in value && !emptyAssessSelection && !emptyIntendedUntracked;
 	if (hasIntendedUntracked && value.operation !== REVIEW_CONTROLLER_OPERATION.INSPECT) {
 		throw new Error(
 			`Review controller ${value.operation} does not accept intendedUntracked; it is accepted only by inspect with untrackedScope select`,
@@ -8023,7 +8024,7 @@ function parseReviewControllerParameters(value: unknown): ReviewControllerParame
 		operation: value.operation,
 		...(typeof value.lineageId === "string" ? { lineageId: value.lineageId } : {}),
 		...(value.operation === REVIEW_CONTROLLER_OPERATION.INSPECT && (value.untrackedScope === NATIVE_START_UNTRACKED_SCOPE.EXCLUDE || value.untrackedScope === NATIVE_START_UNTRACKED_SCOPE.SELECT) ? { untrackedScope: value.untrackedScope } : {}),
-		...(value.operation === REVIEW_CONTROLLER_OPERATION.INSPECT && Array.isArray(value.intendedUntracked) ? { intendedUntracked: [...value.intendedUntracked] } : {}),
+		...(value.operation === REVIEW_CONTROLLER_OPERATION.INSPECT && value.untrackedScope === NATIVE_START_UNTRACKED_SCOPE.SELECT && Array.isArray(value.intendedUntracked) ? { intendedUntracked: [...value.intendedUntracked] } : {}),
 	};
 	for (const key of ["changeName", "idempotencyKey", "transition", "input", "outputPath", "inputPath", "operationId", "lineageIds", "acknowledgeUntrustedBundleSource", "workspaceRoot"] as const) {
 		const optional = value[key];
@@ -8034,7 +8035,10 @@ function parseReviewControllerParameters(value: unknown): ReviewControllerParame
 		if (optional !== undefined && typeof optional !== "string") {
 			throw new Error(`Review controller ${key} must be a string`);
 		}
-		if (typeof optional === "string") parameters[key] = optional;
+		if (typeof optional === "string") {
+			if (key === "workspaceRoot" && optional.trim().length === 0) continue;
+			parameters[key] = optional;
+		}
 	}
 	return parameters;
 }
@@ -8056,7 +8060,7 @@ function parseReviewCaptureParameters(value: unknown): ReviewCaptureParameters {
 		collectBinding,
 		...(typeof reviewerRunAcknowledged === "boolean" ? { reviewerRunAcknowledged } : {}),
 		...(typeof correctionLines === "number" ? { correctionLines } : {}),
-		...(typeof workspaceRoot === "string" ? { workspaceRoot } : {}),
+		...(typeof workspaceRoot === "string" && workspaceRoot.trim().length > 0 ? { workspaceRoot } : {}),
 	};
 }
 
@@ -8076,7 +8080,7 @@ function parseReviewCaptureGroupParameters(value: unknown): ReviewCaptureGroupPa
 		lineageId: value.lineageId,
 		collectBindings,
 		...(typeof reviewerRunAcknowledged === "boolean" ? { reviewerRunAcknowledged } : {}),
-		...(typeof workspaceRoot === "string" ? { workspaceRoot } : {}),
+		...(typeof workspaceRoot === "string" && workspaceRoot.trim().length > 0 ? { workspaceRoot } : {}),
 	};
 }
 
@@ -9603,10 +9607,11 @@ function resolveReviewControllerWorkspaceRoot(
 	allowNativePreparation = false,
 	resolution?: { identity?: { toplevel: string; commonDir: string } },
 ): string {
-	const remembered = requested === undefined && lineageId !== undefined
+	const explicit = requested !== undefined && requested.trim().length > 0 ? requested : undefined;
+	const remembered = explicit === undefined && lineageId !== undefined
 		? candidateViews?.resolveWorkspaceRoot(lineageId)
 		: undefined;
-	const selected = requested ?? remembered ?? sessionCwd;
+	const selected = explicit ?? remembered ?? sessionCwd;
 	if (selected.trim().length === 0 || !isAbsolute(selected)) {
 		throw new Error(`Review controller workspaceRoot must be an absolute path to an existing Git worktree root; received ${JSON.stringify(selected)}`);
 	}

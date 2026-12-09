@@ -2240,10 +2240,10 @@ test("top-level intendedUntracked is accepted only by inspect select", async (t)
 		const { cwd, initial } = untrackedStopFixture(t);
 		const native = { targetStatus: async () => initial } as unknown as NativeReviewCli;
 		for (const parameters of [
-			{ operation: "inspect", intendedUntracked: [] },
-			{ operation: "inspect", untrackedScope: "exclude", intendedUntracked: [] },
-			{ operation: "status", intendedUntracked: [] },
-			{ operation: "start", input: JSON.stringify({ mode: "ordinary" }), intendedUntracked: [] },
+			{ operation: "inspect", intendedUntracked: ["selected.md"] },
+			{ operation: "inspect", untrackedScope: "exclude", intendedUntracked: ["selected.md"] },
+			{ operation: "status", intendedUntracked: ["selected.md"] },
+			{ operation: "start", input: JSON.stringify({ mode: "ordinary" }), intendedUntracked: ["selected.md"] },
 		] as const) {
 			await assert.rejects(
 				() => __testing.executeReviewControllerOperation(parameters as never, cwd, native),
@@ -2252,6 +2252,66 @@ test("top-level intendedUntracked is accepted only by inspect select", async (t)
 			);
 		}
 	});
+
+test("empty intendedUntracked default is ignored across review controller operations (#1648)", async (t) => {
+	const { cwd, initial, target } = untrackedStopFixture(t);
+	const requests: Array<Record<string, unknown>> = [];
+	let fixtureStatus = target;
+	const native = {
+		targetStatus: async (request: Record<string, unknown>) => {
+			requests.push(request);
+			return fixtureStatus;
+		},
+	} as unknown as NativeReviewCli;
+
+	for (const parameters of [
+		{ operation: "inspect", intendedUntracked: [] as string[] },
+		{ operation: "inspect", untrackedScope: "exclude", intendedUntracked: [] as string[] },
+		{ operation: "status", intendedUntracked: [] as string[] },
+		{ operation: "start", input: JSON.stringify({ mode: "ordinary" }), intendedUntracked: [] as string[] },
+	]) {
+		fixtureStatus = target;
+		const result = await __testing.executeReviewControllerOperation(parameters as never, cwd, native);
+		assert.deepEqual(parameters.intendedUntracked, []);
+		assert.equal(result.status, parameters.operation === "start" ? "blocked" : "ready", JSON.stringify(parameters));
+	}
+	for (const request of requests) {
+		assert.equal("intendedUntracked" in request, false);
+	}
+
+	fixtureStatus = initial;
+	const inspectStop = await __testing.executeReviewControllerOperation(
+		{ operation: "inspect", intendedUntracked: [] },
+		cwd,
+		native,
+	);
+	assert.equal(inspectStop.status, "blocked");
+	assert.equal("selectionBinding" in inspectStop, true);
+	assert.equal("intendedUntracked" in requests.at(-1)!, false);
+
+	const excludeNative = {
+		targetStatus: async (request: Record<string, unknown>) => {
+			requests.push(request);
+			return "intendedUntrackedSelection" in request ? target : initial;
+		},
+	} as unknown as NativeReviewCli;
+	const inspectExcludeStop = await __testing.executeReviewControllerOperation(
+		{ operation: "inspect", untrackedScope: "exclude", intendedUntracked: [] },
+		cwd,
+		excludeNative,
+	);
+	assert.equal(inspectExcludeStop.status, "ready");
+	assert.equal(requests.at(-1)?.untrackedScope, "exclude");
+	assert.deepEqual(requests.at(-1)?.intendedUntracked, []);
+	for (const op of ["inspect", "status", "start"] as const) {
+		for (const bad of [null, "", undefined]) {
+			assert.throws(
+				() => __testing.parseReviewControllerParameters({ operation: op, intendedUntracked: bad }),
+				/does not accept intendedUntracked|requires untrackedScope select/,
+			);
+		}
+	}
+});
 
 test("a fresh unsuccessful inspect invalidates its prior pre-lineage selection", async (t) => {
 		const { cwd, eligible, initial, target } = untrackedStopFixture(t);

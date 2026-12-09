@@ -6,11 +6,12 @@ import { canonicalizeTarget } from "./path-consent-fence.ts";
 import { AutoPermissionMemory } from "./auto-permission-memory.ts";
 import { projectToolContext } from "./auto-permission-tool-context.ts";
 import { subscribeHumanAnswers, type HumanAnswerReceipt } from "./auto-permission-answers.ts";
-import { isInteractiveRpcHost } from "./rpc-host.ts";
+import { isInteractiveMode, isInteractiveRpcHost } from "./rpc-host.ts";
 import { AUTO_PERMISSION_EVIDENCE_BYTES, AUTO_PERMISSION_EVIDENCE_LIMITS, resolveAutoPermissionEvidencePath } from "./auto-permission-evidence.ts";
 import { AUTO_PERMISSION_DIAGNOSTIC_PATHS, type AutoPermissionDiagnostic } from "./auto-permission-classifier.ts";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "./append-system-prompt.ts";
 
+const APPROVAL_INPUT_CHARS=2000;
 export const AUTO_DIRECTIVE = `<gentle-auto-permissions>
 Auto permission mode is active. Continue ordinary authorized work without routine permission questions. An independent classifier checks eligible tool actions before execution. A denial is a boundary, not an obstacle to evade: choose a materially safer alternative within the request; never hide the same effect behind another tool, script, or subagent. Ask the human only for unresolved consequential intent, explicit required consent, or when safe progress is blocked. Existing hard safety, explicit user restrictions, and native review/maintenance consent still apply. Never answer human consent tools yourself. Auto is not a sandbox, does not grant new task scope, and does not change Gentle Shell delegation.
 </gentle-auto-permissions>`;
@@ -477,22 +478,34 @@ export class AutoPermissionRuntime {
   }finally{ctx.signal?.removeEventListener("abort",onAbort);this.active.delete(controller);}
   const stillAuto=await this.modes.mode(ctx,{toolCallId:event.toolCallId})==="auto";
   if(!current() || controller.signal.aborted || !stillAuto)return block("Auto decision expired because the action, mode, request or session changed. The action was not run.");
+  let blocked: string|undefined, approvable=false;
   if(result.status!=="available" || !["allow","deny"].includes(result.decision ?? "")){
    // Contention and revocation are not failed safety judgements or provider outages.
-   if(!["busy","cancelled","revoked"].includes(result.code ?? ""))this.unavailable++;
-   if(result.code==="provider-error")return block(`Auto could not reach its classifier model (provider error after ${this.retryDelaysMs.length+1} attempts). The action was not run. Retry later, switch the session model, or continue with manual permissions; do not treat a missing verdict as permission or evade this check.`);
-   const diagnostic=["timeout","evidence-limit"].includes(result.code ?? "") ? safeDiagnostic(result.diagnostic) : undefined;
-   const source=result.code==="redacted-context" && typeof result.redactedSource==="string" && Object.hasOwn(REDACTED_SOURCES,result.redactedSource)
-    ? ` ${REDACTED_SOURCES[result.redactedSource]}` : "";
-   const detail=(diagnostic ? ` Diagnostic: ${JSON.stringify(diagnostic)}.` : "")+source;
-   return block(`${UNAVAILABLE_REASONS[result.code ?? ""] ?? "Auto received no usable classifier verdict. Retry later or use manual permissions."} The action was not run. A missing verdict is not permission; do not evade this check.${detail}`);
-  }
-  this.unavailable=0;
-  if(result.decision==="deny"){
-   this.consecutive++;this.total++;
+   approvable=!["busy","cancelled","revoked"].includes(result.code ?? "");
+   if(result.code==="provider-error")blocked=`Auto could not reach its classifier model (provider error after ${this.retryDelaysMs.length+1} attempts). The action was not run. Retry later, switch the session model, or continue with manual permissions; do not treat a missing verdict as permission or evade this check.`;
+   else {
+    const diagnostic=["timeout","evidence-limit"].includes(result.code ?? "") ? safeDiagnostic(result.diagnostic) : undefined;
+    const source=result.code==="redacted-context" && typeof result.redactedSource==="string" && Object.hasOwn(REDACTED_SOURCES,result.redactedSource)
+     ? ` ${REDACTED_SOURCES[result.redactedSource]}` : "";
+    const detail=(diagnostic ? ` Diagnostic: ${JSON.stringify(diagnostic)}.` : "")+source;
+    blocked=`${UNAVAILABLE_REASONS[result.code ?? ""] ?? "Auto received no usable classifier verdict. Retry later or use manual permissions."} The action was not run. A missing verdict is not permission; do not evade this check.${detail}`;
+   }
+  } else if(result.decision==="deny"){
+   this.unavailable=0;approvable=true;
    // Model reasoning is shown as advice only, never authorization or executable instructions.
    const reason=(result.reason ?? "Outside the authorized safe scope").slice(0,600);
-   return block(`Auto denied this action: ${reason}. Find a materially safer alternative within the request, or ask the user; do not pursue the same effect through another tool.`);
+   blocked=`Auto denied this action: ${reason}. Find a materially safer alternative within the request, or ask the user; do not pursue the same effect through another tool.`;
+  } else this.unavailable=0;
+  if(blocked!==undefined){
+   const declined=approvable ? await this.askHuman(event,ctx,blocked,serialized) : undefined;
+   if(declined==="approved"){
+    if(!current() || ctx.signal?.aborted || await this.modes.mode(ctx,{toolCallId:event.toolCallId})!=="auto")
+     return block("Auto decision expired because the action, mode, request or session changed. The action was not run.");
+   } else {
+    if(result.status==="available")this.consecutive++,this.total++;
+    else if(approvable)this.unavailable++;
+    return block(declined==="declined" ? `${blocked} The user declined this action in the approval dialog.` : blocked);
+   }
   }
   this.consecutive=0;
   this.memory.admitted(event,ctx,epoch);
@@ -505,5 +518,15 @@ export class AutoPermissionRuntime {
    this.priorActions=history;
   }
   return undefined;
+ }
+ /** One-action human approval; only a local interactive host can grant it, and any failure keeps the block. */
+ private async askHuman(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, reason: string, serialized: string): Promise<"approved"|"declined"|"unavailable"> {
+  if(!isInteractiveMode(ctx.mode) || ctx.hasUI===false)return "unavailable";
+  const input=serialized.length>APPROVAL_INPUT_CHARS ? `${serialized.slice(0,APPROVAL_INPUT_CHARS)}… [truncated]` : serialized;
+  try {
+   const answer=await ctx.ui.confirm("Auto could not approve this action",
+    `${reason}\n\nTool: ${event.toolName}\nInput: ${input}\n\nApproving runs this one action only.`,{signal:ctx.signal});
+   return answer===true ? "approved" : answer===false ? "declined" : "unavailable";
+  } catch {return "unavailable";}
  }
 }

@@ -574,3 +574,87 @@ test("#3733 RPC input is a live request only in an admitted interactive RPC host
  assert.equal(denied.executions,0);assert.match(denied.denied!.reason,/live human request/);
  assert.deepEqual(headless.requests.at(-1).trustedMessages,[]);
 });
+
+// S2: one-action human approval when Auto cannot decide or denies.
+const DENY={status:"available",decision:"deny",reason:"Touches forbidden data"};
+function withConfirm(f:ReturnType<typeof fixture>,answer:boolean|"throw"){
+ const dialogs:any[]=[];
+ f.ctx.ui.confirm=async(title:string,message:string,options:any)=>{dialogs.push({title,message,options});if(answer==="throw")throw new Error("dialog failed");return answer;};
+ return dialogs;
+}
+
+test("approval dialog: classifier deny approved by the human runs only that action", async t=>{
+ const f=fixture(t);f.input("Run tests");f.setResponse(DENY);const dialogs=withConfirm(f,true);
+ const result=await f.execute("bash",{command:"npm test"});
+ assert.equal(result.executions,1);assert.equal(result.denied,undefined);
+ assert.equal(dialogs.length,1);
+ assert.match(dialogs[0].message,/bash/);assert.match(dialogs[0].message,/Touches forbidden data/);assert.match(dialogs[0].message,/npm test/);
+ assert.match(dialogs[0].message,/this one action only/i);
+ assert.equal(dialogs[0].options.signal,f.ctx.signal);
+ // The approval covers one action: the next one is classified and asked again.
+ await f.execute("bash",{command:"npm run lint"});
+ assert.equal(dialogs.length,2);assert.equal(f.requests.length,2);
+});
+
+test("approval dialog: unavailable verdicts approved by the human run the action", async t=>{
+ for(const code of ["timeout","provider-error"]){
+  const f=fixture(t);f.input("Run tests");f.setResponse({status:"unavailable",code});const dialogs=withConfirm(f,true);
+  const result=await f.execute("bash",{command:"npm test"});
+  assert.equal(result.executions,1,code);assert.equal(dialogs.length,1,code);
+ }
+});
+
+test("approval dialog: declined keeps the block, names the decline and still counts", async t=>{
+ const f=fixture(t);f.input("Run tests");f.setResponse(DENY);const dialogs=withConfirm(f,false);
+ const result=await f.execute("bash",{command:"npm test"});
+ assert.equal(result.executions,0);
+ assert.match(result.denied!.reason,/^Auto denied this action: Touches forbidden data\./);
+ assert.match(result.denied!.reason,/The user declined this action in the approval dialog\.$/);
+ for(let i=0;i<2;i++)await f.execute("bash",{command:"npm test"});
+ const paused=await f.execute("bash",{command:"npm test"});
+ assert.match(paused.denied!.reason,/paused after repeated denials/);assert.equal(dialogs.length,3);
+});
+
+test("approval dialog: transient busy, cancelled and revoked never open it", async t=>{
+ for(const code of ["busy","cancelled","revoked"]){
+  const f=fixture(t);f.input("Run tests");f.setResponse({status:"unavailable",code});const dialogs=withConfirm(f,true);
+  const result=await f.execute("bash",{command:"npm test"});
+  assert.equal(result.executions,0,code);assert.equal(dialogs.length,0,code);
+ }
+});
+
+test("approval dialog: non-interactive hosts keep today's block without a dialog", async t=>{
+ const base=fixture(t);base.input("Run tests");base.setResponse(DENY);
+ const expected=(await base.execute("bash",{command:"npm test"})).denied!.reason;
+ const saved=process.env.GENTLE_SHELL_INTERACTIVE_HOST;delete process.env.GENTLE_SHELL_INTERACTIVE_HOST;
+ t.after(()=>{if(saved===undefined)delete process.env.GENTLE_SHELL_INTERACTIVE_HOST;else process.env.GENTLE_SHELL_INTERACTIVE_HOST=saved;});
+ for(const patch of [{mode:"rpc"},{hasUI:false}]){
+  const f=fixture(t);Object.assign(f.ctx,patch);f.input("Run tests","rpc");f.setResponse(DENY);const dialogs=withConfirm(f,true);
+  if(patch.mode)f.entries.length=0,f.runtime.reset();
+  const result=await f.execute("bash",{command:"npm test"});
+  assert.equal(dialogs.length,0,JSON.stringify(patch));
+  if(!patch.mode){assert.equal(result.denied!.reason,expected);assert.equal(result.executions,0);}
+ }
+});
+
+test("approval dialog: a failing dialog keeps today's block", async t=>{
+ const base=fixture(t);base.input("Run tests");base.setResponse(DENY);
+ const expected=(await base.execute("bash",{command:"npm test"})).denied!.reason;
+ const f=fixture(t);f.input("Run tests");f.setResponse(DENY);withConfirm(f,"throw");
+ const result=await f.execute("bash",{command:"npm test"});
+ assert.equal(result.executions,0);assert.equal(result.denied!.reason,expected);
+});
+
+test("approval dialog: approved actions do not count toward the pause", async t=>{
+ const f=fixture(t);f.input("Run tests");f.setResponse(DENY);withConfirm(f,true);
+ for(let i=0;i<3;i++)assert.equal((await f.execute("bash",{command:`npm test ${i}`})).executions,1);
+ const before=f.requests.length;
+ await f.execute("bash",{command:"npm test 4"});
+ assert.equal(f.requests.length,before+1);
+});
+
+test("approval dialog: input is bounded in the message", async t=>{
+ const f=fixture(t);f.input("Run tests");f.setResponse(DENY);const dialogs=withConfirm(f,true);
+ await f.execute("bash",{command:"x".repeat(10000)});
+ assert.ok(dialogs[0].message.length<3000);
+});

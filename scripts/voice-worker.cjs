@@ -163,7 +163,12 @@ function chooseInputConfig(convenience, deviceId) {
 	const defaults = convenience.getDefaultInputConfig(deviceId);
 	const formats = convenience.getSupportedFormats(deviceId);
 	if (!isRecord(defaults) || !isInteger(defaults.sampleRate, 8000, 384000) || !isInteger(defaults.channels, 1, 64)) fail("unsupported-input");
-	const sampleFormat = Array.isArray(formats) && formats.includes("f32") ? "f32" : defaults.sampleFormat;
+	// The device's own mix format first: some WASAPI devices list f32 but
+	// deliver silent buffers on it, while their native format carries the
+	// real audio. Float stays the fallback for unconvertible defaults.
+	const sampleFormat = Object.hasOwn(SAMPLE_FORMATS, defaults.sampleFormat)
+		? defaults.sampleFormat
+		: Array.isArray(formats) && formats.includes("f32") ? "f32" : defaults.sampleFormat;
 	if (!Object.hasOwn(SAMPLE_FORMATS, sampleFormat)) fail("unsupported-input");
 	return { sampleRate: defaults.sampleRate, channels: defaults.channels, sampleFormat };
 }

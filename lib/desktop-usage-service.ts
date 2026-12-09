@@ -274,14 +274,19 @@ export class DesktopUsageBridge {
 				.map((entry) => parseDesktopUsageOwnerEntry(entry))
 				.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined),
 		};
-		// A present array is the owner's own per-invocation answer, even when it is
-		// empty; only a missing field means the owner reports no outcome, and then
-		// the legacy content comparison below stays in charge.
-		if (Array.isArray(raw.recorded)) {
-			read.recorded = raw.recorded
+		// `recorded` has three states and only one is legacy. Absent: the owner never
+		// answers it (v1), so the content comparison below stays in charge. Present as
+		// an array: the owner's own per-invocation answer, empty included, which
+		// records nothing by itself and keeps the read. Present as anything else: a
+		// malformed answer from an owner that does speak the field, so it is neither
+		// attributed nor read as legacy, and never diffs snapshots another invocation
+		// wrote. A present array's entries keep their own defensive parse.
+		if (!("recorded" in raw)) return read;
+		read.recorded = Array.isArray(raw.recorded)
+			? raw.recorded
 				.map((record) => parseDesktopUsageOwnerRecord(record))
-				.filter((record): record is NonNullable<typeof record> => record !== undefined);
-		}
+				.filter((record): record is NonNullable<typeof record> => record !== undefined)
+			: [];
 		return read;
 	}
 

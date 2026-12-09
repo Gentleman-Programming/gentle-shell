@@ -2151,7 +2151,11 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	const desktopUsageObservers = new Set<(recorded: DesktopUsageRecordedSnapshot) => void>();
 	const notifyDesktopRecorded = (recorded: DesktopUsageRecordedSnapshot) => {
 		for (const onSnapshot of [...desktopUsageObservers]) {
-			try { onSnapshot(recorded); } catch { /* a listener never breaks usage */ }
+			// One envelope per consumer, as the header loop this replaced allocated:
+			// a listener that writes to what it receives must not change what its
+			// siblings see. The snapshot inside stays the owner's one object, so the
+			// isolation is exactly the shallow one consumers already had.
+			try { onSnapshot({ ...recorded }); } catch { /* a listener never breaks usage */ }
 		}
 	};
 	// One bounded, self-contained refresh per provider. Providers run

@@ -686,7 +686,9 @@ A refreshable provider that is **outside the current session scope** is also a t
 }
 ```
 
-The response returns the owner's current state. It is followed by one `rate_limit` event (`source: "refresh"`) only when the invocation recorded snapshots that are still current and differ in content from the owner's pre-refresh read. Byte-equivalent content stays a no-op even when `fetchedAt` advances. A delegated fetch never reports another invocation's snapshot: it omits results that were discarded or replaced while the request was pending. The response always precedes the event, and the owner does not broadcast delegated results through its automatic refresh path.
+The response returns the owner's current state and always precedes any `rate_limit` event (`source: "refresh"`). With an owner that reports per-invocation `recorded` data, the event includes only that invocation's own snapshots that are still current and differ in content from the pre-refresh read. The owner does not broadcast delegated results through its automatic refresh path. Byte-equivalent content stays a no-op even when `fetchedAt` advances.
+
+A legacy v1 owner that omits `recorded` uses a before/after comparison instead, which does not attribute changes to a particular invocation. An explicit empty or malformed `recorded` answer preserves the current read and suppresses the event; it does not use the legacy comparison.
 
 ### `get_design_canvas`
 

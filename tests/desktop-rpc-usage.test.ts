@@ -408,6 +408,87 @@ test("changedSnapshots compares content, not only fetchedAt", async () => {
 	assert.equal(noop.event, undefined, "identical content is never re-emitted");
 });
 
+test("an owner that omits recorded keeps the legacy before/after comparison", async () => {
+	const make = (usedPercent: number, fetchedAt: number) => parseCodexUsage(
+		{ plan_type: "pro", rate_limit: { primary_window: { used_percent: usedPercent, limit_window_seconds: 604_800, reset_at: 1_788_777_491 } } },
+		fetchedAt,
+	);
+	const before = make(40, NOW);
+	const after = make(65, NOW + 1000);
+	// A legacy v1 owner never answers `recorded`: it reports only the providers it
+	// holds, so content that changed across the two reads is the whole report.
+	const { service } = makeService(
+		() => ({ providers: [ownerEntry({ provider: "openai-codex", snapshot: before })] }),
+		{ refresh: async () => ({ providers: [ownerEntry({ provider: "openai-codex", snapshot: after })] }) },
+	);
+	const manual = await makeBridge(service).bridge.handle("refresh_subscription_usage", { provider: "openai-codex" });
+	assert.equal(manual.ok, true);
+	const outcome = manual as { ok: true; event?: { name: string; data: Record<string, unknown> } };
+	assert.equal(outcome.event?.name, DESKTOP_USAGE_EVENT);
+	assert.equal((outcome.event?.data as { source?: string }).source, "refresh");
+	assert.deepEqual(
+		(outcome.event?.data as { snapshots?: DesktopUsageEntry[] }).snapshots?.map(usedPercents),
+		[[65]],
+		"the omission is the only state that still diffs the two reads",
+	);
+});
+
+test("an explicit empty recorded answer suppresses the event and keeps the provider read", async () => {
+	const make = (usedPercent: number, fetchedAt: number) => parseCodexUsage(
+		{ plan_type: "pro", rate_limit: { primary_window: { used_percent: usedPercent, limit_window_seconds: 604_800, reset_at: 1_788_777_491 } } },
+		fetchedAt,
+	);
+	const before = make(40, NOW);
+	const after = make(65, NOW + 1000);
+	// An empty array is the owner's own "this invocation recorded nothing": a
+	// no-op it already knows, whose answer is still the truthful read.
+	const { service } = makeService(
+		() => ({ providers: [ownerEntry({ provider: "openai-codex", snapshot: before })] }),
+		{ refresh: async () => ({ providers: [ownerEntry({ provider: "openai-codex", snapshot: after })], recorded: [] }) },
+	);
+	const manual = await makeBridge(service).bridge.handle("refresh_subscription_usage", { provider: "openai-codex" });
+	assert.equal(manual.ok, true);
+	const outcome = manual as { ok: true; event?: unknown; data: { providers: DesktopUsageEntry[] } };
+	assert.equal(outcome.event, undefined, "an explicit empty answer attributes nothing to this invocation");
+	assert.equal(outcome.data.providers.length, 1, "the provider read is preserved");
+	assert.equal(outcome.data.providers[0].provider, "openai-codex");
+	assert.equal(outcome.data.providers[0].status, "ok");
+	assert.equal(outcome.data.providers[0].fetchedAt, NOW + 1000);
+	assert.deepEqual(usedPercents(outcome.data.providers[0]), [65]);
+});
+
+test("a recorded field that is present but unusable suppresses the event and keeps the provider read", async () => {
+	const make = (usedPercent: number, fetchedAt: number) => parseCodexUsage(
+		{ plan_type: "pro", rate_limit: { primary_window: { used_percent: usedPercent, limit_window_seconds: 604_800, reset_at: 1_788_777_491 } } },
+		fetchedAt,
+	);
+	// A present field proves the owner answers per invocation, whether or not its
+	// value can be used: a malformed non-array is `recorded nothing`, never a
+	// legacy owner whose snapshots another invocation wrote. A present array of
+	// unusable entries keeps the same per-record defensive parse.
+	for (const malformed of ["recorded-nothing", null, {}, 0, [null, "not-a-record"]]) {
+		const before = make(40, NOW);
+		const after = make(65, NOW + 1000);
+		const { service } = makeService(
+			() => ({ providers: [ownerEntry({ provider: "openai-codex", snapshot: before })] }),
+			{ refresh: async () => ({ providers: [ownerEntry({ provider: "openai-codex", snapshot: after })], recorded: malformed } as unknown as DesktopUsageOwnerRead) },
+		);
+		const manual = await makeBridge(service).bridge.handle("refresh_subscription_usage", { provider: "openai-codex" });
+		assert.equal(manual.ok, true);
+		const outcome = manual as { ok: true; event?: unknown; data: { providers: DesktopUsageEntry[] } };
+		assert.equal(
+			outcome.event,
+			undefined,
+			`a present recorded value (${JSON.stringify(malformed)}) never falls back to the content comparison`,
+		);
+		assert.equal(outcome.data.providers.length, 1, "the provider read is preserved");
+		assert.equal(outcome.data.providers[0].provider, "openai-codex");
+		assert.equal(outcome.data.providers[0].status, "ok");
+		assert.equal(outcome.data.providers[0].fetchedAt, NOW + 1000);
+		assert.deepEqual(usedPercents(outcome.data.providers[0]), [65]);
+	}
+});
+
 // ---- Bridge: header-driven events and stale sessions ----
 
 test("header-driven snapshots become rate_limit events with source response through the router", async () => {
@@ -627,6 +708,32 @@ test("the real owner answers an out-of-scope refresh without attempting a fetch"
 	assert.equal(read.providers[0].snapshot, undefined);
 	assert.equal(fetchCalls.length, 0, "an out-of-scope refresh never reaches the fetcher");
 	service.dispose();
+});
+
+test("the real owner hands every Desktop observer its own envelope", async (t) => {
+	// Consumers are independent of each other, as they were when the header path
+	// allocated one envelope per observer: what one writes to its envelope never
+	// reaches a sibling. The snapshot inside stays the owner's single object.
+	const { pi, handlers, ctx } = gentleShellHarness(t);
+	const service = await discoverDesktopUsageService(pi, ctx);
+	assert.ok(service);
+	const written: DesktopUsageRecordedSnapshot[] = [];
+	const received: DesktopUsageRecordedSnapshot[] = [];
+	const mutate = service.observe((recorded) => {
+		written.push(recorded);
+		recorded.provider = "mutated-by-sibling";
+	});
+	const unsubscribe = service.observe((recorded) => received.push(recorded));
+	for (const handler of handlers.get("after_provider_response") ?? []) {
+		handler({ status: 200, headers: { "anthropic-ratelimit-unified-5h-utilization": "0.25" } }, ctx);
+	}
+	mutate();
+	unsubscribe();
+	service.dispose();
+	assert.equal(received.length, 1, "every subscribed observer receives the recording");
+	assert.equal(received[0].provider, "anthropic", "a sibling's write to its own envelope never reaches this observer");
+	assert.equal(written[0].provider, "mutated-by-sibling", "each observer really did receive a writable envelope");
+	assert.equal(received[0].usage, written[0].usage, "the snapshot itself is still the owner's one object: the isolation is shallow");
 });
 
 // ---- Real owner + real bridge: automatic external-source refresh ----

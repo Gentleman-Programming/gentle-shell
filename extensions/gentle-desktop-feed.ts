@@ -121,7 +121,7 @@ interface Live {
 	usageProviders: DesktopUsageEntry[] | undefined;
 	/** The pending follow-up read of the usage owner, after a point where the TUI fetches. */
 	usageFollow: unknown;
-	/** Counts owner snapshots pushed to the feed: a read started before one is older than it. */
+	/** Counts owner recordings announced to the feed: a read started before one is older than it. */
 	usageEpoch: number;
 	permission: { mode: string; defaultMode?: string; detail?: string } | undefined;
 	profile: DesktopFeedProfile;
@@ -518,12 +518,13 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			session.usageBridge.attach(ctx);
 			session.usageBridge.wire((_event, data) => {
 				if (!current(session)) return;
-				// A response-carried (or refreshed) snapshot: one provider of the panel's scope.
+				// A recording invalidates earlier reads. Reconcile against the owner's
+				// current scope so a late fetch cannot put a removed provider back in
+				// the panel, even though its snapshot remains in the store.
 				const entries = ((data.snapshots ?? []) as DesktopUsageEntry[]).filter((item) => item && typeof item.provider === "string");
 				if (entries.length === 0) return;
 				session.usageEpoch += 1;
-				takeUsage(session, entries, entries[0]!.provider);
-				schedule();
+				refreshUsage(session);
 			});
 			// gentle-shell fetches at session start (forced): read now, and again once it settled.
 			refreshUsage(session, true);

@@ -148,6 +148,13 @@ const secretText = { test(value: string): boolean {
 	}
 	return false;
 } };
+/** True when any string or key inside a JSON-shaped value would be redacted from classifier context. */
+export function isSecretShaped(value: unknown): boolean {
+	if (typeof value === "string") return secretText.test(value);
+	if (Array.isArray(value)) return value.some(isSecretShaped);
+	if (value && typeof value === "object") return Object.entries(value).some(([key, item]) => secretText.test(key) || isSecretShaped(item));
+	return false;
+}
 
 // The admission loop accepts exactly one inspection call per response; ask Responses APIs not to
 // batch calls. A provider that ignores this still hits the existing single-call rejection.

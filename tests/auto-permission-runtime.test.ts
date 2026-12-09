@@ -701,3 +701,70 @@ test("S5: only the four read tools skip the classifier; shell reads are still cl
  assert.equal((await f.execute("read_file",{path:"src/a.ts"})).executions,0);
  assert.equal(f.requests.length,2);
 });
+
+// S7: a one-action approval counts as a request until the human's next message.
+const APPROVAL_TEXT=/^Approved by the user in the Auto approval dialog: /;
+function denyOnly(f:ReturnType<typeof fixture>,command:string){
+ f.setResponse((r:any)=>r.action.input.command===command ? DENY : {status:"available",decision:"allow",reason:"In scope"});
+}
+
+test("approval evidence: an approved action is not asked again in the same window", async t=>{
+ const f=fixture(t);f.input("Run tests");f.setResponse(DENY);const dialogs=withConfirm(f,true);
+ assert.equal((await f.execute("bash",{command:"npm test"})).executions,1);
+ assert.equal(dialogs.length,1);assert.equal(f.requests.length,1);
+ const again=await f.execute("bash",{command:"npm test"});
+ assert.equal(again.executions,1);assert.equal(dialogs.length,1);assert.equal(f.requests.length,1);
+});
+
+test("approval evidence: a different action reaches the classifier with the approval as trusted text", async t=>{
+ const f=fixture(t);f.input("Run tests");denyOnly(f,"npm test");const dialogs=withConfirm(f,true);
+ await f.execute("bash",{command:"npm test"});
+ assert.equal(f.requests[0].trustedMessages.some((m:string)=>APPROVAL_TEXT.test(m)),false);
+ await f.execute("bash",{command:"npm run lint"});
+ assert.equal(f.requests.length,2);assert.equal(dialogs.length,1);
+ assert.deepEqual(f.requests[1].trustedMessages.at(-1),'Approved by the user in the Auto approval dialog: bash {"command":"npm test"}');
+ assert.equal(f.requests[1].trustedMessages[0],"Run tests");
+});
+
+test("approval evidence: a new human input ends the window", async t=>{
+ const f=fixture(t);f.input("Run tests");denyOnly(f,"npm test");const dialogs=withConfirm(f,true);
+ await f.execute("bash",{command:"npm test"});
+ f.input("Now something else");
+ await f.execute("bash",{command:"npm test"});
+ assert.equal(f.requests.length,2);assert.equal(dialogs.length,2);
+ assert.equal(f.requests[1].trustedMessages.some((m:string)=>APPROVAL_TEXT.test(m)),false);
+ await f.execute("bash",{command:"npm run lint"});
+ assert.equal(f.requests.at(-1).trustedMessages.filter((m:string)=>APPROVAL_TEXT.test(m)).length,1);
+});
+
+test("approval evidence: a mode epoch change or a replaced session ends the window", async t=>{
+ for(const end of ["epoch","session"]){
+  const f=fixture(t);f.input("Run tests");f.setResponse(DENY);const dialogs=withConfirm(f,true);
+  await f.execute("bash",{command:"npm test"});
+  if(end==="epoch")f.setMode("auto");else f.replace();
+  await f.execute("bash",{command:"npm test"});
+  assert.equal(f.requests.length,2,end);assert.equal(dialogs.length,2,end);
+ }
+});
+
+test("approval evidence: a secret-shaped approval is remembered exactly but never becomes evidence", async t=>{
+ const f=fixture(t);f.input("Write the config");
+ const secret={content:'{"access_token":"PRIVATE_VALUE"}'};
+ f.setResponse((r:any)=>r.action.toolName==="write" ? {status:"unavailable",code:"redacted-context",redactedSource:"action"} : {status:"available",decision:"allow"});
+ const dialogs=withConfirm(f,true);
+ assert.equal((await f.execute("write",secret)).executions,1);
+ assert.equal((await f.execute("write",secret)).executions,1);
+ assert.equal(dialogs.length,1);assert.equal(f.requests.length,1);
+ await f.execute("bash",{command:"npm run lint"});
+ assert.equal(f.requests.length,2);
+ assert.doesNotMatch(JSON.stringify(f.requests[1].trustedMessages),/PRIVATE_VALUE|access_token|Approved by the user/);
+});
+
+test("approval evidence: a declined dialog records nothing", async t=>{
+ const f=fixture(t);f.input("Run tests");denyOnly(f,"npm test");const dialogs=withConfirm(f,false);
+ await f.execute("bash",{command:"npm test"});
+ await f.execute("bash",{command:"npm run lint"});
+ assert.equal(f.requests[1].trustedMessages.some((m:string)=>APPROVAL_TEXT.test(m)),false);
+ await f.execute("bash",{command:"npm test"});
+ assert.equal(dialogs.length,2);assert.equal(f.requests.length,3);
+});

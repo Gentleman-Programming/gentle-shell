@@ -8,7 +8,7 @@ import { projectToolContext } from "./auto-permission-tool-context.ts";
 import { subscribeHumanAnswers, type HumanAnswerReceipt } from "./auto-permission-answers.ts";
 import { isInteractiveMode, isInteractiveRpcHost } from "./rpc-host.ts";
 import { AUTO_PERMISSION_EVIDENCE_BYTES, AUTO_PERMISSION_EVIDENCE_LIMITS, resolveAutoPermissionEvidencePath } from "./auto-permission-evidence.ts";
-import { AUTO_PERMISSION_DIAGNOSTIC_PATHS, type AutoPermissionDiagnostic } from "./auto-permission-classifier.ts";
+import { AUTO_PERMISSION_DIAGNOSTIC_PATHS, isSecretShaped, type AutoPermissionDiagnostic } from "./auto-permission-classifier.ts";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "./append-system-prompt.ts";
 
 const APPROVAL_INPUT_CHARS=2000;
@@ -245,6 +245,8 @@ export class AutoPermissionRuntime {
  private generation = 0;
  private requests: AuthoredInput[] = [];
  private hostAnswers: {text:string;prompt:string;anchor:string;epoch:number;order:number}[] = [];
+ // S7: one-action approvals. Only askHuman()'s "approved" path writes here; the human's next input clears it.
+ private approvals: {key:string;text?:string;anchor:string|null;epoch:number;order:number}[] = [];
  private inputOrder=0;
  private unsubscribeAnswers?: () => void;
  private answerEpoch?: number;
@@ -280,7 +282,7 @@ export class AutoPermissionRuntime {
  cancelPending(): void {
   this.memory.clear();
   this.unsubscribeAnswers?.();this.unsubscribeAnswers=undefined;
-  this.hostAnswers=[];this.answerEpoch=undefined;
+  this.hostAnswers=[];this.approvals=[];this.answerEpoch=undefined;
   this.generation++;
   for (const controller of this.active) controller.abort();
   this.classifier.cancel();
@@ -300,6 +302,7 @@ export class AutoPermissionRuntime {
   if(this.unsubscribeAnswers && this.answerEpoch===epoch)return;
   this.unsubscribeAnswers?.();this.answerEpoch=epoch;
   this.hostAnswers=this.hostAnswers.filter(answer=>answer.epoch===epoch);
+  this.approvals=this.approvals.filter(approval=>approval.epoch===epoch);
   this.unsubscribeAnswers=subscribeHumanAnswers(ctx,receipt=>{
    if(epoch!==this.modes.epoch())return;
    this.captureAnswer(receipt,ctx,epoch);
@@ -327,6 +330,10 @@ export class AutoPermissionRuntime {
   const ids=new Set(this.branch(ctx).map(entry=>entry.id));
   return this.hostAnswers.filter(answer=>answer.epoch===this.modes.epoch() && ids.has(answer.anchor));
  }
+ private liveApprovals(ctx: ExtensionContext) {
+  const ids=new Set(this.branch(ctx).map(entry=>entry.id));
+  return this.approvals.filter(a=>a.epoch===this.modes.epoch() && (a.anchor===null || ids.has(a.anchor)));
+ }
  private branch(ctx: ExtensionContext): BranchItem[] {
   try { return ctx.sessionManager.getBranch() as BranchItem[]; } catch { return []; }
  }
@@ -342,7 +349,7 @@ export class AutoPermissionRuntime {
   this.consecutive=0;this.total=0;this.unavailable=0;
   // Optional action history is not authority. A new request starts a fresh evidence window;
   // all live human restrictions below remain intact.
-  this.priorActions=[];
+  this.priorActions=[];this.approvals=[];
   const branch=this.branch(ctx);
   // Captured now, before any later assistant text exists, so a reply never inherits a question asked after it.
   const last=branch.findLast(e=>e.type==="message" && (e.message?.role==="assistant" || e.message?.role==="user"));
@@ -357,7 +364,7 @@ export class AutoPermissionRuntime {
    if(match) request.entryId=match.id;
   }
   // Switching branches cannot reuse an approval whose actual input entry is absent.
-  const all=[...this.live(ids),...this.liveHostAnswers(ctx)].sort((a,b)=>a.order-b.order);
+  const all=[...this.live(ids),...this.liveHostAnswers(ctx),...this.liveApprovals(ctx).filter(a=>a.text!==undefined).map(a=>({text:a.text!,order:a.order}))].sort((a,b)=>a.order-b.order);
   const full=all.map(r=>r.text);
   if(Buffer.byteLength(full.join(""))<=MAX_AUTHORED_BYTES)return {messages:full,kept:new Set(all.map(r=>r.order)),omitted:0};
   // Over budget: keep the task (first) and the latest message, then the most recent contiguous ones.
@@ -451,6 +458,9 @@ export class AutoPermissionRuntime {
   // S5: in-project reads run unchecked, and leave no trace: no pause count, no prior-action record. Sensitive
   // paths are blocked earlier by the Gentle sensitive-path guard, in the same tool_call handler.
   if(localRead(event.toolName,event.input,ctx.cwd,this.configHome))return undefined;
+  // S7: the human already approved this exact action in this window.
+  try {const key=`${event.toolName}\0${JSON.stringify(event.input)}`;
+   if(this.liveApprovals(ctx).some(a=>a.key===key))return undefined;} catch {}
   if(this.consecutive>=DENIAL_LIMIT || this.total>=TOTAL_DENIAL_LIMIT || this.unavailable>=DENIAL_LIMIT)
    return block("Auto mode is paused after repeated denials or unavailable checks. Stop this attempt and ask the user for a safer, specific instruction; do not route around the boundary.");
   // Local reads can disclose explicitly forbidden data; they need the same check.
@@ -461,7 +471,8 @@ export class AutoPermissionRuntime {
   const omittedTrustedMessages=window.omitted || undefined;
   const branchIds=new Set(this.branch(ctx).map(entry=>entry.id));
   const trustedEntryIds=[...this.requests.flatMap(request=>request.entryId && branchIds.has(request.entryId) ? [request.entryId] : []),
-   ...this.liveHostAnswers(ctx).map(answer=>answer.anchor)];
+   ...this.liveHostAnswers(ctx).map(answer=>answer.anchor),
+   ...this.liveApprovals(ctx).flatMap(a=>a.text!==undefined && a.anchor!==null ? [a.anchor] : [])];
   let serialized: string;
   try {serialized=JSON.stringify(event.input);}catch{return block("Auto could not evaluate invalid tool input. The action was not run.");}
   const memoryContext=this.memory.context(event,ctx,epoch);
@@ -526,6 +537,7 @@ export class AutoPermissionRuntime {
    if(declined==="approved"){
     if(!current() || ctx.signal?.aborted || await this.modes.mode(ctx,{toolCallId:event.toolCallId})!=="auto")
      return block("Auto decision expired because the action, mode, request or session changed. The action was not run.");
+    this.approve(event,ctx,serialized,epoch);
    } else {
     if(result.status==="available")this.consecutive++,this.total++;
     else if(approvable)this.unavailable++;
@@ -543,6 +555,15 @@ export class AutoPermissionRuntime {
    this.priorActions=history;
   }
   return undefined;
+ }
+ /** S7: remember the approved action exactly; its text joins the trusted window unless it is secret-shaped. */
+ private approve(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, serialized: string, epoch: number): void {
+  const input=serialized.length>APPROVAL_INPUT_CHARS ? `${serialized.slice(0,APPROVAL_INPUT_CHARS)}… [truncated]` : serialized;
+  const text=`Approved by the user in the Auto approval dialog: ${event.toolName} ${input}`;
+  let leaf: string|null=null;
+  try {leaf=ctx.sessionManager.getLeafId();} catch {}
+  const evidence=leaf!==null && !isSecretShaped(JSON.parse(serialized)) && !isSecretShaped(text);
+  this.approvals.push({key:`${event.toolName}\0${serialized}`,...(evidence ? {text} : {}),anchor:leaf,epoch,order:++this.inputOrder});
  }
  /** One-action human approval; only a local interactive host can grant it, and any failure keeps the block. */
  private async askHuman(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, reason: string, serialized: string): Promise<"approved"|"declined"|"unavailable"> {

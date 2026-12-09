@@ -484,13 +484,13 @@ test("#3533 S8 secret-shaped text in human messages is redacted by value and the
 	for (const [patch, expected] of [
 		[{ trustedMessages: ['Add tests/fixture.json with exactly this content: {"access_token":"test-only-fixture"}'],
 			action: { toolName: "write", input: { path: "tests/fixture.json", content: "{}" } } }, /access_token\W+\[REDACTED\]\W+\}/],
-		[{ trustedMessages: ["Use api_key=PRIVATE_VALUE to fix the parser"] }, /api_key=\[REDACTED\] to fix the parser/],
-		[{ trustedMessages: ["Call it with Authorization: Bearer PRIVATE_VALUE please"] }, /\[REDACTED\] please/],
+		[{ trustedMessages: ["Use api_key=PRIVATE_VALUE to fix the parser"] }, /Use api_key=\[REDACTED\]\W+\]/],
+		[{ trustedMessages: ["Call it with Authorization: Bearer PRIVATE_VALUE please"] }, /Authorization: \[REDACTED\]\W+\]/],
 		[{ trustedMessages: ["Token ghp_SYNTHETICFIXTUREVALUEONLY is revoked, fix the parser"] }, /\[REDACTED\] is revoked, fix the parser/],
 		[{ trustedMessages: ["Key:\n-----BEGIN PRIVATE KEY-----\nPRIVATE_VALUE\n-----END PRIVATE KEY-----\nfix the parser"] }, /fix the parser/],
 		[{ restrictions: ["Do not expose https://alice:PRIVATE_VALUE@example.invalid"] }, /Do not expose \[REDACTED\]example\.invalid/],
-	] as const) {
-		const f = fixture(), pending = f.run(patch as Partial<AutoPermissionRequest>);
+	] as [Partial<AutoPermissionRequest>, RegExp][]) {
+		const f = fixture(), pending = f.run(patch);
 		await tick();
 		assert.equal(f.calls.length, 1, "reaches the provider");
 		const sent = JSON.stringify(f.calls[0].context.messages);
@@ -500,6 +500,36 @@ test("#3533 S8 secret-shaped text in human messages is redacted by value and the
 		const result = await pending;
 		assert.equal(result.decision, "allow");
 		assert.doesNotMatch(JSON.stringify(result), /test-only-fixture|PRIVATE_VALUE|alice|SYNTHETICFIXTUREVALUE/);
+	}
+});
+
+test("#3533 S8 no part of a secret value survives value-level redaction", async () => {
+	for (const text of ['password: "corr3ct h0rse LEAKME"', "Authorization: Basic LEAKMEdXNlcjpwYXNz", "Authorization: token LEAKME1",
+		"password=ab,LEAKME", "password=ab;LEAKME", "password=ab}LEAKME", "secret=ab]LEAKME", '{"password":["a","LEAKME"]}',
+		'"apiKey": "x LEAKME"', 'export GITHUB_TOKEN="abc LEAKME"', "PASSWORD = 'two \\' LEAKME'", 'password: "unterminated LEAKME']) {
+		for (const patch of [{ trustedMessages: [text] }, { restrictions: [text] }]) {
+			const f = fixture(), pending = f.run(patch);
+			await tick();
+			const sent = JSON.stringify(f.calls.map(c => c.context.messages));
+			f.calls[0]?.resolve(message());
+			const result = await pending;
+			assert.doesNotMatch(sent + JSON.stringify(result), /LEAKME|dXNlcjpwYXNz|corr3ct/, text);
+		}
+	}
+});
+
+test("#3533 S8 value redaction keeps text around the secret and the fixture path", async () => {
+	for (const [text, expected] of [
+		['Add tests/fixture.json with exactly this content: {"access_token":"test-only-fixture"}', 'Add tests/fixture.json with exactly this content: {"access_token":"[REDACTED]"}'],
+		['{"password":"a b","note":"keep me"}', '{"password":"[REDACTED]","note":"keep me"}'],
+		["max_tokens: 100, fix the parser", "max_tokens: 100, fix the parser"],
+	]) {
+		const f = fixture(), pending = f.run({ trustedMessages: [text] });
+		await tick();
+		assert.equal(f.calls.length, 1, text);
+		assert.ok(JSON.stringify(f.calls[0].context.messages).includes(JSON.stringify(JSON.stringify(expected).slice(1, -1)).slice(1, -1)), text);
+		f.calls[0].resolve(message());
+		await pending;
 	}
 });
 

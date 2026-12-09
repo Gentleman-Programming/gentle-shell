@@ -150,18 +150,62 @@ const secretText = { test(value: string): boolean {
 } };
 const pemBlocks = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gi;
 const credentialSpans = new RegExp(credentialText.source, "gi");
-const secretPairs = /\b([a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key)[a-z0-9_-]*)["']?\s*[=:]\s*([^\s,;}\]]+)/gi;
-const numericToken = (key: string, val: string) => ["token", "max_tokens"].includes(key.toLowerCase()) && /^\d+(?:\.\d+)?$/.test(val);
-/** The marker keeps the quotes that wrapped the value, so JSON-shaped text stays readable. */
-const quoted = (val: string) => { const q = /^["']/.test(val) ? val[0] : ""; return q + "[REDACTED]" + (q && val.length > 1 && val.endsWith(q) ? q : ""); };
-const redactedValue = (val: string) => val.replace(/^["']/, "").startsWith("[REDACTED");
+const secretKeys = /\b([a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key)[a-z0-9_-]*)["']?\s*[=:]\s*/gi;
+const lineEnd = (text: string, from: number) => { const i = text.indexOf("\n", from); return i < 0 ? text.length : i; };
+/** End (exclusive) of the value starting at `at`: a quoted value runs to its closing quote (backslash escapes honored),
+ * an array/object to its matching bracket, anything else (and anything unterminated) to the end of the line. */
+function valueEnd(text: string, at: number, key: string): number {
+	const c = text[at];
+	if (/authorization/i.test(key) && c !== '"' && c !== "'") return lineEnd(text, at);
+	if (c === '"' || c === "'") return stringEnd(text, at) ?? lineEnd(text, at);
+	if (c === "[" || c === "{") {
+		let depth = 0;
+		for (let i = at; i < text.length; i++) {
+			const ch = text[i];
+			if (ch === '"' || ch === "'") { const end = stringEnd(text, i); if (end === null) break; i = end - 1; }
+			else if (ch === "[" || ch === "{") depth++;
+			else if ((ch === "]" || ch === "}") && --depth === 0) return i + 1;
+		}
+	}
+	return lineEnd(text, at);
+}
+const stringEnd = (text: string, at: number): number | null => {
+	for (let i = at + 1; i < text.length; i++) {
+		if (text[i] === "\\") i++;
+		else if (text[i] === text[at]) return i + 1;
+		else if (text[i] === "\n") return null;
+	}
+	return null;
+};
+/** Numeric token constants (`max_tokens: 100`) are configuration, not secrets. */
+const numericAt = (text: string, key: string, at: number) => {
+	const m = /^\d+(?:\.\d+)?(?=$|[\s,;}\]])/.exec(text.slice(at, at + 64));
+	return m && ["token", "max_tokens"].includes(key.toLowerCase()) && /^[ \t]*(?:$|[,;}\]\n])/.test(text.slice(at + m[0].length, at + m[0].length + 64)) ? m[0].length : 0;
+};
+/** Replace each secret value; with `replace` false only report whether any value is not already redacted. */
+function scanPairs(text: string, replace: boolean): { out: string; clean: boolean } {
+	let out = "", last = 0, clean = true;
+	secretKeys.lastIndex = 0;
+	for (let m = secretKeys.exec(text); m; m = secretKeys.exec(text)) {
+		const at = m.index + m[0].length;
+		if (at >= text.length) continue;
+		const skip = numericAt(text, m[1], at);
+		if (skip) { secretKeys.lastIndex = at + skip; continue; }
+		const end = valueEnd(text, at, m[1]), val = text.slice(at, end), q = /^["']/.test(val) ? val[0] : "";
+		const inner = q ? val.slice(1, val.length > 1 && val.endsWith(q) ? -1 : undefined) : val;
+		secretKeys.lastIndex = end;
+		if (inner === "[REDACTED]") continue;
+		clean = false;
+		out += text.slice(last, at) + (q && val.length > 1 && val.endsWith(q) ? q + "[REDACTED]" + q : q + "[REDACTED]");
+		last = end;
+	}
+	return { out: out + text.slice(last), clean };
+}
 /** Value-level redaction for the human's own messages: only the secret spans are replaced. Returns
  * null when any secret-shaped text survives, so the caller keeps the whole-string refusal. */
 function redactValues(value: string): string | null {
-	const out = value.replace(pemBlocks, "[REDACTED]").replace(credentialSpans, "[REDACTED]").replace(secretPairs, (match, key: string, val: string) =>
-		numericToken(key, val) || redactedValue(val) ? match : match.slice(0, match.length - val.length) + quoted(val));
-	if (credentialText.test(out)) return null;
-	for (const m of out.matchAll(secretPairs)) if (!numericToken(m[1], m[2]) && !redactedValue(m[2])) return null;
+	const out = scanPairs(value.replace(pemBlocks, "[REDACTED]").replace(credentialSpans, "[REDACTED]"), true).out;
+	if (credentialText.test(out) || !scanPairs(out, false).clean) return null;
 	return out;
 }
 /** True when any string or key inside a JSON-shaped value would be redacted from classifier context. */

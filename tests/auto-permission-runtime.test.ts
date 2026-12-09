@@ -840,3 +840,12 @@ test("approval dialog: an aborted dialog keeps today's block text without the de
  assert.equal(result.executions,0);
  assert.doesNotMatch(result.denied!.reason,/declined/);
 });
+
+test("S5: case variants of the config home are not in-project reads",{skip:process.platform!=="darwin"},async t=>{
+ const f=fixture(t);f.input("Look around the project.");
+ mkdirSync(join(f.cwd,"config"));writeFileSync(join(f.cwd,"config","channel.json"),"{}");
+ for(const [name,input] of [["ls",{path:"CONFIG"}],["read",{path:"Config/channel.json"}]] as [string,unknown][]) {
+  const before=f.requests.length;await f.execute(name,input);
+  assert.equal(f.requests.length,before+1,`${name} ${JSON.stringify(input)}`);
+ }
+});

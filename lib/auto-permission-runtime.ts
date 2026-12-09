@@ -124,7 +124,7 @@ function canonical(path: string): string {
  let ancestor = absolute;
  // A dangling symlink exists as a directory entry: let realpath fail closed.
  while (!lstatSync(ancestor,{throwIfNoEntry:false})) { const parent = dirname(ancestor); if (parent === ancestor) break; ancestor = parent; }
- return resolve(realpathSync(ancestor), relative(ancestor, absolute));
+ return resolve(realpathSync.native(ancestor), relative(ancestor, absolute));
 }
 /** S5: a read whose every target is inside the project (symlinks resolved), inside no Gentle config home, and containing neither
  * the config home nor the user's home (a directory walk would reach them). URL-scheme paths are never local. Any doubt is false. */

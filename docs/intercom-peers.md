@@ -50,6 +50,15 @@ Where the address is written is a decision for the deployment, not for this
 guide; what matters is that it is an address you typed, not one learned from the
 network.
 
+Always give the port explicitly. Without one the bridge asks the OS for a free
+port, which changes on every start, so a peer's saved `host:port` stops working
+and a host firewall will usually drop it. On a host with a firewall, pick a
+port the firewall already admits, or open exactly that one TCP port for the
+peer's address (for example only the LAN subnet). The physical-LAN check ran
+with a fixed port for this reason: one test host admitted only ports 3000–9999
+and another admitted no inbound port at all, so that host could send but not
+receive until a port was opened.
+
 ### 2. Start B's listener
 
 Start the intercom bridge on B with that address. The bridge is an HTTPS

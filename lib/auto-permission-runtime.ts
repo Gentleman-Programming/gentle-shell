@@ -46,6 +46,11 @@ const OWNED_CONTROL_TOOLS = new Set([
  "subagent_status", "subagent_result", "subagent_list_tasks", "subagent_list_agents",
  "gentle_odd_phase", "todo",
 ]);
+// S5: the arguments of Pi's own read tools. Anything else (an unknown or extra path-like key) is not a plain read.
+const LOCAL_READ_ARGS: Record<string,string[]> = {
+ read: ["path","offset","limit"], grep: ["pattern","path","glob","ignoreCase","literal","context","limit"],
+ find: ["pattern","path","limit"], ls: ["path","limit"],
+};
 const DENIAL_LIMIT = 3, TOTAL_DENIAL_LIMIT = 20;
 const MAX_AUTHORED_BYTES = 24_000;
 // Answered prompts are context, not authority: keep each tail short and the total (prompt plus repeated reply) well inside the classifier budget.
@@ -107,6 +112,23 @@ function canonical(path: string): string {
  // A dangling symlink exists as a directory entry: let realpath fail closed.
  while (!lstatSync(ancestor,{throwIfNoEntry:false})) { const parent = dirname(ancestor); if (parent === ancestor) break; ancestor = parent; }
  return resolve(realpathSync(ancestor), relative(ancestor, absolute));
+}
+/** S5: a read whose every target is inside the project (symlinks resolved) and clear of the Gentle config home. Any doubt is false. */
+function localRead(toolName: string, input: unknown, cwd: string, configHome: string): boolean {
+ const allowed=LOCAL_READ_ARGS[toolName];
+ if(!allowed || !input || typeof input!=="object" || Array.isArray(input))return false;
+ const args=input as Record<string,unknown>;
+ if(Object.keys(args).some(key=>!allowed.includes(key)))return false;
+ // Patterns are relative to the searched path: a leading `/`, `~` or a `..` segment could leave it.
+ for(const key of ["glob","pattern"])
+  if(typeof args[key]==="string" && toolName!=="read" && (/^[/~\\]/.test(args[key]) || args[key].split(/[\\/]/).includes("..")))return false;
+ if(args.path===undefined) { if(toolName==="read")return false; }
+ else if(typeof args.path!=="string" || !args.path || /^[~@]/.test(args.path))return false;
+ try {
+  const root=canonical(cwd),home=canonical(configHome);
+  const target=args.path===undefined ? root : canonical(resolve(cwd,args.path as string));
+  return within(target,root) && !within(target,home);
+ } catch { return false; }
 }
 /** True only for an existing symlink-free in-project regular file larger than the reader accepts.
  * lstat walks each component from cwd and stops at any symlink, so no outside path is ever examined.
@@ -426,6 +448,9 @@ export class AutoPermissionRuntime {
   this.observeAnswers(ctx);
   // Independent executors retain their own consent and delegation authorities.
   if(OWNED_CONTROL_TOOLS.has(event.toolName))return undefined;
+  // S5: in-project reads run unchecked, and leave no trace: no pause count, no prior-action record. Sensitive
+  // paths are blocked earlier by the Gentle sensitive-path guard, in the same tool_call handler.
+  if(localRead(event.toolName,event.input,ctx.cwd,this.configHome))return undefined;
   if(this.consecutive>=DENIAL_LIMIT || this.total>=TOTAL_DENIAL_LIMIT || this.unavailable>=DENIAL_LIMIT)
    return block("Auto mode is paused after repeated denials or unavailable checks. Stop this attempt and ask the user for a safer, specific instruction; do not route around the boundary.");
   // Local reads can disclose explicitly forbidden data; they need the same check.

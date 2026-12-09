@@ -5,7 +5,7 @@ import { clampThinkingLevel, createModels, getSupportedThinkingLevels, InMemoryC
 import type { Provider } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import nanProviderExtension from "../extensions/nan-provider.ts";
-import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID } from "../lib/nan-provider.ts";
+import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID, shouldFallbackToCompatCompletionsApi } from "../lib/nan-provider.ts";
 
 // Keep catalog assertions independent of the native refresh's void return contract.
 function createNanProviderConfig(options: Parameters<typeof createNativeProvider>[0] = {}) {
@@ -574,4 +574,25 @@ test("NaN effort levels per model follow the reasoning contract", () => {
 	});
 	const mimo = models.find((model) => model.id === "mimo-v2.6-flash");
 	assert.deepEqual(mimo?.thinkingLevelMap, { off: "none", minimal: "low", xhigh: "max", max: "max" });
+});
+
+test("completions API loader falls back to compat on ESM and CommonJS missing-subpath errors only", () => {
+	for (const code of ["ERR_MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED", "MODULE_NOT_FOUND"]) {
+		assert.equal(shouldFallbackToCompatCompletionsApi(Object.assign(new Error("missing"), { code })), true, code);
+	}
+	for (const error of [
+		Object.assign(new Error("permission denied"), { code: "EACCES" }),
+		Object.assign(new Error("bad arg"), { code: "ERR_INVALID_ARG_TYPE" }),
+		Object.assign(new Error("invalid specifier"), { code: "ERR_INVALID_MODULE_SPECIFIER" }),
+		new Error("unexpected failure"),
+		{ code: 404 },
+		{},
+		null,
+		undefined,
+		"MODULE_NOT_FOUND",
+		42,
+		[],
+	]) {
+		assert.equal(shouldFallbackToCompatCompletionsApi(error), false);
+	}
 });

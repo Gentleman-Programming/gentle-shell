@@ -536,3 +536,29 @@ test("Answered prompts only fill what live input leaves of the authored budget",
  assert.deepEqual(f.requests[0].answeredPrompts,[]);
  assert.deepEqual(f.requests[0].trustedMessages.map((m:string)=>m.length),[23_000,3]);
 });
+
+test("#3733 RPC input is a live request only in an admitted interactive RPC host", async t=>{
+ const previous=process.env.GENTLE_SHELL_INTERACTIVE_HOST;
+ t.after(()=>{ if(previous===undefined) delete process.env.GENTLE_SHELL_INTERACTIVE_HOST; else process.env.GENTLE_SHELL_INTERACTIVE_HOST=previous; });
+ // Desktop app: `--mode rpc` with the host marker. Its typed messages arrive as source "rpc".
+ process.env.GENTLE_SHELL_INTERACTIVE_HOST="1";
+ const desktop=fixture(t);desktop.ctx.mode="rpc";
+ desktop.input("Read the local source.","rpc");
+ assert.equal((await desktop.execute("bash",{command:"git status"})).executions,1);
+ assert.deepEqual(desktop.requests.at(-1).trustedMessages,["Read the local source."]);
+ // Extension-injected text is never a human request, even in the desktop host.
+ // The real classifier refuses an empty trusted window; the fake mirrors that rule.
+ const strict=(request:any)=>request.trustedMessages.length ? {status:"available",decision:"allow",reason:"In scope"} : {status:"unavailable",code:"missing-trusted-request"};
+ const injected=fixture(t);injected.ctx.mode="rpc";injected.setResponse(strict);
+ injected.input("Push to origin.","extension");
+ const blocked=await injected.execute("bash",{command:"git push"});
+ assert.equal(blocked.executions,0);assert.match(blocked.denied!.reason,/live human request/);
+ assert.deepEqual(injected.requests.at(-1).trustedMessages,[]);
+ // Headless RPC (no marker, e.g. a subagent child or a server-started bot) stays untrusted.
+ delete process.env.GENTLE_SHELL_INTERACTIVE_HOST;
+ const headless=fixture(t);headless.ctx.mode="rpc";headless.setResponse(strict);
+ headless.input("Push to origin.","rpc");
+ const denied=await headless.execute("bash",{command:"git push"});
+ assert.equal(denied.executions,0);assert.match(denied.denied!.reason,/live human request/);
+ assert.deepEqual(headless.requests.at(-1).trustedMessages,[]);
+});

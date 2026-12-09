@@ -6,6 +6,7 @@ import { canonicalizeTarget } from "./path-consent-fence.ts";
 import { AutoPermissionMemory } from "./auto-permission-memory.ts";
 import { projectToolContext } from "./auto-permission-tool-context.ts";
 import { subscribeHumanAnswers, type HumanAnswerReceipt } from "./auto-permission-answers.ts";
+import { isInteractiveRpcHost } from "./rpc-host.ts";
 import { AUTO_PERMISSION_EVIDENCE_BYTES, AUTO_PERMISSION_EVIDENCE_LIMITS, resolveAutoPermissionEvidencePath } from "./auto-permission-evidence.ts";
 import { AUTO_PERMISSION_DIAGNOSTIC_PATHS, type AutoPermissionDiagnostic } from "./auto-permission-classifier.ts";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "./append-system-prompt.ts";
@@ -303,8 +304,9 @@ export class AutoPermissionRuntime {
  }
  input(event: Pick<InputEvent,"text"|"source">, ctx: ExtensionContext): void {
   this.own(ctx);
-  // RPC clients and extension messages are not evidence of an interactive human decision.
-  if (event.source !== "interactive") return;
+  // Extension messages and headless RPC clients are not evidence of an interactive human decision.
+  // The desktop app is an admitted interactive RPC host: what its human types arrives as "rpc" (#3733).
+  if (event.source !== "interactive" && !(event.source === "rpc" && isInteractiveRpcHost(ctx.mode))) return;
   this.unsubscribeAnswers?.();this.unsubscribeAnswers=undefined;
   this.generation++;
   for (const controller of this.active) controller.abort();

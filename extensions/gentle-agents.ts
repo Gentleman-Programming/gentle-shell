@@ -1633,6 +1633,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// when marked at input) and an owed wake is sent then; it never suppresses later wakes for longer than that.
 	let wakeOwed = false;
 	let wakeQueued = false;
+	// True while a dispatched wake is still waiting for its run (`agent_start`).
+	// If the grace expires before any run starts, the wake is retried within the
+	// bounded `deliveryRetries` budget so stored idle content is not left unread.
+	let wakeAwaitingStart = false;
 	let promptStarting = false;
 	let cancelPromptGrace: (() => void) | undefined;
 	let cancelBoundaryFlush: (() => void) | undefined;
@@ -1648,9 +1652,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		cancelDeliveryRetry?.();
 		cancelDeliveryRetry = undefined;
 	};
-	const armDeliveryRetry = () => {
-		if (cancelDeliveryRetry || deliveryRetries >= PARENT_DELIVERY_RETRY_LIMIT) return;
+	const consumeDeliveryRetry = (): boolean => {
+		if (deliveryRetries >= PARENT_DELIVERY_RETRY_LIMIT) return false;
 		deliveryRetries += 1;
+		return true;
+	};
+	const armDeliveryRetry = () => {
+		if (cancelDeliveryRetry || !consumeDeliveryRetry()) return;
 		cancelDeliveryRetry = deps.schedule(() => {
 			cancelDeliveryRetry = undefined;
 			flushAll();
@@ -1721,6 +1729,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		cancelPromptGrace = deps.schedule(() => {
 			cancelPromptGrace = undefined;
 			promptStarting = false;
+			if (wakeAwaitingStart) {
+				wakeAwaitingStart = false;
+				if (!wakeOwed && !cancelDeliveryRetry && consumeDeliveryRetry()) wakeOwed = true;
+			}
 			requestWake();
 		}, graceMs);
 	};
@@ -1766,6 +1778,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (route !== "idle") return;
 		wakeOwed = false;
 		endDeliveryRetry();
+		wakeAwaitingStart = true;
 		beginPromptStart();
 		try {
 			// "steer" matters only when a run started in between: the wake is then
@@ -1782,11 +1795,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					display: false,
 				}, { deliverAs: "steer", triggerTurn: true });
 			}
-			deliveryRetries = 0;
 		} catch {
 			// A stale runtime fails closed instead of throwing from a microtask.
 			// The stored content still needs a turn, so the wake stays owed and is
 			// retried once per grace, a bounded number of times in a row.
+			wakeAwaitingStart = false;
 			endPromptStart();
 			wakeOwed = true;
 			armDeliveryRetry();
@@ -1984,6 +1997,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		wakeVisibilityWarning = false;
 		parentRunActive = false;
 		wakeOwed = false;
+		wakeAwaitingStart = false;
 		heldOrchestratorMessages = [];
 		for (const entry of inboundDisplay.values()) { try { entry.cancel(); } catch { /* Display only. */ } }
 		inboundDisplay.clear();
@@ -2086,6 +2100,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (ownsInboundDisplay(ctx)) for (const entry of inboundDisplay.values()) if (entry.state === "idle") entry.state = "consumed";
 		// The run carries everything stored while the parent was idle.
 		wakeOwed = false;
+		wakeAwaitingStart = false;
 		endDeliveryRetry();
 		deliveryRetries = 0;
 		endPromptStart();
@@ -2106,6 +2121,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("agent_settled", (event, ctx) => {
 		if (ownsInboundDisplay(ctx)) settleInboundDisplay();
 		parentRunActive = false;
+		wakeAwaitingStart = false;
+		deliveryRetries = 0;
 		endPromptStart();
 		flushAll();
 		const messages = lastRunMessages;

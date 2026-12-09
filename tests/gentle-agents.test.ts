@@ -7688,7 +7688,8 @@ for (const kind of ["completion", "notification"] as const) {
 
 // sendUserMessage is fire-and-forget: an input handler can swallow the wake,
 // or the host can reject it, and neither emits an extension event. A wake
-// that never starts a run must not suppress later wakes beyond a bounded grace.
+// that never starts a run is retried a bounded number of times after its grace,
+// and must never suppress later wakes beyond the bounded grace.
 test("a handled or rejected wake never suppresses later deliveries beyond the bounded grace", async () => {
 	const { pi, tools, fire, sent, userMessages } = fakePi();
 	const harness = deps();
@@ -7708,20 +7709,68 @@ test("a handled or rejected wake never suppresses later deliveries beyond the bo
 	await finish(0);
 	assert.equal(userMessages.length, 1, "the first idle completion wakes the parent");
 	assert.equal(timers.pending(PARENT_WAKE_GRACE_MS), 1, "the wake arms one bounded grace");
-	// The wake was handled without starting a run: no agent_start ever fires.
+	// The wake was handled or rejected without starting a run: no agent_start ever fires.
+	// Expiring the grace retries the unstarted wake within the bounded retry limit, then stops.
 	assert.equal(timers.run(PARENT_WAKE_GRACE_MS), 1);
 	await tick();
-	assert.equal(userMessages.length, 1, "an expired grace with nothing new to report sends no wake");
+	assert.equal(userMessages.length, 2, "an unstarted wake is retried after its grace");
+	while (timers.run(PARENT_WAKE_GRACE_MS) > 0) await tick();
+	assert.equal(userMessages.length, 4, "unstarted wake retries stop after the bounded limit");
 	await finish(1);
-	assert.equal(userMessages.length, 2, "a later completion wakes the parent again");
+	assert.equal(userMessages.length, 5, "a later completion wakes the parent again");
 	await finish(2);
 	assert.equal(sent.length, 3, "every completion is stored once");
-	assert.equal(userMessages.length, 2, "a completion stored while a wake is in flight shares that wake");
+	assert.equal(userMessages.length, 5, "a completion stored while a wake is in flight shares that wake");
 	assert.equal(timers.run(PARENT_WAKE_GRACE_MS), 1);
 	await tick();
-	assert.equal(userMessages.length, 3, "content stored behind a wake that never started a run gets its own wake after the grace");
+	assert.equal(userMessages.length, 6, "content stored behind a wake that never started a run gets its own wake after the grace");
 	assert.equal(sent.length, 3, "no completion is stored twice");
+	// Once a wake starts a run, its grace is cancelled and no extra wake is sent.
+	await fire("agent_start", ctx);
+	assert.equal(timers.pending(PARENT_WAKE_GRACE_MS), 0, "starting the run cancels the wake grace");
+	await fire("agent_settled", ctx);
+	await tick();
+	assert.equal(userMessages.length, 6, "a wake that started a run is never resent");
 	await fire("session_shutdown", ctx);
+});
+
+// #3769: an idle-parent wake is fire-and-forget; if Pi rejects or drops it
+// asynchronously so agent_start never fires, expiring the grace must retry the
+// wake within the bounded delivery retry budget instead of leaving stored child
+// content unread.
+test("#3769 an idle-parent wake that never starts a run is retried after the grace", async () => {
+	const h = fakePi("openai");
+	const harness = deps();
+	const timers = recordTimers(harness.deps);
+	gentleAgents(h.pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	await h.fire("session_start", ctx);
+	await h.tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Stalled child", mode: "background" }, undefined, undefined, ctx);
+	await tick();
+	harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "timed out" }] }] });
+	harness.children[0].emit({ type: "agent_settled" });
+	await tick();
+	const wakes = () => h.sent.filter((entry) => entry.message.customType === "gentle-agents.wake").length;
+	const results = () => h.sent.filter((entry) => entry.message.customType === "gentle-agents.result").length;
+	assert.equal(results(), 1, "the completion is stored once");
+	assert.equal(wakes(), 1, "first wake dispatched");
+	// The wake was handed to Pi but no run started: no agent_start.
+	timers.takeLast(PARENT_WAKE_GRACE_MS)();
+	await tick();
+	assert.ok(wakes() >= 2, `the parent stays idle with the result unread: ${wakes()} wake(s) after grace`);
+	assert.equal(wakes(), 2, "the unstarted wake is retried once after the grace");
+	// Repeated grace expiries with no agent_start stay bounded by the shared
+	// deliveryRetries budget (3 retries = 4 total wakes) and never duplicate the result.
+	let extraExpiries = 0;
+	while (timers.run(PARENT_WAKE_GRACE_MS) > 0) {
+		extraExpiries += 1;
+		await tick();
+		assert.ok(extraExpiries <= 4, "an unstarted wake never retries forever");
+	}
+	assert.equal(extraExpiries, 3, "two further retries fire and the final grace expires cleanly");
+	assert.equal(wakes(), 4, "retries stop after the bounded retry limit (1 initial + 3 retries)");
+	assert.equal(results(), 1, "wake retries never store the completion again");
+	await h.fire("session_shutdown", ctx);
 });
 
 test("a wake that throws synchronously fails closed without blocking the next wake", async () => {
@@ -7931,11 +7980,16 @@ test("a completion whose forwarding throws while the parent is idle is retried a
 	assert.equal(results.length, 1, "the requeued completion reaches the idle parent");
 	assert.match(String(results[0]!.message.content), /Idle retried answer\./);
 	assert.equal(userMessages.length, 1, "and the idle parent is woken for it");
-	// Only the dispatched wake's own grace remains; expiring it resends nothing.
-	assert.equal(timers.run(PARENT_WAKE_GRACE_MS), 1);
+	// Only the dispatched wake's own grace remains; once the wake starts a run,
+	// nothing further is scheduled or resent.
+	assert.equal(timers.pending(PARENT_WAKE_GRACE_MS), 1, "only the dispatched wake's own grace remains");
+	await fire("agent_start", ctx);
+	assert.equal(timers.run(PARENT_WAKE_GRACE_MS), 0, "starting the run cancels the wake grace with no delivery retry left");
+	await fire("agent_end", ctx);
+	await fire("agent_settled", ctx);
 	await tick();
 	assert.equal(sent.length, 1, "a successful retry never delivers the completion twice");
-	assert.equal(userMessages.length, 1);
+	assert.equal(userMessages.length, 1, "a wake that started a run is never resent");
 	await fire("session_shutdown", ctx);
 });
 

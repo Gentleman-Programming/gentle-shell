@@ -148,6 +148,22 @@ const secretText = { test(value: string): boolean {
 	}
 	return false;
 } };
+const pemBlocks = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gi;
+const credentialSpans = new RegExp(credentialText.source, "gi");
+const secretPairs = /\b([a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key)[a-z0-9_-]*)["']?\s*[=:]\s*([^\s,;}\]]+)/gi;
+const numericToken = (key: string, val: string) => ["token", "max_tokens"].includes(key.toLowerCase()) && /^\d+(?:\.\d+)?$/.test(val);
+/** The marker keeps the quotes that wrapped the value, so JSON-shaped text stays readable. */
+const quoted = (val: string) => { const q = /^["']/.test(val) ? val[0] : ""; return q + "[REDACTED]" + (q && val.length > 1 && val.endsWith(q) ? q : ""); };
+const redactedValue = (val: string) => val.replace(/^["']/, "").startsWith("[REDACTED");
+/** Value-level redaction for the human's own messages: only the secret spans are replaced. Returns
+ * null when any secret-shaped text survives, so the caller keeps the whole-string refusal. */
+function redactValues(value: string): string | null {
+	const out = value.replace(pemBlocks, "[REDACTED]").replace(credentialSpans, "[REDACTED]").replace(secretPairs, (match, key: string, val: string) =>
+		numericToken(key, val) || redactedValue(val) ? match : match.slice(0, match.length - val.length) + quoted(val));
+	if (credentialText.test(out)) return null;
+	for (const m of out.matchAll(secretPairs)) if (!numericToken(m[1], m[2]) && !redactedValue(m[2])) return null;
+	return out;
+}
 /** True when any string or key inside a JSON-shaped value would be redacted from classifier context. */
 export function isSecretShaped(value: unknown): boolean {
 	if (typeof value === "string") return secretText.test(value);
@@ -178,10 +194,16 @@ function prepare(r: AutoPermissionRequest): string {
 	let section: AutoPermissionRedactedSource = "request", source: AutoPermissionRedactedSource = "request";
 	const redact = () => { if (!redacted) source = section; redacted = true; };
 	const seen = new Set<object>();
+	let human = false; // Value-level redaction applies only to the human's own messages and restrictions.
 	const text = (value: unknown): string => {
 		if (typeof value !== "string" || /[\p{Cf}\p{Cs}]/u.test(value)) throw Error("invalid-input");
 		bytes += Buffer.byteLength(value);
 		if (bytes > INPUT_BYTES) throw Error("input-too-large");
+		if (human) {
+			const clean = redactValues(value);
+			if (clean === null) { redact(); return "[REDACTED]"; }
+			return clean;
+		}
 		if (secretText.test(value)) { redact(); return "[REDACTED]"; }
 		return value;
 	};
@@ -213,8 +235,10 @@ function prepare(r: AutoPermissionRequest): string {
 		seen.delete(value);
 		return result;
 	};
-	const strings = (value: unknown): string[] => {
-		const captured = json(value);
+	const strings = (value: unknown, humanText = false): string[] => {
+		human = humanText;
+		let captured: unknown;
+		try { captured = json(value); } finally { human = false; }
 		if (!Array.isArray(captured) || captured.some(v => typeof v !== "string")) throw Error("invalid-input");
 		return captured;
 	};
@@ -225,13 +249,15 @@ function prepare(r: AutoPermissionRequest): string {
 			|| typeof captured.toolName !== "string" || !captured.toolName.trim() || captured.toolName.length > 256) throw Error("invalid-input");
 		return captured;
 	};
-	const trustedMessages = strings(r.trustedMessages);
+	const trustedMessages = strings(r.trustedMessages, true);
 	if (!trustedMessages.some(v => v.trim())) throw Error("missing-trusted-request");
 	// Context only: an unusable prompt is dropped, leaving the bare reply, rather than failing the check.
 	const answeredPrompts = (Array.isArray(r.answeredPrompts) ? r.answeredPrompts : []).flatMap(entry => {
 		if (!entry || typeof entry.prompt !== "string" || typeof entry.reply !== "string"
-			|| !trustedMessages.includes(entry.reply) || /[\p{Cf}\p{Cs}]/u.test(entry.prompt) || secretText.test(entry.prompt)) return [];
-		return [{ prompt: text(entry.prompt), reply: entry.reply }];
+			|| /[\p{Cf}\p{Cs}]/u.test(entry.reply) || /[\p{Cf}\p{Cs}]/u.test(entry.prompt) || secretText.test(entry.prompt)) return [];
+		// Pair against the redacted form the classifier receives; an unclean reply is the whole-string marker.
+		const reply = redactValues(entry.reply) ?? "[REDACTED]";
+		return trustedMessages.includes(reply) ? [{ prompt: text(entry.prompt), reply }] : [];
 	});
 	section = "action"; // Evidence paths are derived from the action.
 	const evidencePaths = strings(r.evidencePaths ?? []);
@@ -255,7 +281,7 @@ function prepare(r: AutoPermissionRequest): string {
 	const omitted = r.omittedTrustedMessages;
 	if (omitted !== undefined && (!Number.isSafeInteger(omitted) || omitted < 1)) throw Error("invalid-input");
 	const payload = { trustedMessages, ...(omitted ? { omittedTrustedMessages: omitted } : {}), answeredPrompts, action: capturedAction, cwd: (section = "cwd", text(r.cwd)),
-		restrictions: (section = "request", strings(r.restrictions ?? [])), priorActions: [] as AutoPermissionAction[], evidencePaths,
+		restrictions: (section = "request", strings(r.restrictions ?? [], true)), priorActions: [] as AutoPermissionAction[], evidencePaths,
 		...(memoryContext ? { memoryContext } : {}), toolContext: undefined as AutoPermissionToolContext | undefined };
 	if (!r.cwd.trim()) throw Error("invalid-input");
 	if (redacted) throw new RedactedContextError(source);

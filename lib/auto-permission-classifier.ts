@@ -151,41 +151,44 @@ const secretText = { test(value: string): boolean {
 const credentialSpans = new RegExp(`(?:${credentialText.source})\\S*`, "gi");
 const secretKeys = /\b([a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key)[a-z0-9_-]*)["']?[ \t]*[=:][ \t]*/gi;
 const REDACTED = "[REDACTED]";
-/** Allowlist value-level redaction for the human's own messages. Only simple single-line values are
- * replaced; any other shape (blocks, lists, brackets, multi-line or concatenated strings, PEM) returns
- * null so the caller keeps the whole-string refusal. */
+/** Allowlist value-level redaction for the human's own messages. A redacted string is returned only
+ * when every secret value is provably removed: unquoted values are redacted to the end of the line,
+ * quoted values must close and end their expression on their line. Every other shape (unusual
+ * whitespace, code or YAML shapes, continuations, PEM) returns null so the caller keeps the
+ * whole-string refusal. */
 function redactValues(value: string): string | null {
-	if (/-----BEGIN/i.test(value)) return null;
+	if (/-----BEGIN/i.test(value) || /[^\S \t\r\n]/u.test(value)) return null;
+	const eol = (from: number): number => { let i = from; while (i < value.length && value[i] !== "\r" && value[i] !== "\n") i++; return i; };
+	// First non-blank line after `from` (an end-of-line index): its indent and first character.
+	const next = (from: number) => /^(?:[ \t]*(?:\r\n|\r|\n))*([ \t]*)(\S)?/.exec(value.slice(from))!;
 	let out = "", last = 0;
 	secretKeys.lastIndex = 0;
 	for (let m = secretKeys.exec(value); m; m = secretKeys.exec(value)) {
 		const at = m.index + m[0].length, c = value[at];
 		if (c === undefined) continue;
-		if (c === "\n" || c === "\r") return null;
+		if (/[\r\n=:`(\[{&!|><\\*]/.test(c) || value.startsWith("$(", at)) return null;
 		const rest = value.slice(at, at + 64);
 		// Numeric token constants are configuration, not authentication values.
 		const num = /^\d+(?:\.\d+)?(?=$|[\s,;}\]])/.exec(rest);
 		if (num && ["token", "max_tokens"].includes(m[1].toLowerCase()) && /^[ \t]*(?:$|[,;}\]\r\n])/.test(value.slice(at + num[0].length, at + num[0].length + 64))) { secretKeys.lastIndex = at + num[0].length; continue; }
+		const lineAt = Math.max(value.lastIndexOf("\n", m.index - 1), value.lastIndexOf("\r", m.index - 1)) + 1;
 		let start = at, end: number;
 		if (c === '"' || c === "'") {
 			if (value[at + 1] === c) return null;
 			end = at + 1;
 			while (end < value.length && value[end] !== c) { if (/[\\\r\n]/.test(value[end])) return null; end++; }
 			if (end >= value.length) return null;
-			const after = value[end + 1];
-			if (after !== undefined && !/[,}\];\s]/.test(after)) return null;
-			if (after !== undefined && /\s/.test(after)) {
-				const next = /^[ \t]*(.?)/.exec(value.slice(end + 1))![1];
-				if (/[+."']/.test(next)) return null;
-			}
+			const lineEnd = eol(end + 1);
+			if (/["'`+\\=:()]/.test(value.slice(end + 1, lineEnd))) return null;
+			const n = next(lineEnd);
+			if (n[2] && /["'+).,&]/.test(n[2])) return null;
 			start = at + 1;
-		} else if (/authorization/i.test(m[1])) {
-			end = at;
-			while (end < value.length && !/[\r\n]/.test(value[end])) end++;
 		} else {
-			if (/[|>\-[{\\]/.test(c)) return null;
-			end = at;
-			while (end < value.length && !/\s/.test(value[end])) end++;
+			if (/^[a-z]{1,2}["']/i.test(rest)) return null;
+			end = eol(at);
+			// An indented following line may continue the value.
+			const n = next(end), keyIndent = /^[ \t]*/.exec(value.slice(lineAt))![0];
+			if (n[2] && n[1].replace(/\t/g, "        ").length > keyIndent.length) return null;
 		}
 		out += value.slice(last, start) + REDACTED;
 		last = end;
@@ -193,10 +196,11 @@ function redactValues(value: string): string | null {
 	}
 	out = (out + value.slice(last)).replace(credentialSpans, REDACTED);
 	if (credentialText.test(out)) return null;
-	// Safety net: every remaining secret-shaped key/value must be one we already redacted.
-	for (const m of out.matchAll(/\b([a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key)[a-z0-9_-]*)["']?\s*[=:]\s*([^\s,;}\]]+)/gi)) {
-		if (["token", "max_tokens"].includes(m[1].toLowerCase()) && /^\d+(?:\.\d+)?$/.test(m[2])) continue;
-		if (!/^["']?\[REDACTED/.test(m[2])) return null;
+	// Safety net: every remaining secret-shaped key/value must be exactly the redaction token.
+	for (const m of out.matchAll(/\b([a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key)[a-z0-9_-]*)["']?\s*[=:]\s*/gi)) {
+		const tail = out.slice(m.index + m[0].length);
+		if (["token", "max_tokens"].includes(m[1].toLowerCase()) && /^\d+(?:\.\d+)?(?![^\s,;}\]])/.test(tail)) continue;
+		if (!/^["']?\[REDACTED\](?:$|["'\s,;}\]])/.test(tail)) return null;
 	}
 	return out;
 }

@@ -484,7 +484,7 @@ test("#3533 S8 secret-shaped text in human messages is redacted by value and the
 	for (const [patch, expected] of [
 		[{ trustedMessages: ['Add tests/fixture.json with exactly this content: {"access_token":"test-only-fixture"}'],
 			action: { toolName: "write", input: { path: "tests/fixture.json", content: "{}" } } }, /access_token\W+\[REDACTED\]\W+\}/],
-		[{ trustedMessages: ["Use api_key=PRIVATE_VALUE to fix the parser"] }, /Use api_key=\[REDACTED\] to fix the parser/],
+		[{ trustedMessages: ["Use api_key=PRIVATE_VALUE to fix the parser"] }, /Use api_key=\[REDACTED\]\W/],
 		[{ trustedMessages: ["Authorization: Bearer X please"] }, /Authorization: \[REDACTED\]\W+\]/],
 		[{ trustedMessages: ["Token ghp_SYNTHETICFIXTUREVALUEONLY is revoked, fix the parser"] }, /\[REDACTED\] is revoked, fix the parser/],
 		[{ restrictions: ["Do not expose https://alice:PRIVATE_VALUE@example.invalid"] }, /Do not expose \[REDACTED\]/],
@@ -536,7 +536,8 @@ test("#3533 S8 only simple single-line values are redacted; every other shape re
 test("#3533 S8 value redaction keeps text around the secret and the fixture path", async () => {
 	for (const [text, expected] of [
 		['Add tests/fixture.json with exactly this content: {"access_token":"test-only-fixture"}', 'Add tests/fixture.json with exactly this content: {"access_token":"[REDACTED]"}'],
-		['{"password":"a b","note":"keep me"}', '{"password":"[REDACTED]","note":"keep me"}'],
+		['{"password":"a b"}', '{"password":"[REDACTED]"}'],
+		["password = LEAKME fix", "password = [REDACTED]"],
 		["max_tokens: 100, fix the parser", "max_tokens: 100, fix the parser"],
 	]) {
 		const f = fixture(), pending = f.run({ trustedMessages: [text] });
@@ -736,4 +737,24 @@ test("answered prompts reach the classifier as untrusted context; secret-bearing
 	assert.match(call.context.systemPrompt!, /model-authored/);
 	call.resolve(message());
 	assert.equal((await pending).status, "available");
+});
+
+test("#3533 S8 uncertain shapes refuse; unquoted values redact to the end of the line", async () => {
+	const cases = ["password = LEAKME fix", "password:\u3000LEAKME", "api_key=\u00a0LEAKME", "password:\fLEAKME", "password:\vLEAKME", "password:\u00a0LEAKME", "password:\u2003LEAKME",
+		'password: str = "LEAKME"', 'const password: string = "LEAKME";', 'if password == "LEAKME":', "if (password === 'LEAKME') {}", 'password := "LEAKME"',
+		"password: `correct LEAKME`", "const password = `abc LEAKME`;", "password: `abc\nLEAKME`", "PASSWORDS=(a LEAKME)", "PASSWORD=correct\\ LEAKME",
+		'password = b"abc LEAKME"', 'password = r"abc LEAKME"', "password: correct horse LEAKME", "db:\n  password: correct LEAKME\nfix", "password: abc\n  LEAKME",
+		"password: &pw LEAKME", "password = correct horse LEAKME", "PASSWORD=abc LEAKME", "Server=x;Password=abc LEAKME;Database=d",
+		'password = "abc"\n  + "LEAKME";', 'password = "abc" \\\n    "LEAKME"', 'password = "abc"\n"LEAKME"', 'password = ("abc"\n  "LEAKME")',
+		'password = "a" + "LEAKME"', "password : [REDACTED]LEAKME"];
+	for (const text of cases) {
+		for (const patch of [{ trustedMessages: [text] }, { restrictions: [text] }]) {
+			const f = fixture(), pending = f.run(patch);
+			await tick();
+			const sent = JSON.stringify(f.calls.map(c => c.context.messages));
+			f.calls[0]?.resolve(message());
+			const result = await pending;
+			assert.doesNotMatch(sent + JSON.stringify(result), /LEAKME/, JSON.stringify(text));
+		}
+	}
 });

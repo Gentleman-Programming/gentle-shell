@@ -198,14 +198,26 @@ function cloneCatalog(models                               )                    
 }
 
 /**
- * Prefers Pi's stable per-API subpath and falls back to compat for a Pi that predates it.
+ * Returns true when importing Pi's per-API subpath fails because the subpath is missing or
+ * unexported. Under Pi 1.8.0 extension loader aliasing, the stable subpath fails as CommonJS
+ * `MODULE_NOT_FOUND` (without the `ERR_` prefix) and must also fall back to compat.
+ */
+export function shouldFallbackToCompatCompletionsApi(error         )          {
+	if (!isRecord(error)) return false;
+	return error.code === "ERR_MODULE_NOT_FOUND"
+		|| error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED"
+		|| error.code === "MODULE_NOT_FOUND";
+}
+
+/**
+ * Prefers Pi's stable per-API subpath and falls back to compat for a Pi that predates it
+ * or whose extension loader aliases pi-ai through CommonJS resolution.
  * Loaded on the first stream, so a Pi without either entrypoint fails that stream rather
  * than the module import that the extension and the published host entrypoint depend on.
  */
 async function loadCompletionsApi() {
 	const stable = await import("@earendil-works/pi-ai/api/openai-completions.lazy").catch((error         ) => {
-		const code = (error                             )?.code;
-		if (code !== "ERR_MODULE_NOT_FOUND" && code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error;
+		if (!shouldFallbackToCompatCompletionsApi(error)) throw error;
 		return undefined;
 	});
 	if (stable) return stable.openAICompletionsApi();

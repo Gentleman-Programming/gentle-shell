@@ -1,4 +1,5 @@
 import { lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext, InputEvent, ToolCallEvent, ToolCallEventResult, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { gentlePiConfigHome } from "./agent-home.ts";
@@ -12,6 +13,18 @@ import { AUTO_PERMISSION_DIAGNOSTIC_PATHS, isSecretShaped, type AutoPermissionDi
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "./append-system-prompt.ts";
 
 const APPROVAL_INPUT_CHARS=2000;
+/** True when any string or key carries characters the classifier rejects (format and surrogate code points). */
+function hasInvalidText(value: unknown): boolean {
+ if(typeof value==="string")return /[\p{Cf}\p{Cs}]/u.test(value);
+ if(Array.isArray(value))return value.some(hasInvalidText);
+ if(value && typeof value==="object")return Object.entries(value).some(([key,item])=>hasInvalidText(key) || hasInvalidText(item));
+ return false;
+}
+/** Truncate by code points so a surrogate pair is never split. */
+function boundedInput(serialized: string): string {
+ const points=Array.from(serialized);
+ return points.length>APPROVAL_INPUT_CHARS ? `${points.slice(0,APPROVAL_INPUT_CHARS).join("")}… [truncated]` : serialized;
+}
 export const AUTO_DIRECTIVE = `<gentle-auto-permissions>
 Auto permission mode is active. Continue ordinary authorized work without routine permission questions. An independent classifier checks eligible tool actions before execution. A denial is a boundary, not an obstacle to evade: choose a materially safer alternative within the request; never hide the same effect behind another tool, script, or subagent. Ask the human only for unresolved consequential intent, explicit required consent, or when safe progress is blocked. Existing hard safety, explicit user restrictions, and native review/maintenance consent still apply. Never answer human consent tools yourself. Auto is not a sandbox, does not grant new task scope, and does not change Gentle Shell delegation.
 </gentle-auto-permissions>`;
@@ -113,7 +126,8 @@ function canonical(path: string): string {
  while (!lstatSync(ancestor,{throwIfNoEntry:false})) { const parent = dirname(ancestor); if (parent === ancestor) break; ancestor = parent; }
  return resolve(realpathSync(ancestor), relative(ancestor, absolute));
 }
-/** S5: a read whose every target is inside the project (symlinks resolved) and clear of the Gentle config home. Any doubt is false. */
+/** S5: a read whose every target is inside the project (symlinks resolved), inside no Gentle config home, and containing neither
+ * the config home nor the user's home (a directory walk would reach them). URL-scheme paths are never local. Any doubt is false. */
 function localRead(toolName: string, input: unknown, cwd: string, configHome: string): boolean {
  const allowed=LOCAL_READ_ARGS[toolName];
  if(!allowed || !input || typeof input!=="object" || Array.isArray(input))return false;
@@ -123,11 +137,11 @@ function localRead(toolName: string, input: unknown, cwd: string, configHome: st
  for(const key of ["glob","pattern"])
   if(typeof args[key]==="string" && toolName!=="read" && (/^[/~\\]/.test(args[key]) || args[key].split(/[\\/]/).includes("..")))return false;
  if(args.path===undefined) { if(toolName==="read")return false; }
- else if(typeof args.path!=="string" || !args.path || /^[~@]/.test(args.path))return false;
+ else if(typeof args.path!=="string" || !args.path || /^[~@]/.test(args.path) || /^[a-z][a-z0-9+.-]*:/i.test(args.path))return false;
  try {
-  const root=canonical(cwd),home=canonical(configHome);
+  const root=canonical(cwd),home=canonical(configHome),user=canonical(homedir());
   const target=args.path===undefined ? root : canonical(resolve(cwd,args.path as string));
-  return within(target,root) && !within(target,home);
+  return within(target,root) && !within(target,home) && !within(home,target) && !within(user,target);
  } catch { return false; }
 }
 /** True only for an existing symlink-free in-project regular file larger than the reader accepts.
@@ -364,22 +378,33 @@ export class AutoPermissionRuntime {
    if(match) request.entryId=match.id;
   }
   // Switching branches cannot reuse an approval whose actual input entry is absent.
-  const all=[...this.live(ids),...this.liveHostAnswers(ctx),...this.liveApprovals(ctx).filter(a=>a.text!==undefined).map(a=>({text:a.text!,order:a.order}))].sort((a,b)=>a.order-b.order);
+  const all:{text:string;order:number;human:boolean}[]=[...this.live(ids).map(r=>({text:r.text,order:r.order,human:true})),
+   ...this.liveHostAnswers(ctx).map(r=>({text:r.text,order:r.order,human:true})),
+   ...this.liveApprovals(ctx).filter(a=>a.text!==undefined).map(a=>({text:a.text!,order:a.order,human:false}))].sort((a,b)=>a.order-b.order);
   const full=all.map(r=>r.text);
   if(Buffer.byteLength(full.join(""))<=MAX_AUTHORED_BYTES)return {messages:full,kept:new Set(all.map(r=>r.order)),omitted:0};
-  // Over budget: keep the task (first) and the latest message, then the most recent contiguous ones.
+  // Over budget: keep the task (first human message) and the latest human message, then the most recent contiguous human
+  // messages; approvals only use what is left, newest first, so they never displace a human message.
+  const humans=all.flatMap((r,i)=>r.human ? [i] : []);
   const texts=full.map(middleTruncate);
-  const keep=new Set([0,all.length-1]);
+  const keep=new Set<number>(humans.length ? [humans[0],humans[humans.length-1]] : []);
   // +3 per entry covers the array's quotes and separator.
   const cost=(i:number)=>serialized(texts[i])+3;
   let budget=MAX_AUTHORED_BYTES-OMISSION_RESERVE_BYTES-2-[...keep].reduce((sum,i)=>sum+cost(i),0);
-  for(let i=all.length-2;i>0;i--) {
+  for(const i of humans.slice(1,-1).reverse()) {
+   const size=cost(i);
+   if(size>budget)break;
+   budget-=size;keep.add(i);
+  }
+  for(let i=all.length-1;i>=0;i--) {
+   if(all[i].human)continue;
    const size=cost(i);
    if(size>budget)break;
    budget-=size;keep.add(i);
   }
   const order=[...keep].sort((a,b)=>a-b);
-  return {messages:order.map(i=>texts[i]),kept:new Set(order.map(i=>all[i].order)),omitted:all.length-keep.size};
+  // Only human messages count as omitted: the classifier's policy describes omitted human messages.
+  return {messages:order.map(i=>texts[i]),kept:new Set(order.map(i=>all[i].order)),omitted:humans.filter(i=>!keep.has(i)).length};
  }
  private live(ids: Set<string>): AuthoredInput[] { return this.requests.filter(r=>r.entryId && ids.has(r.entryId)); }
  /** Newest first within a fixed budget that also counts the repeated reply; dropped pairs leave their replies trusted. */
@@ -463,7 +488,7 @@ export class AutoPermissionRuntime {
    if(this.liveApprovals(ctx).some(a=>a.key===key))return undefined;} catch {}
   if(this.consecutive>=DENIAL_LIMIT || this.total>=TOTAL_DENIAL_LIMIT || this.unavailable>=DENIAL_LIMIT)
    return block("Auto mode is paused after repeated denials or unavailable checks. Stop this attempt and ask the user for a safer, specific instruction; do not route around the boundary.");
-  // Local reads can disclose explicitly forbidden data; they need the same check.
+  // Anything S5 did not clear (outside the project, config or home directories, other tools) needs the check.
   if(!ctx.model)return block("Auto could not evaluate this action: no session model is available. The action was not run.");
   // Copy identity values: a host can update its model object in place.
   const model={id:ctx.model.id,provider:ctx.model.provider};
@@ -549,7 +574,8 @@ export class AutoPermissionRuntime {
   // Keep only complete recent records: truncated source could hide side effects. Missing
   // script evidence can be inspected by the reviewer, never inferred from an omitted record.
   const action={toolName:event.toolName,input:JSON.parse(serialized)};
-  if(Buffer.byteLength(JSON.stringify([action]))<=HISTORY_BYTES) {
+  // The classifier rejects format or surrogate characters anywhere in history as invalid input: such a record would fail every later check.
+  if(Buffer.byteLength(JSON.stringify([action]))<=HISTORY_BYTES && !hasInvalidText(action)) {
    const history=[...this.priorActions,action];
    while(history.length>HISTORY_ENTRIES || Buffer.byteLength(JSON.stringify(history))>HISTORY_BYTES)history.shift();
    this.priorActions=history;
@@ -558,21 +584,21 @@ export class AutoPermissionRuntime {
  }
  /** S7: remember the approved action exactly; its text joins the trusted window unless it is secret-shaped. */
  private approve(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, serialized: string, epoch: number): void {
-  const input=serialized.length>APPROVAL_INPUT_CHARS ? `${serialized.slice(0,APPROVAL_INPUT_CHARS)}… [truncated]` : serialized;
+  const input=boundedInput(serialized);
   const text=`Approved by the user in the Auto approval dialog: ${event.toolName} ${input}`;
   let leaf: string|null=null;
   try {leaf=ctx.sessionManager.getLeafId();} catch {}
-  const evidence=leaf!==null && !isSecretShaped(JSON.parse(serialized)) && !isSecretShaped(text);
+  const evidence=leaf!==null && !/[^\P{Cc}\n\t]|[\p{Cf}\p{Cs}]/u.test(text) && !isSecretShaped(JSON.parse(serialized)) && !isSecretShaped(text);
   this.approvals.push({key:`${event.toolName}\0${serialized}`,...(evidence ? {text} : {}),anchor:leaf,epoch,order:++this.inputOrder});
  }
  /** One-action human approval; only a local interactive host can grant it, and any failure keeps the block. */
  private async askHuman(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, reason: string, serialized: string): Promise<"approved"|"declined"|"unavailable"> {
   if(!isInteractiveMode(ctx.mode) || ctx.hasUI===false)return "unavailable";
-  const input=serialized.length>APPROVAL_INPUT_CHARS ? `${serialized.slice(0,APPROVAL_INPUT_CHARS)}… [truncated]` : serialized;
+  const input=boundedInput(serialized);
   try {
    const answer=await ctx.ui.confirm("Auto could not approve this action",
     `${reason}\n\nTool: ${event.toolName}\nInput: ${input}\n\nApproving runs this one action only.`,{signal:ctx.signal});
-   return answer===true ? "approved" : answer===false ? "declined" : "unavailable";
+   return answer===true ? "approved" : answer===false && !ctx.signal?.aborted ? "declined" : "unavailable";
   } catch {return "unavailable";}
  }
 }

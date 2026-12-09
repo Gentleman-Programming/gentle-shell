@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AutoPermissionRuntime } from "../lib/auto-permission-runtime.ts";
 import { captureChoiceAnswer } from "../lib/auto-permission-answers.ts";
+import { AutoPermissionClassifier } from "../lib/auto-permission-classifier.ts";
 
 function fixture(t: test.TestContext, modeLookup?: () => Promise<string>) {
  const cwd = mkdtempSync(join(tmpdir(), "auto-runtime-"));
@@ -663,8 +664,8 @@ test("S5: in-project read, grep, find and ls run without the classifier and leav
  const f=fixture(t);f.input("Look around the project.");
  mkdirSync(join(f.cwd,"src"));writeFileSync(join(f.cwd,"src","a.ts"),"x");
  const calls:[string,unknown][]=[["read",{path:"src/a.ts"}],["read",{path:join(f.cwd,"src","a.ts"),offset:1,limit:5}],
-  ["grep",{pattern:"x"}],["grep",{pattern:"x",path:"src",glob:"*.ts",literal:true}],["find",{pattern:"*.ts"}],["find",{pattern:"**/*.ts",path:"src"}],
-  ["ls",{}],["ls",{path:"."}],["ls",{path:"src",limit:10}]];
+  ["grep",{pattern:"x",path:"src"}],["grep",{pattern:"x",path:"src",glob:"*.ts",literal:true}],["find",{pattern:"*.ts",path:"src"}],["find",{pattern:"**/*.ts",path:"src"}],
+  ["ls",{path:"src"}],["ls",{path:"./src"}],["ls",{path:"src",limit:10}]];
  for(const [name,input] of calls) {
   const {denied,executions}=await f.execute(name,input);
   assert.equal(denied,undefined,`${name} ${JSON.stringify(input)}`);assert.equal(executions,1);
@@ -767,4 +768,75 @@ test("approval evidence: a declined dialog records nothing", async t=>{
  assert.equal(f.requests[1].trustedMessages.some((m:string)=>APPROVAL_TEXT.test(m)),false);
  await f.execute("bash",{command:"npm test"});
  assert.equal(dialogs.length,2);assert.equal(f.requests.length,3);
+});
+
+// T8: S5 scheme paths and directory reads that contain protected homes.
+test("S5: URL-scheme paths such as file:// are not in-project reads",async t=>{
+ const f=fixture(t);f.input("Look around the project.");
+ const cases:[string,unknown][]=[["read",{path:"file:///etc/hosts"}],["ls",{path:"file:///etc"}],["grep",{pattern:"x",path:"file:///etc/hosts"}],
+  ["find",{pattern:"*",path:"file:///etc"}],["read",{path:"C:\\Windows\\win.ini"}]];
+ for(const [name,input] of cases) {
+  const before=f.requests.length;
+  await f.execute(name,input);
+  assert.equal(f.requests.length,before+1,`${name} ${JSON.stringify(input)} reaches the classifier`);
+ }
+});
+
+test("S5: a directory read that contains the config home or the user's home keeps the classifier",async t=>{
+ const f=fixture(t);f.input("Look around the project.");
+ for(const [name,input] of [["grep",{pattern:"."}],["grep",{pattern:".",path:"."}],["find",{pattern:"*"}],["ls",{}],["ls",{path:"."}]] as [string,unknown][]) {
+  const before=f.requests.length;
+  await f.execute(name,input);
+  assert.equal(f.requests.length,before+1,`${name} ${JSON.stringify(input)} contains the config home`);
+ }
+ mkdirSync(join(f.cwd,"sub","home"),{recursive:true});mkdirSync(join(f.cwd,"src"));
+ const previous=process.env.HOME;process.env.HOME=join(f.cwd,"sub","home");
+ t.after(()=>{if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;});
+ for(const path of ["sub","sub/home"]) {
+  const before=f.requests.length;
+  await f.execute("ls",{path});
+  assert.equal(f.requests.length,before+1,`ls ${path} reaches the user's home`);
+ }
+ const before=f.requests.length;
+ assert.equal((await f.execute("ls",{path:"src"})).executions,1);
+ assert.equal(f.requests.length,before);
+});
+
+// T8: approval evidence must never poison later checks or displace the human's messages.
+const realPrepare=()=>{const c=new AutoPermissionClassifier({find(){throw Error("x");},getApiKey(){throw Error("x");}} as any);return (r:any)=>c.run(r);};
+test("approval evidence: format characters and split surrogates never make later checks invalid",async t=>{
+ const contents=["Family 👨‍👩‍👧","a".repeat(1987)+"😀".repeat(5)];
+ for(const content of contents) {
+  const f=fixture(t);f.input("Write the notes");
+  const prepare=realPrepare(),results:any[]=[];
+  f.setResponse((r:any)=>r.action.toolName==="write" ? DENY : prepare(r).then((v:any)=>{results.push(v);return v;}));
+  withConfirm(f,true);
+  assert.equal((await f.execute("write",{content})).executions,1);
+  f.ctx.ui.confirm=async()=>false;
+  await f.execute("bash",{command:"npm run lint"});
+  assert.equal(results.length>0,true);
+  assert.notEqual(results.at(-1).code,"invalid-input",content.slice(0,10));
+  assert.equal((await f.execute("write",{content})).executions,1,"the exact action stays approved");
+ }
+});
+
+test("approval evidence: approvals never displace the first or the latest human message",async t=>{
+ const f=fixture(t);f.input("Fix the parser.");f.input("Run the checks. Never run git push.");
+ f.setResponse((r:any)=>r.action.input.command.startsWith("big") ? DENY : {status:"available",decision:"allow"});
+ withConfirm(f,true);
+ for(let i=0;i<14;i++)assert.equal((await f.execute("bash",{command:`big ${i} ${"x".repeat(1900)}`})).executions,1);
+ await f.execute("bash",{command:"npm test"});
+ const sent=f.requests.at(-1);
+ assert.equal(sent.trustedMessages[0],"Fix the parser.");
+ assert.ok(sent.trustedMessages.some((m:string)=>m.includes("Never run git push")));
+ assert.equal(sent.omittedTrustedMessages,undefined,"dropped approvals are not omitted human messages");
+});
+
+test("approval dialog: an aborted dialog keeps today's block text without the decline sentence",async t=>{
+ const f=fixture(t);f.input("Run tests");f.setResponse(DENY);
+ const abort=new AbortController();f.ctx.signal=abort.signal;
+ f.ctx.ui.confirm=async()=>{abort.abort();return false;};
+ const result=await f.execute("bash",{command:"npm test"});
+ assert.equal(result.executions,0);
+ assert.doesNotMatch(result.denied!.reason,/declined/);
 });

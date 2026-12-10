@@ -38,6 +38,11 @@ import { bindSessionProfile, resetSessionProfileBindingsForTesting } from "../li
 import { taskHeader } from "../lib/agents-view.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { CHILD_METRICS_EVENT } from "../lib/runtime-metrics-children.ts";
+import { startIntercomBridge } from "../lib/intercom-bridge.ts";
+import { writeIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
+import { createPassiveIntercomInbox } from "../lib/passive-intercom-inbox.ts";
+import { ServeAuth } from "../lib/serve-auth.ts";
+import { certificateFingerprint, createSelfSignedCertificate } from "../lib/serve-tls.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { isolatedConfigEnv, keymapsConfigHome, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
 
@@ -6396,6 +6401,111 @@ test("orchestrator_list flags classified-work peers that never publish state (#2
 		assert.equal(h.sent.length, 0);
 		await h.fire("session_shutdown", ctx);
 	} finally { publisher.dispose(); }
+});
+
+/** A real TLS intercom bridge on loopback, linked as `workbox`, plus `deadbox`: the same bridge under a fingerprint it does not present. */
+async function linkedIntercom(profile: string): Promise<{ inbox: ReturnType<typeof createPassiveIntercomInbox>; token: string; close(): Promise<void> }> {
+	const cert = createSelfSignedCertificate({ commonName: "intercom.test", dnsNames: ["intercom.test"], ips: ["127.0.0.1"] });
+	const auth = new ServeAuth({ devicesFile: join(profile, "devices.json"), adminToken: "admin-token" });
+	const inbox = createPassiveIntercomInbox("act-1");
+	const bridge = await startIntercomBridge({
+		host: "127.0.0.1", port: 0, auth, tls: { certPem: cert.certPem, keyPem: cert.keyPem },
+		inbox: { admit: (id, message) => inbox.admit(id, message) }, list: async () => [{ sessionId: "act-1", alias: "Backend" }],
+	});
+	const { token } = auth.redeem(auth.mintPairingCode(["intercom"]).code, "peer") as { token: string };
+	const peer: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: bridge.port, tlsFingerprint: certificateFingerprint(cert.der), token };
+	writeIntercomPeers(profile, { peers: [peer, { ...peer, name: "deadbox", tlsFingerprint: "A".repeat(43) }], exposed: [] });
+	return { inbox, token, close: async () => { inbox.close(); await bridge.close(); } };
+}
+
+function intercomTransport(activations: () => PresenceRecord[], onReady: () => void): SessionTransportFactory {
+	const registry = { list: async () => [], listActivations: async () => activations() };
+	return {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => { onReady(); }, close: async () => {} }),
+		createClient: () => ({ close() {}, sendNotification: async () => { throw new Error("no local messages expected"); } }),
+	} as never;
+}
+
+test("orchestrator_list appends sessions on linked machines only when peers are linked (#3664)", async () => {
+	const h = fakePi();
+	const runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-list-")));
+	const local = { version: 1 as const, sessionId: "peer", endpoint: "/fixture/peer.sock", createdAt: 1 };
+	const publisher = PresencePublisher.start({ profile, sessionId: "peer", label: "gentle-shell", activity: [] });
+	let activations: PresenceRecord[] = [local];
+	let ready = false;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => activations, () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx } = fakeContext();
+	const list = (params = {}) => h.tools.get("orchestrator_list")!.execute("list", params, undefined, undefined, ctx);
+	let linked: Awaited<ReturnType<typeof linkedIntercom>> | undefined;
+	try {
+		await h.fire("session_start", ctx);
+		await eventually(() => ready, "discovery transport ready");
+		const unlinked = await list();
+		assert.equal("remote" in (unlinked.details.gentleAgents as object), false);
+		writeIntercomPeers(profile, { peers: [], exposed: [] });
+		assert.deepEqual(await list(), unlinked, "linking no machine changes nothing");
+		linked = await linkedIntercom(profile);
+		const remoteRows = "- workbox / Backend · remote · id workbox/act-1\n- deadbox · remote · unavailable (unreachable)";
+		const result = await list();
+		assert.equal(result.content[0].text, `${unlinked.content[0].text}\n${remoteRows}`);
+		assert.deepEqual((result.details.gentleAgents as any).candidates, (unlinked.details.gentleAgents as any).candidates);
+		assert.deepEqual((result.details.gentleAgents as any).remote, [
+			{ peer: "workbox", alias: "Backend", recipientSessionId: "workbox/act-1" },
+			{ peer: "deadbox", unavailable: "unreachable" },
+		]);
+		assert.doesNotMatch(JSON.stringify(result), new RegExp(linked.token));
+		assert.doesNotMatch((await list({ recipient_session_id: "peer" })).content[0].text, /workbox/, "a targeted list stays local");
+		activations = [];
+		assert.equal((await list()).content[0].text, `Advertised sessions (reachability is unknown):\n${remoteRows}`);
+		await h.fire("session_shutdown", ctx);
+	} finally {
+		publisher.dispose();
+		await linked?.close();
+	}
+});
+
+test("orchestrator_send_message reaches a session on a linked machine through the same consent (#3664)", async () => {
+	const h = fakePi();
+	const runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-send-")));
+	let ready = false;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx, dialogs } = fakeContext();
+	const send = (recipient: string) => h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: recipient, message: "hello remote", reason: "because the peer needs an update" }, undefined, undefined, ctx);
+	let linked: Awaited<ReturnType<typeof linkedIntercom>> | undefined;
+	try {
+		await h.fire("session_start", ctx);
+		await eventually(() => ready, "transport ready");
+		const unlinked = await send("workbox/act-1");
+		assert.deepEqual([unlinked.content[0].text, unlinked.details], ["Error: recipient session ID or message is invalid.", { error: "invalid input" }], "with no machine linked, the id stays an invalid local id");
+		linked = await linkedIntercom(profile);
+		const sent = await send("workbox/act-1");
+		assert.deepEqual(dialogs, ["select:Authorize cross-orchestrator message to workbox/act-1?\nReason: because the peer needs an update\nMessage: hello remote:Allow once|Allow for this session|Deny"]);
+		assert.deepEqual(linked.inbox.drainLocal(), ["hello remote"]);
+		assert.match(sent.content[0].text, /^Message [0-9a-f-]{36} from s1 to workbox\/act-1 accepted for queueing in workbox's passive inbox; the remote session reads it on its own turn\.$/);
+		const details = sent.details.gentleAgents as Record<string, unknown>;
+		assert.deepEqual({ ...details, messageId: typeof details.messageId }, {
+			messageId: "string", senderSessionId: "s1", recipientSessionId: "workbox/act-1", state: "accepted",
+			message: "hello remote", reason: "because the peer needs an update", senderLabel: "", recipientLabel: "workbox / act-1",
+		});
+
+		const unknown = await send("nobox/act-1");
+		assert.equal(unknown.content[0].text, "Error: nobox is not a linked intercom peer.");
+		assert.equal(dialogs.length, 1, "an unknown peer is refused before consent and before any connection");
+
+		const down = await send("deadbox/act-1");
+		assert.equal(down.content[0].text, "Error: message to deadbox/act-1 was not queued (unreachable): deadbox presented a certificate fingerprint that is not the pinned one.");
+		assert.equal((down.details as { error?: string }).error, "unreachable");
+		assert.doesNotMatch(JSON.stringify(down), new RegExp(linked.token));
+		assert.deepEqual(linked.inbox.drainLocal(), []);
+		await h.fire("session_shutdown", ctx);
+	} finally { await linked?.close(); }
 });
 
 test("registered reasoning and revocation use live SDK host and published source only", async () => {

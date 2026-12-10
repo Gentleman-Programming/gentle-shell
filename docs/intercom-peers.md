@@ -130,9 +130,13 @@ not replace its certificate, because peers pin the fingerprint, not the names.
 ### 6. Confirm the link from a session on A
 
 From a session on A, the orchestrator session list shows the other machine's
-opted-in sessions as `machine / alias`, for example `workbox / Backend`. Pick
-one and send with the normal message tool; the destination resolves through the
-link.
+opted-in sessions as `machine / alias`, for example
+`- workbox / Backend · remote · id workbox/act-1`, after the local sessions; a
+linked machine that cannot list shows one `unavailable` row instead. Pick one and
+send with the normal message tool, passing that `machine/activation` id as the
+recipient. The send asks for the same consent as a local one. An answer that
+times out after the request reached the other machine is reported as possibly
+queued: do not resend it blindly.
 
 If B's session is not listed, check, in this order: that it opted in, that B's
 listener is running on the configured address, that A's peer entry has the

@@ -63,6 +63,9 @@ import { PresencePublisher, sanitizeDisplayLabel, listPresence, sessionHash } fr
 import { incomingMessageCard, outgoingMessageCall, outgoingMessageResult, type OrchestratorMessageDetails } from "../lib/orchestrator-message-card.ts";
 import { orchestratorToolRenderers } from "../lib/orchestrator-tool-card.ts";
 import { discoverOrchestrators } from "../lib/orchestrator-discovery.ts";
+import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
+import { listLinkedSessions, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
+import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
 import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
 import { OrchestratorStateCache } from "../lib/orchestrator-state.ts";
@@ -3283,6 +3286,29 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			} finally { if (reportsConsult) emitHerdr(HERDR_DESKTOP_CONSULT, { ...consult, phase: "settle" }); }
 		},
 	});
+	// Read on every call, never at registration: linking or unlinking a machine applies to the next call.
+	const linkedPeers = (): IntercomPeer[] => {
+		try {
+			const read = readIntercomPeers(agentHome);
+			return read.status === "valid" ? read.config.peers : [];
+		} catch { return []; } // A non-absolute agent home has no peers file; the local tools stay as they are.
+	};
+	const sendToLinkedSession = async (ctx: ExtensionContext, senderSessionId: string, peer: IntercomPeer, recipient: string, activationId: string, message: string, reason: string, signal: AbortSignal | undefined) => {
+		try {
+			await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal }), signal);
+		} catch (error) {
+			if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
+			return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
+		}
+		const senderLabel = sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? "");
+		const sent = await sendRemoteIntercomMessage({ peer, to: activationId, text: message });
+		if (sent.status === "admitted") {
+			const messageId = randomUUID();
+			return text(`Message ${messageId} from ${senderSessionId} to ${recipient} accepted for queueing in ${peer.name}'s passive inbox; the remote session reads it on its own turn.`, { gentleAgents: { messageId, senderSessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: `${peer.name} / ${activationId}` } });
+		}
+		if (sent.status === "unreachable" && sent.possiblyQueued) return text(`Error: ${sent.message}; the message may have been queued, so do not resend it blindly.`, { error: "possibly queued" });
+		return text(`Error: message to ${recipient} was not queued (${sent.status})${"message" in sent ? `: ${sent.message}` : ""}.`, { error: sent.status });
+	};
 	pi.registerTool({
 		name: "orchestrator_list",
 		label: "List orchestrators",
@@ -3352,10 +3378,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 						? " · work state: never published" : "";
 					return `- ${peer.sessionId}${context} · ${legacy ? "repository: not published" : repository(peer.scope?.host)} · metadata: ${legacy ? "legacy" : peer.freshness}${tasks}${registered}${gaps}${catalog}${note}${unpublished}${peer.omitted ? `\n  (${peer.omitted} more tasks omitted)` : ""}`;
 				});
-				if (peers.length === 0) return text("No other sessions are currently advertised. Advertisements have unknown reachability and do not guarantee a live session.");
+				// Sessions on linked machines join only the plain list, and only once a machine is linked.
+				const remote = params.recipient_session_id === undefined ? await listLinkedSessions(linkedPeers()) : [];
+				rows.push(...remote.map(row => "unavailable" in row ? `- ${row.peer} · remote · unavailable (${row.unavailable})` : `- ${row.peer} / ${row.alias} · remote · id ${row.recipientSessionId}`));
+				if (rows.length === 0) return text("No other sessions are currently advertised. Advertisements have unknown reachability and do not guarantee a live session.");
 				const unlisted = peers.filter(peer => peer.freshness === "recent" && peer.legacyLabel === undefined && !peer.state && !peer.statePublished);
 				const unpublishedNote = unlisted.length > 0 ? `\n${unlisted.length} of ${peers.length} advertised sessions have never published work state. Progress publishes automatically from the todo list; an owner session publishes objective, work.topic, decisions or blockers via orchestrator_session_id only when they change.` : "";
-				return text(`Advertised sessions (reachability is unknown):\n${rows.join("\n")}${unpublishedNote}`, { gentleAgents: { candidates: peers } });
+				return text(`Advertised sessions (reachability is unknown):\n${rows.join("\n")}${unpublishedNote}`, { gentleAgents: remote.length > 0 ? { candidates: peers, remote } : { candidates: peers } });
 			} catch (error) {
 				// SessionPresenceError codes are a fixed enum with no record content,
 				// so surfacing the reason is safe and keeps diagnosis possible.
@@ -3395,6 +3424,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			let reason: string;
 			try { reason = normalizeMessagingReason(input.reason); }
 			catch { return text("Error: recipient session ID or message is invalid; a concrete reason of at least 8 trimmed characters and at most 512 UTF-8 bytes is required.", { error: "invalid input" }); }
+			// With no machine linked, a `peer/activation` id stays an invalid local id, exactly as before.
+			const remote = typeof input.recipient_session_id === "string" ? parseRemoteRecipient(input.recipient_session_id) : undefined;
+			const linked = remote ? linkedPeers() : [];
+			if (remote && linked.length > 0) {
+				const peer = linked.find(candidate => candidate.name === remote.peer);
+				if (!peer) return text(`Error: ${remote.peer} is not a linked intercom peer.`, { error: "unknown peer" });
+				return sendToLinkedSession(ctx, transport.sessionId, peer, input.recipient_session_id as string, remote.activationId, message, reason, signal);
+			}
 			let recipient: string | undefined;
 			let activation: PresenceRecord | undefined;
 			if (input.recipient_session_id !== undefined) {

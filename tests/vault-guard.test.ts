@@ -21,7 +21,9 @@ import { engramVaultDirectory, lockVault, setVaultBroker } from "../lib/vault-st
 const FAKE = fileURLToPath(new URL("./fixtures/fake-engram.mjs", import.meta.url));
 type Handler = (event: { toolName: string; input: unknown; toolCallId: string }, ctx: ExtensionContext) => unknown;
 
-function toolCall(mode?: "yolo" | "super-yolo", onPrompt?: () => void, engramDataDir = mkdtempSync(join(tmpdir(), "gentle-vault-guard-data-"))) {
+function toolCall(t: test.TestContext, mode?: "yolo" | "super-yolo", onPrompt?: () => void, dataDir?: string) {
+	// Each harness gets its own empty Engram data directory unless a test passes one.
+	const engramDataDir = dataDir ?? mkdtempSync(join(tmpdir(), "gentle-vault-guard-data-"));
 	const handlers: Handler[] = [];
 	const pi = {
 		on: (name: string, handler: Handler) => { if (name === "tool_call") handlers.push(handler); },
@@ -29,6 +31,10 @@ function toolCall(mode?: "yolo" | "super-yolo", onPrompt?: () => void, engramDat
 		registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
 	} as unknown as ExtensionAPI;
 	const home = mkdtempSync(join(tmpdir(), "gentle-vault-guard-home-"));
+	t.after(() => {
+		rmSync(home, { recursive: true, force: true });
+		if (dataDir === undefined) rmSync(engramDataDir, { recursive: true, force: true });
+	});
 	if (mode !== undefined) writeFileSync(join(home, "permission-mode.json"), `${JSON.stringify({ schema: "gentle-pi.permission-mode/v1", mode })}\n`);
 	createGentleAiExtension({ processEnv: { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: home, ENGRAM_DATA_DIR: engramDataDir }, nativeReviewCli: null })(pi);
 	const sessionManager = { getSessionId: () => "session-vault-guard", getBranch: () => [], getEntries: () => [] };
@@ -78,13 +84,13 @@ const DOCUMENTED_BYPASSES = ["bash -c 'ssh h'", "s=ssh; $s h", "python -c \"impo
 // Before this change these commands were admitted by the default harness;
 // with no vault (no vault.json in the Engram data directory) they still are.
 for (const command of DIRECT_SSH) {
-	test(`no vault: ${command} behaves as before (admitted)`, async () => {
-		assert.equal(await toolCall()("bash", { command }), undefined);
+	test(`no vault: ${command} behaves as before (admitted)`, async (t) => {
+		assert.equal(await toolCall(t)("bash", { command }), undefined);
 	});
 }
 
-test("no vault: a path that would be the vault directory is admitted as before", async () => {
-	const call = toolCall();
+test("no vault: a path that would be the vault directory is admitted as before", async (t) => {
+	const call = toolCall(t);
 	assert.equal(await call("read", { path: join(tmpdir(), "gentle-vault-guard-x", "Vault-Dir", "vault.json") }), undefined);
 	assert.equal(await call("vault_ssh", { entry: "prod", command: "uptime" }), undefined);
 });
@@ -93,7 +99,7 @@ for (const mode of [undefined, "yolo", "super-yolo"] as const) {
 	test(`unlocked vault (${mode ?? "default"} mode): direct ssh, scp and sftp are blocked toward vault_ssh`, async (t) => {
 		await unlock(t);
 		let prompts = 0;
-		const call = toolCall(mode, () => { prompts += 1; });
+		const call = toolCall(t, mode, () => { prompts += 1; });
 		for (const command of DIRECT_SSH) {
 			const result = await call("bash", { command });
 			assert.equal(result?.block, true, command);
@@ -107,19 +113,19 @@ for (const mode of [undefined, "yolo", "super-yolo"] as const) {
 
 test("unlocked vault: words that only mention ssh are not blocked", async (t) => {
 	await unlock(t);
-	const call = toolCall();
+	const call = toolCall(t);
 	for (const command of ["echo ssh", "git commit -m \"ssh fix\"", "grep -rn ssh src", "sshd -t", "ssh-keygen -l -f k", "time make"]) assert.equal(await call("bash", { command }), undefined, command);
 });
 
 test("unlocked vault: the documented bypasses stay unrecognized", async (t) => {
 	await unlock(t);
-	const call = toolCall("super-yolo");
+	const call = toolCall(t, "super-yolo");
 	for (const command of DOCUMENTED_BYPASSES) assert.notEqual((await call("bash", { command }))?.reason?.includes("vault_ssh"), true, command);
 });
 
 test("unlocked vault: path tools and shell words inside the vault directory are blocked", async (t) => {
 	const vaultDir = await unlock(t);
-	const call = toolCall("super-yolo");
+	const call = toolCall(t, "super-yolo");
 	const forward = vaultDir.replace(/\\/g, "/");
 	const spellings = [vaultDir, join(vaultDir, "vault.json"), `${forward}/vault.json`, `${forward.toUpperCase()}/AUDIT.LOG`];
 	if (process.platform === "win32") {
@@ -147,7 +153,7 @@ test("unlocked vault: path tools and shell words inside the vault directory are 
 test("unlocked vault: vault_ssh, vault_http and vault_entries are not blocked or asked about in the default mode", async (t) => {
 	await unlock(t);
 	let prompts = 0;
-	const call = toolCall(undefined, () => { prompts += 1; });
+	const call = toolCall(t, undefined, () => { prompts += 1; });
 	assert.equal(await call("vault_ssh", { entry: "prod", command: "ssh other-host; cat ~/.ssh/config" }), undefined);
 	assert.equal(await call("vault_entries", {}), undefined);
 	assert.equal(await call("vault_http", { entry: "api", url: "https://api.example.org/", method: "POST", body: "ssh other-host" }), undefined);
@@ -168,7 +174,7 @@ for (const mode of [undefined, "yolo", "super-yolo"] as const) {
 	test(`locked vault that exists (${mode ?? "default"} mode): direct ssh, scp, sftp and slogin are blocked with the locked reason`, async (t) => {
 		const { dataDir } = lockedVault(t);
 		let prompts = 0;
-		const call = toolCall(mode, () => { prompts += 1; }, dataDir);
+		const call = toolCall(t, mode, () => { prompts += 1; }, dataDir);
 		for (const command of ["ssh user@host uptime", "scp f host:/tmp", "sftp host", "slogin host", "env FOO=1 ssh host", "sudo ssh host"]) {
 			const result = await call("bash", { command });
 			assert.equal(result?.block, true, command);
@@ -183,7 +189,7 @@ for (const mode of [undefined, "yolo", "super-yolo"] as const) {
 
 test("locked vault that exists: the vault directory is blocked for path tools and shell commands", async (t) => {
 	const { dataDir, vaultDir } = lockedVault(t);
-	const call = toolCall("super-yolo", undefined, dataDir);
+	const call = toolCall(t, "super-yolo", undefined, dataDir);
 	const file = join(vaultDir, "vault.json");
 	for (const result of [await call("read", { path: file }), await call("bash", { command: `cat ${JSON.stringify(file)}` })]) {
 		assert.equal(result?.block, true);
@@ -196,7 +202,7 @@ test("a vault directory without vault.json is no vault: nothing is blocked", asy
 	const dataDir = mkdtempSync(join(tmpdir(), "gentle-vault-guard-empty-"));
 	t.after(() => rmSync(dataDir, { recursive: true, force: true }));
 	mkdirSync(join(dataDir, "vault"));
-	const call = toolCall(undefined, undefined, dataDir);
+	const call = toolCall(t, undefined, undefined, dataDir);
 	assert.equal(await call("bash", { command: "ssh host uptime" }), undefined);
 	assert.equal(await call("read", { path: join(dataDir, "vault", "other.json") }), undefined);
 });

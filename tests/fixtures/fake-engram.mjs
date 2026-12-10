@@ -82,6 +82,8 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 		if (config.httpHang) { setInterval(() => {}, 1000); return; }
 		process.stderr.write(`HTTP ${config.httpStatus ?? 200}\n`);
 		for (const header of config.httpHeaders ?? ["Content-Type: text/plain"]) process.stderr.write(`${header}\n`);
+		// config.httpHeaderLines extra 100-byte header lines, to exceed the stderr tail.
+		if (config.httpHeaderLines) process.stderr.write(`X-Pad: ${"p".repeat(91)}\n`.repeat(config.httpHeaderLines));
 		if (config.httpBig) process.stdout.write(`${`${"b".repeat(99)}\n`.repeat(config.httpBig)}BODY-END\n`);
 		else process.stdout.write(`${config.httpBody ?? ""}${config.httpPrintToken ? `token=${token}\n` : ""}`);
 		if (config.httpCutBody) {

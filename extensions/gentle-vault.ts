@@ -159,9 +159,15 @@ function isDirectory(path: string): boolean {
 interface VaultRun {
 	stdout: StreamTail;
 	stderr: StreamTail;
+	/** The first line of stderr (at most STDERR_HEAD_BYTES), kept apart from the tail. */
+	stderrHead: string;
 	exitCode: number | null;
 	aborted: boolean;
 }
+
+// `engram vault http` starts stderr with `HTTP <status>`; it is kept apart so
+// a large header block that overflows the tail cannot drop it.
+const STDERR_HEAD_BYTES = 256;
 
 /**
  * Runs one `engram vault ...` agent command (arguments as separate argv
@@ -190,10 +196,18 @@ function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly s
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
 			for (const timer of timers) clearTimeout(timer);
-			resolve({ stdout, stderr, exitCode, aborted });
+			resolve({ stdout, stderr, stderrHead: firstLine(Buffer.concat(head)), exitCode, aborted });
 		};
 		child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
-		child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
+		const head: Buffer[] = [];
+		let headBytes = 0;
+		child.stderr!.on("data", (chunk: Buffer) => {
+			if (headBytes < STDERR_HEAD_BYTES) {
+				head.push(chunk.subarray(0, STDERR_HEAD_BYTES - headBytes));
+				headBytes += head.at(-1)!.length;
+			}
+			stderr.push(chunk);
+		});
 		if (stdin !== undefined) {
 			// A child that exits without reading reports through close; a broken pipe is not an error here.
 			child.stdin!.on("error", () => {});
@@ -222,6 +236,11 @@ function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly s
 	});
 }
 
+function firstLine(bytes: Buffer): string {
+	const end = bytes.indexOf(0x0a);
+	return bytes.subarray(0, end < 0 ? bytes.length : end).toString("utf8").replace(/\r$/, "");
+}
+
 /** The switched-on entry of the given kind, or a tool error; never starts a process. */
 async function switchedOnEntryOfKind(ctx: Pick<ExtensionContext, "sessionManager">, name: string, kind: string): Promise<VaultEntry> {
 	const entries = await switchedOnEntries(ctx);
@@ -240,7 +259,7 @@ async function runForEntry(tool: string, launcher: VaultLauncher, ctx: Pick<Exte
 	const stdout = redactToken(result.stdout.text(), token, result.stdout.cut);
 	const stderr = redactToken(result.stderr.text(), token, result.stderr.cut);
 	if (result.aborted) throw new Error(`${tool} was aborted.`);
-	return { exitCode: result.exitCode, stdout: { text: stdout, cut: result.stdout.cut }, stderr: { text: stderr, cut: result.stderr.cut } };
+	return { exitCode: result.exitCode, stdout: { text: stdout, cut: result.stdout.cut }, stderr: { text: stderr, cut: result.stderr.cut }, stderrHead: redactToken(result.stderrHead, token, false) };
 }
 
 /** The agent tool that uses each entry kind. */
@@ -277,13 +296,16 @@ function vaultHttpArgs(entry: string, input: { url?: unknown; method?: unknown; 
  * tail. `engram vault http` writes the status and headers to stderr, the body
  * to stdout, and `engram vault: <reason>` to stderr when it fails.
  */
-function formatHttpResult(exitCode: number | null, body: Section, stderr: Section) {
+function formatHttpResult(exitCode: number | null, body: Section, stderr: Section, stderrHead: string) {
 	const lines = stderr.text.split("\n").filter((line) => line !== "");
-	const statusMatch = /^HTTP (\d{3})$/.exec(lines[0] ?? "");
+	// The status comes from stderr's first line, kept apart from the bounded tail.
+	const statusMatch = /^HTTP (\d{3})$/.exec(stderrHead);
+	// While the tail is whole its first line is that status line; a cut tail no longer has it.
+	if (statusMatch && !stderr.cut && lines[0] === stderrHead) lines.shift();
 	const failure = lines.filter((line) => line.startsWith("engram vault: ")).at(-1);
 	// No response: a refusal, a failed request or a usage error is a tool error.
 	if (!statusMatch) throw new Error(failure ?? (stderr.text.trim() || `engram vault http exited with status ${exitCode ?? "unknown"}.`));
-	const headers = lines.slice(1).filter((line) => !line.startsWith("engram vault: ")).join("\n");
+	const headers = lines.filter((line) => !line.startsWith("engram vault: ")).join("\n");
 	const shown = boundedSections({ name: "headers", text: headers, cut: stderr.cut }, body);
 	const status = Number(statusMatch[1]);
 	const parts = [`HTTP ${status}`, "--- headers ---", shown.first, "--- body ---", shown.second];
@@ -378,7 +400,7 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 				const entry = await switchedOnEntryOfKind(ctx, input.entry, "http-credential");
 				const request = vaultHttpArgs(entry.name, input);
 				const result = await runForEntry("vault_http", launcher, ctx, request.args, signal, request.body);
-				return formatHttpResult(result.exitCode, { name: "body", ...result.stdout }, { name: "headers", ...result.stderr });
+				return formatHttpResult(result.exitCode, { name: "body", ...result.stdout }, { name: "headers", ...result.stderr }, result.stderrHead);
 			},
 		});
 

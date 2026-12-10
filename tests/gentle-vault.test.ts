@@ -512,3 +512,13 @@ test("vault_entries names the tool for each kind", async (t) => {
 	assert.match(listed, /- prod · ssh-target · deploy@example\.org:2222 · use vault_ssh/);
 	assert.match(listed, /- api · http-credential · api\.example\.org · use vault_http/);
 });
+
+test("vault_http: response headers larger than the stream cap keep the status line", async (t) => {
+	const { h, ctx } = await switchedOnApi(t, { httpHeaderLines: 2000, httpBody: "ok-body" });
+	const result = await h.call("vault_http", { entry: "api", url: "https://api.example.org/" }, ctx);
+	const output = result.content[0]!.text;
+	assert.match(output, /^HTTP 200\n/);
+	assert.match(output, /\[headers cut: only its last \d+ bytes are shown\]/);
+	assert.match(output, /ok-body/);
+	assert.equal((result.details as { status: number }).status, 200);
+});

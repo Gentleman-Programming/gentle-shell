@@ -104,8 +104,9 @@ gentle-shell intercom link <name-for-B> <host:port> --token - --fingerprint <fp>
 ```
 
 `--token -` reads the token from standard input: paste it when the command asks
-for it, or redirect it from a file with `< <token-file>`. Only the first line is
-read, trimmed; an empty one is refused (exit 2) and nothing is written. The
+for it (a terminal does not show what you paste), or redirect it from a file with
+`< <token-file>`. Ctrl+C at the prompt cancels without writing anything. Only the
+first line is read, trimmed; an empty one is refused (exit 2) and nothing is written. The
 command stores a peer entry (the machine alias, the explicit `host:port`, the
 fingerprint, and the token) in `<agentHome>/gentle-agents/intercom-peers.json`,
 owner-only and never in a repository or a committed config file. `--token

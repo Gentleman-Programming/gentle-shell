@@ -8,7 +8,7 @@
 import { randomBytes } from "node:crypto";
 import { readSync } from "node:fs";
 import { hostname } from "node:os";
-import { isatty } from "node:tty";
+import { isatty,                 } from "node:tty";
 import { join } from "node:path";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.mjs";
 import { IntercomPeersError, readIntercomPeers, writeIntercomPeers,                          } from "./intercom-peers.mjs";
@@ -39,19 +39,66 @@ const USAGE = "expected pair, link, unlink, peers, devices or revoke";
 
 
 
+// Bytes asked for per read: read granularity only, not a limit on the token's length.
+const READ_CHUNK_BYTES = 256;
+
+/** Standard input as `readTokenLine` uses it; tests pass a fake. */
+
+
+
+
+
+
+const standardInput = ()             => ({
+	isTTY: isatty(0),
+	setRawMode: (raw) => { (process.stdin              ).setRawMode(raw); },
+	read: (buffer) => {
+		for (;;) {
+			try {
+				return readSync(0, buffer);
+			} catch (error) {
+				// process.stdin reopens a terminal fd 0 non-blocking, so wait for the next keystroke.
+				if ((error                         ).code !== "EAGAIN") throw error;
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+			}
+		}
+	},
+});
+
 /**
- * Reads file descriptor 0 up to its first newline, for `link --token -`, so the token never
- * reaches shell history or the process list. A terminal gets a prompt on `prompt` first.
+ * Reads standard input up to its first newline, for `link --token -`, so the token never
+ * reaches shell history or the process list. A terminal gets a prompt on `prompt` first and
+ * is read in raw mode, so the pasted token is not echoed to the screen or its scrollback.
  */
-export function readTokenLine(prompt                        )         {
-	if (isatty(0)) prompt("Paste the intercom token and press Enter: ");
-	const chunk = Buffer.alloc(256);
-	let text = "";
-	for (let read = readSync(0, chunk); read > 0; read = readSync(0, chunk)) {
-		text += chunk.toString("utf8", 0, read);
-		if (text.includes("\n")) break;
+export function readTokenLine(prompt                        , input             = standardInput())         {
+	const chunk = Buffer.alloc(READ_CHUNK_BYTES);
+	if (!input.isTTY) {
+		let text = "";
+		for (let read = input.read(chunk); read > 0; read = input.read(chunk)) {
+			text += chunk.toString("utf8", 0, read);
+			if (text.includes("\n")) break;
+		}
+		return text;
 	}
-	return text;
+	prompt("Paste the intercom token and press Enter (it is not shown): ");
+	// Raw mode also turns off the terminal's own Enter, Backspace, Ctrl+C and Ctrl+D, so they are handled here.
+	input.setRawMode(true);
+	const bytes           = [];
+	try {
+		for (let read = input.read(chunk); read > 0; read = input.read(chunk)) {
+			for (const byte of chunk.subarray(0, read)) {
+				if (byte === 0x0d || byte === 0x0a || byte === 0x04) return Buffer.from(bytes).toString("utf8");
+				if (byte === 0x03) throw new Error("--token - was cancelled");
+				if (byte === 0x7f || byte === 0x08) bytes.pop();
+				else bytes.push(byte);
+			}
+		}
+		return Buffer.from(bytes).toString("utf8");
+	} finally {
+		input.setRawMode(false);
+		// Enter was not echoed either; end the prompt's line.
+		prompt("\n");
+	}
 }
 
 class UsageError extends Error {}

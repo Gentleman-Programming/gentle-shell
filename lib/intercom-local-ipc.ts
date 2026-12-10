@@ -24,8 +24,9 @@ export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 
  * separator characters: text shown verbatim, like an alias, must not carry them.
  */
 export const INTERCOM_UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{E0000}-\u{E007F}]/u;
+const UNSAFE_EVERYWHERE = new RegExp(INTERCOM_UNSAFE_TEXT.source, "gu");
 
-/** The most one read shows: a message whose read line `JSON.stringify({from, fromId, text})` is larger is refused at admission. */
+/** The most one read shows: a message whose read line (`intercomReadLine`) is larger is refused at admission. */
 export const INTERCOM_READ_BUDGET_BYTES = 16 * 1024 - 512;
 
 export type IntercomRegistration = { activationId: string; alias: string };
@@ -67,7 +68,13 @@ const alreadyListening = (path: string) => new Error(`An intercom daemon is alre
 const validSender = (from: unknown): from is IntercomSender => typeof from === "object" && from !== null
 	&& typeof (from as IntercomSender).deviceId === "string" && (from as IntercomSender).deviceId !== ""
 	&& typeof (from as IntercomSender).name === "string" && (from as IntercomSender).name !== "";
-const readLineBytes = (message: IntercomLocalMessage) => Buffer.byteLength(JSON.stringify({ from: message.from, fromId: message.fromId, text: message.text }));
+/**
+ * A message as `intercom_read` shows it: the JSON line `{from, fromId, text}` with every character INTERCOM_UNSAFE_TEXT
+ * matches written as `\uXXXX` (JSON.stringify leaves DEL, C1, format and separator characters raw), so none reaches a model raw.
+ */
+export const intercomReadLine = (message: IntercomLocalMessage) => JSON.stringify({ from: message.from, fromId: message.fromId, text: message.text })
+	.replace(UNSAFE_EVERYWHERE, (char) => Array.from({ length: char.length }, (_, index) => `\\u${char.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
+const readLineBytes = (message: IntercomLocalMessage) => Buffer.byteLength(intercomReadLine(message));
 
 function parseRequest(line: string): Request | string {
 	let value: unknown;

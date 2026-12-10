@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
-import { connectIntercomLocal, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_UNSAFE_TEXT, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import { INTERCOM_INBOX_LABEL } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 
@@ -60,7 +61,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 	const parse = (body: string | undefined) => {
 		const match = /^([^\n]*)\n<<intercom-([0-9a-f]{8})>>>\n([\s\S]*)\n<<end-intercom-\2>>>(\n[\s\S]*)?$/.exec(body ?? "");
 		assert.ok(match, `a delimited batch: ${body?.slice(0, 200)}`);
-		return { label: match[1], tag: match[2], messages: match[3]!.split("\n").map((line) => JSON.parse(line) as { from: string; text: string }), after: match[4] ?? "" };
+		return { label: match[1], tag: match[2], messages: match[3]!.split("\n").map((line) => JSON.parse(line) as { from: string; fromId: string; text: string }), after: match[4] ?? "" };
 	};
 
 	test("a read labels the batch, wraps it in a random delimiter, and shows each sender cleaned beside its text, also across a capped batch", async (t) => {
@@ -76,7 +77,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		for (let index = 0; index < 10; index += 1) assert.equal(daemon.admit(activationId, `m${index}`, senders[index % 2]!), "admitted");
 		assert.deepEqual(await intercom.waiting(), { count: 10 });
 		assert.deepEqual(await intercom.waiting(), { count: 10 }, "counting reads nothing");
-		const shown = (indexes: number[]) => indexes.map((index) => ({ from: index % 2 ? "tars" : "work box", text: `m${index}` }));
+		const shown = (indexes: number[]) => indexes.map((index) => ({ from: index % 2 ? "tars" : "work box", fromId: index % 2 ? "dev_b" : "dev_a", text: `m${index}` }));
 		const first = parse((await intercom.read()).text);
 		assert.deepEqual(first, { label: INTERCOM_INBOX_LABEL, tag: first.tag, messages: shown([0, 1, 2, 3, 4, 5, 6, 7]), after: "\n… 2 more intercom messages are waiting; call intercom_read again to read them." });
 		assert.deepEqual(await intercom.waiting(), { count: 2 });
@@ -99,7 +100,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.equal(daemon.admit(activationId, fake, { deviceId: "dev_a", name: "peer" }), "admitted");
 		const body = (await intercom.read()).text!;
 		const batch = parse(body);
-		assert.deepEqual(batch.messages, [{ from: "peer", text: fake }]);
+		assert.deepEqual(batch.messages, [{ from: "peer", fromId: "dev_a", text: fake }]);
 		assert.notEqual(batch.tag, "xxxx");
 		assert.equal(body.split("\n").filter((line) => line.startsWith("<<end-intercom-")).length, 1, "the only end line is the real one");
 		assert.equal(body.split("\n").at(-1), `<<end-intercom-${batch.tag}>>>`);
@@ -131,6 +132,64 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const large = `${"\u001b\b".repeat(2047)}\u0007\u0007`;
 		assert.equal(daemon.admit(activationId, large, { deviceId: "dev_a", name: "peer" }), "too-large");
 		assert.deepEqual(await intercom.read(), {});
+	});
+
+	test("zero-width, bidi, tag, separator and C1 characters reach a read only as \\u escapes, in the sender and the text", async (t) => {
+		const path = socketIn(t);
+		const daemon = await startIntercomLocalIpc(path);
+		t.after(() => daemon.close());
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		await intercom.command("on Backend");
+		const activationId = daemon.registrations()[0]!.activationId;
+		const text = "a\u200bb\u202ec\u2066d\u{E0041}\u{E007F}e\u2028f\u2029g\u00adh\u0085i\u007fj\ufeffk\u0001";
+		assert.equal(daemon.admit(activationId, text, { deviceId: "dev_a", name: "work\u2028box" }), "admitted");
+		const body = (await intercom.read()).text!;
+		assert.equal(INTERCOM_UNSAFE_TEXT.test(body.replaceAll("\n", " ")), false, "no invisible or separator character reaches the model raw");
+		for (const escape of ["\\u200b", "\\u202e", "\\u2066", "\\udb40\\udc41", "\\udb40\\udc7f", "\\u2028", "\\u2029", "\\u00ad", "\\u0085", "\\u007f", "\\ufeff", "\\u0001"]) assert.ok(body.includes(escape), escape);
+		assert.deepEqual(parse(body).messages, [{ from: "work box", fromId: "dev_a", text }], "the escapes decode to the exact text");
+	});
+
+	test("an older daemon that refuses count keeps the opt-in: no count, and the read still works", async (t) => {
+		const path = socketIn(t);
+		const sockets = new Set<Socket>();
+		let drained = false;
+		// The op list before count and ack existed.
+		const server = createServer((socket) => {
+			sockets.add(socket);
+			socket.setEncoding("utf8").on("data", (chunk: string) => {
+				for (const line of chunk.split("\n").filter(Boolean)) {
+					const { op } = JSON.parse(line) as { op: string };
+					const messages = drained ? [] : [{ from: "peer", fromId: "dev_a", text: "hello" }];
+					if (op === "drain") drained = true;
+					socket.write(`${JSON.stringify(op === "drain" ? { ok: true, messages } : op === "register" || op === "unregister" ? { ok: true } : { ok: false, error: "op must be register, drain or unregister" })}\n`);
+				}
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(path, resolve));
+		t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		assert.equal((await intercom.command("on Backend")).level, "info");
+		assert.deepEqual(await intercom.waiting(), { count: 0 }, "an unknown count shows no notice and reports nothing lost");
+		assert.equal(intercom.isOn(), true);
+		assert.deepEqual(parse((await intercom.read()).text).messages, [{ from: "peer", fromId: "dev_a", text: "hello" }]);
+		assert.deepEqual(await intercom.read(), {});
+		assert.equal(intercom.isOn(), true);
+	});
+
+	test("concurrent reads run one after another and never return the same batch twice", async (t) => {
+		const path = socketIn(t);
+		const daemon = await startIntercomLocalIpc(path);
+		t.after(() => daemon.close());
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		await intercom.command("on Backend");
+		const activationId = daemon.registrations()[0]!.activationId;
+		for (let index = 0; index < 10; index += 1) assert.equal(daemon.admit(activationId, `m${index}`, { deviceId: "dev_a", name: "peer" }), "admitted");
+		const reads = await Promise.all([intercom.read(), intercom.read(), intercom.read()]);
+		const texts = reads.map((read) => read.text === undefined ? [] : parse(read.text).messages.map((message) => message.text));
+		assert.deepEqual(texts, [Array.from({ length: 8 }, (_, index) => `m${index}`), ["m8", "m9"], []]);
 	});
 
 	test("overlapping on commands register once, and a close while on is in flight leaves nothing registered", async (t) => {

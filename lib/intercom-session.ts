@@ -18,9 +18,12 @@ export interface IntercomSession {
 	/** Runs `/gentle:intercom <args>`; overlapping calls run one after another. */
 	command(args: string): Promise<IntercomCommandResult>;
 	isOn(): boolean;
-	/** How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in. */
+	/**
+	 * How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in.
+	 * An older daemon that refuses to count answers 0 and keeps the opt-in.
+	 */
 	waiting(): Promise<{ count: number; lost?: true }>;
-	/** Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. */
+	/** Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. One read runs at a time. */
 	read(): Promise<{ text?: string; lost?: true }>;
 	/** Ends the opt-in, also one still starting; the daemon drops the registration and its unread messages. */
 	close(): Promise<void>;
@@ -30,11 +33,23 @@ const USAGE: IntercomCommandResult = { level: "warning", text: "Usage: /gentle:i
 const NO_DAEMON = "No intercom daemon is running for this agent home. Start one with `gentle-shell intercom serve --bind <host:port>`, then run /gentle:intercom on <alias> again.";
 const CANCELLED: IntercomCommandResult = { level: "warning", text: "Intercom opt-in cancelled: this session changed while it was starting." };
 
+/** Runs each task after the one before it has settled. */
+function serial() {
+	let tail: Promise<unknown> = Promise.resolve();
+	return <T>(task: () => Promise<T>): Promise<T> => {
+		const result = tail.then(task);
+		tail = result.catch(() => {});
+		return result;
+	};
+}
+
 export function createIntercomSession(socketPath: () => Promise<string>): IntercomSession {
 	let current: { client: IntercomLocalClient; activationId: string; alias: string } | undefined;
 	// A close (a session change) moves this on, so an opt-in started before it never takes effect.
 	let generation = 0;
-	let commands: Promise<unknown> = Promise.resolve();
+	const commands = serial();
+	// Two reads at once would both get the batch held for its ack.
+	const reads = serial();
 	const end = async () => {
 		const ended = current;
 		current = undefined;
@@ -70,12 +85,15 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 		}
 		return USAGE;
 	};
-	/** Runs one daemon call for the current opt-in; a failed call ends that opt-in and reports it lost once. */
-	const ask = async <T>(call: (client: IntercomLocalClient, activationId: string) => Promise<T>): Promise<T | "lost" | undefined> => {
+	/**
+	 * Runs one daemon call for the current opt-in. A lost connection or a timeout ends that opt-in and reports it lost once;
+	 * so does a refusal, unless `refusalKeeps`.
+	 */
+	const ask = async <T extends { ok: boolean }>(call: (client: IntercomLocalClient, activationId: string) => Promise<T>, refusalKeeps = false): Promise<T | "lost" | undefined> => {
 		const asked = current;
 		if (!asked) return undefined;
 		const answer = await call(asked.client, asked.activationId).catch(() => undefined);
-		if (answer !== undefined && (answer as { ok: boolean }).ok) return answer;
+		if (answer !== undefined && (answer.ok || refusalKeeps)) return answer;
 		if (current !== asked) return undefined;
 		await end();
 		return "lost";
@@ -85,16 +103,15 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 		isOn: () => current !== undefined,
 		command(args) {
 			const started = generation;
-			const result = commands.then(() => run(args, started));
-			commands = result.catch(() => {});
-			return result;
+			return commands(() => run(args, started));
 		},
 		async waiting() {
-			const answer = await ask((client, id) => client.count(id));
+			// A daemon from before `count` refuses it: the count is unknown, the opt-in stands.
+			const answer = await ask((client, id) => client.count(id), true);
 			if (answer === "lost") return { count: 0, lost: true };
 			return { count: answer?.ok ? answer.count : 0 };
 		},
-		async read() {
+		read: () => reads(async () => {
 			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT));
 			if (answer === "lost") return { lost: true };
 			const text = answer?.ok ? formatIntercomRead(answer.messages, answer.remaining) : undefined;
@@ -104,6 +121,6 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 			const batch = answer !== undefined && answer.ok ? answer.batch : undefined;
 			if (batch !== undefined && await ask(async (client, id) => { await client.ack(id, batch); return { ok: true }; }) === "lost") return { lost: true };
 			return { text };
-		},
+		}),
 	};
 }

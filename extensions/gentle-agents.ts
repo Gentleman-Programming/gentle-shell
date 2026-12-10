@@ -3711,15 +3711,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// machine's messages wait in the daemon. A turn the user started is told only
 	// how many wait; their text reaches the model only as the result of
 	// intercom_read, a tool active only while this session is opted in. A wake, a
-	// fallback resume, or another extension's prompt is told nothing.
+	// fallback resume, or another extension's prompt is told nothing, and reads nothing.
 	const intercom = createIntercomSession(() => intercomDaemonSocket(agentHome));
-	let intercomToolActive = false;
+	// Read from the real active list, so `--tools` or a resumed session cannot leave the tool active while off.
 	const syncIntercomTool = () => {
+		if (typeof pi.getActiveTools !== "function") return;
 		const on = intercom.isOn();
-		if (on === intercomToolActive) return;
-		intercomToolActive = on;
 		const active = pi.getActiveTools();
-		pi.setActiveTools(on ? [...new Set([...active, "intercom_read"])] : active.filter((name) => name !== "intercom_read"));
+		if (active.includes("intercom_read") === on) return;
+		pi.setActiveTools(on ? [...active, "intercom_read"] : active.filter((name) => name !== "intercom_read"));
 	};
 	const intercomLost = (ctx: ExtensionContext) => {
 		syncIntercomTool();
@@ -3732,6 +3732,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		parameters: Type.Object({}, { additionalProperties: false }),
 		defaultActive: false,
 		async execute(_id, _params, _signal, _onUpdate, ctx) {
+			if (!intercom.isOn()) return text("Intercom is off for this session.");
+			if (!userRun) return text("intercom_read only runs during a turn you started.");
 			const read = await intercom.read();
 			if (read.lost) {
 				intercomLost(ctx);
@@ -3741,11 +3743,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 	});
 	let userStartedPrompt = false;
+	// Whether the run in progress began with the user's own input; set as it starts, cleared as it ends.
+	let userRun = false;
 	pi.on("input", (event) => { userStartedPrompt = event.source !== "extension"; });
+	pi.on("agent_end", () => { userRun = false; });
 	pi.on("before_agent_start", async (event, ctx) => {
-		const fromUser = userStartedPrompt;
+		userRun = userStartedPrompt && event.messageType === "user";
 		userStartedPrompt = false;
-		if (!fromUser || event.messageType !== "user") return;
+		if (!userRun) return;
 		const waiting = await intercom.waiting();
 		if (waiting.lost) return void intercomLost(ctx);
 		if (waiting.count === 0) return;

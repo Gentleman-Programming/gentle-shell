@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
+import { runIntercom } from "../lib/intercom-cli.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
 import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { createIntercomSession } from "../lib/intercom-session.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
 import { connectPinned } from "../lib/serve-tls.ts";
 
@@ -36,7 +38,7 @@ async function fixture(socketPath?: string, agentDir = "agent") {
 	const redeemed = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "peer");
 	assert.ok("token" in redeemed);
 	const peer: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: daemon.port, tlsFingerprint: daemon.fingerprint, token: redeemed.token };
-	return { daemon, agentHome, socket, peer, peerId: redeemed.device.id, devicesFile: intercomDaemonPaths(configHome).devicesFile, client: await connect(socket) };
+	return { daemon, agentHome, configHome, socket, peer, peerId: redeemed.device.id, devicesFile: intercomDaemonPaths(configHome).devicesFile, client: await connect(socket) };
 }
 
 async function connect(socket: string) {
@@ -140,6 +142,29 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.equal(await send(later, "act-1", "after revoke"), "unauthorized");
 		// What it sent before the revocation is dropped too: the drain keeps only senders still paired.
 		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
+	});
+
+	test("`gentle-shell intercom revoke` while the daemon runs refuses the next send and drops what that credential queued from the session's next read", async () => {
+		const { agentHome, configHome, devicesFile, peer, peerId, socket } = await fixture();
+		const intercom = createIntercomSession(async () => socket);
+		cleanups.push(() => intercom.close());
+		assert.equal((await intercom.command("on Backend")).level, "info");
+		const [activation] = await list(peer);
+		const activationId = activation!.split("=")[0]!;
+		const cli = new ServeAuth({ devicesFile, adminToken: "cli-throwaway" });
+		const paired = cli.redeem(cli.mintPairingCode(["intercom"]).code, "laptop");
+		assert.ok("token" in paired);
+		const laptop = { ...peer, token: paired.token };
+		for (const [sender, text] of [[laptop, "queued before the revoke"], [peer, "from a credential still paired"]] as const) assert.equal(await send(sender, activationId, text), "admitted");
+		let stdout = "", stderr = "";
+		const code = await runIntercom({ argv: ["revoke", paired.device.id], env: { GENTLE_PI_CONFIG_HOME: configHome, GENTLE_PI_AGENT_HOME: agentHome }, stdin: () => "", stdout: (text) => { stdout += text; }, stderr: (text) => { stderr += text; } });
+		assert.deepEqual([code, stderr], [0, ""], stdout);
+		assert.equal(await send(laptop, activationId, "after the revoke"), "unauthorized");
+		assert.deepEqual(await intercom.waiting(), { count: 1 });
+		const read = (await intercom.read()).text!;
+		assert.ok(read.includes(JSON.stringify({ from: "peer", fromId: peerId, text: "from a credential still paired" })), read);
+		assert.ok(!read.includes("before the revoke") && !read.includes(paired.device.id), "nothing the revoked credential sent is read");
+		assert.deepEqual(await intercom.read(), {});
 	});
 
 	test("a drain drops the messages of a sender revoked since, also from a batch awaiting its ack", async () => {

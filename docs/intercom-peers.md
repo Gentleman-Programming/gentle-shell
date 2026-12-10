@@ -93,25 +93,41 @@ Run `gentle-shell intercom pair --for <name-of-A> --name <name-for-B>` on B. It
 mints a single-use pairing code with the `intercom` scope only, redeems it on B
 at once, and prints the resulting token once, with B's TLS fingerprint, the
 credential's name and id, and the `gentle-shell intercom link` line to run on A.
+The token is printed on its own line; the link line never contains it.
 `--for` names the credential after the machine that will hold it (A), so B can
 tell its credentials apart and revoke one; without it, the name is
-`peer-<random>` and is printed. `--name` is B's name in the printed link line
+`peer-<random>` and is printed. B holds one live credential per `--for` name:
+pairing again with a name already in use is refused (exit 2, nothing issued)
+unless you add `--replace`, which issues the new credential, revokes the earlier
+one of that name, and says which. `--name` is B's name in the printed link line
 (default: B's host name). B keeps only the token's hash, in an owner-only
 devices file. The token is the secret you move between the machines by hand; B
 never broadcasts it, and nothing about it is derived from the network. With
 `--address <host:port>` (B's `--bind` address) the printed line is complete;
 without it, it holds a `<host:port>` placeholder. `--json` prints
-`{token, fingerprint, scopes, device: {id, name}}` instead.
+`{token, fingerprint, scopes, device: {id, name}, linkCommand, revoked}`
+instead, where `linkCommand` is the link line and `revoked` lists the ids
+`--replace` revoked.
 
 ### 4. Link B on A
 
-On A, run the printed line with B's `host:port`. It stores a peer entry (the
-machine alias, the explicit `host:port`, the fingerprint, and the token) in
-`<agentHome>/gentle-agents/intercom-peers.json`, owner-only and never in a
-repository or a committed config file. The token is part of that command line,
-so keep it out of a shell history you share. `gentle-shell intercom peers` lists
-the links without their tokens, and `gentle-shell intercom unlink <name>` removes
-one from A. Unlinking does not revoke anything: the credential stays valid on B
+On A, run the printed line, with B's `host:port` in place of any placeholder:
+
+```sh
+gentle-shell intercom link <name-for-B> <host:port> --token - --fingerprint <fp>
+```
+
+`--token -` reads the token from standard input: paste it when the command asks
+for it, or redirect it from a file with `< <token-file>`. Only the first line is
+read, trimmed; an empty one is refused (exit 2) and nothing is written. The
+command stores a peer entry (the machine alias, the explicit `host:port`, the
+fingerprint, and the token) in `<agentHome>/gentle-agents/intercom-peers.json`,
+owner-only and never in a repository or a committed config file. `--token
+<value>` still works, but it exposes the token to shell history and to the
+process list of every user on A, so prefer `--token -`.
+
+`gentle-shell intercom peers` lists the links without their tokens, and
+`gentle-shell intercom unlink <name>` removes one from A. Unlinking does not revoke anything: the credential stays valid on B
 until it is revoked there with `gentle-shell intercom revoke`.
 
 ### 5. Verify the TLS fingerprint out-of-band

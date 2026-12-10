@@ -33,6 +33,9 @@ const DEFAULT_HOST = "127.0.0.1";
 /** Who sent a delivery: the authenticated device, as the bridge's own auth resolved it, never a field of the body. */
 
 
+/** The passive inbox's statuses, and `too-large` for a message the receiver could not read in one piece. */
+
+
 
 
 
@@ -60,7 +63,8 @@ const ADMISSION_ANSWERS = {
 	inactive: { status: 404, code: "inactive", message: "That activation is not active" },
 	"invalid-message": { status: 400, code: "invalid_message", message: "The message must be non-blank text of at most 4096 bytes" },
 	full: { status: 409, code: "full", message: "The destination inbox is full" },
-}                                                                                                       ;
+	"too-large": { status: 413, code: "too_large", message: "The message is too large to read once escaped" },
+}                                                                                                ;
 
 function bearerToken(req                 )                     {
 	const header = req.headers.authorization;

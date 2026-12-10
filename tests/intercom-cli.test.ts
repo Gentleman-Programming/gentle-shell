@@ -29,10 +29,10 @@ function homes(t: test.TestContext) {
 	return { root, agentHome, configHome, env: { GENTLE_PI_AGENT_HOME: agentHome, GENTLE_PI_CONFIG_HOME: configHome } };
 }
 
-function run(env: Record<string, string>, argv: string[]) {
+function run(env: Record<string, string>, argv: string[], stdin = "") {
 	let stdout = "";
 	let stderr = "";
-	const code = runIntercom({ argv, env, stdout: (text) => { stdout += text; }, stderr: (text) => { stderr += text; } });
+	const code = runIntercom({ argv, env, stdin: () => stdin, stdout: (text) => { stdout += text; }, stderr: (text) => { stderr += text; } });
 	return { code, stdout, stderr };
 }
 
@@ -43,8 +43,11 @@ test("pair --json issues an intercom-only credential the devices file accepts, w
 	assert.equal(result.stderr, "");
 	assert.ok(result.stdout.endsWith("}\n") && result.stdout.split("\n").length === 2, "one JSON line");
 	const output = JSON.parse(result.stdout);
-	assert.deepEqual(Object.keys(output), ["token", "fingerprint", "scopes", "device"]);
+	assert.deepEqual(Object.keys(output), ["token", "fingerprint", "scopes", "device", "linkCommand", "revoked"]);
 	assert.deepEqual(output.scopes, ["intercom"]);
+	assert.equal(output.linkCommand, `gentle-shell intercom link ${output.linkCommand.split(" ")[3]} <host:port> --token - --fingerprint ${output.fingerprint}`);
+	assert.ok(!output.linkCommand.includes(output.token), "the command never carries the token");
+	assert.deepEqual(output.revoked, []);
 	assert.match(output.device.id, /^dev_/);
 	assert.match(output.device.name, /^peer-[0-9a-f]{6}$/, "without --for, a per-pairing default name");
 	const identity = loadOrCreateServeTls(intercomTlsDir(configHome), { commonName: "unused", dnsNames: [], ips: [] });
@@ -67,9 +70,9 @@ test("pair --for names the credential after the machine that will hold it and pr
 	assert.equal(output.device.name, "tars");
 	const auth = new ServeAuth({ devicesFile: intercomDevicesFile(configHome), adminToken: "unrelated-admin-token" });
 	assert.deepEqual(auth.authenticate(output.token), { deviceId: output.device.id, name: "tars", scopes: ["intercom"] });
-	const human = run(env, ["pair", "--for", "tars", "--name", "workbox"]);
-	assert.match(human.stdout, /^Credential: {2}tars \(dev_[0-9a-f]+\), revoke it here with: gentle-shell intercom revoke dev_[0-9a-f]+$/m);
-	assert.match(human.stdout, /gentle-shell intercom link workbox <host:port> --token /, "the link line still names this machine");
+	const human = run(env, ["pair", "--for", "box", "--name", "workbox"]);
+	assert.match(human.stdout, /^Credential: {2}box \(dev_[0-9a-f]+\), revoke it here with: gentle-shell intercom revoke dev_[0-9a-f]+$/m);
+	assert.match(human.stdout, /gentle-shell intercom link workbox <host:port> --token - /, "the link line still names this machine");
 	const defaulted = run(env, ["pair"]);
 	assert.match(defaulted.stdout, /^Credential: {2}peer-[0-9a-f]{6} \(dev_/m);
 	for (const bad of ["bad name", "-x", "x".repeat(33)]) {
@@ -78,6 +81,31 @@ test("pair --for names the credential after the machine that will hold it and pr
 		assert.equal(rejected.stderr, "gentle-shell intercom: --for must be 1-32 letters, digits, dots, dashes, or underscores\n");
 	}
 	assert.equal(new ServeAuth({ devicesFile: intercomDevicesFile(configHome), adminToken: "x" }).listDevices().length, 3, "rejected input issues nothing");
+});
+
+test("pair --for refuses a name a live credential already has unless --replace, which revokes the old one", (t) => {
+	const { configHome, env } = homes(t);
+	const file = intercomDevicesFile(configHome);
+	const first = JSON.parse(run(env, ["pair", "--for", "tars", "--json"]).stdout);
+	const before = readFileSync(file, "utf8");
+	for (const argv of [["pair", "--for", "tars"], ["pair", "--for", "tars", "--json"]]) {
+		assert.deepEqual(run(env, argv), { code: 2, stdout: "", stderr: `gentle-shell intercom: a live credential is already named "tars" (${first.device.id}); pass --replace to revoke it and issue a new one\n` }, argv.join(" "));
+	}
+	assert.equal(readFileSync(file, "utf8"), before, "a refused pair issues nothing");
+	const replaced = run(env, ["pair", "--for", "tars", "--replace", "--json"]);
+	assert.equal(replaced.code, 0);
+	const second = JSON.parse(replaced.stdout);
+	assert.deepEqual(second.revoked, [first.device.id]);
+	const auth = new ServeAuth({ devicesFile: file, adminToken: "unrelated-admin-token" });
+	assert.equal(auth.authenticate(first.token), undefined, "the replaced credential stops working");
+	assert.equal(auth.authenticate(second.token)?.name, "tars");
+	const human = run(env, ["pair", "--replace", "--for", "tars"]);
+	assert.equal(human.code, 0);
+	assert.ok(human.stdout.includes(`Revoked the earlier credential named tars (${second.device.id}); its token no longer works.\n`));
+	assert.deepEqual(auth.listDevices().length, 1);
+	assert.equal(new ServeAuth({ devicesFile: file, adminToken: "x" }).listDevices().filter((d) => d.name === "tars").length, 1, "one live tars credential");
+	assert.equal(run(env, ["pair"]).code, 0);
+	assert.equal(run(env, ["pair", "--json"]).code, 0, "default peer-<hex> names are unaffected");
 });
 
 test("devices lists the issued credentials without tokens or hashes", (t) => {
@@ -104,9 +132,12 @@ test("devices lists the issued credentials without tokens or hashes", (t) => {
 test("revoke removes exactly one credential, by id or unique name, and a daemon's ServeAuth rejects it", (t) => {
 	const { configHome, env } = homes(t);
 	const tars1 = JSON.parse(run(env, ["pair", "--for", "tars", "--json"]).stdout);
-	const tars2 = JSON.parse(run(env, ["pair", "--for", "tars", "--json"]).stdout);
-	const box = JSON.parse(run(env, ["pair", "--for", "workbox", "--json"]).stdout);
 	const file = intercomDevicesFile(configHome);
+	// pair refuses a duplicate name now; a devices file written before that can still hold two.
+	const older = new ServeAuth({ devicesFile: file, adminToken: "unrelated-admin-token" });
+	const tars2 = older.redeem(older.mintPairingCode(["intercom"]).code, "tars");
+	assert.ok(!("error" in tars2));
+	const box = JSON.parse(run(env, ["pair", "--for", "workbox", "--json"]).stdout);
 	const before = readFileSync(file, "utf8");
 	const ambiguous = run(env, ["revoke", "tars"]);
 	assert.deepEqual(ambiguous, { code: 2, stdout: "", stderr: `gentle-shell intercom: more than one credential is named "tars"; revoke one by id: ${tars1.device.id}, ${tars2.device.id}\n` });
@@ -124,15 +155,21 @@ test("revoke removes exactly one credential, by id or unique name, and a daemon'
 	assert.deepEqual(JSON.parse(run(env, ["devices", "--json"]).stdout).devices.map((d: { id: string }) => d.id), [tars2.device.id]);
 });
 
-test("pair prints the token once with a warning and the exact link line for the other machine", (t) => {
+test("pair prints the token once on its own line and a link line that reads it from stdin", (t) => {
 	const { env } = homes(t);
 	const result = run(env, ["pair", "--name", "workbox"]);
 	assert.equal(result.code, 0);
 	assert.equal(result.stderr, "");
-	const token = /--token (\S+)/.exec(result.stdout)?.[1];
+	const lines = result.stdout.split("\n");
+	const tokenLines = lines.filter((line) => line.includes("gss_"));
+	assert.equal(tokenLines.length, 1, "the token appears once");
+	const [token] = tokenLines;
+	assert.match(token, /^gss_[A-Za-z0-9_-]+$/, "alone on its line");
 	const fingerprint = /--fingerprint (\S+)/.exec(result.stdout)?.[1];
-	assert.ok(token?.startsWith("gss_") && fingerprint?.length === 43);
-	assert.ok(result.stdout.includes(`gentle-shell intercom link workbox <host:port> --token ${token} --fingerprint ${fingerprint}\n`));
+	assert.equal(fingerprint?.length, 43);
+	assert.ok(lines.includes(`  gentle-shell intercom link workbox <host:port> --token - --fingerprint ${fingerprint}`));
+	assert.match(result.stdout, /paste the token when it asks for it/);
+	assert.match(result.stdout, /< <token-file>/);
 	assert.match(result.stdout, /secret/i);
 	assert.match(result.stdout, /shown once/i);
 	assert.equal(run(env, ["pair", "--name", "bad name"]).code, 2);
@@ -148,6 +185,17 @@ test("link stores the peer without echoing the token and replaces a peer of the 
 	assert.deepEqual(JSON.parse(json.stdout), { name: "workbox", host: "fe80::1", port: 9443, fingerprint: FP, replaced: true });
 	assert.deepEqual(readIntercomPeers(agentHome), { status: "valid", config: { peers: [{ name: "workbox", host: "fe80::1", port: 9443, token: TOKEN, tlsFingerprint: FP }], exposed: [] } });
 	assert.equal(run(env, ["peers"]).stdout, `workbox  [fe80::1]:9443  ${FP}\n`, "an IPv6 host is bracketed before its port");
+});
+
+test("link --token - reads the token from the first line of stdin, trimmed, and refuses an empty one", (t) => {
+	const { agentHome, env } = homes(t);
+	const argv = ["link", "workbox", "192.0.2.10:8443", "--token", "-", "--fingerprint", FP];
+	for (const empty of ["", "\n", "  \t\n", `\n${TOKEN}\n`]) {
+		assert.deepEqual(run(env, argv, empty), { code: 2, stdout: "", stderr: "gentle-shell intercom: --token - read an empty token from standard input\n" }, JSON.stringify(empty));
+		assert.equal(readIntercomPeers(agentHome).status, "missing", "nothing is written");
+	}
+	assert.deepEqual(run(env, argv, `  ${TOKEN}  \r\nsecond line\n`), { code: 0, stdout: "Linked peer workbox at 192.0.2.10:8443.\n", stderr: "" });
+	assert.deepEqual(readIntercomPeers(agentHome), { status: "valid", config: { peers: [{ name: "workbox", host: "192.0.2.10", port: 8443, token: TOKEN, tlsFingerprint: FP }], exposed: [] } });
 });
 
 test("link rejects bad input with exit 2 and one token-free line, leaving the peers file unchanged", (t) => {
@@ -223,6 +271,10 @@ test("the gentle-shell launcher dispatches intercom against the resolved isolate
 	assert.equal(linked.stderr, "");
 	assert.equal(linked.status, 0);
 	assert.equal(readIntercomPeers(join(root, ".gentle-shell", "agent")).status, "valid", "the home a launched session reads");
+	const piped = spawnSync(process.execPath, [bin, "intercom", "link", "tars", "192.0.2.11:8443", "--token", "-", "--fingerprint", FP], { env, encoding: "utf8", timeout: 20000, input: `${TOKEN}_2\n` });
+	assert.deepEqual([piped.status, piped.stderr, piped.stdout], [0, "", "Linked peer tars at 192.0.2.11:8443.\n"]);
+	const stored = readIntercomPeers(join(root, ".gentle-shell", "agent"));
+	assert.equal(stored.status === "valid" && stored.config.peers.find((peer) => peer.name === "tars")?.token, `${TOKEN}_2`, "the launcher reads the token from stdin");
 	const bad = spawnSync(process.execPath, [bin, "intercom", "bogus"], { env, encoding: "utf8", timeout: 20000 });
 	assert.equal(bad.status, 2);
 	assert.equal(bad.stderr, `gentle-shell intercom: unknown subcommand "bogus" (expected serve, pair, link, unlink, peers, devices or revoke)\n`);
@@ -233,7 +285,7 @@ test("the gentle-shell launcher dispatches intercom against the resolved isolate
 
 const bin = fileURLToPath(new URL("../bin/gentle-shell.mjs", import.meta.url));
 const launcherEnv = (root: string) => ({ HOME: root, USERPROFILE: root, PATH: process.env.PATH, GENTLE_SHELL_NO_AUTO_SETUP: "1" });
-const launch = (root: string, argv: string[]) => spawnSync(process.execPath, [bin, "intercom", ...argv], { env: launcherEnv(root), encoding: "utf8", timeout: 20000 });
+const launch = (root: string, argv: string[], input?: string) => spawnSync(process.execPath, [bin, "intercom", ...argv], { env: launcherEnv(root), encoding: "utf8", timeout: 20000, input });
 const unix = { skip: process.platform === "win32" && "the intercom daemon's local socket is unix-only" };
 
 /** Starts `gentle-shell intercom serve` and resolves once it printed its ready line. */
@@ -271,8 +323,10 @@ test("serve runs the daemon until SIGTERM: a peer linked with pair's line is adm
 	const deviceId = /^Credential: {2}tars \((dev_[0-9a-f]+)\)/m.exec(paired.stdout)?.[1];
 	assert.ok(deviceId, paired.stdout);
 	const line = /^ {2}gentle-shell intercom link (.+)$/m.exec(paired.stdout)?.[1] ?? "";
-	assert.match(line, new RegExp(`^workbox 127\\.0\\.0\\.1:${ready.port} --token gss_\\S+ --fingerprint ${ready.fingerprint}$`));
-	const linked = launch(other, ["link", ...line.split(" ")]);
+	assert.match(line, new RegExp(`^workbox 127\\.0\\.0\\.1:${ready.port} --token - --fingerprint ${ready.fingerprint}$`));
+	const token = /^Token:\n(gss_\S+)$/m.exec(paired.stdout)?.[1];
+	assert.ok(token, paired.stdout);
+	const linked = launch(other, ["link", ...line.split(" ")], `${token}\n`);
 	assert.equal(linked.stderr, "");
 	assert.equal(linked.status, 0);
 	const peers = readIntercomPeers(join(other, ".gentle-shell", "agent"));
@@ -281,7 +335,10 @@ test("serve runs the daemon until SIGTERM: a peer linked with pair's line is adm
 	t.after(() => local.close());
 	assert.deepEqual(await local.register("act-1", "Backend"), { ok: true });
 	assert.equal((await sendRemoteIntercomMessage({ peer: peers.config.peers[0], to: "act-1", text: "hello" })).status, "admitted");
-	assert.deepEqual(await local.drain("act-1"), { ok: true, messages: [{ from: "tars", fromId: deviceId, text: "hello" }] });
+	const drained = await local.drain("act-1");
+	assert.ok(drained.ok && drained.batch, JSON.stringify(drained));
+	assert.deepEqual(drained, { ok: true, batch: drained.batch, messages: [{ from: "tars", fromId: deviceId, text: "hello" }] });
+	assert.deepEqual(await local.ack("act-1", drained.batch), { ok: true });
 	assert.deepEqual(await local.drain("act-1"), { ok: true, messages: [] });
 	const second = launch(root, ["serve", "--bind", "127.0.0.1:0"]);
 	assert.equal(second.status, 1);
@@ -324,10 +381,11 @@ test("pair --address prints the exact link line and refuses a bad address", (t) 
 	const { env } = homes(t);
 	const result = run(env, ["pair", "--name", "workbox", "--address", "[fe80::1]:8443"]);
 	assert.equal(result.code, 0);
-	const token = /--token (\S+)/.exec(result.stdout)?.[1];
 	const fingerprint = /--fingerprint (\S+)/.exec(result.stdout)?.[1];
-	assert.ok(result.stdout.includes(`\n  gentle-shell intercom link workbox [fe80::1]:8443 --token ${token} --fingerprint ${fingerprint}\n`));
+	assert.ok(result.stdout.includes(`\n  gentle-shell intercom link workbox [fe80::1]:8443 --token - --fingerprint ${fingerprint}\n`));
 	assert.ok(!result.stdout.includes("<host:port>"));
+	assert.equal(JSON.parse(run(env, ["pair", "--name", "workbox", "--address", "[fe80::1]:8443", "--json"]).stdout).linkCommand,
+		`gentle-shell intercom link workbox [fe80::1]:8443 --token - --fingerprint ${fingerprint}`);
 	for (const address of ["fe80::1", "workbox.lan:0", "a@b:8443"]) {
 		const bad = run(env, ["pair", "--address", address]);
 		assert.deepEqual([bad.code, bad.stdout], [2, ""], address);

@@ -61,10 +61,14 @@ receive until a port was opened.
 
 ### 2. Start B's listener
 
-Start the intercom bridge on B with that address. The bridge is an HTTPS
-listener built on the vendored `serve` TLS and HTTP helpers, and it exposes a
-GET route that lists opted-in activations plus a POST route that delivers to the
-passive inbox. The exact command and route paths land with the implementation.
+Start the intercom bridge on B with that address. The bridge is a listener
+built on the vendored `serve` TLS and HTTP helpers, and it exposes a GET route
+that lists opted-in activations plus a POST route that delivers to the passive
+inbox. Off loopback it serves HTTPS only: asked to listen on any host other than
+`127.0.0.0/8`, `::1`, or `localhost` without TLS material, it refuses to start
+and opens no listener. On loopback it may serve plain HTTP, which only the same
+machine can reach. The exact command and route paths land with the
+implementation.
 
 The listener's TLS identity is a self-signed certificate created on first run
 and kept owner-only (`0600`) in B's serve directory. B's identity for a peer is
@@ -191,8 +195,8 @@ The inbox is bounded: currently 32 queued messages and 4096 bytes per message
 `invalid-message` or `full` rather than truncated or retried forever.
 
 A destination is an activation, not a name. If the session you listed closed, or
-a different session took over the same alias, delivery is rejected as stale
-instead of being handed to the replacement. That is why a send can fail after a
+a different session took over the same alias, delivery is rejected as
+`inactive` instead of being handed to the replacement. That is why a send can fail after a
 list that succeeded a minute earlier: sending to whoever now holds the name is
 worse than not sending.
 
@@ -231,9 +235,9 @@ self-contained: `lib/serve-auth.ts` (device pairing, scoped tokens), `lib/serve-
 (self-signed identity, fingerprint pinning, pairing proof), and `lib/serve-http.ts`
 (bodies, JSON responses, SSE, scope checks). Original code and authorship are
 **Ismael Osuna**'s; the vendoring commit keeps that authorship
-(`110935fb3`), and the pairing/TLS/HTTP behavior described above is his design.
+(`d28e93358`), and the pairing/TLS/HTTP behavior described above is his design.
 The passive inbox the bridge delivers into is `lib/passive-intercom-inbox.ts`
-(`1fef9d707`).
+(`710d36319`).
 
 ## See also
 

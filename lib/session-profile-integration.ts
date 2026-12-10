@@ -66,6 +66,7 @@ function unavailable(): SessionProfileAppendOutcome {
 function inactive(): SessionProfileAttachment {
  return {
   bind: unavailable,
+  bindSnapshot: unavailable,
   bindStartup: unavailable,
   clear: unavailable,
   refresh: unavailable,

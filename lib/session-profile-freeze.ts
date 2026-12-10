@@ -34,7 +34,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { normalizeModelConfig, normalizeRoutingEntry, readModelConfigFile, type AgentModelConfig, type AgentRoutingEntry } from "./model-routing-authority.ts";
-import { profileRoleEntries, profilesFilePath, readProfileOrchestrator, readProfilesFileResult } from "./agent-profiles.ts";
+import { profileDefinitionDigest, profileRoleEntries, profilesFilePath, readProfileOrchestrator, readProfilesFileResult } from "./agent-profiles.ts";
 import { readProfilePinStatus, resolveProfilePin, resolveUnversionedProjectProfile } from "./agent-profile-pin.ts";
 import { readSessionProfileBinding, readSessionProfileStartupNone } from "./session-profile-binding.ts";
 import type { SessionProfileStartupState } from "./session-profile-persistence.ts";
@@ -65,7 +65,17 @@ export interface FrozenInheritedProfile {
  * without a profile); `follow` and `live` carry the current defaults.
  */
 export type SessionProfileResolution =
-	| { kind: "explicit"; name: string; modelProfiles: AgentModelConfig }
+	| {
+		kind: "explicit";
+		name: string;
+		modelProfiles: AgentModelConfig;
+		/** B1 (gentle-shell#3840): the edited private copy, whose name is provenance only. */
+		snapshot?: true;
+		/** Digest of the saved definition at snapshot time; source-changed evidence only, never routing. */
+		sourceDigest?: string;
+		/** Presentation only: the saved source currently holds this snapshot's copy, so nothing is unsaved. */
+		matchesSaved?: true;
+	}
 	| { kind: "inherited"; profile: InheritedProfile | undefined }
 	| { kind: "follow"; profile: InheritedProfile | undefined }
 	| { kind: "live"; profile: InheritedProfile | undefined };
@@ -269,7 +279,15 @@ export function freezeSessionProfileAtStartup(options: SessionProfileOptions): v
 export function resolveSessionProfile(options: SessionProfileOptions): SessionProfileResolution {
 	const env = options.env ?? process.env;
 	const recorded = readSessionProfileBinding(options.sessionId);
-	if (recorded?.origin === "user") return { kind: "explicit", name: recorded.name, modelProfiles: recorded.modelProfiles };
+	if (recorded?.origin === "user")
+		return {
+			kind: "explicit",
+			name: recorded.name,
+			modelProfiles: recorded.modelProfiles,
+			...(recorded.snapshot === true ? { snapshot: true as const } : {}),
+			...(recorded.sourceDigest === undefined ? {} : { sourceDigest: recorded.sourceDigest }),
+			...(recorded.snapshot === true && savedDefinitionMatches(options.configHome, recorded.name, recorded.modelProfiles) ? { matchesSaved: true as const } : {}),
+		};
 	// gentle-shell#2742: a startup record is the session's inherited profile,
 	// taken as recorded instead of freezing again. Like the freeze, it keeps role
 	// routing only. gentle-shell#1064 A3 S4: a `follow` session ignores that
@@ -314,9 +332,23 @@ export function sessionProfileRoutingAt(
 	return resolveInheritedProfile(target)?.modelProfiles;
 }
 
-/** The status label, spelled as before: `name (session)`, `name (local)`, `name (repo)`, or the bare global name. */
+// B1 real-session follow-up (gentle-shell#3840): Save or Make default of the
+// snapshot's own edits makes the saved source equal its copy. The record keeps
+// its marker; only the presentation reads this. A deleted source never matches.
+function savedDefinitionMatches(configHome: string, name: string, copy: AgentModelConfig): boolean {
+	const file = readProfilesFileResult(profilesFilePath(configHome));
+	return file.status === "valid" && Object.hasOwn(file.file.profiles, name)
+		&& profileDefinitionDigest(file.file.profiles[name]!) === profileDefinitionDigest(copy);
+}
+
+/** Whether a resolution presents as an edited snapshot: a private copy that differs from its saved source right now. */
+export function presentsEditedSnapshot(resolution: SessionProfileResolution): boolean {
+	return resolution.kind === "explicit" && resolution.snapshot === true && resolution.matchesSaved !== true;
+}
+
+/** The status label: `name (snapshot)` for a private copy that differs from its saved source, and as before `name (session)`, `name (local)`, `name (repo)`, or the bare global name. */
 export function sessionProfileLabel(resolution: SessionProfileResolution): string | undefined {
-	if (resolution.kind === "explicit") return `${resolution.name} (session)`;
+	if (resolution.kind === "explicit") return `${resolution.name} (${presentsEditedSnapshot(resolution) ? "snapshot" : "session"})`;
 	const profile = resolution.profile;
 	if (profile === undefined) return undefined;
 	return profile.origin === "global" ? profile.name : `${profile.name} (${profile.origin})`;
@@ -371,12 +403,13 @@ export function inheritedProfileDriftNotice(options: SessionProfileOptions): str
 // inherited notice names the drift; the comparison never adopts the edit.
 function bindingDefinitionDriftNotice(
 	options: SessionProfileOptions,
-	resolution: { kind: "explicit"; name: string; modelProfiles: AgentModelConfig },
+	resolution: { kind: "explicit"; name: string; modelProfiles: AgentModelConfig; snapshot?: true; sourceDigest?: string },
 ): string | undefined {
 	const file = readProfilesFileResult(profilesFilePath(options.configHome));
 	if (file.status !== "valid") return undefined;
 	const definition = file.file.profiles[resolution.name];
 	if (definition === undefined) return undefined;
+	if (resolution.snapshot === true) return snapshotSourceChangedNotice(options, resolution, definition);
 	// Both sides normalize through the store's own route normalizer: a bound
 	// snapshot taken from the panel holds normalized routes, while raw string
 	// forms from other callers must hash equal to the same definition.
@@ -391,6 +424,33 @@ function bindingDefinitionDriftNotice(
 	seen.add(key);
 	notified.set(options.sessionId!, seen);
 	return `el Gentleman: the profile definition changed to "${resolution.name}" (profiles.json), this session keeps the binding from selection. Open /gentle:profiles and choose Use in this session to adopt one.`;
+}
+
+// B1 (gentle-shell#3840, section 6): a snapshot's copy differs from the store
+// by design, so #2231's definition-drift comparison says nothing useful. What
+// it can report is the source profile it came from changing; the same
+// once-per-change machine names it, and a deleted source stays silent because
+// the private copy keeps serving the session.
+function snapshotSourceChangedNotice(
+	options: SessionProfileOptions,
+	resolution: { name: string; modelProfiles: AgentModelConfig; sourceDigest?: string },
+	definition: AgentModelConfig,
+): string | undefined {
+	const sessionId = options.sessionId;
+	if (!sessionId || resolution.sourceDigest === undefined) return undefined;
+	const key = profileDefinitionDigest(definition);
+	if (key === resolution.sourceDigest) return undefined;
+	// Saving the snapshot's own edits makes the store match this session's copy;
+	// that is the session's own change, not the source moving under it.
+	if (key === profileDefinitionDigest(resolution.modelProfiles)) return undefined;
+	// One per-session key space in `notified`, shared with the inherited and
+	// #2231 definition-drift notices.
+	const notified = registry().notified;
+	const seen = notified.get(sessionId) ?? new Set<string>();
+	if (seen.has(key)) return undefined;
+	seen.add(key);
+	notified.set(sessionId, seen);
+	return `el Gentleman: the saved profile "${resolution.name}" changed since this session's snapshot; this session keeps its edited copy. Open /gentle:profiles to review or save it.`;
 }
 
 /** Testing-only reset of every frozen snapshot and drift memory. */

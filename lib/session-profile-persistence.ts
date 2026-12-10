@@ -47,6 +47,10 @@ export interface SessionProfileBindPayload {
 	modelProfiles: AgentModelConfig;
 	/** Only on an explicit choice (`origin: "user"`); a startup record is its own startup state. */
 	startup?: SessionProfileStartupState;
+	/** B1 (gentle-shell#3840): an edited private copy, only on an explicit choice. The copy is the authority; the name is provenance. */
+	snapshot?: true;
+	/** Digest of the source profile's normalized definition at snapshot time; notice evidence only, never routing. */
+	sourceDigest?: string;
 }
 
 export interface SessionProfileClearPayload {
@@ -162,8 +166,14 @@ function readBind(
 	if (!isOrigin(data.origin) || !isValidProfileName(data.name)) return undefined;
 	const modelProfiles = readSnapshot(data.modelProfiles, encoderInput);
 	if (modelProfiles === undefined) return undefined;
-	const binding: SessionProfileBindPayload = { kind: "bind", origin: data.origin, name: data.name, modelProfiles };
-	if (data.origin !== "user" || !hasOwn(data, "startup")) return binding;
+	let binding: SessionProfileBindPayload = { kind: "bind", origin: data.origin, name: data.name, modelProfiles };
+	if (data.origin !== "user") return binding;
+	// B1 (gentle-shell#3840): optional snapshot marker and source digest. Like
+	// the startup state, a malformed value carries no meaning and never
+	// invalidates the selection the record routes; older readers ignore both.
+	if (data.snapshot === true) binding = { ...binding, snapshot: true };
+	if (typeof data.sourceDigest === "string" && data.sourceDigest.length > 0) binding = { ...binding, sourceDigest: data.sourceDigest };
+	if (!hasOwn(data, "startup")) return binding;
 	// Older readers ignore the startup state, so a malformed one only leaves it
 	// unknown: it never invalidates the selection the record routes.
 	const startup = readStartup(data.startup, encoderInput);
@@ -188,6 +198,25 @@ export function createSessionProfileBind(
 ): SessionProfileBindPayload {
 	const binding = readBind({ origin: "user", name, modelProfiles }, true);
 	if (!binding) throw new TypeError("Invalid session profile binding");
+	if (startup === undefined) return binding;
+	const state = readStartup(startup, true);
+	if (state === undefined) throw new TypeError("Invalid session profile startup state");
+	return { ...binding, startup: state };
+}
+
+/** Create a detached private snapshot (gentle-shell#3840): an edited copy bound to this session only, never a store write. */
+export function createSessionProfileSnapshotBind(
+	name: string,
+	modelProfiles: AgentModelConfig,
+	sourceDigest?: string,
+	startup?: SessionProfileStartupState,
+): SessionProfileBindPayload {
+	const binding = readBind(
+		{ origin: "user", name, modelProfiles, snapshot: true, ...(sourceDigest === undefined ? {} : { sourceDigest }) },
+		true,
+	);
+	if (!binding || binding.snapshot !== true) throw new TypeError("Invalid session profile snapshot binding");
+	if (sourceDigest !== undefined && binding.sourceDigest === undefined) throw new TypeError("Invalid session profile source digest");
 	if (startup === undefined) return binding;
 	const state = readStartup(startup, true);
 	if (state === undefined) throw new TypeError("Invalid session profile startup state");

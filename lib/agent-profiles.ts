@@ -5,7 +5,7 @@
 // path helpers and the thin read/write wrappers at the bottom; the extension
 // panel owns all TUI and orchestration concerns.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
@@ -19,6 +19,24 @@ import {
 
 export const PROFILES_KIND = "gentle-pi.agent_model_profiles";
 export const PROFILES_VERSION = 1;
+
+/**
+ * B1 (gentle-shell#3840): digest of a normalized profile definition, used only
+ * as source-changed notice evidence for a private snapshot. Canonical key
+ * order; it never routes and is never a lookup key.
+ */
+export function profileDefinitionDigest(config: AgentModelConfig): string {
+	const normalized = normalizeModelConfig(config) ?? {};
+	const canonical = Object.fromEntries(
+		Object.keys(normalized)
+			.sort()
+			.map((name) => {
+				const route = normalized[name] as Record<string, unknown>;
+				return [name, Object.fromEntries(Object.keys(route).sort().map((key) => [key, route[key]]))];
+			}),
+	);
+	return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
 export const PROFILE_EXPORT_KIND = "gentle-pi.agent_model_profile";
 export const PROFILE_EXPORT_VERSION = 1;
 

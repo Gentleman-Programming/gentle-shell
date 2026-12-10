@@ -3,10 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, beforeEach } from "node:test";
-import { createProfile, emptyProfilesFile, profilesFilePath, setActiveProfile, writeProfilesFileSync } from "../lib/agent-profiles.ts";
+import { createProfile, emptyProfilesFile, profileDefinitionDigest, profilesFilePath, setActiveProfile, writeProfilesFileSync } from "../lib/agent-profiles.ts";
 import { clearProfilePinSync, localProfilePinPath, repoProfileDeclarationPath, setProfilePinWorktreeResolverForTesting, writeProfilePinSync } from "../lib/agent-profile-pin.ts";
 import type { AgentModelConfig } from "../lib/model-routing-authority.ts";
-import { bindSessionProfile, recordSessionProfileStartupNone, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
+import { bindSessionProfile, readSessionProfileBinding, recordSessionProfileStartupNone, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import {
 	PROFILE_FOLLOW_ENV,
 	freezeSessionProfileAtOwnStart,
@@ -324,6 +324,127 @@ test("drift notice: an explicit binding learns its profile definition changed in
 	assert.equal(inheritedProfileDriftNotice(childOpts), undefined, "children never get the notice");
 });
 
+// B1 (gentle-shell#3840, section 5): a private snapshot is an explicit choice
+// of the edited copy; the name is provenance, so the label spells it out.
+test("an explicit snapshot resolves with its marker and digest, labelled name (snapshot)", () => {
+	const f = fixture();
+	const edited: AgentModelConfig = { worker: { model: "ollama/llama" } };
+	bindSessionProfile("session-a", "local", edited, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	const resolution = resolveSessionProfile(options(f, "session-a"));
+	assert.deepEqual(resolution, { kind: "explicit", name: "local", modelProfiles: edited, snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	assert.equal(sessionProfileLabel(resolution), "local (snapshot)");
+	assert.deepEqual(sessionProfileModelProfiles(resolution), edited, "the edited copy routes");
+
+	bindSessionProfile("session-b", "local", edited, { snapshot: true });
+	assert.deepEqual(resolveSessionProfile(options(f, "session-b")), { kind: "explicit", name: "local", modelProfiles: edited, snapshot: true }, "an absent digest adds no field");
+	assert.equal(sessionProfileLabel(resolveSessionProfile(options(f, "session-b"))), "local (snapshot)");
+
+	bindSessionProfile("session-c", "local", edited);
+	assert.deepEqual(resolveSessionProfile(options(f, "session-c")), { kind: "explicit", name: "local", modelProfiles: edited }, "a plain explicit binding keeps today's shape");
+	assert.equal(sessionProfileLabel(resolveSessionProfile(options(f, "session-c"))), "local (session)");
+});
+
+// B1 real-session follow-up (gentle-shell#3840): once the saved profile holds
+// the same definition as the snapshot's copy (Save or Make default of its own
+// edits), nothing is unsaved, so it presents as a plain session binding. The
+// record keeps its marker; differing again, or a deleted source, is a snapshot.
+test("a snapshot whose copy equals its saved profile is labelled name (session), a differing one name (snapshot) (#3840)", () => {
+	const f = fixture();
+	const edited: AgentModelConfig = { worker: { thinking: "low", model: "ollama/llama" } };
+	bindSessionProfile("session-a", "local", edited, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	const opts = options(f, "session-a");
+	assert.equal(sessionProfileLabel(resolveSessionProfile(opts)), "local (snapshot)", "a copy that differs from the saved profile is a snapshot");
+
+	f.editProfile("local", { worker: { model: "ollama/llama", thinking: "low" } });
+	assert.equal(sessionProfileLabel(resolveSessionProfile(opts)), "local (session)", "a copy equal to the saved profile, key order aside, is a plain session binding");
+	assert.deepEqual(sessionProfileModelProfiles(resolveSessionProfile(opts)), edited, "the copy still routes");
+	assert.equal(readSessionProfileBinding("session-a")?.snapshot, true, "the binding keeps its snapshot marker");
+
+	f.editProfile("local", { worker: { model: "ollama/qwen2" } });
+	assert.equal(sessionProfileLabel(resolveSessionProfile(opts)), "local (snapshot)", "differing again brings the snapshot back");
+
+	writeProfilesFileSync(profilesFilePath(f.configHome), createProfile(emptyProfilesFile(), "frontier", FRONTIER));
+	assert.equal(sessionProfileLabel(resolveSessionProfile(opts)), "local (snapshot)", "a deleted source stays a snapshot");
+});
+
+// B1 (gentle-shell#3840, section 6): the copy diverging from the store is the
+// snapshot's purpose, so #2231's definition-drift comparison says nothing.
+test("drift notice: a snapshot never gets the #2231 definition-drift notice", () => {
+	const f = fixture();
+	const edited: AgentModelConfig = { worker: { model: "ollama/llama" } };
+	bindSessionProfile("session-a", "local", edited, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	const opts = options(f, "session-a");
+	assert.equal(inheritedProfileDriftNotice(opts), undefined, "the copy differs from the store on purpose");
+	assert.equal(inheritedProfileDriftNotice(opts), undefined);
+
+	bindSessionProfile("session-b", "local", edited);
+	assert.match(inheritedProfileDriftNotice(options(f, "session-b")) ?? "", /the profile definition changed to "local"/, "the same divergence still notifies a plain binding");
+});
+
+// B1 (gentle-shell#3840, section 6): the source of a snapshot changing is
+// worth one informational notice per distinct change, and never an adoption.
+test("drift notice: a snapshot learns its source changed once per distinct change", () => {
+	const f = fixture();
+	const edited: AgentModelConfig = { worker: { model: "ollama/llama" } };
+	bindSessionProfile("session-a", "local", edited, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	const opts = options(f, "session-a");
+	assert.equal(inheritedProfileDriftNotice(opts), undefined, "no notice while the source still matches the snapshot digest");
+
+	f.editProfile("local", { worker: { model: "ollama/qwen2" } });
+	assert.equal(
+		inheritedProfileDriftNotice(opts),
+		'el Gentleman: the saved profile "local" changed since this session\'s snapshot; this session keeps its edited copy. Open /gentle:profiles to review or save it.',
+	);
+	assert.equal(inheritedProfileDriftNotice(opts), undefined, "the same change is not repeated");
+
+	f.editProfile("local", { worker: { model: "ollama/qwen3" } });
+	assert.match(inheritedProfileDriftNotice(opts) ?? "", /the saved profile "local" changed since this session's snapshot/);
+	assert.equal(inheritedProfileDriftNotice(opts), undefined);
+
+	f.editProfile("local", LOCAL);
+	assert.equal(inheritedProfileDriftNotice(opts), undefined, "a source back at the snapshot's own digest is not a change");
+	assert.deepEqual(sessionProfileModelProfiles(resolveSessionProfile(opts)), edited, "the notice never adopts the store definition");
+});
+
+test("drift notice: a snapshot whose saved profile is gone stays silent", () => {
+	const f = fixture();
+	bindSessionProfile("session-a", "local", { worker: { model: "ollama/llama" } }, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	writeProfilesFileSync(profilesFilePath(f.configHome), createProfile(emptyProfilesFile(), "frontier", FRONTIER));
+	assert.equal(inheritedProfileDriftNotice(options(f, "session-a")), undefined, "a deleted source is silent");
+});
+
+// R2-002 (gentle-shell#3840): the source-changed notice keys its once-per-change
+// memory by session id; without one (undefined, or the empty id the freeze also
+// treats as absent) there is nothing to key, so it stays silent and never throws.
+test("drift notice: a snapshot without a session id stays silent and never throws", () => {
+	const f = fixture();
+	bindSessionProfile("", "local", { worker: { model: "ollama/llama" } }, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	f.editProfile("local", { worker: { model: "ollama/qwen2" } });
+	assert.equal(resolveSessionProfile(options(f, "")).kind, "explicit", "the empty id still resolves the snapshot");
+	for (const sessionId of ["", undefined]) {
+		let notice: string | undefined;
+		assert.doesNotThrow(() => { notice = inheritedProfileDriftNotice(options(f, sessionId)); });
+		assert.equal(notice, undefined, `session id ${JSON.stringify(sessionId)} gets no notice`);
+	}
+});
+
+test("drift notice: a snapshot without a source digest stays silent", () => {
+	const f = fixture();
+	bindSessionProfile("session-a", "local", { worker: { model: "ollama/llama" } }, { snapshot: true });
+	f.editProfile("local", { worker: { model: "ollama/qwen2" } });
+	assert.equal(inheritedProfileDriftNotice(options(f, "session-a")), undefined, "without a digest there is nothing to compare");
+});
+
+// B1 maintainer review (gentle-shell#3840): saving the snapshot's own edits
+// makes the store match the session's copy; that is not a source change.
+test("drift notice: saving the snapshot's own copy is not a source change (#3840)", () => {
+	const f = fixture();
+	const edited: AgentModelConfig = { worker: { model: "ollama/llama" } };
+	bindSessionProfile("session-a", "local", edited, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	f.editProfile("local", edited);
+	assert.equal(inheritedProfileDriftNotice(options(f, "session-a")), undefined);
+});
+
 test("drift notice: an edit of the default profile's content counts as a change", () => {
 	const f = fixture();
 	f.setActive("frontier");
@@ -521,6 +642,19 @@ test("follow mode keeps an explicit choice that carried a startup state", () => 
 	}
 	f.pinLocal("team");
 	assert.deepEqual(sessionProfileModelProfiles(resolveSessionProfile(options(f, "s-known", env))), LOCAL, "later defaults never move an explicit choice");
+});
+
+// B1 (gentle-shell#3840, section 4): follow mode routes a snapshot bind as v1
+// routes any explicit choice: the edited copy, never the current defaults.
+test("follow mode keeps an explicit snapshot with its edited copy, labelled name (snapshot)", () => {
+	const f = fixture();
+	const env = { [PROFILE_FOLLOW_ENV]: "1" };
+	f.pinLocal("frontier");
+	const edited: AgentModelConfig = { worker: { model: "ollama/llama" } };
+	bindSessionProfile("s-snap", "local", edited, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	const resolution = resolveSessionProfile(options(f, "s-snap", env));
+	assert.deepEqual(resolution, { kind: "explicit", name: "local", modelProfiles: edited, snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	assert.equal(sessionProfileLabel(resolution), "local (snapshot)");
 });
 
 // A2 (gentle-shell#2742, section 3): only a freeze at the session's own start

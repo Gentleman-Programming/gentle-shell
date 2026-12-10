@@ -32,8 +32,13 @@ export function publishSessionProfileOutcome(
  const id = manager.getSessionId();
  const state = outcome.state;
  if (state.status === "bound") {
-  const { name, origin, modelProfiles, startup } = state.binding;
-  bindSessionProfile(id, name, modelProfiles, { origin, ...(startup === undefined ? {} : { startup }) });
+  const { name, origin, modelProfiles, startup, snapshot, sourceDigest } = state.binding;
+  bindSessionProfile(id, name, modelProfiles, {
+   origin,
+   ...(startup === undefined ? {} : { startup }),
+   ...(snapshot === true ? { snapshot } : {}),
+   ...(sourceDigest === undefined ? {} : { sourceDigest }),
+  });
   return { available: true, binding: readSessionProfileBinding(id) };
  }
  if (state.status === "cleared" && state.startup === "none") recordSessionProfileStartupNone(id);

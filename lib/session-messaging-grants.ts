@@ -11,7 +11,8 @@ function escapePreviewText(value: string): string {
 		if (character === "\r") return "\\r";
 		if (character === "\n") return "\\n";
 		if (character === "\t") return "\\t";
-		return `\\u${character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`;
+		// One \uXXXX per UTF-16 unit, so a supplementary-plane character reads as a valid escape pair.
+		return Array.from({ length: character.length }, (_, i) => `\\u${character.charCodeAt(i).toString(16).toUpperCase().padStart(4, "0")}`).join("");
 	}).join("");
 }
 
@@ -46,6 +47,8 @@ export interface MessagingConsentOptions {
 	reason: string;
 	/** Optional abort signal for request cancellation. */
 	signal?: AbortSignal;
+	/** A session on a linked machine: consent covers this message only, and the prompt names the machine. */
+	remote?: { peer: string; label: string };
 }
 
 /**
@@ -81,22 +84,25 @@ export class SessionMessagingGrants {
 		if (!ctx.hasUI || typeof ctx.ui?.select !== "function") {
 			throw new Error("Cross-orchestrator communication requires interactive human consent before sending.");
 		}
-		if (this.grants.get(id)?.has(recipient)) return;
+		const remote = options.remote;
+		if (!remote && this.grants.get(id)?.has(recipient)) return;
 
-		const previewMessage = escapePreviewText(message);
-		const isTruncated = message.length > 200;
-		const messageLabel = isTruncated
+		// A remote message leaves this machine, so its consent shows all of it (at most 4096 bytes), escaped.
+		const messageLabel = !remote && message.length > 200
 			? `Message (${message.length} chars, preview): ${escapePreviewText(message.slice(0, 197))}...`
-			: `Message: ${previewMessage}`;
-		const title = `Authorize cross-orchestrator message to ${escapePreviewText(recipient)}?\nReason: ${escapePreviewText(reason)}\n${messageLabel}`;
+			: `Message: ${escapePreviewText(message)}`;
+		const lan = remote ? `\nThis message leaves this machine over the LAN to ${escapePreviewText(remote.peer)}.` : "";
+		const title = `Authorize cross-orchestrator message to ${escapePreviewText(remote?.label ?? recipient)}?${lan}\nReason: ${escapePreviewText(reason)}\n${messageLabel}`;
 
 		const selected = await ctx.ui.select(
 			title,
-			[
-				MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE,
-				MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION,
-				MESSAGING_CONSENT_DECISIONS.DENY,
-			],
+			remote
+				? [MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE, MESSAGING_CONSENT_DECISIONS.DENY]
+				: [
+					MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE,
+					MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION,
+					MESSAGING_CONSENT_DECISIONS.DENY,
+				],
 			{ signal }
 		);
 
@@ -105,7 +111,7 @@ export class SessionMessagingGrants {
 			throw new Error("Session identity changed during authorization.");
 		}
 
-		if (selected === MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION) {
+		if (selected === MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION && !remote) {
 			const sessionGrants = this.grants.get(id) ?? new Set<string>();
 			sessionGrants.add(recipient);
 			this.grants.set(id, sessionGrants);

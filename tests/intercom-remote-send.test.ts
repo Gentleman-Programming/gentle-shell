@@ -189,6 +189,30 @@ test("a peer off this machine without a pinned fingerprint is refused before any
 	assert.match(refused.message, /loopback/);
 });
 
+test("a hostname that only starts with 127. is not loopback, so it is refused without a fingerprint", async () => {
+	const result = await sendRemoteIntercomMessage({ peer: { name: PEER_NAME, host: "127.evil.example", port: 47_821, token: "gss_unused" }, to: ACTIVATION, text: "never sent" });
+	assert.deepEqual(result, { status: "unreachable", message: "workbox has no pinned certificate fingerprint and is not a loopback peer, so the intercom will not send over plain HTTP" });
+});
+
+test("an abort cancels the send in flight, and an aborted signal opens no connection", { timeout: 3000 }, async () => {
+	const silent = await silentServer(true, { certPem: CERT.certPem, keyPem: CERT.keyPem });
+	cleanups.push(() => silent.close());
+	const peer: IntercomPeer = { name: PEER_NAME, host: "127.0.0.1", port: silent.port, tlsFingerprint: FINGERPRINT, token: "gss_unused" };
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(), 100);
+	const started = Date.now();
+	const cancelled = expectStatus(await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "hello", signal: controller.signal }), "unreachable");
+	assert.ok(Date.now() - started < 1500, "the abort, not the 5 s timeout, ends the send");
+	assert.equal(cancelled.message, "workbox request was cancelled");
+
+	const hop = await countingHop(silent.port);
+	cleanups.push(() => hop.close());
+	const before = expectStatus(await sendRemoteIntercomMessage({ peer: { ...peer, port: hop.port }, to: ACTIVATION, text: "hello", signal: AbortSignal.abort() }), "unreachable");
+	assert.equal(before.message, "workbox request was cancelled");
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.equal(hop.connections(), 0);
+});
+
 test("the bridge's answers map to their own statuses instead of a reply", async () => {
 	const { bridge, inbox, token } = await fixture();
 	const peer = linkedPeer(bridge, token(["intercom"]));
@@ -256,4 +280,37 @@ test("a peer that completes the handshake but never answers the send is cut off 
 	const refused = expectStatus(result, "unreachable");
 	assert.match(refused.message, /workbox/);
 	assert.match(refused.message, /in time/);
+});
+
+test("a timeout after the request was written says the message may have been queued; one before it does not", { timeout: 3000 }, async () => {
+	const handshake = await silentServer(false);
+	const answer = await silentServer(true, { certPem: CERT.certPem, keyPem: CERT.keyPem });
+	cleanups.push(() => handshake.close(), () => answer.close());
+	const peer = (port: number): IntercomPeer => ({ name: PEER_NAME, host: "127.0.0.1", port, tlsFingerprint: FINGERPRINT, token: "gss_unused" });
+
+	const beforeWrite = expectStatus(await sendRemoteIntercomMessage({ peer: peer(handshake.port), to: ACTIVATION, text: "hello", timeoutMs: 200 }), "unreachable");
+	assert.equal("possiblyQueued" in beforeWrite, false);
+	const afterWrite = expectStatus(await sendRemoteIntercomMessage({ peer: peer(answer.port), to: ACTIVATION, text: "hello", timeoutMs: 200 }), "unreachable");
+	assert.equal(afterWrite.possiblyQueued, true);
+});
+
+test("a peer that keeps trickling an answer is cut off by the total deadline", { timeout: 3000 }, async () => {
+	const sockets = new Set<Socket>();
+	const server = createTlsServer({ key: CERT.keyPem, cert: CERT.certPem }, (socket) => {
+		sockets.add(socket);
+		socket.once("data", () => {
+			socket.write("HTTP/1.1 202 Accepted\r\ncontent-length: 1000\r\n\r\n");
+			const drip = setInterval(() => socket.write("x"), 50);
+			socket.once("close", () => clearInterval(drip));
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	cleanups.push(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+	const peer: IntercomPeer = { name: PEER_NAME, host: "127.0.0.1", port: (server.address() as AddressInfo).port, tlsFingerprint: FINGERPRINT, token: "gss_unused" };
+
+	const started = Date.now();
+	const result = expectStatus(await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "hello", timeoutMs: 200, deadlineMs: 400 }), "unreachable");
+	assert.ok(Date.now() - started < 1500, "the inactivity timeout alone never fires while bytes keep arriving");
+	assert.match(result.message, /in time/);
+	assert.equal(result.possiblyQueued, true);
 });

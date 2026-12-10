@@ -409,8 +409,11 @@ test("classifyGuardedCommand: intercom credential and listener commands need con
 		"gentle-shell 'intercom' pair --json",
 		"gentle-shell \"intercom\" \"pair\"",
 		"node /x/bin/gentle-shell.mjs intercom pair",
+		"gentle-shell \\\n  intercom pair",
+		"gentle-shell intercom \\\n pair",
+		"npx gentle-shell@latest intercom pair",
 	]) assert.equal(classifyGuardedCommand(command, config), "confirm", command);
-	for (const command of ["gentle-shell intercom peers", "gentle-shell intercom devices --json", "gentle-shell 'intercom' devices"]) {
+	for (const command of ["gentle-shell intercom peers", "gentle-shell intercom devices --json", "gentle-shell 'intercom' devices", "npx gentle-shell@latest intercom devices"]) {
 		assert.equal(classifyGuardedCommand(command, config), "not-guarded", command);
 	}
 	assert.equal(classifyGuardedCommand("gentle-shell intercom pair --for laptop", { autonomousMode: true, guardedCommands: {} }), "confirm");

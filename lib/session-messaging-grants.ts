@@ -86,11 +86,10 @@ export class SessionMessagingGrants {
 		const remote = options.remote;
 		if (!remote && this.grants.get(id)?.has(recipient)) return;
 
-		const previewMessage = escapePreviewText(message);
-		const isTruncated = message.length > 200;
-		const messageLabel = isTruncated
+		// A remote message leaves this machine, so its consent shows all of it (at most 4096 bytes), escaped.
+		const messageLabel = !remote && message.length > 200
 			? `Message (${message.length} chars, preview): ${escapePreviewText(message.slice(0, 197))}...`
-			: `Message: ${previewMessage}`;
+			: `Message: ${escapePreviewText(message)}`;
 		const lan = remote ? `\nThis message leaves this machine over the LAN to ${escapePreviewText(remote.peer)}.` : "";
 		const title = `Authorize cross-orchestrator message to ${escapePreviewText(remote?.label ?? recipient)}?${lan}\nReason: ${escapePreviewText(reason)}\n${messageLabel}`;
 

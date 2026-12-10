@@ -7,7 +7,7 @@ import { request as tlsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { INTERCOM_ROUTES, startIntercomBridge, type IntercomActivation, type IntercomBridge, type IntercomSender } from "../lib/intercom-bridge.ts";
+import { INTERCOM_ROUTES, startIntercomBridge, type IntercomActivation, type IntercomAdmission, type IntercomBridge, type IntercomSender } from "../lib/intercom-bridge.ts";
 import { createPassiveIntercomInbox, type PassiveIntercomAdmission } from "../lib/passive-intercom-inbox.ts";
 import { ServeAuth, type ServeScope } from "../lib/serve-auth.ts";
 import { createSelfSignedCertificate } from "../lib/serve-tls.ts";
@@ -229,6 +229,19 @@ test("an oversized body is refused before admission", async () => {
 	assert.equal(answer.status, 413);
 	assert.equal(answer.body.error.code, "too_large");
 	assert.deepEqual(drain("act-1"), []);
+});
+
+test("an inbox refusing a message as too large to read answers 413 too_large", async () => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-intercom-bridge-"));
+	cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+	const auth = new ServeAuth({ devicesFile: join(root, "devices.json"), adminToken: "admin-token" });
+	const paired = auth.redeem(auth.mintPairingCode(["intercom"]).code, "peer");
+	assert.ok("token" in paired);
+	const bridge = await startIntercomBridge({ auth, inbox: { admit: (): IntercomAdmission => "too-large" }, list: async () => [] });
+	cleanups.push(() => bridge.close());
+	const answer = await send(bridge, paired.token, "act-1", "\u0001".repeat(1000));
+	assert.equal(answer.status, 413);
+	assert.equal(answer.body.error.code, "too_large");
 });
 
 test("only those two routes exist, with only their own method", async () => {

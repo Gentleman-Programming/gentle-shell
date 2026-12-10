@@ -105,7 +105,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.equal(body.split("\n").at(-1), `<<end-intercom-${batch.tag}>>>`);
 	});
 
-	test("the escaped size caps a read: control-character messages come back across several reads and none is lost", async (t) => {
+	test("the escaped size caps a read: control-character messages come back across several reads and none is lost, and one past the budget is refused", async (t) => {
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
@@ -127,12 +127,10 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.deepEqual(smallReads.map((read) => read.texts.length), [2, 2, 2, 2]);
 		assert.deepEqual(smallReads.flatMap((read) => read.texts), small);
 		for (const read of smallReads) assert.ok(read.bytes <= 16 * 1024, `a read of ${read.bytes} bytes`);
-		// 4096 control characters escape past 16 KiB on their own: one message per read, so every read still makes progress.
-		const large = Array.from({ length: 8 }, (_, index) => `${index}${"\u001b\b".repeat(2047)}\u0007`);
-		for (const text of large) assert.equal(daemon.admit(activationId, text, { deviceId: "dev_a", name: "peer" }), "admitted");
-		const largeReads = await readAll();
-		assert.deepEqual(largeReads.map((read) => read.texts.length), [1, 1, 1, 1, 1, 1, 1, 1]);
-		assert.deepEqual(largeReads.flatMap((read) => read.texts), large);
+		// 4096 control characters escape past the read budget on their own: the daemon refuses them at admission, so no read overflows.
+		const large = `${"\u001b\b".repeat(2047)}\u0007\u0007`;
+		assert.equal(daemon.admit(activationId, large, { deviceId: "dev_a", name: "peer" }), "too-large");
+		assert.deepEqual(await intercom.read(), {});
 	});
 
 	test("overlapping on commands register once, and a close while on is in flight leaves nothing registered", async (t) => {

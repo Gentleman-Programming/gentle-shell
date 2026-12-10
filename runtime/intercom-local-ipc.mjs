@@ -3,13 +3,16 @@
 // speaking JSON lines. A Pi session registers the activation it opted in with,
 // counts and drains the messages the LAN bridge admitted for it, and loses every
 // registration it made when its connection closes, so a session that is gone is
-// neither listed nor reachable and its unread messages are discarded.
+// neither listed nor reachable and its unread messages are discarded. A drain is
+// two-phase: its batch stays held until the session acks it, so a read that
+// failed after the answer arrived gets the same batch again.
 
+import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { createConnection, createServer,             } from "node:net";
 import { dirname } from "node:path";
-import { INTERCOM_LIMITS,                     } from "./intercom-bridge.mjs";
-import { createPassiveIntercomInbox,                               } from "./passive-intercom-inbox.mjs";
+import { INTERCOM_LIMITS,                                             } from "./intercom-bridge.mjs";
+import { createPassiveIntercomInbox } from "./passive-intercom-inbox.mjs";
 
 /**
  * A drain answer carries at most 32 messages of 4096 bytes, JSON-escaped, hence the larger answer bound.
@@ -17,19 +20,37 @@ import { createPassiveIntercomInbox,                               } from "./pas
  */
 export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 1024 * 1024, aliasChars: 64, registrations: 32, callTimeoutMs: 2000 };
 
-/** C0, DEL, C1, bidi and format controls, and line/paragraph separators: an alias is shown to peers verbatim. */
-const UNSAFE_ALIAS = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/;
+/**
+ * Control (C0, DEL, C1), format (bidi, zero-width, BOM, soft hyphen, tags) and line/paragraph
+ * separator characters: text shown verbatim, like an alias, must not carry them.
+ */
+export const INTERCOM_UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{E0000}-\u{E007F}]/u;
+
+/** The most one read shows: a message whose read line `JSON.stringify({from, fromId, text})` is larger is refused at admission. */
+export const INTERCOM_READ_BUDGET_BYTES = 16 * 1024 - 512;
 
 
 
 
 /** One drained message: the sender's device name and id as the bridge authenticated them, and the text. */
 
-/** `remaining` answers a capped drain: how many messages stay queued for the next one. */
+/**
+ * `batch` names a non-empty drain, held until `ack(batch)`; until then every drain returns it again, minus revoked senders.
+ * `remaining` answers a capped drain: how many messages stay queued behind it.
+ */
 
-/** How many messages wait for an activation; counting drains nothing. */
+/** How many messages a drain would still return (a held batch and the queue, minus revoked senders); counting drains nothing. */
 
-/** The most a drain returns; the oldest messages go first and the rest stay queued. Bytes count each message as the JSON entry `{from, text}` a reader shows, escapes included. */
+/** The most a drain takes, oldest first; bytes count each message's read line. The first message always fits. */
+
+
+
+
+
+
+
+
+
 
 
 
@@ -47,13 +68,14 @@ const alreadyListening = (path        ) => new Error(`An intercom daemon is alre
 const validSender = (from         )                         => typeof from === "object" && from !== null
 	&& typeof (from                  ).deviceId === "string" && (from                  ).deviceId !== ""
 	&& typeof (from                  ).name === "string" && (from                  ).name !== "";
+const readLineBytes = (message                      ) => Buffer.byteLength(JSON.stringify({ from: message.from, fromId: message.fromId, text: message.text }));
 
 function parseRequest(line        )                   {
 	let value         ;
 	try { value = JSON.parse(line); } catch { return "a request must be one JSON object per line"; }
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return "a request must be one JSON object per line";
-	const { op, activationId, alias, max, maxBytes } = value                           ;
-	if (op !== "register" && op !== "drain" && op !== "count" && op !== "unregister") return "op must be register, drain, count or unregister";
+	const { op, activationId, alias, max, maxBytes, batch } = value                           ;
+	if (op !== "register" && op !== "drain" && op !== "count" && op !== "ack" && op !== "unregister") return "op must be register, drain, count, ack or unregister";
 	// The bridge's own rule for a destination, so every registered id is addressable.
 	if (typeof activationId !== "string" || activationId.length === 0 || activationId.length > INTERCOM_LIMITS.activationIdChars) {
 		return `activationId must be text of 1 to ${INTERCOM_LIMITS.activationIdChars} characters`;
@@ -62,11 +84,15 @@ function parseRequest(line        )                   {
 		if (!Number.isSafeInteger(max) || !Number.isSafeInteger(maxBytes) || (max          ) < 1 || (maxBytes          ) < 1) return "max and maxBytes must be positive integers";
 		return { op, activationId, limit: { max: max          , maxBytes: maxBytes           } };
 	}
+	if (op === "ack") {
+		if (typeof batch !== "string" || batch.length === 0 || batch.length > 64) return "batch must be the id a drain returned";
+		return { op, activationId, batch };
+	}
 	if (op !== "register") return { op, activationId };
 	if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars) {
 		return `alias must be non-blank text of at most ${INTERCOM_LOCAL_LIMITS.aliasChars} characters`;
 	}
-	if (UNSAFE_ALIAS.test(alias)) return "alias must not contain control, bidi or line separator characters";
+	if (INTERCOM_UNSAFE_TEXT.test(alias)) return "alias must not contain control, bidi or line separator characters";
 	return { op, activationId, alias: alias.trim() };
 }
 
@@ -98,15 +124,38 @@ async function claimSocketPath(path        )                {
  * Listens on `path` (mode 0600 in a 0700 directory). Unix only, like the session
  * transport: Windows is refused. Fails when a daemon already listens there.
  */
-export async function startIntercomLocalIpc(path        )                            {
+export async function startIntercomLocalIpc(path        , options                          = {})                            {
 	if (process.platform === "win32") throw new Error("The intercom local socket is a unix socket; Windows is not supported");
 	await claimSocketPath(path);
+	const validSenderId = (fromId        ) => options.isSenderValid?.(fromId) ?? true;
+	const stillValid = (message                      ) => validSenderId(message.fromId);
 	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order.
-	const entries = new Map                                                                                                                           ();
+	// `held` is the drained batch awaiting its ack, outside the inbox.
+
+	const entries = new Map               ();
 	const connections = new Set        ();
 
 	const release = (socket        ) => {
 		for (const [id, entry] of entries) if (entry.owner === socket) { entry.inbox.close(); entries.delete(id); }
+	};
+	const drain = (entry       , activationId        , limit                     )                     => {
+		if (entry.held) entry.held.messages = entry.held.messages.filter(stillValid);
+		if (!entry.held?.messages.length) {
+			entry.held = undefined;
+			const senders = entry.senders.splice(0);
+			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text })).filter(stillValid);
+			let taken = limit ? 0 : messages.length, bytes = 0;
+			while (limit && taken < messages.length && taken < limit.max && (taken === 0 || bytes + readLineBytes(messages[taken]) <= limit.maxBytes)) {
+				bytes += readLineBytes(messages[taken++]);
+			}
+			// The rest goes back in order with its senders: admission is synchronous, so no delivery interleaves.
+			for (const message of messages.slice(taken)) {
+				if (entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
+			}
+			if (taken > 0) entry.held = { batch: randomUUID(), messages: messages.slice(0, taken) };
+		}
+		const remaining = limit ? { remaining: entry.senders.length } : {};
+		return entry.held ? { ok: true, batch: entry.held.batch, messages: entry.held.messages, ...remaining } : { ok: true, messages: [], ...remaining };
 	};
 	const handle = (socket        , request         )                                                                => {
 		const entry = entries.get(request.activationId);
@@ -120,22 +169,15 @@ export async function startIntercomLocalIpc(path        )                       
 			return { ok: true };
 		}
 		if (entry?.owner !== socket) return refuse("activationId is not registered on this connection");
-		if (request.op === "count") return { ok: true, count: entry.senders.length };
-		if (request.op === "drain") {
-			const senders = entry.senders.splice(0);
-			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i] .name, fromId: senders[i] .deviceId, text }));
-			if (!request.limit) return { ok: true, messages };
-			// The first message always fits, so a drain makes progress whatever its byte limit.
-			const size = (message                      ) => Buffer.byteLength(JSON.stringify({ from: message.from, text: message.text }));
-			let taken = 0, bytes = 0;
-			while (taken < messages.length && taken < request.limit.max && (taken === 0 || bytes + size(messages[taken] ) <= request.limit.maxBytes)) {
-				bytes += size(messages[taken++] );
-			}
-			// The rest goes back in order with its senders: admission is synchronous, so no delivery interleaves.
-			for (const message of messages.slice(taken)) {
-				if (entry.inbox.admit(request.activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
-			}
-			return { ok: true, messages: messages.slice(0, taken), remaining: messages.length - taken };
+		if (request.op === "drain") return drain(entry, request.activationId, request.limit);
+		if (request.op === "count") {
+			const held = entry.held?.messages.filter(stillValid).length ?? 0;
+			return { ok: true, count: held + entry.senders.filter((sender) => validSenderId(sender.deviceId)).length };
+		}
+		if (request.op === "ack") {
+			if (entry.held?.batch !== request.batch) return refuse("that batch is not awaiting an ack");
+			entry.held = undefined;
+			return { ok: true };
 		}
 		entry.inbox.close();
 		entries.delete(request.activationId);
@@ -183,6 +225,8 @@ export async function startIntercomLocalIpc(path        )                       
 			const entry = entries.get(activationId);
 			if (!entry) return "inactive";
 			if (!validSender(from)) return "invalid-message";
+			// Escaping can grow a 4096-byte text about sixfold: refused here, no single read passes the budget.
+			if (typeof message === "string" && readLineBytes({ from: from.name, fromId: from.deviceId, text: message }) > INTERCOM_READ_BUDGET_BYTES) return "too-large";
 			const status = entry.inbox.admit(activationId, message);
 			if (status === "admitted") entry.senders.push({ deviceId: from.deviceId, name: from.name });
 			return status;
@@ -190,6 +234,8 @@ export async function startIntercomLocalIpc(path        )                       
 		close,
 	};
 }
+
+
 
 
 
@@ -248,6 +294,7 @@ export async function connectIntercomLocal(path        , options                
 	return {
 		register: (activationId, alias) => call({ op: "register", activationId, alias }),
 		drain: (activationId, limit) => call({ op: "drain", activationId, ...limit }),
+		ack: (activationId, batch) => call({ op: "ack", activationId, batch }),
 		count: (activationId) => call({ op: "count", activationId }),
 		unregister: (activationId) => call({ op: "unregister", activationId }),
 		close: async () => {

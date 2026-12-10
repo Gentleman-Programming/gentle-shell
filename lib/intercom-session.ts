@@ -7,12 +7,10 @@
 
 import { randomUUID } from "node:crypto";
 import { formatIntercomRead } from "./intercom-inbox-read.ts";
-import { connectIntercomLocal, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient } from "./intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient } from "./intercom-local-ipc.ts";
 
-/** What one read returns, escaped as the model reads it. */
-export const INTERCOM_READ_BYTES = 16 * 1024;
-/** One read takes at most 8 messages; the daemon counts their JSON entries, leaving room for the label and delimiters. The rest waits. */
-export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: INTERCOM_READ_BYTES - 512 };
+/** One read takes at most 8 messages within the daemon's read budget, which leaves room for the label and delimiters. The rest waits. */
+export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: INTERCOM_READ_BUDGET_BYTES };
 
 export type IntercomCommandResult = { level: "info" | "warning"; text: string };
 
@@ -22,7 +20,7 @@ export interface IntercomSession {
 	isOn(): boolean;
 	/** How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in. */
 	waiting(): Promise<{ count: number; lost?: true }>;
-	/** Drains one capped batch as `intercom_read` returns it; no `text` when off or nothing waits. */
+	/** Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. */
 	read(): Promise<{ text?: string; lost?: true }>;
 	/** Ends the opt-in, also one still starting; the daemon drops the registration and its unread messages. */
 	close(): Promise<void>;
@@ -100,7 +98,12 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT));
 			if (answer === "lost") return { lost: true };
 			const text = answer?.ok ? formatIntercomRead(answer.messages, answer.remaining) : undefined;
-			return text === undefined ? {} : { text };
+			if (text === undefined) return {};
+			// The daemon holds the batch until this ack, so a read that fails before here gets it again.
+			// Only a lost connection ends the opt-in; a refused ack (the batch was already acked) changes nothing.
+			const batch = answer !== undefined && answer.ok ? answer.batch : undefined;
+			if (batch !== undefined && await ask(async (client, id) => { await client.ack(id, batch); return { ok: true }; }) === "lost") return { lost: true };
+			return { text };
 		},
 	};
 }

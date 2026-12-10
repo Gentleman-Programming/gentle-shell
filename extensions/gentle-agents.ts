@@ -65,7 +65,8 @@ import { orchestratorToolRenderers } from "../lib/orchestrator-tool-card.ts";
 import { discoverOrchestrators } from "../lib/orchestrator-discovery.ts";
 import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
-import { INTERCOM_MESSAGE_MAX_BYTES, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
+import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { INTERCOM_NOTICE_CUSTOM_TYPE, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
@@ -3298,6 +3299,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 	const sendToLinkedSession = async (ctx: ExtensionContext, senderSessionId: string, peer: IntercomPeer, recipient: string, activationId: string, message: string, reason: string, signal: AbortSignal | undefined) => {
 		if (Buffer.byteLength(message, "utf8") > INTERCOM_MESSAGE_MAX_BYTES) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_MESSAGE_MAX_BYTES} UTF-8 bytes.`, { error: "too-large" });
+		if (intercomSendBody(activationId, message) === undefined) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LIMITS.bodyBytes} bytes once escaped as JSON.`, { error: "too-large" });
 		// One bounded list call names the session in the prompt; a peer that cannot list is named by the id.
 		const listed = await listRemoteIntercomActivations(peer, { signal });
 		const recipientLabel = `${peer.name} / ${(listed.status === "ok" ? listed.activations.find(row => row.activationId === activationId)?.alias : undefined) ?? activationId}`;
@@ -3313,8 +3315,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const messageId = randomUUID();
 			return text(`Message ${messageId} from ${senderSessionId} to ${recipient} accepted for queueing in ${peer.name}'s passive inbox; the remote session reads it on its own turn.`, { gentleAgents: { messageId, senderSessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel } });
 		}
-		if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
+		// Checked before the abort: a cancel after the request reached the peer may still have queued it.
 		if (sent.status === "unreachable" && sent.possiblyQueued) return text(`Error: ${sent.message}; the message may have been queued, so do not resend it blindly.`, { error: "possibly queued" });
+		if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 		return text(`Error: message to ${recipient} was not queued (${sent.status})${"message" in sent ? `: ${sent.message}` : ""}.`, { error: sent.status });
 	};
 	pi.registerTool({

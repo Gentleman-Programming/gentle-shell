@@ -64,19 +64,21 @@ export async function startIntercomDaemon(options                       )       
 	// An empty host would bind every interface: refuse it before anything is created.
 	if (options.host.trim() === "") throw new Error("The intercom daemon needs an explicit host to bind");
 	const paths = intercomDaemonPaths(options.configHome);
-	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome));
+	// The admin token is never handed out: only paired devices authenticate.
+	// `gentle-shell intercom pair` writes the devices file from another process, so
+	// a changed file is read again: a new pairing works and a revocation takes effect
+	// without restarting the daemon. The daemon only reads that file: `lastUsedAt` is
+	// never persisted, so it never races the CLI's writes. The stamp is taken before
+	// each load, so a write landing during a load is seen as a change next time.
+	const load = () => new ServeAuth({ devicesFile: paths.devicesFile, adminToken: randomBytes(32).toString("base64url"), limits: { lastUsedPersistMs: Number.POSITIVE_INFINITY } });
+	const stamp = () => { try { const s = statSync(paths.devicesFile); return `${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return "missing"; } };
+	let seen = stamp(), auth = load();
+	const current = () => { const now = stamp(); if (now !== seen) { auth = load(); seen = now; } return auth; };
+	// A message waiting for its reader is dropped once its sender's credential is revoked.
+	const isSenderValid = (fromId        ) => current().listDevices().some((device) => device.id === fromId && device.scopes.includes("intercom"));
+	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
-		// The admin token is never handed out: only paired devices authenticate.
-		// `gentle-shell intercom pair` writes the devices file from another process, so
-		// a changed file is read again: a new pairing works and a revocation takes effect
-		// without restarting the daemon. The daemon only reads that file: `lastUsedAt` is
-		// never persisted, so it never races the CLI's writes. The stamp is taken before
-		// each load, so a write landing during a load is seen as a change next time.
-		const load = () => new ServeAuth({ devicesFile: paths.devicesFile, adminToken: randomBytes(32).toString("base64url"), limits: { lastUsedPersistMs: Number.POSITIVE_INFINITY } });
-		const stamp = () => { try { const s = statSync(paths.devicesFile); return `${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return "missing"; } };
-		let seen = stamp(), auth = load();
-		const current = () => { const now = stamp(); if (now !== seen) { auth = load(); seen = now; } return auth; };
 		const bridge = await startIntercomBridge({
 			host: options.host,
 			port: options.port,

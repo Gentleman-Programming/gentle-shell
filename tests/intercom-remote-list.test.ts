@@ -81,7 +81,9 @@ test("a row with an unsafe alias or activation id is skipped and counted; the ot
 		{ sessionId: "a".repeat(129), alias: "Docs" },
 		{ sessionId: "act/3", alias: "Docs" },
 		{ sessionId: "act 4", alias: "Docs" },
-		...["x".repeat(65), " ", "Back\u0000end", "Back\u007fend", "Back\u0085end", "Back\u200fend", "Back\u202eend", "Back\u2066end", "Back\u2028end", "Back\u2029end"]
+		...["x".repeat(65), " ", "Back\u0000end", "Back\u007fend", "Back\u0085end", "Back\u200fend", "Back\u202eend", "Back\u2066end", "Back\u2028end", "Back\u2029end",
+			// The daemon's \p{Cf} rule: zero-width space, Arabic letter mark, a tag character, soft hyphen.
+			"Back\u200bend", "Back\u061cend", "Back\u{E0041}end", "Back\u00adend"]
 			.map((alias, index) => ({ sessionId: `bad-${index}`, alias })),
 	];
 	const peer = await linkedPeer([{ sessionId: "act-1", alias: "Backend" }, ...bad, { sessionId: uuid, alias: "Docs · ünïcode" }]);

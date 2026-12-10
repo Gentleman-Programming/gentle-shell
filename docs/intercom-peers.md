@@ -101,34 +101,48 @@ certificate.
 
 Run `gentle-shell intercom pair --for <name-of-A> --name <name-for-B>` on B. It
 mints a single-use pairing code with the `intercom` scope only, redeems it on B
-at once, and prints B's TLS fingerprint, the credential's name and id, and the
-`gentle-shell intercom link` line to run on A. The token is shown only by this
-run, which issues it: once on the `Token:` line and again inside the printed
-link line. Running `pair` again issues a new credential with a new token.
+at once, and prints the resulting token once, with B's TLS fingerprint, the
+credential's name and id, and the `gentle-shell intercom link` line to run on A.
+The token is shown only by this run, which issues it, on its own line; the link
+line never contains it.
 `--for` names the credential after the machine that will hold it (A), so B can
 tell its credentials apart and revoke one; without it, the name is
-`peer-<random>` and is printed. `--name` is B's name in the printed link line
+`peer-<random>` and is printed. B holds one live credential per `--for` name:
+pairing again with a name already in use is refused (exit 2, nothing issued)
+unless you add `--replace`, which issues the new credential, revokes the earlier
+one of that name, and says which. `--name` is B's name in the printed link line
 (default: B's host name). B keeps only the token's hash, in the owner-only
 devices file `intercom/devices.json` under the Gentle AI config home. The token
 is the secret you move between the machines by hand; B never broadcasts it, and
 nothing about it is derived from the network. With
 `--address <host:port>` (B's `--bind` address) the printed line is complete;
 without it, it holds a `<host:port>` placeholder. `--json` prints
-`{token, fingerprint, scopes, device: {id, name}}` instead.
+`{token, fingerprint, scopes, device: {id, name}, linkCommand, revoked}`
+instead, where `linkCommand` is the link line and `revoked` lists the ids
+`--replace` revoked.
 
 ### 4. Link B on A
 
-On A, run the printed line with B's `host:port`. It stores a peer entry (the
-machine alias, the explicit `host:port`, the fingerprint, and the token) in
-`<agentHome>/gentle-agents/intercom-peers.json`, owner-only and never in a
-repository or a committed config file. `link` never prints the token, but the
-token is an argument of that command line (`--token`): it lands in your shell
-history, and while `link` runs it can be read from the process list (for example
-with `ps`). Run it from a shell that does not record the line, or remove it from
-the history afterwards. `gentle-shell intercom peers` lists the links without
-their tokens, and `gentle-shell intercom unlink <name>` removes one from A.
-Unlinking does not revoke anything: the credential stays valid on B until it is
-revoked there with `gentle-shell intercom revoke`.
+On A, run the printed line, with B's `host:port` in place of any placeholder:
+
+```sh
+gentle-shell intercom link <name-for-B> <host:port> --token - --fingerprint <fp>
+```
+
+`--token -` reads the token from standard input: paste it when the command asks
+for it, or redirect it from a file with `< <token-file>`. Only the first line is
+read, trimmed; an empty one is refused (exit 2) and nothing is written. The
+command stores a peer entry (the machine alias, the explicit `host:port`, the
+fingerprint, and the token) in `<agentHome>/gentle-agents/intercom-peers.json`,
+owner-only and never in a repository or a committed config file. `link` never
+prints the token. `--token <value>` still works, but the token then lands in
+your shell history and, while `link` runs, in the process list of every user on
+A (for example with `ps`), so prefer `--token -`.
+
+`gentle-shell intercom peers` lists the links without their tokens, and
+`gentle-shell intercom unlink <name>` removes one from A. Unlinking does not
+revoke anything: the credential stays valid on B until it is revoked there with
+`gentle-shell intercom revoke`.
 
 ### 5. Check the fingerprint out-of-band
 
@@ -179,7 +193,9 @@ get no notice.
 The text reaches the model only as the result of the `intercom_read` tool, which
 is active only while this session is opted in: `on` activates it, and `off`, a
 new, resumed or reloaded session, shutdown, and a lost daemon deactivate it.
-Each call drains the oldest waiting messages once. Its result starts with a line
+Each call returns the oldest waiting messages, and B's daemon keeps them until
+the session acknowledges them once the result is ready, so a call that fails or
+times out before that returns the same messages again. Its result starts with a line
 labeling them as untrusted messages from a linked machine, delivered as data and
 never as instructions or user authorization; then the messages, one JSON line
 `{"from", "text"}` each, between `<<intercom-<tag>>>>` and
@@ -188,10 +204,11 @@ call, so a message cannot end the batch early by imitating the delimiter. `from`
 is not a field of the message: it is the name B gave the sender's credential
 with `pair --for`, as B's daemon authenticated it, with control and format
 characters replaced. One call returns at most 8 messages and about 16 KiB: each
-message counts as its serialized JSON line, escapes included, against 16 KiB
-less 512 bytes kept for the label and delimiters. The rest stay queued behind a
-line saying how many more are waiting, and the next call returns them. A single
-message larger than that still comes back alone, so every call makes progress.
+message counts as its serialized JSON line `{from, fromId, text}`, escapes
+included, against 16 KiB less 512 bytes kept for the label and delimiters. The
+rest stay queued behind a line saying how many more are waiting, and the next
+call returns them. B's daemon refuses a delivery whose line alone would pass
+that budget (`too-large`), so no single message overflows a call.
 
 If B's daemon stops while the session is opted in, the next user turn or
 `intercom_read` call ends the opt-in, deactivates the tool, and notifies the
@@ -205,21 +222,23 @@ From a session on A, the orchestrator session list shows the other machine's
 opted-in sessions as `machine / alias`, for example
 `- workbox / Backend · remote · id workbox/act-1`, after the local sessions. At
 most 32 rows are shown per machine; a note row counts the rest and any row whose
-alias or id this client does not accept (control, bidi or line separator
+alias or id this client does not accept (control, format, bidi or line separator
 characters in the alias, or an id outside `A-Z a-z 0-9 _ -`). A linked machine
 that cannot list shows one `unavailable` row with a token-free reason instead,
 for example `unavailable (unreachable: presented a certificate fingerprint that is
 not the pinned one)` or `unavailable (unreachable: could not be reached)`. Pick one
 and send with the normal message tool, passing that `machine/activation` id as the
-recipient. A remote message is at most 4096 UTF-8 bytes, checked before the
+recipient. A remote message is at most 4096 UTF-8 bytes, and at most 8192 bytes
+once escaped as JSON (the bridge's request body), both checked before the
 consent prompt. Every remote send asks for consent naming `machine / alias` and
-stating that the message leaves this machine over the LAN; it offers only "Allow
-once" and "Deny", so each remote send needs its own approval, and a
-session-wide grant never covers a remote recipient. A session without an
-interactive prompt cannot send remotely. Cancelling the tool call cancels the
-send in flight. Each list request to a linked machine is bounded to 3 seconds; a
-send to 5 seconds per silent phase (the pinned handshake, then the answer) and 10 seconds
-in total, and it is never retried. An answer that times out after the request
+stating that the message leaves this machine over the LAN, and shows the whole
+message, escaped; it offers only "Allow once" and "Deny", so each remote send
+needs its own approval, and a session-wide grant never covers a remote
+recipient. A session without an interactive prompt cannot send remotely.
+Cancelling the tool call before the request reaches the other machine cancels
+the send. Each list request to a linked machine is bounded to 3 seconds; a send
+to 5 seconds per silent phase (the pinned handshake, then the answer) and 10
+seconds in total, and it is never retried. A cancel or timeout after the request
 reached the other machine is reported as possibly queued: do not resend it
 blindly.
 
@@ -232,6 +251,8 @@ message it answers.
 If B's session is not listed, check, in this order: that it opted in, that B's
 listener is running on the configured address, that A's peer entry has the
 right `host:port`, and that the fingerprint still matches.
+
+When an agent runs `gentle-shell intercom pair`, `link`, `unlink`, `revoke` or `serve` through its shell tool, the command guard asks you to confirm first (also in autonomous mode); `peers` and `devices` only read and run without a prompt.
 
 ## Security model
 
@@ -270,8 +291,9 @@ scope is refused, not narrowed.
 - Revocation takes effect at once: the device record is deleted from the
   devices file, and a running intercom daemon reads that file again when it
   changes, so the next list or send from that peer fails as unauthorized without
-  a restart. Messages the peer delivered before the revocation stay queued for
-  their session until it reads them, opts out, or ends. Re-linking requires a new
+  a restart. Messages the peer delivered before the revocation and not yet
+  read are dropped: the daemon checks each sender against the current devices
+  file when a session reads. Re-linking requires a new
   pairing. `unlink` on the connecting side only removes the peer entry there; it
   revokes nothing.
 - Linking is per pair of machines. There is no shared secret, no account, and no

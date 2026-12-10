@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
-import { connectIntercomLocal, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
@@ -78,7 +78,10 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
 		assert.deepEqual(await list(peer), ["act-1=Backend"]);
 		assert.equal(await send(peer, "act-1", "hello"), "admitted");
-		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [{ from: "peer", fromId: peerId, text: "hello" }] });
+		const read = await client.drain("act-1");
+		assert.ok(read.ok && read.batch);
+		assert.deepEqual(read, { ok: true, batch: read.batch, messages: [{ from: "peer", fromId: peerId, text: "hello" }] });
+		assert.deepEqual(await client.ack("act-1", read.batch), { ok: true });
 		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
 		assert.equal(await send(peer, "act-unregistered"), "inactive");
 	});
@@ -86,28 +89,42 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 	test("a capped drain returns the oldest messages within its limits and keeps the rest, in order, for the next drain", async () => {
 		const { socket, peer, peerId, client } = await fixture();
 		const from = (...texts: string[]) => texts.map((text) => ({ from: "peer", fromId: peerId, text }));
+		// Each read acks its batch, so the next drain moves on to the queue.
+		const read = async (limit?: { max: number; maxBytes: number }) => {
+			const drained = await client.drain("act-1", limit);
+			assert.ok(drained.ok && drained.batch);
+			assert.deepEqual(await client.ack("act-1", drained.batch), { ok: true });
+			const { batch: _batch, ...rest } = drained;
+			return rest;
+		};
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
 		for (const text of ["one", "two", "three", "four", "five"]) assert.equal(await send(peer, "act-1", text), "admitted");
-		assert.deepEqual(await client.drain("act-1", { max: 2, maxBytes: 1024 }), { ok: true, messages: from("one", "two"), remaining: 3 });
-		// maxBytes counts each message as the JSON entry a reader shows: {"from":"peer","text":"three"} is 29 bytes, "four" 28.
-		assert.deepEqual(await client.drain("act-1", { max: 8, maxBytes: 56 }), { ok: true, messages: from("three"), remaining: 2 });
-		assert.deepEqual(await client.drain("act-1", { max: 1, maxBytes: 1024 }), { ok: true, messages: from("four"), remaining: 1 });
+		assert.deepEqual(await read({ max: 2, maxBytes: 1024 }), { ok: true, messages: from("one", "two"), remaining: 3 });
+		// maxBytes counts each message as its read line {from, fromId, text}: one byte short of "three" and "four" together.
+		const line = (text: string) => Buffer.byteLength(JSON.stringify({ from: "peer", fromId: peerId, text }));
+		assert.deepEqual(await read({ max: 8, maxBytes: line("three") + line("four") - 1 }), { ok: true, messages: from("three"), remaining: 2 });
+		assert.deepEqual(await read({ max: 1, maxBytes: 1024 }), { ok: true, messages: from("four"), remaining: 1 });
 		assert.equal(await send(peer, "act-1", "six"), "admitted");
 		// A message larger than maxBytes still drains alone, so a drain always makes progress.
-		assert.deepEqual(await client.drain("act-1", { max: 8, maxBytes: 1 }), { ok: true, messages: from("five"), remaining: 1 });
-		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: from("six") });
+		assert.deepEqual(await read({ max: 8, maxBytes: 1 }), { ok: true, messages: from("five"), remaining: 1 });
+		assert.deepEqual(await read(), { ok: true, messages: from("six") });
 		const bad = { ok: false, error: "max and maxBytes must be positive integers" };
 		assert.deepEqual(await raw(socket, '{"op":"drain","activationId":"act-1","max":0,"maxBytes":8}\n{"op":"drain","activationId":"act-1","max":2,"maxBytes":"8"}\n'), [bad, bad]);
 	});
 
-	test("count reports how many messages wait without draining them, only to the registering connection", async () => {
+	test("count reports how many messages a drain would return, held batch included, without draining, only to the registering connection", async () => {
 		const { socket, peer, peerId, client } = await fixture();
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
 		assert.deepEqual(await client.count("act-1"), { ok: true, count: 0 });
 		for (const text of ["one", "two"]) assert.equal(await send(peer, "act-1", text), "admitted");
 		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
 		assert.deepEqual(await (await connect(socket)).count("act-1"), notMine);
-		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: ["one", "two"].map((text) => ({ from: "peer", fromId: peerId, text })) });
+		const drained = await client.drain("act-1");
+		assert.ok(drained.ok && drained.batch);
+		assert.deepEqual(drained.messages, ["one", "two"].map((text) => ({ from: "peer", fromId: peerId, text })));
+		// Until its ack, the batch still waits: a read that failed gets it again.
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
+		assert.deepEqual(await client.ack("act-1", drained.batch), { ok: true });
 		assert.deepEqual(await client.count("act-1"), { ok: true, count: 0 });
 	});
 
@@ -121,7 +138,31 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.equal(await send(later, "act-1", "from the laptop"), "admitted");
 		assert.equal(cli.revoke(paired.device.id), true);
 		assert.equal(await send(later, "act-1", "after revoke"), "unauthorized");
-		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [{ from: "laptop", fromId: paired.device.id, text: "from the laptop" }] });
+		// What it sent before the revocation is dropped too: the drain keeps only senders still paired.
+		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
+	});
+
+	test("a drain drops the messages of a sender revoked since, also from a batch awaiting its ack", async () => {
+		const { devicesFile, peer, peerId, client } = await fixture();
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		const cli = new ServeAuth({ devicesFile, adminToken: "cli-throwaway" });
+		const paired = cli.redeem(cli.mintPairingCode(["intercom"]).code, "laptop");
+		assert.ok("token" in paired);
+		const laptop = { ...peer, token: paired.token };
+		const fromPeer = (text: string) => ({ from: "peer", fromId: peerId, text });
+		for (const [sender, text] of [[peer, "a"], [laptop, "b"]] as const) assert.equal(await send(sender, "act-1", text), "admitted");
+		const first = await client.drain("act-1");
+		assert.ok(first.ok && first.batch);
+		assert.deepEqual(first.messages, [fromPeer("a"), { from: "laptop", fromId: paired.device.id, text: "b" }]);
+		for (const [sender, text] of [[laptop, "c"], [peer, "d"]] as const) assert.equal(await send(sender, "act-1", text), "admitted");
+		assert.equal(cli.revoke(paired.device.id), true);
+		// The count leaves out the revoked sender too: "a" held, "d" queued.
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
+		assert.deepEqual(await client.drain("act-1"), { ok: true, batch: first.batch, messages: [fromPeer("a")] });
+		assert.deepEqual(await client.ack("act-1", first.batch), { ok: true });
+		const second = await client.drain("act-1");
+		assert.ok(second.ok && second.batch);
+		assert.deepEqual(second.messages, [fromPeer("d")]);
 	});
 
 	test("authenticated lists and sends never rewrite the paired devices file", async () => {
@@ -146,7 +187,66 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 			assert.equal(local.admit("act-1", "hello", from as never), "invalid-message", JSON.stringify(from));
 		}
 		assert.equal(local.admit("act-1", "hello", { deviceId: "dev_1", name: "peer" }), "admitted");
-		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [{ from: "peer", fromId: "dev_1", text: "hello" }] });
+		const read = await client.drain("act-1");
+		assert.ok(read.ok);
+		assert.deepEqual(read.messages, [{ from: "peer", fromId: "dev_1", text: "hello" }]);
+	});
+
+	test("admission refuses a message whose escaped read line passes the per-read budget and queues nothing", async () => {
+		const path = join(tempDir(), "local.sock");
+		const local = await startIntercomLocalIpc(path);
+		cleanups.push(() => local.close());
+		const client = await connect(path);
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		const from = { deviceId: "dev_1", name: "peer" };
+		// 4096 bytes as text, about 24 KiB once each control character is escaped as \u0001.
+		const escaped = "\u0001".repeat(4096);
+		assert.ok(Buffer.byteLength(JSON.stringify({ from: from.name, fromId: from.deviceId, text: escaped })) > INTERCOM_READ_BUDGET_BYTES);
+		assert.equal(local.admit("act-1", escaped, from), "too-large");
+		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
+		const plain = "x".repeat(4096);
+		assert.equal(local.admit("act-1", plain, from), "admitted");
+		const read = await client.drain("act-1");
+		assert.ok(read.ok);
+		assert.deepEqual(read.messages, [{ from: "peer", fromId: "dev_1", text: plain }]);
+	});
+
+	test("a drain is held until its ack: an unacked batch comes back first, whole, so a read that timed out loses nothing", async () => {
+		const path = join(tempDir(), "local.sock");
+		const local = await startIntercomLocalIpc(path);
+		cleanups.push(() => local.close());
+		const client = await connect(path);
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		const from = { deviceId: "dev_1", name: "peer" };
+		const message = (text: string) => ({ from: "peer", fromId: "dev_1", text });
+		for (const text of ["one", "two", "three"]) assert.equal(local.admit("act-1", text, from), "admitted");
+		const limit = { max: 2, maxBytes: INTERCOM_READ_BUDGET_BYTES };
+		const first = await client.drain("act-1", limit);
+		assert.ok(first.ok && first.batch);
+		assert.deepEqual(first, { ok: true, batch: first.batch, messages: [message("one"), message("two")], remaining: 1 });
+		// The reader never acked (its read timed out): the same batch comes back, a later arrival stays behind it.
+		assert.equal(local.admit("act-1", "four", from), "admitted");
+		assert.deepEqual(await client.drain("act-1", limit), { ...first, remaining: 2 });
+		assert.deepEqual(await client.drain("act-1"), { ok: true, batch: first.batch, messages: [message("one"), message("two")] });
+		assert.deepEqual(await client.ack("act-1", "some-other-batch"), { ok: false, error: "that batch is not awaiting an ack" });
+		assert.deepEqual(await client.ack("act-1", first.batch), { ok: true });
+		assert.deepEqual(await client.ack("act-1", first.batch), { ok: false, error: "that batch is not awaiting an ack" });
+		const second = await client.drain("act-1", limit);
+		assert.ok(second.ok && second.batch);
+		assert.notEqual(second.batch, first.batch);
+		assert.deepEqual(second.messages, [message("three"), message("four")]);
+		assert.equal(second.remaining, 0);
+		// A byte cap below the first message still returns it, so a drain always makes progress; then the cap holds.
+		assert.deepEqual(await client.ack("act-1", second.batch), { ok: true });
+		for (const text of ["five", "six"]) assert.equal(local.admit("act-1", text, from), "admitted");
+		const tight = await client.drain("act-1", { max: 8, maxBytes: 1 });
+		assert.ok(tight.ok);
+		assert.deepEqual([tight.messages, tight.remaining], [[message("five")], 1]);
+		// Unregistering discards the held batch and the queue alike.
+		assert.deepEqual(await client.unregister("act-1"), { ok: true });
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
+		assert.deepEqual(await client.ack("act-1", first.batch), { ok: false, error: "that batch is not awaiting an ack" });
 	});
 
 	test("a registration belongs to its connection and ends with it or with unregister", async () => {
@@ -179,7 +279,14 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		const drainLine = '{"op":"drain","activationId":"act-1"}\n';
 		// A bad line is answered and the connection keeps serving; an oversized one ends it.
 		assert.deepEqual(await raw(socket, `not json\n${drainLine}`), [{ ok: false, error: "a request must be one JSON object per line" }, notMine]);
-		assert.deepEqual(await raw(socket, `{"op":"steer","activationId":"act-1"}\n${drainLine}`), [{ ok: false, error: "op must be register, drain, count or unregister" }, notMine]);
+		assert.deepEqual(await raw(socket, `{"op":"steer","activationId":"act-1"}\n${drainLine}`), [{ ok: false, error: "op must be register, drain, count, ack or unregister" }, notMine]);
+		for (const bad of ['"max":0,"maxBytes":10', '"max":2', '"max":1.5,"maxBytes":10', '"max":"2","maxBytes":10']) {
+			assert.deepEqual(await raw(socket, `{"op":"drain","activationId":"act-1",${bad}}\n`), [{ ok: false, error: "max and maxBytes must be positive integers" }], bad);
+		}
+		for (const bad of ['', ',"batch":""', ',"batch":7', `,"batch":"${"b".repeat(65)}"`]) {
+			assert.deepEqual(await raw(socket, `{"op":"ack","activationId":"act-1"${bad}}\n`), [{ ok: false, error: "batch must be the id a drain returned" }], bad);
+		}
+		assert.deepEqual(await raw(socket, `{"op":"ack","activationId":"act-1","batch":"b-1"}\n`), [notMine]);
 		assert.deepEqual(await raw(socket, `{"op":"register","activationId":"act-4","alias":"${"x".repeat(2000)}"}\n${drainLine}`), [{ ok: false, error: "a request line must be at most 1024 bytes" }]);
 		assert.deepEqual(await list(peer), ["act-1=Backend"]);
 		assert.deepEqual(await client.register("act-1b", "Backend-2"), { ok: true });
@@ -188,9 +295,13 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 	test("an alias with control, bidi or separator characters is refused, as is a registration past the cap", async () => {
 		const { peer, client } = await fixture();
 		const badChars = { ok: false, error: "alias must not contain control, bidi or line separator characters" };
-		for (const ch of ["\u0000", "\u001b", "\n", "\u007f", "\u0080", "\u0085", "\u009f", "\u200e", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\u2028", "\u2029"]) {
+		for (const ch of ["\u0000", "\u001b", "\n", "\u007f", "\u0080", "\u0085", "\u009f", "\u200e", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\u2028", "\u2029",
+			// Zero-width, word joiner and invisible operators, BOM, Arabic letter mark, soft hyphen, tag characters.
+			"\u200b", "\u200c", "\u200d", "\u2060", "\u2061", "\u2062", "\u2063", "\u2064", "\ufeff", "\u061c", "\u00ad", "\u{e0000}", "\u{e0001}", "\u{e0010}", "\u{e0020}", "\u{e0041}", "\u{e007f}"]) {
+			assert.equal(INTERCOM_UNSAFE_TEXT.test(`a${ch}b`), true, JSON.stringify(ch));
 			assert.deepEqual(await client.register("act-x", `Back${ch}end`), badChars, JSON.stringify(ch));
 		}
+		assert.equal(INTERCOM_UNSAFE_TEXT.test("Backend \u00b7 Caf\u00e9 \u{1f642}"), false);
 		assert.deepEqual(await list(peer), []);
 		const full = Array.from({ length: 32 }, (_, i) => `act-${i}=Session ${i}`);
 		for (let i = 0; i < 32; i++) assert.deepEqual(await client.register(`act-${i}`, `Session ${i}`), { ok: true });

@@ -203,6 +203,16 @@ function exchange(peer: IntercomPeer, request: PeerRequest, socket: Socket | und
 }
 
 /**
+ * The request body of a send, or `undefined` when it exceeds the bridge's body bound;
+ * a caller checks it before asking for consent.
+ */
+export function intercomSendBody(to: string, text: string): string | undefined {
+	// `to` and `text` travel as JSON: this is exactly what the bridge's body bound measures.
+	const body = JSON.stringify({ to, text });
+	return Buffer.byteLength(body, "utf8") > INTERCOM_LIMITS.bodyBytes ? undefined : body;
+}
+
+/**
  * Delivers `text` to the activation `to` on `peer` and maps the bridge's answer to
  * its own status. The local pre-checks run before any connection: an oversized body
  * and a peer with no pinned fingerprint off this machine are refused here, so the
@@ -210,9 +220,8 @@ function exchange(peer: IntercomPeer, request: PeerRequest, socket: Socket | und
  */
 export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput): Promise<RemoteIntercomSendResult> {
 	const { peer, to, text } = input;
-	// `to` and `text` travel as JSON: this is exactly what the bridge's body bound measures.
-	const body = JSON.stringify({ to, text });
-	if (Buffer.byteLength(body, "utf8") > INTERCOM_LIMITS.bodyBytes) return { status: "too-large" };
+	const body = intercomSendBody(to, text);
+	if (body === undefined) return { status: "too-large" };
 	const answer = await requestPeer(peer, {
 		method: "POST", path: INTERCOM_ROUTES.send, body, answerBytes: INTERCOM_LIMITS.bodyBytes,
 		timeoutMs: input.timeoutMs ?? INTERCOM_SEND_TIMEOUT_MS, deadlineMs: input.deadlineMs ?? INTERCOM_SEND_DEADLINE_MS, signal: input.signal,

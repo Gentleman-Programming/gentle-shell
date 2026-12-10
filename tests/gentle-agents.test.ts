@@ -6556,6 +6556,10 @@ test("a remote send checks 4096 bytes before consent, sends nothing on denial, a
 		const tooLong = await send("workbox/act-1", `${"é".repeat(2048)}x`);
 		assert.deepEqual(outcome(tooLong), ["Error: a message to a session on another machine must be at most 4096 UTF-8 bytes.", "too-large"]);
 		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "refused before the label lookup, consent and any connection");
+		// 2200 raw bytes of quotes and controls escape to more than the bridge's 8 KiB body.
+		const escaped = await send("workbox/act-1", "\u0001\"".repeat(1100));
+		assert.deepEqual(outcome(escaped), ["Error: a message to a session on another machine must be at most 8192 bytes once escaped as JSON.", "too-large"]);
+		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "the escaped size is also refused before consent and any connection");
 		assert.match((await send("workbox/act-1", "é".repeat(2048))).content[0].text, /accepted for queueing/);
 		assert.deepEqual(linked.inbox.drainLocal(), ["é".repeat(2048)]);
 
@@ -6568,7 +6572,6 @@ test("a remote send checks 4096 bytes before consent, sends nothing on denial, a
 
 		assert.deepEqual(outcome(await send("workbox/act-missing", "hello")), ["Error: message to workbox/act-missing was not queued (inactive).", "inactive"]);
 		assert.deepEqual(outcome(await send("badbox/act-1", "hello")), ["Error: message to badbox/act-1 was not queued (unauthorized): badbox refused the intercom credential.", "unauthorized"]);
-		assert.deepEqual(outcome(await send("workbox/act-1", "\u0001".repeat(4096))), ["Error: message to workbox/act-1 was not queued (too-large).", "too-large"]);
 		for (let index = 0; index < 32; index += 1) assert.match((await send("workbox/act-1", `queued ${index}`)).content[0].text, /accepted for queueing/);
 		assert.deepEqual(outcome(await send("workbox/act-1", "overflow")), ["Error: message to workbox/act-1 was not queued (full).", "full"]);
 		assert.equal(linked.inbox.drainLocal().length, 32);
@@ -6581,16 +6584,21 @@ test("a remote send checks 4096 bytes before consent, sends nothing on denial, a
 	}
 });
 
-test("an abort after consent cancels the remote send in flight (#3664)", async () => {
+test("an abort before the request reaches the peer cancels the remote send; a later abort may have queued it (#3664)", async () => {
 	const h = fakePi();
 	const runtime = deps();
 	const profile = realpathSync(mkdtempSync(join(root, "intercom-send-abort-")));
 	let ready = false;
-	const controller = new AbortController();
+	let controller = new AbortController();
+	let abortDuringConsent = true;
 	runtime.deps.agentHome = profile;
 	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
 	gentleAgents(h.pi, {}, runtime.deps);
-	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, async (_title, options) => { setTimeout(() => controller.abort(), 50); return options[0]; });
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, async (_title, options) => {
+		if (abortDuringConsent) controller.abort();
+		else setTimeout(() => controller.abort(), 50);
+		return options[0];
+	});
 	let linked: Awaited<ReturnType<typeof linkedIntercom>> | undefined;
 	let sends = 0;
 	const hanging = await scriptedIntercomPeer("slowbox", () => { sends += 1; });
@@ -6598,11 +6606,17 @@ test("an abort after consent cancels the remote send in flight (#3664)", async (
 		await h.fire("session_start", ctx);
 		await eventually(() => ready, "transport ready");
 		linked = await linkedIntercom(profile, () => [hanging.peer]);
+		const send = () => h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "slowbox/act-1", message: "hello", reason: "because the peer needs an update" }, controller.signal, undefined, ctx);
+		const cancelled = await send();
+		assert.deepEqual([cancelled.content[0].text, cancelled.details], ["Cross-orchestrator communication was cancelled.", { error: "cancelled" }]);
+		assert.equal(sends, 0, "an abort during consent sends nothing");
+		abortDuringConsent = false;
+		controller = new AbortController();
 		const started = Date.now();
-		const result = await h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "slowbox/act-1", message: "hello", reason: "because the peer needs an update" }, controller.signal, undefined, ctx);
-		assert.deepEqual([result.content[0].text, result.details], ["Cross-orchestrator communication was cancelled.", { error: "cancelled" }]);
+		const late = await send();
+		assert.deepEqual([late.content[0].text, late.details], ["Error: slowbox request was cancelled; the message may have been queued, so do not resend it blindly.", { error: "possibly queued" }]);
 		assert.ok(Date.now() - started < 2000, "the abort, not the send timeout, ends the send");
-		assert.equal(sends, 1, "the send was in flight when the abort cancelled it");
+		assert.equal(sends, 1, "the request had reached the peer when the abort came");
 		assert.match(dialogs[0], /^select:Authorize cross-orchestrator message to slowbox \/ Slow\?/);
 		await h.fire("session_shutdown", ctx);
 	} finally {

@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import type { AddressInfo, Socket } from "node:net";
+import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { createServer as createTlsServer } from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import { startIntercomBridge, type IntercomActivation } from "../lib/intercom-bridge.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
-import { formatRemoteRecipient, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
+import { formatRemoteRecipient, listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
 import { ServeAuth, type ServeScope } from "../lib/serve-auth.ts";
 import { certificateFingerprint, createSelfSignedCertificate } from "../lib/serve-tls.ts";
 
@@ -38,6 +38,7 @@ test("a linked peer lists the activations that opted in, by activation id and al
 	assert.deepEqual(await listRemoteIntercomActivations(peer), {
 		status: "ok",
 		activations: [{ activationId: "act-1", alias: "Backend" }, { activationId: "act-2", alias: "Docs" }],
+		skipped: 0,
 	});
 });
 
@@ -67,17 +68,51 @@ test("a peer that completes the handshake but never answers is cut off by the ti
 	assert.deepEqual(result, { status: "unreachable", message: "workbox accepted the connection but did not answer in time" });
 });
 
-test("a list whose entries break the bridge's limits is rejected as a whole", async () => {
-	const malformed: IntercomActivation[][] = [
-		[{ sessionId: "act-1", alias: "Backend" }, { sessionId: "act\u00002", alias: "Docs" }],
-		[{ sessionId: "act-1", alias: "x".repeat(65) }],
-		[{ sessionId: "a".repeat(129), alias: "Backend" }],
-		Array.from({ length: 257 }, (_, index) => ({ sessionId: `act-${index}`, alias: `Session ${index}` })),
+test("a list longer than the bridge's limit is rejected as a whole", async () => {
+	const activations = Array.from({ length: 257 }, (_, index) => ({ sessionId: `act-${index}`, alias: `Session ${index}` }));
+	const result = await listRemoteIntercomActivations(await linkedPeer(activations));
+	assert.deepEqual(result, { status: "unreachable", message: "workbox answered with an intercom list this client does not accept" });
+});
+
+test("a row with an unsafe alias or activation id is skipped and counted; the other rows stay", async () => {
+	const uuid = "6f1c2a4e-8b3d-4c5e-9f7a-0b1c2d3e4f5a";
+	const bad = [
+		{ sessionId: "act\u00002", alias: "Docs" },
+		{ sessionId: "a".repeat(129), alias: "Docs" },
+		{ sessionId: "act/3", alias: "Docs" },
+		{ sessionId: "act 4", alias: "Docs" },
+		...["x".repeat(65), " ", "Back\u0000end", "Back\u007fend", "Back\u0085end", "Back\u200fend", "Back\u202eend", "Back\u2066end", "Back\u2028end", "Back\u2029end"]
+			.map((alias, index) => ({ sessionId: `bad-${index}`, alias })),
 	];
-	for (const activations of malformed) {
-		const result = await listRemoteIntercomActivations(await linkedPeer(activations));
-		assert.deepEqual(result, { status: "unreachable", message: "workbox answered with an intercom list this client does not accept" });
-	}
+	const peer = await linkedPeer([{ sessionId: "act-1", alias: "Backend" }, ...bad, { sessionId: uuid, alias: "Docs · ünïcode" }]);
+	assert.deepEqual(await listRemoteIntercomActivations(peer), {
+		status: "ok",
+		activations: [{ activationId: "act-1", alias: "Backend" }, { activationId: uuid, alias: "Docs · ünïcode" }],
+		skipped: bad.length,
+	});
+});
+
+test("linked sessions show at most 32 rows per peer plus a note, and a token-free reason for a peer that cannot list", async () => {
+	const many = Array.from({ length: 40 }, (_, index) => ({ sessionId: `act-${index}`, alias: `Session ${index}` }));
+	const peer = await linkedPeer([...many, { sessionId: "bad\u0000", alias: "Bad" }]);
+	const probe = createNetServer();
+	await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
+	const offPort = (probe.address() as AddressInfo).port;
+	await new Promise<void>((resolve) => probe.close(() => resolve()));
+	const rows = await listLinkedSessions([
+		peer,
+		{ ...peer, name: "deadbox", tlsFingerprint: "A".repeat(43) },
+		{ ...peer, name: "offbox", port: offPort },
+		{ ...peer, name: "badbox", token: "gss_not-a-real-token" },
+	]);
+	assert.deepEqual(rows.slice(0, 32), many.slice(0, 32).map((row) => ({ peer: "workbox", alias: row.alias, recipientSessionId: `workbox/${row.sessionId}` })));
+	assert.deepEqual(rows.slice(32), [
+		{ peer: "workbox", more: 8, skipped: 1 },
+		{ peer: "deadbox", unavailable: "unreachable: presented a certificate fingerprint that is not the pinned one" },
+		{ peer: "offbox", unavailable: "unreachable: could not be reached" },
+		{ peer: "badbox", unavailable: "unauthorized: refused the intercom credential" },
+	]);
+	assert.doesNotMatch(JSON.stringify(rows), new RegExp(peer.token));
 });
 
 test("a remote recipient is `<peer>/<activationId>`, and an id without a slash is local", () => {

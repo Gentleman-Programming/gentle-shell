@@ -46,6 +46,8 @@ export interface MessagingConsentOptions {
 	reason: string;
 	/** Optional abort signal for request cancellation. */
 	signal?: AbortSignal;
+	/** A session on a linked machine: consent covers this message only, and the prompt names the machine. */
+	remote?: { peer: string; label: string };
 }
 
 /**
@@ -81,22 +83,26 @@ export class SessionMessagingGrants {
 		if (!ctx.hasUI || typeof ctx.ui?.select !== "function") {
 			throw new Error("Cross-orchestrator communication requires interactive human consent before sending.");
 		}
-		if (this.grants.get(id)?.has(recipient)) return;
+		const remote = options.remote;
+		if (!remote && this.grants.get(id)?.has(recipient)) return;
 
 		const previewMessage = escapePreviewText(message);
 		const isTruncated = message.length > 200;
 		const messageLabel = isTruncated
 			? `Message (${message.length} chars, preview): ${escapePreviewText(message.slice(0, 197))}...`
 			: `Message: ${previewMessage}`;
-		const title = `Authorize cross-orchestrator message to ${escapePreviewText(recipient)}?\nReason: ${escapePreviewText(reason)}\n${messageLabel}`;
+		const lan = remote ? `\nThis message leaves this machine over the LAN to ${escapePreviewText(remote.peer)}.` : "";
+		const title = `Authorize cross-orchestrator message to ${escapePreviewText(remote?.label ?? recipient)}?${lan}\nReason: ${escapePreviewText(reason)}\n${messageLabel}`;
 
 		const selected = await ctx.ui.select(
 			title,
-			[
-				MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE,
-				MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION,
-				MESSAGING_CONSENT_DECISIONS.DENY,
-			],
+			remote
+				? [MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE, MESSAGING_CONSENT_DECISIONS.DENY]
+				: [
+					MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE,
+					MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION,
+					MESSAGING_CONSENT_DECISIONS.DENY,
+				],
 			{ signal }
 		);
 
@@ -105,7 +111,7 @@ export class SessionMessagingGrants {
 			throw new Error("Session identity changed during authorization.");
 		}
 
-		if (selected === MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION) {
+		if (selected === MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION && !remote) {
 			const sessionGrants = this.grants.get(id) ?? new Set<string>();
 			sessionGrants.add(recipient);
 			this.grants.set(id, sessionGrants);

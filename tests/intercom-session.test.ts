@@ -340,6 +340,23 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.deepEqual(daemon.registrations(), [{ activationId: "someone-else", alias: "Backend" }]);
 	});
 
+	test("a registration that times out drops the connection and refuses the opt-in, so the session stays off", async (t) => {
+		const path = socketIn(t);
+		const sockets = new Set<Socket>();
+		const dropped = Promise.withResolvers<void>();
+		// A daemon that accepts and reads but never answers: the register may have been applied, so the client drops the connection.
+		const server = createServer((socket) => { sockets.add(socket); socket.resume().on("close", () => dropped.resolve()); });
+		await new Promise<void>((resolve) => server.listen(path, resolve));
+		t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		assert.deepEqual(await intercom.command("on Backend"), { level: "warning", text: "Intercom opt-in refused: The intercom daemon connection closed" });
+		await dropped.promise;
+		assert.equal(intercom.isOn(), false);
+		assert.deepEqual(await intercom.command("status"), OFF);
+		assert.deepEqual(await intercom.read(), {});
+	});
+
 	test("an alias outside the intercom charset is refused with the daemon's rule, and the session stays fully off", async (t) => {
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);

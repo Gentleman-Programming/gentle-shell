@@ -21,7 +21,7 @@ import { createPassiveIntercomInbox } from "./passive-intercom-inbox.mjs";
 export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 1024 * 1024, aliasChars: 32, registrations: 32, callTimeoutMs: 2000 };
 
 /** A registered alias, as peers list it: letters, digits, space, dot, underscore and dash, starting with a letter or digit, 1 to 32 characters. */
-export const INTERCOM_ALIAS = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/;
+export const INTERCOM_ALIAS = new RegExp(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,${INTERCOM_LOCAL_LIMITS.aliasChars - 1}}$`);
 
 /**
  * Control (C0, DEL, C1), format (bidi, zero-width, BOM, soft hyphen, tags) and line/paragraph
@@ -155,8 +155,10 @@ async function claimSocketPath(path        )                {
 export async function startIntercomLocalIpc(path        , options                          = {})                            {
 	if (process.platform === "win32") throw new Error("The intercom local socket is a unix socket; Windows is not supported");
 	await claimSocketPath(path);
-	// Counting only informs (`count`, a drain's `remaining`): a sender check that throws counts the message rather than failing the answer.
-	const validSenderId = (fromId        ) => { try { return options.isSenderValid?.(fromId) ?? true; } catch { return true; } };
+	// Whether a sender is still authorized, undefined when the check threw. A drain then refuses, moving nothing; counting
+	// (`count`, a drain's `remaining`) only informs, so it counts the message rather than failing the answer.
+	const senderValid = (fromId        )                      => { try { return options.isSenderValid?.(fromId) ?? true; } catch { return undefined; } };
+	const counted = (fromId        ) => senderValid(fromId) !== false;
 	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order.
 	// `held` is the drained batch awaiting its ack, outside the inbox.
 
@@ -168,14 +170,11 @@ export async function startIntercomLocalIpc(path        , options               
 	};
 	const drain = (entry       , activationId        , limit                     )                     => {
 		// Every sender is checked before anything moves, so a check that throws leaves the held batch and the queue as they were.
-		let keptHeld                                    , keptQueued            = [];
-		try {
-			keptHeld = entry.held?.messages.filter((message) => options.isSenderValid?.(message.fromId) ?? true);
-			if (!keptHeld?.length) keptQueued = entry.senders.map((sender) => options.isSenderValid?.(sender.deviceId) ?? true);
-		} catch {
-			return refuse(INTERCOM_SENDER_CHECK_FAILED);
-		}
-		if (entry.held && keptHeld?.length) entry.held.messages = keptHeld;
+		const heldValid = entry.held?.messages.map((message) => senderValid(message.fromId)) ?? [];
+		const keepHeld = heldValid.includes(true);
+		const keptQueued = keepHeld ? [] : entry.senders.map((sender) => senderValid(sender.deviceId));
+		if (heldValid.includes(undefined) || keptQueued.includes(undefined)) return refuse(INTERCOM_SENDER_CHECK_FAILED);
+		if (entry.held && keepHeld) entry.held.messages = entry.held.messages.filter((_, i) => heldValid[i]);
 		else {
 			entry.held = undefined;
 			const senders = entry.senders.splice(0);
@@ -194,8 +193,8 @@ export async function startIntercomLocalIpc(path        , options               
 			}
 			if (held.length > 0) entry.held = { batch: randomUUID(), messages: held };
 		}
-		// Counted like the drain that would take them: a revoked sender's messages are not waiting.
-		const remaining = limit ? { remaining: entry.senders.filter((sender) => validSenderId(sender.deviceId)).length } : {};
+		// Counted like the drain that would take them: a revoked sender's messages are not waiting; a check that throws counts them.
+		const remaining = limit ? { remaining: entry.senders.filter((sender) => counted(sender.deviceId)).length } : {};
 		return entry.held ? { ok: true, batch: entry.held.batch, messages: entry.held.messages, ...remaining } : { ok: true, messages: [], ...remaining };
 	};
 	const handle = (socket        , request         )                                                                => {
@@ -212,8 +211,8 @@ export async function startIntercomLocalIpc(path        , options               
 		if (entry?.owner !== socket) return refuse("activationId is not registered on this connection");
 		if (request.op === "drain") return drain(entry, request.activationId, request.limit);
 		if (request.op === "count") {
-			const held = entry.held?.messages.filter((message) => validSenderId(message.fromId)).length ?? 0;
-			return { ok: true, count: held + entry.senders.filter((sender) => validSenderId(sender.deviceId)).length };
+			const held = entry.held?.messages.filter((message) => counted(message.fromId)).length ?? 0;
+			return { ok: true, count: held + entry.senders.filter((sender) => counted(sender.deviceId)).length };
 		}
 		if (request.op === "ack") {
 			if (entry.held?.batch !== request.batch) return refuse("that batch is not awaiting an ack");
@@ -293,14 +292,18 @@ export class IntercomCallTimeout extends Error {}
 
 /**
  * Connects a session to the daemon's local socket. Each request carries an id its answer echoes.
- * The connection and each call fail after `timeoutMs` instead of waiting on a daemon that stopped answering. A call that
- * times out fails alone with IntercomCallTimeout: the connection, its registrations and a held drain batch stay, and the
- * late answer is dropped. An older daemon answers without ids, in request order; there, a timed-out call fails with a plain
- * Error and drops the connection, as a late answer could not be told from the next call's.
+ * The connection and each call fail after `timeoutMs` instead of waiting on a daemon that stopped answering. A drain,
+ * count or ack that times out fails alone with IntercomCallTimeout, as its outcome is safe to leave in place (a drained
+ * batch stays held, counting moves nothing, a repeated ack is refused): the connection, its registrations and a held batch
+ * stay, and the late answer is dropped. A register or unregister that times out may have been applied, so it drops the
+ * connection, and with it every registration the daemon holds for it, and fails as closed: a retry on a new connection
+ * starts clean. An older daemon answers without ids, in request order; there, a timed-out call fails with a plain Error
+ * and drops the connection, as a late answer could not be told from the next call's.
  */
 export async function connectIntercomLocal(path        , options                         = {})                               {
 	const timeoutMs = options.timeoutMs ?? INTERCOM_LOCAL_LIMITS.callTimeoutMs;
 	const silent = () => new Error(`The intercom daemon did not answer within ${timeoutMs} ms`);
+	const closedError = () => new Error("The intercom daemon connection closed");
 	const socket = createConnection(path);
 	await new Promise      ((resolve, reject) => {
 		const fail = (error       ) => { clearTimeout(timer); socket.destroy(); reject(error); };
@@ -317,7 +320,7 @@ export async function connectIntercomLocal(path        , options                
 	socket.setEncoding("utf8");
 	socket.on("error", () => {});
 	socket.on("close", () => {
-		for (const call of pending.values()) { clearTimeout(call.timer); call.reject(new Error("The intercom daemon connection closed")); }
+		for (const call of pending.values()) { clearTimeout(call.timer); call.reject(closedError()); }
 		pending.clear();
 	});
 	socket.on("data", (chunk        ) => {
@@ -340,14 +343,16 @@ export async function connectIntercomLocal(path        , options                
 		}
 	});
 	// The wire shape: a drain limit travels as flat max and maxBytes fields.
-	const call =    (request        )             => new Promise   ((resolve, reject) => {
-		if (!socket.writable) return reject(new Error("The intercom daemon connection closed"));
+	const call =    (request                                                                                  )             => new Promise   ((resolve, reject) => {
+		if (!socket.writable) return reject(closedError());
 		const id = nextId++;
 		pending.set(id, { resolve: resolve                          , reject, timer: setTimeout(() => {
 			pending.delete(id);
-			if (echoesIds) return reject(new IntercomCallTimeout(silent().message));
-			reject(silent());
-			// Without echoed ids answers match by order, so a lost answer would misplace every later one: the connection goes.
+			const ambiguous = request.op === "register" || request.op === "unregister";
+			if (echoesIds && !ambiguous) return reject(new IntercomCallTimeout(silent().message));
+			// A register or unregister the daemon may have applied, or, without echoed ids, a lost answer that would misplace
+			// every later one: the connection goes.
+			reject(ambiguous ? closedError() : silent());
 			socket.destroy();
 		}, timeoutMs) });
 		socket.write(`${JSON.stringify({ ...request, id })}\n`);

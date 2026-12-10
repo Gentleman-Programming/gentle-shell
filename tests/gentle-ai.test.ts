@@ -18,7 +18,7 @@ import type {
 	ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { __testing, applyModelConfig, applyModelConfigAsync, createGentleAiExtension } from "../extensions/gentle-ai.ts";
-import { PROFILES_KIND, PROFILES_VERSION, bootstrapProfilesFile, readProfilesFileResult, type AgentProfilesFile } from "../lib/agent-profiles.ts";
+import { PROFILES_KIND, PROFILES_VERSION, bootstrapProfilesFile, readProfilesFileResult, readProfileWorkflow, type AgentProfilesFile } from "../lib/agent-profiles.ts";
 import { bindSessionProfile, readSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { freezeSessionProfileAtOwnStart, freezeSessionProfileAtStartup, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { createSessionProfileBind, createSessionProfileClear, createSessionProfileStartupBind, SESSION_PROFILE_CUSTOM_TYPE } from "../lib/session-profile-persistence.ts";
@@ -4562,6 +4562,150 @@ test("Enter preserves session-only routing when the orchestrator is absent or ca
 		if (rejected) assert.match(notifications.at(-1) ?? "", /no authentication is configured for openai; this session keeps its current model/);
 		else assert.doesNotMatch(notifications.at(-1) ?? "", /This session now runs/);
 	}
+});
+
+// B1 private snapshot identity (gentle-shell#3840): Use in this session with
+// unsaved edits binds the edited copy as a private snapshot; the store keeps
+// the saved definition and every other session keeps reading it.
+test("Enter with unsaved edits binds a private snapshot and writes nothing to the store (#3840)", async (t) => {
+	const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } } }, undefined);
+	const storeBefore = readFileSync(storePath, "utf8");
+	const settingsBefore = readFileSync(settingsPath, "utf8");
+	const manager = profileActionManager(fixture.root);
+	const notifications: string[] = [];
+	const ctx = {
+		cwd: fixture.root,
+		hasUI: true,
+		ui: { notify(message: string) { notifications.push(message); } },
+		sessionManager: manager,
+	} as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	const edited = { worker: { model: "openai/edited" } };
+	await __testing.runProfilesPanelAction(ctx, live, storePath, readValidProfilesStore(storePath), { type: "use-session", name: "team", config: edited }, {});
+	const binding = readSessionProfileBinding(manager.getSessionId());
+	assert.equal(binding?.snapshot, true, "the edited copy binds as a private snapshot");
+	assert.deepEqual(binding?.modelProfiles, edited);
+	assert.equal(typeof binding?.sourceDigest, "string");
+	assert.ok((binding?.sourceDigest ?? "").length > 0);
+	assert.equal(readFileSync(storePath, "utf8"), storeBefore, "profiles.json is byte-identical");
+	assert.equal(readFileSync(settingsPath, "utf8"), settingsBefore);
+	const records = manager.getBranch().filter((entry) => (entry as { customType?: string }).customType === SESSION_PROFILE_CUSTOM_TYPE);
+	const data = (records.at(-1) as { data?: { snapshot?: unknown; origin?: unknown; name?: unknown } })?.data;
+	assert.equal(data?.snapshot, true, "the record Pi stores carries the marker");
+	assert.equal(data?.origin, "user");
+	assert.equal(data?.name, "team");
+});
+
+test("Enter with the saved routes in another key order is not an edit (#3840)", async (t) => {
+	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" }, reviewer: { model: "openai/beta" } } }, undefined);
+	const manager = profileActionManager(fixture.root);
+	const ctx = { cwd: fixture.root, hasUI: true, ui: { notify() {} }, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	const reordered = { reviewer: { model: "openai/beta" }, worker: { model: "openai/alpha" } };
+	await __testing.runProfilesPanelAction(ctx, live, storePath, readValidProfilesStore(storePath), { type: "use-session", name: "team", config: reordered }, {});
+	const binding = readSessionProfileBinding(manager.getSessionId());
+	assert.equal(binding?.name, "team");
+	assert.equal(binding?.snapshot, undefined, "key order alone is not an edit");
+});
+
+test("Enter with a config equal to the saved definition binds without the snapshot marker (#3840)", async (t) => {
+	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } } }, undefined);
+	const storeBefore = readFileSync(storePath, "utf8");
+	const manager = profileActionManager(fixture.root);
+	const ctx = {
+		cwd: fixture.root,
+		hasUI: true,
+		ui: { notify() {} },
+		sessionManager: manager,
+	} as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.runProfilesPanelAction(ctx, live, storePath, readValidProfilesStore(storePath), { type: "use-session", name: "team", config: { worker: { model: "openai/alpha" } } }, {});
+	const binding = readSessionProfileBinding(manager.getSessionId());
+	assert.equal(binding?.name, "team");
+	assert.equal(binding?.snapshot, undefined, "an unedited selection is not a snapshot");
+	assert.equal(binding?.sourceDigest, undefined);
+	assert.equal(readFileSync(storePath, "utf8"), storeBefore);
+});
+
+test("the panel Enter path binds unsaved edits as a snapshot instead of saving them (#3840)", async (t) => {
+	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } } }, undefined);
+	const storeBefore = readFileSync(storePath, "utf8");
+	const manager = profileActionManager(fixture.root);
+	const notifications: string[] = [];
+	const edited = { worker: { model: "openai/edited" } };
+	let screens = 0;
+	const ui = {
+		notify(message: string) { notifications.push(message); },
+		custom: async () => {
+			screens += 1;
+			return screens === 1 ? { type: "use-session", name: "team", config: edited } : { type: "close" };
+		},
+		input: async () => undefined,
+	};
+	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.openProfilesPanelLoop(ctx, live, "team");
+	assert.equal(readFileSync(storePath, "utf8"), storeBefore, "Enter never saves the routing draft");
+	assert.equal(readSessionProfileBinding(manager.getSessionId())?.snapshot, true);
+	assert.deepEqual(readSessionProfileBinding(manager.getSessionId())?.modelProfiles, edited);
+	assert.ok(!notifications.some((message) => message.includes('Saved "team"')), "no save notice for a snapshot bind");
+});
+
+test("a workflow toggle persists without saving the routing draft it rides with (#3840)", async (t) => {
+	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } } }, undefined);
+	const routingBefore = readValidProfilesStore(storePath).profiles.team;
+	const manager = profileActionManager(fixture.root);
+	const edited = { worker: { model: "openai/edited" } };
+	let screens = 0;
+	const ui = {
+		notify() {},
+		custom: async () => {
+			screens += 1;
+			return screens === 1
+				? { type: "use-session", name: "team", config: edited, orchestratorMode: "full-delegation" }
+				: { type: "close" };
+		},
+		input: async () => undefined,
+	};
+	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.openProfilesPanelLoop(ctx, live, "team");
+	const store = readValidProfilesStore(storePath);
+	assert.deepEqual(store.profiles.team, routingBefore, "the routing draft is not saved");
+	assert.equal(readProfileWorkflow(store, "team").orchestratorMode, "full-delegation", "the workflow toggle persists");
+	const binding = readSessionProfileBinding(manager.getSessionId());
+	assert.equal(binding?.snapshot, true);
+	assert.deepEqual(binding?.modelProfiles, edited);
+});
+
+test("the routing screen names a snapshot binding as an edited copy, not a saved choice (#3840)", () => {
+	const file: AgentProfilesFile = { kind: PROFILES_KIND, version: PROFILES_VERSION, profiles: { team: { worker: { model: "openai/alpha" } } } };
+	const render = (sessionBoundSnapshot?: boolean) => __testing.routingTablePanel(
+		{ worker: { model: "openai/alpha" } },
+		["openai/alpha"],
+		["worker"],
+		100,
+		undefined,
+		30,
+		[],
+		[],
+		[] as unknown as Parameters<typeof __testing.routingTablePanel>[8],
+		{ file, profileName: "team", sessionBoundName: "team", ...(sessionBoundSnapshot === undefined ? {} : { sessionBoundSnapshot }) },
+	).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+	assert.match(render(), /Used in this session\./);
+	assert.doesNotMatch(render(), /edited snapshot/);
+	assert.match(render(true), /Used in this session as an edited snapshot \(not saved\)\./);
+	assert.match(render(true), /◉/);
 });
 
 test("u keeps the session binding when a subagent launch requires session profile authority (#2623)", async (t) => {

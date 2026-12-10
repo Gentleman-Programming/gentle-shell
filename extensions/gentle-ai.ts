@@ -122,6 +122,7 @@ import {
 	profilesFilePath,
 	readProfileOrchestrator,
 	readProfileWorkflow,
+	profileDefinitionDigest,
 	readProfilesFileResult,
 	renameProfile,
 	routingColumnWidths,
@@ -3632,7 +3633,7 @@ function readGlobalEffectiveModelConfig(cwd: string): AgentModelConfig {
  * reaches them and is not read here. Without session profile authority the
  * launches are blocked, so no profile is theirs.
  */
-function sessionLaunchProfile(ctx: ExtensionContext, authorityAvailable: boolean): { name: string; modelProfiles: AgentModelConfig } | undefined {
+function sessionLaunchProfile(ctx: ExtensionContext, authorityAvailable: boolean): { name: string; modelProfiles: AgentModelConfig; snapshot?: true } | undefined {
 	if (!authorityAvailable) return undefined;
 	const resolution = resolveSessionProfile({
 		sessionId: ctx.sessionManager?.getSessionId?.(),
@@ -3641,7 +3642,8 @@ function sessionLaunchProfile(ctx: ExtensionContext, authorityAvailable: boolean
 	});
 	const name = resolution.kind === "explicit" ? resolution.name : resolution.profile?.name;
 	const routing = sessionProfileModelProfiles(resolution);
-	return name === undefined || routing === undefined ? undefined : { name, modelProfiles: cloneModelConfig(routing) };
+	const snapshot = resolution.kind === "explicit" && resolution.snapshot === true ? true : undefined;
+	return name === undefined || routing === undefined ? undefined : { name, modelProfiles: cloneModelConfig(routing), ...(snapshot === undefined ? {} : { snapshot }) };
 }
 
 /**
@@ -4429,7 +4431,7 @@ type RoutingTableButton = "use" | "default" | "save" | "switch-save" | "switch-d
  * means the save failed and the shown profile stays, edits intact.
  */
 type RoutingProfileSwitch =
-	| { file: AgentProfilesFile; sessionBoundName?: string; pinWinner?: string; notices: string[]; feedback: string }
+	| { file: AgentProfilesFile; sessionBoundName?: string; sessionBoundSnapshot?: boolean; pinWinner?: string; notices: string[]; feedback: string }
 	| { error: string };
 
 /**
@@ -4576,6 +4578,7 @@ class RoutingTablePanel implements OverlayComponent {
 	private profileName: string;
 	private file: AgentProfilesFile;
 	private sessionBoundName: string | undefined;
+	private sessionBoundSnapshot = false;
 	private pinWinner: string | undefined;
 	private readonly thinkingSupport: Record<string, readonly ThinkingLevel[]>;
 	private readonly fastModels: ReadonlySet<string>;
@@ -4594,6 +4597,7 @@ class RoutingTablePanel implements OverlayComponent {
 		options: {
 			file?: AgentProfilesFile;
 			sessionBoundName?: string;
+			sessionBoundSnapshot?: boolean;
 			pinWinner?: string;
 			feedback?: string;
 			thinkingSupport?: Record<string, readonly ThinkingLevel[]>;
@@ -4630,6 +4634,7 @@ class RoutingTablePanel implements OverlayComponent {
 		this.theme = theme;
 		this.terminalRows = terminalRows;
 		this.sessionBoundName = options.sessionBoundName;
+		this.sessionBoundSnapshot = options.sessionBoundSnapshot === true;
 		this.pinWinner = options.pinWinner;
 		this.feedback = options.feedback;
 	}
@@ -4671,7 +4676,7 @@ class RoutingTablePanel implements OverlayComponent {
 
 	private scopeSentence(name: string): string {
 		const parts: string[] = [];
-		if (this.sessionBoundName === name) parts.push("Used in this session.");
+		if (this.sessionBoundName === name) parts.push(this.sessionBoundSnapshot ? "Used in this session as an edited snapshot (not saved)." : "Used in this session.");
 		if (this.file.active === name) parts.push("Default for new sessions.");
 		if (this.pinWinner === name) parts.push("Used in this repo.");
 		return parts.length > 0 ? parts.join(" ") : "Not in use. Pick a button below to use it.";
@@ -4799,6 +4804,7 @@ class RoutingTablePanel implements OverlayComponent {
 		this.committedControlled = workflow.controlledEngineering === true;
 		this.controlledDraft = this.committedControlled;
 		this.sessionBoundName = next.sessionBoundName;
+		this.sessionBoundSnapshot = next.sessionBoundSnapshot === true;
 		this.pinWinner = next.pinWinner;
 		this.notices = next.notices;
 		this.target = PROFILE_ORCHESTRATOR_KEY;
@@ -5913,6 +5919,7 @@ function renderRoutingTableForTesting(
 	options: {
 		file?: AgentProfilesFile;
 		sessionBoundName?: string;
+		sessionBoundSnapshot?: boolean;
 		pinWinner?: string;
 		profileName?: string;
 		feedback?: string;
@@ -5967,6 +5974,7 @@ interface RoutingTablePanelRequest {
 	modeDraft?: OrchestratorMode;
 	controlledEngineeringDraft?: boolean;
 	sessionBoundName?: string;
+	sessionBoundSnapshot?: boolean;
 	pinWinner?: string;
 	feedback?: string;
 	notices?: string[];
@@ -6071,6 +6079,7 @@ async function showRoutingTablePanel(
 				{
 					file: request.file,
 					sessionBoundName: request.sessionBoundName,
+					sessionBoundSnapshot: request.sessionBoundSnapshot,
 					pinWinner: request.pinWinner,
 					feedback: request.feedback,
 					thinkingSupport,
@@ -6467,9 +6476,17 @@ async function runProfilesPanelAction(
 				);
 				return file;
 			}
+			// B1 (gentle-shell#3840): a config that differs from the saved definition
+			// binds as a private snapshot — the edited copy routes, the store keeps
+			// the saved definition for every other session.
+			const config = normalizeModelConfig(result.config ?? file.profiles[result.name]) ?? {};
+			// Canonical comparison: key order alone is never an edit (review R3, #3840).
+			const edited = profileDefinitionDigest(config) !== profileDefinitionDigest(file.profiles[result.name]);
 			const selected = await runCurrentSessionProfileSelection(ctx.sessionManager, async (attachment, owned) => {
 				const startup = knownSessionProfileStartup(attachment.refresh().state, sessionId);
-				const outcome = attachment.bind(result.name, normalizeModelConfig(result.config ?? file.profiles[result.name]) ?? {}, startup);
+				const outcome = edited
+					? attachment.bindSnapshot(result.name, config, profileDefinitionDigest(file.profiles[result.name]), startup)
+					: attachment.bind(result.name, config, startup);
 				if (!owned()) return false;
 				const authority = publishSessionProfileOutcome(ctx.sessionManager, outcome);
 				if ((outcome.status !== "persisted" && outcome.status !== "not-persisted") || outcome.state.status !== "bound" || !authority.available) {
@@ -6498,9 +6515,13 @@ async function runProfilesPanelAction(
 				if (orchestrator?.model === undefined && current()) live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 				if (current()) {
 					const persistence = outcome.status === "persisted" ? "persisted in this session" : "not yet persisted; active only until detach or disk corroboration";
-					report.status = `This session now uses "${snapshot.name}" (${persistence}). Nothing shared was written.${liveNote.replace(/\n/g, " ")}`;
+					report.status = edited
+						? `This session now uses an edited snapshot of "${snapshot.name}" (${persistence}). The saved profile was not changed.${liveNote.replace(/\n/g, " ")}`
+						: `This session now uses "${snapshot.name}" (${persistence}). Nothing shared was written.${liveNote.replace(/\n/g, " ")}`;
 					ctx.ui.notify(
-						`el Gentleman bound profile "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's routing snapshot. Shared defaults were not written: the global routing, pins, and materialized stores are untouched. Make default writes them.${liveNote}`,
+						edited
+							? `el Gentleman bound an edited snapshot of "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's edited copy. The saved profile and shared defaults were not written: Save keeps edits in "${snapshot.name}", Make default writes shared routing.${liveNote}`
+							: `el Gentleman bound profile "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's routing snapshot. Shared defaults were not written: the global routing, pins, and materialized stores are untouched. Make default writes them.${liveNote}`,
 						"info",
 					);
 				}
@@ -7256,6 +7277,7 @@ async function openProfilesPanelLoop(
 		return {
 			file,
 			sessionBoundName: launch?.name,
+			sessionBoundSnapshot: launch?.snapshot === true,
 			pinWinner: pinWinner(),
 			notices: routingScreenNotices(ctx, file, name, launch?.name, launch?.modelProfiles, authorityAvailable),
 			feedback: `${saveFirst ? `Saved "${previous}". ` : ""}Showing "${name}".`,
@@ -7307,6 +7329,7 @@ async function openProfilesPanelLoop(
 				modeDraft: modeDraftOverride,
 				controlledEngineeringDraft: controlledDraftOverride,
 				sessionBoundName: launch?.name,
+				sessionBoundSnapshot: launch?.snapshot === true,
 				pinWinner: pinWinner(),
 				feedback,
 				notices: routingScreenNotices(ctx, file, shown, launch?.name, launch?.modelProfiles, authorityAvailable),
@@ -7367,23 +7390,26 @@ async function openProfilesPanelLoop(
 						continue;
 					}
 					try {
-						// What you see is what the session uses: edits are saved first.
+						// B1 (gentle-shell#3840): what you see is what THIS session uses.
+						// Routing edits bind as a private snapshot, never a store write.
 						// A tab switch may have changed the shown profile since this visit opened.
 						const config = result.config ?? cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {});
-						const saved = differsFromStore(previous, config);
+						const edited = differsFromStore(previous, config);
 						// A toggled mode persists before the bind: Enter never leaves it behind,
-						// and the status line says so.
+						// and the status line says so. It persists the saved routing, never the draft.
 						const modeChanged = result.orchestratorMode !== undefined
 							&& result.orchestratorMode !== readProfileWorkflow(file, previous).orchestratorMode;
 						const controlledChanged = result.controlledEngineering !== undefined
 							&& result.controlledEngineering !== readProfileWorkflow(file, previous).controlledEngineering;
-						if ((saved || modeChanged || controlledChanged) && !writeDraft(previous, config, result.orchestratorMode, result.controlledEngineering)) {
+						if ((modeChanged || controlledChanged) && !writeDraft(previous, cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}), result.orchestratorMode, result.controlledEngineering)) {
 							draftOverride = config;
 							continue;
 						}
 						const report: ProfilesPanelReport = {};
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "use-session", name: previous, config }, report));
-						feedback = `${saved ? `Saved "${previous}". ` : ""}${modeChanged ? `"${previous}" now keeps its orchestrator in ${result.orchestratorMode} mode. ` : ""}${controlledChanged ? `"${previous}" now has Controlled Engineering ${result.controlledEngineering ? "on" : "off"}. ` : ""}${report.status ?? ""}`.trim() || undefined;
+						// The routing draft stays a draft: the next visit still shows the unsaved edits.
+						if (edited) draftOverride = config;
+						feedback = `${modeChanged ? `"${previous}" now keeps its orchestrator in ${result.orchestratorMode} mode. ` : ""}${controlledChanged ? `"${previous}" now has Controlled Engineering ${result.controlledEngineering ? "on" : "off"}. ` : ""}${report.status ?? ""}`.trim() || undefined;
 						continue;
 					} finally {
 						endDesktopProfileApply();

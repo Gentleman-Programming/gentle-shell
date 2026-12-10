@@ -2,72 +2,105 @@
 // owns one connection to the per-host daemon; its registration lives exactly as
 // long as that connection, so closing it unregisters and discards unread
 // messages. Nothing here reacts to an arrival: messages wait in the daemon until
-// the session reads them on a turn its user started.
+// the session counts them on a turn its user started and reads them through
+// `intercom_read`.
 
 import { randomUUID } from "node:crypto";
-import { formatIntercomBatch, type IntercomInboxPromptBatch } from "./intercom-inbox-read.ts";
+import { formatIntercomRead } from "./intercom-inbox-read.ts";
 import { connectIntercomLocal, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient } from "./intercom-local-ipc.ts";
 
-/** One turn shows at most this much; the rest waits for the next turn. */
-export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: 16 * 1024 };
+/** What one read returns, escaped as the model reads it. */
+export const INTERCOM_READ_BYTES = 16 * 1024;
+/** One read takes at most 8 messages; the daemon counts their JSON entries, leaving room for the label and delimiters. The rest waits. */
+export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: INTERCOM_READ_BYTES - 512 };
 
 export type IntercomCommandResult = { level: "info" | "warning"; text: string };
 
 export interface IntercomSession {
-	/** Runs `/gentle:intercom <args>`. */
+	/** Runs `/gentle:intercom <args>`; overlapping calls run one after another. */
 	command(args: string): Promise<IntercomCommandResult>;
-	/** Drains one capped batch, or `undefined` when off or nothing arrived. */
-	read(): Promise<IntercomInboxPromptBatch | undefined>;
-	/** Ends the opt-in; the daemon drops the registration and its unread messages. */
+	isOn(): boolean;
+	/** How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in. */
+	waiting(): Promise<{ count: number; lost?: true }>;
+	/** Drains one capped batch as `intercom_read` returns it; no `text` when off or nothing waits. */
+	read(): Promise<{ text?: string; lost?: true }>;
+	/** Ends the opt-in, also one still starting; the daemon drops the registration and its unread messages. */
 	close(): Promise<void>;
 }
 
 const USAGE: IntercomCommandResult = { level: "warning", text: "Usage: /gentle:intercom on <alias> | off | status" };
 const NO_DAEMON = "No intercom daemon is running for this agent home. Start one with `gentle-shell intercom serve --bind <host:port>`, then run /gentle:intercom on <alias> again.";
+const CANCELLED: IntercomCommandResult = { level: "warning", text: "Intercom opt-in cancelled: this session changed while it was starting." };
 
 export function createIntercomSession(socketPath: () => Promise<string>): IntercomSession {
 	let current: { client: IntercomLocalClient; activationId: string; alias: string } | undefined;
-	const close = async () => {
+	// A close (a session change) moves this on, so an opt-in started before it never takes effect.
+	let generation = 0;
+	let commands: Promise<unknown> = Promise.resolve();
+	const end = async () => {
 		const ended = current;
 		current = undefined;
 		await ended?.client.close();
 	};
-	const on = async (alias: string): Promise<IntercomCommandResult> => {
+	const close = () => { generation += 1; return end(); };
+	const on = async (alias: string, started: number): Promise<IntercomCommandResult> => {
 		if (current) return { level: "warning", text: `Intercom is already on as ${current.alias}; run /gentle:intercom off first.` };
+		if (started !== generation) return CANCELLED;
 		let client: IntercomLocalClient;
 		try { client = await connectIntercomLocal(await socketPath()); } catch { return { level: "warning", text: NO_DAEMON }; }
 		const activationId = randomUUID();
 		const answer: IntercomLocalAnswer = await client.register(activationId, alias).catch((error: Error) => ({ ok: false, error: error.message }));
-		if (answer.ok === false) {
+		if (answer.ok === false || started !== generation) {
 			await client.close();
-			return { level: "warning", text: `Intercom opt-in refused: ${answer.error}` };
+			return answer.ok === false ? { level: "warning", text: `Intercom opt-in refused: ${answer.error}` } : CANCELLED;
 		}
 		current = { client, activationId, alias };
-		return { level: "info", text: `Intercom on as ${alias} (activation ${activationId}). Linked machines can list and message this session; their messages are shown on your next turn, never sooner.` };
+		return { level: "info", text: `Intercom on as ${alias} (activation ${activationId}). Linked machines can list and message this session; your next turn says how many are waiting, and intercom_read shows them.` };
+	};
+	const run = async (args: string, started: number): Promise<IntercomCommandResult> => {
+		const [, verb = "", rest = ""] = /^(\S*)\s*(.*)$/s.exec(args.trim()) ?? [];
+		if (verb === "on" && rest !== "") return on(rest, started);
+		if (verb === "off" && rest === "") {
+			if (!current) return { level: "info", text: "Intercom is already off." };
+			await end();
+			return { level: "info", text: "Intercom off: linked machines no longer see this session, and unread messages were discarded." };
+		}
+		if (verb === "status" && rest === "") {
+			return current
+				? { level: "info", text: `Intercom is on as ${current.alias} (activation ${current.activationId}).` }
+				: { level: "info", text: "Intercom is off. Run /gentle:intercom on <alias> to let linked machines reach this session." };
+		}
+		return USAGE;
+	};
+	/** Runs one daemon call for the current opt-in; a failed call ends that opt-in and reports it lost once. */
+	const ask = async <T>(call: (client: IntercomLocalClient, activationId: string) => Promise<T>): Promise<T | "lost" | undefined> => {
+		const asked = current;
+		if (!asked) return undefined;
+		const answer = await call(asked.client, asked.activationId).catch(() => undefined);
+		if (answer !== undefined && (answer as { ok: boolean }).ok) return answer;
+		if (current !== asked) return undefined;
+		await end();
+		return "lost";
 	};
 	return {
 		close,
-		async command(args) {
-			const [, verb = "", rest = ""] = /^(\S*)\s*(.*)$/s.exec(args.trim()) ?? [];
-			if (verb === "on" && rest !== "") return on(rest);
-			if (verb === "off" && rest === "") {
-				if (!current) return { level: "info", text: "Intercom is already off." };
-				await close();
-				return { level: "info", text: "Intercom off: linked machines no longer see this session, and unread messages were discarded." };
-			}
-			if (verb === "status" && rest === "") {
-				return current
-					? { level: "info", text: `Intercom is on as ${current.alias} (activation ${current.activationId}).` }
-					: { level: "info", text: "Intercom is off. Run /gentle:intercom on <alias> to let linked machines reach this session." };
-			}
-			return USAGE;
+		isOn: () => current !== undefined,
+		command(args) {
+			const started = generation;
+			const result = commands.then(() => run(args, started));
+			commands = result.catch(() => {});
+			return result;
+		},
+		async waiting() {
+			const answer = await ask((client, id) => client.count(id));
+			if (answer === "lost") return { count: 0, lost: true };
+			return { count: answer?.ok ? answer.count : 0 };
 		},
 		async read() {
-			if (!current) return undefined;
-			const answer = await current.client.drain(current.activationId, INTERCOM_BATCH_LIMIT).catch(() => undefined);
-			// A daemon that went away ended the opt-in; the turn goes on without intercom.
-			if (!answer) { await close(); return undefined; }
-			return answer.ok ? formatIntercomBatch(answer.messages, answer.remaining) : undefined;
+			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT));
+			if (answer === "lost") return { lost: true };
+			const text = answer?.ok ? formatIntercomRead(answer.messages, answer.remaining) : undefined;
+			return text === undefined ? {} : { text };
 		},
 	};
 }

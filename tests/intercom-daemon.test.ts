@@ -89,14 +89,26 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
 		for (const text of ["one", "two", "three", "four", "five"]) assert.equal(await send(peer, "act-1", text), "admitted");
 		assert.deepEqual(await client.drain("act-1", { max: 2, maxBytes: 1024 }), { ok: true, messages: from("one", "two"), remaining: 3 });
-		// maxBytes counts message text only: "three" + "four" is 9 bytes.
-		assert.deepEqual(await client.drain("act-1", { max: 8, maxBytes: 9 }), { ok: true, messages: from("three", "four"), remaining: 1 });
+		// maxBytes counts each message as the JSON entry a reader shows: {"from":"peer","text":"three"} is 29 bytes, "four" 28.
+		assert.deepEqual(await client.drain("act-1", { max: 8, maxBytes: 56 }), { ok: true, messages: from("three"), remaining: 2 });
+		assert.deepEqual(await client.drain("act-1", { max: 1, maxBytes: 1024 }), { ok: true, messages: from("four"), remaining: 1 });
 		assert.equal(await send(peer, "act-1", "six"), "admitted");
 		// A message larger than maxBytes still drains alone, so a drain always makes progress.
 		assert.deepEqual(await client.drain("act-1", { max: 8, maxBytes: 1 }), { ok: true, messages: from("five"), remaining: 1 });
 		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: from("six") });
 		const bad = { ok: false, error: "max and maxBytes must be positive integers" };
 		assert.deepEqual(await raw(socket, '{"op":"drain","activationId":"act-1","max":0,"maxBytes":8}\n{"op":"drain","activationId":"act-1","max":2,"maxBytes":"8"}\n'), [bad, bad]);
+	});
+
+	test("count reports how many messages wait without draining them, only to the registering connection", async () => {
+		const { socket, peer, peerId, client } = await fixture();
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 0 });
+		for (const text of ["one", "two"]) assert.equal(await send(peer, "act-1", text), "admitted");
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
+		assert.deepEqual(await (await connect(socket)).count("act-1"), notMine);
+		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: ["one", "two"].map((text) => ({ from: "peer", fromId: peerId, text })) });
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 0 });
 	});
 
 	test("a credential paired by another process while the daemon runs is accepted, and its revocation takes effect", async () => {
@@ -167,7 +179,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		const drainLine = '{"op":"drain","activationId":"act-1"}\n';
 		// A bad line is answered and the connection keeps serving; an oversized one ends it.
 		assert.deepEqual(await raw(socket, `not json\n${drainLine}`), [{ ok: false, error: "a request must be one JSON object per line" }, notMine]);
-		assert.deepEqual(await raw(socket, `{"op":"steer","activationId":"act-1"}\n${drainLine}`), [{ ok: false, error: "op must be register, drain or unregister" }, notMine]);
+		assert.deepEqual(await raw(socket, `{"op":"steer","activationId":"act-1"}\n${drainLine}`), [{ ok: false, error: "op must be register, drain, count or unregister" }, notMine]);
 		assert.deepEqual(await raw(socket, `{"op":"register","activationId":"act-4","alias":"${"x".repeat(2000)}"}\n${drainLine}`), [{ ok: false, error: "a request line must be at most 1024 bytes" }]);
 		assert.deepEqual(await list(peer), ["act-1=Backend"]);
 		assert.deepEqual(await client.register("act-1b", "Backend-2"), { ok: true });

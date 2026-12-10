@@ -1,6 +1,6 @@
 // The intercom daemon's local registration endpoint: an owner-only unix socket
 // speaking JSON lines. A Pi session registers the activation it opted in with,
-// drains the messages the LAN bridge admitted for it, and loses every
+// counts and drains the messages the LAN bridge admitted for it, and loses every
 // registration it made when its connection closes, so a session that is gone is
 // neither listed nor reachable and its unread messages are discarded.
 
@@ -26,7 +26,9 @@ export type IntercomLocalAnswer = { ok: true } | { ok: false; error: string };
 export type IntercomLocalMessage = { from: string; fromId: string; text: string };
 /** `remaining` answers a capped drain: how many messages stay queued for the next one. */
 export type IntercomLocalDrain = { ok: true; messages: IntercomLocalMessage[]; remaining?: number } | { ok: false; error: string };
-/** The most a drain returns; the oldest messages go first and the rest stay queued. Bytes count message text. */
+/** How many messages wait for an activation; counting drains nothing. */
+export type IntercomLocalCount = { ok: true; count: number } | { ok: false; error: string };
+/** The most a drain returns; the oldest messages go first and the rest stay queued. Bytes count each message as the JSON entry `{from, text}` a reader shows, escapes included. */
 export type IntercomDrainLimit = { max: number; maxBytes: number };
 
 export interface IntercomLocalIpc {
@@ -36,7 +38,7 @@ export interface IntercomLocalIpc {
 	close(): Promise<void>;
 }
 
-type Request = { op: "register"; activationId: string; alias: string } | { op: "drain"; activationId: string; limit?: IntercomDrainLimit } | { op: "unregister"; activationId: string };
+type Request = { op: "register"; activationId: string; alias: string } | { op: "drain"; activationId: string; limit?: IntercomDrainLimit } | { op: "count" | "unregister"; activationId: string };
 
 const refuse = (error: string) => ({ ok: false as const, error });
 const sameUser = (uid: number) => typeof process.getuid !== "function" || uid === process.getuid();
@@ -50,7 +52,7 @@ function parseRequest(line: string): Request | string {
 	try { value = JSON.parse(line); } catch { return "a request must be one JSON object per line"; }
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return "a request must be one JSON object per line";
 	const { op, activationId, alias, max, maxBytes } = value as Record<string, unknown>;
-	if (op !== "register" && op !== "drain" && op !== "unregister") return "op must be register, drain or unregister";
+	if (op !== "register" && op !== "drain" && op !== "count" && op !== "unregister") return "op must be register, drain, count or unregister";
 	// The bridge's own rule for a destination, so every registered id is addressable.
 	if (typeof activationId !== "string" || activationId.length === 0 || activationId.length > INTERCOM_LIMITS.activationIdChars) {
 		return `activationId must be text of 1 to ${INTERCOM_LIMITS.activationIdChars} characters`;
@@ -105,7 +107,7 @@ export async function startIntercomLocalIpc(path: string): Promise<IntercomLocal
 	const release = (socket: Socket) => {
 		for (const [id, entry] of entries) if (entry.owner === socket) { entry.inbox.close(); entries.delete(id); }
 	};
-	const handle = (socket: Socket, request: Request): IntercomLocalAnswer | IntercomLocalDrain => {
+	const handle = (socket: Socket, request: Request): IntercomLocalAnswer | IntercomLocalDrain | IntercomLocalCount => {
 		const entry = entries.get(request.activationId);
 		if (request.op === "register") {
 			if (entry) return refuse("activationId is already registered");
@@ -117,14 +119,16 @@ export async function startIntercomLocalIpc(path: string): Promise<IntercomLocal
 			return { ok: true };
 		}
 		if (entry?.owner !== socket) return refuse("activationId is not registered on this connection");
+		if (request.op === "count") return { ok: true, count: entry.senders.length };
 		if (request.op === "drain") {
 			const senders = entry.senders.splice(0);
 			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i]!.name, fromId: senders[i]!.deviceId, text }));
 			if (!request.limit) return { ok: true, messages };
 			// The first message always fits, so a drain makes progress whatever its byte limit.
+			const size = (message: IntercomLocalMessage) => Buffer.byteLength(JSON.stringify({ from: message.from, text: message.text }));
 			let taken = 0, bytes = 0;
-			while (taken < messages.length && taken < request.limit.max && (taken === 0 || bytes + Buffer.byteLength(messages[taken]!.text) <= request.limit.maxBytes)) {
-				bytes += Buffer.byteLength(messages[taken++]!.text);
+			while (taken < messages.length && taken < request.limit.max && (taken === 0 || bytes + size(messages[taken]!) <= request.limit.maxBytes)) {
+				bytes += size(messages[taken++]!);
 			}
 			// The rest goes back in order with its senders: admission is synchronous, so no delivery interleaves.
 			for (const message of messages.slice(taken)) {
@@ -189,6 +193,7 @@ export async function startIntercomLocalIpc(path: string): Promise<IntercomLocal
 export interface IntercomLocalClient {
 	register(activationId: string, alias: string): Promise<IntercomLocalAnswer>;
 	drain(activationId: string, limit?: IntercomDrainLimit): Promise<IntercomLocalDrain>;
+	count(activationId: string): Promise<IntercomLocalCount>;
 	unregister(activationId: string): Promise<IntercomLocalAnswer>;
 	/** Ends the connection; the daemon drops its registrations before this resolves. */
 	close(): Promise<void>;
@@ -242,6 +247,7 @@ export async function connectIntercomLocal(path: string, options: { timeoutMs?: 
 	return {
 		register: (activationId, alias) => call({ op: "register", activationId, alias }),
 		drain: (activationId, limit) => call({ op: "drain", activationId, ...limit }),
+		count: (activationId) => call({ op: "count", activationId }),
 		unregister: (activationId) => call({ op: "unregister", activationId }),
 		close: async () => {
 			socket.end();

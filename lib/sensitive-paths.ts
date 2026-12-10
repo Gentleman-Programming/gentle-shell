@@ -21,6 +21,10 @@ export const SENSITIVE_PATH_PATTERNS: RegExp[] = [
 	ENV_PATH_PATTERN,
 	/(^|\/)\.(?:envrc|netrc)(?:$|\/)/,
 	/(^|\/)auth\.json$/,
+	// LAN intercom (#3664): the linked peers' bearer tokens, the credentials this machine
+	// issued, and the temporary files each is written through.
+	/(^|\/)intercom-peers\.json(?:\.[^/]*\.tmp)?$/,
+	/(^|\/)intercom\/devices\.json(?:\.[^/]*\.tmp)?$/,
 	/\.(?:pem|key|p12|pfx)$/,
 ];
 

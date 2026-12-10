@@ -3,7 +3,7 @@
 // orchestrator tools use for a session on that peer. No discovery and no retry.
 
 import { INTERCOM_LIMITS, INTERCOM_ROUTES } from "./intercom-bridge.ts";
-import { INTERCOM_LOCAL_LIMITS, INTERCOM_UNSAFE_TEXT } from "./intercom-local-ipc.ts";
+import { INTERCOM_LOCAL_LIMITS } from "./intercom-local-ipc.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
 import { requestPeer, unreachable, type PeerUnreachable } from "./intercom-remote-send.ts";
 
@@ -15,6 +15,9 @@ const MAX_ANSWER_BYTES = 128 * 1024;
 const MAX_ROWS_PER_PEER = INTERCOM_LOCAL_LIMITS.registrations;
 /** Covers the `randomUUID()` ids sessions register; nothing that can break a `<peer>/<id>` recipient. */
 const ACTIVATION_ID = new RegExp(`^[A-Za-z0-9_-]{1,${INTERCOM_LIMITS.activationIdChars}}$`);
+/** A remote alias reaches the model as text, so it is limited to plain names. */
+// Same pattern as INTERCOM_ALIAS in intercom-local-ipc.ts
+const REMOTE_ALIAS = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/;
 
 export interface RemoteIntercomActivation {
 	activationId: string;
@@ -39,7 +42,7 @@ function activations(body: string): { activations: RemoteIntercomActivation[]; s
 	for (const entry of list) {
 		const { sessionId, alias } = (entry ?? {}) as Record<string, unknown>;
 		if (typeof sessionId !== "string" || !ACTIVATION_ID.test(sessionId)) continue;
-		if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars || INTERCOM_UNSAFE_TEXT.test(alias)) continue;
+		if (typeof alias !== "string" || !REMOTE_ALIAS.test(alias)) continue;
 		result.push({ activationId: sessionId, alias });
 	}
 	return { activations: result, skipped: list.length - result.length };

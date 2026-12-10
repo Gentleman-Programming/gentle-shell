@@ -2044,7 +2044,7 @@ const GUARDED_KEY_PATTERNS: Record<GuardedCommandKey, RegExp> = {
 	npmPublish: /\bnpm\s+(publish)\b/,
 	piRemove: /\bpi\s+(remove)\b/,
 	// #3664: issuing, storing or revoking LAN credentials and opening a listener.
-	intercomCredential: /\bgentle-shell\s+intercom\s+(pair|link|unlink|revoke|serve)\b/,
+	intercomCredential: /\bgentle-shell(?:\.mjs)?["']?\s+["']?intercom["']?\s+["']?(pair|link|unlink|revoke|serve)\b/,
 };
 
 const AUTONOMOUS_DEFAULT_ACTIONS: Record<GuardedCommandKey, GuardAction> = {

@@ -73,6 +73,8 @@ export type SessionProfileResolution =
 		snapshot?: true;
 		/** Digest of the saved definition at snapshot time; source-changed evidence only, never routing. */
 		sourceDigest?: string;
+		/** Presentation only: the saved source currently holds this snapshot's copy, so nothing is unsaved. */
+		matchesSaved?: true;
 	}
 	| { kind: "inherited"; profile: InheritedProfile | undefined }
 	| { kind: "follow"; profile: InheritedProfile | undefined }
@@ -284,6 +286,7 @@ export function resolveSessionProfile(options: SessionProfileOptions): SessionPr
 			modelProfiles: recorded.modelProfiles,
 			...(recorded.snapshot === true ? { snapshot: true as const } : {}),
 			...(recorded.sourceDigest === undefined ? {} : { sourceDigest: recorded.sourceDigest }),
+			...(recorded.snapshot === true && savedDefinitionMatches(options.configHome, recorded.name, recorded.modelProfiles) ? { matchesSaved: true as const } : {}),
 		};
 	// gentle-shell#2742: a startup record is the session's inherited profile,
 	// taken as recorded instead of freezing again. Like the freeze, it keeps role
@@ -329,9 +332,23 @@ export function sessionProfileRoutingAt(
 	return resolveInheritedProfile(target)?.modelProfiles;
 }
 
-/** The status label: `name (snapshot)` for a private copy, and as before `name (session)`, `name (local)`, `name (repo)`, or the bare global name. */
+// B1 real-session follow-up (gentle-shell#3840): Save or Make default of the
+// snapshot's own edits makes the saved source equal its copy. The record keeps
+// its marker; only the presentation reads this. A deleted source never matches.
+function savedDefinitionMatches(configHome: string, name: string, copy: AgentModelConfig): boolean {
+	const file = readProfilesFileResult(profilesFilePath(configHome));
+	return file.status === "valid" && Object.hasOwn(file.file.profiles, name)
+		&& profileDefinitionDigest(file.file.profiles[name]!) === profileDefinitionDigest(copy);
+}
+
+/** Whether a resolution presents as an edited snapshot: a private copy that differs from its saved source right now. */
+export function presentsEditedSnapshot(resolution: SessionProfileResolution): boolean {
+	return resolution.kind === "explicit" && resolution.snapshot === true && resolution.matchesSaved !== true;
+}
+
+/** The status label: `name (snapshot)` for a private copy that differs from its saved source, and as before `name (session)`, `name (local)`, `name (repo)`, or the bare global name. */
 export function sessionProfileLabel(resolution: SessionProfileResolution): string | undefined {
-	if (resolution.kind === "explicit") return `${resolution.name} (${resolution.snapshot === true ? "snapshot" : "session"})`;
+	if (resolution.kind === "explicit") return `${resolution.name} (${presentsEditedSnapshot(resolution) ? "snapshot" : "session"})`;
 	const profile = resolution.profile;
 	if (profile === undefined) return undefined;
 	return profile.origin === "global" ? profile.name : `${profile.name} (${profile.origin})`;

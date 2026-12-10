@@ -5,7 +5,7 @@
 // registration it made when its connection closes, so a session that is gone is
 // neither listed nor reachable and its unread messages are discarded. A drain is
 // two-phase: its batch stays held until the session acks it, so a read that
-// failed after the answer arrived gets the same batch again.
+// failed or timed out after the daemon answered gets the same batch again.
 
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
@@ -18,7 +18,10 @@ import { createPassiveIntercomInbox } from "./passive-intercom-inbox.mjs";
  * A drain answer carries at most 32 messages of 4096 bytes, JSON-escaped, hence the larger answer bound.
  * A client gives the daemon `callTimeoutMs` to accept its connection and to answer each call.
  */
-export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 1024 * 1024, aliasChars: 64, registrations: 32, callTimeoutMs: 2000 };
+export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 1024 * 1024, aliasChars: 32, registrations: 32, callTimeoutMs: 2000 };
+
+/** A registered alias, as peers list it: letters, digits, space, dot, underscore and dash, starting with a letter or digit, 1 to 32 characters. */
+export const INTERCOM_ALIAS = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,31}$/;
 
 /**
  * Control (C0, DEL, C1), format (bidi, zero-width, BOM, soft hyphen, tags) and line/paragraph
@@ -68,11 +71,18 @@ const validSender = (from         )                         => typeof from === "
 	&& typeof (from                  ).name === "string" && (from                  ).name !== "";
 const readLineBytes = (message                      ) => Buffer.byteLength(JSON.stringify({ from: message.from, fromId: message.fromId, text: message.text }));
 
-function parseRequest(line        )                   {
+/** A request line and the id its answer echoes; a request without an id gets an answer without one, as older clients expect. */
+function parseLine(line        )                                             {
 	let value         ;
-	try { value = JSON.parse(line); } catch { return "a request must be one JSON object per line"; }
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return "a request must be one JSON object per line";
-	const { op, activationId, alias, max, maxBytes, batch } = value                           ;
+	try { value = JSON.parse(line); } catch { value = undefined; }
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return { request: "a request must be one JSON object per line" };
+	const { id } = value                           ;
+	if (id === undefined) return { request: parseRequest(value                           ) };
+	if (!Number.isSafeInteger(id)) return { request: "id must be an integer" };
+	return { id: id          , request: parseRequest(value                           ) };
+}
+
+function parseRequest({ op, activationId, alias, max, maxBytes, batch }                         )                   {
 	if (op !== "register" && op !== "drain" && op !== "ack" && op !== "unregister") return "op must be register, drain, ack or unregister";
 	// The bridge's own rule for a destination, so every registered id is addressable.
 	if (typeof activationId !== "string" || activationId.length === 0 || activationId.length > INTERCOM_LIMITS.activationIdChars) {
@@ -91,6 +101,7 @@ function parseRequest(line        )                   {
 		return `alias must be non-blank text of at most ${INTERCOM_LOCAL_LIMITS.aliasChars} characters`;
 	}
 	if (INTERCOM_UNSAFE_TEXT.test(alias)) return "alias must not contain control, bidi or line separator characters";
+	if (!INTERCOM_ALIAS.test(alias.trim())) return "alias must start with a letter or digit and contain only letters, digits, spaces, dots, underscores and dashes";
 	return { op, activationId, alias: alias.trim() };
 }
 
@@ -162,7 +173,9 @@ export async function startIntercomLocalIpc(path        , options               
 			}
 			if (held.length > 0) entry.held = { batch: randomUUID(), messages: held };
 		}
-		const remaining = limit ? { remaining: entry.senders.length } : {};
+		// Counted like the drain that would take them: a revoked sender's messages are not waiting; a check that throws counts them.
+		const stillValid = (sender                ) => { try { return options.isSenderValid?.(sender.deviceId) ?? true; } catch { return true; } };
+		const remaining = limit ? { remaining: entry.senders.filter(stillValid).length } : {};
 		return entry.held ? { ok: true, batch: entry.held.batch, messages: entry.held.messages, ...remaining } : { ok: true, messages: [], ...remaining };
 	};
 	const handle = (socket        , request         )                                           => {
@@ -205,8 +218,9 @@ export async function startIntercomLocalIpc(path        , options               
 				return void socket.end();
 			}
 			for (const line of lines) {
-				const request = parseRequest(line);
-				reply(typeof request === "string" ? refuse(request) : handle(socket, request));
+				const { id, request } = parseLine(line);
+				const answer = typeof request === "string" ? refuse(request) : handle(socket, request);
+				reply(id === undefined ? answer : { ...answer, id });
 			}
 		});
 		// Registrations go before the daemon's side closes, so a client that saw the close sees them gone.
@@ -250,8 +264,11 @@ export async function startIntercomLocalIpc(path        , options               
 
 
 /**
- * Connects a session to the daemon's local socket. Answers arrive in request order.
- * The connection and each call fail after `timeoutMs` instead of waiting on a daemon that stopped answering.
+ * Connects a session to the daemon's local socket. Each request carries an id its answer echoes.
+ * The connection and each call fail after `timeoutMs` instead of waiting on a daemon that stopped answering. A call that
+ * times out fails alone: the connection, its registrations and a held drain batch stay, and the late answer is dropped.
+ * An older daemon answers without ids, in request order; there, a timed-out call drops the connection, as a late answer
+ * could not be told from the next call's.
  */
 export async function connectIntercomLocal(path        , options                         = {})                               {
 	const timeoutMs = options.timeoutMs ?? INTERCOM_LOCAL_LIMITS.callTimeoutMs;
@@ -264,12 +281,17 @@ export async function connectIntercomLocal(path        , options                
 		socket.once("connect", () => { clearTimeout(timer); socket.off("error", fail); resolve(); });
 	});
 
-	const pending            = [];
+	// By request id, oldest first: an answer without an id goes to the oldest call.
+	const pending = new Map                 ();
+	let nextId = 0, echoesIds = false;
 	const closed = new Promise      ((resolve) => socket.once("close", () => resolve()));
 	let buffer = "";
 	socket.setEncoding("utf8");
 	socket.on("error", () => {});
-	socket.on("close", () => { for (const call of pending.splice(0)) { clearTimeout(call.timer); call.reject(new Error("The intercom daemon connection closed")); } });
+	socket.on("close", () => {
+		for (const call of pending.values()) { clearTimeout(call.timer); call.reject(new Error("The intercom daemon connection closed")); }
+		pending.clear();
+	});
 	socket.on("data", (chunk        ) => {
 		buffer += chunk;
 		const lines = buffer.split("\n");
@@ -278,21 +300,28 @@ export async function connectIntercomLocal(path        , options                
 		let answers         ;
 		try { answers = lines.map((line) => JSON.parse(line)         ); } catch { return void socket.destroy(); }
 		for (const answer of answers) {
-			const call = pending.shift();
-			if (call) { clearTimeout(call.timer); call.resolve(answer); }
+			const id = (answer                           )?.id;
+			if (typeof id === "number") { echoesIds = true; delete (answer                    ).id; }
+			const key = typeof id === "number" ? id : pending.keys().next().value;
+			const call = key === undefined ? undefined : pending.get(key);
+			// No call waits for it: the answer of a call that timed out.
+			if (!call || key === undefined) continue;
+			pending.delete(key);
+			clearTimeout(call.timer);
+			call.resolve(answer);
 		}
 	});
 	// The wire shape: a drain limit travels as flat max and maxBytes fields.
 	const call =    (request        )             => new Promise   ((resolve, reject) => {
 		if (!socket.writable) return reject(new Error("The intercom daemon connection closed"));
-		// Answers are matched by order, so a lost answer would misplace every later one: the connection goes with it.
-		const entry          = { resolve: resolve                          , reject, timer: setTimeout(() => {
-			pending.splice(pending.indexOf(entry), 1);
+		const id = nextId++;
+		pending.set(id, { resolve: resolve                          , reject, timer: setTimeout(() => {
+			pending.delete(id);
 			reject(silent());
-			socket.destroy();
-		}, timeoutMs) };
-		pending.push(entry);
-		socket.write(`${JSON.stringify(request)}\n`);
+			// Without echoed ids answers match by order, so a lost answer would misplace every later one: the connection goes.
+			if (!echoesIds) socket.destroy();
+		}, timeoutMs) });
+		socket.write(`${JSON.stringify({ ...request, id })}\n`);
 	});
 	return {
 		register: (activationId, alias) => call({ op: "register", activationId, alias }),

@@ -89,15 +89,19 @@ that certificate.
 
 ### 3. Issue a credential on B
 
-Run `gentle-shell intercom pair --name <name-for-B>` on B. It mints a single-use
-pairing code with the `intercom` scope only, redeems it on B at once, and prints
-the resulting token once, with B's TLS fingerprint and the
-`gentle-shell intercom link` line to run on A. B keeps only the token's hash, in
-an owner-only devices file. The token is the secret you move between the
-machines by hand; B never broadcasts it, and nothing about it is derived from
-the network. With `--address <host:port>` (B's `--bind` address) the printed
-line is complete; without it, it holds a `<host:port>` placeholder. `--json`
-prints `{token, fingerprint, scopes}` instead.
+Run `gentle-shell intercom pair --for <name-of-A> --name <name-for-B>` on B. It
+mints a single-use pairing code with the `intercom` scope only, redeems it on B
+at once, and prints the resulting token once, with B's TLS fingerprint, the
+credential's name and id, and the `gentle-shell intercom link` line to run on A.
+`--for` names the credential after the machine that will hold it (A), so B can
+tell its credentials apart and revoke one; without it, the name is
+`peer-<random>` and is printed. `--name` is B's name in the printed link line
+(default: B's host name). B keeps only the token's hash, in an owner-only
+devices file. The token is the secret you move between the machines by hand; B
+never broadcasts it, and nothing about it is derived from the network. With
+`--address <host:port>` (B's `--bind` address) the printed line is complete;
+without it, it holds a `<host:port>` placeholder. `--json` prints
+`{token, fingerprint, scopes, device: {id, name}}` instead.
 
 ### 4. Link B on A
 
@@ -107,7 +111,8 @@ machine alias, the explicit `host:port`, the fingerprint, and the token) in
 repository or a committed config file. The token is part of that command line,
 so keep it out of a shell history you share. `gentle-shell intercom peers` lists
 the links without their tokens, and `gentle-shell intercom unlink <name>` removes
-one.
+one from A. Unlinking does not revoke anything: the credential stays valid on B
+until it is revoked there with `gentle-shell intercom revoke`.
 
 ### 5. Verify the TLS fingerprint out-of-band
 
@@ -170,10 +175,16 @@ scope is refused, not narrowed.
 - On the connecting side, the credential is part of the peer entry in
   `<agentHome>/gentle-agents/intercom-peers.json`, under the agent home and
   owner-only. It is never stored in a repository.
-- Revocation takes effect at once: the device record is deleted, its outstanding
-  tickets die, and any of its live streams are closed. The next list or send
-  from that peer fails; nothing is queued for it, and re-linking requires a new
-  pairing code.
+- On the listening side, `gentle-shell intercom devices [--json]` lists the
+  credentials this machine issued (id, name, scopes, created, last used), never
+  a token or its hash. `gentle-shell intercom revoke <id|name> [--json]` revokes
+  exactly one: by id, or by name when only one credential has it (an ambiguous
+  name exits 2 and lists the ids; an unknown one exits 1).
+- Revocation takes effect at once: the device record is deleted from the
+  devices file, and a running intercom daemon reloads that file, so the next
+  list or send from that peer fails without a restart; nothing is queued for
+  it, and re-linking requires a new pairing. `unlink` on the connecting side
+  only removes the peer entry there; it revokes nothing.
 - Linking is per pair of machines. There is no shared secret, no account, and no
   central authority that could authorize a third machine.
 

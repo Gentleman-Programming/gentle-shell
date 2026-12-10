@@ -29,9 +29,12 @@ export interface IntercomActivation {
 	alias: string;
 }
 
+/** Who sent a delivery: the authenticated device, as the bridge's own auth resolved it, never a field of the body. */
+export type IntercomSender = Pick<Principal, "deviceId" | "name">;
+
 export interface IntercomInbox {
 	/** Queue status only: the passive inbox decides validity, capacity and liveness. */
-	admit(activationId: string, message: unknown): PassiveIntercomAdmission;
+	admit(activationId: string, message: unknown, from: IntercomSender): PassiveIntercomAdmission;
 }
 
 export interface IntercomBridgeOptions {
@@ -76,7 +79,7 @@ function requireMethod(req: IncomingMessage, method: string): void {
 
 async function answer(req: IncomingMessage, res: ServerResponse, options: IntercomBridgeOptions): Promise<void> {
 	// Authorization first: an unknown route is not even named to a caller without the scope.
-	need(options.auth.authenticate(bearerToken(req)), "intercom");
+	const principal = need(options.auth.authenticate(bearerToken(req)), "intercom");
 	const path = requestPath(req);
 	if (path === INTERCOM_ROUTES.list) {
 		requireMethod(req, "GET");
@@ -90,7 +93,7 @@ async function answer(req: IncomingMessage, res: ServerResponse, options: Interc
 		if (typeof body.to !== "string" || body.to.length === 0 || body.to.length > INTERCOM_LIMITS.activationIdChars) {
 			throw new HttpError(400, "invalid_destination", "to must be an activation id");
 		}
-		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text)];
+		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text, { deviceId: principal.deviceId, name: principal.name })];
 		if (answer.code === "admitted") return sendJson(res, answer.status, { status: answer.code });
 		throw new HttpError(answer.status, answer.code, answer.message);
 	}

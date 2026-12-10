@@ -7,7 +7,7 @@ import { request as tlsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
-import { INTERCOM_ROUTES, startIntercomBridge, type IntercomActivation, type IntercomBridge } from "../lib/intercom-bridge.ts";
+import { INTERCOM_ROUTES, startIntercomBridge, type IntercomActivation, type IntercomBridge, type IntercomSender } from "../lib/intercom-bridge.ts";
 import { createPassiveIntercomInbox, type PassiveIntercomAdmission } from "../lib/passive-intercom-inbox.ts";
 import { ServeAuth, type ServeScope } from "../lib/serve-auth.ts";
 import { createSelfSignedCertificate } from "../lib/serve-tls.ts";
@@ -28,6 +28,7 @@ interface Fixture {
 	inbox: (activationId: string) => ReturnType<typeof createPassiveIntercomInbox>;
 	drain: (activationId: string) => readonly string[];
 	optIn: (...activations: IntercomActivation[]) => void;
+	received: { activationId: string; message: unknown; from: IntercomSender }[];
 	root: string;
 }
 
@@ -90,16 +91,16 @@ async function fixture(activations: IntercomActivation[] = [{ sessionId: "act-1"
 		return existing;
 	};
 	for (const activation of activations) inbox(activation.sessionId);
-	const received: { activationId: string; message: unknown }[] = [];
+	const received: Fixture["received"] = [];
 	const bridge = await startIntercomBridge({
 		host: "127.0.0.1",
 		port: 0,
 		auth,
 		tls: { certPem: CERT.certPem, keyPem: CERT.keyPem },
 		inbox: {
-			admit(activationId: string, message: unknown): PassiveIntercomAdmission {
+			admit(activationId: string, message: unknown, from: IntercomSender): PassiveIntercomAdmission {
 				const status = inboxes.get(activationId)?.admit(activationId, message) ?? "inactive";
-				received.push({ activationId, message });
+				received.push({ activationId, message, from });
 				return status;
 			},
 		},
@@ -118,6 +119,7 @@ async function fixture(activations: IntercomActivation[] = [{ sessionId: "act-1"
 			listed.splice(0, listed.length, ...next);
 			for (const activation of next) inbox(activation.sessionId);
 		},
+		received,
 		root,
 	};
 }
@@ -157,6 +159,14 @@ test("a send queues the exact text once and the acknowledgement reports queue st
 	assert.deepEqual(answer.body, { status: "admitted" });
 	assert.deepEqual(drain("act-1"), [text]);
 	assert.deepEqual(drain("act-1"), []);
+});
+
+test("a delivery hands the inbox the authenticated sender's device id and name, and nothing else", async () => {
+	const { bridge, auth, token, received } = await fixture();
+	assert.equal((await send(bridge, token("laptop", ["intercom"]), "act-1", "hello")).status, 202);
+	const device = auth.listDevices().find((d) => d.name === "laptop");
+	assert.ok(device);
+	assert.deepEqual(received, [{ activationId: "act-1", message: "hello", from: { deviceId: device.id, name: "laptop" } }]);
 });
 
 test("an unknown, closed or replaced destination is rejected without delivering anything", async () => {

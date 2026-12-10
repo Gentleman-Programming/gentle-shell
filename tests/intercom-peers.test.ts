@@ -91,6 +91,40 @@ test("unsafe names, malformed peers, and duplicate opt-in aliases are rejected w
 	assert.deepEqual(readIntercomPeers(home), { status: "missing" }, "nothing was written");
 });
 
+test("a peer host with a character that changes a URL authority is rejected, while names and IP literals are kept", (t) => {
+	const home = agentHome(t);
+	const authorityChanging = [
+		"evil@192.0.2.10",
+		"192.0.2.10:9999",
+		"tars.lan:8443",
+		"[::1]",
+		"[192.0.2.10",
+		"192.0.2.10]",
+		"tars.lan\\evil",
+		"tars.lan?x=1",
+		"tars.lan#frag",
+		"::1:8443:evil",
+	];
+	for (const host of authorityChanging) {
+		assert.throws(
+			() => writeIntercomPeers(home, { peers: [{ ...WORKBOX, host }], exposed: [] }),
+			(error: Error) => {
+				assert.match(error.message, /host must be a host name or IP address without a scheme/, host);
+				assert.ok(!error.message.includes(WORKBOX.token), "the token is not part of the error");
+				return true;
+			},
+			host,
+		);
+	}
+	assert.deepEqual(readIntercomPeers(home), { status: "missing" }, "nothing was written");
+
+	for (const host of ["192.0.2.10", "tars.lan", "localhost", "::1", "fe80::1"]) {
+		const config: IntercomPeersConfig = { peers: [{ ...WORKBOX, host }], exposed: [] };
+		writeIntercomPeers(home, config);
+		assert.deepEqual(readIntercomPeers(home), { status: "valid", config }, host);
+	}
+});
+
 test("a relative agent home is refused so peer tokens cannot land in a repository", () => {
 	assert.throws(() => intercomPeersPath("relative/agent-home"), /absolute path/);
 	assert.throws(() => readIntercomPeers("relative/agent-home"), /absolute path/);

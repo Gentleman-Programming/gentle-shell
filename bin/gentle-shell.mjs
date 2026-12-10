@@ -2253,8 +2253,8 @@ async function main() {
 		if (bundled) env[GENTLE_SHELL_PREFIX_ENV] = bundled.root;
 		if (configHome === undefined) delete env[GENTLE_SHELL_CONFIG_HOME_ENV];
 		else env[GENTLE_SHELL_CONFIG_HOME_ENV] = configHome;
-		const { runIntercom } = await import("../runtime/intercom-cli.mjs");
-		process.exitCode = runIntercom({ argv: args.commandArgs, env,
+		const { readTokenLine, runIntercom } = await import("../runtime/intercom-cli.mjs");
+		process.exitCode = runIntercom({ argv: args.commandArgs, env, stdin: () => readTokenLine((text) => process.stderr.write(text)),
 			stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
 		return;
 	}

@@ -64,8 +64,8 @@ import { incomingMessageCard, outgoingMessageCall, outgoingMessageResult, type O
 import { orchestratorToolRenderers } from "../lib/orchestrator-tool-card.ts";
 import { discoverOrchestrators } from "../lib/orchestrator-discovery.ts";
 import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
-import { listLinkedSessions, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
-import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
+import { INTERCOM_MESSAGE_MAX_BYTES, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
@@ -3296,18 +3296,23 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		} catch { return []; } // A non-absolute agent home has no peers file; the local tools stay as they are.
 	};
 	const sendToLinkedSession = async (ctx: ExtensionContext, senderSessionId: string, peer: IntercomPeer, recipient: string, activationId: string, message: string, reason: string, signal: AbortSignal | undefined) => {
+		if (Buffer.byteLength(message, "utf8") > INTERCOM_MESSAGE_MAX_BYTES) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_MESSAGE_MAX_BYTES} UTF-8 bytes.`, { error: "too-large" });
+		// One bounded list call names the session in the prompt; a peer that cannot list is named by the id.
+		const listed = await listRemoteIntercomActivations(peer, { signal });
+		const recipientLabel = `${peer.name} / ${(listed.status === "ok" ? listed.activations.find(row => row.activationId === activationId)?.alias : undefined) ?? activationId}`;
 		try {
-			await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal }), signal);
+			await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal, remote: { peer: peer.name, label: recipientLabel } }), signal);
 		} catch (error) {
 			if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 			return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
 		}
 		const senderLabel = sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? "");
-		const sent = await sendRemoteIntercomMessage({ peer, to: activationId, text: message });
+		const sent = await sendRemoteIntercomMessage({ peer, to: activationId, text: message, signal });
 		if (sent.status === "admitted") {
 			const messageId = randomUUID();
-			return text(`Message ${messageId} from ${senderSessionId} to ${recipient} accepted for queueing in ${peer.name}'s passive inbox; the remote session reads it on its own turn.`, { gentleAgents: { messageId, senderSessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: `${peer.name} / ${activationId}` } });
+			return text(`Message ${messageId} from ${senderSessionId} to ${recipient} accepted for queueing in ${peer.name}'s passive inbox; the remote session reads it on its own turn.`, { gentleAgents: { messageId, senderSessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel } });
 		}
+		if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 		if (sent.status === "unreachable" && sent.possiblyQueued) return text(`Error: ${sent.message}; the message may have been queued, so do not resend it blindly.`, { error: "possibly queued" });
 		return text(`Error: message to ${recipient} was not queued (${sent.status})${"message" in sent ? `: ${sent.message}` : ""}.`, { error: sent.status });
 	};
@@ -3382,7 +3387,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				});
 				// Sessions on linked machines join only the plain list, and only once a machine is linked.
 				const remote = params.recipient_session_id === undefined ? await listLinkedSessions(linkedPeers()) : [];
-				rows.push(...remote.map(row => "unavailable" in row ? `- ${row.peer} · remote · unavailable (${row.unavailable})` : `- ${row.peer} / ${row.alias} · remote · id ${row.recipientSessionId}`));
+				rows.push(...remote.map(row => "unavailable" in row ? `- ${row.peer} · remote · unavailable (${row.unavailable})`
+					: "more" in row ? `- ${row.peer} · remote · ${[row.more && `${row.more} more not shown`, row.skipped && `${row.skipped} skipped (invalid alias or id)`].filter(Boolean).join(", ")}`
+					: `- ${row.peer} / ${row.alias} · remote · id ${row.recipientSessionId}`));
 				if (rows.length === 0) return text("No other sessions are currently advertised. Advertisements have unknown reachability and do not guarantee a live session.");
 				const unlisted = peers.filter(peer => peer.freshness === "recent" && peer.legacyLabel === undefined && !peer.state && !peer.statePublished);
 				const unpublishedNote = unlisted.length > 0 ? `\n${unlisted.length} of ${peers.length} advertised sessions have never published work state. Progress publishes automatically from the todo list; an owner session publishes objective, work.topic, decisions or blockers via orchestrator_session_id only when they change.` : "";

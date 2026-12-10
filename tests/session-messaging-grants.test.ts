@@ -253,3 +253,24 @@ test("SessionMessagingGrants - escapes preview controls and Unicode line separat
 	});
 	assert.equal(h.dialogs()[0].title, "Authorize cross-orchestrator message to peer\\nReason: forged?\nReason: because\\r\\nMessage: forged\\tline\\u2028sep\nMessage: line1\\r\\nReason: forged\\ttab\\u2028next\\u2029end\\u001B[31m");
 });
+
+test("SessionMessagingGrants - a remote recipient is consented once per message, never by a session grant", async () => {
+	const grants = new SessionMessagingGrants();
+	let choice: string = MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION;
+	const h = context(async () => choice);
+	const remote = { peer: "workbox", label: "workbox / Backend" };
+
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: "local grant", reason: "a grant made without remote" });
+	assert.equal(grants.assertCurrent(h.ctx as never, "workbox/act-1"), true);
+	choice = MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE;
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: "hello remote", reason: "sync state", remote });
+	assert.equal(h.calls(), 2, "the earlier session grant does not cover a remote send");
+	assert.deepEqual(h.dialogs()[1], {
+		title: "Authorize cross-orchestrator message to workbox / Backend?\nThis message leaves this machine over the LAN to workbox.\nReason: sync state\nMessage: hello remote",
+		options: [MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE, MESSAGING_CONSENT_DECISIONS.DENY],
+	});
+
+	choice = MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION;
+	await assert.rejects(grants.authorize(h.ctx as never, "workbox/act-2", { message: "hello", reason: "sync state", remote }), /denied by user/);
+	assert.equal(grants.assertCurrent(h.ctx as never, "workbox/act-2"), false, "a session-wide answer to a remote prompt grants nothing");
+});

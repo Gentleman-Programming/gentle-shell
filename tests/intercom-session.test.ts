@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { connectIntercomLocal, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { INTERCOM_INBOX_CUSTOM_TYPE, INTERCOM_INBOX_LABEL } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 
 // The /gentle:intercom command through the session's own surface, against the
@@ -52,6 +53,25 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.deepEqual(await intercom.command("off"), { level: "info", text: "Intercom is already off." });
 		await intercom.command("on Backend");
 		assert.notEqual(daemon.registrations()[0]?.activationId, first!.activationId, "each opt-in gets a new activation id");
+	});
+
+	test("a read shows each message's sender beside its text, cleaned of control and bidi characters, also across a capped batch", async (t) => {
+		const path = socketIn(t);
+		const daemon = await startIntercomLocalIpc(path);
+		t.after(() => daemon.close());
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		await intercom.command("on Backend");
+		const activationId = daemon.registrations()[0]!.activationId;
+		const senders = [{ deviceId: "dev_a", name: "work\u202ebox\u0007" }, { deviceId: "dev_b", name: "tars" }];
+		for (let index = 0; index < 10; index += 1) assert.equal(daemon.admit(activationId, `m${index}`, senders[index % 2]!), "admitted");
+		const shown = (indexes: number[]) => JSON.stringify(indexes.map((index) => ({ from: index % 2 ? "tars" : "work box", text: `m${index}` })));
+		assert.deepEqual(await intercom.read(), {
+			customType: INTERCOM_INBOX_CUSTOM_TYPE,
+			body: `${INTERCOM_INBOX_LABEL}\n${shown([0, 1, 2, 3, 4, 5, 6, 7])}\n… 2 more intercom messages are waiting; they will be shown on your next turn`,
+		});
+		assert.deepEqual(await intercom.read(), { customType: INTERCOM_INBOX_CUSTOM_TYPE, body: `${INTERCOM_INBOX_LABEL}\n${shown([8, 9])}` });
+		assert.equal(await intercom.read(), undefined);
 	});
 
 	test("a refused registration reports the daemon's reason and leaves the session off", async (t) => {

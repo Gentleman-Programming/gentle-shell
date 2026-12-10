@@ -491,7 +491,8 @@ async function linkedHost(t: TestContext) {
 	const settle = async () => { for (let tick = 0; tick < 20; tick += 1) await new Promise((resolve) => setImmediate(resolve)); };
 	return { host, listed, send, batches, settle };
 }
-const batchOf = (messages: string[], more = "") => `${INTERCOM_INBOX_LABEL}\n${JSON.stringify(messages)}${more}`;
+/** Each message carries the device name the peer paired as (`peer`), beside its text. */
+const batchOf = (messages: string[], more = "") => `${INTERCOM_INBOX_LABEL}\n${JSON.stringify(messages.map((text) => ({ from: "peer", text })))}${more}`;
 
 test("an opted-in session is listed, a remote message never wakes it, and only a user-started turn reads it once", { timeout: BOUND_MS * 4 }, async (t) => {
 	const { host, listed, send, batches, settle } = await linkedHost(t);

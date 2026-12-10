@@ -1,8 +1,9 @@
-// `gentle-shell intercom serve|pair|link|unlink|peers` (#3664 T11, T10b): the LAN intercom.
-// `serve` runs this machine's daemon in the foreground on an explicit address; the
-// other commands are offline pairing and peer config and never dial a peer.
-// `pair` runs on the receiving machine and issues an intercom-only credential; `link`
-// stores it on the connecting machine. A token is printed only by `pair`, once.
+// `gentle-shell intercom serve|pair|link|unlink|peers|devices|revoke` (#3664 T11, T10b):
+// the LAN intercom. `serve` runs this machine's daemon in the foreground on an explicit
+// address; the other commands are offline pairing and peer config and never dial a peer.
+// `pair` runs on the receiving machine and issues an intercom-only credential named
+// after the machine that will hold it; `link` stores it on that machine; `devices` and
+// `revoke` manage the issued credentials. Only `pair` prints a token, once.
 
 import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
@@ -16,7 +17,7 @@ import { loadOrCreateServeTls } from "./serve-tls.ts";
 // The credential grants only list and send, never DEFAULT_PAIR_SCOPES.
 const INTERCOM_SCOPES: readonly ServeScope[] = ["intercom"];
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
-const USAGE = "expected serve, pair, link, unlink or peers";
+const USAGE = "expected serve, pair, link, unlink, peers, devices or revoke";
 
 export interface IntercomCliIo {
 	argv: string[];
@@ -44,7 +45,12 @@ function parse(args: string[], valued: readonly string[]): Parsed {
 			const value = args[(i += 1)];
 			if (value === undefined) throw new UsageError(`${arg} needs a value`);
 			options.set(arg, value);
-		} else if (arg.startsWith("-")) throw new UsageError(`unknown option "${arg}"`);
+		} else if (arg.startsWith("-")) {
+			// Only the option's name is reported: a value after "=" can be a token.
+			const name = arg.split("=")[0];
+			if (name !== arg && valued.includes(name)) throw new UsageError(`option "${name}" takes its value as the next argument, not after "="`);
+			throw new UsageError(name !== arg && name === "--json" ? `option "--json" takes no value` : `unknown option "${name}"`);
+		}
 		else positional.push(arg);
 	}
 	return { positional, options, json };
@@ -83,27 +89,35 @@ function readPeers(agentHome: string): IntercomPeersConfig {
 	return read.config;
 }
 
+/** The credentials this machine issued. The admin token is throwaway, never stored or printed. */
+function issued(io: IntercomCliIo): ServeAuth {
+	return new ServeAuth({ devicesFile: intercomDevicesFile(gentlePiConfigHome(io.env)), adminToken: randomBytes(32).toString("base64url") });
+}
+
 function pair(args: string[], io: IntercomCliIo): void {
-	const parsed = parse(args, ["--name", "--address"]);
+	const parsed = parse(args, ["--for", "--name", "--address"]);
 	positionals(parsed, []);
 	const address = parsed.options.get("--address");
 	if (address !== undefined) checkedAddress(address, "--address", 1);
+	// The credential is named after the machine that will hold it, so `revoke` can tell them apart.
+	const holder = parsed.options.get("--for") ?? `peer-${randomBytes(3).toString("hex")}`;
+	if (!NAME.test(holder)) throw new UsageError("--for must be 1-32 letters, digits, dots, dashes, or underscores");
+	// --name is this machine's name in the printed link line.
 	const name = parsed.options.get("--name") ?? (hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || "peer");
 	if (!NAME.test(name)) throw new UsageError("--name must be 1-32 letters, digits, dots, dashes, or underscores");
-	const configHome = gentlePiConfigHome(io.env);
-	const { fingerprint } = loadOrCreateServeTls(intercomTlsDir(configHome), { commonName: "gentle-shell intercom", dnsNames: [hostname()], ips: [] });
-	// The admin token is never stored or printed: this process only issues one credential.
-	const auth = new ServeAuth({ devicesFile: intercomDevicesFile(configHome), adminToken: randomBytes(32).toString("base64url") });
-	const redeemed = auth.redeem(auth.mintPairingCode(INTERCOM_SCOPES).code, `intercom ${name}`);
+	const { fingerprint } = loadOrCreateServeTls(intercomTlsDir(gentlePiConfigHome(io.env)), { commonName: "gentle-shell intercom", dnsNames: [hostname()], ips: [] });
+	const auth = issued(io);
+	const redeemed = auth.redeem(auth.mintPairingCode(INTERCOM_SCOPES).code, holder);
 	if ("error" in redeemed) throw new Error(`could not issue a credential (${redeemed.error})`);
-	const { token } = redeemed;
+	const { token, device } = redeemed;
 	if (parsed.json) {
-		io.stdout(`${JSON.stringify({ token, fingerprint, scopes: [...INTERCOM_SCOPES] })}\n`);
+		io.stdout(`${JSON.stringify({ token, fingerprint, scopes: [...INTERCOM_SCOPES], device: { id: device.id, name: device.name } })}\n`);
 		return;
 	}
 	io.stdout([
-		"Issued an intercom-only credential (list and send, nothing else) for this machine.",
+		`Issued an intercom-only credential (list and send, nothing else) for ${holder} to reach this machine.`,
 		"The token is a secret and is shown once: it is not stored here, only its hash.",
+		`Credential:  ${device.name} (${device.id}), revoke it here with: gentle-shell intercom revoke ${device.id}`,
 		`Token:       ${token}`,
 		`Fingerprint: ${fingerprint}`,
 		address === undefined ? "On the other machine, run (with this machine's intercom address as <host:port>):" : "On the other machine, run:",
@@ -146,7 +160,10 @@ function unlink(args: string[], io: IntercomCliIo): number {
 		return 1;
 	}
 	writeIntercomPeers(agentHome, { ...config, peers: config.peers.filter((peer) => peer.name !== name) });
-	io.stdout(parsed.json ? `${JSON.stringify({ name, removed: true })}\n` : `Unlinked peer ${name}.\n`);
+	const note = `the credential stays valid on ${name} until it is revoked there with: gentle-shell intercom revoke`;
+	io.stdout(parsed.json
+		? `${JSON.stringify({ name, removed: true, credentialRevoked: false, note })}\n`
+		: `Unlinked peer ${name}. Its credential stays valid on ${name} until it is revoked there with: gentle-shell intercom revoke\n`);
 	return 0;
 }
 
@@ -158,6 +175,37 @@ function peers(args: string[], io: IntercomCliIo): void {
 	if (parsed.json) io.stdout(`${JSON.stringify({ peers: list })}\n`);
 	else if (list.length === 0) io.stdout("No intercom peers linked.\n");
 	else io.stdout(list.map((peer) => `${peer.name}  ${showAddress(peer.host, peer.port)}  ${peer.fingerprint ?? "(no fingerprint)"}\n`).join(""));
+}
+
+function devices(args: string[], io: IntercomCliIo): void {
+	const parsed = parse(args, []);
+	positionals(parsed, []);
+	// Fields are picked one by one so a token hash can never reach the output.
+	const list = issued(io).listDevices()
+		.map((device) => ({ id: device.id, name: device.name, scopes: device.scopes, createdAt: device.createdAt, lastUsedAt: device.lastUsedAt ?? null }));
+	if (parsed.json) io.stdout(`${JSON.stringify({ devices: list })}\n`);
+	else if (list.length === 0) io.stdout("No intercom credentials issued.\n");
+	else io.stdout(list.map((d) => `${d.id}  ${d.name}  ${d.scopes.join(",")}  created ${d.createdAt}  last used ${d.lastUsedAt ?? "never"}\n`).join(""));
+}
+
+function revoke(args: string[], io: IntercomCliIo): number {
+	const parsed = parse(args, []);
+	const [target] = positionals(parsed, ["id|name"]);
+	const auth = issued(io);
+	const all = auth.listDevices();
+	const byId = all.filter((device) => device.id === target);
+	const matches = byId.length > 0 ? byId : all.filter((device) => device.name === target);
+	if (matches.length > 1) throw new UsageError(`more than one credential is named "${target}"; revoke one by id: ${matches.map((device) => device.id).join(", ")}`);
+	if (matches.length === 0) {
+		io.stderr(`gentle-shell intercom: no intercom credential with id or name "${target}"\n`);
+		return 1;
+	}
+	const [{ id, name }] = matches;
+	auth.revoke(id);
+	io.stdout(parsed.json
+		? `${JSON.stringify({ id, name, revoked: true })}\n`
+		: `Revoked intercom credential ${name} (${id}). A running intercom daemon rejects it immediately; it reloads the devices file.\n`);
+	return 0;
 }
 
 function serveArgs(args: string[]) {
@@ -199,6 +247,8 @@ export function runIntercom(io: IntercomCliIo): number | Promise<number> {
 		else if (command === "link") link(args, io);
 		else if (command === "unlink") return unlink(args, io);
 		else if (command === "peers") peers(args, io);
+		else if (command === "devices") devices(args, io);
+		else if (command === "revoke") return revoke(args, io);
 		else throw new UsageError(command === undefined ? `missing subcommand (${USAGE})` : `unknown subcommand "${command}" (${USAGE})`);
 		return 0;
 	} catch (error) {

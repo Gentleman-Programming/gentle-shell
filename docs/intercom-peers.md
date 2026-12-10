@@ -89,15 +89,19 @@ that certificate.
 
 ### 3. Issue a credential on B
 
-Run `gentle-shell intercom pair --name <name-for-B>` on B. It mints a single-use
-pairing code with the `intercom` scope only, redeems it on B at once, and prints
-the resulting token once, with B's TLS fingerprint and the
-`gentle-shell intercom link` line to run on A. B keeps only the token's hash, in
-an owner-only devices file. The token is the secret you move between the
-machines by hand; B never broadcasts it, and nothing about it is derived from
-the network. With `--address <host:port>` (B's `--bind` address) the printed
-line is complete; without it, it holds a `<host:port>` placeholder. `--json`
-prints `{token, fingerprint, scopes}` instead.
+Run `gentle-shell intercom pair --for <name-of-A> --name <name-for-B>` on B. It
+mints a single-use pairing code with the `intercom` scope only, redeems it on B
+at once, and prints the resulting token once, with B's TLS fingerprint, the
+credential's name and id, and the `gentle-shell intercom link` line to run on A.
+`--for` names the credential after the machine that will hold it (A), so B can
+tell its credentials apart and revoke one; without it, the name is
+`peer-<random>` and is printed. `--name` is B's name in the printed link line
+(default: B's host name). B keeps only the token's hash, in an owner-only
+devices file. The token is the secret you move between the machines by hand; B
+never broadcasts it, and nothing about it is derived from the network. With
+`--address <host:port>` (B's `--bind` address) the printed line is complete;
+without it, it holds a `<host:port>` placeholder. `--json` prints
+`{token, fingerprint, scopes, device: {id, name}}` instead.
 
 ### 4. Link B on A
 
@@ -107,7 +111,8 @@ machine alias, the explicit `host:port`, the fingerprint, and the token) in
 repository or a committed config file. The token is part of that command line,
 so keep it out of a shell history you share. `gentle-shell intercom peers` lists
 the links without their tokens, and `gentle-shell intercom unlink <name>` removes
-one.
+one from A. Unlinking does not revoke anything: the credential stays valid on B
+until it is revoked there with `gentle-shell intercom revoke`.
 
 ### 5. Verify the TLS fingerprint out-of-band
 
@@ -141,7 +146,9 @@ again and gets a new activation id, so a sender that listed the old one gets
 
 Messages are read on your own turn. An arriving message never wakes, starts, or
 steers the session; it waits in B's daemon until the user starts the next turn,
-which shows the queued messages once, labeled as untrusted peer data. Turns that
+which shows the queued messages once, labeled as untrusted peer data. Each
+message shows beside its text the device name the sending machine was paired
+as, with control and bidi characters removed. Turns that
 another extension starts, such as a subagent wake or a model-fallback resume,
 read nothing. One turn shows at most 8 messages or 16 KiB; the rest stay queued
 behind a line saying how many more are waiting, and the next turn shows them.
@@ -150,12 +157,20 @@ behind a line saying how many more are waiting, and the next turn shows them.
 
 From a session on A, the orchestrator session list shows the other machine's
 opted-in sessions as `machine / alias`, for example
-`- workbox / Backend · remote · id workbox/act-1`, after the local sessions; a
-linked machine that cannot list shows one `unavailable` row instead. Pick one and
-send with the normal message tool, passing that `machine/activation` id as the
-recipient. The send asks for the same consent as a local one. An answer that
-times out after the request reached the other machine is reported as possibly
-queued: do not resend it blindly.
+`- workbox / Backend · remote · id workbox/act-1`, after the local sessions. At
+most 32 rows are shown per machine; a note row counts the rest and any row whose
+alias or id this client does not accept (control, bidi or line separator
+characters in the alias, or an id outside `A-Z a-z 0-9 _ -`). A linked machine
+that cannot list shows one `unavailable` row with a token-free reason instead,
+for example `unavailable (unreachable: presented a certificate fingerprint that is
+not the pinned one)` or `unavailable (unreachable: could not be reached)`. Pick one
+and send with the normal message tool, passing that `machine/activation` id as the
+recipient. A remote message is at most 4096 UTF-8 bytes, checked before anything
+else. Every remote send asks for consent naming `machine / alias` and stating that
+the message leaves this machine over the LAN; it offers only "Allow once", and a
+session-wide grant never covers a remote recipient. Cancelling the tool call
+cancels the send in flight. An answer that times out after the request reached
+the other machine is reported as possibly queued: do not resend it blindly.
 
 If B's session is not listed, check, in this order: that it opted in, that B's
 listener is running on the configured address, that A's peer entry has the
@@ -189,10 +204,16 @@ scope is refused, not narrowed.
 - On the connecting side, the credential is part of the peer entry in
   `<agentHome>/gentle-agents/intercom-peers.json`, under the agent home and
   owner-only. It is never stored in a repository.
-- Revocation takes effect at once: the device record is deleted, its outstanding
-  tickets die, and any of its live streams are closed. The next list or send
-  from that peer fails; nothing is queued for it, and re-linking requires a new
-  pairing code.
+- On the listening side, `gentle-shell intercom devices [--json]` lists the
+  credentials this machine issued (id, name, scopes, created, last used), never
+  a token or its hash. `gentle-shell intercom revoke <id|name> [--json]` revokes
+  exactly one: by id, or by name when only one credential has it (an ambiguous
+  name exits 2 and lists the ids; an unknown one exits 1).
+- Revocation takes effect at once: the device record is deleted from the
+  devices file, and a running intercom daemon reloads that file, so the next
+  list or send from that peer fails without a restart; nothing is queued for
+  it, and re-linking requires a new pairing. `unlink` on the connecting side
+  only removes the peer entry there; it revokes nothing.
 - Linking is per pair of machines. There is no shared secret, no account, and no
   central authority that could authorize a third machine.
 

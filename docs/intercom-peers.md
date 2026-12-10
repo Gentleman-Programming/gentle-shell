@@ -61,14 +61,26 @@ receive until a port was opened.
 
 ### 2. Start B's listener
 
-Start the intercom bridge on B with that address. The bridge is a listener
-built on the vendored `serve` TLS and HTTP helpers, and it exposes a GET route
-that lists opted-in activations plus a POST route that delivers to the passive
-inbox. Off loopback it serves HTTPS only: asked to listen on any host other than
-`127.0.0.0/8`, `::1`, or `localhost` without TLS material, it refuses to start
-and opens no listener. On loopback it may serve plain HTTP, which only the same
-machine can reach. The exact command and route paths land with the
-implementation.
+On B, run the intercom daemon on that address, with the explicit port from
+step 1 (for example `192.168.1.20:8443`, never `0.0.0.0` and never port `0`
+on a machine a peer must reach again):
+
+```sh
+gentle-shell intercom serve --bind 192.168.1.20:8443
+```
+
+It prints one ready line, `intercom: serving on <host>:<port> (fingerprint <fp>)`
+(`--json` prints `{host, port, fingerprint}` instead), and runs in the
+foreground until Ctrl+C or SIGTERM, then closes the listener and frees the
+port. Write an IPv6 address as `[fe80::1]:8443`. One daemon runs per machine
+and home: a second `serve` on the same home exits 1 with "already listening",
+and a port in use also exits 1; a missing or malformed `--bind` exits 2.
+
+The daemon is a listener built on the vendored `serve` TLS and HTTP helpers. It
+exposes a GET route that lists the sessions that opted in plus a POST route that
+delivers to their passive inbox, and it always serves HTTPS with this machine's
+TLS identity, on loopback too. Sessions on B reach it through an owner-only
+local socket under `<agentHome>/gentle-agents/intercom/`, never over the network.
 
 The listener's TLS identity is a self-signed certificate created on first run
 and kept owner-only (`0600`) in B's serve directory. B's identity for a peer is
@@ -90,14 +102,16 @@ unless you add `--replace`, which issues the new credential, revokes the earlier
 one of that name, and says which. `--name` is B's name in the printed link line
 (default: B's host name). B keeps only the token's hash, in an owner-only
 devices file. The token is the secret you move between the machines by hand; B
-never broadcasts it, and nothing about it is derived from the network. `--json`
-prints `{token, fingerprint, scopes, device: {id, name}, linkCommand, revoked}`
+never broadcasts it, and nothing about it is derived from the network. With
+`--address <host:port>` (B's `--bind` address) the printed line is complete;
+without it, it holds a `<host:port>` placeholder. `--json` prints
+`{token, fingerprint, scopes, device: {id, name}, linkCommand, revoked}`
 instead, where `linkCommand` is the link line and `revoked` lists the ids
 `--replace` revoked.
 
 ### 4. Link B on A
 
-On A, run the printed line with B's `host:port`:
+On A, run the printed line, with B's `host:port` in place of any placeholder:
 
 ```sh
 gentle-shell intercom link <name-for-B> <host:port> --token - --fingerprint <fp>
@@ -220,6 +234,20 @@ confusion:
 The inbox is bounded: currently 32 queued messages and 4096 bytes per message
 (UTF-8, non-empty after trimming). Past those bounds a message is rejected as
 `invalid-message` or `full` rather than truncated or retried forever.
+
+A session's alias is 1 to 32 characters: letters, digits, spaces, dots,
+underscores and dashes, starting with a letter or digit (`Backend`,
+`Front end 2`). Opting in with any other alias is refused, so a listed alias
+cannot read like an instruction.
+
+A read is two-phase: the local daemon holds the batch it returned until the
+session acknowledges it. A read that times out on the session's side fails on
+its own; the connection, the opt-in and the held batch stay, the daemon's late
+answer is discarded, and the next read returns the same batch, so nothing is
+lost. Opting in or out is different: the daemon may have applied a request
+whose answer timed out, so the session drops the connection instead, and the
+daemon drops every opt-in made on it. Nothing stale stays listed, and opting
+in again starts clean.
 
 A destination is an activation, not a name. If the session you listed closed, or
 a different session took over the same alias, delivery is rejected as

@@ -161,17 +161,18 @@ test("helpText keeps its previous setup and version lines", () => {
 	assert.ok(text.includes("       gentle-shell tower [--no-open] [--port <n>] [--json]"));
 });
 
-test("helpText lists the intercom commands, without serve", () => {
+test("helpText lists the intercom commands, serve included", () => {
 	const text = helpText();
-	assert.ok(text.includes("       gentle-shell intercom pair [--for <holder-name> [--replace]] [--name <this-machine>] [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom serve --bind <host:port> [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom pair [--for <holder-name> [--replace]] [--name <this-machine>] [--address <host:port>] [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom link <name> <host:port> --token - --fingerprint <fp> [--json]"));
 	assert.match(text, /a name\n\s+already in use is refused, and --replace issues a new one, then revokes the\n\s+live credential of that name\./);
 	assert.match(text, /--token - reads the token from stdin; --token <value> exposes it to shell\n\s+history and the process list\./);
 	assert.ok(text.includes("       gentle-shell intercom unlink <name> [--json] | peers [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom devices [--json] | revoke <id|name> [--json]"));
 	assert.match(text, /\n  intercom +Link this machine/);
+	assert.match(text, /\n {19}'serve' runs this machine's intercom daemon on --bind until Ctrl\+C/);
 	assert.match(text, /'devices' lists the credentials this machine issued \(never tokens\); 'revoke'/);
-	assert.doesNotMatch(text, /intercom serve/);
 });
 
 test("parseLauncherArgs hands intercom its arguments and keeps the other commands as before", () => {

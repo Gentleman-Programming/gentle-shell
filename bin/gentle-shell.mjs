@@ -2241,7 +2241,7 @@ async function main() {
 			stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
 		return;
 	}
-	// `gentle-shell intercom`: LAN intercom pairing and peers, kept in the agent and
+	// `gentle-shell intercom`: LAN intercom daemon, pairing and peers, kept in the agent and
 	// config homes a session launched from here uses (as buildPiInvocation sets them).
 	if (args.command === "intercom") {
 		const bundled = resolveBundledInstall({ packageRoot, platform: process.platform, fs: bundledFs });
@@ -2254,7 +2254,7 @@ async function main() {
 		if (configHome === undefined) delete env[GENTLE_SHELL_CONFIG_HOME_ENV];
 		else env[GENTLE_SHELL_CONFIG_HOME_ENV] = configHome;
 		const { readTokenLine, runIntercom } = await import("../runtime/intercom-cli.mjs");
-		process.exitCode = runIntercom({ argv: args.commandArgs, env, stdin: () => readTokenLine((text) => process.stderr.write(text)),
+		process.exitCode = await runIntercom({ argv: args.commandArgs, env, stdin: () => readTokenLine((text) => process.stderr.write(text)),
 			stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
 		return;
 	}

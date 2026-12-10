@@ -84,7 +84,7 @@ test("pair --for refuses a name a live credential already has unless --replace, 
 	const first = JSON.parse(run(env, ["pair", "--for", "tars", "--json"]).stdout);
 	const before = readFileSync(file, "utf8");
 	for (const argv of [["pair", "--for", "tars"], ["pair", "--for", "tars", "--json"]]) {
-		assert.deepEqual(run(env, argv), { code: 2, stdout: "", stderr: `gentle-shell intercom: a live credential is already named "tars" (${first.device.id}); pass --replace to revoke it and issue a new one\n` }, argv.join(" "));
+		assert.deepEqual(run(env, argv), { code: 2, stdout: "", stderr: `gentle-shell intercom: a live credential is already named "tars" (${first.device.id}); pass --replace to issue a new one and revoke it\n` }, argv.join(" "));
 	}
 	assert.equal(readFileSync(file, "utf8"), before, "a refused pair issues nothing");
 	const replaced = run(env, ["pair", "--for", "tars", "--replace", "--json"]);

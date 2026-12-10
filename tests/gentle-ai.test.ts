@@ -4726,9 +4726,10 @@ test("the panel Make default still saves unsaved routing edits first (#3840)", a
 
 // gentle-shell#3484: Save on the current default reuses the Make default path,
 // so new sessions read the edited routing instead of a stale models.json copy.
-async function saveFromPanel(t: test.TestContext, options: { active: string; saved: string; confirm?: boolean; bindFirst?: string; pin?: string }) {
-	const { fixture, storePath, writeStore, writeSettings, writePin, localPinPath } = profilesStoreFixture(t);
+async function saveFromPanel(t: test.TestContext, options: { active: string; saved: string; confirm?: boolean; bindFirst?: string; pin?: string; brokenSettings?: boolean }) {
+	const { fixture, storePath, settingsPath, writeStore, writeSettings, writePin, localPinPath } = profilesStoreFixture(t);
 	writeSettings();
+	if (options.brokenSettings) writeFileSync(settingsPath, "[]\n");
 	writeStore({ team: { worker: { model: "openai/alpha" } }, other: { worker: { model: "openai/other" } } }, options.active);
 	if (options.pin !== undefined) writePin(localPinPath, options.pin);
 	const manager = profileActionManager(fixture.root);
@@ -4805,7 +4806,7 @@ test("declining the apply dialog after saving the default keeps the save and say
 	const result = await saveFromPanel(t, { active: "team", saved: "team", confirm: false });
 	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
 	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
-	assert.match(result.lastScreen, /Saved "team"\. New sessions still use the previous routing until you Make default\./);
+	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
 });
 
 test("saving the default in a repository whose pin wins refreshes global routing without re-pinning or moving the live model (#3484)", async (t) => {
@@ -4813,6 +4814,14 @@ test("saving the default in a repository whose pin wins refreshes global routing
 	assert.equal(result.models?.worker?.model, "openai/edited", "new sessions elsewhere get the edited default");
 	assert.equal(result.pin, "other", "the pin is never rewritten by a Save");
 	assert.deepEqual(result.liveModels, [], "this repository runs its pinned profile, so the live orchestrator stays");
+});
+
+test("a failed apply after saving the default restores the routing from before the save, and keeps the save (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", brokenSettings: true });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback restores the pre-save default, not the edit");
+	assert.ok(result.notifications.some((message) => /could not apply profile "team"\. Restored: routing/.test(message)));
+	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
 });
 
 test("saving the default keeps a session bound through Enter on its own profile and live model (#3484)", async (t) => {

@@ -7,17 +7,21 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { unlockVaultBroker } from "../lib/vault-broker.ts";
-import { lockVault, setVaultBroker } from "../lib/vault-state.ts";
+import { engramVaultDirectory, lockVault, setVaultBroker } from "../lib/vault-state.ts";
 
-// The vault guard (odd/tasks/engram-vault.md S5): while the vault is unlocked,
-// path tools and shell words inside the vault directory are blocked, and so is
-// a direct ssh/scp/sftp, in every permission mode. It is lexical and can be
+// The vault guard (odd/tasks/engram-vault.md S5): whenever an Engram vault
+// exists (locked or unlocked), path tools and shell words inside the vault
+// directory are blocked, and so is a direct ssh/scp/sftp/slogin, in every
+// permission mode. With no vault nothing changes. It is lexical and can be
 // bypassed (`bash -c`, variables, interpreters); it steers a cooperating agent.
+//
+// Every harness points ENGRAM_DATA_DIR at its own temporary directory, so a
+// real ~/.engram/vault on the machine running the tests changes nothing.
 
 const FAKE = fileURLToPath(new URL("./fixtures/fake-engram.mjs", import.meta.url));
 type Handler = (event: { toolName: string; input: unknown; toolCallId: string }, ctx: ExtensionContext) => unknown;
 
-function toolCall(mode?: "yolo" | "super-yolo", onPrompt?: () => void) {
+function toolCall(mode?: "yolo" | "super-yolo", onPrompt?: () => void, engramDataDir = mkdtempSync(join(tmpdir(), "gentle-vault-guard-data-"))) {
 	const handlers: Handler[] = [];
 	const pi = {
 		on: (name: string, handler: Handler) => { if (name === "tool_call") handlers.push(handler); },
@@ -26,7 +30,7 @@ function toolCall(mode?: "yolo" | "super-yolo", onPrompt?: () => void) {
 	} as unknown as ExtensionAPI;
 	const home = mkdtempSync(join(tmpdir(), "gentle-vault-guard-home-"));
 	if (mode !== undefined) writeFileSync(join(home, "permission-mode.json"), `${JSON.stringify({ schema: "gentle-pi.permission-mode/v1", mode })}\n`);
-	createGentleAiExtension({ processEnv: { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: home }, nativeReviewCli: null })(pi);
+	createGentleAiExtension({ processEnv: { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: home, ENGRAM_DATA_DIR: engramDataDir }, nativeReviewCli: null })(pi);
 	const sessionManager = { getSessionId: () => "session-vault-guard", getBranch: () => [], getEntries: () => [] };
 	const ctx = { cwd: process.cwd(), hasUI: false, sessionManager, ui: { confirm: async () => false, select: async () => { onPrompt?.(); return undefined; } } } as unknown as ExtensionContext;
 	return async (toolName: string, input: unknown) => {
@@ -71,15 +75,15 @@ const DIRECT_SSH = [
 // that run ssh themselves are not recognized.
 const DOCUMENTED_BYPASSES = ["bash -c 'ssh h'", "s=ssh; $s h", "python -c \"import os; os.system('ssh h')\"", "rsync -e ssh a h:b", "GIT_SSH_COMMAND=ssh git push"];
 
-// Before this change these commands were admitted by the default harness; with
-// the vault locked they still are.
+// Before this change these commands were admitted by the default harness;
+// with no vault (no vault.json in the Engram data directory) they still are.
 for (const command of DIRECT_SSH) {
-	test(`locked vault: ${command} behaves as before (admitted)`, async () => {
+	test(`no vault: ${command} behaves as before (admitted)`, async () => {
 		assert.equal(await toolCall()("bash", { command }), undefined);
 	});
 }
 
-test("locked vault: a path that would be the vault directory is admitted as before", async () => {
+test("no vault: a path that would be the vault directory is admitted as before", async () => {
 	const call = toolCall();
 	assert.equal(await call("read", { path: join(tmpdir(), "gentle-vault-guard-x", "Vault-Dir", "vault.json") }), undefined);
 	assert.equal(await call("vault_ssh", { entry: "prod", command: "uptime" }), undefined);
@@ -147,4 +151,60 @@ test("unlocked vault: vault_ssh and vault_entries are not blocked or asked about
 	assert.equal(await call("vault_ssh", { entry: "prod", command: "ssh other-host; cat ~/.ssh/config" }), undefined);
 	assert.equal(await call("vault_entries", {}), undefined);
 	assert.equal(prompts, 0);
+});
+
+/** An Engram data directory whose vault exists (vault.json present) and is locked. */
+function lockedVault(t: test.TestContext): { dataDir: string; vaultDir: string } {
+	const dataDir = mkdtempSync(join(tmpdir(), "gentle-vault-guard-locked-"));
+	t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+	const vaultDir = join(dataDir, "vault");
+	mkdirSync(vaultDir);
+	writeFileSync(join(vaultDir, "vault.json"), "{}");
+	return { dataDir, vaultDir };
+}
+
+for (const mode of [undefined, "yolo", "super-yolo"] as const) {
+	test(`locked vault that exists (${mode ?? "default"} mode): direct ssh, scp, sftp and slogin are blocked with the locked reason`, async (t) => {
+		const { dataDir } = lockedVault(t);
+		let prompts = 0;
+		const call = toolCall(mode, () => { prompts += 1; }, dataDir);
+		for (const command of ["ssh user@host uptime", "scp f host:/tmp", "sftp host", "slogin host", "env FOO=1 ssh host", "sudo ssh host"]) {
+			const result = await call("bash", { command });
+			assert.equal(result?.block, true, command);
+			assert.match(result!.reason!, /vault is locked/, command);
+			assert.match(result!.reason!, /\/gentle:vault/, command);
+			assert.match(result!.reason!, /vault_ssh/, command);
+			assert.match(result!.reason!, /do not ask the user for credentials/, command);
+		}
+		assert.equal(prompts, 0);
+	});
+}
+
+test("locked vault that exists: the vault directory is blocked for path tools and shell commands", async (t) => {
+	const { dataDir, vaultDir } = lockedVault(t);
+	const call = toolCall("super-yolo", undefined, dataDir);
+	const file = join(vaultDir, "vault.json");
+	for (const result of [await call("read", { path: file }), await call("bash", { command: `cat ${JSON.stringify(file)}` })]) {
+		assert.equal(result?.block, true);
+		assert.match(result!.reason!, /Engram vault directory/);
+	}
+	assert.equal(await call("bash", { command: "echo ssh" }), undefined);
+});
+
+test("a vault directory without vault.json is no vault: nothing is blocked", async (t) => {
+	const dataDir = mkdtempSync(join(tmpdir(), "gentle-vault-guard-empty-"));
+	t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+	mkdirSync(join(dataDir, "vault"));
+	const call = toolCall(undefined, undefined, dataDir);
+	assert.equal(await call("bash", { command: "ssh host uptime" }), undefined);
+	assert.equal(await call("read", { path: join(dataDir, "vault", "other.json") }), undefined);
+});
+
+test("the vault directory follows Engram's rule: ENGRAM_DATA_DIR when not blank, else <home>/.engram", () => {
+	const home = join(tmpdir(), "some-home");
+	const homeKey = process.platform === "win32" ? "USERPROFILE" : "HOME";
+	assert.equal(engramVaultDirectory({ ENGRAM_DATA_DIR: join(tmpdir(), "data"), [homeKey]: home }), join(tmpdir(), "data", "vault"));
+	assert.equal(engramVaultDirectory({ ENGRAM_DATA_DIR: "  ", [homeKey]: home }), join(home, ".engram", "vault"));
+	assert.equal(engramVaultDirectory({ [homeKey]: home }), join(home, ".engram", "vault"));
+	assert.equal(engramVaultDirectory({}), undefined, "no home directory, no vault");
 });

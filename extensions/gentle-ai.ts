@@ -10,7 +10,7 @@ import { filterChildSessionContextFiles, type ContextFileOptions } from "../lib/
 import { commandPositionWords, dataArgumentRanges, recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
 import { defaultTempScratchFs, isTempScratchRemoval, type TempScratchFs } from "../lib/yolo-temp-scratch.ts";
 import { SHELL_COMMAND_TOOLS } from "../lib/background-jobs.ts";
-import { unlockedVaultDirectory } from "../lib/vault-state.ts";
+import { existingVaultDirectory, isVaultUnlocked } from "../lib/vault-state.ts";
 import { evaluateDeliveredTestTool } from "../lib/delivered-test-lint.ts";
 import { commitSliceToolResult } from "../lib/commit-slice-signal.ts";
 import { withReviewerProgress } from "../lib/reviewer-stream.ts";
@@ -2810,11 +2810,11 @@ function evaluateSensitivePathTool(
 	return commandPath === undefined ? undefined : sensitivePathBlock(commandPath);
 }
 
-// Engram vault guard (odd/tasks/engram-vault.md S5). Only while the vault is
-// unlocked in this process: a path tool or a shell word inside the vault
-// directory, and a shell segment whose command is ssh, scp, sftp or slogin, are
-// blocked in every permission mode. With the vault locked it returns at once,
-// so nothing changes for anyone. Like the sensitive-path check this is
+// Engram vault guard (odd/tasks/engram-vault.md S5). Whenever an Engram vault
+// exists, locked or unlocked (the user's decision, L8): a path tool or a shell
+// word inside the vault directory, and a shell segment whose command is ssh,
+// scp, sftp or slogin, are blocked in every permission mode. With no vault it
+// returns at once, so nothing changes for anyone. Like the sensitive-path check this is
 // lexical and can be bypassed (`bash -c`, variables, interpreters, a copied
 // program): it steers a cooperating agent toward vault_ssh, it is not the
 // security boundary. The boundary is that the model never holds a credential
@@ -2845,8 +2845,8 @@ function isVaultPathWord(word: string, roots: readonly string[], cwd: string | u
 	return false;
 }
 
-function evaluateVaultTool(toolName: string, input: unknown, cwd?: string): ToolCallEventResult | undefined {
-	const dir = unlockedVaultDirectory();
+function evaluateVaultTool(toolName: string, input: unknown, env: NodeJS.ProcessEnv, cwd?: string): ToolCallEventResult | undefined {
+	const dir = existingVaultDirectory(env);
 	if (dir === undefined) return undefined;
 	const host = currentPolicyPathHost();
 	const roots = vaultRootsFor(dir, host);
@@ -2873,7 +2873,9 @@ function evaluateVaultTool(toolName: string, input: unknown, cwd?: string): Tool
 		if (VAULT_DIRECT_SSH_COMMANDS.has(name)) {
 			return {
 				block: true,
-				reason: `Gentle AI blocked a direct ${name} command while the Engram vault is unlocked. Use the vault_ssh tool with an entry the user switched on in /gentle:vault (vault_entries lists them); do not ask the user for credentials.`,
+				reason: isVaultUnlocked()
+					? `Gentle AI blocked a direct ${name} command while the Engram vault is unlocked. Use the vault_ssh tool with an entry the user switched on in /gentle:vault (vault_entries lists them); do not ask the user for credentials.`
+					: `Gentle AI blocked a direct ${name} command because an Engram vault exists and SSH goes through it. The vault is locked: the user unlocks it and switches an entry on with /gentle:vault, then the vault_ssh tool works; do not ask the user for credentials.`,
 			};
 		}
 	}
@@ -13631,7 +13633,7 @@ function createGentleAiExtensionForTesting(
 			typeof ctx.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : undefined,
 		);
 		if (sensitivePathDenied) return sensitivePathDenied;
-		const vaultDenied = evaluateVaultTool(event.toolName, event.input, typeof ctx.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : undefined);
+		const vaultDenied = evaluateVaultTool(event.toolName, event.input, permissionEnvironment, typeof ctx.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : undefined);
 		if (vaultDenied) return vaultDenied;
 		const surfaceDenied = evaluateExecutionSurfaceTool(event.toolName, event.input);
 		if (surfaceDenied) return surfaceDenied;

@@ -10,6 +10,8 @@
 // entries or disk. Grants themselves live in the broker's memory and end when
 // it stops (lock, or this process exits and closes the broker's stdin).
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { unlockVaultBroker, type VaultBroker, type VaultBrokerOptions, type VaultGrantSession } from "./vault-broker.ts";
 
@@ -43,6 +45,33 @@ export function vaultBroker(): VaultBroker | undefined {
 /** The vault directory from the broker's ready line, only while unlocked. */
 export function unlockedVaultDirectory(): string | undefined {
 	return vaultBroker()?.dir;
+}
+
+/**
+ * Engram's vault directory for an environment, by Engram's own rule
+ * (cmd/engram/main.go, internal/store DefaultConfig): `<ENGRAM_DATA_DIR>/vault`
+ * when that variable is not blank, else `<home>/.engram/vault`, home being
+ * %USERPROFILE% on Windows and $HOME elsewhere (Go's os.UserHomeDir).
+ * Undefined when there is no home directory, where Engram cannot run either.
+ */
+export function engramVaultDirectory(env: NodeJS.ProcessEnv): string | undefined {
+	const dataDir = env.ENGRAM_DATA_DIR;
+	if (dataDir !== undefined && dataDir.trim() !== "") return join(dataDir, "vault");
+	const home = process.platform === "win32" ? env.USERPROFILE : env.HOME;
+	return home ? join(home, ".engram", "vault") : undefined;
+}
+
+/**
+ * The directory of an Engram vault that exists, locked or unlocked: the one
+ * the broker reported while unlocked, otherwise Engram's vault directory when
+ * its `vault.json` is present. Checked on every call; undefined when there is
+ * no vault.
+ */
+export function existingVaultDirectory(env: NodeJS.ProcessEnv): string | undefined {
+	const unlocked = unlockedVaultDirectory();
+	if (unlocked !== undefined) return unlocked;
+	const dir = engramVaultDirectory(env);
+	return dir !== undefined && existsSync(join(dir, "vault.json")) ? dir : undefined;
 }
 
 // While the vault is unlocked this process has no SSH agent variables, so no

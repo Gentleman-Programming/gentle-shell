@@ -230,7 +230,7 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 		pi.registerTool({
 			name: "vault_ssh",
 			label: "Vault SSH",
-			description: `Run one command on an SSH target from the Engram vault that the user switched on for this session. The vault broker connects with the user's credentials; you never see them. Use this instead of ssh, scp or sftp while the vault is unlocked. ${CONTROL}`,
+			description: `Run one command on an SSH target from the Engram vault that the user switched on for this session. The vault broker connects with the user's credentials; you never see them. Direct ssh, scp, sftp and slogin are blocked whenever an Engram vault exists; use this tool instead. ${CONTROL}`,
 			parameters: {
 				type: "object",
 				additionalProperties: false,

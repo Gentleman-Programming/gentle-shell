@@ -18,7 +18,7 @@ import type {
 	ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { __testing, applyModelConfig, applyModelConfigAsync, createGentleAiExtension } from "../extensions/gentle-ai.ts";
-import { PROFILES_KIND, PROFILES_VERSION, bootstrapProfilesFile, readProfilesFileResult, readProfileWorkflow, type AgentProfilesFile } from "../lib/agent-profiles.ts";
+import { PROFILES_KIND, PROFILES_VERSION, bootstrapProfilesFile, profileExportPath, readProfilesFileResult, readProfileWorkflow, serializeProfileExport, type AgentProfilesFile } from "../lib/agent-profiles.ts";
 import { bindSessionProfile, readSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { freezeSessionProfileAtOwnStart, freezeSessionProfileAtStartup, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { createSessionProfileBind, createSessionProfileClear, createSessionProfileStartupBind, SESSION_PROFILE_CUSTOM_TYPE } from "../lib/session-profile-persistence.ts";
@@ -4718,6 +4718,186 @@ test("the panel Make default still saves unsaved routing edits first (#3840)", a
 	const store = readValidProfilesStore(storePath);
 	assert.equal(store.profiles.team?.worker?.model, "openai/edited", "Make default saves what you see");
 	assert.equal(store.active, "team");
+});
+
+// #3739: a profiles screen keeps the store it loaded at open. Every write must
+// re-read the store and apply only this screen's change, so another session's
+// saved change survives. `other` runs once the screen is open, standing in for
+// a second session saving to the same profiles.json.
+async function staleProfilesScreen(
+	t: test.TestContext,
+	options: {
+		profiles: Record<string, unknown>;
+		active?: string;
+		shown: string;
+		other: (writeStore: (profiles: Record<string, unknown>, active?: string) => void, storePath: string) => void;
+		actions: unknown[];
+		confirm?: boolean;
+		input?: string;
+	},
+): Promise<{ storePath: string; afterOther: string; confirms: number; screens: string[]; reopened: Array<{ config?: AgentModelConfig } | undefined> }> {
+	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore(options.profiles, options.active);
+	const manager = profileActionManager(fixture.root);
+	const tui = { terminal: { rows: 40 }, requestRender() {} };
+	const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+	let afterOther = "";
+	let confirms = 0;
+	const screens: string[] = [];
+	const reopened: Array<{ config?: AgentModelConfig } | undefined> = [];
+	const ui = {
+		notify() {},
+		confirm: async () => { confirms += 1; return options.confirm ?? true; },
+		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
+			if (screens.length === 0) {
+				options.other(writeStore, storePath);
+				afterOther = readFileSync(storePath, "utf8");
+			}
+			const panel = factory(tui, theme, undefined, () => {});
+			screens.push(flatScreen(stripAnsi(panel.render(400).join("\n"))));
+			// Press u to read back the routing this visit shows.
+			let shown: { config?: AgentModelConfig } | undefined;
+			factory(tui, theme, undefined, (value) => { shown = value as { config?: AgentModelConfig }; }).handleInput("u");
+			reopened.push(shown);
+			return options.actions[screens.length - 1] ?? { type: "close" };
+		},
+		input: async () => options.input,
+	};
+	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.openProfilesPanelLoop(ctx, live, options.shown);
+	return { storePath, afterOther, confirms, screens, reopened };
+}
+
+/** A profile as the store reads it back, without the undefined keys normalization adds. */
+const storedProfile = (value: unknown) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+
+const staleTeamBefore = { worker: { model: "openai/alpha" } };
+const staleTeamAfter = { orchestrator: { model: "openai/omega", thinking: "high" }, worker: { model: "openai/alpha" } };
+
+test("Save keeps another session's change to a profile this screen did not touch (#3739 R1a)", async (t) => {
+	const { storePath } = await staleProfilesScreen(t, {
+		profiles: { team: { orchestrator: { model: "openai/beta", thinking: "low" }, worker: { model: "openai/alpha" } }, fast: { worker: { model: "openai/beta" } } },
+		shown: "fast",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }),
+		actions: [{ type: "save", name: "fast", config: { worker: { model: "openai/gamma" } } }],
+	});
+	const store = readValidProfilesStore(storePath);
+	assert.deepEqual(storedProfile(store.profiles.team), staleTeamAfter, "the other session's team change survives");
+	assert.deepEqual(storedProfile(store.profiles.fast), { worker: { model: "openai/gamma" } }, "this screen's save lands");
+});
+
+test("Save keeps an orchestrator another session added to a profile this screen did not touch (#3739 R1d)", async (t) => {
+	const { storePath } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+		shown: "fast",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }),
+		actions: [{ type: "save", name: "fast", config: { worker: { model: "openai/gamma" } } }],
+	});
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team?.orchestrator), { model: "openai/omega", thinking: "high" });
+});
+
+test("Make default answered Yes keeps another session's change to another profile (#3739 R1c)", async (t) => {
+	for (const config of [{ worker: { model: "openai/gamma" } }, { worker: { model: "openai/beta" } }]) {
+		const { storePath, confirms } = await staleProfilesScreen(t, {
+			profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+			active: "team",
+			shown: "fast",
+			other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }, "team"),
+			actions: [{ type: "apply-global", name: "fast", config }],
+			confirm: true,
+		});
+		const store = readValidProfilesStore(storePath);
+		assert.equal(confirms, 1);
+		assert.deepEqual(storedProfile(store.profiles.team), staleTeamAfter, "the other session's team change survives");
+		assert.deepEqual(storedProfile(store.profiles.fast), config, "Make default saves what you see");
+		assert.equal(store.active, "fast");
+	}
+});
+
+test("Make default answered No leaves profiles.json byte-identical, even with unsaved edits (#3739 R1c, S3)", async (t) => {
+	const { storePath, afterOther, confirms } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+		active: "team",
+		shown: "fast",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }, "team"),
+		actions: [{ type: "apply-global", name: "fast", config: { worker: { model: "openai/gamma" } } }],
+		confirm: false,
+	});
+	assert.equal(confirms, 1, "the confirmation was asked");
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "No writes nothing");
+});
+
+test("Save refuses a profile another session changed since this screen showed it, keeping the draft (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore },
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamAfter }),
+		actions: [{ type: "save", name: "team", config: edited }],
+	});
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), staleTeamAfter, "the other session's change is not silently lost");
+	assert.ok(
+		(screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'),
+		screens[1],
+	);
+	assert.deepEqual(reopened[1]?.config, edited, "the draft stays on screen");
+});
+
+test("Make default refuses to save a profile another session changed, writing nothing (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, afterOther, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: edited }],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the save nor the claim was written");
+	assert.ok(
+		(screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'),
+		screens[1],
+	);
+	assert.deepEqual(reopened[1]?.config, edited, "the draft stays on screen");
+});
+
+test("Save after a refused conflict writes the draft over the refreshed baseline (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore },
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamAfter }),
+		actions: [{ type: "save", name: "team", config: edited }, { type: "save", name: "team", config: edited }],
+	});
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), edited);
+});
+
+test("rename, delete, duplicate, create and import keep another session's change to another profile (#3739 S2)", async (t) => {
+	const cases: Array<{ action: unknown; input?: string; expect: (store: AgentProfilesFile) => void }> = [
+		{ action: { type: "rename", name: "fast" }, input: "quick", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["quick", "team"]) },
+		{ action: { type: "delete", name: "fast" }, expect: (store) => assert.deepEqual(Object.keys(store.profiles), ["team"]) },
+		{ action: { type: "duplicate", name: "fast" }, input: "fast2", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["fast", "fast2", "team"]) },
+		{ action: { type: "create" }, input: "fresh", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["fast", "fresh", "team"]) },
+		{ action: { type: "import-profile" }, expect: (store) => assert.deepEqual(storedProfile(store.profiles.imported), { worker: { model: "openai/delta" } }) },
+	];
+	for (const { action, input, expect } of cases) await t.test((action as { type: string }).type, async (st) => {
+		const { storePath } = await staleProfilesScreen(st, {
+			profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+			shown: "fast",
+			other: (writeStore, path) => {
+				writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } });
+				writeFileSync(profileExportPath(dirname(path)), serializeProfileExport("imported", { worker: { model: "openai/delta" } }));
+			},
+			actions: [action],
+			confirm: true,
+			input,
+		});
+		const store = readValidProfilesStore(storePath);
+		assert.deepEqual(storedProfile(store.profiles.team), staleTeamAfter, "the other session's team change survives");
+		expect(store);
+	});
 });
 
 test("a workflow toggle persists without saving the routing draft it rides with (#3840)", async (t) => {

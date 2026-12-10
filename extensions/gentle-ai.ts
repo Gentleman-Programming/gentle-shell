@@ -131,6 +131,7 @@ import {
 	setProfileControlledEngineering,
 	setProfileOrchestratorMode,
 	updateProfile,
+	updateProfilesFile,
 	writeProfilesFileSync,
 	DEFAULT_ORCHESTRATOR_MODE,
 	type AgentProfilesFile,
@@ -6222,7 +6223,30 @@ interface ProfilesPanelReport {
 	status?: string;
 	/** Set by the caller: a workflow toggle was saved in the same use-session action. */
 	workflowSaved?: boolean;
+	/**
+	 * Set by the caller: Make default also saves the shown draft. It runs on the
+	 * store read right before the claim, after the confirmation (#3739 S3).
+	 */
+	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
 	selectedName?: string;
+}
+
+/** A profile's saved state for conflict checks: routing digest plus workflow entry; undefined when absent (#3739). */
+function profileRevision(file: AgentProfilesFile, name: string): string | undefined {
+	if (!hasOwnProfile(file.profiles, name)) return undefined;
+	return `${profileDefinitionDigest(file.profiles[name])}:${JSON.stringify(readProfileWorkflow(file, name))}`;
+}
+
+/** A save refused because another session changed the same profile since this screen showed it (#3739 S4). */
+class ProfileChangedElsewhereError extends Error {
+	readonly profile: string;
+	/** The store as read right before the refused write. */
+	readonly current: AgentProfilesFile;
+	constructor(profile: string, current: AgentProfilesFile) {
+		super(`"${profile}" was changed in another session. Reopened it with the saved values; your edits are still on screen.`);
+		this.profile = profile;
+		this.current = current;
+	}
 }
 
 function hasOwnProfile(profiles: Record<string, unknown>, name: string): boolean {
@@ -6561,6 +6585,14 @@ async function runProfilesPanelAction(
 			if (pinResolution) {
 				const localPath = pinResolution.status.localPath;
 				let pinNote: string;
+				if (report.saveDraft) {
+					try {
+						file = updateProfilesFile(path, report.saveDraft);
+					} catch (error) {
+						ctx.ui.notify(`el Gentleman could not save profile "${result.name}": ${profilesErrorMessage(error)}`, "warning");
+						return file;
+					}
+				}
 				try {
 					writeProfilePinSync(localPath, result.name);
 					pinNote = `el Gentleman applied profile "${result.name}" repo-scoped: this clone now pins it in ${sanitizeTerminalText(localPath)}.\nSubagent launches here keep resolving the pin; no global routing or orchestrator was written.`;
@@ -6710,10 +6742,15 @@ async function runProfilesPanelAction(
 			// the store first, then materialise routing, then the orchestrator. A claim
 			// that fails leaves routing untouched; anything that fails after the claim
 			// restores the previous claim and, when the previously active profile is
-			// known, the routing that profile implies.
-			const claimed = setActiveProfile(file, result.name);
+			// known, the routing that profile implies. The claim, and the draft save
+			// Make default asked for, apply to the store as it is on disk now (#3739).
+			let beforeClaim = file;
+			let claimed: AgentProfilesFile;
 			try {
-				writeProfilesFileSync(path, claimed);
+				claimed = updateProfilesFile(path, (current) => {
+					beforeClaim = current;
+					return setActiveProfile(report.saveDraft ? report.saveDraft(current) : current, result.name);
+				});
 			} catch (error) {
 				ctx.ui.notify(
 					`el Gentleman could not update ${sanitizeTerminalText(path)}: ${profilesErrorMessage(error)}`,
@@ -6721,9 +6758,10 @@ async function runProfilesPanelAction(
 				);
 				return file;
 			}
+			const previousActive = beforeClaim.active;
 			const previousActiveConfig =
-				file.active !== undefined && hasOwnProfile(file.profiles, file.active)
-					? normalizeModelConfig(file.profiles[file.active]) ?? {}
+				previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
+					? normalizeModelConfig(beforeClaim.profiles[previousActive]) ?? {}
 					: undefined;
 			// Set only when the orchestrator write succeeded, so the revert knows it has
 			// something to undo. A rollback closure (not a previous-bytes value) is used
@@ -6754,8 +6792,13 @@ async function runProfilesPanelAction(
 						restored = restored === "" ? "" : restored;
 					}
 				}
+				// Only the marker goes back; a draft saved with the claim stays saved.
+				let restoredFile = claimed;
 				try {
-					writeProfilesFileSync(path, file);
+					restoredFile = updateProfilesFile(path, (current) => ({
+						...current,
+						active: previousActive !== undefined && hasOwnProfile(current.profiles, previousActive) ? previousActive : undefined,
+					}));
 					restored = restored === "" ? "active marker" : `${restored} and active marker`;
 				} catch {
 					restored = restored === "" ? "nothing" : restored;
@@ -6768,7 +6811,7 @@ async function runProfilesPanelAction(
 					`el Gentleman could not apply profile "${result.name}". Restored: ${restored}.${unresolved}`,
 					"warning",
 				);
-				return file;
+				return restoredFile;
 			};
 			try {
 				await writeModelConfigAsync(ctx.cwd, normalized);
@@ -6854,8 +6897,7 @@ async function runProfilesPanelAction(
 				return file;
 			}
 			try {
-				const next = createProfile(file, name, {});
-				writeProfilesFileSync(path, next);
+				const next = updateProfilesFile(path, (current) => createProfile(current, name, {}));
 				report.status = `Profile "${name}" created.`;
 				report.selectedName = name;
 				return next;
@@ -6876,8 +6918,7 @@ async function runProfilesPanelAction(
 			}
 			const name = answer.trim() || suggested;
 			try {
-				const next = duplicateProfile(file, result.name, name);
-				writeProfilesFileSync(path, next);
+				const next = updateProfilesFile(path, (current) => duplicateProfile(current, result.name, name));
 				report.status = `Profile "${result.name}" duplicated as "${name}".`;
 				report.selectedName = name;
 				return next;
@@ -6899,8 +6940,7 @@ async function runProfilesPanelAction(
 				return file;
 			}
 			try {
-				const next = renameProfile(file, result.name, name);
-				writeProfilesFileSync(path, next);
+				const next = updateProfilesFile(path, (current) => renameProfile(current, result.name, name));
 				followProfileFallbacks(path, result.name, name);
 				// A pin stores a name, so a rename that did not follow it would leave every
 				// pinned repository with a name the store no longer defines, which silently
@@ -6952,8 +6992,7 @@ async function runProfilesPanelAction(
 			);
 			if (!approved) return file;
 			try {
-				const next = deleteProfile(file, result.name);
-				writeProfilesFileSync(path, next);
+				const next = updateProfilesFile(path, (current) => deleteProfile(current, result.name));
 				followProfileFallbacks(path, result.name, undefined);
 				return next;
 			} catch (error) {
@@ -7066,10 +7105,9 @@ async function runProfilesPanelAction(
 				if (!approved) return file;
 			}
 			try {
-				const next = hasOwnProfile(file.profiles, parsed.name)
-					? updateProfile(file, parsed.name, parsed.config)
-					: createProfile(file, parsed.name, parsed.config);
-				writeProfilesFileSync(path, next);
+				const next = updateProfilesFile(path, (current) => hasOwnProfile(current.profiles, parsed.name)
+					? updateProfile(current, parsed.name, parsed.config)
+					: createProfile(current, parsed.name, parsed.config));
 				const entries = Object.keys(parsed.config).length;
 				ctx.ui.notify(
 					`el Gentleman imported profile "${parsed.name}" (${entries} routing ${entries === 1 ? "entry" : "entries"}) from ${importPath}.`,
@@ -7253,11 +7291,22 @@ async function openProfilesPanelLoop(
 	let controlledDraftOverride: boolean | undefined;
 	// Read once per visit: the opening read serves the first one.
 	let authorityAvailable = true;
-	const writeDraft = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean): boolean => {
-		try {
-			let next = hasOwnProfile(file.profiles, name)
-				? updateProfile(file, name, cloneModelConfig(config))
-				: createProfile(file, name, cloneModelConfig(config));
+	// #3739 S4: each profile's saved state when this screen last showed or wrote
+	// it. A save whose profile no longer matches on disk is refused, not merged.
+	const baseline = new Map<string, string | undefined>();
+	const baselineOf = (name: string) => (baseline.has(name) ? baseline.get(name) : profileRevision(file, name));
+	const refreshAfterConflict = (conflict: ProfileChangedElsewhereError) => {
+		file = conflict.current;
+		baseline.set(conflict.profile, profileRevision(file, conflict.profile));
+		feedback = conflict.message;
+	};
+	// This screen's save of one profile, applied to the store read right before the write.
+	const saveMutation = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean) =>
+		(current: AgentProfilesFile): AgentProfilesFile => {
+			if (profileRevision(current, name) !== baselineOf(name)) throw new ProfileChangedElsewhereError(name, current);
+			let next = hasOwnProfile(current.profiles, name)
+				? updateProfile(current, name, cloneModelConfig(config))
+				: createProfile(current, name, cloneModelConfig(config));
 			// The mode and the option land in the same write as the routing: they never drift apart.
 			if (orchestratorMode !== undefined && hasOwnProfile(next.profiles, name)) {
 				next = setProfileOrchestratorMode(next, name, orchestratorMode);
@@ -7265,11 +7314,16 @@ async function openProfilesPanelLoop(
 			if (controlledEngineering !== undefined && hasOwnProfile(next.profiles, name)) {
 				next = setProfileControlledEngineering(next, name, controlledEngineering);
 			}
-			writeProfilesFileSync(path, next);
-			file = next;
+			return next;
+		};
+	const writeDraft = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean): boolean => {
+		try {
+			file = updateProfilesFile(path, saveMutation(name, config, orchestratorMode, controlledEngineering));
+			baseline.set(name, profileRevision(file, name));
 			return true;
 		} catch (error) {
-			feedback = `"${name}" was not saved: ${profilesErrorMessage(error)}`;
+			if (error instanceof ProfileChangedElsewhereError) refreshAfterConflict(error);
+			else feedback = `"${name}" was not saved: ${profilesErrorMessage(error)}`;
 			return false;
 		}
 	};
@@ -7281,6 +7335,8 @@ async function openProfilesPanelLoop(
 			return { error };
 		}
 		selectedName = name;
+		// The screen now shows this profile as the store holds it.
+		baseline.set(name, profileRevision(file, name));
 		// The profile this session launches with, bound or frozen: the tab marked ◉.
 		const launch = sessionLaunchProfile(ctx, authorityAvailable);
 		return {
@@ -7329,6 +7385,8 @@ async function openProfilesPanelLoop(
 			}
 			const shown = selectedName;
 			const stored = cloneModelConfig(normalizeModelConfig(file.profiles[shown]) ?? {});
+			// A carried draft keeps the baseline it was edited against.
+			if (draftOverride === undefined) baseline.set(shown, profileRevision(file, shown));
 			authorityAvailable = openingAuthority ?? sessionProfileAuthorityAvailable(ctx);
 			openingAuthority = undefined;
 			const launch = sessionLaunchProfile(ctx, authorityAvailable);
@@ -7434,14 +7492,31 @@ async function openProfilesPanelLoop(
 						continue;
 					}
 					try {
-						// Make default saves what you see, then runs the guarded global
-						// apply with its diff confirmation, pin honesty, and rollback.
-						const saved = differsFromStore(previous, result.config);
-						if (saved && !writeDraft(previous, result.config)) {
+						// Make default saves what you see, but only once the guarded global
+						// apply is confirmed: the save rides in the same write as the claim,
+						// so No leaves the store untouched (#3739 S3).
+						let refused: ProfileChangedElsewhereError | undefined;
+						const report: ProfilesPanelReport = differsFromStore(previous, result.config)
+							? {
+								saveDraft: (current) => {
+									try {
+										return saveMutation(previous, result.config)(current);
+									} catch (error) {
+										if (error instanceof ProfileChangedElsewhereError) refused = error;
+										throw error;
+									}
+								},
+							}
+							: {};
+						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(result.config) }, report));
+						if (refused) {
+							refreshAfterConflict(refused);
 							draftOverride = result.config;
 							continue;
 						}
-						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(result.config) }));
+						const saved = report.saveDraft !== undefined && !differsFromStore(previous, result.config);
+						// Declined or failed: the unsaved edits stay on screen.
+						if (report.saveDraft !== undefined && !saved) draftOverride = result.config;
 						const prefix = saved ? `Saved "${previous}". ` : "";
 						feedback = file.active === previous
 							? `${prefix}"${previous}" is the default for new sessions.`
@@ -7471,9 +7546,7 @@ async function openProfilesPanelLoop(
 						liveOrchestratorSnapshot(ctx, live) ?? readOrchestratorSettings(orchestratorSettingsPath()),
 					);
 					try {
-						const next = createProfile(file, name, snapshot);
-						writeProfilesFileSync(path, next);
-						file = next;
+						file = updateProfilesFile(path, (current) => createProfile(current, name, snapshot));
 						selectedName = name;
 						feedback = `${savedNote}Created "${name}" from what's running now.`;
 					} catch (error) {
@@ -7498,6 +7571,8 @@ async function openProfilesPanelLoop(
 					// unsaved edits across them instead of reloading from the store.
 					if (result.draft && hasOwnProfile(file.profiles, selectedName) && (selectedName === previous || result.type === "rename")) {
 						draftOverride = result.draft;
+						// A renamed profile keeps the baseline its draft was edited against.
+						if (selectedName !== previous) baseline.set(selectedName, baselineOf(previous));
 					}
 				}
 			}

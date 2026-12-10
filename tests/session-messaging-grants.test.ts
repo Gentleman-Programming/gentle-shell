@@ -99,6 +99,13 @@ test("SessionMessagingGrants - a remote consent shows the whole escaped message;
 	assert.equal(h.dialogs()[1].title, `Authorize cross-orchestrator message to peer-alpha?\nReason: ${reason}\nMessage (3900 chars, preview): ${"a".repeat(197)}...`);
 });
 
+test("SessionMessagingGrants - a supplementary-plane format character is shown as its UTF-16 escape pair (#3664)", async () => {
+	const grants = new SessionMessagingGrants();
+	const h = context(async () => MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE);
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: "tag\u{E0041}end", reason: "because the peer needs an update", remote: { peer: "workbox", label: "workbox / Backend" } });
+	assert.match(h.dialogs()[0].title, /\nMessage: tag\\uDB40\\uDC41end$/);
+});
+
 test("SessionMessagingGrants - Deny fails closed and sends nothing", async () => {
 	const grants = new SessionMessagingGrants();
 	const h = context(async () => MESSAGING_CONSENT_DECISIONS.DENY);

@@ -11,7 +11,8 @@ function escapePreviewText(value: string): string {
 		if (character === "\r") return "\\r";
 		if (character === "\n") return "\\n";
 		if (character === "\t") return "\\t";
-		return `\\u${character.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`;
+		// One \uXXXX per UTF-16 unit, so a supplementary-plane character reads as a valid escape pair.
+		return Array.from({ length: character.length }, (_, i) => `\\u${character.charCodeAt(i).toString(16).toUpperCase().padStart(4, "0")}`).join("");
 	}).join("");
 }
 

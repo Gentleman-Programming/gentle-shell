@@ -430,9 +430,10 @@ worse than not sending.
 - **Verified scope.** The commands, the opt-in, the remote list and send, and
   the `intercom_read` path ran end to end with real Pi sessions on two physical
   hosts, in both directions: a two-host run (agent-dev and tars, Pi 1.6.0 and
-  1.8.0) passed all checks on commit `2088f8266` on 2026-12-10. Changes after
-  that commit (request ids and the timeout behaviour, the alias charset, quoted
-  remote aliases) are covered by the automated suites; see
+  1.8.0, with agent-gentle as an unlinked client) passed all checks on commit
+  `5e22d581e` on 2026-12-10, including quoted remote aliases, alias charset
+  refusals, the try-later read against a frozen daemon, and confirmation for
+  credential commands. An earlier run on `2088f8266` also passed; see
   [LAN intercom: security boundary](lan-intercom-security.md).
 
 ## Provenance and credit

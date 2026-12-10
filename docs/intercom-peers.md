@@ -75,26 +75,25 @@ and kept owner-only (`0600`) in B's serve directory. B's identity for a peer is
 not a hostname and not a CA chain: it is the base64url SHA-256 fingerprint of
 that certificate.
 
-### 3. Generate a pairing code on B
+### 3. Issue a credential on B
 
-A pairing code is short, single-use, and short-lived (five minutes in the
-vendored auth module). It is Crockford base32, so it is case-insensitive and
-`O`/`I`/`L` are read as `0`/`1`/`1`; separators and spaces are ignored. Codes
-are kept only as hashes in memory and are removed after the first redemption
-attempt that names them. The exact command lands with the implementation.
+Run `gentle-shell intercom pair --name <name-for-B>` on B. It mints a single-use
+pairing code with the `intercom` scope only, redeems it on B at once, and prints
+the resulting token once, with B's TLS fingerprint and the
+`gentle-shell intercom link` line to run on A. B keeps only the token's hash, in
+an owner-only devices file. The token is the secret you move between the
+machines by hand; B never broadcasts it, and nothing about it is derived from
+the network. `--json` prints `{token, fingerprint, scopes}` instead.
 
-The code is the secret you move between the machines by hand. B never broadcasts
-it, and nothing about it is derived from the network.
+### 4. Link B on A
 
-### 4. Redeem the code on A
-
-On A, redeem the code to create the peer link. The result is stored as a peer
-entry: the machine alias, the explicit `host:port`, and the credential issued by
-B. Peer config lives in `<agentHome>/gentle-agents/intercom-peers.json`; the
-credential is never written into a repository, a committed config file, or a
-shell history you share. Failed redemption is rate-limited by the vendored auth
-module, so a mistyped or expired code fails rather than being guessed. The exact
-command lands with the implementation.
+On A, run the printed line with B's `host:port`. It stores a peer entry (the
+machine alias, the explicit `host:port`, the fingerprint, and the token) in
+`<agentHome>/gentle-agents/intercom-peers.json`, owner-only and never in a
+repository or a committed config file. The token is part of that command line,
+so keep it out of a shell history you share. `gentle-shell intercom peers` lists
+the links without their tokens, and `gentle-shell intercom unlink <name>` removes
+one.
 
 ### 5. Verify the TLS fingerprint out-of-band
 

@@ -161,6 +161,30 @@ test("helpText keeps its previous setup and version lines", () => {
 	assert.ok(text.includes("       gentle-shell tower [--no-open] [--port <n>] [--json]"));
 });
 
+test("helpText lists the intercom commands, without serve", () => {
+	const text = helpText();
+	assert.ok(text.includes("       gentle-shell intercom pair [--name <peer-name>] [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom link <name> <host:port> --token <token> --fingerprint <fp> [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom unlink <name> [--json] | peers [--json]"));
+	assert.match(text, /\n  intercom +Link this machine/);
+	assert.doesNotMatch(text, /intercom serve/);
+});
+
+test("parseLauncherArgs hands intercom its arguments and keeps the other commands as before", () => {
+	const intercom = parseLauncherArgs(["intercom", "peers", "--json"]);
+	assert.equal(intercom.command, "intercom");
+	assert.deepEqual(intercom.commandArgs, ["peers", "--json"]);
+	assert.deepEqual(intercom.passthrough, []);
+	for (const command of ["home", "upgrade", "self-uninstall", "memory", "desktop", "tower"]) {
+		const parsed = parseLauncherArgs([command, "--json"]);
+		assert.equal(parsed.command, command);
+		assert.deepEqual(parsed.commandArgs, ["--json"]);
+	}
+	assert.equal(parseLauncherArgs(["--isolated", "setup", "--check"]).command, "setup");
+	assert.deepEqual(parseLauncherArgs(["--", "intercom"]).passthrough, ["intercom"], "after -- it stays a Pi argument");
+	assert.equal(parseLauncherArgs(["--link", "intercom"]).command, undefined, "only argv[0] is the command");
+});
+
 test("describeVersion text stays the same three lines", () => {
 	assert.equal(describeVersion({ gentlePiVersion: "3.3.0", piVersion: "1.6.0", home: isolatedHome }), "gentle-shell 3.3.0\npi 1.6.0\nhome isolated /gentle-shell/agent");
 });

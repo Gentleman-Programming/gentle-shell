@@ -7,21 +7,29 @@
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname } from "node:path";
-import { INTERCOM_LIMITS } from "./intercom-bridge.ts";
+import { INTERCOM_LIMITS, type IntercomSender } from "./intercom-bridge.ts";
 import { createPassiveIntercomInbox, type PassiveIntercomAdmission } from "./passive-intercom-inbox.ts";
 
-/** A drain answer carries at most 32 messages of 4096 bytes, JSON-escaped, hence the larger answer bound. */
-export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 1024 * 1024, aliasChars: 64 };
+/**
+ * A drain answer carries at most 32 messages of 4096 bytes, JSON-escaped, hence the larger answer bound.
+ * A client gives the daemon `callTimeoutMs` to accept its connection and to answer each call.
+ */
+export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 1024 * 1024, aliasChars: 64, registrations: 32, callTimeoutMs: 2000 };
+
+/** C0, DEL, C1, bidi and format controls, and line/paragraph separators: an alias is shown to peers verbatim. */
+const UNSAFE_ALIAS = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/;
 
 export type IntercomRegistration = { activationId: string; alias: string };
 
 export type IntercomLocalAnswer = { ok: true } | { ok: false; error: string };
-export type IntercomLocalDrain = { ok: true; messages: string[] } | { ok: false; error: string };
+/** One drained message: the sender's device name and id as the bridge authenticated them, and the text. */
+export type IntercomLocalMessage = { from: string; fromId: string; text: string };
+export type IntercomLocalDrain = { ok: true; messages: IntercomLocalMessage[] } | { ok: false; error: string };
 
 export interface IntercomLocalIpc {
 	registrations(): IntercomRegistration[];
-	/** Routes a bridge delivery to the registered inbox; an unregistered activation is inactive. */
-	admit(activationId: string, message: unknown): PassiveIntercomAdmission;
+	/** Routes a bridge delivery to the registered inbox; an unregistered activation is inactive, a delivery without a sender invalid. */
+	admit(activationId: string, message: unknown, from: IntercomSender): PassiveIntercomAdmission;
 	close(): Promise<void>;
 }
 
@@ -30,6 +38,9 @@ type Request = { op: "register"; activationId: string; alias: string } | { op: "
 const refuse = (error: string) => ({ ok: false as const, error });
 const sameUser = (uid: number) => typeof process.getuid !== "function" || uid === process.getuid();
 const alreadyListening = (path: string) => new Error(`An intercom daemon is already listening on ${path}`);
+const validSender = (from: unknown): from is IntercomSender => typeof from === "object" && from !== null
+	&& typeof (from as IntercomSender).deviceId === "string" && (from as IntercomSender).deviceId !== ""
+	&& typeof (from as IntercomSender).name === "string" && (from as IntercomSender).name !== "";
 
 function parseRequest(line: string): Request | string {
 	let value: unknown;
@@ -45,6 +56,7 @@ function parseRequest(line: string): Request | string {
 	if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars) {
 		return `alias must be non-blank text of at most ${INTERCOM_LOCAL_LIMITS.aliasChars} characters`;
 	}
+	if (UNSAFE_ALIAS.test(alias)) return "alias must not contain control, bidi or line separator characters";
 	return { op, activationId, alias: alias.trim() };
 }
 
@@ -79,7 +91,8 @@ async function claimSocketPath(path: string): Promise<void> {
 export async function startIntercomLocalIpc(path: string): Promise<IntercomLocalIpc> {
 	if (process.platform === "win32") throw new Error("The intercom local socket is a unix socket; Windows is not supported");
 	await claimSocketPath(path);
-	const entries = new Map<string, { alias: string; owner: Socket; inbox: ReturnType<typeof createPassiveIntercomInbox> }>();
+	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order.
+	const entries = new Map<string, { alias: string; owner: Socket; inbox: ReturnType<typeof createPassiveIntercomInbox>; senders: IntercomSender[] }>();
 	const connections = new Set<Socket>();
 
 	const release = (socket: Socket) => {
@@ -90,11 +103,17 @@ export async function startIntercomLocalIpc(path: string): Promise<IntercomLocal
 		if (request.op === "register") {
 			if (entry) return refuse("activationId is already registered");
 			if ([...entries.values()].some((other) => other.alias === request.alias)) return refuse("alias is already registered");
-			entries.set(request.activationId, { alias: request.alias, owner: socket, inbox: createPassiveIntercomInbox(request.activationId) });
+			if (entries.size >= INTERCOM_LOCAL_LIMITS.registrations) {
+				return refuse(`the intercom daemon already holds the maximum of ${INTERCOM_LOCAL_LIMITS.registrations} registrations`);
+			}
+			entries.set(request.activationId, { alias: request.alias, owner: socket, inbox: createPassiveIntercomInbox(request.activationId), senders: [] });
 			return { ok: true };
 		}
 		if (entry?.owner !== socket) return refuse("activationId is not registered on this connection");
-		if (request.op === "drain") return { ok: true, messages: [...entry.inbox.drainLocal()] };
+		if (request.op === "drain") {
+			const senders = entry.senders.splice(0);
+			return { ok: true, messages: entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text })) };
+		}
 		entry.inbox.close();
 		entries.delete(request.activationId);
 		return { ok: true };
@@ -137,7 +156,14 @@ export async function startIntercomLocalIpc(path: string): Promise<IntercomLocal
 	await chmod(path, 0o600).catch(async (error: unknown) => { await close(); throw error; });
 	return {
 		registrations: () => [...entries].map(([activationId, entry]) => ({ activationId, alias: entry.alias })),
-		admit: (activationId, message) => entries.get(activationId)?.inbox.admit(activationId, message) ?? "inactive",
+		admit: (activationId, message, from) => {
+			const entry = entries.get(activationId);
+			if (!entry) return "inactive";
+			if (!validSender(from)) return "invalid-message";
+			const status = entry.inbox.admit(activationId, message);
+			if (status === "admitted") entry.senders.push({ deviceId: from.deviceId, name: from.name });
+			return status;
+		},
 		close,
 	};
 }
@@ -150,19 +176,27 @@ export interface IntercomLocalClient {
 	close(): Promise<void>;
 }
 
-/** Connects a session to the daemon's local socket. Answers arrive in request order. */
-export async function connectIntercomLocal(path: string): Promise<IntercomLocalClient> {
+/**
+ * Connects a session to the daemon's local socket. Answers arrive in request order.
+ * The connection and each call fail after `timeoutMs` instead of waiting on a daemon that stopped answering.
+ */
+export async function connectIntercomLocal(path: string, options: { timeoutMs?: number } = {}): Promise<IntercomLocalClient> {
+	const timeoutMs = options.timeoutMs ?? INTERCOM_LOCAL_LIMITS.callTimeoutMs;
+	const silent = () => new Error(`The intercom daemon did not answer within ${timeoutMs} ms`);
 	const socket = createConnection(path);
 	await new Promise<void>((resolve, reject) => {
-		socket.once("error", reject);
-		socket.once("connect", () => { socket.off("error", reject); resolve(); });
+		const fail = (error: Error) => { clearTimeout(timer); socket.destroy(); reject(error); };
+		const timer = setTimeout(() => fail(silent()), timeoutMs);
+		socket.once("error", fail);
+		socket.once("connect", () => { clearTimeout(timer); socket.off("error", fail); resolve(); });
 	});
-	const pending: Array<{ resolve(value: never): void; reject(error: Error): void }> = [];
+	type Pending = { resolve(value: never): void; reject(error: Error): void; timer: NodeJS.Timeout };
+	const pending: Pending[] = [];
 	const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
 	let buffer = "";
 	socket.setEncoding("utf8");
 	socket.on("error", () => {});
-	socket.on("close", () => { for (const call of pending.splice(0)) call.reject(new Error("The intercom daemon connection closed")); });
+	socket.on("close", () => { for (const call of pending.splice(0)) { clearTimeout(call.timer); call.reject(new Error("The intercom daemon connection closed")); } });
 	socket.on("data", (chunk: string) => {
 		buffer += chunk;
 		const lines = buffer.split("\n");
@@ -170,17 +204,31 @@ export async function connectIntercomLocal(path: string): Promise<IntercomLocalC
 		if (Buffer.byteLength(buffer) > INTERCOM_LOCAL_LIMITS.answerLineBytes) socket.destroy();
 		let answers: never[];
 		try { answers = lines.map((line) => JSON.parse(line) as never); } catch { return void socket.destroy(); }
-		for (const answer of answers) pending.shift()?.resolve(answer);
+		for (const answer of answers) {
+			const call = pending.shift();
+			if (call) { clearTimeout(call.timer); call.resolve(answer); }
+		}
 	});
 	const call = <T>(request: Request): Promise<T> => new Promise<T>((resolve, reject) => {
 		if (!socket.writable) return reject(new Error("The intercom daemon connection closed"));
-		pending.push({ resolve: resolve as (value: never) => void, reject });
+		// Answers are matched by order, so a lost answer would misplace every later one: the connection goes with it.
+		const entry: Pending = { resolve: resolve as (value: never) => void, reject, timer: setTimeout(() => {
+			pending.splice(pending.indexOf(entry), 1);
+			reject(silent());
+			socket.destroy();
+		}, timeoutMs) };
+		pending.push(entry);
 		socket.write(`${JSON.stringify(request)}\n`);
 	});
 	return {
 		register: (activationId, alias) => call({ op: "register", activationId, alias }),
 		drain: (activationId) => call({ op: "drain", activationId }),
 		unregister: (activationId) => call({ op: "unregister", activationId }),
-		close: async () => { socket.end(); await closed; },
+		close: async () => {
+			socket.end();
+			const timer = setTimeout(() => socket.destroy(), timeoutMs);
+			await closed;
+			clearTimeout(timer);
+		},
 	};
 }

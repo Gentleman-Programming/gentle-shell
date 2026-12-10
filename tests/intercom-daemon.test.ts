@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { existsSync, linkSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
-import { createConnection, createServer } from "node:net";
+import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
-import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
+import { connectIntercomLocal, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
@@ -36,7 +36,7 @@ async function fixture(socketPath?: string, agentDir = "agent") {
 	const redeemed = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "peer");
 	assert.ok("token" in redeemed);
 	const peer: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: daemon.port, tlsFingerprint: daemon.fingerprint, token: redeemed.token };
-	return { daemon, agentHome, socket, peer, devicesFile: intercomDaemonPaths(configHome).devicesFile, client: await connect(socket) };
+	return { daemon, agentHome, socket, peer, peerId: redeemed.device.id, devicesFile: intercomDaemonPaths(configHome).devicesFile, client: await connect(socket) };
 }
 
 async function connect(socket: string) {
@@ -73,12 +73,12 @@ function raw(socket: string, text: string): Promise<unknown[]> {
 
 describe("intercom daemon", { skip: process.platform === "win32" && "the intercom local socket is unix-only" }, () => {
 	test("lists only registered activations and admits a remote send that one local drain reads once", async () => {
-		const { peer, client } = await fixture();
+		const { peer, peerId, client } = await fixture();
 		assert.deepEqual(await list(peer), []);
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
 		assert.deepEqual(await list(peer), ["act-1=Backend"]);
 		assert.equal(await send(peer, "act-1", "hello"), "admitted");
-		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: ["hello"] });
+		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [{ from: "peer", fromId: peerId, text: "hello" }] });
 		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
 		assert.equal(await send(peer, "act-unregistered"), "inactive");
 	});
@@ -93,7 +93,32 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.equal(await send(later, "act-1", "from the laptop"), "admitted");
 		assert.equal(cli.revoke(paired.device.id), true);
 		assert.equal(await send(later, "act-1", "after revoke"), "unauthorized");
-		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: ["from the laptop"] });
+		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [{ from: "laptop", fromId: paired.device.id, text: "from the laptop" }] });
+	});
+
+	test("authenticated lists and sends never rewrite the paired devices file", async () => {
+		const { devicesFile, peer, client } = await fixture();
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		const before = statSync(devicesFile);
+		for (const n of [1, 2, 3]) {
+			assert.deepEqual(await list(peer), ["act-1=Backend"]);
+			assert.equal(await send(peer, "act-1", `message ${n}`), "admitted");
+		}
+		const later = statSync(devicesFile);
+		assert.deepEqual([later.mtimeMs, later.size, later.ino], [before.mtimeMs, before.size, before.ino]);
+	});
+
+	test("the local inbox refuses a delivery without a valid sender and queues nothing", async () => {
+		const path = join(tempDir(), "local.sock");
+		const local = await startIntercomLocalIpc(path);
+		cleanups.push(() => local.close());
+		const client = await connect(path);
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		for (const from of [undefined, {}, { deviceId: "", name: "peer" }, { deviceId: "dev_1", name: 7 }]) {
+			assert.equal(local.admit("act-1", "hello", from as never), "invalid-message", JSON.stringify(from));
+		}
+		assert.equal(local.admit("act-1", "hello", { deviceId: "dev_1", name: "peer" }), "admitted");
+		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [{ from: "peer", fromId: "dev_1", text: "hello" }] });
 	});
 
 	test("a registration belongs to its connection and ends with it or with unregister", async () => {
@@ -130,6 +155,61 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await raw(socket, `{"op":"register","activationId":"act-4","alias":"${"x".repeat(2000)}"}\n${drainLine}`), [{ ok: false, error: "a request line must be at most 1024 bytes" }]);
 		assert.deepEqual(await list(peer), ["act-1=Backend"]);
 		assert.deepEqual(await client.register("act-1b", "Backend-2"), { ok: true });
+	});
+
+	test("an alias with control, bidi or separator characters is refused, as is a registration past the cap", async () => {
+		const { peer, client } = await fixture();
+		const badChars = { ok: false, error: "alias must not contain control, bidi or line separator characters" };
+		for (const ch of ["\u0000", "\u001b", "\n", "\u007f", "\u0080", "\u0085", "\u009f", "\u200e", "\u200f", "\u202a", "\u202e", "\u2066", "\u2069", "\u2028", "\u2029"]) {
+			assert.deepEqual(await client.register("act-x", `Back${ch}end`), badChars, JSON.stringify(ch));
+		}
+		assert.deepEqual(await list(peer), []);
+		const full = Array.from({ length: 32 }, (_, i) => `act-${i}=Session ${i}`);
+		for (let i = 0; i < 32; i++) assert.deepEqual(await client.register(`act-${i}`, `Session ${i}`), { ok: true });
+		assert.deepEqual(await client.register("act-32", "Session 32"), { ok: false, error: "the intercom daemon already holds the maximum of 32 registrations" });
+		assert.deepEqual(await list(peer), full);
+		assert.equal(await send(peer, "act-32"), "inactive");
+	});
+
+	test("an empty or blank host is refused before anything is created or bound", async () => {
+		const root = tempDir();
+		for (const host of ["", "  "]) {
+			const socketPath = join(root, "daemon.sock");
+			const started = startIntercomDaemon({ agentHome: join(root, "agent"), configHome: join(root, "config"), host, port: 0, socketPath });
+			started.then((daemon) => cleanups.push(() => daemon.close()), () => {});
+			await assert.rejects(started, { message: "The intercom daemon needs an explicit host to bind" });
+			assert.equal(existsSync(socketPath), false);
+			assert.equal(existsSync(join(root, "config")), false);
+		}
+	});
+
+	test("a daemon that accepts but never answers fails the call within the bound and the connection is dropped", async () => {
+		const path = join(tempDir(), "silent.sock");
+		const dropped = Promise.withResolvers<void>();
+		// It reads and discards requests, so it sees the client drop the connection.
+		const server = createServer((socket) => socket.resume().on("close", () => dropped.resolve()));
+		await new Promise<void>((resolve) => server.listen(path, resolve));
+		cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+		const client = await connectIntercomLocal(path, { timeoutMs: 100 });
+		cleanups.push(() => client.close());
+		const outcome = await Promise.race([
+			client.register("act-1", "Backend").then(() => "answered", (error: Error) => error.message),
+			new Promise((resolve) => setTimeout(resolve, 1000, "still waiting after 1000 ms")),
+		]);
+		assert.equal(outcome, "The intercom daemon did not answer within 100 ms");
+		await dropped.promise;
+		await assert.rejects(client.drain("act-1"), { message: "The intercom daemon connection closed" });
+	});
+
+	test("closing a connection the daemon never ends returns within the bound", async () => {
+		const path = join(tempDir(), "half-open.sock");
+		const accepted: Socket[] = [];
+		const server = createServer({ allowHalfOpen: true }, (socket) => void accepted.push(socket.resume()));
+		await new Promise<void>((resolve) => server.listen(path, resolve));
+		cleanups.push(() => new Promise((resolve) => { for (const socket of accepted) socket.destroy(); server.close(resolve); }));
+		const client = await connectIntercomLocal(path, { timeoutMs: 100 });
+		const outcome = await Promise.race([client.close().then(() => "closed"), new Promise((resolve) => setTimeout(resolve, 1000, "still open after 1000 ms"))]);
+		assert.equal(outcome, "closed");
 	});
 
 	test("a deep agent home still gets a short default socket, one per agent home", async () => {

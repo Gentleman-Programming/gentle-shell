@@ -191,12 +191,15 @@ test("an aborted vault_ssh kills the child, forcefully if it ignores the first s
 	await h.vault(ctx);
 	const controller = new AbortController();
 	const running = h.call("vault_ssh", { entry: "prod", command: "sleep 100" }, ctx, controller.signal);
-	await new Promise((resolve) => setTimeout(resolve, 300));
+	// Wait for what the test needs instead of a fixed pause: a loaded machine starts the child late.
+	const until = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 50)); return done(); };
+	const sshRecord = () => h.records().find((record) => record.kind === "ssh");
+	assert.ok(await until(() => sshRecord() !== undefined), "the vault ssh child started");
+	const pid = sshRecord()!.pid as number;
 	controller.abort();
 	await assert.rejects(running, /aborted/);
-	const pid = h.records().find((record) => record.kind === "ssh")!.pid as number;
-	await new Promise((resolve) => setTimeout(resolve, 200));
-	assert.throws(() => process.kill(pid, 0), "the vault ssh child is gone");
+	const gone = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
+	assert.ok(await until(gone), "the vault ssh child is gone");
 });
 
 test("switch off and lock: vault_ssh is refused after toggling off and after locking", async (t) => {

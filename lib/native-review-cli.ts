@@ -1096,6 +1096,11 @@ export const NATIVE_CLI_CONTRACTS = Object.freeze({
 	// document (capabilities/v2.6, protocol 2.6, compact-v2 only) except for its
 	// package and build identity, so Shell keeps the same negotiated columns.
 	"5.2.0": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
+	// The published darwin/arm64 v5.3.0 binary returns the v5.2.0 capabilities
+	// document (capabilities/v2.6, protocol 2.6, compact-v2 only) except for its
+	// package, build, and executable identity, so Shell keeps the same negotiated
+	// columns. The published provider bundle stays at the mirrored 1.7.0.
+	"5.3.0": Object.freeze({ start: true, finalize: true, validate: true, bindSdd: true, status: true, inventory: true, reclaim: true, recover: true, abandon: true, mode: true, riskEvidence: false, hint: false, delivery: true }),
 });
 
 export interface NativeReviewProcessDiagnostics {

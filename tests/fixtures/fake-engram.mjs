@@ -82,8 +82,8 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 		if (config.httpHang) { setInterval(() => {}, 1000); return; }
 		process.stderr.write(`HTTP ${config.httpStatus ?? 200}\n`);
 		for (const header of config.httpHeaders ?? ["Content-Type: text/plain"]) process.stderr.write(`${header}\n`);
-		// config.httpHeaderLines extra 100-byte header lines, to exceed the stderr tail.
-		if (config.httpHeaderLines) process.stderr.write(`X-Pad: ${"p".repeat(91)}\n`.repeat(config.httpHeaderLines));
+		// config.httpHeaderLines extra header lines of config.httpHeaderLineBytes bytes (default 99), to exceed the stderr tail.
+		if (config.httpHeaderLines) process.stderr.write(`X-Pad: ${"p".repeat((config.httpHeaderLineBytes ?? 99) - 8)}\n`.repeat(config.httpHeaderLines));
 		if (config.httpBig) process.stdout.write(`${`${"b".repeat(99)}\n`.repeat(config.httpBig)}BODY-END\n`);
 		else process.stdout.write(`${config.httpBody ?? ""}${config.httpPrintToken ? `token=${token}\n` : ""}`);
 		if (config.httpCutBody) {
@@ -116,8 +116,17 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 		process.stderr.write(`engram vault: ${config.loginRefuse}\n`);
 		process.exit(1);
 	}
+	// config.loginStderr with config.loginExit: an unexpected failure that is not an `engram vault:` line.
+	if (config.loginStderr !== undefined) {
+		process.stderr.write(config.loginStderr);
+		process.exit(config.loginExit ?? 1);
+	}
 	// config.loginHang: a login that does not finish (only a kill stops it).
 	if (config.loginHang) setInterval(() => {}, 1000);
+	// config.loginRaw: exactly this text on stdout, exit 0.
+	else if (config.loginRaw !== undefined) process.stdout.write(config.loginRaw);
+	// config.loginDelayMs: the session is written that long after the start.
+	else if (config.loginDelayMs) setTimeout(() => process.stdout.write(JSON.stringify(config.loginState ?? { cookies: [], origins: [] })), config.loginDelayMs);
 	else if (config.loginOversize) {
 		// More than the 32 MiB a login may hand back, then it keeps running.
 		const chunk = Buffer.alloc(1024 * 1024, 0x61);
@@ -140,7 +149,8 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 	let tamper;
 	const sign = (label, json) => createHmac("sha256", key).update(label).update(json).digest("hex");
 	const reply = (value) => {
-		const json = JSON.stringify(value);
+		// Go's encoding/json escapes U+2028 and U+2029.
+		const json = JSON.stringify(value).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 		if (tamper === "nomac") return process.stdout.write(`${json}\n`);
 		const mac = tamper === "badmac" ? "0".repeat(64) : sign(tamper === "reqlabel" ? REQUEST_LABEL : REPLY_LABEL, json);
 		process.stdout.write(`${mac} ${json}\n`);

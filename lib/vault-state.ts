@@ -9,9 +9,10 @@
 // session names and tokens live only in memory. Nothing is written to session
 // entries or disk. Grants themselves live in the broker's memory and end when
 // it stops (lock, or this process exits and closes the broker's stdin).
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { unlockVaultBroker, type VaultBroker, type VaultBrokerOptions, type VaultGrantSession } from "./vault-broker.ts";
@@ -151,19 +152,84 @@ export async function lockVault(): Promise<void> {
 // private directory under the OS temp directory (never inside the vault
 // directory, whose paths the guard blocks for the agent), created on first
 // need, and are removed with it on lock, session shutdown and process exit.
+// A process that is killed emits no exit event, so the directory name carries
+// the owning process id and the next start removes directories of processes
+// that no longer run.
+const LOGIN_DIR_PREFIX = "gentle-vault-login-";
+// mkdtemp appends six characters.
+const LOGIN_DIR_NAME = /^gentle-vault-login-(\d+)-[A-Za-z0-9]{6}$/;
+const RESTRICT_FAILED = "vault_login: the session directory could not be restricted to the current user; nothing was kept.";
 
-/** The private login directory (mode 0o700), created on first need; synchronous so a removal cannot interleave. */
+let icaclsOverride: string | undefined;
+/** Test seam: the icacls program used on Windows; undefined restores %SystemRoot%\System32\icacls.exe. */
+export function setVaultLoginIcaclsPath(path: string | undefined): void {
+	icaclsOverride = path;
+}
+
+/**
+ * On Windows modes do nothing and a new directory inherits the temp
+ * directory's ACL; this replaces it with full control for the current user
+ * only. icacls comes from System32, never from PATH.
+ */
+function restrictToCurrentUser(dir: string): void {
+	if (process.platform !== "win32") {
+		chmodSync(dir, 0o700);
+		return;
+	}
+	const icacls = icaclsOverride ?? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+	const { username } = userInfo();
+	const user = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${username}` : username;
+	execFileSync(icacls, [dir, "/inheritance:r", "/grant:r", `${user}:(OI)(CI)F`], { stdio: "ignore", windowsHide: true });
+}
+
+/** The private login directory, created on first need; synchronous so a removal cannot interleave. */
 export function vaultLoginDirectory(): string {
 	if (!state.loginExitHook) {
 		state.loginExitHook = true;
 		process.once("exit", removeVaultLoginFiles);
 	}
 	if (state.loginDir === undefined) {
-		const dir = mkdtempSync(join(tmpdir(), "gentle-vault-login-"));
-		chmodSync(dir, 0o700);
+		const dir = mkdtempSync(join(tmpdir(), `${LOGIN_DIR_PREFIX}${process.pid}-`));
+		try {
+			restrictToCurrentUser(dir);
+		} catch {
+			rmSync(dir, { recursive: true, force: true });
+			throw new Error(RESTRICT_FAILED);
+		}
 		state.loginDir = dir;
 	}
 	return state.loginDir;
+}
+
+function processIsAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+}
+
+/**
+ * Removes login directories left by Gentle Shell processes that no longer run
+ * (killed before their exit hook). Only names of this scheme are touched; a
+ * link or junction is removed as a link, never followed.
+ */
+export function removeStaleVaultLoginDirectories(): void {
+	let names: string[];
+	try { names = readdirSync(tmpdir()); } catch { return; }
+	for (const name of names) {
+		const match = LOGIN_DIR_NAME.exec(name);
+		if (!match || processIsAlive(Number(match[1]))) continue;
+		const path = join(tmpdir(), name);
+		try {
+			const stat = lstatSync(path);
+			if (stat.isSymbolicLink()) {
+				// A directory link or junction on Windows is removed with rmdir, elsewhere with unlink.
+				try { unlinkSync(path); } catch { rmdirSync(path); }
+			} else if (stat.isDirectory()) rmSync(path, { recursive: true, force: true });
+		} catch { /* Another process may be removing it too. */ }
+	}
 }
 
 /** Changes whenever the login files are removed; a login compares it before and after its run. */

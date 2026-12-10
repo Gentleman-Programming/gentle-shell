@@ -17,8 +17,8 @@ import { renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateTail, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_VAULT_LAUNCHER, type VaultEntry, type VaultLauncher } from "../lib/vault-broker.ts";
-import { openVaultPanel, vaultEntryDestination } from "../lib/vault-panel.ts";
-import { ensureVaultSession, lockVault, removeVaultLoginFiles, vaultBroker, vaultLoginDirectory, vaultLoginGeneration, vaultSessionNameFor, vaultSwitches } from "../lib/vault-state.ts";
+import { openVaultPanel, vaultEntryDestination, visibleText } from "../lib/vault-panel.ts";
+import { ensureVaultSession, lockVault, removeStaleVaultLoginDirectories, removeVaultLoginFiles, vaultBroker, vaultLoginDirectory, vaultLoginGeneration, vaultSessionNameFor, vaultSwitches } from "../lib/vault-state.ts";
 
 export interface GentleVaultDeps {
 	launcher?: VaultLauncher;
@@ -60,6 +60,8 @@ const ABORT_GRACE_MS = 3_000;
  */
 class StreamTail {
 	cut = false;
+	/** After a cut: whether the kept tail starts right after a line break. */
+	startsAtLine = false;
 	readonly #cap: number;
 	#chunks: Buffer[] = [];
 	#bytes = 0;
@@ -81,6 +83,7 @@ class StreamTail {
 		let start = all.length - this.#cap;
 		// Never start inside a UTF-8 character (continuation bytes are 10xxxxxx).
 		while (start < all.length && (all[start]! & 0xc0) === 0x80) start += 1;
+		this.startsAtLine = start > 0 && all[start - 1] === 0x0a;
 		const kept = Buffer.from(all.subarray(start));
 		this.#chunks = [kept];
 		this.#bytes = kept.length;
@@ -120,7 +123,7 @@ function splitBudget(first: number, second: number, total: number): [number, num
 	return [half, total - half];
 }
 
-type Section = { name: string; text: string; cut: boolean };
+type Section = { name: string; text: string; cut: boolean; startsAtLine?: boolean };
 
 /**
  * Two sections (stdout and stderr, or headers and body) shown in full when
@@ -291,7 +294,7 @@ async function runForEntry(tool: string, launcher: VaultLauncher, ctx: Pick<Exte
 	const stdout = redactToken(result.stdout.text(), token, result.stdout.cut);
 	const stderr = redactToken(result.stderr.text(), token, result.stderr.cut);
 	if (result.aborted) throw new Error(`${tool} was aborted.`);
-	return { exitCode: result.exitCode, stdout: { text: stdout, cut: result.stdout.cut }, stderr: { text: stderr, cut: result.stderr.cut }, stderrHead: redactToken(result.stderrHead, token, false), captured: result.captured, overflow: result.overflow };
+	return { exitCode: result.exitCode, stdout: { text: stdout, cut: result.stdout.cut }, stderr: { text: stderr, cut: result.stderr.cut, startsAtLine: result.stderr.startsAtLine }, stderrHead: redactToken(result.stderrHead, token, false), captured: result.captured, overflow: result.overflow };
 }
 
 /** The agent tool that uses each entry kind. */
@@ -332,8 +335,10 @@ function formatHttpResult(exitCode: number | null, body: Section, stderr: Sectio
 	const lines = stderr.text.split("\n").filter((line) => line !== "");
 	// The status comes from stderr's first line, kept apart from the bounded tail.
 	const statusMatch = /^HTTP (\d{3})$/.exec(stderrHead);
-	// While the tail is whole its first line is that status line; a cut tail no longer has it.
+	// While the tail is whole its first line is that status line; a cut tail
+	// no longer has it and starts inside a header line, which is dropped.
 	if (statusMatch && !stderr.cut && lines[0] === stderrHead) lines.shift();
+	else if (stderr.cut && !stderr.startsAtLine) lines.shift();
 	const failure = lines.filter((line) => line.startsWith("engram vault: ")).at(-1);
 	// No response: a refusal, a failed request or a usage error is a tool error.
 	if (!statusMatch) throw new Error(failure ?? (stderr.text.trim() || `engram vault http exited with status ${exitCode ?? "unknown"}.`));
@@ -363,7 +368,8 @@ function saveLoginSession(entry: VaultEntry, session: Buffer, generation: number
 	if (!parsed || !Array.isArray(parsed.cookies) || !Array.isArray(parsed.origins)) throw new Error("vault_login: engram did not hand back a storage state; nothing was kept.");
 	if (vaultLoginGeneration() !== generation) throw new Error("vault_login: the vault was locked or the session ended during the login; nothing was kept.");
 	const dir = vaultLoginDirectory();
-	const base = `${entry.name.replace(/[^A-Za-z0-9._-]/g, "_")}-${randomBytes(8).toString("hex")}.json`;
+	// Only portable characters, at most 64 of them, so no name can leave the directory or reach a path limit.
+	const base = `${entry.name.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64)}-${randomBytes(8).toString("hex")}.json`;
 	const path = join(dir, base), temporary = join(dir, `${base}.tmp`);
 	try {
 		writeFileSync(temporary, session, { mode: 0o600, flag: "wx" });
@@ -372,7 +378,7 @@ function saveLoginSession(entry: VaultEntry, session: Buffer, generation: number
 		rmSync(temporary, { force: true });
 		throw new Error(`vault_login could not save the session: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	const origin = entry.metadata?.allowed_origin ?? "its allowed origin";
+	const origin = entry.metadata?.allowed_origin === undefined ? "its allowed origin" : visibleText(entry.metadata.allowed_origin);
 	const body = [
 		`Logged in with vault entry ${JSON.stringify(entry.name)} on ${origin}.`,
 		`Session file: ${path}`,
@@ -380,7 +386,7 @@ function saveLoginSession(entry: VaultEntry, session: Buffer, generation: number
 		`Use it as Playwright storageState, for example browser.newContext({ storageState: ${JSON.stringify(path)} }).`,
 		"The file is a live session: do not print it, read it into the conversation or copy it elsewhere. Gentle Shell deletes it when the vault is locked or the session ends.",
 	].join("\n");
-	return text(body, { path, origin: entry.metadata?.allowed_origin, cookies: parsed.cookies.length, origins: parsed.origins.length });
+	return text(body, { path, origin, cookies: parsed.cookies.length, origins: parsed.origins.length });
 }
 
 export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
@@ -390,6 +396,8 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 		// Subagents get no vault tools: the vault and its switches belong to the
 		// primary session the user drives.
 		if (env.GENTLE_PI_AGENTS_CHILD === "1") return;
+		// Session files of a Gentle Shell process that was killed before its exit hook ran.
+		removeStaleVaultLoginDirectories();
 
 		pi.registerCommand("gentle:vault", {
 			description: "Engram vault: unlock it once (hidden passphrase input) and switch entries on or off for this session.",
@@ -412,7 +420,7 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 				const lines = entries.map((entry) => {
 					const destination = vaultEntryDestination(entry);
 					const tool = KIND_TOOLS[entry.kind];
-					return `- ${entry.name} · ${entry.kind}${destination ? ` · ${destination}` : ""}${tool ? ` · use ${tool}` : " · no tool uses this kind yet"}`;
+					return `- ${visibleText(entry.name)} · ${visibleText(entry.kind)}${destination ? ` · ${destination}` : ""}${tool ? ` · use ${tool}` : " · no tool uses this kind yet"}`;
 				});
 				return text(`Vault entries switched on for this session:\n${lines.join("\n")}\nUse ssh-target entries with vault_ssh and http-credential entries with vault_http.`, { entries: entries.map((entry) => ({ name: entry.name, kind: entry.kind, destination: vaultEntryDestination(entry) })) });
 			},
@@ -496,8 +504,9 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 				const result = await runForEntry("vault_login", launcher, ctx, args, signal, { captureStdout: VAULT_LOGIN_MAX_BYTES });
 				if (result.overflow) throw new Error("vault_login: the session engram handed back was larger than 32 MiB; the login was stopped and nothing was kept.");
 				if (result.exitCode !== 0) {
+					// Only Engram's own reason line is passed on; anything else the child printed is not.
 					const failure = result.stderr.text.split("\n").filter((line) => line.startsWith("engram vault: ")).at(-1);
-					throw new Error(failure ?? (result.stderr.text.trim() || `engram vault login exited with status ${result.exitCode ?? "unknown"}.`));
+					throw new Error(failure?.replace(/\r$/, "") ?? `vault_login: engram failed without giving a reason (exit status ${result.exitCode ?? "unknown"}).`);
 				}
 				return saveLoginSession(entry, result.captured ?? Buffer.alloc(0), generation);
 			},

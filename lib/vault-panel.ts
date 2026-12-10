@@ -14,8 +14,20 @@ import { ensureVaultSession, lockVault, unlockVault, vaultBroker, vaultSessionNa
 type PanelContext = Pick<ExtensionCommandContext | ExtensionContext, "ui" | "sessionManager" | "hasUI" | "mode">;
 type Theme = { fg(color: string, text: string): string; bold?(text: string): string };
 
-/** Where an entry leads, never a secret: `user@host:port` for an SSH target. */
+// Control characters (C0, DEL, C1) and the Unicode line and paragraph separators.
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+
+/** Stored text with every control character, line breaks included, shown as U+FFFD, so it cannot start a line of its own. */
+export function visibleText(value: string): string {
+	return value.replace(CONTROL_CHARACTERS, "\uFFFD");
+}
+
+/** Where an entry leads, never a secret: `user@host:port` for an SSH target. Control characters are shown as U+FFFD. */
 export function vaultEntryDestination(entry: VaultEntry): string {
+	return visibleText(rawDestination(entry));
+}
+
+function rawDestination(entry: VaultEntry): string {
 	const metadata = entry.metadata ?? {};
 	if (entry.kind === "ssh-target") {
 		const host = metadata.host ?? "?";

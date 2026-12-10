@@ -158,7 +158,7 @@ import { createSessionProfileIntegration, hasPendingSessionProfileSelection, rea
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
 import type { SessionProfileAppendOutcome, SessionProfileAttachment } from "../lib/session-profile-append-controller.ts";
-import { freezeSessionProfileAtOwnStart, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveInheritedProfile, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
+import { freezeSessionProfileAtOwnStart, presentsEditedSnapshot, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveInheritedProfile, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
 import {
 	applyOrchestratorSettings,
 	readOrchestratorSettings,
@@ -3642,7 +3642,8 @@ function sessionLaunchProfile(ctx: ExtensionContext, authorityAvailable: boolean
 	});
 	const name = resolution.kind === "explicit" ? resolution.name : resolution.profile?.name;
 	const routing = sessionProfileModelProfiles(resolution);
-	const snapshot = resolution.kind === "explicit" && resolution.snapshot === true ? true : undefined;
+	// A snapshot whose saved source now holds its copy presents as a plain binding (#3840).
+	const snapshot = presentsEditedSnapshot(resolution) ? true : undefined;
 	return name === undefined || routing === undefined ? undefined : { name, modelProfiles: cloneModelConfig(routing), ...(snapshot === undefined ? {} : { snapshot }) };
 }
 
@@ -6219,6 +6220,8 @@ function resolveCurrentProfileTarget(
  */
 interface ProfilesPanelReport {
 	status?: string;
+	/** Set by the caller: a workflow toggle was saved in the same use-session action. */
+	workflowSaved?: boolean;
 	selectedName?: string;
 }
 
@@ -6522,11 +6525,11 @@ async function runProfilesPanelAction(
 				if (current()) {
 					const persistence = outcome.status === "persisted" ? "persisted in this session" : "not yet persisted; active only until detach or disk corroboration";
 					report.status = edited
-						? `This session now uses an edited snapshot of "${snapshot.name}" (${persistence}). The saved profile was not changed.${liveNote.replace(/\n/g, " ")}`
+						? `This session now uses an edited snapshot of "${snapshot.name}" (${persistence}). The saved ${report.workflowSaved ? "routing" : "profile"} was not changed.${liveNote.replace(/\n/g, " ")}`
 						: `This session now uses "${snapshot.name}" (${persistence}). Nothing shared was written.${liveNote.replace(/\n/g, " ")}`;
 					ctx.ui.notify(
 						edited
-							? `el Gentleman bound an edited snapshot of "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's edited copy. The saved profile and shared defaults were not written: Save keeps edits in "${snapshot.name}", Make default writes shared routing.${liveNote}`
+							? `el Gentleman bound an edited snapshot of "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's edited copy. The saved ${report.workflowSaved ? "routing" : "profile"} and shared defaults were not written: Save keeps edits in "${snapshot.name}", Make default writes shared routing.${liveNote}`
 							: `el Gentleman bound profile "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's routing snapshot. Shared defaults were not written: the global routing, pins, and materialized stores are untouched. Make default writes them.${liveNote}`,
 						"info",
 					);
@@ -7412,7 +7415,7 @@ async function openProfilesPanelLoop(
 							draftOverride = config;
 							continue;
 						}
-						const report: ProfilesPanelReport = {};
+						const report: ProfilesPanelReport = { workflowSaved: modeChanged || controlledChanged };
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "use-session", name: previous, config }, report));
 						// The routing draft stays a draft: the next visit still shows the unsaved edits.
 						if (edited) draftOverride = config;

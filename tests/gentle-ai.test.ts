@@ -4749,6 +4749,83 @@ test("a workflow toggle persists without saving the routing draft it rides with 
 	assert.deepEqual(binding?.modelProfiles, edited);
 });
 
+// B1 real-session follow-up (gentle-shell#3840): saving the snapshot's own
+// edits leaves nothing unsaved, so the next screen presents a plain binding.
+test("Save after an Enter-with-edits snapshot shows the next screen as a plain session binding (#3840)", async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } } }, undefined);
+	const manager = profileActionManager(fixture.root);
+	const edited = { worker: { model: "openai/edited" } };
+	const tui = { terminal: { rows: 40 }, requestRender() {} };
+	const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+	const screens: string[] = [];
+	const ui = {
+		notify() {},
+		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
+			screens.push(flatScreen(stripAnsi(factory(tui, theme, undefined, () => {}).render(160).join("\n"))));
+			if (screens.length === 1) return { type: "use-session", name: "team", config: edited };
+			if (screens.length === 2) return { type: "save", name: "team", config: edited };
+			return { type: "close" };
+		},
+		input: async () => undefined,
+	};
+	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.openProfilesPanelLoop(ctx, live, "team");
+	assert.match(screens[1] ?? "", /Used in this session as an edited snapshot \(not saved\)\./, "before Save the copy differs from the saved profile");
+	const saved = screens[2] ?? "";
+	assert.match(saved, /Used in this session\./);
+	assert.doesNotMatch(saved, /edited snapshot/, "neither the row sentence nor the snapshot notice");
+	assert.equal(readSessionProfileBinding(manager.getSessionId())?.snapshot, true, "the binding keeps its snapshot marker");
+});
+
+// B1 real-session follow-up (gentle-shell#3840): a workflow toggle riding with
+// a routing edit IS saved, so the snapshot status names only the routing.
+async function snapshotUseFeedback(t: test.TestContext, toggle: Record<string, unknown>): Promise<{ notifications: string[]; footer: string }> {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } } }, undefined);
+	const manager = profileActionManager(fixture.root);
+	const notifications: string[] = [];
+	const tui = { terminal: { rows: 40 }, requestRender() {} };
+	const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+	let footer = "";
+	let screens = 0;
+	const ui = {
+		notify(message: string) { notifications.push(message); },
+		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
+			screens += 1;
+			if (screens === 1) return { type: "use-session", name: "team", config: { worker: { model: "openai/edited" } }, ...toggle };
+			footer = flatScreen(stripAnsi(factory(tui, theme, undefined, () => {}).render(400).join("\n")));
+			return { type: "close" };
+		},
+		input: async () => undefined,
+	};
+	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.openProfilesPanelLoop(ctx, live, "team");
+	return { notifications, footer };
+}
+
+test("a snapshot Enter with a workflow toggle says only the routing was not saved (#3840)", async (t) => {
+	for (const toggle of [{ orchestratorMode: "full-delegation" }, { controlledEngineering: true }]) {
+		const { notifications, footer } = await snapshotUseFeedback(t, toggle);
+		assert.ok(footer.includes("The saved routing was not changed."), footer);
+		assert.ok(!footer.includes("The saved profile was not changed."), footer);
+		assert.ok(notifications.some((message) => message.includes("The saved routing and shared defaults were not written")), notifications.join("\n"));
+		assert.ok(!notifications.some((message) => message.includes("The saved profile and shared defaults were not written")), notifications.join("\n"));
+	}
+	const { footer } = await snapshotUseFeedback(t, { orchestratorMode: "full-delegation" });
+	assert.ok(footer.includes('"team" now keeps its orchestrator in full-delegation mode.'), footer);
+});
+
+test("a snapshot Enter without a workflow toggle still says the saved profile was not changed (#3840)", async (t) => {
+	const { notifications, footer } = await snapshotUseFeedback(t, {});
+	assert.ok(footer.includes("The saved profile was not changed."), footer);
+	assert.ok(notifications.some((message) => message.includes("The saved profile and shared defaults were not written")), notifications.join("\n"));
+});
+
 test("the routing screen names a snapshot binding as an edited copy, not a saved choice (#3840)", () => {
 	const file: AgentProfilesFile = { kind: PROFILES_KIND, version: PROFILES_VERSION, profiles: { team: { worker: { model: "openai/alpha" } } } };
 	const render = (sessionBoundSnapshot?: boolean) => __testing.routingTablePanel(

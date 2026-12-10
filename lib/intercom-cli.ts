@@ -177,7 +177,7 @@ function pair(args: string[], io: IntercomCliIo): void {
 	const auth = issued(io);
 	// One live credential per holder name, so `revoke <name>` stays unambiguous.
 	const earlier = auth.listDevices().filter((device) => device.name === holder).map((device) => device.id);
-	if (earlier.length > 0 && !parsed.switches.has("--replace")) throw new UsageError(`a live credential is already named "${holder}" (${earlier.join(", ")}); pass --replace to revoke it and issue a new one`);
+	if (earlier.length > 0 && !parsed.switches.has("--replace")) throw new UsageError(`a live credential is already named "${holder}" (${earlier.join(", ")}); pass --replace to issue a new one and revoke it`);
 	const { fingerprint } = loadOrCreateServeTls(intercomTlsDir(gentlePiConfigHome(io.env)), { commonName: "gentle-shell intercom", dnsNames: [hostname()], ips: [] });
 	const redeemed = auth.redeem(auth.mintPairingCode(INTERCOM_SCOPES).code, holder);
 	if ("error" in redeemed) throw new Error(`could not issue a credential (${redeemed.error})`);

@@ -7,8 +7,10 @@
 // `revoke` manage the issued credentials. Only `pair` prints a token, once.
 
 import { randomBytes } from "node:crypto";
+import { readSync } from "node:fs";
 import { isIP } from "node:net";
 import { hostname } from "node:os";
+import { isatty } from "node:tty";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.mjs";
 import { intercomDevicesFile, intercomTlsDir, startIntercomDaemon } from "./intercom-daemon.mjs";
 import { IntercomPeersError, readIntercomPeers, writeIntercomPeers,                          } from "./intercom-peers.mjs";
@@ -27,6 +29,23 @@ const USAGE = "expected serve, pair, link, unlink, peers, devices or revoke";
 
 
 
+
+
+/**
+ * Reads file descriptor 0 up to its first newline, for `link --token -`, so the token never
+ * reaches shell history or the process list. A terminal gets a prompt on `prompt` first.
+ */
+export function readTokenLine(prompt                        )         {
+	if (isatty(0)) prompt("Paste the intercom token and press Enter: ");
+	const chunk = Buffer.alloc(256);
+	let text = "";
+	for (let read = readSync(0, chunk); read > 0; read = readSync(0, chunk)) {
+		text += chunk.toString("utf8", 0, read);
+		if (text.includes("\n")) break;
+	}
+	return text;
+}
+
 class UsageError extends Error {}
 
 
@@ -35,13 +54,16 @@ class UsageError extends Error {}
 
 
 
-function parse(args          , valued                   )         {
+
+function parse(args          , valued                   , switchable                    = [])         {
 	const positional           = [];
 	const options = new Map                ();
+	const switches = new Set        ();
 	let json = false;
 	for (let i = 0; i < args.length; i += 1) {
 		const arg = args[i];
 		if (arg === "--json") json = true;
+		else if (switchable.includes(arg)) switches.add(arg);
 		else if (valued.includes(arg)) {
 			const value = args[(i += 1)];
 			if (value === undefined) throw new UsageError(`${arg} needs a value`);
@@ -50,11 +72,11 @@ function parse(args          , valued                   )         {
 			// Only the option's name is reported: a value after "=" can be a token.
 			const name = arg.split("=")[0];
 			if (name !== arg && valued.includes(name)) throw new UsageError(`option "${name}" takes its value as the next argument, not after "="`);
-			throw new UsageError(name !== arg && name === "--json" ? `option "--json" takes no value` : `unknown option "${name}"`);
+			throw new UsageError(name !== arg && (name === "--json" || switchable.includes(name)) ? `option "${name}" takes no value` : `unknown option "${name}"`);
 		}
 		else positional.push(arg);
 	}
-	return { positional, options, json };
+	return { positional, options, json, switches };
 }
 
 function positionals(parsed        , names          )           {
@@ -96,7 +118,7 @@ function issued(io               )            {
 }
 
 function pair(args          , io               )       {
-	const parsed = parse(args, ["--for", "--name", "--address"]);
+	const parsed = parse(args, ["--for", "--name", "--address"], ["--replace"]);
 	positionals(parsed, []);
 	const address = parsed.options.get("--address");
 	if (address !== undefined) checkedAddress(address, "--address", 1);
@@ -106,23 +128,32 @@ function pair(args          , io               )       {
 	// --name is this machine's name in the printed link line.
 	const name = parsed.options.get("--name") ?? (hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || "peer");
 	if (!NAME.test(name)) throw new UsageError("--name must be 1-32 letters, digits, dots, dashes, or underscores");
-	const { fingerprint } = loadOrCreateServeTls(intercomTlsDir(gentlePiConfigHome(io.env)), { commonName: "gentle-shell intercom", dnsNames: [hostname()], ips: [] });
 	const auth = issued(io);
+	// One live credential per holder name, so `revoke <name>` stays unambiguous.
+	const earlier = auth.listDevices().filter((device) => device.name === holder).map((device) => device.id);
+	if (earlier.length > 0 && !parsed.switches.has("--replace")) throw new UsageError(`a live credential is already named "${holder}" (${earlier.join(", ")}); pass --replace to revoke it and issue a new one`);
+	const { fingerprint } = loadOrCreateServeTls(intercomTlsDir(gentlePiConfigHome(io.env)), { commonName: "gentle-shell intercom", dnsNames: [hostname()], ips: [] });
 	const redeemed = auth.redeem(auth.mintPairingCode(INTERCOM_SCOPES).code, holder);
 	if ("error" in redeemed) throw new Error(`could not issue a credential (${redeemed.error})`);
+	// The new credential exists before the old ones go, so a failed issue never leaves the holder with none.
+	for (const id of earlier) auth.revoke(id);
 	const { token, device } = redeemed;
+	const linkCommand = `gentle-shell intercom link ${name} ${address ?? "<host:port>"} --token - --fingerprint ${fingerprint}`;
 	if (parsed.json) {
-		io.stdout(`${JSON.stringify({ token, fingerprint, scopes: [...INTERCOM_SCOPES], device: { id: device.id, name: device.name } })}\n`);
+		io.stdout(`${JSON.stringify({ token, fingerprint, scopes: [...INTERCOM_SCOPES], device: { id: device.id, name: device.name }, linkCommand, revoked: earlier })}\n`);
 		return;
 	}
 	io.stdout([
 		`Issued an intercom-only credential (list and send, nothing else) for ${holder} to reach this machine.`,
+		...(earlier.length > 0 ? [`Revoked the earlier credential named ${holder} (${earlier.join(", ")}); its token no longer works.`] : []),
 		"The token is a secret and is shown once: it is not stored here, only its hash.",
 		`Credential:  ${device.name} (${device.id}), revoke it here with: gentle-shell intercom revoke ${device.id}`,
-		`Token:       ${token}`,
 		`Fingerprint: ${fingerprint}`,
-		address === undefined ? "On the other machine, run (with this machine's intercom address as <host:port>):" : "On the other machine, run:",
-		`  gentle-shell intercom link ${name} ${address ?? "<host:port>"} --token ${token} --fingerprint ${fingerprint}`,
+		"Token:",
+		token,
+		`On the other machine, run this${address === undefined ? " with this machine's intercom address as <host:port>" : ""}, and paste the token when it asks for it`,
+		"(or append `< <token-file>` to read it from a file; never put the token itself on the command line):",
+		`  ${linkCommand}`,
 		"",
 	].join("\n"));
 }
@@ -130,11 +161,16 @@ function pair(args          , io               )       {
 function link(args          , io               )       {
 	const parsed = parse(args, ["--token", "--fingerprint"]);
 	const [name, address] = positionals(parsed, ["name", "host:port"]);
-	const token = parsed.options.get("--token");
+	let token = parsed.options.get("--token");
 	const fingerprint = parsed.options.get("--fingerprint");
 	if (token === undefined) throw new UsageError("--token is required");
 	if (fingerprint === undefined) throw new UsageError("--fingerprint is required");
 	const { host, port } = splitAddress(address, "the address");
+	// Read after the address parses, so a malformed one fails before anyone pastes a secret.
+	if (token === "-") {
+		token = io.stdin().split("\n")[0].trim();
+		if (token === "") throw new UsageError("--token - read an empty token from standard input");
+	}
 	const agentHome = resolveGentlePiAgentHome(io.env);
 	const config = readPeers(agentHome);
 	const replaced = config.peers.some((peer) => peer.name === name);

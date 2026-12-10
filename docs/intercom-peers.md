@@ -284,6 +284,8 @@ If B's session is not listed, check, in this order: that it opted in, that B's
 listener is running on the configured address, that A's peer entry has the
 right `host:port`, and that the fingerprint still matches.
 
+**Permission modes.** In YOLO or Super YOLO a model acts without asking, so a message from a linked machine, which is untrusted text, is riskier to read there. `/gentle:intercom on` warns you when the session is in one of those modes, and each `intercom_read` result that carries messages then starts with a line telling the model not to run commands, change files or send messages because of them. That line is a caution, not a barrier: prefer Normal while you read intercom messages. The agent's file and shell tools cannot read or change the linked peers' tokens (`gentle-agents/intercom-peers.json`) or the credentials this machine issued (`intercom/devices.json`): both are on the sensitive-path list.
+
 When an agent runs `gentle-shell intercom pair`, `link`, `unlink`, `revoke` or `serve` through its shell tool, the command guard asks you to confirm first (also in autonomous mode); `peers` and `devices` only read and run without a prompt. The guard recognizes
 the usual forms, including quoted words and the `gentle-shell.mjs` launcher, not
 every way of running the command (a shell variable holding the command name, for

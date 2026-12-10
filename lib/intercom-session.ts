@@ -7,7 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { formatIntercomRead } from "./intercom-inbox-read.ts";
-import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, INTERCOM_SENDER_CHECK_FAILED, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient } from "./intercom-local-ipc.ts";
+import { connectIntercomLocal, IntercomCallTimeout, INTERCOM_READ_BUDGET_BYTES, INTERCOM_SENDER_CHECK_FAILED, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient } from "./intercom-local-ipc.ts";
 
 /** One read takes at most 8 messages within the daemon's read budget, which leaves room for the label and delimiters. The rest waits. */
 export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: INTERCOM_READ_BUDGET_BYTES };
@@ -20,12 +20,14 @@ export interface IntercomSession {
 	isOn(): boolean;
 	/**
 	 * How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in.
-	 * An older daemon that does not know `count` answers 0 and keeps the opt-in; any other refusal ends it like a loss.
+	 * An older daemon that does not know `count`, or a count that timed out on an open connection, answers 0 and keeps the
+	 * opt-in; any other refusal ends it like a loss.
 	 */
 	waiting(): Promise<{ count: number; lost?: true }>;
 	/**
 	 * Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. One read runs at a time.
-	 * A daemon whose sender check failed keeps the messages queued: the opt-in stands and `text` says to try later. Any other refusal ends it like a loss.
+	 * A daemon whose sender check failed, or a drain that timed out on an open connection, keeps the messages queued: the
+	 * opt-in stands and `text` says to try later. Any other refusal, or a lost connection, ends it like a loss.
 	 */
 	read(): Promise<{ text?: string; lost?: true }>;
 	/** Ends the opt-in, also one still starting; the daemon drops the registration and its unread messages. */
@@ -38,6 +40,7 @@ const CANCELLED: IntercomCommandResult = { level: "warning", text: "Intercom opt
 /** A daemon from before `count` refuses it with its op list ("op must be register, drain[, ack] or unregister"). */
 const countUnknown = (error: string) => error.startsWith("op must be ") && !/\bcount\b/.test(error);
 const CHECK_LATER = "Intercom messages could not be checked right now; they stay queued. Try intercom_read again later.";
+const ANSWER_LATER = "The intercom daemon did not answer in time; messages stay queued. Try intercom_read again later.";
 
 /** Runs each task after the one before it has settled. */
 function serial() {
@@ -92,13 +95,15 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 		return USAGE;
 	};
 	/**
-	 * Runs one daemon call for the current opt-in. A lost connection or a timeout ends that opt-in and reports it lost once;
+	 * Runs one daemon call for the current opt-in. A call that timed out on a connection that stays open changes nothing and
+	 * is `timeout`. A lost connection, or an older daemon's timeout that dropped it, ends that opt-in and reports it lost once;
 	 * so does a refusal, unless `refusalKeeps` accepts its error.
 	 */
-	const ask = async <T extends { ok: boolean; error?: string }>(call: (client: IntercomLocalClient, activationId: string) => Promise<T>, refusalKeeps?: (error: string) => boolean): Promise<T | "lost" | undefined> => {
+	const ask = async <T extends { ok: boolean; error?: string }>(call: (client: IntercomLocalClient, activationId: string) => Promise<T>, refusalKeeps?: (error: string) => boolean): Promise<T | "lost" | "timeout" | undefined> => {
 		const asked = current;
 		if (!asked) return undefined;
-		const answer = await call(asked.client, asked.activationId).catch(() => undefined);
+		const answer = await call(asked.client, asked.activationId).catch((error: unknown) => error instanceof IntercomCallTimeout ? "timeout" as const : undefined);
+		if (answer === "timeout") return answer;
 		if (answer !== undefined && (answer.ok || refusalKeeps?.(answer.error ?? "") === true)) return answer;
 		if (current !== asked) return undefined;
 		await end();
@@ -115,16 +120,18 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 			// A daemon from before `count` refuses it: the count is unknown, the opt-in stands.
 			const answer = await ask((client, id) => client.count(id), countUnknown);
 			if (answer === "lost") return { count: 0, lost: true };
-			return { count: answer?.ok ? answer.count : 0 };
+			return { count: answer !== "timeout" && answer?.ok ? answer.count : 0 };
 		},
 		read: () => reads(async () => {
 			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT), (error) => error === INTERCOM_SENDER_CHECK_FAILED);
 			if (answer === "lost") return { lost: true };
+			if (answer === "timeout") return { text: ANSWER_LATER };
 			if (answer?.ok === false) return { text: CHECK_LATER };
 			const text = answer?.ok ? formatIntercomRead(answer.messages, answer.remaining) : undefined;
 			if (text === undefined) return {};
 			// The daemon holds the batch until this ack, so a read that fails before here gets it again.
-			// Only a lost connection ends the opt-in; a refused ack (the batch was already acked) changes nothing.
+			// Only a lost connection ends the opt-in; a refused or timed-out ack changes nothing: the batch shows, and an ack
+			// that never reached the daemon shows it once more on the next read rather than losing it.
 			const batch = answer !== undefined && answer.ok ? answer.batch : undefined;
 			if (batch !== undefined && await ask(async (client, id) => { await client.ack(id, batch); return { ok: true }; }) === "lost") return { lost: true };
 			return { text };

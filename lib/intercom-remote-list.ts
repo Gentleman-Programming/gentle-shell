@@ -3,7 +3,7 @@
 // orchestrator tools use for a session on that peer. No discovery and no retry.
 
 import { INTERCOM_LIMITS, INTERCOM_ROUTES } from "./intercom-bridge.ts";
-import { INTERCOM_LOCAL_LIMITS, INTERCOM_UNSAFE_TEXT } from "./intercom-local-ipc.ts";
+import { INTERCOM_ALIAS, INTERCOM_LOCAL_LIMITS } from "./intercom-local-ipc.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
 import { requestPeer, unreachable, type PeerUnreachable } from "./intercom-remote-send.ts";
 
@@ -39,7 +39,7 @@ function activations(body: string): { activations: RemoteIntercomActivation[]; s
 	for (const entry of list) {
 		const { sessionId, alias } = (entry ?? {}) as Record<string, unknown>;
 		if (typeof sessionId !== "string" || !ACTIVATION_ID.test(sessionId)) continue;
-		if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars || INTERCOM_UNSAFE_TEXT.test(alias)) continue;
+		if (typeof alias !== "string" || !INTERCOM_ALIAS.test(alias)) continue;
 		result.push({ activationId: sessionId, alias });
 	}
 	return { activations: result, skipped: list.length - result.length };

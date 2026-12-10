@@ -230,6 +230,7 @@ If B's daemon stops while the session is opted in, the next user turn or
 user once that this session is no longer reachable from linked machines; the
 turn itself goes on. Run `/gentle:intercom on <alias>` again once the daemon is
 back.
+If B's daemon cannot check whether the senders are still authorized, for example because its credentials file cannot be read, the call returns `Intercom messages could not be checked right now; they stay queued. Try intercom_read again later.`, reads nothing, and the opt-in stays on.
 
 ### 7. Confirm the link from a session on A
 

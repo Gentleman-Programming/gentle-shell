@@ -37,6 +37,9 @@ export const INTERCOM_READ_BUDGET_BYTES = 16 * 1024 - 512;
  */
 export const INTERCOM_LONGEST_SENDER                 = { name: "n".repeat(32), deviceId: `dev_${"0".repeat(16)}` };
 
+/** A drain's refusal when a sender check threw: nothing moved, so a later drain can return the same messages. */
+export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messages stay queued";
+
 
 
 
@@ -160,7 +163,7 @@ export async function startIntercomLocalIpc(path        , options               
 			keptHeld = entry.held?.messages.filter((message) => options.isSenderValid?.(message.fromId) ?? true);
 			if (!keptHeld?.length) keptQueued = entry.senders.map((sender) => options.isSenderValid?.(sender.deviceId) ?? true);
 		} catch {
-			return refuse("the sender check failed; the messages stay queued");
+			return refuse(INTERCOM_SENDER_CHECK_FAILED);
 		}
 		if (entry.held && keptHeld?.length) entry.held.messages = keptHeld;
 		else {

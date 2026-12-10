@@ -7,7 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { formatIntercomRead } from "./intercom-inbox-read.ts";
-import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient } from "./intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, INTERCOM_SENDER_CHECK_FAILED, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient } from "./intercom-local-ipc.ts";
 
 /** One read takes at most 8 messages within the daemon's read budget, which leaves room for the label and delimiters. The rest waits. */
 export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: INTERCOM_READ_BUDGET_BYTES };
@@ -23,7 +23,10 @@ export interface IntercomSession {
 	 * An older daemon that does not know `count` answers 0 and keeps the opt-in; any other refusal ends it like a loss.
 	 */
 	waiting(): Promise<{ count: number; lost?: true }>;
-	/** Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. One read runs at a time. */
+	/**
+	 * Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. One read runs at a time.
+	 * A daemon whose sender check failed keeps the messages queued: the opt-in stands and `text` says to try later. Any other refusal ends it like a loss.
+	 */
 	read(): Promise<{ text?: string; lost?: true }>;
 	/** Ends the opt-in, also one still starting; the daemon drops the registration and its unread messages. */
 	close(): Promise<void>;
@@ -34,6 +37,7 @@ const NO_DAEMON = "No intercom daemon is running for this agent home. Start one 
 const CANCELLED: IntercomCommandResult = { level: "warning", text: "Intercom opt-in cancelled: this session changed while it was starting." };
 /** A daemon from before `count` refuses it with its op list ("op must be register, drain[, ack] or unregister"). */
 const countUnknown = (error: string) => error.startsWith("op must be ") && !/\bcount\b/.test(error);
+const CHECK_LATER = "Intercom messages could not be checked right now; they stay queued. Try intercom_read again later.";
 
 /** Runs each task after the one before it has settled. */
 function serial() {
@@ -114,8 +118,9 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 			return { count: answer?.ok ? answer.count : 0 };
 		},
 		read: () => reads(async () => {
-			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT));
+			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT), (error) => error === INTERCOM_SENDER_CHECK_FAILED);
 			if (answer === "lost") return { lost: true };
+			if (answer?.ok === false) return { text: CHECK_LATER };
 			const text = answer?.ok ? formatIntercomRead(answer.messages, answer.remaining) : undefined;
 			if (text === undefined) return {};
 			// The daemon holds the batch until this ack, so a read that fails before here gets it again.

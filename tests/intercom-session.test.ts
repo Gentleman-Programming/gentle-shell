@@ -150,8 +150,8 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.deepEqual(parse(body).messages, [{ from: "work box", fromId: "dev_a", text }], "the escapes decode to the exact text");
 	});
 
-	/** A daemon that registers, drains one "hello" once, and refuses every other op with `refusal`. */
-	async function refusingDaemon(t: TestContext, refusal: string): Promise<string> {
+	/** A daemon that registers, drains one "hello" once (or refuses drains too with `refuseDrain`), and refuses every other op with `refusal`. */
+	async function refusingDaemon(t: TestContext, refusal: string, refuseDrain = false): Promise<string> {
 		const path = socketIn(t);
 		const sockets = new Set<Socket>();
 		let drained = false;
@@ -162,7 +162,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 					const { op } = JSON.parse(line) as { op: string };
 					const messages = drained ? [] : [{ from: "peer", fromId: "dev_a", text: "hello" }];
 					if (op === "drain") drained = true;
-					socket.write(`${JSON.stringify(op === "drain" ? { ok: true, messages } : op === "register" || op === "unregister" ? { ok: true } : { ok: false, error: refusal })}\n`);
+					socket.write(`${JSON.stringify(op === "drain" && !refuseDrain ? { ok: true, messages } : op === "register" || op === "unregister" ? { ok: true } : { ok: false, error: refusal })}\n`);
 				}
 			});
 		});
@@ -195,6 +195,35 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.equal(intercom.isOn(), false);
 		assert.deepEqual(await intercom.waiting(), { count: 0 }, "the loss is reported once");
 		assert.deepEqual(await intercom.read(), {});
+		assert.deepEqual(await intercom.command("status"), OFF);
+	});
+
+	test("a sender check that fails keeps the opt-in and the queue: the read says try later, and the next read returns the messages", async (t) => {
+		const path = socketIn(t);
+		let throwOnce = true;
+		const daemon = await startIntercomLocalIpc(path, { isSenderValid: () => { if (throwOnce) { throwOnce = false; throw new Error("devices file unreadable"); } return true; } });
+		t.after(() => daemon.close());
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		await intercom.command("on Backend");
+		const [registration] = daemon.registrations();
+		assert.equal(daemon.admit(registration!.activationId, "hello", { deviceId: "dev_a", name: "peer" }), "admitted");
+		assert.deepEqual(await intercom.read(), { text: "Intercom messages could not be checked right now; they stay queued. Try intercom_read again later." });
+		assert.equal(intercom.isOn(), true);
+		assert.deepEqual(daemon.registrations(), [registration], "the activation stays registered");
+		assert.deepEqual(parse((await intercom.read()).text).messages, [{ from: "peer", fromId: "dev_a", text: "hello" }]);
+		assert.deepEqual(await intercom.read(), {});
+		assert.equal(intercom.isOn(), true);
+	});
+
+	test("a drain refused for any other reason ends the opt-in and reports it lost once", async (t) => {
+		const path = await refusingDaemon(t, "activationId is not registered on this connection", true);
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		assert.equal((await intercom.command("on Backend")).level, "info");
+		assert.deepEqual(await intercom.read(), { lost: true });
+		assert.equal(intercom.isOn(), false);
+		assert.deepEqual(await intercom.read(), {}, "the loss is reported once");
 		assert.deepEqual(await intercom.command("status"), OFF);
 	});
 

@@ -8,7 +8,7 @@ import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
 import { runIntercom } from "../lib/intercom-cli.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
-import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
@@ -414,4 +414,14 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		await new Promise<void>((resolve, reject) => server.once("error", reject).listen(daemon.port, "127.0.0.1", resolve));
 		await new Promise((resolve) => server.close(resolve));
 	});
+});
+
+test("any message the send path accepts fits one read, even with a longest sender name (#3664)", () => {
+	// The send path allows 4096 raw bytes and an 8 KiB JSON body; pair --for allows 1-32 name characters.
+	// The worst text mixes C0 controls (bounded by the body) with 2-byte format characters (escaped 3x at read).
+	const controls = 810;
+	const text = "\u0001".repeat(controls) + "­".repeat((4096 - controls) >> 1);
+	assert.ok(Buffer.byteLength(text) <= 4096 && Buffer.byteLength(JSON.stringify({ to: "x/act-1", text })) <= 8192);
+	const line = intercomReadLine({ from: "n".repeat(32), fromId: `dev_${"f".repeat(64)}`, text });
+	assert.ok(Buffer.byteLength(line) <= INTERCOM_READ_BUDGET_BYTES, `${Buffer.byteLength(line)} > ${INTERCOM_READ_BUDGET_BYTES}`);
 });

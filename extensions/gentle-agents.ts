@@ -3718,6 +3718,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (typeof pi.getActiveTools !== "function") return;
 		const on = intercom.isOn();
 		const active = pi.getActiveTools();
+		if (!Array.isArray(active)) return;
 		if (active.includes("intercom_read") === on) return;
 		pi.setActiveTools(on ? [...active, "intercom_read"] : active.filter((name) => name !== "intercom_read"));
 	};

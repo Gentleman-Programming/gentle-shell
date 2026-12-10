@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
-import { connectIntercomLocal, INTERCOM_ALIAS, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_ALIAS, type IntercomLocalClient, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
@@ -398,7 +398,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		const client = await connectIntercomLocal(path, { timeoutMs: 100 });
 		cleanups.push(() => client.close());
 		const outcome = await Promise.race([
-			client.register("act-1", "Backend").then(() => "answered", (error: Error) => error.message),
+			client.drain("act-1").then(() => "answered", (error: Error) => error.message),
 			new Promise((resolve) => setTimeout(resolve, 1000, "still waiting after 1000 ms")),
 		]);
 		assert.equal(outcome, "The intercom daemon did not answer within 100 ms");
@@ -429,6 +429,29 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await client.ack("act-1", read.batch), { ok: true });
 		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
 		assert.deepEqual(local.registrations(), [{ activationId: "act-1", alias: "Backend" }, { activationId: "act-2", alias: "Frontend" }]);
+	});
+
+	test("a register or unregister that times out drops the connection, so the daemon keeps no registration the session cannot see", async () => {
+		const path = join(tempDir(), "local.sock");
+		const local = await startIntercomLocalIpc(path);
+		cleanups.push(() => local.close());
+		const closed = { message: "The intercom daemon connection closed" };
+		// The second answer is held: the first call proves the daemon echoes request ids, the second is the timed-out one.
+		for (const [op, timedOut] of [
+			["register", (client: IntercomLocalClient) => client.register("act-2", "Frontend")],
+			["unregister", (client: IntercomLocalClient) => client.unregister("act-1")],
+		] as const) {
+			const proxy = await holdingProxy(path, 2);
+			const client = await connectIntercomLocal(proxy.path, { timeoutMs: 100 });
+			cleanups.push(() => client.close());
+			assert.deepEqual(await client.register("act-1", "Backend"), { ok: true }, op);
+			await assert.rejects(timedOut(client), closed, op);
+			await assert.rejects(client.drain("act-1"), closed, op);
+			// The daemon sees the dropped connection through the proxy a moment later.
+			for (let i = 0; i < 100 && local.registrations().length > 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.deepEqual(local.registrations(), [], op);
+			proxy.release();
+		}
 	});
 
 	test("with a daemon that answers without request ids, a timed-out call drops the connection, so a late answer is never taken for the next call's", async () => {

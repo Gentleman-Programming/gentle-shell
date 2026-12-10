@@ -49,7 +49,7 @@ import { DesktopBackgroundSubagentsBridge } from "../lib/desktop-background-suba
 import { DESKTOP_PROFILE_BINDING_EVENTS, DESKTOP_PROFILE_BINDING_METHODS, DesktopProfileBindingBridge } from "../lib/desktop-rpc-profile-binding.ts";
 import { DESKTOP_AUTH_EVENTS, DESKTOP_AUTH_METHODS } from "../lib/desktop-rpc-auth.ts";
 import { DesktopAuthBridge } from "../lib/desktop-auth-service.ts";
-import { DESKTOP_VAULT_EVENT, DESKTOP_VAULT_METHODS, DesktopVaultBridge } from "../lib/desktop-rpc-vault.ts";
+import { DESKTOP_VAULT_EVENTS, DESKTOP_VAULT_METHODS, DesktopVaultBridge } from "../lib/desktop-rpc-vault.ts";
 import { createDesktopActivityTimeline } from "../lib/desktop-feed-actions.ts";
 import { desktopSessionBusy } from "../lib/desktop-activity.ts";
 import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
@@ -222,7 +222,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS, ...DESKTOP_TELEMETRY_METHODS, ...DESKTOP_VAULT_METHODS],
 		// `session_snapshot` is advertised only while the feed owner seam is wired.
 		// `telemetry_changed` likewise: only while its state-directory watcher is open.
-		() => [...events, ...(telemetry.wired ? DESKTOP_TELEMETRY_EVENTS : []), DESKTOP_VAULT_EVENT, ...(sessions.wired ? DESKTOP_SESSION_EVENTS : [])],
+		() => [...events, ...(telemetry.wired ? DESKTOP_TELEMETRY_EVENTS : []), ...DESKTOP_VAULT_EVENTS, ...(sessions.wired ? DESKTOP_SESSION_EVENTS : [])],
 		() => config.snapshotState(),
 		domain,
 		(params) => sessions.snapshot(params),

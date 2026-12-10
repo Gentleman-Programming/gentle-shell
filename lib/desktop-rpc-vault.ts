@@ -12,16 +12,26 @@
 // Herdr desktop feed (lib/desktop-feed-actions.ts has no vault action). The
 // two escalating calls (unlock, switch on) are also refused while the session
 // is busy, in case some path to the command was missed.
+import { randomBytes } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
+import { DESKTOP_VAULT_PASSPHRASE_MARKER, type DesktopRpcOutcome } from "./desktop-rpc.ts";
 import { readVaultState, type VaultState } from "./vault-panel.ts";
 import type { VaultLauncher } from "./vault-broker.ts";
 import { existingVaultDirectory, lockVault, observeVaultChanges, setVaultSwitch, unlockVault, vaultBroker, vaultOwner } from "./vault-state.ts";
 
 export const DESKTOP_VAULT_METHODS = ["get_vault_state", "unlock_vault", "set_vault_grant", "lock_vault"] as const;
 export const DESKTOP_VAULT_EVENT = "vault_state_changed";
-/** The title of the session's input request for the passphrase; the app shows a masked field for it. */
-export const VAULT_PASSPHRASE_INPUT_TITLE = "gentle-shell.vault-passphrase/v1";
+/** Published, with a fresh nonce, right before each passphrase input request. */
+export const DESKTOP_VAULT_PASSPHRASE_EVENT = "vault_passphrase_requested";
+export const DESKTOP_VAULT_EVENTS = [DESKTOP_VAULT_EVENT, DESKTOP_VAULT_PASSPHRASE_EVENT] as const;
+/**
+ * The title prefix of the session's input request for the passphrase; the
+ * full title is `<prefix>:<nonce>`, the nonce being the one just published in
+ * `vault_passphrase_requested` on this channel. The app shows a masked field
+ * only for that title, so a tool that copies the prefix into a dialog title
+ * (model-supplied text) never gets one: the model never sees a nonce.
+ */
+export const VAULT_PASSPHRASE_INPUT_TITLE = `${DESKTOP_VAULT_PASSPHRASE_MARKER}/v1`;
 export const VAULT_PASSPHRASE_INPUT_PLACEHOLDER = "Engram vault passphrase";
 
 type VaultError = { code: string; message: string };
@@ -61,16 +71,23 @@ function unlockError(error: unknown): VaultError {
 
 /**
  * Asks the app for the passphrase and unlocks. A separate function so the
- * passphrase lives only until it returns, as in the terminal panel.
+ * passphrase lives only until it returns, as in the terminal panel. A fresh
+ * nonce goes to the app on its own channel first (never to the model, a
+ * session entry or pi.events); the input title carries it, and it is
+ * forgotten when the input returns.
  */
-async function unlockFromInput(context: ExtensionContext, launcher: VaultLauncher): Promise<VaultError | undefined> {
+async function unlockFromInput(context: ExtensionContext, launcher: VaultLauncher, emit: DesktopVaultEmit, busy: () => Promise<boolean>): Promise<VaultError | undefined> {
 	let passphrase: string | undefined;
 	try {
-		passphrase = await context.ui.input(VAULT_PASSPHRASE_INPUT_TITLE, VAULT_PASSPHRASE_INPUT_PLACEHOLDER);
+		const nonce = randomBytes(16).toString("hex");
+		emit(DESKTOP_VAULT_PASSPHRASE_EVENT, { nonce });
+		passphrase = await context.ui.input(`${VAULT_PASSPHRASE_INPUT_TITLE}:${nonce}`, VAULT_PASSPHRASE_INPUT_PLACEHOLDER);
 	} catch {
 		return E.unavailable;
 	}
 	if (!passphrase) return E.cancelled;
+	// The agent may have started while the user typed: the passphrase is dropped.
+	if (await busy()) return E.busy;
 	// Unlocked from the terminal while the app asked.
 	if (vaultBroker()) return E.alreadyUnlocked;
 	try {
@@ -146,7 +163,9 @@ export class DesktopVaultBridge {
 				if (vaultBroker()) return fail(E.alreadyUnlocked);
 				if (existingVaultDirectory(owner.env) === undefined) return fail(E.missing);
 				if (await this.busy()) return fail(E.busy);
-				return this.change(context, () => unlockFromInput(context, owner.launcher));
+				const emit = this.emit;
+				if (!emit) return fail(E.unavailable);
+				return this.change(context, () => unlockFromInput(context, owner.launcher, emit, this.busy));
 			}
 			case "set_vault_grant": {
 				const parsed = parseGrant(params);
@@ -158,6 +177,8 @@ export class DesktopVaultBridge {
 					if (!broker) return E.locked;
 					try {
 						if (!(await broker.entries()).some((entry) => entry.name === parsed.entry)) return E.entryUnknown;
+						// Checked again right before the grant: the agent may have started meanwhile.
+						if (parsed.on && (await this.busy())) return E.busy;
 						await setVaultSwitch(context, parsed.entry, parsed.on);
 						return undefined;
 					} catch {

@@ -67,7 +67,10 @@ export async function readVaultState(ctx: Pick<ExtensionContext, "sessionManager
 	return {
 		exists,
 		unlocked: true,
-		entries: entries.map((entry) => ({ name: entry.name, kind: entry.kind, destination: vaultEntryDestination(entry), on: on.has(entry.name), changed: changed.has(entry.name) })),
+		// An entry without a string name (the key) or kind is left out; the kind is display text.
+		entries: entries
+			.filter((entry) => typeof entry.name === "string" && typeof entry.kind === "string")
+			.map((entry) => ({ name: entry.name, kind: visibleText(entry.kind), destination: vaultEntryDestination(entry), on: on.has(entry.name), changed: changed.has(entry.name) })),
 	};
 }
 

@@ -7,6 +7,7 @@ import { publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { NativeChoiceList } from "../lib/native-choice-list.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
+import { DESKTOP_VAULT_PASSPHRASE_MARKER } from "../lib/desktop-rpc.ts";
 
 const CHOICE_TOOL_NAME = "ask_user_choice";
 const ASK_USER_CHOICE_BLOCKED_EVENT = "gentle-pi:ask-user-choice:blocked";
@@ -243,6 +244,8 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 		parameters: ChoiceParamsSchema,
 		executionMode: "sequential",
 		async execute(_toolCallId, params: ChoiceParams, _signal, _onUpdate, ctx) {
+			// The desktop app shows a masked passphrase field for an input titled with this marker.
+			if (typeof params.question === "string" && params.question.includes(DESKTOP_VAULT_PASSPHRASE_MARKER)) throw new Error(`ask_user_choice: the question may not contain ${DESKTOP_VAULT_PASSPHRASE_MARKER}.`);
 			const captureAnswer = captureChoiceAnswer(ctx, _toolCallId, params, _signal);
 			if (ctx.mode !== "tui") {
 				if (!isInteractiveRpcHost(ctx.mode, process.env)) {

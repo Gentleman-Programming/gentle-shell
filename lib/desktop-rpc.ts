@@ -1,6 +1,13 @@
 export const DESKTOP_RPC_SCHEMA = "gentle-shell.desktop-rpc/v1";
 export const DESKTOP_RPC_COMMAND = "gentle:desktop";
 export const DESKTOP_RPC_WIDGET = "gentle-desktop-rpc";
+/**
+ * Prefix of the vault passphrase input title (lib/desktop-rpc-vault.ts). The
+ * desktop app shows a masked field only for this prefix plus a nonce it just
+ * received; no tool may put it in a dialog title (ask_user_choice,
+ * ask_user_question refuse it).
+ */
+export const DESKTOP_VAULT_PASSPHRASE_MARKER = "gentle-shell.vault-passphrase";
 
 const MAX_REQUEST_BYTES = 64 * 1024;
 const DEFAULT_METHODS = ["capabilities", "get_snapshot"] as const;

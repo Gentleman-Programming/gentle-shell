@@ -9,7 +9,7 @@ import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
 import { createGentleVaultExtension } from "../extensions/gentle-vault.ts";
 import { DESKTOP_ACTION_KINDS, DESKTOP_ACTION_SCHEMA, parseDesktopAction, runDesktopAction, type DesktopActionOwners } from "../lib/desktop-feed-actions.ts";
 import { DESKTOP_RPC_SCHEMA, DESKTOP_RPC_WIDGET } from "../lib/desktop-rpc.ts";
-import { DESKTOP_VAULT_EVENT, DESKTOP_VAULT_METHODS, VAULT_PASSPHRASE_INPUT_TITLE } from "../lib/desktop-rpc-vault.ts";
+import { DESKTOP_VAULT_EVENT, DESKTOP_VAULT_METHODS, DESKTOP_VAULT_PASSPHRASE_EVENT, VAULT_PASSPHRASE_INPUT_TITLE } from "../lib/desktop-rpc-vault.ts";
 import type { VaultLauncher } from "../lib/vault-broker.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { isVaultUnlocked, lockVault, setVaultOwner, vaultOwner, vaultSessionName } from "../lib/vault-state.ts";
@@ -64,19 +64,21 @@ function host(t: test.TestContext, options: { config?: Record<string, unknown>; 
 	const statuses: unknown[] = [];
 	const inputs: unknown[][] = [];
 	let answer: () => Promise<string | undefined> = async () => PASSPHRASE;
-	let idle = true;
+	let idle: () => boolean = () => true;
+	/** How many channel lines were published when each input request was made. */
+	const inputAt: number[] = [];
 	const ctx = {
 		mode: "rpc",
 		hasUI: true,
 		cwd: dir,
-		isIdle: () => idle,
+		isIdle: () => idle(),
 		sessionManager: { getSessionId: () => SESSION },
 		ui: {
 			setWidget(key: string, lines: string[]) { if (key === DESKTOP_RPC_WIDGET) widgets.push(lines); else otherWidgets.push([key, lines]); },
 			setStatus(key: string, value?: string) { statuses.push([key, value]); },
 			notify(message: string) { notices.push(message); },
 			select: async () => undefined,
-			input: async (...args: unknown[]) => { inputs.push(args); return answer(); },
+			input: async (...args: unknown[]) => { inputs.push(args); inputAt.push(widgets.length); return answer(); },
 			getAllThemes: () => [],
 		},
 	} as unknown as ExtensionContext;
@@ -95,7 +97,8 @@ function host(t: test.TestContext, options: { config?: Record<string, unknown>; 
 	return {
 		ctx, tools, appended, busEmits, widgets, otherWidgets, notices, statuses, inputs, records, lines, fire, commands,
 		setAnswer(fn: () => Promise<string | undefined>) { answer = fn; },
-		setIdle(value: boolean) { idle = value; },
+		setIdle(value: boolean | (() => boolean)) { idle = typeof value === "function" ? value : () => value; },
+		inputAt,
 		start() { fire("session_start"); },
 		async call(method: string, params: Record<string, unknown> = {}, requestId = `r-${method}-${widgets.length}`): Promise<Line> {
 			await commands.get("gentle:desktop")!.handler(JSON.stringify({ schema: DESKTOP_RPC_SCHEMA, requestId, method, params }), ctx);
@@ -144,6 +147,7 @@ test("capabilities list the four vault methods and the event, and no agent tool 
 	assert.deepEqual(response.data.methods.slice(-4), [...DESKTOP_VAULT_METHODS]);
 	assert.deepEqual(DESKTOP_VAULT_METHODS, ["get_vault_state", "unlock_vault", "set_vault_grant", "lock_vault"]);
 	assert.ok(response.data.events.includes(DESKTOP_VAULT_EVENT));
+	assert.ok(response.data.events.includes(DESKTOP_VAULT_PASSPHRASE_EVENT));
 	assert.deepEqual(app.tools, ["vault_entries", "vault_ssh", "vault_http", "vault_login"], "only the existing agent tools; none changes a switch");
 	assert.ok(!app.busEmits.some((name) => /vault/i.test(name)), "nothing about the vault goes on pi.events");
 });
@@ -166,18 +170,88 @@ test("unlock_vault asks through the marked input request, unlocks with the panel
 	const response = await app.call("unlock_vault");
 	assert.equal(response.ok, true, JSON.stringify(response));
 	assert.deepEqual(response.data, { exists: true, unlocked: true, entries: offEntries() });
-	assert.deepEqual(app.inputs, [[VAULT_PASSPHRASE_INPUT_TITLE, "Engram vault passphrase"]]);
+	const [requested] = app.lines().filter((line) => line.kind === "event" && line.event === DESKTOP_VAULT_PASSPHRASE_EVENT);
+	assert.match(requested!.data.nonce, /^[0-9a-f]{32}$/);
+	assert.deepEqual(Object.keys(requested!.data), ["nonce"]);
+	assert.deepEqual(app.inputs, [[`${VAULT_PASSPHRASE_INPUT_TITLE}:${requested!.data.nonce}`, "Engram vault passphrase"]]);
+	const requestedAt = app.lines().findIndex((line) => line.event === DESKTOP_VAULT_PASSPHRASE_EVENT);
+	assert.ok(requestedAt < app.inputAt[0]!, "the nonce event is published before the input request");
 	assert.ok(isVaultUnlocked());
 	const stdin = app.records().filter((record) => record.kind === "stdin").map((record) => record.line);
 	assert.equal(stdin[0], PASSPHRASE, "the answer goes to the broker's stdin");
 	assert.deepEqual(app.events().map((line) => line.data), [response.data], "one event, after the response");
 	const lines = app.lines();
-	assert.ok(lines.findIndex((line) => line.kind === "event") > lines.findIndex((line) => line.requestId === response.requestId), "the event follows its response");
+	assert.ok(lines.findIndex((line) => line.event === DESKTOP_VAULT_EVENT) > lines.findIndex((line) => line.requestId === response.requestId), "the state event follows its response");
 	const serialized = JSON.stringify(response);
 	assert.ok(!serialized.includes(vaultSessionName(SESSION)) && !serialized.includes(join("data", "vault")), "no session name or vault path");
 	expectError(await app.call("unlock_vault"), "vault_already_unlocked");
 	assert.equal(app.inputs.length, 1, "no second passphrase request");
 	assert.equal(app.events().length, 1, "a refusal changes nothing");
+});
+
+test("each unlock attempt gets its own nonce, published before its input request and carried by its title", async (t) => {
+	const app = host(t);
+	app.start();
+	app.setAnswer(async () => undefined);
+	expectError(await app.call("unlock_vault"), "vault_cancelled");
+	expectError(await app.call("unlock_vault"), "vault_cancelled");
+	const nonces = app.lines().filter((line) => line.event === DESKTOP_VAULT_PASSPHRASE_EVENT).map((line) => line.data.nonce as string);
+	assert.equal(nonces.length, 2);
+	assert.notEqual(nonces[0], nonces[1]);
+	assert.deepEqual(app.inputs.map((args) => args[0]), nonces.map((nonce) => `${VAULT_PASSPHRASE_INPUT_TITLE}:${nonce}`));
+	const lines = app.lines();
+	nonces.forEach((nonce, index) => {
+		assert.ok(lines.findIndex((line) => line.data?.nonce === nonce) < app.inputAt[index]!);
+	});
+	// A refused request publishes no nonce.
+	expectError(await app.call("unlock_vault", { passphrase: "x" }), "invalid_request");
+	assert.equal(app.lines().filter((line) => line.event === DESKTOP_VAULT_PASSPHRASE_EVENT).length, 2);
+});
+
+test("busy turning true while the passphrase input is open refuses the unlock and starts no broker", async (t) => {
+	const app = host(t);
+	app.start();
+	app.setAnswer(async () => {
+		app.setIdle(false);
+		app.fire("agent_start");
+		return PASSPHRASE;
+	});
+	expectError(await app.call("unlock_vault"), "vault_busy_refused");
+	assert.equal(app.inputs.length, 1);
+	assert.deepEqual(app.records().filter((record) => record.kind === "serve"), [], "no broker started");
+	assert.equal(isVaultUnlocked(), false);
+	assert.ok(!JSON.stringify(app.widgets).includes(PASSPHRASE));
+});
+
+test("set_vault_grant re-checks busy right before the grant", async (t) => {
+	const app = host(t);
+	app.start();
+	await app.call("unlock_vault");
+	// Idle for the first check, busy from the second on.
+	let checks = 0;
+	app.setIdle(() => {
+		checks += 1;
+		return checks <= 1;
+	});
+	expectError(await app.call("set_vault_grant", { entry: "prod", on: true }), "vault_busy_refused");
+	assert.ok(checks >= 2);
+	const grants = app.records().filter((record) => record.kind === "request").map((record) => JSON.parse(String(record.json))).filter((request) => request.op === "grant");
+	assert.deepEqual(grants, [], "no grant was sent");
+});
+
+test("state entries: a non-string name or kind is left out, kind is shown with visible text, name stays raw", async (t) => {
+	const app = host(t, { config: { entries: [
+		{ name: "prod", kind: "ssh\u0007target", metadata: { host: "example.org" }, has_secret: false },
+		{ name: 7, kind: "ssh-target", metadata: {}, has_secret: false },
+		{ name: "nokind", kind: null, metadata: {}, has_secret: false },
+		{ name: "raw\u0001name", kind: "web-login", metadata: { allowed_origin: "https://x.example" }, has_secret: true },
+	] } });
+	app.start();
+	const unlocked = await app.call("unlock_vault");
+	assert.deepEqual(unlocked.data.entries, [
+		{ name: "prod", kind: "ssh\uFFFDtarget", destination: "", on: false, changed: false },
+		{ name: "raw\u0001name", kind: "web-login", destination: "https://x.example", on: false, changed: false },
+	]);
 });
 
 test("unlock_vault refuses any parameter, a passphrase above all, without asking", async (t) => {

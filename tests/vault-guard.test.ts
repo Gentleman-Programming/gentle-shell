@@ -144,12 +144,13 @@ test("unlocked vault: path tools and shell words inside the vault directory are 
 	assert.equal(await call("bash", { command: "cat src/index.ts" }), undefined);
 });
 
-test("unlocked vault: vault_ssh and vault_entries are not blocked or asked about in the default mode", async (t) => {
+test("unlocked vault: vault_ssh, vault_http and vault_entries are not blocked or asked about in the default mode", async (t) => {
 	await unlock(t);
 	let prompts = 0;
 	const call = toolCall(undefined, () => { prompts += 1; });
 	assert.equal(await call("vault_ssh", { entry: "prod", command: "ssh other-host; cat ~/.ssh/config" }), undefined);
 	assert.equal(await call("vault_entries", {}), undefined);
+	assert.equal(await call("vault_http", { entry: "api", url: "https://api.example.org/", method: "POST", body: "ssh other-host" }), undefined);
 	assert.equal(prompts, 0);
 });
 

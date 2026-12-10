@@ -386,3 +386,129 @@ test("one rule decides a switch: granted and not changed since, for this session
 	assert.deepEqual(vaultSwitches(sessions, "gs-a"), { on: new Set(["prod"]), changed: new Set(["db"]) });
 	assert.deepEqual(vaultSwitches(sessions, "gs-c"), { on: new Set(), changed: new Set() });
 });
+
+test("vault_ssh result text and details are exactly as before the shared runner", async (t) => {
+	const h = harness(t, { sshStdout: "out line\n", sshStderr: "err line\n", sshExit: 2 });
+	const ctx = h.ctxFor("s-pin");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const result = await h.call("vault_ssh", { entry: "prod", command: "x" }, ctx);
+	assert.deepEqual(result, { content: [{ type: "text", text: "exit status: 2\n--- stdout ---\nout line\n\n--- stderr ---\nerr line\n" }], details: { exitCode: 2, truncated: false } });
+});
+
+// vault_http: the HTTP sibling of vault_ssh (odd/tasks/engram-vault.md S8).
+const httpRecords = (h: ReturnType<typeof harness>) => h.records().filter((record) => record.kind === "http");
+async function switchedOnApi(t: test.TestContext, overrides: Record<string, unknown> = {}, sessionId = "s-http") {
+	const h = harness(t, overrides);
+	const ctx = h.ctxFor(sessionId);
+	h.setChoice(closeAfter(pick("api")));
+	await h.vault(ctx);
+	return { h, ctx };
+}
+
+test("vault_http: locked, switched off and wrong kinds are refused without a process", async (t) => {
+	const h = harness(t);
+	const locked = h.ctxFor("s-http-locked");
+	await assert.rejects(h.call("vault_http", { entry: "api", url: "https://api.example.org/" }, locked), /locked.*\/gentle:vault/s);
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(locked);
+	await assert.rejects(h.call("vault_http", { entry: "api", url: "https://api.example.org/" }, locked), /not switched on/);
+	await assert.rejects(h.call("vault_http", { entry: "prod", url: "https://example.org/" }, locked), /is a ssh-target, not an http-credential/);
+	h.setChoice(closeAfter(pick("api")));
+	await h.vault(locked);
+	await assert.rejects(h.call("vault_ssh", { entry: "api", command: "true" }, locked), /is a http-credential, not an ssh-target/);
+	assert.deepEqual(httpRecords(h), []);
+	assert.ok(!h.records().some((record) => record.kind === "ssh"));
+});
+
+test("vault_http: method, headers and URL are separate arguments; the body goes on stdin only; the token only in the environment", async (t) => {
+	const { h, ctx } = await switchedOnApi(t, { httpStatus: 201, httpHeaders: ["Content-Type: application/json", "X-Id: 7"], httpBody: "{\"ok\":true}\n" });
+	const body = "{\"title\":\"deploy ok; $(rm -rf /)\"}";
+	const result = await h.call("vault_http", { entry: "api", url: "https://api.example.org/v1/items?q=a b", method: "post", headers: [{ name: "Content-Type", value: "application/json" }, { name: "X-Note", value: "a=b; c" }], body }, ctx);
+	const [request] = httpRecords(h);
+	assert.deepEqual(request!.argv, ["vault", "http", "api", "--method=post", "--header=Content-Type: application/json", "--header=X-Note: a=b; c", "--data-stdin", "https://api.example.org/v1/items?q=a b"]);
+	assert.equal(request!.method, "POST");
+	assert.equal(request!.body, body);
+	assert.ok(!(request!.argv as string[]).some((arg) => arg.includes("deploy ok")), "the body is never an argument");
+	const token = String(request!.token);
+	assert.match(token, /^[0-9a-f]{64}$/);
+	assert.ok(!(request!.argv as string[]).some((arg) => arg.includes(token)));
+	assert.equal(process.env.ENGRAM_VAULT_SESSION, undefined);
+	const output = result.content[0]!.text;
+	assert.match(output, /^HTTP 201\n/);
+	assert.match(output, /Content-Type: application\/json\nX-Id: 7/);
+	assert.match(output, /\{"ok":true\}/);
+	assert.deepEqual(result.details, { status: 201, exitCode: 0, truncated: false });
+	assert.ok(!JSON.stringify(result).includes(token));
+});
+
+test("vault_http: GET without a body sends no --data-stdin; a printed token is redacted", async (t) => {
+	const { h, ctx } = await switchedOnApi(t, { httpPrintToken: true });
+	const result = await h.call("vault_http", { entry: "api", url: "https://api.example.org/" }, ctx);
+	const [request] = httpRecords(h);
+	assert.deepEqual(request!.argv, ["vault", "http", "api", "--method=GET", "https://api.example.org/"]);
+	assert.equal(request!.body, null);
+	assert.match(result.content[0]!.text, /token=\[redacted\]/);
+	assert.ok(!result.content[0]!.text.includes(String(request!.token)));
+});
+
+test("vault_http: a 404 is a response, not a failure; a broker refusal is a tool error with its reason", async (t) => {
+	const { h, ctx } = await switchedOnApi(t, { httpStatus: 404, httpBody: "not here" });
+	const result = await h.call("vault_http", { entry: "api", url: "https://api.example.org/missing" }, ctx);
+	assert.match(result.content[0]!.text, /^HTTP 404\n/);
+	assert.match(result.content[0]!.text, /not here/);
+	const refused = await switchedOnApi(t, { httpRefuse: "https://evil.example is not an allowed host for entry api" }, "s-http-refused");
+	await assert.rejects(refused.h.call("vault_http", { entry: "api", url: "https://evil.example/" }, refused.ctx), /^Error: engram vault: https:\/\/evil\.example is not an allowed host for entry api$/);
+});
+
+test("vault_http: a body cut by engram keeps the status and says why it ended", async (t) => {
+	const { h, ctx } = await switchedOnApi(t, { httpBody: "partial", httpCutBody: true });
+	const result = await h.call("vault_http", { entry: "api", url: "https://api.example.org/big" }, ctx);
+	const output = result.content[0]!.text;
+	assert.match(output, /^HTTP 200\n/);
+	assert.match(output, /partial/);
+	assert.match(output, /\[the request did not finish: the response body was cut at 10 MiB\]/);
+	assert.equal((result.details as { exitCode: number }).exitCode, 1);
+});
+
+test("vault_http: a URL starting with - and headers with CR, LF or NUL are refused without a process", async (t) => {
+	const { h, ctx } = await switchedOnApi(t);
+	await assert.rejects(h.call("vault_http", { entry: "api", url: "--method=DELETE" }, ctx), /url must not start with "-"/);
+	for (const header of [{ name: "X-A", value: "a\r\nX-B: b" }, { name: "X-A\n", value: "a" }, { name: "X-A", value: "a\0" }, { name: "", value: "a" }, { name: "X:A", value: "a" }]) {
+		await assert.rejects(h.call("vault_http", { entry: "api", url: "https://api.example.org/", headers: [header] }, ctx), /header/i, JSON.stringify(header));
+	}
+	assert.deepEqual(httpRecords(h), []);
+});
+
+test("vault_http: a large body keeps a bounded tail with the cut note and the status line", async (t) => {
+	const { h, ctx } = await switchedOnApi(t, { httpBig: 3000 });
+	const result = await h.call("vault_http", { entry: "api", url: "https://api.example.org/big" }, ctx);
+	const output = result.content[0]!.text;
+	assert.match(output, /^HTTP 200\n/);
+	assert.match(output, /BODY-END/);
+	assert.match(output, /\[body cut: only its last \d+ bytes are shown\]/);
+	assert.ok(Buffer.byteLength(output) <= DEFAULT_MAX_BYTES);
+});
+
+test("vault_http: abort kills the child", async (t) => {
+	const { h, ctx } = await switchedOnApi(t, { httpHang: true, httpIgnoreTerm: true });
+	const controller = new AbortController();
+	const running = h.call("vault_http", { entry: "api", url: "https://api.example.org/slow" }, ctx, controller.signal);
+	while (httpRecords(h).length === 0) await new Promise((resolve) => setTimeout(resolve, 50));
+	controller.abort();
+	await assert.rejects(running, /vault_http was aborted/);
+	const pid = httpRecords(h)[0]!.pid as number;
+	const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+	for (let i = 0; i < 40 && alive(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(alive(), false);
+});
+
+test("vault_entries names the tool for each kind", async (t) => {
+	const h = harness(t);
+	const ctx = h.ctxFor("s-kinds");
+	h.setChoice(closeAfter(pick("prod"), pick("api")));
+	await h.vault(ctx);
+	const listed = (await h.call("vault_entries", {}, ctx)).content[0]!.text;
+	assert.match(listed, /- prod · ssh-target · deploy@example\.org:2222 · use vault_ssh/);
+	assert.match(listed, /- api · http-credential · api\.example\.org · use vault_http/);
+});

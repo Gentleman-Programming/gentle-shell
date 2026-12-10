@@ -2,10 +2,11 @@
 //
 // The user unlocks the vault once in /gentle:vault (hidden passphrase input),
 // Gentle Shell starts `engram vault serve --stdio` as a child, and the user
-// switches entries on per session. The agent gets two tools that use a
+// switches entries on per session. The agent gets tools that use a
 // switched-on entry without ever seeing a credential or the session token:
-// vault_entries lists what is on, and vault_ssh runs `engram vault ssh` with
-// the token set only in that one child's environment.
+// vault_entries lists what is on, vault_ssh runs `engram vault ssh` and
+// vault_http runs `engram vault http`, each with the token set only in that
+// one child's environment.
 //
 // Honest limit (Engram docs/VAULT-DESIGN.md): the agent runs as the same OS
 // user as the broker and Gentle Shell is not an OS sandbox. This keeps
@@ -38,9 +39,9 @@ async function switchedOnEntries(ctx: Pick<ExtensionContext, "sessionManager">):
 	return (await broker.entries()).filter((entry) => on.has(entry.name));
 }
 
-// What vault_ssh returns stays within Pi's tool output limits. The exit status
-// line, the two stream headers and the notes get a fixed reserve; the streams
-// share the rest.
+// What vault_ssh and vault_http return stays within Pi's tool output limits.
+// The status line, the two section headers and the notes get a fixed reserve;
+// the two streams share the rest.
 const RESERVED_BYTES = 512;
 const RESERVED_LINES = 8;
 /** Bytes both streams together may show; also the most one stream keeps while it runs. */
@@ -117,45 +118,68 @@ function splitBudget(first: number, second: number, total: number): [number, num
 	return [half, total - half];
 }
 
-/** The tool result: exit status and both headers always, then the end of each stream within the budget. */
-function formatSshResult(exitCode: number | null, streams: { stdout: { text: string; cut: boolean }; stderr: { text: string; cut: boolean } }) {
-	const { stdout, stderr } = streams;
-	const [stdoutBytes, stderrBytes] = splitBudget(Buffer.byteLength(stdout.text), Buffer.byteLength(stderr.text), VAULT_SSH_STREAM_MAX_BYTES);
-	const [stdoutLines, stderrLines] = splitBudget(stdout.text.split("\n").length, stderr.text.split("\n").length, STREAM_MAX_LINES);
-	const shown = {
-		stdout: truncateTail(stdout.text, { maxBytes: stdoutBytes, maxLines: stdoutLines }),
-		stderr: truncateTail(stderr.text, { maxBytes: stderrBytes, maxLines: stderrLines }),
-	};
-	const notes = (["stdout", "stderr"] as const)
-		.filter((name) => streams[name].cut || shown[name].truncated)
-		.map((name) => `[${name} cut: only its last ${shown[name].outputBytes} bytes are shown]`);
-	const truncated = notes.length > 0;
-	const body = [...notes, `exit status: ${exitCode ?? "unknown"}`, "--- stdout ---", shown.stdout.content, "--- stderr ---", shown.stderr.content].join("\n");
-	return text(body, { exitCode, truncated });
+type Section = { name: string; text: string; cut: boolean };
+
+/**
+ * Two sections (stdout and stderr, or headers and body) shown in full when
+ * they fit, else the end of each within the shared budget, with a note for
+ * each one that was cut.
+ */
+function boundedSections(first: Section, second: Section) {
+	const [firstBytes, secondBytes] = splitBudget(Buffer.byteLength(first.text), Buffer.byteLength(second.text), VAULT_SSH_STREAM_MAX_BYTES);
+	const [firstLines, secondLines] = splitBudget(first.text.split("\n").length, second.text.split("\n").length, STREAM_MAX_LINES);
+	const shown = [
+		truncateTail(first.text, { maxBytes: firstBytes, maxLines: firstLines }),
+		truncateTail(second.text, { maxBytes: secondBytes, maxLines: secondLines }),
+	] as const;
+	const notes = [first, second]
+		.map((section, index) => (section.cut || shown[index]!.truncated ? `[${section.name} cut: only its last ${shown[index]!.outputBytes} bytes are shown]` : undefined))
+		.filter((note): note is string => note !== undefined);
+	return { first: shown[0].content, second: shown[1].content, notes };
 }
 
-function startError(error: NodeJS.ErrnoException, cwd: string | undefined): Error {
+/** The vault_ssh result: exit status and both headers always, then the end of each stream within the budget. */
+function formatSshResult(exitCode: number | null, stdout: Section, stderr: Section) {
+	const shown = boundedSections(stdout, stderr);
+	const body = [...shown.notes, `exit status: ${exitCode ?? "unknown"}`, "--- stdout ---", shown.first, "--- stderr ---", shown.second].join("\n");
+	return text(body, { exitCode, truncated: shown.notes.length > 0 });
+}
+
+function startError(tool: string, error: NodeJS.ErrnoException, cwd: string | undefined): Error {
 	// Node reports a missing working directory with the same ENOENT as a missing program.
-	if (error.code === "ENOENT" && cwd !== undefined && !isDirectory(cwd)) return new Error(`vault_ssh could not start: the working directory ${JSON.stringify(cwd)} no longer exists.`);
+	if (error.code === "ENOENT" && cwd !== undefined && !isDirectory(cwd)) return new Error(`${tool} could not start: the working directory ${JSON.stringify(cwd)} no longer exists.`);
 	if (error.code === "ENOENT") return new Error("The engram program was not found on PATH.");
-	return new Error(`vault_ssh could not start engram: ${error.message}`);
+	return new Error(`${tool} could not start engram: ${error.message}`);
 }
 
 function isDirectory(path: string): boolean {
 	try { return statSync(path).isDirectory(); } catch { return false; }
 }
 
-function runVaultSsh(launcher: VaultLauncher, entry: string, command: string, token: string, cwd: string | undefined, signal: AbortSignal | undefined) {
-	return new Promise<{ stdout: StreamTail; stderr: StreamTail; exitCode: number | null; aborted: boolean }>((resolve, reject) => {
-		if (signal?.aborted) return reject(new Error("vault_ssh was aborted."));
-		if (cwd !== undefined && !isDirectory(cwd)) return reject(startError(Object.assign(new Error("missing cwd"), { code: "ENOENT" }), cwd));
+interface VaultRun {
+	stdout: StreamTail;
+	stderr: StreamTail;
+	exitCode: number | null;
+	aborted: boolean;
+}
+
+/**
+ * Runs one `engram vault ...` agent command (arguments as separate argv
+ * elements, never a shell) with the session token only in that child's
+ * environment, keeps a bounded tail of each output stream, and on abort kills
+ * the child, forcefully if it does not exit.
+ */
+function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly string[], token: string, cwd: string | undefined, signal: AbortSignal | undefined, stdin?: string) {
+	return new Promise<VaultRun>((resolve, reject) => {
+		if (signal?.aborted) return reject(new Error(`${tool} was aborted.`));
+		if (cwd !== undefined && !isDirectory(cwd)) return reject(startError(tool, Object.assign(new Error("missing cwd"), { code: "ENOENT" }), cwd));
 		// The token goes only into this child's environment; the rest is this
 		// process's environment (without the SSH agent variables while unlocked:
 		// the child talks to the broker, not to the agent).
-		const child = spawn(launcher.command, [...launcher.args, "vault", "ssh", entry, "--", command], {
+		const child = spawn(launcher.command, [...launcher.args, ...args], {
 			cwd,
 			env: { ...process.env, ENGRAM_VAULT_SESSION: token },
-			stdio: ["ignore", "pipe", "pipe"],
+			stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
 			windowsHide: true,
 		});
 		const stdout = new StreamTail(VAULT_SSH_STREAM_MAX_BYTES), stderr = new StreamTail(VAULT_SSH_STREAM_MAX_BYTES);
@@ -170,6 +194,11 @@ function runVaultSsh(launcher: VaultLauncher, entry: string, command: string, to
 		};
 		child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
 		child.stderr!.on("data", (chunk: Buffer) => stderr.push(chunk));
+		if (stdin !== undefined) {
+			// A child that exits without reading reports through close; a broken pipe is not an error here.
+			child.stdin!.on("error", () => {});
+			child.stdin!.end(stdin);
+		}
 		const onAbort = () => {
 			aborted = true;
 			child.kill();
@@ -187,10 +216,80 @@ function runVaultSsh(launcher: VaultLauncher, entry: string, command: string, to
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
 			for (const timer of timers) clearTimeout(timer);
-			reject(startError(error, cwd));
+			reject(startError(tool, error, cwd));
 		});
 		child.once("close", (exitCode) => finish(exitCode));
 	});
+}
+
+/** The switched-on entry of the given kind, or a tool error; never starts a process. */
+async function switchedOnEntryOfKind(ctx: Pick<ExtensionContext, "sessionManager">, name: string, kind: string): Promise<VaultEntry> {
+	const entries = await switchedOnEntries(ctx);
+	if (entries === undefined) throw new Error(LOCKED);
+	const entry = entries.find((item) => item.name === name);
+	if (!entry) throw new Error(`Vault entry ${JSON.stringify(name)} is not switched on for this session. ${CONTROL}`);
+	if (entry.kind !== kind) throw new Error(`Vault entry ${JSON.stringify(entry.name)} is a ${entry.kind}, not an ${kind}.`);
+	return entry;
+}
+
+/** Runs the command for a switched-on entry and returns both streams with the token redacted. */
+async function runForEntry(tool: string, launcher: VaultLauncher, ctx: Pick<ExtensionContext, "sessionManager" | "cwd">, args: readonly string[], signal: AbortSignal | undefined, stdin?: string) {
+	const { token } = await ensureVaultSession(ctx);
+	const result = await runVaultCommand(tool, launcher, args, token, ctx.cwd, signal, stdin);
+	// A defensive redaction: nothing the remote side prints should know the token.
+	const stdout = redactToken(result.stdout.text(), token, result.stdout.cut);
+	const stderr = redactToken(result.stderr.text(), token, result.stderr.cut);
+	if (result.aborted) throw new Error(`${tool} was aborted.`);
+	return { exitCode: result.exitCode, stdout: { text: stdout, cut: result.stdout.cut }, stderr: { text: stderr, cut: result.stderr.cut } };
+}
+
+/** The agent tool that uses each entry kind. */
+const KIND_TOOLS: Record<string, string> = { "ssh-target": "vault_ssh", "http-credential": "vault_http" };
+const UNSAFE_HEADER_TEXT = /[\r\n\0]/;
+
+/** The `engram vault http` arguments, checked before any process starts. */
+function vaultHttpArgs(entry: string, input: { url?: unknown; method?: unknown; headers?: unknown; body?: unknown }): { args: string[]; body?: string } {
+	if (typeof input.url !== "string" || input.url.trim() === "") throw new Error("vault_http requires a url.");
+	// Engram's own parser has no `--`, so anything starting with "-" would be an option.
+	if (input.url.startsWith("-")) throw new Error("vault_http: the url must not start with \"-\".");
+	const method = input.method === undefined ? "GET" : input.method;
+	if (typeof method !== "string" || !/^[A-Za-z]+$/.test(method)) throw new Error("vault_http: method must be a word such as GET or POST.");
+	// Values go as `--name=value` in one argument, so a value starting with "-" stays a value.
+	const args = ["vault", "http", entry, `--method=${method}`];
+	if (input.headers !== undefined) {
+		if (!Array.isArray(input.headers)) throw new Error("vault_http: headers must be a list of {name, value}.");
+		for (const header of input.headers as { name?: unknown; value?: unknown }[]) {
+			const name = header?.name, value = header?.value;
+			if (typeof name !== "string" || typeof value !== "string" || name.trim() === "" || name.includes(":") || UNSAFE_HEADER_TEXT.test(name) || UNSAFE_HEADER_TEXT.test(value)) {
+				throw new Error("vault_http: each header needs a name (no colon) and a value, without CR, LF or NUL characters.");
+			}
+			args.push(`--header=${name}: ${value}`);
+		}
+	}
+	if (input.body !== undefined && typeof input.body !== "string") throw new Error("vault_http: body must be a string.");
+	if (input.body !== undefined) args.push("--data-stdin");
+	args.push(input.url);
+	return { args, body: input.body as string | undefined };
+}
+
+/**
+ * The vault_http result: `HTTP <status>`, the response headers, then the body
+ * tail. `engram vault http` writes the status and headers to stderr, the body
+ * to stdout, and `engram vault: <reason>` to stderr when it fails.
+ */
+function formatHttpResult(exitCode: number | null, body: Section, stderr: Section) {
+	const lines = stderr.text.split("\n").filter((line) => line !== "");
+	const statusMatch = /^HTTP (\d{3})$/.exec(lines[0] ?? "");
+	const failure = lines.filter((line) => line.startsWith("engram vault: ")).at(-1);
+	// No response: a refusal, a failed request or a usage error is a tool error.
+	if (!statusMatch) throw new Error(failure ?? (stderr.text.trim() || `engram vault http exited with status ${exitCode ?? "unknown"}.`));
+	const headers = lines.slice(1).filter((line) => !line.startsWith("engram vault: ")).join("\n");
+	const shown = boundedSections({ name: "headers", text: headers, cut: stderr.cut }, body);
+	const status = Number(statusMatch[1]);
+	const parts = [`HTTP ${status}`, "--- headers ---", shown.first, "--- body ---", shown.second];
+	if (exitCode !== 0) parts.push(`[the request did not finish: ${failure?.slice("engram vault: ".length) ?? `exit status ${exitCode ?? "unknown"}`}]`);
+	parts.push(...shown.notes);
+	return text(parts.join("\n"), { status, exitCode, truncated: shown.notes.length > 0 });
 }
 
 export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
@@ -213,7 +312,7 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 		pi.registerTool({
 			name: "vault_entries",
 			label: "Vault entries",
-			description: `List the Engram vault entries the user switched on for this session (name, kind, destination). Credentials are never available to you; you can only use an entry through tools such as vault_ssh. ${CONTROL}`,
+			description: `List the Engram vault entries the user switched on for this session (name, kind, destination). Credentials are never available to you; you can only use an entry through vault_ssh (ssh-target) or vault_http (http-credential). ${CONTROL}`,
 			parameters: { type: "object", additionalProperties: false, properties: {} } as never,
 			async execute(_id, _params, _signal, _onUpdate, ctx) {
 				const entries = await switchedOnEntries(ctx);
@@ -221,9 +320,10 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 				if (entries.length === 0) return text(`No vault entries are switched on for this session. ${CONTROL}`);
 				const lines = entries.map((entry) => {
 					const destination = vaultEntryDestination(entry);
-					return `- ${entry.name} · ${entry.kind}${destination ? ` · ${destination}` : ""}`;
+					const tool = KIND_TOOLS[entry.kind];
+					return `- ${entry.name} · ${entry.kind}${destination ? ` · ${destination}` : ""}${tool ? ` · use ${tool}` : " · no tool uses this kind yet"}`;
 				});
-				return text(`Vault entries switched on for this session:\n${lines.join("\n")}\nUse ssh-target entries with vault_ssh.`, { entries: entries.map((entry) => ({ name: entry.name, kind: entry.kind, destination: vaultEntryDestination(entry) })) });
+				return text(`Vault entries switched on for this session:\n${lines.join("\n")}\nUse ssh-target entries with vault_ssh and http-credential entries with vault_http.`, { entries: entries.map((entry) => ({ name: entry.name, kind: entry.kind, destination: vaultEntryDestination(entry) })) });
 			},
 		});
 
@@ -244,20 +344,41 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 				const input = params as { entry?: unknown; command?: unknown };
 				if (typeof input.entry !== "string" || input.entry.trim() === "") throw new Error("vault_ssh requires an entry name.");
 				if (typeof input.command !== "string" || input.command.trim() === "") throw new Error("vault_ssh requires a command.");
-				const entries = await switchedOnEntries(ctx);
-				if (entries === undefined) throw new Error(LOCKED);
-				const entry = entries.find((item) => item.name === input.entry);
-				if (!entry) throw new Error(`Vault entry ${JSON.stringify(input.entry)} is not switched on for this session. ${CONTROL}`);
-				if (entry.kind !== "ssh-target") throw new Error(`Vault entry ${JSON.stringify(entry.name)} is a ${entry.kind}, not an ssh-target.`);
-				const { token } = await ensureVaultSession(ctx);
-				const result = await runVaultSsh(launcher, entry.name, input.command, token, ctx.cwd, signal);
-				// A defensive redaction: nothing the remote side prints should know the token.
-				const stdout = redactToken(result.stdout.text(), token, result.stdout.cut);
-				const stderr = redactToken(result.stderr.text(), token, result.stderr.cut);
-				if (result.aborted) throw new Error("vault_ssh was aborted.");
+				const entry = await switchedOnEntryOfKind(ctx, input.entry, "ssh-target");
+				const result = await runForEntry("vault_ssh", launcher, ctx, ["vault", "ssh", entry.name, "--", input.command], signal);
 				// `engram vault ssh` refuses with exit status 1 and one `engram vault:` line.
-				if (result.exitCode === 1 && stdout === "" && /^engram vault: /.test(stderr)) throw new Error(stderr.trim());
-				return formatSshResult(result.exitCode, { stdout: { text: stdout, cut: result.stdout.cut }, stderr: { text: stderr, cut: result.stderr.cut } });
+				if (result.exitCode === 1 && result.stdout.text === "" && /^engram vault: /.test(result.stderr.text)) throw new Error(result.stderr.text.trim());
+				return formatSshResult(result.exitCode, { name: "stdout", ...result.stdout }, { name: "stderr", ...result.stderr });
+			},
+		});
+
+		pi.registerTool({
+			name: "vault_http",
+			label: "Vault HTTP",
+			description: `Make one HTTPS request with an http-credential from the Engram vault that the user switched on for this session. The vault broker adds the credential, allows only https to the entry's allowed hosts, follows no redirect and removes the credential from the response; you never see it. The result is HTTP <status>, the response headers and the response body (its end when large). ${CONTROL}`,
+			parameters: {
+				type: "object",
+				additionalProperties: false,
+				required: ["entry", "url"],
+				properties: {
+					entry: { type: "string", description: "Name of a switched-on http-credential entry (see vault_entries)." },
+					url: { type: "string", description: "The https URL to request; its host must be one the entry allows." },
+					method: { type: "string", description: "HTTP method: GET (default), HEAD, POST, PUT, PATCH, DELETE or OPTIONS." },
+					headers: {
+						type: "array",
+						description: "Extra request headers; the broker adds the credential header itself.",
+						items: { type: "object", additionalProperties: false, required: ["name", "value"], properties: { name: { type: "string" }, value: { type: "string" } } },
+					},
+					body: { type: "string", description: "Request body (at most 1 MiB), sent on standard input." },
+				},
+			} as never,
+			async execute(_id, params, signal, _onUpdate, ctx) {
+				const input = params as { entry?: unknown; url?: unknown; method?: unknown; headers?: unknown; body?: unknown };
+				if (typeof input.entry !== "string" || input.entry.trim() === "") throw new Error("vault_http requires an entry name.");
+				const entry = await switchedOnEntryOfKind(ctx, input.entry, "http-credential");
+				const request = vaultHttpArgs(entry.name, input);
+				const result = await runForEntry("vault_http", launcher, ctx, request.args, signal, request.body);
+				return formatHttpResult(result.exitCode, { name: "body", ...result.stdout }, { name: "headers", ...result.stderr });
 			},
 		});
 

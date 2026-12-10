@@ -44,6 +44,56 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 		process.stderr.write((config.sshStderr ?? "") + extra);
 		process.exitCode = config.sshExit ?? 0;
 	}
+} else if (argv[0] === "vault" && argv[1] === "http") {
+	// Like cmd/engram/vault_http.go: parseVaultArgs (no `--`; anything starting
+	// with "-" is an option), body on stdout, `HTTP <status>` and headers on
+	// stderr, exit 0 for any response, 1 for a refusal, failure or cut body,
+	// 2 for usage.
+	const usage = (message) => { process.stderr.write(`engram vault: ${message}\n`); process.exit(2); };
+	const values = { "--method": [], "--header": [] };
+	let dataStdin = false;
+	const positional = [];
+	const args = argv.slice(2);
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (!arg.startsWith("-") || arg === "-") { positional.push(arg); continue; }
+		const eq = arg.indexOf("=");
+		const name = eq < 0 ? arg : arg.slice(0, eq);
+		if (name === "--data-stdin") { if (eq >= 0) usage("--data-stdin takes no value"); dataStdin = true; continue; }
+		if (!(name in values)) usage("unknown option (not shown, in case it holds a secret); run \"engram vault --help\"");
+		let value = eq < 0 ? args[++i] : arg.slice(eq + 1);
+		if (!value) usage(`${name} needs a value`);
+		values[name].push(value);
+	}
+	if (positional.length !== 2) usage("usage: engram vault http <entry> [--method M] [--header \"Name: value\"]... [--data-stdin] <url>");
+	const headers = values["--header"].map((header) => {
+		const colon = header.indexOf(":");
+		if (colon < 0 || header.slice(0, colon).trim() === "") usage("--header must be \"Name: value\"");
+		return { name: header.slice(0, colon).trim(), value: header.slice(colon + 1).trim() };
+	});
+	const token = process.env.ENGRAM_VAULT_SESSION ?? "";
+	if (config.httpIgnoreTerm) process.on("SIGTERM", () => {});
+	const respond = (body) => {
+		record({ kind: "http", argv, token: token || null, entry: positional[0], url: positional[1], method: (values["--method"].at(-1) ?? "GET").toUpperCase(), headers, body, pid: process.pid });
+		if (config.httpRefuse) {
+			process.stderr.write(`engram vault: ${config.httpRefuse}\n`);
+			process.exit(1);
+		}
+		if (config.httpHang) { setInterval(() => {}, 1000); return; }
+		process.stderr.write(`HTTP ${config.httpStatus ?? 200}\n`);
+		for (const header of config.httpHeaders ?? ["Content-Type: text/plain"]) process.stderr.write(`${header}\n`);
+		if (config.httpBig) process.stdout.write(`${`${"b".repeat(99)}\n`.repeat(config.httpBig)}BODY-END\n`);
+		else process.stdout.write(`${config.httpBody ?? ""}${config.httpPrintToken ? `token=${token}\n` : ""}`);
+		if (config.httpCutBody) {
+			process.stderr.write("engram vault: the response body was cut at 10 MiB\n");
+			process.exitCode = 1;
+		}
+	};
+	if (dataStdin) {
+		const chunks = [];
+		process.stdin.on("data", (chunk) => chunks.push(chunk));
+		process.stdin.on("end", () => respond(Buffer.concat(chunks).toString("utf8")));
+	} else respond(null);
 } else if (argv[0] === "vault" && argv[1] === "serve" && argv[2] === "--stdio") {
 	record({ kind: "serve", argv, sshAuthSock: process.env.SSH_AUTH_SOCK ?? null, sessionEnv: process.env.ENGRAM_VAULT_SESSION ?? null, pid: process.pid });
 	const sessions = new Map();

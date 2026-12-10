@@ -10,7 +10,8 @@
 // entries or disk. Grants themselves live in the broker's memory and end when
 // it stops (lock, or this process exits and closes the broker's stdin).
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { unlockVaultBroker, type VaultBroker, type VaultBrokerOptions, type VaultGrantSession } from "./vault-broker.ts";
@@ -28,6 +29,12 @@ interface VaultProcessState {
 	sessions: Map<string, VaultSession>;
 	/** The SSH agent variables removed from process.env while unlocked. */
 	savedSshEnv?: Map<string, string>;
+	/** The private directory holding vault_login session files, while it exists. */
+	loginDir?: string;
+	/** Counts removals of the login files; a login that started before one writes nothing. */
+	loginGeneration?: number;
+	/** Whether the process exit hook that removes the login files is registered. */
+	loginExitHook?: boolean;
 }
 
 const stateKey = Symbol.for("gentle-pi.vault.state");
@@ -115,6 +122,7 @@ export function setVaultBroker(broker: VaultBroker): void {
 		state.sessions.clear();
 		state.stopped = broker.stop();
 		restoreSshAgentVariables();
+		removeVaultLoginFiles();
 	});
 	if (!broker.locked) removeSshAgentVariables();
 }
@@ -134,8 +142,43 @@ export async function lockVault(): Promise<void> {
 	state.broker = undefined;
 	state.sessions.clear();
 	restoreSshAgentVariables();
+	removeVaultLoginFiles();
 	if (broker) state.stopped = broker.stop();
 	await state.stopped;
+}
+
+// vault_login session files hold live session cookies. They live in one
+// private directory under the OS temp directory (never inside the vault
+// directory, whose paths the guard blocks for the agent), created on first
+// need, and are removed with it on lock, session shutdown and process exit.
+
+/** The private login directory (mode 0o700), created on first need; synchronous so a removal cannot interleave. */
+export function vaultLoginDirectory(): string {
+	if (!state.loginExitHook) {
+		state.loginExitHook = true;
+		process.once("exit", removeVaultLoginFiles);
+	}
+	if (state.loginDir === undefined) {
+		const dir = mkdtempSync(join(tmpdir(), "gentle-vault-login-"));
+		chmodSync(dir, 0o700);
+		state.loginDir = dir;
+	}
+	return state.loginDir;
+}
+
+/** Changes whenever the login files are removed; a login compares it before and after its run. */
+export function vaultLoginGeneration(): number {
+	return state.loginGeneration ?? 0;
+}
+
+/** Removes every vault_login session file and their directory. */
+export function removeVaultLoginFiles(): void {
+	state.loginGeneration = vaultLoginGeneration() + 1;
+	const dir = state.loginDir;
+	state.loginDir = undefined;
+	if (dir !== undefined) {
+		try { rmSync(dir, { recursive: true, force: true }); } catch { /* Best effort: nothing else can be done at lock or exit. */ }
+	}
 }
 
 /**

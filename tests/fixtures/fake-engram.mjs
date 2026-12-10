@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A fake `engram` for the vault tests. The first argument is a JSON config
-// path; the rest is the real argument vector (`vault serve --stdio` or
-// `vault ssh <entry> -- <command>`). Every observation is appended as one JSON
+// path; the rest is the real argument vector (`vault serve --stdio`,
+// `vault ssh <entry> -- <command>`, `vault http ...` or `vault login ...`). Every observation is appended as one JSON
 // line to config.log so a test can assert exactly what the program received.
 //
 // The serve side speaks stdio protocol version 2 (Engram docs/VAULT.md,
@@ -96,6 +96,36 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 		process.stdin.on("data", (chunk) => chunks.push(chunk));
 		process.stdin.on("end", () => respond(Buffer.concat(chunks).toString("utf8")));
 	} else respond(null);
+} else if (argv[0] === "vault" && argv[1] === "login") {
+	// Like cmd/engram/vault_login.go: `engram vault login <entry> [--show]`,
+	// token from ENGRAM_VAULT_SESSION, the session as Playwright storage state
+	// JSON on stdout and exit 0; a refusal or failed login is one
+	// `engram vault: <reason>` line on stderr and exit 1; usage exit 2.
+	const usage = (message) => { process.stderr.write(`engram vault: ${message}\n`); process.exit(2); };
+	const positional = [];
+	let show = false;
+	for (const arg of argv.slice(2)) {
+		if (arg === "--show") show = true;
+		else if (arg.startsWith("-")) usage("unknown option (not shown, in case it holds a secret); run \"engram vault --help\"");
+		else positional.push(arg);
+	}
+	if (positional.length !== 1) usage("usage: engram vault login <entry> [--show]");
+	const token = process.env.ENGRAM_VAULT_SESSION ?? "";
+	record({ kind: "login", argv, entry: positional[0], show, token: token || null, pid: process.pid });
+	if (config.loginRefuse) {
+		process.stderr.write(`engram vault: ${config.loginRefuse}\n`);
+		process.exit(1);
+	}
+	// config.loginHang: a login that does not finish (only a kill stops it).
+	if (config.loginHang) setInterval(() => {}, 1000);
+	else if (config.loginOversize) {
+		// More than the 32 MiB a login may hand back, then it keeps running.
+		const chunk = Buffer.alloc(1024 * 1024, 0x61);
+		let left = 33;
+		const more = () => { while (left > 0) { left -= 1; if (!process.stdout.write(chunk)) return process.stdout.once("drain", more); } };
+		more();
+		setInterval(() => {}, 1000);
+	} else process.stdout.write(JSON.stringify(config.loginState ?? { cookies: [], origins: [] }));
 } else if (argv[0] === "vault" && argv[1] === "serve" && argv[2] === "--stdio") {
 	record({ kind: "serve", argv, sshAuthSock: process.env.SSH_AUTH_SOCK ?? null, sessionEnv: process.env.ENGRAM_VAULT_SESSION ?? null, pid: process.pid });
 	const sessions = new Map();

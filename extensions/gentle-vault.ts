@@ -4,19 +4,21 @@
 // Gentle Shell starts `engram vault serve --stdio` as a child, and the user
 // switches entries on per session. The agent gets tools that use a
 // switched-on entry without ever seeing a credential or the session token:
-// vault_entries lists what is on, vault_ssh runs `engram vault ssh` and
-// vault_http runs `engram vault http`, each with the token set only in that
-// one child's environment.
+// vault_entries lists what is on, vault_ssh runs `engram vault ssh`,
+// vault_http runs `engram vault http` and vault_login runs `engram vault
+// login`, each with the token set only in that one child's environment.
 //
 // Honest limit (Engram docs/VAULT-DESIGN.md): the agent runs as the same OS
 // user as the broker and Gentle Shell is not an OS sandbox. This keeps
 // credentials out of the model's hands; it does not make theft impossible.
 import { spawn } from "node:child_process";
-import { statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateTail, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_VAULT_LAUNCHER, type VaultEntry, type VaultLauncher } from "../lib/vault-broker.ts";
 import { openVaultPanel, vaultEntryDestination } from "../lib/vault-panel.ts";
-import { ensureVaultSession, lockVault, vaultBroker, vaultSessionNameFor, vaultSwitches } from "../lib/vault-state.ts";
+import { ensureVaultSession, lockVault, removeVaultLoginFiles, vaultBroker, vaultLoginDirectory, vaultLoginGeneration, vaultSessionNameFor, vaultSwitches } from "../lib/vault-state.ts";
 
 export interface GentleVaultDeps {
 	launcher?: VaultLauncher;
@@ -163,6 +165,17 @@ interface VaultRun {
 	stderrHead: string;
 	exitCode: number | null;
 	aborted: boolean;
+	/** The whole stdout, when the run captured it instead of keeping a tail. */
+	captured?: Buffer;
+	/** The captured stdout passed its cap and the child was stopped. */
+	overflow: boolean;
+}
+
+interface VaultRunOptions {
+	/** Written to the child's stdin, which is otherwise closed. */
+	stdin?: string;
+	/** Capture all of stdout up to this many bytes instead of a tail; past it the child is stopped. */
+	captureStdout?: number;
 }
 
 // `engram vault http` starts stderr with `HTTP <status>`; it is kept apart so
@@ -175,7 +188,8 @@ const STDERR_HEAD_BYTES = 256;
  * environment, keeps a bounded tail of each output stream, and on abort kills
  * the child, forcefully if it does not exit.
  */
-function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly string[], token: string, cwd: string | undefined, signal: AbortSignal | undefined, stdin?: string) {
+function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly string[], token: string, cwd: string | undefined, signal: AbortSignal | undefined, options: VaultRunOptions = {}) {
+	const { stdin, captureStdout } = options;
 	return new Promise<VaultRun>((resolve, reject) => {
 		if (signal?.aborted) return reject(new Error(`${tool} was aborted.`));
 		if (cwd !== undefined && !isDirectory(cwd)) return reject(startError(tool, Object.assign(new Error("missing cwd"), { code: "ENOENT" }), cwd));
@@ -189,16 +203,29 @@ function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly s
 			windowsHide: true,
 		});
 		const stdout = new StreamTail(VAULT_SSH_STREAM_MAX_BYTES), stderr = new StreamTail(VAULT_SSH_STREAM_MAX_BYTES);
-		let aborted = false, settled = false;
+		let aborted = false, settled = false, stopping = false, overflow = false;
 		const timers: NodeJS.Timeout[] = [];
+		const captured: Buffer[] | undefined = captureStdout === undefined ? undefined : [];
+		let capturedBytes = 0;
 		const finish = (exitCode: number | null) => {
 			if (settled) return;
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
 			for (const timer of timers) clearTimeout(timer);
-			resolve({ stdout, stderr, stderrHead: firstLine(Buffer.concat(head)), exitCode, aborted });
+			resolve({ stdout, stderr, stderrHead: firstLine(Buffer.concat(head)), exitCode, aborted, overflow, captured: captured && Buffer.concat(captured) });
 		};
-		child.stdout!.on("data", (chunk: Buffer) => stdout.push(chunk));
+		child.stdout!.on("data", (chunk: Buffer) => {
+			if (captured === undefined) return stdout.push(chunk);
+			if (overflow) return;
+			capturedBytes += chunk.length;
+			if (capturedBytes > captureStdout!) {
+				overflow = true;
+				captured.length = 0;
+				stopChild();
+				return;
+			}
+			captured.push(chunk);
+		});
 		const head: Buffer[] = [];
 		let headBytes = 0;
 		child.stderr!.on("data", (chunk: Buffer) => {
@@ -213,8 +240,9 @@ function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly s
 			child.stdin!.on("error", () => {});
 			child.stdin!.end(stdin);
 		}
-		const onAbort = () => {
-			aborted = true;
+		const stopChild = () => {
+			if (stopping) return;
+			stopping = true;
 			child.kill();
 			// A child that ignores the first signal is killed forcefully (on
 			// Windows the first kill already terminates it); the call settles as
@@ -223,6 +251,10 @@ function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly s
 				if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 				timers.push(setTimeout(() => finish(null), ABORT_GRACE_MS));
 			}, ABORT_GRACE_MS));
+		};
+		const onAbort = () => {
+			aborted = true;
+			stopChild();
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
 		child.once("error", (error: NodeJS.ErrnoException) => {
@@ -247,23 +279,23 @@ async function switchedOnEntryOfKind(ctx: Pick<ExtensionContext, "sessionManager
 	if (entries === undefined) throw new Error(LOCKED);
 	const entry = entries.find((item) => item.name === name);
 	if (!entry) throw new Error(`Vault entry ${JSON.stringify(name)} is not switched on for this session. ${CONTROL}`);
-	if (entry.kind !== kind) throw new Error(`Vault entry ${JSON.stringify(entry.name)} is a ${entry.kind}, not an ${kind}.`);
+	if (entry.kind !== kind) throw new Error(`Vault entry ${JSON.stringify(entry.name)} is a ${entry.kind}, not ${kind === "web-login" ? "a" : "an"} ${kind}.`);
 	return entry;
 }
 
 /** Runs the command for a switched-on entry and returns both streams with the token redacted. */
-async function runForEntry(tool: string, launcher: VaultLauncher, ctx: Pick<ExtensionContext, "sessionManager" | "cwd">, args: readonly string[], signal: AbortSignal | undefined, stdin?: string) {
+async function runForEntry(tool: string, launcher: VaultLauncher, ctx: Pick<ExtensionContext, "sessionManager" | "cwd">, args: readonly string[], signal: AbortSignal | undefined, options: VaultRunOptions = {}) {
 	const { token } = await ensureVaultSession(ctx);
-	const result = await runVaultCommand(tool, launcher, args, token, ctx.cwd, signal, stdin);
+	const result = await runVaultCommand(tool, launcher, args, token, ctx.cwd, signal, options);
 	// A defensive redaction: nothing the remote side prints should know the token.
 	const stdout = redactToken(result.stdout.text(), token, result.stdout.cut);
 	const stderr = redactToken(result.stderr.text(), token, result.stderr.cut);
 	if (result.aborted) throw new Error(`${tool} was aborted.`);
-	return { exitCode: result.exitCode, stdout: { text: stdout, cut: result.stdout.cut }, stderr: { text: stderr, cut: result.stderr.cut }, stderrHead: redactToken(result.stderrHead, token, false) };
+	return { exitCode: result.exitCode, stdout: { text: stdout, cut: result.stdout.cut }, stderr: { text: stderr, cut: result.stderr.cut }, stderrHead: redactToken(result.stderrHead, token, false), captured: result.captured, overflow: result.overflow };
 }
 
 /** The agent tool that uses each entry kind. */
-const KIND_TOOLS: Record<string, string> = { "ssh-target": "vault_ssh", "http-credential": "vault_http" };
+const KIND_TOOLS: Record<string, string> = { "ssh-target": "vault_ssh", "http-credential": "vault_http", "web-login": "vault_login" };
 const UNSAFE_HEADER_TEXT = /[\r\n\0]/;
 
 /** The `engram vault http` arguments, checked before any process starts. */
@@ -314,6 +346,43 @@ function formatHttpResult(exitCode: number | null, body: Section, stderr: Sectio
 	return text(parts.join("\n"), { status, exitCode, truncated: shown.notes.length > 0 });
 }
 
+/** The most a login may hand back (Engram's own cap in cmd/engram/vault_login.go). */
+export const VAULT_LOGIN_MAX_BYTES = 32 * 1024 * 1024;
+
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+/**
+ * Writes the storage state `engram vault login` printed to a new file in the
+ * private login directory (temporary name, mode 0o600, renamed when complete)
+ * and returns what the model may see: the path, the origin and counts, never
+ * anything from the file. A lock or session end during the login keeps nothing.
+ */
+function saveLoginSession(entry: VaultEntry, session: Buffer, generation: number) {
+	let parsed: { cookies?: unknown; origins?: unknown };
+	try { parsed = JSON.parse(session.toString("utf8")) as typeof parsed; } catch { parsed = {}; }
+	if (!parsed || !Array.isArray(parsed.cookies) || !Array.isArray(parsed.origins)) throw new Error("vault_login: engram did not hand back a storage state; nothing was kept.");
+	if (vaultLoginGeneration() !== generation) throw new Error("vault_login: the vault was locked or the session ended during the login; nothing was kept.");
+	const dir = vaultLoginDirectory();
+	const base = `${entry.name.replace(/[^A-Za-z0-9._-]/g, "_")}-${randomBytes(8).toString("hex")}.json`;
+	const path = join(dir, base), temporary = join(dir, `${base}.tmp`);
+	try {
+		writeFileSync(temporary, session, { mode: 0o600, flag: "wx" });
+		renameSync(temporary, path);
+	} catch (error) {
+		rmSync(temporary, { force: true });
+		throw new Error(`vault_login could not save the session: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	const origin = entry.metadata?.allowed_origin ?? "its allowed origin";
+	const body = [
+		`Logged in with vault entry ${JSON.stringify(entry.name)} on ${origin}.`,
+		`Session file: ${path}`,
+		`It holds ${plural(parsed.cookies.length, "cookie")} and ${plural(parsed.origins.length, "origin")} with local storage.`,
+		`Use it as Playwright storageState, for example browser.newContext({ storageState: ${JSON.stringify(path)} }).`,
+		"The file is a live session: do not print it, read it into the conversation or copy it elsewhere. Gentle Shell deletes it when the vault is locked or the session ends.",
+	].join("\n");
+	return text(body, { path, origin: entry.metadata?.allowed_origin, cookies: parsed.cookies.length, origins: parsed.origins.length });
+}
+
 export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 	const launcher = deps.launcher ?? DEFAULT_VAULT_LAUNCHER;
 	const env = deps.env ?? process.env;
@@ -334,7 +403,7 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 		pi.registerTool({
 			name: "vault_entries",
 			label: "Vault entries",
-			description: `List the Engram vault entries the user switched on for this session (name, kind, destination). Credentials are never available to you; you can only use an entry through vault_ssh (ssh-target) or vault_http (http-credential). ${CONTROL}`,
+			description: `List the Engram vault entries the user switched on for this session (name, kind, destination). Credentials are never available to you; you can only use an entry through vault_ssh (ssh-target), vault_http (http-credential) or vault_login (web-login). ${CONTROL}`,
 			parameters: { type: "object", additionalProperties: false, properties: {} } as never,
 			async execute(_id, _params, _signal, _onUpdate, ctx) {
 				const entries = await switchedOnEntries(ctx);
@@ -399,13 +468,45 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 				if (typeof input.entry !== "string" || input.entry.trim() === "") throw new Error("vault_http requires an entry name.");
 				const entry = await switchedOnEntryOfKind(ctx, input.entry, "http-credential");
 				const request = vaultHttpArgs(entry.name, input);
-				const result = await runForEntry("vault_http", launcher, ctx, request.args, signal, request.body);
+				const result = await runForEntry("vault_http", launcher, ctx, request.args, signal, { stdin: request.body });
 				return formatHttpResult(result.exitCode, { name: "body", ...result.stdout }, { name: "headers", ...result.stderr }, result.stderrHead);
+			},
+		});
+
+		pi.registerTool({
+			name: "vault_login",
+			label: "Vault login",
+			description: `Sign in to a web app with a stored account: a web-login entry from the Engram vault that the user switched on for this session. The vault broker logs in inside its own browser with the entry's user name and password; you are never given the password. The result names a file with the signed-in session as Playwright storage state (cookies and local storage of the entry's origin); load it with browser.newContext({ storageState: <file> }). The file holds a live session: do not print it, read it into the conversation or copy it elsewhere. A login takes up to 60 seconds; second factors, captchas and multi-step logins are not supported. ${CONTROL}`,
+			parameters: {
+				type: "object",
+				additionalProperties: false,
+				required: ["entry"],
+				properties: {
+					entry: { type: "string", description: "Name of a switched-on web-login entry (see vault_entries)." },
+					show: { type: "boolean", description: "Show the vault's browser window while it logs in (default: headless). Use it for sites that behave differently headless." },
+				},
+			} as never,
+			async execute(_id, params, signal, _onUpdate, ctx) {
+				const input = params as { entry?: unknown; show?: unknown };
+				if (typeof input.entry !== "string" || input.entry.trim() === "") throw new Error("vault_login requires an entry name.");
+				if (input.show !== undefined && typeof input.show !== "boolean") throw new Error("vault_login: show must be true or false.");
+				const entry = await switchedOnEntryOfKind(ctx, input.entry, "web-login");
+				const generation = vaultLoginGeneration();
+				const args = ["vault", "login", entry.name, ...(input.show === true ? ["--show"] : [])];
+				const result = await runForEntry("vault_login", launcher, ctx, args, signal, { captureStdout: VAULT_LOGIN_MAX_BYTES });
+				if (result.overflow) throw new Error("vault_login: the session engram handed back was larger than 32 MiB; the login was stopped and nothing was kept.");
+				if (result.exitCode !== 0) {
+					const failure = result.stderr.text.split("\n").filter((line) => line.startsWith("engram vault: ")).at(-1);
+					throw new Error(failure ?? (result.stderr.text.trim() || `engram vault login exited with status ${result.exitCode ?? "unknown"}.`));
+				}
+				return saveLoginSession(entry, result.captured ?? Buffer.alloc(0), generation);
 			},
 		});
 
 		// The broker also stops when this process exits (its stdin closes).
 		pi.on("session_shutdown", async (event) => {
+			// Login session files end with the session, whatever comes next.
+			removeVaultLoginFiles();
 			if ((event as { reason?: string }).reason === "quit") await lockVault();
 		});
 	};

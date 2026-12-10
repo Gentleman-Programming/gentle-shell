@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -32,8 +32,9 @@ function harness(t: test.TestContext, overrides: Record<string, unknown> = {}) {
 	const tools = new Map<string, Tool>();
 	const commands = new Map<string, Command>();
 	const appended: unknown[] = [];
+	const handlers = new Map<string, (event: unknown) => Promise<void> | void>();
 	const pi = {
-		on() {}, events: { on() {}, emit() {} },
+		on: (event: string, handler: (event: unknown) => Promise<void> | void) => handlers.set(event, handler), events: { on() {}, emit() {} },
 		registerTool: (tool: Tool) => tools.set(tool.name, tool),
 		registerCommand: (name: string, command: Command) => commands.set(name, command),
 		appendEntry: (...args: unknown[]) => appended.push(args),
@@ -63,7 +64,7 @@ function harness(t: test.TestContext, overrides: Record<string, unknown> = {}) {
 	const records = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
 	const call = (name: string, params: unknown, ctx: unknown, signal?: AbortSignal) => tools.get(name)!.execute("call-1", params, signal, undefined, ctx);
 	const vault = (ctx: unknown, args = "") => commands.get("gentle:vault")!.handler(args, ctx);
-	return { tools, commands, notices, selects, appended, records, call, vault, ctxFor, setChoice: (fn: (options: string[]) => string | undefined) => { choose = fn; } };
+	return { tools, commands, handlers, notices, selects, appended, records, call, vault, ctxFor, setChoice: (fn: (options: string[]) => string | undefined) => { choose = fn; } };
 }
 
 const pick = (prefix: string) => (options: string[]) => options.find((option) => option.includes(prefix));
@@ -521,4 +522,158 @@ test("vault_http: response headers larger than the stream cap keep the status li
 	assert.match(output, /\[headers cut: only its last \d+ bytes are shown\]/);
 	assert.match(output, /ok-body/);
 	assert.equal((result.details as { status: number }).status, 200);
+});
+
+// vault_login: a web-login entry, the session handed back in a private file (S9).
+const WEB = { name: "staging admin", kind: "web-login", metadata: { user: "qa@example.com", allowed_origin: "https://staging.example.org" }, has_secret: true };
+const STATE = {
+	cookies: [
+		{ name: "sid", value: "COOKIE-VALUE-SECRET-1", domain: "staging.example.org", path: "/", expires: -1, httpOnly: true, secure: true, sameSite: "Lax" },
+		{ name: "csrf", value: "COOKIE-VALUE-SECRET-2", domain: "staging.example.org", path: "/", expires: -1, httpOnly: false, secure: true, sameSite: "Strict" },
+	],
+	origins: [{ origin: "https://staging.example.org", localStorage: [{ name: "jwt", value: "LOCAL-STORAGE-SECRET" }] }],
+};
+const loginRecords = (h: ReturnType<typeof harness>) => h.records().filter((record) => record.kind === "login");
+async function switchedOnWeb(t: test.TestContext, overrides: Record<string, unknown> = {}, sessionId = "s-login") {
+	const h = harness(t, { entries: [...ENTRIES, WEB], loginState: STATE, ...overrides });
+	const ctx = h.ctxFor(sessionId);
+	h.setChoice(closeAfter(pick("staging admin")));
+	await h.vault(ctx);
+	return { h, ctx };
+}
+const loginPath = (result: { details?: unknown }) => (result.details as { path: string }).path;
+const until = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 50)); return done(); };
+const processGone = (pid: number) => () => { try { process.kill(pid, 0); return false; } catch { return true; } };
+const filesIn = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
+
+test("vault_login: the panel shows a web-login with its origin, and vault_entries names vault_login", async (t) => {
+	const { h, ctx } = await switchedOnWeb(t);
+	assert.ok(h.selects[0]!.options.some((option) => option.startsWith("OFF  staging admin · web-login · https://staging.example.org")));
+	assert.ok(h.selects[1]!.options.some((option) => option.startsWith("ON   staging admin · web-login · https://staging.example.org")));
+	const listed = (await h.call("vault_entries", {}, ctx)).content[0]!.text;
+	assert.match(listed, /- staging admin · web-login · https:\/\/staging\.example\.org · use vault_login/);
+});
+
+test("vault_login: success writes the storage state to a private file and returns only its path, origin and counts", async (t) => {
+	const { h, ctx } = await switchedOnWeb(t);
+	const result = await h.call("vault_login", { entry: "staging admin" }, ctx);
+	const path = loginPath(result);
+	assert.ok(isAbsolute(path));
+	assert.ok(path.startsWith(tmpdir()), "under the OS temp directory");
+	assert.match(path, /staging_admin-[0-9a-f]+\.json$/);
+	assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), STATE);
+	if (process.platform !== "win32") {
+		assert.equal(statSync(path).mode & 0o777, 0o600);
+		assert.equal(statSync(dirname(path)).mode & 0o777, 0o700);
+	}
+	assert.deepEqual(filesIn(dirname(path)), [path.slice(dirname(path).length + 1)], "no temporary file is left");
+	const output = result.content[0]!.text;
+	assert.ok(output.includes(path));
+	assert.match(output, /https:\/\/staging\.example\.org/);
+	assert.match(output, /2 cookies/);
+	assert.match(output, /1 origin\b/);
+	assert.match(output, /storageState/);
+	const serialized = JSON.stringify(result);
+	for (const secret of ["COOKIE-VALUE-SECRET-1", "COOKIE-VALUE-SECRET-2", "LOCAL-STORAGE-SECRET", "\"sid\"", "jwt"]) assert.ok(!serialized.includes(secret), secret);
+	const [login] = loginRecords(h);
+	assert.deepEqual(login!.argv, ["vault", "login", "staging admin"]);
+	const token = String(login!.token);
+	assert.match(token, /^[0-9a-f]{64}$/);
+	assert.ok(!(login!.argv as string[]).some((arg) => arg.includes(token)), "the token is only in the environment");
+	assert.ok(!serialized.includes(token));
+	assert.equal(process.env.ENGRAM_VAULT_SESSION, undefined);
+});
+
+test("vault_login: show passes --show; without it no --show is passed", async (t) => {
+	const { h, ctx } = await switchedOnWeb(t);
+	await h.call("vault_login", { entry: "staging admin", show: true }, ctx);
+	await h.call("vault_login", { entry: "staging admin", show: false }, ctx);
+	await h.call("vault_login", { entry: "staging admin" }, ctx);
+	assert.deepEqual(loginRecords(h).map((record) => record.argv), [["vault", "login", "staging admin", "--show"], ["vault", "login", "staging admin"], ["vault", "login", "staging admin"]]);
+});
+
+test("vault_login: locked, switched off, unknown and wrong-kind entries are refused like vault_http, without a process or a file", async (t) => {
+	const h = harness(t, { entries: [...ENTRIES, WEB], loginState: STATE });
+	const ctx = h.ctxFor("s-login-refused");
+	const same = async (login: unknown, http: unknown) => {
+		const message = (promise: Promise<unknown>) => promise.then(() => assert.fail("expected a refusal"), (error: Error) => error.message);
+		return [await message(h.call("vault_login", login, ctx)), await message(h.call("vault_http", http, ctx))];
+	};
+	const [lockedLogin, lockedHttp] = await same({ entry: "staging admin" }, { entry: "api", url: "https://api.example.org/" });
+	assert.equal(lockedLogin, lockedHttp);
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const [offLogin, offHttp] = await same({ entry: "staging admin" }, { entry: "staging admin", url: "https://api.example.org/" });
+	assert.equal(offLogin, offHttp);
+	assert.match(offLogin!, /not switched on/);
+	const [unknownLogin, unknownHttp] = await same({ entry: "nope" }, { entry: "nope", url: "https://api.example.org/" });
+	assert.equal(unknownLogin, unknownHttp);
+	const kindLogin = await h.call("vault_login", { entry: "prod" }, ctx).then(() => "", (error: Error) => error.message);
+	assert.equal(kindLogin, "Vault entry \"prod\" is a ssh-target, not a web-login.");
+	assert.deepEqual(loginRecords(h), []);
+});
+
+test("vault_login: a failed login returns the reason and leaves no file", async (t) => {
+	const { h, ctx } = await switchedOnWeb(t, { loginRefuse: "still on the login page after submitting: wrong credentials, a second factor or a captcha" });
+	await assert.rejects(h.call("vault_login", { entry: "staging admin" }, ctx), /^Error: engram vault: still on the login page after submitting: wrong credentials, a second factor or a captcha$/);
+	assert.equal(loginRecords(h).length, 1);
+	// A later success shows the directory held nothing from the failure.
+	const { h: ok, ctx: okCtx } = await switchedOnWeb(t, {}, "s-login-after-fail");
+	const path = loginPath(await ok.call("vault_login", { entry: "staging admin" }, okCtx));
+	assert.equal(filesIn(dirname(path)).length, 1);
+});
+
+test("vault_login: output past 32 MiB fails, stops the child and leaves no file", async (t) => {
+	const { h, ctx } = await switchedOnWeb(t, { loginOversize: true });
+	await assert.rejects(h.call("vault_login", { entry: "staging admin" }, ctx), /32 MiB/);
+	const pid = loginRecords(h)[0]!.pid as number;
+	assert.ok(await until(processGone(pid)), "the login child is gone");
+	const { h: ok, ctx: okCtx } = await switchedOnWeb(t, {}, "s-login-after-big");
+	const path = loginPath(await ok.call("vault_login", { entry: "staging admin" }, okCtx));
+	assert.equal(filesIn(dirname(path)).length, 1);
+});
+
+test("vault_login: abort stops the child and leaves no file", async (t) => {
+	const { h, ctx } = await switchedOnWeb(t, { loginHang: true });
+	const controller = new AbortController();
+	const running = h.call("vault_login", { entry: "staging admin" }, ctx, controller.signal);
+	assert.ok(await until(() => loginRecords(h).length > 0), "the login child started");
+	controller.abort();
+	await assert.rejects(running, /vault_login was aborted/);
+	assert.ok(await until(processGone(loginRecords(h)[0]!.pid as number)), "the login child is gone");
+	const { h: ok, ctx: okCtx } = await switchedOnWeb(t, {}, "s-login-after-abort");
+	const path = loginPath(await ok.call("vault_login", { entry: "staging admin" }, okCtx));
+	assert.equal(filesIn(dirname(path)).length, 1);
+});
+
+test("vault_login: locking the vault removes the session files and their directory", async (t) => {
+	const { h, ctx } = await switchedOnWeb(t);
+	const first = loginPath(await h.call("vault_login", { entry: "staging admin" }, ctx));
+	const second = loginPath(await h.call("vault_login", { entry: "staging admin" }, ctx));
+	assert.equal(dirname(first), dirname(second), "one directory per process");
+	h.setChoice(pick("Lock vault"));
+	await h.vault(ctx);
+	assert.equal(existsSync(first), false);
+	assert.equal(existsSync(second), false);
+	assert.equal(existsSync(dirname(first)), false);
+});
+
+test("vault_login: session shutdown removes the session files and their directory", async (t) => {
+	const { h, ctx } = await switchedOnWeb(t);
+	const path = loginPath(await h.call("vault_login", { entry: "staging admin" }, ctx));
+	await h.handlers.get("session_shutdown")!({ type: "session_shutdown", reason: "new" });
+	assert.equal(existsSync(path), false);
+	assert.equal(existsSync(dirname(path)), false);
+	assert.ok(isVaultUnlocked(), "only quit locks the vault");
+});
+
+test("vault_login: the description says when to use it, that the password is never given and the file is a live session", (t) => {
+	const h = harness(t);
+	const description = (h.tools.get("vault_login") as unknown as { description: string }).description;
+	assert.match(description, /sign in/i);
+	assert.match(description, /never/);
+	assert.match(description, /password/);
+	assert.match(description, /live session/);
+	assert.match(description, /do not print it/);
+	assert.match(description, /\/gentle:vault/);
 });

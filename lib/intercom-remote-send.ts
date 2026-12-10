@@ -26,11 +26,16 @@ export interface RemoteIntercomSendInput {
 	/** The activation id the peer listed, never a session name. */
 	to: string;
 	text: string;
-	/** How long a silent peer may hold this send; the default is `INTERCOM_SEND_TIMEOUT_MS`. */
+	/** How long each silent phase of this send may last; the default is `INTERCOM_SEND_TIMEOUT_MS`. */
 	timeoutMs?: number;
 }
 
-/** A peer that accepted the connection but stays silent is cut off after this long, not held until the OS gives up. */
+/**
+ * An inactivity bound, not a total deadline: it applies to each silent phase on its own
+ * (the pinned TLS handshake, then any silence on the request socket), so a peer that
+ * stays silent in one phase is cut off after this long instead of being held until the
+ * OS gives up, while a send whose phases each answer in time may take longer in total.
+ */
 export const INTERCOM_SEND_TIMEOUT_MS = 5_000;
 
 /** The error a timed-out send fails with, so callers can tell a timeout from a refusal. */
@@ -83,7 +88,11 @@ function postSend(peer: IntercomPeer, body: string, socket: Socket | undefined, 
 			connection: "close",
 		},
 		// A pinned socket is already the TLS connection; `createConnection` also keeps
-		// the client from opening or reusing any other one.
+		// the client from opening or reusing any other one. The TLS branch passes no
+		// `agent` on purpose: with no agent and a `createConnection`, Node uses no Agent
+		// at all, so the pinned socket is never pooled. `agent: false` would instead
+		// create a fresh Agent that ignores `createConnection` and dials a new, unpinned
+		// TLS connection.
 		createConnection: socket === undefined ? undefined : () => socket,
 	};
 	const onResponse = (res: IncomingMessage) => {

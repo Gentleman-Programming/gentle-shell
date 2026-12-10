@@ -6,8 +6,9 @@
 import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import { isIP } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
+import { runtimeSocketDirectory } from "./agents-session-transport.ts";
 import { startIntercomBridge } from "./intercom-bridge.ts";
 import { startIntercomLocalIpc } from "./intercom-local-ipc.ts";
 import { ServeAuth } from "./serve-auth.ts";
@@ -32,16 +33,26 @@ export interface IntercomDaemon {
 	close(): Promise<void>;
 }
 
-/** The daemon's files: its local socket under the agent home, its TLS identity and devices under the config home. */
-export function intercomDaemonPaths(agentHome: string, configHome: string = gentlePiConfigHome()) {
+/** The daemon's TLS identity and paired devices, under the config home. */
+export function intercomDaemonPaths(configHome: string = gentlePiConfigHome()) {
 	const serveDir = join(configHome, "intercom");
-	return { socket: join(agentHome, "gentle-agents", "intercom", "daemon.sock"), serveDir, devicesFile: join(serveDir, "devices.json") };
+	return { serveDir, devicesFile: join(serveDir, "devices.json") };
+}
+
+/**
+ * The daemon's default local socket, in the agent home's short per-user runtime
+ * directory that the session transport also uses: a socket under a deep agent
+ * home would pass the unix socket path limit. The transport only touches
+ * `<token>.sock` names its presence records point at, never this one.
+ */
+export async function intercomDaemonSocket(agentHome: string): Promise<string> {
+	return join(await runtimeSocketDirectory(resolve(agentHome)), "intercom.sock");
 }
 
 /** Starts the local socket first, so a second daemon fails before it touches the bridge port. */
 export async function startIntercomDaemon(options: IntercomDaemonOptions): Promise<IntercomDaemon> {
-	const paths = intercomDaemonPaths(options.agentHome, options.configHome);
-	const local = await startIntercomLocalIpc(options.socketPath ?? paths.socket);
+	const paths = intercomDaemonPaths(options.configHome);
+	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome));
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
 		// The admin token is never handed out: only paired devices authenticate.

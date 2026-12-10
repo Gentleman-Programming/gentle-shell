@@ -67,7 +67,7 @@ export const isSafeRuntimeParent = (stat: RuntimeParent) => {
 	return (sameUser(stat) && (mode & 0o022) === 0) || (mode & 0o1777) === 0o1777;
 };
 
-async function runtimeSocketDirectory(agentHome: string) {
+export async function runtimeSocketDirectory(agentHome: string) {
 	try {
 		// macOS resolves /tmp to /private/tmp. This shared parent is not ours: it
 		// must be owner-only writable or a world-writable sticky tmp.

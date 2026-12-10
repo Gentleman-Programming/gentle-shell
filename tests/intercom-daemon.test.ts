@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
-import { intercomDaemonPaths, startIntercomDaemon } from "../lib/intercom-daemon.ts";
+import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
 import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
@@ -25,16 +25,18 @@ function tempDir(): string {
 	return root;
 }
 
-async function fixture(socketPath?: string) {
+async function fixture(socketPath?: string, agentDir = "agent") {
 	const root = tempDir();
-	const agentHome = join(root, "agent"), configHome = join(root, "config");
+	const agentHome = join(root, agentDir), configHome = join(root, "config");
+	const socket = socketPath ?? await intercomDaemonSocket(agentHome);
+	// The default socket's runtime directory is outside the temp root; it goes once the daemon closed.
+	if (!socketPath) cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
 	const daemon = await startIntercomDaemon({ agentHome, configHome, host: "127.0.0.1", port: 0, socketPath });
 	cleanups.push(() => daemon.close());
-	const socket = socketPath ?? intercomDaemonPaths(agentHome, configHome).socket;
 	const redeemed = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "peer");
 	assert.ok("token" in redeemed);
 	const peer: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: daemon.port, tlsFingerprint: daemon.fingerprint, token: redeemed.token };
-	return { daemon, socket, peer, devicesFile: intercomDaemonPaths(agentHome, configHome).devicesFile, client: await connect(socket) };
+	return { daemon, agentHome, socket, peer, devicesFile: intercomDaemonPaths(configHome).devicesFile, client: await connect(socket) };
 }
 
 async function connect(socket: string) {
@@ -128,6 +130,16 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await raw(socket, `{"op":"register","activationId":"act-4","alias":"${"x".repeat(2000)}"}\n${drainLine}`), [{ ok: false, error: "a request line must be at most 1024 bytes" }]);
 		assert.deepEqual(await list(peer), ["act-1=Backend"]);
 		assert.deepEqual(await client.register("act-1b", "Backend-2"), { ok: true });
+	});
+
+	test("a deep agent home still gets a short default socket, one per agent home", async () => {
+		const { agentHome, socket, peer, client } = await fixture(undefined, "d".repeat(90));
+		// The old location under the agent home is past the unix socket path limit (about 104-108 bytes).
+		assert.ok(Buffer.byteLength(join(agentHome, "gentle-agents", "intercom", "daemon.sock")) > 108);
+		assert.ok(Buffer.byteLength(socket) <= 100, socket);
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		assert.deepEqual(await list(peer), ["act-1=Backend"]);
+		assert.notEqual((await fixture()).socket, socket);
 	});
 
 	test("the local socket is owner-only", async () => {

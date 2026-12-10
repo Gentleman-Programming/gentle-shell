@@ -10,6 +10,7 @@
 
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { isIPv6 } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 
 export interface IntercomPeer {
@@ -55,7 +56,10 @@ const SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const TLS_FINGERPRINT = /^[A-Za-z0-9_-]{43}$/;
 const MAX_TOKEN_LENGTH = 512;
 const UNSAFE_SECRET_CHAR = /[\s\u0000-\u001f\u007f]/;
-const UNSAFE_HOST_CHAR = /[\s/\u0000-\u001f\u007f]/;
+// Whitespace, controls, and every character that would change a URL authority (user info,
+// port, IPv6 brackets, path, query, fragment). `:` is allowed only inside an IPv6 literal,
+// stored unbracketed because the socket connect that consumes `host` resolves `[::1]` as a name.
+const UNSAFE_HOST_CHAR = /[\s/\\@\[\]?#\u0000-\u001f\u007f]/;
 
 export function intercomPeersPath(agentHome: string): string {
 	if (typeof agentHome !== "string" || agentHome.includes("\0") || !isAbsolute(agentHome)) {
@@ -78,7 +82,10 @@ function name(value: unknown, label: string): string {
 }
 
 function host(value: unknown, label: string): string {
-	if (typeof value !== "string" || value.length === 0 || value.length > 253 || value.trim() !== value || UNSAFE_HOST_CHAR.test(value)) {
+	if (
+		typeof value !== "string" || value.length === 0 || value.length > 253 || value.trim() !== value ||
+		UNSAFE_HOST_CHAR.test(value) || (value.includes(":") && !isIPv6(value))
+	) {
 		invalid(`${label} must be a host name or IP address without a scheme`);
 	}
 	return value;

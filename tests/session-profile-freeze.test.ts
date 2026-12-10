@@ -6,7 +6,7 @@ import test, { after, beforeEach } from "node:test";
 import { createProfile, emptyProfilesFile, profileDefinitionDigest, profilesFilePath, setActiveProfile, writeProfilesFileSync } from "../lib/agent-profiles.ts";
 import { clearProfilePinSync, localProfilePinPath, repoProfileDeclarationPath, setProfilePinWorktreeResolverForTesting, writeProfilePinSync } from "../lib/agent-profile-pin.ts";
 import type { AgentModelConfig } from "../lib/model-routing-authority.ts";
-import { bindSessionProfile, recordSessionProfileStartupNone, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
+import { bindSessionProfile, readSessionProfileBinding, recordSessionProfileStartupNone, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import {
 	PROFILE_FOLLOW_ENV,
 	freezeSessionProfileAtOwnStart,
@@ -342,6 +342,29 @@ test("an explicit snapshot resolves with its marker and digest, labelled name (s
 	bindSessionProfile("session-c", "local", edited);
 	assert.deepEqual(resolveSessionProfile(options(f, "session-c")), { kind: "explicit", name: "local", modelProfiles: edited }, "a plain explicit binding keeps today's shape");
 	assert.equal(sessionProfileLabel(resolveSessionProfile(options(f, "session-c"))), "local (session)");
+});
+
+// B1 real-session follow-up (gentle-shell#3840): once the saved profile holds
+// the same definition as the snapshot's copy (Save or Make default of its own
+// edits), nothing is unsaved, so it presents as a plain session binding. The
+// record keeps its marker; differing again, or a deleted source, is a snapshot.
+test("a snapshot whose copy equals its saved profile is labelled name (session), a differing one name (snapshot) (#3840)", () => {
+	const f = fixture();
+	const edited: AgentModelConfig = { worker: { thinking: "low", model: "ollama/llama" } };
+	bindSessionProfile("session-a", "local", edited, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	const opts = options(f, "session-a");
+	assert.equal(sessionProfileLabel(resolveSessionProfile(opts)), "local (snapshot)", "a copy that differs from the saved profile is a snapshot");
+
+	f.editProfile("local", { worker: { model: "ollama/llama", thinking: "low" } });
+	assert.equal(sessionProfileLabel(resolveSessionProfile(opts)), "local (session)", "a copy equal to the saved profile, key order aside, is a plain session binding");
+	assert.deepEqual(sessionProfileModelProfiles(resolveSessionProfile(opts)), edited, "the copy still routes");
+	assert.equal(readSessionProfileBinding("session-a")?.snapshot, true, "the binding keeps its snapshot marker");
+
+	f.editProfile("local", { worker: { model: "ollama/qwen2" } });
+	assert.equal(sessionProfileLabel(resolveSessionProfile(opts)), "local (snapshot)", "differing again brings the snapshot back");
+
+	writeProfilesFileSync(profilesFilePath(f.configHome), createProfile(emptyProfilesFile(), "frontier", FRONTIER));
+	assert.equal(sessionProfileLabel(resolveSessionProfile(opts)), "local (snapshot)", "a deleted source stays a snapshot");
 });
 
 // B1 (gentle-shell#3840, section 6): the copy diverging from the store is the

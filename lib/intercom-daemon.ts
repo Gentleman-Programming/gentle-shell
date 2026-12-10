@@ -1,0 +1,73 @@
+// The per-host intercom daemon: one process per machine owns the LAN bridge and
+// Pi sessions register with it over the owner-only local socket. The bridge lists
+// exactly the live registrations and routes each delivery to the registered
+// inbox. Credentials are minted by the CLI's pairing, never here.
+
+import { randomBytes } from "node:crypto";
+import { statSync } from "node:fs";
+import { isIP } from "node:net";
+import { join } from "node:path";
+import { gentlePiConfigHome } from "./agent-home.ts";
+import { startIntercomBridge } from "./intercom-bridge.ts";
+import { startIntercomLocalIpc } from "./intercom-local-ipc.ts";
+import { ServeAuth } from "./serve-auth.ts";
+import { loadOrCreateServeTls } from "./serve-tls.ts";
+
+export interface IntercomDaemonOptions {
+	agentHome: string;
+	/** Where the TLS identity and paired devices live; the Gentle AI config home by default. */
+	configHome?: string;
+	/** The address to bind, given explicitly: the daemon has no default that exposes it to the subnet. */
+	host: string;
+	port: number;
+	socketPath?: string;
+}
+
+export interface IntercomDaemon {
+	port: number;
+	/** The certificate fingerprint peers pin. */
+	fingerprint: string;
+	/** The devices this bridge accepts, as currently stored; pairing mints intercom credentials on it. */
+	readonly auth: ServeAuth;
+	close(): Promise<void>;
+}
+
+/** The daemon's files: its local socket under the agent home, its TLS identity and devices under the config home. */
+export function intercomDaemonPaths(agentHome: string, configHome: string = gentlePiConfigHome()) {
+	const serveDir = join(configHome, "intercom");
+	return { socket: join(agentHome, "gentle-agents", "intercom", "daemon.sock"), serveDir, devicesFile: join(serveDir, "devices.json") };
+}
+
+/** Starts the local socket first, so a second daemon fails before it touches the bridge port. */
+export async function startIntercomDaemon(options: IntercomDaemonOptions): Promise<IntercomDaemon> {
+	const paths = intercomDaemonPaths(options.agentHome, options.configHome);
+	const local = await startIntercomLocalIpc(options.socketPath ?? paths.socket);
+	try {
+		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
+		// The admin token is never handed out: only paired devices authenticate.
+		// `gentle-shell intercom pair` writes the devices file from another process, so
+		// a changed file is read again: a new pairing works and a revocation takes effect
+		// without restarting the daemon.
+		const load = () => new ServeAuth({ devicesFile: paths.devicesFile, adminToken: randomBytes(32).toString("base64url") });
+		const stamp = () => { try { const s = statSync(paths.devicesFile); return `${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return "missing"; } };
+		let auth = load(), seen = stamp();
+		const current = () => { const now = stamp(); if (now !== seen) { auth = load(); seen = now; } return auth; };
+		const bridge = await startIntercomBridge({
+			host: options.host,
+			port: options.port,
+			auth: { authenticate: (token) => current().authenticate(token) },
+			tls: { certPem: tls.certPem, keyPem: tls.keyPem },
+			inbox: { admit: local.admit },
+			list: async () => local.registrations().map((r) => ({ sessionId: r.activationId, alias: r.alias })),
+		});
+		return {
+			port: bridge.port,
+			fingerprint: tls.fingerprint,
+			get auth() { return current(); },
+			close: async () => { await Promise.all([bridge.close(), local.close()]); },
+		};
+	} catch (error) {
+		await local.close();
+		throw error;
+	}
+}

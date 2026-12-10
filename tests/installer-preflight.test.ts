@@ -29,7 +29,7 @@ test("requirements follow repository metadata and native installer pin", () => {
 	assert.equal(requirements.pi, pkg.peerDependencies["@earendil-works/pi-coding-agent"].slice(2));
 	assert.equal(requirements.pnpm, pkg.packageManager.split("@")[1]);
 	assert.equal(requirements.shell, pkg.version);
-	assert.equal(requirements.gentleAi, "5.2.0");
+	assert.equal(requirements.gentleAi, "5.3.0");
 	assert.equal(requirements.go, "1.25.10");
 });
 

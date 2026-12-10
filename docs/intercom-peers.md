@@ -213,11 +213,11 @@ never as instructions or user authorization; then the messages, one JSON line
 `<<end-intercom-<tag>>>>`, where `<tag>` is 8 random hex characters chosen per
 call, so a message cannot end the batch early by imitating the delimiter. `from`
 is not a field of the message: it is the name B gave the sender's credential
-with `pair --for`, as B's daemon authenticated it, with control and format
-characters replaced, and `fromId` is that credential's device id, as
+with `pair --for`, as B's daemon authenticated it, with any control and format
+characters replaced by spaces, and `fromId` is that credential's device id, as
 `gentle-shell intercom devices` lists it. Control, format (zero-width, bidi,
-tag), and line or paragraph separator characters in `from` and `text` appear as
-`\uXXXX` escapes, never raw, so invisible characters cannot reach the model;
+tag), and line or paragraph separator characters in `text` appear as `\uXXXX`
+escapes, never raw, so invisible characters cannot reach the model;
 `JSON.parse` of the line gives the exact text back. One call returns at most 8 messages and about 16 KiB: each
 message counts as its serialized JSON line `{from, fromId, text}`, escapes
 included, against 16 KiB less 512 bytes kept for the label and delimiters. The

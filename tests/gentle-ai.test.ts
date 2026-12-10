@@ -4659,6 +4659,67 @@ test("the panel Enter path binds unsaved edits as a snapshot instead of saving t
 	assert.ok(!notifications.some((message) => message.includes('Saved "team"')), "no save notice for a snapshot bind");
 });
 
+// B1 maintainer review (gentle-shell#3840): the panel and use-session share one
+// canonical "edited" check, so key order alone neither binds a snapshot nor
+// carries a routing draft into the next visit.
+test("the panel Enter path with the saved routes in another key order keeps no draft and binds no snapshot (#3840)", async (t) => {
+	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" }, reviewer: { model: "openai/beta" } } }, undefined);
+	const storeBefore = readFileSync(storePath, "utf8");
+	const manager = profileActionManager(fixture.root);
+	const reordered = { reviewer: { model: "openai/beta" }, worker: { model: "openai/alpha" } };
+	const tui = { terminal: { rows: 24 }, requestRender() {} };
+	const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+	let screens = 0;
+	let reopened: { config?: AgentModelConfig } | undefined;
+	const ui = {
+		notify() {},
+		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
+			screens += 1;
+			if (screens === 1) return { type: "use-session", name: "team", config: reordered };
+			// The next visit shows what it was given: press u to read its routing back.
+			const panel = factory(tui, theme, undefined, (value) => { reopened = value as { config?: AgentModelConfig }; });
+			panel.handleInput("u");
+			return { type: "close" };
+		},
+		input: async () => undefined,
+	};
+	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.openProfilesPanelLoop(ctx, live, "team");
+	const binding = readSessionProfileBinding(manager.getSessionId());
+	assert.equal(binding?.name, "team");
+	assert.equal(binding?.snapshot, undefined, "key order alone is not an edit");
+	assert.equal(binding?.sourceDigest, undefined);
+	assert.equal(readFileSync(storePath, "utf8"), storeBefore);
+	assert.deepEqual(Object.keys(reopened?.config ?? {}), ["worker", "reviewer"], "the next visit shows the saved profile, not a carried draft");
+});
+
+test("the panel Make default still saves unsaved routing edits first (#3840)", async (t) => {
+	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } }, old: {} }, "old");
+	const manager = profileActionManager(fixture.root);
+	const edited = { worker: { model: "openai/edited" } };
+	let screens = 0;
+	const ui = {
+		notify() {},
+		confirm: async () => true,
+		custom: async () => {
+			screens += 1;
+			return screens === 1 ? { type: "apply-global", name: "team", config: edited } : { type: "close" };
+		},
+		input: async () => undefined,
+	};
+	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.openProfilesPanelLoop(ctx, live, "team");
+	const store = readValidProfilesStore(storePath);
+	assert.equal(store.profiles.team?.worker?.model, "openai/edited", "Make default saves what you see");
+	assert.equal(store.active, "team");
+});
+
 test("a workflow toggle persists without saving the routing draft it rides with (#3840)", async (t) => {
 	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
 	writeSettings();
@@ -5536,6 +5597,24 @@ test("a session profile edited in profiles.json after the freeze or the binding 
 	resetFrozenInheritedProfilesForTesting();
 	bindSessionProfile("session-panel", "team", { worker: { model: "openai/alpha" } });
 	assert.equal(savedRoutingNotice(await openedScreen(fixture), "team"), true);
+});
+
+// B1 maintainer review (gentle-shell#3840): on a snapshot session, Use in this
+// session with the draft on screen re-binds the edited copy, so the screen
+// tells how to adopt the saved profile instead.
+test("a snapshot session's routing screen says how to adopt the saved profile (#3840)", async (t) => {
+	const { fixture, writeStore } = profilesStoreFixture(t);
+	writeStore({ team: { worker: { model: "openai/alpha" } } }, "team");
+	const snapshotNotice = 'This session runs an edited snapshot of "team", not the saved profile. Use in this session adopts the saved "team" once no unsaved edits are on screen.';
+	bindSessionProfile("session-panel", "team", { worker: { model: "openai/beta" } }, { snapshot: true });
+	const snapshot = flatScreen(await openedScreen(fixture));
+	assert.ok(snapshot.includes(snapshotNotice), snapshot);
+	assert.equal(savedRoutingNotice(snapshot, "team"), false, "the adopt advice is wrong for a snapshot");
+
+	bindSessionProfile("session-panel", "team", { worker: { model: "openai/beta" } });
+	const plain = flatScreen(await openedScreen(fixture));
+	assert.equal(savedRoutingNotice(plain, "team"), true, "a plain binding keeps the existing notice");
+	assert.ok(!plain.includes("edited snapshot of"));
 });
 
 test("an Enter binding opens on its profile while another is the default (#2451)", async (t) => {

@@ -5994,6 +5994,7 @@ function routingScreenNotices(
 	sessionBoundName: string | undefined,
 	launchRouting?: AgentModelConfig,
 	authorityAvailable = true,
+	launchSnapshot = false,
 ): string[] {
 	const notices: string[] = [];
 	if (!authorityAvailable) notices.push("Session profile authority is unavailable; affected launches are blocked. Use in this session selects one.");
@@ -6013,7 +6014,12 @@ function routingScreenNotices(
 		.filter(([key]) => !isProfileOrchestratorKey(key)).sort(([a], [b]) => a.localeCompare(b)));
 	if (shownName === sessionBoundName && launchRouting !== undefined && hasOwnProfile(file.profiles, shownName)
 		&& roleRoutes(file.profiles[shownName]) !== roleRoutes(launchRouting)) {
-		notices.push(`Saved "${shownName}" differs from this session's launches; Use in this session adopts it.`);
+		// B1 (gentle-shell#3840): on a snapshot session, Use with the draft on
+		// screen re-binds the edited copy, so adopting the saved profile needs the
+		// edits discarded first.
+		notices.push(launchSnapshot
+			? `This session runs an edited snapshot of "${shownName}", not the saved profile. Use in this session adopts the saved "${shownName}" once no unsaved edits are on screen.`
+			: `Saved "${shownName}" differs from this session's launches; Use in this session adopts it.`);
 	}
 	const roots = {
 		cwd: ctx.sessionManager?.getCwd?.() ?? ctx.cwd,
@@ -7279,12 +7285,13 @@ async function openProfilesPanelLoop(
 			sessionBoundName: launch?.name,
 			sessionBoundSnapshot: launch?.snapshot === true,
 			pinWinner: pinWinner(),
-			notices: routingScreenNotices(ctx, file, name, launch?.name, launch?.modelProfiles, authorityAvailable),
+			notices: routingScreenNotices(ctx, file, name, launch?.name, launch?.modelProfiles, authorityAvailable, launch?.snapshot === true),
 			feedback: `${saveFirst ? `Saved "${previous}". ` : ""}Showing "${name}".`,
 		};
 	};
+	// The same canonical comparison as use-session: key order alone is never an edit (#3840).
 	const differsFromStore = (name: string, config: AgentModelConfig) =>
-		JSON.stringify(normalizeModelConfig(config) ?? {}) !== JSON.stringify(normalizeModelConfig(file.profiles[name]) ?? {});
+		profileDefinitionDigest(config) !== profileDefinitionDigest(file.profiles[name]);
 	// Pi's runner invalidates this command ctx in a microtask when a reload or
 	// session replacement lands, possibly while a panel or input step is still in
 	// flight. Every step therefore re-checks the ctx when it settles (or throws),
@@ -7332,7 +7339,7 @@ async function openProfilesPanelLoop(
 				sessionBoundSnapshot: launch?.snapshot === true,
 				pinWinner: pinWinner(),
 				feedback,
-				notices: routingScreenNotices(ctx, file, shown, launch?.name, launch?.modelProfiles, authorityAvailable),
+				notices: routingScreenNotices(ctx, file, shown, launch?.name, launch?.modelProfiles, authorityAvailable, launch?.snapshot === true),
 				switchProfile,
 			}));
 			draftOverride = undefined;

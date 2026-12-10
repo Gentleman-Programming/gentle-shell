@@ -3208,7 +3208,8 @@ test("models screen saves the explicit orchestrator choice into the profile", as
 	writeSettings();
 	const settingsBefore = readFileSync(settingsPath, "utf8");
 	fixture.setLiveModel("openai", "alpha", "high");
-	writeStore({ team: { orchestrator: { model: "nan/glm5.3", thinking: "max" } } }, "team");
+	// Not the default: Save on the default also applies globally (#3484).
+	writeStore({ team: { orchestrator: { model: "nan/glm5.3", thinking: "max" } } }, undefined);
 	let visits = 0;
 	fixture.onInput((panel) => {
 		visits += 1;
@@ -3252,7 +3253,8 @@ test("models screen leave untouched removes a stale profile orchestrator and kee
 	writeSettings();
 	const settingsBefore = readFileSync(settingsPath, "utf8");
 	fixture.setLiveModel("openai", "alpha", "low");
-	writeStore({ team: { orchestrator: { model: "openai/beta", thinking: "high" } } }, "team");
+	// Not the default: Save on the default also applies globally (#3484).
+	writeStore({ team: { orchestrator: { model: "openai/beta", thinking: "high" } } }, undefined);
 	writeFileSync(fixture.globalPath, JSON.stringify({ orchestrator: { model: "openai/beta", thinking: "high" }, worker: { model: "openai/alpha" } }));
 	const globalBefore = readFileSync(fixture.globalPath, "utf8");
 	let visits = 0;
@@ -3283,7 +3285,8 @@ for (const [name, keys] of [["ctrl+s", ["\x13"]], ["esc twice", ["\x1b", "\x1b"]
 		const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
 		writeSettings();
 		fixture.setLiveModel("openai", "alpha", "high");
-		writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" } } }, "team");
+		// Not the default: Save on the default also applies globally (#3484).
+		writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" } } }, undefined);
 		const storeBefore = readFileSync(storePath, "utf8");
 		const settingsBefore = readFileSync(settingsPath, "utf8");
 		let visits = 0;
@@ -3369,7 +3372,7 @@ test("models screen custom model id: a valid id lands in the draft, an invalid o
 	}
 });
 
-test("models screen Save preserves an absent orchestrator and sibling profiles", async (t) => {
+test("models screen Save preserves an absent orchestrator and sibling profiles, and refreshes the default's global routing (#3484)", async (t) => {
 	const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
 	writeSettings();
 	const settingsBefore = readFileSync(settingsPath, "utf8");
@@ -3391,7 +3394,8 @@ test("models screen Save preserves an absent orchestrator and sibling profiles",
 		panel.handleInput("\x1b");
 	});
 	await fixture.run("gentle:profiles");
-	assert.equal(existsSync(fixture.globalPath), false, "Save never writes global routing");
+	// Saving the current default runs the Make default apply (#3484): new sessions read the edit.
+	assert.equal(JSON.parse(readFileSync(fixture.globalPath, "utf8")).worker?.model, "openai/alpha", "Save on the default refreshes global routing");
 	const store = JSON.parse(readFileSync(storePath, "utf8"));
 	assert.deepEqual(store.profiles.team, { worker: { model: "openai/alpha" } });
 	assert.deepEqual(fixture.liveSwitches, []);
@@ -4718,6 +4722,105 @@ test("the panel Make default still saves unsaved routing edits first (#3840)", a
 	const store = readValidProfilesStore(storePath);
 	assert.equal(store.profiles.team?.worker?.model, "openai/edited", "Make default saves what you see");
 	assert.equal(store.active, "team");
+});
+
+// gentle-shell#3484: Save on the current default reuses the Make default path,
+// so new sessions read the edited routing instead of a stale models.json copy.
+async function saveFromPanel(t: test.TestContext, options: { active: string; saved: string; confirm?: boolean; bindFirst?: string; pin?: string }) {
+	const { fixture, storePath, writeStore, writeSettings, writePin, localPinPath } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } }, other: { worker: { model: "openai/other" } } }, options.active);
+	if (options.pin !== undefined) writePin(localPinPath, options.pin);
+	const manager = profileActionManager(fixture.root);
+	const modelsPath = join(fixture.configHome, "models.json");
+	const edited = { orchestrator: { model: "openai/beta", thinking: "high" as const }, worker: { model: "openai/edited" } };
+	const notifications: string[] = [];
+	const confirms: string[] = [];
+	const liveModels: unknown[] = [];
+	const screens: string[] = [];
+	const tui = { terminal: { rows: 40 }, requestRender() {} };
+	const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+	const steps: unknown[] = [
+		...(options.bindFirst === undefined ? [] : [{ type: "use-session", name: options.bindFirst }, { type: "load", name: options.saved }]),
+		{ type: "save", name: options.saved, config: edited },
+	];
+	const ui = {
+		notify(message: string) { notifications.push(message); },
+		confirm: async (title: string) => { confirms.push(title); return options.confirm ?? true; },
+		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
+			screens.push(flatScreen(stripAnsi(factory(tui, theme, undefined, () => {}).render(400).join("\n"))));
+			return steps.shift() ?? { type: "close" };
+		},
+		input: async () => undefined,
+	};
+	const ctx = {
+		cwd: fixture.root,
+		hasUI: true,
+		ui,
+		sessionManager: manager,
+		modelRegistry: { find: (provider: string, id: string) => ({ provider, id }) },
+	} as unknown as ExtensionContext;
+	const live = {
+		setModel: async (model: unknown) => { liveModels.push(model); return true; },
+		setThinkingLevel() {},
+		getThinkingLevel(): ThinkingLevel { return "medium"; },
+	};
+	const modelsBefore = existsSync(modelsPath) ? readFileSync(modelsPath, "utf8") : undefined;
+	await __testing.openProfilesPanelLoop(ctx, live, options.bindFirst ?? options.saved);
+	const modelsAfter = existsSync(modelsPath) ? readFileSync(modelsPath, "utf8") : undefined;
+	return {
+		store: readValidProfilesStore(storePath),
+		modelsBefore,
+		models: modelsAfter === undefined ? undefined : JSON.parse(modelsAfter) as Record<string, { model?: string }>,
+		modelsAfter,
+		confirms,
+		notifications,
+		liveModels,
+		lastScreen: screens.at(-1) ?? "",
+		binding: readSessionProfileBinding(manager.getSessionId()),
+		pin: existsSync(localPinPath) ? JSON.parse(readFileSync(localPinPath, "utf8")).profile as string : undefined,
+	};
+}
+
+test("Save on the current default profile also updates the global routing new sessions read (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team" });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the profile is saved");
+	assert.equal(result.store.active, "team", "the default stays the same profile");
+	assert.equal(result.models?.worker?.model, "openai/edited", "models.json follows the saved default");
+	assert.equal(result.confirms.length, 1, "the same guarded apply as Make default confirms the diff");
+	assert.match(result.lastScreen, /Saved "team"\. New sessions use the updated default\./);
+});
+
+test("Save on a profile that is not the default leaves the global routing untouched (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "other", saved: "team" });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited");
+	assert.equal(result.store.active, "other");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
+	assert.deepEqual(result.confirms, [], "no apply dialog");
+	assert.match(result.lastScreen, /Saved "team"\./);
+	assert.doesNotMatch(result.lastScreen, /New sessions/);
+});
+
+test("declining the apply dialog after saving the default keeps the save and says the default was not updated (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", confirm: false });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
+	assert.match(result.lastScreen, /Saved "team"\. New sessions still use the previous routing until you Make default\./);
+});
+
+test("saving the default in a repository whose pin wins refreshes global routing without re-pinning or moving the live model (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", pin: "other" });
+	assert.equal(result.models?.worker?.model, "openai/edited", "new sessions elsewhere get the edited default");
+	assert.equal(result.pin, "other", "the pin is never rewritten by a Save");
+	assert.deepEqual(result.liveModels, [], "this repository runs its pinned profile, so the live orchestrator stays");
+});
+
+test("saving the default keeps a session bound through Enter on its own profile and live model (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", bindFirst: "other" });
+	assert.equal(result.models?.worker?.model, "openai/edited", "new sessions still get the edited default");
+	assert.equal(result.binding?.name, "other", "the Enter binding is untouched");
+	assert.deepEqual(result.binding?.modelProfiles, { worker: { model: "openai/other" } });
+	assert.deepEqual(result.liveModels, [], "the bound session's live orchestrator is not switched");
 });
 
 test("a workflow toggle persists without saving the routing draft it rides with (#3840)", async (t) => {

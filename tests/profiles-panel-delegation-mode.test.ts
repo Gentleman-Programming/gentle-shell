@@ -290,6 +290,8 @@ async function runLoop(
 	let answerIndex = 0;
 	const manager = actionManager(fixture.root);
 	const ui = {
+		// Saving the default offers the Make default apply (#3484); these tests cover the save alone.
+		confirm: async () => false,
 		notify(message: string) { notifications.push(message); },
 		input: async () => answers[answerIndex++],
 		custom: async (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: unknown) => void) => { render(width: number): string[]; handleInput(data: string): void }) => {

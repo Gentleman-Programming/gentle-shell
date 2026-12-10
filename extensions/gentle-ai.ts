@@ -3624,6 +3624,16 @@ function readGlobalEffectiveModelConfig(cwd: string): AgentModelConfig {
 	return effective;
 }
 
+/** Whether this session runs a profile it bound through Enter (Use in this session). */
+function sessionBoundThroughEnter(ctx: ExtensionContext, authorityAvailable: boolean): boolean {
+	if (!authorityAvailable) return true;
+	return resolveSessionProfile({
+		sessionId: ctx.sessionManager?.getSessionId?.(),
+		cwd: ctx.sessionManager?.getCwd?.() ?? ctx.cwd,
+		configHome: gentleAiConfigHome(),
+	}).kind === "explicit";
+}
+
 /**
  * The profile this session's launches resolve (gentle-shell#1064 slice 3c): the
  * Enter binding, then the profile frozen at startup, through the same rule the
@@ -6468,6 +6478,10 @@ async function runProfilesPanelAction(
 	file: AgentProfilesFile,
 	result: ProfileStoreAction,
 	report: ProfilesPanelReport = {},
+	// gentle-shell#3484: Save on the current default reuses this apply so new
+	// sessions read the edited routing. It never re-pins this repository and,
+	// when this session is bound through Enter, never moves its live orchestrator.
+	savedDefault: { keepLiveSession: boolean } | undefined = undefined,
 ): Promise<AgentProfilesFile> {
 	switch (result.type) {
 		case "use-session": {
@@ -6551,13 +6565,13 @@ async function runProfilesPanelAction(
 			if (!hasOwnProfile(file.profiles, result.name)) return file;
 			const manager = ctx.sessionManager;
 			const sessionId = manager?.getSessionId?.();
-			const current = () => isCommandContextActive(ctx) && ctx.sessionManager === manager && manager?.getSessionId?.() === sessionId;
+			const current = () => savedDefault?.keepLiveSession !== true && isCommandContextActive(ctx) && ctx.sessionManager === manager && manager?.getSessionId?.() === sessionId;
 			// A pinned repository resolves its subagent routing from the profile at launch,
 			// so a global apply would move global state this repository never reads. When a
 			// pin wins, applying is repo-scoped: re-pin this clone and write no global
 			// routing, no materialized stores, and no orchestrator. The committed
 			// declaration is never rewritten behind a commit.
-			const pinResolution = resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() });
+			const pinResolution = savedDefault === undefined ? resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) : undefined;
 			if (pinResolution) {
 				const localPath = pinResolution.status.localPath;
 				let pinNote: string;
@@ -7384,10 +7398,34 @@ async function openProfilesPanelLoop(
 					feedback = `${label}: model ${model}. Save keeps it in "${previous}".`;
 					continue;
 				}
-				case "save":
-					if (writeDraft(previous, result.config, result.orchestratorMode, result.controlledEngineering)) feedback = `Saved "${previous}".`;
-					else draftOverride = result.config;
+				case "save": {
+					if (!writeDraft(previous, result.config, result.orchestratorMode, result.controlledEngineering)) {
+						draftOverride = result.config;
+						continue;
+					}
+					feedback = `Saved "${previous}".`;
+					// gentle-shell#3484: models.json is a copy of the default that only Make
+					// default refreshes, so saving the default runs that same guarded apply.
+					if (file.active !== previous) continue;
+					if (!beginDesktopProfileApply()) {
+						feedback = `Saved "${previous}". Gentle Desktop is applying a profile right now, so new sessions still use the previous routing until you Make default.`;
+						continue;
+					}
+					try {
+						const before = file;
+						// A session bound through Enter, or in a repository whose pin wins, does not
+						// run the default, so its live orchestrator stays where it is.
+						const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable)
+							|| resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
+						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}) }, {}, { keepLiveSession }));
+						feedback = file !== before
+							? `Saved "${previous}". New sessions use the updated default.`
+							: `Saved "${previous}". New sessions still use the previous routing until you Make default.`;
+					} finally {
+						endDesktopProfileApply();
+					}
 					continue;
+				}
 				case "use-session": {
 					// A Desktop apply_profile rewrites the same store and routing from its own
 					// snapshot; this action, including its save, waits until it answers.

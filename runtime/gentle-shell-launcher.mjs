@@ -47,7 +47,7 @@ function isPiSubcommand(token        )                        {
 // untouched as commandArgs — T2 owns interpreting `home link|isolated|<path>`.
 // `self-uninstall` is not `uninstall`, which stays pi's own alias for `remove`.
 export function parseLauncherArgs(argv          )                     {
-	if (argv[0] === "home" || argv[0] === "upgrade" || argv[0] === "self-uninstall" || argv[0] === "memory" || argv[0] === "desktop" || argv[0] === "tower") {
+	if (argv[0] === "home" || argv[0] === "upgrade" || argv[0] === "self-uninstall" || argv[0] === "memory" || argv[0] === "desktop" || argv[0] === "tower" || argv[0] === "intercom") {
 		return {
 			link: false,
 			isolated: false,
@@ -1480,6 +1480,10 @@ export function helpText()         {
 		"       gentle-shell self-uninstall [--dry-run] [--yes] [--include-shared]",
 		"       gentle-shell desktop [--yes] [--no-open] | --status | --uninstall",
 		"       gentle-shell tower [--no-open] [--port <n>] [--json]",
+		"       gentle-shell intercom pair [--for <holder-name> [--replace]] [--name <this-machine>] [--json]",
+		"       gentle-shell intercom link <name> <host:port> --token - --fingerprint <fp> [--json]",
+		"       gentle-shell intercom unlink <name> [--json] | peers [--json]",
+		"       gentle-shell intercom devices [--json] | revoke <id|name> [--json]",
 		"",
 		"Opens pi with the Gentle Shell package loaded, without touching your",
 		"vanilla pi installation.",
@@ -1536,6 +1540,19 @@ export function helpText()         {
 		"                   as a floor, in your browser. Prints the local URL and serves until Ctrl+C.",
 		"                   --no-open only prints the URL; --port <n> fixes the port (127.0.0.1 only);",
 		"                   --json prints one JSON line with the URL instead, for programs.",
+		"  intercom         Link this machine with another Gentle Shell machine on your LAN. 'pair' issues",
+		"                   an intercom-only credential (list and send) and prints it once with this",
+		"                   machine's TLS fingerprint; run the printed 'intercom link' on the other machine.",
+		"                   --for names the credential after that machine (default: peer-<random>); a name",
+		"                   already in use is refused, and --replace issues a new one, then revokes the",
+		"                   live credential of that name.",
+		"                   --token - reads the token from stdin; --token <value> exposes it to shell",
+		"                   history and the process list.",
+		"                   'peers' lists linked machines (never their tokens); 'unlink' removes one, but",
+		"                   its credential stays valid on the other machine until revoked there.",
+		"                   'devices' lists the credentials this machine issued (never tokens); 'revoke'",
+		"                   cancels one by id or name, at once, also for a running daemon.",
+		"                   --json prints one JSON line instead, for programs.",
 		"",
 		"Managing packages:",
 		"  gentle-shell install npm:<pkg>   Run pi's own 'install' against the resolved home.",

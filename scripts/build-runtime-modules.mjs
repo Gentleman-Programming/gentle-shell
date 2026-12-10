@@ -33,6 +33,12 @@ const sources = [
 	"tower-launch",
 	"tower-server",
 	"tower-open",
+	// `gentle-shell intercom` pairs and links LAN intercom peers without Pi.
+	"agent-home",
+	"intercom-peers",
+	"serve-auth",
+	"serve-tls",
+	"intercom-cli",
 	// The sensitive-path list shared by the tool guard and the verifier preparer.
 	"sensitive-paths",
 	// Providers gentle-pi registers, for hosts that sign in without loading extensions.

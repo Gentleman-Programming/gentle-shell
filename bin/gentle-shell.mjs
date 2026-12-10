@@ -80,6 +80,7 @@ import {
 	ENGRAM_RECOVERY_NOTICE,
 	ENGRAM_START_FAILED_NOTICE,
 	GENTLE_SHELL_CONFIG_HOME_ENV,
+	GENTLE_SHELL_PREFIX_ENV,
 	engramContractMismatchNotice,
 	engramProbeAllowed,
 	engramSupportsDaemonLifecycle,
@@ -2237,6 +2238,23 @@ async function main() {
 		await holdBundledVersion(resolveBundledInstall({ packageRoot, platform: process.platform, fs: bundledFs }));
 		const { runTower } = await import("../runtime/tower-open.mjs");
 		process.exitCode = await runTower({ env: process.env, open: tower.open, port: tower.port, json: tower.json === true,
+			stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
+		return;
+	}
+	// `gentle-shell intercom`: LAN intercom pairing and peers, kept in the agent and
+	// config homes a session launched from here uses (as buildPiInvocation sets them).
+	if (args.command === "intercom") {
+		const bundled = resolveBundledInstall({ packageRoot, platform: process.platform, fs: bundledFs });
+		await holdBundledVersion(bundled);
+		let home = resolveHome({ args, env: process.env, homedir: homedir(), config: loadConfig() });
+		if (home.mode === "path") home = { ...home, dir: resolvePath(home.dir) };
+		const env = { ...process.env, GENTLE_PI_AGENT_HOME: home.dir };
+		const configHome = bundled ? undefined : standaloneConfigHome(home);
+		if (bundled) env[GENTLE_SHELL_PREFIX_ENV] = bundled.root;
+		if (configHome === undefined) delete env[GENTLE_SHELL_CONFIG_HOME_ENV];
+		else env[GENTLE_SHELL_CONFIG_HOME_ENV] = configHome;
+		const { readTokenLine, runIntercom } = await import("../runtime/intercom-cli.mjs");
+		process.exitCode = runIntercom({ argv: args.commandArgs, env, stdin: () => readTokenLine((text) => process.stderr.write(text)),
 			stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
 		return;
 	}

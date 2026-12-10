@@ -5,7 +5,7 @@
 // the address the caller configured.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { Server as NetServer } from "node:net";
+import { isIPv4, type Server as NetServer } from "node:net";
 import type { PassiveIntercomAdmission } from "./passive-intercom-inbox.ts";
 import type { Principal } from "./serve-auth.ts";
 import { HttpError, need, readJsonBody, sendError, sendJson } from "./serve-http.ts";
@@ -35,7 +35,7 @@ export interface IntercomInbox {
 }
 
 export interface IntercomBridgeOptions {
-	/** The address to bind; loopback by default. The caller opts into a LAN address explicitly. */
+	/** The address to bind; loopback by default. The caller opts into a LAN address explicitly, and only with `tls`. */
 	host?: string;
 	port?: number;
 	auth: { authenticate(token: string | undefined): Principal | undefined };
@@ -114,17 +114,27 @@ function listen(server: NetServer, host: string, port: number): Promise<number> 
 	return promise;
 }
 
+/** 127.0.0.0/8, ::1 and localhost: the only hosts that may serve without TLS. */
+function isLoopbackHost(host: string): boolean {
+	const name = host.toLowerCase();
+	return name === "localhost" || name === "::1" || (isIPv4(name) && name.startsWith("127."));
+}
+
 function urlHost(host: string): string {
 	return host.includes(":") ? `[${host}]` : host;
 }
 
 /**
  * Starts the bridge on `host:port` (loopback and an ephemeral port unless the
- * caller says otherwise) and resolves once it is listening. Closing it ends
- * every open connection.
+ * caller says otherwise) and resolves once it is listening. Any host other than
+ * loopback requires TLS material; without it the bridge rejects before opening
+ * a listener. Closing it ends every open connection.
  */
 export async function startIntercomBridge(options: IntercomBridgeOptions): Promise<IntercomBridge> {
 	const host = options.host ?? DEFAULT_HOST;
+	if (!options.tls && !isLoopbackHost(host)) {
+		throw new Error(`The intercom bridge refuses to listen on ${host} without TLS: only loopback (127.0.0.0/8, ::1, localhost) may serve plain HTTP`);
+	}
 	const listener = createServeListener({
 		tls: options.tls,
 		setup: (server) => {

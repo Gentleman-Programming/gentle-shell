@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
 import { mkdtempSync, rmSync } from "node:fs";
 import { request } from "node:http";
+import { createServer } from "node:net";
 import { request as tlsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -240,6 +241,61 @@ test("the listener is HTTPS on the configured loopback host and holds no UDP por
 	assert.deepEqual(answer.body.activations.map((a: IntercomActivation) => a.alias), ["Backend"]);
 
 	assert.equal(await udpBindable(bridge.port), true, "intercom mode must leave the port free for other protocols");
+});
+
+function freeTcpPort(): Promise<number> {
+	return new Promise((resolve, reject) => {
+		const server = createServer();
+		server.once("error", reject);
+		server.listen({ host: "127.0.0.1", port: 0 }, () => {
+			const address = server.address();
+			server.close(() => resolve(address && typeof address === "object" ? address.port : 0));
+		});
+	});
+}
+
+function tcpBindable(host: string, port: number): Promise<boolean> {
+	return new Promise((resolve) => {
+		const server = createServer();
+		server.once("error", () => resolve(false));
+		server.listen({ host, port, exclusive: true }, () => server.close(() => resolve(true)));
+	});
+}
+
+test("a bridge off loopback without TLS refuses to start, names the host, and leaves no listener", async () => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-intercom-bridge-"));
+	cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+	const auth = new ServeAuth({ devicesFile: join(root, "devices.json"), adminToken: "admin-token" });
+	const base = { auth, inbox: { admit: (): PassiveIntercomAdmission => "inactive" }, list: async () => [] };
+	for (const host of ["0.0.0.0", "192.168.200.10", "::", "intercom.example"]) {
+		const port = await freeTcpPort();
+		await assert.rejects(startIntercomBridge({ ...base, host, port }), (error: Error) => {
+			assert.match(error.message, /TLS/);
+			assert.ok(error.message.includes(host), `${error.message} names ${host}`);
+			return true;
+		});
+		assert.equal(await tcpBindable("0.0.0.0", port), true, `${host}:${port} must stay free`);
+	}
+
+	for (const host of ["127.0.0.1", "127.0.0.2", "localhost", undefined]) {
+		const bridge = await startIntercomBridge({ ...base, host, port: 0 });
+		assert.match(bridge.url, /^http:\/\//, String(host));
+		await bridge.close();
+	}
+	const offLoopback = await startIntercomBridge({ ...base, host: "0.0.0.0", port: 0, tls: { certPem: CERT.certPem, keyPem: CERT.keyPem } });
+	assert.match(offLoopback.url, /^https:\/\//);
+	await offLoopback.close();
+});
+
+test("a malformed or non-object JSON body is refused before admission", async () => {
+	const { bridge, token, drain } = await fixture();
+	const peer = token("peer", ["intercom"]);
+	for (const body of ["{\"to\": \"act-1\", \"text\": ", JSON.stringify([{ to: "act-1", text: "hello" }])]) {
+		const answer = await httpCall(bridge.port, "POST", INTERCOM_ROUTES.send, { token: peer, body });
+		assert.equal(answer.status, 400, body);
+		assert.equal(answer.body.error.code, "invalid_json");
+	}
+	assert.deepEqual(drain("act-1"), []);
 });
 
 test("a default pairing still grants no intercom scope, so only an explicit peer gets it", async () => {

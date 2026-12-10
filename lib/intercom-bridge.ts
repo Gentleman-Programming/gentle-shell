@@ -29,9 +29,15 @@ export interface IntercomActivation {
 	alias: string;
 }
 
+/** Who sent a delivery: the authenticated device, as the bridge's own auth resolved it, never a field of the body. */
+export type IntercomSender = Pick<Principal, "deviceId" | "name">;
+
+/** The passive inbox's statuses, and `too-large` for a message the receiver could not read in one piece. */
+export type IntercomAdmission = PassiveIntercomAdmission | "too-large";
+
 export interface IntercomInbox {
 	/** Queue status only: the passive inbox decides validity, capacity and liveness. */
-	admit(activationId: string, message: unknown): PassiveIntercomAdmission;
+	admit(activationId: string, message: unknown, from: IntercomSender): IntercomAdmission;
 }
 
 export interface IntercomBridgeOptions {
@@ -56,7 +62,8 @@ const ADMISSION_ANSWERS = {
 	inactive: { status: 404, code: "inactive", message: "That activation is not active" },
 	"invalid-message": { status: 400, code: "invalid_message", message: "The message must be non-blank text of at most 4096 bytes" },
 	full: { status: 409, code: "full", message: "The destination inbox is full" },
-} as const satisfies Record<PassiveIntercomAdmission, { status: number; code: string; message: string }>;
+	"too-large": { status: 413, code: "too_large", message: "The message is too large to read once escaped" },
+} as const satisfies Record<IntercomAdmission, { status: number; code: string; message: string }>;
 
 function bearerToken(req: IncomingMessage): string | undefined {
 	const header = req.headers.authorization;
@@ -76,7 +83,7 @@ function requireMethod(req: IncomingMessage, method: string): void {
 
 async function answer(req: IncomingMessage, res: ServerResponse, options: IntercomBridgeOptions): Promise<void> {
 	// Authorization first: an unknown route is not even named to a caller without the scope.
-	need(options.auth.authenticate(bearerToken(req)), "intercom");
+	const principal = need(options.auth.authenticate(bearerToken(req)), "intercom");
 	const path = requestPath(req);
 	if (path === INTERCOM_ROUTES.list) {
 		requireMethod(req, "GET");
@@ -90,7 +97,7 @@ async function answer(req: IncomingMessage, res: ServerResponse, options: Interc
 		if (typeof body.to !== "string" || body.to.length === 0 || body.to.length > INTERCOM_LIMITS.activationIdChars) {
 			throw new HttpError(400, "invalid_destination", "to must be an activation id");
 		}
-		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text)];
+		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text, { deviceId: principal.deviceId, name: principal.name })];
 		if (answer.code === "admitted") return sendJson(res, answer.status, { status: answer.code });
 		throw new HttpError(answer.status, answer.code, answer.message);
 	}

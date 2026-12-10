@@ -194,6 +194,20 @@ The inbox is bounded: currently 32 queued messages and 4096 bytes per message
 (UTF-8, non-empty after trimming). Past those bounds a message is rejected as
 `invalid-message` or `full` rather than truncated or retried forever.
 
+A session's alias is 1 to 32 characters: letters, digits, spaces, dots,
+underscores and dashes, starting with a letter or digit (`Backend`,
+`Front end 2`). Opting in with any other alias is refused, so a listed alias
+cannot read like an instruction.
+
+A read is two-phase: the local daemon holds the batch it returned until the
+session acknowledges it. A read that times out on the session's side fails on
+its own; the connection, the opt-in and the held batch stay, the daemon's late
+answer is discarded, and the next read returns the same batch, so nothing is
+lost. Opting in or out is different: the daemon may have applied a request
+whose answer timed out, so the session drops the connection instead, and the
+daemon drops every opt-in made on it. Nothing stale stays listed, and opting
+in again starts clean.
+
 A destination is an activation, not a name. If the session you listed closed, or
 a different session took over the same alias, delivery is rejected as
 `inactive` instead of being handed to the replacement. That is why a send can fail after a

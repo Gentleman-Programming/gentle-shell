@@ -154,18 +154,20 @@ From a session on A, the orchestrator session list shows the other machine's
 opted-in sessions as `machine / alias`, for example
 `- workbox / Backend · remote · id workbox/act-1`, after the local sessions. At
 most 32 rows are shown per machine; a note row counts the rest and any row whose
-alias or id this client does not accept (control, bidi or line separator
+alias or id this client does not accept (control, format, bidi or line separator
 characters in the alias, or an id outside `A-Z a-z 0-9 _ -`). A linked machine
 that cannot list shows one `unavailable` row with a token-free reason instead,
 for example `unavailable (unreachable: presented a certificate fingerprint that is
 not the pinned one)` or `unavailable (unreachable: could not be reached)`. Pick one
 and send with the normal message tool, passing that `machine/activation` id as the
-recipient. A remote message is at most 4096 UTF-8 bytes, checked before anything
+recipient. A remote message is at most 4096 UTF-8 bytes, and at most 8192 bytes
+once escaped as JSON (the bridge's request body), both checked before anything
 else. Every remote send asks for consent naming `machine / alias` and stating that
-the message leaves this machine over the LAN; it offers only "Allow once", and a
-session-wide grant never covers a remote recipient. Cancelling the tool call
-cancels the send in flight. An answer that times out after the request reached
-the other machine is reported as possibly queued: do not resend it blindly.
+the message leaves this machine over the LAN, and shows the whole message, escaped;
+it offers only "Allow once", and a session-wide grant never covers a remote
+recipient. Cancelling the tool call before the request reaches the other machine
+cancels the send. A cancel or timeout after the request reached the other machine
+is reported as possibly queued: do not resend it blindly.
 
 If B's session is not listed, check, in this order: that it opted in, that B's
 listener is running on the configured address, that A's peer entry has the

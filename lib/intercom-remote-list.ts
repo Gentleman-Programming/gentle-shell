@@ -3,7 +3,7 @@
 // orchestrator tools use for a session on that peer. No discovery and no retry.
 
 import { INTERCOM_LIMITS, INTERCOM_ROUTES } from "./intercom-bridge.ts";
-import { INTERCOM_LOCAL_LIMITS } from "./intercom-local-ipc.ts";
+import { INTERCOM_LOCAL_LIMITS, INTERCOM_UNSAFE_TEXT } from "./intercom-local-ipc.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
 import { requestPeer, unreachable, type PeerUnreachable } from "./intercom-remote-send.ts";
 
@@ -13,8 +13,6 @@ const MAX_ACTIVATIONS = 256;
 const MAX_ANSWER_BYTES = 128 * 1024;
 /** Rows shown per peer; the rest are counted in a note. Matches the daemon's registration cap. */
 const MAX_ROWS_PER_PEER = INTERCOM_LOCAL_LIMITS.registrations;
-/** The daemon's alias rule (intercom-local-ipc): no C0, DEL, C1, bidi or format controls, or line separators. */
-const UNSAFE_ALIAS = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]/;
 /** Covers the `randomUUID()` ids sessions register; nothing that can break a `<peer>/<id>` recipient. */
 const ACTIVATION_ID = new RegExp(`^[A-Za-z0-9_-]{1,${INTERCOM_LIMITS.activationIdChars}}$`);
 
@@ -41,7 +39,7 @@ function activations(body: string): { activations: RemoteIntercomActivation[]; s
 	for (const entry of list) {
 		const { sessionId, alias } = (entry ?? {}) as Record<string, unknown>;
 		if (typeof sessionId !== "string" || !ACTIVATION_ID.test(sessionId)) continue;
-		if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars || UNSAFE_ALIAS.test(alias)) continue;
+		if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars || INTERCOM_UNSAFE_TEXT.test(alias)) continue;
 		result.push({ activationId: sessionId, alias });
 	}
 	return { activations: result, skipped: list.length - result.length };

@@ -242,9 +242,14 @@ that cannot list shows one `unavailable` row with a token-free reason instead,
 for example `unavailable (unreachable: presented a certificate fingerprint that is
 not the pinned one)` or `unavailable (unreachable: could not be reached)`. Pick one
 and send with the normal message tool, passing that `machine/activation` id as the
-recipient. A remote message is at most 4096 UTF-8 bytes, and at most 8192 bytes
-once escaped as JSON (the bridge's request body), both checked before the
-consent prompt. Every remote send asks for consent naming `machine / alias` and
+recipient. A remote message is at most 4096 UTF-8 bytes, at most 8192 bytes
+once escaped as JSON (the bridge's request body), and must fit one read on the
+other machine: its `intercom_read` line, with invisible and control characters
+escaped as `\uXXXX` and a longest sender name (32 characters) and device id, at
+most 16 KiB less 512 bytes (15872). All three are checked before the consent
+prompt, so a message the other machine would refuse as `too-large` (4096 DEL
+characters, for example, which JSON leaves raw but a read writes as six bytes
+each) never asks for consent. Every remote send asks for consent naming `machine / alias` and
 stating that the message leaves this machine over the LAN, and shows the whole
 message, escaped; it offers only "Allow once" and "Deny", so each remote send
 needs its own approval, and a session-wide grant never covers a remote

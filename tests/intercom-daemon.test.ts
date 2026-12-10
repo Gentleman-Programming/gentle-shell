@@ -8,7 +8,7 @@ import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
 import { runIntercom } from "../lib/intercom-cli.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
-import { connectIntercomLocal, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
@@ -416,12 +416,35 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 	});
 });
 
-test("any message the send path accepts fits one read, even with a longest sender name (#3664)", () => {
-	// The send path allows 4096 raw bytes and an 8 KiB JSON body; pair --for allows 1-32 name characters.
-	// The worst text mixes C0 controls (bounded by the body) with 2-byte format characters (escaped 3x at read).
+test("the send path's read-size check, run before consent for a longest sender, refuses exactly what the daemon refuses from one (#3664)", async () => {
+	const { daemon, peer, client } = await fixture();
+	// pair --for allows 1-32 name characters; the credential's id is as long as ServeAuth makes it.
+	const redeemed = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "n".repeat(32));
+	assert.ok("token" in redeemed);
+	assert.equal(redeemed.device.id.length, INTERCOM_LONGEST_SENDER.deviceId.length, "the reserve matches the real device id length");
+	assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+	const readBytes = (text: string) => Buffer.byteLength(intercomReadLine({ from: INTERCOM_LONGEST_SENDER.name, fromId: INTERCOM_LONGEST_SENDER.deviceId, text }));
+	const spare = INTERCOM_READ_BUDGET_BYTES - readBytes("");
+	// DEL reads as \u007f (6 bytes); the ASCII tail lands the line exactly on the budget.
+	const atBudget = "\u007f".repeat(Math.floor(spare / 6)) + "a".repeat(spare % 6);
 	const controls = 810;
-	const text = "\u0001".repeat(controls) + "­".repeat((4096 - controls) >> 1);
-	assert.ok(Buffer.byteLength(text) <= 4096 && Buffer.byteLength(JSON.stringify({ to: "x/act-1", text })) <= 8192);
-	const line = intercomReadLine({ from: "n".repeat(32), fromId: `dev_${"f".repeat(64)}`, text });
-	assert.ok(Buffer.byteLength(line) <= INTERCOM_READ_BUDGET_BYTES, `${Buffer.byteLength(line)} > ${INTERCOM_READ_BUDGET_BYTES}`);
+	const texts = {
+		"4096 DEL": "\u007f".repeat(4096),
+		"C0 controls and soft hyphens near the body limit": "\u0001".repeat(controls) + "­".repeat((4096 - controls) >> 1),
+		"a read line exactly at the budget": atBudget,
+		"one byte past the budget": `${atBudget}a`,
+	};
+	const verdicts: Record<string, [boolean, string]> = {};
+	for (const [name, text] of Object.entries(texts)) {
+		// Every text passes the send path's 4096-byte and 8 KiB body checks, so the read-size check alone decides.
+		assert.ok(Buffer.byteLength(text) <= 4096 && Buffer.byteLength(JSON.stringify({ to: "act-1", text })) <= 8192, name);
+		const sent = await sendRemoteIntercomMessage({ peer: { ...peer, token: redeemed.token }, to: "act-1", text });
+		verdicts[name] = [readBytes(text) > INTERCOM_READ_BUDGET_BYTES, sent.status];
+	}
+	assert.deepEqual(verdicts, {
+		"4096 DEL": [true, "too-large"],
+		"C0 controls and soft hyphens near the body limit": [false, "admitted"],
+		"a read line exactly at the budget": [false, "admitted"],
+		"one byte past the budget": [true, "too-large"],
+	});
 });

@@ -150,11 +150,11 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.deepEqual(parse(body).messages, [{ from: "work box", fromId: "dev_a", text }], "the escapes decode to the exact text");
 	});
 
-	test("an older daemon that refuses count keeps the opt-in: no count, and the read still works", async (t) => {
+	/** A daemon that registers, drains one "hello" once, and refuses every other op with `refusal`. */
+	async function refusingDaemon(t: TestContext, refusal: string): Promise<string> {
 		const path = socketIn(t);
 		const sockets = new Set<Socket>();
 		let drained = false;
-		// The op list before count and ack existed.
 		const server = createServer((socket) => {
 			sockets.add(socket);
 			socket.setEncoding("utf8").on("data", (chunk: string) => {
@@ -162,20 +162,40 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 					const { op } = JSON.parse(line) as { op: string };
 					const messages = drained ? [] : [{ from: "peer", fromId: "dev_a", text: "hello" }];
 					if (op === "drain") drained = true;
-					socket.write(`${JSON.stringify(op === "drain" ? { ok: true, messages } : op === "register" || op === "unregister" ? { ok: true } : { ok: false, error: "op must be register, drain or unregister" })}\n`);
+					socket.write(`${JSON.stringify(op === "drain" ? { ok: true, messages } : op === "register" || op === "unregister" ? { ok: true } : { ok: false, error: refusal })}\n`);
 				}
 			});
 		});
 		await new Promise<void>((resolve) => server.listen(path, resolve));
 		t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+		return path;
+	}
+
+	// The op lists before count existed: the first daemon, then the one that added ack.
+	for (const refusal of ["op must be register, drain or unregister", "op must be register, drain, ack or unregister"]) {
+		test(`an older daemon that refuses count ("${refusal}") keeps the opt-in: no count, and the read still works`, async (t) => {
+			const path = await refusingDaemon(t, refusal);
+			const intercom = createIntercomSession(async () => path);
+			t.after(() => intercom.close());
+			assert.equal((await intercom.command("on Backend")).level, "info");
+			assert.deepEqual(await intercom.waiting(), { count: 0 }, "an unknown count shows no notice and reports nothing lost");
+			assert.equal(intercom.isOn(), true);
+			assert.deepEqual(parse((await intercom.read()).text).messages, [{ from: "peer", fromId: "dev_a", text: "hello" }]);
+			assert.deepEqual(await intercom.read(), {});
+			assert.equal(intercom.isOn(), true);
+		});
+	}
+
+	test("a count refused for any other reason ends the opt-in and reports it lost once", async (t) => {
+		const path = await refusingDaemon(t, "activationId is not registered on this connection");
 		const intercom = createIntercomSession(async () => path);
 		t.after(() => intercom.close());
 		assert.equal((await intercom.command("on Backend")).level, "info");
-		assert.deepEqual(await intercom.waiting(), { count: 0 }, "an unknown count shows no notice and reports nothing lost");
-		assert.equal(intercom.isOn(), true);
-		assert.deepEqual(parse((await intercom.read()).text).messages, [{ from: "peer", fromId: "dev_a", text: "hello" }]);
+		assert.deepEqual(await intercom.waiting(), { count: 0, lost: true });
+		assert.equal(intercom.isOn(), false);
+		assert.deepEqual(await intercom.waiting(), { count: 0 }, "the loss is reported once");
 		assert.deepEqual(await intercom.read(), {});
-		assert.equal(intercom.isOn(), true);
+		assert.deepEqual(await intercom.command("status"), OFF);
 	});
 
 	test("concurrent reads run one after another and never return the same batch twice", async (t) => {

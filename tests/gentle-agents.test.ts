@@ -6560,6 +6560,10 @@ test("a remote send checks 4096 bytes before consent, sends nothing on denial, a
 		const escaped = await send("workbox/act-1", "\u0001\"".repeat(1100));
 		assert.deepEqual(outcome(escaped), ["Error: a message to a session on another machine must be at most 8192 bytes once escaped as JSON.", "too-large"]);
 		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "the escaped size is also refused before consent and any connection");
+		// 4096 DEL fit both limits above (JSON leaves DEL raw) but read as \u007f, six bytes each: past one read on the other side.
+		const unreadable = await send("workbox/act-1", "\u007f".repeat(4096));
+		assert.deepEqual(outcome(unreadable), ["Error: a message to a session on another machine must fit one read on the other side (at most 15872 bytes once invisible and control characters are escaped).", "too-large"]);
+		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "the read size is also refused before consent and any connection");
 		assert.match((await send("workbox/act-1", "é".repeat(2048))).content[0].text, /accepted for queueing/);
 		assert.deepEqual(linked.inbox.drainLocal(), ["é".repeat(2048)]);
 

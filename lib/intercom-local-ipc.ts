@@ -29,6 +29,13 @@ const UNSAFE_EVERYWHERE = new RegExp(INTERCOM_UNSAFE_TEXT.source, "gu");
 /** The most one read shows: a message whose read line (`intercomReadLine`) is larger is refused at admission. */
 export const INTERCOM_READ_BUDGET_BYTES = 16 * 1024 - 512;
 
+/**
+ * The longest sender a read line names: a `gentle-shell intercom pair --for` credential name (1-32 letters, digits, dots,
+ * dashes or underscores, none escaped) and a ServeAuth device id (`dev_` and 16 hex). A sender checks its message's read
+ * line against it before consent, since it cannot know which name the receiving machine gave its credential.
+ */
+export const INTERCOM_LONGEST_SENDER: IntercomSender = { name: "n".repeat(32), deviceId: `dev_${"0".repeat(16)}` };
+
 export type IntercomRegistration = { activationId: string; alias: string };
 
 export type IntercomLocalAnswer = { ok: true } | { ok: false; error: string };

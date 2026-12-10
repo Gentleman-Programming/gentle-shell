@@ -68,6 +68,7 @@ import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient
 import { INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
 import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
+import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomReadLine } from "../lib/intercom-local-ipc.ts";
 import { INTERCOM_NOTICE_CUSTOM_TYPE, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
@@ -3300,6 +3301,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const sendToLinkedSession = async (ctx: ExtensionContext, senderSessionId: string, peer: IntercomPeer, recipient: string, activationId: string, message: string, reason: string, signal: AbortSignal | undefined) => {
 		if (Buffer.byteLength(message, "utf8") > INTERCOM_MESSAGE_MAX_BYTES) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_MESSAGE_MAX_BYTES} UTF-8 bytes.`, { error: "too-large" });
 		if (intercomSendBody(activationId, message) === undefined) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LIMITS.bodyBytes} bytes once escaped as JSON.`, { error: "too-large" });
+		// The receiving daemon refuses a message whose read line passes one read, so that is refused here, before consent.
+		if (Buffer.byteLength(intercomReadLine({ from: INTERCOM_LONGEST_SENDER.name, fromId: INTERCOM_LONGEST_SENDER.deviceId, text: message })) > INTERCOM_READ_BUDGET_BYTES) {
+			return text(`Error: a message to a session on another machine must fit one read on the other side (at most ${INTERCOM_READ_BUDGET_BYTES} bytes once invisible and control characters are escaped).`, { error: "too-large" });
+		}
 		// One bounded list call names the session in the prompt; a peer that cannot list is named by the id.
 		const listed = await listRemoteIntercomActivations(peer, { signal });
 		const recipientLabel = `${peer.name} / ${(listed.status === "ok" ? listed.activations.find(row => row.activationId === activationId)?.alias : undefined) ?? activationId}`;

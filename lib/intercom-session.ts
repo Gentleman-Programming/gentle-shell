@@ -20,7 +20,7 @@ export interface IntercomSession {
 	isOn(): boolean;
 	/**
 	 * How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in.
-	 * An older daemon that refuses to count answers 0 and keeps the opt-in.
+	 * An older daemon that does not know `count` answers 0 and keeps the opt-in; any other refusal ends it like a loss.
 	 */
 	waiting(): Promise<{ count: number; lost?: true }>;
 	/** Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. One read runs at a time. */
@@ -32,6 +32,8 @@ export interface IntercomSession {
 const USAGE: IntercomCommandResult = { level: "warning", text: "Usage: /gentle:intercom on <alias> | off | status" };
 const NO_DAEMON = "No intercom daemon is running for this agent home. Start one with `gentle-shell intercom serve --bind <host:port>`, then run /gentle:intercom on <alias> again.";
 const CANCELLED: IntercomCommandResult = { level: "warning", text: "Intercom opt-in cancelled: this session changed while it was starting." };
+/** A daemon from before `count` refuses it with its op list ("op must be register, drain[, ack] or unregister"). */
+const countUnknown = (error: string) => error.startsWith("op must be ") && !/\bcount\b/.test(error);
 
 /** Runs each task after the one before it has settled. */
 function serial() {
@@ -87,13 +89,13 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 	};
 	/**
 	 * Runs one daemon call for the current opt-in. A lost connection or a timeout ends that opt-in and reports it lost once;
-	 * so does a refusal, unless `refusalKeeps`.
+	 * so does a refusal, unless `refusalKeeps` accepts its error.
 	 */
-	const ask = async <T extends { ok: boolean }>(call: (client: IntercomLocalClient, activationId: string) => Promise<T>, refusalKeeps = false): Promise<T | "lost" | undefined> => {
+	const ask = async <T extends { ok: boolean; error?: string }>(call: (client: IntercomLocalClient, activationId: string) => Promise<T>, refusalKeeps?: (error: string) => boolean): Promise<T | "lost" | undefined> => {
 		const asked = current;
 		if (!asked) return undefined;
 		const answer = await call(asked.client, asked.activationId).catch(() => undefined);
-		if (answer !== undefined && (answer.ok || refusalKeeps)) return answer;
+		if (answer !== undefined && (answer.ok || refusalKeeps?.(answer.error ?? "") === true)) return answer;
 		if (current !== asked) return undefined;
 		await end();
 		return "lost";
@@ -107,7 +109,7 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 		},
 		async waiting() {
 			// A daemon from before `count` refuses it: the count is unknown, the opt-in stands.
-			const answer = await ask((client, id) => client.count(id), true);
+			const answer = await ask((client, id) => client.count(id), countUnknown);
 			if (answer === "lost") return { count: 0, lost: true };
 			return { count: answer?.ok ? answer.count : 0 };
 		},

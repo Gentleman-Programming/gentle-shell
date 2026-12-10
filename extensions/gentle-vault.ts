@@ -187,8 +187,8 @@ const STDERR_HEAD_BYTES = 256;
 
 /**
  * Runs one `engram vault ...` agent command (arguments as separate argv
- * elements, never a shell) with the session token only in that child's
- * environment, keeps a bounded tail of each output stream, and on abort kills
+ * elements, never a shell) with the session token on that child's standard
+ * input, keeps a bounded tail of each output stream, and on abort kills
  * the child, forcefully if it does not exit.
  */
 function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly string[], token: string, cwd: string | undefined, signal: AbortSignal | undefined, options: VaultRunOptions = {}) {
@@ -196,13 +196,14 @@ function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly s
 	return new Promise<VaultRun>((resolve, reject) => {
 		if (signal?.aborted) return reject(new Error(`${tool} was aborted.`));
 		if (cwd !== undefined && !isDirectory(cwd)) return reject(startError(tool, Object.assign(new Error("missing cwd"), { code: "ENOENT" }), cwd));
-		// The token goes only into this child's environment; the rest is this
-		// process's environment (without the SSH agent variables while unlocked:
-		// the child talks to the broker, not to the agent).
+		// The token is the first line of the child's standard input, never in
+		// an environment, which other processes of the user can read. The rest
+		// is this process's environment (without the SSH agent variables while
+		// unlocked: the child talks to the broker, not to the agent).
 		const child = spawn(launcher.command, [...launcher.args, ...args], {
 			cwd,
-			env: { ...process.env, ENGRAM_VAULT_SESSION: token },
-			stdio: [stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+			env: { ...process.env, ENGRAM_VAULT_SESSION: "-" },
+			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
 		});
 		const stdout = new StreamTail(VAULT_SSH_STREAM_MAX_BYTES), stderr = new StreamTail(VAULT_SSH_STREAM_MAX_BYTES);
@@ -238,11 +239,10 @@ function runVaultCommand(tool: string, launcher: VaultLauncher, args: readonly s
 			}
 			stderr.push(chunk);
 		});
-		if (stdin !== undefined) {
-			// A child that exits without reading reports through close; a broken pipe is not an error here.
-			child.stdin!.on("error", () => {});
-			child.stdin!.end(stdin);
-		}
+		// A child that exits without reading reports through close; a broken pipe is not an error here.
+		child.stdin!.on("error", () => {});
+		child.stdin!.write(`${token}\n`);
+		child.stdin!.end(stdin);
 		const stopChild = () => {
 			if (stopping) return;
 			stopping = true;

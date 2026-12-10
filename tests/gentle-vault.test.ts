@@ -133,7 +133,7 @@ test("default off: unlocked with nothing switched on, vault_entries lists nothin
 	assert.ok(!h.records().some((record) => record.kind === "ssh"));
 });
 
-test("switch on then use: vault ssh gets the command as one argument and the token only in its environment", async (t) => {
+test("switch on then use: vault ssh gets the command as one argument and the token only on its standard input", async (t) => {
 	const previous = process.env.SSH_AUTH_SOCK;
 	process.env.SSH_AUTH_SOCK = "/tmp/agent-under-test.sock";
 	t.after(() => { if (previous === undefined) delete process.env.SSH_AUTH_SOCK; else process.env.SSH_AUTH_SOCK = previous; });
@@ -154,6 +154,7 @@ test("switch on then use: vault ssh gets the command as one argument and the tok
 	assert.equal(ssh.length, 1);
 	assert.deepEqual(ssh[0]!.argv, ["vault", "ssh", "prod", "--", command]);
 	const token = String(ssh[0]!.token);
+	assert.equal(ssh[0]!.tokenEnv, "-", "the token is not in the child's environment");
 	assert.match(token, /^[0-9a-f]{64}$/);
 	const session = h.records().filter((record) => record.kind === "request").map((record) => JSON.parse(String(record.json))).find((request) => request.op === "session");
 	assert.deepEqual(session, { id: session.id, op: "session", name, token_sha256: createHash("sha256").update(token).digest("hex") }, "the broker gets only the token's hash");
@@ -423,7 +424,7 @@ test("vault_http: locked, switched off and wrong kinds are refused without a pro
 	assert.ok(!h.records().some((record) => record.kind === "ssh"));
 });
 
-test("vault_http: method, headers and URL are separate arguments; the body goes on stdin only; the token only in the environment", async (t) => {
+test("vault_http: method, headers and URL are separate arguments; the body goes on stdin after the token line; the token in no environment", async (t) => {
 	const { h, ctx } = await switchedOnApi(t, { httpStatus: 201, httpHeaders: ["Content-Type: application/json", "X-Id: 7"], httpBody: "{\"ok\":true}\n" });
 	const body = "{\"title\":\"deploy ok; $(rm -rf /)\"}";
 	const result = await h.call("vault_http", { entry: "api", url: "https://api.example.org/v1/items?q=a b", method: "post", headers: [{ name: "Content-Type", value: "application/json" }, { name: "X-Note", value: "a=b; c" }], body }, ctx);
@@ -433,6 +434,7 @@ test("vault_http: method, headers and URL are separate arguments; the body goes 
 	assert.equal(request!.body, body);
 	assert.ok(!(request!.argv as string[]).some((arg) => arg.includes("deploy ok")), "the body is never an argument");
 	const token = String(request!.token);
+	assert.equal(request!.tokenEnv, "-", "the token is not in the child's environment");
 	assert.match(token, /^[0-9a-f]{64}$/);
 	assert.ok(!(request!.argv as string[]).some((arg) => arg.includes(token)));
 	assert.equal(process.env.ENGRAM_VAULT_SESSION, undefined);
@@ -579,8 +581,9 @@ test("vault_login: success writes the storage state to a private file and return
 	const [login] = loginRecords(h);
 	assert.deepEqual(login!.argv, ["vault", "login", "staging admin"]);
 	const token = String(login!.token);
+	assert.equal(login!.tokenEnv, "-", "the token is not in the child's environment");
 	assert.match(token, /^[0-9a-f]{64}$/);
-	assert.ok(!(login!.argv as string[]).some((arg) => arg.includes(token)), "the token is only in the environment");
+	assert.ok(!(login!.argv as string[]).some((arg) => arg.includes(token)), "the token is in no argument");
 	assert.ok(!serialized.includes(token));
 	assert.equal(process.env.ENGRAM_VAULT_SESSION, undefined);
 });

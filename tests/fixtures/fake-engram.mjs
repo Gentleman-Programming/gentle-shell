@@ -8,24 +8,47 @@
 // "Driving the broker from a harness"): passphrase line, channel key line,
 // then `<mac> <json>` lines in both directions.
 import { createHmac } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const [configPath, ...argv] = process.argv.slice(2);
 const config = JSON.parse(readFileSync(configPath, "utf8"));
 const record = (value) => appendFileSync(config.log, `${JSON.stringify(value)}\n`);
+// The agent commands take the session token as the real ones do: with
+// ENGRAM_VAULT_SESSION set to "-", it is the first line of standard input,
+// read one byte at a time so the rest stays for --data-stdin.
+const sessionEnv = process.env.ENGRAM_VAULT_SESSION ?? null;
+let cachedToken;
+function sessionToken() {
+	if (cachedToken !== undefined) return cachedToken;
+	if (sessionEnv !== "-") return (cachedToken = sessionEnv ?? "");
+	const one = Buffer.alloc(1);
+	let line = "";
+	for (;;) {
+		let read = 0;
+		try {
+			read = readSync(0, one, 0, 1, null);
+		} catch (error) {
+			if (error.code === "EAGAIN") continue;
+			break;
+		}
+		if (read === 0 || one[0] === 0x0a) break;
+		line += String.fromCharCode(one[0]);
+	}
+	return (cachedToken = line);
+}
 const REQUEST_LABEL = "engram-vault-stdio req\n";
 const REPLY_LABEL = "engram-vault-stdio resp\n";
 
 if (argv[0] === "vault" && argv[1] === "ssh") {
-	record({ kind: "ssh", argv, token: process.env.ENGRAM_VAULT_SESSION ?? null, sshAuthSock: process.env.SSH_AUTH_SOCK ?? null, pid: process.pid });
+	record({ kind: "ssh", argv, token: sessionToken() || null, tokenEnv: sessionEnv, sshAuthSock: process.env.SSH_AUTH_SOCK ?? null, pid: process.pid });
 	// config.sshIgnoreTerm ignores the first polite signal (POSIX; on Windows a kill always terminates).
 	if (config.sshIgnoreTerm) process.on("SIGTERM", () => {});
 	if (config.refuse) {
 		process.stderr.write(`engram vault: ${config.refuse}\n`);
 		process.exit(1);
 	}
-	const token = process.env.ENGRAM_VAULT_SESSION ?? "";
+	const token = sessionToken();
 	// config.sshPrintToken makes the remote side print the token on both streams.
 	const extra = config.sshPrintToken ? `token=${token}\n` : "";
 	if (config.sshHang) setInterval(() => {}, 1000);
@@ -71,10 +94,10 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 		if (colon < 0 || header.slice(0, colon).trim() === "") usage("--header must be \"Name: value\"");
 		return { name: header.slice(0, colon).trim(), value: header.slice(colon + 1).trim() };
 	});
-	const token = process.env.ENGRAM_VAULT_SESSION ?? "";
+	const token = sessionToken();
 	if (config.httpIgnoreTerm) process.on("SIGTERM", () => {});
 	const respond = (body) => {
-		record({ kind: "http", argv, token: token || null, entry: positional[0], url: positional[1], method: (values["--method"].at(-1) ?? "GET").toUpperCase(), headers, body, pid: process.pid });
+		record({ kind: "http", argv, token: token || null, tokenEnv: sessionEnv, entry: positional[0], url: positional[1], method: (values["--method"].at(-1) ?? "GET").toUpperCase(), headers, body, pid: process.pid });
 		if (config.httpRefuse) {
 			process.stderr.write(`engram vault: ${config.httpRefuse}\n`);
 			process.exit(1);
@@ -110,8 +133,8 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 		else positional.push(arg);
 	}
 	if (positional.length !== 1) usage("usage: engram vault login <entry> [--show]");
-	const token = process.env.ENGRAM_VAULT_SESSION ?? "";
-	record({ kind: "login", argv, entry: positional[0], show, token: token || null, pid: process.pid });
+	const token = sessionToken();
+	record({ kind: "login", argv, entry: positional[0], show, token: token || null, tokenEnv: sessionEnv, pid: process.pid });
 	if (config.loginRefuse) {
 		process.stderr.write(`engram vault: ${config.loginRefuse}\n`);
 		process.exit(1);

@@ -4726,10 +4726,13 @@ test("the panel Make default still saves unsaved routing edits first (#3840)", a
 
 // gentle-shell#3484: Save on the current default reuses the Make default path,
 // so new sessions read the edited routing instead of a stale models.json copy.
-async function saveFromPanel(t: test.TestContext, options: { active: string; saved: string; confirm?: boolean; bindFirst?: string; pin?: string; brokenSettings?: boolean }) {
+async function saveFromPanel(t: test.TestContext, options: { active: string; saved: string; confirm?: boolean; bindFirst?: string; pin?: string; brokenSettings?: boolean; readOnlySettingsDir?: boolean }) {
 	const { fixture, storePath, settingsPath, writeStore, writeSettings, writePin, localPinPath } = profilesStoreFixture(t);
 	writeSettings();
 	if (options.brokenSettings) writeFileSync(settingsPath, "[]\n");
+	// A read-only settings directory makes the settings.json write throw; it is
+	// restored right after the panel so fixture cleanup can remove it.
+	if (options.readOnlySettingsDir) fs.chmodSync(dirname(settingsPath), 0o555);
 	writeStore({ team: { worker: { model: "openai/alpha" } }, other: { worker: { model: "openai/other" } } }, options.active);
 	if (options.pin !== undefined) writePin(localPinPath, options.pin);
 	const manager = profileActionManager(fixture.root);
@@ -4767,7 +4770,11 @@ async function saveFromPanel(t: test.TestContext, options: { active: string; sav
 		getThinkingLevel(): ThinkingLevel { return "medium"; },
 	};
 	const modelsBefore = existsSync(modelsPath) ? readFileSync(modelsPath, "utf8") : undefined;
-	await __testing.openProfilesPanelLoop(ctx, live, options.bindFirst ?? options.saved);
+	try {
+		await __testing.openProfilesPanelLoop(ctx, live, options.bindFirst ?? options.saved);
+	} finally {
+		if (options.readOnlySettingsDir) fs.chmodSync(dirname(settingsPath), 0o755);
+	}
 	const modelsAfter = existsSync(modelsPath) ? readFileSync(modelsPath, "utf8") : undefined;
 	return {
 		store: readValidProfilesStore(storePath),
@@ -4820,6 +4827,15 @@ test("a failed apply after saving the default restores the routing from before t
 	const result = await saveFromPanel(t, { active: "team", saved: "team", brokenSettings: true });
 	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
 	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback restores the pre-save default, not the edit");
+	assert.ok(result.notifications.some((message) => /could not apply profile "team"\. Restored: routing/.test(message)));
+	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("a settings.json write that throws after saving the default rolls back instead of escaping the panel (#3484)", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", readOnlySettingsDir: true });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback restores the pre-save default");
+	assert.ok(result.notifications.some((message) => /could not write .*settings\.json/.test(message)), "the original write error is reported");
 	assert.ok(result.notifications.some((message) => /could not apply profile "team"\. Restored: routing/.test(message)));
 	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
 });

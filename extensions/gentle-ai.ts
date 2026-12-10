@@ -6815,7 +6815,18 @@ async function runProfilesPanelAction(
 			let orchestratorNote = "";
 			if (orchestratorEntry !== undefined) {
 				const settingsPath = orchestratorSettingsPath();
-				const written = applyOrchestratorSettings(settingsPath, orchestratorEntry);
+				// A failed write throws instead of reporting "invalid"; it must still roll
+				// back the routing already written, never escape the panel loop.
+				let written: ReturnType<typeof applyOrchestratorSettings>;
+				try {
+					written = applyOrchestratorSettings(settingsPath, orchestratorEntry);
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not write ${sanitizeTerminalText(settingsPath)}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return revertClaim(true);
+				}
 				if (written.status === "invalid") {
 					ctx.ui.notify(
 						`el Gentleman could not set the orchestrator from profile "${result.name}": ${sanitizeTerminalText(written.reason)}. ${sanitizeTerminalText(settingsPath)} was left unchanged.`,

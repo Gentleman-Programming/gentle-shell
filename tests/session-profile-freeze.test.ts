@@ -412,6 +412,16 @@ test("drift notice: a snapshot without a source digest stays silent", () => {
 	assert.equal(inheritedProfileDriftNotice(options(f, "session-a")), undefined, "without a digest there is nothing to compare");
 });
 
+// B1 maintainer review (gentle-shell#3840): saving the snapshot's own edits
+// makes the store match the session's copy; that is not a source change.
+test("drift notice: saving the snapshot's own copy is not a source change (#3840)", () => {
+	const f = fixture();
+	const edited: AgentModelConfig = { worker: { model: "ollama/llama" } };
+	bindSessionProfile("session-a", "local", edited, { snapshot: true, sourceDigest: profileDefinitionDigest(LOCAL) });
+	f.editProfile("local", edited);
+	assert.equal(inheritedProfileDriftNotice(options(f, "session-a")), undefined);
+});
+
 test("drift notice: an edit of the default profile's content counts as a change", () => {
 	const f = fixture();
 	f.setActive("frontier");

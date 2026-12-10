@@ -416,13 +416,16 @@ function bindingDefinitionDriftNotice(
 // the private copy keeps serving the session.
 function snapshotSourceChangedNotice(
 	options: SessionProfileOptions,
-	resolution: { name: string; sourceDigest?: string },
+	resolution: { name: string; modelProfiles: AgentModelConfig; sourceDigest?: string },
 	definition: AgentModelConfig,
 ): string | undefined {
 	const sessionId = options.sessionId;
 	if (!sessionId || resolution.sourceDigest === undefined) return undefined;
 	const key = profileDefinitionDigest(definition);
 	if (key === resolution.sourceDigest) return undefined;
+	// Saving the snapshot's own edits makes the store match this session's copy;
+	// that is the session's own change, not the source moving under it.
+	if (key === profileDefinitionDigest(resolution.modelProfiles)) return undefined;
 	// One per-session key space in `notified`, shared with the inherited and
 	// #2231 definition-drift notices.
 	const notified = registry().notified;

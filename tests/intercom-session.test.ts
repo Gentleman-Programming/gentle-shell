@@ -265,6 +265,57 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.equal(intercom.isOn(), true);
 	});
 
+	/** A daemon that echoes request ids and stays connected, answers register, and answers a count only while `answers()` says so. */
+	async function silentCountDaemon(t: TestContext, answers: () => boolean) {
+		const path = socketIn(t);
+		const sockets = new Set<Socket>();
+		const dropped = Promise.withResolvers<void>();
+		const server = createServer((socket) => {
+			sockets.add(socket);
+			socket.on("close", () => dropped.resolve());
+			socket.setEncoding("utf8").on("data", (chunk: string) => {
+				for (const line of chunk.split("\n").filter(Boolean)) {
+					const { op, id } = JSON.parse(line) as { op: string; id: number };
+					if (op === "count" && !answers()) continue;
+					socket.write(`${JSON.stringify({ ...(op === "count" ? { ok: true, count: 0 } : { ok: true }), id })}\n`);
+				}
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(path, resolve));
+		t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+		return { path, dropped: dropped.promise };
+	}
+
+	test("three consecutive unanswered calls on an open connection end the opt-in like a lost daemon, reported once", async (t) => {
+		const daemon = await silentCountDaemon(t, () => false);
+		const intercom = createIntercomSession(async () => daemon.path);
+		t.after(() => intercom.close());
+		assert.equal((await intercom.command("on Backend")).level, "info");
+		assert.deepEqual(await intercom.waiting(), { count: 0 });
+		assert.equal(intercom.isOn(), true);
+		assert.deepEqual(await intercom.waiting(), { count: 0 });
+		assert.equal(intercom.isOn(), true);
+		assert.deepEqual(await intercom.waiting(), { count: 0, lost: true });
+		assert.equal(intercom.isOn(), false);
+		await daemon.dropped;
+		assert.deepEqual(await intercom.waiting(), { count: 0 }, "the loss is reported once");
+		assert.deepEqual(await intercom.read(), {});
+		assert.deepEqual(await intercom.command("status"), OFF);
+	});
+
+	test("an answer between unanswered calls starts the count again, so the opt-in stands", async (t) => {
+		const outcomes = [false, true, false, false];
+		const daemon = await silentCountDaemon(t, () => outcomes.shift() ?? false);
+		const intercom = createIntercomSession(async () => daemon.path);
+		t.after(() => intercom.close());
+		assert.equal((await intercom.command("on Backend")).level, "info");
+		for (let call = 0; call < 4; call += 1) assert.deepEqual(await intercom.waiting(), { count: 0 }, `call ${call}`);
+		assert.equal(intercom.isOn(), true);
+		assert.match((await intercom.command("status")).text, /^Intercom is on as Backend /);
+		assert.deepEqual(await intercom.waiting(), { count: 0, lost: true }, "the third in a row since the answer ends it");
+		assert.equal(intercom.isOn(), false);
+	});
+
 	test("a read whose daemon went away ends the opt-in and reports it lost once", async (t) => {
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);

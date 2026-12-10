@@ -233,6 +233,7 @@ turn itself goes on. Run `/gentle:intercom on <alias>` again once the daemon is
 back.
 If B's daemon cannot check whether the senders are still authorized, for example because its credentials file cannot be read, the call returns `Intercom messages could not be checked right now; they stay queued. Try intercom_read again later.`, reads nothing, and the opt-in stays on.
 If B's daemon does not answer a read within 2 seconds while its connection stays open, the call returns `The intercom daemon did not answer in time; messages stay queued. Try intercom_read again later.`, the opt-in stays on, and the next call returns the same messages. If only the acknowledgement times out, the call still returns the messages, and the next call may return them once more rather than lose them. A daemon from an older build, which answers without request ids, drops the connection on such a timeout, and that ends the opt-in like a lost daemon.
+Three calls in a row that B's daemon leaves unanswered (the count on a user turn, a read, or an acknowledgement) end the opt-in like a lost daemon: the session closes its connection, which drops the registration and its unread messages, and the user is notified once that the intercom daemon stopped answering. Any answer in between starts the count again.
 
 ### 7. Confirm the link from a session on A
 

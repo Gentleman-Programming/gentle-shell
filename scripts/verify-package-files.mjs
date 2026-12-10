@@ -181,6 +181,7 @@ export const requiredPaths = [
 	"runtime/intercom-bridge.mjs",
 	"runtime/intercom-local-ipc.mjs",
 	"runtime/intercom-daemon.mjs",
+	"runtime/agents-session-transport.mjs",
 	"runtime/intercom-cli.mjs",
   "scripts/check-provider-contract.mjs",
   "scripts/download-progress.mjs",

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { runIntercom } from "../lib/intercom-cli.ts";
-import { intercomDaemonPaths, intercomDevicesFile, intercomTlsDir } from "../lib/intercom-daemon.ts";
+import { intercomDaemonSocket, intercomDevicesFile, intercomTlsDir } from "../lib/intercom-daemon.ts";
 import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
 import { intercomPeersPath, readIntercomPeers, writeIntercomPeers } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
@@ -191,7 +191,7 @@ test("serve runs the daemon until SIGTERM: a peer linked with pair's line is adm
 	assert.equal(linked.status, 0);
 	const peers = readIntercomPeers(join(other, ".gentle-shell", "agent"));
 	assert.ok(peers.status === "valid");
-	const local = await connectIntercomLocal(intercomDaemonPaths(join(root, ".gentle-shell", "agent")).socket);
+	const local = await connectIntercomLocal(await intercomDaemonSocket(join(root, ".gentle-shell", "agent")));
 	t.after(() => local.close());
 	assert.deepEqual(await local.register("act-1", "Backend"), { ok: true });
 	assert.equal((await sendRemoteIntercomMessage({ peer: peers.config.peers[0], to: "act-1", text: "hello" })).status, "admitted");

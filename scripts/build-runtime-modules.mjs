@@ -43,6 +43,7 @@ const sources = [
 	"intercom-bridge",
 	"intercom-local-ipc",
 	"intercom-daemon",
+	"agents-session-transport",
 	"intercom-cli",
 	// The sensitive-path list shared by the tool guard and the verifier preparer.
 	"sensitive-paths",

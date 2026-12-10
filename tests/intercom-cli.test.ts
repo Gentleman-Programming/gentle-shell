@@ -10,8 +10,8 @@ import { intercomPeersPath, readIntercomPeers, writeIntercomPeers } from "../lib
 import { ServeAuth } from "../lib/serve-auth.ts";
 import { loadOrCreateServeTls } from "../lib/serve-tls.ts";
 
-// `gentle-shell intercom pair|link|unlink|peers` (#3664 T11, S1): offline pairing and
-// peer config. Every case runs through runIntercom with homes in a fresh temp dir.
+// `gentle-shell intercom pair|link|unlink|peers|devices|revoke` (#3664 T11/H-B, S1, S4):
+// offline pairing, peer config and the issued credentials. Every case runs through runIntercom with homes in a fresh temp dir.
 
 const FP = "A".repeat(43);
 const TOKEN = "gss_secret_token_for_cli_tests";
@@ -38,8 +38,10 @@ test("pair --json issues an intercom-only credential the devices file accepts, w
 	assert.equal(result.stderr, "");
 	assert.ok(result.stdout.endsWith("}\n") && result.stdout.split("\n").length === 2, "one JSON line");
 	const output = JSON.parse(result.stdout);
-	assert.deepEqual(Object.keys(output), ["token", "fingerprint", "scopes"]);
+	assert.deepEqual(Object.keys(output), ["token", "fingerprint", "scopes", "device"]);
 	assert.deepEqual(output.scopes, ["intercom"]);
+	assert.match(output.device.id, /^dev_/);
+	assert.match(output.device.name, /^peer-[0-9a-f]{6}$/, "without --for, a per-pairing default name");
 	const identity = loadOrCreateServeTls(intercomTlsDir(configHome), { commonName: "unused", dnsNames: [], ips: [] });
 	assert.equal(identity.created, false, "pair stored the TLS identity the daemon will load");
 	assert.equal(output.fingerprint, identity.fingerprint);
@@ -49,6 +51,72 @@ test("pair --json issues an intercom-only credential the devices file accepts, w
 	const again = JSON.parse(run(env, ["pair", "--json"]).stdout);
 	assert.equal(again.fingerprint, output.fingerprint, "the identity is reused");
 	assert.notEqual(again.token, output.token, "each pairing is a new credential");
+	assert.notEqual(again.device.name, output.device.name, "default names tell credentials apart");
+});
+
+test("pair --for names the credential after the machine that will hold it and prints that name", (t) => {
+	const { configHome, env } = homes(t);
+	const result = run(env, ["pair", "--for", "tars", "--name", "workbox", "--json"]);
+	assert.equal(result.code, 0);
+	const output = JSON.parse(result.stdout);
+	assert.equal(output.device.name, "tars");
+	const auth = new ServeAuth({ devicesFile: intercomDevicesFile(configHome), adminToken: "unrelated-admin-token" });
+	assert.deepEqual(auth.authenticate(output.token), { deviceId: output.device.id, name: "tars", scopes: ["intercom"] });
+	const human = run(env, ["pair", "--for", "tars", "--name", "workbox"]);
+	assert.match(human.stdout, /^Credential: {2}tars \(dev_[0-9a-f]+\), revoke it here with: gentle-shell intercom revoke dev_[0-9a-f]+$/m);
+	assert.match(human.stdout, /gentle-shell intercom link workbox <host:port> --token /, "the link line still names this machine");
+	const defaulted = run(env, ["pair"]);
+	assert.match(defaulted.stdout, /^Credential: {2}peer-[0-9a-f]{6} \(dev_/m);
+	for (const bad of ["bad name", "-x", "x".repeat(33)]) {
+		const rejected = run(env, ["pair", "--for", bad]);
+		assert.equal(rejected.code, 2, bad);
+		assert.equal(rejected.stderr, "gentle-shell intercom: --for must be 1-32 letters, digits, dots, dashes, or underscores\n");
+	}
+	assert.equal(new ServeAuth({ devicesFile: intercomDevicesFile(configHome), adminToken: "x" }).listDevices().length, 3, "rejected input issues nothing");
+});
+
+test("devices lists the issued credentials without tokens or hashes", (t) => {
+	const { configHome, env } = homes(t);
+	assert.deepEqual(run(env, ["devices"]), { code: 0, stdout: "No intercom credentials issued.\n", stderr: "" });
+	assert.deepEqual(run(env, ["devices", "--json"]), { code: 0, stdout: `{"devices":[]}\n`, stderr: "" });
+	const tars = JSON.parse(run(env, ["pair", "--for", "tars", "--json"]).stdout);
+	const box = JSON.parse(run(env, ["pair", "--for", "workbox", "--json"]).stdout);
+	const hashes = readFileSync(intercomDevicesFile(configHome), "utf8").match(/[0-9a-f]{64}/g) ?? [];
+	assert.equal(hashes.length, 2);
+	const json = run(env, ["devices", "--json"]);
+	assert.equal(json.code, 0);
+	const listed = JSON.parse(json.stdout).devices;
+	assert.deepEqual(listed.map((d: Record<string, unknown>) => Object.keys(d)), [["id", "name", "scopes", "createdAt", "lastUsedAt"], ["id", "name", "scopes", "createdAt", "lastUsedAt"]]);
+	assert.deepEqual(listed.map((d: { id: string; name: string; scopes: string[]; lastUsedAt: unknown }) => [d.id, d.name, d.scopes, d.lastUsedAt]), [[tars.device.id, "tars", ["intercom"], null], [box.device.id, "workbox", ["intercom"], null]]);
+	const human = run(env, ["devices"]);
+	assert.equal(human.code, 0);
+	assert.match(human.stdout, new RegExp(`^${tars.device.id}  tars  intercom  created \\S+  last used never\n${box.device.id}  workbox  intercom  created \\S+  last used never\n$`));
+	for (const out of [json.stdout, human.stdout]) {
+		for (const secret of [tars.token, box.token, ...hashes]) assert.ok(!out.includes(secret), "never a token or its hash");
+	}
+});
+
+test("revoke removes exactly one credential, by id or unique name, and a daemon's ServeAuth rejects it", (t) => {
+	const { configHome, env } = homes(t);
+	const tars1 = JSON.parse(run(env, ["pair", "--for", "tars", "--json"]).stdout);
+	const tars2 = JSON.parse(run(env, ["pair", "--for", "tars", "--json"]).stdout);
+	const box = JSON.parse(run(env, ["pair", "--for", "workbox", "--json"]).stdout);
+	const file = intercomDevicesFile(configHome);
+	const before = readFileSync(file, "utf8");
+	const ambiguous = run(env, ["revoke", "tars"]);
+	assert.deepEqual(ambiguous, { code: 2, stdout: "", stderr: `gentle-shell intercom: more than one credential is named "tars"; revoke one by id: ${tars1.device.id}, ${tars2.device.id}\n` });
+	assert.deepEqual(run(env, ["revoke", "nope"]), { code: 1, stdout: "", stderr: `gentle-shell intercom: no intercom credential with id or name "nope"\n` });
+	assert.equal(run(env, ["revoke"]).code, 2);
+	assert.equal(readFileSync(file, "utf8"), before, "a refused revoke changes nothing");
+	const byName = run(env, ["revoke", "workbox"]);
+	assert.deepEqual(byName, { code: 0, stderr: "", stdout: `Revoked intercom credential workbox (${box.device.id}). A running intercom daemon rejects it immediately; it reloads the devices file.\n` });
+	const byId = run(env, ["revoke", tars1.device.id, "--json"]);
+	assert.deepEqual(byId, { code: 0, stderr: "", stdout: `{"id":"${tars1.device.id}","name":"tars","revoked":true}\n` });
+	const auth = new ServeAuth({ devicesFile: file, adminToken: "unrelated-admin-token" });
+	assert.equal(auth.authenticate(box.token), undefined);
+	assert.equal(auth.authenticate(tars1.token), undefined);
+	assert.equal(auth.authenticate(tars2.token)?.deviceId, tars2.device.id, "the other tars credential still works");
+	assert.deepEqual(JSON.parse(run(env, ["devices", "--json"]).stdout).devices.map((d: { id: string }) => d.id), [tars2.device.id]);
 });
 
 test("pair prints the token once with a warning and the exact link line for the other machine", (t) => {
@@ -112,8 +180,8 @@ test("peers lists name, address and fingerprint but never the token; unlink remo
 		{ name: "tars", host: "tars.lan", port: 9443, fingerprint: FP },
 	] });
 	assert.ok(!json.stdout.includes(TOKEN));
-	assert.deepEqual(run(env, ["unlink", "workbox"]), { code: 0, stdout: "Unlinked peer workbox.\n", stderr: "" });
-	assert.deepEqual(run(env, ["unlink", "tars", "--json"]), { code: 0, stdout: `{"name":"tars","removed":true}\n`, stderr: "" });
+	assert.deepEqual(run(env, ["unlink", "workbox"]), { code: 0, stdout: "Unlinked peer workbox. Its credential stays valid on workbox until it is revoked there with: gentle-shell intercom revoke\n", stderr: "" });
+	assert.deepEqual(run(env, ["unlink", "tars", "--json"]), { code: 0, stdout: `{"name":"tars","removed":true,"credentialRevoked":false,"note":"the credential stays valid on tars until it is revoked there with: gentle-shell intercom revoke"}\n`, stderr: "" });
 	assert.deepEqual(readIntercomPeers(agentHome), { status: "valid", config: { peers: [], exposed: [] } });
 	const missing = run(env, ["unlink", "tars"]);
 	assert.deepEqual(missing, { code: 1, stdout: "", stderr: `gentle-shell intercom: no linked peer named "tars"\n` });
@@ -121,11 +189,24 @@ test("peers lists name, address and fingerprint but never the token; unlink remo
 
 test("unknown or missing subcommands and options are usage errors with exit 2", (t) => {
 	const { env } = homes(t);
-	for (const argv of [[], ["bogus"], ["serve"], ["peers", "--all"], ["unlink"], ["pair", "--name"]]) {
+	for (const argv of [[], ["bogus"], ["serve"], ["peers", "--all"], ["unlink"], ["pair", "--name"], ["pair", "--for"], ["devices", "extra"], ["revoke", "a", "b"]]) {
 		const result = run(env, argv);
 		assert.equal(result.code, 2, argv.join(" "));
 		assert.equal(result.stdout, "");
 		assert.match(result.stderr, /^gentle-shell intercom: [^\n]+\n$/);
+	}
+});
+
+test("usage errors name an --option=value by its option only, never its value", (t) => {
+	const { env } = homes(t);
+	const cases: Array<[string[], string]> = [
+		[["link", "workbox", "192.0.2.10:8443", `--token=${TOKEN}`, "--fingerprint", FP], `option "--token" takes its value as the next argument, not after "="`],
+		[["peers", `--secret=${TOKEN}`], `unknown option "--secret"`],
+		[["devices", `--json=${TOKEN}`], `option "--json" takes no value`],
+		[["revoke", `-t=${TOKEN}`], `unknown option "-t"`],
+	];
+	for (const [argv, message] of cases) {
+		assert.deepEqual(run(env, argv), { code: 2, stdout: "", stderr: `gentle-shell intercom: ${message}\n` }, argv.join(" "));
 	}
 });
 
@@ -139,5 +220,8 @@ test("the gentle-shell launcher dispatches intercom against the resolved isolate
 	assert.equal(readIntercomPeers(join(root, ".gentle-shell", "agent")).status, "valid", "the home a launched session reads");
 	const bad = spawnSync(process.execPath, [bin, "intercom", "bogus"], { env, encoding: "utf8", timeout: 20000 });
 	assert.equal(bad.status, 2);
-	assert.equal(bad.stderr, `gentle-shell intercom: unknown subcommand "bogus" (expected pair, link, unlink or peers)\n`);
+	assert.equal(bad.stderr, `gentle-shell intercom: unknown subcommand "bogus" (expected pair, link, unlink, peers, devices or revoke)\n`);
+	const secret = spawnSync(process.execPath, [bin, "intercom", "link", "tars", "192.0.2.10:8443", `--token=${TOKEN}`, "--fingerprint", FP], { env, encoding: "utf8", timeout: 20000 });
+	assert.equal(secret.status, 2);
+	assert.ok(!secret.stderr.includes(TOKEN), "the launcher never echoes an option value");
 });

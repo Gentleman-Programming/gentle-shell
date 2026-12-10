@@ -163,10 +163,12 @@ test("helpText keeps its previous setup and version lines", () => {
 
 test("helpText lists the intercom commands, without serve", () => {
 	const text = helpText();
-	assert.ok(text.includes("       gentle-shell intercom pair [--name <peer-name>] [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom pair [--for <holder-name>] [--name <this-machine>] [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom link <name> <host:port> --token <token> --fingerprint <fp> [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom unlink <name> [--json] | peers [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom devices [--json] | revoke <id|name> [--json]"));
 	assert.match(text, /\n  intercom +Link this machine/);
+	assert.match(text, /'devices' lists the credentials this machine issued \(never tokens\); 'revoke'/);
 	assert.doesNotMatch(text, /intercom serve/);
 });
 

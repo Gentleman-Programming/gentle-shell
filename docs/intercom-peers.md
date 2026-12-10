@@ -173,6 +173,8 @@ If B's session is not listed, check, in this order: that it opted in, that B's
 listener is running on the configured address, that A's peer entry has the
 right `host:port`, and that the fingerprint still matches.
 
+When an agent runs `gentle-shell intercom pair`, `link`, `unlink`, `revoke` or `serve` through its shell tool, the command guard asks you to confirm first (also in autonomous mode); `peers` and `devices` only read and run without a prompt.
+
 ## Security model
 
 ### Reachability and authorization are separate controls

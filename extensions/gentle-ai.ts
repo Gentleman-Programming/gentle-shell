@@ -4430,11 +4430,16 @@ type RoutingTableButton = "use" | "default" | "save" | "switch-save" | "switch-d
 /**
  * What the screen needs to show another profile without closing: the store
  * after an optional save, fresh scope state, and the footer line. `error`
- * means the save failed and the shown profile stays, edits intact.
+ * means the save failed and the shown profile stays, edits intact; `refreshed`
+ * is a save refused because another session changed the profile: the screen
+ * shows its saved values with this screen's own edits on top (#3739 S4).
  */
 type RoutingProfileSwitch =
 	| { file: AgentProfilesFile; sessionBoundName?: string; sessionBoundSnapshot?: boolean; pinWinner?: string; notices: string[]; feedback: string }
-	| { error: string };
+	| {
+		error: string;
+		refreshed?: { file: AgentProfilesFile; draft: AgentModelConfig; modeDraft?: OrchestratorMode; controlledEngineeringDraft?: boolean };
+	};
 
 /**
  * Switches the shown profile in place. Closing the overlay and reopening it on
@@ -4793,18 +4798,14 @@ class RoutingTablePanel implements OverlayComponent {
 		const next = this.switchProfile!(name, saveFirst, saveFirstMode, saveFirstControlledEngineering);
 		this.closeOverlay();
 		if ("error" in next) {
+			if (next.refreshed) {
+				const { file, draft, modeDraft, controlledEngineeringDraft } = next.refreshed;
+				this.loadProfile(file, this.profileName, draft, modeDraft, controlledEngineeringDraft);
+			}
 			this.say(next.error);
 			return;
 		}
-		this.file = next.file;
-		this.profileName = hasOwnProfile(this.file.profiles, name) ? name : (this.profileNames()[0] ?? name);
-		this.stored = cloneModelConfig(normalizeModelConfig(this.file.profiles[this.profileName]) ?? {});
-		this.draft = cloneModelConfig(this.stored);
-		const workflow = readProfileWorkflow(this.file, this.profileName);
-		this.committedMode = workflow.orchestratorMode;
-		this.modeDraft = this.committedMode;
-		this.committedControlled = workflow.controlledEngineering === true;
-		this.controlledDraft = this.committedControlled;
+		this.loadProfile(next.file, name);
 		this.sessionBoundName = next.sessionBoundName;
 		this.sessionBoundSnapshot = next.sessionBoundSnapshot === true;
 		this.pinWinner = next.pinWinner;
@@ -4814,6 +4815,19 @@ class RoutingTablePanel implements OverlayComponent {
 		this.hovered = undefined;
 		this.feedback = next.feedback;
 		this.escArmed = false;
+	}
+
+	/** Shows `name` as `file` holds it, with a carried draft on top when given. */
+	private loadProfile(file: AgentProfilesFile, name: string, draft?: AgentModelConfig, modeDraft?: OrchestratorMode, controlledDraft?: boolean): void {
+		this.file = file;
+		this.profileName = hasOwnProfile(this.file.profiles, name) ? name : (this.profileNames()[0] ?? name);
+		this.stored = cloneModelConfig(normalizeModelConfig(this.file.profiles[this.profileName]) ?? {});
+		this.draft = cloneModelConfig(draft ?? this.stored);
+		const workflow = readProfileWorkflow(this.file, this.profileName);
+		this.committedMode = workflow.orchestratorMode;
+		this.modeDraft = modeDraft ?? this.committedMode;
+		this.committedControlled = workflow.controlledEngineering === true;
+		this.controlledDraft = controlledDraft ?? this.committedControlled;
 	}
 
 	private say(message: string): void {
@@ -6237,6 +6251,42 @@ function profileRevision(file: AgentProfilesFile, name: string): string | undefi
 	return `${profileDefinitionDigest(file.profiles[name])}:${JSON.stringify(readProfileWorkflow(file, name))}`;
 }
 
+/** What a screen last saw of one profile: the revision a save is checked against and the base its draft was edited from (#3739). */
+interface ProfileBaseline {
+	revision: string | undefined;
+	config: AgentModelConfig;
+	workflow: ProfileWorkflow;
+}
+
+function profileBaseline(file: AgentProfilesFile, name: string): ProfileBaseline {
+	return {
+		revision: profileRevision(file, name),
+		config: cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {}),
+		workflow: readProfileWorkflow(file, name),
+	};
+}
+
+/**
+ * The saved routing with only this screen's own edits on top: each row field
+ * (model, effort, tier) the draft changed from its base. A field the draft left
+ * alone keeps the saved value, so a refused save never carries it back (#3739 S4).
+ */
+function rebaseProfileDraft(base: AgentModelConfig, saved: AgentModelConfig, draft: AgentModelConfig): AgentModelConfig {
+	const next = cloneModelConfig(saved);
+	for (const key of new Set([...Object.keys(base), ...Object.keys(draft)])) {
+		for (const field of ["model", "thinking", "tier"] as const) {
+			const mine = draft[key]?.[field];
+			if (mine === base[key]?.[field]) continue;
+			const entry: Record<string, unknown> = { ...(next[key] ?? {}) };
+			if (mine === undefined) delete entry[field];
+			else entry[field] = mine;
+			if (Object.values(entry).every((value) => value === undefined)) delete next[key];
+			else next[key] = entry as AgentRoutingEntry;
+		}
+	}
+	return next;
+}
+
 /** A save refused because another session changed or deleted the same profile since this screen showed it (#3739 S4). */
 class ProfileChangedElsewhereError extends Error {
 	readonly profile: string;
@@ -7295,17 +7345,32 @@ async function openProfilesPanelLoop(
 	let authorityAvailable = true;
 	// #3739 S4: each profile's saved state when this screen last showed or wrote
 	// it. A save whose profile no longer matches on disk is refused, not merged.
-	const baseline = new Map<string, string | undefined>();
-	const baselineOf = (name: string) => (baseline.has(name) ? baseline.get(name) : profileRevision(file, name));
-	const refreshAfterConflict = (conflict: ProfileChangedElsewhereError) => {
+	const baseline = new Map<string, ProfileBaseline>();
+	const baselineOf = (name: string) => baseline.get(name) ?? profileBaseline(file, name);
+	const rememberBaseline = (name: string) => baseline.set(name, profileBaseline(file, name));
+	// The refused draft is rebased: the next visit shows the saved values with
+	// only the fields this screen edited from its baseline on top, so saving
+	// again overwrites just those fields. A deleted profile keeps the whole draft.
+	const refreshAfterConflict = (conflict: ProfileChangedElsewhereError, draft: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean) => {
+		const base = baselineOf(conflict.profile);
 		file = conflict.current;
-		baseline.set(conflict.profile, profileRevision(file, conflict.profile));
+		rememberBaseline(conflict.profile);
 		feedback = conflict.message;
+		if (!hasOwnProfile(file.profiles, conflict.profile)) {
+			draftOverride = cloneModelConfig(draft);
+			return;
+		}
+		const saved = baselineOf(conflict.profile);
+		draftOverride = rebaseProfileDraft(base.config, saved.config, draft);
+		modeDraftOverride = orchestratorMode !== undefined && orchestratorMode !== base.workflow.orchestratorMode ? orchestratorMode : undefined;
+		controlledDraftOverride = controlledEngineering !== undefined && controlledEngineering !== (base.workflow.controlledEngineering === true)
+			? controlledEngineering
+			: undefined;
 	};
 	// This screen's save of one profile, applied to the store read right before the write.
 	const saveMutation = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean) =>
 		(current: AgentProfilesFile): AgentProfilesFile => {
-			if (profileRevision(current, name) !== baselineOf(name)) throw new ProfileChangedElsewhereError(name, current);
+			if (profileRevision(current, name) !== baselineOf(name).revision) throw new ProfileChangedElsewhereError(name, current);
 			let next = hasOwnProfile(current.profiles, name)
 				? updateProfile(current, name, cloneModelConfig(config))
 				: createProfile(current, name, cloneModelConfig(config));
@@ -7318,27 +7383,38 @@ async function openProfilesPanelLoop(
 			}
 			return next;
 		};
-	const writeDraft = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean): boolean => {
+	// `shown` is the routing on screen when it differs from what is written (use-session's workflow save).
+	// A refusal sets the draft overrides for the next visit; any other failure leaves them to the caller.
+	const writeDraft = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean, shown = config): boolean => {
 		try {
 			file = updateProfilesFile(path, saveMutation(name, config, orchestratorMode, controlledEngineering));
-			baseline.set(name, profileRevision(file, name));
+			rememberBaseline(name);
 			return true;
 		} catch (error) {
-			if (error instanceof ProfileChangedElsewhereError) refreshAfterConflict(error);
+			if (error instanceof ProfileChangedElsewhereError) refreshAfterConflict(error, shown, orchestratorMode, controlledEngineering);
 			else feedback = `"${name}" was not saved: ${profilesErrorMessage(error)}`;
 			return false;
 		}
 	};
 	const switchProfile: RoutingProfileSwitcher = (name, saveFirst, saveFirstMode, saveFirstControlledEngineering) => {
 		const previous = selectedName!;
+		// The open screen already took this visit's carried drafts; a refusal below sets fresh ones.
+		draftOverride = undefined;
 		if (saveFirst && !writeDraft(previous, saveFirst, saveFirstMode, saveFirstControlledEngineering)) {
 			const error = feedback ?? `"${previous}" was not saved.`;
+			// A changed profile stays on screen rebased, as a reopen would show it (#3739 S4).
+			const refreshed = draftOverride !== undefined && hasOwnProfile(file.profiles, previous)
+				? { file, draft: draftOverride, modeDraft: modeDraftOverride, controlledEngineeringDraft: controlledDraftOverride }
+				: undefined;
 			feedback = undefined;
-			return { error };
+			draftOverride = undefined;
+			modeDraftOverride = undefined;
+			controlledDraftOverride = undefined;
+			return refreshed ? { error, refreshed } : { error };
 		}
 		selectedName = name;
 		// The screen now shows this profile as the store holds it.
-		baseline.set(name, profileRevision(file, name));
+		rememberBaseline(name);
 		// The profile this session launches with, bound or frozen: the tab marked ◉.
 		const launch = sessionLaunchProfile(ctx, authorityAvailable);
 		return {
@@ -7389,7 +7465,7 @@ async function openProfilesPanelLoop(
 			const shown = selectedName;
 			const stored = cloneModelConfig(normalizeModelConfig(file.profiles[shown]) ?? {});
 			// A carried draft keeps the baseline it was edited against.
-			if (draftOverride === undefined) baseline.set(shown, profileRevision(file, shown));
+			if (draftOverride === undefined) rememberBaseline(shown);
 			authorityAvailable = openingAuthority ?? sessionProfileAuthorityAvailable(ctx);
 			openingAuthority = undefined;
 			const launch = sessionLaunchProfile(ctx, authorityAvailable);
@@ -7413,7 +7489,7 @@ async function openProfilesPanelLoop(
 			controlledDraftOverride = undefined;
 			const previous = selectedName;
 			if (result.saveFirst && !writeDraft(previous, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering)) {
-				draftOverride = result.saveFirst;
+				draftOverride ??= result.saveFirst;
 				continue;
 			}
 			const savedNote = result.saveFirst ? `Saved "${previous}". ` : "";
@@ -7448,7 +7524,7 @@ async function openProfilesPanelLoop(
 				}
 				case "save":
 					if (writeDraft(previous, result.config, result.orchestratorMode, result.controlledEngineering)) feedback = `Saved "${previous}".`;
-					else draftOverride = result.config;
+					else draftOverride ??= result.config;
 					continue;
 				case "use-session": {
 					// A Desktop apply_profile rewrites the same store and routing from its own
@@ -7473,8 +7549,8 @@ async function openProfilesPanelLoop(
 							&& result.orchestratorMode !== readProfileWorkflow(file, previous).orchestratorMode;
 						const controlledChanged = result.controlledEngineering !== undefined
 							&& result.controlledEngineering !== readProfileWorkflow(file, previous).controlledEngineering;
-						if ((modeChanged || controlledChanged) && !writeDraft(previous, cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}), result.orchestratorMode, result.controlledEngineering)) {
-							draftOverride = config;
+						if ((modeChanged || controlledChanged) && !writeDraft(previous, cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}), result.orchestratorMode, result.controlledEngineering, config)) {
+							draftOverride ??= config;
 							continue;
 						}
 						const report: ProfilesPanelReport = { workflowSaved: modeChanged || controlledChanged };
@@ -7514,8 +7590,7 @@ async function openProfilesPanelLoop(
 							: {};
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(result.config) }, report));
 						if (refused) {
-							refreshAfterConflict(refused);
-							draftOverride = result.config;
+							refreshAfterConflict(refused, result.config);
 							continue;
 						}
 						const saved = report.saveDraft !== undefined && !differsFromStore(previous, result.config);

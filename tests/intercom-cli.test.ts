@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { runIntercom } from "../lib/intercom-cli.ts";
+import { readTokenLine, runIntercom } from "../lib/intercom-cli.ts";
 import { intercomDaemonSocket, intercomDevicesFile, intercomTlsDir } from "../lib/intercom-daemon.ts";
 import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
 import { intercomPeersPath, readIntercomPeers, writeIntercomPeers } from "../lib/intercom-peers.ts";
@@ -38,14 +38,14 @@ function run(env: Record<string, string>, argv: string[], stdin = "") {
 
 test("pair --json issues an intercom-only credential the devices file accepts, with this host's fingerprint", (t) => {
 	const { configHome, env } = homes(t);
-	const result = run(env, ["pair", "--json"]);
+	const result = run(env, ["pair", "--name", "workbox", "--json"]);
 	assert.equal(result.code, 0);
 	assert.equal(result.stderr, "");
 	assert.ok(result.stdout.endsWith("}\n") && result.stdout.split("\n").length === 2, "one JSON line");
 	const output = JSON.parse(result.stdout);
 	assert.deepEqual(Object.keys(output), ["token", "fingerprint", "scopes", "device", "linkCommand", "revoked"]);
 	assert.deepEqual(output.scopes, ["intercom"]);
-	assert.equal(output.linkCommand, `gentle-shell intercom link ${output.linkCommand.split(" ")[3]} <host:port> --token - --fingerprint ${output.fingerprint}`);
+	assert.equal(output.linkCommand, `gentle-shell intercom link workbox <host:port> --token - --fingerprint ${output.fingerprint}`);
 	assert.ok(!output.linkCommand.includes(output.token), "the command never carries the token");
 	assert.deepEqual(output.revoked, []);
 	assert.match(output.device.id, /^dev_/);
@@ -196,6 +196,52 @@ test("link --token - reads the token from the first line of stdin, trimmed, and 
 	}
 	assert.deepEqual(run(env, argv, `  ${TOKEN}  \r\nsecond line\n`), { code: 0, stdout: "Linked peer workbox at 192.0.2.10:8443.\n", stderr: "" });
 	assert.deepEqual(readIntercomPeers(agentHome), { status: "valid", config: { peers: [{ name: "workbox", host: "192.0.2.10", port: 8443, token: TOKEN, tlsFingerprint: FP }], exposed: [] } });
+});
+
+// A fake standard input: `chunks` are what each read returns, then end of input.
+function fakeInput(isTTY: boolean, chunks: (string | Error)[]) {
+	const raw: boolean[] = [];
+	const pending = [...chunks];
+	const input = {
+		isTTY,
+		setRawMode: (on: boolean) => { raw.push(on); },
+		read: (buffer: Buffer) => {
+			const next = pending.shift();
+			if (next instanceof Error) throw next;
+			return next === undefined ? 0 : buffer.write(next);
+		},
+	};
+	return { input, raw };
+}
+
+test("readTokenLine on a terminal reads the token in raw mode, so it is never echoed, and always restores the terminal", () => {
+	const token = `${TOKEN}_${"x".repeat(300)}`;
+	for (const [chunks, expected] of [
+		[[token.slice(0, 200), `${token.slice(200)}\rlater`], token],
+		[[`${TOKEN}\n`], TOKEN],
+		[[`${TOKEN}Z\x7f\r`], TOKEN],
+		[[TOKEN], TOKEN],
+		[[`${TOKEN}\x04`], TOKEN],
+	] as const) {
+		const { input, raw } = fakeInput(true, [...chunks]);
+		let shown = "";
+		assert.equal(readTokenLine((text) => { shown += text; }, input), expected, JSON.stringify(chunks));
+		assert.deepEqual(raw, [true, false], "raw mode on, then restored");
+		assert.equal(shown, "Paste the intercom token and press Enter (it is not shown): \n", "only the prompt and a newline reach the screen");
+	}
+	for (const chunks of [[`${TOKEN}\x03`], [TOKEN.slice(0, 4), new Error("EIO: i/o error, read")]]) {
+		const { input, raw } = fakeInput(true, chunks);
+		assert.throws(() => readTokenLine(() => {}, input), chunks.length === 1 ? { message: "--token - was cancelled" } : { message: "EIO: i/o error, read" });
+		assert.deepEqual(raw, [true, false], "Ctrl+C and a read error restore the terminal too");
+	}
+});
+
+test("readTokenLine on a pipe reads up to the first newline without touching the terminal mode or prompting", () => {
+	const { input, raw } = fakeInput(false, [`${TOKEN}\nsec`, "ond\n"]);
+	let shown = "";
+	assert.equal(readTokenLine((text) => { shown += text; }, input), `${TOKEN}\nsec`);
+	assert.deepEqual(raw, []);
+	assert.equal(shown, "");
 });
 
 test("link rejects bad input with exit 2 and one token-free line, leaving the peers file unchanged", (t) => {

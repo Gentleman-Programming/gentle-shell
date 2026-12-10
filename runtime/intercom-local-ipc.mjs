@@ -125,7 +125,6 @@ async function claimSocketPath(path        )                {
 export async function startIntercomLocalIpc(path        , options                          = {})                            {
 	if (process.platform === "win32") throw new Error("The intercom local socket is a unix socket; Windows is not supported");
 	await claimSocketPath(path);
-	const stillValid = (message                      ) => options.isSenderValid?.(message.fromId) ?? true;
 	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order.
 	// `held` is the drained batch awaiting its ack, outside the inbox.
 
@@ -136,20 +135,32 @@ export async function startIntercomLocalIpc(path        , options               
 		for (const [id, entry] of entries) if (entry.owner === socket) { entry.inbox.close(); entries.delete(id); }
 	};
 	const drain = (entry       , activationId        , limit                     )                     => {
-		if (entry.held) entry.held.messages = entry.held.messages.filter(stillValid);
-		if (!entry.held?.messages.length) {
+		// Every sender is checked before anything moves, so a check that throws leaves the held batch and the queue as they were.
+		let keptHeld                                    , keptQueued            = [];
+		try {
+			keptHeld = entry.held?.messages.filter((message) => options.isSenderValid?.(message.fromId) ?? true);
+			if (!keptHeld?.length) keptQueued = entry.senders.map((sender) => options.isSenderValid?.(sender.deviceId) ?? true);
+		} catch {
+			return refuse("the sender check failed; the messages stay queued");
+		}
+		if (entry.held && keptHeld?.length) entry.held.messages = keptHeld;
+		else {
 			entry.held = undefined;
 			const senders = entry.senders.splice(0);
-			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text })).filter(stillValid);
+			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text })).filter((_, i) => keptQueued[i]);
 			let taken = limit ? 0 : messages.length, bytes = 0;
 			while (limit && taken < messages.length && taken < limit.max && (taken === 0 || bytes + readLineBytes(messages[taken]) <= limit.maxBytes)) {
 				bytes += readLineBytes(messages[taken++]);
 			}
-			// The rest goes back in order with its senders: admission is synchronous, so no delivery interleaves.
+			const held = messages.slice(0, taken);
+			// The rest goes back in order with its senders: admission is synchronous, so no delivery interleaves. The inbox was
+			// just emptied and each text passed it before, so it is admitted again; were it not, the message and every one
+			// after it join the held batch rather than being lost, and `remaining` still counts only what is queued.
 			for (const message of messages.slice(taken)) {
-				if (entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
+				if (held.length === taken && entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
+				else held.push(message);
 			}
-			if (taken > 0) entry.held = { batch: randomUUID(), messages: messages.slice(0, taken) };
+			if (held.length > 0) entry.held = { batch: randomUUID(), messages: held };
 		}
 		const remaining = limit ? { remaining: entry.senders.length } : {};
 		return entry.held ? { ok: true, batch: entry.held.batch, messages: entry.held.messages, ...remaining } : { ok: true, messages: [], ...remaining };

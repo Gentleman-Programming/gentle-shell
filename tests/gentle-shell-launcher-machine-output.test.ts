@@ -166,7 +166,7 @@ test("helpText lists the intercom commands, serve included", () => {
 	assert.ok(text.includes("       gentle-shell intercom serve --bind <host:port> [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom pair [--for <holder-name> [--replace]] [--name <this-machine>] [--address <host:port>] [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom link <name> <host:port> --token - --fingerprint <fp> [--json]"));
-	assert.match(text, /a name\n\s+already in use is refused, and --replace revokes the live credential of that\n\s+name first\./);
+	assert.match(text, /a name\n\s+already in use is refused, and --replace issues a new one, then revokes the\n\s+live credential of that name\./);
 	assert.match(text, /--token - reads the token from stdin; --token <value> exposes it to shell\n\s+history and the process list\./);
 	assert.ok(text.includes("       gentle-shell intercom unlink <name> [--json] | peers [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom devices [--json] | revoke <id|name> [--json]"));

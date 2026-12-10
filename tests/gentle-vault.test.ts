@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_MAX_BYTES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createGentleVaultExtension } from "../extensions/gentle-vault.ts";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createGentleVaultExtension, redactToken, VAULT_SSH_STREAM_MAX_BYTES } from "../extensions/gentle-vault.ts";
 import type { VaultLauncher } from "../lib/vault-broker.ts";
-import { isVaultUnlocked, lockVault, vaultSessionName } from "../lib/vault-state.ts";
+import { isVaultUnlocked, lockVault, vaultSessionName, vaultSwitches } from "../lib/vault-state.ts";
 
 const FAKE = fileURLToPath(new URL("./fixtures/fake-engram.mjs", import.meta.url));
 const PASSPHRASE = "pass phrase 7!";
@@ -184,8 +184,8 @@ test("a refusal from engram vault ssh comes back as a tool error with its messag
 	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "id" }, ctx), /^Error: engram vault: entry prod is not granted to this session$/);
 });
 
-test("an aborted vault_ssh kills the child", async (t) => {
-	const h = harness(t, { sshHang: true });
+test("an aborted vault_ssh kills the child, forcefully if it ignores the first signal", async (t) => {
+	const h = harness(t, { sshHang: true, sshIgnoreTerm: true });
 	const ctx = h.ctxFor("s-abort");
 	h.setChoice(closeAfter(pick("prod")));
 	await h.vault(ctx);
@@ -194,6 +194,9 @@ test("an aborted vault_ssh kills the child", async (t) => {
 	await new Promise((resolve) => setTimeout(resolve, 300));
 	controller.abort();
 	await assert.rejects(running, /aborted/);
+	const pid = h.records().find((record) => record.kind === "ssh")!.pid as number;
+	await new Promise((resolve) => setTimeout(resolve, 200));
+	assert.throws(() => process.kill(pid, 0), "the vault ssh child is gone");
 });
 
 test("switch off and lock: vault_ssh is refused after toggling off and after locking", async (t) => {
@@ -286,7 +289,7 @@ test("vault_ssh redacts the token when the remote command prints it", async (t) 
 });
 
 test("vault_ssh keeps a bounded tail, says the output was cut, and redacts a token the cut split", async (t) => {
-	const cap = DEFAULT_MAX_BYTES;
+	const cap = VAULT_SSH_STREAM_MAX_BYTES;
 	const h = harness(t, { sshTokenAtCut: cap });
 	const ctx = h.ctxFor("s-cut");
 	h.setChoice(closeAfter(pick("prod")));
@@ -294,7 +297,7 @@ test("vault_ssh keeps a bounded tail, says the output was cut, and redacts a tok
 	const result = await h.call("vault_ssh", { entry: "prod", command: "yes" }, ctx);
 	const token = String(h.records().find((record) => record.kind === "ssh")!.token);
 	const output = result.content[0]!.text;
-	assert.match(output, new RegExp(`^\\[stdout cut: only its last ${cap} characters were kept\\]`));
+	assert.match(output, /^\[stdout cut: only its last \d+ bytes are shown\]/);
 	assert.ok(!/A{10}/.test(output), "nothing before the kept tail survives");
 	for (let length = 8; length <= 64; length += 1) assert.ok(!output.includes(token.slice(-length)), `no ${length}-character tail of the token`);
 	assert.match(output, /\[redacted\]B/);
@@ -329,4 +332,54 @@ test("subagents get no vault command or tools", () => {
 	const pi = { on() {}, registerTool: (tool: { name: string }) => tools.push(tool.name), registerCommand: (name: string) => tools.push(name) } as unknown as ExtensionAPI;
 	createGentleVaultExtension({ env: { GENTLE_PI_AGENTS_CHILD: "1" } })(pi);
 	assert.deepEqual(tools, []);
+});
+
+test("a large stdout and stderr keep the exit status, both headers and the tail of each stream within the limit", async (t) => {
+	const h = harness(t, { sshBig: 3000, sshExit: 3 });
+	const ctx = h.ctxFor("s-big");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const result = await h.call("vault_ssh", { entry: "prod", command: "big" }, ctx);
+	const output = result.content[0]!.text;
+	assert.match(output, /^exit status: 3$/m);
+	assert.match(output, /^--- stdout ---$/m);
+	assert.match(output, /^--- stderr ---$/m);
+	assert.ok(output.indexOf("STDOUT-END") < output.indexOf("--- stderr ---"));
+	assert.match(output, /STDERR-END\s*$/);
+	assert.ok(output.includes("o".repeat(99)) && output.includes("e".repeat(99)), "both streams keep a tail");
+	assert.match(output, /\[stdout cut: only its last \d+ bytes are shown\]/);
+	assert.match(output, /\[stderr cut: only its last \d+ bytes are shown\]/);
+	assert.ok(Buffer.byteLength(output) <= DEFAULT_MAX_BYTES, `${Buffer.byteLength(output)} bytes`);
+	assert.ok(output.split("\n").length <= DEFAULT_MAX_LINES);
+	assert.equal((result.details as { exitCode: number }).exitCode, 3);
+});
+
+test("token redaction: a full token anywhere, and a cut-off leading suffix of 16 or more characters", () => {
+	const token = "0123456789abcdef".repeat(4);
+	assert.equal(redactToken(`a ${token} b ${token}`, token, false), "a [redacted] b [redacted]");
+	assert.equal(redactToken(`${token.slice(-16)} rest`, token, true), "[redacted] rest");
+	assert.equal(redactToken(`${token.slice(-40)} rest`, token, true), "[redacted] rest");
+	assert.equal(redactToken(`${token.slice(-15)} rest`, token, true), `${token.slice(-15)} rest`, "shorter fragments are left alone");
+	assert.equal(redactToken("f is the first character", token, true), "f is the first character", "one matching character is ordinary output");
+	assert.equal(redactToken(`${token.slice(-16)} rest`, token, false), `${token.slice(-16)} rest`, "only a cut tail can start mid-token");
+});
+
+test("vault_ssh names a missing working directory instead of a missing engram program", async (t) => {
+	const h = harness(t);
+	const ctx = h.ctxFor("s-cwd");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const gone = mkdtempSync(join(tmpdir(), "gentle-vault-gone-"));
+	rmSync(gone, { recursive: true, force: true });
+	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "true" }, { ...ctx, cwd: gone }), (error: Error) => {
+		assert.match(error.message, /working directory/);
+		assert.doesNotMatch(error.message, /not found on PATH/);
+		return true;
+	});
+});
+
+test("one rule decides a switch: granted and not changed since, for this session only", () => {
+	const sessions = [{ name: "gs-a", entries: ["prod", "db"], changed: ["db"] }, { name: "gs-b", entries: ["web"] }];
+	assert.deepEqual(vaultSwitches(sessions, "gs-a"), { on: new Set(["prod"]), changed: new Set(["db"]) });
+	assert.deepEqual(vaultSwitches(sessions, "gs-c"), { on: new Set(), changed: new Set() });
 });

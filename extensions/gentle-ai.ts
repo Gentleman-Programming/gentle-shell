@@ -2812,7 +2812,7 @@ function evaluateSensitivePathTool(
 
 // Engram vault guard (odd/tasks/engram-vault.md S5). Only while the vault is
 // unlocked in this process: a path tool or a shell word inside the vault
-// directory, and a shell segment whose command is ssh, scp or sftp, are
+// directory, and a shell segment whose command is ssh, scp, sftp or slogin, are
 // blocked in every permission mode. With the vault locked it returns at once,
 // so nothing changes for anyone. Like the sensitive-path check this is
 // lexical and can be bypassed (`bash -c`, variables, interpreters, a copied

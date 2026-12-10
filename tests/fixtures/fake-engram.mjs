@@ -18,7 +18,9 @@ const REQUEST_LABEL = "engram-vault-stdio req\n";
 const REPLY_LABEL = "engram-vault-stdio resp\n";
 
 if (argv[0] === "vault" && argv[1] === "ssh") {
-	record({ kind: "ssh", argv, token: process.env.ENGRAM_VAULT_SESSION ?? null, sshAuthSock: process.env.SSH_AUTH_SOCK ?? null });
+	record({ kind: "ssh", argv, token: process.env.ENGRAM_VAULT_SESSION ?? null, sshAuthSock: process.env.SSH_AUTH_SOCK ?? null, pid: process.pid });
+	// config.sshIgnoreTerm ignores the first polite signal (POSIX; on Windows a kill always terminates).
+	if (config.sshIgnoreTerm) process.on("SIGTERM", () => {});
 	if (config.refuse) {
 		process.stderr.write(`engram vault: ${config.refuse}\n`);
 		process.exit(1);
@@ -27,7 +29,12 @@ if (argv[0] === "vault" && argv[1] === "ssh") {
 	// config.sshPrintToken makes the remote side print the token on both streams.
 	const extra = config.sshPrintToken ? `token=${token}\n` : "";
 	if (config.sshHang) setInterval(() => {}, 1000);
-	else if (config.sshTokenAtCut) {
+	else if (config.sshBig) {
+		// config.sshBig lines of 100 bytes on each stream, each ending with a marker line.
+		process.stdout.write(`${`${"o".repeat(99)}\n`.repeat(config.sshBig)}STDOUT-END\n`);
+		process.stderr.write(`${`${"e".repeat(99)}\n`.repeat(config.sshBig)}STDERR-END\n`);
+		process.exitCode = config.sshExit ?? 0;
+	} else if (config.sshTokenAtCut) {
 		// A long stdout whose last config.sshTokenAtCut characters start 50
 		// characters before the end of the token: a tail of that size begins
 		// mid-token.

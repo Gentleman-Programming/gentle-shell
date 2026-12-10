@@ -9,7 +9,7 @@ import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/
 import { Key, matchesKey } from "@earendil-works/pi-tui";
 import { decodePrintableKey } from "./pi-tui-keys.ts";
 import type { VaultEntry, VaultLauncher } from "./vault-broker.ts";
-import { ensureVaultSession, lockVault, unlockVault, vaultBroker, vaultSessionNameFor } from "./vault-state.ts";
+import { ensureVaultSession, lockVault, unlockVault, vaultBroker, vaultSessionNameFor, vaultSwitches } from "./vault-state.ts";
 
 type PanelContext = Pick<ExtensionCommandContext | ExtensionContext, "ui" | "sessionManager" | "hasUI" | "mode">;
 type Theme = { fg(color: string, text: string): string; bold?(text: string): string };
@@ -120,9 +120,7 @@ export async function openVaultPanel(ctx: PanelContext, options: { launcher?: Va
 			if (!broker) return;
 			const name = vaultSessionNameFor(ctx);
 			const [entries, grants] = await Promise.all([broker.entries(), broker.grants()]);
-			const session = grants.find((item) => item.name === name);
-			const changed = new Set(session?.changed ?? []);
-			const on = new Set((session?.entries ?? []).filter((entry) => !changed.has(entry)));
+			const { on, changed } = vaultSwitches(grants, name);
 			const rows = entries.map((entry) => {
 				const destination = vaultEntryDestination(entry);
 				const note = changed.has(entry.name) ? " · destination changed: switch on again" : "";

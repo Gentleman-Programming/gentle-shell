@@ -30,7 +30,8 @@ User requirements, verbatim:
 | T3 | S5 | delegated writer | done | tests/vault-guard.test.ts: locked cases passed before the change, unlocked cases RED (4 failing) then 15/15 |
 | T4 | S6 | delegated writer | done | tests/vault-env-scrub.test.ts: pi-pretty unlocked case RED then 4/4 |
 | T5 | S7 | delegated writer | done | structural readback |
-| T6 | S1-S7 | delegated writer (verifier correction batch) | done | L6; B1 RED: tests/gentle-vault.test.ts sessions test failed against the Go-faithful fixture; F2 RED: heap-snapshot test failed before the unlock restructure |
+| T6 | S1-S7 | delegated writer (verifier correction batch) | done (commit 660cff728) | L6; B1 RED: tests/gentle-vault.test.ts sessions test failed against the Go-faithful fixture; F2 RED: heap-snapshot test failed before the unlock restructure |
+| T7 | S2, S4 | delegated writer (review advisory follow-ups) | done | L7; tests/gentle-vault.test.ts (new tests failed on the missing export before the change) |
 
 Risk: item 2 (credentials, guards), item 3 (process environment and existing tool behavior), item 4 (child process handling).
 
@@ -63,3 +64,12 @@ Risk: item 2 (credentials, guards), item 3 (process environment and existing too
   - F5: tests for unlock errors without the passphrase (panel), an unsolicited verified line (lock + kill), token printed by the remote side, environment through Pi's real bash tool, job operations and pi-pretty bash.
   - F6: `stop()` waits for exit, bounded (grace 3 s, kill, at most 2 s more); `unlockVault` waits for the previous broker's exit, including self-lock paths.
   - Packed runner: scripts/test-packed-runner.mjs loads exactly two explicit extension paths with `noExtensions: true`, so the new top-level `extensions/gentle-vault.ts` does not affect that assertion; Pi's package discovery (`pi.extensions: ["./extensions"]`) loads it like other top-level entries. No change.
+- **L7** (2026-12-10) L6 was committed as 660cff728. Native review: approved and acknowledged, lineage `review-4e27c4ae07db60d7`, four lenses, no correction opened; its advisory findings fixed in one follow-up change:
+  - `vault_ssh` result: the exit status line and both stream headers are always present; each stream keeps its own bounded tail and the two share one budget (Pi's 50 KB / 2,000 lines minus a fixed reserve for the status, headers and notes), instead of tail-cutting the joined text.
+  - Redaction of a cut-off leading token fragment only from 16 characters of the token's suffix; shorter fragments are ordinary output and stay. A full token anywhere is always redacted.
+  - Abort escalates: SIGKILL if the child has not exited 3 s after the first signal (on Windows the first kill already terminates), and the call settles as aborted at most 3 s after that.
+  - The "switched on" rule (granted minus changed) is one function, `vaultSwitches` in lib/vault-state.ts, used by the panel and the agent tools.
+  - The stream cap counts UTF-8 bytes, cut on a character boundary; the note to the agent and the README say bytes.
+  - A spawn ENOENT names a missing working directory when that is the cause, instead of "engram not found on PATH".
+  - The guard comment lists `slogin`.
+  - Not in this batch: a time limit for `vault_ssh` (a remote command may legitimately run long; the user can abort). The reviewer also raised that a same-user process can read the session token from the `engram vault ssh` child's environment; that stays a documented limit, and fixing it needs the Go side to take the token from a pipe instead of the environment.

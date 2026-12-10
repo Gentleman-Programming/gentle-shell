@@ -11,7 +11,7 @@
 // it stops (lock, or this process exits and closes the broker's stdin).
 import { createHash } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { unlockVaultBroker, type VaultBroker, type VaultBrokerOptions } from "./vault-broker.ts";
+import { unlockVaultBroker, type VaultBroker, type VaultBrokerOptions, type VaultGrantSession } from "./vault-broker.ts";
 
 interface VaultSession {
 	name: string;
@@ -152,4 +152,15 @@ export async function ensureVaultSession(ctx: Pick<ExtensionContext, "sessionMan
 		if (session.token === pending) session.token = undefined;
 		throw error;
 	}
+}
+
+/**
+ * The switches of one broker session: `on` are the entries granted and not
+ * changed since (the only ones the agent may use), `changed` the granted ones
+ * whose destination changed and that need switching on again.
+ */
+export function vaultSwitches(sessions: readonly VaultGrantSession[], name: string): { on: Set<string>; changed: Set<string> } {
+	const session = sessions.find((item) => item.name === name);
+	const changed = new Set(session?.changed ?? []);
+	return { on: new Set((session?.entries ?? []).filter((entry) => !changed.has(entry))), changed };
 }

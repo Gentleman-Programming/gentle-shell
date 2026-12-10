@@ -61,14 +61,26 @@ receive until a port was opened.
 
 ### 2. Start B's listener
 
-Start the intercom bridge on B with that address. The bridge is a listener
-built on the vendored `serve` TLS and HTTP helpers, and it exposes a GET route
-that lists opted-in activations plus a POST route that delivers to the passive
-inbox. Off loopback it serves HTTPS only: asked to listen on any host other than
-`127.0.0.0/8`, `::1`, or `localhost` without TLS material, it refuses to start
-and opens no listener. On loopback it may serve plain HTTP, which only the same
-machine can reach. The exact command and route paths land with the
-implementation.
+On B, run the intercom daemon on that address, with the explicit port from
+step 1 (for example `192.168.1.20:8443`, never `0.0.0.0` and never port `0`
+on a machine a peer must reach again):
+
+```sh
+gentle-shell intercom serve --bind 192.168.1.20:8443
+```
+
+It prints one ready line, `intercom: serving on <host>:<port> (fingerprint <fp>)`
+(`--json` prints `{host, port, fingerprint}` instead), and runs in the
+foreground until Ctrl+C or SIGTERM, then closes the listener and frees the
+port. Write an IPv6 address as `[fe80::1]:8443`. One daemon runs per machine
+and home: a second `serve` on the same home exits 1 with "already listening",
+and a port in use also exits 1; a missing or malformed `--bind` exits 2.
+
+The daemon is a listener built on the vendored `serve` TLS and HTTP helpers. It
+exposes a GET route that lists the sessions that opted in plus a POST route that
+delivers to their passive inbox, and it always serves HTTPS with this machine's
+TLS identity, on loopback too. Sessions on B reach it through an owner-only
+local socket under `<agentHome>/gentle-agents/intercom/`, never over the network.
 
 The listener's TLS identity is a self-signed certificate created on first run
 and kept owner-only (`0600`) in B's serve directory. B's identity for a peer is
@@ -83,7 +95,9 @@ the resulting token once, with B's TLS fingerprint and the
 `gentle-shell intercom link` line to run on A. B keeps only the token's hash, in
 an owner-only devices file. The token is the secret you move between the
 machines by hand; B never broadcasts it, and nothing about it is derived from
-the network. `--json` prints `{token, fingerprint, scopes}` instead.
+the network. With `--address <host:port>` (B's `--bind` address) the printed
+line is complete; without it, it holds a `<host:port>` placeholder. `--json`
+prints `{token, fingerprint, scopes}` instead.
 
 ### 4. Link B on A
 

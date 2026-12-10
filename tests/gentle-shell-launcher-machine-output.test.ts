@@ -161,13 +161,14 @@ test("helpText keeps its previous setup and version lines", () => {
 	assert.ok(text.includes("       gentle-shell tower [--no-open] [--port <n>] [--json]"));
 });
 
-test("helpText lists the intercom commands, without serve", () => {
+test("helpText lists the intercom commands, serve included", () => {
 	const text = helpText();
-	assert.ok(text.includes("       gentle-shell intercom pair [--name <peer-name>] [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom serve --bind <host:port> [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom pair [--name <peer-name>] [--address <host:port>] [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom link <name> <host:port> --token <token> --fingerprint <fp> [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom unlink <name> [--json] | peers [--json]"));
 	assert.match(text, /\n  intercom +Link this machine/);
-	assert.doesNotMatch(text, /intercom serve/);
+	assert.match(text, /\n {19}'serve' runs this machine's intercom daemon on --bind until Ctrl\+C/);
 });
 
 test("parseLauncherArgs hands intercom its arguments and keeps the other commands as before", () => {

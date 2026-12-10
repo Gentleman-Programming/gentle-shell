@@ -1,30 +1,22 @@
-// `gentle-shell intercom pair|link|unlink|peers` (#3664 T11): offline pairing and peer
-// config for the LAN intercom. Nothing here dials a peer or opens a listener.
+// `gentle-shell intercom serve|pair|link|unlink|peers` (#3664 T11, T10b): the LAN intercom.
+// `serve` runs this machine's daemon in the foreground on an explicit address; the
+// other commands are offline pairing and peer config and never dial a peer.
 // `pair` runs on the receiving machine and issues an intercom-only credential; `link`
 // stores it on the connecting machine. A token is printed only by `pair`, once.
 
 import { randomBytes } from "node:crypto";
+import { isIP } from "node:net";
 import { hostname } from "node:os";
-import { join } from "node:path";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.ts";
+import { intercomDevicesFile, intercomTlsDir, startIntercomDaemon } from "./intercom-daemon.ts";
 import { IntercomPeersError, readIntercomPeers, writeIntercomPeers, type IntercomPeersConfig } from "./intercom-peers.ts";
 import { ServeAuth, type ServeScope } from "./serve-auth.ts";
 import { loadOrCreateServeTls } from "./serve-tls.ts";
 
-/** The serve directory whose `tls/` folder holds this machine's intercom TLS identity. */
-export function intercomTlsDir(configHome: string): string {
-	return join(configHome, "intercom");
-}
-
-/** The owner-only devices file holding the hashes of the credentials `pair` issued. */
-export function intercomDevicesFile(configHome: string): string {
-	return join(configHome, "intercom", "devices.json");
-}
-
 // The credential grants only list and send, never DEFAULT_PAIR_SCOPES.
 const INTERCOM_SCOPES: readonly ServeScope[] = ["intercom"];
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
-const USAGE = "expected pair, link, unlink or peers";
+const USAGE = "expected serve, pair, link, unlink or peers";
 
 export interface IntercomCliIo {
 	argv: string[];
@@ -63,6 +55,27 @@ function positionals(parsed: Parsed, names: string[]): string[] {
 	return parsed.positional;
 }
 
+/** Splits `host:port` or `[ipv6]:port`; the host comes back bare. */
+function splitAddress(address: string, label: string): { host: string; port: number } {
+	const colon = address.lastIndexOf(":");
+	if (colon < 1 || !/^\d+$/.test(address.slice(colon + 1))) throw new UsageError(`${label} must be <host:port>`);
+	let host = address.slice(0, colon);
+	// `[fe80::1]:8443` is how people write an IPv6 address; the peers file and the bind keep it bare.
+	if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+	return { host, port: Number(address.slice(colon + 1)) };
+}
+
+/** A --bind or --address value: a host name or IP address and a port from `lowestPort` to 65535. */
+function checkedAddress(address: string, option: string, lowestPort: number): { host: string; port: number } {
+	const parsed = splitAddress(address, option);
+	if (parsed.port < lowestPort || parsed.port > 65535 || !(isIP(parsed.host) || /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(parsed.host))) {
+		throw new UsageError(`${option} must be <host:port> with a host name or IP address and a port from ${lowestPort} to 65535`);
+	}
+	return parsed;
+}
+
+const showAddress = (host: string, port: number) => `${host.includes(":") ? `[${host}]` : host}:${port}`;
+
 function readPeers(agentHome: string): IntercomPeersConfig {
 	const read = readIntercomPeers(agentHome);
 	if (read.status === "missing") return { peers: [], exposed: [] };
@@ -71,8 +84,10 @@ function readPeers(agentHome: string): IntercomPeersConfig {
 }
 
 function pair(args: string[], io: IntercomCliIo): void {
-	const parsed = parse(args, ["--name"]);
+	const parsed = parse(args, ["--name", "--address"]);
 	positionals(parsed, []);
+	const address = parsed.options.get("--address");
+	if (address !== undefined) checkedAddress(address, "--address", 1);
 	const name = parsed.options.get("--name") ?? (hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || "peer");
 	if (!NAME.test(name)) throw new UsageError("--name must be 1-32 letters, digits, dots, dashes, or underscores");
 	const configHome = gentlePiConfigHome(io.env);
@@ -91,8 +106,8 @@ function pair(args: string[], io: IntercomCliIo): void {
 		"The token is a secret and is shown once: it is not stored here, only its hash.",
 		`Token:       ${token}`,
 		`Fingerprint: ${fingerprint}`,
-		"On the other machine, run (with this machine's intercom address as <host:port>):",
-		`  gentle-shell intercom link ${name} <host:port> --token ${token} --fingerprint ${fingerprint}`,
+		address === undefined ? "On the other machine, run (with this machine's intercom address as <host:port>):" : "On the other machine, run:",
+		`  gentle-shell intercom link ${name} ${address ?? "<host:port>"} --token ${token} --fingerprint ${fingerprint}`,
 		"",
 	].join("\n"));
 }
@@ -104,12 +119,7 @@ function link(args: string[], io: IntercomCliIo): void {
 	const fingerprint = parsed.options.get("--fingerprint");
 	if (token === undefined) throw new UsageError("--token is required");
 	if (fingerprint === undefined) throw new UsageError("--fingerprint is required");
-	const colon = address.lastIndexOf(":");
-	if (colon < 1 || !/^\d+$/.test(address.slice(colon + 1))) throw new UsageError("the address must be <host:port>");
-	let host = address.slice(0, colon);
-	// `[fe80::1]:8443` is how people write an IPv6 address; the peers file keeps it bare.
-	if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
-	const port = Number(address.slice(colon + 1));
+	const { host, port } = splitAddress(address, "the address");
 	const agentHome = resolveGentlePiAgentHome(io.env);
 	const config = readPeers(agentHome);
 	const replaced = config.peers.some((peer) => peer.name === name);
@@ -147,13 +157,44 @@ function peers(args: string[], io: IntercomCliIo): void {
 		.map((peer) => ({ name: peer.name, host: peer.host, port: peer.port, fingerprint: peer.tlsFingerprint ?? null }));
 	if (parsed.json) io.stdout(`${JSON.stringify({ peers: list })}\n`);
 	else if (list.length === 0) io.stdout("No intercom peers linked.\n");
-	else io.stdout(list.map((peer) => `${peer.name}  ${peer.host.includes(":") ? `[${peer.host}]` : peer.host}:${peer.port}  ${peer.fingerprint ?? "(no fingerprint)"}\n`).join(""));
+	else io.stdout(list.map((peer) => `${peer.name}  ${showAddress(peer.host, peer.port)}  ${peer.fingerprint ?? "(no fingerprint)"}\n`).join(""));
 }
 
-/** Runs one `gentle-shell intercom` subcommand: 0 ok, 1 failed, 2 usage error. */
-export function runIntercom(io: IntercomCliIo): number {
+function serveArgs(args: string[]) {
+	const parsed = parse(args, ["--bind"]);
+	positionals(parsed, []);
+	const bind = parsed.options.get("--bind");
+	if (bind === undefined) throw new UsageError("--bind <host:port> is required");
+	return { ...checkedAddress(bind, "--bind", 0), json: parsed.json };
+}
+
+/** Runs the daemon on the given address, always over TLS, until SIGINT or SIGTERM. */
+async function serve({ host, port, json }: ReturnType<typeof serveArgs>, io: IntercomCliIo): Promise<void> {
+	const daemon = await startIntercomDaemon({ agentHome: resolveGentlePiAgentHome(io.env), configHome: gentlePiConfigHome(io.env), host, port });
+	const stopped = new Promise<void>((resolve) => {
+		const stop = () => { process.off("SIGINT", stop); process.off("SIGTERM", stop); resolve(); };
+		process.on("SIGINT", stop);
+		process.on("SIGTERM", stop);
+	});
+	io.stdout(json
+		? `${JSON.stringify({ host, port: daemon.port, fingerprint: daemon.fingerprint })}\n`
+		: `intercom: serving on ${showAddress(host, daemon.port)} (fingerprint ${daemon.fingerprint})\n`);
+	await stopped;
+	await daemon.close();
+}
+
+/**
+ * Runs one `gentle-shell intercom` subcommand: 0 ok, 1 failed, 2 usage error. `serve`
+ * answers with a promise that settles when the daemon stops; the others answer at once.
+ */
+export function runIntercom(io: IntercomCliIo): number | Promise<number> {
 	const [command, ...args] = io.argv;
+	const failed = (error: unknown) => {
+		io.stderr(`gentle-shell intercom: ${error instanceof Error ? error.message : String(error)}\n`);
+		return error instanceof UsageError ? 2 : 1;
+	};
 	try {
+		if (command === "serve") return serve(serveArgs(args), io).then(() => 0, failed);
 		if (command === "pair") pair(args, io);
 		else if (command === "link") link(args, io);
 		else if (command === "unlink") return unlink(args, io);
@@ -161,7 +202,6 @@ export function runIntercom(io: IntercomCliIo): number {
 		else throw new UsageError(command === undefined ? `missing subcommand (${USAGE})` : `unknown subcommand "${command}" (${USAGE})`);
 		return 0;
 	} catch (error) {
-		io.stderr(`gentle-shell intercom: ${error instanceof Error ? error.message : String(error)}\n`);
-		return error instanceof UsageError ? 2 : 1;
+		return failed(error);
 	}
 }

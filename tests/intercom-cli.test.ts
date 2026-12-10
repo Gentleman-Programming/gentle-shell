@@ -1,17 +1,22 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { intercomDevicesFile, intercomTlsDir, runIntercom } from "../lib/intercom-cli.ts";
+import { runIntercom } from "../lib/intercom-cli.ts";
+import { intercomDaemonPaths, intercomDevicesFile, intercomTlsDir } from "../lib/intercom-daemon.ts";
+import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
 import { intercomPeersPath, readIntercomPeers, writeIntercomPeers } from "../lib/intercom-peers.ts";
+import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
 import { loadOrCreateServeTls } from "../lib/serve-tls.ts";
 
-// `gentle-shell intercom pair|link|unlink|peers` (#3664 T11, S1): offline pairing and
-// peer config. Every case runs through runIntercom with homes in a fresh temp dir.
+// `gentle-shell intercom serve|pair|link|unlink|peers` (#3664 T11, T10b; S1, S4-S6): pairing,
+// peer config and the per-host daemon. Every case runs through runIntercom or the launcher
+// with homes in a fresh temp dir.
 
 const FP = "A".repeat(43);
 const TOKEN = "gss_secret_token_for_cli_tests";
@@ -139,5 +144,107 @@ test("the gentle-shell launcher dispatches intercom against the resolved isolate
 	assert.equal(readIntercomPeers(join(root, ".gentle-shell", "agent")).status, "valid", "the home a launched session reads");
 	const bad = spawnSync(process.execPath, [bin, "intercom", "bogus"], { env, encoding: "utf8", timeout: 20000 });
 	assert.equal(bad.status, 2);
-	assert.equal(bad.stderr, `gentle-shell intercom: unknown subcommand "bogus" (expected pair, link, unlink or peers)\n`);
+	assert.equal(bad.stderr, `gentle-shell intercom: unknown subcommand "bogus" (expected serve, pair, link, unlink or peers)\n`);
+});
+
+const bin = fileURLToPath(new URL("../bin/gentle-shell.mjs", import.meta.url));
+const launcherEnv = (root: string) => ({ HOME: root, USERPROFILE: root, PATH: process.env.PATH, GENTLE_SHELL_NO_AUTO_SETUP: "1" });
+const launch = (root: string, argv: string[]) => spawnSync(process.execPath, [bin, "intercom", ...argv], { env: launcherEnv(root), encoding: "utf8", timeout: 20000 });
+const unix = { skip: process.platform === "win32" && "the intercom daemon's local socket is unix-only" };
+
+/** Starts `gentle-shell intercom serve` and resolves once it printed its ready line. */
+async function serve(t: test.TestContext, root: string, argv: string[]) {
+	const child = spawn(process.execPath, [bin, "intercom", "serve", ...argv], { env: launcherEnv(root), stdio: ["ignore", "pipe", "pipe"] });
+	t.after(() => { child.kill("SIGKILL"); });
+	let stdout = "", stderr = "";
+	const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+	child.stdout.setEncoding("utf8");
+	child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+	const ready = await new Promise<string>((resolve, reject) => {
+		child.stdout.on("data", (chunk: string) => { stdout += chunk; if (stdout.includes("\n")) resolve(stdout); });
+		void exited.then((code) => reject(new Error(`serve exited ${code}: ${stderr}`)));
+	});
+	return { child, exited, ready, stderr: () => stderr };
+}
+
+async function assertPortFree(port: number) {
+	const server = createServer();
+	await new Promise<void>((resolve, reject) => server.once("error", reject).listen(port, "127.0.0.1", resolve));
+	await new Promise((resolve) => server.close(resolve));
+}
+
+test("serve runs the daemon until SIGTERM: a peer linked with pair's line is admitted and drained once", unix, async (t) => {
+	const { root } = homes(t), other = homes(t).root;
+	const daemon = await serve(t, root, ["--bind", "127.0.0.1:0", "--json"]);
+	const ready = JSON.parse(daemon.ready);
+	assert.equal(daemon.ready.split("\n").length, 2, "one JSON line");
+	assert.deepEqual(Object.keys(ready), ["host", "port", "fingerprint"]);
+	assert.equal(ready.host, "127.0.0.1");
+	assert.ok(Number.isInteger(ready.port) && ready.port > 0);
+	const paired = launch(root, ["pair", "--name", "workbox", "--address", `127.0.0.1:${ready.port}`]);
+	assert.equal(paired.stderr, "");
+	assert.equal(paired.status, 0);
+	const line = /^ {2}gentle-shell intercom link (.+)$/m.exec(paired.stdout)?.[1] ?? "";
+	assert.match(line, new RegExp(`^workbox 127\\.0\\.0\\.1:${ready.port} --token gss_\\S+ --fingerprint ${ready.fingerprint}$`));
+	const linked = launch(other, ["link", ...line.split(" ")]);
+	assert.equal(linked.stderr, "");
+	assert.equal(linked.status, 0);
+	const peers = readIntercomPeers(join(other, ".gentle-shell", "agent"));
+	assert.ok(peers.status === "valid");
+	const local = await connectIntercomLocal(intercomDaemonPaths(join(root, ".gentle-shell", "agent")).socket);
+	t.after(() => local.close());
+	assert.deepEqual(await local.register("act-1", "Backend"), { ok: true });
+	assert.equal((await sendRemoteIntercomMessage({ peer: peers.config.peers[0], to: "act-1", text: "hello" })).status, "admitted");
+	assert.deepEqual(await local.drain("act-1"), { ok: true, messages: ["hello"] });
+	assert.deepEqual(await local.drain("act-1"), { ok: true, messages: [] });
+	const second = launch(root, ["serve", "--bind", "127.0.0.1:0"]);
+	assert.equal(second.status, 1);
+	assert.equal(second.stdout, "");
+	assert.match(second.stderr, /^gentle-shell intercom: An intercom daemon is already listening on \S+\n$/);
+	daemon.child.kill("SIGTERM");
+	assert.equal(await daemon.exited, 0);
+	assert.equal(daemon.stderr(), "");
+	await assertPortFree(ready.port);
+});
+
+test("serve prints a human ready line and stops cleanly on SIGINT", unix, async (t) => {
+	const { root } = homes(t);
+	const daemon = await serve(t, root, ["--bind", "127.0.0.1:0"]);
+	const match = /^intercom: serving on 127\.0\.0\.1:(\d+) \(fingerprint ([A-Za-z0-9_-]{43})\)\n$/.exec(daemon.ready);
+	assert.ok(match, daemon.ready);
+	daemon.child.kill("SIGINT");
+	assert.equal(await daemon.exited, 0);
+	await assertPortFree(Number(match[1]));
+});
+
+test("serve refuses a missing or bad --bind with exit 2 and a busy port with exit 1, one line each", unix, async (t) => {
+	const { root, env } = homes(t);
+	for (const argv of [["serve"], ["serve", "--bind", "127.0.0.1"], ["serve", "--bind", "a@b:8443"], ["serve", "--bind", "127.0.0.1:70000"], ["serve", "--bind", "127.0.0.1:0", "extra"]]) {
+		const result = run(env, argv);
+		assert.equal(result.code, 2, argv.join(" "));
+		assert.equal(result.stdout, "");
+		assert.match(result.stderr, /^gentle-shell intercom: [^\n]+\n$/);
+	}
+	const busy = createServer();
+	await new Promise<void>((resolve) => busy.listen(0, "127.0.0.1", resolve));
+	t.after(() => busy.close());
+	const result = launch(root, ["serve", "--bind", `127.0.0.1:${(busy.address() as { port: number }).port}`]);
+	assert.equal(result.status, 1);
+	assert.equal(result.stdout, "");
+	assert.match(result.stderr, /^gentle-shell intercom: [^\n]*EADDRINUSE[^\n]*\n$/);
+});
+
+test("pair --address prints the exact link line and refuses a bad address", (t) => {
+	const { env } = homes(t);
+	const result = run(env, ["pair", "--name", "workbox", "--address", "[fe80::1]:8443"]);
+	assert.equal(result.code, 0);
+	const token = /--token (\S+)/.exec(result.stdout)?.[1];
+	const fingerprint = /--fingerprint (\S+)/.exec(result.stdout)?.[1];
+	assert.ok(result.stdout.includes(`\n  gentle-shell intercom link workbox [fe80::1]:8443 --token ${token} --fingerprint ${fingerprint}\n`));
+	assert.ok(!result.stdout.includes("<host:port>"));
+	for (const address of ["fe80::1", "workbox.lan:0", "a@b:8443"]) {
+		const bad = run(env, ["pair", "--address", address]);
+		assert.deepEqual([bad.code, bad.stdout], [2, ""], address);
+		assert.match(bad.stderr, /^gentle-shell intercom: [^\n]+\n$/);
+	}
 });

@@ -32,10 +32,19 @@ export interface IntercomDaemon {
 	close(): Promise<void>;
 }
 
+/** The serve directory whose `tls/` folder holds this machine's intercom TLS identity. */
+export function intercomTlsDir(configHome: string): string {
+	return join(configHome, "intercom");
+}
+
+/** The owner-only devices file holding the hashes of the credentials `pair` issued. */
+export function intercomDevicesFile(configHome: string): string {
+	return join(intercomTlsDir(configHome), "devices.json");
+}
+
 /** The daemon's files: its local socket under the agent home, its TLS identity and devices under the config home. */
 export function intercomDaemonPaths(agentHome: string, configHome: string = gentlePiConfigHome()) {
-	const serveDir = join(configHome, "intercom");
-	return { socket: join(agentHome, "gentle-agents", "intercom", "daemon.sock"), serveDir, devicesFile: join(serveDir, "devices.json") };
+	return { socket: join(agentHome, "gentle-agents", "intercom", "daemon.sock"), serveDir: intercomTlsDir(configHome), devicesFile: intercomDevicesFile(configHome) };
 }
 
 /** Starts the local socket first, so a second daemon fails before it touches the bridge port. */

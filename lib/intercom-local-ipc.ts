@@ -16,7 +16,10 @@ export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 
 export type IntercomRegistration = { activationId: string; alias: string };
 
 export type IntercomLocalAnswer = { ok: true } | { ok: false; error: string };
-export type IntercomLocalDrain = { ok: true; messages: string[] } | { ok: false; error: string };
+/** `remaining` answers a capped drain: how many messages stay queued for the next one. */
+export type IntercomLocalDrain = { ok: true; messages: string[]; remaining?: number } | { ok: false; error: string };
+/** The most a drain returns; the oldest messages go first and the rest stay queued. */
+export type IntercomDrainLimit = { max: number; maxBytes: number };
 
 export interface IntercomLocalIpc {
 	registrations(): IntercomRegistration[];
@@ -25,7 +28,7 @@ export interface IntercomLocalIpc {
 	close(): Promise<void>;
 }
 
-type Request = { op: "register"; activationId: string; alias: string } | { op: "drain" | "unregister"; activationId: string };
+type Request = { op: "register"; activationId: string; alias: string } | { op: "drain"; activationId: string; limit?: IntercomDrainLimit } | { op: "unregister"; activationId: string };
 
 const refuse = (error: string) => ({ ok: false as const, error });
 const sameUser = (uid: number) => typeof process.getuid !== "function" || uid === process.getuid();
@@ -35,11 +38,15 @@ function parseRequest(line: string): Request | string {
 	let value: unknown;
 	try { value = JSON.parse(line); } catch { return "a request must be one JSON object per line"; }
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return "a request must be one JSON object per line";
-	const { op, activationId, alias } = value as Record<string, unknown>;
+	const { op, activationId, alias, max, maxBytes } = value as Record<string, unknown>;
 	if (op !== "register" && op !== "drain" && op !== "unregister") return "op must be register, drain or unregister";
 	// The bridge's own rule for a destination, so every registered id is addressable.
 	if (typeof activationId !== "string" || activationId.length === 0 || activationId.length > INTERCOM_LIMITS.activationIdChars) {
 		return `activationId must be text of 1 to ${INTERCOM_LIMITS.activationIdChars} characters`;
+	}
+	if (op === "drain" && (max !== undefined || maxBytes !== undefined)) {
+		if (!Number.isSafeInteger(max) || !Number.isSafeInteger(maxBytes) || (max as number) < 1 || (maxBytes as number) < 1) return "max and maxBytes must be positive integers";
+		return { op, activationId, limit: { max: max as number, maxBytes: maxBytes as number } };
 	}
 	if (op !== "register") return { op, activationId };
 	if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars) {
@@ -94,7 +101,18 @@ export async function startIntercomLocalIpc(path: string): Promise<IntercomLocal
 			return { ok: true };
 		}
 		if (entry?.owner !== socket) return refuse("activationId is not registered on this connection");
-		if (request.op === "drain") return { ok: true, messages: [...entry.inbox.drainLocal()] };
+		if (request.op === "drain") {
+			const messages = [...entry.inbox.drainLocal()];
+			if (!request.limit) return { ok: true, messages };
+			// The first message always fits, so a drain makes progress whatever its byte limit.
+			let taken = 0, bytes = 0;
+			while (taken < messages.length && taken < request.limit.max && (taken === 0 || bytes + Buffer.byteLength(messages[taken]!) <= request.limit.maxBytes)) {
+				bytes += Buffer.byteLength(messages[taken++]!);
+			}
+			// The rest goes back in order: admission is synchronous, so no delivery interleaves.
+			for (const message of messages.slice(taken)) entry.inbox.admit(request.activationId, message);
+			return { ok: true, messages: messages.slice(0, taken), remaining: messages.length - taken };
+		}
 		entry.inbox.close();
 		entries.delete(request.activationId);
 		return { ok: true };
@@ -144,7 +162,7 @@ export async function startIntercomLocalIpc(path: string): Promise<IntercomLocal
 
 export interface IntercomLocalClient {
 	register(activationId: string, alias: string): Promise<IntercomLocalAnswer>;
-	drain(activationId: string): Promise<IntercomLocalDrain>;
+	drain(activationId: string, limit?: IntercomDrainLimit): Promise<IntercomLocalDrain>;
 	unregister(activationId: string): Promise<IntercomLocalAnswer>;
 	/** Ends the connection; the daemon drops its registrations before this resolves. */
 	close(): Promise<void>;
@@ -172,14 +190,15 @@ export async function connectIntercomLocal(path: string): Promise<IntercomLocalC
 		try { answers = lines.map((line) => JSON.parse(line) as never); } catch { return void socket.destroy(); }
 		for (const answer of answers) pending.shift()?.resolve(answer);
 	});
-	const call = <T>(request: Request): Promise<T> => new Promise<T>((resolve, reject) => {
+	// The wire shape: a drain limit travels as flat max and maxBytes fields.
+	const call = <T>(request: object): Promise<T> => new Promise<T>((resolve, reject) => {
 		if (!socket.writable) return reject(new Error("The intercom daemon connection closed"));
 		pending.push({ resolve: resolve as (value: never) => void, reject });
 		socket.write(`${JSON.stringify(request)}\n`);
 	});
 	return {
 		register: (activationId, alias) => call({ op: "register", activationId, alias }),
-		drain: (activationId) => call({ op: "drain", activationId }),
+		drain: (activationId, limit) => call({ op: "drain", activationId, ...limit }),
 		unregister: (activationId) => call({ op: "unregister", activationId }),
 		close: async () => { socket.end(); await closed; },
 	};

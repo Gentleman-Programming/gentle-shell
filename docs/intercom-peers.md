@@ -127,7 +127,26 @@ the code cannot answer it. After pairing, A pins the fingerprint it accepted:
 (`fingerprint_mismatch`) if the certificate changed. A changed address on B does
 not replace its certificate, because peers pin the fingerprint, not the names.
 
-### 6. Confirm the link from a session on A
+### 6. Opt a session on B in
+
+A session is reachable only after it opts in. In a Pi session on B, run
+`/gentle:intercom on <alias>`, for example `/gentle:intercom on Backend`. The
+session registers with B's daemon under a fresh activation id and reports it;
+`/gentle:intercom status` shows it again, and `/gentle:intercom off` ends the
+opt-in and discards unread messages. Without a running daemon, `on` says so,
+names `gentle-shell intercom serve --bind <host:port>`, and changes nothing. The
+opt-in ends with the session: a new, resumed, or reloaded session must opt in
+again and gets a new activation id, so a sender that listed the old one gets
+`inactive`.
+
+Messages are read on your own turn. An arriving message never wakes, starts, or
+steers the session; it waits in B's daemon until the user starts the next turn,
+which shows the queued messages once, labeled as untrusted peer data. Turns that
+another extension starts, such as a subagent wake or a model-fallback resume,
+read nothing. One turn shows at most 8 messages or 16 KiB; the rest stay queued
+behind a line saying how many more are waiting, and the next turn shows them.
+
+### 7. Confirm the link from a session on A
 
 From a session on A, the orchestrator session list shows the other machine's
 opted-in sessions as `machine / alias`, for example

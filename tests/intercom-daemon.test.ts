@@ -83,6 +83,20 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.equal(await send(peer, "act-unregistered"), "inactive");
 	});
 
+	test("a capped drain returns the oldest messages within its limits and keeps the rest, in order, for the next drain", async () => {
+		const { socket, peer, client } = await fixture();
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		for (const text of ["one", "two", "three", "four", "five"]) assert.equal(await send(peer, "act-1", text), "admitted");
+		assert.deepEqual(await client.drain("act-1", { max: 2, maxBytes: 1024 }), { ok: true, messages: ["one", "two"], remaining: 3 });
+		assert.deepEqual(await client.drain("act-1", { max: 8, maxBytes: 9 }), { ok: true, messages: ["three", "four"], remaining: 1 });
+		assert.equal(await send(peer, "act-1", "six"), "admitted");
+		// A message larger than maxBytes still drains alone, so a drain always makes progress.
+		assert.deepEqual(await client.drain("act-1", { max: 8, maxBytes: 1 }), { ok: true, messages: ["five"], remaining: 1 });
+		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: ["six"] });
+		const bad = { ok: false, error: "max and maxBytes must be positive integers" };
+		assert.deepEqual(await raw(socket, '{"op":"drain","activationId":"act-1","max":0,"maxBytes":8}\n{"op":"drain","activationId":"act-1","max":2,"maxBytes":"8"}\n'), [bad, bad]);
+	});
+
 	test("a credential paired by another process while the daemon runs is accepted, and its revocation takes effect", async () => {
 		const { devicesFile, peer, client } = await fixture();
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });

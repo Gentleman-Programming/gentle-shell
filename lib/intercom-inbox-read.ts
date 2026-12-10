@@ -26,7 +26,12 @@ export interface IntercomInboxPromptBatch {
  * caller never adds an empty message or sees the same message twice.
  */
 export function drainIntercomInboxForPrompt(inbox: DrainedIntercomInbox): IntercomInboxPromptBatch | undefined {
-	const messages = inbox.drainLocal();
+	return formatIntercomBatch(inbox.drainLocal());
+}
+
+/** One batch of drained messages; `remaining` still-queued ones are announced, not dropped. */
+export function formatIntercomBatch(messages: readonly string[], remaining = 0): IntercomInboxPromptBatch | undefined {
 	if (messages.length === 0) return undefined;
-	return { customType: INTERCOM_INBOX_CUSTOM_TYPE, body: `${INTERCOM_INBOX_LABEL}\n${JSON.stringify(messages)}` };
+	const more = remaining > 0 ? `\n… ${remaining} more intercom messages are waiting; they will be shown on your next turn` : "";
+	return { customType: INTERCOM_INBOX_CUSTOM_TYPE, body: `${INTERCOM_INBOX_LABEL}\n${JSON.stringify(messages)}${more}` };
 }

@@ -66,6 +66,8 @@ import { discoverOrchestrators } from "../lib/orchestrator-discovery.ts";
 import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { listLinkedSessions, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
+import { createIntercomSession } from "../lib/intercom-session.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
 import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
 import { OrchestratorStateCache } from "../lib/orchestrator-state.ts";
@@ -3694,6 +3696,26 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		description: "Show this session's active subagents; a lists open orchestrators in this profile. Peer threads are read-only; o opens a local task's transcript in $EDITOR.",
 		handler: async (_args, ctx) => openOverlay(ctx),
 	});
+	// LAN intercom opt-in (#3664): there is no arrival hook at all. A linked
+	// machine's messages wait in the daemon until a turn the user started reads
+	// them; a wake, a fallback resume, or another extension's prompt never does.
+	const intercom = createIntercomSession(() => intercomDaemonSocket(agentHome));
+	let userStartedPrompt = false;
+	pi.on("input", (event) => { userStartedPrompt = event.source !== "extension"; });
+	pi.on("before_agent_start", async (event) => {
+		const fromUser = userStartedPrompt;
+		userStartedPrompt = false;
+		if (!fromUser || event.messageType !== "user") return;
+		const batch = await intercom.read();
+		return batch && { message: { customType: batch.customType, content: batch.body, display: true } };
+	});
+	pi.registerCommand("gentle:intercom", {
+		description: "Let linked machines reach this session: on <alias> | off | status. Their messages are shown on your next turn, never sooner.",
+		handler: async (args, ctx) => {
+			const result = await intercom.command(args);
+			ctx.ui.notify(result.text, result.level);
+		},
+	});
 	if (viewKey) {
 		pi.registerShortcut(viewKey as Parameters<ExtensionAPI["registerShortcut"]>[0], {
 			description: "Show the subagents overlay",
@@ -3715,6 +3737,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	pi.on("session_start", async (event, ctx) => {
 		shuttingDown = false;
+		// A new, resumed, or reloaded session opts in again and gets a new activation.
+		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
+		void intercom.close();
 		// gentle-shell#1064 slice 3b-ii: a parent session that has no explicit
 		// profile binding freezes `p → P → G` now. This handler is parent-only (a
 		// child returns before registering it) and runs for every reason Pi
@@ -3797,6 +3822,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("turn_end", (_event, ctx) => rearmSessionTransport(ctx));
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
+		const intercomClosed = intercom.close();
 		stopAgentsStatusNotifications();
 		stopAgentsProgressNotifications();
 		// Both Desktop owner services leave the bus with the session, so a
@@ -3835,7 +3861,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		worktreeManager = undefined;
 		const stopped = shutdownSessionTransport();
 		runner.cancelAll("cancelled: parent session shut down");
-		await stopped;
+		await Promise.all([stopped, intercomClosed]);
 		// The default log directory goes with the session once every log is
 		// closed, but a process that ignores its stop must not hang shutdown.
 		await new Promise<void>((done) => {

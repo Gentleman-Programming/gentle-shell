@@ -274,6 +274,37 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await client.ack("act-1", first.batch), { ok: false, error: "that batch is not awaiting an ack" });
 	});
 
+	test("a sender check that throws answers an error and loses nothing: the queue and the held batch come back on a later drain", async () => {
+		const path = join(tempDir(), "local.sock");
+		let failNext = false;
+		const local = await startIntercomLocalIpc(path, { isSenderValid: () => {
+			if (failNext) { failNext = false; throw new Error("the devices file could not be read"); }
+			return true;
+		} });
+		cleanups.push(() => local.close());
+		const client = await connect(path);
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		const from = { deviceId: "dev_1", name: "peer" };
+		const message = (text: string) => ({ from: "peer", fromId: "dev_1", text });
+		const failed = { ok: false, error: "the sender check failed; the messages stay queued" };
+		for (const text of ["one", "two", "three"]) assert.equal(local.admit("act-1", text, from), "admitted");
+		const limit = { max: 2, maxBytes: INTERCOM_READ_BUDGET_BYTES };
+		failNext = true;
+		assert.deepEqual(await client.drain("act-1", limit), failed);
+		// Same connection, nothing lost: the queue drains as if the failed call never happened.
+		const first = await client.drain("act-1", limit);
+		assert.ok(first.ok && first.batch);
+		assert.deepEqual(first, { ok: true, batch: first.batch, messages: [message("one"), message("two")], remaining: 1 });
+		// A failure while re-checking the held batch keeps it, and the queue behind it, too.
+		failNext = true;
+		assert.deepEqual(await client.drain("act-1", limit), failed);
+		assert.deepEqual(await client.drain("act-1", limit), first);
+		assert.deepEqual(await client.ack("act-1", first.batch), { ok: true });
+		const second = await client.drain("act-1", limit);
+		assert.ok(second.ok && second.batch);
+		assert.deepEqual([second.messages, second.remaining], [[message("three")], 0]);
+	});
+
 	test("a registration belongs to its connection and ends with it or with unregister", async () => {
 		const { socket, peer, client } = await fixture();
 		const other = await connect(socket);

@@ -1,0 +1,332 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_MAX_BYTES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createGentleVaultExtension } from "../extensions/gentle-vault.ts";
+import type { VaultLauncher } from "../lib/vault-broker.ts";
+import { isVaultUnlocked, lockVault, vaultSessionName } from "../lib/vault-state.ts";
+
+const FAKE = fileURLToPath(new URL("./fixtures/fake-engram.mjs", import.meta.url));
+const PASSPHRASE = "pass phrase 7!";
+const ENTRIES = [
+	{ name: "prod", kind: "ssh-target", metadata: { host: "example.org", port: 2222, user: "deploy" }, has_secret: false },
+	{ name: "api", kind: "http-credential", metadata: { allowed_hosts: ["api.example.org"] }, has_secret: true },
+];
+
+type Tool = { name: string; execute(id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: unknown, ctx: unknown): Promise<{ content: { text: string }[]; details?: unknown }> };
+type Command = { handler(args: string, ctx: unknown): Promise<void> };
+
+function harness(t: test.TestContext, overrides: Record<string, unknown> = {}) {
+	const dir = mkdtempSync(join(tmpdir(), "gentle-vault-ext-"));
+	t.after(async () => { await lockVault(); rmSync(dir, { recursive: true, force: true }); });
+	const log = join(dir, "log.jsonl");
+	writeFileSync(log, "");
+	const config = { log, passphrase: PASSPHRASE, socket: join(dir, "vault", "broker.sock"), dir: join(dir, "vault"), entries: ENTRIES, ...overrides };
+	const configPath = join(dir, "config.json");
+	writeFileSync(configPath, JSON.stringify(config));
+	const launcher: VaultLauncher = { command: process.execPath, args: [FAKE, configPath] };
+	const tools = new Map<string, Tool>();
+	const commands = new Map<string, Command>();
+	const appended: unknown[] = [];
+	const pi = {
+		on() {}, events: { on() {}, emit() {} },
+		registerTool: (tool: Tool) => tools.set(tool.name, tool),
+		registerCommand: (name: string, command: Command) => commands.set(name, command),
+		appendEntry: (...args: unknown[]) => appended.push(args),
+		sendMessage: (...args: unknown[]) => appended.push(args),
+	} as unknown as ExtensionAPI;
+	createGentleVaultExtension({ launcher, env: {} })(pi);
+	const notices: string[] = [];
+	const selects: { title: string; options: string[] }[] = [];
+	let choose: (options: string[]) => string | undefined = () => "Close";
+	const ctxFor = (sessionId: string, options: { mode?: string; typed?: string; manager?: object } = {}) => {
+		const sessionManager = options.manager ?? { getSessionId: () => sessionId };
+		return {
+			cwd: dir, hasUI: true, mode: options.mode ?? "tui", sessionManager,
+			ui: {
+				notify: (message: string) => notices.push(message),
+				select: async (title: string, items: string[]) => { selects.push({ title, options: items }); return choose(items); },
+				custom: (factory: (tui: unknown, theme: unknown, keys: unknown, done: (value: unknown) => void) => { handleInput(data: string): void; render(width: number): string[] }) => new Promise((resolve) => {
+					const component = factory({ requestRender() {} }, { fg: (_color: string, value: string) => value }, {}, resolve);
+					for (const character of options.typed ?? PASSPHRASE) component.handleInput(character);
+					const rendered = component.render(80).join("\n");
+					assert.ok(!rendered.includes(options.typed ?? PASSPHRASE), "the passphrase is never rendered");
+					component.handleInput("\r");
+				}),
+			},
+		};
+	};
+	const records = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+	const call = (name: string, params: unknown, ctx: unknown, signal?: AbortSignal) => tools.get(name)!.execute("call-1", params, signal, undefined, ctx);
+	const vault = (ctx: unknown, args = "") => commands.get("gentle:vault")!.handler(args, ctx);
+	return { tools, commands, notices, selects, appended, records, call, vault, ctxFor, setChoice: (fn: (options: string[]) => string | undefined) => { choose = fn; } };
+}
+
+const pick = (prefix: string) => (options: string[]) => options.find((option) => option.includes(prefix));
+const closeAfter = (...choices: ((options: string[]) => string | undefined)[]) => {
+	let index = 0;
+	return (options: string[]) => (index < choices.length ? choices[index++]!(options) : "Close");
+};
+
+test("with the vault locked both tools say so and no process is started", async (t) => {
+	const h = harness(t);
+	const ctx = h.ctxFor("s-locked");
+	const listed = await h.call("vault_entries", {}, ctx);
+	assert.match(listed.content[0]!.text, /locked/);
+	assert.match(listed.content[0]!.text, /\/gentle:vault/);
+	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "uptime" }, ctx), /locked.*\/gentle:vault/s);
+	assert.deepEqual(h.records(), []);
+});
+
+test("the tool descriptions say credentials are never available and the user controls access", (t) => {
+	const h = harness(t);
+	for (const name of ["vault_entries", "vault_ssh"]) {
+		const description = (h.tools.get(name) as unknown as { description: string }).description;
+		assert.match(description, /never/);
+		assert.match(description, /do not ask the user for credentials/);
+		assert.match(description, /\/gentle:vault/);
+	}
+});
+
+test("/gentle:vault outside the terminal UI reports that the panel needs it", async (t) => {
+	const h = harness(t);
+	await h.vault(h.ctxFor("s-rpc", { mode: "rpc" }));
+	assert.deepEqual(h.notices, ["The vault panel needs the terminal UI. Run /gentle:vault in an interactive Gentle Shell."]);
+	assert.deepEqual(h.records(), []);
+});
+
+test("/gentle:vault ignores arguments without echoing them and asks for the passphrase separately", async (t) => {
+	const h = harness(t);
+	await h.vault(h.ctxFor("s-args"), "hunter2-typed-here");
+	assert.ok(h.notices.some((notice) => /takes no arguments.*asked separately/.test(notice)));
+	assert.ok(h.notices.every((notice) => !notice.includes("hunter2")));
+	assert.ok(isVaultUnlocked());
+	const stdin = h.records().filter((record) => record.kind === "stdin").map((record) => record.line);
+	assert.equal(stdin[0], PASSPHRASE, "the typed passphrase, not the argument, unlocks");
+	assert.ok(!stdin.some((line) => String(line).includes("hunter2")));
+});
+
+test("a wrong passphrase reports the broker error and the vault stays locked", async (t) => {
+	const h = harness(t);
+	await h.vault(h.ctxFor("s-wrong", { typed: "nope" }));
+	assert.ok(h.notices.some((notice) => /wrong passphrase/.test(notice)));
+	assert.equal(isVaultUnlocked(), false);
+});
+
+test("default off: unlocked with nothing switched on, vault_entries lists nothing and vault_ssh is refused", async (t) => {
+	const h = harness(t);
+	const ctx = h.ctxFor("s-off");
+	await h.vault(ctx);
+	assert.ok(isVaultUnlocked());
+	assert.ok(h.selects[0]!.options.some((option) => option.startsWith("OFF  prod · ssh-target · deploy@example.org:2222")));
+	assert.ok(h.selects[0]!.options.some((option) => option.startsWith("OFF  api · http-credential · api.example.org")));
+	const listed = await h.call("vault_entries", {}, ctx);
+	assert.match(listed.content[0]!.text, /No vault entries are switched on/);
+	assert.doesNotMatch(listed.content[0]!.text, /prod|api\b/);
+	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "uptime" }, ctx), /not switched on/);
+	assert.ok(!h.records().some((record) => record.kind === "ssh"));
+});
+
+test("switch on then use: vault ssh gets the command as one argument and the token only in its environment", async (t) => {
+	const previous = process.env.SSH_AUTH_SOCK;
+	process.env.SSH_AUTH_SOCK = "/tmp/agent-under-test.sock";
+	t.after(() => { if (previous === undefined) delete process.env.SSH_AUTH_SOCK; else process.env.SSH_AUTH_SOCK = previous; });
+	const h = harness(t, { sshStdout: "remote out\n", sshStderr: "remote err\n", sshExit: 3 });
+	const ctx = h.ctxFor("s-on");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const name = vaultSessionName("s-on");
+	const requests = h.records().filter((record) => record.kind === "request").map((record) => JSON.parse(String(record.json)));
+	assert.deepEqual(requests.filter((request) => request.op === "grant").map(({ session, entry }) => ({ session, entry })), [{ session: name, entry: "prod" }]);
+	assert.ok(h.selects[1]!.options.some((option) => option.startsWith("ON   prod")), "the panel shows the switch on");
+	const listed = await h.call("vault_entries", {}, ctx);
+	assert.match(listed.content[0]!.text, /- prod · ssh-target · deploy@example\.org:2222/);
+	assert.doesNotMatch(listed.content[0]!.text, /\bapi\b/, "entries that are off are never listed");
+	const command = "uname -a; echo 'two words' \"$HOME\"";
+	const result = await h.call("vault_ssh", { entry: "prod", command }, ctx);
+	const ssh = h.records().filter((record) => record.kind === "ssh");
+	assert.equal(ssh.length, 1);
+	assert.deepEqual(ssh[0]!.argv, ["vault", "ssh", "prod", "--", command]);
+	const token = String(ssh[0]!.token);
+	assert.match(token, /^[0-9a-f]{64}$/);
+	const session = h.records().filter((record) => record.kind === "request").map((record) => JSON.parse(String(record.json))).find((request) => request.op === "session");
+	assert.deepEqual(session, { id: session.id, op: "session", name, token_sha256: createHash("sha256").update(token).digest("hex") }, "the broker gets only the token's hash");
+	const key = String(h.records().filter((record) => record.kind === "stdin")[1]!.line);
+	assert.ok(h.records().filter((record) => record.kind === "stdin").every((record) => !String(record.line).includes(token)), "the token is in nothing written to the broker");
+	assert.ok(h.notices.every((notice) => !notice.includes(key)), "the channel key is in no notification");
+	assert.ok(!JSON.stringify(result).includes(key));
+	assert.equal(ssh[0]!.sshAuthSock, null, "the vault ssh child talks to the broker, not to the SSH agent");
+	assert.equal(process.env.SSH_AUTH_SOCK, undefined, "while unlocked this process has no SSH agent variable");
+	assert.equal(h.records().find((record) => record.kind === "serve")!.sshAuthSock, "/tmp/agent-under-test.sock", "the broker starts with the unmodified environment");
+	const output = result.content[0]!.text;
+	assert.match(output, /exit status: 3/);
+	assert.match(output, /remote out/);
+	assert.match(output, /remote err/);
+	assert.ok(!JSON.stringify(result).includes(token));
+	assert.ok(!JSON.stringify(listed).includes(token));
+	assert.ok(h.notices.every((notice) => !notice.includes(token) && !notice.includes(PASSPHRASE)));
+	assert.equal(process.env.ENGRAM_VAULT_SESSION, undefined);
+	assert.ok(!Object.values(process.env).some((value) => value === token));
+	assert.deepEqual(h.appended, [], "nothing goes to session entries or messages");
+	await lockVault();
+	assert.equal(process.env.SSH_AUTH_SOCK, "/tmp/agent-under-test.sock", "Lock gives the SSH agent variable back");
+});
+
+test("a refusal from engram vault ssh comes back as a tool error with its message", async (t) => {
+	const h = harness(t, { refuse: "entry prod is not granted to this session" });
+	const ctx = h.ctxFor("s-refuse");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "id" }, ctx), /^Error: engram vault: entry prod is not granted to this session$/);
+});
+
+test("an aborted vault_ssh kills the child", async (t) => {
+	const h = harness(t, { sshHang: true });
+	const ctx = h.ctxFor("s-abort");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const controller = new AbortController();
+	const running = h.call("vault_ssh", { entry: "prod", command: "sleep 100" }, ctx, controller.signal);
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	controller.abort();
+	await assert.rejects(running, /aborted/);
+});
+
+test("switch off and lock: vault_ssh is refused after toggling off and after locking", async (t) => {
+	const h = harness(t);
+	const ctx = h.ctxFor("s-toggle");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	await h.call("vault_ssh", { entry: "prod", command: "true" }, ctx);
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const requests = h.records().filter((record) => record.kind === "request").map((record) => JSON.parse(String(record.json)));
+	assert.deepEqual(requests.filter((request) => request.op === "revoke").map(({ session, entry }) => ({ session, entry })), [{ session: vaultSessionName("s-toggle"), entry: "prod" }]);
+	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "true" }, ctx), /not switched on/);
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	h.setChoice(pick("Lock vault"));
+	await h.vault(ctx);
+	assert.equal(isVaultUnlocked(), false);
+	assert.ok(h.records().some((record) => record.kind === "eof"), "locking closes the broker's stdin");
+	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "true" }, ctx), /locked/);
+});
+
+test("sessions: a switch on in one session is not usable from another, and the session is kept for the life of the broker", async (t) => {
+	const h = harness(t);
+	const first = h.ctxFor("s-first");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(first);
+	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "true" }, h.ctxFor("s-second")), /not switched on/);
+	const listed = await h.call("vault_entries", {}, h.ctxFor("s-second"));
+	assert.match(listed.content[0]!.text, /No vault entries are switched on/);
+	const sessionOps = () => h.records().filter((record) => record.kind === "request" && String(record.json).includes("\"op\":\"session\"")).length;
+	await h.call("vault_ssh", { entry: "prod", command: "true" }, first);
+	assert.equal(sessionOps(), 1);
+	await h.call("vault_ssh", { entry: "prod", command: "true" }, first);
+	await h.call("vault_ssh", { entry: "prod", command: "true" }, h.ctxFor("s-first", { manager: { getSessionId: () => "s-first" } }));
+	assert.equal(sessionOps(), 1, "a new session manager for the same id (Pi's /resume) reuses the broker session");
+	const tokens = new Set(h.records().filter((record) => record.kind === "ssh").map((record) => record.token));
+	assert.equal(tokens.size, 1);
+});
+
+// Verifier probe G1: the broker refuses a duplicate session name, so coming
+// back to a session must not create its broker session again.
+test("resume: a switch turned on in session A still works after switching to B and back to A", async (t) => {
+	const h = harness(t);
+	const a = h.ctxFor("session-A", { manager: { getSessionId: () => "session-A" } });
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(a);
+	await h.call("vault_ssh", { entry: "prod", command: "true" }, a);
+	await h.call("vault_entries", {}, h.ctxFor("session-B", { manager: { getSessionId: () => "session-B" } }));
+	const aAgain = h.ctxFor("session-A", { manager: { getSessionId: () => "session-A" } });
+	assert.match((await h.call("vault_entries", {}, aAgain)).content[0]!.text, /- prod/);
+	await h.call("vault_ssh", { entry: "prod", command: "true" }, aAgain);
+	assert.equal(h.records().filter((record) => record.kind === "ssh").length, 2);
+});
+
+// Verifier probe G1b: after a resume the panel can still toggle the switch.
+test("resume: the panel can switch an entry off and on again after a new session manager", async (t) => {
+	const h = harness(t);
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(h.ctxFor("session-A", { manager: { getSessionId: () => "session-A" } }));
+	h.setChoice(closeAfter(pick("prod"), pick("prod")));
+	const again = h.ctxFor("session-A", { manager: { getSessionId: () => "session-A" } });
+	await h.vault(again);
+	assert.deepEqual(h.notices.filter((notice) => /already exists|Vault:/.test(notice)), []);
+	assert.match((await h.call("vault_entries", {}, again)).content[0]!.text, /- prod/);
+	await h.call("vault_ssh", { entry: "prod", command: "true" }, again);
+});
+
+test("an unlock failure shown in the panel never contains the typed passphrase", async (t) => {
+	for (const overrides of [{}, { tamperReady: "nomac" }, { tamperReady: "badmac" }]) {
+		const h = harness(t, overrides);
+		const typed = "typed-secret-Zq81";
+		await h.vault(h.ctxFor("s-fail", { typed }));
+		assert.equal(isVaultUnlocked(), false);
+		assert.ok(h.notices.length > 0);
+		assert.ok(h.notices.every((notice) => !notice.includes(typed)), JSON.stringify(h.notices));
+	}
+});
+
+test("vault_ssh redacts the token when the remote command prints it", async (t) => {
+	const h = harness(t, { sshPrintToken: true });
+	const ctx = h.ctxFor("s-print");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const result = await h.call("vault_ssh", { entry: "prod", command: "env" }, ctx);
+	const token = String(h.records().find((record) => record.kind === "ssh")!.token);
+	const output = result.content[0]!.text;
+	assert.equal(output.match(/token=\[redacted\]/g)?.length, 2, output);
+	assert.ok(!JSON.stringify(result).includes(token));
+});
+
+test("vault_ssh keeps a bounded tail, says the output was cut, and redacts a token the cut split", async (t) => {
+	const cap = DEFAULT_MAX_BYTES;
+	const h = harness(t, { sshTokenAtCut: cap });
+	const ctx = h.ctxFor("s-cut");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	const result = await h.call("vault_ssh", { entry: "prod", command: "yes" }, ctx);
+	const token = String(h.records().find((record) => record.kind === "ssh")!.token);
+	const output = result.content[0]!.text;
+	assert.match(output, new RegExp(`^\\[stdout cut: only its last ${cap} characters were kept\\]`));
+	assert.ok(!/A{10}/.test(output), "nothing before the kept tail survives");
+	for (let length = 8; length <= 64; length += 1) assert.ok(!output.includes(token.slice(-length)), `no ${length}-character tail of the token`);
+	assert.match(output, /\[redacted\]B/);
+});
+
+test("unlock right after Lock starts a new broker even when the old one takes a moment to exit", async (t) => {
+	const lockDir = mkdtempSync(join(tmpdir(), "gentle-vault-lock-"));
+	t.after(() => rmSync(lockDir, { recursive: true, force: true }));
+	const h = harness(t, { lockFile: join(lockDir, "broker.lock"), exitDelayMs: 400 });
+	const ctx = h.ctxFor("s-relock");
+	await h.vault(ctx);
+	h.setChoice(pick("Lock vault"));
+	await h.vault(ctx);
+	assert.equal(isVaultUnlocked(), false);
+	h.setChoice(() => "Close");
+	await h.vault(ctx);
+	assert.ok(isVaultUnlocked(), JSON.stringify(h.notices));
+	assert.ok(h.notices.every((notice) => !/already running/.test(notice)));
+});
+
+test("entries whose destination changed are shown OFF with a note and are not usable", async (t) => {
+	const h = harness(t, { changed: ["prod"] });
+	const ctx = h.ctxFor("s-changed");
+	h.setChoice(closeAfter(pick("prod")));
+	await h.vault(ctx);
+	assert.ok(h.selects[1]!.options.some((option) => option.startsWith("OFF  prod") && option.includes("destination changed")));
+	await assert.rejects(h.call("vault_ssh", { entry: "prod", command: "true" }, ctx), /not switched on/);
+});
+
+test("subagents get no vault command or tools", () => {
+	const tools: string[] = [];
+	const pi = { on() {}, registerTool: (tool: { name: string }) => tools.push(tool.name), registerCommand: (name: string) => tools.push(name) } as unknown as ExtensionAPI;
+	createGentleVaultExtension({ env: { GENTLE_PI_AGENTS_CHILD: "1" } })(pi);
+	assert.deepEqual(tools, []);
+});

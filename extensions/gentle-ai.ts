@@ -7,9 +7,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "../lib/append-system-prompt.ts";
 import { withBlockingUi } from "../lib/prompt-queue.ts";
 import { filterChildSessionContextFiles, type ContextFileOptions } from "../lib/child-context-files.ts";
-import { dataArgumentRanges, recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
+import { commandPositionWords, dataArgumentRanges, recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
 import { defaultTempScratchFs, isTempScratchRemoval, type TempScratchFs } from "../lib/yolo-temp-scratch.ts";
 import { SHELL_COMMAND_TOOLS } from "../lib/background-jobs.ts";
+import { unlockedVaultDirectory } from "../lib/vault-state.ts";
 import { evaluateDeliveredTestTool } from "../lib/delivered-test-lint.ts";
 import { commitSliceToolResult } from "../lib/commit-slice-signal.ts";
 import { withReviewerProgress } from "../lib/reviewer-stream.ts";
@@ -2807,6 +2808,76 @@ function evaluateSensitivePathTool(
 	if (command === undefined) return undefined;
 	const commandPath = findSensitiveCommandPath(command, env, cwd);
 	return commandPath === undefined ? undefined : sensitivePathBlock(commandPath);
+}
+
+// Engram vault guard (odd/tasks/engram-vault.md S5). Only while the vault is
+// unlocked in this process: a path tool or a shell word inside the vault
+// directory, and a shell segment whose command is ssh, scp or sftp, are
+// blocked in every permission mode. With the vault locked it returns at once,
+// so nothing changes for anyone. Like the sensitive-path check this is
+// lexical and can be bypassed (`bash -c`, variables, interpreters, a copied
+// program): it steers a cooperating agent toward vault_ssh, it is not the
+// security boundary. The boundary is that the model never holds a credential
+// or a session token.
+const VAULT_DIRECT_SSH_COMMANDS = new Set(["ssh", "scp", "sftp", "slogin"]);
+// Wrappers the destructive recognizer does not skip but that still run their
+// argument as the command.
+const VAULT_EXTRA_WRAPPERS = ["time", "nice"];
+
+function vaultRootsFor(dir: string, host: PolicyPathHost): string[] {
+	const roots = new Set<string>();
+	for (const spelling of [dir, (() => { try { return realpathSync(dir); } catch { return dir; } })()]) {
+		const normalized = normalizeAbsolutePolicyPath(spelling, undefined, host);
+		if (normalized !== undefined) roots.add(normalized);
+	}
+	return [...roots];
+}
+
+function isVaultPathWord(word: string, roots: readonly string[], cwd: string | undefined, host: PolicyPathHost): boolean {
+	const inside = (value: string) => {
+		const normalized = normalizeAbsolutePolicyPath(value, cwd, host);
+		return normalized !== undefined && roots.some((root) => normalized === root || normalized.startsWith(`${root}/`));
+	};
+	if (inside(word)) return true;
+	for (let index = word.indexOf("="); index >= 0; index = word.indexOf("=", index + 1)) {
+		if (inside(word.slice(index + 1))) return true;
+	}
+	return false;
+}
+
+function evaluateVaultTool(toolName: string, input: unknown, cwd?: string): ToolCallEventResult | undefined {
+	const dir = unlockedVaultDirectory();
+	if (dir === undefined) return undefined;
+	const host = currentPolicyPathHost();
+	const roots = vaultRootsFor(dir, host);
+	const vaultBlock = (path: string): ToolCallEventResult => ({
+		block: true,
+		reason: `Gentle AI blocked access to the Engram vault directory: ${sanitizeTerminalText(path)}. Vault contents are never available to the agent; the user manages the vault with /gentle:vault.`,
+	});
+	if (PATH_GUARDED_TOOL_NAMES.has(toolName)) {
+		const path = collectPathInputs(input).find((value) => isVaultPathWord(value, roots, cwd, host));
+		return path === undefined ? undefined : vaultBlock(path);
+	}
+	if (!SHELL_COMMAND_TOOLS.has(toolName)) return undefined;
+	const command = readStringPath(input, ["command"]);
+	if (command === undefined) return undefined;
+	for (const words of shellCommandSegments(command)) {
+		const path = words.find((word) => isVaultPathWord(word, roots, cwd, host));
+		if (path !== undefined) return vaultBlock(path);
+	}
+	// Command position after reserved words, assignments and wrappers (`env`,
+	// `sudo`, `command`, `exec`, `nohup`, `timeout`, `xargs`, `time`, `nice`),
+	// with backtick bodies, through the destructive-command recognizer's parser.
+	for (const program of commandPositionWords(command, VAULT_EXTRA_WRAPPERS)) {
+		const name = program.slice(Math.max(program.lastIndexOf("/"), program.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.exe$/, "");
+		if (VAULT_DIRECT_SSH_COMMANDS.has(name)) {
+			return {
+				block: true,
+				reason: `Gentle AI blocked a direct ${name} command while the Engram vault is unlocked. Use the vault_ssh tool with an entry the user switched on in /gentle:vault (vault_entries lists them); do not ask the user for credentials.`,
+			};
+		}
+	}
+	return undefined;
 }
 
 const ASK_USER_CHOICE_BLOCKED_EVENT = "gentle-pi:ask-user-choice:blocked";
@@ -13560,6 +13631,8 @@ function createGentleAiExtensionForTesting(
 			typeof ctx.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : undefined,
 		);
 		if (sensitivePathDenied) return sensitivePathDenied;
+		const vaultDenied = evaluateVaultTool(event.toolName, event.input, typeof ctx.cwd === "string" && ctx.cwd.length > 0 ? ctx.cwd : undefined);
+		if (vaultDenied) return vaultDenied;
 		const surfaceDenied = evaluateExecutionSurfaceTool(event.toolName, event.input);
 		if (surfaceDenied) return surfaceDenied;
 		const deliveredTestDenied = evaluateDeliveredTestTool(event.toolName, event.input, ctx.cwd);

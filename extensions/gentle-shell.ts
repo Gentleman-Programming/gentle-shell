@@ -36,6 +36,8 @@ import { discoverYoloUiAdapter, MODE_STATUS_KEY, YOLO_DISPLAY, YOLO_STATUS_KEY, 
 import { discoverRddModeControl, type RddModeControl } from "../lib/rdd-mode-control.ts";
 import { NATIVE_REVIEW_MODE_SOURCE } from "../lib/native-review-cli.ts";
 import { VisualCustomizeView, type CustomizeCategory, type CustomizeRow, type ProfileActions } from "../lib/visual-customize-view.ts";
+import { openVaultPanel } from "../lib/vault-panel.ts";
+import { isVaultUnlocked } from "../lib/vault-state.ts";
 import { deleteVisualProfile, getVisualProfile, listVisualProfiles, resetVisualProfiles, saveVisualProfile } from "../lib/visual-profiles.ts";
 import { gaugePaintFor } from "../lib/gauge-theme.ts";
 import { isTokenCount, readCompactionThreshold } from "../lib/compaction-threshold.ts";
@@ -3301,7 +3303,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		});
 	}
 	pi.registerCommand("gentle:customize", {
-		description: "Configure appearance, task summary publishing, TPS usage notification, audio notifications, Vim editing, RDD, session permissions and global Auto/YOLO defaults, and prompt history capture.",
+		description: "Configure appearance, task summary publishing, TPS usage notification, audio notifications, Vim editing, RDD, session permissions and global Auto/YOLO defaults, the Engram vault switches, and prompt history capture.",
 		handler: async (_args, ctx) => {
 			if (ctx.mode !== "tui" || !ctx.hasUI) {
 				if (ctx.hasUI) ctx.ui.notify("Customization requires an interactive terminal.", "warning");
@@ -3450,6 +3452,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			let rddSnapshot: Awaited<ReturnType<RddModeControl["read"]>>;
 			let rddLoading = true;
 			let rddHandoff: RddModeControl | undefined;
+			let vaultHandoff = false;
 			// Never block the rest of Customize on an unavailable or slow provider.
 			// Rendering only consumes the snapshot, which is refreshed on each open.
 			const refreshRdd = async () => {
@@ -3547,6 +3550,18 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 					if (closed) return;
 					if (!adapter?.saveDefault || !await adapter.saveDefault(mode)) ctx.ui.notify("Default unchanged — trusted UI unavailable or preference could not be saved.", "warning");
 					await refreshYolo();
+				},
+			});
+			// The Engram vault panel is the same one /gentle:vault opens; like RDD it
+			// takes over the UI after this card closes.
+			rows.push({
+				category,
+				label: () => `Vault: ${isVaultUnlocked() ? "unlocked" : "locked"} · open the switches (/gentle:vault)`,
+				preview: () => ({ title: "Engram vault · per-session switches", sample: "Enter opens the vault panel: unlock once with hidden input, then switch entries on or off for this session. The agent never sees a credential." }),
+				action: () => {
+					if (closed) return;
+					vaultHandoff = true;
+					close();
 				},
 			});
 			category = "History";
@@ -3793,6 +3808,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				}, { overlay: true, overlayOptions: { anchor: "center", width: "70%", minWidth: 60, maxHeight: "85%" } });
 			} finally { close(); }
 			if (rddHandoff && currentRddSession()) await rddHandoff.open();
+			if (vaultHandoff) await openVaultPanel(ctx);
 			if (reloadRequested) await ctx.reload();
 		},
 	});

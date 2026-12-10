@@ -22,6 +22,7 @@ export const SHARED_CONFIG_FILES: readonly string[] = Object.freeze([
 	"banner.json",
 	"builtin-codemode-optout.json",
 	"background-subagents.json",
+	"background-subagents-default-on.json",
 	"double-esc-cancel.json",
 	"runtime-guardrails.json",
 	"persona.json",

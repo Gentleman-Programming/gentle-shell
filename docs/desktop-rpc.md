@@ -1493,7 +1493,7 @@ No path, command hint, or display text crosses the wire. `status_unavailable` an
 
 ### `get_background_subagents`
 
-Reads the background-subagents policy the way `/gentle:background-subagents status` resolves it for this session's project: the project file `.pi/gentle-ai/background-subagents.json`, then the machine-wide file in the Gentle config home, then `GENTLE_PI_BACKGROUND_SUBAGENTS`, then the default `off`. Params must be an empty object. It has no side effects and emits no event.
+Reads the background-subagents policy the way `/gentle:background-subagents status` resolves it for this session's project: the project file `.pi/gentle-ai/background-subagents.json`, then the machine-wide file in the Gentle config home, then `GENTLE_PI_BACKGROUND_SUBAGENTS`, then the default `on`. Params must be an empty object. It has no side effects and emits no event.
 
 ```json
 {
@@ -2228,7 +2228,7 @@ for (const provider of getProviderConfigs()) runtime.registerNativeProvider(prov
 - **Same providers as the session.** Each entry is the provider the extension registers, with its own `login()`, so `runtime.login()` stores the result in `auth.json` exactly as `/login` does.
 - **No credential on the channel.** The secret goes from the host's prompt to Pi's runtime; nothing crosses Desktop RPC.
 - **gentle-pi's providers only.** Third-party extension providers are not included.
-- **Works across Pi versions without failing at import.** `runtime/nan-provider.mjs` loads Pi's stable per-API subpath (`@earendil-works/pi-ai/api/openai-completions.lazy`) on the first stream, and falls back to the `compat` entrypoint on a Pi that predates it — preferring the stable surface without dropping older hosts, and never registering every built-in API in the host's registry. Neither load happens at module import, and the open `*` peer range stays as policy.
+- **Works across Pi versions without failing at import.** `runtime/nan-provider.mjs` loads Pi's stable per-API subpath (`@earendil-works/pi-ai/api/openai-completions.lazy`) on the first stream, and falls back to the `compat` entrypoint when that subpath is missing or unexported on an older Pi, and also when Pi 1.8.0's extension loader resolves it through its CommonJS alias view and fails with `MODULE_NOT_FOUND` — preferring the stable surface without dropping older hosts, and never registering every built-in API in the host's registry. Any other resolution error still fails the stream. Neither load happens at module import, and the open `*` peer range stays as policy.
 
 ## Verification
 

@@ -106,3 +106,36 @@ test("gentle-shell#3082: a safety-guard denial is reportable evidence in the han
 		"mark that probe unverified",
 	], "denial evidence handoff");
 });
+
+test("S2: browser probes require established output isolation before the first call", () => {
+	containsAll(verify, [
+		"Before the first Playwright MCP call",
+		"local stdio server",
+		"PLAYWRIGHT_MCP_OUTPUT_DIR",
+		"--output-dir",
+		"explicit filenames",
+		"remote, unsupported, or unknown",
+		"skip the browser probe and report it unverified",
+		"including hidden and ignored files",
+	], "browser artifact isolation");
+});
+
+// Discord report after gentle-shell#2946: the verifier could reach Playwright
+// through MCP but had no background job, so it could not keep `pnpm dev`
+// running for its probes. It declares the child job tools and may serve its
+// scratch copy on loopback only, stopping every job before it returns.
+test("verify declares the child job tools and serves only its scratch copy on loopback", () => {
+	const frontmatter = verify.split("---")[1] ?? "";
+	for (const tool of ["bash_background", "job_stop", "job_list"]) assert.ok(frontmatter.includes(`\n  - ${tool}\n`), `verify must declare ${tool}`);
+	assert.ok(!/\n {2}- monitor\n/.test(frontmatter), "monitor stays parent-only");
+	containsAll(verify, [
+		"start a local dev server or preview as a background job with `bash_background` only from your scratch copy, never from the workspace",
+		"Bind it to loopback (`127.0.0.1` or `localhost`) on a free port of its own, never a port another server already holds",
+		"check that what answers there is the server you started, and reach it only on loopback",
+		"a browser, Playwright, or an MCP tool against that loopback address is allowed",
+		"anything external and every install stay forbidden",
+		"Stop every job you started with `job_stop` before returning and list each one (job id and command) in your result",
+		"When `bash_background` is unavailable, report each probe that needs the server unverified with its exact command",
+		"No network, no installs, no writes outside the scratch directory.",
+	], "scratch server rule");
+});

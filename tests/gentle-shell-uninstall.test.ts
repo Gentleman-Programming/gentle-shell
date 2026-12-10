@@ -238,7 +238,7 @@ test("--yes --include-shared also removes exactly the shared Gentle AI configura
 
 test("the shared files are the Gentle AI configuration Gentle Shell writes", () => {
 	assert.deepEqual([...SHARED_CONFIG_FILES].sort(), [
-		"background-subagents.json", "banner.json", "builtin-codemode-optout.json", "double-esc-cancel.json",
+		"background-subagents-default-on.json", "background-subagents.json", "banner.json", "builtin-codemode-optout.json", "double-esc-cancel.json",
 		"persona.json", "profiles.export.json", "profiles.json", "runtime-guardrails.json",
 	]);
 });

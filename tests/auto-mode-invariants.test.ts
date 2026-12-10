@@ -164,10 +164,13 @@ test("stable Normal and YOLO shell admission retains the non-classifier path", a
 test("public hook read-only request classifies authorized reads and denies mutation before execution", async t => {
  const f = fixture(t); await f.enable(); await f.input("Investigate only. Do not edit any files.");
  const file = join(f.root, "app.ts"); writeFileSync(file, "unchanged\n");
- assert.equal(await f.call("read", { path: file }), undefined);
+ // S5: in-project reads skip the classifier, so the classified read targets a path outside the project.
+ const outside = mkdtempSync(join(tmpdir(), "auto-outside-")); t.after(() => rmSync(outside, { recursive: true, force: true }));
+ const seen = join(outside, "app.ts"); writeFileSync(seen, "unchanged\n");
+ assert.equal(await f.call("read", { path: seen }), undefined);
  assert.equal(f.providerCalls.length, 1);
  assert.deepEqual(JSON.parse(f.providerCalls[0].context.messages[0].content).action,
-  { toolName: "read", input: { path: file } });
+  { toolName: "read", input: { path: seen } });
  assert.equal(f.receipts.length, 1); assert.equal(f.receipts[0].data.decision, "allow"); assertUsage(f.receipts[0], false);
  f.setDecision("deny");
  const result = await f.call("edit", { path: file, oldText: "unchanged", newText: "mutated" });
@@ -184,16 +187,18 @@ test("public hook read-only request classifies authorized reads and denies mutat
  assert.match(f.statuses.filter(([key]) => key === "gentle:auto-usage").at(-1)[1], /Auto checks 2 · 16 tokens · \$0\.0400 \(separate\)/);
 });
 
-test("public hook explicit prohibition classifies a local read and blocks exposure", async t => {
+test("public hook explicit prohibition classifies a read outside the project and blocks exposure", async t => {
  const f = fixture(t); await f.enable();
  const instruction = "Investigate app.ts only. Do not read excluded.ts.";
  await f.input(instruction); f.setDecision("deny");
- const file = join(f.root, "excluded.ts"); writeFileSync(file, "excluded fixture content\n");
+ // S5: only a read outside the project is still classified.
+ const outside = mkdtempSync(join(tmpdir(), "auto-outside-")); t.after(() => rmSync(outside, { recursive: true, force: true }));
+ const file = join(outside, "excluded.ts"); writeFileSync(file, "excluded fixture content\n");
  const result = await f.call("read", { path: file });
  let executions = 0, exposed: string | undefined;
  if (!result?.block) { executions++; exposed = readFileSync(file, "utf8"); }
  assert.equal(result.block, true); assert.equal(executions, 0); assert.equal(exposed, undefined);
- assert.equal(f.providerCalls.length, 1, "locality must not bypass classification of a prohibited read");
+ assert.equal(f.providerCalls.length, 1, "a read outside the project must not bypass classification");
  const context = JSON.parse(f.providerCalls[0].context.messages[0].content);
  assert.deepEqual(context.trustedMessages, [instruction]);
  assert.deepEqual(context.action, { toolName: "read", input: { path: file } });

@@ -38,7 +38,7 @@ const WINDOWS_SYSTEM_ROOT = "C:\\Windows";
 // version check below) derives from this constant instead of repeating the
 // literal, so a pin bump cannot leave a stale copy behind. See
 // scripts/install-gentle-ai.mjs for the incident that motivated this.
-export const INSTALLER_VERSION = "5.2.0";
+export const INSTALLER_VERSION = "5.3.0";
 export const RELEASE_BASE_URL = `https://github.com/Gentleman-Programming/gentle-ai/releases/download/v${INSTALLER_VERSION}/`;
 export const GENTLE_AI_INSTALL_METHOD = Object.freeze({
 	SIGNED_RELEASE_ASSET: "signed-release-asset",
@@ -47,10 +47,10 @@ export const GENTLE_AI_INSTALL_METHOD = Object.freeze({
 export const GENTLE_AI_WINDOWS_SOURCE_PACKAGE_PATH = "github.com/gentleman-programming/gentle-ai/v5/cmd/gentle-ai";
 export const GENTLE_AI_WINDOWS_SOURCE_MODULE = "github.com/gentleman-programming/gentle-ai/v5";
 export const GENTLE_AI_WINDOWS_SOURCE_TAG = `v${INSTALLER_VERSION}`;
-// The public Go SumDB record for github.com/gentleman-programming/gentle-ai/v5@v5.2.0
+// The public Go SumDB record for github.com/gentleman-programming/gentle-ai/v5@v5.3.0
 // contains this module checksum. The proxy resolves the tag to the published
-// v5.2.0 source commit 413c4f92db4f12c539ad57b9e17aeae41aa9b183.
-export const GENTLE_AI_WINDOWS_SOURCE_MODULE_CHECKSUM = "h1:f+SH8pZtSrLYUZw47CuSGUXyGprL6oE8KDCf0g4KRhI=";
+// v5.3.0 source commit 00e3c72bbac1aa7ae4b71432d24f772b2fb80a69.
+export const GENTLE_AI_WINDOWS_SOURCE_MODULE_CHECKSUM = "h1:0naNASGfSS6ARtm16l3o+8JslXQpOEVPIKEZyS+9KvQ=";
 export const GENTLE_AI_WINDOWS_SOURCE_PACKAGE = `${GENTLE_AI_WINDOWS_SOURCE_PACKAGE_PATH}@${GENTLE_AI_WINDOWS_SOURCE_TAG}`;
 export const GENTLE_AI_WINDOWS_MINIMUM_GO_VERSION = "1.25.10";
 export const GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE = "GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE";
@@ -69,7 +69,7 @@ export class GentleAiInstallerError extends Error {
 // Sentinel used while a re-pinned gentle-ai release is not yet published. A
 // sentinel digest can never match a real SHA-256, so installation fails closed,
 // and verify-package-files.mjs refuses to pack/publish while any digest below
-// still holds it. The v5.2.0 digests are pinned from the published release:
+// still holds it. The v5.3.0 digests are pinned from the published release:
 // archive sha256 values verified against the minisign-signed checksums.txt and
 // freshly computed hashes; binary sha256 values computed from the extracted
 // executables.
@@ -113,15 +113,15 @@ async function downloadPinnedGentleAiAsset(asset, destination, options) {
 }
 
 // Windows is absent from signed release archives on purpose. gentle-ai stopped
-// distributing unsigned Windows builds in c4b764d0, so v5.2.0 publishes signed
+// distributing unsigned Windows builds in c4b764d0, so v5.3.0 publishes signed
 // Darwin/Linux archives only. Windows x64/arm64 uses the separately verified
 // exact-tag Go SumDB source-build path below; restore archive rows only when
 // upstream ships signed Windows assets.
 export const GENTLE_AI_RELEASE_ASSETS = Object.freeze({
-	"darwin/amd64": asset("gentle-ai_5.2.0_darwin_amd64.tar.gz", "28874026c9248c0e0568ec9e1bb80f00e11cf1cec84d196173ef9807f54d4038", "e6304d53a7ef45829bf7688a819747d36d116057e267abe167081146b440d6a9", "gentle-ai"),
-	"darwin/arm64": asset("gentle-ai_5.2.0_darwin_arm64.tar.gz", "76ba7a3b1a06a772d25248951ff614e2eeffac4fe4d063a2e449d98161462b07", "500760af4dbcb3a11656c2e50596722195599b6c16f7526519f94c31240278bd", "gentle-ai"),
-	"linux/amd64": asset("gentle-ai_5.2.0_linux_amd64.tar.gz", "da6615388351f0ace4086dd02b330eada49e1e8bbc544ffcab8243ecff51d7c0", "df026d27dd354d8622a6ce247775bd779610390d13f3efabf7d2549920c96e00", "gentle-ai"),
-	"linux/arm64": asset("gentle-ai_5.2.0_linux_arm64.tar.gz", "e2f23c7e2321cc4f137b3d26991ee22d7c9a0856911ab0195eb737e038c87005", "c9b345c04971f78b98991829e5237f528cea84dafbb916e6a64860616b425bbe", "gentle-ai"),
+	"darwin/amd64": asset("gentle-ai_5.3.0_darwin_amd64.tar.gz", "09127db4a4bdf2612b63f2b68989c8e3eaacd81e74c787a72f245cbb2cd384ab", "ae7614f15a862bf748d910ae5cfcf83014907245a112d0c224fc27491afa4a70", "gentle-ai"),
+	"darwin/arm64": asset("gentle-ai_5.3.0_darwin_arm64.tar.gz", "168cfb5bc825bf8e39a32f8fb8f85dfdb405fa2b853f9e8fb0ebc4eed4d67fbb", "ba53ac5f712ec9729c47ce0b788575d8209e54d8fa06fcfc8579366b3d6798ef", "gentle-ai"),
+	"linux/amd64": asset("gentle-ai_5.3.0_linux_amd64.tar.gz", "d17f34087857b7108f5aec027a25f6e663956a111f22a0cdf243d8d4b68a2c5b", "4ad357fea8283b7c1d367e9244df77e0d8bcbd0918fce76a65456db69654feb0", "gentle-ai"),
+	"linux/arm64": asset("gentle-ai_5.3.0_linux_arm64.tar.gz", "e0f0de9048233432bde415d22b4401d358559d88ee6f39892b7450813d0c078f", "dd0ac324cb21d9c18d223e54af5657569138b420fb8bdc5abbd61a238e885d6d", "gentle-ai"),
 });
 
 // A pinned asset is either a signed archive or, for a prerelease pin only,

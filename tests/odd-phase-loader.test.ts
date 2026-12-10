@@ -4,6 +4,9 @@ import test from "node:test";
 import { createJiti } from "jiti";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { stripAnsi } from "../lib/terminal-theme.ts";
+import { isolateProcessConfigHome } from "./isolated-config-home.ts";
+
+isolateProcessConfigHome();
 
 initTheme("dark");
 

@@ -295,6 +295,8 @@ const IPC_MARKER = "GENTLE_PI_AGENTS_OWNED_IPC";
 export const CHILD_JOBS_ENV = "GENTLE_PI_AGENTS_CHILD_JOBS";
 const PARENT_NOTIFICATION_TOOL = "subagent_parent_message";
 const VERIFIER_AGENT = "gentle-ai-verify";
+/** The private job tools a child registers once its `bash_background` is admitted (#2266). */
+const CHILD_JOB_TOOLS: ReadonlySet<string> = new Set(["bash_background", "job_stop", "job_list"]);
 /** What a verifier is told when its total budget runs out (S18). */
 export const VERIFY_BUDGET_MESSAGE = "Verification budget exhausted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.";
 /** How long an interrupted verifier has to return its verdict before it is stopped (S18). */
@@ -435,9 +437,12 @@ function requestedWebPackagePaths(request: TaskRequest): string[] {
 // agent reusing a name keeps the catalog.
 const NO_SKILLS_CATALOG_AGENTS = new Set(["gentle-ai-worker", "gentle-ai-explore", "gentle-ai-verify"]);
 
+function installedByPackage(agent: TaskRequest["agent"]): boolean {
+	return agent.scope === "global" && basename(dirname(agent.filePath)) === "agents" && basename(agent.filePath) === `${agent.name}.md`;
+}
+
 function dropsSkillsCatalog(agent: TaskRequest["agent"]): boolean {
-	return NO_SKILLS_CATALOG_AGENTS.has(agent.name) && agent.scope === "global" &&
-		basename(dirname(agent.filePath)) === "agents" && basename(agent.filePath) === `${agent.name}.md`;
+	return NO_SKILLS_CATALOG_AGENTS.has(agent.name) && installedByPackage(agent);
 }
 
 export function childArguments(request: TaskRequest, instructionsPath?: string): string[] {
@@ -907,19 +912,27 @@ export class AgentRunner {
 			delete env.GENTLE_PI_VERIFIER_PREPARER;
 			delete env.GENTLE_PI_VERIFIER_PROBE_RUNNER;
 		}
-		const tools = requestedTools(request);
+		delete env[CHILD_JOBS_ENV];
 		if (request.agent.tools.includes("bash_background")) {
 			const policy = resolveBackgroundSubagentsPolicy(request.cwd, { env: request.env, gentlePiConfigHome: gentlePiConfigHome(request.env) });
-			if (policy.policy === "off") {
+			if (policy.policy === "on") {
+				// Admission passed: the child registers its own private job tools and is
+				// trusted to report job state for the settlement drain.
+				env[CHILD_JOBS_ENV] = "1";
+			} else if (request.agent.name === VERIFIER_AGENT && installedByPackage(request.agent) && request.agent.tools.some((tool) => !CHILD_JOB_TOOLS.has(tool))) {
+				// The packaged verifier still runs without its job tools: its prompt
+				// reports every server-dependent probe unverified with its command.
+				// An empty remainder fails below instead: no --tools would give the
+				// child Pi's default tools (edit, write), not an allowlist.
+				request = { ...request, agent: { ...request.agent, tools: request.agent.tools.filter((tool) => !CHILD_JOB_TOOLS.has(tool)) } };
+			} else {
 				const file = policy.source === "global_file" ? policy.globalFile : policy.projectFile;
 				this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
 				this.finish(id, TASK_STATUS.FAILED, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${file} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
 				return;
 			}
-			// Admission passed: the child registers its own private job tools and is
-			// trusted to report job state for the settlement drain.
-			env[CHILD_JOBS_ENV] = "1";
-		} else delete env[CHILD_JOBS_ENV];
+		}
+		const tools = requestedTools(request);
 		if (tools !== undefined) env[REQUESTED_TOOLS_ENV] = tools;
 		else delete env[REQUESTED_TOOLS_ENV];
 		if (dropsSkillsCatalog(request.agent)) env[CHILD_SKILLS_CATALOG_ENV] = "1";
@@ -964,6 +977,11 @@ export class AgentRunner {
 				scratchIdentity = { realPath: realpathSync(scratchDir), dev: created.dev, ino: created.ino };
 			} catch { /* Without an identity the assignment is reported unavailable, never guessed. */ }
 		} catch { scratchDir = undefined; }
+		if (request.agent.name === VERIFIER_AGENT) {
+			// A default for local stdio servers, not an override of server env or CLI flags.
+			if (scratchDir && scratchIdentity) env.PLAYWRIGHT_MCP_OUTPUT_DIR = join(scratchDir, ".playwright-mcp");
+			else delete env.PLAYWRIGHT_MCP_OUTPUT_DIR;
+		}
 		let child: ChildLike;
 		const launch = this.launchRequest(id, request);
 		try {

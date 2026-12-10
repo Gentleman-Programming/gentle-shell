@@ -99,6 +99,25 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+test("S2: only a verifier with allocated scratch redirects Playwright MCP output", async () => {
+	for (const [name, tmp] of [["gentle-ai-verify", tmpdir()], ["explore", tmpdir()], ["gentle-ai-verify", import.meta.filename]]) {
+		const h = harness();
+		const parent = { TMPDIR: tmp, PLAYWRIGHT_MCP_OUTPUT_DIR: "/parent-output" };
+		const task = h.runner.run(request({ agent: { ...explorer, name }, env: parent }));
+		await tick();
+		const scratch = h.runner.liveScratch(task.id);
+		const childEnv = h.spawnOptions[0].env;
+		h.runner.cancel(task.id); await tick();
+		if (name !== "gentle-ai-verify") assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, parent.PLAYWRIGHT_MCP_OUTPUT_DIR);
+		else if (tmp === import.meta.filename) assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, undefined);
+		else {
+			assert.ok(scratch && "path" in scratch);
+			assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, join(scratch.path, ".playwright-mcp"));
+		}
+		assert.equal(parent.PLAYWRIGHT_MCP_OUTPUT_DIR, "/parent-output");
+	}
+});
+
 test("#3009: runner exposes the packaged preparer only to the verifier", async () => {
 	for (const name of ["gentle-ai-verify", "explore"]) {
 		const h = harness();
@@ -112,31 +131,29 @@ test("#3009: runner exposes the packaged preparer only to the verifier", async (
 });
 
 for (const mode of [AGENT_MODE.TASK, AGENT_MODE.BACKGROUND]) {
-	for (const policy of [undefined, "off", "malformed"] as const) {
-		test(`background capability admission rejects ${mode} with ${policy ?? "default"} policy`, async (t) => {
+	for (const policy of ["off", "malformed"] as const) {
+		test(`background capability admission rejects ${mode} with ${policy} policy`, async (t) => {
 			const root = fs.mkdtempSync(join(tmpdir(), "admission-"));
 			t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 			const config = join(root, "config");
 			const file = join(config, "background-subagents.json");
 			fs.mkdirSync(config);
 			const raw = policy === "malformed" ? "{broken" : JSON.stringify({ schema: "gentle-pi.background-subagents/v1", policy });
-			if (policy) fs.writeFileSync(file, raw);
+			fs.writeFileSync(file, raw);
 			const h = harness({ maxConcurrency: 1 });
 			let launches = 0;
 			const env = { GENTLE_PI_CONFIG_HOME: config, ...(policy === "malformed" ? { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" } : {}) };
 			const task = h.runner.run(request({ cwd: root, env, mode, agent: { ...explorer, tools: ["read", "bash_background"] }, onLaunch: () => { launches++; } }));
 			await tick();
 			assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
-			const target = policy ? file : join(root, ".pi", "gentle-ai", "background-subagents.json");
-			assert.equal(h.store.get(task.id)?.error, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${target} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
+			assert.equal(h.store.get(task.id)?.error, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${file} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
 			assert.equal(h.children.length, 0);
 			assert.equal(h.spawnOptions.length, 0);
 			assert.equal(h.timers.length, 0);
 			assert.equal(launches, 0);
 			assert.deepEqual(h.finishes, [task.id]);
 			assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
-			assert.equal(existsSync(file), policy !== undefined);
-			if (policy) assert.equal(readFileSync(file, "utf8"), raw);
+			assert.equal(readFileSync(file, "utf8"), raw);
 			const next = h.runner.run(request({ cwd: root, env }));
 			await tick();
 			assert.equal(h.store.get(next.id)?.status, TASK_STATUS.RUNNING);
@@ -149,8 +166,9 @@ for (const mode of [AGENT_MODE.TASK, AGENT_MODE.BACKGROUND]) {
 for (const { tools, policy } of [
 	...[undefined, "off"].flatMap(policy => [["read", "unknown_tool"], []].map(tools => ({ tools, policy }))),
 	{ tools: ["read", "bash_background", "grep"], policy: "on" },
+	{ tools: ["read", "bash_background", "grep"], policy: undefined },
 ]) {
-	test(`background capability admission preserves launch for ${tools.join(",") || "default tools"} with ${policy ?? "default off"} policy`, async (t) => {
+	test(`background capability admission preserves launch for ${tools.join(",") || "default tools"} with ${policy ?? "default on"} policy`, async (t) => {
 		const root = fs.mkdtempSync(join(tmpdir(), "admission-"));
 		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 		const h = harness();
@@ -207,6 +225,46 @@ for (const { tools, forwarded } of [
 		await tick();
 		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
 		assert.equal(h.spawnOptions[0].env.GENTLE_PI_AGENTS_CHILD_JOBS, forwarded ? "1" : undefined);
+		h.runner.cancel(task.id);
+		await tick();
+	});
+}
+
+// The packaged verifier declares the job tools so it can keep a scratch dev
+// server running for browser probes; with the policy off it still launches,
+// without them, while every other agent keeps the explicit admission failure.
+const VERIFY_TOOLS = ["read", "grep", "find", "bash", "codemode", "bash_background", "job_stop", "job_list"];
+const PACKAGE_VERIFY = { name: "gentle-ai-verify", scope: "global" as const, filePath: "/home/.pi/agent/agents/gentle-ai-verify.md" };
+for (const { label, agentFields, tools = VERIFY_TOOLS, policy, launched, jobs } of [
+	{ label: "the packaged verifier", agentFields: PACKAGE_VERIFY, policy: "off", launched: true, jobs: false },
+	// Filtering the job tools must never leave an empty list: Pi would then start
+	// the child with its default tools (edit, write) instead of an allowlist.
+	{ label: "a packaged verifier declaring only job tools", agentFields: PACKAGE_VERIFY, tools: ["bash_background", "job_stop", "job_list"], policy: "off", launched: false, jobs: false },
+	{ label: "a project agent named like the verifier", agentFields: { ...PACKAGE_VERIFY, scope: "project" as const, filePath: "/repo/.pi/agents/gentle-ai-verify.md" }, policy: "off", launched: false, jobs: false },
+	{ label: "another agent", agentFields: { name: "explore" }, policy: "off", launched: false, jobs: false },
+	{ label: "the packaged verifier", agentFields: PACKAGE_VERIFY, policy: "on", launched: true, jobs: true },
+]) {
+	test(`background capability admission for ${label} declaring job tools with policy ${policy}`, async (t) => {
+		const root = fs.mkdtempSync(join(tmpdir(), "verify-jobs-"));
+		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+		const h = harness();
+		const env = { GENTLE_PI_CONFIG_HOME: join(root, "config"), GENTLE_PI_BACKGROUND_SUBAGENTS: policy, GENTLE_PI_AGENTS_CHILD_JOBS: "1" };
+		const agent: AgentDefinition = { ...explorer, ...agentFields, tools };
+		const task = h.runner.run(request({ cwd: root, env, agent }));
+		await tick();
+		if (!launched) {
+			assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
+			assert.equal(h.store.get(task.id)?.error, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${join(root, ".pi", "gentle-ai", "background-subagents.json")} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
+			assert.equal(h.spawnOptions.length, 0);
+			return;
+		}
+		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+		assert.equal(h.store.get(task.id)?.error, null);
+		const expected = [...(jobs ? VERIFY_TOOLS : ["read", "grep", "find", "bash", "codemode"]), "subagent_parent_message"].join(",");
+		assert.equal(h.spawnOptions[0].env[REQUESTED_TOOLS_ENV], expected);
+		const args = h.spawnOptions[0].args;
+		assert.equal(args[args.indexOf("--tools") + 1], expected);
+		assert.equal(h.spawnOptions[0].env.GENTLE_PI_AGENTS_CHILD_JOBS, jobs ? "1" : undefined);
 		h.runner.cancel(task.id);
 		await tick();
 	});

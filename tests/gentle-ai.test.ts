@@ -4874,6 +4874,54 @@ test("Save after a refused conflict writes the draft over the refreshed baseline
 	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), edited);
 });
 
+const staleTeamDeleted = '"team" was deleted in another session. Your edits are still on screen; save to create it again, or switch profiles to discard them.';
+
+test("Save refuses a profile another session deleted, keeping the draft on its tab (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, afterOther, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+		shown: "team",
+		other: (writeStore) => writeStore({ fast: { worker: { model: "openai/beta" } } }),
+		actions: [{ type: "save", name: "team", config: edited }],
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "nothing is written, so team stays deleted");
+	assert.ok((screens[1] ?? "").includes(staleTeamDeleted), screens[1]);
+	assert.equal((reopened[1] as { name?: string } | undefined)?.name, "team", "the team tab stays on screen");
+	assert.deepEqual(reopened[1]?.config, edited, "the draft stays on screen");
+	assert.ok((screens[1] ?? "").includes("openai/edited"), screens[1]);
+});
+
+test("Save after a refused deletion creates the profile again from the draft (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+		shown: "team",
+		other: (writeStore) => writeStore({ fast: { worker: { model: "openai/beta" } } }),
+		actions: [{ type: "save", name: "team", config: edited }, { type: "save", name: "team", config: edited }],
+	});
+	const store = readValidProfilesStore(storePath);
+	assert.deepEqual(storedProfile(store.profiles.team), edited, "team is created again from the draft");
+	assert.deepEqual(storedProfile(store.profiles.fast), { worker: { model: "openai/beta" } }, "the other profile is unchanged");
+	assert.deepEqual(Object.keys(store.profiles).sort(), ["fast", "team"]);
+	assert.ok((screens[2] ?? "").includes('Saved "team".'), screens[2]);
+});
+
+test("Make default refuses a profile another session deleted, writing nothing (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, afterOther, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: edited }],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the save nor the claim was written");
+	assert.ok((screens[1] ?? "").includes(staleTeamDeleted), screens[1]);
+	assert.equal((reopened[1] as { name?: string } | undefined)?.name, "team", "the team tab stays on screen");
+	assert.deepEqual(reopened[1]?.config, edited, "the draft stays on screen");
+});
+
 test("rename, delete, duplicate, create and import keep another session's change to another profile (#3739 S2)", async (t) => {
 	const cases: Array<{ action: unknown; input?: string; expect: (store: AgentProfilesFile) => void }> = [
 		{ action: { type: "rename", name: "fast" }, input: "quick", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["quick", "team"]) },

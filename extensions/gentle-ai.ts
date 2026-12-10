@@ -6237,13 +6237,15 @@ function profileRevision(file: AgentProfilesFile, name: string): string | undefi
 	return `${profileDefinitionDigest(file.profiles[name])}:${JSON.stringify(readProfileWorkflow(file, name))}`;
 }
 
-/** A save refused because another session changed the same profile since this screen showed it (#3739 S4). */
+/** A save refused because another session changed or deleted the same profile since this screen showed it (#3739 S4). */
 class ProfileChangedElsewhereError extends Error {
 	readonly profile: string;
 	/** The store as read right before the refused write. */
 	readonly current: AgentProfilesFile;
 	constructor(profile: string, current: AgentProfilesFile) {
-		super(`"${profile}" was changed in another session. Reopened it with the saved values; your edits are still on screen.`);
+		super(hasOwnProfile(current.profiles, profile)
+			? `"${profile}" was changed in another session. Reopened it with the saved values; your edits are still on screen.`
+			: `"${profile}" was deleted in another session. Your edits are still on screen; save to create it again, or switch profiles to discard them.`);
 		this.profile = profile;
 		this.current = current;
 	}
@@ -7375,7 +7377,8 @@ async function openProfilesPanelLoop(
 	async function runProfilesPanelSteps(): Promise<void> {
 		while (true) {
 			if (!isCommandContextActive(ctx)) return;
-			if (selectedName === undefined || !hasOwnProfile(file.profiles, selectedName)) {
+			// A draft of a profile deleted in another session stays on its tab until saved or left (#3739 S4).
+			if (selectedName === undefined || (!hasOwnProfile(file.profiles, selectedName) && draftOverride === undefined)) {
 				selectedName = Object.keys(file.profiles)[0];
 				draftOverride = undefined;
 			}
@@ -7393,7 +7396,8 @@ async function openProfilesPanelLoop(
 			const result = await step(() => showRoutingTablePanel(ctx, {
 				name: shown,
 				config: draftOverride ?? stored,
-				file,
+				// The deleted profile's tab, shown empty so the whole draft reads as unsaved.
+				file: hasOwnProfile(file.profiles, shown) ? file : { ...file, profiles: { ...file.profiles, [shown]: {} } },
 				modeDraft: modeDraftOverride,
 				controlledEngineeringDraft: controlledDraftOverride,
 				sessionBoundName: launch?.name,

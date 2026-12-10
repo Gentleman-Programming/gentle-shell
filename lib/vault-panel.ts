@@ -9,7 +9,7 @@ import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/
 import { Key, matchesKey } from "@earendil-works/pi-tui";
 import { decodePrintableKey } from "./pi-tui-keys.ts";
 import type { VaultEntry, VaultLauncher } from "./vault-broker.ts";
-import { ensureVaultSession, lockVault, unlockVault, vaultBroker, vaultSessionNameFor, vaultSwitches } from "./vault-state.ts";
+import { existingVaultDirectory, lockVault, setVaultSwitch, unlockVault, vaultBroker, vaultSessionNameFor, vaultSwitches } from "./vault-state.ts";
 
 type PanelContext = Pick<ExtensionCommandContext | ExtensionContext, "ui" | "sessionManager" | "hasUI" | "mode">;
 type Theme = { fg(color: string, text: string): string; bold?(text: string): string };
@@ -36,6 +36,39 @@ function rawDestination(entry: VaultEntry): string {
 	if (entry.kind === "http-credential") return metadata.allowed_hosts?.join(", ") ?? "";
 	if (entry.kind === "web-login") return metadata.allowed_origin ?? "";
 	return "";
+}
+
+/** One row of the panel: never a secret, a token or the session name. `changed` entries are shown OFF. */
+export interface VaultStateEntry {
+	name: string;
+	kind: string;
+	destination: string;
+	on: boolean;
+	changed: boolean;
+}
+
+/** What the panel shows for the current session; the desktop app's vault state is the same object. */
+export interface VaultState {
+	/** A vault file is present (as the guard decides it), locked or not. */
+	exists: boolean;
+	unlocked: boolean;
+	/** Empty while locked. */
+	entries: VaultStateEntry[];
+}
+
+/** Reads the vault state for the current session; broker failures are thrown. */
+export async function readVaultState(ctx: Pick<ExtensionContext, "sessionManager">, env: NodeJS.ProcessEnv = process.env): Promise<VaultState> {
+	const broker = vaultBroker();
+	const exists = existingVaultDirectory(env) !== undefined;
+	if (!broker) return { exists, unlocked: false, entries: [] };
+	const name = vaultSessionNameFor(ctx);
+	const [entries, grants] = await Promise.all([broker.entries(), broker.grants()]);
+	const { on, changed } = vaultSwitches(grants, name);
+	return {
+		exists,
+		unlocked: true,
+		entries: entries.map((entry) => ({ name: entry.name, kind: entry.kind, destination: vaultEntryDestination(entry), on: on.has(entry.name), changed: changed.has(entry.name) })),
+	};
 }
 
 const PASTE_MARKERS = /\x1b\[20[01]~/g;
@@ -128,17 +161,13 @@ export async function openVaultPanel(ctx: PanelContext, options: { launcher?: Va
 	if (!vaultBroker() && !(await unlockFromPanel(ctx, options))) return;
 	try {
 		while (true) {
-			const broker = vaultBroker();
-			if (!broker) return;
-			const name = vaultSessionNameFor(ctx);
-			const [entries, grants] = await Promise.all([broker.entries(), broker.grants()]);
-			const { on, changed } = vaultSwitches(grants, name);
-			const rows = entries.map((entry) => {
-				const destination = vaultEntryDestination(entry);
-				const note = changed.has(entry.name) ? " · destination changed: switch on again" : "";
-				return { entry, on: on.has(entry.name), label: `${on.has(entry.name) ? "ON " : "OFF"}  ${entry.name} · ${entry.kind}${destination ? ` · ${destination}` : ""}${note}` };
+			const view = await readVaultState(ctx);
+			if (!view.unlocked) return;
+			const rows = view.entries.map((entry) => {
+				const note = entry.changed ? " · destination changed: switch on again" : "";
+				return { entry, label: `${entry.on ? "ON " : "OFF"}  ${entry.name} · ${entry.kind}${entry.destination ? ` · ${entry.destination}` : ""}${note}` };
 			});
-			const title = entries.length === 0
+			const title = rows.length === 0
 				? "Engram vault · no entries yet (add them in a terminal with `engram vault add`)"
 				: "Engram vault · switches for this session (the agent never sees a credential)";
 			const choice = await ctx.ui.select(title, [...rows.map((row) => row.label), LOCK, CLOSE]);
@@ -150,11 +179,7 @@ export async function openVaultPanel(ctx: PanelContext, options: { launcher?: Va
 			}
 			const row = rows.find((item) => item.label === choice);
 			if (!row) return;
-			if (row.on) await broker.revoke(name, row.entry.name);
-			else {
-				await ensureVaultSession(ctx);
-				await broker.grant(name, row.entry.name);
-			}
+			await setVaultSwitch(ctx, row.entry.name, !row.entry.on);
 		}
 	} catch (error) {
 		ctx.ui.notify(`Vault: ${error instanceof Error ? error.message : "request failed"}`, "error");

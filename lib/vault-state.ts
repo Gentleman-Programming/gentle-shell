@@ -15,7 +15,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, rmdirSync, 
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { unlockVaultBroker, type VaultBroker, type VaultBrokerOptions, type VaultGrantSession } from "./vault-broker.ts";
+import { unlockVaultBroker, type VaultBroker, type VaultBrokerOptions, type VaultGrantSession, type VaultLauncher } from "./vault-broker.ts";
 
 interface VaultSession {
 	name: string;
@@ -36,10 +36,42 @@ interface VaultProcessState {
 	loginGeneration?: number;
 	/** Whether the process exit hook that removes the login files is registered. */
 	loginExitHook?: boolean;
+	/** The /gentle:vault extension of this process: how it starts the broker and where it looks for a vault. */
+	owner?: VaultOwner;
+	/** Told after every change of the lock state or of a switch, whoever made it. */
+	observers?: Set<() => void>;
+}
+
+/** What the vault extension of this process (never a subagent's) registers for the desktop app's door. */
+export interface VaultOwner {
+	launcher: VaultLauncher;
+	env: NodeJS.ProcessEnv;
 }
 
 const stateKey = Symbol.for("gentle-pi.vault.state");
 const state: VaultProcessState = ((globalThis as typeof globalThis & { [stateKey]?: VaultProcessState })[stateKey] ??= { sessions: new Map() });
+
+/** Registers this process's vault extension; without one, the desktop app's vault methods answer vault_unavailable. */
+export function setVaultOwner(owner: VaultOwner): void {
+	state.owner = owner;
+}
+
+export function vaultOwner(): VaultOwner | undefined {
+	return state.owner;
+}
+
+/** Calls `listener` after every unlock, lock (any cause) and switch change; returns the unsubscribe. */
+export function observeVaultChanges(listener: () => void): () => void {
+	const observers = (state.observers ??= new Set());
+	observers.add(listener);
+	return () => { observers.delete(listener); };
+}
+
+function vaultChanged(): void {
+	for (const listener of [...(state.observers ?? [])]) {
+		try { listener(); } catch { /* an observer never breaks a vault change */ }
+	}
+}
 
 export function isVaultUnlocked(): boolean {
 	return state.broker !== undefined && !state.broker.locked;
@@ -124,8 +156,10 @@ export function setVaultBroker(broker: VaultBroker): void {
 		state.stopped = broker.stop();
 		restoreSshAgentVariables();
 		removeVaultLoginFiles();
+		vaultChanged();
 	});
 	if (!broker.locked) removeSshAgentVariables();
+	vaultChanged();
 }
 
 /**
@@ -144,7 +178,10 @@ export async function lockVault(): Promise<void> {
 	state.sessions.clear();
 	restoreSshAgentVariables();
 	removeVaultLoginFiles();
-	if (broker) state.stopped = broker.stop();
+	if (broker) {
+		state.stopped = broker.stop();
+		vaultChanged();
+	}
 	await state.stopped;
 }
 
@@ -289,6 +326,24 @@ export async function ensureVaultSession(ctx: Pick<ExtensionContext, "sessionMan
 	} catch (error) {
 		if (session.token === pending) session.token = undefined;
 		throw error;
+	}
+}
+
+/**
+ * Turns one entry on (grant, creating this session's broker session on first
+ * need) or off (revoke) for the current session. The one way both the
+ * terminal panel and the desktop app change a switch.
+ */
+export async function setVaultSwitch(ctx: Pick<ExtensionContext, "sessionManager">, entry: string, on: boolean): Promise<void> {
+	const broker = vaultBroker();
+	if (!broker) throw new Error("The Engram vault is locked.");
+	try {
+		if (on) {
+			const { name } = await ensureVaultSession(ctx);
+			await broker.grant(name, entry);
+		} else await broker.revoke(vaultSessionNameFor(ctx), entry);
+	} finally {
+		vaultChanged();
 	}
 }
 

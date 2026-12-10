@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateTail, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_VAULT_LAUNCHER, type VaultEntry, type VaultLauncher } from "../lib/vault-broker.ts";
 import { openVaultPanel, vaultEntryDestination, visibleText } from "../lib/vault-panel.ts";
-import { ensureVaultSession, lockVault, removeStaleVaultLoginDirectories, removeVaultLoginFiles, vaultBroker, vaultLoginDirectory, vaultLoginGeneration, vaultSessionNameFor, vaultSwitches } from "../lib/vault-state.ts";
+import { ensureVaultSession, lockVault, removeStaleVaultLoginDirectories, removeVaultLoginFiles, setVaultOwner, vaultBroker, vaultLoginDirectory, vaultLoginGeneration, vaultSessionNameFor, vaultSwitches } from "../lib/vault-state.ts";
 
 export interface GentleVaultDeps {
 	launcher?: VaultLauncher;
@@ -396,6 +396,10 @@ export function createGentleVaultExtension(deps: GentleVaultDeps = {}) {
 		// Subagents get no vault tools: the vault and its switches belong to the
 		// primary session the user drives.
 		if (env.GENTLE_PI_AGENTS_CHILD === "1") return;
+		// The standalone desktop app's vault methods (lib/desktop-rpc-vault.ts)
+		// start the broker exactly as /gentle:vault does, and work only where
+		// this extension runs (elsewhere they answer vault_unavailable).
+		setVaultOwner({ launcher, env });
 		// Session files of a Gentle Shell process that was killed before its exit hook ran.
 		removeStaleVaultLoginDirectories();
 

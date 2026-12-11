@@ -449,7 +449,7 @@ const GLM_OVERRIDE_MAP = { off: null, minimal: null, low: "low", medium: null, h
 
 for (const [routed, sent] of [["medium", "high"], ["xhigh", "max"]] as const) {
 	test(`records that a routed ${routed} effort reached the provider as ${sent}`, async () => {
-		const model = fakeModel({ provider: "nan", id: "glm5.3", maxTokens: 131_072, contextWindow: 1_000_000, thinkingLevelMap: GLM_OVERRIDE_MAP } as Partial<Model<Api>>);
+		const model = fakeModel({ api: "openai-completions", provider: "nan", id: "glm5.3", maxTokens: 131_072, contextWindow: 1_000_000, thinkingLevelMap: GLM_OVERRIDE_MAP } as Partial<Model<Api>>);
 		const refused = expectRefused(await runInProcessReviewer(baseRequest({ routingKey: "review-resilience", thinking: routed }), {
 			registry: { ...fakeRegistry([model]), find: () => model }, complete: chunkReplayingComplete(nanCutoffAssistant(), NAN_CUTOFF_CHUNKS),
 		}));
@@ -460,13 +460,26 @@ for (const [routed, sent] of [["medium", "high"], ["xhigh", "max"]] as const) {
 }
 
 test("a supported effort is recorded as sent unchanged and the refusal does not mention rounding", async () => {
-	const model = fakeModel({ provider: "nan", id: "glm5.3", maxTokens: 131_072, contextWindow: 1_000_000, thinkingLevelMap: GLM_OVERRIDE_MAP } as Partial<Model<Api>>);
+	const model = fakeModel({ api: "openai-completions", provider: "nan", id: "glm5.3", maxTokens: 131_072, contextWindow: 1_000_000, thinkingLevelMap: GLM_OVERRIDE_MAP } as Partial<Model<Api>>);
 	const refused = expectRefused(await runInProcessReviewer(baseRequest({ thinking: "low" }), {
 		registry: { ...fakeRegistry([model]), find: () => model }, complete: chunkReplayingComplete(nanCutoffAssistant(), NAN_CUTOFF_CHUNKS),
 	}));
 	assert.equal(refused.evidence?.reasoning, "low");
 	assert.equal(refused.evidence?.effectiveReasoning, "low");
 	assert.match(refused.message, /\(now low\), or route this lens/);
+	assert.doesNotMatch(refused.message, /sent as/);
+});
+
+// anthropic-messages maps the routed label itself (xhigh goes out as high) and never
+// calls clampThinkingLevel, so the generic clamp would claim "max". No effective
+// level is recorded for an adapter that does not clamp.
+test("records no effective effort for an adapter that maps the label without clamping it", async () => {
+	const model = fakeModel({ api: "anthropic-messages", provider: "github-copilot", id: "claude-sonnet-4.6", thinkingLevelMap: { xhigh: null } } as Partial<Model<Api>>);
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ thinking: "xhigh" }), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: chunkReplayingComplete(nanCutoffAssistant(), []),
+	}));
+	assert.equal(refused.evidence?.reasoning, "xhigh");
+	assert.equal(refused.evidence?.effectiveReasoning, undefined);
 	assert.doesNotMatch(refused.message, /sent as/);
 });
 

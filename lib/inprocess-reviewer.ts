@@ -178,13 +178,26 @@ function resolveReasoning(thinking: string | undefined, model: Model<Api>): Reas
 }
 
 /**
- * The level pi-ai actually forwards for a routed label (#1607). Its streamSimple
- * clamps the label to the model's supported levels before mapping it, and a
- * `null` thinkingLevelMap entry marks a level unsupported, so the routed label
- * alone can misreport what reached the provider. Evidence only: a failure here
- * leaves the fact out and never changes the request.
+ * The pi-ai adapters whose streamSimple clamps the routed label with
+ * clampThinkingLevel before mapping it (checked against pi-ai 1.8.0). Others,
+ * such as anthropic-messages, map the label their own way, so the generic clamp
+ * would misreport what they send and the fact is left out for them.
+ */
+const CLAMPING_REASONING_APIS: ReadonlySet<string> = new Set([
+	"openai-completions", "openai-responses", "openai-codex-responses", "azure-openai-responses",
+	"google-generative-ai", "google-vertex", "mistral-conversations",
+]);
+
+/**
+ * The level pi-ai actually forwards for a routed label (#1607). The adapters in
+ * CLAMPING_REASONING_APIS clamp the label to the model's supported levels before
+ * mapping it, and a `null` thinkingLevelMap entry marks a level unsupported, so
+ * the routed label alone can misreport what reached the provider. Evidence only:
+ * an unknown adapter or a failure here leaves the fact out and never changes the
+ * request.
  */
 function effectiveReasoningLevel(model: Model<Api>, level: ThinkingLevel): string | undefined {
+	if (!CLAMPING_REASONING_APIS.has(String(model.api))) return undefined;
 	try {
 		const clamped: unknown = clampThinkingLevel(model, level);
 		return typeof clamped === "string" ? clamped : undefined;

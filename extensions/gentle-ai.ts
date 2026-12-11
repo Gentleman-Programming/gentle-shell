@@ -6292,10 +6292,14 @@ class ProfileChangedElsewhereError extends Error {
 	readonly profile: string;
 	/** The store as read right before the refused write. */
 	readonly current: AgentProfilesFile;
-	constructor(profile: string, current: AgentProfilesFile) {
-		super(hasOwnProfile(current.profiles, profile)
-			? `"${profile}" was changed in another session. Reopened it with the saved values; your edits are still on screen.`
-			: `"${profile}" was deleted in another session. Your edits are still on screen; save to create it again, or switch profiles to discard them.`);
+	constructor(profile: string, current: AgentProfilesFile, edited = true) {
+		super(!hasOwnProfile(current.profiles, profile)
+			? edited
+				? `"${profile}" was deleted in another session. Your edits are still on screen; save to create it again, or switch profiles to discard them.`
+				: `"${profile}" was deleted in another session. It is no longer on screen.`
+			: edited
+				? `"${profile}" was changed in another session. Reopened it with the saved values; your edits are still on screen.`
+				: `"${profile}" was changed in another session. Reopened it with the saved values.`);
 		this.profile = profile;
 		this.current = current;
 	}
@@ -7370,9 +7374,10 @@ async function openProfilesPanelLoop(
 			: undefined;
 	};
 	// This screen's save of one profile, applied to the store read right before the write.
-	const saveMutation = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean) =>
+	// `edited` is false when the screen shows the stored routing as it was: the refusal then has no edits to keep.
+	const saveMutation = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean, edited = true) =>
 		(current: AgentProfilesFile): AgentProfilesFile => {
-			if (profileRevision(current, name) !== baselineOf(name).revision) throw new ProfileChangedElsewhereError(name, current);
+			if (profileRevision(current, name) !== baselineOf(name).revision) throw new ProfileChangedElsewhereError(name, current, edited);
 			let next = hasOwnProfile(current.profiles, name)
 				? updateProfile(current, name, cloneModelConfig(config))
 				: createProfile(current, name, cloneModelConfig(config));
@@ -7584,7 +7589,7 @@ async function openProfilesPanelLoop(
 						const report: ProfilesPanelReport = {
 							saveDraft: (current) => {
 								try {
-									return saveMutation(previous, result.config)(current);
+									return saveMutation(previous, result.config, undefined, undefined, edited)(current);
 								} catch (error) {
 									if (error instanceof ProfileChangedElsewhereError) refused = error;
 									throw error;

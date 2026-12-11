@@ -5019,10 +5019,7 @@ test("Make default with no edits refuses a profile another session changed, writ
 		confirm: true,
 	});
 	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the claim nor a save was written");
-	assert.ok(
-		(screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'),
-		screens[1],
-	);
+	assert.ok((screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values.'), screens[1]);
 });
 
 test("Make default with no edits still claims an unchanged profile (#3739 S3)", async (t) => {
@@ -5049,7 +5046,7 @@ test("Make default with no edits refuses a profile another session deleted, writ
 		confirm: true,
 	});
 	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the claim nor a save was written");
-	assert.ok((screens[1] ?? "").includes(staleTeamDeleted), screens[1]);
+	assert.ok((screens[1] ?? "").includes('"team" was deleted in another session. It is no longer on screen.'), screens[1]);
 });
 
 // A failed apply still restores the default it replaced. The race the fix guards
@@ -5094,6 +5091,7 @@ test("a screen with no edits refused on a deleted profile has nothing to save (#
 		confirm: true,
 	});
 	assert.equal(readFileSync(storePath, "utf8"), afterOther, "a no-edit screen never re-creates the deleted profile");
+	assert.ok((screens[1] ?? "").includes('"team" was deleted in another session.'), screens[1]);
 	// With nothing to keep, the screen moves off the deleted tab instead of offering to re-create it.
 	assert.ok(!(screens[1] ?? "").includes("● 1 unsaved"), screens[1]);
 	assert.ok(!(screens[2] ?? "").includes('Saved "team".'), screens[2]);

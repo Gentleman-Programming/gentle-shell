@@ -6844,14 +6844,16 @@ async function runProfilesPanelAction(
 						restored = restored === "" ? "" : restored;
 					}
 				}
-				// Only the marker goes back; a draft saved with the claim stays saved.
+					// Only the marker goes back, and only while this claim is still the
+					// default: another session may have claimed since. A draft saved with
+					// the claim stays saved.
 				let restoredFile = claimed;
 				try {
 					restoredFile = updateProfilesFile(path, (current) => ({
 						...current,
-						active: previousActive !== undefined && hasOwnProfile(current.profiles, previousActive) ? previousActive : undefined,
+						active: current.active === result.name && previousActive !== undefined && hasOwnProfile(current.profiles, previousActive) ? previousActive : current.active,
 					}));
-					restored = restored === "" ? "active marker" : `${restored} and active marker`;
+					if (claimed.active === result.name) restored = restored === "" ? "active marker" : `${restored} and active marker`;
 				} catch {
 					restored = restored === "" ? "nothing" : restored;
 				}
@@ -7574,28 +7576,27 @@ async function openProfilesPanelLoop(
 					try {
 						// Make default saves what you see, but only once the guarded global
 						// apply is confirmed: the save rides in the same write as the claim,
-						// so No leaves the store untouched (#3739 S3).
+						// so No leaves the store untouched (#3739 S3). It runs with or without
+						// edits, so the conflict check also covers a stale screen pressing `d`.
 						let refused: ProfileChangedElsewhereError | undefined;
-						const report: ProfilesPanelReport = differsFromStore(previous, result.config)
-							? {
-								saveDraft: (current) => {
-									try {
-										return saveMutation(previous, result.config)(current);
-									} catch (error) {
-										if (error instanceof ProfileChangedElsewhereError) refused = error;
-										throw error;
-									}
-								},
-							}
-							: {};
+						const report: ProfilesPanelReport = {
+							saveDraft: (current) => {
+								try {
+									return saveMutation(previous, result.config)(current);
+								} catch (error) {
+									if (error instanceof ProfileChangedElsewhereError) refused = error;
+									throw error;
+								}
+							},
+						};
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(result.config) }, report));
 						if (refused) {
 							refreshAfterConflict(refused, result.config);
 							continue;
 						}
-						const saved = report.saveDraft !== undefined && !differsFromStore(previous, result.config);
+						const saved = !differsFromStore(previous, result.config);
 						// Declined or failed: the unsaved edits stay on screen.
-						if (report.saveDraft !== undefined && !saved) draftOverride = result.config;
+						if (!saved) draftOverride = result.config;
 						const prefix = saved ? `Saved "${previous}". ` : "";
 						feedback = file.active === previous
 							? `${prefix}"${previous}" is the default for new sessions.`

@@ -4735,6 +4735,8 @@ async function staleProfilesScreen(
 		actions: unknown[];
 		confirm?: boolean;
 		input?: string;
+		/** Corre después de abrir la pantalla y antes de la acción: simula otra sesión o una falla. */
+		beforeAction?: (fixture: { agentHome: string }) => void;
 	},
 ): Promise<{ storePath: string; afterOther: string; confirms: number; screens: string[]; reopened: Array<{ config?: AgentModelConfig } | undefined> }> {
 	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
@@ -4761,6 +4763,7 @@ async function staleProfilesScreen(
 			let shown: { config?: AgentModelConfig } | undefined;
 			factory(tui, theme, undefined, (value) => { shown = value as { config?: AgentModelConfig }; }).handleInput("u");
 			reopened.push(shown);
+			options.beforeAction?.(fixture);
 			const action = options.actions[screens.length - 1];
 			if (typeof action === "string") {
 				let pressed: unknown;
@@ -5004,6 +5007,68 @@ test("Make default refuses a profile another session deleted, writing nothing (#
 	assert.ok((screens[1] ?? "").includes(staleTeamDeleted), screens[1]);
 	assert.equal((reopened[1] as { name?: string } | undefined)?.name, "team", "the team tab stays on screen");
 	assert.deepEqual(reopened[1]?.config, edited, "the draft stays on screen");
+});
+
+test("Make default with no edits refuses a profile another session changed, writing nothing (#3739 S1, S4)", async (t) => {
+	const { storePath, afterOther, screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the claim nor a save was written");
+	assert.ok(
+		(screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'),
+		screens[1],
+	);
+});
+
+test("Make default with no edits still claims an unchanged profile (#3739 S3)", async (t) => {
+	const { storePath } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamBefore, old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }],
+		confirm: true,
+	});
+	const store = readValidProfilesStore(storePath);
+	assert.equal(store.active, "team");
+	assert.deepEqual(storedProfile(store.profiles.team), staleTeamBefore);
+});
+
+test("Make default with no edits refuses a profile another session deleted, writing nothing (#3739 S4)", async (t) => {
+	const { storePath, afterOther, screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the claim nor a save was written");
+	assert.ok((screens[1] ?? "").includes(staleTeamDeleted), screens[1]);
+});
+
+// A failed apply still restores the default it replaced. The race the fix guards
+// (another session claiming between this claim and the rollback) has no public
+// seam to drive, so it is not pinned here.
+test("a rolled-back Make default restores the previous default it replaced (#3739 review, F2)", async (t) => {
+	const { storePath, screens } = await staleProfilesScreen(t, {
+		profiles: { team: { orchestrator: { model: "openai/alpha", thinking: "high" }, worker: { model: "openai/alpha" } }, old: {} },
+		active: "old",
+		shown: "team",
+		// An unreadable settings.json makes the orchestrator write fail after the claim.
+		beforeAction: ({ agentHome }) => writeFileSync(join(agentHome, "settings.json"), "{ not json\n"),
+		other: (writeStore) => writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" }, worker: { model: "openai/alpha" } }, old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: { orchestrator: { model: "openai/alpha", thinking: "high" }, worker: { model: "openai/alpha" } } }],
+		confirm: true,
+	});
+	assert.equal(readValidProfilesStore(storePath).active, "old", "the previous default is restored");
+	console.log("SCREEN", screens[1]?.slice(-400));
+	assert.match(screens[1] ?? "", /was not made the default/);
 });
 
 test("rename, delete, duplicate, create and import keep another session's change to another profile (#3739 S2)", async (t) => {

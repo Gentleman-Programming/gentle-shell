@@ -3,14 +3,15 @@
 // `serve` TLS/HTTP modules. It lists the activations that opted in and delivers
 // a message to the passive inbox; it never serves sessions, terminals, files or
 // session control, and it opens no UDP listener, so a peer is reached only at
-// the address the caller configured.
+// the address the caller configured. While its owner runs a pairing, it also
+// answers the four pairing routes, which the pairing itself authorizes.
 
 
 import { isIPv4,                          } from "node:net";
 
 
 import { HttpError, need, readJsonBody, sendError, sendJson } from "./serve-http.mjs";
-import { createServeListener,                       } from "./serve-tls.mjs";
+import { createServeListener, PAIR_PROOF,                       } from "./serve-tls.mjs";
 
 /** The two routes the bridge exposes, and nothing else. */
 export const INTERCOM_ROUTES = { list: "/api/intercom/activations", send: "/api/intercom/messages" }         ;
@@ -21,6 +22,41 @@ export const INTERCOM_LIMITS = {
 	/** A destination is an activation id supplied by the runtime, never a session name. */
 	activationIdChars: 128,
 };
+
+/**
+ * Pairing, answered only while the owner runs one (see `IntercomPairingEndpoint`):
+ * the pairing proof, the redeem that issues a pending credential, and the holder's
+ * confirm or reject with that pending credential.
+ */
+export const INTERCOM_PAIRING_ROUTES = { proof: "/api/pair/proof", redeem: "/api/pair", confirm: "/api/pair/confirm", reject: "/api/pair/reject" }         ;
+
+/** How a pairing ended for the holder that confirmed it. */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+const REDEEM_ERRORS = {
+	invalid_code: { status: 401, message: "That pairing code is not valid" },
+	rate_limited: { status: 429, message: "Too many failed pairing attempts" },
+	too_many_devices: { status: 409, message: "This machine holds too many credentials" },
+}         ;
+
+const DECISION_ANSWERS = {
+	active: { status: 200, code: "active", message: "" },
+	rejected: { status: 409, code: "rejected", message: "The owner of this machine rejected the pairing" },
+	expired: { status: 410, code: "expired", message: "The pairing expired" },
+	too_many_devices: { status: 409, code: "too_many_devices", message: "This machine holds too many credentials" },
+}                                                                                                      ;
 
 const DEFAULT_HOST = "127.0.0.1";
 
@@ -34,6 +70,8 @@ const DEFAULT_HOST = "127.0.0.1";
 
 
 /** The passive inbox's statuses, and `too-large` for a message the receiver could not read in one piece. */
+
+
 
 
 
@@ -82,10 +120,52 @@ function requireMethod(req                 , method        )       {
 	if (req.method !== method) throw new HttpError(405, "method_not_allowed", `${requestPath(req)} answers ${method} only`);
 }
 
+/**
+ * Answers a pairing request and resolves true, or resolves false so the request is
+ * treated like any other: a pairing route is only one while a code waits (proof,
+ * redeem) or for the pending token a pairing holds (confirm, reject), and only for POST.
+ */
+async function answerPairing(req                 , res                , path        , pairing                         )                   {
+	if (req.method !== "POST") return false;
+	if (path === INTERCOM_PAIRING_ROUTES.proof || path === INTERCOM_PAIRING_ROUTES.redeem) {
+		if (!pairing.waiting()) return false;
+		const body = await readJsonBody(req, INTERCOM_LIMITS.bodyBytes);
+		if (path === INTERCOM_PAIRING_ROUTES.redeem) {
+			const redeemed = pairing.redeem(body.code, body.name);
+			if ("error" in redeemed) throw new HttpError(REDEEM_ERRORS[redeemed.error].status, redeemed.error, REDEEM_ERRORS[redeemed.error].message);
+			sendJson(res, 200, { token: redeemed.token });
+			return true;
+		}
+		const nonce = typeof body.nonce === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(body.nonce) ? Buffer.from(body.nonce, "base64url") : undefined;
+		if (!nonce || nonce.length < PAIR_PROOF.nonceMinBytes || nonce.length > PAIR_PROOF.nonceMaxBytes) {
+			throw new HttpError(400, "invalid_nonce", `nonce must be ${PAIR_PROOF.nonceMinBytes}-${PAIR_PROOF.nonceMaxBytes} bytes, base64url`);
+		}
+		const proofs = pairing.proofs(nonce);
+		if (!proofs) throw new HttpError(429, "rate_limited", "Too many pairing proof requests");
+		sendJson(res, 200, { proofs: await proofs });
+		return true;
+	}
+	if (path === INTERCOM_PAIRING_ROUTES.reject) {
+		if (!pairing.reject(bearerToken(req))) return false;
+		sendJson(res, 200, { status: "rejected" });
+		return true;
+	}
+	if (path === INTERCOM_PAIRING_ROUTES.confirm) {
+		const decision = pairing.confirm(bearerToken(req));
+		if (!decision) return false;
+		const outcome = DECISION_ANSWERS[await decision];
+		if (outcome.code === "active") sendJson(res, 200, { status: "active" });
+		else sendError(res, outcome.status, outcome.code, outcome.message);
+		return true;
+	}
+	return false;
+}
+
 async function answer(req                 , res                , options                       )                {
+	const path = requestPath(req);
+	if (options.pairing && await answerPairing(req, res, path, options.pairing)) return;
 	// Authorization first: an unknown route is not even named to a caller without the scope.
 	const principal = need(options.auth.authenticate(bearerToken(req)), "intercom");
-	const path = requestPath(req);
 	if (path === INTERCOM_ROUTES.list) {
 		requireMethod(req, "GET");
 		const activations = await options.list();

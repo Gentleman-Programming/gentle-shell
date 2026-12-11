@@ -2,18 +2,19 @@
 // The per-host intercom daemon: one process per machine owns the LAN bridge and
 // Pi sessions register with it over the owner-only local socket. The bridge lists
 // exactly the live registrations and routes each delivery to the registered
-// inbox. Credentials are minted by the CLI's pairing, never here.
+// inbox. Credentials are minted by the CLI's pairing, or by a pairing the owner
+// runs here (`pairing`), which issues one only once both machines' owners confirm.
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { isIP } from "node:net";
 import { join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.mjs";
 import { runtimeSocketDirectory } from "./agents-session-transport.mjs";
-import { startIntercomBridge } from "./intercom-bridge.mjs";
+import { startIntercomBridge,                                                            } from "./intercom-bridge.mjs";
 import { startIntercomLocalIpc } from "./intercom-local-ipc.mjs";
-import { ServeAuth } from "./serve-auth.mjs";
-import { loadOrCreateServeTls } from "./serve-tls.mjs";
+import { hashSecret, normalizePairingCode, ServeAuth } from "./serve-auth.mjs";
+import { loadOrCreateServeTls, PairProofs } from "./serve-tls.mjs";
 
 
 
@@ -33,6 +34,218 @@ import { loadOrCreateServeTls } from "./serve-tls.mjs";
 
 
 
+
+
+
+/** How long a pairing code, and the pairing it starts, lives (S5: 10 minutes, as the desktop app's phone pairing). */
+export const INTERCOM_PAIRING_TTL_MS = 10 * 60_000;
+
+/** 256 short, distinct, everyday words: one byte each. Part of the pairing contract: both machines must use this list. */
+const PAIRING_WORDS = [
+	"acorn", "actor", "agent", "alarm", "album", "alley", "amber", "anchor", "angle", "apple", "apron", "arrow",
+	"atlas", "attic", "autumn", "avenue", "badge", "bagel", "baker", "bamboo", "banjo", "barrel", "basket",
+	"beach", "beacon", "beaver", "berry", "bison", "blanket", "blossom", "border", "bottle", "bracket", "branch",
+	"breeze", "brick", "bridge", "bronze", "brook", "bubble", "bucket", "buffalo", "button", "cabin", "cactus",
+	"camel", "camera", "candle", "canoe", "canyon", "carpet", "castle", "cedar", "cellar", "chalk", "cherry",
+	"chess", "circle", "citrus", "clover", "cobalt", "cocoa", "comet", "copper", "coral", "cotton", "cradle",
+	"crane", "crater", "crayon", "cricket", "crystal", "cushion", "daisy", "dancer", "delta", "desert",
+	"diamond", "dinner", "dolphin", "donkey", "dragon", "drum", "eagle", "echo", "elbow", "ember", "engine",
+	"falcon", "feather", "fern", "fiddle", "flame", "flute", "forest", "fossil", "fountain", "galaxy", "garden",
+	"garlic", "gecko", "geyser", "ginger", "glacier", "globe", "goose", "granite", "grape", "gravel", "guitar",
+	"hammer", "harbor", "harvest", "hazel", "helmet", "heron", "hickory", "honey", "hornet", "husky", "igloo",
+	"island", "ivory", "jacket", "jaguar", "jasmine", "jelly", "jigsaw", "jungle", "kayak", "kernel", "kettle",
+	"kitten", "koala", "ladder", "lagoon", "lantern", "lemon", "lentil", "lily", "lizard", "lobster", "locket",
+	"lotus", "magnet", "mango", "maple", "marble", "meadow", "melon", "mirror", "mitten", "monkey", "mosaic",
+	"muffin", "nectar", "needle", "nickel", "noodle", "nutmeg", "oasis", "ocean", "olive", "onion", "orbit",
+	"orchid", "otter", "owl", "paddle", "panda", "papaya", "parrot", "pebble", "pelican", "pepper", "piano",
+	"pillow", "pilot", "pine", "planet", "plum", "pocket", "pony", "poppy", "prairie", "pretzel", "puffin",
+	"pumpkin", "quartz", "quill", "rabbit", "radar", "radish", "raven", "ribbon", "river", "robin", "rocket",
+	"saddle", "salmon", "sandal", "satin", "scarf", "sequoia", "shadow", "shell", "silver", "sketch", "sloth",
+	"spider", "spruce", "squash", "stable", "statue", "stone", "summit", "sunset", "swan", "tablet", "tango",
+	"teapot", "tiger", "timber", "tomato", "topaz", "tractor", "trumpet", "tulip", "tundra", "turtle",
+	"umbrella", "valley", "velvet", "violin", "volcano", "wagon", "walnut", "walrus", "whistle", "willow",
+	"window", "winter", "wizard", "yogurt", "zebra", "zephyr", "zipper", "meteor", "harp", "marsh", "nebula",
+	"oyster", "peach", "quiche", "reef", "rhubarb",
+]         ;
+
+/**
+ * The three words both screens show: SHA-256 over a fixed label, the normalized code
+ * and the receiving machine's certificate fingerprint (base64url), one word per byte.
+ * A machine in between with another certificate yields other words.
+ */
+export function intercomPairingWords(code        , fingerprint        )           {
+	const digest = createHash("sha256").update("gentle-shell/intercom-pairing-words/v1\0").update(normalizePairingCode(code)).update("\0").update(fingerprint).digest();
+	return [digest[0] , digest[1] , digest[2] ].map((byte) => PAIRING_WORDS[byte] );
+}
+
+/**
+ * `waiting` for the other machine to redeem the code, `confirming` once it has (the
+ * credential is pending), then one end: `active` once both owners confirmed, `rejected`
+ * by either owner, `expired`, `burned` after too many failed redeems, or
+ * `too_many_devices` when this machine could hold no more credentials.
+ */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/**
+ * The pairings this machine's owner runs, over `auth`'s codes, pending devices and
+ * failure limit, and the pair proof for `fingerprint`. Reaching the rate limit burns
+ * every waiting code. Expiry is checked on every use and by a timer.
+ */
+export function createIntercomPairings(options                                                                    )                   {
+	const now = options.now ?? Date.now;
+	const proofs = new PairProofs(options.fingerprint, now);
+	const pairings = new Map                 ();
+	const open = (pairing         ) => pairing.state === "waiting" || pairing.state === "confirming";
+	const end = (pairing         , state                      ) => {
+		if (!open(pairing)) return;
+		const auth = options.auth();
+		if (pairing.state === "waiting") auth.dropPairingCode(pairing.code);
+		if (pairing.deviceId !== undefined && state !== "active") auth.discardPending(pairing.deviceId);
+		pairing.state = state;
+		clearTimeout(pairing.timer);
+		for (const resolve of pairing.waiters.splice(0)) resolve(decisionOf(state));
+	};
+	const sweep = () => { for (const pairing of pairings.values()) if (open(pairing) && now() >= pairing.expiresAt) end(pairing, "expired"); };
+	const waiting = () => { sweep(); return [...pairings.values()].filter((pairing) => pairing.state === "waiting"); };
+	// Both owners confirmed: only now does the pending credential authenticate.
+	const settle = (pairing         ) => {
+		if (pairing.state !== "confirming" || !pairing.ownerConfirmed || !pairing.holderConfirmed || pairing.deviceId === undefined) return;
+		const issued = options.auth().activatePending(pairing.deviceId);
+		end(pairing, issued === "activated" ? "active" : issued === "too_many_devices" ? "too_many_devices" : "expired");
+	};
+	// Every redeemed pairing's hash is compared, so the time taken does not depend on which one matched.
+	const byToken = (token                    ) => {
+		if (!token) return undefined;
+		sweep();
+		const digest = hashSecret(token);
+		let found                     ;
+		for (const pairing of pairings.values()) if (pairing.tokenHash && timingSafeEqual(pairing.tokenHash, digest)) found = pairing;
+		return found;
+	};
+	const decisionOf = (state                      )                          => (state === "active" || state === "rejected" || state === "too_many_devices" ? state : "expired");
+	const view = (pairing         )                        => ({
+		id: pairing.id,
+		state: pairing.state,
+		expiresAt: pairing.expiresAt,
+		...(pairing.requester === undefined ? {} : { requester: pairing.requester, words: intercomPairingWords(pairing.code, options.fingerprint) }),
+	});
+	const owned = (id        ) => { sweep(); return pairings.get(id); };
+	const endpoint                          = {
+		waiting: () => waiting().length > 0,
+		proofs: (nonce) => (proofs.allow() ? proofs.proofs(waiting().map((pairing) => pairing.code), nonce) : undefined),
+		redeem: (code, name) => {
+			sweep();
+			const auth = options.auth();
+			const redeemed = auth.redeem(code, name, { pending: true });
+			const pairing = typeof code === "string" ? waiting().find((p) => p.code === normalizePairingCode(code)) : undefined;
+			if ("error" in redeemed) {
+				if (redeemed.error === "rate_limited") for (const p of waiting()) end(p, "burned");
+				if (redeemed.error === "too_many_devices" && pairing) end(pairing, "too_many_devices");
+				return { error: redeemed.error };
+			}
+			if (!pairing) {
+				// A live code no pairing started: never a pairing credential.
+				auth.discardPending(redeemed.device.id);
+				return { error: "invalid_code" };
+			}
+			pairing.state = "confirming";
+			pairing.deviceId = redeemed.device.id;
+			pairing.tokenHash = hashSecret(redeemed.token);
+			pairing.requester = redeemed.device.name;
+			return { token: redeemed.token };
+		},
+		confirm: (token) => {
+			const pairing = byToken(token);
+			if (!pairing) return undefined;
+			// Already ended (rejected by the owner, expired): the holder hears how.
+			if (pairing.state !== "confirming") return Promise.resolve(decisionOf(pairing.state));
+			pairing.holderConfirmed = true;
+			const decided = new Promise                         ((resolve) => pairing.waiters.push(resolve));
+			settle(pairing);
+			return decided;
+		},
+		reject: (token) => {
+			const pairing = byToken(token);
+			if (pairing?.state !== "confirming") return false;
+			end(pairing, "rejected");
+			return true;
+		},
+	};
+	return {
+		start() {
+			sweep();
+			for (const [id, pairing] of pairings) if (!open(pairing) && now() >= pairing.expiresAt) pairings.delete(id);
+			const minted = options.auth().mintPairingCode(["intercom"]);
+			const pairing          = {
+				id: randomUUID(), code: normalizePairingCode(minted.code), expiresAt: minted.expiresAt, state: "waiting",
+				ownerConfirmed: false, holderConfirmed: false, waiters: [],
+				timer: setTimeout(() => end(pairing, "expired"), Math.max(0, minted.expiresAt - now())),
+			};
+			pairing.timer.unref();
+			pairings.set(pairing.id, pairing);
+			return { id: pairing.id, code: minted.code, expiresAt: minted.expiresAt };
+		},
+		status: (id) => { const pairing = owned(id); return pairing && view(pairing); },
+		confirm(id) {
+			const pairing = owned(id);
+			if (!pairing) return undefined;
+			// Before the other machine redeemed there are no words to compare: nothing to confirm yet.
+			if (pairing.state === "confirming") {
+				pairing.ownerConfirmed = true;
+				settle(pairing);
+			}
+			return view(pairing);
+		},
+		reject(id) {
+			const pairing = owned(id);
+			if (!pairing) return undefined;
+			end(pairing, "rejected");
+			return view(pairing);
+		},
+		endpoint,
+		close() { for (const pairing of pairings.values()) end(pairing, "expired"); },
+	};
+}
 
 /** The serve directory whose `tls/` folder holds this machine's intercom TLS identity. */
 export function intercomTlsDir(configHome        )         {
@@ -67,18 +280,21 @@ export async function startIntercomDaemon(options                       )       
 	// The admin token is never handed out: only paired devices authenticate.
 	// `gentle-shell intercom pair` writes the devices file from another process, so
 	// a changed file is read again: a new pairing works and a revocation takes effect
-	// without restarting the daemon. The daemon only reads that file: `lastUsedAt` is
-	// never persisted, so it never races the CLI's writes. The stamp is taken before
-	// each load, so a write landing during a load is seen as a change next time.
-	const load = () => new ServeAuth({ devicesFile: paths.devicesFile, adminToken: randomBytes(32).toString("base64url"), limits: { lastUsedPersistMs: Number.POSITIVE_INFINITY } });
+	// without restarting the daemon. Reading it again keeps the live pairing codes,
+	// pending devices and failure count. `lastUsedAt` is never persisted; the daemon
+	// writes the file only when both owners confirm a pairing, right after reading any
+	// change. The stamp is taken before each load, so a write landing during a load is
+	// seen as a change next time.
 	const stamp = () => { try { const s = statSync(paths.devicesFile); return `${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return "missing"; } };
-	let seen = stamp(), auth = load();
-	const current = () => { const now = stamp(); if (now !== seen) { auth = load(); seen = now; } return auth; };
+	let seen = stamp();
+	const auth = new ServeAuth({ devicesFile: paths.devicesFile, adminToken: randomBytes(32).toString("base64url"), limits: { lastUsedPersistMs: Number.POSITIVE_INFINITY, pairingCodeTtlMs: INTERCOM_PAIRING_TTL_MS } });
+	const current = () => { const now = stamp(); if (now !== seen) { auth.reloadDevices(); seen = now; } return auth; };
 	// A message waiting for its reader is dropped once its sender's credential is revoked.
 	const isSenderValid = (fromId        ) => current().listDevices().some((device) => device.id === fromId && device.scopes.includes("intercom"));
 	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
+		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint });
 		const bridge = await startIntercomBridge({
 			host: options.host,
 			port: options.port,
@@ -86,12 +302,14 @@ export async function startIntercomDaemon(options                       )       
 			tls: { certPem: tls.certPem, keyPem: tls.keyPem },
 			inbox: { admit: local.admit },
 			list: async () => local.registrations().map((r) => ({ sessionId: r.activationId, alias: r.alias })),
+			pairing: pairing.endpoint,
 		});
 		return {
 			port: bridge.port,
 			fingerprint: tls.fingerprint,
 			get auth() { return current(); },
-			close: async () => { await Promise.all([bridge.close(), local.close()]); },
+			pairing,
+			close: async () => { pairing.close(); await Promise.all([bridge.close(), local.close()]); },
 		};
 	} catch (error) {
 		await local.close();

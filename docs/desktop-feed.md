@@ -77,7 +77,8 @@ gone or that were not updated for a day. The folder is created `0700` and files
 | `usage` | what the TUI usage panel (alt+u, `/gentle:usage`) shows, from the same owner: the session's provider at the top level (`provider`, `status`, `plan`, `fetchedAt`, `note`, `limits[]` with `name`, `limitReached` and every `windows[]` entry: `label`, `usedPercent`, `windowSeconds`, `resetAt`), and every provider the panel lists in `providers[]` (the session's own first, then its subagent routes; same fields). `note` is the panel's own words for a provider without windows (`usage arrives with the first response`, `no usage yet · r to fetch`, `fetch failed · r to retry`, `no subscription usage for this provider`), else `null`. `plan` is the plan name the provider reports (Codex does; Anthropic's headers carry none, so it stays `null` there, as in the panel). `null` before the owner answered |
 | `profiles` | the saved model profiles (`/gentle:profiles`' store): `active` (the profile this session routes with), `default` (the store's default for new sessions), `items[]` (`name`, `tier`, `mode`, `orchestrator` `{ model, thinking, tier }` or `null`, `roles[]` `{ agent, model, thinking }` alphabetical, `inherit` when unset, `truncated`), `truncated`; `null` when the store cannot be read |
 | `permission` | `mode` (`normal`, `auto`, `yolo`, `super-yolo`), `defaultMode`, `yolo`, `detail` |
-| `statuses`, `integrations` | always `null` (pi exposes extension statuses only to the footer owner) |
+| `statuses` | always `null`; arbitrary extension statuses are not exported |
+| `integrations` | `[{ key, text }]` from the live TUI footer, only `engram` and `mcp-health` in `/panel` order, or `null` when neither reports text; no inferred health |
 | `todo` | `items[]` (`id`, `title`, `state`, `note`), `progress` (`done`, `total`, `open`), `current`, `truncated` |
 | `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan. An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
 | `agents` | `items[]` (`id`, `name`, `role` = `null`, `state`, `step`, `model`, `thinking`, `spend`), `active`, `spend` |
@@ -128,8 +129,9 @@ reach the file.
 Arrays are capped (200 changes, 100 todo items, 50 jobs, 50 agents, 20 models,
 4 questions, 10 options, 200 commands, 8 usage providers, 20 profiles of 40 roles); command descriptions are cut at 200
 characters; free text is cut at 500 characters (questions at 2000,
-paths at 1000/4096) and stripped of control characters. Readers should ignore an
-unknown `schema`.
+paths at 1000/4096) and stripped of control characters. Integration rows keep the
+full `/panel` text after the same terminal formatting and control-character
+cleanup as `/panel`. Readers should ignore an unknown `schema`.
 
 ## Performance
 

@@ -1,0 +1,6 @@
+# Tests that fail in the Dockerfile.test image on the unmodified base commit
+# 5216dcd92 as well, for reasons outside #3856. Exact test names, one per line.
+# installer-posix-bootstrap.test.ts: scripts/bootstrap.sh under Debian's mawk 1.3.4
+valid canonical ranges, including safe integer floors, still start the wizard
+# review-candidate-view.test.ts: Debian bookworm's git 2.39 sha256 repository support
+candidate view treats an unborn sha256 repository base as the repository-native sha256 empty tree

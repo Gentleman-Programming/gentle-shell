@@ -1,0 +1,41 @@
+# Offline test harness for #3856 (child MCP tool expansion).
+#
+#   docker build -f Dockerfile.test -t gentle-pi-mcp-fix-test .
+#   docker run --rm --network none gentle-pi-mcp-fix-test
+#
+# Network is needed only while building (pnpm, corepack, the global Pi install).
+# The tests run offline. The default base is node:24-bookworm-slim pinned by the
+# index digest resolved on 2026-12-11; NODE_IMAGE switches it (for example to
+# node:22-bookworm-slim to check the engines lower bound).
+ARG NODE_IMAGE=node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+FROM ${NODE_IMAGE}
+
+# git is needed by the suite and by the E4 base checkout.
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends git ca-certificates \
+	&& rm -rf /var/lib/apt/lists/*
+
+# Pi itself, only for the end-to-end probe; never installed on the host.
+ARG PI_VERSION=1.9.1
+RUN npm install -g "@earendil-works/pi-coding-agent@${PI_VERSION}" && npm cache clean --force
+
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable
+
+USER node
+WORKDIR /home/node/app
+RUN corepack prepare pnpm@11.1.1 --activate
+
+# Dependencies first so source edits reuse this layer. The postinstall would
+# download the native gentle-ai binary for end users; the tests do not need it.
+COPY --chown=node:node package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY --chown=node:node scripts ./scripts
+RUN GENTLE_PI_SKIP_GENTLE_AI_INSTALL=1 pnpm install --frozen-lockfile && pnpm store prune
+
+COPY --chown=node:node . .
+
+# The commit this fix branches from; E4 checks it out into /tmp to show RED.
+ARG BASE_COMMIT=5216dcd92896df71554480b393aeb9a44b9ff260
+ENV BASE_COMMIT=${BASE_COMMIT}
+
+CMD ["bash", "tests/e2e-docker/run-checks.sh"]

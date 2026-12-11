@@ -296,3 +296,88 @@ test("busy directories paginate so peers beyond the first 128 entries keep their
 		}
 	} finally { publishers.forEach(publisher => publisher.dispose()); }
 });
+
+// A resumed session leaves its previous incarnation's header behind (#3855).
+function resumedSession(t: TestContext, liveActivation: typeof peer) {
+	const profile = fixture(t);
+	const oldPeer = { ...peer, endpoint: "/socket/old", createdAt: 0 };
+	const old = PresencePublisher.start({ profile, sessionId: "peer", label: "Old incarnation", activity: [] });
+	t.after(() => old.dispose());
+	old.updateDiscovery(oldPeer, { workspace: "/old", tasks: [] });
+	const live = PresencePublisher.start({ profile, sessionId: "peer", label: "Live incarnation", activity: [] });
+	t.after(() => live.dispose());
+	live.updateDiscovery(liveActivation, { workspace: "/live", tasks: [] });
+	const path = join(profile, "gentle-agents", "presence", `${old.target.sessionHash}.${old.target.incarnation}.header.json`);
+	const header = JSON.parse(readFileSync(path, "utf8"));
+	writeFileSync(path, JSON.stringify({ ...header, heartbeat: Date.now() - 3 * 86_400_000 }));
+	assert.equal(listPresence(profile).entries.length, 2);
+	return profile;
+}
+
+test("a stale header of an earlier incarnation does not hide the live activation-bound peer (#3855)", (t) => {
+	const profile = resumedSession(t, peer);
+	const [candidate] = discoverOrchestrators(profile, [peer]);
+	assert.equal(candidate.freshness, "recent");
+	assert.equal(candidate.label, "Live incarnation");
+	assert.equal(candidate.workspace, "/live");
+});
+
+test("a stale earlier header never lets a live header bound to another activation join (#3855)", (t) => {
+	const profile = resumedSession(t, { ...peer, endpoint: "/socket/other-live" });
+	assert.equal(discoverOrchestrators(profile, [peer])[0].freshness, "unknown");
+});
+
+function incarnation(t: TestContext, profile: string, label: string, activation?: typeof peer, heartbeatOffset?: number) {
+	const publisher = PresencePublisher.start({ profile, sessionId: "peer", label, activity: [] });
+	t.after(() => publisher.dispose());
+	if (activation) publisher.updateDiscovery(activation, { workspace: "/" + label, tasks: [] });
+	if (heartbeatOffset !== undefined) {
+		const path = join(profile, "gentle-agents", "presence", `${publisher.target.sessionHash}.${publisher.target.incarnation}.header.json`);
+		writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), heartbeat: Date.now() + heartbeatOffset }));
+	}
+	return publisher;
+}
+const STALE = -3 * 86_400_000;
+const unknownPeer = { sessionId: "peer", reachability: "unknown", freshness: "unknown" };
+
+test("a resumed session's consultation binds the live incarnation (#3855)", (t) => {
+	const profile = fixture(t);
+	incarnation(t, profile, "old", { ...peer, endpoint: "/socket/old" }, STALE);
+	const live = incarnation(t, profile, "live", peer);
+	assert.equal(discoverOrchestrators(profile, [peer], Date.now(), { consultation: true })[0].publication?.incarnation, live.target.incarnation);
+});
+
+test("a recent foreign header beside the live one still fails closed (#3855)", (t) => {
+	const profile = fixture(t);
+	incarnation(t, profile, "live", peer);
+	incarnation(t, profile, "foreign", { ...peer, endpoint: "/socket/other" });
+	assert.deepEqual(discoverOrchestrators(profile, [peer])[0], unknownPeer);
+});
+
+test("a stale header bound to the routing activation never joins for an unbound live one (#3855)", (t) => {
+	const profile = fixture(t);
+	incarnation(t, profile, "old", peer, STALE);
+	incarnation(t, profile, "live", { ...peer, endpoint: "/socket/other" });
+	assert.deepEqual(discoverOrchestrators(profile, [peer])[0], unknownPeer);
+});
+
+test("several headers with none recent stay unknown, not stale (#3855)", (t) => {
+	const profile = fixture(t);
+	incarnation(t, profile, "a", peer, STALE);
+	incarnation(t, profile, "b", peer, STALE);
+	assert.deepEqual(discoverOrchestrators(profile, [peer])[0], unknownPeer);
+});
+
+test("a recent header without a sidecar beside a stale one never yields a legacy label (#3855)", (t) => {
+	const profile = fixture(t);
+	incarnation(t, profile, "old", peer, STALE);
+	incarnation(t, profile, "legacy");
+	assert.deepEqual(discoverOrchestrators(profile, [peer])[0], unknownPeer);
+});
+
+test("a header heartbeating in the future beside the live one fails closed (#3855)", (t) => {
+	const profile = fixture(t);
+	incarnation(t, profile, "future", { ...peer, endpoint: "/socket/other" }, 60_000);
+	incarnation(t, profile, "live", peer);
+	assert.deepEqual(discoverOrchestrators(profile, [peer])[0], unknownPeer);
+});

@@ -5071,6 +5071,34 @@ test("a rolled-back Make default restores the previous default it replaced (#373
 	assert.match(screens[1] ?? "", /was not made the default/);
 });
 
+test("Make default with no edits does not report a save (#3739 S5)", async (t) => {
+	const { screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: () => {},
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }],
+		confirm: true,
+	});
+	assert.ok(!(screens[1] ?? "").includes('Saved "team"'), screens[1]);
+	assert.ok((screens[1] ?? "").includes('"team" is the default for new sessions.'), screens[1]);
+});
+
+test("a screen with no edits refused on a deleted profile has nothing to save (#3739 S4)", async (t) => {
+	const { storePath, afterOther, screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }, "s"],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "a no-edit screen never re-creates the deleted profile");
+	// With nothing to keep, the screen moves off the deleted tab instead of offering to re-create it.
+	assert.ok(!(screens[1] ?? "").includes("● 1 unsaved"), screens[1]);
+	assert.ok(!(screens[2] ?? "").includes('Saved "team".'), screens[2]);
+});
+
 test("rename, delete, duplicate, create and import keep another session's change to another profile (#3739 S2)", async (t) => {
 	const cases: Array<{ action: unknown; input?: string; expect: (store: AgentProfilesFile) => void }> = [
 		{ action: { type: "rename", name: "fast" }, input: "quick", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["quick", "team"]) },

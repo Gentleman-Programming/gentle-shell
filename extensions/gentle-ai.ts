@@ -7578,6 +7578,8 @@ async function openProfilesPanelLoop(
 						// apply is confirmed: the save rides in the same write as the claim,
 						// so No leaves the store untouched (#3739 S3). It runs with or without
 						// edits, so the conflict check also covers a stale screen pressing `d`.
+						// With no edits there is no draft to keep: a refusal only reloads the saved values.
+						const edited = differsFromStore(previous, result.config);
 						let refused: ProfileChangedElsewhereError | undefined;
 						const report: ProfilesPanelReport = {
 							saveDraft: (current) => {
@@ -7591,12 +7593,13 @@ async function openProfilesPanelLoop(
 						};
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(result.config) }, report));
 						if (refused) {
-							refreshAfterConflict(refused, result.config);
+							refreshAfterConflict(refused, edited ? result.config : cloneModelConfig(normalizeModelConfig(refused.current.profiles[previous]) ?? {}));
+							if (!edited) draftOverride = undefined;
 							continue;
 						}
-						const saved = !differsFromStore(previous, result.config);
+						const saved = edited;
 						// Declined or failed: the unsaved edits stay on screen.
-						if (!saved) draftOverride = result.config;
+						if (edited && !saved) draftOverride = result.config;
 						const prefix = saved ? `Saved "${previous}". ` : "";
 						feedback = file.active === previous
 							? `${prefix}"${previous}" is the default for new sessions.`

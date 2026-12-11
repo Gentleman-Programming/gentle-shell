@@ -485,6 +485,18 @@ test("the guard fails non-zero, reports the notice and leaves Engram data byte-i
 		assert.equal(result.stdout, "");
 		assert.match(result.stderr, /Back up first\. \$\(touch injected\)/);
 	}
+	const approved = clean({ HOME: root, ENGRAM_BIN: GUARD, ENGRAM_URL: "http://127.0.0.1:7437", ENGRAM_STARTUP_POLICY: "allow" });
+	for (const [command, overrides, notice] of [
+		["mcp", {}, /native Engram memory uses the approved HTTP server.*local stdio MCP is blocked.*back up your MCP configuration.*"enabled" to false only for the redundant Engram entry.*reload or restart/i],
+		["serve", {}, /could not verify safe server reuse/i],
+		["mcp", { ENGRAM_STARTUP_POLICY: undefined }, /could not verify safe server reuse/i],
+		["mcp", { ENGRAM_URL: "http://127.0.0.1:7438" }, /could not verify safe server reuse/i],
+	] as const) {
+		const result = spawnSync(approved.ENGRAM_BIN!, [command, "--tools=agent"], { env: { ...approved, ...overrides }, encoding: "utf8" });
+		assert.equal(result.status, 78);
+		assert.equal(result.stdout, "");
+		assert.match(result.stderr, notice);
+	}
 	const fallback = spawnSync(GUARD, ["instance-id"], { env: clean({ HOME: root }), encoding: "utf8" });
 	assert.equal(fallback.status, 78);
 	assert.equal(fallback.stdout, "");

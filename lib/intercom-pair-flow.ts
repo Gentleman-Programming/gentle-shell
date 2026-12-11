@@ -7,6 +7,9 @@
 // stores the peer once both owners confirmed. The code, the words and the
 // credential stay in the dialogs and the peers file: each flow answers only with an
 // outcome whose text names none of them, so it may reach a note or a model.
+// On Tailscale (T2b), B offers its tailnet address and INTERCOM_DEFAULT_PORT to
+// serve on, and A picks B from the online devices of its own tailnet; the pair proof
+// still decides whether the device picked is the machine that shows the code.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { isIP } from "node:net";
@@ -18,8 +21,14 @@ import { checkedAddress, intercomMachineName, showAddress } from "./intercom-cli
 import type { IntercomPairingStatus } from "./intercom-daemon.ts";
 import { connectIntercomLocal, type IntercomLocalClient } from "./intercom-local-ipc.ts";
 import { startIntercomLink } from "./intercom-pairing.ts";
+import type { IntercomTailnet } from "./intercom-tailscale.ts";
 
 export type IntercomPairUi = Pick<ExtensionUIContext, "select" | "input" | "custom" | "notify">;
+/** This machine's tailnet, or undefined without Tailscale (see readIntercomTailnet). */
+export type IntercomTailnetReader = () => Promise<IntercomTailnet | undefined>;
+
+/** The port B serves on when its owner keeps the Tailscale address offered, and A assumes unless told otherwise. */
+export const INTERCOM_DEFAULT_PORT = 8443;
 
 /** How a pairing ended. `text` names no code, word or credential. */
 export interface IntercomPairOutcome {
@@ -32,6 +41,7 @@ const LAUNCHER = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "gen
 const MATCH = "Yes, they match: link";
 const DIFFER = "No, they differ: reject";
 const CANCEL = "Cancel pairing";
+const TYPE_ADDRESS = "Type an address";
 /** How often B asks its daemon whether the other machine redeemed or decided. */
 const POLL_MS = 500;
 /** How long B waits for a daemon it started to answer on the local socket. */
@@ -64,19 +74,25 @@ function parseAddress(address: string): { host: string; port: number } | { error
 	}
 }
 
-/** The daemon's local socket, starting the daemon on the address the owner types when none answers. */
-async function daemonClient(socketPath: string, ui: IntercomPairUi, serve: (address: string) => void): Promise<IntercomLocalClient | IntercomPairOutcome> {
+/**
+ * The daemon's local socket, starting the daemon on the address the owner types when none answers. On Tailscale,
+ * Enter keeps this machine's tailnet address and the default port.
+ */
+async function daemonClient(socketPath: string, ui: IntercomPairUi, serve: (address: string) => void, tailnet?: IntercomTailnetReader): Promise<IntercomLocalClient | IntercomPairOutcome> {
 	const running = await connectIntercomLocal(socketPath).catch(() => undefined);
 	if (running) return running;
-	const typed = (await ui.input("Intercom is not serving on this machine. Address to serve on, as host:port", "this machine's Tailscale or LAN address and a free port"))?.trim();
-	if (!typed) return CANCELLED;
-	const address = parseAddress(typed);
+	const self = (await tailnet?.())?.self;
+	const offered = self === undefined ? undefined : showAddress(self, INTERCOM_DEFAULT_PORT);
+	const typed = (await ui.input("Intercom is not serving on this machine. Address to serve on, as host:port", offered ? `Enter keeps ${offered}, this machine's Tailscale address` : "this machine's Tailscale or LAN address and a free port"))?.trim();
+	if (typed === undefined || (typed === "" && offered === undefined)) return CANCELLED;
+	const chosen = typed || offered!;
+	const address = parseAddress(chosen);
 	if ("error" in address) return outcome("failed", address.error);
-	serve(typed);
+	serve(chosen);
 	for (const deadline = Date.now() + READY_MS; ;) {
 		const client = await connectIntercomLocal(socketPath).catch(() => undefined);
 		if (client) return client;
-		if (Date.now() >= deadline) return outcome("failed", `Intercom did not start serving on ${typed}. Check that the address is this machine's and the port is free; \`gentle-shell intercom serve --bind ${typed}\` shows why.`);
+		if (Date.now() >= deadline) return outcome("failed", `Intercom did not start serving on ${chosen}. Check that the address is this machine's and the port is free; \`gentle-shell intercom serve --bind ${chosen}\` shows why.`);
 		await sleep(100);
 	}
 }
@@ -110,9 +126,9 @@ function ended(status: IntercomPairingStatus | undefined, requester: string): In
 }
 
 /** B: shows a code, then the words once the other machine redeemed it, and asks its owner to confirm or reject. */
-export async function runIntercomPairFlow(input: { socketPath: string; ui: IntercomPairUi; serve: (address: string) => void }): Promise<IntercomPairOutcome> {
+export async function runIntercomPairFlow(input: { socketPath: string; ui: IntercomPairUi; serve: (address: string) => void; tailnet?: IntercomTailnetReader }): Promise<IntercomPairOutcome> {
 	const { ui } = input;
-	const client = await daemonClient(input.socketPath, ui, input.serve);
+	const client = await daemonClient(input.socketPath, ui, input.serve, input.tailnet);
 	if (!("pairStart" in client)) return client;
 	try {
 		const started = await client.pairStart().catch((error: Error) => ({ ok: false as const, error: error.message }));
@@ -201,14 +217,33 @@ function suggestedName(host: string): string {
 	return host.split(".")[0]!.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || "peer";
 }
 
+/**
+ * A's pick among the online devices of its own tailnet, with the port B serves on: undefined when there is none to
+ * pick from or the owner chose to type an address.
+ */
+async function tailnetAddress(ui: IntercomPairUi, tailnet: IntercomTailnetReader | undefined): Promise<{ address: string; name: string } | "cancelled" | undefined> {
+	const devices = (await tailnet?.())?.peers ?? [];
+	if (devices.length === 0) return undefined;
+	const labels = devices.map((device) => `${device.name}  ${device.ipv4}${device.dnsName ? `  (${device.dnsName})` : ""}`);
+	const choice = await ui.select("Machine to link, from your Tailscale devices (this tailnet's, online)", [...labels, TYPE_ADDRESS]);
+	if (choice === undefined) return "cancelled";
+	const device = devices[labels.indexOf(choice)];
+	if (!device) return undefined;
+	const port = await ui.input(`Intercom port on ${device.name}, shown on its pairing screen`, `Enter keeps ${INTERCOM_DEFAULT_PORT}`);
+	if (port === undefined) return "cancelled";
+	return { address: `${device.ipv4}:${port.trim() || INTERCOM_DEFAULT_PORT}`, name: device.name };
+}
+
 /** A: takes B's code in a hidden field, shows the words, and stores B once both owners confirmed. */
-export async function runIntercomLinkFlow(input: { agentHome: string; ui: IntercomPairUi; address?: string }): Promise<IntercomPairOutcome> {
+export async function runIntercomLinkFlow(input: { agentHome: string; ui: IntercomPairUi; address?: string; tailnet?: IntercomTailnetReader }): Promise<IntercomPairOutcome> {
 	const { ui } = input;
-	const typed = (input.address ?? await ui.input("Address of the machine to link, as host:port", "shown on its pairing screen"))?.trim();
+	const found = input.address === undefined ? await tailnetAddress(ui, input.tailnet) : undefined;
+	if (found === "cancelled") return CANCELLED;
+	const typed = (found?.address ?? input.address ?? await ui.input("Address of the machine to link, as host:port", "shown on its pairing screen"))?.trim();
 	if (!typed) return CANCELLED;
 	const address = parseAddress(typed);
 	if ("error" in address) return outcome("failed", address.error);
-	const suggested = suggestedName(address.host);
+	const suggested = suggestedName(found?.name ?? address.host);
 	const named = await ui.input(`Name for ${typed} on this machine`, `Enter keeps ${suggested}`);
 	if (named === undefined) return CANCELLED;
 	const name = named.trim() || suggested;

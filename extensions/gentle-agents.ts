@@ -71,7 +71,8 @@ import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomReadLine } from "../lib/intercom-local-ipc.ts";
 import { INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
-import { runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome } from "../lib/intercom-pair-flow.ts";
+import { runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome, type IntercomTailnetReader } from "../lib/intercom-pair-flow.ts";
+import { readIntercomTailnet } from "../lib/intercom-tailscale.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
 import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
 import { OrchestratorStateCache } from "../lib/orchestrator-state.ts";
@@ -235,6 +236,8 @@ export interface AgentsDeps extends RunnerDeps {
 	jobOutputDir?: () => string;
 	/** Starts this machine's intercom daemon on `address` for `/gentle:intercom pair`; defaults to a detached `gentle-shell intercom serve --while-sessions`. */
 	intercomServe?: (address: string) => void;
+	/** This machine's tailnet for pairing without typing an address; defaults to `tailscale status --json`. */
+	intercomTailnet?: IntercomTailnetReader;
 }
 
 // gentle-shell#1587: fallback for a parent without the launcher's package
@@ -3782,9 +3785,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	// Pairing (#3664 W6 T2a): dialogs only. The code, the words and the credential stay in them; the outcome text names none.
 	const intercomPairing = async (ctx: ExtensionContext, role: "pair" | "link", address?: string): Promise<IntercomPairOutcome> => {
-		if (role === "link") return runIntercomLinkFlow({ agentHome, ui: ctx.ui, address });
+		const tailnet = deps.intercomTailnet ?? (() => readIntercomTailnet());
+		if (role === "link") return runIntercomLinkFlow({ agentHome, ui: ctx.ui, address, tailnet });
 		const serve = deps.intercomServe ?? ((at: string) => spawnIntercomServe(at, deps.env));
-		const result = await runIntercomPairFlow({ socketPath: await intercomDaemonSocket(agentHome), ui: ctx.ui, serve });
+		const result = await runIntercomPairFlow({ socketPath: await intercomDaemonSocket(agentHome), ui: ctx.ui, serve, tailnet });
 		return result.status === "linked" && !intercom.isOn() ? { ...result, text: `${result.text} Run /gentle:intercom on <alias> so it can reach this session.` } : result;
 	};
 	pi.registerTool({
@@ -3793,7 +3797,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		description: "Open the dialogs that pair this machine with another for the intercom: role pair shows this machine's code, role link asks for the other machine's code. The user completes them; you get only the outcome.",
 		parameters: Type.Object({
 			role: Type.Union([Type.Literal("pair"), Type.Literal("link")]),
-			address: Type.Optional(Type.String({ description: "For link: the other machine's host:port." })),
+			address: Type.Optional(Type.String({ description: "For link: the other machine's host:port; omit it to let the user pick from their Tailscale devices." })),
 		}, { additionalProperties: false }),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			if (!ctx.hasUI) return text("Pairing needs an interactive session: ask the user to run /gentle:intercom pair (this machine shows a code) or /gentle:intercom link <host:port> (this machine takes the other machine's code) there.");
@@ -3801,7 +3805,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 	});
 	pi.registerCommand("gentle:intercom", {
-		description: "Let linked machines reach this session: on <alias> | off | status. Pair with another machine: pair (this one shows a code) | link <host:port> (type the other's code). Your next turn says how many messages wait; intercom_read shows them.",
+		description: "Let linked machines reach this session: on <alias> | off | status. Pair with another machine: pair (this one shows a code) | link [<host:port>] (type the other's code; with no address, pick it from your Tailscale devices). Your next turn says how many messages wait; intercom_read shows them.",
 		handler: async (args, ctx) => {
 			const [, verb = "", rest = ""] = /^(\S*)\s*(.*)$/s.exec(args.trim()) ?? [];
 			if ((verb === "pair" && rest === "") || verb === "link") {

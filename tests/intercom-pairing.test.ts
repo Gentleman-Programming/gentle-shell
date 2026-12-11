@@ -250,6 +250,131 @@ describe("intercom pairing", { skip: process.platform === "win32" && "the interc
 	});
 });
 
+// #3664 W6 T2a (S1, S5, D1): a session runs B's pairing over the daemon's owner-only local socket. The pairing belongs
+// to the connection that started it and ends as expired when that connection closes.
+describe("intercom pairing over the local socket", { skip: process.platform === "win32" && "the intercom local socket is unix-only" }, () => {
+	test("a session starts a pairing, sees A's words once A redeemed, and both confirmations link A", async () => {
+		const b = await machineB();
+		const aHome = machineA();
+		const session = await connectIntercomLocal(b.socket);
+		cleanups.push(() => session.close());
+		const started = await session.pairStart();
+		assert.ok(started.ok, JSON.stringify(started));
+		if (!started.ok) return;
+		assert.match(started.code, /^[0-9A-Z]{4}-[0-9A-Z]{4}$/);
+		assert.deepEqual([started.host, started.port], ["127.0.0.1", b.daemon.port], "the address the other machine dials");
+		assert.deepEqual(await session.pairStatus(started.pairing), { ok: true, status: { id: started.pairing, state: "waiting", expiresAt: started.expiresAt } });
+
+		const link = await startIntercomLink(linkInput(aHome, b.daemon.port, started.code));
+		assert.equal(link.status, "confirming");
+		if (link.status !== "confirming") return;
+		assert.deepEqual(await session.pairStatus(started.pairing), { ok: true, status: { id: started.pairing, state: "confirming", expiresAt: started.expiresAt, requester: "laptop", words: link.words } });
+		const outcome = link.confirm();
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		const confirmed = await session.pairConfirm(started.pairing);
+		assert.ok(confirmed.ok);
+		assert.deepEqual(await outcome, { status: "linked", name: "workbox", replaced: false });
+		const ended = await session.pairStatus(started.pairing);
+		assert.equal(ended.ok && ended.status.state, "active");
+		assert.deepEqual(b.daemon.auth.listDevices().map((d) => d.name), ["laptop"]);
+	});
+
+	test("only the starting connection sees or decides its pairing, a reject ends it, and closing the connection expires it", async () => {
+		const b = await machineB();
+		const owner = await connectIntercomLocal(b.socket);
+		const other = await connectIntercomLocal(b.socket);
+		cleanups.push(() => other.close());
+		const first = await owner.pairStart();
+		assert.ok(first.ok);
+		if (!first.ok) return;
+		const notYours = { ok: false, error: "no pairing with that id was started on this connection" };
+		assert.deepEqual(await other.pairStatus(first.pairing), notYours);
+		assert.deepEqual(await other.pairConfirm(first.pairing), notYours);
+		assert.deepEqual(await other.pairReject(first.pairing), notYours);
+		assert.equal(b.daemon.pairing.status(first.pairing)?.state, "waiting");
+
+		const rejected = await owner.pairReject(first.pairing);
+		assert.deepEqual(rejected.ok && rejected.status.state, "rejected");
+		assert.equal((await startIntercomLink(linkInput(machineA(), b.daemon.port, first.code))).status, "unverified", "a rejected code no longer pairs");
+
+		const second = await owner.pairStart();
+		assert.ok(second.ok);
+		if (!second.ok) return;
+		await owner.close();
+		assert.equal(b.daemon.pairing.status(second.pairing)?.state, "expired", "the owner's connection closed");
+		assert.equal((await startIntercomLink(linkInput(machineA(), b.daemon.port, second.code))).status, "unverified");
+		assert.deepEqual(b.daemon.auth.listDevices(), []);
+	});
+
+	test("a malformed pairing request is refused and changes nothing", async () => {
+		const b = await machineB();
+		const answers = await rawLines(b.socket, [
+			{ op: "pair-status", id: 1 },
+			{ op: "pair-confirm", pairing: "x".repeat(65), id: 2 },
+			{ op: "pair-start", pairing: "extra", id: 3 },
+		]);
+		assert.deepEqual(answers, [
+			{ ok: false, error: "pairing must be the id pair-start returned", id: 1 },
+			{ ok: false, error: "pairing must be the id pair-start returned", id: 2 },
+			{ ok: false, error: "pair-start takes no pairing", id: 3 },
+		]);
+		assert.equal(b.daemon.pairing.endpoint.waiting(), false, "no pairing was started");
+	});
+
+	test("while-sessions: the daemon goes idle after the grace period with no session connected, never while one is", async () => {
+		const root = tempDir();
+		const agentHome = join(root, "agent");
+		const socket = await intercomDaemonSocket(agentHome);
+		cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
+		const daemon = await startIntercomDaemon({ agentHome, configHome: join(root, "config"), host: "127.0.0.1", port: 0, whileSessions: { graceMs: 150 } });
+		cleanups.push(() => daemon.close());
+		let idle = false;
+		void daemon.idle?.then(() => { idle = true; });
+		assert.ok(daemon.idle, "a while-sessions daemon reports when it goes idle");
+		const session = await connectIntercomLocal(socket);
+		await new Promise((resolve) => setTimeout(resolve, 400));
+		assert.equal(idle, false, "a connected session keeps it serving");
+		await session.close();
+		await daemon.idle;
+		assert.equal(idle, true);
+
+		const plain = await machineB();
+		assert.equal(plain.daemon.idle, undefined, "without the option the daemon never goes idle");
+	});
+
+	test("while-sessions: with no session ever connecting the daemon goes idle once the grace period passed", async () => {
+		const root = tempDir();
+		const agentHome = join(root, "agent");
+		const socket = await intercomDaemonSocket(agentHome);
+		cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
+		const daemon = await startIntercomDaemon({ agentHome, configHome: join(root, "config"), host: "127.0.0.1", port: 0, whileSessions: { graceMs: 100 } });
+		cleanups.push(() => daemon.close());
+		const began = Date.now();
+		await daemon.idle;
+		assert.ok(Date.now() - began >= 90);
+	});
+});
+
+/** Request lines written raw to the local socket, and the answers to each. */
+async function rawLines(socket: string, requests: object[]): Promise<unknown[]> {
+	const { createConnection } = await import("node:net");
+	const connection = createConnection(socket);
+	const answers: unknown[] = [];
+	let buffer = "";
+	const { promise, resolve } = Promise.withResolvers<void>();
+	connection.setEncoding("utf8").on("data", (chunk: string) => {
+		buffer += chunk;
+		const lines = buffer.split("\n");
+		buffer = lines.pop() ?? "";
+		for (const line of lines) answers.push(JSON.parse(line));
+		if (answers.length === requests.length) resolve();
+	});
+	connection.write(requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+	await promise;
+	connection.destroy();
+	return answers;
+}
+
 /** A TLS relay with its own certificate that forwards every request to B and records the paths it saw. */
 async function mitmRelay(targetPort: number) {
 	const own = createSelfSignedCertificate({ commonName: "relay", dnsNames: ["localhost"], ips: ["127.0.0.1"] });

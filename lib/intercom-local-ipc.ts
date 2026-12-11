@@ -5,12 +5,15 @@
 // neither listed nor reachable and its unread messages are discarded. A drain is
 // two-phase: its batch stays held until the session acks it, so a read that
 // failed or timed out after the daemon answered gets the same batch again.
+// A session can also run this machine's side of a pairing (`pair-*`): the
+// pairing belongs to the connection that started it and expires when it closes.
 
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { INTERCOM_LIMITS, type IntercomAdmission, type IntercomSender } from "./intercom-bridge.ts";
+import type { IntercomPairingStatus } from "./intercom-daemon.ts";
 import { createPassiveIntercomInbox } from "./passive-intercom-inbox.ts";
 
 /**
@@ -67,13 +70,33 @@ export interface IntercomLocalIpc {
 	close(): Promise<void>;
 }
 
+/** A pairing this machine's owner starts, with the address the other machine dials. */
+export type IntercomLocalPairStart = { ok: true; pairing: string; code: string; expiresAt: number; host: string; port: number } | { ok: false; error: string };
+export type IntercomLocalPairStatus = { ok: true; status: IntercomPairingStatus } | { ok: false; error: string };
+
+/** The daemon's pairings as the local socket runs them; undefined while the daemon is still starting. */
+export interface IntercomLocalPairing {
+	start(): { id: string; code: string; expiresAt: number; host: string; port: number };
+	status(id: string): IntercomPairingStatus | undefined;
+	confirm(id: string): IntercomPairingStatus | undefined;
+	reject(id: string): IntercomPairingStatus | undefined;
+	/** Ends an open pairing as expired: its connection closed. */
+	expire(id: string): void;
+}
+
 export interface IntercomLocalIpcOptions {
 	/** Whether a sender device is still authorized; a drain drops the messages of one that is not, and fails, moving nothing, when it throws. */
 	isSenderValid?(fromId: string): boolean;
+	/** The pairings a session may run; without it every `pair-*` request is refused. */
+	pairing?(): IntercomLocalPairing | undefined;
+	/** Called with the number of open session connections each time it changes. */
+	onConnections?(count: number): void;
 }
 
+type PairOp = "pair-status" | "pair-confirm" | "pair-reject";
 type Request = { op: "register"; activationId: string; alias: string } | { op: "drain"; activationId: string; limit?: IntercomDrainLimit }
-	| { op: "ack"; activationId: string; batch: string } | { op: "count" | "unregister"; activationId: string };
+	| { op: "ack"; activationId: string; batch: string } | { op: "count" | "unregister"; activationId: string }
+	| { op: "pair-start" } | { op: PairOp; pairing: string };
 
 const refuse = (error: string) => ({ ok: false as const, error });
 const sameUser = (uid: number) => typeof process.getuid !== "function" || uid === process.getuid();
@@ -100,8 +123,15 @@ function parseLine(line: string): { id?: number; request: Request | string } {
 	return { id: id as number, request: parseRequest(value as Record<string, unknown>) };
 }
 
-function parseRequest({ op, activationId, alias, max, maxBytes, batch }: Record<string, unknown>): Request | string {
-	if (op !== "register" && op !== "drain" && op !== "count" && op !== "ack" && op !== "unregister") return "op must be register, drain, count, ack or unregister";
+function parseRequest({ op, activationId, alias, max, maxBytes, batch, pairing }: Record<string, unknown>): Request | string {
+	if (op === "pair-start") return pairing === undefined ? { op } : "pair-start takes no pairing";
+	if (op === "pair-status" || op === "pair-confirm" || op === "pair-reject") {
+		if (typeof pairing !== "string" || pairing.length === 0 || pairing.length > 64) return "pairing must be the id pair-start returned";
+		return { op, pairing };
+	}
+	if (op !== "register" && op !== "drain" && op !== "count" && op !== "ack" && op !== "unregister") {
+		return "op must be register, drain, count, ack, unregister, pair-start, pair-status, pair-confirm or pair-reject";
+	}
 	// The bridge's own rule for a destination, so every registered id is addressable.
 	if (typeof activationId !== "string" || activationId.length === 0 || activationId.length > INTERCOM_LIMITS.activationIdChars) {
 		return `activationId must be text of 1 to ${INTERCOM_LIMITS.activationIdChars} characters`;
@@ -163,9 +193,24 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 	type Entry = { alias: string; owner: Socket; inbox: ReturnType<typeof createPassiveIntercomInbox>; senders: IntercomSender[]; held?: { batch: string; messages: IntercomLocalMessage[] } };
 	const entries = new Map<string, Entry>();
 	const connections = new Set<Socket>();
+	// Each pairing a connection started, by id: only that connection sees or decides it.
+	const pairings = new Map<string, Socket>();
 
 	const release = (socket: Socket) => {
 		for (const [id, entry] of entries) if (entry.owner === socket) { entry.inbox.close(); entries.delete(id); }
+		for (const [id, owner] of pairings) if (owner === socket) { pairings.delete(id); options.pairing?.()?.expire(id); }
+	};
+	const pair = (socket: Socket, request: Extract<Request, { op: "pair-start" | PairOp }>): IntercomLocalPairStart | IntercomLocalPairStatus => {
+		const pairing = options.pairing?.();
+		if (!pairing) return refuse("this intercom daemon cannot pair now");
+		if (request.op === "pair-start") {
+			const started = pairing.start();
+			pairings.set(started.id, socket);
+			return { ok: true, pairing: started.id, code: started.code, expiresAt: started.expiresAt, host: started.host, port: started.port };
+		}
+		if (pairings.get(request.pairing) !== socket) return refuse("no pairing with that id was started on this connection");
+		const status = request.op === "pair-status" ? pairing.status(request.pairing) : request.op === "pair-confirm" ? pairing.confirm(request.pairing) : pairing.reject(request.pairing);
+		return status ? { ok: true, status } : refuse("that pairing is gone");
 	};
 	const drain = (entry: Entry, activationId: string, limit?: IntercomDrainLimit): IntercomLocalDrain => {
 		// Every sender is checked before anything moves, so a check that throws leaves the held batch and the queue as they were.
@@ -196,7 +241,8 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 		const remaining = limit ? { remaining: entry.senders.filter((sender) => counted(sender.deviceId)).length } : {};
 		return entry.held ? { ok: true, batch: entry.held.batch, messages: entry.held.messages, ...remaining } : { ok: true, messages: [], ...remaining };
 	};
-	const handle = (socket: Socket, request: Request): IntercomLocalAnswer | IntercomLocalDrain | IntercomLocalCount => {
+	const handle = (socket: Socket, request: Request): IntercomLocalAnswer | IntercomLocalDrain | IntercomLocalCount | IntercomLocalPairStart | IntercomLocalPairStatus => {
+		if (!("activationId" in request)) return pair(socket, request);
 		const entry = entries.get(request.activationId);
 		if (request.op === "register") {
 			if (entry) return refuse("activationId is already registered");
@@ -223,8 +269,10 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 		return { ok: true };
 	};
 
+	const connectionsChanged = () => options.onConnections?.(connections.size);
 	const server = createServer({ allowHalfOpen: true }, (socket) => {
 		connections.add(socket);
+		connectionsChanged();
 		const reply = (answer: object) => socket.write(`${JSON.stringify(answer)}\n`);
 		let buffer = "", overflowed = false;
 		socket.setEncoding("utf8");
@@ -248,7 +296,7 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 		// Registrations go before the daemon's side closes, so a client that saw the close sees them gone.
 		socket.on("end", () => { release(socket); socket.end(); });
 		socket.on("error", () => {});
-		socket.on("close", () => { release(socket); connections.delete(socket); });
+		socket.on("close", () => { release(socket); connections.delete(socket); connectionsChanged(); });
 	});
 	await new Promise<void>((resolve, reject) => {
 		server.once("error", (error: NodeJS.ErrnoException) => reject(error.code === "EADDRINUSE" ? alreadyListening(path) : error));
@@ -282,6 +330,12 @@ export interface IntercomLocalClient {
 	ack(activationId: string, batch: string): Promise<IntercomLocalAnswer>;
 	count(activationId: string): Promise<IntercomLocalCount>;
 	unregister(activationId: string): Promise<IntercomLocalAnswer>;
+	/** Starts a pairing owned by this connection; the code is for this machine's owner, never for a model. */
+	pairStart(): Promise<IntercomLocalPairStart>;
+	pairStatus(pairing: string): Promise<IntercomLocalPairStatus>;
+	/** This machine's owner saw matching words. */
+	pairConfirm(pairing: string): Promise<IntercomLocalPairStatus>;
+	pairReject(pairing: string): Promise<IntercomLocalPairStatus>;
 	/** Ends the connection; the daemon drops its registrations before this resolves. */
 	close(): Promise<void>;
 }
@@ -347,7 +401,8 @@ export async function connectIntercomLocal(path: string, options: { timeoutMs?: 
 		const id = nextId++;
 		pending.set(id, { resolve: resolve as (value: never) => void, reject, timer: setTimeout(() => {
 			pending.delete(id);
-			const ambiguous = request.op === "register" || request.op === "unregister";
+			// A pair-start that may have been applied left a pairing only this connection owns: dropping it expires that pairing.
+			const ambiguous = request.op === "register" || request.op === "unregister" || request.op === "pair-start";
 			if (echoesIds && !ambiguous) return reject(new IntercomCallTimeout(silent().message));
 			// A register or unregister the daemon may have applied, or, without echoed ids, a lost answer that would misplace
 			// every later one: the connection goes.
@@ -362,6 +417,10 @@ export async function connectIntercomLocal(path: string, options: { timeoutMs?: 
 		ack: (activationId, batch) => call({ op: "ack", activationId, batch }),
 		count: (activationId) => call({ op: "count", activationId }),
 		unregister: (activationId) => call({ op: "unregister", activationId }),
+		pairStart: () => call({ op: "pair-start" }),
+		pairStatus: (pairing) => call({ op: "pair-status", pairing }),
+		pairConfirm: (pairing) => call({ op: "pair-confirm", pairing }),
+		pairReject: (pairing) => call({ op: "pair-reject", pairing }),
 		close: async () => {
 			socket.end();
 			const timer = setTimeout(() => socket.destroy(), timeoutMs);

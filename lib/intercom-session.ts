@@ -38,7 +38,7 @@ export interface IntercomSession {
 	close(): Promise<void>;
 }
 
-const USAGE: IntercomCommandResult = { level: "warning", text: "Usage: /gentle:intercom on <alias> | off | status" };
+const USAGE: IntercomCommandResult = { level: "warning", text: "Usage: /gentle:intercom on <alias> | off | status | pair | link <host:port>" };
 const NO_DAEMON = "No intercom daemon is running for this agent home. Start one with `gentle-shell intercom serve --bind <host:port>`, then run /gentle:intercom on <alias> again.";
 const CANCELLED: IntercomCommandResult = { level: "warning", text: "Intercom opt-in cancelled: this session changed while it was starting." };
 /** A daemon from before `count` refuses it with its op list ("op must be register, drain[, ack] or unregister"). */

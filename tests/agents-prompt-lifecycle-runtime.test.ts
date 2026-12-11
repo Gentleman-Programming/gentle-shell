@@ -15,10 +15,10 @@ import {
 	type ExtensionAPI,
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
-import gentleAgents, { type SessionTransportFactory } from "../extensions/gentle-agents.ts";
+import gentleAgents, { type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
 import { intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
 import { INTERCOM_INBOX_LABEL } from "../lib/intercom-inbox-read.ts";
-import type { IntercomPeer } from "../lib/intercom-peers.ts";
+import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { listRemoteIntercomActivations } from "../lib/intercom-remote-list.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { createPassiveIntercomInbox } from "../lib/passive-intercom-inbox.ts";
@@ -95,6 +95,7 @@ async function createHost(
 	t: TestContext,
 	localInbox?: Pick<ReturnType<typeof createPassiveIntercomInbox>, "drainLocal">,
 	notes?: string[],
+	extra: { ui?: Partial<ExtensionUIContext>; deps?: Partial<AgentsDeps> } = {},
 ): Promise<Host> {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "gentle-agents-lifecycle-")));
 	const home = join(root, "home");
@@ -213,6 +214,7 @@ async function createHost(
 		resolveWorktree: () => undefined,
 		sessionTransport,
 		runtimeMetricsPolicy: { resolve: () => { throw new Error("Policy not configured in fixture"); } },
+		...extra.deps,
 	});
 	const resourceLoader = new DefaultResourceLoader({
 		cwd, agentDir, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
@@ -231,7 +233,7 @@ async function createHost(
 	});
 	// Only a host that records notifications gets a UI: the rest stay headless.
 	const inert = ["select", "confirm", "input", "custom", "editor", "onTerminalInput", "setStatus", "setWorkingMessage", "setWorkingVisible", "setWorkingIndicator", "setHiddenThinkingLabel", "setWidget", "setFooter", "setHeader", "setTitle", "pasteToEditor", "setEditorText", "getEditorText", "addAutocompleteProvider", "setEditorComponent", "getEditorComponent", "getAllThemes", "getTheme", "setTheme", "getToolsExpanded", "setToolsExpanded"];
-	const uiContext = notes && { ...Object.fromEntries(inert.map((name) => [name, () => undefined])), notify: (message: string) => void notes.push(message) } as unknown as ExtensionUIContext;
+	const uiContext = notes && { ...Object.fromEntries(inert.map((name) => [name, () => undefined])), notify: (message: string) => void notes.push(message), ...extra.ui } as unknown as ExtensionUIContext;
 	await session.bindExtensions({ mode: "rpc", uiContext });
 
 	const until = async (label: string, condition: () => boolean) => {
@@ -701,4 +703,207 @@ test("opting in and reading while permission prompts are off warns the user and 
 	await host.session.prompt("/gentle:intercom off");
 	await host.session.prompt("/gentle:intercom on Backend");
 	assert.equal(notes.filter((note) => note.startsWith("Permission prompts are off")).length, 1);
+});
+
+// #3664 W6 T2a (S1, S5, D1): pairing two machines from their sessions. B's `/gentle:intercom pair` (or the
+// intercom_pair tool) shows a code and then three words in dialogs; A's `/gentle:intercom link <host:port>` takes
+// the code in a hidden field and shows the same words. Only a non-secret outcome reaches a note or the model: the
+// code, the words and the credential stay in the dialogs and A's peers file.
+type PairScript = { words?: "match" | "differ"; inputs?: string[]; cancelCode?: boolean };
+function pairUi(script: PairScript) {
+	const notes: string[] = [];
+	const titles: string[] = [];
+	const masked: string[] = [];
+	const shown = deferred<{ code: string; address: string }>();
+	let words: string[] = [];
+	let code = "";
+	let cancelWaiting: (() => void) | undefined;
+	const theme = { fg: (_color: string, value: string) => value, bold: (value: string) => value };
+	const ui: Partial<ExtensionUIContext> = {
+		select: async (title, options, opts) => {
+			titles.push(title);
+			const shownCode = /\b([0-9A-Z]{4}-[0-9A-Z]{4})\b/.exec(title)?.[1];
+			if (shownCode) {
+				shown.resolve({ code: shownCode, address: /\/gentle:intercom link (\S+)/.exec(title)?.[1] ?? "" });
+				if (script.cancelCode) return options[0];
+				return new Promise<string | undefined>((resolve) => {
+					cancelWaiting = () => resolve(options[0]);
+					if (opts?.signal?.aborted) resolve(undefined);
+					opts?.signal?.addEventListener("abort", () => resolve(undefined));
+				});
+			}
+			const match = /\n\s*([a-z]+) · ([a-z]+) · ([a-z]+)\n/.exec(title);
+			assert.ok(match, `a words dialog: ${title}`);
+			words = match.slice(1);
+			return options.find((option) => option.startsWith(script.words === "differ" ? "No" : "Yes"));
+		},
+		input: async (title) => { titles.push(title); return script.inputs?.shift(); },
+		custom: (async (factory: Parameters<ExtensionUIContext["custom"]>[0]) => {
+			let result: unknown;
+			const component = await factory({ requestRender() {} } as never, theme as never, {} as never, (value: unknown) => { result = value; });
+			for (const char of code) component.handleInput?.(char);
+			masked.push(...component.render(80));
+			component.handleInput?.("\r");
+			component.dispose?.();
+			return result;
+		}) as ExtensionUIContext["custom"],
+	};
+	return { ui, notes, titles, masked, codeShown: shown.promise, words: () => words, setCode: (value: string) => { code = value; }, cancel: () => cancelWaiting?.() };
+}
+
+/** B, a session whose machine runs a real daemon on loopback, and A, a session on a machine with no peers yet. */
+async function pairingHosts(t: TestContext, bScript: PairScript, aScript: PairScript) {
+	const bUi = pairUi(bScript), aUi = pairUi(aScript);
+	const b = await createHost(t, undefined, bUi.notes, { ui: bUi.ui });
+	const a = await createHost(t, undefined, aUi.notes, { ui: aUi.ui });
+	const configHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-intercom-config-")));
+	const socket = await intercomDaemonSocket(b.agentDir);
+	const daemon = await startIntercomDaemon({ agentHome: b.agentDir, configHome, host: "127.0.0.1", port: 0 });
+	t.after(async () => {
+		await daemon.close();
+		rmSync(configHome, { recursive: true, force: true });
+		rmSync(dirname(socket), { recursive: true, force: true });
+	});
+	return { a, b, aUi, bUi, daemon };
+}
+
+const toolResult = (host: Host, name: string) => host.session.sessionManager.getEntries().flatMap((entry) => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === name ? [textOf(entry.message.content)] : []).at(-1);
+const callTool = (host: Host, name: string, args: Parameters<typeof fauxToolCall>[1]) => host.reply(fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" }));
+/** The secrets of one pairing that must appear in neither session's entries nor any model request. */
+function assertNoSecrets(hosts: Host[], secrets: { code: string; words: string[]; token?: string }) {
+	const forms = [secrets.code, secrets.code.replace("-", ""), secrets.words.join(" "), secrets.words.join(" · "), JSON.stringify(secrets.words), ...(secrets.token ? [secrets.token] : [])];
+	for (const [index, host] of hosts.entries()) {
+		const seen = JSON.stringify(host.session.sessionManager.getEntries()) + JSON.stringify(host.requests);
+		assert.deepEqual(forms.filter((form) => seen.includes(form)), [], `host ${index} holds no pairing secret`);
+	}
+}
+const linkedPeer = (agentDir: string) => {
+	const read = readIntercomPeers(agentDir);
+	assert.equal(read.status, "valid");
+	return read.status === "valid" ? read.config.peers : [];
+};
+
+test("pairing from two sessions: B shows a code and words, A types the code hidden, both confirm, and A lists B's opted-in session", { timeout: BOUND_MS * 6 }, async (t) => {
+	const { a, b, aUi, bUi, daemon } = await pairingHosts(t, { words: "match" }, { words: "match", inputs: ["workbox"] });
+	const paired = b.session.prompt("/gentle:intercom pair");
+	const { code, address } = await bUi.codeShown;
+	assert.equal(address, `127.0.0.1:${daemon.port}`, "B's dialog tells the owner what to run on A");
+	aUi.setCode(code);
+	await a.session.prompt(`/gentle:intercom link ${address}`);
+	await paired;
+	assert.equal(aUi.notes.at(-1), "Linked to workbox.");
+	assert.match(bUi.notes.at(-1) ?? "", /^Linked with [A-Za-z0-9._-]+\. Run \/gentle:intercom on <alias> so it can reach this session\.$/);
+	assert.equal(aUi.words().length, 3);
+	assert.deepEqual(aUi.words(), bUi.words(), "both screens showed the same words");
+	const typed = aUi.masked.join("\n");
+	assert.ok(!typed.includes(code) && !typed.includes(code.replace("-", "")), "the typed code is never drawn");
+	assert.ok(typed.includes("•".repeat(code.length)), typed);
+
+	const [peer, ...more] = linkedPeer(a.agentDir);
+	assert.deepEqual(more, []);
+	assert.deepEqual({ ...peer, token: "" }, { name: "workbox", host: "127.0.0.1", port: daemon.port, tlsFingerprint: daemon.fingerprint, token: "" });
+	await b.session.prompt("/gentle:intercom on Backend");
+	const listed = await listRemoteIntercomActivations(peer!);
+	assert.deepEqual(listed.status === "ok" && listed.activations.map((activation) => activation.alias), ["Backend"]);
+	assertNoSecrets([a, b], { code, words: aUi.words(), token: peer!.token });
+	assert.deepEqual([a.requests, b.requests], [[], []], "the commands start no turn");
+});
+
+test("pairing rejected by B's owner: both sessions say so, A stores nothing and B issues nothing", { timeout: BOUND_MS * 6 }, async (t) => {
+	const { a, b, aUi, bUi, daemon } = await pairingHosts(t, { words: "differ" }, { words: "match", inputs: [""] });
+	const paired = b.session.prompt("/gentle:intercom pair");
+	const { code, address } = await bUi.codeShown;
+	aUi.setCode(code);
+	await a.session.prompt(`/gentle:intercom link ${address}`);
+	await paired;
+	assert.equal(bUi.notes.at(-1), "Pairing rejected; nothing was saved.");
+	assert.equal(aUi.notes.at(-1), "The other machine rejected the pairing; nothing was saved.");
+	assert.deepEqual(readIntercomPeers(a.agentDir), { status: "missing" });
+	assert.deepEqual(daemon.auth.listDevices(), []);
+	assertNoSecrets([a, b], { code, words: aUi.words() });
+});
+
+test("pairing rejected by A's owner: both sessions say so, A stores nothing and B issues nothing", { timeout: BOUND_MS * 6 }, async (t) => {
+	const { a, b, aUi, bUi, daemon } = await pairingHosts(t, { words: "match" }, { words: "differ", inputs: [""] });
+	const paired = b.session.prompt("/gentle:intercom pair");
+	const { code, address } = await bUi.codeShown;
+	aUi.setCode(code);
+	await a.session.prompt(`/gentle:intercom link ${address}`);
+	await paired;
+	assert.equal(aUi.notes.at(-1), "Pairing rejected; nothing was saved.");
+	assert.equal(bUi.notes.at(-1), "The other machine rejected the pairing; nothing was saved.");
+	assert.deepEqual(readIntercomPeers(a.agentDir), { status: "missing" });
+	assert.deepEqual(daemon.auth.listDevices(), []);
+});
+
+test("a wrong code is unverified: A sends nothing to redeem, stores nothing, and B keeps waiting until cancelled", { timeout: BOUND_MS * 6 }, async (t) => {
+	const { a, b, aUi, bUi, daemon } = await pairingHosts(t, { words: "match" }, { words: "match", inputs: [""] });
+	const paired = b.session.prompt("/gentle:intercom pair");
+	const { code, address } = await bUi.codeShown;
+	aUi.setCode(code.startsWith("0") ? "1111-1111" : "0000-0000");
+	await a.session.prompt(`/gentle:intercom link ${address}`);
+	assert.match(aUi.notes.at(-1) ?? "", /^Pairing unverified: \S+ did not prove it holds this code for its certificate/);
+	assert.deepEqual(readIntercomPeers(a.agentDir), { status: "missing" });
+	assert.equal(daemon.pairing.endpoint.waiting(), true, "B's code was not spent");
+	bUi.cancel();
+	await paired;
+	assert.equal(bUi.notes.at(-1), "Pairing cancelled; nothing was saved.");
+	assert.equal(daemon.pairing.endpoint.waiting(), false);
+});
+
+test("the intercom_pair tool opens the same dialogs and returns only the outcome to the model", { timeout: BOUND_MS * 6 }, async (t) => {
+	const { a, b, aUi, bUi } = await pairingHosts(t, { words: "match" }, { words: "match", inputs: ["workbox"] });
+	callTool(b, "intercom_pair", { role: "pair" });
+	const paired = b.session.prompt("let my laptop pair with this machine");
+	const { code, address } = await bUi.codeShown;
+	aUi.setCode(code);
+	callTool(a, "intercom_pair", { role: "link", address });
+	await a.session.prompt("link this laptop to my workbox");
+	await paired;
+	assert.equal(toolResult(a, "intercom_pair"), "Linked to workbox.");
+	assert.match(toolResult(b, "intercom_pair") ?? "", /^Linked with [A-Za-z0-9._-]+\./);
+	const [peer] = linkedPeer(a.agentDir);
+	assertNoSecrets([a, b], { code, words: aUi.words(), token: peer!.token });
+});
+
+test("without a UI the intercom_pair tool refuses for both roles and opens nothing", { timeout: BOUND_MS * 4 }, async (t) => {
+	const host = await createHost(t);
+	const REFUSED = "Pairing needs an interactive session: ask the user to run /gentle:intercom pair (this machine shows a code) or /gentle:intercom link <host:port> (this machine takes the other machine's code) there.";
+	callTool(host, "intercom_pair", { role: "link", address: "127.0.0.1:1" });
+	await host.session.prompt("link");
+	assert.equal(toolResult(host, "intercom_pair"), REFUSED);
+	callTool(host, "intercom_pair", { role: "pair" });
+	await host.session.prompt("pair");
+	assert.equal(toolResult(host, "intercom_pair"), REFUSED);
+	assert.deepEqual(readIntercomPeers(host.agentDir), { status: "missing" });
+});
+
+test("B with no daemon serving: pair asks for the address, refuses a bad one, starts serve on the typed one, and a cancel saves nothing", { timeout: BOUND_MS * 6 }, async (t) => {
+	const bUi = pairUi({ inputs: ["nonsense", "127.0.0.1:47123"], cancelCode: true });
+	const served: string[] = [];
+	const configHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-intercom-config-")));
+	let daemon: Awaited<ReturnType<typeof startIntercomDaemon>> | undefined;
+	let agentDir = "";
+	const b = await createHost(t, undefined, bUi.notes, { ui: bUi.ui, deps: { intercomServe: (address: string) => {
+		served.push(address);
+		// The real one spawns `gentle-shell intercom serve --bind <address> --while-sessions`; here the daemon binds an ephemeral port.
+		void startIntercomDaemon({ agentHome: agentDir, configHome, host: "127.0.0.1", port: 0, whileSessions: { graceMs: 60_000 } }).then((started) => { daemon = started; });
+	} } });
+	agentDir = b.agentDir;
+	const socket = await intercomDaemonSocket(b.agentDir);
+	t.after(async () => {
+		await daemon?.close();
+		rmSync(configHome, { recursive: true, force: true });
+		rmSync(dirname(socket), { recursive: true, force: true });
+	});
+	await b.session.prompt("/gentle:intercom pair");
+	assert.equal(bUi.notes.at(-1), "the address must be <host:port>");
+	assert.deepEqual(served, [], "nothing started for a bad address");
+	await b.session.prompt("/gentle:intercom pair");
+	assert.deepEqual(served, ["127.0.0.1:47123"]);
+	assert.match(bUi.titles[0] ?? "", /^Intercom is not serving on this machine/);
+	assert.ok(daemon, "the daemon started");
+	assert.equal((await bUi.codeShown).address, `127.0.0.1:${daemon!.port}`);
+	assert.equal(bUi.notes.at(-1), "Pairing cancelled; nothing was saved.");
+	assert.equal(daemon!.pairing.endpoint.waiting(), false, "the cancelled code is gone");
 });

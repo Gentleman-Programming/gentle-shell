@@ -3,12 +3,13 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { readTokenLine, runIntercom } from "../lib/intercom-cli.ts";
-import { intercomDaemonSocket, intercomDevicesFile, intercomTlsDir } from "../lib/intercom-daemon.ts";
+import { INTERCOM_WHILE_SESSIONS_GRACE_MS, intercomDaemonSocket, intercomDevicesFile, intercomTlsDir } from "../lib/intercom-daemon.ts";
 import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
+import { spawnIntercomServe } from "../lib/intercom-pair-flow.ts";
 import { intercomPeersPath, readIntercomPeers, writeIntercomPeers } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
@@ -426,6 +427,54 @@ test("serve prints a human ready line and stops cleanly on SIGINT", unix, async 
 	daemon.child.kill("SIGINT");
 	assert.equal(await daemon.exited, 0);
 	await assertPortFree(Number(match[1]));
+});
+
+// #3664 W6 T2a (D1): a session starts `serve --while-sessions`, which stops by itself once no session has been connected
+// for INTERCOM_WHILE_SESSIONS_GRACE_MS. Without the switch serve runs until a signal, as before.
+test("serve --while-sessions exits 0 once no session connected for the grace period, and takes no value", unix, async (t) => {
+	const { env } = homes(t);
+	t.after(async () => rmSync(dirname(await intercomDaemonSocket(env.GENTLE_PI_AGENT_HOME)), { recursive: true, force: true }));
+	const signals = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	let stdout = "", stderr = "";
+	const code = runIntercom({ argv: ["serve", "--bind", "127.0.0.1:0", "--while-sessions"], env, stdin: () => "", stdout: (text) => { stdout += text; }, stderr: (text) => { stderr += text; } });
+	assert.ok(code instanceof Promise);
+	let exited: number | undefined;
+	void code.then((value) => { exited = value; });
+	const deadline = Date.now() + 10_000;
+	while (!stdout.includes("\n") && Date.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
+	assert.match(stdout, /^intercom: serving on 127\.0\.0\.1:\d+ \(fingerprint [A-Za-z0-9_-]{43}\)\n$/);
+	t.mock.timers.tick(INTERCOM_WHILE_SESSIONS_GRACE_MS - 1);
+	for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(exited, undefined, "still serving within the grace period");
+	t.mock.timers.tick(1);
+	t.mock.timers.reset();
+	assert.equal(await code, 0);
+	assert.equal(stderr, "");
+	assert.deepEqual([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")], signals, "the signal handlers are gone");
+
+	const valued = run(env, ["serve", "--bind", "127.0.0.1:0", "--while-sessions=yes"]);
+	assert.deepEqual(valued, { code: 2, stdout: "", stderr: "gentle-shell intercom: option \"--while-sessions\" takes no value\n" });
+});
+
+test("the serve a session spawns runs detached in the launcher's home, where a session can start a pairing", unix, async (t) => {
+	const { root } = homes(t);
+	const socket = await intercomDaemonSocket(join(root, ".gentle-shell", "agent"));
+	t.after(() => rmSync(dirname(socket), { recursive: true, force: true }));
+	const child = spawnIntercomServe("127.0.0.1:0", launcherEnv(root));
+	const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
+	t.after(() => { child.kill("SIGKILL"); });
+	let client: Awaited<ReturnType<typeof connectIntercomLocal>> | undefined;
+	for (const deadline = Date.now() + 20_000; !client && Date.now() < deadline;) {
+		client = await connectIntercomLocal(socket).catch(() => undefined);
+		if (!client) await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	assert.ok(client, "the spawned daemon answers on the launcher home's socket");
+	const started = await client.pairStart();
+	assert.deepEqual(started.ok && [started.host, started.port > 0], ["127.0.0.1", true]);
+	await client.close();
+	child.kill("SIGTERM");
+	assert.equal(await exited, 0);
 });
 
 test("serve refuses a missing or bad --bind with exit 2 and a busy port with exit 1, one line each", unix, async (t) => {

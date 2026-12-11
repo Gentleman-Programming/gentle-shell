@@ -43,7 +43,8 @@ step_suite() {
 	local failed unknown
 	# Node 24 prints the spec reporter's "✖ failing tests:" summary; Node 22 without
 	# a TTY prints TAP, where a failed top-level test is an unindented "not ok".
-	failed="$({ sed -n '/^✖ failing tests:/,$p' "$log" | sed -n 's/^✖ \(.*\) ([0-9.]*ms)$/\1/p'
+	# A test cancelled before it started has no "(…ms)" suffix, so the suffix is optional.
+	failed="$({ sed -n '/^✖ failing tests:/,$p' "$log" | grep '^✖ ' | grep -vx '✖ failing tests:' | sed -E 's/^✖ //; s/ \([0-9.]+ms\)$//' || true
 		sed -n 's/^not ok [0-9]* - \(.*\)$/\1/p' "$log"; } | sort -u)"
 	unknown="$(comm -23 <(printf '%s\n' "$failed") <(grep -v '^#' tests/e2e-docker/known-environmental-failures.txt | sed '/^$/d' | sort -u))"
 	if [ -z "$failed" ] || [ -n "$unknown" ]; then

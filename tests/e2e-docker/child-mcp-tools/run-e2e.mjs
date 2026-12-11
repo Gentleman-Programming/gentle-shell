@@ -50,6 +50,12 @@ const CASES = {
 	] },
 };
 
+const unknownCases = only ? [...only].filter((name) => !(name in CASES)) : [];
+if (unknownCases.length > 0) {
+	console.error(`unknown --only case(s): ${unknownCases.join(", ")}; known: ${Object.keys(CASES).join(", ")}`);
+	process.exit(2);
+}
+
 let failures = 0;
 for (const [name, spec] of Object.entries(CASES)) {
 	if (only && !only.has(name)) continue;

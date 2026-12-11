@@ -7,6 +7,10 @@
 # The tests run offline. The default base is node:24-bookworm-slim pinned by the
 # index digest resolved on 2026-12-11; NODE_IMAGE switches it (for example to
 # node:22-bookworm-slim to check the engines lower bound).
+#
+# Build from a regular clone, not a linked `git worktree`: E4 clones the base
+# commit from the `.git` directory copied into the image, and a linked
+# worktree's `.git` file points outside the build context.
 ARG NODE_IMAGE=node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
 FROM ${NODE_IMAGE}
 

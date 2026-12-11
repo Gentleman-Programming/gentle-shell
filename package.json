@@ -44,6 +44,7 @@
 		"scripts/",
 		"tests/",
 		"!tests/fixtures/legacy/sdd-research-v2.5.0.md",
+		"!tests/e2e-docker/",
 		"themes/",
 		"web/tower/dist/",
 		"README.md"

@@ -72,6 +72,12 @@ step_red() {
 		echo "E4 FAILED: E1 passed against the base commit, so it proves nothing about the fix" >&2
 		return 1
 	fi
+	# Only the bug itself counts as RED: a harness fault (import error, no pi,
+	# no TOOLDUMP line, timeout) also exits non-zero but proves nothing.
+	if ! grep -qx 'FAIL E1: active contains mcp__fake__explore' <<<"$output"; then
+		echo "E4 FAILED: E1 failed on the base commit for another reason than the dropped tool" >&2
+		return 1
+	fi
 	echo "E4 RED as expected: E1 fails on base $BASE_COMMIT (exit $status)"
 }
 

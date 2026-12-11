@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { after, before } from "node:test";
-import { convertToLlm, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import installGentleTodo, { todoCollapseKey, todoEnabled } from "../extensions/gentle-todo.ts";
 import { isolatedConfigEnv, keymapsConfigHome, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
@@ -82,6 +85,74 @@ function fakeContext(branch: unknown[] = [], hasUI = true) {
 	const widget = () => widgetComponent()?.render(70).map(stripAnsi);
 	return { ctx, widgets, widget, widgetComponent };
 }
+
+test("an embedded TODO update survives reopening the session without a native todo result", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-todo-resume-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	let manager = SessionManager.create(root, join(root, "sessions"));
+	const { pi, tools, fire } = fakePi();
+	pi.appendEntry = (type, data) => { manager.appendCustomEntry(type, data); };
+	gentleTodo(pi, {});
+	const context = () => ({ ...fakeContext([], false).ctx, sessionManager: manager } as ExtensionContext);
+	const execute = (params: unknown) => tools.get("todo")!.execute("nested-in-codemode", params, undefined, undefined, context());
+	manager.appendMessage({ role: "user", content: "Track the blocked task", timestamp: 1 });
+	const file = manager.getSessionFile()!;
+	const priorBytes = readFileSync(file, "utf8");
+	const priorMessages = manager.buildSessionContext().messages;
+	await fire("session_start", context());
+	await execute({ action: "write", tasks: [{ id: 10, title: "Paused", status: "blocked", note: "Original note" }] });
+	const updated = await execute({ action: "update", id: 10, note: "Short note" });
+	assert.equal(updated.content[0]!.text, "#10 Paused updated");
+	// Model the nested result boundary: only Codemode's outer tool result is recorded.
+	const outerResult: Parameters<SessionManager["appendMessage"]>[0] = { role: "toolResult", toolCallId: "outer", toolName: "codemode", isError: false, content: [{ type: "text", text: "Script completed" }], timestamp: 2 };
+	manager.appendMessage(outerResult);
+	await fire("session_shutdown", context());
+	manager = SessionManager.open(file);
+	await fire("session_start", context());
+	const listed = await execute({ action: "list" });
+	assert.equal(listed.content[0]!.text, "[blocked] #10 Paused — Short note");
+	assert.deepEqual(listed.details.gentleTodo, updated.details.gentleTodo);
+	const entries = manager.getBranch();
+	assert.deepEqual(entries.filter((entry) => entry.type === "custom").map((entry) => entry.customType), ["gentle-todo-snapshot-v1", "gentle-todo-snapshot-v1"]);
+	assert.deepEqual(manager.buildSessionContext().messages, [...priorMessages, outerResult], "durable snapshots do not enter model context");
+	assert.ok(readFileSync(file, "utf8").startsWith(priorBytes), "session history was appended, not rewritten");
+
+	const saved = readFileSync(file, "utf8");
+	const rejected = await execute({ action: "update", id: 10, note: "" });
+	assert.equal(rejected.content[0]!.text, "Error: blocked needs a note naming what it waits for");
+	assert.equal(readFileSync(file, "utf8"), saved, "a rejected mutation leaves the file unchanged");
+	assert.equal((await execute({ action: "add", title: "Next" })).content[0]!.text, "Added #11 Next (pending)");
+	assert.equal((await execute({ action: "clear" })).content[0]!.text, "Cleared 2 tasks");
+	await fire("session_shutdown", context());
+	manager = SessionManager.open(file);
+	await fire("session_start", context());
+	assert.equal((await execute({ action: "list" })).content[0]!.text, "No tasks.");
+	assert.equal(manager.getBranch().filter((entry) => entry.type === "custom").length, 4, "only successful writes, updates, adds and clears append snapshots");
+});
+
+test("a resumed TODO with exhausted IDs rejects further allocations without appending", async () => {
+	const { pi, tools, fire } = fakePi();
+	const appended: unknown[] = [];
+	pi.appendEntry = (type, data) => { appended.push({ type, data }); };
+	gentleTodo(pi, {});
+	const id = Number.MAX_SAFE_INTEGER;
+	const state = { tasks: [{ id, title: "Keep me", status: "pending", note: "Original" }], nextId: id + 1, updatedTurn: 0 };
+	// Seed the old native format so this guard is tested independently of custom replay.
+	const { ctx } = fakeContext([{ type: "message", message: { role: "toolResult", toolName: "todo", details: { gentleTodo: state } } }], false);
+	await fire("session_start", ctx);
+	const execute = (params: unknown) => tools.get("todo")!.execute("nested-in-codemode", params, undefined, undefined, ctx);
+	for (const params of [
+		{ action: "add", title: "No new ID" },
+		{ action: "write", tasks: [{ id, title: "Keep existing ID" }, { title: "No new ID" }] },
+		{ action: "write", tasks: [{ id: id + 1, title: "Unsafe explicit ID" }] },
+	]) {
+		const result = await execute(params);
+		assert.equal(result.content[0]!.text, "Error: task ID space exhausted");
+		assert.deepEqual(result.details.gentleTodo, state);
+	}
+	assert.equal((await execute({ action: "list" })).content[0]!.text, `[pending] #${id} Keep me — Original`);
+	assert.deepEqual(appended, []);
+});
 
 test("long Todo widgets stay bounded, scroll, resize and keep their collapse control in mobile and sidebar", async (t) => {
 	for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {

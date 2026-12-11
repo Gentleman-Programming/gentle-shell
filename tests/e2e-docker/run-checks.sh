@@ -40,6 +40,12 @@ step_suite() {
 		echo "suite: a stage other than unit-tests failed" >&2
 		return 1
 	fi
+	# Only a finished test run prints its totals; a crashed one must not pass on
+	# the known failures it printed before dying.
+	if ! grep -Eq '^(ℹ|#) tests [0-9]+$' "$log"; then
+		echo "suite: the unit-test run did not finish (no totals line)" >&2
+		return 1
+	fi
 	local failed unknown
 	# Node 24 prints the spec reporter's "✖ failing tests:" summary; Node 22 without
 	# a TTY prints TAP, where a failed top-level test is an unindented "not ok".

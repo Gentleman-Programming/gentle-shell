@@ -7597,12 +7597,13 @@ async function openProfilesPanelLoop(
 							},
 						};
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(result.config) }, report));
+						// "Saved" is claimed only when this confirmation actually wrote the edits.
+						const saved = edited && hasOwnProfile(file.profiles, previous) && profileDefinitionDigest(file.profiles[previous]) === profileDefinitionDigest(result.config);
 						if (refused) {
 							refreshAfterConflict(refused, edited ? result.config : cloneModelConfig(normalizeModelConfig(refused.current.profiles[previous]) ?? {}));
 							if (!edited) draftOverride = undefined;
 							continue;
 						}
-						const saved = edited;
 						// Declined or failed: the unsaved edits stay on screen.
 						if (edited && !saved) draftOverride = result.config;
 						const prefix = saved ? `Saved "${previous}". ` : "";

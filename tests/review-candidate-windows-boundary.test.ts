@@ -11,7 +11,7 @@ import { CandidateViewRegistry } from "../lib/review-candidate-view.ts";
 import { assertCandidateOwnerParent, removeCandidateOwner } from "../lib/review-candidate-view-owner.ts";
 
 function fixture(t: test.TestContext) {
-	const parent = realpathSync(tmpdir());
+	const parent = realpathSync.native(tmpdir()); // the registry keys roots natively (long names, not 8.3)
 	const scratch = mkdtempSync(join(parent, "rdd-acl-ñ'漢-"));
 	const repo = join(scratch, "repo"); mkdirSync(repo);
 	const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });

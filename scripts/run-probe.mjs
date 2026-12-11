@@ -1,12 +1,19 @@
 #!/usr/bin/env node
 // Bounded probe runner for the independent verifier (S18).
-// usage: node run-probe.mjs [--window <seconds>=300] [--budget <seconds>=1800] [--restarts <n>=1] -- <command>
+// usage: node run-probe.mjs [--window <seconds>=300] [--budget <seconds>=1800] [--restarts <n>=1]
+//        [--scratch <dir> [--env NAME=value]...] -- <command>
 //
 // Runs <command> through a shell in its own process tree, streaming stdout/stderr through unchanged, with one
 // `[probe-runner] ...` progress line on stderr per window. At each window end the tree is alive when it wrote
 // new output or used CPU since the previous window; alive keeps running while the total budget lasts, stuck is
 // killed and restarted from scratch at most --restarts times, and a further stall or the budget stops it.
 // Exit: the command's exit code when it finished, 124 when stopped. The last stdout line is a JSON receipt.
+//
+// Clean environment (S23): with --scratch (an existing absolute directory) every attempt starts with only PATH,
+// HOME=<scratch>/home and TMPDIR=<scratch>/tmp (both created; on Windows also TMP/TEMP and USERPROFILE),
+// NODE_COMPILE_CACHE=<scratch>/node-compile-cache, NO_UPDATE_NOTIFIER=1, on Windows the parent's system roots
+// (WINDOWS_ROOTS), the toolchain locations (TOOLCHAIN_LOCATIONS, S24), and each --env pair; the receipt says
+// cleanEnv true. Without --scratch the probe inherits this runner's environment.
 //
 // Shell: POSIX uses /bin/bash (else bash on PATH, else /bin/sh) with -c. Windows uses Git Bash (Git for Windows
 // install, else bash.exe on PATH except the System32 WSL launcher), the shell of the verifier's bash tool, and
@@ -18,11 +25,17 @@
 // other POSIX `ps -o pid=,time= -g <pgid>`, Windows Win32_Process times of the tree walked by ParentProcessId.
 // When a CPU read fails the receipt says cpuSignal "unavailable" and liveness uses output only.
 import { execFile, spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { constants } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, isAbsolute, join } from "node:path";
 
-const USAGE = "usage: run-probe.mjs [--window <seconds>=300] [--budget <seconds>=1800] [--restarts <n>=1] -- <command>";
+const USAGE = "usage: run-probe.mjs [--window <seconds>=300] [--budget <seconds>=1800] [--restarts <n>=1] [--scratch <dir> [--env NAME=value]...] -- <command>";
+// System roots, no secrets (S10 #3304): cmd, PATHEXT lookup and CLI plugins under %ProgramFiles% need them.
+const WINDOWS_ROOTS = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ProgramData"];
+// Toolchains, version managers and package caches that default to a directory under the home (S24): with HOME in
+// the scratch they would find nothing (rustup: "no active toolchain"). Each is forwarded with this runner's value,
+// else its default directory under the real home when that exists; names without a default only when set.
+const TOOLCHAIN_LOCATIONS = { RUSTUP_HOME: ".rustup", CARGO_HOME: ".cargo", GOPATH: "go", GOMODCACHE: "", GOROOT: "", JAVA_HOME: "", GRADLE_USER_HOME: ".gradle", DENO_DIR: "", PUB_CACHE: ".pub-cache", GEM_HOME: "", GEM_PATH: "", RBENV_ROOT: ".rbenv", PYENV_ROOT: ".pyenv", VOLTA_HOME: ".volta", ASDF_DATA_DIR: ".asdf", MISE_DATA_DIR: ".local/share/mise" };
 const STOPPED_EXIT = 124, KILL_GRACE_MS = 5000;
 // Less CPU than this in a whole window is shell startup or `ps` rounding, not progress.
 const CPU_PROGRESS_SECONDS = 0.05;
@@ -32,19 +45,54 @@ const elapsed = () => performance.now() - started;
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const log = line => process.stderr.write(`[probe-runner] ${line}\n`);
 
+// The options, undefined for a usage error, or { error } for an invalid --scratch or --env.
 function parseArgs(argv) {
-	const split = argv.indexOf("--"), options = { window: 300, budget: 1800, restarts: 1 };
+	const split = argv.indexOf("--"), options = { window: 300, budget: 1800, restarts: 1 }, env = [];
+	let scratch;
 	if (split < 0) return;
 	const flags = argv.slice(0, split);
 	for (let i = 0; i < flags.length; i += 2) {
-		const key = flags[i].replace(/^--/, ""), raw = flags[i + 1] ?? "";
-		if (!flags[i].startsWith("--") || !(key in options) || !/^\d+(\.\d+)?$/.test(raw)) return;
+		const key = flags[i].replace(/^--/, ""), raw = flags[i + 1];
+		if (raw !== undefined && flags[i] === "--scratch") { scratch = raw; continue; }
+		if (raw !== undefined && flags[i] === "--env") { env.push(raw); continue; }
+		if (!flags[i].startsWith("--") || !(key in options) || !/^\d+(\.\d+)?$/.test(raw ?? "")) return;
 		const value = Number(raw);
 		if (key === "restarts" ? !Number.isInteger(value) : value <= 0) return;
 		options[key] = value;
 	}
 	const command = argv.slice(split + 1).join(" ");
-	return command.trim() ? { ...options, command } : undefined;
+	if (!command.trim()) return;
+	if (scratch === undefined) return env.length ? { error: "--env requires --scratch" } : { ...options, command };
+	let directory = false;
+	try { directory = isAbsolute(scratch) && statSync(scratch).isDirectory(); } catch {}
+	if (!directory) return { error: `--scratch must be an existing absolute directory: ${scratch}` };
+	const pairs = [];
+	for (const pair of env) {
+		const equals = pair.indexOf("=");
+		if (equals < 0 || !/^[A-Za-z_][A-Za-z0-9_()]*$/.test(pair.slice(0, equals))) return { error: `invalid --env "${pair}": expected NAME=value with NAME matching ^[A-Za-z_][A-Za-z0-9_()]*$` };
+		pairs.push([pair.slice(0, equals), pair.slice(equals + 1)]);
+	}
+	return { ...options, command, scratch, env: pairs };
+}
+
+// The clean probe environment (S23), built from this runner's own values, never the model's.
+function cleanEnv(scratch, pairs) {
+	const home = join(scratch, "home"), tmp = join(scratch, "tmp");
+	for (const dir of [home, tmp]) mkdirSync(dir, { recursive: true });
+	const env = { PATH: process.env.PATH, HOME: home, TMPDIR: tmp, NODE_COMPILE_CACHE: join(scratch, "node-compile-cache"), NO_UPDATE_NOTIFIER: "1" };
+	if (win32) {
+		Object.assign(env, { TMP: tmp, TEMP: tmp, USERPROFILE: home });
+		for (const name of WINDOWS_ROOTS) if (process.env[name] !== undefined) env[name] = process.env[name];
+	}
+	// The runner's own home; without one, only locations the runner has set are forwarded.
+	const realHome = process.env[win32 ? "USERPROFILE" : "HOME"];
+	for (const [name, dir] of Object.entries(TOOLCHAIN_LOCATIONS)) {
+		const fallback = dir && realHome ? join(realHome, dir) : undefined;
+		if (process.env[name] !== undefined) env[name] = process.env[name];
+		else if (fallback && existsSync(fallback)) env[name] = fallback;
+	}
+	for (const [name, value] of pairs) env[name] = value;
+	return env;
 }
 
 function onPath(name) {
@@ -125,9 +173,10 @@ async function killTree(attempt) {
 	if (signal("SIGTERM") && !(await drained(KILL_GRACE_MS))) { signal("SIGKILL"); await drained(2000); }
 }
 
-function launch(command) {
+// The shell is resolved from this runner's environment before the probe gets its own (env undefined inherits it).
+function launch(command, env) {
 	const shell = shellFor(command);
-	const child = spawn(shell.file, shell.args, { detached: !win32, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: shell.verbatim });
+	const child = spawn(shell.file, shell.args, { detached: !win32, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: shell.verbatim });
 	const attempt = { child, bytes: 0, exitCode: undefined };
 	child.stdout.on("data", chunk => { attempt.bytes += chunk.length; state.lastStdoutByte = chunk.at(-1); process.stdout.write(chunk); });
 	child.stderr.on("data", chunk => { attempt.bytes += chunk.length; process.stderr.write(chunk); });
@@ -159,8 +208,10 @@ const state = { attempt: undefined, lastStdoutByte: undefined, signalled: false 
 async function main(options) {
 	const windowMs = options.window * 1000, budgetMs = options.budget * 1000;
 	const receipt = { probeRunner: 1, command: options.command, exit: STOPPED_EXIT, finished: false, attempts: 0, restarts: 0, windows: 0, stoppedBy: null, cpuSignal: "ok", elapsedMs: 0 };
+	if (options.scratch) receipt.cleanEnv = true;
+	const env = options.scratch ? cleanEnv(options.scratch, options.env) : undefined;
 	for (;;) {
-		const attempt = state.attempt = launch(options.command);
+		const attempt = state.attempt = launch(options.command, env);
 		receipt.attempts++;
 		let seenBytes = 0, cpuBefore = new Map(), verdict;
 		while (!verdict) {
@@ -197,8 +248,8 @@ async function main(options) {
 }
 
 const options = parseArgs(process.argv.slice(2));
-if (!options) {
-	process.stderr.write(`${USAGE}\n`);
+if (!options || options.error) {
+	process.stderr.write(`${options ? `run-probe.mjs: ${options.error}\n` : ""}${USAGE}\n`);
 	process.exit(2);
 }
 for (const name of ["SIGINT", "SIGTERM"]) {

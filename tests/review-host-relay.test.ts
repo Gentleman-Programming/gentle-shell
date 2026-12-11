@@ -573,11 +573,12 @@ test("a reviewer run that only attempted a tool call fails typed and never submi
 test("the relay forwards the caller-owned selection and thinking level to the completion request", async (t) => {
 	const fixture = harness(t);
 	const { runReviewer, calls } = textReviewer(REVIEWER_TEXT);
-	await runRelay(fixture, { selection: "minimax/MiniMax-M3", thinking: "high", routingKey: "review-risk" }, runReviewer);
+	await runRelay(fixture, { selection: "minimax/MiniMax-M3", thinking: "high", routingKey: "review-risk", routingSource: "frozen session profile" }, runReviewer);
 	assert.equal(calls.length, 1);
 	assert.equal(calls[0]!.selection, "minimax/MiniMax-M3");
 	assert.equal(calls[0]!.thinking, "high");
 	assert.equal(calls[0]!.routingKey, "review-risk");
+	assert.equal(calls[0]!.routingSource, "frozen session profile", "an empty-output refusal names where the effort is set");
 });
 
 // The in-process reviewer completion is an extension side-call that bypasses

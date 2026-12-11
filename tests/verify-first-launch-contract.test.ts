@@ -51,7 +51,9 @@ test("S1: verifier makes one isolated preparation attempt before checks", () => 
 
 test("S2: preparation failure reports a concrete blocker and exact unrun checks", () => {
 	containsAll(verify, [
-		"At a second failure, or at any missing or unavailable prerequisite (a tool, network, space, permission), stop setup",
+		"At a second failure, or at any missing or unavailable prerequisite of the preparation itself (network, space, permission), stop setup",
+		"is not a setup prerequisite: when it is missing in the probe environment, report each check that needs it unverified",
+		"Those toolchain locations are the user's own: no probe may install or download into them",
 		"report one concrete setup blocker and the exact checks left unrun as unverified, not passed",
 		"list every scratch directory you created by exact path",
 	], "setup failure");
@@ -182,7 +184,8 @@ test("T16/W1: the scratch copy method cannot write outside the scratch directory
 	containsAll(verify, [
 		"copy the workspace files without `.git`",
 		"never run `git worktree` or `git stash` yourself or create a link into the workspace (the helper's dependency links are the only ones)",
-		"set `HOME` and `TMPDIR` inside the scratch directory",
+		// S23: the probe runner sets them there.
+		"`HOME`, `TMPDIR` and `NODE_COMPILE_CACHE` inside `$s`",
 	], "scratch copy method");
 });
 
@@ -239,22 +242,30 @@ test("S8: the helper prepares every Git workspace with linked dependencies; tar 
 // S10 / #3304: the clean probe env dropped Windows system roots (`ProgramFiles` and the like), so
 // `docker compose` (a CLI plugin under %ProgramFiles%), `cmd` and other system tools broke.
 const WINDOWS_ROOTS = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ProgramData"];
-test("S10 / #3304: on Windows the probe env -i also passes the parent's system roots; the clean env rule stays", () => {
-	const pitfalls = verify.split("\n").find((line) => line.includes("Setup pitfalls:")) ?? "";
-	containsAll(pitfalls, [
-		"`env -i` with an explicit `PATH`, `HOME`, `TMPDIR`, `NODE_COMPILE_CACHE`, and `NO_UPDATE_NOTIFIER=1` for every probe",
-		"on Windows also pass the parent's",
-		...WINDOWS_ROOTS.map((name) => `\`${name}\``),
-	], "verify Windows system roots");
+// S23 (Josh, Windows: first probe start exit 134 with empty system variables): the runner, not the model,
+// builds that environment, so the prompt names the runner's clean env and never asks for `env -i`.
+test("S10 / S23: the probe runner builds the clean env, keeping Windows system roots; the model never assembles env -i", () => {
+	const runnerLine = verify.split("\n").find((line) => line.includes("$GENTLE_PI_VERIFIER_PROBE_RUNNER")) ?? "";
+	containsAll(runnerLine, [
+		"It starts every probe from a clean environment so parent-session variables do not leak (only `PATH`; `HOME`, `TMPDIR` and `NODE_COMPILE_CACHE` inside `$s`; the real locations of installed toolchains and package caches such as `RUSTUP_HOME`, `CARGO_HOME` and `GOPATH`; Windows system roots; `NO_UPDATE_NOTIFIER=1` for every probe); never wrap it in `env -i`.",
+		"adding `--env NAME=value` only for variables the handoff authorizes",
+	], "verify runner-built clean env");
+	assert.ok(!verify.includes("`env -i` with an explicit"), "the prompt no longer asks the model to assemble env -i");
 	const docs = read("docs/delegated-verification.md");
-	containsAll(docs, ["On Windows the verifier's clean probe environment (`env -i`) also passes the parent's", ...WINDOWS_ROOTS.map((name) => `\`${name}\``)], "docs Windows system roots");
+	containsAll(docs, [
+		"The probe runner builds the clean probe environment itself; the verifier passes `--scratch \"$s\"` and never assembles `env -i`.",
+		"nothing else from the parent environment reaches the probe",
+		"On Windows it also passes the parent's",
+		...WINDOWS_ROOTS.map((name) => `\`${name}\``),
+	], "docs runner clean env and Windows system roots");
+	assert.ok(!docs.includes("clean probe environment (`env -i`)"), "docs no longer describe a model-built env -i");
 });
 
 // S18 (Discord, L11): probes ran without any bound, so a hung command left the verifier
 // with no verdict; a stuck command is now restarted once and then reported unverified.
 test("S18: every probe runs through the packaged probe runner and a budget stop returns a verdict", () => {
 	containsAll(verify, [
-		"Run every probe command (tests, builds, CLI runs and spec examples) through the packaged probe runner inside your clean environment: `node \"$GENTLE_PI_VERIFIER_PROBE_RUNNER\" --window 300 -- '<exact command>'`",
+		"Run every probe command (tests, builds, CLI runs and spec examples) through the packaged probe runner: `node \"$GENTLE_PI_VERIFIER_PROBE_RUNNER\" --scratch \"$s\" --window 300 -- '<exact command>'`",
 		"kills and restarts a stuck one once",
 		"exit 124 with `stoppedBy` `stuck` or `budget` leaves that check unverified with its exact command, never passed",
 		"Never add your own timeout loop or further retries.",

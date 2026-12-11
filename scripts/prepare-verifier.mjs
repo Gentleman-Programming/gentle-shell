@@ -29,9 +29,21 @@ const fail = reason => { throw new Error(reason); };
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const inside = (root, path) => { const rel = relative(root, path); return rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`); };
 const remaining = () => { const ms = MAX_MS - (performance.now() - started); if (ms <= 0) fail(`preparation deadline exceeded (${MAX_MS}ms)`); return Math.ceil(ms); };
+// S22: a source another user owns (an SMB share) needs the safe.directory entries the user already trusts. Read them
+// with the caller's own environment outside any repository and keep only protected scopes (never local/worktree);
+// unset (exit 1) or any failure forwards none. Nothing else is read from global or system config.
+const trustedDirectories = () => {
+	try {
+		return execFileSync("git", ["config", "--show-scope", "--get-all", "safe.directory"], { cwd: realpathSync(tmpdir()), encoding: "utf8", timeout: remaining(), stdio: ["ignore", "pipe", "ignore"], windowsHide: true })
+			.split("\n").flatMap(line => { const [scope, ...value] = line.split("\t"); return ["system", "global", "command"].includes(scope) ? [value.join("\t")] : []; });
+	} catch { return []; }
+};
+const trusted = trustedDirectories();
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 // Git for Windows rejects NUL as GIT_CONFIG_GLOBAL (#3435) and maps /dev/null like every other platform.
 Object.assign(env, { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "file", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" });
+// Command-scope config reaches every Git command the preparer runs, and their children, verbatim (Git does the matching).
+Object.assign(env, { GIT_CONFIG_COUNT: String(trusted.length) }, ...trusted.map((value, i) => ({ [`GIT_CONFIG_KEY_${i}`]: "safe.directory", [`GIT_CONFIG_VALUE_${i}`]: value })));
 const git = (cwd, args, input) => execFileSync("git", ["-c", "core.hooksPath=", "-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", ...args], {
 	cwd, env, input, encoding: "utf8", timeout: remaining(), maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
 });
@@ -68,7 +80,8 @@ try {
 	const linked = dotGit.isFile() && dirname(gitDir) === join(commonDir, "worktrees") && registeredBack(join(gitDir, "gitdir"));
 	if (!ordinary && !linked) fail("unsupported repository: ordinary Git directory or registered linked worktree required");
 	const head = git(source, ["rev-parse", "--verify", "HEAD^{commit}"]).trim();
-	// Global and system config are disabled in env, so --list reads only repository and per-worktree config.
+	// Global and system config are disabled in env, so --list reads only repository and per-worktree config
+	// (plus the forwarded command-scope safe.directory entries).
 	const config = git(source, ["config", "--list"]);
 	// Git also reads yes, on and 1 as true, and a later scope (config.worktree) overrides an earlier one:
 	// read each matching key's effective value through --get instead of matching every listed spelling.
@@ -125,6 +138,25 @@ try {
 		if (!stat?.isDirectory() || stat.isSymbolicLink() || tracked.some(entry => entry === path || entry.startsWith(`${path}/`))) fail(`dependency must be an existing ignored directory without tracked files: ${path}`);
 	}
 	const dependencies = dependencyDirectories(source, "", explicitDependencies), linkedDependencies = new Set(dependencies);
+	// S24: tools in a linked worktree find dependencies the worktree lacks in the main worktree by walking up. The main
+	// worktree is the first `git worktree list` entry whose own Git directory is the common directory (never a bare
+	// one); each of its dependency directories the linked worktree has no path for, tracked or not, is mirrored from it.
+	// S26: without a usable main worktree preparation proceeds as before and the receipt says why there is no fallback.
+	let mainWorktreeFallback;
+	const mainWorktree = () => {
+		try {
+			const listed = git(source, ["worktree", "list", "--porcelain"]).match(/^worktree (.*)$/m)[1], main = realpathSync(listed);
+			if (main !== source && statSync(main).isDirectory() && realpathSync(git(main, ["rev-parse", "--show-toplevel"]).trim()) === main &&
+				realpathSync(git(main, ["rev-parse", "--absolute-git-dir"]).trim()) === commonDir) return { main, listed };
+			mainWorktreeFallback = `unavailable: ${listed} is not this clone's main worktree`;
+		} catch (error) { mainWorktreeFallback = `unavailable: ${String(error.stderr || error.message).trim().split("\n")[0]}`; }
+		return undefined;
+	};
+	const fallback = linked ? mainWorktree() : undefined;
+	const mainDependencies = fallback ? dependencyDirectories(fallback.main, "") : [];
+	const fallbackDependencies = mainDependencies
+		.filter(path => !existsSync(join(source, path)) && !under(dependencies, path) && !tracked.some(entry => under([path], entry) || under([entry], path)));
+	for (const path of fallbackDependencies) linkedDependencies.add(path);
 
 	// Unstaged tracked changes: Git materializes the index; only the differing working bytes are copied.
 	// A gitlink path is a submodule directory: its own changes are never copied, only reported as drift.
@@ -214,13 +246,17 @@ try {
 	};
 	// Every spelling of the source path an editable install may carry; a mention not followed by a name character
 	// (so `repo-other` is no mention) that survives retargeting cannot be retargeted safely.
-	const aliases = [...new Set([source, resolve(sourceArg)])];
-	const mentions = new RegExp(`(${[...new Set(aliases.flatMap(alias => [alias, alias.replaceAll("\\", "\\\\"), alias.replaceAll("\\", "/")]))]
-		.map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_.\\- ])`, win32 ? "iu" : "u");
+	// `tree` is the checkout a mirrored venv belongs to: the source, or the main worktree for S24 fallbacks.
+	const editableTree = (...paths) => {
+		const aliases = [...new Set(paths)];
+		return { aliases, mentions: new RegExp(`(${[...new Set(aliases.flatMap(alias => [alias, alias.replaceAll("\\", "\\\\"), alias.replaceAll("\\", "/")]))]
+			.map(alias => alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_.\\- ])`, win32 ? "iu" : "u") };
+	};
+	const sourceTree = editableTree(source, resolve(sourceArg));
 	const retargetedEditables = new Set();
 	// An editable install names the source tree in a .pth path line or a plain string literal of a .pth import line or
 	// an __editable__ finder module; each such path is rewritten to the same path under `top` (the scratch tree).
-	const retargetEditable = (text, pth, top) => {
+	const retargetEditable = (text, pth, top, { aliases }) => {
 		const retarget = value => {
 			if (!isAbsolute(value)) return undefined;
 			let real = resolve(value);
@@ -252,10 +288,11 @@ try {
 		catch (error) { if (win32 && !directory && statAt(to)) copyFileSync(to, at); else throw error; }
 	};
 	// Each dependency directory becomes a real directory whose entries link to the source entries. A link that
-	// leads back into the repository outside every dependency (a workspace package) is retargeted into the scratch tree.
+	// leads back into the repository outside every dependency (a workspace package) is retargeted into the scratch tree;
+	// `all` is every dependency directory of `repository` (S25: the main worktree's, not only those mirrored from it).
 	// A Python virtual environment is mirrored down to site-packages: editable installs naming the source tree are
 	// rewritten to name the scratch tree, and their compiled finders are left for Python to rebuild in the scratch.
-	const mirror = (root, repository, owned, prefix) => {
+	const mirror = (root, repository, owned, prefix, tree = sourceTree, all = owned) => {
 		const top = join(root, ...prefix.split("/").filter(Boolean).map(() => ".."));
 		const walk = (path, venv) => {
 			mkdirSync(target(root, `${path}/.`), { recursive: true });
@@ -267,8 +304,8 @@ try {
 				if (stat.isDirectory() && (entry.startsWith("@") || (within !== undefined && VENV_MIRRORED.test(within ? `${within}/${entry}` : entry)))) { walk(relativePath, venv); continue; }
 				if (within !== undefined && /\/__pycache__$/.test(within) && entry.startsWith("__editable__")) continue;
 				if (stat.isFile() && SITE_PACKAGES.test(within ?? "") && /^__editable__.*\.py$|\.pth$/.test(entry)) {
-					const text = readFileSync(absolute, "utf8"), rewritten = retargetEditable(text, entry.endsWith(".pth"), top);
-					if (mentions.test(rewritten)) fail(`editable install cannot be retargeted into the scratch: ${prefix + relativePath} names the source repository outside a path line or plain string literal`);
+					const text = readFileSync(absolute, "utf8"), rewritten = retargetEditable(text, entry.endsWith(".pth"), top, tree);
+					if (tree.mentions.test(rewritten)) fail(`editable install cannot be retargeted into the scratch: ${prefix + relativePath} ${tree === sourceTree ? "names the source repository" : `in the main worktree ${tree.aliases[0]} names that worktree`} outside a path line or plain string literal`);
 					if (rewritten !== text) { writeFileSync(join(root, relativePath), rewritten); retargetedEditables.add(prefix + relativePath); continue; }
 				}
 				let to = absolute;
@@ -276,7 +313,7 @@ try {
 					try { to = realpathSync(absolute); } catch { continue; } // a dangling dependency link resolves nowhere
 					const repositoryPath = relative(repository, to).split(sep).join("/");
 					// Inside a venv, a link into the venv itself (lib64 -> lib) reaches the mirrored scratch directories.
-					if (inside(repository, to) && (!under(owned, repositoryPath) || (venv !== undefined && inside(join(repository, venv), to)))) to = join(root, repositoryPath);
+					if (inside(repository, to) && (!under(all, repositoryPath) || (venv !== undefined && inside(join(repository, venv), to)))) to = join(root, repositoryPath);
 				}
 				link(to, join(root, relativePath));
 			}
@@ -300,6 +337,8 @@ try {
 		if (!win32) chmodSync(at, file.mode & 0o7777);
 	}
 	mirror(work, source, dependencies, "");
+	const fallbackTree = fallback && editableTree(fallback.main, resolve(fallback.listed));
+	if (fallback) mirror(work, fallback.main, fallbackDependencies, "", fallbackTree, mainDependencies);
 	let baselineWork, dependencyManifestChanges;
 	if (plan.baseline) {
 		baselineWork = join(scratch, "baseline");
@@ -308,6 +347,7 @@ try {
 		git(baselineWork, ["read-tree", "HEAD"]);
 		materialize(baselineWork, undefined, source, "");
 		mirror(baselineWork, source, dependencies, "");
+		if (fallback) mirror(baselineWork, fallback.main, fallbackDependencies, "", fallbackTree, mainDependencies);
 		// Both trees share the installed dependencies; name the manifests that differ so baseline results are read with that in mind.
 		dependencyManifestChanges = names(git(work, ["diff", "--name-only", "-z", "--no-renames", plan.baseline, "--"])).filter(path => DEPENDENCY_MANIFEST.test(path)).sort();
 	}
@@ -315,9 +355,10 @@ try {
 		[...files.values()].some(file => hash(readFileSync(file.absolute)) !== file.digest) || removed.some(path => statAt(join(source, path))) ||
 		[...links].some(([path, to]) => { const stat = statAt(join(source, path)); return !stat?.isSymbolicLink() || readlinkSync(join(source, path)) !== to; })) fail("source/index changed or copied index differs; no probes permitted");
 	remaining();
-	// JSON.stringify omits undefined fields, so baselineWork and dependencyManifestChanges appear only with a baseline.
+	// JSON.stringify omits undefined fields, so baselineWork and dependencyManifestChanges appear only with a baseline,
+	// and mainWorktreeFallback only for a linked worktree whose main worktree could not be used.
 	console.log(JSON.stringify({ status: "ready", work, baselineWork, head, baseline: plan.baseline ?? head, fileCount: files.size + links.size, payloadBytes,
-		linkedDependencies: [...linkedDependencies].sort(), retargetedEditables: [...retargetedEditables].sort(), submodules, dependencyManifestChanges,
+		linkedDependencies: [...linkedDependencies].sort(), retargetedEditables: [...retargetedEditables].sort(), submodules, dependencyManifestChanges, mainWorktreeFallback,
 		durationMs: performance.now() - started, excludedRuntimeArtifacts, skippedSensitive: [...skippedSensitive].sort(), probesRun: 0 }));
 } catch (error) {
 	console.log(JSON.stringify({ status: "setup-failed", scratch, reason: error instanceof Error ? error.message : String(error),

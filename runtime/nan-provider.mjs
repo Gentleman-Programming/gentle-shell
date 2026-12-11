@@ -20,7 +20,8 @@ export const NAN_MODELS_TIMEOUT_MS = 3_000;
 // Pi requires numeric rates; NaN does not publish per-token prices. Zero is a placeholder, not a free-price claim.
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-// Maintained chat subset from https://nan.builders/docs/models.
+// Maintained chat subset from https://nan.builders/docs/models (hy4-flash, qwen4-max,
+// qwen4-35b-a3b and glm5.4 limits and inputs are documented there; glm5.3 is text-only).
 // Decimal bounds conservatively interpret the documented 1M/262K/131K/393K/64K labels.
 // Pi models text/image inputs only; documented audio/video inputs are not advertised.
 // Reasoning and answer share the output budget. DeepSeek Flash uses its exact published
@@ -87,6 +88,12 @@ const CHAT_MODELS                       = ([
 	{
 		id: "qwen4-max", name: "Qwen 4 Max", input: ["text", "image"], contextWindow: 1_000_000,
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 131_000,
+	},
+	// GLM 5.4: text+image, 1,048,576 context, answers up to 131,072 tokens. It always reasons, so
+	// off is hidden (https://nan.builders/docs/models#controlling-reasoning).
+	{
+		id: "glm5.4", name: "GLM 5.4", input: ["text", "image"], contextWindow: 1_048_576,
+		thinkingLevelMap: GLM_THINKING_LEVEL_MAP, maxTokens: 131_072,
 	},
 	{
 		id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", input: ["text"], contextWindow: 1_000_000,

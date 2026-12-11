@@ -23,7 +23,7 @@ function createNanProviderConfig(options: Parameters<typeof createNativeProvider
 const DOCUMENTED_CHAT_IDS = [
 	"glm5.3", "deepseek-v4-flash", "glm5.3-flash", "qwen3.8-flash",
 	"mimo-v2.6-flash", "hy4-flash", "kimi-k3.1-pro",
-	"qwen3.8-max", "qwen4-max", "deepseek-v4-pro", "hy4", "qwen4-35b-a3b",
+	"qwen3.8-max", "qwen4-max", "glm5.4", "deepseek-v4-pro", "hy4", "qwen4-35b-a3b",
 	"gemma4", "qwen3.6",
 ];
 
@@ -192,7 +192,7 @@ test("offline and already-aborted refreshes invalidate keys without publication"
 	}
 });
 
-test("initial catalog contains all fourteen documented chat models with configured output caps", () => {
+test("initial catalog contains all fifteen documented chat models with configured output caps", () => {
 	const models = createNanProviderConfig().models;
 	assert.deepEqual(models.map((model) => model.id), DOCUMENTED_CHAT_IDS);
 	const model = models.find((model) => model.id === "deepseek-v4-flash");
@@ -201,7 +201,7 @@ test("initial catalog contains all fourteen documented chat models with configur
 	assert.equal(model?.reasoning, true);
 	assert.deepEqual(model?.input, ["text", "image"]);
 	assert.equal(model?.contextWindow, 1_000_000);
-	assert.equal(models.length, 14);
+	assert.equal(models.length, 15);
 	assert.equal(model?.maxTokens, 393_216);
 	assert.deepEqual(model?.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 });
@@ -268,7 +268,7 @@ for (const id of DOCUMENTED_CHAT_IDS) {
 	test(`${id} exposes and serializes NaN's accepted reasoning efforts`, async () => {
 		const model = createNativeProvider().getModels().find((candidate) => candidate.id === id);
 		assert.ok(model);
-		const glm = id === "glm5.3" || id === "glm5.3-flash";
+		const glm = id === "glm5.3" || id === "glm5.3-flash" || id === "glm5.4";
 		const mimo = id === "mimo-v2.6-flash";
 		const supported = glm ? ALL_EFFORTS.slice(1) : [...ALL_EFFORTS];
 		assert.deepEqual(getSupportedThinkingLevels(model), supported);
@@ -390,6 +390,7 @@ test("known chat models retain documented capabilities without advertising audio
 		["kimi-k3.1-pro", 1_000_000, ["text", "image"], 1_000_000],
 		["qwen3.8-max", 1_000_000, ["text", "image"], 131_000],
 		["qwen4-max", 1_000_000, ["text", "image"], 131_000],
+		["glm5.4", 1_048_576, ["text", "image"], 131_072],
 		["deepseek-v4-pro", 1_000_000, ["text"], 393_000],
 		["hy4", 1_000_000, ["text", "image"], 64_000],
 		["qwen4-35b-a3b", 262_000, ["text", "image"], 65_536],
@@ -567,7 +568,7 @@ test("NaN effort levels per model follow the reasoning contract", () => {
 	const full = "off,minimal,low,medium,high,xhigh,max";
 	const glm = "minimal,low,medium,high,xhigh,max";
 	assert.deepEqual(levels, {
-		"glm5.3": glm, "glm5.3-flash": glm,
+		"glm5.3": glm, "glm5.3-flash": glm, "glm5.4": glm,
 		"deepseek-v4-flash": full, "qwen3.8-flash": full, "mimo-v2.6-flash": full, "hy4-flash": full,
 		"kimi-k3.1-pro": full, "qwen3.8-max": full, "qwen4-max": full, "deepseek-v4-pro": full, hy4: full,
 		"qwen4-35b-a3b": full, gemma4: full, "qwen3.6": full,

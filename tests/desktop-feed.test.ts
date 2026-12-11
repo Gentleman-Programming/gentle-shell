@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -138,9 +138,11 @@ function fakeCtx(overrides: Record<string, unknown> = {}) {
 
 function feedHarness(t: test.TestContext, options: Partial<DesktopFeedOptions> = {}, env: NodeJS.ProcessEnv = GENTLE_ENV) {
 	const agentDir = mkdtempSync(join(tmpdir(), "desktop-feed-"));
-	t.after(() => rmSync(agentDir, { recursive: true, force: true }));
 	const clock = fakeTimers();
 	const harness = fakePi();
+	// Close the session first (idempotent): on Windows a live fs.watch on the inbox keeps Node alive once
+	// its directory is deleted, so the run would never exit.
+	t.after(() => { harness.fire("session_shutdown", { reason: "quit" }, fakeCtx()); rmSync(agentDir, { recursive: true, force: true }); });
 	const writes: unknown[] = [];
 	let removed = 0;
 	createDesktopFeedExtension({
@@ -179,7 +181,7 @@ test("S2: the snapshot carries every TUI field in the v1 schema shape", () => {
 	assert.deepEqual(snapshot, {
 		schema: DESKTOP_FEED_SCHEMA,
 		updatedAt: "2026-11-14T12:00:00.000Z",
-		identity: { sessionId: "sess-1", sessionFile: "/agent/sessions/--w--/s.jsonl", sessionName: "Feed", cwd: "/w", realCwd: "/private/w", pid: 100, ppid: 99, ancestors: [98, 1], mode: "tui", agentDir: "/agent", herdr: { paneId: "t7", env: true } },
+		identity: { sessionId: "sess-1", sessionFile: "/agent/sessions/--w--/s.jsonl", sessionName: "Feed", cwd: "/w", realCwd: "/private/w", pid: 100, ppid: 99, ancestors: [98, 1], mode: "tui", agentDir: resolve("/agent"), herdr: { paneId: "t7", env: true } },
 		project: { cwd: "/w", branch: "feat/x", dirty: 2 },
 		model: { id: "claude-opus-5-5", provider: "anthropic", effort: "high", profile: { name: "work (session)", tier: "fast" } },
 		persona: null,
@@ -278,7 +280,7 @@ test("should keep the persona null when resolving it throws", async (t) => {
 
 test("S3: the snapshot names its agent dir as an absolute path, bundled, Pi extension or custom home", () => {
 	for (const dir of ["/Users/me/.gentle-shell/agent", "/Users/me/.pi/agent", "/srv/custom-home"]) {
-		assert.equal(buildDesktopFeedSnapshot(fixtureInput({ identity: { ...fixtureInput().identity, agentDir: dir } })).identity.agentDir, dir);
+		assert.equal(buildDesktopFeedSnapshot(fixtureInput({ identity: { ...fixtureInput().identity, agentDir: dir } })).identity.agentDir, resolve(dir));
 	}
 	const relative = buildDesktopFeedSnapshot(fixtureInput({ identity: { ...fixtureInput().identity, agentDir: "rel/agent" } })).identity.agentDir;
 	assert.equal(relative, join(process.cwd(), "rel", "agent"));
@@ -383,7 +385,7 @@ test("S8: an uncounted untracked file is published without counts", () => {
 		{ path: "docs/new.md", added: 10, deleted: 0, status: "untracked" },
 	];
 	const model = changesModel(files);
-	const snapshot = buildDesktopFeedSnapshot(fixtureInput({ changes: { model, worktrees: [{ root: "/w", branch: "feat/x", model }], uncounted: new Set(["/w/assets/logo.png"]) } }));
+	const snapshot = buildDesktopFeedSnapshot(fixtureInput({ changes: { model, worktrees: [{ root: "/w", branch: "feat/x", model }], uncounted: new Set([join("/w", "assets", "logo.png")]) } }));
 	assert.deepEqual(snapshot.changes!.files, [
 		{ path: "assets/logo.png", status: "untracked", added: null, deleted: null },
 		{ path: "docs/new.md", status: "untracked", added: 10, deleted: 0 },
@@ -720,7 +722,7 @@ test("S2: desktop RPC jobs answers and events are byte-identical with the feed l
 		});
 		desktopRpc(harness.pi);
 		const agentDir = mkdtempSync(join(tmpdir(), "desktop-feed-rpc-"));
-		t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+		t.after(() => { harness.fire("session_shutdown", { reason: "quit" }, fakeCtx({ mode: "rpc" })); rmSync(agentDir, { recursive: true, force: true }); });
 		const clock = fakeTimers();
 		if (withFeed) createDesktopFeedExtension({ env: { ...GENTLE_ENV, [INTERACTIVE_HOST_ENV]: "1" }, agentDir, timers: clock.timers, git: () => async () => ({ stdout: "", code: 128 }), parentOf: async () => undefined, profile: () => ({ name: undefined, tier: undefined }), sweep: () => {} })(harness.pi);
 		const ctx = fakeCtx({ mode: "rpc" });

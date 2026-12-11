@@ -367,15 +367,11 @@ export function formatChildExit(code: number | null | undefined, signal?: string
 const hostProcess: ProcessControl = { platform: process.platform, kill: (pid, signal) => process.kill(pid, signal) };
 
 /**
- * Expands declared agent tools for Pi 1.0 native MCP execution (#1686).
- * When `mcp` is declared, it is treated as a runtime capability sentinel:
- * 1. Omit the retired literal `mcp` token.
- * 2. Add `codemode` and `tool_search` to enable Pi 1.0 native MCP execution and discovery.
- * 3. Add all active parent MCP tools (`mcp__*`).
- * When a scoped prefix like `mcp__<server>` is declared, it expands to `codemode`,
- * `tool_search`, and matching `mcp__<server>__*` tools only when matching active tools exist.
- * If no matching tools exist for that server prefix, discovery tools are omitted.
- * Agents without `mcp` retain strict isolation with no MCP tools added.
+ * Expands declared agent tools for Pi 1.0 native MCP execution (#1686, #3856).
+ * - `mcp` is a broad capability sentinel: `codemode`, `tool_search` and every
+ *   active parent MCP tool (`mcp__*`).
+ * - Any other `mcp__` entry is resolved by `expandMcpEntry`.
+ * Agents without MCP entries keep strict isolation with no MCP tools added.
  */
 export function expandChildTools(tools: readonly string[], activeMcpTools: readonly string[] = []): string[] {
 	if (tools.length === 0) return [];
@@ -383,19 +379,34 @@ export function expandChildTools(tools: readonly string[], activeMcpTools: reado
 	for (const tool of tools) {
 		// The packaged YAML deny-all rule is policy, not a Pi tool selector.
 		if (tool === '"*": false') continue;
-		if (tool === "mcp") {
-			expanded.push("codemode", "tool_search", ...activeMcpTools);
-		} else if (/^mcp__[a-zA-Z0-9_-]+$/.test(tool)) {
-			const prefix = `${tool}__`;
-			const matched = activeMcpTools.filter((t) => t.startsWith(prefix));
-			if (matched.length > 0) {
-				expanded.push("codemode", "tool_search", ...matched);
-			}
-		} else {
-			expanded.push(tool);
-		}
+		if (tool === "mcp") expanded.push("codemode", "tool_search", ...activeMcpTools);
+		else if (tool.startsWith("mcp__")) expanded.push(...expandMcpEntry(tool, activeMcpTools));
+		else expanded.push(tool);
 	}
 	return [...new Set([...expanded, PARENT_NOTIFICATION_TOOL])];
+}
+
+/**
+ * One declared `mcp__` entry, classified by the parent's active MCP tools rather
+ * than by the shape of the name: server names may contain `_` and `-`, so
+ * `mcp__a_b__c` cannot be split reliably (#3856).
+ * 1. An active tool name, a `*` pattern, or an exact-looking name no active tool
+ *    matches yet (its server may connect late in the child) passes through
+ *    unchanged for Pi to match, with `codemode` as its route: MCP tools default
+ *    to codemode exposure, and the parent cannot know the child's exposure for
+ *    certain (project trust, demotion, late connection). `codemode` stays limited
+ *    because a `--tools` entry starting with `mcp__` makes Pi register only the
+ *    listed MCP tools, so codemode scripts see no other MCP tool.
+ * 2. A prefix of active tools (`<entry>__…`) expands to `codemode`, `tool_search`
+ *    and only those tools, as before.
+ * 3. A bare `mcp__<server>` with no active tool stays omitted, as before (#1686).
+ */
+function expandMcpEntry(entry: string, activeMcpTools: readonly string[]): string[] {
+	if (activeMcpTools.includes(entry) || entry.includes("*")) return ["codemode", entry];
+	const matched = activeMcpTools.filter((tool) => tool.startsWith(`${entry}__`));
+	if (matched.length > 0) return ["codemode", "tool_search", ...matched];
+	const bareServerPrefix = !entry.slice("mcp__".length).includes("__");
+	return bareServerPrefix ? [] : ["codemode", entry];
 }
 
 // The --tools value, or undefined when Pi keeps its default tools.

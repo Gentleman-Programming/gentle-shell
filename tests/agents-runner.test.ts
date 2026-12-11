@@ -9,7 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { AGENT_MODE, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
 import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, VERDICT_GRACE_MS, VERIFY_BUDGET_MESSAGE, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, childArguments, expandChildTools, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, VERDICT_GRACE_MS, VERIFY_BUDGET_MESSAGE, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { PATH_CONSENT_TITLE } from "../lib/path-consent-fence.ts";
@@ -1078,6 +1078,44 @@ test("childArguments omits codemode and tool_search when scoped mcp__<server> ha
 	assert.ok(!tools.includes("tool_search"), "tool_search must be omitted when no scoped tools match");
 	assert.ok(!tools.includes("mcp__notion__search"), "unscoped servers must not be included");
 	assert.deepEqual(tools, ["read", "subagent_parent_message"]);
+});
+
+// #3856: an exact MCP tool name is classified by the parent's active MCP tool
+// list, never by the shape of the name, because server names may contain `_`
+// and `-`. Each test pins the full --tools order.
+const ACTIVE_MCP = ["mcp__codegraph__codegraph_explore", "mcp__rea__unset_bookmark", "mcp__context7__query-docs"];
+const PARENT_MESSAGE = "subagent_parent_message";
+
+test("expandChildTools keeps an exact active MCP tool name with a codemode route and no other MCP tool (#3856)", () => {
+	assert.deepEqual(expandChildTools(["read", "mcp__codegraph__codegraph_explore"], ACTIVE_MCP), ["read", "codemode", "mcp__codegraph__codegraph_explore", PARENT_MESSAGE]);
+});
+
+test("expandChildTools keeps exact MCP names whose server contains `_` or `-` (#3856)", () => {
+	const active = [...ACTIVE_MCP, "mcp__ads_mcp__list_campaigns", "mcp__my-server__do_thing"];
+	assert.deepEqual(expandChildTools(["read", "mcp__ads_mcp__list_campaigns"], active), ["read", "codemode", "mcp__ads_mcp__list_campaigns", PARENT_MESSAGE]);
+	assert.deepEqual(expandChildTools(["read", "mcp__my-server__do_thing"], active), ["read", "codemode", "mcp__my-server__do_thing", PARENT_MESSAGE]);
+});
+
+test("expandChildTools still expands an mcp__<server> prefix to codemode, tool_search and its tools (#3856)", () => {
+	assert.deepEqual(expandChildTools(["read", "mcp__codegraph"], ACTIVE_MCP), ["read", "codemode", "tool_search", "mcp__codegraph__codegraph_explore", PARENT_MESSAGE]);
+});
+
+test("expandChildTools passes an mcp__ pattern through with a codemode route (#3856)", () => {
+	assert.deepEqual(expandChildTools(["read", "mcp__codegraph__codegraph_explore*"], ACTIVE_MCP), ["read", "codemode", "mcp__codegraph__codegraph_explore*", PARENT_MESSAGE]);
+});
+
+test("expandChildTools passes an unmatched exact MCP name through instead of dropping it (#3856)", () => {
+	assert.deepEqual(expandChildTools(["read", "mcp__ghost__tool"], ACTIVE_MCP), ["read", "codemode", "mcp__ghost__tool", PARENT_MESSAGE]);
+});
+
+test("expandChildTools keeps the mcp sentinel's broad grant: codemode, tool_search and every parent MCP tool (#3856)", () => {
+	assert.deepEqual(expandChildTools(["read", "mcp"], ACTIVE_MCP), ["read", "codemode", "tool_search", ...ACTIVE_MCP, PARENT_MESSAGE]);
+});
+
+test("expandChildTools keeps non-MCP order, skips the deny-all marker, removes duplicates and returns [] for no tools (#3856)", () => {
+	assert.deepEqual(expandChildTools([], ACTIVE_MCP), []);
+	assert.deepEqual(expandChildTools(['"*": false', "grep", "read", "grep", "bash", "subagent_parent_message"], ACTIVE_MCP), ["grep", "read", "bash", PARENT_MESSAGE]);
+	assert.deepEqual(expandChildTools(["mcp__codegraph", "mcp__codegraph__codegraph_explore", "read"], ACTIVE_MCP), ["codemode", "tool_search", "mcp__codegraph__codegraph_explore", "read", PARENT_MESSAGE]);
 });
 
 // #1690: the child compares this list with its own tools and reports the

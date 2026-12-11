@@ -893,6 +893,12 @@ test("the Desktop transport advertises the agents methods and event", (t) => {
 		"reload_credentials",
 		"get_telemetry",
 		"set_telemetry",
+		"intercom_status",
+		"intercom_pair_start",
+		"intercom_pair_status",
+		"intercom_pair_decide",
+		"intercom_link_start",
+		"intercom_link_decide",
 	]);
 	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 });

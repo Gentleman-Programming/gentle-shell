@@ -20,7 +20,7 @@ import { Key, matchesKey, truncateToWidth, type Component } from "@earendil-work
 import { checkedAddress, intercomMachineName, showAddress } from "./intercom-cli.ts";
 import type { IntercomPairingStatus } from "./intercom-daemon.ts";
 import { connectIntercomLocal, type IntercomLocalClient } from "./intercom-local-ipc.ts";
-import { startIntercomLink } from "./intercom-pairing.ts";
+import { startIntercomLink, type IntercomLinkOutcome } from "./intercom-pairing.ts";
 import type { IntercomTailnet } from "./intercom-tailscale.ts";
 
 export type IntercomPairUi = Pick<ExtensionUIContext, "select" | "input" | "custom" | "notify">;
@@ -51,7 +51,8 @@ const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 
 const outcome = (status: IntercomPairOutcome["status"], text: string): IntercomPairOutcome => ({ status, text });
 const CANCELLED = outcome("cancelled", "Pairing cancelled; nothing was saved.");
-const REJECTED_HERE = outcome("rejected", "Pairing rejected; nothing was saved.");
+/** This machine's owner rejected. */
+export const REJECTED_HERE = outcome("rejected", "Pairing rejected; nothing was saved.");
 const REJECTED_THERE = outcome("rejected", "The other machine rejected the pairing; nothing was saved.");
 const EXPIRED = outcome("expired", "The pairing expired; nothing was saved.");
 const LOST = outcome("failed", "The intercom daemon stopped answering; the pairing ended and nothing was saved.");
@@ -66,7 +67,7 @@ export function spawnIntercomServe(address: string, env: NodeJS.ProcessEnv): Chi
 	return child;
 }
 
-function parseAddress(address: string): { host: string; port: number } | { error: string } {
+export function parseAddress(address: string): { host: string; port: number } | { error: string } {
 	try {
 		return checkedAddress(address, "the address", 1);
 	} catch (error) {
@@ -85,7 +86,11 @@ async function daemonClient(socketPath: string, ui: IntercomPairUi, serve: (addr
 	const offered = self === undefined ? undefined : showAddress(self, INTERCOM_DEFAULT_PORT);
 	const typed = (await ui.input("Intercom is not serving on this machine. Address to serve on, as host:port", offered ? `Enter keeps ${offered}, this machine's Tailscale address` : "this machine's Tailscale or LAN address and a free port"))?.trim();
 	if (typed === undefined || (typed === "" && offered === undefined)) return CANCELLED;
-	const chosen = typed || offered!;
+	return servedClient(socketPath, typed || offered!, serve);
+}
+
+/** The daemon's local socket once `serve` started one on `chosen` and it answers. */
+export async function servedClient(socketPath: string, chosen: string, serve: (address: string) => void): Promise<IntercomLocalClient | IntercomPairOutcome> {
 	const address = parseAddress(chosen);
 	if ("error" in address) return outcome("failed", address.error);
 	serve(chosen);
@@ -116,7 +121,16 @@ async function shownWhile<T>(dialog: (signal: AbortSignal) => Promise<T>, status
 	}
 }
 
-function ended(status: IntercomPairingStatus | undefined, requester: string): IntercomPairOutcome {
+/** The other machine's name as B shows it: undefined unless it is a plain credential name. */
+export const intercomRequester = (status: IntercomPairingStatus | undefined) => (PLAIN_NAME.test(status?.requester ?? "") ? status!.requester : undefined);
+
+/** Why B could not start a pairing on its daemon. */
+export const intercomPairStartFailed = (error: string) => outcome("failed", error.startsWith("op must be ")
+	? "The intercom daemon running here is too old to pair from a session; restart it and try again."
+	: `Pairing could not start: ${error}.`);
+
+/** How B's pairing ended, from its last status (undefined: the daemon stopped answering). */
+export function ended(status: IntercomPairingStatus | undefined, requester: string): IntercomPairOutcome {
 	if (status === undefined) return LOST;
 	if (status.state === "active") return outcome("linked", `Linked with ${requester}.`);
 	if (status.state === "rejected") return REJECTED_THERE;
@@ -132,11 +146,7 @@ export async function runIntercomPairFlow(input: { socketPath: string; ui: Inter
 	if (!("pairStart" in client)) return client;
 	try {
 		const started = await client.pairStart().catch((error: Error) => ({ ok: false as const, error: error.message }));
-		if ("error" in started) {
-			return outcome("failed", started.error.startsWith("op must be ")
-				? "The intercom daemon running here is too old to pair from a session; restart it and try again."
-				: `Pairing could not start: ${started.error}.`);
-		}
+		if ("error" in started) return intercomPairStartFailed(started.error);
 		const id = started.pairing;
 		const status = () => client.pairStatus(id).then((answer) => (answer.ok ? answer.status : undefined), () => undefined);
 		const reject = () => client.pairReject(id).catch(() => undefined);
@@ -149,7 +159,7 @@ export async function runIntercomPairFlow(input: { socketPath: string; ui: Inter
 			await reject();
 			return CANCELLED;
 		}
-		const requester = PLAIN_NAME.test(redeemed.status?.requester ?? "") ? redeemed.status!.requester! : "the other machine";
+		const requester = intercomRequester(redeemed.status) ?? "the other machine";
 		if (redeemed.status?.state !== "confirming") return ended(redeemed.status, requester);
 		const decided = await shownWhile(
 			(signal) => ui.select(`${requester} wants to link to this machine. Do these words match its screen?${wordsBlock(redeemed.status!.words ?? [])}Choose No if they differ or you did not start this pairing.`, [MATCH, DIFFER], { signal }),
@@ -212,7 +222,7 @@ class MaskedCodeInput implements Component {
 }
 
 /** The name A stores B under when its owner keeps the suggestion. */
-function suggestedName(host: string): string {
+export function suggestedName(host: string): string {
 	if (isIP(host)) return `peer-${host.replace(/[^A-Za-z0-9]+/g, "-")}`.slice(0, 32).replace(/-+$/, "");
 	return host.split(".")[0]!.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || "peer";
 }
@@ -258,7 +268,11 @@ export async function runIntercomLinkFlow(input: { agentHome: string; ui: Interc
 		return REJECTED_HERE;
 	}
 	ui.notify(`Waiting for the owner of ${name} to confirm…`, "info");
-	const done = await link.confirm();
+	return linkEnded(await link.confirm(), name);
+}
+
+/** How A's link ended once its owner confirmed. */
+export function linkEnded(done: IntercomLinkOutcome, name: string): IntercomPairOutcome {
 	if (done.status === "linked") return outcome("linked", `Linked to ${name}${done.replaced ? " (it replaced the earlier link of that name)" : ""}.`);
 	if (done.status === "rejected") return REJECTED_THERE;
 	if (done.status === "expired") return EXPIRED;

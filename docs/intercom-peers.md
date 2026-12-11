@@ -98,6 +98,19 @@ screens.
 On a plain LAN there is no list of machines, and no UDP discovery (see
 [Limitations](#limitations)). Type B's address, as shown on its pairing screen.
 
+### Pair from the desktop app
+
+The desktop app runs the same pairing through
+[Desktop RPC](desktop-rpc.md#intercom-pairing), with its own screens instead of
+the dialogs: `intercom_pair_start`, `intercom_pair_status` and
+`intercom_pair_decide` on B, and `intercom_link_start` and
+`intercom_link_decide` on A. `intercom_status` lists the linked peers and, on
+Tailscale, your tailnet's devices. The pairing core, the daemon started on B,
+the 10-minute single-use code, the pair proof and the three words are the same
+as above. The code and the words reach only the desktop app's screen, never the
+model or the session. A session has at most one pairing and one link in
+progress, and both end when the session ends.
+
 ## Linking two machines
 
 Throughout this section, machine **B** receives and machine **A** connects to

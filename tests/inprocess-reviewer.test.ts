@@ -11,6 +11,7 @@ import {
 	INPROCESS_REVIEWER_OUTPUT_MAX_BYTES,
 	INPROCESS_REVIEWER_SYSTEM_PROMPT,
 	classifyEmptyOutput,
+	isProviderReasoningCutoffChunk,
 	runInProcessReviewer,
 	openCodeSessionAttributionHeaders,
 	type InProcessReviewerOutcome,
@@ -366,6 +367,107 @@ test("names a provider stop below the requested output ceiling instead of claimi
 		refused.message,
 		"Reviewer model nan/deepseek-v4-flash spent 43908 output tokens on reasoning and the provider stopped below the 393216-token output ceiling before emitting a verdict for review-reliability (stopReason: length; output: 43908; reasoning: 43908). Route this lens to another reviewer model or lower its reasoning effort (now medium). No candidate issue is inferred from this generation failure.",
 	);
+});
+
+// #1607 (Alan-TheGentleman's Dec 10 retest): nan/glm5.3 and nan/glm5.3-flash stopped
+// at 196,680 and 196,646 reasoning characters with `length`, far below the 131,072
+// ceiling. NaN documents that cutoff: a streamed turn that has only reasoned is
+// closed once its reasoning passes ~150,000 characters plus half the prompt, and the
+// usage chunk after it carries a `nan_truncation` marker. The ceiling never applied.
+
+/** A `complete` fake that replays raw provider chunks through the stream observer first. */
+function chunkReplayingComplete(assistant: AssistantMessage, chunks: readonly unknown[]): typeof completeSimple {
+	return (async (model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+		for (const chunk of chunks) await options?.onProviderStreamEvent?.(chunk, model);
+		return assistant;
+	}) as typeof completeSimple;
+}
+
+function nanCutoffAssistant(): AssistantMessage {
+	return assistantText("", {
+		content: [{ type: "thinking", thinking: "x".repeat(196_646) }], stopReason: "length",
+		usage: { input: 23_000, output: 49_835, reasoning: 49_835, cacheRead: 0, cacheWrite: 0, totalTokens: 72_835 } as never,
+	});
+}
+
+const NAN_CUTOFF_CHUNKS = [
+	{ id: "c1", choices: [{ index: 0, delta: { reasoning_content: "x" }, finish_reason: null }] },
+	{ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "length" }] },
+	{ id: "c1", choices: [], usage: { prompt_tokens: 23_000, completion_tokens: 49_835, estimated: true, billed: false, nan_truncation: { reason: "PRIVATE MARKER VALUE" } } },
+];
+
+test("attributes a NaN reasoning-only cutoff to the provider, not to the output budget", async () => {
+	const model = fakeModel({ provider: "nan", id: "glm5.3-flash", maxTokens: 131_072, contextWindow: 1_000_000 });
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ routingKey: "review-resilience", thinking: "high", routingSource: "frozen session profile" }), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: chunkReplayingComplete(nanCutoffAssistant(), NAN_CUTOFF_CHUNKS),
+	}));
+	assert.equal(refused.code, INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT);
+	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.PROVIDER_REASONING_CUTOFF);
+	assert.equal(refused.evidence?.providerReasoningCutoff, true);
+	assert.equal(refused.evidence?.requestedMaxTokens, 131_072);
+	assert.equal(
+		refused.message,
+		"The provider closed the reasoning-only turn of reviewer model nan/glm5.3-flash for review-resilience after 196646 reasoning characters, before it wrote a verdict (stopReason: length; output: 49835; reasoning: 49835). NaN ends a turn that has only reasoned once its reasoning passes a budget that grows with the prompt. The 131072-token output ceiling was not the limit, and the token counts are the provider's estimate. Lower the reasoning effort for review-resilience (now high; routing from frozen session profile), or route this lens to another reviewer model. No candidate issue is inferred from this generation failure.",
+	);
+	// Presence only: the marker's value and the raw chunks never reach the record.
+	assert.doesNotMatch(JSON.stringify(refused), /PRIVATE MARKER VALUE|nan_truncation|reasoning_content/);
+});
+
+test("the same length stop without the provider marker keeps the output-budget attribution", async () => {
+	const model = fakeModel({ provider: "nan", id: "glm5.3-flash", maxTokens: 131_072, contextWindow: 1_000_000 });
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ thinking: "high" }), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: chunkReplayingComplete(nanCutoffAssistant(), NAN_CUTOFF_CHUNKS.slice(0, 2)),
+	}));
+	assert.equal(refused.evidence?.cause, INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET);
+	assert.equal(Object.hasOwn(refused.evidence!, "providerReasoningCutoff"), false);
+	assert.match(refused.message, /the provider stopped below the 131072-token output ceiling/);
+});
+
+test("a cutoff marker never turns a non-length stop or a text answer into a cutoff", async () => {
+	assert.equal(classifyEmptyOutput({ stopReason: "stop", usage: { output: 0 } as never }, { providerReasoningCutoff: true }), INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.EMPTY_COMPLETION);
+	assert.equal(classifyEmptyOutput({ stopReason: "length", usage: undefined as never }, { providerReasoningCutoff: true }), INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.PROVIDER_REASONING_CUTOFF);
+	const model = fakeModel({ provider: "nan", id: "glm5.3" });
+	const outcome = await runInProcessReviewer(baseRequest(), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: chunkReplayingComplete(assistantText("{\"verdict\":\"approved\"}"), NAN_CUTOFF_CHUNKS),
+	});
+	assert.equal(outcome.kind, "text");
+});
+
+test("recognizes the cutoff marker only by its presence on the chunk or its usage", () => {
+	assert.equal(isProviderReasoningCutoffChunk({ usage: { nan_truncation: {} } }), true);
+	assert.equal(isProviderReasoningCutoffChunk({ nan_truncation: true }), true);
+	for (const chunk of [undefined, null, "nan_truncation", 1, {}, { usage: null }, { usage: "nan_truncation" }, { usage: { estimated: true } }, { choices: [{ nan_truncation: true }] }]) {
+		assert.equal(isProviderReasoningCutoffChunk(chunk), false, JSON.stringify(chunk) ?? String(chunk));
+	}
+});
+
+// #1607: a thinkingLevelMap entry of `null` marks a level unsupported, and pi-ai's
+// clampThinkingLevel rounds it to the next supported level, upward first. The retest's
+// override nulled medium and xhigh, so "medium" went out as "high" and "xhigh" as "max",
+// while the evidence and the refusal still named the routed label.
+const GLM_OVERRIDE_MAP = { off: null, minimal: null, low: "low", medium: null, high: "high", xhigh: null, max: "max" };
+
+for (const [routed, sent] of [["medium", "high"], ["xhigh", "max"]] as const) {
+	test(`records that a routed ${routed} effort reached the provider as ${sent}`, async () => {
+		const model = fakeModel({ provider: "nan", id: "glm5.3", maxTokens: 131_072, contextWindow: 1_000_000, thinkingLevelMap: GLM_OVERRIDE_MAP } as Partial<Model<Api>>);
+		const refused = expectRefused(await runInProcessReviewer(baseRequest({ routingKey: "review-resilience", thinking: routed }), {
+			registry: { ...fakeRegistry([model]), find: () => model }, complete: chunkReplayingComplete(nanCutoffAssistant(), NAN_CUTOFF_CHUNKS),
+		}));
+		assert.equal(refused.evidence?.reasoning, routed, "the routed label stays as it was");
+		assert.equal(refused.evidence?.effectiveReasoning, sent);
+		assert.match(refused.message, new RegExp(`\\(now ${routed}, sent as ${sent} because nan/glm5\\.3 does not support ${routed}\\)`));
+	});
+}
+
+test("a supported effort is recorded as sent unchanged and the refusal does not mention rounding", async () => {
+	const model = fakeModel({ provider: "nan", id: "glm5.3", maxTokens: 131_072, contextWindow: 1_000_000, thinkingLevelMap: GLM_OVERRIDE_MAP } as Partial<Model<Api>>);
+	const refused = expectRefused(await runInProcessReviewer(baseRequest({ thinking: "low" }), {
+		registry: { ...fakeRegistry([model]), find: () => model }, complete: chunkReplayingComplete(nanCutoffAssistant(), NAN_CUTOFF_CHUNKS),
+	}));
+	assert.equal(refused.evidence?.reasoning, "low");
+	assert.equal(refused.evidence?.effectiveReasoning, "low");
+	assert.match(refused.message, /\(now low\), or route this lens/);
+	assert.doesNotMatch(refused.message, /sent as/);
 });
 
 test("attributes an empty completion with zero output tokens to the provider response", async () => {

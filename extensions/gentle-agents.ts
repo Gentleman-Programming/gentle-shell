@@ -875,6 +875,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// session instead of flooding the UI. Reset on every `session_start`.
 	let notifiedRpcActivityErrors: Set<string> | undefined;
 	const overlays = new Set<AgentsView>();
+	// The open overlay repaints itself when /gentle:customize changes the card
+	// style, so its cards follow the new look without being reopened.
+	let repaintOverlay: (() => void) | undefined;
 	const startPresence = (manager: ExtensionContext["sessionManager"]) => {
 		scopeCache.clear();
 		const sessionId = manager.getSessionId() ?? "";
@@ -2481,10 +2484,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					mouseObserver: view.mouseObserver(),
 				});
 				interaction.addChild(view);
+				repaintOverlay = () => {
+					view?.invalidate();
+					tui.requestRender();
+				};
 				return interaction;
 			},
 			{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", margin: 0, anchor: "center" } },
 		).finally(() => {
+			repaintOverlay = undefined;
 			view?.dispose();
 			if (view) overlays.delete(view);
 		});
@@ -2564,6 +2572,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			agentsVisible = resolveVisualSettings({ gentlePiConfigHome: visualHome }).settings.visibility.agents;
 			if (sidebarTui) invalidateSidebar(sidebarTui);
 			host?.requestRender();
+			repaintOverlay?.();
 		});
 		tickClock();
 		// Agents follows Todos: the fullscreen rail shows it when the terminal is

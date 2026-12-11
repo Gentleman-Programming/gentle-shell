@@ -4,3 +4,14 @@
 valid canonical ranges, including safe integer floors, still start the wizard
 # review-candidate-view.test.ts: Debian bookworm's git 2.39 sha256 repository support
 candidate view treats an unborn sha256 repository base as the repository-native sha256 empty tree
+# voice-session.test.ts, Node 22 only: cancelledByParent, "Promise resolution is still pending but the event loop has already resolved"
+cancel discards the transcript, ignores late results and leaves no worker
+an invalid worker response stops the worker
+worker failures surface as fixed messages; stderr is never forwarded
+a model-invalid error while recording ends the session and a later stop reports it
+timeouts, a silent transcript and an early exit fail cleanly
+a transcript split inside UTF-8 characters at any byte is decoded exactly
+a transcript produced by the recording limit is returned by a later stop
+the real worker process records and transcribes through fake installed modules
+onPartial forwards live partials and the start request enables them
+partial messages without a callback are ignored and many partial lines do not abort the protocol

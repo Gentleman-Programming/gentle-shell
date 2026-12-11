@@ -4420,7 +4420,7 @@ test("subagent_list_agents and subagent_run in task mode launch a child with the
 	gentleAgents(pi, {}, harness.deps);
 	const { ctx, widget } = fakeContext();
 	await fire("session_start", ctx);
-	assert.deepEqual([...tools.keys()].sort(), ["bash_background", "job_list", "job_stop", "monitor", "orchestrator_consult", "orchestrator_list", "orchestrator_send_message", "orchestrator_session_id", "subagent_cancel", "subagent_continue", "subagent_list_agents", "subagent_list_tasks", "subagent_reply", "subagent_result", "subagent_run", "subagent_send_message", "subagent_status"]);
+	assert.deepEqual([...tools.keys()].sort(), ["bash_background", "intercom_read", "job_list", "job_stop", "monitor", "orchestrator_consult", "orchestrator_list", "orchestrator_send_message", "orchestrator_session_id", "subagent_cancel", "subagent_continue", "subagent_list_agents", "subagent_list_tasks", "subagent_reply", "subagent_result", "subagent_run", "subagent_send_message", "subagent_status"]);
 	const listed = await tools.get("subagent_list_agents")!.execute("c0", {}, undefined, undefined, ctx);
 	assert.match(listed.content[0].text, /- explore \(global\): maps things/);
 
@@ -6560,6 +6560,10 @@ test("a remote send checks 4096 bytes before consent, sends nothing on denial, a
 		const escaped = await send("workbox/act-1", "\u0001\"".repeat(1100));
 		assert.deepEqual(outcome(escaped), ["Error: a message to a session on another machine must be at most 8192 bytes once escaped as JSON.", "too-large"]);
 		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "the escaped size is also refused before consent and any connection");
+		// 4096 DEL fit both limits above (JSON leaves DEL raw) but read as \u007f, six bytes each: past one read on the other side.
+		const unreadable = await send("workbox/act-1", "\u007f".repeat(4096));
+		assert.deepEqual(outcome(unreadable), ["Error: a message to a session on another machine must fit one read on the other side (at most 15872 bytes once invisible and control characters are escaped).", "too-large"]);
+		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "the read size is also refused before consent and any connection");
 		assert.match((await send("workbox/act-1", "é".repeat(2048))).content[0].text, /accepted for queueing/);
 		assert.deepEqual(linked.inbox.drainLocal(), ["é".repeat(2048)]);
 

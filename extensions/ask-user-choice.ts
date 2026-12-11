@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { DynamicBorder } from "@earendil-works/pi-coding-agent";
-import { Container, Input, isKeyRelease, matchesKey, Text, type KeybindingsManager, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { DynamicBorder, getSelectListTheme } from "@earendil-works/pi-coding-agent";
+import { Container, Editor, isKeyRelease, matchesKey, Text, type EditorTheme, type KeybindingsManager, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { captureChoiceAnswer } from "../lib/auto-permission-answers.ts";
 import { publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
@@ -64,13 +64,17 @@ function allowsCustomResponse(params: Pick<ChoiceParams, "allowCustomResponse">)
 }
 
 class CustomResponseEditor extends Container {
-	private readonly input = new Input({ prompt: "> ", placeholder: CUSTOM_RESPONSE_PLACEHOLDER });
+	// The free-text answer reuses Pi's prompt editor so a long response wraps
+	// onto more lines instead of scrolling horizontally out of view.
+	private readonly input: Editor;
 	private readonly validationText = new Text("", 1, 0);
 	private readonly keybindings: KeybindingsManager | undefined;
 	private readonly onSubmit: (value: string) => void;
 	private readonly onCancel: () => void;
 
 	constructor(
+		tui: TUI,
+		theme: EditorTheme,
 		keybindings: KeybindingsManager | undefined,
 		onSubmit: (value: string) => void,
 		onCancel: () => void,
@@ -79,6 +83,9 @@ class CustomResponseEditor extends Container {
 		this.keybindings = keybindings;
 		this.onSubmit = onSubmit;
 		this.onCancel = onCancel;
+		this.input = new Editor(tui, theme, { paddingX: 0 });
+		// Enter submits through handleInput below; it must never insert a raw newline.
+		this.input.disableSubmit = true;
 		this.input.focused = true;
 		this.addChild(new Text("Custom response", 1, 0));
 		this.addChild(this.input);
@@ -93,7 +100,7 @@ class CustomResponseEditor extends Container {
 			return;
 		}
 		if (this.matches(data, "tui.input.submit")) {
-			const value = this.input.getValue();
+			const value = this.input.getText();
 			if (value.trim().length > 0) this.onSubmit(value);
 			else this.validationText.setText("Response cannot be empty.");
 			this.invalidate();
@@ -289,6 +296,8 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 					};
 					let view: ChoiceModeView;
 					const editor = new CustomResponseEditor(
+						tui,
+						{ borderColor: (text) => theme.fg("muted", text), selectList: getSelectListTheme() },
 						keybindings,
 						(value) => finish({ customResponse: value }),
 						() => view.showList(),

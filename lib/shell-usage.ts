@@ -329,7 +329,13 @@ export function parseAnthropicHeaders(headers: Record<string, string>, now: numb
 	}
 	if (windows.length === 0) return undefined;
 	const status = headers[`${ANTHROPIC_PREFIX}status`];
-	return { provider: ANTHROPIC_PROVIDER, plan: undefined, limits: [{ name: ANTHROPIC_MAIN_LIMIT, windows, limitReached: status === "rejected" }], fetchedAt: now };
+	// A rejection whose representative claim is a model-scoped weekly bucket
+	// (seven_day_opus, seven_day_sonnet, seven_day_overage_included: "You've
+	// reached your Fable limit") leaves the plan's own windows usable for the
+	// other models, so it does not spend the plan-wide limit.
+	const claim = headers[`${ANTHROPIC_PREFIX}representative-claim`];
+	const modelScoped = typeof claim === "string" && claim.startsWith("seven_day_");
+	return { provider: ANTHROPIC_PROVIDER, plan: undefined, limits: [{ name: ANTHROPIC_MAIN_LIMIT, windows, limitReached: status === "rejected" && !modelScoped }], fetchedAt: now };
 }
 
 export function parseUsageHeaders(headers: Record<string, string>, now: number): ProviderUsage | undefined {

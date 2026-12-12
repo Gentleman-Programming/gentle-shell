@@ -24,9 +24,10 @@ const TEXT = Object.freeze({
 	deleteLabel: (number) => `Delete comment ${number}`,
 	deleteComment: "Delete comment",
 	pinMenu: (number) => `Comment ${number} actions`,
-	deleteAll: "Delete all",
-	deleteAllCount: (count) => `Delete all (${count})`,
+	deleteAll: "Delete",
+	deleteAllCount: (count) => `Delete (${count})`,
 	deleteAllQuestion: (count) => `Delete ${count} selected comment${count === 1 ? "" : "s"}?`,
+	deleteAllQuestionMixed: (count, open, resolved) => `Delete ${count} selected comments (${open} open, ${resolved} resolved)?`,
 	selectLabel: (number) => `Select comment ${number}`,
 	unreadable: (slug, reason) => `comments.json for ${slug} cannot be read: ${reason}`,
 	notUpdated: (reason) => `Comment not updated: ${reason}`,
@@ -98,27 +99,46 @@ export function init(ctx) {
 		return state.comments.indexOf(comment) + 1;
 	}
 
-	// Comments whose delete is in flight: any re-render keeps their Delete controls disabled until the reply.
+	// Comments whose delete is in flight (keyed per design slug): any re-render keeps their Delete controls disabled until the reply.
 	const deleting = new Set();
-	// Comments checked for bulk deletion in the active filter tab.
+	// Designs whose bulk delete is in flight, keyed by slug.
+	const deletingAllSlugs = new Set();
+	// Comments checked for bulk deletion across Open and Resolved in the current design.
 	const selected = new Set();
 	let confirmingDeleteAll = false;
-	let deletingAll = false;
 	let selectedSlug = state.slug;
 	let selectedFilter = state.filter;
 	let deleteWarning = null;
 
-	function syncSelectionContext() {
-		if (state.slug !== selectedSlug) deleteWarning = null;
-		if (state.slug === selectedSlug && state.filter === selectedFilter) return;
-		selected.clear();
-		confirmingDeleteAll = false;
-		selectedSlug = state.slug;
-		selectedFilter = state.filter;
+	function deleteKey(slug, id) {
+		return `${slug}\0${id}`;
 	}
 
-	function shownComments() {
-		return state.comments.filter((comment) => comment.status === state.filter);
+	function isDeleting(slug, id) {
+		return Boolean(slug) && deleting.has(deleteKey(slug, id));
+	}
+
+	function isDeletingAll(slug = state.slug) {
+		return Boolean(slug) && deletingAllSlugs.has(slug);
+	}
+
+	function eligibleSelectedComments(slug = state.slug) {
+		return state.comments.filter((comment) => selected.has(comment.id) && !isDeleting(slug, comment.id));
+	}
+
+	function syncSelectionContext() {
+		if (state.slug !== selectedSlug) {
+			deleteWarning = null;
+			selected.clear();
+			confirmingDeleteAll = false;
+			selectedSlug = state.slug;
+			selectedFilter = state.filter;
+			return;
+		}
+		if (state.filter !== selectedFilter) {
+			confirmingDeleteAll = false;
+			selectedFilter = state.filter;
+		}
 	}
 
 	function boardForComment(id) {
@@ -129,7 +149,6 @@ export function init(ctx) {
 	function clearHighlight(board, id) {
 		if (!board) return;
 		for (const surface of actions.surfacesOf(board)) {
-			if (state.pick?.surface === surface) continue;
 			surface.frame.contentWindow?.postMessage({ type: "gd:clear", id }, "*");
 		}
 	}
@@ -168,7 +187,7 @@ export function init(ctx) {
 				event.stopPropagation();
 				actions.showMenu(pin, [{
 					label: T.deleteComment,
-					disabled: deletingAll || deleting.has(comment.id),
+					disabled: isDeletingAll(state.slug) || isDeleting(state.slug, comment.id),
 					refocus: false,
 					run: () => deleteComment(comment.id),
 				}], T.pinMenu(number));
@@ -193,22 +212,30 @@ export function init(ctx) {
 		els.sendAll.textContent = T.sendAll(unsent);
 		els.sendAll.disabled = unsent === 0 || sendingAll;
 		const shown = state.filter === "open" ? open : resolved;
-		const shownIds = new Set(shown.map((comment) => comment.id));
+		const commentIds = new Set(state.comments.map((comment) => comment.id));
 		for (const id of [...selected]) {
-			if (!shownIds.has(id)) selected.delete(id);
+			if (!commentIds.has(id)) selected.delete(id);
 		}
-		const selectedShown = shown.filter((comment) => selected.has(comment.id));
-		els.selectAllRow.hidden = shown.length === 0;
-		els.selectAll.checked = shown.length > 0 && selectedShown.length === shown.length;
-		els.selectAll.indeterminate = selectedShown.length > 0 && selectedShown.length < shown.length;
-		els.selectAll.disabled = shown.length === 0 || deletingAll;
-		els.deleteAll.textContent = selectedShown.length > 0 ? T.deleteAllCount(selectedShown.length) : T.deleteAll;
-		els.deleteAll.disabled = selectedShown.length === 0 || deletingAll;
-		if (selectedShown.length === 0) confirmingDeleteAll = false;
+		const deletingThisDesign = isDeletingAll(state.slug);
+		const allSelectedCount = state.comments.filter((comment) => selected.has(comment.id)).length;
+		const eligible = eligibleSelectedComments(state.slug);
+		const eligibleOpen = eligible.filter((comment) => comment.status === "open").length;
+		const eligibleResolved = eligible.filter((comment) => comment.status === "resolved").length;
+		els.selectAllRow.hidden = state.comments.length === 0;
+		els.selectAll.checked = state.comments.length > 0 && allSelectedCount === state.comments.length;
+		els.selectAll.indeterminate = allSelectedCount > 0 && allSelectedCount < state.comments.length;
+		els.selectAll.disabled = state.comments.length === 0 || deletingThisDesign;
+		els.deleteAll.textContent = eligible.length > 0 ? T.deleteAllCount(eligible.length) : T.deleteAll;
+		els.deleteAll.disabled = eligible.length === 0 || deletingThisDesign;
+		if (eligible.length === 0) confirmingDeleteAll = false;
 		els.deleteAllConfirm.hidden = !confirmingDeleteAll;
-		els.deleteAllQuestion.textContent = selectedShown.length > 0 ? T.deleteAllQuestion(selectedShown.length) : "";
-		els.deleteAllYes.disabled = deletingAll;
-		els.deleteAllNo.disabled = deletingAll;
+		els.deleteAllQuestion.textContent = eligible.length === 0
+			? ""
+			: eligibleOpen > 0 && eligibleResolved > 0
+				? T.deleteAllQuestionMixed(eligible.length, eligibleOpen, eligibleResolved)
+				: T.deleteAllQuestion(eligible.length);
+		els.deleteAllYes.disabled = deletingThisDesign;
+		els.deleteAllNo.disabled = deletingThisDesign;
 		els.panelEmpty.hidden = shown.length > 0;
 		els.panelEmpty.textContent = state.comments.length === 0 ? T.empty : state.filter === "open" ? T.emptyOpen : T.emptyResolved;
 		const focusedSelect = els.list.contains(doc.activeElement) && doc.activeElement.classList.contains("gd-comment-select")
@@ -225,7 +252,7 @@ export function init(ctx) {
 			select.type = "checkbox";
 			select.className = "gd-comment-select";
 			select.checked = selected.has(comment.id);
-			select.disabled = deletingAll || deleting.has(comment.id);
+			select.disabled = deletingThisDesign || isDeleting(state.slug, comment.id);
 			select.setAttribute("aria-label", T.selectLabel(commentNumber(comment)));
 			select.addEventListener("change", () => {
 				if (select.checked) selected.add(comment.id);
@@ -284,7 +311,7 @@ export function init(ctx) {
 			remove.className = "gd-comment-delete";
 			remove.textContent = T.delete;
 			remove.setAttribute("aria-label", T.deleteLabel(commentNumber(comment)));
-			remove.disabled = deletingAll || deleting.has(comment.id);
+			remove.disabled = deletingThisDesign || isDeleting(state.slug, comment.id);
 			remove.addEventListener("click", () => deleteComment(comment.id));
 			controls.append(toggle, remove);
 			item.append(row, controls);
@@ -327,7 +354,7 @@ export function init(ctx) {
 			const warning = currentDeleteWarning(slug);
 			const unreadable = T.unreadable(slug, error.message);
 			setStatus(warning ? `${warning} (${unreadable})` : unreadable, true);
-			comments = [];
+			return;
 		}
 		if (token !== loadToken || slug !== state.slug || !Array.isArray(comments)) return;
 		const activeGone = Boolean(state.activeId && !comments.some((comment) => comment.id === state.activeId));
@@ -385,20 +412,23 @@ export function init(ctx) {
 
 	async function deleteComment(id) {
 		const slug = state.slug;
-		if (!slug || deletingAll || deleting.has(id)) return;
+		if (!slug || isDeletingAll(slug) || isDeleting(slug, id)) return;
 		const existing = state.comments.find((comment) => comment.id === id);
-		deleting.add(id);
+		const key = deleteKey(slug, id);
+		confirmingDeleteAll = false;
+		deleting.add(key);
 		renderComments();
 		let reply;
 		try {
 			reply = await postJson(`api/designs/${encodeURIComponent(slug)}/comments/${encodeURIComponent(id)}/delete`, {}).catch((error) => ({ ok: false, body: { error: error.message } }));
 		} finally {
-			deleting.delete(id);
+			deleting.delete(key);
 		}
 		if (slug !== state.slug) return;
 		if (!reply.ok) {
 			deleteWarning = null;
 			setStatus(T.notDeleted(reply.body.reason || reply.body.error || T.error), true);
+			renderComments();
 			await loadComments();
 			if (slug !== state.slug) return;
 			if (needsViewportFocus()) els.viewport.focus();
@@ -412,11 +442,13 @@ export function init(ctx) {
 			deleteWarning = null;
 			setStatus(T.deletedDone, false);
 		}
-		if (id === state.activeId) {
-			store.setComments({ activeId: null });
-			const board = existing && state.boards.find((candidate) => candidate.artboard.file === existing.file);
-			clearHighlight(board, id);
-		}
+		const board = boardForComment(id) ?? (existing ? state.boards.find((candidate) => candidate.artboard.file === existing.file) ?? null : null);
+		clearHighlight(board, id);
+		selected.delete(id);
+		const nextComments = state.comments.filter((comment) => comment.id !== id);
+		store.setComments({ comments: nextComments, ...(id === state.activeId ? { activeId: null } : {}) });
+		eachSurface(sendPins);
+		renderComments();
 		await loadComments();
 		if (slug !== state.slug) return;
 		if (needsViewportFocus()) els.viewport.focus();
@@ -425,43 +457,39 @@ export function init(ctx) {
 	async function deleteSelectedComments() {
 		syncSelectionContext();
 		const slug = state.slug;
-		if (!slug || deletingAll) return;
-		const ids = shownComments().filter((comment) => selected.has(comment.id) && !deleting.has(comment.id)).map((comment) => comment.id);
+		if (!slug || isDeletingAll(slug)) return;
+		const ids = eligibleSelectedComments(slug).map((comment) => comment.id);
 		if (ids.length === 0) {
 			renderList();
 			return;
 		}
-		const activeBoard = state.activeId && ids.includes(state.activeId) ? boardForComment(state.activeId) : null;
-		deletingAll = true;
+		const initialBoardById = new Map(ids.map((id) => [id, boardForComment(id)]));
+		deletingAllSlugs.add(slug);
 		confirmingDeleteAll = false;
-		ids.forEach((id) => deleting.add(id));
+		ids.forEach((id) => deleting.add(deleteKey(slug, id)));
 		renderComments();
 		let reply;
 		try {
 			reply = await postJson(`api/designs/${encodeURIComponent(slug)}/comments/delete`, { ids }).catch((error) => ({ ok: false, body: { error: error.message } }));
 		} finally {
-			deletingAll = false;
-			ids.forEach((id) => deleting.delete(id));
+			deletingAllSlugs.delete(slug);
+			ids.forEach((id) => deleting.delete(deleteKey(slug, id)));
 		}
-		if (slug !== state.slug) {
-			renderComments();
-			return;
-		}
+		if (slug !== state.slug) return;
 		if (!reply.ok) {
 			deleteWarning = null;
 			setStatus(T.notDeletedAll(reply.body?.reason || reply.body?.error || T.error), true);
+			renderComments();
 			await loadComments();
 			if (slug !== state.slug) return;
 			if (needsViewportFocus()) els.viewport.focus();
 			return;
 		}
 		const deletedIds = Array.isArray(reply.body?.deleted) ? reply.body.deleted : ids;
+		const boardById = new Map(ids.map((id) => [id, boardForComment(id) ?? initialBoardById.get(id) ?? null]));
 		ids.forEach((id) => selected.delete(id));
-		if (state.activeId && deletedIds.includes(state.activeId)) {
-			const activeId = state.activeId;
-			const board = boardForComment(activeId) ?? activeBoard;
-			store.setComments({ activeId: null });
-			clearHighlight(board, activeId);
+		for (const id of deletedIds) {
+			clearHighlight(boardById.get(id) ?? boardForComment(id), id);
 		}
 		const screenshotErrors = Array.isArray(reply.body?.screenshotErrors) ? reply.body.screenshotErrors : [];
 		if (screenshotErrors.length > 0) {
@@ -477,6 +505,11 @@ export function init(ctx) {
 			deleteWarning = null;
 			setStatus(T.deletedAllDone(deletedIds.length), false);
 		}
+		const deletedSet = new Set(deletedIds);
+		const nextComments = state.comments.filter((comment) => !deletedSet.has(comment.id));
+		store.setComments({ comments: nextComments, ...(state.activeId && deletedSet.has(state.activeId) ? { activeId: null } : {}) });
+		eachSurface(sendPins);
+		renderComments();
 		await loadComments();
 		if (slug !== state.slug) return;
 		if (needsViewportFocus()) els.viewport.focus();
@@ -541,34 +574,27 @@ export function init(ctx) {
 	els.modeSend.addEventListener("change", () => setMode("send"));
 	els.modeCollect.addEventListener("change", () => setMode("collect"));
 	els.filterOpen.addEventListener("click", () => {
-		if (state.filter !== "open") {
-			selected.clear();
-			confirmingDeleteAll = false;
-		}
+		if (state.filter !== "open") confirmingDeleteAll = false;
 		store.setComments({ filter: "open" });
 		renderList();
 	});
 	els.filterResolved.addEventListener("click", () => {
-		if (state.filter !== "resolved") {
-			selected.clear();
-			confirmingDeleteAll = false;
-		}
+		if (state.filter !== "resolved") confirmingDeleteAll = false;
 		store.setComments({ filter: "resolved" });
 		renderList();
 	});
 	els.selectAll.addEventListener("change", () => {
 		syncSelectionContext();
-		if (deletingAll) return;
-		const shown = shownComments();
-		if (els.selectAll.checked) shown.forEach((comment) => selected.add(comment.id));
-		else shown.forEach((comment) => selected.delete(comment.id));
+		if (isDeletingAll(state.slug)) return;
+		if (els.selectAll.checked) state.comments.forEach((comment) => selected.add(comment.id));
+		else selected.clear();
 		confirmingDeleteAll = false;
 		renderList();
 	});
 	els.deleteAll.addEventListener("click", () => {
 		syncSelectionContext();
-		if (deletingAll) return;
-		if (!shownComments().some((comment) => selected.has(comment.id))) {
+		if (isDeletingAll(state.slug)) return;
+		if (eligibleSelectedComments(state.slug).length === 0) {
 			renderList();
 			return;
 		}
@@ -577,7 +603,7 @@ export function init(ctx) {
 		els.deleteAllNo.focus();
 	});
 	els.deleteAllNo.addEventListener("click", () => {
-		if (deletingAll) return;
+		if (isDeletingAll(state.slug)) return;
 		confirmingDeleteAll = false;
 		renderList();
 		els.deleteAll.focus();
@@ -586,7 +612,7 @@ export function init(ctx) {
 		if (event.key !== "Escape") return;
 		event.preventDefault();
 		event.stopPropagation();
-		if (deletingAll) return;
+		if (isDeletingAll(state.slug)) return;
 		confirmingDeleteAll = false;
 		renderList();
 		els.deleteAll.focus();

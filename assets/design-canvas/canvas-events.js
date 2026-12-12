@@ -14,10 +14,15 @@ export function init(ctx) {
 
 	function connectEvents() {
 		const source = new win.EventSource(`${base}events`);
+		let disconnectText = null;
 		source.addEventListener("open", () => {
-			if (els.status.classList.contains("gd-error")) setStatus("", false);
+			if (disconnectText !== null && els.status.textContent === disconnectText) setStatus("", false);
+			disconnectText = null;
 		});
-		source.addEventListener("error", () => setStatus(T.disconnected, true));
+		source.addEventListener("error", () => {
+			disconnectText = T.disconnected;
+			setStatus(disconnectText, true);
+		});
 		source.addEventListener("show", (event) => {
 			let request;
 			try { request = JSON.parse(event.data); } catch { return; }

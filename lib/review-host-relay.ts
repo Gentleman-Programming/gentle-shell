@@ -387,6 +387,8 @@ export interface ReviewHostRelayRequest {
 	readonly routingSource?: string;
 	/** Whether the snapshot has no entry at all for {@link ReviewHostRelayRequest.routingKey}, as opposed to an entry without a model. */
 	readonly routingEntryMissing?: boolean;
+	/** Owner-configured fallback chain from the profile fallbacks store, threaded verbatim to the in-process reviewer. */
+	readonly fallbacks?: ReadonlyArray<{ readonly model: string; readonly thinking?: string }>;
 	/**
 	 * Overrides the reviewer bound entirely. Production leaves it unset and the
 	 * relay derives the bound from the materialized prompt bytes and
@@ -750,6 +752,7 @@ export async function prepareReviewHostRelaySlot(
 			{
 				selection: preparedRequest.selection!,
 				...(preparedRequest.thinking === undefined ? {} : { thinking: preparedRequest.thinking }),
+				...(preparedRequest.fallbacks === undefined || preparedRequest.fallbacks.length === 0 ? {} : { fallbacks: preparedRequest.fallbacks }),
 				...(preparedRequest.tier === undefined ? {} : { tier: preparedRequest.tier }),
 				...(preparedRequest.reviewerTransport === undefined ? {} : { transport: preparedRequest.reviewerTransport }),
 				...(preparedRequest.reviewerSessionId === undefined ? {} : { sessionId: preparedRequest.reviewerSessionId }),

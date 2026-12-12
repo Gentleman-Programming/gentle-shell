@@ -1,5 +1,6 @@
 import { isEnvFilePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
 import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbacksFile, setChain, writeFallbacksFile, type FallbackStep } from "../lib/model-fallback-store.ts";
+import { profileFallbackChain } from "../lib/model-fallback-notice.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -3574,7 +3575,7 @@ function readReviewerModelConfig(cwd: string, sessionId: string | undefined, ses
  * The reviewer routing snapshot and the fixed name of where it came from, so a
  * fail-closed refusal can say which routing omitted the lens (gentle-shell#2163).
  */
-function readReviewerRouting(cwd: string, sessionId: string | undefined, sessionCwd: string = cwd): { config: AgentModelConfig; source: string } {
+function readReviewerRouting(cwd: string, sessionId: string | undefined, sessionCwd: string = cwd): { config: AgentModelConfig; source: string; profile: string | undefined } {
 	const resolution = resolveSessionProfile({ sessionId, cwd: sessionCwd, configHome: gentleAiConfigHome() });
 	// A target in another Git repository keeps its own pin layers, as launches do.
 	const target = readProfilePinStatus(cwd)?.commonDir;
@@ -3609,7 +3610,20 @@ function readReviewerRouting(cwd: string, sessionId: string | undefined, session
 			?? (resolution.profile === undefined ? undefined : readFrozenDefaultOrchestrator(sessionId))
 		: undefined;
 	if (orchestrator !== undefined) config.orchestrator = { ...orchestrator };
-	return { config, source };
+	// The fallback chain reads the same profile the routing resolved, launch-style.
+	// The identity must come from the branch that supplied `config` (PR #3779 major:
+	// a session without its own profile reviews a foreign repository pinned to
+	// another profile — that pin supplied the routing, so it supplies the chain
+	// identity too, never the global active profile). An unnamed global-effective
+	// resolution keeps the launch convention: the chain reader then falls back to
+	// the active profile.
+	const profile =
+		resolution.kind === "explicit" ? resolution.name
+		: resolution.kind === "live" ? (routed === undefined ? undefined : resolveProfilePin({ cwd, configHome: gentleAiConfigHome() })?.profile)
+		: resolution.kind === "follow" ? (routed === undefined ? undefined : resolveInheritedProfile({ cwd, configHome: gentleAiConfigHome() })?.name)
+		: resolution.profile?.name
+			?? (resolution.kind === "inherited" && foreignRepository && routed !== undefined ? resolveInheritedProfile({ cwd, configHome: gentleAiConfigHome() })?.name : undefined);
+	return { config, source, profile };
 }
 
 /** The routing in effect once the pin is set aside: what a global save materializes. */
@@ -9978,7 +9992,16 @@ function reviewHostRelayFailureReport(error: ReviewHostRelayError): Record<strin
 // gentle-shell#2163: a caller that knows where the snapshot came from passes
 // it, so the relay's refusal names the routing source and whether the entry
 // is missing or only lacks a model.
-function reviewHostRelaySelection(lens: string | undefined, config: AgentModelConfig, source?: string): { selection?: string; thinking?: string; tier?: AgentRoutingEntry["tier"]; routingKey: string; routingSource?: string; routingEntryMissing?: boolean } {
+/** The owner-configured fallback chain for this routing entry, minus the selection itself (never re-runs the primary). */
+function reviewerFallbackChain(routingKey: string, profile: string | undefined, selection: string | undefined): Array<{ model: string; thinking?: string }> {
+	// The fallbacks store indexes chains by the same agent/routing key the model
+	// panel edits; an entry the store never saw yields an empty chain.
+	return profileFallbackChain(gentleAiConfigHome(), profile, routingKey)
+		.filter((step) => step.model !== selection)
+		.map((step) => (step.thinking === undefined ? { model: step.model } : { model: step.model, thinking: step.thinking }));
+}
+
+function reviewHostRelaySelection(lens: string | undefined, config: AgentModelConfig, source?: string, profile?: string): { selection?: string; thinking?: string; tier?: AgentRoutingEntry["tier"]; routingKey: string; routingSource?: string; routingEntryMissing?: boolean; fallbacks?: Array<{ model: string; thinking?: string }> } {
 	const routingKey = lens === undefined || lens.length === 0 ? "review capture" : lens.startsWith("review-") ? lens : `review-${lens}`;
 	const entry = config[routingKey];
 	let model = typeof entry === "object" && entry !== null && typeof (entry as AgentRoutingEntry).model === "string" && (entry as AgentRoutingEntry).model!.length > 0 ? (entry as AgentRoutingEntry).model : undefined;
@@ -10009,12 +10032,14 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 			}
 		}
 	}
+	const fallbacks = model === undefined ? [] : reviewerFallbackChain(routingKey, profile, model);
 	return {
 		...(model === undefined ? {} : { selection: model }),
 		...(thinking === undefined ? {} : { thinking }),
 		...(entry?.tier === undefined ? {} : { tier: entry.tier }),
 		routingKey,
 		...(routingSource === undefined ? {} : { routingSource, routingEntryMissing: typeof entry !== "object" || entry === null }),
+		...(fallbacks.length === 0 ? {} : { fallbacks }),
 	};
 }
 
@@ -10196,7 +10221,7 @@ async function executeReviewHostRelayCapture(
 			// typed reviewer-config-invalid refusal below is fail-closed, never a
 			// silent per-role fallback to another account's routing.
 			const reviewerRouting = readReviewerRouting(cwd, reviewerSessionId, sessionCwd);
-			const launch = reviewHostRelaySelection(slot.routingKey ?? slot.lens, reviewerRouting.config, reviewerRouting.source);
+			const launch = reviewHostRelaySelection(slot.routingKey ?? slot.lens, reviewerRouting.config, reviewerRouting.source, reviewerRouting.profile);
 			return {
 				captureArgumentTokens: slot.captureArgumentTokens,
 				targetCwd: cwd,
@@ -11033,7 +11058,7 @@ async function executeReviewCaptureGroupOperationImpl(
 		captureArgumentTokens: slot.captureArgumentTokens,
 		targetCwd: cwd,
 		submission: slot.submission!,
-		...reviewHostRelaySelection(slot.lens, reviewerRouting.config, reviewerRouting.source),
+		...reviewHostRelaySelection(slot.lens, reviewerRouting.config, reviewerRouting.source, reviewerRouting.profile),
 		...(modelRegistry === undefined ? {} : { reviewerRegistry: modelRegistry }),
 		...(reviewerSessionId === undefined ? {} : { reviewerSessionId }),
 		...(reviewerTransport === undefined ? {} : { reviewerTransport }),

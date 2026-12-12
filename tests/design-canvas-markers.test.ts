@@ -1287,3 +1287,90 @@ test("switching #gd-design to an invalid (422) or 0-artboard design clears comme
 	assert.equal(cardItems(canvas).length, 0);
 	assert.equal(canvas.posts.length, postsBefore, "no cross-design delete POST occurs");
 });
+
+test("loadComments sends gd:clear when a refresh removes the active comment (including SSE before bulk delete) and preserves highlight when it still exists", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const bulkDel = deferred<Record<string, unknown>>();
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2] },
+			[BULK_DELETE_URL]: bulkDel.promise,
+		},
+	});
+	reportPins(canvas, 0, [
+		{ id: "c1", rect: { x: 20, y: 20, width: 30, height: 20 } },
+		{ id: "c2", rect: { x: 80, y: 40, width: 30, height: 20 } },
+	]);
+
+	// Select c1 so it becomes active.
+	withClass(cardItems(canvas)[0], "gd-comment-show")[0].dispatch("click");
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
+	const clearsAfterSelect = canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear").length;
+
+	// Refresh that still contains c1 must NOT send gd:clear.
+	canvas.replies[COMMENTS_URL] = { comments: [c1] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear").length, clearsAfterSelect, "highlight preserved when active comment still exists");
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
+
+	// Start bulk delete of c1; SSE comments.json refresh completes BEFORE bulk delete response resolves.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear").length, clearsAfterSelect + 1, "loadComments sends gd:clear when active comment disappears");
+	assert.equal(cardItems(canvas).length, 0);
+
+	bulkDel.resolve({ ok: true, deleted: ["c1"], unknown: [] });
+	await settle();
+	assert.equal(cardItems(canvas).length, 0);
+});
+
+test("single and bulk deletion preserve screenshot cleanup warnings when the follow-up loadComments refresh fails", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const c3 = makeComment("c3", "01-a.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2, c3] },
+			[`${COMMENTS_URL}/c1/delete`]: { ok: true, id: "c1", screenshotError: { path: "design/alpha/.screenshots/c1.png", reason: "EACCES" } },
+			[BULK_DELETE_URL]: {
+				ok: true,
+				deleted: ["c2", "c3"],
+				unknown: [],
+				screenshotErrors: [{ id: "c2", path: "design/alpha/.screenshots/c2.png", reason: "EACCES" }],
+			},
+		},
+	});
+
+	// Single delete returns screenshotError, and follow-up GET fails -> status preserves both cleanup warning (with path) and refresh error.
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "disk read failed" };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	const singleStatus = $(canvas, "gd-status").textContent;
+	assert.ok(singleStatus.includes("design/alpha/.screenshots/c1.png"), `expected screenshot path in: ${singleStatus}`);
+	assert.ok(singleStatus.includes("EACCES"), `expected cleanup reason in: ${singleStatus}`);
+	assert.ok(singleStatus.includes("disk read failed"), `expected refresh error in: ${singleStatus}`);
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	// Reload comments cleanly, then run bulk delete returning screenshotErrors with failing follow-up GET.
+	canvas.replies[COMMENTS_URL] = { comments: [c2, c3] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	toggleCheckbox($(canvas, "gd-select-all"), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "refresh timeout" };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	const bulkStatus = $(canvas, "gd-status").textContent;
+	assert.ok(bulkStatus.includes("design/alpha/.screenshots/c2.png"), `expected screenshot path in: ${bulkStatus}`);
+	assert.ok(bulkStatus.includes("EACCES"), `expected cleanup reason in: ${bulkStatus}`);
+	assert.ok(bulkStatus.includes("refresh timeout"), `expected refresh error in: ${bulkStatus}`);
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+});

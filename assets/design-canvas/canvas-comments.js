@@ -293,7 +293,7 @@ export function init(ctx) {
 
 	let loadToken = 0;
 
-	async function loadComments() {
+	async function loadComments(options) {
 		const slug = state.slug;
 		if (!slug) return;
 		const token = ++loadToken;
@@ -302,12 +302,18 @@ export function init(ctx) {
 			comments = (await getJson(`api/designs/${encodeURIComponent(slug)}/comments`)).comments;
 		} catch (error) {
 			if (token !== loadToken || slug !== state.slug) return;
-			setStatus(T.unreadable(slug, error.message), true);
+			const unreadable = T.unreadable(slug, error.message);
+			setStatus(options?.warning ? `${options.warning} (${unreadable})` : unreadable, true);
 			comments = [];
 		}
 		if (token !== loadToken || slug !== state.slug || !Array.isArray(comments)) return;
+		const activeGone = Boolean(state.activeId && !comments.some((comment) => comment.id === state.activeId));
+		const clearedBoard = activeGone ? boardForComment(state.activeId) : null;
 		store.setComments({ comments });
-		if (state.activeId && !comments.some((comment) => comment.id === state.activeId)) store.setComments({ activeId: null });
+		if (activeGone) {
+			if (clearedBoard) for (const surface of actions.surfacesOf(clearedBoard)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
+			store.setComments({ activeId: null });
+		}
 		eachSurface(sendPins);
 		renderComments();
 	}
@@ -373,8 +379,10 @@ export function init(ctx) {
 			if (needsViewportFocus()) els.viewport.focus();
 			return;
 		}
+		let warning = null;
 		if (reply.body?.screenshotError && typeof reply.body.screenshotError.path === "string") {
-			setStatus(T.deletedScreenshotFailed(reply.body.screenshotError.path, reply.body.screenshotError.reason || T.error), true);
+			warning = T.deletedScreenshotFailed(reply.body.screenshotError.path, reply.body.screenshotError.reason || T.error);
+			setStatus(warning, true);
 		} else {
 			setStatus(T.deletedDone, false);
 		}
@@ -383,7 +391,7 @@ export function init(ctx) {
 			const board = existing && state.boards.find((candidate) => candidate.artboard.file === existing.file);
 			if (board) for (const surface of actions.surfacesOf(board)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
 		}
-		await loadComments();
+		await loadComments(warning ? { warning } : undefined);
 		if (slug !== state.slug) return;
 		if (needsViewportFocus()) els.viewport.focus();
 	}
@@ -427,17 +435,19 @@ export function init(ctx) {
 			store.setComments({ activeId: null });
 			if (board) for (const surface of actions.surfacesOf(board)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
 		}
+		let warning = null;
 		const screenshotErrors = Array.isArray(reply.body?.screenshotErrors) ? reply.body.screenshotErrors : [];
 		if (screenshotErrors.length > 0) {
 			if (screenshotErrors.length === 1 && typeof screenshotErrors[0]?.path === "string") {
-				setStatus(T.deletedAllScreenshotFailedOne(deletedIds.length, screenshotErrors[0].path, screenshotErrors[0].reason || T.error), true);
+				warning = T.deletedAllScreenshotFailedOne(deletedIds.length, screenshotErrors[0].path, screenshotErrors[0].reason || T.error);
 			} else {
-				setStatus(T.deletedAllScreenshotFailedMany(deletedIds.length, screenshotErrors.length), true);
+				warning = T.deletedAllScreenshotFailedMany(deletedIds.length, screenshotErrors.length);
 			}
+			setStatus(warning, true);
 		} else {
 			setStatus(T.deletedAllDone(deletedIds.length), false);
 		}
-		await loadComments();
+		await loadComments(warning ? { warning } : undefined);
 		if (slug !== state.slug) return;
 		if (needsViewportFocus()) els.viewport.focus();
 	}

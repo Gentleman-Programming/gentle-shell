@@ -23,6 +23,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { Api, AssistantMessage, Context, Model, ProviderEnv, ProviderHeaders, SimpleStreamOptions, TextContent, ThinkingLevel } from "@earendil-works/pi-ai";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
 import type { completeSimple } from "@earendil-works/pi-ai/compat";
 import { SAFE_MODEL_ID_PATTERN, type ServiceTier } from "./model-routing-authority.ts";
 import { applyOpenAITier, supportsOpenAIFast } from "./openai-fast-tier.ts";
@@ -84,6 +85,9 @@ export type InProcessReviewerFailureCode = (typeof INPROCESS_REVIEWER_FAILURE)[k
 // infers a candidate defect: a generation failure is not a review finding.
 export const INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE = {
 	REASONING_EXHAUSTED_OUTPUT_BUDGET: "reasoning-exhausted-output-budget",
+	// #1607: NaN closes a streamed turn that has only reasoned once its reasoning
+	// passes a character budget, and reports `length` below the output ceiling.
+	PROVIDER_REASONING_CUTOFF: "provider-reasoning-cutoff",
 	EMPTY_COMPLETION: "empty-completion",
 } as const;
 export type InProcessReviewerEmptyOutputCause = (typeof INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE)[keyof typeof INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE];
@@ -173,6 +177,45 @@ function resolveReasoning(thinking: string | undefined, model: Model<Api>): Reas
 	return model.reasoning === false ? { ok: true } : { ok: true, reasoning: thinking as ThinkingLevel };
 }
 
+/**
+ * The pi-ai adapters whose streamSimple clamps the routed label with
+ * clampThinkingLevel before mapping it (checked against pi-ai 1.8.0). Others,
+ * such as anthropic-messages, map the label their own way, so the generic clamp
+ * would misreport what they send and the fact is left out for them.
+ */
+const CLAMPING_REASONING_APIS: ReadonlySet<string> = new Set([
+	"openai-completions", "openai-responses", "openai-codex-responses", "azure-openai-responses",
+	"google-generative-ai", "google-vertex", "mistral-conversations",
+]);
+
+/**
+ * The level pi-ai actually forwards for a routed label (#1607). The adapters in
+ * CLAMPING_REASONING_APIS clamp the label to the model's supported levels before
+ * mapping it, and a `null` thinkingLevelMap entry marks a level unsupported, so
+ * the routed label alone can misreport what reached the provider. Evidence only:
+ * an unknown adapter or a failure here leaves the fact out and never changes the
+ * request.
+ */
+function effectiveReasoningLevel(model: Model<Api>, level: ThinkingLevel): string | undefined {
+	if (!CLAMPING_REASONING_APIS.has(String(model.api))) return undefined;
+	try {
+		const clamped: unknown = clampThinkingLevel(model, level);
+		return typeof clamped === "string" ? clamped : undefined;
+	} catch { return undefined; }
+}
+
+/**
+ * NaN's documented reasoning-only cutoff (#1607): the closed stream ends with
+ * `finish_reason: "length"`, then a usage chunk that carries a `nan_truncation`
+ * marker. Only presence is read, never its value or any other chunk content.
+ */
+export function isProviderReasoningCutoffChunk(chunk: unknown): boolean {
+	if (typeof chunk !== "object" || chunk === null) return false;
+	if (Object.hasOwn(chunk, "nan_truncation")) return true;
+	const usage = (chunk as { usage?: unknown }).usage;
+	return typeof usage === "object" && usage !== null && Object.hasOwn(usage, "nan_truncation");
+}
+
 /** One bounded line of a provider's own error text with credentials, URLs and home paths redacted (S3, #1259). */
 export function sanitizeErrorExcerpt(error: unknown): string {
 	return redactedLine(error instanceof Error ? error.message : String(error), ERROR_EXCERPT_MAX_CHARS);
@@ -200,12 +243,21 @@ function reportedCounter(value: unknown): number | undefined {
  *   model that spends the whole ceiling thinking cannot ever emit a verdict.
  * - `stopReason: "stop"` that reported zero output tokens: the provider
  *   returned no completion at all.
+ * - `stopReason: "length"` on a stream that carried NaN's `nan_truncation`
+ *   marker (#1607): NaN closed a turn that had only reasoned. Its budget is in
+ *   reasoning characters and grows with the prompt, so neither the output
+ *   ceiling nor a smaller prompt helps; only a lower effort or another model.
  *
  * Every other empty shape stays unattributed — the host has no evidence to
  * name a cause, and inventing one would be worse than the generic refusal.
  * Exported so the vocabulary is asserted directly, not only through prose.
  */
-export function classifyEmptyOutput(assistant: Pick<AssistantMessage, "stopReason" | "usage">): InProcessReviewerEmptyOutputCause | undefined {
+export function classifyEmptyOutput(assistant: Pick<AssistantMessage, "stopReason" | "usage">, stream: { readonly providerReasoningCutoff?: boolean } = {}): InProcessReviewerEmptyOutputCause | undefined {
+	// The provider's own marker outranks the usage split: its counters are an estimate,
+	// and the ceiling was never the limit that ended the turn.
+	if (assistant.stopReason === "length" && stream.providerReasoningCutoff === true) {
+		return INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.PROVIDER_REASONING_CUTOFF;
+	}
 	const output = reportedCounter(assistant.usage?.output);
 	const reasoning = reportedCounter(assistant.usage?.reasoning);
 	if (assistant.stopReason === "length" && output !== undefined && output > 0 && reasoning !== undefined && reasoning > 0 && reasoning >= output) {
@@ -224,10 +276,15 @@ export function classifyEmptyOutput(assistant: Pick<AssistantMessage, "stopReaso
  * outcome, never a candidate issue, and this message is what a blocked capture
  * returns as its `reason`.
  */
-function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage, requestedMaxTokens: number | undefined, effort: string | undefined, routingSource: string | undefined): string {
+function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage, requestedMaxTokens: number | undefined, effort: string | undefined, routingSource: string | undefined, effectiveEffort?: string): string {
 	// The effort in effect and where it is set, so the remedy points at the routing the reviewer actually read.
 	// With no effort set the model still reasons, at its own default, so it is never called "off".
-	const effortState = effort === undefined ? "none set, so the model's default applies" : `now ${effort}`;
+	// #1607: pi-ai rounds a level the model's thinkingLevelMap does not support to the next
+	// supported one, upward first, so a routed "medium" can reach the provider as "high".
+	const rounded = effort !== undefined && effectiveEffort !== undefined && effectiveEffort !== effort
+		? `, sent as ${effectiveEffort} because ${reviewerModel} does not support ${effort}`
+		: "";
+	const effortState = effort === undefined ? "none set, so the model's default applies" : `now ${effort}${rounded}`;
 	const effortInEffect = routingSource === undefined ? effortState : `${effortState}; routing from ${routingSource}`;
 	const output = reportedCounter(assistant.usage?.output);
 	const reasoning = reportedCounter(assistant.usage?.reasoning);
@@ -236,6 +293,11 @@ function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, rou
 		...(output === undefined ? [] : [`output: ${output}`]),
 		...(reasoning === undefined ? [] : [`reasoning: ${reasoning}`]),
 	].join("; ");
+	if (cause === INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.PROVIDER_REASONING_CUTOFF) {
+		const thinkingChars = assistant.content.reduce((sum, part) => sum + (part.type === "thinking" && typeof part.thinking === "string" ? part.thinking.length : 0), 0);
+		const ceiling = requestedMaxTokens === undefined ? "" : ` The ${requestedMaxTokens}-token output ceiling was not the limit, and the token counts are the provider's estimate.`;
+		return `The provider closed the reasoning-only turn of reviewer model ${reviewerModel} for ${routingKey} after ${thinkingChars} reasoning characters, before it wrote a verdict (${facts}). NaN ends a turn that has only reasoned once its reasoning passes a budget that grows with the prompt.${ceiling} Lower the reasoning effort for ${routingKey} (${effortInEffect}), or route this lens to another reviewer model. No candidate issue is inferred from this generation failure.`;
+	}
 	if (cause === INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET) {
 		// #1483: a stop below the output ceiling is the provider's limit, not the output budget.
 		if (requestedMaxTokens !== undefined && output !== undefined && output < requestedMaxTokens) {
@@ -449,6 +511,7 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 	let finalEvidence: Record<string, unknown> | undefined;
 	// Request facts (#1259, #1607): the ceiling asked for and the reasoning label forwarded.
 	let requestedMaxTokens: number | undefined, requestedReasoning: ThinkingLevel | undefined;
+	let effectiveReasoning: string | undefined, providerReasoningCutoff = false;
 	/** Capture allowlisted facts at one instant, including unfinished phase durations. */
 	const snapshot = (): Record<string, unknown> => {
 		const evidence: Record<string, unknown> = { phase };
@@ -462,6 +525,8 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 		duration("completionDurationMs", completionDurationMs ?? (completionStarted === undefined ? undefined : now - completionStarted));
 		if (requestedMaxTokens !== undefined) evidence.requestedMaxTokens = requestedMaxTokens;
 		if (requestedReasoning !== undefined) evidence.reasoning = requestedReasoning;
+		if (effectiveReasoning !== undefined) evidence.effectiveReasoning = effectiveReasoning;
+		if (providerReasoningCutoff) evidence.providerReasoningCutoff = true;
 		if (resolvedModel !== undefined) {
 			if (typeof resolvedModel.provider === "string" && typeof resolvedModel.id === "string") {
 				evidence.reviewerModel = `${resolvedModel.provider}/${resolvedModel.id}`.slice(0, 512);
@@ -534,6 +599,7 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 			const modelMaxTokens = requestModel.maxTokens;
 			requestedMaxTokens = Number.isSafeInteger(modelMaxTokens) && modelMaxTokens > 0 ? modelMaxTokens : undefined;
 			requestedReasoning = reasoning.reasoning;
+			effectiveReasoning = reasoning.reasoning === undefined ? undefined : effectiveReasoningLevel(requestModel, reasoning.reasoning);
 
 			const context: Context = {
 				systemPrompt: INPROCESS_REVIEWER_SYSTEM_PROMPT,
@@ -562,6 +628,10 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				...(auth.headers === undefined && attributionHeaders === undefined ? {} : { headers: attributionHeaders === undefined ? auth.headers : { ...attributionHeaders, ...auth.headers } }),
 				...(reasoning.reasoning === undefined ? {} : { reasoning: reasoning.reasoning }),
 				...(request.transport === undefined ? {} : { transport: request.transport }),
+				// Presence of the provider's cutoff marker only; chunks are never kept or copied.
+				onProviderStreamEvent: (chunk: unknown) => {
+					try { if (isProviderReasoningCutoffChunk(chunk)) providerReasoningCutoff = true; } catch { /* diagnostics never affect the stream */ }
+				},
 				...(request.tier !== undefined && supportsOpenAIFast(requestModel)
 					? { onPayload: (payload: unknown) => applyOpenAITier(payload, request.tier, requestModel) }
 					: {}),
@@ -612,13 +682,13 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 			const text = assistant.content.filter(isTextContent).map((part) => part.text).join("");
 			if (text.length === 0) {
 				const stopReason = ["pending", "stop", "length", "toolUse", "error", "aborted", "deferred"].includes(assistant.stopReason) ? assistant.stopReason : undefined;
-				const cause = classifyEmptyOutput(assistant);
+				const cause = classifyEmptyOutput(assistant, { providerReasoningCutoff });
 				// An attributed cause keeps the same failure code and the same evidence
 				// facts; it adds the interpretation (as `cause`) and replaces only the
 				// message, so no other empty shape changes its refusal.
 				return finish(cause === undefined
 					? refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, `Reviewer produced no text for ${request.routingKey} (stopReason: ${stopReason ?? "unknown"}).`)
-					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant, requestedMaxTokens, requestedReasoning, request.routingSource), { cause }));
+					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant, requestedMaxTokens, requestedReasoning, request.routingSource, effectiveReasoning), { cause }));
 			}
 
 			const textBytes = Buffer.byteLength(text, "utf8");

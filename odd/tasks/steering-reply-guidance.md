@@ -25,7 +25,7 @@ Risk: item 3 (the successful tool response is a consumed contract).
 
 - L1: dale hazlo. No abriremos PR hasta comprobar que funciona
 - L2: Live control: explorer replied via `subagent_parent_message` before completion and continued reading; it reported notification accepted. This proves one current installed-runtime exchange, not the modified checkout.
-- L3: Worker reported RED then GREEN for two focused steering tests; description and successful responses now give best-effort reply guidance, preserving the child message and errors.
+- L3: Worker reported RED then GREEN for two focused steering tests; the description gives best-effort reply guidance, while successful responses, the child message and errors remain unchanged.
 - L4: The initial verifier identified an overstatement of child receipt in the description. Worker corrected it and reported RED/GREEN; focused recheck is pending.
 - L5: Selected checks: 37/39 files passed; package-manifest and gentle-agents failed. Isolated reruns on both candidate and base cd91ec471 reproduced the same failed cases. Typecheck and runtime module check passed before L4.
 - L6: "si, seria para este mismo, https://github.com/Gentleman-Programming/gentle-shell/issues/3671 el otro que te pase fue un error mio\n\nahora si. El PR ya creado del fork https://github.com/zhalker/gentle-shell/pull/1 tendra este cambio. Editamos el perfil, agregamos esa herramienta solo al worker y si agregamos esta herramienta para otros subagentes pues lo quitamos/revertimos eso"

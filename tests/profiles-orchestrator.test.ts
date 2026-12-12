@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -205,4 +206,25 @@ test("restoring returns the previous bytes, or removes a file the write created"
 		created.status === "written" ? created.previous : undefined,
 	);
 	assert.equal(existsSync(createdPath), false);
+});
+
+test("a committed settings write is never reported as failed by a cleanup error after the rename (#3484)", (t) => {
+	const { settingsPath } = fixture(t);
+	writeFileSync(settingsPath, `${JSON.stringify({ theme: "x" }, null, 2)}\n`);
+	// Cleanup of the temporary path fails (e.g. EACCES after the rename) only once it no longer exists.
+	const original = fs.unlinkSync;
+	fs.unlinkSync = ((path: fs.PathLike) => {
+		if (String(path).endsWith(".tmp") && !existsSync(path)) {
+			throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+		}
+		return original(path);
+	}) as typeof fs.unlinkSync;
+	syncBuiltinESMExports();
+	t.after(() => {
+		fs.unlinkSync = original;
+		syncBuiltinESMExports();
+	});
+	const written = applyOrchestratorSettings(settingsPath, { model: "openai/beta", thinking: "high" });
+	assert.equal(written.status, "written", "the rename committed the write");
+	assert.equal(JSON.parse(readFileSync(settingsPath, "utf8")).defaultModel, "beta");
 });

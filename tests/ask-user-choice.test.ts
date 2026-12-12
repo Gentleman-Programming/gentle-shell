@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { validateToolArguments, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import { getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import askUserChoice from "../extensions/ask-user-choice.ts";
 
@@ -33,6 +34,7 @@ interface ChoiceTool {
 	promptSnippet?: string;
 	promptGuidelines?: string[];
 	parameters: ChoiceParameters;
+	prepareArguments?: (args: unknown) => Record<string, unknown>;
 	execute: (...args: unknown[]) => Promise<ChoiceResult>;
 	renderResult?: (result: unknown, options: unknown, theme: ChoiceTheme) => { render(width: number): string[] };
 }
@@ -197,6 +199,22 @@ function tuiContext(inputs: readonly string[], rendered: { value: string }) {
 		},
 	};
 }
+
+function validateChoice(tool: ChoiceTool, args: Record<string, unknown>) {
+	return validateToolArguments(tool as Tool, {
+		type: "toolCall", id: "call", name: tool.name,
+		arguments: (tool.prepareArguments?.(args) ?? args) as ToolCall["arguments"],
+	});
+}
+
+test("closed and partially valued choices still require exact values", () => {
+	const { tool } = registerChoiceTool();
+	const pairs = options.map(({ label, description }) => ({ label, description }));
+	const closed = { question: "Proceed?", options, allowCustomResponse: false };
+	assert.deepEqual(validateChoice(tool, closed), closed);
+	assert.throws(() => validateChoice(tool, { ...closed, options: pairs }), /value/);
+	assert.throws(() => validateChoice(tool, { question: closed.question, options: [options[0], pairs[1]] }), /value/);
+});
 
 test("ask_user_choice transcript opts out of Pi's painted tool shell", () => {
 	assert.equal(registerChoiceTool().tool.renderShell, "self");
@@ -552,6 +570,17 @@ const RPC_BLOCKED_SEQUENCE = [
 	{ channel: "gentle-pi:ask-user-choice:blocked", data: { active: true } },
 	{ channel: "gentle-pi:ask-user-choice:blocked", data: { active: false } },
 ];
+
+test("ordinary choices without values reach the RPC dialog on the first call", async (t) => {
+  withInteractiveHostEnv(t);
+  const { tool } = registerChoiceTool();
+  const { ctx, selectCalls } = rpcHostContext([options[1]!.label]);
+  const args = { question: "Proceed?", options: options.map(({ label, description }) => ({ label, description })) };
+  const params = validateChoice(tool, args);
+  const result = await tool.execute("call", params, new AbortController().signal, undefined, ctx);
+  assert.equal(selectCalls.length, 1);
+  assert.deepEqual(result.details.selection, { value: "choice-2", label: options[1]!.label, index: 2 });
+});
 
 test("ask_user_choice resolves a selection through RPC dialogs on an interactive host", async (t) => {
 	withInteractiveHostEnv(t);

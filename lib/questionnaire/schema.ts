@@ -21,6 +21,12 @@ export const MAX_LABEL_LENGTH = 60;
  */
 export const CUSTOM_ROW_LABEL = "Type something.";
 
+/**
+ * Label of the row that RPC-host dialogs append from the second question on,
+ * to step back to the previous question. Authors must not use it either.
+ */
+export const BACK_ROW_LABEL = "← Back";
+
 const OptionSchema = Type.Object(
 	{
 		label: Type.String({

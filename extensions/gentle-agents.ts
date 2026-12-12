@@ -3578,17 +3578,18 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		return runner.cancel(id, "cancelled by the cancel tool") ? text(`Cancelled task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
-	tool("send_message", "Steer a running subagent with a message delivered before its next model call. A plain message waits for a running tool call to finish; set urgent to interrupt that tool call (for example a stuck command) and deliver the message as the subagent's next prompt.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" }, urgent: { type: "boolean", description: "Interrupt the running tool call to deliver the message now." } } }, async (params) => {
+	tool("send_message", "Steer a running subagent with a message delivered before its next model call. Sending is one-way: the message reaches the child, but no reply comes back through this tool; to receive an intermediate reply, ask the child to call `subagent_parent_message`. A plain message waits for a running tool call to finish; set urgent to interrupt that tool call (for example a stuck command) and deliver the message as the subagent's next prompt.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" }, urgent: { type: "boolean", description: "Interrupt the running tool call to deliver the message now." } } }, async (params) => {
 		const id = String(params.task_id);
 		const message = String(params.message ?? "");
+		const oneWayHint = " (one-way; to receive an intermediate reply ask the child to call subagent_parent_message; best-effort, not guaranteed)";
 		if (params.urgent === true) {
 			const running = runner.runningTool(id);
 			const delivery = runner.interrupt(id, message);
-			if (delivery === "interrupted") return text(`Interrupted ${running?.name ?? "the running tool"} in task ${id}; the message is delivered as its next prompt.`);
-			if (delivery === "steered") return text(`Message queued for task ${id}.`);
+			if (delivery === "interrupted") return text(`Interrupted ${running?.name ?? "the running tool"} in task ${id}; the message is delivered as its next prompt.${oneWayHint}`);
+			if (delivery === "steered") return text(`Message queued for task ${id}.${oneWayHint}`);
 			return text(`Error: task ${id} is not running.`, { error: "not running" });
 		}
-		return runner.steer(id, message) ? text(`Message queued for task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
+		return runner.steer(id, message) ? text(`Message queued for task ${id}.${oneWayHint}`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
 	tool(

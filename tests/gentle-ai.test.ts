@@ -5049,6 +5049,19 @@ test("Make default with no edits refuses a profile another session deleted, writ
 	assert.ok((screens[1] ?? "").includes('"team" was deleted in another session. It is no longer on screen.'), screens[1]);
 });
 
+test("a failed Make default with no previous default clears the claim it made (#3739 review)", async (t) => {
+	const { storePath, screens } = await staleProfilesScreen(t, {
+		profiles: { team: { worker: { model: "openai/alpha" } }, old: {} },
+		shown: "team",
+		beforeAction: ({ agentHome }) => writeFileSync(join(agentHome, "settings.json"), "{ not json\n"),
+		other: (writeStore) => writeStore({ team: { worker: { model: "openai/alpha" } }, old: {} }),
+		actions: [{ type: "apply-global", name: "team", config: { worker: { model: "openai/alpha" }, orchestrator: { model: "openai/alpha", thinking: "high" } } }],
+		confirm: true,
+	});
+	assert.equal(readValidProfilesStore(storePath).active, undefined, "a profile whose apply failed is not left as the default");
+	assert.ok(!(screens[1] ?? "").includes("Restored: active marker"), screens[1]);
+});
+
 // A failed apply still restores the default it replaced. The race the fix guards
 // (another session claiming between this claim and the rollback) has no public
 // seam to drive, so it is not pinned here.
@@ -5064,7 +5077,7 @@ test("a rolled-back Make default restores the previous default it replaced (#373
 		confirm: true,
 	});
 	assert.equal(readValidProfilesStore(storePath).active, "old", "the previous default is restored");
-	console.log("SCREEN", screens[1]?.slice(-400));
+	assert.ok(!(screens[1] ?? "").includes("Restored: active marker"), screens[1]);
 	assert.match(screens[1] ?? "", /was not made the default/);
 });
 

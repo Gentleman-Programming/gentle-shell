@@ -6853,11 +6853,18 @@ async function runProfilesPanelAction(
 					// the claim stays saved.
 				let restoredFile = claimed;
 				try {
-					restoredFile = updateProfilesFile(path, (current) => ({
-						...current,
-						active: current.active === result.name && previousActive !== undefined && hasOwnProfile(current.profiles, previousActive) ? previousActive : current.active,
-					}));
-					if (claimed.active === result.name) restored = restored === "" ? "active marker" : `${restored} and active marker`;
+					const stillClaimed = (store: AgentProfilesFile): boolean => store.active === result.name;
+					if (!stillClaimed(claimed)) restoredFile = claimed;
+					else {
+						// Back to the previous default, or to none when there was none.
+						const previousExists = previousActive !== undefined && hasOwnProfile(claimed.profiles, previousActive);
+						restoredFile = updateProfilesFile(path, (current) => ({
+							...current,
+							active: stillClaimed(current) ? (previousExists ? previousActive : undefined) : current.active,
+						}));
+						// The marker counts as restored only when the store no longer holds this claim.
+						if (!stillClaimed(restoredFile)) restored = restored === "" ? "active marker" : `${restored} and active marker`;
+					}
 				} catch {
 					restored = restored === "" ? "nothing" : restored;
 				}

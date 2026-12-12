@@ -38,6 +38,7 @@ import {
 	setActiveProfile,
 	summarizeProfile,
 	updateProfile,
+	updateProfilesFile,
 	writeJsonFileAtomicallySync,
 	writeProfilesFileSync,
 } from "../lib/agent-profiles.ts";
@@ -669,6 +670,30 @@ test("writeJsonFileAtomicallySync skips an identical rewrite so the file is not 
 	assert.equal(skipped, first, "an identical rewrite leaves the file untouched");
 	writeJsonFileAtomicallySync(path, "changed\n");
 	assert.notEqual(statSync(path).mtimeMs, skipped, "a changed rewrite still replaces the file");
+});
+
+// #3739: a screen that loaded the store earlier must not write its stale copy back.
+test("updateProfilesFile applies the mutation to the store on disk and returns what it wrote", () => {
+	const path = join(root, "update-current.json");
+	const stale = createProfile(emptyProfilesFile(), "alpha", CONFIG);
+	writeProfilesFileSync(path, stale);
+	writeProfilesFileSync(path, setActiveProfile(createProfile(stale, "beta", CONFIG), "beta"));
+	const written = updateProfilesFile(path, (current) => createProfile(current, "gamma", CONFIG));
+	assert.deepEqual(Object.keys(written.profiles), ["alpha", "beta", "gamma"]);
+	assert.equal(written.active, "beta", "the marker comes from disk");
+	assert.equal(readFileSync(path, "utf8"), serializeProfilesFile(written));
+});
+
+test("updateProfilesFile leaves an invalid store or a refused mutation untouched", () => {
+	const invalid = join(root, "update-invalid.json");
+	writeFileSync(invalid, "{ not json");
+	assert.throws(() => updateProfilesFile(invalid, (current) => createProfile(current, "gamma", CONFIG)), /invalid/);
+	assert.equal(readFileSync(invalid, "utf8"), "{ not json");
+	const valid = join(root, "update-refused.json");
+	writeProfilesFileSync(valid, createProfile(emptyProfilesFile(), "alpha", CONFIG));
+	const before = readFileSync(valid, "utf8");
+	assert.throws(() => updateProfilesFile(valid, (current) => createProfile(current, "alpha", CONFIG)), AgentProfileError);
+	assert.equal(readFileSync(valid, "utf8"), before);
 });
 
 test("writeProfilesFileSync replaces the store and leaves no temp file behind", () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { boardsOf, click, findAll, flush, handoffDoc, loadCanvas, memoryStorage, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
+import { boardsOf, click, findAll, flush, handoffDoc, inspectorPick, loadCanvas, memoryStorage, read, texts, withClass, type FakeElement } from "./support/design-canvas-dom.ts";
 
 // Canvas marker deletion (right-click pin context menu + panel card Delete) and top-bar Show/Hide All Markers toggle.
 
@@ -1373,4 +1373,257 @@ test("single and bulk deletion preserve screenshot cleanup warnings when the fol
 	assert.ok(bulkStatus.includes("EACCES"), `expected cleanup reason in: ${bulkStatus}`);
 	assert.ok(bulkStatus.includes("refresh timeout"), `expected refresh error in: ${bulkStatus}`);
 	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+});
+
+test("delayed SSE comments.json refresh failures after single and bulk deletion preserve screenshot cleanup warnings without nesting and clear on other status updates or design switches", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const c3 = makeComment("c3", "01-a.html");
+	const c4 = makeComment("c4", "01-a.html");
+	const c5 = makeComment("c5", "01-a.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			"/t/api/designs": { designs: [{ slug: "alpha", title: "Alpha", valid: true }, { slug: "beta", title: "Beta", valid: true }] },
+			[COMMENTS_URL]: { comments: [c1, c2, c3, c4, c5] },
+			[`${COMMENTS_URL}/c1/delete`]: { ok: true, id: "c1", screenshotError: { path: "design/alpha/.screenshots/c1.png", reason: "EACCES" } },
+			[`${COMMENTS_URL}/c2/delete`]: { ok: true, id: "c2", screenshotError: { path: "design/alpha/.screenshots/c2.png", reason: "EPERM" } },
+			[`${COMMENTS_URL}/c5/delete`]: { ok: true, id: "c5" },
+			[BULK_DELETE_URL]: {
+				ok: true,
+				deleted: ["c3", "c4"],
+				unknown: [],
+				screenshotErrors: [{ id: "c3", path: "design/alpha/.screenshots/c3.png", reason: "EBUSY" }],
+			},
+			"/t/api/designs/beta/comments": { __http: 500, reason: "beta unreadable" },
+		},
+	});
+
+	// 1. Single delete with screenshotError: SSE refresh arrives while first loadComments() is pending and fails.
+	const firstSingleRefresh = deferred<Record<string, unknown>>();
+	canvas.replies[COMMENTS_URL] = firstSingleRefresh.promise;
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	const singleWarning1 = "Comment deleted, but screenshot design/alpha/.screenshots/c1.png could not be removed: EACCES";
+	assert.equal($(canvas, "gd-status").textContent, singleWarning1);
+
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "sse read failed 1" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, `${singleWarning1} (comments.json for alpha cannot be read: sse read failed 1)`);
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	// Stale first refresh resolving later must not clobber status; second SSE failure must not nest parentheses.
+	firstSingleRefresh.resolve({ comments: [c2, c3, c4, c5] });
+	await settle();
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "sse read failed 2" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, `${singleWarning1} (comments.json for alpha cannot be read: sse read failed 2)`);
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	// Another status update (Comment mode) clears the stored warning so a later refresh failure never resurrects it.
+	$(canvas, "gd-comment").dispatch("click");
+	assert.equal($(canvas, "gd-status").textContent, "Comment mode: click an element in an artboard");
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "after comment mode" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "comments.json for alpha cannot be read: after comment mode");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+	$(canvas, "gd-comment").dispatch("click");
+
+	// 2. Single delete with screenshotError: first loadComments() succeeds, then a delayed SSE refresh fails.
+	canvas.replies[COMMENTS_URL] = { comments: [c2, c3, c4, c5] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	canvas.replies[COMMENTS_URL] = { comments: [c3, c4, c5] };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	const singleWarning2 = "Comment deleted, but screenshot design/alpha/.screenshots/c2.png could not be removed: EPERM";
+	assert.equal($(canvas, "gd-status").textContent, singleWarning2);
+
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "delayed single sse fail" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, `${singleWarning2} (comments.json for alpha cannot be read: delayed single sse fail)`);
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	// 3. Bulk delete with screenshotErrors: SSE fails while first refresh is pending, without nesting on a second failure.
+	canvas.replies[COMMENTS_URL] = { comments: [c3, c4, c5] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	const firstBulkRefresh = deferred<Record<string, unknown>>();
+	canvas.replies[COMMENTS_URL] = firstBulkRefresh.promise;
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	const bulkWarning = "Deleted 2 comments, but screenshot design/alpha/.screenshots/c3.png could not be removed: EBUSY";
+	assert.equal($(canvas, "gd-status").textContent, bulkWarning);
+
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "bulk pending sse fail" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, `${bulkWarning} (comments.json for alpha cannot be read: bulk pending sse fail)`);
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	firstBulkRefresh.resolve({ comments: [c5] });
+	await settle();
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "bulk sse fail 2" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, `${bulkWarning} (comments.json for alpha cannot be read: bulk sse fail 2)`);
+
+	// 4. Bulk delete with screenshotErrors: first refresh succeeds, then a delayed SSE refresh fails.
+	canvas.replies[COMMENTS_URL] = { comments: [c3, c4, c5] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	canvas.replies[COMMENTS_URL] = { comments: [c5] };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, bulkWarning);
+
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "delayed bulk sse fail" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, `${bulkWarning} (comments.json for alpha cannot be read: delayed bulk sse fail)`);
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	// 5. Clean delete clears the stored warning so a subsequent SSE failure does not resurrect it.
+	canvas.replies[COMMENTS_URL] = { comments: [c5] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Comment deleted");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), false);
+
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "after clean delete" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "comments.json for alpha cannot be read: after clean delete");
+
+	// 6. Design switch clears the prior design's warning before the next design's comments load fails.
+	canvas.replies[COMMENTS_URL] = { comments: [c1] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, singleWarning1);
+
+	$(canvas, "gd-design").value = "beta";
+	$(canvas, "gd-design").dispatch("change");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "comments.json for beta cannot be read: beta unreadable");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+});
+
+test("vanished or deleted comments send gd:clear with the comment id and never clear a surface with an active popover pick while still clearing activeId", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2] },
+			[`${COMMENTS_URL}/c1/delete`]: { ok: true, id: "c1" },
+			[BULK_DELETE_URL]: { ok: true, deleted: ["c2"], unknown: [] },
+		},
+	});
+	const clearsOf = (frame: FakeElement) => frame.contentWindow!.posted.filter((message: { type: string }) => message.type === "gd:clear");
+
+	// Normal vanished-comment SSE refresh without a pick sends { type: "gd:clear", id: "c1" }.
+	withClass(cardItems(canvas)[0], "gd-comment-show")[0].dispatch("click");
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
+	const baseClears = clearsOf(canvas.boards[0].frame).length;
+	canvas.replies[COMMENTS_URL] = { comments: [c2] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(cardItems(canvas).every((item) => !item.classes.has("gd-active")), true);
+	assert.equal(clearsOf(canvas.boards[0].frame).length, baseClears + 1);
+	assert.deepEqual(clearsOf(canvas.boards[0].frame).at(-1), { type: "gd:clear", id: "c1" });
+
+	// Select c1, then pick another element on the same board (opening #gd-popover), then SSE removes c1.
+	canvas.replies[COMMENTS_URL] = { comments: [c1, c2] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	reportPins(canvas, 0, [
+		{ id: "c1", rect: { x: 20, y: 20, width: 30, height: 20 } },
+		{ id: "c2", rect: { x: 80, y: 40, width: 30, height: 20 } },
+	]);
+	withClass(cardItems(canvas)[0], "gd-comment-show")[0].dispatch("click");
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
+	assert.equal(pinsOf(canvas, 0)[0].classes.has("gd-pin-active"), true);
+
+	$(canvas, "gd-comment").dispatch("click");
+	canvas.message(canvas.boards[0].frame.contentWindow, inspectorPick(canvas.boards[0].frame, {
+		type: "gd:pick",
+		selector: "#draft-target",
+		excerpt: "Draft",
+		rect: { x: 10, y: 10, width: 40, height: 20 },
+	}));
+	assert.equal($(canvas, "gd-popover").hidden, false, "draft popover opens on the picked surface");
+
+	const clearsWithPick = clearsOf(canvas.boards[0].frame).length;
+	canvas.replies[COMMENTS_URL] = { comments: [c2] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(cardItems(canvas).every((item) => !item.classes.has("gd-active")), true, "activeId clears unconditionally");
+	assert.equal(pinsOf(canvas, 0).every((pin) => !pin.classes.has("gd-pin-active")), true, "pin active class clears unconditionally");
+	assert.equal($(canvas, "gd-popover").hidden, false, "draft popover stays open");
+	assert.equal(clearsOf(canvas.boards[0].frame).length, clearsWithPick, "picked surface must not receive gd:clear");
+
+	// Close popover and leave Comment mode; enter Focus + All sizes to verify per-surface scoping on single and bulk delete.
+	$(canvas, "gd-popover-cancel").dispatch("click");
+	$(canvas, "gd-comment").dispatch("click");
+	canvas.replies[COMMENTS_URL] = { comments: [c1, c2] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+
+	click(canvas.boards[0].shield!, 200, 200);
+	$(canvas, "gd-device").dispatch("click");
+	findAll($(canvas, "gd-device-menu"), (element) => element.dataset.size === "all")[0].dispatch("click");
+	const sizeFrames = findAll(canvas.viewport, (element) => element.classes.has("gd-size-iframe"));
+	assert.equal(sizeFrames.length, 3);
+	const allFrames = [canvas.boards[0].frame, ...sizeFrames];
+
+	// Single delete of active c1 sends { type: "gd:clear", id: "c1" } to every surface when no pick is open.
+	withClass(cardItems(canvas)[0], "gd-comment-show")[0].dispatch("click");
+	const beforeSingleDel = allFrames.map((frame) => clearsOf(frame).length);
+	canvas.replies[COMMENTS_URL] = { comments: [c2] };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	for (let i = 0; i < allFrames.length; i++) {
+		assert.equal(clearsOf(allFrames[i]).length, beforeSingleDel[i] + 1);
+		assert.deepEqual(clearsOf(allFrames[i]).at(-1), { type: "gd:clear", id: "c1" });
+	}
+
+	// Bulk delete of active c2 while a pick is open on sizeFrames[0] skips sizeFrames[0] and sends { type: "gd:clear", id: "c2" } to the other surfaces.
+	withClass(cardItems(canvas)[0], "gd-comment-show")[0].dispatch("click");
+	$(canvas, "gd-comment").dispatch("click");
+	canvas.message(sizeFrames[0].contentWindow, inspectorPick(sizeFrames[0], {
+		type: "gd:pick",
+		selector: "#size-draft",
+		excerpt: "Size draft",
+		rect: { x: 12, y: 14, width: 50, height: 22 },
+	}));
+	assert.equal($(canvas, "gd-popover").hidden, false);
+
+	const beforeBulkDel = allFrames.map((frame) => clearsOf(frame).length);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+
+	assert.equal(clearsOf(sizeFrames[0]).length, beforeBulkDel[1], "picked size frame skips gd:clear");
+	for (const idx of [0, 2, 3]) {
+		assert.equal(clearsOf(allFrames[idx]).length, beforeBulkDel[idx] + 1, "unpicked surface receives gd:clear");
+		assert.deepEqual(clearsOf(allFrames[idx]).at(-1), { type: "gd:clear", id: "c2" });
+	}
 });

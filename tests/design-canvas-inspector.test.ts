@@ -1002,3 +1002,78 @@ test("the measure reports the page's root font size, so rem tokens are compared 
 	inspector.runFrames();
 	assert.equal(inspector.posted.at(-1).element.rootFontSize, 16, "no readable root font size: the browser default");
 });
+
+test("gd:clear with a comment id clears only that comment's highlight and preserves picks, selector highlights, located checks, and other comments; plain gd:clear clears unconditionally", () => {
+	const inspector = loadInspector();
+	const other = Object.assign(inspector.makeNode(), {
+		id: "other",
+		isConnected: true,
+		localName: "div",
+		className: "",
+		innerText: "Other",
+		scrollIntoView() { inspector.scrolled.push("other"); },
+		getBoundingClientRect: () => ({ left: 20, top: 40, width: 80, height: 30 }),
+	});
+	const doc = inspector.document as Record<string, any>;
+	doc.querySelector = (selector: string) => (selector === "#cta" ? inspector.button : selector === "#other" ? other : null);
+	doc.querySelectorAll = (selector: string) => (selector === "#cta" ? [inspector.button] : selector === "#other" ? [other] : []);
+	const located = () => inspector.posted.filter((message) => message.type === "gd:located");
+
+	inspector.fromParent({ type: "gd:pins", pins: [{ id: "c1", selector: "#cta" }, { id: "c2", selector: "#other" }] });
+
+	// Matching comment id clears the highlight.
+	inspector.fromParent({ type: "gd:highlight", id: "c1" });
+	assert.equal(inspector.selectedBox.style.display, "block");
+	assert.equal(inspector.selectedBox.style.left, "2px");
+	inspector.fromParent({ type: "gd:clear", id: "c1" });
+	assert.equal(inspector.selectedBox.style.display, "none", "matching comment id clears highlight");
+
+	// Different comment id does NOT clear another highlighted comment.
+	inspector.fromParent({ type: "gd:highlight", id: "c2" });
+	assert.equal(inspector.selectedBox.style.display, "block");
+	assert.equal(inspector.selectedBox.style.left, "18px");
+	inspector.fromParent({ type: "gd:clear", id: "c1" });
+	assert.equal(inspector.selectedBox.style.display, "block", "stale gd:clear for c1 must not clear c2");
+	assert.equal(inspector.selectedBox.style.left, "18px");
+	inspector.fromParent({ type: "gd:clear", id: "c2" });
+	assert.equal(inspector.selectedBox.style.display, "none", "matching c2 clears highlight");
+
+	// After pick() (new comment draft target), gd:clear with a comment id does NOT clear the draft outline.
+	inspector.fromParent({ type: "gd:highlight", id: "c1" });
+	inspector.fromParent({ type: "gd:mode", enabled: true });
+	doc.elementFromPoint = () => other;
+	inspector.fromParent({ type: "gd:pick-at", x: 25, y: 45 });
+	assert.equal(inspector.selectedBox.style.display, "block");
+	assert.equal(inspector.selectedBox.style.left, "18px");
+	inspector.fromParent({ type: "gd:clear", id: "c1" });
+	assert.equal(inspector.selectedBox.style.display, "block", "gd:clear with comment id preserves picked draft outline");
+	assert.equal(inspector.selectedBox.style.left, "18px");
+	inspector.fromParent({ type: "gd:clear" });
+	assert.equal(inspector.selectedBox.style.display, "none", "plain gd:clear still clears picked outline unconditionally");
+
+	// After gd:highlight { selector } (part highlight), gd:clear with a comment id does NOT clear it.
+	inspector.fromParent({ type: "gd:highlight", id: "c1" });
+	inspector.fromParent({ type: "gd:highlight", selector: "#other" });
+	assert.equal(inspector.selectedBox.style.display, "block");
+	assert.equal(inspector.selectedBox.style.left, "18px");
+	inspector.fromParent({ type: "gd:clear", id: "c1" });
+	assert.equal(inspector.selectedBox.style.display, "block", "gd:clear with comment id preserves selector highlight");
+	inspector.fromParent({ type: "gd:clear" });
+	assert.equal(inspector.selectedBox.style.display, "none", "plain gd:clear clears selector highlight unconditionally");
+
+	// After gd:highlight { selector, locate: true } (check highlight), gd:clear with comment id preserves both selected and locating.
+	inspector.fromParent({ type: "gd:highlight", id: "c1" });
+	inspector.fromParent({ type: "gd:highlight", selector: "#cta", locate: true });
+	const locatedBefore = located().length;
+	assert.equal(inspector.selectedBox.style.display, "block");
+	inspector.fromParent({ type: "gd:clear", id: "c1" });
+	assert.equal(inspector.selectedBox.style.display, "block", "gd:clear with comment id preserves located check highlight");
+	inspector.fire("scroll", {});
+	inspector.runFrames();
+	assert.equal(located().length, locatedBefore + 1, "gd:clear with comment id preserves active locating follow");
+	inspector.fromParent({ type: "gd:clear" });
+	assert.equal(inspector.selectedBox.style.display, "none", "plain gd:clear clears located check highlight");
+	inspector.fire("scroll", {});
+	inspector.runFrames();
+	assert.equal(located().length, locatedBefore + 1, "plain gd:clear stops locating follow");
+});

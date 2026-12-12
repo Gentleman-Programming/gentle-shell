@@ -106,8 +106,10 @@ export function init(ctx) {
 	let deletingAll = false;
 	let selectedSlug = state.slug;
 	let selectedFilter = state.filter;
+	let deleteWarning = null;
 
 	function syncSelectionContext() {
+		if (state.slug !== selectedSlug) deleteWarning = null;
 		if (state.slug === selectedSlug && state.filter === selectedFilter) return;
 		selected.clear();
 		confirmingDeleteAll = false;
@@ -122,6 +124,14 @@ export function init(ctx) {
 	function boardForComment(id) {
 		const comment = state.comments.find((candidate) => candidate.id === id);
 		return comment ? state.boards.find((candidate) => candidate.artboard.file === comment.file) ?? null : null;
+	}
+
+	function clearHighlight(board, id) {
+		if (!board) return;
+		for (const surface of actions.surfacesOf(board)) {
+			if (state.pick?.surface === surface) continue;
+			surface.frame.contentWindow?.postMessage({ type: "gd:clear", id }, "*");
+		}
 	}
 
 	/** Closes the open menu when it is a pin's: its pin moved, hid or is being replaced. */
@@ -293,7 +303,19 @@ export function init(ctx) {
 
 	let loadToken = 0;
 
-	async function loadComments(options) {
+	function currentDeleteWarning(slug) {
+		if (!deleteWarning || deleteWarning.slug !== slug) {
+			deleteWarning = null;
+			return null;
+		}
+		if (els.status.textContent !== deleteWarning.text && !els.status.textContent.startsWith(`${deleteWarning.text} (`)) {
+			deleteWarning = null;
+			return null;
+		}
+		return deleteWarning.text;
+	}
+
+	async function loadComments() {
 		const slug = state.slug;
 		if (!slug) return;
 		const token = ++loadToken;
@@ -302,17 +324,19 @@ export function init(ctx) {
 			comments = (await getJson(`api/designs/${encodeURIComponent(slug)}/comments`)).comments;
 		} catch (error) {
 			if (token !== loadToken || slug !== state.slug) return;
+			const warning = currentDeleteWarning(slug);
 			const unreadable = T.unreadable(slug, error.message);
-			setStatus(options?.warning ? `${options.warning} (${unreadable})` : unreadable, true);
+			setStatus(warning ? `${warning} (${unreadable})` : unreadable, true);
 			comments = [];
 		}
 		if (token !== loadToken || slug !== state.slug || !Array.isArray(comments)) return;
 		const activeGone = Boolean(state.activeId && !comments.some((comment) => comment.id === state.activeId));
-		const clearedBoard = activeGone ? boardForComment(state.activeId) : null;
+		const previousActiveId = activeGone ? state.activeId : null;
+		const clearedBoard = activeGone ? boardForComment(previousActiveId) : null;
 		store.setComments({ comments });
 		if (activeGone) {
-			if (clearedBoard) for (const surface of actions.surfacesOf(clearedBoard)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
 			store.setComments({ activeId: null });
+			clearHighlight(clearedBoard, previousActiveId);
 		}
 		eachSurface(sendPins);
 		renderComments();
@@ -373,25 +397,27 @@ export function init(ctx) {
 		}
 		if (slug !== state.slug) return;
 		if (!reply.ok) {
+			deleteWarning = null;
 			setStatus(T.notDeleted(reply.body.reason || reply.body.error || T.error), true);
 			await loadComments();
 			if (slug !== state.slug) return;
 			if (needsViewportFocus()) els.viewport.focus();
 			return;
 		}
-		let warning = null;
 		if (reply.body?.screenshotError && typeof reply.body.screenshotError.path === "string") {
-			warning = T.deletedScreenshotFailed(reply.body.screenshotError.path, reply.body.screenshotError.reason || T.error);
+			const warning = T.deletedScreenshotFailed(reply.body.screenshotError.path, reply.body.screenshotError.reason || T.error);
+			deleteWarning = { slug, text: warning };
 			setStatus(warning, true);
 		} else {
+			deleteWarning = null;
 			setStatus(T.deletedDone, false);
 		}
 		if (id === state.activeId) {
 			store.setComments({ activeId: null });
 			const board = existing && state.boards.find((candidate) => candidate.artboard.file === existing.file);
-			if (board) for (const surface of actions.surfacesOf(board)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
+			clearHighlight(board, id);
 		}
-		await loadComments(warning ? { warning } : undefined);
+		await loadComments();
 		if (slug !== state.slug) return;
 		if (needsViewportFocus()) els.viewport.focus();
 	}
@@ -422,6 +448,7 @@ export function init(ctx) {
 			return;
 		}
 		if (!reply.ok) {
+			deleteWarning = null;
 			setStatus(T.notDeletedAll(reply.body?.reason || reply.body?.error || T.error), true);
 			await loadComments();
 			if (slug !== state.slug) return;
@@ -431,23 +458,26 @@ export function init(ctx) {
 		const deletedIds = Array.isArray(reply.body?.deleted) ? reply.body.deleted : ids;
 		ids.forEach((id) => selected.delete(id));
 		if (state.activeId && deletedIds.includes(state.activeId)) {
-			const board = boardForComment(state.activeId) ?? activeBoard;
+			const activeId = state.activeId;
+			const board = boardForComment(activeId) ?? activeBoard;
 			store.setComments({ activeId: null });
-			if (board) for (const surface of actions.surfacesOf(board)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
+			clearHighlight(board, activeId);
 		}
-		let warning = null;
 		const screenshotErrors = Array.isArray(reply.body?.screenshotErrors) ? reply.body.screenshotErrors : [];
 		if (screenshotErrors.length > 0) {
+			let warning;
 			if (screenshotErrors.length === 1 && typeof screenshotErrors[0]?.path === "string") {
 				warning = T.deletedAllScreenshotFailedOne(deletedIds.length, screenshotErrors[0].path, screenshotErrors[0].reason || T.error);
 			} else {
 				warning = T.deletedAllScreenshotFailedMany(deletedIds.length, screenshotErrors.length);
 			}
+			deleteWarning = { slug, text: warning };
 			setStatus(warning, true);
 		} else {
+			deleteWarning = null;
 			setStatus(T.deletedAllDone(deletedIds.length), false);
 		}
-		await loadComments(warning ? { warning } : undefined);
+		await loadComments();
 		if (slug !== state.slug) return;
 		if (needsViewportFocus()) els.viewport.focus();
 	}

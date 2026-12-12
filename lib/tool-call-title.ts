@@ -5,9 +5,8 @@ import { sanitizeTerminalText } from "./terminal-theme.ts";
 
 // The quiet tools' call headline: the one painted line a read, bash, grep,
 // find, ls, edit or write card titles a call with. The main transcript's
-// quiet cards (extensions/quiet-tools.ts) and the Agents overlay's thread
-// cards (lib/agents-thread-view.ts) both format through formatToolCall, so
-// a call reads with the same words in the same roles on either surface:
+// quiet cards (extensions/quiet-tools.ts) format their headline through
+// formatToolCall, so a call reads with the same words in the same roles:
 // the verb in toolTitle (bold), the command, pattern or path in accent,
 // the line range in warning, the secondary details in toolOutput or muted.
 
@@ -49,10 +48,16 @@ function lineRangeSuffix(args: Record<string, unknown>, theme: ToolCallTitleThem
 function bashSummary(command: string, width: number): string {
 	const lines = command.replace(/\s+$/, "").split("\n");
 	const first = lines.findIndex((line) => line.trim() !== "");
+	// A blank command has no action row and nothing folded behind it: the
+	// empty-command placeholder alone, never a bare fold count.
+	if (first < 0) return "...";
 	const line = lines[first] ?? "";
 	const action = line.replace(/^\s*(?:cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*)+/, "").trim() || line.trim();
 	const folded = lines.length - first - 1;
-	const suffix = folded > 0 ? ` … +${folded} line${folded === 1 ? "" : "s"}` : "";
+	const count = folded > 0 ? ` … +${folded} line${folded === 1 ? "" : "s"}` : "";
+	// The count yields to the command: a row too narrow to hold it after at
+	// least one command column titles the command alone.
+	const suffix = visibleWidth(count) < width ? count : "";
 	const room = Math.max(1, width - visibleWidth(suffix));
 	return `${clipPlain(action, room)}${suffix}`;
 }

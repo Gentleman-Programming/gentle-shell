@@ -333,7 +333,6 @@ export class SidebarGitCards {
 		const epoch = card.historyEpoch;
 		const history = new SidebarGitHistory(
 			async args => epoch === card.historyEpoch && this.live(card) ? this.deps.git(card.root)(args) : { code: 128, stdout: "" },
-			async () => card.model?.digest,
 			() => {
 				if (epoch !== card.historyEpoch) return;
 				card.historyLoaded = true;

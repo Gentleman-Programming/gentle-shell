@@ -59,17 +59,14 @@ export function renderSidebarGitGraph(graph: SidebarGitGraph, theme: GraphTheme,
 }
 /** Coalesces overlapping refreshes and discards results after deactivation. */
 export class SidebarGitHistory {
- graph: SidebarGitGraph = { state: "error" };
- revision = 0;
+ graph: SidebarGitGraph = { state: "pending" };
  private active = false;
  private generation = 0;
  private inFlight?: Promise<void>;
  private queued = false;
- private statusFingerprint: string | undefined;
  private readonly git: GitRunner;
- private readonly status: () => Promise<string | undefined>;
  private readonly publish: () => void;
- constructor(git: GitRunner, status: () => Promise<string | undefined>, publish: () => void) { this.git = git; this.status = status; this.publish = publish; }
+ constructor(git: GitRunner, publish: () => void) { this.git = git; this.publish = publish; }
  setActive(active: boolean): void {
   if (this.active === active) return;
   this.active = active; this.generation++;
@@ -85,14 +82,12 @@ export class SidebarGitHistory {
   do {
    this.queued = false;
    const generation = this.generation;
-   const [graph, status] = await Promise.all([readSidebarGitGraph(this.git), this.status().catch(() => undefined)]);
+   const graph = await readSidebarGitGraph(this.git);
    if (!this.active || generation !== this.generation) continue;
-   if (JSON.stringify(graph) !== JSON.stringify(this.graph) || status !== this.statusFingerprint) {
-    this.graph = graph; this.statusFingerprint = status; this.revision++;
-   }
+   if (JSON.stringify(graph) !== JSON.stringify(this.graph)) this.graph = graph;
    // Every completed capture publishes, even when nothing moved: the reader
    // that holds a frame needs the settled signal, and its consumer dedupes by
-   // what is actually painted instead of by revision. A repaint can fail once
+   // what is actually painted. A repaint can fail once
    // the terminal has stopped: capture() must never reject for it, because
    // setActive() refreshes fire and forget and a rejection would be unhandled.
    try { this.publish(); } catch { /* repaint failures cannot change the graph. */ }

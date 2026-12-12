@@ -111,18 +111,21 @@ test("history style signatures preserve role boundaries", () => {
  assert.deepEqual(after, renderSidebarGitGraph(graph, theme, 100, 3));
 });
 
-test("identical completed history captures signal settlement without increasing revision", async () => {
+test("history starts pending, never as a failed read", () => {
+ assert.deepEqual(new SidebarGitHistory(async () => ({ code: 0, stdout: "" }), () => {}).graph, { state: "pending" });
+});
+
+test("identical completed history captures signal settlement and keep the same graph", async () => {
  let publishes = 0;
- const history = new SidebarGitHistory(async args => ({ code: 0, stdout: args[0] === "symbolic-ref" ? "main" : args[0] === "rev-parse" ? "abc" : "* history\n" }), async () => "clean", () => { publishes++; });
+ const history = new SidebarGitHistory(async args => ({ code: 0, stdout: args[0] === "symbolic-ref" ? "main" : args[0] === "rev-parse" ? "abc" : "* history\n" }), () => { publishes++; });
  history.setActive(true);
  // Drain the automatic entry capture before requesting an independent capture.
  await new Promise(resolve => setImmediate(resolve));
  assert.equal(publishes, 1);
- const graph = history.graph, revision = history.revision;
- assert.equal(revision, 1);
+ const graph = history.graph;
+ assert.equal(graph.state, "ready");
  await history.refresh();
  assert.equal(publishes, 2, "an identical completed capture still signals settlement");
- assert.equal(history.revision, revision);
  assert.strictEqual(history.graph, graph);
  history.setActive(false);
 });
@@ -132,7 +135,7 @@ test("history is inactive until enabled and discards work after deactivation", a
  const history = new SidebarGitHistory(async args => {
   calls++; if (calls === 1) await new Promise<void>(resolve => { release = resolve; });
   return { code: 0, stdout: args[0] === "symbolic-ref" ? "main" : args[0] === "rev-parse" ? "abc" : "* \x1eabc\x1f\x1fsubject\x1e\n" };
- }, async () => "clean", () => { publishes++; });
+ }, () => { publishes++; });
  await history.refresh(); assert.equal(calls, 0);
  history.setActive(true); await Promise.resolve(); history.setActive(false); release();
  await new Promise(resolve => setImmediate(resolve)); assert.equal(publishes, 0);
@@ -149,16 +152,14 @@ test("a failing repaint never rejects capture and keeps the reported graph", asy
  const history = new SidebarGitHistory(async args => ({
   code: 0,
   stdout: args[0] === "symbolic-ref" ? "main" : args[0] === "rev-parse" ? "abc" : `* \x1eabc\x1f\x1f${subject}\x1e\n`,
- }), async () => "clean", () => { throw new Error("the terminal stopped: requestRender failed"); });
+ }), () => { throw new Error("the terminal stopped: requestRender failed"); });
  history.setActive(true);
  await assert.doesNotReject(history.refresh(), "a repaint failure does not reject the queued refresh");
  await new Promise(resolve => setImmediate(resolve));
  assert.deepEqual(history.graph, { state: "ready", branch: "main", lines: ["* \x1eabc\x1f\x1ffirst\x1e"] });
- assert.equal(history.revision, 1);
  subject = "second";
  await assert.doesNotReject(history.refresh(), "a later repaint failure does not reject either");
  assert.deepEqual(history.graph, { state: "ready", branch: "main", lines: ["* \x1eabc\x1f\x1fsecond\x1e"] });
- assert.equal(history.revision, 2);
  history.setActive(false);
 });
 

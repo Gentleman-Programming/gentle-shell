@@ -24,12 +24,21 @@ const TEXT = Object.freeze({
 	deleteLabel: (number) => `Delete comment ${number}`,
 	deleteComment: "Delete comment",
 	pinMenu: (number) => `Comment ${number} actions`,
+	deleteAll: "Delete all",
+	deleteAllCount: (count) => `Delete all (${count})`,
+	deleteAllQuestion: (count) => `Delete ${count} selected comment${count === 1 ? "" : "s"}?`,
+	selectLabel: (number) => `Select comment ${number}`,
 	unreadable: (slug, reason) => `comments.json for ${slug} cannot be read: ${reason}`,
 	notUpdated: (reason) => `Comment not updated: ${reason}`,
 	resolvedDone: "Comment resolved",
 	reopenedDone: "Comment reopened",
 	notDeleted: (reason) => `Comment not deleted: ${reason}`,
 	deletedDone: "Comment deleted",
+	deletedScreenshotFailed: (path, reason) => `Comment deleted, but screenshot ${path} could not be removed: ${reason}`,
+	notDeletedAll: (reason) => `Comments not deleted: ${reason}`,
+	deletedAllDone: (count) => `Deleted ${count} comment${count === 1 ? "" : "s"}`,
+	deletedAllScreenshotFailedOne: (count, path, reason) => `Deleted ${count} comment${count === 1 ? "" : "s"}, but screenshot ${path} could not be removed: ${reason}`,
+	deletedAllScreenshotFailedMany: (count, failed) => `Deleted ${count} comment${count === 1 ? "" : "s"}, but ${failed} screenshot${failed === 1 ? "" : "s"} could not be removed`,
 	notSentAll: (reason) => `Comments not sent: ${reason}`,
 	sentAll: (count) => `Sent ${count} comment${count === 1 ? "" : "s"} to the session`,
 	noneUnsent: "No unsent comments",
@@ -91,6 +100,29 @@ export function init(ctx) {
 
 	// Comments whose delete is in flight: any re-render keeps their Delete controls disabled until the reply.
 	const deleting = new Set();
+	// Comments checked for bulk deletion in the active filter tab.
+	const selected = new Set();
+	let confirmingDeleteAll = false;
+	let deletingAll = false;
+	let selectedSlug = state.slug;
+	let selectedFilter = state.filter;
+
+	function syncSelectionContext() {
+		if (state.slug === selectedSlug && state.filter === selectedFilter) return;
+		selected.clear();
+		confirmingDeleteAll = false;
+		selectedSlug = state.slug;
+		selectedFilter = state.filter;
+	}
+
+	function shownComments() {
+		return state.comments.filter((comment) => comment.status === state.filter);
+	}
+
+	function boardForComment(id) {
+		const comment = state.comments.find((candidate) => candidate.id === id);
+		return comment ? state.boards.find((candidate) => candidate.artboard.file === comment.file) ?? null : null;
+	}
 
 	/** Closes the open menu when it is a pin's: its pin moved, hid or is being replaced. */
 	function closePinMenu() {
@@ -126,7 +158,7 @@ export function init(ctx) {
 				event.stopPropagation();
 				actions.showMenu(pin, [{
 					label: T.deleteComment,
-					disabled: deleting.has(comment.id),
+					disabled: deletingAll || deleting.has(comment.id),
 					refocus: false,
 					run: () => deleteComment(comment.id),
 				}], T.pinMenu(number));
@@ -139,6 +171,7 @@ export function init(ctx) {
 	}
 
 	function renderList() {
+		syncSelectionContext();
 		const open = state.comments.filter((comment) => comment.status === "open");
 		const resolved = state.comments.filter((comment) => comment.status === "resolved");
 		els.filterOpen.textContent = T.open(open.length);
@@ -150,13 +183,46 @@ export function init(ctx) {
 		els.sendAll.textContent = T.sendAll(unsent);
 		els.sendAll.disabled = unsent === 0 || sendingAll;
 		const shown = state.filter === "open" ? open : resolved;
+		const shownIds = new Set(shown.map((comment) => comment.id));
+		for (const id of [...selected]) {
+			if (!shownIds.has(id)) selected.delete(id);
+		}
+		const selectedShown = shown.filter((comment) => selected.has(comment.id));
+		els.selectAllRow.hidden = shown.length === 0;
+		els.selectAll.checked = shown.length > 0 && selectedShown.length === shown.length;
+		els.selectAll.indeterminate = selectedShown.length > 0 && selectedShown.length < shown.length;
+		els.selectAll.disabled = shown.length === 0 || deletingAll;
+		els.deleteAll.textContent = selectedShown.length > 0 ? T.deleteAllCount(selectedShown.length) : T.deleteAll;
+		els.deleteAll.disabled = selectedShown.length === 0 || deletingAll;
+		if (selectedShown.length === 0) confirmingDeleteAll = false;
+		els.deleteAllConfirm.hidden = !confirmingDeleteAll;
+		els.deleteAllQuestion.textContent = selectedShown.length > 0 ? T.deleteAllQuestion(selectedShown.length) : "";
+		els.deleteAllYes.disabled = deletingAll;
+		els.deleteAllNo.disabled = deletingAll;
 		els.panelEmpty.hidden = shown.length > 0;
 		els.panelEmpty.textContent = state.comments.length === 0 ? T.empty : state.filter === "open" ? T.emptyOpen : T.emptyResolved;
+		const focusedSelect = els.list.contains(doc.activeElement) && doc.activeElement.classList.contains("gd-comment-select")
+			? doc.activeElement.closest(".gd-comment-item")?.dataset.id ?? null
+			: null;
 		els.list.replaceChildren(...shown.map((comment) => {
 			const item = doc.createElement("li");
 			item.className = "gd-comment-item";
 			item.dataset.id = comment.id;
 			item.classList.toggle("gd-active", comment.id === state.activeId);
+			const row = doc.createElement("div");
+			row.className = "gd-comment-row";
+			const select = doc.createElement("input");
+			select.type = "checkbox";
+			select.className = "gd-comment-select";
+			select.checked = selected.has(comment.id);
+			select.disabled = deletingAll || deleting.has(comment.id);
+			select.setAttribute("aria-label", T.selectLabel(commentNumber(comment)));
+			select.addEventListener("change", () => {
+				if (select.checked) selected.add(comment.id);
+				else selected.delete(comment.id);
+				confirmingDeleteAll = false;
+				renderList();
+			});
 			const show = doc.createElement("button");
 			show.type = "button";
 			show.className = "gd-comment-show";
@@ -194,6 +260,7 @@ export function init(ctx) {
 				show.append(shot);
 			}
 			show.addEventListener("click", () => selectComment(comment.id, { scroll: true, focusList: false }));
+			row.append(select, show);
 			const controls = doc.createElement("div");
 			controls.className = "gd-comment-actions";
 			const toggle = doc.createElement("button");
@@ -207,12 +274,16 @@ export function init(ctx) {
 			remove.className = "gd-comment-delete";
 			remove.textContent = T.delete;
 			remove.setAttribute("aria-label", T.deleteLabel(commentNumber(comment)));
-			remove.disabled = deleting.has(comment.id);
+			remove.disabled = deletingAll || deleting.has(comment.id);
 			remove.addEventListener("click", () => deleteComment(comment.id));
 			controls.append(toggle, remove);
-			item.append(show, controls);
+			item.append(row, controls);
 			return item;
 		}));
+		if (focusedSelect) {
+			const box = els.list.querySelector(`[data-id="${win.CSS.escape(focusedSelect)}"] .gd-comment-select`);
+			if (box && !box.disabled) box.focus();
+		}
 	}
 
 	function renderComments() {
@@ -220,16 +291,21 @@ export function init(ctx) {
 		eachSurface(renderPins);
 	}
 
+	let loadToken = 0;
+
 	async function loadComments() {
 		const slug = state.slug;
 		if (!slug) return;
+		const token = ++loadToken;
 		let comments = [];
 		try {
 			comments = (await getJson(`api/designs/${encodeURIComponent(slug)}/comments`)).comments;
 		} catch (error) {
+			if (token !== loadToken || slug !== state.slug) return;
 			setStatus(T.unreadable(slug, error.message), true);
+			comments = [];
 		}
-		if (slug !== state.slug || !Array.isArray(comments)) return;
+		if (token !== loadToken || slug !== state.slug || !Array.isArray(comments)) return;
 		store.setComments({ comments });
 		if (state.activeId && !comments.some((comment) => comment.id === state.activeId)) store.setComments({ activeId: null });
 		eachSurface(sendPins);
@@ -268,6 +344,10 @@ export function init(ctx) {
 		const active = doc.activeElement;
 		if (!active || active === doc.body) return true;
 		if (active.isConnected === false) return true;
+		if (els.deleteAllConfirm.hidden && (active === els.deleteAllYes || active === els.deleteAllNo)) return true;
+		for (let node = active; node; node = node.parentElement) {
+			if (node.hidden) return true;
+		}
 		let root = active;
 		while (root.parentElement) root = root.parentElement;
 		return root !== doc.documentElement && !root.id;
@@ -275,7 +355,7 @@ export function init(ctx) {
 
 	async function deleteComment(id) {
 		const slug = state.slug;
-		if (!slug || deleting.has(id)) return;
+		if (!slug || deletingAll || deleting.has(id)) return;
 		const existing = state.comments.find((comment) => comment.id === id);
 		deleting.add(id);
 		renderComments();
@@ -293,11 +373,69 @@ export function init(ctx) {
 			if (needsViewportFocus()) els.viewport.focus();
 			return;
 		}
-		setStatus(T.deletedDone, false);
+		if (reply.body?.screenshotError && typeof reply.body.screenshotError.path === "string") {
+			setStatus(T.deletedScreenshotFailed(reply.body.screenshotError.path, reply.body.screenshotError.reason || T.error), true);
+		} else {
+			setStatus(T.deletedDone, false);
+		}
 		if (id === state.activeId) {
 			store.setComments({ activeId: null });
 			const board = existing && state.boards.find((candidate) => candidate.artboard.file === existing.file);
 			if (board) for (const surface of actions.surfacesOf(board)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
+		}
+		await loadComments();
+		if (slug !== state.slug) return;
+		if (needsViewportFocus()) els.viewport.focus();
+	}
+
+	async function deleteSelectedComments() {
+		syncSelectionContext();
+		const slug = state.slug;
+		if (!slug || deletingAll) return;
+		const ids = shownComments().filter((comment) => selected.has(comment.id) && !deleting.has(comment.id)).map((comment) => comment.id);
+		if (ids.length === 0) {
+			renderList();
+			return;
+		}
+		const activeBoard = state.activeId && ids.includes(state.activeId) ? boardForComment(state.activeId) : null;
+		deletingAll = true;
+		confirmingDeleteAll = false;
+		ids.forEach((id) => deleting.add(id));
+		renderComments();
+		let reply;
+		try {
+			reply = await postJson(`api/designs/${encodeURIComponent(slug)}/comments/delete`, { ids }).catch((error) => ({ ok: false, body: { error: error.message } }));
+		} finally {
+			deletingAll = false;
+			ids.forEach((id) => deleting.delete(id));
+		}
+		if (slug !== state.slug) {
+			renderComments();
+			return;
+		}
+		if (!reply.ok) {
+			setStatus(T.notDeletedAll(reply.body?.reason || reply.body?.error || T.error), true);
+			await loadComments();
+			if (slug !== state.slug) return;
+			if (needsViewportFocus()) els.viewport.focus();
+			return;
+		}
+		const deletedIds = Array.isArray(reply.body?.deleted) ? reply.body.deleted : ids;
+		ids.forEach((id) => selected.delete(id));
+		if (state.activeId && deletedIds.includes(state.activeId)) {
+			const board = boardForComment(state.activeId) ?? activeBoard;
+			store.setComments({ activeId: null });
+			if (board) for (const surface of actions.surfacesOf(board)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
+		}
+		const screenshotErrors = Array.isArray(reply.body?.screenshotErrors) ? reply.body.screenshotErrors : [];
+		if (screenshotErrors.length > 0) {
+			if (screenshotErrors.length === 1 && typeof screenshotErrors[0]?.path === "string") {
+				setStatus(T.deletedAllScreenshotFailedOne(deletedIds.length, screenshotErrors[0].path, screenshotErrors[0].reason || T.error), true);
+			} else {
+				setStatus(T.deletedAllScreenshotFailedMany(deletedIds.length, screenshotErrors.length), true);
+			}
+		} else {
+			setStatus(T.deletedAllDone(deletedIds.length), false);
 		}
 		await loadComments();
 		if (slug !== state.slug) return;
@@ -362,8 +500,58 @@ export function init(ctx) {
 
 	els.modeSend.addEventListener("change", () => setMode("send"));
 	els.modeCollect.addEventListener("change", () => setMode("collect"));
-	els.filterOpen.addEventListener("click", () => { store.setComments({ filter: "open" }); renderList(); });
-	els.filterResolved.addEventListener("click", () => { store.setComments({ filter: "resolved" }); renderList(); });
+	els.filterOpen.addEventListener("click", () => {
+		if (state.filter !== "open") {
+			selected.clear();
+			confirmingDeleteAll = false;
+		}
+		store.setComments({ filter: "open" });
+		renderList();
+	});
+	els.filterResolved.addEventListener("click", () => {
+		if (state.filter !== "resolved") {
+			selected.clear();
+			confirmingDeleteAll = false;
+		}
+		store.setComments({ filter: "resolved" });
+		renderList();
+	});
+	els.selectAll.addEventListener("change", () => {
+		syncSelectionContext();
+		if (deletingAll) return;
+		const shown = shownComments();
+		if (els.selectAll.checked) shown.forEach((comment) => selected.add(comment.id));
+		else shown.forEach((comment) => selected.delete(comment.id));
+		confirmingDeleteAll = false;
+		renderList();
+	});
+	els.deleteAll.addEventListener("click", () => {
+		syncSelectionContext();
+		if (deletingAll) return;
+		if (!shownComments().some((comment) => selected.has(comment.id))) {
+			renderList();
+			return;
+		}
+		confirmingDeleteAll = true;
+		renderList();
+		els.deleteAllNo.focus();
+	});
+	els.deleteAllNo.addEventListener("click", () => {
+		if (deletingAll) return;
+		confirmingDeleteAll = false;
+		renderList();
+		els.deleteAll.focus();
+	});
+	els.deleteAllConfirm.addEventListener("keydown", (event) => {
+		if (event.key !== "Escape") return;
+		event.preventDefault();
+		event.stopPropagation();
+		if (deletingAll) return;
+		confirmingDeleteAll = false;
+		renderList();
+		els.deleteAll.focus();
+	});
+	els.deleteAllYes.addEventListener("click", () => deleteSelectedComments());
 	els.markersToggle.addEventListener("click", () => setMarkers(!state.markers));
 	function setPanel(show) {
 		els.panel.hidden = !show;

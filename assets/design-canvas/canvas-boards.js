@@ -406,6 +406,8 @@ export function init(ctx) {
 		actions.hideInspector();
 		// The old design's checks and ring go at once too.
 		actions.refreshChecks();
+		store.setComments({ comments: [], activeId: null });
+		actions.renderComments();
 		// The old design's parts go at once: loadManifest may never reach loadParts (a failed or empty design.json).
 		actions.clearParts();
 		loadManifest(state.slug, false);

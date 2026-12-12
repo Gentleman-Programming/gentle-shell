@@ -101,10 +101,24 @@
 				<button type="button" role="tab" id="gd-tab-quality" class="gd-tab" aria-selected="false" aria-controls="gd-quality" tabindex="-1"><span data-i18n="quality">Quality</span> <span id="gd-count-quality" class="gd-count"></span></button>
 			</div>
 			<div id="gd-tabpanel-comments" class="gd-tabpanel" role="tabpanel" aria-labelledby="gd-tab-comments">
-				<div class="gd-group gd-filter" role="group" aria-label="Show comments" data-i18n-aria-label="showComments">
-					<button type="button" id="gd-filter-open" aria-pressed="true" data-i18n="filterOpen">Open (0)</button>
-					<button type="button" id="gd-filter-resolved" aria-pressed="false" data-i18n="filterResolved">Resolved (0)</button>
+				<div class="gd-comments-bar">
+					<div class="gd-group gd-filter" role="group" aria-label="Show comments" data-i18n-aria-label="showComments">
+						<button type="button" id="gd-filter-open" aria-pressed="true" data-i18n="filterOpen">Open (0)</button>
+						<button type="button" id="gd-filter-resolved" aria-pressed="false" data-i18n="filterResolved">Resolved (0)</button>
+					</div>
+					<button type="button" id="gd-delete-all" class="gd-delete-all" data-i18n="deleteAll" disabled>Delete all</button>
 				</div>
+				<div id="gd-delete-all-confirm" class="gd-delete-all-confirm" role="group" aria-label="Confirm deleting selected comments" data-i18n-aria-label="deleteAllConfirmAria" hidden>
+					<span id="gd-delete-all-question" class="gd-delete-all-question"></span>
+					<div class="gd-delete-all-confirm-actions">
+						<button type="button" id="gd-delete-all-yes" class="gd-danger" data-i18n="deleteAllConfirm">Delete</button>
+						<button type="button" id="gd-delete-all-no" data-i18n="deleteAllCancel">Cancel</button>
+					</div>
+				</div>
+				<label id="gd-select-all-row" class="gd-select-all-row" hidden>
+					<input type="checkbox" id="gd-select-all" aria-label="Select all comments" data-i18n-aria-label="selectAllAria">
+					<span data-i18n="selectAll">Select all</span>
+				</label>
 				<p id="gd-panel-empty" class="gd-panel-empty" data-i18n="panelEmpty">No comments yet. Turn on Comment mode and click an element.</p>
 				<ol id="gd-comment-list" class="gd-comment-list" aria-label="Comments" data-i18n-aria-label="comments"></ol>
 			</div>

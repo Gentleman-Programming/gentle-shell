@@ -41,6 +41,12 @@ async function loadMarkers(options: { replies?: Record<string, unknown>; storedL
 	const navigator = { languages: ["en-US"], language: "en-US" };
 	const canvas = await loadCanvas(300, options.replies ?? {}, {}, { localStorage: storage.localStorage, navigator }, Boolean(options.markup));
 	for (const id of ["gd-popover", "gd-menu", "gd-device-menu", "gd-inspector", "gd-quality"]) canvas.document.getElementById(id).hidden = true;
+	const confirm = canvas.document.getElementById("gd-delete-all-confirm");
+	for (const id of ["gd-delete-all-question", "gd-delete-all-yes", "gd-delete-all-no"]) {
+		const child = canvas.document.getElementById(id);
+		child.remove();
+		confirm.append(child);
+	}
 	return { ...canvas, storage };
 }
 type Canvas = Awaited<ReturnType<typeof loadMarkers>>;
@@ -579,4 +585,705 @@ test("marker deletion controls, context menu, status feedback, and Markers toggl
 	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
 	await settle();
 	assert.equal($(canvas, "gd-status").textContent, "Comentario eliminado");
+});
+
+test("out-of-order loadComments responses do not restore deleted comments or overwrite status with stale failures", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const del1 = deferred<Record<string, unknown>>();
+	const del2 = deferred<Record<string, unknown>>();
+	const canvas = await loadMarkers({
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2] },
+			[`${COMMENTS_URL}/c1/delete`]: del1.promise,
+			[`${COMMENTS_URL}/c2/delete`]: del2.promise,
+		},
+	});
+	reportPins(canvas, 0, [
+		{ id: "c1", rect: { x: 20, y: 20, width: 30, height: 20 } },
+		{ id: "c2", rect: { x: 80, y: 40, width: 30, height: 20 } },
+	]);
+
+	// Start deleting both comments concurrently.
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	cardControls(cardItems(canvas)[1]).children[1].dispatch("click");
+
+	// First delete resolves and starts loadComments() #1 (older snapshot [c2]).
+	const refresh1 = deferred<Record<string, unknown>>();
+	canvas.replies[COMMENTS_URL] = refresh1.promise;
+	del1.resolve({ ok: true, id: "c1" });
+	await settle();
+
+	// Second delete resolves and starts loadComments() #2 (newer empty snapshot []).
+	const refresh2 = deferred<Record<string, unknown>>();
+	canvas.replies[COMMENTS_URL] = refresh2.promise;
+	del2.resolve({ ok: true, id: "c2" });
+	await settle();
+
+	// Newer response resolves first -> list and pins become empty.
+	refresh2.resolve({ comments: [] });
+	await settle();
+	assert.equal(cardItems(canvas).length, 0);
+	assert.deepEqual(pinsOf(canvas, 0), []);
+	assert.equal($(canvas, "gd-filter-open").textContent, "Open (0)");
+	assert.deepEqual(canvas.boards[0].frame.contentWindow!.posted.at(-1), { type: "gd:pins", pins: [] });
+
+	// Older response resolves last -> newer empty snapshot wins; c2 card and pin are not restored.
+	refresh1.resolve({ comments: [c2] });
+	await settle();
+	assert.equal(cardItems(canvas).length, 0, "older refresh must not restore deleted comment card");
+	assert.deepEqual(pinsOf(canvas, 0), [], "older refresh must not restore deleted comment pin");
+	assert.equal($(canvas, "gd-filter-open").textContent, "Open (0)");
+	assert.deepEqual(canvas.boards[0].frame.contentWindow!.posted.at(-1), { type: "gd:pins", pins: [] }, "older refresh must not re-post deleted pin");
+
+	// An older failing GET .../comments rejecting after a newer GET .../comments succeeded preserves the newer snapshot and status.
+	const staleFail = deferred<Record<string, unknown>>();
+	canvas.replies[COMMENTS_URL] = staleFail.promise;
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+
+	const newerOk = deferred<Record<string, unknown>>();
+	canvas.replies[COMMENTS_URL] = newerOk.promise;
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+
+	newerOk.resolve({ comments: [c2] });
+	await settle();
+	reportPins(canvas, 0, [{ id: "c2", rect: { x: 80, y: 40, width: 30, height: 20 } }]);
+	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c2"]);
+	assert.deepEqual(pinsOf(canvas, 0).map((pin) => pin.dataset.id), ["c2"]);
+	assert.equal($(canvas, "gd-status").textContent, "Comment deleted");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), false);
+
+	staleFail.resolve({ __http: 500, reason: "transient failure" });
+	await settle();
+	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c2"], "older failure must not wipe newer snapshot");
+	assert.deepEqual(pinsOf(canvas, 0).map((pin) => pin.dataset.id), ["c2"], "older failure must not wipe newer pins");
+	assert.equal($(canvas, "gd-status").textContent, "Comment deleted", "older failure must not overwrite status");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), false, "older failure must not mark status as error");
+});
+
+test("delete with screenshotError removes the comment from UI and surfaces localized EN and ES cleanup warnings while preserving relabel parity", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const c3 = makeComment("c3", "01-a.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2, c3] },
+			[`${COMMENTS_URL}/c1/delete`]: { ok: true, id: "c1", screenshotError: { path: "design/alpha/.screenshots/c1.png", reason: "EACCES" } },
+			[`${COMMENTS_URL}/c2/delete`]: { ok: true, id: "c2", screenshotError: { path: "design/alpha/.screenshots/c2.png", reason: "EACCES" } },
+			[`${COMMENTS_URL}/c3/delete`]: { ok: true, id: "c3", screenshotError: { path: "design/alpha/.screenshots/c3.png", reason: "" } },
+		},
+	});
+	reportPins(canvas, 0, [
+		{ id: "c1", rect: { x: 20, y: 20, width: 30, height: 20 } },
+		{ id: "c2", rect: { x: 80, y: 40, width: 30, height: 20 } },
+		{ id: "c3", rect: { x: 140, y: 60, width: 30, height: 20 } },
+	]);
+	const framesBefore = canvas.frames();
+	const sourcesBefore = framesBefore.map((frame) => frame.src);
+
+	// English delete with screenshotError: comment removed from UI, EN warning shown as error status.
+	canvas.replies[COMMENTS_URL] = { comments: [c2, c3] };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c2", "c3"]);
+	assert.deepEqual(pinsOf(canvas, 0).map((pin) => pin.dataset.id), ["c2", "c3"]);
+	assert.equal($(canvas, "gd-status").textContent, "Comment deleted, but screenshot design/alpha/.screenshots/c1.png could not be removed: EACCES");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	// Switch to Spanish: relabel() updates controls in place without reloading frames or fetching.
+	const fetchedBefore = canvas.fetched.length;
+	chooseLanguage(canvas, "Español");
+	assert.equal(cardControls(cardItems(canvas)[0]).children[1].textContent, "Eliminar");
+	assert.equal(cardControls(cardItems(canvas)[0]).children[1].getAttribute("aria-label"), "Eliminar el comentario 1");
+	assert.equal(canvas.fetched.length, fetchedBefore, "relabel fetches nothing");
+	assert.ok(canvas.frames().every((frame, index) => frame === framesBefore[index] && frame.src === sourcesBefore[index]), "relabel reloads no artboards");
+
+	// Spanish delete with screenshotError: comment removed from UI, ES warning shown as error status.
+	canvas.replies[COMMENTS_URL] = { comments: [c3] };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c3"]);
+	assert.deepEqual(pinsOf(canvas, 0).map((pin) => pin.dataset.id), ["c3"]);
+	assert.equal($(canvas, "gd-status").textContent, "Comentario eliminado, pero no se pudo quitar la captura design/alpha/.screenshots/c2.png: EACCES");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	// Empty reason falls back to localized T.error.
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	assert.equal(cardItems(canvas).length, 0);
+	assert.deepEqual(pinsOf(canvas, 0), []);
+	assert.equal($(canvas, "gd-status").textContent, "Comentario eliminado, pero no se pudo quitar la captura design/alpha/.screenshots/c3.png: error");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+});
+
+// ---- bulk comment selection and inline-confirmed "Delete all"
+
+const BULK_DELETE_URL = `${COMMENTS_URL}/delete`;
+const cardCheckbox = (item: FakeElement) => withClass(item, "gd-comment-select")[0];
+const toggleCheckbox = (checkbox: FakeElement, checked: boolean) => {
+	checkbox.checked = checked;
+	checkbox.dispatch("change");
+};
+
+test("index.html and canvas.css declare bulk selection, #gd-delete-all next to #gd-filter-resolved, inline confirmation, and no gd-mark*", () => {
+	const html = read("index.html");
+	assert.ok(!html.includes("gd-mark"), "index.html never uses gd-mark*");
+	const tabStart = html.indexOf('<div id="gd-tabpanel-comments"');
+	const tabEnd = html.indexOf('<div id="gd-quality"', tabStart);
+	const panel = html.slice(tabStart, tabEnd);
+
+	const barStart = panel.indexOf('<div class="gd-comments-bar">');
+	const filterStart = panel.indexOf('<div class="gd-group gd-filter" role="group" aria-label="Show comments" data-i18n-aria-label="showComments">');
+	const filterClose = panel.indexOf("</div>", filterStart);
+	const deleteAllBtn = '<button type="button" id="gd-delete-all" class="gd-delete-all" data-i18n="deleteAll" disabled>Delete all</button>';
+	const deleteAllIndex = panel.indexOf(deleteAllBtn);
+	const barClose = panel.indexOf("</div>", deleteAllIndex);
+	assert.ok(barStart > 0 && barStart < filterStart, ".gd-comments-bar wraps .gd-filter");
+	assert.ok(filterClose > filterStart && filterClose < deleteAllIndex, "#gd-delete-all sits right after .gd-filter, outside role=group");
+	assert.equal(panel.slice(filterClose + "</div>".length, deleteAllIndex).trim(), "", "no intervening controls between .gd-filter and #gd-delete-all");
+	assert.ok(barClose > deleteAllIndex, ".gd-comments-bar closes after #gd-delete-all");
+
+	const confirmIndex = panel.indexOf('<div id="gd-delete-all-confirm" class="gd-delete-all-confirm" role="group" aria-label="Confirm deleting selected comments" data-i18n-aria-label="deleteAllConfirmAria" hidden>');
+	const selectAllRowIndex = panel.indexOf('<label id="gd-select-all-row" class="gd-select-all-row" hidden>');
+	const panelEmptyIndex = panel.indexOf('<p id="gd-panel-empty"');
+	assert.ok(confirmIndex > barClose, "inline confirmation sits below .gd-comments-bar");
+	assert.ok(panel.includes('<span id="gd-delete-all-question" class="gd-delete-all-question"></span>'));
+	assert.ok(panel.includes('<button type="button" id="gd-delete-all-yes" class="gd-danger" data-i18n="deleteAllConfirm">Delete</button>'));
+	assert.ok(panel.includes('<button type="button" id="gd-delete-all-no" data-i18n="deleteAllCancel">Cancel</button>'));
+	assert.ok(selectAllRowIndex > confirmIndex && selectAllRowIndex < panelEmptyIndex, "select-all row sits below confirmation and above #gd-panel-empty");
+	assert.ok(panel.includes('<input type="checkbox" id="gd-select-all" aria-label="Select all comments" data-i18n-aria-label="selectAllAria">'));
+	assert.ok(panel.includes('<span data-i18n="selectAll">Select all</span>'));
+
+	const css = read("canvas.css");
+	assert.match(css, /\.gd-comments-bar\s*\{[^}]*display:\s*flex;/);
+	assert.match(css, /\.gd-comments-bar\s+\.gd-filter\s*\{\s*margin-bottom:\s*0;\s*\}/);
+	assert.match(css, /\.gd-delete-all\s*\{\s*margin-left:\s*auto;\s*\}/);
+	assert.match(css, /\.gd-delete-all-confirm\s*\{[^}]*var\(--gd-danger\)/);
+	assert.match(css, /\.gd-delete-all-confirm\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+	assert.match(css, /\.gd-delete-all-confirm-actions\s*\{/);
+	assert.match(css, /\.gd-danger\s*\{[^}]*var\(--gd-danger\)/);
+	assert.match(css, /\.gd-select-all-row\s*\{[^}]*display:\s*inline-flex;/);
+	assert.match(css, /\.gd-select-all-row\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
+	assert.match(css, /accent-color:\s*var\(--gd-accent\)/);
+	assert.match(css, /\.gd-comment-row\s*\{[^}]*display:\s*flex;/);
+	assert.match(css, /\.gd-comment-select\s*\{[^}]*margin-top:\s*10px;/);
+	assert.match(css, /\.gd-comment-row\s+\.gd-comment-show\s*\{[^}]*flex:\s*1;/);
+});
+
+test("per-comment checkboxes select independently without triggering selectComment, drive tri-state select-all, and reset across filter tabs and design switches", async () => {
+	// Empty list hides select-all and disables #gd-delete-all.
+	const emptyCanvas = await loadMarkers();
+	assert.equal($(emptyCanvas, "gd-select-all-row").hidden, true);
+	assert.equal($(emptyCanvas, "gd-select-all").disabled, true);
+	assert.equal($(emptyCanvas, "gd-select-all").checked, false);
+	assert.equal($(emptyCanvas, "gd-select-all").indeterminate, false);
+	assert.equal($(emptyCanvas, "gd-delete-all").disabled, true);
+	assert.equal($(emptyCanvas, "gd-delete-all").textContent, "Delete all");
+	assert.equal($(emptyCanvas, "gd-delete-all-confirm").hidden, true);
+
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const r1 = makeComment("r1", "01-a.html", { status: "resolved" });
+	const canvas = await loadMarkers({
+		replies: {
+			"/t/api/designs": { designs: [{ slug: "alpha", title: "Alpha", valid: true }, { slug: "beta", title: "Beta", valid: true }] },
+			[COMMENTS_URL]: { comments: [c1, c2, r1] },
+			"/t/api/designs/beta/comments": { comments: [makeComment("b1", "01-only.html")] },
+		},
+	});
+	const selectAllRow = $(canvas, "gd-select-all-row");
+	const selectAll = $(canvas, "gd-select-all");
+	const deleteAll = $(canvas, "gd-delete-all");
+
+	assert.equal(selectAllRow.hidden, false);
+	assert.equal(selectAll.localName, "input");
+	assert.equal(selectAll.checked, false);
+	assert.equal(selectAll.indeterminate, false);
+	assert.equal(selectAll.disabled, false);
+	assert.equal(deleteAll.localName, "button");
+	assert.equal(deleteAll.disabled, true);
+	assert.equal(deleteAll.textContent, "Delete all");
+
+	// Checkbox sits inside .gd-comment-row as a sibling before .gd-comment-show, never nested inside the button.
+	const firstCard = cardItems(canvas)[0];
+	const firstRow = withClass(firstCard, "gd-comment-row")[0];
+	assert.ok(firstRow, "card wraps checkbox and show button in .gd-comment-row");
+	const firstShow = withClass(firstCard, "gd-comment-show")[0];
+	const firstBox = cardCheckbox(firstCard);
+	assert.equal(firstRow.children[0], firstBox);
+	assert.equal(firstRow.children[1], firstShow);
+	assert.equal(firstShow.contains(firstBox), false, "checkbox is outside .gd-comment-show");
+	assert.equal(firstBox.getAttribute("aria-label"), "Select comment 1");
+	assert.equal(cardCheckbox(cardItems(canvas)[1]).getAttribute("aria-label"), "Select comment 2");
+
+	// Checking c1 updates tri-state select-all and count without calling selectComment.
+	const transformBefore = canvas.world.style.transform;
+	const highlightsBefore = canvas.boards[0].frame.contentWindow!.posted.filter((m) => m.type === "gd:highlight").length;
+	toggleCheckbox(firstBox, true);
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), false, "checking a comment never activates it");
+	assert.equal(canvas.world.style.transform, transformBefore, "checking a comment never pans the viewport");
+	assert.equal(canvas.boards[0].frame.contentWindow!.posted.filter((m) => m.type === "gd:highlight").length, highlightsBefore);
+	assert.equal(selectAll.checked, false);
+	assert.equal(selectAll.indeterminate, true);
+	assert.equal(deleteAll.disabled, false);
+	assert.equal(deleteAll.textContent, "Delete all (1)");
+
+	// Checking c2 moves select-all to fully checked.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	assert.equal(selectAll.checked, true);
+	assert.equal(selectAll.indeterminate, false);
+	assert.equal(deleteAll.textContent, "Delete all (2)");
+
+	// Unchecking c1 returns select-all to indeterminate.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), false);
+	assert.equal(selectAll.checked, false);
+	assert.equal(selectAll.indeterminate, true);
+	assert.equal(deleteAll.textContent, "Delete all (1)");
+
+	// Toggling select-all from indeterminate checks all visible, then unchecks all visible.
+	toggleCheckbox(selectAll, true);
+	assert.equal(selectAll.checked, true);
+	assert.equal(selectAll.indeterminate, false);
+	assert.deepEqual(cardItems(canvas).map((item) => cardCheckbox(item).checked), [true, true]);
+	assert.equal(deleteAll.textContent, "Delete all (2)");
+
+	toggleCheckbox(selectAll, false);
+	assert.equal(selectAll.checked, false);
+	assert.equal(selectAll.indeterminate, false);
+	assert.deepEqual(cardItems(canvas).map((item) => cardCheckbox(item).checked), [false, false]);
+	assert.equal(deleteAll.disabled, true);
+	assert.equal(deleteAll.textContent, "Delete all");
+
+	// Active-tab scoping: switching Open <-> Resolved clears selection so hidden tab comments are never selected.
+	toggleCheckbox(selectAll, true);
+	assert.equal(deleteAll.textContent, "Delete all (2)");
+	$(canvas, "gd-filter-resolved").dispatch("click");
+	assert.equal(cardItems(canvas).length, 1);
+	assert.equal(cardCheckbox(cardItems(canvas)[0]).checked, false);
+	assert.equal(selectAll.checked, false);
+	assert.equal(selectAll.indeterminate, false);
+	assert.equal(deleteAll.disabled, true);
+	assert.equal(deleteAll.textContent, "Delete all");
+
+	// Select resolved comment, then switch back to Open: selection clears.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	assert.equal(deleteAll.textContent, "Delete all (1)");
+	$(canvas, "gd-filter-open").dispatch("click");
+	assert.deepEqual(cardItems(canvas).map((item) => cardCheckbox(item).checked), [false, false]);
+	assert.equal(deleteAll.disabled, true);
+
+	// Switching designs clears selection and dismisses an open inline confirmation.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	deleteAll.dispatch("click");
+	assert.equal($(canvas, "gd-delete-all-confirm").hidden, false);
+	$(canvas, "gd-design").value = "beta";
+	$(canvas, "gd-design").dispatch("change");
+	await settle();
+	assert.equal($(canvas, "gd-delete-all-confirm").hidden, true, "design switch dismisses confirmation");
+	assert.equal(cardItems(canvas).length, 1);
+	assert.equal(cardCheckbox(cardItems(canvas)[0]).checked, false, "design switch clears selection");
+	assert.equal(deleteAll.disabled, true);
+});
+
+test("inline confirmation opens on #gd-delete-all, focuses Cancel, and dismisses cleanly on Cancel, Escape, selection change, or filter change", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const r1 = makeComment("r1", "01-a.html", { status: "resolved" });
+	const canvas = await loadMarkers({ replies: { [COMMENTS_URL]: { comments: [c1, c2, r1] } } });
+	const deleteAll = $(canvas, "gd-delete-all");
+	const confirm = $(canvas, "gd-delete-all-confirm");
+	const question = $(canvas, "gd-delete-all-question");
+	const cancel = $(canvas, "gd-delete-all-no");
+
+	// Clicking #gd-delete-all with nothing selected does nothing.
+	deleteAll.dispatch("click");
+	assert.equal(confirm.hidden, true);
+	assert.deepEqual(canvas.posts, []);
+
+	// Select 1 comment and open inline confirmation.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	deleteAll.dispatch("click");
+	assert.equal(confirm.hidden, false);
+	assert.equal(question.textContent, "Delete 1 selected comment?");
+	assert.equal(canvas.document.activeElement, cancel, "Cancel button receives initial focus");
+	assert.deepEqual(canvas.posts, []);
+
+	// Cancel closes confirmation and returns focus to #gd-delete-all while preserving selection.
+	cancel.dispatch("click");
+	assert.equal(confirm.hidden, true);
+	assert.equal(canvas.document.activeElement, deleteAll);
+	assert.equal(deleteAll.textContent, "Delete all (1)");
+	assert.deepEqual(canvas.posts, []);
+
+	// Select 2nd comment, open confirmation, and dismiss with Escape.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	deleteAll.dispatch("click");
+	assert.equal(confirm.hidden, false);
+	assert.equal(question.textContent, "Delete 2 selected comments?");
+	assert.equal(canvas.document.activeElement, cancel);
+	const esc = keyOn(cancel, "Escape");
+	assert.equal(esc.defaultPrevented, true);
+	assert.equal(esc.propagationStopped, true);
+	assert.equal(confirm.hidden, true);
+	assert.equal(canvas.document.activeElement, deleteAll);
+	assert.deepEqual(canvas.posts, []);
+
+	// Changing a per-comment checkbox dismisses an open confirmation.
+	deleteAll.dispatch("click");
+	assert.equal(confirm.hidden, false);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), false);
+	assert.equal(confirm.hidden, true);
+	assert.equal(deleteAll.textContent, "Delete all (1)");
+
+	// Toggling select-all dismisses an open confirmation.
+	deleteAll.dispatch("click");
+	assert.equal(confirm.hidden, false);
+	toggleCheckbox($(canvas, "gd-select-all"), true);
+	assert.equal(confirm.hidden, true);
+	assert.equal(deleteAll.textContent, "Delete all (2)");
+
+	// Switching filter tabs dismisses an open confirmation and clears selection.
+	deleteAll.dispatch("click");
+	assert.equal(confirm.hidden, false);
+	$(canvas, "gd-filter-resolved").dispatch("click");
+	assert.equal(confirm.hidden, true);
+	assert.equal(deleteAll.disabled, true);
+	assert.deepEqual(canvas.posts, []);
+});
+
+test("confirming bulk delete posts selected ids, disables controls while in flight, clears active highlight across surfaces, and renumbers remaining items", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html", { sentAt: "2026-10-26T11:00:00.000Z" });
+	const c3 = makeComment("c3", "01-a.html");
+	const r1 = makeComment("r1", "01-a.html", { status: "resolved" });
+	const bulkDel = deferred<Record<string, unknown>>();
+	const canvas = await loadMarkers({
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2, c3, r1] },
+			[BULK_DELETE_URL]: bulkDel.promise,
+		},
+	});
+	// Enter focus + All sizes so board 0 has multiple surfaces to receive gd:clear.
+	click(canvas.boards[0].shield!, 200, 200);
+	$(canvas, "gd-device").dispatch("click");
+	findAll($(canvas, "gd-device-menu"), (element) => element.dataset.size === "all")[0].dispatch("click");
+	const sizeFrames = findAll(canvas.viewport, (element) => element.classes.has("gd-size-iframe"));
+	assert.equal(sizeFrames.length, 3);
+
+	reportPins(canvas, 0, [
+		{ id: "c1", rect: { x: 20, y: 20, width: 30, height: 20 } },
+		{ id: "c2", rect: { x: 60, y: 30, width: 30, height: 20 } },
+		{ id: "c3", rect: { x: 100, y: 40, width: 30, height: 20 } },
+	]);
+	// Activate c1 via its pin.
+	pinsOf(canvas, 0)[0].dispatch("click");
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
+	assert.equal(pinsOf(canvas, 0)[0].classes.has("gd-pin-active"), true);
+
+	const allFrames = [canvas.boards[0].frame, ...sizeFrames];
+	const clearsBefore = allFrames.map((frame) => frame.contentWindow!.posted.filter((m) => m.type === "gd:clear").length);
+
+	// Select c1 and c2 only (c3 unchecked, r1 on Resolved tab).
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	const yes = $(canvas, "gd-delete-all-yes");
+	yes.focus();
+	yes.dispatch("click");
+
+	// Request posted with exact selected ids; controls stay disabled while in flight.
+	assert.deepEqual(canvas.posts, [{ url: BULK_DELETE_URL, body: { ids: ["c1", "c2"] } }]);
+	assert.equal($(canvas, "gd-delete-all-confirm").hidden, true);
+	assert.equal($(canvas, "gd-select-all").disabled, true);
+	assert.equal($(canvas, "gd-delete-all").disabled, true);
+	assert.equal(yes.disabled, true);
+	assert.equal($(canvas, "gd-delete-all-no").disabled, true);
+	assert.ok(cardItems(canvas).every((item) => cardCheckbox(item).disabled), "all checkboxes disabled while deleting");
+	assert.ok(cardItems(canvas).every((item) => cardControls(item).children[1].disabled), "all per-card Delete buttons disabled while deleting");
+
+	// Pin context menu Delete is also disabled while bulk delete is in flight.
+	pinsOf(canvas, 0)[2].dispatch("contextmenu");
+	assert.equal(menuItems(canvas)[0].getAttribute("aria-disabled"), "true");
+	keyOn(menuItems(canvas)[0], "Escape");
+
+	// Duplicate click while in flight sends no second POST.
+	yes.dispatch("click");
+	assert.equal(canvas.posts.length, 1);
+
+	// Resolve batch delete.
+	canvas.replies[COMMENTS_URL] = { comments: [c3, r1] };
+	bulkDel.resolve({ ok: true, deleted: ["c1", "c2"], unknown: [] });
+	await settle();
+
+	const clearsAfter = allFrames.map((frame) => frame.contentWindow!.posted.filter((m) => m.type === "gd:clear").length);
+	assert.deepEqual(clearsAfter, clearsBefore.map((count) => count + 1), "every surface of active comment's board receives gd:clear");
+	assert.equal($(canvas, "gd-status").textContent, "Deleted 2 comments");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), false);
+	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c3"]);
+	assert.deepEqual(texts($(canvas, "gd-comment-list"), "gd-comment-number"), ["#1"]);
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), false);
+	assert.deepEqual(pinsOf(canvas, 0).map((pin) => [pin.dataset.id, pin.textContent]), [["c3", "1"]]);
+	assert.equal(canvas.document.activeElement, pinsOf(canvas, 0)[0], "valid focus moved to surviving pin during flight is preserved");
+	assert.equal($(canvas, "gd-filter-open").textContent, "Open (1)");
+	assert.equal($(canvas, "gd-filter-resolved").textContent, "Resolved (1)");
+	assert.equal($(canvas, "gd-select-all").checked, false);
+	assert.equal($(canvas, "gd-select-all").indeterminate, false);
+	assert.equal($(canvas, "gd-select-all").disabled, false);
+	assert.equal($(canvas, "gd-delete-all").disabled, true);
+	assert.equal($(canvas, "gd-delete-all").textContent, "Delete all");
+	assert.equal(cardCheckbox(cardItems(canvas)[0]).disabled, false);
+	assert.equal(cardControls(cardItems(canvas)[0]).children[1].disabled, false);
+
+	// Single selected delete uses singular status message and moves focus safely to viewport when Confirm held focus.
+	canvas.replies[BULK_DELETE_URL] = { ok: true, deleted: ["c3"], unknown: [] };
+	canvas.replies[COMMENTS_URL] = { comments: [r1] };
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	yes.focus();
+	yes.dispatch("click");
+	await settle();
+	assert.deepEqual(canvas.posts.at(-1), { url: BULK_DELETE_URL, body: { ids: ["c3"] } });
+	assert.equal($(canvas, "gd-status").textContent, "Deleted 1 comment");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), false);
+	assert.equal(canvas.document.activeElement, canvas.viewport, "focus moves safely to viewport when hidden Confirm held focus");
+	assert.equal($(canvas, "gd-select-all-row").hidden, true);
+});
+
+test("bulk delete surfaces single and multiple screenshotErrors warnings and recovers cleanly from HTTP and network failures", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const c3 = makeComment("c3", "01-a.html");
+	const c4 = makeComment("c4", "01-a.html");
+	const canvas = await loadMarkers({
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2, c3, c4] },
+			[BULK_DELETE_URL]: { __http: 500, reason: "disk full" },
+		},
+	});
+
+	// HTTP failure reports error, keeps comments and selection, and re-enables all controls.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Comments not deleted: disk full");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+	assert.equal(cardItems(canvas).length, 4);
+	assert.equal($(canvas, "gd-select-all").disabled, false);
+	assert.equal($(canvas, "gd-delete-all").disabled, false);
+	assert.equal($(canvas, "gd-delete-all").textContent, "Delete all (2)");
+	assert.equal(cardCheckbox(cardItems(canvas)[0]).disabled, false);
+
+	// Network throw failure also reports error and re-enables cleanly.
+	canvas.replies[BULK_DELETE_URL] = { __throw: "network down" };
+	$(canvas, "gd-delete-all").dispatch("click");
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Comments not deleted: network down");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+	assert.equal($(canvas, "gd-delete-all").disabled, false);
+
+	// Single screenshotError with path surfaces specific path and reason.
+	canvas.replies[BULK_DELETE_URL] = {
+		ok: true,
+		deleted: ["c1", "c2"],
+		unknown: [],
+		screenshotErrors: [{ id: "c1", path: "design/alpha/.screenshots/c1.png", reason: "EACCES" }],
+	};
+	canvas.replies[COMMENTS_URL] = { comments: [c3, c4] };
+	$(canvas, "gd-delete-all").dispatch("click");
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Deleted 2 comments, but screenshot design/alpha/.screenshots/c1.png could not be removed: EACCES");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c3", "c4"]);
+
+	// Multiple screenshotErrors surface count warning.
+	canvas.replies[BULK_DELETE_URL] = {
+		ok: true,
+		deleted: ["c3", "c4"],
+		unknown: [],
+		screenshotErrors: [
+			{ id: "c3", path: "design/alpha/.screenshots/c3.png", reason: "EACCES" },
+			{ id: "c4", path: "design/alpha/.screenshots/c4.png", reason: "EPERM" },
+		],
+	};
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	toggleCheckbox($(canvas, "gd-select-all"), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Deleted 2 comments, but 2 screenshots could not be removed");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+	assert.equal(cardItems(canvas).length, 0);
+});
+
+test("bulk selection controls, inline confirmation, checkbox aria-labels, and status feedback switch EN <-> ES in place without reloading frames", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const c3 = makeComment("c3", "01-a.html");
+	const c4 = makeComment("c4", "01-a.html");
+	const c5 = makeComment("c5", "01-a.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: { [COMMENTS_URL]: { comments: [c1, c2, c3, c4, c5] } },
+	});
+	const framesBefore = canvas.frames();
+	const sourcesBefore = framesBefore.map((frame) => frame.src);
+	const fetchedBefore = canvas.fetched.length;
+
+	const selectAllSpan = () => findAll(canvas.document.body, (el) => el.getAttribute("data-i18n") === "selectAll")[0].textContent;
+	const snapshot = () => ({
+		selectAllText: selectAllSpan(),
+		selectAllAria: $(canvas, "gd-select-all").getAttribute("aria-label"),
+		deleteAllText: $(canvas, "gd-delete-all").textContent,
+		confirmAria: $(canvas, "gd-delete-all-confirm").getAttribute("aria-label"),
+		question: $(canvas, "gd-delete-all-question").textContent,
+		yes: $(canvas, "gd-delete-all-yes").textContent,
+		no: $(canvas, "gd-delete-all-no").textContent,
+		cardAria: cardItems(canvas).slice(0, 2).map((item) => cardCheckbox(item).getAttribute("aria-label")),
+	});
+
+	// Check 1 comment and open inline confirmation.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+
+	const englishOne = {
+		selectAllText: "Select all",
+		selectAllAria: "Select all comments",
+		deleteAllText: "Delete all (1)",
+		confirmAria: "Confirm deleting selected comments",
+		question: "Delete 1 selected comment?",
+		yes: "Delete",
+		no: "Cancel",
+		cardAria: ["Select comment 1", "Select comment 2"],
+	};
+	const spanishOne = {
+		selectAllText: "Seleccionar todo",
+		selectAllAria: "Seleccionar todos los comentarios",
+		deleteAllText: "Eliminar todo (1)",
+		confirmAria: "Confirmar la eliminación de los comentarios seleccionados",
+		question: "¿Eliminar 1 comentario seleccionado?",
+		yes: "Eliminar",
+		no: "Cancelar",
+		cardAria: ["Seleccionar el comentario 1", "Seleccionar el comentario 2"],
+	};
+
+	assert.deepEqual(snapshot(), englishOne);
+	chooseLanguage(canvas, "Español");
+	assert.deepEqual(snapshot(), spanishOne);
+	chooseLanguage(canvas, "English");
+	assert.deepEqual(snapshot(), englishOne);
+	chooseLanguage(canvas, "Español");
+	assert.deepEqual(snapshot(), spanishOne);
+
+	// Plural prompt in Spanish and back to English.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	assert.equal($(canvas, "gd-delete-all").textContent, "Eliminar todo (2)");
+	assert.equal($(canvas, "gd-delete-all-question").textContent, "¿Eliminar 2 comentarios seleccionados?");
+	chooseLanguage(canvas, "English");
+	assert.equal($(canvas, "gd-delete-all").textContent, "Delete all (2)");
+	assert.equal($(canvas, "gd-delete-all-question").textContent, "Delete 2 selected comments?");
+	chooseLanguage(canvas, "Español");
+	assert.equal($(canvas, "gd-delete-all").textContent, "Eliminar todo (2)");
+	assert.equal($(canvas, "gd-delete-all-question").textContent, "¿Eliminar 2 comentarios seleccionados?");
+
+	assert.equal(canvas.fetched.length, fetchedBefore, "language switches fetch nothing");
+	assert.ok(canvas.frames().every((frame, index) => frame === framesBefore[index] && frame.src === sourcesBefore[index]), "language switches reload no artboards");
+
+	// Spanish status feedback: error, single screenshotError, multiple screenshotErrors, singular success, plural success.
+	canvas.replies[BULK_DELETE_URL] = { __http: 500, reason: "disk full" };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "No se eliminaron los comentarios: disk full");
+
+	canvas.replies[BULK_DELETE_URL] = {
+		ok: true,
+		deleted: ["c1", "c2"],
+		unknown: [],
+		screenshotErrors: [{ id: "c1", path: "design/alpha/.screenshots/c1.png", reason: "EACCES" }],
+	};
+	canvas.replies[COMMENTS_URL] = { comments: [c3, c4, c5] };
+	$(canvas, "gd-delete-all").dispatch("click");
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Se eliminaron 2 comentarios, pero no se pudo quitar la captura design/alpha/.screenshots/c1.png: EACCES");
+
+	canvas.replies[BULK_DELETE_URL] = {
+		ok: true,
+		deleted: ["c3", "c4"],
+		unknown: [],
+		screenshotErrors: [
+			{ id: "c3", path: "design/alpha/.screenshots/c3.png", reason: "EACCES" },
+			{ id: "c4", path: "design/alpha/.screenshots/c4.png", reason: "EPERM" },
+		],
+	};
+	canvas.replies[COMMENTS_URL] = { comments: [c5] };
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Se eliminaron 2 comentarios, pero no se pudieron quitar 2 capturas");
+
+	canvas.replies[BULK_DELETE_URL] = { ok: true, deleted: ["c5"], unknown: [] };
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Se eliminó 1 comentario");
+	assert.equal($(canvas, "gd-delete-all").textContent, "Eliminar todo");
+});
+
+test("switching #gd-design to an invalid (422) or 0-artboard design clears comments, selection, and inline confirmation cleanly", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			"/t/api/designs": {
+				designs: [
+					{ slug: "alpha", title: "Alpha", valid: true },
+					{ slug: "broken", title: "Broken", valid: false },
+					{ slug: "empty", title: "Empty", valid: true },
+				],
+			},
+			"/t/api/designs/broken": { __http: 422, error: "invalid-manifest", reason: "broken json" },
+			"/t/api/designs/empty": { slug: "empty", title: "Empty", artboards: [] },
+			[COMMENTS_URL]: { comments: [c1] },
+		},
+	});
+
+	// Switch to broken (422) design while a comment is checked and inline confirmation is open.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	assert.equal($(canvas, "gd-delete-all-confirm").hidden, false);
+	$(canvas, "gd-design").value = "broken";
+	$(canvas, "gd-design").dispatch("change");
+	await settle();
+	assert.equal($(canvas, "gd-delete-all-confirm").hidden, true, "invalid design switch dismisses inline confirmation");
+	assert.equal($(canvas, "gd-delete-all").disabled, true, "invalid design switch clears selection");
+	assert.equal(cardItems(canvas).length, 0, "invalid design switch clears prior design comments");
+	assert.equal($(canvas, "gd-select-all-row").hidden, true);
+
+	// Return to alpha, re-open confirmation, then switch to 0-artboard design: no stale IDs can be posted to empty.
+	$(canvas, "gd-design").value = "alpha";
+	$(canvas, "gd-design").dispatch("change");
+	await settle();
+	assert.equal(cardItems(canvas).length, 1);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	assert.equal($(canvas, "gd-delete-all-confirm").hidden, false);
+	const postsBefore = canvas.posts.length;
+	$(canvas, "gd-design").value = "empty";
+	$(canvas, "gd-design").dispatch("change");
+	await settle();
+	assert.equal($(canvas, "gd-delete-all-confirm").hidden, true, "empty-artboards design switch dismisses confirmation");
+	assert.equal($(canvas, "gd-delete-all").disabled, true);
+	assert.equal(cardItems(canvas).length, 0);
+	assert.equal(canvas.posts.length, postsBefore, "no cross-design delete POST occurs");
 });

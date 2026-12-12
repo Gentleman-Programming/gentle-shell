@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -417,12 +417,16 @@ test("remove deletes open, sent and resolved comments, unlinks their screenshots
 	rmSync(resolvedShot);
 
 	const removedOpen = await store.remove("alpha", open.id);
-	assert.equal(removedOpen.id, open.id);
+	assert.equal(removedOpen.comment.id, open.id);
+	assert.equal(removedOpen.screenshotError, undefined);
+	assert.equal("screenshotError" in removedOpen, false);
 	assert.equal(existsSync(openShot), false, "the removed comment's screenshot is deleted");
 	const removedSent = await store.remove("alpha", sent.id);
-	assert.equal(removedSent.id, sent.id);
+	assert.equal(removedSent.comment.id, sent.id);
+	assert.equal(removedSent.screenshotError, undefined);
 	const removedResolved = await store.remove("alpha", resolved.id);
-	assert.equal(removedResolved.id, resolved.id);
+	assert.equal(removedResolved.comment.id, resolved.id);
+	assert.equal(removedResolved.screenshotError, undefined);
 	assert.deepEqual((await store.read("alpha")).comments.map((comment) => comment.id), [keep.id]);
 
 	const path = join(root, "alpha", "comments.json");
@@ -437,4 +441,201 @@ test("remove deletes open, sent and resolved comments, unlinks their screenshots
 	writeFileSync(path, broken);
 	await assert.rejects(store.remove("alpha", keep.id), refused("invalid-file"));
 	assert.equal(readFileSync(path, "utf8"), broken, "corrupt comments.json is never overwritten");
+});
+
+test("remove deletes the comment record and reports screenshotError without leaking host paths when screenshot unlink fails", async (t) => {
+	if (process.getuid?.() === 0) return t.skip("running as root bypasses 0o555 directory permissions");
+	const root = designRoot(t);
+	const store = fixedStore(root);
+	const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+	const comment = await store.add("alpha", { ...INPUT, screenshot: { mimeType: "image/png", data: png } });
+	const shotsDir = join(root, "alpha", ".screenshots");
+	const shotFile = join(shotsDir, `${comment.id}.png`);
+	assert.equal(existsSync(shotFile), true);
+	t.after(() => { if (existsSync(shotsDir)) chmodSync(shotsDir, 0o755); });
+	chmodSync(shotsDir, 0o555);
+	let removed: Awaited<ReturnType<typeof store.remove>>;
+	try {
+		removed = await store.remove("alpha", comment.id);
+	} finally {
+		chmodSync(shotsDir, 0o755);
+	}
+	assert.equal(removed.comment.id, comment.id);
+	assert.deepEqual(removed.screenshotError, {
+		path: `design/alpha/.screenshots/${comment.id}.png`,
+		reason: "EACCES",
+	});
+	assert.equal(JSON.stringify(removed.screenshotError).includes(root), false, "host path is never leaked");
+	assert.deepEqual((await store.read("alpha")).comments, [], "comment record is removed from comments.json");
+	assert.equal(existsSync(shotFile), true, "PNG remains on disk when unlink is denied");
+});
+
+test("remove reports screenshotError without unlinking when the screenshot path is a symlink or .screenshots is not a directory", async (t) => {
+	const root = designRoot(t);
+	const store = fixedStore(root);
+	const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+	const linked = await store.add("alpha", { ...INPUT, screenshot: { mimeType: "image/png", data: png } });
+	const shotsDir = join(root, "alpha", ".screenshots");
+	const shotFile = join(shotsDir, `${linked.id}.png`);
+	const target = join(root, "outside-target.png");
+	writeFileSync(target, png);
+	rmSync(shotFile);
+	symlinkSync(target, shotFile);
+
+	const removedLinked = await store.remove("alpha", linked.id);
+	assert.equal(removedLinked.comment.id, linked.id);
+	assert.deepEqual(removedLinked.screenshotError, {
+		path: `design/alpha/.screenshots/${linked.id}.png`,
+		reason: "screenshot path is not a regular file",
+	});
+	assert.deepEqual((await store.read("alpha")).comments, [], "comment record is deleted from comments.json");
+	assert.equal(lstatSync(shotFile).isSymbolicLink(), true, "symlink itself is not unlinked");
+	assert.equal(existsSync(target), true, "symlink target is not unlinked");
+
+	const badDir = await store.add("alpha", { ...INPUT, comment: "Non-dir shots", screenshot: { mimeType: "image/png", data: png } });
+	rmSync(shotsDir, { recursive: true, force: true });
+	writeFileSync(shotsDir, "not a directory");
+	const removedBadDir = await store.remove("alpha", badDir.id);
+	assert.equal(removedBadDir.comment.id, badDir.id);
+	assert.deepEqual(removedBadDir.screenshotError, {
+		path: `design/alpha/.screenshots/${badDir.id}.png`,
+		reason: "design/alpha/.screenshots must be a directory",
+	});
+	assert.equal(JSON.stringify(removedBadDir.screenshotError).includes(root), false, "host path is never leaked");
+	assert.deepEqual((await store.read("alpha")).comments, [], "comment record is deleted even when .screenshots is not a directory");
+});
+
+test("removeMany deletes open, sent and resolved comments in one atomic save, deduplicates ids, reports unknown ids, unlinks screenshots and writes nothing when all ids are unknown", async (t) => {
+	const root = designRoot(t);
+	const store = fixedStore(root);
+	const open = await store.add("alpha", { ...INPUT, screenshot: { mimeType: "image/png", data: PNG } });
+	const sent = await store.add("alpha", { ...INPUT, comment: "Sent one" });
+	const resolved = await store.add("alpha", { ...INPUT, comment: "Resolved one", screenshot: { mimeType: "image/png", data: PNG } });
+	const keep = await store.add("alpha", { ...INPUT, comment: "Keep me", screenshot: { mimeType: "image/png", data: PNG } });
+	await store.markSent("alpha", [sent.id]);
+	await store.setStatus("alpha", [resolved.id], "resolved");
+	const openShot = join(root, "alpha", ".screenshots", `${open.id}.png`);
+	const resolvedShot = join(root, "alpha", ".screenshots", `${resolved.id}.png`);
+	const keepShot = join(root, "alpha", ".screenshots", `${keep.id}.png`);
+	assert.equal(existsSync(openShot), true);
+	assert.equal(existsSync(keepShot), true);
+	// Missing screenshot on disk is tolerated without reporting an error.
+	rmSync(resolvedShot);
+
+	const result = await store.removeMany("alpha", [resolved.id, open.id, sent.id, open.id, "nope01", "nope01", "nope02"]);
+	assert.deepEqual(result.removed.map((comment) => comment.id), [open.id, sent.id, resolved.id], "removed comments keep document order and deduplicate repeated ids");
+	assert.deepEqual(result.unknown, ["nope01", "nope02"], "unknown ids are deduplicated in first-seen order");
+	assert.deepEqual(result.screenshotErrors, []);
+	assert.equal(existsSync(openShot), false, "removed comment screenshot is unlinked");
+	assert.equal(existsSync(keepShot), true, "kept comment screenshot stays on disk");
+	assert.deepEqual((await store.read("alpha")).comments.map((comment) => comment.id), [keep.id]);
+	assert.deepEqual(readdirSync(join(root, "alpha")).sort(), [".screenshots", "comments.json"], "no temp file is left behind");
+
+	// All-unknown batch writes nothing (neither modifying existing file nor creating a missing one).
+	const path = join(root, "alpha", "comments.json");
+	const before = readFileSync(path, "utf8");
+	utimesSync(path, 1000, 1000);
+	const beforeMtime = statSync(path).mtimeMs;
+	const noneFound = await store.removeMany("alpha", ["ghost1", "ghost1", "ghost2"]);
+	assert.deepEqual(noneFound, { removed: [], unknown: ["ghost1", "ghost2"], screenshotErrors: [] });
+	assert.equal(readFileSync(path, "utf8"), before);
+	assert.equal(statSync(path).mtimeMs, beforeMtime, "comments.json is not rewritten when nothing matches");
+
+	mkdirSync(join(root, "empty"));
+	const onEmpty = await store.removeMany("empty", ["ghost1"]);
+	assert.deepEqual(onEmpty, { removed: [], unknown: ["ghost1"], screenshotErrors: [] });
+	assert.equal(existsSync(join(root, "empty", "comments.json")), false, "missing comments.json is not created when nothing matches");
+});
+
+test("removeMany validates ids, unknown slugs and corrupt comments.json without writing", async (t) => {
+	const root = designRoot(t);
+	const store = fixedStore(root);
+	const keep = await store.add("alpha", INPUT);
+	const path = join(root, "alpha", "comments.json");
+	const before = readFileSync(path, "utf8");
+	const refused = (code: string) => (error: unknown) => error instanceof DesignCommentsError && error.code === code;
+
+	const overLimit = Array.from({ length: MAX_DESIGN_COMMENTS + 1 }, (_, index) => `c${index}`);
+	for (const ids of [[], null, "id0000", {}, ["../evil"], [keep.id, "bad id"], [keep.id, ""], [123], overLimit]) {
+		await assert.rejects(store.removeMany("alpha", ids as never), refused("invalid-input"), JSON.stringify(ids)?.slice(0, 60));
+	}
+	await assert.rejects(store.removeMany("missing", [keep.id]), refused("not-found"));
+	await assert.rejects(store.removeMany("../alpha", [keep.id]), refused("not-found"));
+	assert.equal(readFileSync(path, "utf8"), before, "refused removeMany leaves comments.json unchanged");
+
+	const broken = "{not json";
+	writeFileSync(path, broken);
+	await assert.rejects(store.removeMany("alpha", [keep.id]), refused("invalid-file"));
+	assert.equal(readFileSync(path, "utf8"), broken, "corrupt comments.json is never overwritten");
+});
+
+test("removeMany deletes comment records and reports per-id screenshotErrors without host-path leakage on EACCES", async (t) => {
+	if (process.getuid?.() === 0) return t.skip("running as root bypasses 0o555 directory permissions");
+	const root = designRoot(t);
+	const store = fixedStore(root);
+	const first = await store.add("alpha", { ...INPUT, comment: "First", screenshot: { mimeType: "image/png", data: PNG } });
+	const plain = await store.add("alpha", { ...INPUT, comment: "No screenshot" });
+	const second = await store.add("alpha", { ...INPUT, comment: "Second", screenshot: { mimeType: "image/png", data: PNG } });
+	const shotsDir = join(root, "alpha", ".screenshots");
+	const firstShot = join(shotsDir, `${first.id}.png`);
+	const secondShot = join(shotsDir, `${second.id}.png`);
+	assert.equal(existsSync(firstShot), true);
+	assert.equal(existsSync(secondShot), true);
+	t.after(() => { if (existsSync(shotsDir)) chmodSync(shotsDir, 0o755); });
+	chmodSync(shotsDir, 0o555);
+	let result: Awaited<ReturnType<typeof store.removeMany>>;
+	try {
+		result = await store.removeMany("alpha", [first.id, plain.id, second.id]);
+	} finally {
+		chmodSync(shotsDir, 0o755);
+	}
+	assert.deepEqual(result.removed.map((comment) => comment.id), [first.id, plain.id, second.id]);
+	assert.deepEqual(result.unknown, []);
+	assert.deepEqual(result.screenshotErrors, [
+		{ id: first.id, path: `design/alpha/.screenshots/${first.id}.png`, reason: "EACCES" },
+		{ id: second.id, path: `design/alpha/.screenshots/${second.id}.png`, reason: "EACCES" },
+	]);
+	assert.equal(JSON.stringify(result.screenshotErrors).includes(root), false, "host path is never leaked");
+	assert.deepEqual((await store.read("alpha")).comments, [], "all records are removed from comments.json");
+	assert.equal(existsSync(firstShot), true, "first PNG remains on disk when unlink is denied");
+	assert.equal(existsSync(secondShot), true, "second PNG remains on disk when unlink is denied");
+});
+
+test("removeMany reports per-id screenshotErrors without unlinking when a screenshot is a symlink or .screenshots is not a directory", async (t) => {
+	const root = designRoot(t);
+	const store = fixedStore(root);
+	const linked = await store.add("alpha", { ...INPUT, comment: "Linked", screenshot: { mimeType: "image/png", data: PNG } });
+	const regular = await store.add("alpha", { ...INPUT, comment: "Regular", screenshot: { mimeType: "image/png", data: PNG } });
+	const shotsDir = join(root, "alpha", ".screenshots");
+	const linkedShot = join(shotsDir, `${linked.id}.png`);
+	const regularShot = join(shotsDir, `${regular.id}.png`);
+	const target = join(root, "outside-batch-target.png");
+	writeFileSync(target, PNG);
+	rmSync(linkedShot);
+	symlinkSync(target, linkedShot);
+
+	const result = await store.removeMany("alpha", [linked.id, regular.id]);
+	assert.deepEqual(result.removed.map((comment) => comment.id), [linked.id, regular.id]);
+	assert.deepEqual(result.unknown, []);
+	assert.deepEqual(result.screenshotErrors, [
+		{ id: linked.id, path: `design/alpha/.screenshots/${linked.id}.png`, reason: "screenshot path is not a regular file" },
+	]);
+	assert.equal(JSON.stringify(result.screenshotErrors).includes(root), false, "host path is never leaked");
+	assert.deepEqual((await store.read("alpha")).comments, [], "both records are deleted from comments.json");
+	assert.equal(lstatSync(linkedShot).isSymbolicLink(), true, "symlink itself is not unlinked");
+	assert.equal(existsSync(target), true, "symlink target is not unlinked");
+	assert.equal(existsSync(regularShot), false, "regular screenshot is still unlinked");
+
+	const badDirA = await store.add("alpha", { ...INPUT, comment: "Bad dir A", screenshot: { mimeType: "image/png", data: PNG } });
+	const badDirB = await store.add("alpha", { ...INPUT, comment: "Bad dir B", screenshot: { mimeType: "image/png", data: PNG } });
+	rmSync(shotsDir, { recursive: true, force: true });
+	writeFileSync(shotsDir, "not a directory");
+	const badResult = await store.removeMany("alpha", [badDirA.id, badDirB.id]);
+	assert.deepEqual(badResult.removed.map((comment) => comment.id), [badDirA.id, badDirB.id]);
+	assert.deepEqual(badResult.screenshotErrors, [
+		{ id: badDirA.id, path: `design/alpha/.screenshots/${badDirA.id}.png`, reason: "design/alpha/.screenshots must be a directory" },
+		{ id: badDirB.id, path: `design/alpha/.screenshots/${badDirB.id}.png`, reason: "design/alpha/.screenshots must be a directory" },
+	]);
+	assert.equal(JSON.stringify(badResult.screenshotErrors).includes(root), false, "host path is never leaked");
+	assert.deepEqual((await store.read("alpha")).comments, []);
 });

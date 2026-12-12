@@ -6,7 +6,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { extname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DESIGN_CANVAS_ASSETS } from "./design-canvas-assets.ts";
-import { DESIGN_COMMENTS_FILE, DESIGN_COMMENT_LIMITS, DESIGN_SCREENSHOT_TYPES, DesignCommentsError, MAX_DESIGN_SCREENSHOT_BYTES, createDesignCommentStore, describeViewport, isDesignCommentId, truncateUtf16, viewportProblem, type DesignViewport, type StoredDesignComment } from "./design-comments.ts";
+import { DESIGN_COMMENTS_FILE, DESIGN_COMMENT_LIMITS, DESIGN_SCREENSHOT_TYPES, DesignCommentsError, MAX_DESIGN_COMMENTS, MAX_DESIGN_SCREENSHOT_BYTES, createDesignCommentStore, describeViewport, isDesignCommentId, truncateUtf16, viewportProblem, type DesignViewport, type StoredDesignComment } from "./design-comments.ts";
 import { DESIGN_FEATURE_PATH, DesignHandoffsError, createDesignHandoffStore, sendDesignHandoff, type DesignHandoffDelivery } from "./design-handoffs.ts";
 import { readSystemTokens } from "./design-system-tokens.ts";
 import { DesignLayoutError, createDesignLayoutStore } from "./design-layout.ts";
@@ -49,6 +49,8 @@ const LIMITS = Object.freeze({
 	commentBodyBytes: 8 * 1024 * 1024,
 	/** POST api/designs/<slug>/layout: up to 100 positions keyed by artboard paths of up to 512 characters. */
 	layoutBodyBytes: 64 * 1024,
+	/** POST api/designs/<slug>/comments/delete: up to MAX_DESIGN_COMMENTS (500) ids of up to 32 characters each. */
+	deleteBodyBytes: 32 * 1024,
 	...DESIGN_COMMENT_LIMITS,
 	manifestBytes: 256 * 1024,
 	fileBytes: 32 * 1024 * 1024,
@@ -936,8 +938,18 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 	async function deleteComment(req: IncomingMessage, res: ServerResponse, slug: string, id: string): Promise<void> {
 		await readJsonObject(req, true);
 		// Inside the delivery lock, so a delete never lands between a send-all's read and its markSent.
-		const removed = await exclusive(slug, () => store.remove(slug, id)).catch(storeFailure);
-		reply(res, 200, { ok: true, id: removed.id });
+		const { comment: removed, screenshotError } = await exclusive(slug, () => store.remove(slug, id)).catch(storeFailure);
+		reply(res, 200, screenshotError ? { ok: true, id: removed.id, screenshotError } : { ok: true, id: removed.id });
+	}
+
+	async function deleteComments(req: IncomingMessage, res: ServerResponse, slug: string): Promise<void> {
+		const body = await readJsonObject(req, false, LIMITS.deleteBodyBytes);
+		if (!Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > MAX_DESIGN_COMMENTS || !body.ids.every((id) => isDesignCommentId(id))) {
+			throw new HttpError(400, "invalid-ids");
+		}
+		// Inside the delivery lock, so a batch delete never lands between a send-all's read and its markSent.
+		const { removed, unknown, screenshotErrors } = await exclusive(slug, () => store.removeMany(slug, body.ids as string[])).catch(storeFailure);
+		reply(res, 200, { ok: true, deleted: removed.map((comment) => comment.id), unknown, ...(screenshotErrors.length > 0 ? { screenshotErrors } : {}) });
 	}
 
 	function broadcast(chunk: string): void {
@@ -1059,6 +1071,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 		const slug = safeSegment(rest[2]);
 		if (!slug || !SLUG.test(slug)) return undefined;
 		if (rest.length === 5 && rest[4] === "send-all") return (req, res) => sendAll(req, res, slug);
+		if (rest.length === 5 && rest[4] === "delete") return (req, res) => deleteComments(req, res, slug);
 		if (rest.length === 6 && rest[5] === "status") {
 			const id = safeSegment(rest[4]);
 			return id && isDesignCommentId(id) ? (req, res) => changeStatus(req, res, slug, id) : undefined;

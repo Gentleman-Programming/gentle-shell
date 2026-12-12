@@ -538,8 +538,47 @@ button:disabled { opacity: 0.5; cursor: default; }
 .gd-count:empty { display: none; }
 .gd-tabpanel[hidden], .gd-quality[hidden] { display: none; }
 
+.gd-comments-bar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 8px;
+}
+
 .gd-filter { margin-bottom: 8px; }
+.gd-comments-bar .gd-filter { margin-bottom: 0; }
 .gd-filter button[aria-pressed="true"] { border-color: var(--gd-accent); color: var(--gd-accent); }
+.gd-delete-all { margin-left: auto; }
+
+.gd-delete-all-confirm {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	margin-bottom: 8px;
+	padding: 8px;
+	border: 1px solid var(--gd-danger);
+	border-radius: 6px;
+	background: var(--gd-stage);
+}
+
+.gd-delete-all-confirm[hidden] { display: none; }
+.gd-delete-all-confirm-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.gd-danger { border-color: var(--gd-danger); color: var(--gd-danger); }
+
+.gd-select-all-row {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	margin-bottom: 8px;
+	color: var(--gd-muted);
+	cursor: pointer;
+}
+
+.gd-select-all-row[hidden] { display: none; }
+.gd-select-all-row input, .gd-comment-select { accent-color: var(--gd-accent); margin: 0; cursor: pointer; }
+.gd-select-all-row input:disabled, .gd-comment-select:disabled { cursor: default; }
+.gd-select-all-row input:focus-visible, .gd-comment-select:focus-visible { outline: 2px solid var(--gd-focus); outline-offset: 2px; }
 
 .gd-panel-empty { color: var(--gd-muted); margin: 8px 0; }
 
@@ -560,6 +599,15 @@ button:disabled { opacity: 0.5; cursor: default; }
 
 .gd-comment-item.gd-active { border-color: var(--gd-focus); }
 
+.gd-comment-row {
+	display: flex;
+	align-items: flex-start;
+	gap: 4px;
+	padding-left: 8px;
+}
+
+.gd-comment-select { margin-top: 10px; flex: none; }
+
 .gd-comment-show {
 	display: block;
 	white-space: normal;
@@ -569,6 +617,8 @@ button:disabled { opacity: 0.5; cursor: default; }
 	background: transparent;
 	padding: 8px;
 }
+
+.gd-comment-row .gd-comment-show { flex: 1; min-width: 0; padding-left: 4px; }
 
 .gd-comment-meta {
 	display: flex;

@@ -18,7 +18,16 @@ type Rect = { left: number; top: number; width: number; height: number };
 export const HTML_NS = "http://www.w3.org/1999/xhtml";
 export const SVG_NS = "http://www.w3.org/2000/svg";
 // index.html elements the canvas looks up by id whose tag matters to it; any other id is a div.
-const TAGS: Record<string, [string, string?]> = { "gd-back": ["button"], "gd-pins-toggle": ["button"], "gd-shortcuts": ["dialog"], "gd-sprite": ["svg", SVG_NS] };
+const TAGS: Record<string, [string, string?]> = {
+	"gd-back": ["button"],
+	"gd-pins-toggle": ["button"],
+	"gd-select-all": ["input"],
+	"gd-delete-all": ["button"],
+	"gd-delete-all-yes": ["button"],
+	"gd-delete-all-no": ["button"],
+	"gd-shortcuts": ["dialog"],
+	"gd-sprite": ["svg", SVG_NS],
+};
 
 export class FakeElement {
 	localName: string;
@@ -43,6 +52,7 @@ export class FakeElement {
 	// Set by the canvas on a comment card's screenshot.
 	alt = "";
 	checked = false;
+	indeterminate = false;
 	rect: Rect = { left: 0, top: 0, width: 0, height: 0 };
 	capturedPointers: number[] = [];
 	contentWindow: { posted: any[]; postMessage(message: any): void } | null = null;

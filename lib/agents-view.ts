@@ -1,5 +1,4 @@
-import { keyText } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, Key, matchesKey, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { Key, matchesKey, truncateToWidth, visibleWidth, type Component, type KeybindingsManager, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { measureAgentsViewLayout, type AgentsViewLayout } from "./agents-view-layout.ts";
 import { HOVER_ROLE, paintHoverable } from "./shell-hover.ts";
 import { emptyThread, isFinished, TASK_STATUS, THREAD_ITEM, type TaskRecord, type TaskStore, type TaskThread, type ThreadItem } from "./agents-protocol.ts";
@@ -33,6 +32,8 @@ export interface AgentsViewDeps {
 	store: TaskStore;
 	sessionId?: string;
 	presence?: { profile: string; target?: Readonly<Target> };
+	/** The keybindings pi injects into a ctx.ui.custom component: the overlay matches and words its rebindable toggles through them. */
+	keybindings: Pick<KeybindingsManager, "matches" | "getKeys">;
 	now(): number;
 	onCancel(task: TaskRecord): void;
 	canCancel?(task: TaskRecord): boolean;
@@ -157,6 +158,13 @@ type VisibleRow =
 
 function rule(length: number): string {
 	return "─".repeat(Math.max(0, length));
+}
+
+// An action's key text in the words of pi's keyText, which reads the global
+// manager instead of the injected one: every key joined by "/", alt named
+// option on macOS (keybinding-hints.js formatKeyText, not exported by pi).
+function keyLabel(keybindings: AgentsViewDeps["keybindings"], action: typeof TOOLS_EXPAND_ACTION | typeof THINKING_TOGGLE_ACTION): string {
+	return keybindings.getKeys(action).map((key) => key.split("+").map((part) => (process.platform === "darwin" && part.toLowerCase() === "alt" ? "option" : part)).join("+")).join("/");
 }
 
 function fit(text: string, width: number): string {
@@ -404,7 +412,7 @@ export class AgentsView {
 		if (data === "q") return this.close();
 		if (matchesKey(data, Key.escape)) return this.back();
 		// The main transcript's toggles, through pi's rebindable actions.
-		const keybindings = getKeybindings();
+		const keybindings = this.deps.keybindings;
 		if (keybindings.matches(data, THINKING_TOGGLE_ACTION)) return this.toggleThinking();
 		if (keybindings.matches(data, TOOLS_EXPAND_ACTION)) return this.toggleToolOutput();
 		// Plain Home and End scroll only a transcript on screen; the narrow list
@@ -530,7 +538,7 @@ export class AgentsView {
 		const showsScrollbar = area !== undefined && area >= SCROLLBAR_MIN_WIDTH && layout.bodyRows >= 3;
 		const textWidth = area === undefined ? layout.threadWidth : this.threadTextWidth(layout, area);
 		this.lastThreadLines = 0;
-		const detail = area === undefined ? [] : this.threadWindow(layout.bodyRows, textWidth);
+		const detail = area === undefined ? [] : this.threadWindow(layout.bodyRows, textWidth, area);
 		this.pointerLayout = {
 			...layout,
 			narrowView: this.narrowView,
@@ -552,9 +560,13 @@ export class AgentsView {
 		const top = theme.fg(ROLE.FRAME, "╭─ ") + theme.fg(ROLE.TITLE, title) + theme.fg(ROLE.FRAME, ` ${rule(inner - visibleWidth(title) - 3 - controlsWidth)}`) + mode + close + theme.fg(ROLE.FRAME, "╮");
 		const body: string[] = [];
 		for (let row = 0; row < layout.bodyRows; row += 1) {
-			const track = this.pointerLayout.scrollbar === undefined ? "" : ` ${this.scrollbarCell(row)}`;
-			if (layout.mode === "panes") body.push(`${theme.fg(ROLE.FRAME, "│")} ${fit(this.taskLine(row), layout.listWidth)} ${theme.fg(ROLE.FRAME, "│")} ${fit(detail[row] ?? "", textWidth)}${track}${theme.fg(ROLE.FRAME, "│")}`);
-			else body.push(`${theme.fg(ROLE.FRAME, "│")} ${fit(this.narrowView === "list" ? this.taskLine(row) : detail[row] ?? "", textWidth)}${track} ${theme.fg(ROLE.FRAME, "│")}`);
+			// The task header row leaves the scrollbar column blank, so it spends the
+			// pane's full width; only the transcript rows give up the track's columns.
+			const header = row === 0 && area !== undefined;
+			const track = this.pointerLayout.scrollbar === undefined || header ? "" : ` ${this.scrollbarCell(row)}`;
+			const detailWidth = header ? area : textWidth;
+			if (layout.mode === "panes") body.push(`${theme.fg(ROLE.FRAME, "│")} ${fit(this.taskLine(row), layout.listWidth)} ${theme.fg(ROLE.FRAME, "│")} ${fit(detail[row] ?? "", detailWidth)}${track}${theme.fg(ROLE.FRAME, "│")}`);
+			else body.push(`${theme.fg(ROLE.FRAME, "│")} ${fit(this.narrowView === "list" ? this.taskLine(row) : detail[row] ?? "", detailWidth)}${track} ${theme.fg(ROLE.FRAME, "│")}`);
 		}
 		const keyHints = this.selectedRow()?.kind === "heading" ? [["←/→", "group"] as const, ...this.keys(layout.mode === "narrow")] : this.keys(layout.mode === "narrow");
 		const keys = keyHints.map(([key, label]) => `${theme.fg(ROLE.KEY, key)} ${theme.fg(ROLE.KEY_TEXT, label)}`).join("   ");
@@ -590,7 +602,9 @@ export class AgentsView {
 		const details = narrow && task ? [["tab", this.narrowView === "list" ? "details" : "back"]] as const : [];
 		const stop = task && this.canCancel(task) ? [["s", "Stop selected"]] as const : [];
 		const scope = this.deps.sessionId === undefined ? [] : [["a", SCOPE_KEY[this.scope]]] as const;
-		return [...KEYS.slice(0, 1), ...details, ...KEYS.slice(1, 3), ...stop, ...scope, ...KEYS.slice(3), [keyText(THINKING_TOGGLE_ACTION), "thinking"], ...EDGE_KEYS];
+		// The thinking toggle leads the hints, so the footer room left beside the
+		// controls at 80 columns still shows it.
+		return [[keyLabel(this.deps.keybindings, THINKING_TOGGLE_ACTION), "thinking"], ...KEYS.slice(0, 1), ...details, ...KEYS.slice(1, 3), ...stop, ...scope, ...KEYS.slice(3), ...EDGE_KEYS];
 	}
 
 	// A new scope reads from the top: selection, list window, and thread reset.
@@ -839,9 +853,11 @@ export class AgentsView {
 		// Rows depend on the width and the card preferences (a /gentle:customize
 		// change switches them under an item that keeps its identity), and a tool
 		// card's or thinking block's rows on its own visibility as well.
-		const layout = `${width}:${cardStyle()}:${cardContent()}`;
+		// The expand key the cards' hints name sizes their headings as well.
+		const expandKey = keyLabel(this.deps.keybindings, TOOLS_EXPAND_ACTION);
+		const layout = `${width}:${cardStyle()}:${cardContent()}:${expandKey}`;
 		const expandedTools = this.toolOverrides.get(taskId);
-		const options = { showThinking: this.showThinking, showThinkingItems: this.thinkingOverrides, showToolOutput: this.showToolOutput, expandedTools };
+		const options = { showThinking: this.showThinking, showThinkingItems: this.thinkingOverrides, showToolOutput: this.showToolOutput, expandedTools, expandKey };
 		const lines: string[] = [];
 		const cards: Array<{ callId: string } | { thinking: string } | undefined> = [];
 		// A hidden item leaves no gap of its own behind, and main-transcript
@@ -887,7 +903,7 @@ export class AgentsView {
 			// The click target carries the same key the block rendered under.
 			let card: { callId: string } | { thinking: string } | undefined;
 			if (item.kind === THREAD_ITEM.TOOL) {
-				entry.expandable ??= expandableTool(item, this.deps.theme, width);
+				entry.expandable ??= expandableTool(item, this.deps.theme, width, expandKey);
 				if (entry.expandable) card = { callId: item.callId };
 			} else if (thinkingKey !== undefined) card = { thinking: thinkingKey };
 			push(entry.rows, card);
@@ -896,7 +912,9 @@ export class AgentsView {
 		return lines;
 	}
 
-	private threadWindow(rows: number, width: number): string[] {
+	// `width` is the transcript's text width; `headerWidth` the pane's, which
+	// the task header row spends whole.
+	private threadWindow(rows: number, width: number, headerWidth: number): string[] {
 		const task = this.selectedTask();
 		if (!task) {
 			// Nothing is displayed in this pane, so stale card rows must not stay clickable.
@@ -904,7 +922,7 @@ export class AgentsView {
 			return [this.deps.theme.fg(ROLE.EMPTY, "Select a task to inspect its thread")];
 		}
 		const theme = this.deps.theme;
-		const header = theme.fg(ROLE.META, truncateToWidth(taskHeader(task, this.deps.now()), width, "…"));
+		const header = theme.fg(ROLE.META, truncateToWidth(taskHeader(task, this.deps.now()), headerWidth, "…"));
 		const lines = this.threadLines(task.id, this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width, true);
 		this.lastThreadLines = lines.length;
 		if (lines.length === 0) return [header, theme.fg(ROLE.EMPTY, task.error ?? EMPTY_THREAD)];

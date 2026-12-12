@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { getKeybindings, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentsView } from "../lib/agents-view.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
@@ -39,6 +39,7 @@ function harness(rows = 12, now = () => 10_000) {
 	const store = new TaskStore();
 	const view = new AgentsView({
 		theme: plainTheme,
+		keybindings: getKeybindings(),
 		rows,
 		store,
 		sessionId: "current-session-id",
@@ -211,6 +212,7 @@ test("a finished task's row offers no stop control and ignores the stop key", ()
 	view.dispose();
 	const cancelView = new AgentsView({
 		theme: plainTheme,
+		keybindings: getKeybindings(),
 		rows: 12,
 		store,
 		sessionId: "current-session-id",

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { getKeybindings, visibleWidth, type KeybindingsManager, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord, type ThreadLimits } from "../lib/agents-protocol.ts";
 import { renderThreadItem } from "../lib/agents-thread-view.ts";
 import { AgentsView, taskHeader, type AgentsViewTheme } from "../lib/agents-view.ts";
@@ -12,7 +12,7 @@ import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-inte
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
-import { installAppKeybindings } from "./app-keybindings.ts";
+import { appKeybindings, installAppKeybindings } from "./app-keybindings.ts";
 
 installAppKeybindings();
 
@@ -25,7 +25,7 @@ function task(id: string, overrides: Partial<TaskRecord> = {}): TaskRecord {
 	return { id, agent: "explore", mode: "task", prompt: "p", label: "p", cwd: "/r", parentSessionId: "s", status: TASK_STATUS.RUNNING, createdAt: 1000, startedAt: 1000, endedAt: null, model: "gpt-5.6-terra", thinking: undefined, sessionPath: "/sessions/x.jsonl", error: null, result: null, lastStep: "grep", lastActivityAt: 1000, turns: 0, toolCalls: 0, tokens: 34_000, cost: 0.27, ...overrides };
 }
 
-function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?: (task: TaskRecord) => boolean, theme: AgentsViewTheme = plainTheme, limits: Partial<ThreadLimits> = {}) {
+function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?: (task: TaskRecord) => boolean, theme: AgentsViewTheme = plainTheme, limits: Partial<ThreadLimits> = {}, keybindings: KeybindingsManager = getKeybindings()) {
 	const store = new TaskStore(limits);
 	const events: string[] = [];
 	let renders = 0;
@@ -34,6 +34,7 @@ function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?:
 		rows,
 		store,
 		sessionId,
+		keybindings,
 		now: () => 61_000,
 		canCancel,
 		onCancel: (entry) => events.push(`cancel:${entry.id}`),
@@ -386,7 +387,7 @@ test("AgentsView renders the frame with the task list and the selected thread's 
 	const plain = lines.map(stripAnsi);
 	assert.equal(plain.length, 8);
 	assert.match(plain[0], /^╭─ ❀ Agents · this session · 1 active · 1 finished ─+ \[F Fullscreen\] \[× Close\]╮$/);
-	assert.match(plain[1], /▸ └ ◐ Subagent explore.*explore · running · gpt-5\.6-terra · 34k · \$0\.270 · 1m…/);
+	assert.match(plain[1], /▸ └ ◐ Subagent explore.*explore · running · gpt-5\.6-terra · 34k · \$0\.270 · 1m00s/, "the header row spends the pane's full width, as on origin/main");
 	assert.match(plain[2], /line 2/, "the thread window follows the tail");
 	assert.match(plain[3], /line 3/);
 	assert.match(plain.join("\n"), /Subagent worker/, "the session's own finished task now stays listed as history");
@@ -791,6 +792,7 @@ test("AgentsView reads live rows, preserves manual scroll and selection, and inv
 	let rows = 8;
 	const view = new AgentsView({
 		theme: plainTheme,
+		keybindings: getKeybindings(),
 		rows: () => rows,
 		store,
 		sessionId: "s",
@@ -830,6 +832,7 @@ test("AgentsView rejects cached-height pointer input before the live resize rend
 	let rows = 8;
 	const view = new AgentsView({
 		theme: plainTheme,
+		keybindings: getKeybindings(),
 		rows: () => rows,
 		store,
 		sessionId: "s",
@@ -996,7 +999,7 @@ test("AgentsView draws a scrollbar column beside the transcript with a thumb onl
 	store.add(task("a"));
 	for (let index = 0; index < 20; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `part ${index}\n` }, 2000);
 	const lines = view.render(80).map(stripAnsi);
-	assert.equal(lines[1][78], " ", "the transcript header row keeps no scrollbar cell");
+	assert.doesNotMatch(lines[1][78], /[│┃]/, "the transcript header row keeps no scrollbar cell");
 	assert.equal(lines[2][77], " ", "one blank column separates the track from the transcript content");
 	assert.equal(lines[2][78], "│", "the track fills the transcript pane's last column");
 	assert.equal(lines[3][78], "│");
@@ -1352,6 +1355,64 @@ test("AgentsView footer hints no longer advertise the ctrl+o tools toggle", () =
 	assert.ok(footer.length > 0, "the footer with the thinking hint is rendered");
 	assert.equal(footer.includes("ctrl+o tools"), false, "the tool-output toggle leaves the footer hints");
 	assert.equal(footer.includes("ctrl+t thinking"), true, "the thinking hint stays");
+});
+
+test("AgentsView task header row spends the full pane width, which the scrollbar leaves blank on that row", () => {
+	const { store, view } = harness(12);
+	store.restore(task("a"), { ...emptyThread(), items: Array.from({ length: 30 }, (_, index) => ({ kind: "text" as const, text: `line ${index}` })) });
+	const narrow = view.render(80).map(stripAnsi);
+	// origin/main, before the scrollbar, clipped this header at the 50-column pane.
+	assert.ok(narrow[1]?.endsWith("│ explore · running · gpt-5.6-terra · 34k · $0.270 …│"), `the header keeps origin/main's text at 80 columns: ${narrow[1]}`);
+	assert.match(narrow[3] ?? "", / [│┃]│$/, "transcript rows still give up the scrollbar's columns");
+	const wide = view.render(120).map(stripAnsi);
+	assert.match(wide[1] ?? "", /│ explore · running · gpt-5\.6-terra · 34k · \$0\.270 · 1m00s {24}│$/, "a header that fits renders whole at 120 columns");
+	view.dispose();
+});
+
+test("AgentsView footer shows the thinking hint at 80 and 120 columns without displacing the controls", () => {
+	for (const fullscreen of [false, true]) {
+		for (const width of [80, 120]) {
+			const { store, view } = harness(12);
+			store.add(task("a"));
+			view.render(width);
+			if (fullscreen) view.handleInput("F");
+			const frame = view.render(width).map(stripAnsi);
+			const footer = frame[frame.length - 2] ?? "";
+			const where = `${fullscreen ? "fullscreen" : "panes"} at ${width} columns`;
+			for (const control of ["[ Follow ]", "[ Open session ]", "[Stop]", "[Scope]"]) assert.ok(footer.includes(control), `${control} stays in the footer, ${where}: ${footer}`);
+			assert.ok(frame[0]?.includes("[× Close]"), `Close stays in the header, ${where}`);
+			assert.ok(footer.includes("ctrl+t thinking"), `the thinking hint is visible, ${where}: ${footer}`);
+			view.dispose();
+		}
+	}
+});
+
+test("AgentsView matches and words the expand and thinking toggles through the injected keybindings", () => {
+	// The process-wide manager keeps ctrl+o and ctrl+t; only the injected one is rebound.
+	const keybindings = appKeybindings({ toolsExpand: "ctrl+y", thinkingToggle: "ctrl+g" });
+	const { store, view } = harness(16, "s", undefined, plainTheme, {}, keybindings);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "secret reasoning" },
+		{ kind: "tool" as const, callId: "call", name: "bash", args: {}, output: Array.from({ length: 8 }, (_, index) => `secret stdout ${index}`).join("\n"), running: false, isError: false },
+	] });
+	const text = () => stripAnsi(view.render(120).join("\n"));
+	const initial = text();
+	assert.match(initial, /ctrl\+g thinking/, "the footer names the rebound thinking key");
+	assert.doesNotMatch(initial, /ctrl\+t thinking/);
+	assert.match(initial, /ctrl\+y to expand/, "the card names the rebound expand key");
+	assert.doesNotMatch(initial, /ctrl\+o to expand/);
+	view.handleInput("\x0f");
+	view.handleInput("\x14");
+	const defaults = text();
+	assert.doesNotMatch(defaults, /secret stdout 0/, "the default expand key no longer toggles");
+	assert.doesNotMatch(defaults, /secret reasoning/, "the default thinking key no longer toggles");
+	view.handleInput("\x19");
+	view.handleInput("\x07");
+	const rebound = text();
+	assert.match(rebound, /secret stdout 0/, "the rebound expand key expands the tool output");
+	assert.match(rebound, /ctrl\+y to collapse/, "the expanded card names the rebound key");
+	assert.match(rebound, /secret reasoning/, "the rebound thinking key reveals the thinking block");
+	view.dispose();
 });
 
 test("AgentsView footer hints place ctrl+home top and ctrl+end bottom right after ctrl+t thinking", () => {
@@ -1946,11 +2007,12 @@ test("a quiet card whose collapsed heading clips its title expands by click, and
 	view.dispose();
 });
 
-test("ctrl+o renders an expanded generic argument of two hundred thousand rows without overflowing the call-argument limit", () => {
+test("ctrl+o renders an expanded generic argument of two hundred thousand lines capped like tool output", () => {
 	// CodeRabbit U27: the RPC reader bounds tool output, not an argument
-	// string. Expanded, one row renders per argument line, and appending those
+	// string. Expanded, one row rendered per argument line, and appending those
 	// rows through a spread threw RangeError before the frame could return (the
-	// call-argument limit of this Node sits between 120,000 and 125,000).
+	// call-argument limit of this Node sits between 120,000 and 125,000). The
+	// expanded argument now keeps the output cap and names what it leaves out.
 	const rows = 200_000;
 	const value = Array.from({ length: rows }, (_, index) => `arg line ${index}`).join(NL);
 	const { store, view } = harness(8);
@@ -1961,8 +2023,9 @@ test("ctrl+o renders an expanded generic argument of two hundred thousand rows w
 	assert.match(text(), /tools_search/, "the collapsed card shows its clipped head");
 	view.handleInput(String.fromCharCode(15));
 	let expanded: string[] = [];
-	assert.doesNotThrow(() => { expanded = view.render(80); }, "an expanded block beyond the call-argument limit still renders");
-	assert.equal(expanded.some((row) => threadPaneText(row) === `arg line ${rows - 1}`), true, "Follow keeps the last expanded row in view");
+	assert.doesNotThrow(() => { expanded = view.render(80); }, "an expanded block of a huge argument still renders");
+	assert.equal(expanded.some((row) => threadPaneText(row).endsWith(` more characters)`)), true, "Follow keeps the cap's notice, the last expanded row, in view");
+	assert.equal(expanded.some((row) => threadPaneText(row) === `arg line ${rows - 1}`), false, "the argument's tail past the cap is left out");
 	view.handleInput(`${ESC}[1;5H`);
 	assert.match(text(), /query: arg line 0/, "ctrl+home reaches the first expanded row");
 	view.handleInput(String.fromCharCode(15));
@@ -2015,7 +2078,7 @@ test("a peer thinking block that front retention moved into the slot of a reveal
 	// Presence rejects symlinked profile ancestors, and macOS tmpdir() lives
 	// under the /var -> /private/var symlink, so the fixture uses the canonical path.
 	const profile = mkdtempSync(join(realpathSync(tmpdir()), "agents-view-retention-"));
-	const view = new AgentsView({ theme: plainTheme, rows: 16, store: new TaskStore(), sessionId: "local", now: () => 61_000, onCancel: () => {}, onOpen: () => {}, onClose: () => {}, requestRender: () => {}, presence: { profile } });
+	const view = new AgentsView({ theme: plainTheme, rows: 16, store: new TaskStore(), sessionId: "local", keybindings: getKeybindings(), now: () => 61_000, onCancel: () => {}, onOpen: () => {}, onClose: () => {}, requestRender: () => {}, presence: { profile } });
 	t.after(() => view.dispose());
 	t.after(() => rmSync(profile, { recursive: true, force: true }));
 	const session = { sessionId: "peer session", incarnation: randomUUID() };

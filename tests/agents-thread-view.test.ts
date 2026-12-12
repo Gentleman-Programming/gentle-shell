@@ -843,6 +843,20 @@ test("every rendered tool argument drops terminal control bytes, collapsed and e
 	assert.match(expanded, /"deep": "abcd/, "a nested string value keeps its printable text");
 });
 
+test("an expanded generic string argument is capped at the overlay's output cap with a visible notice, and the collapsed head stays bounded", () => {
+	// The RPC reader bounds tool output at 16,000 characters, not an argument:
+	// a megabyte string used to render one wrapped row per 76 characters.
+	const size = 1_000_000;
+	const call = { kind: "tool" as const, callId: "c", name: "mcp_search", args: { query: "x".repeat(size) }, output: "", running: false, isError: false };
+	const expanded = renderThreadItem(call, plainTheme, 80, { showToolOutput: true }).map(stripAnsi);
+	assert.ok(expanded.length <= Math.ceil(16_000 / 76) + 6, `the expanded card renders ${expanded.length} rows`);
+	assert.ok(expanded.some((row) => row.includes(`... (${size - 16_000} more characters)`)), "the expanded card says how much of the argument it leaves out");
+	assert.ok(expanded.some((row) => row.trim() === "query:") && expanded.some((row) => /^x{20,}$/.test(row.trim())), "the argument's head still shows, wrapped to the card");
+	const collapsed = renderThreadItem(call, plainTheme, 80).map(stripAnsi);
+	assert.ok(collapsed.length <= 5, `the collapsed card renders ${collapsed.length} rows`);
+	assert.ok(collapsed.some((row) => row.includes("query=\"xxx")) && collapsed.some((row) => row.trimEnd().endsWith("...")), "the collapsed head clips the argument with its ellipsis");
+});
+
 test("a collapsed generic head cuts each argument value before serializing it", () => {
 	// The head shows a hundred characters, so serializing a huge argument whole
 	// to keep them is wasted work: a value is read only as far as the head can

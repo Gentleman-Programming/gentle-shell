@@ -30,6 +30,8 @@ export interface ThreadRenderOptions {
 	thinkingKey?: string;
 	showToolOutput?: boolean;
 	expandedTools?: ReadonlyMap<string, boolean>;
+	/** The expand action's key text the cards' hints name: the overlay passes the key of the keybindings pi injected into it; without one, pi's configured key (keyText). */
+	expandKey?: string;
 }
 
 interface DefaultTextStyleLike {
@@ -112,9 +114,9 @@ const HIDDEN_THINKING_LABEL = "Thinking...";
 
 // The expand key's hint in the main transcript's words: stripAnsi(keyHint(
 // "app.tools.expand", ...)) is the key pi resolves for that rebindable action
-// and the description, which keyText yields without a painted theme.
-function toolHint(expanded: boolean): string {
-	return `${keyText("app.tools.expand")} to ${expanded ? "collapse" : "expand"}`;
+// and the description; `key` is that action's key text, unpainted.
+function toolHint(expanded: boolean, key: string): string {
+	return `${key} to ${expanded ? "collapse" : "expand"}`;
 }
 // Pi's generic tool row (render-utils.js): the collapsed args summary clips
 // at 100 characters, and the body previews its first ten lines
@@ -182,16 +184,16 @@ function quietCardInner(item: ToolItem, theme: AgentsThreadTheme, width: number)
 // room cannot hold inside the frame, so a title wider than that room has a
 // tail only the expansion reveals. The room is the one the collapsed card
 // sizes its title with once the clip makes it expandable: its own hint.
-function quietTitleClipped(item: ToolItem, glyph: string, theme: AgentsThreadTheme, inner: number): boolean {
+function quietTitleClipped(item: ToolItem, glyph: string, theme: AgentsThreadTheme, inner: number, key: string): boolean {
 	const [first = ""] = formatToolCall(item.name as QuietToolName, item.args ?? {}, theme).split("\n");
-	return visibleWidth(first) > headSummaryRoom(inner, glyph, toolHint(false));
+	return visibleWidth(first) > headSummaryRoom(inner, glyph, toolHint(false, key));
 }
 
 // Cards with output, a folded bash command, a quiet title its collapsed
 // heading clips, or a generic head whose collapsed argument pairs clip can
 // reveal more content; anything else is inert. `width` is the width the card
-// renders at.
-export function expandableTool(item: ToolItem, theme: AgentsThreadTheme, width: number): boolean {
+// renders at and `expandKey` the key its hint names, which sizes the heading.
+export function expandableTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expandKey = keyText("app.tools.expand")): boolean {
 	if (item.output.length > 0) return true;
 	// The codemode card and the quiet cards fold only what their body reveals:
 	// for a quiet card that is the later lines of a bash command or the tail
@@ -199,7 +201,7 @@ export function expandableTool(item: ToolItem, theme: AgentsThreadTheme, width: 
 	if (item.name === "codemode" || Object.hasOwn(TOOL_GLYPH, item.name)) {
 		if (item.name === "bash" && typeof item.args?.command === "string" && item.args.command.trimEnd().includes(String.fromCharCode(10))) return true;
 		// Only a quiet card reaches here: the codemode card's fixed title never clips.
-		return item.name !== "codemode" && quietTitleClipped(item, TOOL_GLYPH[item.name as QuietToolName], theme, quietCardInner(item, theme, width));
+		return item.name !== "codemode" && quietTitleClipped(item, TOOL_GLYPH[item.name as QuietToolName], theme, quietCardInner(item, theme, width), expandKey);
 	}
 	// The generic head clips its collapsed pairs at COLLAPSED_ARGS_CHARS, so the
 	// tail of the arguments stays hidden until the card expands.
@@ -208,8 +210,8 @@ export function expandableTool(item: ToolItem, theme: AgentsThreadTheme, width: 
 	return entries.length > 0 && genericArgPairs(entries).length > COLLAPSED_ARGS_CHARS;
 }
 
-function expandHint(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean): string | undefined {
-	return expandableTool(item, theme, width) ? toolHint(expanded) : undefined;
+function expandHint(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean, key: string): string | undefined {
+	return expandableTool(item, theme, width, key) ? toolHint(expanded, key) : undefined;
 }
 
 // Pi's replaceTabs (render-utils.js): tabs render as three spaces inside
@@ -236,6 +238,15 @@ function genericArgEntries(args: unknown): Array<[string, unknown]> {
 // transcript from returning a frame.
 const ARG_VALUE_CHARS = 16_000;
 const ARG_VALUE_PLACEHOLDER = "(argument too large)";
+
+// An expanded string argument keeps at most ARG_VALUE_CHARS characters, the
+// cap the RPC reader keeps of a tool's output, and names what it leaves out
+// in the generic body's "... (N more ...)" words.
+function expandedStringArg(value: string): string {
+	const kept = boundedArgValue(value, ARG_VALUE_CHARS).value as string;
+	const text = sanitizeTerminalText(kept);
+	return kept.length < value.length ? `${text}\n... (${value.length - kept.length} more characters)` : text;
+}
 
 // A copy of an argument value that serializes to about `budget` characters:
 // each string is cut before JSON.stringify escapes it, and a container stops
@@ -337,9 +348,10 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 	if (entries.length === 0) return [title];
 	if (expanded) {
 		return [title, ...entries.map(([key, value]) => {
-			// An expanded row shows a string value as the child sent it, so it is
-			// sanitized like the key; tabs and line breaks survive for the row formatting.
-			const text = typeof value === "string" ? sanitizeTerminalText(value) : argValueText(value, true);
+			// An expanded row shows a string value as the child sent it, up to the
+			// cap, so it is sanitized like the key; tabs and line breaks survive for
+			// the row formatting.
+			const text = typeof value === "string" ? expandedStringArg(value) : argValueText(value, true);
 			return theme.fg("muted", `  ${key}: ${replaceTabs(text).split("\n").join("\n    ")}`);
 		})];
 	}
@@ -351,7 +363,7 @@ function genericToolHead(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 // Pi's generic result fallback (tool-execution.js): the first ten output
 // lines in the toolOutput role with a muted expand row for the rest; an
 // errored call keeps its output tail visible in the error role instead.
-function genericToolBody(item: ToolItem, theme: AgentsThreadTheme, expanded: boolean): string[] {
+function genericToolBody(item: ToolItem, theme: AgentsThreadTheme, expanded: boolean, key: string): string[] {
 	if (item.output.length === 0) return item.running ? [theme.fg("muted", GENERIC_RUNNING_TEXT)] : [];
 	const lines = item.output.split("\n").map(replaceTabs);
 	if (expanded) return lines.map((line) => theme.fg(item.isError ? "error" : "toolOutput", line));
@@ -363,17 +375,17 @@ function genericToolBody(item: ToolItem, theme: AgentsThreadTheme, expanded: boo
 	const rows = shown.map((line) => theme.fg(item.isError ? "error" : "toolOutput", line));
 	const hidden = lines.length - shown.length;
 	if (hidden <= 0) return rows;
-	const more = theme.fg("muted", `... (${hidden} more lines, ${toolHint(false)})`);
+	const more = theme.fg("muted", `... (${hidden} more lines, ${toolHint(false, key)})`);
 	return item.isError ? [more, ...rows] : [...rows, more];
 }
 
 // One pi generic tool block (tool-execution.js): the rows sit inside a
 // Box(1,1) — a blank row above and below, one padding column — and every row
 // carries the theme's toolPendingBg background when the theme can paint it.
-function renderGenericTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean): string[] {
+function renderGenericTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean, key: string): string[] {
 	const inner = Math.max(1, width - 2);
 	const open = surfaceOpener(theme, genericBackgroundRole(item));
-	const rows = [...genericToolHead(item, theme, expanded, item.isError && open === ""), ...genericToolBody(item, theme, expanded)]
+	const rows = [...genericToolHead(item, theme, expanded, item.isError && open === ""), ...genericToolBody(item, theme, expanded, key)]
 		.flatMap((row) => row.split("\n").flatMap((line) => (line === "" ? [""] : wrapTextWithAnsi(line, inner))));
 	const boxed = (row: string): string => {
 		const room = Math.max(0, width - visibleWidth(row));
@@ -422,14 +434,14 @@ function codemodeBodyRows(item: ToolItem, theme: AgentsThreadTheme, tone: CardTo
 	return cardBodyRows(painted, tone, theme, inner, { expanded, previewRows: CODEMODE_PREVIEW_ROWS });
 }
 
-function renderTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean): string[] {
+function renderTool(item: ToolItem, theme: AgentsThreadTheme, width: number, expanded: boolean, key: string): string[] {
 	// The codemode card mirrors the main context's own card exactly
 	// (codemode-renderer.ts): glyph λ, title "Code", the info tone on a
 	// finished call, and its output rows.
 	if (item.name === "codemode") {
 		const tone: CardTone = item.isError ? CARD_TONE.ERROR : item.running ? CARD_TONE.WARNING : CARD_TONE.INFO;
 		return floatRows(tone, theme, width, (inner) => {
-			const hint = expandHint(item, theme, width, expanded);
+			const hint = expandHint(item, theme, width, expanded, key);
 			return {
 				head: cardTopRows({ title: "Code", glyph: "λ", body: [], tone }, theme, inner, hint),
 				body: codemodeBodyRows(item, theme, tone, inner, expanded),
@@ -443,11 +455,11 @@ function renderTool(item: ToolItem, theme: AgentsThreadTheme, width: number, exp
 	const name = Object.hasOwn(TOOL_GLYPH, item.name) ? item.name as QuietToolName : undefined;
 	// Every other non-quiet tool (MCP tools, tools_search, unknown names)
 	// renders pi's generic row shape instead of a Gentle card.
-	if (name === undefined) return renderGenericTool(item, theme, width, expanded);
+	if (name === undefined) return renderGenericTool(item, theme, width, expanded, key);
 	const glyph = TOOL_GLYPH[name];
 	const tone = quietTone(item);
 	return floatRows(tone, theme, width, (inner) => {
-		const hint = expandHint(item, theme, width, expanded);
+		const hint = expandHint(item, theme, width, expanded, key);
 		return {
 			head: cardTopRows({ title: toolTitle(item, theme, headSummaryRoom(inner, glyph, hint), expanded), glyph, body: [], tone }, theme, inner, hint),
 			body: quietBodyRows(item, name, theme, tone, inner, expanded),
@@ -483,7 +495,7 @@ export function renderThreadItem(item: ThreadItem, theme: AgentsThreadTheme, wid
 		case THREAD_ITEM.NOTE:
 			return plainBlock(item.text, theme, "muted", width);
 		case THREAD_ITEM.TOOL:
-			return renderTool(item, theme, width, options.expandedTools?.get(item.callId) ?? options.showToolOutput === true);
+			return renderTool(item, theme, width, options.expandedTools?.get(item.callId) ?? options.showToolOutput === true, options.expandKey ?? keyText("app.tools.expand"));
 		default:
 			return [];
 	}

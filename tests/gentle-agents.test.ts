@@ -9914,6 +9914,10 @@ test("subagent_send_message is one-way, names subagent_parent_message for interm
 		assert.match(description, /one-way/);
 		assert.match(description, /subagent_parent_message/);
 		assert.match(description, /urgent/);
+		// Steer is fire-and-forget (queued, not guaranteed receipt), so the
+		// description must not promise that the message reaches the child.
+		assert.match(description, /queued/);
+		assert.doesNotMatch(description, /reaches the child/);
 		// S4: the exact message reaches the child unchanged on the normal and
 		// urgent paths, and each success acknowledgement keeps its leading text
 		// verbatim while appending the one-way best-effort hint.

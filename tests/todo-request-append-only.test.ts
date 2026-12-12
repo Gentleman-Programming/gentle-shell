@@ -7,7 +7,10 @@ import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
+import { isolateProcessConfigHome } from "./isolated-config-home.ts";
 import installGentleTodo from "../extensions/gentle-todo.ts";
+
+isolateProcessConfigHome();
 
 // cost-speed-painpoints S15 (P1b). The todo hook added two hidden messages that broke the
 // request prefix: the reminder was request-local (in request k, gone in k+1) and the snapshot

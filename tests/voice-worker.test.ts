@@ -76,6 +76,7 @@ interface FakeOptions {
 	formats?: string[];
 	loadError?: string;
 	recognizerError?: string;
+	decodeError?: string;
 	text?: string;
 }
 
@@ -112,6 +113,7 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 		}
 		decode() {
 			this.decodes++;
+			if (fake.decodeError) throw new Error(fake.decodeError);
 		}
 		getResult() {
 			return { text: fake.text ?? "  hello world  " };
@@ -513,4 +515,43 @@ test("the recording limit during verification transcribes once the model is veri
 	reads.release();
 	await worker.done;
 	assert.deepEqual(worker.messages.at(-1), { schema: SCHEMA, type: "result", text: "hello world", truncated: true });
+});
+
+// ---- Live partials (S3): chunked re-decode while recording ----
+
+test("partials flag emits live partial decodes while recording and still finishes on stop", async (t) => {
+	const h = harness(t, { text: "hola parcial" });
+	h.send({ ...startRequest(h.paths), partials: true });
+	await h.waitFor(() => h.types().includes("recording"));
+	h.streams[0]!.options.onData(interleaved(48000 * 3, 2, () => 1000));
+	for (let i = 0; i < 4000 && !h.types().includes("partial"); i++) await new Promise((r) => setTimeout(r, 2));
+	assert.ok(h.types().includes("partial"), `partial emitted; messages: ${JSON.stringify(h.messages)}`);
+	assert.equal(h.messages.find((m) => m.type === "partial")!.text, "hola parcial");
+	h.send({ schema: SCHEMA, type: "stop" });
+	await h.done;
+	assert.equal(h.messages[h.messages.length - 1]!.type, "result");
+	assert.equal(h.exitCode(), 0);
+});
+
+test("without the partials flag the worker never emits partial messages", async (t) => {
+	const h = harness(t);
+	h.send(startRequest(h.paths));
+	await h.waitFor(() => h.types().includes("recording"));
+	h.streams[0]!.options.onData(interleaved(48000 * 3, 2, () => 1000));
+	await new Promise((r) => setTimeout(r, 3200));
+	assert.ok(!h.types().includes("partial"), "no partials without the flag");
+	h.send({ schema: SCHEMA, type: "cancel" });
+	await h.done;
+});
+
+test("a failing partial decode keeps the session alive until the final decode", async (t) => {
+	const h = harness(t, { decodeError: "boom" });
+	h.send({ ...startRequest(h.paths), partials: true });
+	await h.waitFor(() => h.types().includes("recording"));
+	h.streams[0]!.options.onData(interleaved(48000 * 3, 2, () => 1000));
+	await new Promise((r) => setTimeout(r, 3200));
+	assert.ok(!h.types().includes("error"), "a partial failure must not end the session");
+	h.send({ schema: SCHEMA, type: "stop" });
+	await h.done;
+	assert.deepEqual(h.messages[h.messages.length - 1], { schema: SCHEMA, type: "error", code: "decode" });
 });

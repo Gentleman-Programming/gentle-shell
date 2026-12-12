@@ -109,7 +109,7 @@ Delegation Triggers — each mechanism turns on only when its own trigger condit
 6. **Incident rule** — diagnose wrong cwd/worktree/git/tooling incidents separately before resuming.
 7. **Context backstop** — when the runtime signals it → delegate the next unit needing several steps. Bound command output (counts, `--stat`, `tail`).
 
-Background subagent policy: off (capability: ready)
+Background subagent policy: on (capability: ready)
 Receipt-driven development: unknown (native status unavailable); rules: background block, `orchestrator-delegation-reference.md`.
 
 Per-action table, Work Routing Ladder, Canonical Workflows: `orchestrator-delegation-reference.md`; blocking-prompt relays and provider defects: `orchestrator-prompts.md`.

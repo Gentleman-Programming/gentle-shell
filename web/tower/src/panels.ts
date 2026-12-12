@@ -201,7 +201,7 @@ export async function openArtifact(s: TowerSnapshot, a: TowerArtifact): Promise<
 		if (!r.ok) throw new Error(String(r.status));
 		const text = await r.text();
 		if (a.kind === "doc") { paper.innerHTML = renderMarkdown(text); return; }
-		mermaidReady ??= import("mermaid").then((m) => { m.default.initialize({ startOnLoad: false, securityLevel: "strict", theme: "dark" }); return m.default; });
+		mermaidReady ??= import("mermaid").then((m) => { m.default.initialize({ startOnLoad: false, securityLevel: "strict", theme: "dark", layout: "dagre", look: "classic" }); return m.default; });
 		const mermaid = await mermaidReady;
 		const { svg } = await mermaid.render(`mmd-${Date.now()}`, text);
 		paper.innerHTML = svg;

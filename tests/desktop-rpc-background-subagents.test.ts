@@ -57,7 +57,7 @@ function realOwner(t: test.TestContext, processEnv: NodeJS.ProcessEnv = {}) {
 	return { bridge, globalFile: join(configHome, BACKGROUND_SUBAGENTS_FILE), projectFile: join(cwd, ".pi", "gentle-ai", BACKGROUND_SUBAGENTS_FILE) };
 }
 
-const DEFAULT_STATE: DesktopBackgroundSubagentsState = { effective: "off", source: "default", malformed: false, projectFile: "absent", globalFile: "absent", capability: "ready" };
+const DEFAULT_STATE: DesktopBackgroundSubagentsState = { effective: "on", source: "default", malformed: false, projectFile: "absent", globalFile: "absent", capability: "ready" };
 
 async function token(bridge: DesktopBackgroundSubagentsBridge, policy: "on" | "off"): Promise<string> {
 	const outcome = await bridge.handle("set_background_subagents", { policy });
@@ -93,7 +93,7 @@ test("the Desktop transport advertises both methods once and no new event", asyn
 	await commands.get("gentle:desktop")!.handler(JSON.stringify({ schema: DESKTOP_RPC_SCHEMA, requestId: "cap", method: "capabilities", params: {} }), host);
 	const data = JSON.parse(widgets.at(-1)!).data;
 	for (const method of DESKTOP_BACKGROUND_SUBAGENTS_METHODS) assert.equal(data.methods.filter((name: string) => name === method).length, 1);
-	assert.deepEqual(data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 });
 
 // ---- The real owner ----
@@ -102,7 +102,7 @@ test("get_background_subagents reads the owner's resolution without paths", asyn
 	const owner = realOwner(t);
 	assert.deepEqual(await owner.bridge.handle("get_background_subagents", {}), { ok: true, data: DEFAULT_STATE });
 	writeFileSync(owner.projectFile, "{ broken");
-	assert.deepEqual(await owner.bridge.handle("get_background_subagents", {}), { ok: true, data: { ...DEFAULT_STATE, source: "project", malformed: true, projectFile: "present" } });
+	assert.deepEqual(await owner.bridge.handle("get_background_subagents", {}), { ok: true, data: { ...DEFAULT_STATE, effective: "off", source: "project", malformed: true, projectFile: "present" } });
 });
 
 test("set_background_subagents asks first, writes the global file only with the shown token, and answers the re-read", async (t) => {
@@ -137,7 +137,7 @@ test("a write a project file outranks reports the unchanged effective policy", a
 	const owner = realOwner(t);
 	writeFileSync(owner.projectFile, JSON.stringify({ schema: BACKGROUND_SUBAGENTS_SCHEMA, policy: "off" }));
 	const outcome = await owner.bridge.handle("set_background_subagents", { policy: "on", confirmationToken: await token(owner.bridge, "on") });
-	assert.deepEqual(outcome, { ok: true, data: { status: "applied", policy: "on", changed: true, state: { ...DEFAULT_STATE, source: "project", projectFile: "present", globalFile: "present" } } });
+	assert.deepEqual(outcome, { ok: true, data: { status: "applied", policy: "on", changed: true, state: { ...DEFAULT_STATE, effective: "off", source: "project", projectFile: "present", globalFile: "present" } } });
 });
 
 test("malformed set params are rejected before the owner and write nothing", async (t) => {

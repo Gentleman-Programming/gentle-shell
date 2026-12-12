@@ -9,6 +9,7 @@ import {
 } from "./session-profile-disk-reader.ts";
 import {
  createSessionProfileBind,
+ createSessionProfileSnapshotBind,
  createSessionProfileClear,
  createSessionProfileStartupBind,
  isSessionProfileFamilyEntry,
@@ -88,6 +89,13 @@ export interface SessionProfileAttachment {
  bind(
   name: string,
   models: SessionProfileBindPayload["modelProfiles"],
+  startup?: SessionProfileStartupState,
+ ): SessionProfileAppendOutcome;
+ /** Bind an edited private copy (gentle-shell#3840): the copy routes, the name is provenance, no store write. */
+ bindSnapshot(
+  name: string,
+  models: SessionProfileBindPayload["modelProfiles"],
+  sourceDigest?: string,
   startup?: SessionProfileStartupState,
  ): SessionProfileAppendOutcome;
  /** Record the profile the session took at startup (gentle-shell#2742). */
@@ -479,6 +487,10 @@ export function createSessionProfileAppendController(
    bind: (name, models, startup) =>
     live()
      ? append(createSessionProfileBind(name, models, startup))
+     : unavailable("detached-source"),
+   bindSnapshot: (name, models, sourceDigest, startup) =>
+    live()
+     ? append(createSessionProfileSnapshotBind(name, models, sourceDigest, startup))
      : unavailable("detached-source"),
    bindStartup: (origin, name, models) =>
     live()

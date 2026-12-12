@@ -225,7 +225,7 @@ test("S4: the choice offers its own-answer entry by default and consent relays m
 // allowCustomResponse/options schema descriptions moved to the opt-out
 // "Type your answer" free-text default; the schema shape is unchanged.
 const DECLARATION_DIGESTS = {
-	ask_user_choice: "ceab2f357cf7b4d6dd769dcd9592b6859be3277f141c20078a402d6ddaeebcba",
+	ask_user_choice: "04bf2c8668de894abeb055c6fa96444861acb7adc521ba0e84c2298b2d467373",
 	ask_user_question: "3252d437f1da7cc2836dfc061c1dd9a70c018837c2b481b0be1fee5c5e76eb22",
 } as const;
 

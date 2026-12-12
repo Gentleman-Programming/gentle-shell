@@ -83,6 +83,13 @@ export interface AutoPermissionResult {
 	actualModel: AutoPermissionModel | null;
 	usage: AutoPermissionUsage;
 	usageKnown: boolean;
+	/** Class of context that held secret-shaped text; never the value. Only with code "redacted-context". */
+	redactedSource?: AutoPermissionRedactedSource;
+}
+export type AutoPermissionRedactedSource = "request" | "action" | "memory" | "cwd" | "evidence";
+class RedactedContextError extends Error {
+	readonly source: AutoPermissionRedactedSource;
+	constructor(source: AutoPermissionRedactedSource) { super("redacted-context"); this.source = source; }
 }
 export interface AutoPermissionClassifierOptions {
 	deadlineMs?: number;
@@ -141,6 +148,13 @@ const secretText = { test(value: string): boolean {
 	}
 	return false;
 } };
+/** True when any string or key inside a JSON-shaped value would be redacted from classifier context. */
+export function isSecretShaped(value: unknown): boolean {
+	if (typeof value === "string") return secretText.test(value);
+	if (Array.isArray(value)) return value.some(isSecretShaped);
+	if (value && typeof value === "object") return Object.entries(value).some(([key, item]) => secretText.test(key) || isSecretShaped(item));
+	return false;
+}
 
 // The admission loop accepts exactly one inspection call per response; ask Responses APIs not to
 // batch calls. A provider that ignores this still hits the existing single-call rejection.
@@ -161,12 +175,14 @@ function inspectionTools(paths: string[]): NonNullable<Context["tools"]> {
  * (accessors, custom prototypes, toJSON, cycles) is rejected rather than executing serializers. */
 function prepare(r: AutoPermissionRequest): string {
 	let nodes = 0, bytes = 0, redacted = false;
+	let section: AutoPermissionRedactedSource = "request", source: AutoPermissionRedactedSource = "request";
+	const redact = () => { if (!redacted) source = section; redacted = true; };
 	const seen = new Set<object>();
 	const text = (value: unknown): string => {
 		if (typeof value !== "string" || /[\p{Cf}\p{Cs}]/u.test(value)) throw Error("invalid-input");
 		bytes += Buffer.byteLength(value);
 		if (bytes > INPUT_BYTES) throw Error("input-too-large");
-		if (secretText.test(value)) { redacted = true; return "[REDACTED]"; }
+		if (secretText.test(value)) { redact(); return "[REDACTED]"; }
 		return value;
 	};
 	const json = (value: unknown, depth = 0): unknown => {
@@ -191,7 +207,7 @@ function prepare(r: AutoPermissionRequest): string {
 			text(key);
 			if (array && !/^(0|[1-9][0-9]*)$/.test(key)) throw Error("invalid-input");
 			if (secretKey.test(key) && !(["token", "max_tokens"].includes(key) && typeof d.value === "number" && Number.isFinite(d.value))
-				&& d.value !== null && d.value !== "") { redacted = true; (result as Record<string, unknown>)[key] = "[REDACTED]"; }
+				&& d.value !== null && d.value !== "") { redact(); (result as Record<string, unknown>)[key] = "[REDACTED]"; }
 			else (result as Record<string, unknown>)[key] = json(d.value, depth + 1);
 		}
 		seen.delete(value);
@@ -217,12 +233,14 @@ function prepare(r: AutoPermissionRequest): string {
 			|| !trustedMessages.includes(entry.reply) || /[\p{Cf}\p{Cs}]/u.test(entry.prompt) || secretText.test(entry.prompt)) return [];
 		return [{ prompt: text(entry.prompt), reply: entry.reply }];
 	});
+	section = "action"; // Evidence paths are derived from the action.
 	const evidencePaths = strings(r.evidencePaths ?? []);
 	if (evidencePaths.length > 12) throw new AutoPermissionEvidenceLimitError("path-count");
 	for (const path of evidencePaths) resolveAutoPermissionEvidencePath(r.cwd, evidencePaths, path);
 	const capturedAction = action(r.action);
 	let memoryContext: AutoPermissionMemoryContext | undefined;
 	if (r.memoryContext !== undefined) {
+		section = "memory";
 		const candidate = json(r.memoryContext) as AutoPermissionMemoryContext;
 		const args = capturedAction.input as Record<string, unknown> | null;
 		if (!candidate || Array.isArray(candidate) || typeof candidate !== "object" || Object.keys(candidate).length !== 4 ||
@@ -236,11 +254,11 @@ function prepare(r: AutoPermissionRequest): string {
 	const toolContext = projectToolContext(r.toolContext, capturedAction.toolName, value => secretText.test(value));
 	const omitted = r.omittedTrustedMessages;
 	if (omitted !== undefined && (!Number.isSafeInteger(omitted) || omitted < 1)) throw Error("invalid-input");
-	const payload = { trustedMessages, ...(omitted ? { omittedTrustedMessages: omitted } : {}), answeredPrompts, action: capturedAction, cwd: text(r.cwd),
-		restrictions: strings(r.restrictions ?? []), priorActions: [] as AutoPermissionAction[], evidencePaths,
+	const payload = { trustedMessages, ...(omitted ? { omittedTrustedMessages: omitted } : {}), answeredPrompts, action: capturedAction, cwd: (section = "cwd", text(r.cwd)),
+		restrictions: (section = "request", strings(r.restrictions ?? [])), priorActions: [] as AutoPermissionAction[], evidencePaths,
 		...(memoryContext ? { memoryContext } : {}), toolContext: undefined as AutoPermissionToolContext | undefined };
 	if (!r.cwd.trim()) throw Error("invalid-input");
-	if (redacted) throw Error("redacted-context");
+	if (redacted) throw new RedactedContextError(source);
 	const toolBytes = Buffer.byteLength(JSON.stringify(inspectionTools(evidencePaths)));
 	const fits = () => Buffer.byteLength(systemFor(omitted)) + Buffer.byteLength(JSON.stringify(payload)) + toolBytes <= INPUT_BYTES;
 	if (!fits()) throw Error("input-too-large");
@@ -260,7 +278,11 @@ function prepare(r: AutoPermissionRequest): string {
 	for (let i = history.length - 1; i >= 0; i--) {
 		const saved = { bytes, nodes, redacted };
 		let captured: AutoPermissionAction;
-		try { captured = action(descriptors[String(i)].value); }
+		try {
+			captured = action(descriptors[String(i)].value);
+			// Optional history with secret-shaped text is omitted whole; it must not refuse the live action.
+			if (redacted) { seen.clear(); ({ bytes, nodes, redacted } = saved); continue; }
+		}
 		catch (error) {
 			if (errorCode(error, "invalid-input") !== "input-too-large") throw error;
 			seen.clear(); // No recursive projection remains active after dropping a whole record.
@@ -273,7 +295,6 @@ function prepare(r: AutoPermissionRequest): string {
 			({ bytes, nodes, redacted } = saved);
 		}
 	}
-	if (redacted) throw Error("redacted-context");
 	return JSON.stringify(payload);
 }
 function accounting(message?: AssistantMessage): { usage: AutoPermissionUsage; usageKnown: boolean } {
@@ -333,8 +354,11 @@ export class AutoPermissionClassifier {
 			actualModel: null, usage: emptyUsage(), usageKnown: false };
 		const fail = (code: AutoPermissionError, evidenceLimit?: AutoPermissionEvidenceLimit): AutoPermissionResult =>
 			({ ...base, code, reason: REASONS[code], diagnostic: diagnostic(returnPath, evidenceLimit) });
-		const failError = (error: unknown, fallback: AutoPermissionError) => fail(errorCode(error, fallback),
-			error instanceof AutoPermissionEvidenceLimitError ? error.evidenceLimit : undefined);
+		const failError = (error: unknown, fallback: AutoPermissionError) => {
+			const result = fail(errorCode(error, fallback),
+				error instanceof AutoPermissionEvidenceLimitError ? error.evidenceLimit : undefined);
+			return error instanceof RedactedContextError ? { ...result, redactedSource: error.source } : result;
+		};
 		const current = () => { try { return r.isCurrent() === true; } catch { return false; } };
 		if (this.active) return fail("busy");
 		if (r.signal?.aborted) return fail("cancelled");
@@ -427,7 +451,7 @@ export class AutoPermissionClassifier {
 					if (!current()) return fail("revoked");
 					if (typeof evidence === "string") return fail(evidence);
 					if ("error" in evidence) return failError(evidence.error, "evidence-unavailable");
-					if (secretText.test(evidence.value.content)) return fail("redacted-context");
+					if (secretText.test(evidence.value.content)) return { ...fail("redacted-context"), redactedSource: "evidence" };
 					const text = JSON.stringify({ untrustedFileEvidence: evidence.value });
 					evidenceBytes += Buffer.byteLength(text) + Buffer.byteLength(JSON.stringify(tool)) + 512;
 					if (evidenceBytes > INPUT_BYTES) return fail("evidence-limit", "context-bytes");

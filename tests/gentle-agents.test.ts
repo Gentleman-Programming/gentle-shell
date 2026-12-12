@@ -11,7 +11,7 @@ import { installSessionChangeCapture } from "../lib/session-change-capture.ts";
 import { SessionChanges, type SessionChangeEvidence } from "../lib/session-changes.ts";
 import test, { after, afterEach, before, mock } from "node:test";
 import type { TestContext } from "node:test";
-import { generateUnifiedPatch, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createLocalBashOperations, generateUnifiedPatch, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { sidebarState } from "../lib/shell-sidebar.ts";
@@ -114,13 +114,20 @@ afterEach(() => resetFrozenInheritedProfilesForTesting());
 // this file's expectations never depend on the developer's own global
 // policy file (a real "on" file on the runner's machine would otherwise
 // flip every unrelated fixture's default mode to background).
+// The built-in default is now on, so this file pins the policy off: its fixtures
+// exercise the task-mode default (tests/background-subagents-default-mode.test.ts
+// owns the default-on mode resolution).
 const previousGentlePiConfigHome = process.env.GENTLE_PI_CONFIG_HOME;
+const previousBackgroundSubagents = process.env.GENTLE_PI_BACKGROUND_SUBAGENTS;
 process.env.GENTLE_PI_CONFIG_HOME = join(root, "gentle-ai-config-home");
+process.env.GENTLE_PI_BACKGROUND_SUBAGENTS = "off";
 after(async () => {
 	try { await stopActiveSessions(); }
 	finally {
 		if (previousGentlePiConfigHome === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
 		else process.env.GENTLE_PI_CONFIG_HOME = previousGentlePiConfigHome;
+		if (previousBackgroundSubagents === undefined) delete process.env.GENTLE_PI_BACKGROUND_SUBAGENTS;
+		else process.env.GENTLE_PI_BACKGROUND_SUBAGENTS = previousBackgroundSubagents;
 		rmSync(root, TEST_DIR_REMOVAL);
 	}
 });
@@ -1653,6 +1660,84 @@ test("a child without owned IPC never registers background job tools even with t
 	const child = fakePi();
 	gentleAgents(child.pi, { GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_CHILD_JOBS: "1" });
 	assert.deepEqual([...child.tools.keys()], []);
+});
+
+// Use a foreground wrapper like a package-script launcher, not a bare shell PID.
+// A nonce identifies the listener; teardown never kills by port or by PID.
+for (const stop of ["job_stop", "session_shutdown"] as const) {
+	test(`owned nested listener: ${stop} through a child job registry`, async () => {
+		const dir = mkdtempSync(join(tmpdir(), "gentle-job-listener-"));
+		const token = crypto.randomUUID();
+		writeFileSync(join(dir, "wrapper.cjs"), `require('node:child_process').spawn(process.execPath, ['server.cjs'], {stdio:'inherit'})`);
+		writeFileSync(join(dir, "server.cjs"), `
+			const server = require('node:http').createServer((req, res) => {
+				res.end('${token}');
+				if (req.url === '/close/${token}') server.close();
+			});
+			server.listen(0, '127.0.0.1', () => {
+				const fs = require('node:fs');
+				fs.writeFileSync('port.tmp', String(server.address().port));
+				fs.renameSync('port.tmp', 'ready');
+			});
+			setTimeout(() => process.exit(1), 20000).unref();`);
+		const { child } = childJobsChild({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }, {
+			jobShell: () => ({ operations: createLocalBashOperations() }), jobOutputDir: () => dir,
+		});
+		const { ctx } = fakeContext();
+		Object.assign(ctx, { cwd: dir });
+		let url: string | undefined;
+		const probe = async (target: string) => {
+			try { return await (await fetch(target, { headers: { connection: "close" }, redirect: "error", signal: AbortSignal.timeout(2000) })).text(); }
+			catch (error) {
+				if (error instanceof TypeError && (error.cause as NodeJS.ErrnoException)?.code === "ECONNREFUSED") return undefined;
+				throw error;
+			}
+		};
+		try {
+			await child.tools.get("bash_background")!.execute("start", { command: "node wrapper.cjs", label: "listener" }, undefined, undefined, ctx);
+			await eventually(() => existsSync(join(dir, "ready")), "nested server did not start");
+			const endpoint = `http://127.0.0.1:${readFileSync(join(dir, "ready"), "utf8")}`;
+			assert.equal(await probe(endpoint), token);
+			url = endpoint;
+			if (stop === "job_stop") {
+				const result = await child.tools.get(stop)!.execute("stop", { job_id: "job-1" }, undefined, undefined, ctx);
+				assert.match(toolText(result), /runner ended.*process-tree termination is unconfirmed/i);
+			} else await child.fire(stop, ctx);
+			assert.equal(await probe(url), undefined, `owned listener still responds after ${stop}`);
+			url = undefined;
+			assert.equal(child.sent.length, 0);
+		} finally {
+			// Only for failure cleanup. A concurrent kill may reset the request;
+			// even a fixture that never advertised readiness expires on its own.
+			if (url && await probe(url).catch(() => undefined) === token) await probe(`${url}/close/${token}`).catch(() => undefined);
+			rmSync(dir, TEST_DIR_REMOVAL);
+		}
+	});
+}
+
+test("job_stop does not report a stopped runner or release child drain while cancellation is pending", async () => {
+	const jobs = fakeJobShell();
+	const release = Promise.withResolvers<{ exitCode: number }>();
+	let signal: AbortSignal | undefined;
+	const { child, frames } = childJobsChild({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }, {
+		jobShell: () => ({ operations: { exec: (_command, _cwd, options) => { signal = options.signal; return release.promise; } } }), jobOutputDir: () => jobs.dir,
+	});
+	const { ctx } = fakeContext();
+	try {
+		await child.tools.get("bash_background")!.execute("start", { command: "serve", label: "listener" }, undefined, undefined, ctx);
+		const result = child.tools.get("job_stop")!.execute("stop", { job_id: "job-1" }, undefined, undefined, ctx);
+		assert.ok(signal?.aborted);
+		const list = await child.tools.get("job_list")!.execute("list", {}, undefined, undefined, ctx);
+		assert.match(toolText(list), /job-1 · stopping · listener/);
+		await child.fire("agent_settled", ctx);
+		assert.equal(frames.at(-1)?.message, JSON.stringify({ running: 1, pending: true }));
+		const pending = await result;
+		assert.match(toolText(pending), /stop requested.*runner has not ended/i);
+		assert.equal((pending.details.gentleJobs as { status: string }).status, "stopping");
+		release.resolve({ exitCode: 0 });
+		await eventually(() => frames.at(-1)?.message === JSON.stringify({ running: 0, pending: false }), "release drain after the runner ends");
+		assert.equal(child.sent.length, 0);
+	} finally { release.resolve({ exitCode: 0 }); await jobIo(); jobs.cleanup(); }
 });
 
 test("a child reports its background job state to the parent and delivers the exit notice to its own session", async () => {
@@ -8641,7 +8726,7 @@ test("Herdr snapshot requests and session resume replay running jobs without cha
 		await h.fire("session_start", owner, { reason: "resume" });
 		assert.deepEqual((snapshots().at(-1)!.data as any).snapshot.jobs.map(({ id, label }: any) => ({ id, label })), [{ id: "job-1", label: "Build" }]);
 		assert.match(toolText(await h.tools.get("job_list")!.execute("list", {}, undefined, undefined, owner)), /job-1 · running · Build/);
-		assert.match(toolText(await h.tools.get("job_stop")!.execute("stop", { job_id: "job-1" }, undefined, undefined, owner)), /Stopped job-1/);
+		assert.match(toolText(await h.tools.get("job_stop")!.execute("stop", { job_id: "job-1" }, undefined, undefined, owner)), /Stop requested for job-1/);
 	} finally { await h.fire("session_shutdown", owner); jobs.cleanup(); }
 });
 
@@ -8730,8 +8815,8 @@ test("job_list and job_stop cover this session's jobs; stopped jobs send no noti
 		const listed = toolText(await tools.get("job_list")!.execute("l1", {}, undefined, undefined, ctx));
 		assert.match(listed, /job-1 · running · long/);
 		assert.match(listed, /job-2 · running · npm run dev/);
-		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stopped job-1/);
-		assert.equal(jobs.runs[0]!.signal?.aborted, true, "the job's process tree is killed");
+		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stop requested for job-1/);
+		assert.equal(jobs.runs[0]!.signal?.aborted, true, "the owned runner receives cancellation");
 		await assert.rejects(async () => tools.get("job_stop")!.execute("s2", { job_id: "job-9" }, undefined, undefined, ctx), /No background job job-9 in this session/);
 		await jobIo();
 		assert.equal(sent.length, 0, "a stopped job sends no exit notice");
@@ -9018,7 +9103,7 @@ test("monitor events wait for a busy parent's turn boundary and coalesce into on
 		assert.deepEqual(sent[0]!.options, { deliverAs: "steer", triggerTurn: true });
 		assert.match(String(sent[0]!.message.content), /reported 2 new lines:\nERROR a\nERROR b/);
 		// job_stop ends the monitor without any further notice.
-		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stopped job-1/);
+		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stop requested for job-1/);
 		jobs.runs[0]!.onData(Buffer.from("ERROR c\n"));
 		timers.run(200);
 		timers.run(60_000);

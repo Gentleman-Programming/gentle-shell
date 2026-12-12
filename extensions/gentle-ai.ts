@@ -332,6 +332,7 @@ import {
 	type ReviewLastEventClosureBinding,
 	type ReviewLastEventClosureV1,
 	type ReviewStatusV3,
+	type ReviewUnachievableLensSlotV3,
 	reviewContractTooOldRemediation,
 } from "../lib/review-integration-v2.ts";
 import { reconcileUnknownReviewLastEventCapture } from "../lib/review-last-event-controller.ts";
@@ -8730,6 +8731,21 @@ function withoutRawCollectInputs(raw: Record<string, unknown>): Record<string, u
 	return { ...raw, next_transition: transition };
 }
 
+// gentle-ai#5698: mirrors the provider's managedAssetsExecutableToken (internal/cli/review_operation_contract.go) so the withdraw hint quotes its executable exactly like the managed_assets_outdated continuation: a path inside the safe bare class stays bare, otherwise POSIX single quotes or Windows double quotes.
+const WITHDRAW_HINT_BARE_EXECUTABLE = /^[A-Za-z0-9/._+=@:,-]+$/;
+
+function withdrawHintExecutableToken(path: string): string {
+	if (WITHDRAW_HINT_BARE_EXECUTABLE.test(path)) return path;
+	if (process.platform === "win32") return `"${path.replaceAll("\"", "\\\"")}"`;
+	return `'${path.replaceAll("'", "'\\''")}'`;
+}
+
+// gentle-ai#5698: withdraw.command names the bare canonical `gentle-ai` (the decoder requires that exact rendering), so relaying it verbatim lets PATH resolve a different binary than the one that owns the lineage. Run the executable that produced this STATUS with the already-validated withdraw tokens in order; without a stamped executable the provider's command stays the hint. A multi-line path never reaches a one-line hint.
+function unachievableWithdrawHintCommand(withdraw: ReviewUnachievableLensSlotV3["withdraw"], executable: string | undefined): string {
+	if (executable === undefined || /[\r\n]/.test(executable)) return withdraw.command;
+	return `${withdrawHintExecutableToken(executable)} review capture-unachievable ${withdraw.arguments.map((argument) => argument.token).join(" ")}`;
+}
+
 function mapNativeTargetStatus(operation: ReviewControllerOperation, status: ReviewStatusV3, requestedLineageId?: string, workspaceRoot?: string): Record<string, unknown> {
 	if (
 		status.nextTransition?.kind === "collect" &&
@@ -8778,7 +8794,7 @@ function mapNativeTargetStatus(operation: ReviewControllerOperation, status: Rev
 			status: "blocked",
 			result: status.raw,
 			...(requestedLineageId === undefined ? {} : { requested_lineage_id: requestedLineageId }),
-			...(withdrawSlot === undefined ? {} : { hint: `run ${withdrawSlot.withdraw.command}` }),
+			...(withdrawSlot === undefined ? {} : { hint: `run ${unachievableWithdrawHintCommand(withdrawSlot.withdraw, status.executable)}` }),
 		};
 	}
 	if (

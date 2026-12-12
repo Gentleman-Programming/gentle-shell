@@ -3577,7 +3577,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		return runner.cancel(id, "cancelled by the cancel tool") ? text(`Cancelled task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
-	tool("send_message", "Steer a running subagent with a message delivered before its next model call. A plain message waits for a running tool call to finish; set urgent to interrupt that tool call (for example a stuck command) and deliver the message as the subagent's next prompt.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" }, urgent: { type: "boolean", description: "Interrupt the running tool call to deliver the message now." } } }, async (params) => {
+	tool("send_message", "Steer a running subagent with a message delivered before its next model call. Sending is one-way: the message is only queued for the child (best-effort, not guaranteed receipt), and no reply comes back through this tool; to receive an intermediate reply, ask the child to call `subagent_parent_message`. A plain message waits for a running tool call to finish; set urgent to interrupt that tool call (for example a stuck command) and deliver the message as the subagent's next prompt.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" }, urgent: { type: "boolean", description: "Interrupt the running tool call to deliver the message now." } } }, async (params) => {
 		const id = String(params.task_id);
 		const message = String(params.message ?? "");
 		if (params.urgent === true) {

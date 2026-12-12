@@ -1585,10 +1585,12 @@ test("gentle-ai-worker packages the exact scoped writer contract", () => {
 		"bash",
 		"codemode",
 		"mem_save",
+		"subagent_parent_message",
 	]);
-	assert.ok(
-		tools.every((tool) => !tool.startsWith("subagent_")),
-		"a subagent must not be able to delegate",
+	assert.deepEqual(
+		tools.filter((tool) => tool.startsWith("subagent_")),
+		["subagent_parent_message"],
+		"a subagent must not be able to delegate: its only subagent_* tool is the parent notification channel",
 	);
 	assert.ok(!tools.includes("glob"), "the unsupported glob tool must not return");
 
@@ -1705,6 +1707,7 @@ test("package installation gives gentle-ai-worker a loader-compatible scoped ide
 			"bash",
 			"codemode",
 			"mem_save",
+			"subagent_parent_message",
 		]);
 		assert.doesNotMatch(
 			readAgentFrontmatter(installedAgentPath),

@@ -9989,6 +9989,51 @@ test("S19: subagent_send_message with urgent interrupts the running tool; withou
 	}
 });
 
+test("subagent_send_message is one-way, names subagent_parent_message for intermediate replies, and preserves the exact steered message (S2-S4)", async () => {
+	const { tools, fire, ctx, id, child } = await runningExplore();
+	try {
+		const send = tools.get("subagent_send_message")!;
+		const description = (send as unknown as { description: string }).description;
+		// S2: the description says sending is one-way and that an intermediate
+		// reply requires the child to call subagent_parent_message.
+		assert.match(description, /one-way/);
+		assert.match(description, /subagent_parent_message/);
+		assert.match(description, /urgent/);
+		// Steer is fire-and-forget (queued, not guaranteed receipt), so the
+		// description must not promise that the message reaches the child.
+		assert.match(description, /queued/);
+		assert.doesNotMatch(description, /reaches the child/);
+		// S4: the exact message reaches the child unchanged on the normal and
+		// urgent paths, and the success acknowledgements keep their original text.
+		const exact = "Also check lib/ and keep the \u001B[2J escape and\ttab";
+		// The idle urgent message differs from the normal one, so an earlier
+		// normal steer cannot satisfy the urgent assertion.
+		const urgentIdle = "Urgent: report lib/ now, keep the \u001B[2J escape and\ttab";
+		const outboundStart = child.written.length;
+		const queued = await send.execute("plain", { task_id: id, message: exact }, undefined, undefined, ctx);
+		assert.equal(queued.content[0].text, `Message queued for task ${id}.`);
+		const urgentSteered = await send.execute("urgent-steered", { task_id: id, message: urgentIdle, urgent: true }, undefined, undefined, ctx);
+		assert.equal(urgentSteered.content[0].text, `Message queued for task ${id}.`);
+		await tick();
+		assert.deepEqual(
+			child.written.slice(outboundStart).map(({ id: _requestId, ...command }) => command),
+			[{ type: "steer", message: exact }, { type: "steer", message: urgentIdle }],
+			"the normal and idle urgent messages are each steered once, unchanged and in order",
+		);
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
+		await tick();
+		const urgent = await send.execute("urgent", { task_id: id, message: exact, urgent: true }, undefined, undefined, ctx);
+		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt.`);
+		await tick();
+		assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, exact);
+		// Error behavior is untouched: an unknown task still reports "not running".
+		const missing = await send.execute("missing", { task_id: "nope", message: "x" }, undefined, undefined, ctx);
+		assert.equal(missing.content[0].text, "Error: task nope is not running.");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
 test("S19: subagent_status shows the running tool, its redacted command, the elapsed time and the redacted latest output", async () => {
 	const { fire, ctx, child, status } = await runningExplore();
 	try {

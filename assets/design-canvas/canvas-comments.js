@@ -103,12 +103,15 @@ export function init(ctx) {
 	const deleting = new Set();
 	// Designs whose bulk delete is in flight, keyed by slug.
 	const deletingAllSlugs = new Set();
+	// Designs whose Send all is in flight, keyed by slug.
+	const sendingAllSlugs = new Set();
 	// Comments checked for bulk deletion across Open and Resolved in the current design.
 	const selected = new Set();
 	let confirmingDeleteAll = false;
 	let selectedSlug = state.slug;
 	let selectedFilter = state.filter;
 	let deleteWarning = null;
+	let deleteFailure = null;
 
 	function deleteKey(slug, id) {
 		return `${slug}\0${id}`;
@@ -122,6 +125,10 @@ export function init(ctx) {
 		return Boolean(slug) && deletingAllSlugs.has(slug);
 	}
 
+	function isSendingAll(slug = state.slug) {
+		return Boolean(slug) && sendingAllSlugs.has(slug);
+	}
+
 	function eligibleSelectedComments(slug = state.slug) {
 		return state.comments.filter((comment) => selected.has(comment.id) && !isDeleting(slug, comment.id));
 	}
@@ -129,6 +136,7 @@ export function init(ctx) {
 	function syncSelectionContext() {
 		if (state.slug !== selectedSlug) {
 			deleteWarning = null;
+			deleteFailure = null;
 			selected.clear();
 			confirmingDeleteAll = false;
 			selectedSlug = state.slug;
@@ -199,6 +207,12 @@ export function init(ctx) {
 		if (focused) pins.find((pin) => pin.dataset.id === focused)?.focus();
 	}
 
+	function renderSendAll() {
+		const unsent = state.comments.filter((comment) => comment.status === "open" && comment.sentAt === null).length;
+		els.sendAll.textContent = T.sendAll(unsent);
+		els.sendAll.disabled = unsent === 0 || isSendingAll(state.slug);
+	}
+
 	function renderList() {
 		syncSelectionContext();
 		const open = state.comments.filter((comment) => comment.status === "open");
@@ -208,9 +222,7 @@ export function init(ctx) {
 		els.filterOpen.setAttribute("aria-pressed", String(state.filter === "open"));
 		els.filterResolved.setAttribute("aria-pressed", String(state.filter === "resolved"));
 		els.countComments.textContent = String(open.length);
-		const unsent = open.filter((comment) => comment.sentAt === null).length;
-		els.sendAll.textContent = T.sendAll(unsent);
-		els.sendAll.disabled = unsent === 0 || sendingAll;
+		renderSendAll();
 		const shown = state.filter === "open" ? open : resolved;
 		const commentIds = new Set(state.comments.map((comment) => comment.id));
 		for (const id of [...selected]) {
@@ -342,6 +354,14 @@ export function init(ctx) {
 		return deleteWarning.text;
 	}
 
+	function consumeDeleteFailure(slug) {
+		const pending = deleteFailure;
+		deleteFailure = null;
+		if (!pending || pending.slug !== slug) return null;
+		if (els.status.textContent !== pending.text) return null;
+		return pending.text;
+	}
+
 	function activeDeleteWarning() {
 		return currentDeleteWarning(state.slug);
 	}
@@ -355,13 +375,15 @@ export function init(ctx) {
 			comments = (await getJson(`api/designs/${encodeURIComponent(slug)}/comments`)).comments;
 		} catch (error) {
 			if (token !== loadToken || slug !== state.slug) return;
-			const warning = currentDeleteWarning(slug);
+			const failure = consumeDeleteFailure(slug);
+			const warning = failure ?? currentDeleteWarning(slug);
 			const unreadable = T.unreadable(slug, error.message);
 			setStatus(warning ? `${warning} (${unreadable})` : unreadable, true);
 			return;
 		}
-		if (token !== loadToken || slug !== state.slug || !Array.isArray(comments)) return;
-		if (deleteWarning && !deleteWarning.keepAcrossRefresh) deleteWarning = null;
+		if (token !== loadToken || slug !== state.slug) return;
+		if (deleteFailure && deleteFailure.slug === slug) deleteFailure = null;
+		if (!Array.isArray(comments)) return;
 		const nextIds = new Set(comments.map((comment) => comment.id));
 		const vanished = state.comments
 			.filter((comment) => !nextIds.has(comment.id))
@@ -431,7 +453,8 @@ export function init(ctx) {
 		if (slug !== state.slug) return;
 		if (!reply.ok) {
 			const failureText = T.notDeleted(reply.body.reason || reply.body.error || T.error);
-			deleteWarning = { slug, text: failureText, keepAcrossRefresh: false };
+			deleteWarning = null;
+			deleteFailure = { slug, text: failureText };
 			setStatus(failureText, true);
 			renderComments();
 			await loadComments();
@@ -439,9 +462,10 @@ export function init(ctx) {
 			if (needsViewportFocus()) els.viewport.focus();
 			return;
 		}
+		deleteFailure = null;
 		if (reply.body?.screenshotError && typeof reply.body.screenshotError.path === "string") {
 			const warning = T.deletedScreenshotFailed(reply.body.screenshotError.path, reply.body.screenshotError.reason || T.error);
-			deleteWarning = { slug, text: warning, keepAcrossRefresh: true };
+			deleteWarning = { slug, text: warning };
 			setStatus(warning, true);
 		} else {
 			deleteWarning = null;
@@ -517,7 +541,8 @@ export function init(ctx) {
 		if (failedReply) {
 			const failureText = T.notDeletedAll(failedReply.body?.reason || failedReply.body?.error || T.error);
 			const message = screenshotWarning ? `${screenshotWarning} (${failureText})` : failureText;
-			deleteWarning = { slug, text: message, keepAcrossRefresh: Boolean(screenshotWarning) };
+			deleteWarning = screenshotWarning ? { slug, text: screenshotWarning } : null;
+			deleteFailure = { slug, text: message };
 			setStatus(message, true);
 			renderComments();
 			await loadComments();
@@ -526,8 +551,9 @@ export function init(ctx) {
 			return;
 		}
 		ids.forEach((id) => selected.delete(id));
+		deleteFailure = null;
 		if (screenshotWarning) {
-			deleteWarning = { slug, text: screenshotWarning, keepAcrossRefresh: true };
+			deleteWarning = { slug, text: screenshotWarning };
 			setStatus(screenshotWarning, true);
 		} else {
 			deleteWarning = null;
@@ -547,19 +573,21 @@ export function init(ctx) {
 		await loadComments();
 	}
 
-	// Send all is in flight: any re-render (a filter, a language switch) keeps the button disabled until the reply.
-	let sendingAll = false;
 	els.sendAll.addEventListener("click", async () => {
 		const slug = state.slug;
-		if (!slug) return;
-		sendingAll = true;
-		els.sendAll.disabled = true;
-		const reply = await postJson(`api/designs/${encodeURIComponent(slug)}/comments/send-all`, {}).catch((error) => ({ ok: false, body: { error: error.message } }));
-		sendingAll = false;
-		if (!reply.ok) setStatus(T.notSentAll(reply.body.reason || reply.body.error || T.error), true);
-		else setStatus(reply.body.sent ? T.sentAll(reply.body.sent) : T.noneUnsent, false);
-		renderList();
-		await loadComments();
+		if (!slug || isSendingAll(slug)) return;
+		sendingAllSlugs.add(slug);
+		renderSendAll();
+		try {
+			const reply = await postJson(`api/designs/${encodeURIComponent(slug)}/comments/send-all`, {}).catch((error) => ({ ok: false, body: { error: error?.message || T.error } }));
+			if (slug !== state.slug) return;
+			if (!reply.ok) setStatus(T.notSentAll(reply.body?.reason || reply.body?.error || T.error), true);
+			else setStatus(reply.body?.sent ? T.sentAll(reply.body.sent) : T.noneUnsent, false);
+			await loadComments();
+		} finally {
+			sendingAllSlugs.delete(slug);
+			renderSendAll();
+		}
 	});
 
 	function setMode(mode) {

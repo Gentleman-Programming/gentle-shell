@@ -2219,6 +2219,13 @@ test("single and bulk delete POST failures are preserved when the immediate foll
 	assert.equal(status.classes.has("gd-error"), true);
 	assert.equal(cardControls(cardItems(canvas)[0]).children[1].disabled, false);
 
+	// A later standalone refresh failure with no intervening success must not keep prepending the old single delete failure.
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "standalone without ok" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(status.textContent, "comments.json for alpha cannot be read: standalone without ok");
+	assert.equal(status.classes.has("gd-error"), true);
+
 	// Once a refresh succeeds, a later standalone refresh failure must not resurrect the old single delete failure.
 	canvas.replies[COMMENTS_URL] = { comments: [c1, c2] };
 	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
@@ -2252,6 +2259,13 @@ test("single and bulk delete POST failures are preserved when the immediate foll
 	assert.equal(status.textContent, "Comments not deleted: bulk write failed (comments.json for alpha cannot be read: bulk refresh down)");
 	assert.equal(status.classes.has("gd-error"), true);
 	assert.equal($(canvas, "gd-delete-all").disabled, false);
+
+	// A later standalone refresh failure with no intervening success must not keep prepending the old bulk delete failure.
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "bulk standalone without ok" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(status.textContent, "comments.json for alpha cannot be read: bulk standalone without ok");
+	assert.equal(status.classes.has("gd-error"), true);
 
 	// After a successful refresh, a later standalone refresh failure must not resurrect the old bulk delete failure.
 	canvas.replies[COMMENTS_URL] = { comments: [c1, c2] };
@@ -2296,6 +2310,54 @@ test("Send all re-enables when a failed follow-up loadComments retains unsent co
 	await settle();
 	assert.equal(sendAll.disabled, true);
 	assert.equal(sendAll.textContent, "Send all (0)");
+});
+
+test("Send all stays disabled through its follow-up refresh, preserves card focus on failed refresh, and is isolated per design", async () => {
+	const c1 = makeComment("c1", "01-a.html", { sentAt: null });
+	const b1 = makeComment("b1", "01-a.html", { sentAt: null });
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			"/t/api/designs": { designs: [{ slug: "alpha", title: "Alpha", valid: true }, { slug: "beta", title: "Beta", valid: true }] },
+			[COMMENTS_URL]: { comments: [c1] },
+			"/t/api/designs/beta/comments": { comments: [b1] },
+			[`${COMMENTS_URL}/send-all`]: { ok: true, sent: 1 },
+		},
+	});
+	const sendAll = $(canvas, "gd-send-all");
+	const showButton = cardControls(cardItems(canvas)[0]).children[0];
+	showButton.focus();
+
+	// Succeeded send-all POST with pending follow-up GET keeps Send all disabled so rapid clicks cannot double-send.
+	const pendingRefresh = deferred<Record<string, unknown>>();
+	canvas.replies[COMMENTS_URL] = pendingRefresh.promise;
+	sendAll.dispatch("click");
+	await settle();
+	assert.equal(sendAll.disabled, true, "Send all stays disabled while follow-up loadComments is still pending");
+	sendAll.dispatch("click");
+	await settle();
+	assert.equal(canvas.posts.filter((post) => post.url === `${COMMENTS_URL}/send-all`).length, 1, "re-entrant click during follow-up refresh does not send twice");
+
+	// When the pending follow-up GET fails, Send all re-enables from retained unsent count without rebuilding the list or dropping focus.
+	pendingRefresh.resolve({ __http: 500, reason: "refresh failed" });
+	await settle();
+	assert.equal(sendAll.disabled, false);
+	assert.equal(sendAll.textContent, "Send all (1)");
+	assert.equal(canvas.document.activeElement, showButton, "card focus survives failed follow-up refresh");
+
+	// Switching designs while alpha send-all is in flight keeps beta's Send all enabled and prevents alpha's reply from overwriting beta's status.
+	const pendingAlphaSend = deferred<Record<string, unknown>>();
+	canvas.replies[`${COMMENTS_URL}/send-all`] = pendingAlphaSend.promise;
+	sendAll.dispatch("click");
+	await settle();
+	await canvas.serverEvent("show", { slug: "beta" });
+	await settle();
+	assert.equal(sendAll.disabled, false, "in-flight send-all on alpha does not disable beta's Send all");
+	assert.equal(sendAll.textContent, "Send all (1)");
+	$(canvas, "gd-status").textContent = "beta status";
+	pendingAlphaSend.resolve({ __http: 500, reason: "alpha send failed" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "beta status", "alpha send-all settlement does not overwrite beta's status");
 });
 
 test("loadComments refresh clears outlines for vanished non-active comments across surfaces while keeping another board's active comment", async () => {
@@ -2522,6 +2584,16 @@ test("bulk delete chunks selections over 500 ids sequentially, aggregates result
 	assert.equal(
 		$(partialCanvas, "gd-status").textContent,
 		"Deleted 499 comments, but screenshot design/alpha/.screenshots/c1.png could not be removed: EACCES (Comments not deleted: disk full) (comments.json for alpha cannot be read: refresh failed)",
+	);
+	assert.equal($(partialCanvas, "gd-status").classes.has("gd-error"), true);
+
+	// A later standalone refresh failure keeps only the persistent screenshot warning, not the stale chunk-2 delete failure.
+	partialCanvas.replies[COMMENTS_URL] = { __http: 500, reason: "later standalone" };
+	await partialCanvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(
+		$(partialCanvas, "gd-status").textContent,
+		"Deleted 499 comments, but screenshot design/alpha/.screenshots/c1.png could not be removed: EACCES (comments.json for alpha cannot be read: later standalone)",
 	);
 	assert.equal($(partialCanvas, "gd-status").classes.has("gd-error"), true);
 

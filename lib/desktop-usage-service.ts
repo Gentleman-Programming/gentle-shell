@@ -14,14 +14,17 @@ import {
 	desktopUsageStatus,
 	isDesktopUsageServiceShape,
 	parseDesktopUsageOwnerEntry,
+	parseDesktopUsageOwnerRecord,
 	parseUsageProviderParam,
 	projectUsageEntry,
 	USAGE_UNAVAILABLE,
 	type DesktopUsageEntry,
 	type DesktopUsageOwnerEntry,
 	type DesktopUsageOwnerRead,
+	type DesktopUsageOwnerRecord,
 	type DesktopUsageRecordedSnapshot,
 	type DesktopUsageService,
+	type DesktopUsageStatus,
 	type DesktopRateLimitEvent,
 } from "./desktop-rpc-usage.ts";
 import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
@@ -69,10 +72,10 @@ interface DesktopUsageBridgeOptions {
 
 /**
  * The Desktop domain slice for `get_subscription_usage` and
- * `refresh_subscription_usage`. It is wired to the router's `emit` so header-
- * driven snapshots become `rate_limit` events, and it owns the session-scoped
- * lifecycle: a reset (session replacement or shutdown) disconnects the owner
- * observer and drops stale async outcomes.
+ * `refresh_subscription_usage`. It is wired to the router's `emit` so the
+ * snapshots the existing owner records become `rate_limit` events, and it owns
+ * the session-scoped lifecycle: a reset (session replacement or shutdown)
+ * disconnects the owner observer and drops stale async outcomes.
  */
 export class DesktopUsageBridge {
 	private readonly pi: ExtensionAPI;
@@ -99,7 +102,7 @@ export class DesktopUsageBridge {
 		this.host = context;
 	}
 
-	/** Route header-driven `rate_limit` events through the router's sequencer. */
+	/** Route owner-recorded `rate_limit` events through the router's sequencer. */
 	wire(emit: Emit): void {
 		this.emit = emit;
 	}
@@ -168,17 +171,48 @@ export class DesktopUsageBridge {
 		}
 	}
 
-	/** Header-driven recording: the owner already parsed the headers. */
+	/** One owner recording: a response-carried snapshot or a just-settled
+	 * automatic refresh, never raw header text. */
 	private onRecorded(recorded: DesktopUsageRecordedSnapshot): void {
 		if (this.observeGeneration !== this.generation) return;
 		const emit = this.emit;
 		if (!emit) return;
 		const usage = this.validatedSnapshot(recorded);
 		if (!usage) return;
-		// A response-carried snapshot is fresh by definition; it is never
-		// refreshed, so the status is always `ok` here.
-		const entry = projectUsageEntry(recorded.provider, "ok", usage);
-		emit(DESKTOP_USAGE_EVENT, { source: "response", snapshots: [entry] } satisfies DesktopRateLimitEvent);
+		// The origin crosses the owner seam, so it is re-validated like every other
+		// field: only the owner's two known origins are projected, and a recording
+		// that names none keeps the contract's `response` default.
+		const source = recorded.source === "refresh" ? "refresh" : "response";
+		// A response-carried snapshot is fresh by definition; it is never fetched,
+		// so it keeps the `ok` this path has always published. The owner's fetch
+		// cycle can record a snapshot whose own timestamp is already past the
+		// staleness window, so its event carries the same status a read answers.
+		const entry = source === "refresh"
+			? this.projectedRecording(recorded.provider, usage)
+			: projectUsageEntry(recorded.provider, "ok", usage);
+		emit(DESKTOP_USAGE_EVENT, { source, snapshots: [entry] } satisfies DesktopRateLimitEvent);
+	}
+
+	/** A recorded snapshot as the same safe projection a read answers for it. */
+	private projectedRecording(provider: string, usage: ProviderUsage): DesktopUsageEntry {
+		const service = this.service;
+		const owner = service ? this.readOwner(service, provider).providers.find((entry) => entry.provider === provider) : undefined;
+		return projectUsageEntry(provider, this.recordedStatus(owner, usage), usage);
+	}
+
+	/** The status the owner's own facts give a snapshot it just recorded. The
+	 * entry wins when the owner reported it; a recording that arrived without one
+	 * still came from a provider the owner fetches for, and `failed` can never
+	 * stand beside a present snapshot. */
+	private recordedStatus(owner: DesktopUsageOwnerEntry | undefined, usage: ProviderUsage): DesktopUsageStatus {
+		return desktopUsageStatus({
+			supported: owner?.supported ?? true,
+			refreshable: owner?.refreshable ?? true,
+			failed: owner?.failed ?? false,
+			fetchedAt: usage.fetchedAt,
+			now: this.now(),
+			staleAfterMs: this.staleAfterMs,
+		});
 	}
 
 	/** The owner's snapshot crosses the event bus: re-validate before projecting. */
@@ -214,9 +248,11 @@ export class DesktopUsageBridge {
 		if (generation !== this.generation) return { ok: false, error: USAGE_UNAVAILABLE };
 		const providers = this.projectRead(service, provider, after, true);
 		// Exactly one rate_limit event per response, carrying every snapshot this
-		// refresh actually changed. A no-op (unsupported, throttled, or failed)
-		// refresh changes nothing and therefore emits no duplicate event.
-		const snapshots = this.changedSnapshots(before, after);
+		// invocation itself recorded. A no-op (unsupported, throttled, or failed)
+		// refresh records nothing and therefore emits no duplicate event; the owner
+		// suppresses its own broadcast for a delegated refresh, so this answer is
+		// the only report of these recordings.
+		const snapshots = this.invocationSnapshots(before, after);
 		const data = { providers } as unknown as Record<string, unknown>;
 		if (snapshots.length === 0) return { ok: true, data };
 		return {
@@ -231,13 +267,27 @@ export class DesktopUsageBridge {
 
 	private parseOwnerRead(value: unknown): DesktopUsageOwnerRead {
 		if (!value || typeof value !== "object") return { providers: [] };
-		const raw = value as { providers?: unknown };
+		const raw = value as { providers?: unknown; recorded?: unknown };
 		if (!Array.isArray(raw.providers)) return { providers: [] };
-		return {
+		const read: DesktopUsageOwnerRead = {
 			providers: raw.providers
 				.map((entry) => parseDesktopUsageOwnerEntry(entry))
 				.filter((entry): entry is NonNullable<typeof entry> => entry !== undefined),
 		};
+		// `recorded` has three states and only one is legacy. Absent: the owner never
+		// answers it (v1), so the content comparison below stays in charge. Present as
+		// an array: the owner's own per-invocation answer, empty included, which
+		// records nothing by itself and keeps the read. Present as anything else: a
+		// malformed answer from an owner that does speak the field, so it is neither
+		// attributed nor read as legacy, and never diffs snapshots another invocation
+		// wrote. A present array's entries keep their own defensive parse.
+		if (!("recorded" in raw)) return read;
+		read.recorded = Array.isArray(raw.recorded)
+			? raw.recorded
+				.map((record) => parseDesktopUsageOwnerRecord(record))
+				.filter((record): record is NonNullable<typeof record> => record !== undefined)
+			: [];
+		return read;
 	}
 
 	private readOwner(service: DesktopUsageService, provider: string | undefined): DesktopUsageOwnerRead {
@@ -280,6 +330,33 @@ export class DesktopUsageBridge {
 		if (owner.outOfScope === true && owner.refreshable) return "out_of_scope";
 		if (owner.supported && !owner.refreshable) return "unsupported";
 		return undefined;
+	}
+
+	/** The snapshots this invocation itself recorded, in the owner's own
+	 * attribution, keeping the response event change-based: a record that is
+	 * byte-equivalent to what the client already had is the documented no-op even
+	 * when its `fetchedAt` moved. A legacy owner that reports no per-invocation
+	 * outcome keeps the content comparison this bridge used before. */
+	private invocationSnapshots(before: DesktopUsageOwnerRead, after: DesktopUsageOwnerRead): DesktopUsageEntry[] {
+		if (after.recorded === undefined) return this.changedSnapshots(before, after);
+		const beforeByProvider = new Map(before.providers.map((entry) => [entry.provider, entry]));
+		const owners = new Map(after.providers.map((entry) => [entry.provider, entry]));
+		const recorded: DesktopUsageEntry[] = [];
+		for (const record of after.recorded) {
+			// The owner wrote this snapshot; it crosses the event bus like a broadcast
+			// recording, so it is re-validated before projection.
+			const usage = parseProviderUsage(record.snapshot, record.provider);
+			const owner = owners.get(record.provider);
+			const current = parseProviderUsage(owner?.snapshot, record.provider);
+			// One provider can be replaced while this invocation waits for another.
+			if (!usage || !owner || !current || usage.fetchedAt !== current.fetchedAt) continue;
+			const key = usageContentKey(usage);
+			if (key !== usageContentKey(current)) continue;
+			const beforeSnapshot = parseProviderUsage(beforeByProvider.get(record.provider)?.snapshot, record.provider);
+			if (beforeSnapshot && usageContentKey(beforeSnapshot) === key) continue;
+			recorded.push(projectUsageEntry(record.provider, this.recordedStatus(owner, usage), usage));
+		}
+		return recorded;
 	}
 
 	private changedSnapshots(before: DesktopUsageOwnerRead, after: DesktopUsageOwnerRead): DesktopUsageEntry[] {

@@ -238,10 +238,8 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		// render pass (grapheme measurement per row). "auto" keeps the rail
 		// scrollbar transient like pi's own fullscreen scrollbar.
 		scrollbar: "auto",
-		// The two tokens pi's own scrollbar reads, so the rail follows the
-		// active theme scrollbar colours rather than accent and border.
-		scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
-		scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
+		scrollbarTrackStyle: (text) => theme.fg("border", text),
+		scrollbarThumbStyle: (text) => theme.fg("accent", text),
 	});
 	const nativeMouse = scroll.handleMouse.bind(scroll);
 	const dispatchPartMouse = (event: TuiMouseEvent) => {

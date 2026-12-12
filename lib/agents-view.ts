@@ -1,4 +1,5 @@
-import { Key, matchesKey, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { keyText } from "@earendil-works/pi-coding-agent";
+import { getKeybindings, Key, matchesKey, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { measureAgentsViewLayout, type AgentsViewLayout } from "./agents-view-layout.ts";
 import { HOVER_ROLE, paintHoverable } from "./shell-hover.ts";
 import { emptyThread, isFinished, TASK_STATUS, THREAD_ITEM, type TaskRecord, type TaskStore, type TaskThread, type ThreadItem } from "./agents-protocol.ts";
@@ -88,8 +89,15 @@ const SCOPE_BUTTON = "[Scope]";
 const SCROLLBAR_MIN_WIDTH = 14;
 const SCROLLBAR_TRACK = "│";
 const SCROLLBAR_THUMB = "┃";
-// The theme token the thumb paints through: the main context's scrollbar's own.
-const THUMB_ROLE = "scrollbarThumb";
+// The theme tokens track and thumb paint through, the main context's
+// scrollbar's own, with the roles pi falls back to for a theme without them.
+const SCROLLBAR_ROLE = {
+	TRACK: { token: "scrollbarTrack", fallback: "muted" },
+	THUMB: { token: "scrollbarThumb", fallback: "text" },
+} as const;
+// Pi's rebindable actions the overlay shares with the main transcript.
+const TOOLS_EXPAND_ACTION = "app.tools.expand";
+const THINKING_TOGGLE_ACTION = "app.thinking.toggle";
 // Startup visibility defaults, per the user's decision: the overlay opens with
 // thinking hidden (one label row per reasoning block) and tool output collapsed
 // to its preview. These live in code, with no customize entry.
@@ -102,7 +110,8 @@ const KEYS = [
 	["o", "open session"],
 	["esc", "back"],
 	["q", "close"],
-	["ctrl+t", "thinking"],
+] as const;
+const EDGE_KEYS = [
 	["ctrl+home", "top"],
 	["ctrl+end", "bottom"],
 ] as const;
@@ -176,6 +185,17 @@ export function taskHeader(task: TaskRecord, now: number): string {
 	return parts.filter((part) => part.length > 0).join(" · ");
 }
 
+// Track and thumb read the theme's scrollbar tokens, the ones the main
+// context's scrollbar reads; a theme from a pi without them throws for an
+// unknown token, so they fall back to the roles pi itself uses then.
+function paintScrollbar(theme: AgentsViewTheme, role: { token: string; fallback: string }, glyph: string): string {
+	try {
+		return theme.fg(role.token, glyph);
+	} catch {
+		return theme.fg(role.fallback, glyph);
+	}
+}
+
 export class AgentsView {
 	private readonly deps: AgentsViewDeps;
 	private tasks: TaskRecord[] = [];
@@ -210,22 +230,22 @@ export class AgentsView {
 	private unsubscribeTask: (() => void) | undefined;
 	private subscribedTaskId: string | undefined;
 	private readonly unsubscribeSummary: () => void;
-	private cache = new WeakMap<ThreadItem, string[]>();
-	private cacheKey = "";
+	// One entry per rendered item: its rows under `layout` (width and card
+	// preferences) and `state` (the item's own visibility), and whether a tool
+	// card has content to expand, which depends on the layout alone. A changed
+	// layout drops the entry; a changed state re-renders that item only, so a
+	// click or a global toggle never re-renders unchanged text.
+	private cache = new WeakMap<ThreadItem, { layout: string; state?: boolean; rows?: string[]; expandable?: boolean }>();
 	private showThinking = DEFAULT_SHOW_THINKING;
 	private showToolOutput = DEFAULT_EXPAND_TOOL_OUTPUT;
 	// Per-tool expansions (callId to that card's state) that outrank the global
-	// showToolOutput until ctrl+o resets them; the version counter feeds the
-	// render cache key so a toggled card never keeps stale rows.
+	// showToolOutput until the tools toggle resets them.
 	private readonly toolOverrides = new Map<string, Map<string, boolean>>();
-	private toolOverridesVersion = 0;
 	// Per-thinking-block visibility, keyed `thinking:<task id>:<position>`: the
 	// position counts an item from the start of its untrimmed thread, so another
 	// task's block never shares a key and front retention never moves one. It
-	// outranks the global showThinking until ctrl+t resets it; its version
-	// counter feeds the render cache key the same way.
+	// outranks the global showThinking until the thinking toggle resets it.
 	private readonly thinkingOverrides = new Map<string, boolean>();
-	private thinkingOverridesVersion = 0;
 	// Transcript click hit-testing: one entry per rendered thread line — a tool
 	// card by callId or a thinking block by its override key — and the window
 	// start body row r>=1 maps to (flat line start + r - 1).
@@ -383,10 +403,15 @@ export class AgentsView {
 		if (this.closed) return;
 		if (data === "q") return this.close();
 		if (matchesKey(data, Key.escape)) return this.back();
-		if (matchesKey(data, Key.ctrl("t"))) return this.toggleThinking();
-		if (matchesKey(data, Key.ctrl("o"))) return this.toggleToolOutput();
-		if (matchesKey(data, Key.ctrl("home")) || matchesKey(data, Key.home)) return this.scrollToStart();
-		if (matchesKey(data, Key.ctrl("end")) || matchesKey(data, Key.end)) return this.scrollToEnd();
+		// The main transcript's toggles, through pi's rebindable actions.
+		const keybindings = getKeybindings();
+		if (keybindings.matches(data, THINKING_TOGGLE_ACTION)) return this.toggleThinking();
+		if (keybindings.matches(data, TOOLS_EXPAND_ACTION)) return this.toggleToolOutput();
+		// Plain Home and End scroll only a transcript on screen; the narrow list
+		// view leaves them alone.
+		const thread = this.threadArea(this.layout()) !== undefined;
+		if (matchesKey(data, Key.ctrl("home")) || (thread && matchesKey(data, Key.home))) return this.scrollToStart();
+		if (matchesKey(data, Key.ctrl("end")) || (thread && matchesKey(data, Key.end))) return this.scrollToEnd();
 		if (data === "F" && !this.isNarrow()) {
 			this.setNarrowView(this.narrowView === "list" ? "details" : "list");
 			return;
@@ -565,7 +590,7 @@ export class AgentsView {
 		const details = narrow && task ? [["tab", this.narrowView === "list" ? "details" : "back"]] as const : [];
 		const stop = task && this.canCancel(task) ? [["s", "Stop selected"]] as const : [];
 		const scope = this.deps.sessionId === undefined ? [] : [["a", SCOPE_KEY[this.scope]]] as const;
-		return [...KEYS.slice(0, 1), ...details, ...KEYS.slice(1, 3), ...stop, ...scope, ...KEYS.slice(3)];
+		return [...KEYS.slice(0, 1), ...details, ...KEYS.slice(1, 3), ...stop, ...scope, ...KEYS.slice(3), [keyText(THINKING_TOGGLE_ACTION), "thinking"], ...EDGE_KEYS];
 	}
 
 	// A new scope reads from the top: selection, list window, and thread reset.
@@ -811,16 +836,12 @@ export class AgentsView {
 	}
 
 	private threadLines(taskId: string, thread: TaskThread, width: number, publish = false): string[] {
-		// Rows depend on the width, the card preferences (a /gentle:customize
-		// change switches them under an item that keeps its identity), and the
-		// visibility toggles with their per-card and per-block overrides, which
-		// change what an item renders to.
-		const key = `${width}:${cardStyle()}:${cardContent()}|${this.showThinking ? "" : "-t"}|${this.showToolOutput ? "" : "-o"}|${this.toolOverridesVersion}|${this.thinkingOverridesVersion}`;
-		if (this.cacheKey !== key) {
-			this.cache = new WeakMap();
-			this.cacheKey = key;
-		}
-		const options = { showThinking: this.showThinking, showThinkingItems: this.thinkingOverrides, showToolOutput: this.showToolOutput, expandedTools: this.toolOverrides.get(taskId) };
+		// Rows depend on the width and the card preferences (a /gentle:customize
+		// change switches them under an item that keeps its identity), and a tool
+		// card's or thinking block's rows on its own visibility as well.
+		const layout = `${width}:${cardStyle()}:${cardContent()}`;
+		const expandedTools = this.toolOverrides.get(taskId);
+		const options = { showThinking: this.showThinking, showThinkingItems: this.thinkingOverrides, showToolOutput: this.showToolOutput, expandedTools };
 		const lines: string[] = [];
 		const cards: Array<{ callId: string } | { thinking: string } | undefined> = [];
 		// A hidden item leaves no gap of its own behind, and main-transcript
@@ -846,21 +867,30 @@ export class AgentsView {
 			// index never shares it, and front retention, which drops items from the
 			// front, leaves every surviving item's position unchanged.
 			const thinkingKey = item.kind === THREAD_ITEM.THINKING ? `thinking:${taskId}:${thread.dropped + index}` : undefined;
-			let rendered = this.cache.get(item);
-			if (!rendered) {
+			const state = item.kind === THREAD_ITEM.TOOL ? expandedTools?.get(item.callId) ?? this.showToolOutput
+				: thinkingKey !== undefined ? this.thinkingOverrides.get(thinkingKey) ?? this.showThinking
+					: undefined;
+			let entry = this.cache.get(item);
+			if (entry?.layout !== layout) {
+				entry = { layout };
+				this.cache.set(item, entry);
+			}
+			if (entry.rows === undefined || entry.state !== state) {
 				// A thinking block resolves its own override through its key;
 				// every other item shares the options.
 				const itemOptions = thinkingKey === undefined ? options : { ...options, thinkingKey };
-				rendered = renderThreadItem(item, this.deps.theme, width, itemOptions);
-				this.cache.set(item, rendered);
+				entry.rows = renderThreadItem(item, this.deps.theme, width, itemOptions);
+				entry.state = state;
 			}
 			// Every row of a tool card with expandable content and of every thinking block
 			// is clickable, row by row; text, notes and separators stay inert.
 			// The click target carries the same key the block rendered under.
-			const card = item.kind === THREAD_ITEM.TOOL && expandableTool(item, this.deps.theme, width)
-				? { callId: item.callId }
-				: thinkingKey === undefined ? undefined : { thinking: thinkingKey };
-			push(rendered, card);
+			let card: { callId: string } | { thinking: string } | undefined;
+			if (item.kind === THREAD_ITEM.TOOL) {
+				entry.expandable ??= expandableTool(item, this.deps.theme, width);
+				if (entry.expandable) card = { callId: item.callId };
+			} else if (thinkingKey !== undefined) card = { thinking: thinkingKey };
+			push(entry.rows, card);
 		}
 		if (publish) this.threadRowCards = cards;
 		return lines;
@@ -940,10 +970,9 @@ export class AgentsView {
 	private toggleThinking(): void {
 		this.showThinking = !this.showThinking;
 		// The global flip reclaims every block, mirroring how pi's
-		// setHideThinkingBlock clears its per-run overrides and how ctrl+o
+		// setHideThinkingBlock clears its per-run overrides and how the tools toggle
 		// resets the card overrides below.
 		this.thinkingOverrides.clear();
-		this.thinkingOverridesVersion += 1;
 		this.deps.requestRender();
 	}
 
@@ -952,7 +981,6 @@ export class AgentsView {
 		// The global flip reclaims every card: no individual override survives,
 		// so each card follows the new global state.
 		this.toolOverrides.clear();
-		this.toolOverridesVersion += 1;
 		this.deps.requestRender();
 	}
 
@@ -1012,14 +1040,12 @@ export class AgentsView {
 		const theme = this.deps.theme;
 		if (!bar || row < bar.top || row > bar.rows) return " ";
 		// Nothing to scroll: the whole track stays a track.
-		if (bar.total <= Math.max(1, bar.rows - 1)) return theme.fg(ROLE.META, SCROLLBAR_TRACK);
+		if (bar.total <= Math.max(1, bar.rows - 1)) return paintScrollbar(theme, SCROLLBAR_ROLE.TRACK, SCROLLBAR_TRACK);
 		const thumb = this.scrollbarThumb(bar);
 		const index = row - bar.top;
-		if (index < thumb.start || index >= thumb.start + thumb.size) return theme.fg(ROLE.META, SCROLLBAR_TRACK);
-		// The thumb reads the theme's scrollbarThumb token, the one the main
-		// context's own scrollbar reads, so it follows the active theme exactly
-		// as the main context does and keeps one colour while it is dragged.
-		return theme.fg(THUMB_ROLE, SCROLLBAR_THUMB);
+		if (index < thumb.start || index >= thumb.start + thumb.size) return paintScrollbar(theme, SCROLLBAR_ROLE.TRACK, SCROLLBAR_TRACK);
+		// The thumb keeps one colour while it is dragged, like the main context's.
+		return paintScrollbar(theme, SCROLLBAR_ROLE.THUMB, SCROLLBAR_THUMB);
 	}
 
 	private scrollbarPointer(event: TuiMouseEvent, layout: PointerLayout): TuiMouseEventResult | undefined {
@@ -1287,7 +1313,6 @@ export class AgentsView {
 		if ("thinking" in card) {
 			const shown = this.thinkingOverrides.get(card.thinking) ?? this.showThinking;
 			this.thinkingOverrides.set(card.thinking, !shown);
-			this.thinkingOverridesVersion += 1;
 		} else {
 			// A callId identifies a card inside one task's thread, so the choice
 			// belongs to the selected task: a sibling reusing the id keeps its own
@@ -1295,7 +1320,6 @@ export class AgentsView {
 			const overrides = this.taskToolOverrides();
 			const expanded = overrides?.get(card.callId) ?? this.showToolOutput;
 			overrides?.set(card.callId, !expanded);
-			this.toolOverridesVersion += 1;
 		}
 		this.deps.requestRender();
 		return { handled: true, render: true };

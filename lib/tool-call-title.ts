@@ -5,8 +5,9 @@ import { sanitizeTerminalText } from "./terminal-theme.ts";
 
 // The quiet tools' call headline: the one painted line a read, bash, grep,
 // find, ls, edit or write card titles a call with. The main transcript's
-// quiet cards (extensions/quiet-tools.ts) format their headline through
-// formatToolCall, so a call reads with the same words in the same roles:
+// quiet cards (extensions/quiet-tools.ts) and the Agents overlay's thread
+// cards (lib/agents-thread-view.ts) both format through formatToolCall, so
+// a call reads with the same words in the same roles on either surface:
 // the verb in toolTitle (bold), the command, pattern or path in accent,
 // the line range in warning, the secondary details in toolOutput or muted.
 
@@ -26,6 +27,10 @@ function bold(theme: ToolCallTitleTheme, text: string): string {
 // The moved bodies read the sanitizer under the name quiet-tools gave it.
 const safeText = sanitizeTerminalText;
 
+// One grapheme segmenter for every clip: constructing one per call is the
+// expensive part of a clip.
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 function shortenPath(path: unknown): string {
 	if (typeof path !== "string" || path.length === 0) return "";
 	const home = homedir();
@@ -44,32 +49,32 @@ function lineRangeSuffix(args: Record<string, unknown>, theme: ToolCallTitleThem
 }
 
 // A collapsed minimal bash card says what the command does in one row: its
-// first line without leading `cd <dir> &&` hops, and how many lines fold behind
-// where `foldCount` is set: a surface that cannot expand the card never counts.
-function bashSummary(command: string, width: number, foldCount: boolean): string {
+// first line without leading `cd <dir> &&` hops, and how many lines fold behind.
+function bashSummary(command: string, width: number): string {
 	const lines = command.replace(/\s+$/, "").split("\n");
 	const first = lines.findIndex((line) => line.trim() !== "");
 	// A blank command has no action row and nothing folded behind it: the
 	// empty-command placeholder alone, never a bare fold count.
-	if (first < 0) return "...";
+	if (first < 0) return clipPlain("...", width);
 	const line = lines[first] ?? "";
 	const action = line.replace(/^\s*(?:cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*)+/, "").trim() || line.trim();
-	const folded = foldCount ? lines.length - first - 1 : 0;
+	const folded = lines.length - first - 1;
 	const count = folded > 0 ? ` … +${folded} line${folded === 1 ? "" : "s"}` : "";
 	// The count yields to the command: a row too narrow to hold it after at
 	// least one command column titles the command alone.
 	const suffix = visibleWidth(count) < width ? count : "";
-	const room = Math.max(1, width - visibleWidth(suffix));
-	return `${clipPlain(action, room)}${suffix}`;
+	return `${clipPlain(action, width - visibleWidth(suffix))}${suffix}`;
 }
 
 // Clips plain text to `width` columns with a trailing ellipsis and no SGR reset,
 // so the caller's title style still covers the suffix that follows. The scan
 // walks the text once and stops before the glyph that would overflow the room,
 // instead of re-copying and re-measuring the whole string per removed character.
+// A row without a column titles nothing: even the ellipsis would overflow it.
 function clipPlain(text: string, width: number): string {
 	if (visibleWidth(text) <= width) return text;
-	const glyphs = Array.from(new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text), ({ segment }) => segment);
+	if (width <= 0) return "";
+	const glyphs = Array.from(GRAPHEMES.segment(text), ({ segment }) => segment);
 	const room = Math.max(0, width - 1);
 	let kept = 0;
 	let keptWidth = 0;
@@ -82,19 +87,7 @@ function clipPlain(text: string, width: number): string {
 	return `${glyphs.slice(0, kept).join("")}…`;
 }
 
-/** The one-row summary a collapsed minimal bash card titles a call with. */
-export interface ToolCallSummary {
-	/** Columns the summary may fill. */
-	width: number;
-	/**
-	 * Whether the row counts the command lines folded behind it. The main
-	 * transcript's collapsed cards count them (the default): their expand key
-	 * reveals every line. A surface with no way to reveal the folded lines
-	 * passes false, so its heading never advertises rows it cannot show.
-	 */
-	foldCount?: boolean;
-}
-export function formatToolCall(toolName: QuietToolName, args: Record<string, unknown>, theme: ToolCallTitleTheme, summary?: ToolCallSummary): string {
+export function formatToolCall(toolName: QuietToolName, args: Record<string, unknown>, theme: ToolCallTitleTheme, summary?: { width: number }): string {
 	switch (toolName) {
 		case "read": {
 			const path = safeText(shortenPath(args.path) || "...");
@@ -106,7 +99,7 @@ export function formatToolCall(toolName: QuietToolName, args: Record<string, unk
 			// Minimal cards title bash with the bare command; the card glyph supplies the `$` prompt.
 			// Collapsed, they keep it to one summary row; expanding shows every line.
 			const title = cardContent() !== CARD_CONTENT.MINIMAL ? `bash $ ${command}`
-			: summary ? bashSummary(command, Math.max(1, summary.width - visibleWidth(timeout)), summary.foldCount ?? true) : command;
+				: summary ? bashSummary(command, Math.max(0, summary.width - visibleWidth(timeout))) : command;
 			return `${theme.fg("toolTitle", bold(theme, title))}${timeout}`;
 		}
 		case "grep": {

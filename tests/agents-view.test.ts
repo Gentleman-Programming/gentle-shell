@@ -12,6 +12,9 @@ import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-inte
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
+import { installAppKeybindings } from "./app-keybindings.ts";
+
+installAppKeybindings();
 
 // Gentle Agents overlay: list left, selected thread right, tail-following,
 // and only the selected task subscribed.
@@ -345,16 +348,18 @@ test("renderThreadItem renders labeled text, thinking, tool-output, and note blo
 	const tool = renderThreadItem(call, plainTheme, 40).map(stripAnsi);
 	assert.match(tool[0], /╭─ \$ bash \$ ls  -la/, "the tool card headlines with its glyph, verb, and command, verbatim like the main transcript");
 	assert.match(tool[0], /ctrl\+o to expand/, "a collapsed card offers the expand hint on its head rule");
-	assert.equal(tool.length, 5, "head, three preview rows, and the closing rule");
-	assert.match(tool[1], /line 7/);
-	assert.match(tool[3], /line 9/);
+	assert.equal(tool.length, 6, "head, the running call's progress label, three preview rows, and the closing rule, like the main transcript's partial result");
+	assert.match(tool[1], /… bash · 10 lines/);
+	assert.match(tool[2], /line 7/);
+	assert.match(tool[4], /line 9/);
 	assert.doesNotMatch(tool.join("\n"), /line 0/, "earlier output rows stay folded behind the preview");
 	// The ctrl+o toggle landed with branch 07: the folded rows stay one key away.
 	const expanded = renderThreadItem(call, plainTheme, 40, { showToolOutput: true }).map(stripAnsi);
-	assert.equal(expanded.length, 13, "head, the wrapped remainder of its command, all ten output rows, and the closing rule once expanded");
+	assert.equal(expanded.length, 14, "head, the wrapped remainder of its command, the progress label, all ten output rows, and the closing rule once expanded");
 	assert.match(expanded[1], /^│ -la +│$/, "the command past the heading room continues inside the frame instead of being dropped");
-	assert.match(expanded[2], /line 0/);
-	assert.match(expanded[11], /line 9/);
+	assert.match(expanded[2], /… bash · 10 lines/);
+	assert.match(expanded[3], /line 0/);
+	assert.match(expanded[12], /line 9/);
 	assert.match(expanded[0], /ctrl\+o to collapse/, "an expanded card offers the collapse hint on its head rule");
 	assert.equal(tool.at(-1)?.startsWith("╰"), true, "the tool closes with a bottom rule");
 	// A long output line wraps instead of being clipped, so nothing is hidden.
@@ -1965,14 +1970,15 @@ test("ctrl+o renders an expanded generic argument of two hundred thousand rows w
 	view.dispose();
 });
 
-test("a generic argument JSON.stringify cannot serialize, or whose text exceeds the formatting limit, renders as a placeholder in both visibility states and keeps the output visible", () => {
+test("a generic argument JSON.stringify cannot serialize renders as a placeholder in both visibility states, one past the formatting limit once expanded, and the output stays visible", () => {
 	// CodeRabbit: the RPC reader bounds tool output, not an argument. The
 	// collapsed head and the expanded rows both serialized the whole value, so
 	// a serialization failure kept the selected transcript from returning a
 	// frame, where the previous renderer still showed the tool and its output:
 	// a RangeError on a value nested too deeply where JSON.stringify recurses
 	// (it serializes any depth on this Node), a TypeError on a circular value.
-	// A value whose text exceeds the limit renders as the placeholder as well.
+	// Expanded, a value whose text exceeds the limit renders as the placeholder
+	// as well; collapsed, the head shows the start it can hold.
 	let nested: unknown = "leaf";
 	for (let depth = 0; depth < 100_000; depth += 1) nested = { nested };
 	const circular: Record<string, unknown> = {};
@@ -1985,7 +1991,8 @@ test("a generic argument JSON.stringify cannot serialize, or whose text exceeds 
 	const frame = (): string => view.render(160).map(stripAnsi).join(NL);
 	let collapsed = "";
 	assert.doesNotThrow(() => { collapsed = frame(); }, "arguments JSON.stringify cannot serialize, or cannot serialize within the limit, still render collapsed");
-	assert.equal(collapsed.split("query=(argument too large)").length - 1, 2, "each collapsed head shows the placeholder in place of its value");
+	assert.equal(collapsed.split("query=(argument too large)").length - 1, 1, "the circular value's collapsed head shows the placeholder in place of its value");
+	assert.match(collapsed, /tools_search query=\{"nested":\{"nested":.*\.\.\./, "the deeply nested value's collapsed head shows its start, cut before serializing, and clips like any long value");
 	assert.match(collapsed, /deep output/, "the output of the deeply nested call stays visible");
 	assert.match(collapsed, /cycle output/, "the output of the circular call stays visible");
 	view.handleInput(String.fromCharCode(15));
@@ -2037,4 +2044,113 @@ test("a peer thinking block that front retention moved into the slot of a reveal
 	clickThreadRow(view, "same reasoning");
 	assert.doesNotMatch(text(), /same reasoning/, "a click on its shown rows collapses it again");
 	assert.equal(labels(), 1, "its label row returns");
+});
+
+test("plain Home and End leave the narrow task list alone and scroll only a transcript on screen", () => {
+	const { store, view, renders } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 30; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `line ${index}${NL}` }, 2000);
+	assert.match(view.render(40).join(NL), /Subagent explore/, "the narrow overlay opens on its task list");
+	const before = renders();
+	view.handleInput(`${ESC}[H`);
+	view.handleInput(`${ESC}[F`);
+	assert.equal(renders() - before, 0, "Home and End request no frame while the list, not a transcript, is on screen");
+	clickLabel(view, "Subagent explore", 40);
+	assert.match(stripAnsi(view.render(40).join(NL)), /line 29/, "the transcript still follows its tail: Home in the list moved nothing");
+	view.handleInput(`${ESC}[H`);
+	const top = stripAnsi(view.render(40).join(NL));
+	assert.match(top, /line 0/, "Home scrolls the transcript on screen to its top");
+	assert.doesNotMatch(top, /line 29/);
+	view.handleInput(`${ESC}[F`);
+	assert.match(stripAnsi(view.render(40).join(NL)), /line 29/, "End returns it to the tail");
+	view.handleInput(`${ESC}[1;5H`);
+	assert.match(stripAnsi(view.render(40).join(NL)), /line 0/, "ctrl+home keeps working as before");
+	view.dispose();
+});
+
+test("the thinking and tool toggles follow pi's rebindable actions, and every hint names the bound key", (t) => {
+	installAppKeybindings({ toolsExpand: "ctrl+e", thinkingToggle: "ctrl+y" });
+	t.after(() => installAppKeybindings());
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "secret reasoning" },
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "npm test" }, output: Array.from({ length: 8 }, (_, index) => `secret stdout ${index}`).join(NL), running: false, isError: false },
+	] });
+	const text = (): string => stripAnsi(view.render(220).join(NL));
+	const initial = text();
+	assert.match(initial, /ctrl\+e to expand/, "the card's hint names the rebound expand key");
+	assert.doesNotMatch(initial, /ctrl\+o|ctrl\+t thinking/, "no hint names the default keys");
+	assert.match(initial, /ctrl\+y thinking/, "the footer names the rebound thinking key");
+	view.handleInput(String.fromCharCode(15));
+	view.handleInput(String.fromCharCode(20));
+	assert.equal(text(), initial, "the default keys toggle nothing once rebound");
+	view.handleInput(String.fromCharCode(5));
+	const expanded = text();
+	assert.match(expanded, /secret stdout 0/, "the rebound expand key expands the tool output");
+	assert.match(expanded, /ctrl\+e to collapse/);
+	view.handleInput(String.fromCharCode(25));
+	assert.match(text(), /secret reasoning/, "the rebound thinking key reveals the thinking block");
+	view.dispose();
+});
+
+test("a click or a global toggle re-renders only the items whose visibility changed, and a repeated frame re-renders nothing", () => {
+	const painted: string[] = [];
+	const countingTheme = { fg: (_color: string, text: string) => { painted.push(text); return text; } };
+	const { store, view } = harness(40, "s", undefined, countingTheme);
+	const output = Array.from({ length: 5 }, (_, index) => `row ${index}`).join(NL);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "text" as const, text: "an answer with `MARKTEXT` code" },
+		{ kind: "tool" as const, callId: "b", name: "read", args: { path: "MARKB.ts" }, output, running: false, isError: false },
+		{ kind: "tool" as const, callId: "c", name: "read", args: { path: "MARKC.ts" }, output, running: false, isError: false },
+		// No output: whether it can expand depends on its formatted title.
+		{ kind: "tool" as const, callId: "d", name: "read", args: { path: "MARKD.ts" }, output: "", running: false, isError: false },
+	] });
+	const count = (mark: string): number => painted.filter((text) => text.includes(mark)).length;
+	view.render(120);
+	painted.length = 0;
+	const frame = view.render(120);
+	assert.deepEqual([count("MARKTEXT"), count("MARKB"), count("MARKC"), count("MARKD")], [0, 0, 0, 0], "a repeated frame formats no item again, tool clickability included");
+	view.handleInput(`${ESC}[5~`);
+	view.render(120);
+	assert.equal(count("MARKD"), 0, "a scroll key re-checks no card's clickability");
+	painted.length = 0;
+	view.handleInput(String.fromCharCode(15));
+	view.render(120);
+	assert.equal(count("MARKTEXT"), 0, "the tools toggle leaves unchanged text alone");
+	assert.ok(count("MARKB") > 0 && count("MARKC") > 0, "both tool cards re-render under the new state");
+	const rows = view.render(120).map(stripAnsi);
+	const y = rows.findIndex((row) => row.includes("MARKC.ts"));
+	assert.ok(y > 0, "the second card is on screen");
+	painted.length = 0;
+	assert.equal(view.handleMouse(mouse(50, y, 120, frame.length, "click"))?.handled, true, "a click toggles the second card");
+	view.render(120);
+	assert.deepEqual([count("MARKTEXT"), count("MARKB")], [0, 0], "a click re-renders neither the text nor the other card");
+	assert.ok(count("MARKC") > 0, "the clicked card re-renders");
+	view.dispose();
+});
+
+test("AgentsView paints track and thumb with the scrollbar tokens, and with pi's fallback roles for a theme without them", () => {
+	const lines = (theme: AgentsViewTheme): string[] => {
+		const { store, view } = harness(8, "s", undefined, theme);
+		store.add(task("a"));
+		for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `tone ${index}${NL}` }, 2000);
+		const frame = view.render(80);
+		view.dispose();
+		return frame;
+	};
+	const seen: string[] = [];
+	lines({ fg: (color: string, text: string) => { seen.push(`${color}:${text}`); return text; } });
+	assert.ok(seen.includes("scrollbarTrack:│"), "the track paints through the scrollbarTrack token");
+	assert.ok(seen.includes("scrollbarThumb:┃"), "the thumb paints through the scrollbarThumb token");
+	const fallback: string[] = [];
+	const older = { fg: (color: string, text: string) => {
+		if (color.startsWith("scrollbar")) throw new Error(`Unknown theme color: ${color}`);
+		fallback.push(`${color}:${text}`);
+		return text;
+	} };
+	let frame: string[] = [];
+	assert.doesNotThrow(() => { frame = lines(older); }, "a theme without the scrollbar tokens still renders the overlay");
+	assert.ok(frame.some((row) => stripAnsi(row).includes("┃")), "the thumb is drawn");
+	assert.ok(fallback.includes("muted:│"), "the track falls back to muted, as pi's scrollbar does");
+	assert.ok(fallback.includes("text:┃"), "the thumb falls back to text, as pi's scrollbar does");
 });

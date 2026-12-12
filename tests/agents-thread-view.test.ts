@@ -7,6 +7,9 @@ import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-p
 import { CARD_TONE, cardTopRows, cardTopTitleRoom, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { formatToolCall } from "../lib/tool-call-title.ts";
+import { installAppKeybindings } from "./app-keybindings.ts";
+
+installAppKeybindings();
 
 // The agents thread view mirrors the main conversation transcript's reading
 // shapes: assistant text and shown thinking are frameless markdown rows on a
@@ -445,24 +448,21 @@ test("renderThreadItem mirrors the Card content preference for command-only tool
 });
 
 
-	test("a minimal multi-line bash card titles with its first command line and counts no folded lines", (t) => {
-		// The main transcript counts the command lines folded behind a collapsed minimal
-		// card's title because its expand key reveals them; the overlay's heading
-		// carries its own (honest) expand hint, so the same count would double-advertise
-		// rows the title itself keeps hidden.
-		setCardStyle("neon");
-		const previous = cardContent();
-		t.after(() => setCardContent(previous));
-		setCardContent(CARD_CONTENT.MINIMAL);
-		const NL = String.fromCharCode(10);
-		const command = ["cd lib && printf first", "printf second", "printf third"].join(NL);
-		const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command }, output: "done", running: false, isError: false };
-		const heading = renderThreadItem(call, plainTheme, 60).map(stripAnsi)[0] ?? "";
-		assert.doesNotMatch(heading, /… [+][0-9]+ lines?/, "the overlay heading counts no folded command lines: no key here reveals them");
-		assert.match(heading, /^╭─ [$] printf first .+ctrl\+o to expand ╮$/, "the heading is the first command line, without its cd hop, and its honest expand hint");
-		const mainTranscript = stripAnsi(formatToolCall("bash", { command }, plainTheme, { width: 40 }));
-		assert.match(mainTranscript, /^printf first … [+][2] lines$/, "the default summary keeps its fold count: the main transcript expands the card to reveal those lines");
-	});
+test("a minimal multi-line bash card titles with its first command line and the lines folded behind it, like the main transcript", (t) => {
+	// The overlay's expand key reveals the folded command lines, so its collapsed
+	// heading counts them exactly like the main transcript's card does.
+	setCardStyle("neon");
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.MINIMAL);
+	const NL = String.fromCharCode(10);
+	const command = ["cd lib && printf first", "printf second", "printf third"].join(NL);
+	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command }, output: "done", running: false, isError: false };
+	const heading = renderThreadItem(call, plainTheme, 60).map(stripAnsi)[0] ?? "";
+	assert.match(heading, /^╭─ [$] printf first … [+]2 lines .+ctrl\+o to expand ╮$/, "the heading is the first command line without its cd hop, the folded-line count and the expand hint");
+	const mainTranscript = stripAnsi(formatToolCall("bash", { command }, plainTheme, { width: 40 }));
+	assert.match(mainTranscript, /^printf first … [+][2] lines$/, "the same summary the main transcript titles the card with");
+});
 
 
 test("ctrl+o expands a minimal multi-line bash card to its whole command above its output", (t) => {
@@ -556,21 +556,27 @@ test("renderThreadItem draws the codemode card with its λ Code head and keeps q
 
 test("quiet card body roles mirror quiet-tools: error always, partial muted, completed toolOutput", () => {
 	setCardStyle("neon");
+	// The body paints one role over its whole block, exactly like the main
+	// transcript's card, so the role opens on the block's first row.
 	const tagged = { fg: (color: string, text: string) => `[${color}]${text}` };
 	const base = { kind: "tool" as const, callId: "c", name: "bash", args: { command: "echo hi" }, output: "alpha\nbeta\ngamma\ndelta\nepsilon", running: false, isError: false };
-	const errored = renderThreadItem({ ...base, isError: true }, tagged, 60).map(stripAnsi);
-	assert.ok(errored.some((row) => row.includes("[error]epsilon")), "an errored collapsed card previews its tail in the error role");
-	assert.ok(!errored.some((row) => row.includes("alpha")), "the folded rows of an error never render");
-	const preview = renderThreadItem(base, tagged, 60).map(stripAnsi);
-	assert.ok(preview.some((row) => row.includes("[muted]epsilon")), "the completed collapsed preview stays muted");
-	assert.ok(!preview.some((row) => row.includes("alpha")), "the preview keeps only the output tail");
-	// The ctrl+o toggle landed with branch 07: the folded rows stay one key away.
-	assert.ok(renderThreadItem({ ...base, running: true }, tagged, 60).map(stripAnsi).some((row) => row.includes("[muted]epsilon")), "a partial stream keeps its preview rows muted");
-	const expanded = renderThreadItem(base, tagged, 60, { showToolOutput: true }).map(stripAnsi);
-	assert.ok(expanded.some((row) => row.includes("[toolOutput]epsilon")), "an expanded card reads its result in toolOutput, the role the main transcript gives a full result");
-	assert.ok(expanded.some((row) => row.includes("[toolOutput]alpha")), "and its output head: the whole retained result stays reachable");
-	const expandedError = renderThreadItem({ ...base, isError: true }, tagged, 60, { showToolOutput: true }).map(stripAnsi);
-	assert.ok(expandedError.some((row) => row.includes("[error]alpha")), "an expanded errored card keeps every retained row in the error role");
+	const body = (rows: string[]): string => rows.slice(1, -1).map(stripAnsi).join("\n");
+	const errored = body(renderThreadItem({ ...base, isError: true }, tagged, 60));
+	assert.match(errored, /\[error\]gamma/, "an errored collapsed card previews its tail in the error role");
+	assert.match(errored, /epsilon/);
+	assert.doesNotMatch(errored, /alpha/, "the folded rows of an error never render");
+	const preview = body(renderThreadItem(base, tagged, 60));
+	assert.match(preview, /\[muted\]gamma/, "the completed collapsed preview stays muted");
+	assert.doesNotMatch(preview, /alpha/, "the preview keeps only the output tail");
+	const partial = body(renderThreadItem({ ...base, running: true }, tagged, 60));
+	assert.match(partial, /\[warning\]… bash · 5 lines/, "a partial stream heads its preview with the main transcript's progress label");
+	assert.match(partial, /\[muted\]gamma/, "a partial stream keeps its preview rows muted");
+	const expanded = body(renderThreadItem(base, tagged, 60, { showToolOutput: true }));
+	assert.match(expanded, /\[toolOutput\]alpha/, "an expanded card reads its result in toolOutput, the role the main transcript gives a full result");
+	assert.match(expanded, /epsilon/, "and its output tail: the whole retained result stays reachable");
+	const expandedError = body(renderThreadItem({ ...base, isError: true }, tagged, 60, { showToolOutput: true }));
+	assert.match(expandedError, /\[error\]alpha/, "an expanded errored card keeps every retained row in the error role");
+	assert.match(expandedError, /epsilon/);
 });
 
 
@@ -789,4 +795,85 @@ test("markdown blocks still render nothing for blank-only text and no rows for t
 	assert.deepEqual(renderThreadItem({ kind: "text", text: `alpha${NL}` }, plainTheme, 40), [" alpha".padEnd(40)], "a trailing newline adds no row");
 	assert.deepEqual(renderThreadItem({ kind: "text", text: `${NL}${NL}alpha${NL}${NL}` }, plainTheme, 40), [" alpha".padEnd(40)], "blank lines around the content add no rows");
 	assert.deepEqual(renderThreadItem({ kind: "thinking", text: `${NL}alpha${NL}` }, plainTheme, 40, { showThinking: true }), [" alpha".padEnd(40)], "a shown thinking block adds no rows for them either");
+});
+
+test("a failed generic tool names itself in the error role when the theme paints no tool background", () => {
+	// Without a toolErrorBg the block's background cannot tell a failure from a
+	// success, so the tool name carries the error role instead.
+	const tagged = { fg: (color: string, text: string) => `[${color}]${text}` };
+	const failed = { kind: "tool" as const, callId: "c", name: "tools_search", args: {}, output: "", running: false, isError: true };
+	const plainRows = renderThreadItem(failed, tagged, 60).map(stripAnsi);
+	assert.ok(plainRows.some((row) => row.includes("[error]tools_search")), "the failed tool's name is painted in the error role");
+	const succeeded = renderThreadItem({ ...failed, isError: false }, tagged, 60).map(stripAnsi);
+	assert.ok(succeeded.some((row) => row.includes("[toolTitle]tools_search")), "a successful call keeps the toolTitle role");
+	const ESC = String.fromCharCode(27);
+	const painted = { ...tagged, bg: (_color: string, text: string) => `${ESC}[48;5;52m${text}${ESC}[49m` };
+	const withBackground = renderThreadItem(failed, painted, 60).map(stripAnsi);
+	assert.ok(withBackground.some((row) => row.includes("[toolTitle]tools_search")), "a theme with the error background keeps the toolTitle role: the background says it failed");
+});
+
+test("every rendered tool argument drops terminal control bytes, collapsed and expanded, keys and nested values included", () => {
+	// JSON.stringify escapes the C0 controls but passes DEL and the C1 bytes
+	// (U+009B opens a CSI by itself) straight through.
+	const DEL = String.fromCharCode(0x7f);
+	const CSI = String.fromCharCode(0x9b);
+	const OSC = String.fromCharCode(0x9d);
+	const ST = String.fromCharCode(0x9c);
+	const ESC = String.fromCharCode(27);
+	const dirty = `a${DEL}b${CSI}31mc${OSC}52;c;x${ST}d${ESC}[2Je`;
+	const isControl = (glyph: string): boolean => {
+		const code = glyph.codePointAt(0) ?? 0;
+		return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+	};
+	const calls = [
+		{ kind: "tool" as const, callId: "g", name: "tools_search", args: { [`k${CSI}ey`]: dirty, nested: { list: [dirty, { deep: dirty }] }, count: 3 }, output: "", running: false, isError: false },
+		{ kind: "tool" as const, callId: "r", name: "read", args: { path: `lib/${dirty}.ts` }, output: "ok", running: false, isError: false },
+		{ kind: "tool" as const, callId: "b", name: "bash", args: { command: `echo ${dirty}` }, output: "ok", running: false, isError: false },
+		{ kind: "tool" as const, callId: "w", name: "write", args: { path: "a.txt", content: dirty }, output: "ok", running: false, isError: false },
+	];
+	for (const call of calls) {
+		for (const showToolOutput of [false, true]) {
+			const rows = renderThreadItem(call, plainTheme, 200, { showToolOutput });
+			const leaked = rows.flatMap((row) => Array.from(row)).filter(isControl);
+			assert.deepEqual(leaked, [], `${call.name} ${showToolOutput ? "expanded" : "collapsed"}: no control byte from an argument reaches the frame`);
+		}
+	}
+	const expanded = renderThreadItem(calls[0], plainTheme, 200, { showToolOutput: true }).map(stripAnsi).join("\n");
+	assert.match(expanded, /  ky: abcde/, "an expanded key and string value keep their printable text, the escape sequences stripped whole");
+	assert.match(expanded, /"deep": "abcd/, "a nested string value keeps its printable text");
+});
+
+test("a collapsed generic head cuts each argument value before serializing it", () => {
+	// The head shows a hundred characters, so serializing a huge argument whole
+	// to keep them is wasted work: a value is read only as far as the head can
+	// show, and a long string still clips with the head's ellipsis.
+	let reads = 0;
+	const wide: Record<string, string> = {};
+	for (let index = 0; index < 5000; index += 1) {
+		Object.defineProperty(wide, `key${index}`, { enumerable: true, get: () => { reads += 1; return "value"; } });
+	}
+	const call = { kind: "tool" as const, callId: "c", name: "tools_search", args: { wide, text: "y".repeat(2_000_000) }, output: "", running: false, isError: false };
+	const rows = renderThreadItem(call, plainTheme, 200).map(stripAnsi);
+	assert.ok(reads < 100, `the collapsed head read ${reads} of 5000 properties`);
+	const head = rows.find((row) => row.includes("tools_search")) ?? "";
+	assert.match(head, /tools_search wide=\{"key0":"value","key1":"value",.*\.\.\./, "the head shows the start of the value and clips with the ellipsis");
+	assert.ok(stripAnsi(head).trim().length <= "tools_search ".length + 100, "the collapsed pairs stay within the hundred-character head");
+});
+
+test("an expanded bash card shows its whole first command line, never an ellipsis", (t) => {
+	setCardStyle("neon");
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	const NL = String.fromCharCode(10);
+	const first = `npm run build -- --filter=${"packages/".repeat(6)}thing --verbose`;
+	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command: [first, "echo done"].join(NL) }, output: "ok", running: false, isError: false };
+	for (const content of [CARD_CONTENT.MINIMAL, CARD_CONTENT.DEFAULT]) {
+		setCardContent(content);
+		for (const width of [40, 60, 120]) {
+			const rows = renderThreadItem(call, plainTheme, width, { showToolOutput: true }).map(stripAnsi);
+			assert.equal(rows.some((row) => row.includes("…")), false, `${content} at ${width}: the expanded card clips nothing`);
+			const text = rows.join("").replace(/ctrl\+o to collapse/, "").replace(/[╭╮╰╯│─$\s]/g, "");
+			assert.ok(text.includes(first.replace(/\s+/g, "")), `${content} at ${width}: every character of the first command line is on screen`);
+		}
+	}
 });

@@ -1,4 +1,5 @@
-import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
+import { accessSync, constants as fsConstants } from "node:fs";
+import { basename, delimiter, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection, type ChildPackageInjection } from "./child-package-injection.ts";
 import { GENTLE_SHELL_CONFIG_HOME_ENV } from "./gentle-shell-bundled.ts";
 
@@ -618,6 +619,25 @@ export interface PiRuntimeDeps {
 	resolveBundledCli: () => { path: string; version: string } | undefined;
 	findOnPath: (name: string) => string | undefined;
 	nodeExecPath: string;
+}
+
+/** The first executable `name` on this process's PATH (PATHEXT candidates on Windows): the
+ * launcher's `findOnPath`, and the `which` of the npm/pnpm adapters `gentle-shell upgrade` runs. */
+export function findOnPath(name: string): string | undefined {
+	const dirs = (process.env.PATH || "").split(delimiter).filter((entry) => entry.length > 0);
+	const extensions = process.platform === "win32" ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";") : [""];
+	for (const dir of dirs) {
+		for (const extension of extensions) {
+			const candidate = join(dir, `${name}${extension}`);
+			try {
+				accessSync(candidate, fsConstants.X_OK);
+				return candidate;
+			} catch {
+				// keep scanning
+			}
+		}
+	}
+	return undefined;
 }
 
 export function resolvePiRuntime(deps: PiRuntimeDeps): PiRuntime | undefined {

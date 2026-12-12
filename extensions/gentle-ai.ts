@@ -7362,12 +7362,11 @@ async function openProfilesPanelLoop(
 		file = conflict.current;
 		rememberBaseline(conflict.profile);
 		feedback = conflict.message;
-		if (!hasOwnProfile(file.profiles, conflict.profile)) {
-			draftOverride = cloneModelConfig(draft);
-			return;
-		}
-		const saved = baselineOf(conflict.profile);
-		draftOverride = rebaseProfileDraft(base.config, saved.config, draft);
+		// A deleted profile keeps the whole draft, workflow edits included, so the
+		// retry that recreates it keeps them (#3739 review).
+		const deleted = !hasOwnProfile(file.profiles, conflict.profile);
+		const saved = deleted ? undefined : baselineOf(conflict.profile);
+		draftOverride = deleted ? cloneModelConfig(draft) : rebaseProfileDraft(base.config, saved?.config ?? base.config, draft);
 		modeDraftOverride = orchestratorMode !== undefined && orchestratorMode !== base.workflow.orchestratorMode ? orchestratorMode : undefined;
 		controlledDraftOverride = controlledEngineering !== undefined && controlledEngineering !== (base.workflow.controlledEngineering === true)
 			? controlledEngineering

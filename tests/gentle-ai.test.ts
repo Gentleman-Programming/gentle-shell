@@ -5097,6 +5097,23 @@ test("a screen with no edits refused on a deleted profile has nothing to save (#
 	assert.ok(!(screens[2] ?? "").includes('Saved "team".'), screens[2]);
 });
 
+test("a Save refused on a deleted profile keeps the workflow edits for the retry (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore },
+		shown: "team",
+		other: (writeStore) => writeStore({}),
+		actions: [{ type: "save", name: "team", config: edited, orchestratorMode: "full-delegation", controlledEngineering: false }, "s"],
+	});
+	const shown = reopened[1] as { orchestratorMode?: string; controlledEngineering?: boolean } | undefined;
+	assert.equal(shown?.orchestratorMode, "full-delegation", "the mode edit stays on screen");
+	assert.equal(shown?.controlledEngineering, false, "the Controlled Engineering edit stays on screen");
+	const store = readValidProfilesStore(storePath);
+	assert.deepEqual(storedProfile(store.profiles.team), edited, "the second Save recreates the profile");
+	assert.equal(readProfileWorkflow(store, "team").orchestratorMode, "full-delegation", "with the mode");
+	assert.equal(readProfileWorkflow(store, "team").controlledEngineering, false, "and the option");
+});
+
 test("rename, delete, duplicate, create and import keep another session's change to another profile (#3739 S2)", async (t) => {
 	const cases: Array<{ action: unknown; input?: string; expect: (store: AgentProfilesFile) => void }> = [
 		{ action: { type: "rename", name: "fast" }, input: "quick", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["quick", "team"]) },

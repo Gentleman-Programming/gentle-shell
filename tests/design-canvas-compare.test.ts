@@ -25,6 +25,7 @@ test("Compare shows the artboard and the sandboxed app side by side at the artbo
 	assert.equal(link.getAttribute("rel"), "noopener noreferrer");
 	assert.equal(link.getAttribute("target"), "_blank");
 	assert.equal(canvas.viewport.inert, true, "the canvas underneath is inert");
+	assert.equal(canvas.document.getElementById("gd-pins-toggle").disabled, true, "the markers toggle is off during Compare");
 
 	const keydown = canvas.document.listeners.get("keydown") ?? [];
 	const press = (shiftKey: boolean) => {
@@ -37,6 +38,7 @@ test("Compare shows the artboard and the sandboxed app side by side at the artbo
 	assert.equal(overlay.hidden, true, "Shift+Esc exits Compare");
 	assert.deepEqual(panes.children, [], "the app frame is removed");
 	assert.equal(canvas.viewport.inert, false);
+	assert.equal(canvas.document.getElementById("gd-pins-toggle").disabled, false, "exiting Compare restores the markers toggle");
 
 	open();
 	canvas.document.getElementById("gd-compare-back").dispatch("click");

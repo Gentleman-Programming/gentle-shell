@@ -155,6 +155,7 @@ export function init(ctx) {
 		for (const control of [els.zoomOut, els.zoomIn, els.fit]) control.disabled = Boolean(focused);
 		// The rail's Overview sits under Compare: a reload while it is open must not turn it back on.
 		els.railFit.disabled = Boolean(focused || state.compare);
+		els.markersToggle.disabled = Boolean(state.compare);
 		els.design.disabled = Boolean(focused) || state.designCount === 0;
 		els.back.hidden = !focused;
 		renderNavMode();

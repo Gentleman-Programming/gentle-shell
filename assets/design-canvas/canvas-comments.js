@@ -20,10 +20,16 @@ const TEXT = Object.freeze({
 	reopen: "Reopen",
 	resolveLabel: (number) => `Resolve comment ${number}`,
 	reopenLabel: (number) => `Reopen comment ${number}`,
+	delete: "Delete",
+	deleteLabel: (number) => `Delete comment ${number}`,
+	deleteComment: "Delete comment",
+	pinMenu: (number) => `Comment ${number} actions`,
 	unreadable: (slug, reason) => `comments.json for ${slug} cannot be read: ${reason}`,
 	notUpdated: (reason) => `Comment not updated: ${reason}`,
 	resolvedDone: "Comment resolved",
 	reopenedDone: "Comment reopened",
+	notDeleted: (reason) => `Comment not deleted: ${reason}`,
+	deletedDone: "Comment deleted",
 	notSentAll: (reason) => `Comments not sent: ${reason}`,
 	sentAll: (count) => `Sent ${count} comment${count === 1 ? "" : "s"} to the session`,
 	noneUnsent: "No unsent comments",
@@ -31,6 +37,8 @@ const TEXT = Object.freeze({
 	save: "Save",
 	send: "Send",
 	commentMode: "Comment mode: click an element in an artboard",
+	hideMarkersTitle: "Hide markers",
+	showMarkersTitle: "Show markers",
 });
 
 const LIMITS = { pins: 500 };
@@ -81,27 +89,47 @@ export function init(ctx) {
 		return state.comments.indexOf(comment) + 1;
 	}
 
+	// Comments whose delete is in flight: any re-render keeps their Delete controls disabled until the reply.
+	const deleting = new Set();
+
+	/** Closes the open menu when it is a pin's: its pin moved, hid or is being replaced. */
+	function closePinMenu() {
+		if (state.menu && state.menu.button.classList.contains("gd-pin")) actions.closeMenu(false, true);
+	}
+
 	/** The pins of one frame, at their element's position in that frame; a size frame has its own set. */
 	function renderPins(surface) {
+		if (state.menu && (surface.pins.contains(state.menu.button) || (state.menu.button.classList.contains("gd-pin") && !els.viewport.contains(state.menu.button)))) actions.closeMenu(false, true);
 		const pins = [];
 		for (const comment of commentsForBoard(actions.ownerOf(surface))) {
 			const rect = surface.rects?.get(comment.id);
 			// A 0x0 rect is an element that is hidden or not rendered: no pin at the artboard's corner.
 			if (!rect || (rect.width === 0 && rect.height === 0)) continue;
 			if (rect.x + rect.width < 0 || rect.y + rect.height < 0 || rect.x > surface.viewWidth || rect.y > surface.viewHeight) continue;
+			const number = commentNumber(comment);
 			const pin = doc.createElement("button");
 			pin.type = "button";
 			pin.className = "gd-pin";
 			pin.dataset.id = comment.id;
 			pin.dataset.status = comment.status;
 			pin.classList.toggle("gd-pin-active", comment.id === state.activeId);
-			pin.textContent = String(commentNumber(comment));
-			pin.setAttribute("aria-label", T.pin(commentNumber(comment), T.statuses[comment.status] ?? comment.status, comment.comment));
+			pin.textContent = String(number);
+			pin.setAttribute("aria-label", T.pin(number, T.statuses[comment.status] ?? comment.status, comment.comment));
 			pin.style.left = `${Math.max(0, rect.x)}px`;
 			pin.style.top = `${Math.max(0, rect.y)}px`;
 			pin.addEventListener("click", (event) => {
 				event.stopPropagation();
 				selectComment(comment.id, { scroll: false, focusList: true });
+			});
+			pin.addEventListener("contextmenu", (event) => {
+				event.preventDefault();
+				event.stopPropagation();
+				actions.showMenu(pin, [{
+					label: T.deleteComment,
+					disabled: deleting.has(comment.id),
+					refocus: false,
+					run: () => deleteComment(comment.id),
+				}], T.pinMenu(number));
 			});
 			pins.push(pin);
 		}
@@ -174,7 +202,14 @@ export function init(ctx) {
 			toggle.textContent = next === "resolved" ? T.resolve : T.reopen;
 			toggle.setAttribute("aria-label", (next === "resolved" ? T.resolveLabel : T.reopenLabel)(commentNumber(comment)));
 			toggle.addEventListener("click", () => setCommentStatus(comment.id, next));
-			controls.append(toggle);
+			const remove = doc.createElement("button");
+			remove.type = "button";
+			remove.className = "gd-comment-delete";
+			remove.textContent = T.delete;
+			remove.setAttribute("aria-label", T.deleteLabel(commentNumber(comment)));
+			remove.disabled = deleting.has(comment.id);
+			remove.addEventListener("click", () => deleteComment(comment.id));
+			controls.append(toggle, remove);
 			item.append(show, controls);
 			return item;
 		}));
@@ -221,12 +256,52 @@ export function init(ctx) {
 			if (state.focus === board) return;
 			actions.exitFocus();
 		}
-		const pin = board?.pins.querySelector(`[data-id="${win.CSS.escape(id)}"]`);
+		const pin = state.markers ? board?.pins.querySelector(`[data-id="${win.CSS.escape(id)}"]`) : null;
 		const target = pin ?? board?.frame;
 		if (!target) return;
 		const viewport = els.viewport.getBoundingClientRect();
 		const rect = target.getBoundingClientRect();
 		actions.panBy(viewport.left + viewport.width / 2 - (rect.left + rect.width / 2), viewport.top + viewport.height / 2 - (rect.top + rect.height / 2));
+	}
+
+	function needsViewportFocus() {
+		const active = doc.activeElement;
+		if (!active || active === doc.body) return true;
+		if (active.isConnected === false) return true;
+		let root = active;
+		while (root.parentElement) root = root.parentElement;
+		return root !== doc.documentElement && !root.id;
+	}
+
+	async function deleteComment(id) {
+		const slug = state.slug;
+		if (!slug || deleting.has(id)) return;
+		const existing = state.comments.find((comment) => comment.id === id);
+		deleting.add(id);
+		renderComments();
+		let reply;
+		try {
+			reply = await postJson(`api/designs/${encodeURIComponent(slug)}/comments/${encodeURIComponent(id)}/delete`, {}).catch((error) => ({ ok: false, body: { error: error.message } }));
+		} finally {
+			deleting.delete(id);
+		}
+		if (slug !== state.slug) return;
+		if (!reply.ok) {
+			setStatus(T.notDeleted(reply.body.reason || reply.body.error || T.error), true);
+			await loadComments();
+			if (slug !== state.slug) return;
+			if (needsViewportFocus()) els.viewport.focus();
+			return;
+		}
+		setStatus(T.deletedDone, false);
+		if (id === state.activeId) {
+			store.setComments({ activeId: null });
+			const board = existing && state.boards.find((candidate) => candidate.artboard.file === existing.file);
+			if (board) for (const surface of actions.surfacesOf(board)) surface.frame.contentWindow?.postMessage({ type: "gd:clear" }, "*");
+		}
+		await loadComments();
+		if (slug !== state.slug) return;
+		if (needsViewportFocus()) els.viewport.focus();
 	}
 
 	async function setCommentStatus(id, status) {
@@ -264,16 +339,32 @@ export function init(ctx) {
 		els.send.textContent = state.mode === "collect" ? T.save : T.send;
 	}
 
-	/** A new language: the panel, the pins and the submit button, in place (no frame reloads). */
+	/** The Markers button's tooltip: Hide markers while shown, Show markers while hidden. */
+	function labelMarkers() {
+		els.markersToggle.title = state.markers ? T.hideMarkersTitle : T.showMarkersTitle;
+	}
+
+	/** A new language: the panel, the pins, the Markers button and the submit button, in place (no frame reloads). */
 	function relabel() {
 		renderComments();
 		labelSend();
+		labelMarkers();
+	}
+
+	function setMarkers(show) {
+		const shown = Boolean(show);
+		store.setMarkers(shown);
+		els.viewport.classList.toggle("gd-pins-hidden", !shown);
+		els.markersToggle.setAttribute("aria-pressed", String(shown));
+		labelMarkers();
+		if (!shown) closePinMenu();
 	}
 
 	els.modeSend.addEventListener("change", () => setMode("send"));
 	els.modeCollect.addEventListener("change", () => setMode("collect"));
 	els.filterOpen.addEventListener("click", () => { store.setComments({ filter: "open" }); renderList(); });
 	els.filterResolved.addEventListener("click", () => { store.setComments({ filter: "resolved" }); renderList(); });
+	els.markersToggle.addEventListener("click", () => setMarkers(!state.markers));
 	function setPanel(show) {
 		els.panel.hidden = !show;
 		els.panelToggle.setAttribute("aria-pressed", String(show));
@@ -311,5 +402,5 @@ export function init(ctx) {
 
 	els.comment.addEventListener("click", () => setCommenting(!state.commenting));
 
-	return { relabel, storedMode, sendPins, detachedKey, renderPins, renderList, renderComments, loadComments, setMode, setPanel, readRects, setCommenting };
+	return { relabel, storedMode, sendPins, detachedKey, renderPins, renderList, renderComments, loadComments, setMode, setPanel, setMarkers, closePinMenu, readRects, setCommenting };
 }

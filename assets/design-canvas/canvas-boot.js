@@ -140,6 +140,7 @@ export function boot(win, doc) {
 		modeSend: $("gd-mode-send"),
 		modeCollect: $("gd-mode-collect"),
 		sendAll: $("gd-send-all"),
+		markersToggle: $("gd-pins-toggle"),
 		panelToggle: $("gd-panel-toggle"),
 		panel: $("gd-panel"),
 		tabs: $("gd-tabs"),
@@ -203,6 +204,7 @@ export function boot(win, doc) {
 	ctx.i18n.startLanguage();
 	actions.startTheme();
 	actions.setMode(actions.storedMode());
+	actions.setMarkers(true);
 	actions.startRail();
 	actions.startSizes();
 	actions.startTokens();

@@ -18,7 +18,7 @@ type Rect = { left: number; top: number; width: number; height: number };
 export const HTML_NS = "http://www.w3.org/1999/xhtml";
 export const SVG_NS = "http://www.w3.org/2000/svg";
 // index.html elements the canvas looks up by id whose tag matters to it; any other id is a div.
-const TAGS: Record<string, [string, string?]> = { "gd-back": ["button"], "gd-shortcuts": ["dialog"], "gd-sprite": ["svg", SVG_NS] };
+const TAGS: Record<string, [string, string?]> = { "gd-back": ["button"], "gd-pins-toggle": ["button"], "gd-shortcuts": ["dialog"], "gd-sprite": ["svg", SVG_NS] };
 
 export class FakeElement {
 	localName: string;
@@ -129,14 +129,32 @@ export class FakeElement {
 		for (let current: FakeElement | null = this; current; current = current.parentElement) if (current.matches(selector)) return current;
 		return null;
 	}
-	querySelector() { return null; }
+	/** Minimal selector support (`[data-id="..."]`, optionally followed by `.class`) for canvas-comments.js. */
+	querySelector(selector = "") {
+		const match = /^\[data-id="([^"]+)"\](?:\s+\.([\w-]+))?$/.exec(selector.trim());
+		if (!match) return null;
+		const [, id, className] = match;
+		const owner = findAll(this, (element) => element !== this && element.dataset.id === id)[0] ?? null;
+		if (!owner || !className) return owner;
+		return findAll(owner, (element) => element !== owner && element.classes.has(className))[0] ?? null;
+	}
 	addEventListener(type: string, listener: Listener) {
 		this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
 	}
 	/** Bubbles from this element through its ancestors, like a DOM event. */
 	dispatch(type: string, init: Record<string, unknown> = {}) {
-		const event: any = { type, target: this, defaultPrevented: false, ...init, preventDefault() { event.defaultPrevented = true; }, stopPropagation() {}, stopImmediatePropagation() {} };
-		for (let current: FakeElement | null = this; current; current = current.parentElement) {
+		let stopped = false;
+		const event: any = {
+			type,
+			target: this,
+			defaultPrevented: false,
+			propagationStopped: false,
+			...init,
+			preventDefault() { event.defaultPrevented = true; },
+			stopPropagation() { stopped = true; event.propagationStopped = true; },
+			stopImmediatePropagation() { stopped = true; event.propagationStopped = true; },
+		};
+		for (let current: FakeElement | null = this; current && !stopped; current = current.parentElement) {
 			for (const listener of current.listeners.get(type) ?? []) listener(event);
 		}
 		return event;

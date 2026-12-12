@@ -933,6 +933,13 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 		});
 	}
 
+	async function deleteComment(req: IncomingMessage, res: ServerResponse, slug: string, id: string): Promise<void> {
+		await readJsonObject(req, true);
+		// Inside the delivery lock, so a delete never lands between a send-all's read and its markSent.
+		const removed = await exclusive(slug, () => store.remove(slug, id)).catch(storeFailure);
+		reply(res, 200, { ok: true, id: removed.id });
+	}
+
 	function broadcast(chunk: string): void {
 		for (const client of clients) client.write(chunk);
 	}
@@ -1059,6 +1066,10 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 		if (rest.length === 6 && rest[5] === "text") {
 			const id = safeSegment(rest[4]);
 			return id && isDesignCommentId(id) ? (req, res) => changeText(req, res, slug, id) : undefined;
+		}
+		if (rest.length === 6 && rest[5] === "delete") {
+			const id = safeSegment(rest[4]);
+			return id && isDesignCommentId(id) ? (req, res) => deleteComment(req, res, slug, id) : undefined;
 		}
 		return undefined;
 	}

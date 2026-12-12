@@ -44,6 +44,7 @@ test("the store starts with the canvas defaults and no system field", () => {
 		selected: null,
 		space: false,
 		minimap: true,
+		markers: true,
 		language: "en",
 		languageChoice: "auto",
 	});
@@ -186,4 +187,18 @@ test("the panel's tab is one of two names, set through setTab", () => {
 	store.setTab("comments");
 	assert.equal(store.state.tab, "comments");
 	assert.throws(() => { (store.state as any).tab = "quality"; }, TypeError);
+});
+
+test("marker visibility starts shown and changes only through setMarkers", () => {
+	const store = createStore();
+	assert.equal(store.state.markers, true, "markers start visible each session");
+	store.setMarkers(false);
+	assert.equal(store.state.markers, false);
+	store.setMarkers(true);
+	assert.equal(store.state.markers, true);
+	store.setMarkers(0 as any);
+	assert.equal(store.state.markers, false, "coerced to boolean");
+	store.setMarkers(1 as any);
+	assert.equal(store.state.markers, true, "coerced to boolean");
+	assert.throws(() => { (store.state as any).markers = false; }, TypeError);
 });

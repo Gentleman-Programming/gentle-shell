@@ -128,6 +128,8 @@ export interface DesignCommentStore {
 	markSent(slug: string, ids: readonly string[]): Promise<StoredDesignComment[]>;
 	/** Replaces the text of an open comment, sent or not, and returns the text it had; `locked` when resolved, `not-found` for an unknown id. */
 	setText(slug: string, id: string, text: string): Promise<{ comment: StoredDesignComment; previous: string }>;
+	/** Removes a comment (open or resolved, sent or not) and unlinks its screenshot after saving; `not-found` for an unknown id. */
+	remove(slug: string, id: string): Promise<StoredDesignComment>;
 	listOpen(slug: string, file?: string): Promise<StoredDesignComment[]>;
 	/** The screenshot of comment `id`, or undefined when there is no such comment, it has none, or the file is gone. */
 	readScreenshot(slug: string, id: string): Promise<DesignScreenshot | undefined>;
@@ -490,6 +492,28 @@ export function createDesignCommentStore(designRoot: string, deps: DesignComment
 				const previous = comment.comment;
 				comment.comment = text;
 				return { result: { comment, previous }, write: previous !== text };
+			});
+		},
+
+		async remove(slug, id) {
+			if (!isDesignCommentId(id)) throw new DesignCommentsError("not-found", `design/${slug} has no comment ${id}`);
+			const { dir, path } = await locate(slug);
+			return serializeDesignWrite(path, async () => {
+				const document = await load(path);
+				const index = document.comments.findIndex((candidate) => candidate.id === id);
+				if (index < 0) throw new DesignCommentsError("not-found", `design/${slug} has no comment ${id}`);
+				const [removed] = document.comments.splice(index, 1);
+				await save(dir, path, document);
+				if (removed.screenshot) {
+					const shots = await screenshotsDir(dir, slug, false).catch(() => undefined);
+					if (shots) {
+						const name = removed.screenshot.slice(DESIGN_SCREENSHOTS_DIR.length + 1);
+						const target = join(shots, name);
+						const info = await lstat(target).catch(() => undefined);
+						if (info?.isFile()) await unlink(target).catch(() => {});
+					}
+				}
+				return removed;
 			});
 		},
 

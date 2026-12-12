@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -398,4 +398,43 @@ test("canvas-layout S17: setText changes the text of an open comment, sent or no
 	await assert.rejects(store.setText("alpha", a.id, ""), refused("invalid-input"));
 	await assert.rejects(store.setText("alpha", a.id, "x".repeat(2001)), refused("invalid-input"));
 	assert.equal(readFileSync(path, "utf8"), before, "a refused edit writes nothing");
+});
+
+test("remove deletes open, sent and resolved comments, unlinks their screenshots after saving, and refuses unknown or corrupt state without writing", async (t) => {
+	const root = designRoot(t);
+	const store = fixedStore(root);
+	const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+	const open = await store.add("alpha", { ...INPUT, screenshot: { mimeType: "image/png", data: png } });
+	const sent = await store.add("alpha", { ...INPUT, comment: "Sent one" });
+	const resolved = await store.add("alpha", { ...INPUT, comment: "Resolved one", screenshot: { mimeType: "image/png", data: png } });
+	const keep = await store.add("alpha", { ...INPUT, comment: "Keep me" });
+	await store.markSent("alpha", [sent.id]);
+	await store.setStatus("alpha", [resolved.id], "resolved");
+	const openShot = join(root, "alpha", ".screenshots", `${open.id}.png`);
+	const resolvedShot = join(root, "alpha", ".screenshots", `${resolved.id}.png`);
+	assert.equal(existsSync(openShot), true);
+	// Missing screenshot on disk is tolerated without failing deletion.
+	rmSync(resolvedShot);
+
+	const removedOpen = await store.remove("alpha", open.id);
+	assert.equal(removedOpen.id, open.id);
+	assert.equal(existsSync(openShot), false, "the removed comment's screenshot is deleted");
+	const removedSent = await store.remove("alpha", sent.id);
+	assert.equal(removedSent.id, sent.id);
+	const removedResolved = await store.remove("alpha", resolved.id);
+	assert.equal(removedResolved.id, resolved.id);
+	assert.deepEqual((await store.read("alpha")).comments.map((comment) => comment.id), [keep.id]);
+
+	const path = join(root, "alpha", "comments.json");
+	const before = readFileSync(path, "utf8");
+	const refused = (code: string) => (error: unknown) => error instanceof DesignCommentsError && error.code === code;
+	await assert.rejects(store.remove("alpha", "nope00"), refused("not-found"));
+	await assert.rejects(store.remove("alpha", "../evil"), refused("not-found"));
+	await assert.rejects(store.remove("missing", keep.id), refused("not-found"));
+	assert.equal(readFileSync(path, "utf8"), before, "refused deletes leave comments.json unchanged");
+
+	const broken = "{not json";
+	writeFileSync(path, broken);
+	await assert.rejects(store.remove("alpha", keep.id), refused("invalid-file"));
+	assert.equal(readFileSync(path, "utf8"), broken, "corrupt comments.json is never overwritten");
 });

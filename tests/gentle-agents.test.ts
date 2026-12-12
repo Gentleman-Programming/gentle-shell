@@ -9679,6 +9679,32 @@ test("the orchestrator's usage limit moves the session to the profile's orchestr
 	assert.deepEqual(child.selected, [], "a child leaves its fallback to the parent's runner");
 });
 
+test("an earlier retry's tool work reaches the orchestrator fallback, which then continues instead of starting over (#3869)", async () => {
+	const config = join(root, "orchestrator-fallback-retries", "config");
+	mkdirSync(config, { recursive: true });
+	writeFileSync(join(config, "profiles.json"), JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, active: "home", profiles: { home: {} } }));
+	writeFileSync(join(config, "profile-fallbacks.json"), JSON.stringify({ kind: "gentle-pi.profile_model_fallbacks", version: 1, profiles: { home: { orchestrator: [{ model: "orx/backup" }] } } }));
+	const catalog = new Map([["orx/main", { provider: "orx", id: "main", cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } }], ["orx/backup", { provider: "orx", id: "backup", cost: { input: 3, output: 3, cacheRead: 0, cacheWrite: 0 } }]]);
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const fake = fakePi();
+	Object.assign(fake.pi, { setModel: async () => true, setThinkingLevel: () => {} });
+	gentleAgents(fake.pi, { GENTLE_PI_CONFIG_HOME: config }, overrides);
+	const { ctx } = fakeContext();
+	Object.assign(ctx, { model: catalog.get("orx/main"), modelRegistry: { find: (provider: string, id: string) => catalog.get(`${provider}/${id}`), getAll: () => [...catalog.values()] } });
+	await fake.fire("session_start", ctx);
+	// Each automatic retry is a new low-level run: its agent_end carries only its own messages.
+	await fake.fire("agent_end", ctx, { type: "agent_end", messages: [{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], stopReason: "toolUse" }, { role: "toolResult", toolCallId: "c1", content: [] }, { role: "assistant", content: [], stopReason: "error", errorMessage: "503 service unavailable" }] });
+	await fake.fire("agent_end", ctx, { type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "insufficient_quota: monthly usage limit reached" }] });
+	await fake.fire("agent_settled", ctx, { type: "agent_settled", aborted: false });
+	await tick(); await tick();
+	await fake.fire("session_shutdown", ctx);
+	await tick();
+	assert.equal(fake.userMessages.length, 1);
+	assert.match(String(fake.userMessages[0]!.content), /Continue the task from where it stopped/);
+	assert.doesNotMatch(String(fake.userMessages[0]!.content), /from the beginning/i);
+});
+
 // Held content is released by lifecycle events (the fast path), and by a
 // held-only re-check that does not depend on any event: a cancelled `/tree`
 // summarization emits none.

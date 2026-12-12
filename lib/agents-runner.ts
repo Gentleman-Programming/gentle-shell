@@ -1202,7 +1202,9 @@ export class AgentRunner {
 			try { if (updated) this.hooks.onFallback?.(updated, { from: current ?? "default", to, category: category! }); }
 			catch { /* A notice failure must not stop the switch. */ }
 			// A primary that failed before any tool ran left nothing to continue: the model starts over.
-			const worked = (this.store.get(id)?.toolCalls ?? 0) > 0;
+			// A continuation's own count starts at zero, so earlier tasks of the same session count too.
+			const sessionPath = this.store.get(id)?.sessionPath;
+			const worked = (this.store.get(id)?.toolCalls ?? 0) > 0 || (sessionPath ? this.store.list().some((task) => task.sessionPath === sessionPath && task.toolCalls > 0) : false);
 			const message = worked ? fallbackContinuePrompt(current, to, category!) : fallbackStartOverPrompt(current, to, category!);
 			const resumed = await this.send(id, { type: "prompt", message });
 			if (resumed.success === false) fail(`could not continue on ${to}: ${String(resumed.error ?? "prompt rejected")}`);

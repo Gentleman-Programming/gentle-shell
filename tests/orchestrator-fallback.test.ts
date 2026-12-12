@@ -93,3 +93,10 @@ test("a fallback step without its own effort runs at the session's original effo
 	await fallback.onSettled(failed("insufficient_quota"));
 	assert.deepEqual(log.filter((line) => line.startsWith("thinking")), ["thinking high", "thinking medium"]);
 });
+
+test("tool work of an attempt that ended in a non-fallback error still makes the next fallback continue (#3869)", async () => {
+	const { fallback, log } = setup({ chain: [{ model: "orc/second" }] });
+	assert.equal(await fallback.onSettled(worked("prompt is too long: maximum context length")), false);
+	assert.equal(await fallback.onSettled(failed("network error")), true);
+	assert.equal(log.at(-1), "resume continue");
+});

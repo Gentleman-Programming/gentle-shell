@@ -60,12 +60,13 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 				episodeWorked = false;
 				return false;
 			}
+			// Recorded before the eligibility guard: tool work done by an attempt that ended in a non-fallback error still counts.
+			episodeWorked ||= usedTools(messages);
 			const chain = deps.chain();
 			if (!chain.length || !shouldFallBack(category)) return false;
 			const now = deps.now();
 			const current = deps.current();
 			if (tried.size === 0) episodeThinking = deps.thinking();
-			episodeWorked ||= usedTools(messages);
 			if (current) {
 				tried.add(current);
 				deps.cooldown.mark(current, category, now);

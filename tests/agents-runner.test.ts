@@ -2838,6 +2838,26 @@ test("a fallback after a failure before any work starts the task over; after wor
 	assert.match(String(h.children[0].written.at(-1)?.message), /Continue the task from where it stopped/);
 });
 
+test("a continued task whose session already ran tools continues on the fallback even when it fails before any new tool (#3869)", async () => {
+	const session = "/sessions/continued.jsonl";
+	const h = harness({ state: { model: { provider: "fb-ca", id: "dead" }, sessionFile: session } });
+	const first = h.runner.run(request({ model: { provider: "fb-ca", id: "dead" } }));
+	await tick();
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "c1", toolName: "edit", args: { path: "a.ts" } });
+	h.children[0].emit({ type: "tool_execution_end", toolCallId: "c1", result: { content: [] }, isError: false });
+	h.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "edited" }], stopReason: "stop" }] });
+	h.children[0].emit({ type: "agent_settled" });
+	assert.equal((await h.runner.waitFor(first.id)).status, TASK_STATUS.COMPLETED);
+	const second = h.runner.run(request({ model: { provider: "fb-ca", id: "dead" }, resumeSessionPath: session, fallbacks: [{ model: "fb-cb/two" }] }));
+	await tick();
+	assert.equal(h.store.get(second.id)?.toolCalls, 0, "the continuation starts its own count at zero");
+	h.children[1].emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "503 upstream_auth_failed" }] });
+	h.children[1].emit({ type: "agent_settled" });
+	await tick(); await tick(); await tick();
+	assert.equal(h.store.get(second.id)?.model, "fb-cb/two");
+	assert.match(String(h.children[1].written.at(-1)?.message), /Continue the task from where it stopped/);
+});
+
 test("errors another model would repeat, or an exhausted chain, fail the subagent as before", async () => {
 	const context = harness({ state: {} });
 	const contextTask = context.runner.run(request({ model: { provider: "fb-d", id: "one" }, fallbacks: [{ model: "fb-e/two" }] }));

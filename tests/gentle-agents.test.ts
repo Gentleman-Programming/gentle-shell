@@ -16,7 +16,7 @@ import { createAssistantMessageEventStream, type AssistantMessage } from "@earen
 import { visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { sidebarState } from "../lib/shell-sidebar.ts";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "../lib/child-package-injection.ts";
-import installGentleAgents, { agentRuntimePaths, agentsCollapseKey, agentsEnabled, agentsStopKey, agentsViewKey, agentResultPreview, answerThroughUi, childContextExtensionPaths, completionText, createDefaultSessionTransport, legacySubagentsInstalled, HOLD_RECHECK_MS, INPUT_PROMPT_GRACE_MS, PARENT_WAKE_GRACE_MS, type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
+import installGentleAgents, { AGENTS_UNCONFIGURED_MODEL_FALLBACK_ENTRY, agentRuntimePaths, agentsCollapseKey, agentsEnabled, agentsStopKey, agentsViewKey, agentResultPreview, answerThroughUi, childContextExtensionPaths, completionText, createDefaultSessionTransport, legacySubagentsInstalled, HOLD_RECHECK_MS, INPUT_PROMPT_GRACE_MS, PARENT_WAKE_GRACE_MS, type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
 import { createHerdrDesktopStatusExtension } from "../extensions/gentle-herdr-desktop-status.ts";
 import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener } from "../lib/windows-session-transport.ts";
@@ -10341,3 +10341,687 @@ test("S6 R4-001: a queued relayed dialog of a child that is cancelled is skipped
 	await fire("session_shutdown", ctx);
 });
 
+// Issue #3563: a project-local .pi/subagents.json pinning a role to an
+// unconfigured provider (e.g. nan/glm5.3-flash with no nan credential) must
+// warn at session_start naming the offending file + role, and fall back at
+// launch to the global profile or session default model instead of killing
+// delegation with 0 turns.
+test("issue #3563: unconfigured provider in project .pi/subagents.json warns at session_start and falls back to session default", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "settings.json"), `${JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-sonnet-4" })}\n`);
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({ model_profiles: { "gentle-ai-explore": { model: "nan/glm5.3-flash", effort: "medium" } } })}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "anthropic", id: "claude-sonnet-4" },
+		modelRegistry: {
+			getAvailable: () => [{ provider: "anthropic", id: "claude-sonnet-4" }, { provider: "openai", id: "gpt-5.4" }],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+			hasConfiguredAuth: (model: { provider: string }) => model.provider === "anthropic" || model.provider === "openai",
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		assert.ok(
+			dialogs.some((line) => line.includes(projectSubagents) && line.includes("gentle-ai-explore") && line.includes("nan")),
+			`expected session_start warning naming ${projectSubagents}, role, and provider; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+
+		assert.equal(captures.length, 1);
+		assert.deepEqual(captures[0]!.request.model, { provider: "anthropic", id: "claude-sonnet-4" }, "launch must fall back to the configured session default instead of nan/glm5.3-flash");
+		assert.equal(captures[0]!.request.thinking, "medium");
+		assert.ok(
+			dialogs.some((line) => line.includes("gentle-ai-explore") && line.includes("nan/glm5.3-flash") && line.includes(projectSubagents) && line.includes("anthropic/claude-sonnet-4")),
+			`expected launch fallback warning naming role, model, config file, and fallback; got: ${dialogs.join("\n")}`,
+		);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: unconfigured project pin falls back to configured global subagents.json profile before session default", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-global-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-global-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-global-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "subagents.json"), `${JSON.stringify({ model_profiles: { "gentle-ai-explore": { model: "openai/gpt-5.4", effort: "low" } } })}\n`);
+	writeFileSync(join(projectDir, ".pi", "subagents.json"), `${JSON.stringify({ model_profiles: { "gentle-ai-explore": { model: "nan/glm5.3-flash" } } })}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "anthropic", id: "claude-sonnet-4" },
+		modelRegistry: {
+			getAvailable: () => [{ provider: "anthropic", id: "claude-sonnet-4" }, { provider: "openai", id: "gpt-5.4" }],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		await h.tools.get("subagent_run")!.execute("run", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(captures[0]!.request.model, { provider: "openai", id: "gpt-5.4" }, "global subagents.json profile must be preferred over session default when configured");
+		assert.ok(dialogs.some((line) => line.includes("openai/gpt-5.4")));
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: configured provider in project .pi/subagents.json stays untouched with no warnings", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-valid-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-valid-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-valid-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(projectDir, ".pi", "subagents.json"), `${JSON.stringify({ model_profiles: { "gentle-ai-explore": { model: "nan/glm5.3-flash", effort: "medium" } } })}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "anthropic", id: "claude-sonnet-4" },
+		modelRegistry: {
+			getAvailable: () => [{ provider: "anthropic", id: "claude-sonnet-4" }, { provider: "nan", id: "glm5.3-flash" }],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "nan" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		assert.equal(dialogs.length, 0, "configured provider must not warn at session_start");
+		await h.tools.get("subagent_run")!.execute("run", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(captures[0]!.request.model, { provider: "nan", id: "glm5.3-flash" });
+		assert.equal(captures[0]!.request.modelSource, "profile");
+		assert.equal(dialogs.length, 0, "configured provider must not warn at launch");
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: falls back to settings.json defaultProvider/defaultModel when ctx.model is unset, or inherits default when neither is configured", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-settings-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-settings-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-settings-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "settings.json"), `${JSON.stringify({ defaultProvider: "anthropic", defaultModel: "claude-sonnet-4" })}\n`);
+	writeFileSync(join(projectDir, ".pi", "subagents.json"), `${JSON.stringify({ model_profiles: { "gentle-ai-explore": { model: "nan/glm5.3-flash" } } })}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		modelRegistry: {
+			getAvailable: () => [{ provider: "anthropic", id: "claude-sonnet-4" }],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		await h.tools.get("subagent_run")!.execute("run", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(captures[0]!.request.model, { provider: "anthropic", id: "claude-sonnet-4" });
+
+		// Remove settings.json: falls back to undefined (child inherits Pi default without --model).
+		rmSync(join(agentHomeDir, "settings.json"), { force: true });
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run2", { agent: "gentle-ai-explore", task: "Map 2", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.equal(captures[1]!.request.model, undefined);
+		assert.ok(dialogs.some((line) => line.includes("falling back to session default model")));
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: providerless definition model matching only an unconfigured provider is skipped in favor of session default", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-bare-def-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-bare-def-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-bare-def-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\nmodel: glm5.3-flash\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-verify.md"), "---\ndescription: Verify codebase\nmodel: claude-haiku-4-5\ntools: [read]\n---\nVerify files.");
+	writeFileSync(join(projectDir, ".pi", "subagents.json"), `${JSON.stringify({
+		model_profiles: {
+			"gentle-ai-explore": { model: "nan/glm5.3-flash" },
+			"gentle-ai-verify": { model: "nan/glm5.3-flash" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "anthropic", id: "claude-sonnet-4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "nan", id: "glm5.3-flash" },
+				{ provider: "anthropic", id: "claude-haiku-4-5" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-haiku-4-5" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		await h.tools.get("subagent_run")!.execute("run-bare-unconfigured", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4" },
+			"bare definition model served only by unconfigured nan must be skipped so the configured session model wins",
+		);
+
+		await h.tools.get("subagent_run")!.execute("run-bare-configured", { agent: "gentle-ai-verify", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "anthropic", id: "claude-haiku-4-5" },
+			"bare definition model served uniquely by a configured provider must be qualified with that provider",
+		);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: headless launch (hasUI=false) falls back and records a diagnostic session entry without notifying UI", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-noui-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-noui-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-noui-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({ model_profiles: { "gentle-ai-explore": { model: "nan/glm5.3-flash", effort: "medium" } } })}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.hasUI = false;
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "anthropic", id: "claude-sonnet-4" },
+		modelRegistry: {
+			getAvailable: () => [{ provider: "anthropic", id: "claude-sonnet-4" }, { provider: "openai", id: "gpt-5.4" }],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		await h.tools.get("subagent_run")!.execute("run-headless", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+
+		assert.equal(captures.length, 1);
+		assert.deepEqual(captures[0]!.request.model, { provider: "anthropic", id: "claude-sonnet-4" });
+		assert.equal(dialogs.length, 0, "headless launch must not call ctx.ui.notify");
+
+		const diagnostic = h.entries.find((entry) => entry.customType === AGENTS_UNCONFIGURED_MODEL_FALLBACK_ENTRY);
+		assert.ok(diagnostic, "headless launch must record an unconfigured model fallback diagnostic entry");
+		const data = diagnostic.data as Record<string, unknown>;
+		assert.equal(data.agent, "gentle-ai-explore");
+		assert.equal(data.rejectedModel, "nan/glm5.3-flash");
+		assert.equal(data.provider, "nan");
+		assert.equal(data.sourcePath, projectSubagents);
+		assert.equal(data.fallbackModel, "anthropic/claude-sonnet-4");
+		assert.equal(data.fallbackSource, "default");
+		assert.equal(typeof data.at, "number");
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: providerless project pin falls back when unconfigured and is qualified when uniquely configured", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-bare-pin-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-bare-pin-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-bare-pin-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-verify.md"), "---\ndescription: Verify codebase\ntools: [read]\n---\nVerify files.");
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({
+		model_profiles: {
+			"gentle-ai-explore": { model: "glm5.3-flash" },
+			"gentle-ai-verify": { model: "claude-haiku-4-5" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "anthropic", id: "claude-sonnet-4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "nan", id: "glm5.3-flash" },
+				{ provider: "anthropic", id: "claude-haiku-4-5" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-haiku-4-5" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-bare-pin-unconfigured", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4" },
+			"bare project pin matching only unconfigured nan must fall back to the configured session model",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("gentle-ai-explore") && line.includes("glm5.3-flash") && line.includes(projectSubagents) && line.includes("does not resolve to a configured provider") && line.includes("anthropic/claude-sonnet-4")),
+			`expected sensible warning for providerless rejected model; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-bare-pin-configured", { agent: "gentle-ai-verify", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "anthropic", id: "claude-haiku-4-5" },
+			"bare project pin uniquely matching a configured provider must be preserved and qualified",
+		);
+		assert.equal(dialogs.length, 0, "uniquely configured bare project pin must not warn");
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: fuzzy bare project pin resolves configured model and still falls back when only unconfigured model matches", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-fuzzy-pin-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-fuzzy-pin-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-fuzzy-pin-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-explore.md"), "---\ndescription: Explore codebase\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "gentle-ai-verify.md"), "---\ndescription: Verify codebase\ntools: [read]\n---\nVerify files.");
+	writeFileSync(join(agentHomeDir, "settings.json"), `${JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.4" })}\n`);
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({
+		model_profiles: {
+			"gentle-ai-explore": { model: "sonnet" },
+			"gentle-ai-verify": { model: "glm5.3" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "openai", id: "gpt-5.4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "nan", id: "glm5.3-flash" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-fuzzy-configured", { agent: "gentle-ai-explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4" },
+			"fuzzy bare project pin matching a configured model must resolve instead of falling back to the OpenAI session default",
+		);
+		assert.equal(dialogs.length, 0, "resolved fuzzy bare project pin must not emit a fallback warning");
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-fuzzy-unconfigured", { agent: "gentle-ai-verify", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"fuzzy bare project pin matching only an unconfigured provider must still fall back to the configured session model",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("gentle-ai-verify") && line.includes("glm5.3") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for unconfigured fuzzy selector; got: ${dialogs.join("\n")}`,
+		);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: bare project pin with thinking suffix resolves exact and fuzzy configured models and prefers literal colon ids", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-suffix-pin-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-suffix-pin-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-suffix-pin-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "suffix-exact.md"), "---\ndescription: Exact suffix\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-fuzzy.md"), "---\ndescription: Fuzzy suffix\ntools: [read]\n---\nVerify files.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-literal.md"), "---\ndescription: Literal colon id\ntools: [read]\n---\nCheck literal.");
+	writeFileSync(join(agentHomeDir, "settings.json"), `${JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.4" })}\n`);
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({
+		model_profiles: {
+			"suffix-exact": { model: "claude-sonnet-4:high" },
+			"suffix-fuzzy": { model: "sonnet:high" },
+			"suffix-literal": { model: "weird:high" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "openai", id: "gpt-5.4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "anthropic", id: "weird:high" },
+				{ provider: "openai", id: "weird" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "anthropic", id: "weird:high" },
+				{ provider: "openai", id: "weird" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-exact", { agent: "suffix-exact", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4:high" },
+			"exact bare project pin with valid thinking suffix must qualify the configured model and preserve the suffix",
+		);
+		assert.equal(dialogs.length, 0, "resolved bare project pin with thinking suffix must not warn");
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-fuzzy", { agent: "suffix-fuzzy", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "anthropic", id: "claude-sonnet-4:high" },
+			"fuzzy bare project pin with valid thinking suffix must resolve base model and preserve the suffix",
+		);
+		assert.equal(dialogs.length, 0, "resolved fuzzy bare project pin with thinking suffix must not warn");
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-literal", { agent: "suffix-literal", task: "Check", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 3);
+		assert.deepEqual(
+			captures[2]!.request.model,
+			{ provider: "anthropic", id: "weird:high" },
+			"literal colon-bearing configured model id must win over stripping the suffix to a base model",
+		);
+		assert.equal(dialogs.length, 0, "literal colon-bearing configured model id must not warn");
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("issue #3563: bare project pin with thinking suffix falls back for unconfigured provider, invalid suffix, or ambiguous literal colon id", async (t) => {
+	const projectDir = mkdtempSync(join(root, "issue-3563-suffix-fallback-project-"));
+	const agentHomeDir = mkdtempSync(join(root, "issue-3563-suffix-fallback-agent-"));
+	const configHomeDir = mkdtempSync(join(root, "issue-3563-suffix-fallback-config-"));
+	t.after(() => {
+		rmSync(projectDir, TEST_DIR_REMOVAL);
+		rmSync(agentHomeDir, TEST_DIR_REMOVAL);
+		rmSync(configHomeDir, TEST_DIR_REMOVAL);
+	});
+	mkdirSync(join(agentHomeDir, "agents"), { recursive: true });
+	mkdirSync(join(projectDir, ".pi"), { recursive: true });
+	writeFileSync(join(agentHomeDir, "agents", "suffix-unconfigured.md"), "---\ndescription: Unconfigured suffix\ntools: [read]\n---\nMap files.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-invalid.md"), "---\ndescription: Invalid suffix\ntools: [read]\n---\nVerify files.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-uppercase.md"), "---\ndescription: Uppercase suffix\ntools: [read]\n---\nCheck case.");
+	writeFileSync(join(agentHomeDir, "agents", "suffix-ambiguous.md"), "---\ndescription: Ambiguous literal colon\ntools: [read]\n---\nCheck ambiguity.");
+	writeFileSync(join(agentHomeDir, "settings.json"), `${JSON.stringify({ defaultProvider: "openai", defaultModel: "gpt-5.4" })}\n`);
+	const projectSubagents = join(projectDir, ".pi", "subagents.json");
+	writeFileSync(projectSubagents, `${JSON.stringify({
+		model_profiles: {
+			"suffix-unconfigured": { model: "glm5.3-flash:high" },
+			"suffix-invalid": { model: "claude-sonnet-4:banana" },
+			"suffix-uppercase": { model: "claude-sonnet-4:HIGH" },
+			"suffix-ambiguous": { model: "dup:high" },
+		},
+	})}\n`);
+
+	const h = fakePi();
+	const harness = deps();
+	const { home: _home, env: _env, ...overrides } = harness.deps;
+	const captures = captureLaunches(t);
+	gentleAgents(h.pi, { GENTLE_PI_AGENT_HOME: agentHomeDir, GENTLE_PI_CONFIG_HOME: configHomeDir }, overrides);
+	const { ctx, dialogs } = fakeContext();
+	ctx.cwd = projectDir;
+	ctx.sessionManager.getCwd = () => projectDir;
+	Object.assign(ctx, {
+		model: { provider: "openai", id: "gpt-5.4" },
+		modelRegistry: {
+			getAll: () => [
+				{ provider: "nan", id: "glm5.3-flash" },
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "anthropic", id: "dup:high" },
+				{ provider: "openai", id: "dup:high" },
+				{ provider: "google", id: "dup" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getAvailable: () => [
+				{ provider: "anthropic", id: "claude-sonnet-4" },
+				{ provider: "anthropic", id: "dup:high" },
+				{ provider: "openai", id: "dup:high" },
+				{ provider: "google", id: "dup" },
+				{ provider: "openai", id: "gpt-5.4" },
+			],
+			getProviderAuthStatus: (provider: string) => ({ configured: provider === "anthropic" || provider === "openai" || provider === "google" }),
+		},
+	});
+
+	await h.fire("session_start", ctx);
+	try {
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-unconfigured", { agent: "suffix-unconfigured", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 1);
+		assert.deepEqual(
+			captures[0]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"suffixed bare project pin matching only an unconfigured provider must fall back to the session model",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("suffix-unconfigured") && line.includes("glm5.3-flash:high") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for unconfigured suffixed selector; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-invalid", { agent: "suffix-invalid", task: "Verify", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 2);
+		assert.deepEqual(
+			captures[1]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"bare project pin with invalid thinking suffix must not strip and must fall back (strict semantics)",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("suffix-invalid") && line.includes("claude-sonnet-4:banana") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for invalid thinking suffix; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-uppercase", { agent: "suffix-uppercase", task: "Check", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 3);
+		assert.deepEqual(
+			captures[2]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"bare project pin with uppercase thinking suffix must not strip and must fall back",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("suffix-uppercase") && line.includes("claude-sonnet-4:HIGH") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for uppercase thinking suffix; got: ${dialogs.join("\n")}`,
+		);
+
+		dialogs.length = 0;
+		await h.tools.get("subagent_run")!.execute("run-suffix-ambiguous", { agent: "suffix-ambiguous", task: "Check", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(captures.length, 4);
+		assert.deepEqual(
+			captures[3]!.request.model,
+			{ provider: "openai", id: "gpt-5.4" },
+			"ambiguous literal colon-bearing pin must not fall through to suffix stripping and select a different base model",
+		);
+		assert.ok(
+			dialogs.some((line) => line.includes("suffix-ambiguous") && line.includes("dup:high") && line.includes(projectSubagents) && line.includes("openai/gpt-5.4")),
+			`expected fallback warning for ambiguous literal colon id; got: ${dialogs.join("\n")}`,
+		);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+	}
+});

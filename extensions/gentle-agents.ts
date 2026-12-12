@@ -1,7 +1,7 @@
 import { fallbackNotice, MODEL_FALLBACK_ENTRY, profileFallbackChain, type FallbackChange } from "../lib/model-fallback-notice.ts";
 import { sharedCooldown } from "../lib/model-fallback-policy.ts";
 import { createOrchestratorFallback } from "../lib/orchestrator-fallback.ts";
-import type { ThinkingLevel } from "../lib/model-routing-authority.ts";
+import { THINKING_LEVELS, type ThinkingLevel } from "../lib/model-routing-authority.ts";
 import { agentsViewKey, agentsCollapseKey, agentsStopKey } from "../lib/agents-keys.ts";
 import { loadKeymaps } from "../lib/keymaps.ts";
 import { CHILD_TIER_ENV } from "../lib/openai-fast-tier.ts";
@@ -41,7 +41,8 @@ import { resolveVisualSettings } from "../lib/visual-customization-policy.ts";
 import { createCompletionQueue } from "../lib/agents-completion-delivery.ts";
 import { createAgentMessageQueue, type PendingAgentMessage } from "../lib/agents-message-delivery.ts";
 import { capReport, withReportCap } from "../lib/agents-report-cap.ts";
-import { parseModelRef, AGENT_MODE, PROFILE_SOURCE, PROVIDER_REVIEW_ROLES, discoverAgents, formatModelRef, loadAgentsConfig, resolveAgentProfile, unmatchedProfileKeys, withPinnedModelProfiles, type AgentDefinition, type AgentMode, type ProfileSource } from "../lib/agents-config.ts";
+import { parseModelRef, AGENT_MODE, PROFILE_SOURCE, PROVIDER_REVIEW_ROLES, discoverAgents, findUnconfiguredModelProfiles, formatModelRef, loadAgentsConfig, loadAgentsConfigLayers, resolveAgentProfile, resolveAgentProfileWithFallback, unmatchedProfileKeys, withPinnedModelProfiles, type AgentDefinition, type AgentMode, type AgentsConfigLayers, type ModelRef, type ProfileSource, type ResolvedProfileWithFallback, type UnconfiguredModelFallback, type UnconfiguredProfileEntry } from "../lib/agents-config.ts";
+import { readOrchestratorSettings } from "../lib/profiles-orchestrator.ts";
 import { freezeSessionProfileAtStartup, inheritedProfileDriftNotice, resolveSessionProfile, sessionProfileRoutingAt, type InheritedProfileOptions, type SessionProfileResolution } from "../lib/session-profile-freeze.ts";
 import { resolveProfilePin, resolveUnversionedProjectProfile } from "../lib/agent-profile-pin.ts";
 import { requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
@@ -135,6 +136,7 @@ function recipientSelectionLabels(profile: string, candidates: readonly Presence
 	return bases.map((base, index) => `${base} · ${candidates[index]!.sessionId}`);
 }
 export const AGENTS_STALE_RESULT_TYPE = "gentle-agents.stale-result";
+export const AGENTS_UNCONFIGURED_MODEL_FALLBACK_ENTRY = "gentle-agents.unconfigured-model-fallback/v1";
 export const AGENTS_STALE_NOTICE_TYPE = "gentle-agents.stale-notice";
 const RENDER_COALESCE_MS = 400;
 const CLOCK_TICK_MS = 1000;
@@ -287,6 +289,169 @@ function modelSourceToken(
 	const pin = resolveProfilePin(routingTarget);
 	if (pin !== undefined) return `pin:${pin.source}`;
 	return resolveUnversionedProjectProfile(routingTarget.cwd, routingTarget.configHome) !== undefined ? "declaration" : "profile";
+}
+
+interface ProviderAuthContext {
+	isProviderConfigured: (provider: string) => boolean;
+	resolveBareModel: (id: string) => ModelRef | undefined;
+}
+
+// gentle-shell#3563: inspect the host modelRegistry's local auth snapshot so
+// subagent routing can detect unconfigured providers (such as a project-local
+// .pi/subagents.json pinning `nan/glm5.3-flash` with no `nan` credential)
+// without triggering network calls. Returns undefined when the registry is
+// absent or does not expose auth status, so minimal stubs stay untouched.
+async function createProviderAuthChecker(
+	registry: ExtensionContext["modelRegistry"] | undefined,
+): Promise<ProviderAuthContext | undefined> {
+	if (!registry) return undefined;
+	const candidate = registry as unknown as {
+		getAvailable?: () => unknown;
+		getAll?: () => unknown;
+		getProviderAuthStatus?: (provider: string) => { configured?: boolean } | undefined;
+		hasConfiguredAuth?: (model: { provider: string; id: string }) => boolean;
+	};
+	let availableProviders: Set<string> | undefined;
+	let availableModels: Array<{ provider: string; id: string; name?: string }> | undefined;
+	if (typeof candidate.getAvailable === "function") {
+		try {
+			const raw = candidate.getAvailable();
+			const models = Array.isArray(raw) ? raw : await raw;
+			if (Array.isArray(models)) {
+				availableProviders = new Set();
+				availableModels = [];
+				for (const model of models) {
+					if (!model || typeof model !== "object") continue;
+					const provider = (model as { provider?: unknown }).provider;
+					const id = (model as { id?: unknown }).id;
+					const name = (model as { name?: unknown }).name;
+					if (typeof provider === "string" && provider.length > 0) {
+						availableProviders.add(provider);
+						if (typeof id === "string" && id.length > 0) {
+							availableModels.push(typeof name === "string" && name.length > 0 ? { provider, id, name } : { provider, id });
+						}
+					}
+				}
+			}
+		} catch { /* Fall through to other auth signals if available. */ }
+	}
+	const hasStatusFn = typeof candidate.getProviderAuthStatus === "function";
+	const hasAuthFn = typeof candidate.hasConfiguredAuth === "function";
+	if (availableProviders === undefined && !hasStatusFn && !hasAuthFn) return undefined;
+	const isProviderConfigured = (provider: string): boolean => {
+		if (availableProviders?.has(provider)) return true;
+		if (hasStatusFn) {
+			try {
+				const status = candidate.getProviderAuthStatus!(provider);
+				if (typeof status?.configured === "boolean") return status.configured;
+			} catch { /* Fall through. */ }
+		}
+		if (hasAuthFn) {
+			try {
+				return candidate.hasConfiguredAuth!({ provider, id: "" });
+			} catch { /* Fall through. */ }
+		}
+		return availableProviders !== undefined ? availableProviders.has(provider) : true;
+	};
+	const configuredModels = (): Array<{ provider: string; id: string; name?: string }> => {
+		if (availableModels !== undefined) return availableModels;
+		if (typeof candidate.getAll !== "function") return [];
+		try {
+			const raw = candidate.getAll();
+			if (!Array.isArray(raw)) return [];
+			const models: Array<{ provider: string; id: string; name?: string }> = [];
+			for (const model of raw) {
+				if (!model || typeof model !== "object") continue;
+				const provider = (model as { provider?: unknown }).provider;
+				const id = (model as { id?: unknown }).id;
+				const name = (model as { name?: unknown }).name;
+				if (typeof provider === "string" && provider.length > 0 && typeof id === "string" && id.length > 0 && isProviderConfigured(provider)) {
+					models.push(typeof name === "string" && name.length > 0 ? { provider, id, name } : { provider, id });
+				}
+			}
+			return models;
+		} catch {
+			return [];
+		}
+	};
+	// Mirror Pi's resolveText (strict thinkingSuffix): try literal exact and fuzzy
+	// matching on the full selector first so colon-bearing ids and ambiguous ties
+	// win; only when nothing matches, strip a valid case-sensitive thinking suffix
+	// after the last colon and recursively resolve the base within configuredModels().
+	const resolveSelector = (
+		selector: string,
+		models: ReadonlyArray<{ provider: string; id: string; name?: string }>,
+	): ModelRef | undefined => {
+		if (selector.length === 0) return undefined;
+		const lowerId = selector.toLowerCase();
+		const exactMatches = models.filter((model) => model.id.toLowerCase() === lowerId);
+		if (exactMatches.length > 0) {
+			const providers = new Set(exactMatches.map((model) => model.provider));
+			return providers.size === 1 ? { provider: exactMatches[0]!.provider, id: exactMatches[0]!.id } : undefined;
+		}
+		const fuzzyMatches = models.filter(
+			(model) => model.id.toLowerCase().includes(lowerId) || (model.name?.toLowerCase().includes(lowerId) ?? false),
+		);
+		if (fuzzyMatches.length > 0) {
+			const aliases = fuzzyMatches.filter((model) => model.id.endsWith("-latest") || !/-\d{8}$/.test(model.id));
+			const best = [...(aliases.length > 0 ? aliases : fuzzyMatches)].sort((a, b) => b.id.localeCompare(a.id))[0];
+			if (!best) return undefined;
+			const tiedProviders = new Set(fuzzyMatches.filter((model) => model.id === best.id).map((model) => model.provider));
+			return tiedProviders.size === 1 ? { provider: best.provider, id: best.id } : undefined;
+		}
+		const colonIndex = selector.lastIndexOf(":");
+		if (colonIndex <= 0) return undefined;
+		const suffix = selector.slice(colonIndex + 1);
+		if (!(THINKING_LEVELS as readonly string[]).includes(suffix)) return undefined;
+		const base = selector.slice(0, colonIndex);
+		const resolvedBase = resolveSelector(base, models);
+		return resolvedBase ? { provider: resolvedBase.provider, id: `${resolvedBase.id}:${suffix}` } : undefined;
+	};
+	const resolveBareModel = (id: string): ModelRef | undefined => {
+		const trimmed = id.trim();
+		if (trimmed.length === 0) return undefined;
+		return resolveSelector(trimmed, configuredModels());
+	};
+	return { isProviderConfigured, resolveBareModel };
+}
+
+function readSettingsDefaultModel(homeDir: string): ModelRef | undefined {
+	try {
+		const read = readOrchestratorSettings(join(homeDir, "settings.json"));
+		return read.status === "valid" ? parseModelRef(read.entry?.model) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function pinnedProfileLabel(resolution: SessionProfileResolution): string {
+	if (resolution.kind === "explicit") return `profile "${resolution.name}"`;
+	if (resolution.kind === "inherited" && resolution.profile !== undefined) return `profile "${resolution.profile.name}"`;
+	return "pinned profile";
+}
+
+function fallbackModelSourceToken(fallbackSource: ProfileSource): string | undefined {
+	if (fallbackSource === PROFILE_SOURCE.PROFILE) return "profile";
+	if (fallbackSource === PROFILE_SOURCE.DEFINITION) return "definition";
+	if (fallbackSource === PROFILE_SOURCE.DEFAULT) return "default";
+	return undefined;
+}
+
+function formatUnconfiguredModelFallbackWarning(agentName: string, fallback: UnconfiguredModelFallback): string {
+	const safeAgent = sanitizeTerminalText(agentName);
+	const safeRejected = sanitizeTerminalText(formatModelRef(fallback.rejectedModel));
+	const origin = fallback.sourcePath ? ` (from ${sanitizeTerminalText(fallback.sourcePath)})` : "";
+	const reason = fallback.provider !== undefined
+		? `uses unconfigured provider "${sanitizeTerminalText(fallback.provider)}"`
+		: "does not resolve to a configured provider";
+	const target = fallback.fallbackModel ? sanitizeTerminalText(formatModelRef(fallback.fallbackModel)) : "session default model";
+	return `Subagent ${safeAgent}: model ${safeRejected}${origin} ${reason}; falling back to ${target}.`;
+}
+
+function formatUnconfiguredProfilesWarning(entries: ReadonlyArray<UnconfiguredProfileEntry>): string {
+	return entries
+		.map((entry) => `Unconfigured subagent model provider in ${sanitizeTerminalText(entry.filePath)}: role "${sanitizeTerminalText(entry.role)}" pins "${sanitizeTerminalText(formatModelRef(entry.model))}" (no credentials for provider "${sanitizeTerminalText(entry.provider)}").`)
+		.join(" ") + " Subagent launches will fall back to a configured/default model.";
 }
 
 export function agentRuntimePaths(home: string, agentHome = join(home, ".pi", "agent")): { sessions: string; transcripts: string } {
@@ -2706,14 +2871,35 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			resolveWorktree: deps.resolveWorktree,
 			env: deps.env,
 		});
+		const resolveLaunchProfile = (
+			layers: AgentsConfigLayers,
+			pinnedRouting: ReturnType<typeof sessionProfileRoutingAt>,
+			providerAuth: ProviderAuthContext | undefined,
+			sessionDefaultModels: ReadonlyArray<ModelRef | undefined>,
+		): ResolvedProfileWithFallback => {
+			const config = withPinnedModelProfiles(layers.merged, pinnedRouting);
+			if (!providerAuth) return { profile: resolveAgentProfile(agent, config), fallback: undefined };
+			return resolveAgentProfileWithFallback(agent, config, {
+				isProviderConfigured: providerAuth.isProviderConfigured,
+				resolveBareModel: providerAuth.resolveBareModel,
+				globalConfig: layers.global,
+				projectConfig: layers.project,
+				configPaths: layers.paths,
+				pinnedProfileSource: pinnedRouting !== undefined ? pinnedProfileLabel(sessionProfile) : undefined,
+				sessionDefaultModels,
+			});
+		};
+		const providerAuth = await createProviderAuthChecker(ctx.modelRegistry);
+		const sessionDefaultModels: ReadonlyArray<ModelRef | undefined> = [
+			ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
+			readSettingsDefaultModel(agentHome),
+		];
 		if (!resume && isGenericBoundedWriter(agent.name) && surfaces?.some(isDevelopmentSurface) && !deps.resolveWorktree(originalCwd, originalCwd) && repositoryRoot === undefined) {
 			const root = safeBootstrapDirectory(originalCwd);
 			if (!root || (workspaceRoot !== undefined && (!isAbsolute(workspaceRoot) || safeBootstrapDirectory(workspaceRoot) !== root))) throw new Error("Writer bootstrap requires the original safe project root.");
-			const config = withPinnedModelProfiles(
-				loadAgentsConfig(roots(ctx)),
-				sessionProfileRoutingAt(sessionProfile, { cwd: root, configHome: profileConfigHome, resolveWorktree: deps.resolveWorktree }),
-			);
-			const model = resolveAgentProfile(agent, config).model ?? ctx.model;
+			const bootstrapLayers = loadAgentsConfigLayers(roots(ctx));
+			const bootstrapPinned = sessionProfileRoutingAt(sessionProfile, { cwd: root, configHome: profileConfigHome, resolveWorktree: deps.resolveWorktree });
+			const model = resolveLaunchProfile(bootstrapLayers, bootstrapPinned, providerAuth, sessionDefaultModels).profile.model ?? ctx.model;
 			const catalogModel = model?.provider ? ctx.modelRegistry?.find(model.provider, model.id) : ctx.modelRegistry?.getAll().find(candidate => candidate.id === model?.id);
 			if (!catalogModel) throw new Error("Writer bootstrap requires a valid effective model in this session's catalog.");
 			admittedModel = `${catalogModel.provider}/${catalogModel.id}`;
@@ -2777,10 +2963,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			resolveWorktree: pinIdentity,
 			foreignRepository: foreign,
 		};
-		const config = withPinnedModelProfiles(
-			loadAgentsConfig(roots(ctx)),
-			sessionProfileRoutingAt(sessionProfile, routingTarget),
-		);
+		const layers = loadAgentsConfigLayers(roots(ctx));
+		const pinnedRouting = sessionProfileRoutingAt(sessionProfile, routingTarget);
+		const config = withPinnedModelProfiles(layers.merged, pinnedRouting);
 		// Drift is measured against the defaults of the session's own directory,
 		// where the profile was frozen, never against a delegated target.
 		if (ctx.hasUI) {
@@ -2793,7 +2978,24 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			});
 			if (drift !== undefined) ctx.ui.notify(drift, "info");
 		}
-		const profile = resolveAgentProfile(agent, config);
+		const { profile, fallback: unconfiguredFallback } = resolveLaunchProfile(layers, pinnedRouting, providerAuth, sessionDefaultModels);
+		if (unconfiguredFallback !== undefined) {
+			if (ctx.hasUI) {
+				ctx.ui.notify(formatUnconfiguredModelFallbackWarning(agent.name, unconfiguredFallback), "warning");
+			} else {
+				try {
+					pi.appendEntry(AGENTS_UNCONFIGURED_MODEL_FALLBACK_ENTRY, {
+						agent: agent.name,
+						rejectedModel: formatModelRef(unconfiguredFallback.rejectedModel),
+						provider: unconfiguredFallback.provider,
+						sourcePath: unconfiguredFallback.sourcePath,
+						fallbackModel: unconfiguredFallback.fallbackModel ? formatModelRef(unconfiguredFallback.fallbackModel) : undefined,
+						fallbackSource: unconfiguredFallback.fallbackSource,
+						at: deps.now(),
+					});
+				} catch { /* A fallback diagnostic must never block subagent launch. */ }
+			}
+		}
 		// Issue #2196 (PR #2233 maintainer decision): a model_profiles key that
 		// names no discovered agent was silently ignored while the child inherited
 		// the orchestrator model. When a configured key suggests this agent, name
@@ -2820,7 +3022,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		// #2180: the winning layer is named from the resolution and routing this
 		// request already performed, never by re-resolving them.
-		const modelSource = modelSourceToken(profile.source.model, sessionProfile, routingTarget);
+		const modelSource = unconfiguredFallback !== undefined
+			? fallbackModelSourceToken(unconfiguredFallback.fallbackSource)
+			: modelSourceToken(profile.source.model, sessionProfile, routingTarget);
 		if (admittedModel !== undefined) {
 			const model = profile.model ?? ctx.model;
 			const catalogModel = model?.provider ? ctx.modelRegistry?.find(model.provider, model.id) : ctx.modelRegistry?.getAll().find(candidate => candidate.id === model?.id);
@@ -3702,6 +3906,49 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		presence?.dispose();
 		registryFor(ctx);
 		showWidget(ctx);
+		// gentle-shell#3563: validate subagents.json model_profiles at session
+		// start and surface any unconfigured provider with the offending file
+		// path and role before any subagent is launched.
+		if (ctx.hasUI) {
+			try {
+				const providerAuth = await createProviderAuthChecker(ctx.modelRegistry);
+				if (providerAuth) {
+					const { isProviderConfigured } = providerAuth;
+					const sessionCwd = ctx.sessionManager.getCwd();
+					const configHome = gentlePiConfigHome(deps.env);
+					const sessionProfile = resolveSessionProfile({
+						sessionId: ctx.sessionManager.getSessionId(),
+						cwd: sessionCwd,
+						configHome,
+						resolveWorktree: deps.resolveWorktree,
+						env: deps.env,
+					});
+					const pinnedRouting = sessionProfileRoutingAt(sessionProfile, {
+						cwd: sessionCwd,
+						configHome,
+						resolveWorktree: deps.resolveWorktree,
+					});
+					if (pinnedRouting === undefined) {
+						const unconfigured = findUnconfiguredModelProfiles(roots(ctx), isProviderConfigured);
+						if (unconfigured.length > 0) {
+							ctx.ui.notify(formatUnconfiguredProfilesWarning(unconfigured), "warning");
+						}
+					} else {
+						const label = pinnedProfileLabel(sessionProfile);
+						const pinnedIssues: UnconfiguredProfileEntry[] = [];
+						for (const [role, entry] of Object.entries(pinnedRouting)) {
+							const model = parseModelRef(entry?.model);
+							if (model?.provider && !isProviderConfigured(model.provider)) {
+								pinnedIssues.push({ filePath: label, scope: "project", role, model, provider: model.provider });
+							}
+						}
+						if (pinnedIssues.length > 0) {
+							ctx.ui.notify(formatUnconfiguredProfilesWarning(pinnedIssues), "warning");
+						}
+					}
+				}
+			} catch { /* Profile validation must never block session startup. */ }
+		}
 		emitHerdrTasks(activeSessionId());
 		if (activeSessionId()) emitHerdrJobs(activeSessionId()!);
 		// An explicit in-session /resume always brings this session's own

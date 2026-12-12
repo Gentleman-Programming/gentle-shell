@@ -63,9 +63,9 @@ export function init(ctx) {
 
 	function storedMode() {
 		try {
-			return win.localStorage.getItem(MODE_KEY) === "collect" ? "collect" : "send";
+			return win.localStorage.getItem(MODE_KEY) === "send" ? "send" : "collect";
 		} catch {
-			return "send";
+			return "collect";
 		}
 	}
 
@@ -538,7 +538,7 @@ export function init(ctx) {
 	});
 
 	function setMode(mode) {
-		store.setMode(mode === "collect" ? "collect" : "send");
+		store.setMode(mode === "send" ? "send" : "collect");
 		els.modeSend.checked = state.mode === "send";
 		els.modeCollect.checked = state.mode === "collect";
 		labelSend();

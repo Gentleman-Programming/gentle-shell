@@ -23,7 +23,7 @@ test("the store starts with the canvas defaults and no system field", () => {
 		closeTimer: 0,
 		comments: [],
 		filter: "open",
-		mode: "send",
+		mode: "collect",
 		activeId: null,
 		designCount: 0,
 		focus: null,
@@ -128,7 +128,7 @@ test("the single-field mutators set their one field", () => {
 	const handoffs = { slug: "alpha", chosen: "01-a.html", handoffs: {} };
 	store.setHover(board);
 	store.setCommenting(true);
-	store.setMode("collect");
+	store.setMode("send");
 	store.setHandoffs(handoffs);
 	store.setCompare(compare);
 	store.setToastTimer(9);
@@ -136,6 +136,8 @@ test("the single-field mutators set their one field", () => {
 	store.setMenu(menu);
 	assert.equal(store.state.hoverBoard, board);
 	assert.equal(store.state.commenting, true);
+	assert.equal(store.state.mode, "send");
+	store.setMode("collect");
 	assert.equal(store.state.mode, "collect");
 	assert.equal(store.state.handoffs, handoffs);
 	assert.equal(store.state.compare, compare);

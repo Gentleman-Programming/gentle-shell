@@ -41,7 +41,7 @@ export function createStore(initial = {}) {
 		comments: freezeComments([]),
 		filter: "open",
 		// canvas-boot.js restores the stored send mode before anything reads it.
-		mode: "send",
+		mode: "collect",
 		activeId: null,
 		designCount: 0,
 		// The focused board, and the view to restore when focus mode ends.

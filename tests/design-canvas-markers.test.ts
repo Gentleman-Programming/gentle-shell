@@ -2056,3 +2056,104 @@ test("Select all spans Open and Resolved, submits both in one bulk delete, and l
 	deleteAll.dispatch("click");
 	assert.equal(question.textContent, "Delete 1 selected comment?");
 });
+
+// ---- default comment send mode (Collect)
+
+test("comment send mode defaults to Collect on fresh, unavailable, or unknown storage while restoring stored Send now", async () => {
+	const MODE_KEY = "gentle-design:send-mode";
+	const submitComment = async (canvas: Canvas, text: string) => {
+		if ($(canvas, "gd-comment").getAttribute("aria-pressed") !== "true") $(canvas, "gd-comment").dispatch("click");
+		const frame = canvas.frames()[0];
+		canvas.message(frame.contentWindow, inspectorPick(frame, { type: "gd:pick", selector: "nav.side", excerpt: "Home Tours", rect: { x: 1, y: 1, width: 10, height: 10 } }));
+		$(canvas, "gd-popover-text").value = text;
+		$(canvas, "gd-popover-form").dispatch("submit");
+		await settle();
+	};
+
+	// Fresh canvas load with empty localStorage defaults to Collect (EN "Save" / ES "Guardar") and posts mode: "collect".
+	const fresh = await loadMarkers({
+		markup: true,
+		replies: { "/t/api/comments": { __http: 201, ok: true } },
+	});
+	assert.equal($(fresh, "gd-mode-collect").checked, true);
+	assert.equal($(fresh, "gd-mode-send").checked, false);
+	assert.equal($(fresh, "gd-popover-send").textContent, "Save");
+	assert.equal(fresh.storage.data.get(MODE_KEY), "collect");
+	chooseLanguage(fresh, "Español");
+	assert.equal($(fresh, "gd-popover-send").textContent, "Guardar");
+	chooseLanguage(fresh, "English");
+	assert.equal($(fresh, "gd-popover-send").textContent, "Save");
+	await submitComment(fresh, "Tighten spacing");
+	assert.deepEqual(fresh.posts.at(-1), {
+		url: "/t/api/comments",
+		body: { slug: "alpha", file: "01-a.html", selector: "nav.side", excerpt: "Home Tours", comment: "Tighten spacing", mode: "collect" },
+	});
+	assert.equal($(fresh, "gd-popover-message").textContent, "Saved; use Send all to send it");
+
+	// Switching to Send now and back updates radios, submit label, storage, and POST mode.
+	$(fresh, "gd-mode-send").dispatch("change");
+	assert.equal($(fresh, "gd-mode-send").checked, true);
+	assert.equal($(fresh, "gd-mode-collect").checked, false);
+	assert.equal($(fresh, "gd-popover-send").textContent, "Send");
+	assert.equal(fresh.storage.data.get(MODE_KEY), "send");
+	fresh.replies["/t/api/comments"] = { __http: 202, ok: true };
+	await submitComment(fresh, "Send this now");
+	assert.deepEqual(fresh.posts.at(-1), {
+		url: "/t/api/comments",
+		body: { slug: "alpha", file: "01-a.html", selector: "nav.side", excerpt: "Home Tours", comment: "Send this now", mode: "send" },
+	});
+	$(fresh, "gd-mode-collect").dispatch("change");
+	assert.equal($(fresh, "gd-mode-collect").checked, true);
+	assert.equal($(fresh, "gd-mode-send").checked, false);
+	assert.equal($(fresh, "gd-popover-send").textContent, "Save");
+	assert.equal(fresh.storage.data.get(MODE_KEY), "collect");
+
+	// Unavailable/throwing localStorage also defaults to Collect.
+	const broken = await loadMarkers({
+		markup: true,
+		storage: memoryStorage({}, true),
+		replies: { "/t/api/comments": { __http: 201, ok: true } },
+	});
+	assert.equal($(broken, "gd-mode-collect").checked, true);
+	assert.equal($(broken, "gd-mode-send").checked, false);
+	assert.equal($(broken, "gd-popover-send").textContent, "Save");
+	await submitComment(broken, "Works without storage");
+	assert.deepEqual(broken.posts.at(-1), {
+		url: "/t/api/comments",
+		body: { slug: "alpha", file: "01-a.html", selector: "nav.side", excerpt: "Home Tours", comment: "Works without storage", mode: "collect" },
+	});
+
+	// Explicitly stored "send" restores Send now.
+	const storedSend = await loadMarkers({
+		markup: true,
+		storage: memoryStorage({ [MODE_KEY]: "send" }),
+		replies: { "/t/api/comments": { __http: 202, ok: true } },
+	});
+	assert.equal($(storedSend, "gd-mode-send").checked, true);
+	assert.equal($(storedSend, "gd-mode-collect").checked, false);
+	assert.equal($(storedSend, "gd-popover-send").textContent, "Send");
+	await submitComment(storedSend, "Restored send mode");
+	assert.deepEqual(storedSend.posts.at(-1), {
+		url: "/t/api/comments",
+		body: { slug: "alpha", file: "01-a.html", selector: "nav.side", excerpt: "Home Tours", comment: "Restored send mode", mode: "send" },
+	});
+
+	// Unknown stored values fall back to Collect.
+	const unknown = await loadMarkers({
+		markup: true,
+		storage: memoryStorage({ [MODE_KEY]: "unexpected" }),
+	});
+	assert.equal($(unknown, "gd-mode-collect").checked, true);
+	assert.equal($(unknown, "gd-mode-send").checked, false);
+	assert.equal($(unknown, "gd-popover-send").textContent, "Save");
+	assert.equal(unknown.storage.data.get(MODE_KEY), "collect");
+
+	// index.html places Collect first (checked by default) and Send now second.
+	const html = read("index.html");
+	const collectRadio = '<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-collect" value="collect" checked> <span data-i18n="collect">Collect</span></label>';
+	const sendRadio = '<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-send" value="send"> <span data-i18n="sendNow">Send now</span></label>';
+	const collectPos = html.indexOf(collectRadio);
+	const sendPos = html.indexOf(sendRadio);
+	assert.ok(collectPos > 0, "index.html marks Collect radio as checked by default");
+	assert.ok(sendPos > collectPos, "index.html places Collect before Send now");
+});

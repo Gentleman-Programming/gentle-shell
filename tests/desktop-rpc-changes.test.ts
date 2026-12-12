@@ -303,7 +303,10 @@ test("session shutdown flushes injected Changes counts for the next Desktop sess
 
 	let readCalls = 0;
 	const warm = app(t, repo.root, { changesCacheDirectory, changesLineCache: (directory) => shellUntrackedLines({
-		lstat: async (path) => (await import("node:fs/promises")).lstat(path),
+		lstat: async (path) => {
+			const stat = await (await import("node:fs/promises")).lstat(path, { bigint: true });
+			return { isFile: () => stat.isFile(), size: Number(stat.size), mtimeMs: Number(stat.mtimeMs), mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, dev: stat.dev, ino: stat.ino };
+		},
 		read: async () => { readCalls++; throw Error("unchanged file should not be read"); },
 	}, undefined, directory) });
 	await warm.fire("session_start");

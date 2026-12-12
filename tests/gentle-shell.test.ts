@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, execFile } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, afterEach, type TestContext } from "node:test";
 import { initTheme, type ExtensionAPI, type ExtensionContext, type SlashCommandInfo, type SourceInfo } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, matchesKey, stripTerminalSequences as stripAnsi, TuiAltScreen, TuiMainScreen, VStack, visibleWidth, type Terminal, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { renderLayoutFrame, type LayoutBox } from "@earendil-works/pi-tui/dist/layout.js";
 import installGentleShell, { backgroundChangeRefreshesSettled, buildShellBarModel, createFooterStatusMemo, createActiveProfileReader, changesShortcut, devBinaryCard, extractQueuedText, fetchCodexUsage, fetchNanUsage, loadFileDiff, shellGitRunner, openInExternalEditor, usageShortcut, GentlePromptEditor } from "../extensions/gentle-shell.ts";
+import { PROFILES_OPEN_EVENT } from "../lib/profiles-open-request.ts";
 import { CODEX_USAGE_URL, NAN_QUOTA_URL, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA } from "../lib/shell-usage.ts";
 import { bindSessionProfile, clearSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
@@ -188,20 +190,21 @@ async function fire(handlers: Map<string, Array<(event: unknown, ctx: ExtensionC
 	for (const handler of handlers.get(event) ?? []) await handler({}, ctx);
 }
 
-function fakeContext(options: { theme?: typeof plainTheme & { getBgAnsi?(): string }; hasUI?: boolean; entries?: unknown[]; oauth?: boolean; pending?: boolean; idle?: boolean; editorFactory?: unknown; token?: string; select?: (title: string, options: string[]) => Promise<string | undefined> } = {}): { ctx: ExtensionContext; ui: FakeUi; overlayReady: Promise<void> } {
+function fakeContext(options: { cwd?: string; theme?: typeof plainTheme & { getBgAnsi?(): string }; hasUI?: boolean; entries?: unknown[]; oauth?: boolean; pending?: boolean; idle?: boolean; editorFactory?: unknown; token?: string; select?: (title: string, options: string[]) => Promise<string | undefined> } = {}): { ctx: ExtensionContext; ui: FakeUi; overlayReady: Promise<void> } {
 	const ui: FakeUi = { footerFactory: undefined, editorFactory: options.editorFactory, widgets: new Map(), widgetSets: 0, workingVisible: undefined, notices: [], overlay: undefined, overlayView: undefined, closeOverlay: undefined, customOptions: [] };
 	let resolveOverlay: () => void;
 	const overlayReady = new Promise<void>((resolve) => { resolveOverlay = resolve; });
 	const entries = options.entries ?? [];
+	const cwd = options.cwd ?? "/repo";
 	const ctx = {
 		hasUI: options.hasUI ?? true,
 		mode: "tui",
 		hasPendingMessages: () => options.pending ?? false,
 		isIdle: () => options.idle ?? true,
-		cwd: "/repo",
+		cwd,
 		model: { id: "gpt-5.5", provider: "openai-codex", reasoning: true, contextWindow: 272_000 },
 		sessionManager: {
-			getCwd: () => "/repo",
+			getCwd: () => cwd,
 			getSessionName: () => "Release notes",
 			getEntries: () => entries,
 			getSessionId: () => "shell-session",
@@ -427,6 +430,1808 @@ test("NaN startup, model selection and effort changes never announce an automati
 		assert.deepEqual(ui.notices.filter((notice) => /automatically|does not change/i.test(notice)), []);
 	} finally {
 		await emit("session_shutdown", {});
+	}
+});
+
+test("legacy preview environment variable does not enable demo tabs", async () => {
+	for (const value of [undefined, "0", "true", "1"]) {
+		const { pi, handlers } = fakePi();
+		gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off", ...(value === undefined ? {} : { GENTLE_SHELL_TABS_PREVIEW: value }) }, { activeProfile: () => undefined });
+		const { ctx, ui } = fakeContext();
+		(ctx.model as { provider: string }).provider = "test";
+		await fire(handlers, "session_start", ctx);
+		const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+		const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+		// Distinguish this identity-background fixture from painted themes in the
+		// sidebar's process-wide geometry cache, whose signature uses foregrounds.
+		const fixtureTheme = { ...plainTheme, fg: (_role: string, text: string) => `\x1b[35m${text}\x1b[39m` };
+		const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, fixtureTheme,
+			{ getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		try {
+			const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+			const first = frame();
+			const text = stripAnsi(first.lines.join("\n"));
+			assert.match(text, /TRANSCRIPT/);
+			assert.doesNotMatch(text, / MAIN (?= {2})| GIT (?= {2})|GIT PREVIEW|Demo only/);
+		} finally {
+			footer.dispose();
+			await fire(handlers, "session_shutdown", ctx);
+		}
+	}
+});
+
+async function lazySidebarGit(t: TestContext, main: "on" | "off", runner: (cwd: string, args: string[]) => Promise<{ code: number; stdout: string }>, tree: "on" | "off" = "off") {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main, git: "on", gitHistory: "on", diff: "on", tree }));
+ const { pi, handlers, commands } = fakePi();
+ const { ctx, ui, overlayReady } = fakeContext();
+ Object.assign(ctx.sessionManager, { getCwd: () => "/browse" });
+ const resolutions: string[] = [], calls: Array<[string, string[]]> = [];
+ let renders = 0, rejectPaint = false, paintErrors = 0;
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, {
+  activeProfile: () => undefined,
+  scheduleChangesIdle: () => ({ cancel() {}, unref() {} }),
+  resolveWorktree: path => { resolutions.push(path); return main === "on" ? { root: path, commonDir: "/repo/.git" } : undefined; },
+  gitRunner: (cwd, limit) => async args => {
+   if (limit !== 1024 * 1024) return { code: 128, stdout: "" };
+   calls.push([cwd, args]);
+   return runner(cwd, args);
+  },
+  treeReadDirectory: async () => [{ name: "working.ts", isDirectory: () => false, isSymbolicLink: () => false }],
+ });
+ await fire(handlers, "session_start", ctx);
+ const baseline = [...resolutions];
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {
+  renders++;
+  if (rejectPaint) { rejectPaint = false; paintErrors++; throw new Error("fixture: settlement repaint"); }
+ } };
+ const mount = () => (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, footerData);
+ const footer = mount();
+ t.after(async () => { footer.dispose(); await fire(handlers, "session_shutdown", ctx); });
+ const frame = () => renderLayoutFrame(root, host.terminal.columns, host.terminal.rows, () => {});
+ const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+ const click = (label: string) => {
+  for (const { component, rect } of boxes(frame().root)) {
+   const rows = component.render(rect.width).map(stripAnsi);
+   const y = rows.findIndex(row => row.includes(label));
+   if (y < 0 || !component.handleMouse) continue;
+   const x = rows[y]!.indexOf(label);
+   const result = component.handleMouse({ type: "click", button: "left", x, y, screenX: rect.x + x, screenY: rect.y + y, width: rect.width, height: rect.height, shift: false, alt: false, ctrl: false });
+   if (result?.handled) return result;
+  }
+ };
+ const customizeTabs = async (visible: "shown" | "hidden") => {
+  const pending = commands.get("gentle:customize")!.handler("", ctx);
+  await overlayReady;
+  await customizeAction(ui, `Tabs: ${visible}`);
+  ui.overlayView!.handleInput("\x1b"); await pending;
+ };
+ return { frame, click, baseline, resolutions, calls, ctx, host, handlers, mount, footer, customizeTabs, renders: () => renders, paintErrors: () => paintErrors, throwOnNextPaint: () => { rejectPaint = true; }, text: () => stripAnsi(frame().lines.join("\n")) };
+}
+
+const sidebarTop = ["rev-parse", "--show-toplevel"];
+const sidebarList = ["worktree", "list", "--porcelain", "-z"];
+const gitReply = (stdout = "", code = 0) => ({ code, stdout });
+const lazySidebarReply = (cwd: string, args: string[]) => gitReply(args[1] === "--show-toplevel" ? `${cwd}\n` : args[0] === "worktree" ? `worktree ${cwd}\0\0` : args[0] === "symbolic-ref" ? "main\n" : args[0] === "-c" ? "* \x1eabc\x1f\x1fdiscovered history\x1e\n" : args[0] === "status" ? " M working.ts\0" : args[0] === "diff" ? "1\t0\tworking.ts\n" : "");
+
+test("lazy sidebar Git mount leaves both metadata paths idle until selected", async t => {
+ const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => lazySidebarReply(cwd, args), "on");
+ assert.deepEqual(sidebar.resolutions, sidebar.baseline, "footer mount must not add synchronous resolver calls");
+ assert.deepEqual(sidebar.calls, []);
+ for (let i = 0; i < 3; i++) assert.match(sidebar.text(), / MAIN +GIT +TREE /);
+ await settle();
+ assert.deepEqual(sidebar.calls, [], "repeated inactive frames never start sidebar Git");
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls.map(([cwd, args]) => [cwd, args[0]]), [["/browse", "rev-parse"], ["/browse", "worktree"], ["/browse", "status"]], "TREE attaches status even when the resolved and browse roots are equal");
+ assert.match(sidebar.text(), /working\.ts/);
+ sidebar.frame(); await settle();
+ assert.equal(sidebar.calls.length, 3);
+});
+
+test("lazy TREE status contains a host repaint exception and still paints the result", async t => {
+ let finish!: (result: ReturnType<typeof gitReply>) => void;
+ const status = new Promise<ReturnType<typeof gitReply>>(resolve => { finish = resolve; });
+ const sidebar = await lazySidebarGit(t, "off", async (cwd, args) => args[0] === "status" ? status : lazySidebarReply(cwd, args), "on");
+ assert.match(sidebar.text(), / GIT +TREE /);
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls.map(([, args]) => args[0]), ["rev-parse", "worktree", "status"]);
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mMAIN\x1b\[24m/, "metadata discovery and the TREE viewport have already settled");
+ assert.doesNotMatch(sidebar.text(), /removed\.ts/);
+ await settle();
+ sidebar.throwOnNextPaint();
+ finish(gitReply(" D removed.ts\0")); await settle();
+ assert.equal(sidebar.paintErrors(), 1);
+ assert.match(sidebar.text(), /removed\.ts.*D/);
+});
+
+test("lazy TREE re-entry refreshes the validated selection through transient metadata failure", async t => {
+ let finish!: (result: ReturnType<typeof gitReply>) => void;
+ const metadata = new Promise<ReturnType<typeof gitReply>>(resolve => { finish = resolve; });
+ let phase: "initial" | "offline" | "replacement" = "initial";
+ const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => {
+  if (args[1] === "--show-toplevel") return phase === "offline" ? metadata : gitReply(phase === "initial" ? "/browse\n" : "/replacement\n");
+  if (args[0] === "worktree") return gitReply(`worktree /main\0\0worktree ${phase === "initial" ? "/browse" : "/replacement"}\0\0`);
+  if (args[0] === "status") return gitReply(` D ${cwd === "/replacement" ? "replacement" : phase === "initial" ? "first" : "refreshed"}.ts\0`);
+  return gitReply();
+ }, "on");
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
+ assert.match(sidebar.text(), /first\.ts.*D/);
+ assert.equal(sidebar.click("MAIN")?.handled, true);
+ phase = "offline";
+ sidebar.calls.length = 0;
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
+ finish(gitReply("", 128)); await settle();
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/, "transient failure retains the validated selector");
+ assert.match(sidebar.text(), /refreshed\.ts.*D/);
+ assert.doesNotMatch(sidebar.text(), /first\.ts/);
+ assert.deepEqual(sidebar.calls.filter(([, args]) => args[0] === "status").map(([cwd]) => cwd), ["/browse"], "the cached selection is queried exactly once");
+ assert.equal(sidebar.click("MAIN")?.handled, true);
+ phase = "replacement";
+ assert.equal(sidebar.click("TREE")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
+ assert.match(sidebar.text(), /replacement\.ts.*D/, "successful rediscovery moves to the new worktree");
+ assert.doesNotMatch(sidebar.text(), /refreshed\.ts/);
+});
+
+test("lazy sidebar Git only tab waits for metadata and retries in place after git init", async t => {
+ let finish!: (result: { code: number; stdout: string }) => void;
+ let initialized = false;
+ const first = new Promise<{ code: number; stdout: string }>(resolve => { finish = resolve; });
+ const sidebar = await lazySidebarGit(t, "off", async (cwd, args) => !initialized && args[1] === "--show-toplevel" ? first : lazySidebarReply(cwd, args));
+ sidebar.host.terminal.columns = 139;
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls, []);
+ sidebar.host.terminal.columns = 160;
+ assert.match(sidebar.text(), /Detecting Git worktree…/);
+ for (let i = 0; i < 3; i++) sidebar.frame();
+ await settle();
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]], "pending discovery cannot scan the guessed cwd");
+ finish(gitReply("", 128)); await settle();
+ assert.match(sidebar.text(), /Git worktree unavailable\./);
+ assert.match(sidebar.text(), /Click to retry after running git init\./);
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]], "failed top-level discovery cannot list worktrees or scan cards");
+ initialized = true;
+ assert.equal(sidebar.click("Click to retry")?.handled, true);
+ await settle();
+ assert.match(sidebar.text(), /discovered history/);
+ assert.match(sidebar.text(), /working\.ts/);
+ assert.match(sidebar.text(), /\+1 -0 +│/, "the recovered Changes card has a complete count");
+ assert.doesNotMatch(sidebar.text(), /unavailable|Detecting Git worktree/);
+ assert.deepEqual(sidebar.calls.slice(0, 3), [["/repo", sidebarTop], ["/repo", sidebarTop], ["/repo", sidebarList]]);
+ assert.equal(sidebar.calls.filter(([, args]) => args[0] === "status").length, 1);
+});
+
+test("lazy sidebar Git contains a settlement repaint failure without discarding successful metadata", async t => {
+ let finish!: (result: { code: number; stdout: string }) => void;
+ const list = new Promise<{ code: number; stdout: string }>(resolve => { finish = resolve; });
+ const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => args[0] === "worktree" ? list : lazySidebarReply(cwd, args));
+ assert.equal(sidebar.click("GIT")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop], ["/repo", sidebarList]]);
+ sidebar.throwOnNextPaint();
+ finish(gitReply("worktree /main\0\0worktree /repo\0\0"));
+ await settle();
+ assert.equal(sidebar.paintErrors(), 1);
+ assert.match(sidebar.frame().lines.join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/);
+ assert.match(sidebar.text(), /discovered history/);
+ assert.doesNotMatch(sidebar.text(), /Git worktree unavailable/);
+});
+
+test("lazy sidebar Git re-entry retries a failed discovery", async t => {
+ let initialized = false;
+ const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => initialized ? lazySidebarReply(cwd, args) : gitReply("", 128));
+ assert.equal(sidebar.click("GIT")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.text(), /Git worktree unavailable\./);
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
+ assert.equal(sidebar.click("MAIN")?.handled, true);
+ initialized = true;
+ assert.equal(sidebar.click("GIT")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.match(sidebar.text(), /discovered history/);
+ assert.deepEqual(sidebar.calls.slice(0, 3), [["/repo", sidebarTop], ["/repo", sidebarTop], ["/repo", sidebarList]]);
+});
+
+test("lazy sidebar Git stops a pending discovery when Tabs are hidden before the next frame", async t => {
+ let finish!: (result: { code: number; stdout: string }) => void;
+ const pending = new Promise<{ code: number; stdout: string }>(resolve => { finish = resolve; });
+ const sidebar = await lazySidebarGit(t, "on", async () => pending);
+ assert.equal(sidebar.click("GIT")?.handled, true);
+ sidebar.frame(); await settle();
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
+ await sidebar.customizeTabs("hidden");
+ await settle();
+ const renders = sidebar.renders();
+ finish(gitReply("/repo\n")); await settle();
+ assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
+ assert.equal(sidebar.renders(), renders);
+ assert.doesNotMatch(sidebar.text(), /Detecting Git worktree| MAIN +GIT /);
+});
+
+for (const end of ["leave and re-enter", "replace before mount", "dispose and remount"] as const) {
+ test(`lazy sidebar Git drops stale metadata on ${end}`, async t => {
+  let finish!: (result: { code: number; stdout: string }) => void, tops = 0;
+  const first = new Promise<{ code: number; stdout: string }>(resolve => { finish = resolve; });
+  const sidebar = await lazySidebarGit(t, "on", async (cwd, args) => args[1] === "--show-toplevel" && ++tops === 1 ? first : lazySidebarReply(cwd, args));
+  assert.equal(sidebar.click("GIT")?.handled, true);
+  sidebar.frame(); await settle();
+  assert.deepEqual(sidebar.calls, [["/repo", sidebarTop]]);
+  if (end === "leave and re-enter") {
+   assert.equal(sidebar.click("MAIN")?.handled, true);
+   assert.equal(sidebar.click("GIT")?.handled, true);
+   await settle();
+   assert.match(sidebar.text(), /discovered history/);
+  } else if (end === "replace before mount") {
+   const replacement = fakeContext();
+   assert.equal(replacement.ctx.sessionManager.getSessionId(), sidebar.ctx.sessionManager.getSessionId());
+   await fire(sidebar.handlers, "session_start", replacement.ctx);
+  } else {
+   sidebar.footer.dispose();
+   const remount = sidebar.mount(); t.after(() => remount.dispose());
+   assert.equal(sidebar.click("GIT")?.handled, true);
+   sidebar.frame(); await settle();
+   assert.match(sidebar.text(), /discovered history/);
+  }
+  await settle(); // Drain viewport repaints scheduled by the last frame.
+  const calls = [...sidebar.calls], renders = sidebar.renders();
+  finish(gitReply("/stale\n")); await settle();
+  assert.deepEqual(sidebar.calls, calls, "the stale top-level result cannot request a worktree list");
+  assert.equal(sidebar.renders(), renders, "the stale attempt cannot repaint");
+ });
+}
+
+test("GIT tab loads bounded HEAD history only while selected", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
+ const calls: Array<{ cwd: string; limit: number | undefined; args: string[] }> = [];
+ const { pi, handlers } = fakePi();
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+  activeProfile: () => undefined,
+  gitRunner: (cwd, limit) => async args => {
+   calls.push({ cwd, limit, args });
+   if (args[0] === "symbolic-ref") return { code: 0, stdout: "feature\n" };
+   if (args[0] === "rev-parse") return { code: 0, stdout: args[1] === "--show-toplevel" ? `${cwd}\n` : "abc\n" };
+   if (args[0] === "worktree") return { code: 0, stdout: `worktree ${cwd}\0\0` };
+   if (args[0] === "-c") return { code: 0, stdout: "* \x1eabc\x1fHEAD -> feature\x1ffeat: real history\x1e\n" };
+   return { code: 0, stdout: "" };
+  },
+ });
+ const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+ const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, { getGitBranch: () => "feature", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const initial = frame(); assert.match(stripAnsi(initial.lines.join("\n")), / MAIN (?= {2}).*GIT/);
+  assert.equal(calls.filter(c => c.args[0] === "-c").length, 0);
+  const nav = boxes(initial.root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  frame(); await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setImmediate(resolve));
+  assert.match(stripAnsi(frame().lines.join("\n")), /real history/);
+  assert.match(stripAnsi(frame().lines.join("\n")), /▾ CHANGES/);
+  let current = frame();
+  const scroll = boxes(current.root).find(box => typeof box.component.getContentWidth === "function").component;
+  const clickHeader = () => {
+   const rows = scroll.render(50).map(stripAnsi);
+   const y = rows.findIndex((row: string) => /GIT[^\n]*feature/.test(row));
+   assert.ok(y >= 0, "Git heading remains visible");
+   assert.equal(scroll.handleMouse({ type: "click", button: "left", x: 8, y, screenX: 118, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false })?.handled, true);
+  };
+  assert.match(stripAnsi(current.lines.join("\n")), /▾ GIT[^\n]*feature/);
+  clickHeader(); current = frame();
+  assert.match(stripAnsi(current.lines.join("\n")), /▸ GIT[^\n]*feature/);
+  assert.doesNotMatch(stripAnsi(current.lines.join("\n")), /real history/);
+  clickHeader(); current = frame();
+  assert.match(stripAnsi(current.lines.join("\n")), /▾ GIT[^\n]*feature/);
+  assert.match(stripAnsi(current.lines.join("\n")), /real history/);
+  const log = calls.find(c => c.args[0] === "-c")!;
+  assert.equal(log.cwd, ctx.cwd); assert.equal(log.limit, 1024 * 1024); assert.equal(log.args.at(-1), "HEAD");
+ } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("Sidebar mounts, queries Git, and handles root switching using session git runner without gitRunner override", async t => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "gentle-sidebar-no-override-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args]);
+	git("init", "-q", "--initial-branch=main");
+	git("commit", "-q", "--allow-empty", "-m", "init: real commit");
+	writeFileSync(join(root, "file.txt"), "hello\n");
+	const wtPath = join(root, "wt");
+	git("worktree", "add", "-q", "-b", "feature", wtPath);
+	writeFileSync(join(wtPath, "feature.txt"), "feature\n");
+
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "on", diff: "on", tree: "on" }));
+
+	const { pi, handlers } = fakePi();
+	installGentleShell(pi, isolatedEnv({ GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }), {
+		activeProfile: () => undefined,
+		resolveWorktree: (p) => ({ root: p.startsWith(wtPath) ? wtPath : root, commonDir: join(root, ".git") }),
+		rootExists: (r) => r === root || r === wtPath || existsSync(join(r, ".git")),
+	});
+	const { ctx, ui } = fakeContext({ cwd: wtPath });
+	const layoutRoot = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot, requestRender() {} };
+	let footer: { dispose(): void } | undefined;
+	try {
+		await fire(handlers, "session_start", ctx);
+		footer = (ui.footerFactory as any)(host, plainTheme, {
+			getGitBranch: () => "feature",
+			getExtensionStatuses: () => new Map(),
+			getAvailableProviderCount: () => 1,
+			onBranchChange: () => () => {},
+		});
+		const frame = () => renderLayoutFrame(layoutRoot, 160, 24, () => {});
+		const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+		const navClick = (label: string) => {
+			const nav = boxes(frame().root).find((box: any) => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(label) && stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("MAIN"));
+			const row = stripAnsi(nav.component.render(nav.rect.width)[0]);
+			return nav.component.handleMouse({ type: "click", button: "left", x: row.indexOf(label), y: 0, screenX: nav.rect.x + row.indexOf(label), screenY: nav.rect.y, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false });
+		};
+		// Initial frame
+		frame();
+		// Switch to GIT tab
+		navClick("GIT");
+		for (let i = 0; i < 20; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			frame();
+			if (stripAnsi(frame().lines.join("\n")).includes("init: real")) break;
+		}
+		assert.match(stripAnsi(frame().lines.join("\n")), /init: real/);
+
+		// Switch to TREE tab
+		navClick("TREE");
+		for (let i = 0; i < 20; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			frame();
+			if (stripAnsi(frame().lines.join("\n")).includes("feature.txt")) break;
+		}
+		assert.match(stripAnsi(frame().lines.join("\n")), /feature\.txt/);
+
+		// Wait for discoverSidebarGitRoots to finish and display root selector
+		for (let i = 0; i < 20; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			frame();
+			if (stripAnsi(frame().lines.join("\n")).includes("WORKTREE")) break;
+		}
+		const treeWithSelector = stripAnsi(frame().lines.join("\n"));
+		assert.match(treeWithSelector, /WORKTREE/);
+
+		// Switch tree root to MAIN via click
+		const treeRailBox = boxes(frame().root).find((box: any) => typeof box.component.handleMouse === "function" && stripAnsi(box.component.render(box.rect.width).join("\n")).includes("feature.txt"));
+		assert.ok(treeRailBox, "tree selector rail box found");
+		const selector = stripAnsi(treeRailBox.component.render(treeRailBox.rect.width)[0]);
+		const mainX = selector.indexOf("MAIN");
+		assert.ok(mainX >= 0, "MAIN is available in the root selector");
+		assert.equal(treeRailBox.component.handleMouse({ type: "click", button: "left", x: mainX, y: 0, screenX: treeRailBox.rect.x + mainX, screenY: treeRailBox.rect.y, width: treeRailBox.rect.width, height: treeRailBox.rect.height, shift: false, alt: false, ctrl: false })?.handled, true);
+		for (let i = 0; i < 20; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			frame();
+			if (stripAnsi(frame().lines.join("\n")).includes("file.txt")) break;
+		}
+		assert.match(stripAnsi(frame().lines.join("\n")), /file\.txt/);
+	} finally {
+		footer?.dispose();
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+
+test("PROFILE tab paints read-only cards only when its policy key is on", async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
+	const { pi, handlers } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => "team (session)" });
+	const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+	const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	try {
+		const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+		const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+		// The tab renders with its key on; GIT is off in this fixture.
+		const tab = stripAnsi(frame().lines.join("\n"));
+		assert.match(tab, / MAIN (?= {2}).*PROF/);
+		assert.doesNotMatch(tab, / GIT (?= {2})/);
+		const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width).join("\n")).includes("PROF"));
+		assert.ok(nav, "PROF tab appears with its policy key on");
+		const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("PROF");
+		assert.ok(tabX >= 0, "PROF tab is visible");
+		nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+		frame();
+		const cards = stripAnsi(frame().lines.join("\n"));
+		assert.match(cards, /╭─[^\n]*PROFILE/);
+		assert.match(cards, /╭─[^\n]*MODEL/);
+		assert.match(cards, /╭─[^\n]*ROUTING/);
+		assert.match(cards, /team \(session\)/);
+		assert.match(cards, /openai-codex .*gpt-5\.5/);
+		assert.match(cards, /45%/);
+		assert.match(cards, /ROUTING/);
+		assert.match(cards, /No routing rows/);
+		// Tinted surfaces paint the section rows on the shared panel background,
+		// the same IDE-like treatment the GIT cards get (layout.402/458).
+		const previousSurface = chromeSurface();
+		t.after(() => setChromeSurface(previousSurface));
+		const bgTheme = { ...plainTheme, bg: (_color: string, value: string) => `\x1b[44m${value}\x1b[49m` };
+		setChromeSurface("tinted");
+		const tintedFooter = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, bgTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		try {
+			frame();
+			const tinted = frame().lines.join("\n");
+			assert.ok(tinted.includes("\x1b[44m"), "tinted surface paints the PROFILE section rows");
+			assert.match(stripAnsi(tinted), /PROF/);
+		} finally { tintedFooter.dispose(); }
+	} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("PROFILE quotas repaint cached providers at identical timestamps without fetching on navigation or interaction", async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface: "tinted", density: "compact" }, { gentlePiConfigHome: home });
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
+	const { pi, handlers } = fakePi();
+	let fetches = 0, now = 1_788_600_010_000, renders = 0, quotaPaints = 0;
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { now: () => now, fetch: (async () => { fetches++; return { ok: false } as Response; }) as typeof fetch });
+	const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx); await settle();
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+	const quotaTheme = { ...plainTheme, fg(color: string, value: string) {
+		if (color === "text" && value.startsWith("openai-codex · updated ")) quotaPaints++;
+		return plainTheme.fg(color, value);
+	} };
+	const footer = (ui.footerFactory as any)(host, quotaTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+	const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+	const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+	const rows = (): string[] => scroll().render(50);
+	const text = () => rows().map(stripAnsi).join("\n");
+	const select = (label: "MAIN" | "PROF") => {
+		const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+		const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+		assert.ok(x >= 0, `${label} tab is visible`);
+		nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
+	};
+	const mouse = (type: string) => scroll().handleMouse({ type, button: type === "move" ? "none" : "left", x: 4, y: rows().findIndex(row => stripAnsi(row).includes("QUOTAS")), width: 50, height: 55 });
+	const response = async (percent: number) => {
+		for (const handler of handlers.get("after_provider_response") ?? []) await handler({ headers: { "x-codex-primary-used-percent": String(percent), "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": String((now + 3_602_000) / 1000) } }, ctx);
+	};
+	try {
+		const baseline = fetches;
+		select("PROF");
+		assert.match(text(), /Run \/gentle:usage to fetch/);
+		assert.match(text(), /PROFILE[\s\S]*MODEL[\s\S]*QUOTAS[\s\S]*ROUTING/);
+		await response(25);
+		assert.match(text(), /openai-codex[\s\S]*codex 5h\s+[▰▱]+\s+25% · 1h 0m/);
+		const before = renders;
+		await response(75);
+		assert.ok(renders > before, "existing response notification requests repaint");
+		assert.match(text(), /codex 5h\s+[▰▱]+\s+75%/, "same fetchedAt and row count still invalidates the composed frame");
+		const quotaFrame = () => { host.requestRender(); return stripAnsi(frame().lines.join("\n")); };
+		assert.match(quotaFrame(), /75% · 1h 0m/);
+		const warmPaints = quotaPaints;
+		assert.ok(warmPaints > 0, "the theme observes PROFILE provider header paints");
+		now += 1_000;
+		assert.match(quotaFrame(), /75% · 1h 0m/);
+		assert.equal(quotaPaints, warmPaints, "a requested frame with unchanged quota labels does not repaint QUOTAS");
+		now += 2_000;
+		assert.match(quotaFrame(), /75% · 60m/, "the first frame past the reset-label boundary shows the new label");
+		assert.equal(quotaPaints, warmPaints + 1, "the changed label rebuilds QUOTAS once");
+		assert.match(quotaFrame(), /75% · 60m/);
+		assert.equal(quotaPaints, warmPaints + 1, "another frame reuses the rebuilt card");
+		now += 117_000;
+		assert.match(text(), /58m/, "cached reset label advances without polling");
+		now += 86400000;
+		assert.match(text(), /75% · now/, "stale snapshot remains readable");
+		assert.match(text(), /updated 1442m ago/);
+		now += 59_000;
+		assert.match(text(), /updated 1442m ago/, "cache age is measured from the reading, not the wall-clock minute");
+		now += 1_000;
+		assert.match(text(), /updated 1443m ago/, "expired resets still advance cache age");
+		const original = rows();
+		mouse("move"); mouse("click");
+		assert.doesNotMatch(text(), /codex 5h/);
+		assert.match(text(), /No routing rows/, "quotas folds independently");
+		select("MAIN"); select("PROF");
+		assert.doesNotMatch(text(), /codex 5h/, "collapse survives tab switches");
+		mouse("click");
+		assert.deepEqual(rows(), original);
+		assert.ok(rows().every(row => visibleWidth(row) <= 50));
+		await settle();
+		assert.equal(fetches, baseline, "PROFILE select/render/hover/fold/tab return never adds a fetch");
+		// A registered source uses the existing refresh owner, not PROFILE. Its
+		// provider need not be the one that produced the retained Codex snapshot.
+		let sourceCalls = 0;
+		(ctx.model as { provider: string }).provider = "fixture-cloud";
+		pi.events.emit(USAGE_SOURCE_EVENT, { schema: USAGE_SOURCE_SCHEMA, provider: "fixture-cloud", fetch: async () => {
+			sourceCalls++;
+			return { provider: "fixture-cloud", plan: "Fixture plan", fetchedAt: now, limits: [{ name: "fixture-model", limitReached: false, windows: [{ label: "4h", usedPercent: 20, windowSeconds: 14400, resetAt: null, used: 200, budget: 1000 }] }] };
+		} });
+		await settle();
+		assert.match(text(), /fixture-cloud · Fixture plan[\s\S]*fixture-model 4h\s+[▰▱]+\s+20%/);
+		assert.match(text(), /openai-codex[\s\S]*75%/, "all available providers survive a model/provider switch");
+		pi.events.emit(USAGE_SOURCE_EVENT, { schema: USAGE_SOURCE_SCHEMA, provider: "fixture-cloud", fetch: async () => { sourceCalls++; return undefined; } });
+		await settle();
+		assert.match(text(), /fixture-model 4h\s+[▰▱]+\s+20%/, "failed refresh retains the last good cache");
+		now += 60000;
+		assert.match(text(), /Fixture plan · updated 1m ago/, "null resets still advance cache age");
+		const settledCalls = sourceCalls;
+		select("MAIN"); select("PROF"); mouse("move"); mouse("click"); mouse("click"); rows();
+		await settle();
+		assert.equal(sourceCalls, settledCalls, "PROFILE interactions never invoke registered sources either");
+		assert.equal(fetches, baseline);
+		// Pi recreates the theme-bound footer on theme changes. Keep the usage
+		// store, but resolve each new theme's gauge outside PROFILE's hot path.
+		for (const [index, filled, empty] of [[1, "#", "."], [2, "+", "-"]] as const) {
+			const sourcePath = join(home, `profile-gauge-${index}.json`);
+			writeFileSync(sourcePath, JSON.stringify({ colors: {}, vars: { "gauge.filled": filled, "gauge.emptyGlyph": empty } }));
+			(ctx.ui.theme as unknown as { sourcePath: string }).sourcePath = sourcePath;
+			const themedFooter = (ui.footerFactory as any)(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+			try {
+				select("PROF");
+				assert.ok(rows().some(row => stripAnsi(row).includes(filled.repeat(2))), "new footer respects changed gauge glyphs");
+				assert.doesNotMatch(text(), /[▰▱]/);
+				assert.equal(fetches, baseline);
+				assert.equal(sourceCalls, settledCalls);
+			} finally { themedFooter.dispose(); }
+		}
+	} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("PROFILE quota hint click fetches the scoped providers and a profile change refreshes the new scope", async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface: "tinted", density: "compact" }, { gentlePiConfigHome: home });
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
+	writeProfilesStore(home, { team: { worker: { model: "nan/glm5" } } }, "team");
+	const { pi, handlers } = fakePi();
+	let fetches = 0, now = 1_788_600_000_000;
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { now: () => now, fetch: (async () => { fetches++; return { ok: false } as Response; }) as typeof fetch });
+	const { ctx, ui } = fakeContext({ token: JWT }); await fire(handlers, "session_start", ctx); await settle();
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() {} };
+	const footer = (ui.footerFactory as any)(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	try {
+		const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+		const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+		const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+		const rows = (): string[] => scroll().render(50);
+		const text = () => rows().map(stripAnsi).join("\n");
+		const select = (label: "MAIN" | "PROF") => {
+			const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROFILE (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+			const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+			assert.ok(x >= 0, `${label} tab is visible`);
+			nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
+		};
+		const click = (y: number) => scroll().handleMouse({ type: "click", button: "left", x: 4, y, width: 50, height: 55 });
+		select("PROF");
+		assert.match(text(), /Run \/gentle:usage to fetch/);
+		const baseline = fetches;
+		now += 5 * 60_000 + 1_000;
+		const hintY = rows().findIndex(row => stripAnsi(row).includes("Run /gentle:usage to fetch"));
+		click(hintY);
+		await settle();
+		assert.ok(fetches > baseline, "hint click dispatches the scoped refresh through the existing owner");
+		const afterClick = fetches;
+		click(hintY);
+		await settle();
+		assert.equal(fetches, afterClick, "hint click honors the shared per-provider throttle");
+		const afterProfile = fetches;
+		now += 5 * 60_000 + 1_000;
+		writeProfilesStore(home, { team: { worker: { model: "openai-codex/model-x" } } }, "team");
+		await new Promise(resolve => setTimeout(resolve, 2_300));
+		assert.ok(fetches > afterProfile, "a changed profile refreshes the new scope through the existing poller");
+	} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("PROFILE profile-card body clicks request the profiles modal, header clicks do not", async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface: "tinted", density: "compact" }, { gentlePiConfigHome: home });
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
+	writeProfilesStore(home, { team: { worker: { model: "nan/glm5" } } }, "team");
+	const { pi, handlers } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { fetch: (async () => ({ ok: false }) as Response) as typeof fetch, now: () => 1_788_600_000_000 });
+	const { ctx, ui } = fakeContext({ token: JWT }); await fire(handlers, "session_start", ctx); await settle();
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() {} };
+	const footer = (ui.footerFactory as any)(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+	try {
+		const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+		const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+		const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+		const rows = (): string[] => scroll().render(50);
+		const text = () => rows().map(stripAnsi).join("\n");
+		const select = (label: "MAIN" | "PROF") => {
+			const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROFILE (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+			const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+			assert.ok(x >= 0, `${label} tab is visible`);
+			nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
+		};
+		const click = (y: number) => scroll().handleMouse({ type: "click", button: "left", x: 4, y, width: 50, height: 55 });
+		select("PROF");
+		assert.match(text(), /PROFILE/);
+		const emitted: string[] = [];
+		let lastProfilesPayload: { role?: string } | undefined;
+		const originalEmit = pi.events.emit.bind(pi.events);
+		(pi.events as { emit(name: string, data?: unknown): void }).emit = (name: string, data?: unknown) => { emitted.push(name); if (name === PROFILES_OPEN_EVENT) lastProfilesPayload = data as { role?: string } | undefined; };
+		const headerY = rows().findIndex(row => /PROFILE/.test(stripAnsi(row)) && /[▾▸]/.test(stripAnsi(row)));
+		assert.ok(headerY >= 0, "profile card header is rendered");
+		click(headerY + 1);
+		assert.deepEqual(emitted, [PROFILES_OPEN_EVENT], "a profile-card body row requests the modal");
+		click(headerY);
+		assert.deepEqual(emitted, [PROFILES_OPEN_EVENT], "the header keeps collapsing without requesting the modal");
+		// The model card's first body row focuses the orchestrator; routing rows
+		// carry their own agent. Payloads ride the same single channel.
+		emitted.length = 0;
+		const modelHeaderY = rows().findIndex(row => stripAnsi(row).includes("MODEL") && /[\u25be\u25b8]/.test(stripAnsi(row)));
+		assert.ok(modelHeaderY >= 0, "model card header is rendered");
+		click(modelHeaderY + 1);
+		assert.deepEqual(emitted, [PROFILES_OPEN_EVENT], "the model row requests the modal");
+		assert.equal(lastProfilesPayload?.role, "orchestrator", "the model row focuses the orchestrator");
+		emitted.length = 0;
+		const routingHeaderY = rows().findIndex(row => stripAnsi(row).includes("ROUTING") && /[\u25be\u25b8]/.test(stripAnsi(row)));
+		const workerRowY = rows().findIndex(row => stripAnsi(row).includes("worker") && !stripAnsi(row).includes("MODEL"));
+		assert.ok(routingHeaderY >= 0 && workerRowY > routingHeaderY, "routing rows are rendered");
+		click(workerRowY);
+		assert.deepEqual(emitted, [PROFILES_OPEN_EVENT], "a routing row requests the modal");
+		assert.equal(lastProfilesPayload?.role, "worker", "the routing row carries its agent");
+		(pi.events as { emit(name: string, data?: unknown): void }).emit = originalEmit as never;
+	} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("a usage reading crossing the quota threshold notifies once per window cycle", async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface: "tinted", density: "compact" }, { gentlePiConfigHome: home });
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
+	const { pi, handlers } = fakePi();
+	let fetches = 0, now = 1_788_600_000_000;
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { now: () => now, fetch: (async () => { fetches++; return { ok: false } as Response; }) as typeof fetch });
+	const { ctx, ui } = fakeContext({ token: JWT }); await fire(handlers, "session_start", ctx); await settle();
+	const response = async (percent: number) => {
+		for (const handler of handlers.get("after_provider_response") ?? []) await handler({ headers: { "x-codex-primary-used-percent": String(percent), "x-codex-primary-window-minutes": "300", "x-codex-primary-reset-at": String((now + 3600000) / 1000) } }, ctx);
+	};
+	try {
+		const notifications = ui.notices;
+		await response(96);
+		assert.match(notifications.at(-1) ?? "", /openai-codex codex 5h is at 96%/, "crossing the threshold notifies");
+		const afterFirst = notifications.length;
+		await response(98);
+		assert.equal(notifications.length, afterFirst, "the same window cycle never re-notifies");
+		await response(40);
+		await response(99);
+		assert.match(notifications.at(-1) ?? "", /is at 99%/, "recovered below the threshold, a new crossing notifies again");
+	} finally { await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("PROFILE long routes fill the useful composed frame width without consuming border padding", async t => {
+	const previousSurface = chromeSurface(), previousStyle = cardStyle();
+	t.after(() => { setChromeSurface(previousSurface); setCardStyle(previousStyle); });
+	for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) for (const ansi of [false, true]) {
+		await t.test(`${surface}/${style}/${ansi ? "ANSI" : "plain"}`, async t => {
+			const home = scopedDoubleEscCancelConfigHome(t);
+			writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface, density: "compact" }, { gentlePiConfigHome: home });
+			writeCardStyle(style, { gentlePiConfigHome: home });
+			writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
+			writeFileSync(join(home, "profiles.json"), JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, active: "team", profiles: { team: { explore: { model: "provider/" + "m".repeat(100) }, worker: { model: "short" } } } }));
+			const { pi, handlers } = fakePi();
+			gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" });
+			const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+			const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+			const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() {} };
+			const painted = { ...plainTheme, ...(ansi ? { fg: (_role: string, value: string) => `\x1b[36m${value}\x1b[39m` } : {}), bg: (_role: string, value: string) => `\x1b[44m${value}\x1b[49m` };
+			const footer = (ui.footerFactory as any)(host, painted, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+			try {
+				const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+				const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+				const nav = boxes(frame().root).find(box => / MAIN (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+				const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("PROF");
+				assert.ok(tabX >= 0, "PROF tab is visible");
+				nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, width: 50, height: 3, screenX: nav.rect.x + tabX, screenY: 0, shift: false, alt: false, ctrl: false });
+				const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+				const rows: string[] = scroll.render(50);
+				const route = rows.find(row => stripAnsi(row).includes("explore →"));
+				assert.ok(route, rows.map(stripAnsi).join("\n"));
+				const float = surface === "transparent" && style === CARD_STYLE.FLOAT;
+				// The effort marker column is reserved on every routing row (one gap
+				// + one marker char), so the model budget shrinks by 2.
+				const useful = (surface === "tinted" ? 46 : float ? 44 : 46) - 2;
+				const content = `explore → provider/${"m".repeat(useful - 20)}…  `;
+				const expected = surface === "tinted" ? `   ${content} ` : float ? ` ▎ ${content}   ` : `│ ${content} │`;
+				assert.equal(stripAnsi(route), expected, "only intentional border/margin padding remains");
+				assert.equal(visibleWidth(route), 50);
+				assert.ok(rows.some(row => stripAnsi(row).includes("worker → short")), "short route remains unchanged");
+				assert.deepEqual(scroll.render(50), rows, "cached frame stays stable");
+			} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+		});
+	}
+});
+
+test("PROFILE follows MAIN spacing across surfaces, styles and live densities", async t => {
+	const previousSurface = chromeSurface(), previousStyle = cardStyle();
+	t.after(() => { setChromeSurface(previousSurface); setCardStyle(previousStyle); });
+	for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {
+		await t.test(`${surface}/${style}`, async t => {
+			const home = scopedDoubleEscCancelConfigHome(t);
+			writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface, density: "compact" }, { gentlePiConfigHome: home });
+			writeCardStyle(style, { gentlePiConfigHome: home });
+			writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
+			const { pi, handlers, commands } = fakePi();
+			gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => "team (session)" });
+			const { ctx, ui, overlayReady } = fakeContext();
+			await fire(handlers, "session_start", ctx);
+			const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+			const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() {} };
+			const painted = { ...plainTheme, bg: (_role: string, value: string) => `\x1b[44m${value}\x1b[49m` };
+			const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, painted, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+			try {
+				const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+				const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+				const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+				const select = (label: "MAIN" | "PROF") => {
+					const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+					assert.ok(nav);
+					const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+					assert.ok(x >= 0, `${label} tab is visible`);
+					nav.component.handleMouse({ type: "click", button: "left", x, y: 0, screenX: nav.rect.x + x, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+				};
+				const gapBefore = (rows: string[], title: string) => {
+					const end = rows.findIndex(row => new RegExp(`(?:▾|╭|▎).*${title}`).test(stripAnsi(row)));
+					assert.ok(end > 0, `${title}: ${rows.map(stripAnsi).join("\n")}`);
+					let gap = 0;
+					let before = end - 1;
+					if (surface === "transparent" && style === CARD_STYLE.FLOAT && stripAnsi(rows[before]).trim() === "▎") before--;
+					for (let y = before; y >= 0 && stripAnsi(rows[y]).trim() === ""; y--) gap++;
+					return gap;
+				};
+				const pending = commands.get("gentle:customize")!.handler("", ctx);
+				await overlayReady;
+				for (const density of ["compact", "comfortable", "minimal", "compact"] as const) {
+					await customizeAction(ui, `Density: ${density}`);
+					select("MAIN");
+					const mainGap = gapBefore(scroll().render(50), "INTEGRATIONS");
+					assert.equal(mainGap, surface === "transparent" && style === CARD_STYLE.FLOAT || density === "comfortable" ? 1 : 0, scroll().render(50).map(stripAnsi).join("\n"));
+					select("PROF");
+					const rows: string[] = scroll().render(50);
+					assert.equal(gapBefore(rows, "MODEL"), mainGap, `${surface}/${style}/${density}: PROFILE → MODEL matches MAIN`);
+					assert.equal(gapBefore(rows, "QUOTAS"), mainGap, `${surface}/${style}/${density}: MODEL → QUOTAS matches MAIN`);
+					assert.equal(gapBefore(rows, "ROUTING"), mainGap, `${surface}/${style}/${density}: QUOTAS → ROUTING matches MAIN`);
+					assert.ok(rows.every(row => visibleWidth(row) <= 50), "clipped to rail width");
+					assert.match(rows.map(stripAnsi).join("\n"), /team \(session\)[\s\S]*45%[\s\S]*No routing rows/);
+					if (surface === "tinted") assert.ok(rows.every(row => row.includes("\x1b[44m")), "content, gaps and fill keep panel paint");
+					assert.deepEqual(scroll().render(50), rows, "unchanged cached frame is stable");
+				}
+				ui.overlayView!.handleInput("\x1b");
+				await pending;
+			} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+		});
+	}
+});
+
+test("PROFILE headings hover and independently collapse through the public scroll view", async t => {
+	const previousSurface = chromeSurface(), previousStyle = cardStyle();
+	t.after(() => { setChromeSurface(previousSurface); setCardStyle(previousStyle); });
+	for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {
+		await t.test(`${surface}/${style}`, async t => {
+			const home = scopedDoubleEscCancelConfigHome(t);
+			writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface, density: "compact" }, { gentlePiConfigHome: home });
+			writeCardStyle(style, { gentlePiConfigHome: home });
+			writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "off", profile: "on" }));
+			const { pi, handlers } = fakePi();
+			gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => "team (session)" });
+			const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+			const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+			const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() {} };
+			const colored = { ...plainTheme, fg: (role: string, value: string) => `\x1b[${role === "warning" ? 35 : 37}m${value}\x1b[39m` };
+			const footer = (ui.footerFactory as any)(host, colored, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+			const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+			const frame = () => renderLayoutFrame(root, host.terminal.columns, host.terminal.rows, () => {});
+			const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+			const rows = (): string[] => scroll().render(50);
+			const select = (label: "MAIN" | "PROF") => {
+				const nav = boxes(frame().root).find(box => / MAIN (?= {2})| PROF (?= {2})/.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")) && typeof box.component.getContentWidth !== "function");
+				const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+				assert.ok(x >= 0, `${label} tab is visible`);
+				nav.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3, screenX: x, screenY: 0, shift: false, alt: false, ctrl: false });
+			};
+			const heading = (title: string) => rows().findIndex(row => new RegExp(`(?:▾|▸|╭|▎).*${title}`).test(stripAnsi(row)));
+			const mouse = (y: number, type = "click", button = "left", x = 4) => {
+				const view = scroll();
+				return view.handleMouse({ type, button, x, y: y - view.scrollTop, width: 50, height: 55, screenX: x, screenY: y, shift: false, alt: false, ctrl: false });
+			};
+			try {
+				select("PROF");
+				const original = rows();
+				mouse(heading("PROFILE"), "move", "none");
+				const hovered = rows()[heading("PROFILE")];
+				assert.match(hovered, /\x1b\[35m▾/);
+				assert.match(hovered, /\x1b\[35mPROFILE/);
+				mouse(heading("PROFILE") + 1, "move", "none");
+				assert.deepEqual(rows(), original, "body clears hover");
+				mouse(heading("PROFILE") + 1);
+				mouse(heading("PROFILE"), "click", "right");
+				assert.deepEqual(rows(), original, "body and right click leave expanded data intact");
+				const modelY = heading("MODEL");
+				mouse(heading("PROFILE"));
+				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /team \(session\)/);
+				assert.ok(heading("MODEL") < modelY, "following heading reflows upward");
+				mouse(heading("MODEL"));
+				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /45%/);
+				mouse(heading("ROUTING"));
+				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /No routing rows/);
+				select("MAIN"); select("PROF");
+				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /team \(session\)|45%|No routing rows/);
+				mouse(heading("QUOTAS"));
+				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /Run \/gentle:usage to fetch/);
+				for (const title of ["PROFILE", "MODEL", "QUOTAS", "ROUTING"]) mouse(heading(title));
+				assert.deepEqual(rows(), original, "expanding restores the exact frame");
+				mouse(heading("MODEL"), "move", "none");
+				select("MAIN"); select("PROF");
+				assert.deepEqual(rows(), original, "leaving clears hover, not collapse state");
+				mouse(heading("MODEL"), "move", "none");
+				host.terminal.columns = 170; frame();
+				assert.deepEqual(rows(), original, "resize clears hover");
+				host.terminal.rows = 8; frame();
+				const view = scroll(); view.scrollTo(2);
+				assert.ok(view.scrollTop > 0, "fixture actually scrolls");
+				mouse(heading("MODEL"));
+				assert.doesNotMatch(rows().map(stripAnsi).join("\n"), /45%/, "scrolled coordinates still hit MODEL");
+				host.terminal.rows = 60; frame(); view.scrollTo(0);
+				mouse(heading("MODEL"), "move", "none");
+				mouse(rows().length - 1, "move", "none");
+				assert.doesNotMatch(rows()[heading("MODEL")], /\x1b\[35mMODEL/, "blank fill clears hover");
+				mouse(heading("MODEL"), "move", "none");
+				footer.dispose();
+				assert.equal(view.handleMouse({ type: "click", button: "left", x: 4, y: 0, width: 50, height: 55 }), undefined);
+			} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+		});
+	}
+});
+
+test("turn end during initial Diff load waits and refreshes the selected root", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "off", diff: "on" }));
+ const { pi, handlers } = fakePi();
+ let release!: () => void, held = false, changed = false;
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+  activeProfile: () => undefined, rootExists: () => true,
+  gitRunner: () => async args => {
+   if (args[0] === "status" && !held) { held = true; await new Promise<void>(resolve => { release = resolve; }); return { code: 0, stdout: " M old.ts\0" }; }
+   return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0\0" : args[0] === "rev-parse" ? "/repo\n" : args[0] === "status" && changed ? " M new.ts\0" : "" };
+  },
+ });
+ const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+ const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  frame(); for (let i = 0; i < 100 && !held; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(held); changed = true; await fire(handlers, "agent_end", ctx);
+  release(); await changesSettled();
+  for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("new.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.match(stripAnsi(frame().lines.join("\n")), /new\.ts/);
+ } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+for (const trigger of ["agent_end", "session_worktree_register"] as const) {
+ test(trigger === "agent_end" ? "turn end publishes MAIN Changes while Git History is pending" : "worktree registration still refreshes Git History", async t => {
+  const home = scopedDoubleEscCancelConfigHome(t);
+  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "on", diff: "on" }));
+  const { pi, handlers, tools } = fakePi();
+  let updated = false;
+  const historyRoots: string[] = [];
+  let releaseHistory!: () => void;
+  const historyGate = new Promise<void>(resolve => { releaseHistory = resolve; });
+  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home }, {
+   activeProfile: () => undefined,
+   scheduleChangesIdle: () => ({ cancel() {}, unref() {} }),
+   gitRunner: (root, limit) => async args => {
+    switch (args[0]) {
+     case "worktree": return { code: 0, stdout: "worktree /repo\0branch refs/heads/main\0\0worktree /linked\0branch refs/heads/linked\0\0" };
+     case "symbolic-ref": return { code: 0, stdout: "main\n" };
+     case "rev-parse": return { code: 0, stdout: args[1] === "--show-toplevel" ? "/repo\n" : "abc\n" };
+     case "-c": {
+      historyRoots.push(root);
+      const subject = updated ? "updated history" : "initial history";
+      if (updated) await historyGate;
+      return { code: 0, stdout: `* \x1eabc\x1f\x1f${subject}\x1e\n` };
+     }
+     case "status": return { code: 0, stdout: updated && !limit && root === "/repo" ? " M changed.ts\0" : "" };
+     case "diff": return { code: 0, stdout: updated && !limit && root === "/repo" ? "4\t0\tchanged.ts\n" : "" };
+     default: return { code: 0, stdout: "" };
+    }
+   },
+  });
+  const { ctx, ui } = fakeContext();
+  let publishChanges!: () => void;
+  const changesPublished = new Promise<void>(resolve => { publishChanges = resolve; });
+  const setWidget = ctx.ui.setWidget.bind(ctx.ui);
+  ctx.ui.setWidget = (...args: Parameters<typeof setWidget>) => {
+   setWidget(...args);
+   if (args[0] === "gentle-shell-changes" && args[1]) publishChanges();
+  };
+  await fire(handlers, "session_start", ctx);
+  const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+  const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+  const footer = (ui.footerFactory as (tui: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, footerData);
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+   const rows = () => stripAnsi(frame().lines.join("\n"));
+   const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+   const nav = boxes(frame().root).find(box => / MAIN +GIT /.test(stripAnsi(box.component.render(box.rect.width)[0] ?? "")));
+   assert.ok(nav);
+   const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+   assert.ok(x >= 0);
+   assert.equal(nav.component.handleMouse?.({ type: "click", button: "left", x, y: 0, screenX: nav.rect.x + x, screenY: nav.rect.y, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false })?.handled, true);
+   frame(); // Assign the Git rail's viewport before reading its card body.
+   await new Promise(resolve => setImmediate(resolve));
+   assert.match(rows(), /initial history/);
+   assert.deepEqual(historyRoots, ["/repo"]);
+   assert.equal(ui.widgets.has("gentle-shell-changes"), false);
+
+   updated = true;
+   if (trigger === "agent_end") {
+    await Promise.race([fire(handlers, trigger, ctx).then(() => changesPublished), new Promise<never>((_, reject) => {
+     watchdog = setTimeout(() => reject(new Error("MAIN Changes did not publish while Git History was held")), 1000);
+    })]);
+    const widget = ui.widgets.get("gentle-shell-changes") as (tui: unknown, theme: ShellBarTheme) => { render(width: number): string[] };
+    assert.match(widget({}, plainTheme).render(140).join("\n"), /1 file · \+4 −0/);
+   } else {
+    assert.deepEqual(await tools.get(trigger)!.execute("register", { path: "/linked" }, undefined, undefined, ctx), {
+     content: [{ type: "text", text: "Registered session worktree: /linked" }], details: { root: "/linked", sessionId: "shell-session" },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+   }
+   assert.deepEqual(historyRoots, ["/repo", "/repo"], "the trigger refreshes the selected root exactly once");
+   assert.match(rows(), /initial history/);
+   assert.doesNotMatch(rows(), /updated history/);
+   releaseHistory();
+   await changesSettled();
+   assert.match(rows(), /updated history/, "the held History response still publishes");
+   assert.doesNotMatch(rows(), /initial history/);
+  } finally {
+   clearTimeout(watchdog);
+   releaseHistory();
+   await changesSettled();
+   footer.dispose();
+   await fire(handlers, "session_shutdown", ctx);
+  }
+ });
+}
+
+test("Git history checkbox controls reads and ignores stale results", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "off", diff: "on" }));
+ const calls: string[][] = []; let hold = false, release: (() => void) | undefined, renders = 0;
+ const { pi, handlers, commands } = fakePi();
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+  activeProfile: () => undefined, rootExists: () => true,
+  gitRunner: () => async args => { calls.push(args); if (hold && args[0] === "-c") { hold = false; await new Promise<void>(resolve => { release = resolve; }); return { code: 0, stdout: "* \x1eabc\x1f\x1fstale history\x1e\n" }; } return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0\0" : args[0] === "symbolic-ref" ? "main" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc") : args[0] === "-c" ? "* \x1eabc\x1f\x1ffresh history\x1e\n" : args[0] === "status" ? " M preserved.ts\0" : "" }; },
+ });
+ const { ctx, ui, overlayReady } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+ const footer = (ui.footerFactory as any)(host, plainTheme, footerData); let pending: Promise<unknown> | undefined;
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  for (let i = 0; i < 10; i++) { frame(); await new Promise(resolve => setImmediate(resolve)); }
+  assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /fresh history/);
+  assert.match(stripAnsi(frame().lines.join("\n")), /preserved\.ts/);
+  assert.equal(calls.filter(args => args[0] === "-c" || args[0] === "symbolic-ref").length, 0, "initially disabled history does not load");
+  calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setTimeout(resolve, 20)); assert.equal(calls.length, 0, "initially disabled history stays idle");
+  pending = commands.get("gentle:customize")!.handler("", ctx); await overlayReady;
+  assert.ok(findCustomizeRow(ui, "Configure tabs")); ui.overlayView!.handleInput("\r");
+  ui.overlayView!.handleInput("\x1b[B"); ui.overlayView!.handleInput("\x1b[B");
+  const toggle = async () => { const before = JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).gitHistory; ui.overlayView!.handleInput(" "); await new Promise(resolve => setImmediate(resolve)); assert.notEqual(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).gitHistory, before); };
+  calls.length = 0; await toggle(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.match(stripAnsi(frame().lines.join("\n")), /fresh history/, "enabling initially disabled history loads it");
+  assert.equal(calls.filter(args => args[0] === "-c").length, 1);
+  calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setTimeout(resolve, 20)); assert.equal(calls.length, 0, "initial load adds no idle or frame queries");
+  await toggle();
+  assert.equal(calls.length, 0, "disabling loaded history starts no reads");
+  assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /fresh history/);
+  assert.match(stripAnsi(frame().lines.join("\n")), /preserved\.ts/);
+  await fire(handlers, "agent_end", ctx); await changesSettled();
+  assert.equal(calls.filter(args => args[0] === "-c" || args[0] === "symbolic-ref").length, 0, "disabled history does not refresh at turn end");
+  calls.length = 0; await toggle(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.match(stripAnsi(frame().lines.join("\n")), /fresh history/);
+  assert.equal(calls.filter(args => args[0] === "-c").length, 1);
+  calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setTimeout(resolve, 20)); assert.equal(calls.length, 0);
+  hold = true; await fire(handlers, "agent_end", ctx); for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 5)); assert.ok(release);
+  calls.length = 0; await toggle(); assert.equal(calls.length, 0, "disabling pending history starts no reads");
+  await toggle(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(args => args[0] === "-c").length, 1, "re-enable starts exactly one fresh load before stale completion");
+  assert.match(stripAnsi(frame().lines.join("\n")), /fresh history/);
+  assert.match(stripAnsi(frame().lines.join("\n")), /preserved\.ts/);
+  calls.length = 0; const before = renders; release(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(renders, before, "stale completion does not publish"); assert.equal(calls.length, 0, "stale completion starts no further reads");
+  assert.match(stripAnsi(frame().lines.join("\n")), /fresh history/); assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /stale history/);
+  calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setTimeout(resolve, 20)); assert.equal(calls.length, 0, "overlapping lifecycle adds no idle or frame queries");
+ } finally { ui.closeOverlay?.(); if (pending) await pending; footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("Diff toggle refreshes selected root without frame queries", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "on", diff: "off" }));
+ const calls: string[][] = [];
+ let hold = false, release: (() => void) | undefined, currentFile = "toggle.ts", renders = 0;
+ const { pi, handlers, commands } = fakePi();
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "5" }, {
+  activeProfile: () => undefined, rootExists: () => true,
+  gitRunner: () => async args => { calls.push(args); if (hold && args[0] === "status") { hold = false; await new Promise<void>(resolve => { release = resolve; }); return { code: 0, stdout: " M stale.ts\0" }; } return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0\0" : args[0] === "rev-parse" ? "/repo\n" : args[0] === "status" ? ` M ${currentFile}\0` : "" }; },
+ });
+ const { ctx, ui, overlayReady } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+ const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+ let pending: Promise<unknown> | undefined;
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  frame(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  pending = commands.get("gentle:customize")!.handler("", ctx); await overlayReady;
+  assert.ok(findCustomizeRow(ui, "Configure tabs")); ui.overlayView!.handleInput("\r");
+  ui.overlayView!.handleInput("\x1b[B"); ui.overlayView!.handleInput("\x1b[B"); ui.overlayView!.handleInput("\x1b[B");
+  const toggle = async () => {
+   const before = JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).diff;
+   ui.overlayView!.handleInput(" "); await new Promise(resolve => setImmediate(resolve));
+   assert.notEqual(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).diff, before, "toggle action applied");
+  };
+  calls.length = 0; await toggle();
+  for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("toggle.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.match(stripAnsi(frame().lines.join("\n")), /toggle\.ts/);
+  assert.equal(calls.filter(args => args[0] === "status").length, 1);
+  calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
+  await toggle(); assert.equal(calls.length, 0, "disable starts no Git read");
+  hold = true; await toggle();
+  for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(release); calls.length = 0; await toggle();
+  assert.equal(calls.length, 0, "disable while pending starts no Git read");
+  currentFile = "fresh.ts"; await toggle();
+  for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("fresh.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.match(stripAnsi(frame().lines.join("\n")), /fresh\.ts/, "new scan completes before the older scan");
+  assert.equal(calls.filter(args => args[0] === "status").length, 1, "re-enable starts exactly one scan");
+  calls.length = 0; const beforeStale = renders;
+  release(); for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(renders, beforeStale, "stale scan does not publish or request a render");
+  assert.match(stripAnsi(frame().lines.join("\n")), /fresh\.ts/);
+  assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /stale\.ts/);
+  assert.equal(calls.length, 0, "stale scan makes no further Git queries");
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(calls.length, 0, "no background polling after toggle even with a 5ms watch setting");
+ } finally { ui.closeOverlay?.(); if (pending) await pending; footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("Git selector switches history and changes without hidden or frame Git calls", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
+ const calls: Array<{ root: string; args: string[]; limit?: number }> = [];
+ let tracked = "worktree.ts";
+ let extra = false, deferCount = false, hold = false, releaseLate: (() => void) | undefined, renders = 0, holdRoot = "/repo";
+ let initialHeld = false, releaseInitial!: () => void;
+ const initialLoad = new Promise<void>(resolve => { releaseInitial = resolve; });
+ const { pi, handlers } = fakePi();
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+  activeProfile: () => undefined, rootExists: () => true,
+  changesLineCache: () => ({
+   beginScan: () => async (inventories, known) => {
+    for (const { files } of inventories) for (const file of files) {
+     if (file.status !== "untracked") continue;
+     if (deferCount) file.countsUnavailable = "deferred";
+     else { file.added = 3; file.diffRevision = "12:123"; known?.add(file); }
+    }
+   },
+   retainRoots: () => {},
+  }),
+  gitRunner: (root, limit) => async args => {
+   calls.push({ root, args, limit });
+   if (!initialHeld && limit && root === "/repo" && args[0] === "status") { initialHeld = true; await initialLoad; }
+   const file = root === "/main" ? "main.ts" : tracked;
+   const output = args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0worktree /sibling\0\0" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc\n") : args[0] === "symbolic-ref" ? (root === "/main" ? "main\n" : "feature\n") : args[0] === "-c" ? `* \x1eabc\x1f\x1ffeat: ${root} history\x1e\n` : args[0] === "status" ? `${file ? ` M ${file}\0` : ""}${extra && root === "/repo" ? "?? created.ts\0" : ""}` : args[0] === "diff" && file ? `${root === "/main" ? "7\t3" : "1\t0"}\t${file}\n` : "";
+   if (hold && Boolean(limit) === (holdRoot === "/main") && root === holdRoot && args[0] === "status") { hold = false; await new Promise<void>(resolve => { releaseLate = resolve; }); }
+   return { code: 0, stdout: output };
+  },
+ });
+ const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+ const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const navClick = (label: string) => {
+   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(label) && stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("GIT"));
+   const row = stripAnsi(nav.component.render(nav.rect.width)[0]);
+   return nav.component.handleMouse({ type: "click", button: "left", x: row.indexOf(label), y: 0, screenX: nav.rect.x + row.indexOf(label), screenY: nav.rect.y, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false });
+  };
+  calls.length = 0; for (let i = 0; i < 4; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
+  assert.equal(navClick("GIT")?.handled, true); frame(); for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.match(stripAnsi(frame().lines.join("\n")), / GIT (?= {2})/, "navigation must select Git before checking its contents");
+  const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+  const rows = () => scroll.render(50).map(stripAnsi);
+  const diagnostics = () => JSON.stringify({ rows: rows(), calls }, null, 2);
+  // Five event-loop turns do not mean the initial Changes scan has completed.
+  // Hold its status response so this remains a deterministic pending-state probe.
+  const heldDeadline = Date.now() + 1_000;
+  while (!initialHeld && Date.now() < heldDeadline) { await new Promise(resolve => setTimeout(resolve, 5)); frame(); }
+  assert.ok(initialHeld, diagnostics());
+  assert.match(rows().join("\n"), /Loading changes/, diagnostics());
+  assert.doesNotMatch(rows().join("\n"), /worktree\.ts/, diagnostics());
+  releaseInitial();
+  const readyDeadline = Date.now() + 1_000;
+  while (Date.now() < readyDeadline && !(/worktree\.ts/.test(rows().join("\n")) && /\/repo history/.test(rows().join("\n")))) {
+   await new Promise(resolve => setTimeout(resolve, 5)); frame();
+  }
+  assert.match(rows().join("\n"), /WORKTREE/); assert.match(rows().join("\n"), /worktree\.ts/, diagnostics()); assert.match(rows().join("\n"), /\/repo history/, diagnostics());
+  assert.match(rows().join("\n"), /\+1 -0 *(?:│|\n|$)/, "worktree totals need no warning when complete");
+  tracked = "shared.ts";
+  const turnArgs = [
+   ["worktree", "list", "--porcelain", "-z"],
+   ["rev-parse", "--verify", "-q", "HEAD"],
+   ["diff", "--numstat", "HEAD"],
+   ["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+   ["symbolic-ref", "--quiet", "--short", "HEAD"],
+   ["rev-parse", "--verify", "-q", "HEAD"],
+   ["-c", "color.ui=false", "log", "--graph", "--no-color", "--max-count=50", "--format=%x1e%h%x1f%D%x1f%s%x1e", "HEAD"],
+  ];
+  const sharedTurn = async (turnContext = ctx) => {
+   calls.length = 0;
+   await fire(handlers, "agent_end", turnContext); await changesSettled();
+   const byArgv = (a: string[], b: string[]) => JSON.stringify(a).localeCompare(JSON.stringify(b));
+   assert.deepEqual(calls.map(call => call.args).sort(byArgv), [...turnArgs].sort(byArgv), "settled same-root turn runs seven Git commands");
+   assert.ok(calls.every(call => call.root === "/repo"));
+   assert.equal(calls.filter(call => call.limit && ["diff", "status"].includes(call.args[0])).length, 0);
+   frame(); // The host consumes the invalidated rail on the next frame.
+  };
+  await sharedTurn();
+  assert.match(rows().join("\n"), /shared\.ts/);
+  assert.match(rows().join("\n"), /\+1 -0 *(?:│|\n|$)/);
+  assert.match(rows().join("\n"), /\/repo history/);
+  assert.doesNotMatch(rows().join("\n"), /worktree\.ts|\/repo\/shared\.ts/);
+  const sharedRenders = renders;
+  await sharedTurn();
+  assert.equal(renders, sharedRenders, "unchanged shared turn does not request a render");
+  tracked = "";
+  await sharedTurn();
+  assert.match(rows().join("\n"), /No changes\./);
+  assert.doesNotMatch(rows().join("\n"), /shared\.ts|Counts unavailable/);
+  tracked = "worktree.ts";
+  extra = true;
+  const otherSession = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "other-session" } } as ExtensionContext;
+  const beforeOtherSession = calls.length;
+  await fire(handlers, "agent_end", otherSession); await changesSettled();
+  assert.equal(calls.length, beforeOtherSession, "another session cannot scan the selected root");
+  assert.doesNotMatch(rows().join("\n"), /created\.ts/);
+  // Pi creates a new context wrapper for each event in the same session.
+  await sharedTurn({ ...ctx });
+  assert.match(rows().join("\n"), /created\.ts.*\+3 \[diff\]/, "turn end adopts completed untracked counts with a fresh context");
+  assert.match(rows().join("\n"), /\+4 -0 *(?:│|\n|$)/, "completed counts stay unqualified on the shared path");
+  const beforeUnchanged = renders;
+  await sharedTurn();
+  assert.equal(renders, beforeUnchanged, "unchanged untracked turn does not request a render");
+  deferCount = true;
+  calls.length = 0;
+  await fire(handlers, "agent_end", ctx); await changesSettled();
+  assert.deepEqual(calls.filter(call => call.limit && ["diff", "status"].includes(call.args[0])).map(call => call.args[0]), ["diff", "status"], "deferred untracked counts keep the bounded direct reader");
+  frame(); assert.match(rows().join("\n"), /created\.ts/);
+  extra = false; tracked = "late.ts";
+  hold = true; await fire(handlers, "agent_end", ctx);
+  for (let i = 0; i < 100 && !releaseLate; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(releaseLate);
+  frame();
+  const selector = rows().findIndex((line: string) => line.includes("WORKTREE"));
+  assert.doesNotMatch(rows()[selector], /[╭╮▾▸✿]/, "selector is a standalone row, not a card header");
+  const selectorRow = rows()[selector];
+  assert.match(selectorRow, /^ +MAIN │ WORKTREE *$/, "root choices sit together outside the cards");
+  const mainX = rows()[selector].indexOf("MAIN");
+  scroll.handleMouse({ type: "click", button: "left", x: mainX, y: selector, screenX: 110 + mainX, screenY: selector, width: 50, height: 20, shift: false, alt: false, ctrl: false });
+  frame(); for (let i = 0; i < 100 && !rows().join("\n").includes("main.ts"); i++) { await new Promise(resolve => setTimeout(resolve, 10)); frame(); }
+  assert.match(rows().join("\n"), /main\.ts/, JSON.stringify(calls)); assert.match(rows().join("\n"), /\/main history/); assert.doesNotMatch(rows().join("\n"), /worktree\.ts|\/repo history/);
+  const mainSelectedRow = rows()[selector];
+  assert.equal(mainSelectedRow.indexOf("MAIN"), selectorRow.indexOf("MAIN"), "MAIN remains stationary on selection");
+  assert.equal(mainSelectedRow.indexOf("WORKTREE"), selectorRow.indexOf("WORKTREE"), "WORKTREE remains stationary on selection");
+  assert.match(rows().join("\n"), /\+7 -3 *(?:│|\n|$)/, "selected main root supplies complete totals");
+  const beforeLate = renders; releaseLate!(); await changesSettled();
+  assert.equal(renders, beforeLate, "stale root result does not render");
+  frame(); assert.doesNotMatch(rows().join("\n"), /created\.ts|worktree\.ts|late\.ts/);
+  assert.equal(calls.some(call => call.root === "/sibling"), false);
+  calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
+  navClick("MAIN"); frame(); calls.length = 0; for (let i = 0; i < 5; i++) frame(); await new Promise(resolve => setImmediate(resolve)); assert.equal(calls.length, 0);
+  await fire(handlers, "agent_end", { ...ctx }); await changesSettled();
+  assert.equal(calls.some(call => call.root === "/main"), false, "hidden Git does not query the selected root");
+  navClick("GIT"); frame();
+  // Re-entry keeps the selected root (MAIN) and its painted cards.
+  holdRoot = "/main";
+  for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("main.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.match(scroll.render(50).join("\n"), /\x1b\[4mMAIN\x1b\[24m/, "re-entry keeps the painted MAIN root");
+  calls.length = 0;
+  hold = true; releaseLate = undefined; await fire(handlers, "agent_end", ctx);
+  for (let i = 0; i < 100 && !releaseLate; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(releaseLate);
+  assert.deepEqual(calls.filter(call => call.root === "/main" && ["diff", "status"].includes(call.args[0])), [
+   { root: "/main", args: ["diff", "--numstat", "HEAD"], limit: 1024 * 1024 },
+   { root: "/main", args: ["status", "--porcelain=v1", "--untracked-files=all", "-z"], limit: 1024 * 1024 },
+  ], "selected but unregistered root keeps the bounded direct reader");
+  footer.dispose();
+  const afterDispose = renders; releaseLate!(); await changesSettled();
+  assert.equal(renders, afterDispose, "disposed sidebar discards late results");
+ } finally { releaseInitial(); releaseLate?.(); footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("GIT tab re-entry reconciles roots without resetting a surviving selection", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
+ const calls: Array<{ root: string; args: string[] }> = [];
+ let discoveredMain = "/main", discoveredWt = "/repo";
+ let failedMain = false;
+ const name = (root: string) => root === "/main" ? "main" : "worktree";
+ const { pi, handlers } = fakePi();
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+  activeProfile: () => undefined, rootExists: () => true,
+  gitRunner: root => async args => {
+   calls.push({ root, args });
+   if (failedMain && root === "/main") return { code: 128, stdout: "" };
+   const output = args[0] === "worktree" ? `worktree ${discoveredMain}\0\0worktree ${discoveredWt}\0\0`
+    : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? `${discoveredWt}\n` : "abc\n")
+    : args[0] === "symbolic-ref" ? `${name(root)}\n`
+    : args[0] === "-c" ? `* \x1eabc\x1f\x1ffeat: ${name(root)} history\x1e\n`
+    : args[0] === "status" ? ` M ${name(root)}.ts\0`
+    : args[0] === "diff" ? `2\t1\t${name(root)}.ts\n` : "";
+   return { code: 0, stdout: output };
+  },
+ });
+ const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+ const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const navClick = (label: string) => {
+   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(label) && stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("GIT"));
+   const row = stripAnsi(nav.component.render(nav.rect.width)[0]);
+   return nav.component.handleMouse({ type: "click", button: "left", x: row.indexOf(label), y: 0, screenX: nav.rect.x + row.indexOf(label), screenY: nav.rect.y, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false });
+  };
+  const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function")!.component;
+  const rows = () => scroll().render(50).map(stripAnsi);
+  const waitFor = async (needle: string) => { for (let i = 0; i < 100 && !rows().join("\n").includes(needle); i++) { frame(); await new Promise(resolve => setTimeout(resolve, 5)); } assert.ok(rows().join("\n").includes(needle), needle); };
+  const clickSelector = (label: string) => {
+   const y = rows().findIndex((row: string) => row.includes("WORKTREE")); assert.ok(y >= 0);
+   const x = rows()[y]!.indexOf(label);
+   return scroll().handleMouse({ type: "click", button: "left", x, y, screenX: x, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false });
+  };
+  navClick("GIT");
+  await waitFor("worktree.ts");
+  assert.equal(clickSelector("MAIN")?.handled, true);
+  await waitFor("main.ts");
+  const discoveries = calls.filter(call => call.args[0] === "worktree").length;
+  navClick("MAIN"); frame();
+  navClick("GIT"); frame();
+  await waitFor("main.ts");
+  // Let any re-entry discovery and reload settle before proving it never ran.
+  for (let i = 0; i < 10; i++) { frame(); await new Promise(resolve => setTimeout(resolve, 5)); }
+  const text = rows().join("\n");
+  assert.match(scroll().render(50).join("\n"), /\x1b\[4mMAIN\x1b\[24m/, "re-entry preserves the selected root");
+  assert.match(text, /main history/);
+  assert.doesNotMatch(text, /worktree\.ts|worktree history/);
+  assert.equal(calls.filter(call => call.args[0] === "worktree").length, discoveries + 1, "re-entry reconciles root metadata");
+  // A removed selection falls back to the surviving worktree; the cached frame
+  // stays painted until the fallback root answers.
+  failedMain = true;
+  discoveredMain = "/replacement-main"; discoveredWt = "/replacement";
+  navClick("MAIN"); frame(); navClick("GIT"); frame();
+  await waitFor("worktree.ts");
+  assert.doesNotMatch(rows().join("\n"), /main\.ts|main history/, "removed MAIN selection falls back to the surviving worktree");
+  // A surviving selection keeps painting; its real read failures stay visible.
+  failedMain = false; discoveredMain = "/main";
+  navClick("MAIN"); frame(); navClick("GIT"); frame();
+  for (let i = 0; i < 10; i++) { frame(); await new Promise(resolve => setImmediate(resolve)); }
+  clickSelector("MAIN"); await waitFor("main.ts");
+  failedMain = true;
+  navClick("MAIN"); frame(); navClick("GIT"); frame();
+  await waitFor("history unavailable");
+  await waitFor("Counts unavailable");
+  assert.match(scroll().render(50).join("\n"), /\x1b\[4mMAIN\x1b\[24m/);
+ } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("Git root switch paints the last good cards until the other root answers", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
+ let gate: Promise<void> | undefined, open: (() => void) | undefined, holding = false;
+ const fileReads: Array<{ root: string; args: string[] }> = [];
+ const name = (root: string) => root === "/main" ? "main" : "worktree";
+ const { pi, handlers } = fakePi();
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+  activeProfile: () => undefined, rootExists: () => true,
+  gitRunner: (root, limit) => async args => {
+   fileReads.push({ root, args });
+   const pending = gate;
+   if (holding && root === "/main" && limit && pending) await pending;
+   if (args[0] === "-c") return { code: 0, stdout: Array.from({ length: 30 }, (_, i) => `* \x1eabc\x1f\x1ffeat: ${name(root)} history ${i}\x1e\n`).join("") };
+   if (args[0] === "status") return { code: 0, stdout: ` M ${name(root)}.ts\0` + Array.from({ length: 15 }, (_, i) => ` M z${name(root)}${String(i).padStart(2, "0")}.ts\0`).join("") };
+   const output = args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0"
+    : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc\n")
+    : args[0] === "symbolic-ref" ? `${name(root)}\n`
+    : args[0] === "-c" ? `* \x1eabc\x1f\x1ffeat: ${name(root)} history\x1e\n`
+    : args[0] === "status" ? ` M ${name(root)}.ts\0`
+    : args[0] === "diff" ? `2\t1\t${name(root)}.ts\n` : "";
+   return { code: 0, stdout: output };
+  },
+ });
+ const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+ const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function")!.component;
+  const rows = () => scroll().render(50).map(stripAnsi);
+  const waitFor = async (needle: string) => { for (let i = 0; i < 100 && !rows().join("\n").includes(needle); i++) { frame(); await new Promise(resolve => setTimeout(resolve, 5)); } assert.ok(rows().join("\n").includes(needle), needle); };
+  const clickSelector = (label: string) => {
+   const y = rows().findIndex((row: string) => row.includes("WORKTREE")); assert.ok(y >= 0);
+   const x = rows()[y]!.indexOf(label);
+   return scroll().handleMouse({ type: "click", button: "left", x, y, screenX: x, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false });
+  };
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  assert.ok(nav, "the layout exposes the MAIN tab");
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  await waitFor("worktree.ts");
+  const wheel = (y: number) => scroll().handleMouse({ type: "wheel", button: "none", wheelDelta: 3, x: 5, y, screenX: 5, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false });
+  wheel(rows().findIndex((row: string) => row.includes("worktree history")));
+  wheel(rows().findIndex((row: string) => row.includes("worktree.ts")));
+  frame();
+  const scrolled = rows().join("\n");
+  assert.match(scrolled, /worktree history 3/);
+  assert.doesNotMatch(scrolled, /M worktree\.ts/);
+  gate = new Promise<void>(resolve => { open = resolve; }); holding = true;
+  assert.equal(clickSelector("MAIN")?.handled, true);
+  const intermediate: string[] = [];
+  for (let i = 0; i < 6; i++) { frame(); intermediate.push(rows().join("\n")); await new Promise(resolve => setImmediate(resolve)); }
+  for (const text of intermediate) {
+   assert.match(text, /MAIN │ WORKTREE/);
+   assert.match(scroll().render(50).join("\n"), /\x1b\[4mWORKTREE\x1b\[24m/, "selector names the painted root, not the pending request");
+   assert.doesNotMatch(text, /history unavailable|Counts unavailable/, text);
+   assert.match(text, /worktree history/, "the last good history frame keeps painting");
+   assert.equal(text, scrolled, "selector and both scroll offsets stay with the painted frame");
+   assert.doesNotMatch(text, /main\.ts/);
+  }
+  const fileY = rows().findIndex((row: string) => /zworktree\d+\.ts/.test(row));
+  const clickedFile = rows()[fileY]!.match(/zworktree\d+\.ts/)![0];
+  const fileX = rows()[fileY]!.indexOf(clickedFile);
+  scroll().handleMouse({ type: "click", button: "left", x: fileX, y: fileY, screenX: fileX, screenY: fileY, width: 50, height: 20, shift: false, alt: false, ctrl: false });
+  for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(fileReads.some(read => read.root === "/repo" && read.args.includes(clickedFile)), "pending-root file clicks load the painted worktree diff");
+  ui.closeOverlay?.();
+  holding = false; const resolve = open; gate = undefined; open = undefined; resolve?.();
+  await waitFor("main.ts");
+  const text = rows().join("\n");
+  assert.match(text, /main history/);
+  assert.doesNotMatch(text, /worktree history|worktree\.ts|unavailable/);
+  // A root already painted swaps at once, without a loading frame.
+  gate = new Promise<void>(resolve => { open = resolve; }); holding = true;
+  assert.equal(clickSelector("WORKTREE")?.handled, true);
+  const cached = rows().join("\n");
+  assert.match(cached, /worktree history/);
+  assert.doesNotMatch(cached, /history unavailable|Counts unavailable/);
+  frame(); assert.match(rows().join("\n"), /worktree history/);
+  holding = false; const late = open; gate = undefined; open = undefined; late?.();
+  assert.equal(rows().join("\n"), scrolled, "returning to a cached root restores both offsets");
+ } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("Git root selector stays outside and right-aligned for both card styles, including Changes only", async t => {
+ const previousStyle = cardStyle(); const previousSurface = chromeSurface();
+ t.after(() => { setCardStyle(previousStyle); setChromeSurface(previousSurface); });
+ for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) for (const gitHistory of ["on", "off"] as const) {
+  const home = scopedDoubleEscCancelConfigHome(t);
+  writeCardStyle(style, { gentlePiConfigHome: home });
+  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory, diff: "on" }));
+  writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface }, { gentlePiConfigHome: home });
+  const { pi, handlers } = fakePi();
+  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, rootExists: () => true, gitRunner: () => async args => ({ code: 0, stdout: args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0worktree /sibling\0\0" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc\n") : args[0] === "symbolic-ref" ? "feature\n" : args[0] === "-c" ? "* \x1eabc\x1f\x1fhistory\x1e\n" : "" }) });
+  const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+  const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+  const host = { mode: "fullscreen", terminal: { rows: 24, columns: 140 }, layoutRoot: root, requestRender() {} };
+  const painted = { ...plainTheme, fg: (role: string, text: string) => `\x1b[${role === "accent" ? 31 : 37}m${text}\x1b[39m`, bg: (_role: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m` };
+  const footer = (ui.footerFactory as any)(host, painted, footerData);
+  try {
+   const frame = () => renderLayoutFrame(root, host.terminal.columns, 24, () => {});
+   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+   const navRow = stripAnsi(nav.component.render(nav.rect.width)[0]);
+   nav.component.handleMouse({ type: "click", button: "left", x: navRow.indexOf("GIT"), y: 0, screenX: 0, screenY: 0, width: nav.rect.width, height: nav.rect.height, shift: false, alt: false, ctrl: false });
+   for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("WORKTREE"); i++) await new Promise(resolve => setTimeout(resolve, 5));
+   const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+   const rows = () => scroll.render(50).map(stripAnsi);
+   const y = rows().findIndex((row: string) => row.includes("WORKTREE")); assert.ok(y >= 0, `${surface}/${style}: ${JSON.stringify(rows())}`);
+   const click = (x: number) => scroll.handleMouse({ type: "click", button: "left", x, y, screenX: x, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false });
+   const first = rows()[y]; const main = first.indexOf("MAIN"), wt = first.indexOf("WORKTREE");
+   // Neon exposes both borders; float exposes its right edge via the painted
+   // background reset. Tinted panels instead use their full rendered row.
+   const heading = gitHistory === "on" ? "GIT" : "CHANGES";
+   const rawCard = scroll.render(50).slice(y + 1).find((row: string) => stripAnsi(row).includes(heading));
+   assert.ok(rawCard, `${surface}/${style}: adjacent card`);
+   const card = stripAnsi(rawCard);
+   const left = surface === "transparent" ? Math.max(card.indexOf("╭"), card.indexOf("▎")) : 0;
+   const floatEnd = rawCard.lastIndexOf("\x1b[49m");
+   const right = surface === "transparent" ? (card.includes("╮") ? card.indexOf("╮") : stripAnsi(rawCard.slice(0, floatEnd)).length - 1) : card.length - 1;
+   assert.ok(left >= 0 && right > left, `${surface}/${style}: actual card edges`);
+   assert.equal(first.slice(0, right).trim(), "MAIN │ WORKTREE", `${surface}/${style}/${gitHistory} selector above the card`);
+   const rightInset = surface === "tinted" ? 1 : style === CARD_STYLE.NEON ? 2 : 3;
+   assert.equal(right - (wt + 8), rightInset, `${surface}/${style} selector inset from the adjacent card edge`);
+   if (gitHistory === "off") assert.doesNotMatch(rows().join("\n"), /▾ GIT/);
+   assert.equal(click(main - 1), undefined); assert.equal(click(wt + 8), undefined);
+   for (let x = main + 4; x < wt; x++) assert.equal(click(x), undefined, "separator is not a click target");
+   assert.equal(click(main)?.handled, true); frame();
+   for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
+   frame();
+   assert.equal(rows()[y], first, "selection does not move either label");
+   assert.match(scroll.render(50)[y], /\x1b\[4mMAIN\x1b\[24m/);
+   assert.equal(click(wt + 7)?.handled, true); frame();
+   assert.match(scroll.render(50)[y], /\x1b\[4mWORKTREE\x1b\[24m/);
+   assert.doesNotMatch(scroll.render(50)[y], /\x1b\[4mMAIN\x1b\[24m/);
+   host.terminal.columns = 139; assert.doesNotMatch(stripAnsi(frame().lines.join("\n")), /MAIN │ WORKTREE/);
+  } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+ }
+});
+
+test("Git heading folds after history scroll on tinted and transparent rails", async t => {
+ const previousStyle = cardStyle(); t.after(() => setCardStyle(previousStyle));
+ for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {
+  const home = scopedDoubleEscCancelConfigHome(t);
+  writeCardStyle(style, { gentlePiConfigHome: home });
+  writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
+  writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface }, { gentlePiConfigHome: home });
+  const { pi, handlers } = fakePi();
+  gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, gitRunner: () => async args => ({ code: 0, stdout: args[0] === "symbolic-ref" ? "feature" : args[0] === "rev-parse" ? (args[1] === "--show-toplevel" ? "/repo\n" : "abc") : args[0] === "worktree" ? "worktree /repo\0\0" : args[0] === "-c" ? Array.from({ length: 50 }, (_, i) => `* \x1eabc\x1f\x1ffeat: history ${i}\x1e`).join("\n") : "" }) });
+  const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+  const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+  const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+  const theme = { ...plainTheme, fg: (role: string, text: string) => `\x1b[${role === "warning" ? 33 : 37}m${text}\x1b[39m`, bg: (_role: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m` };
+  const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, theme, { getGitBranch: () => "feature", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+  try {
+   const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+   const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+   const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+   const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+   assert.ok(tabX >= 0, "GIT tab is visible");
+   nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+   frame(); await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setImmediate(resolve));
+   const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+   const heading = () => scroll.render(50).map(stripAnsi).findIndex((row: string) => /GIT[^\n]*feature/.test(row));
+   const event = (type: string, y: number, delta = 0) => ({ type, button: type === "click" ? "left" : "none", x: 8, y, screenX: 118, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false, wheelDelta: delta });
+   frame(); // Account for both cards' chrome after replacing the discovery frame.
+   const geometryRows = scroll.render(50).map(stripAnsi);
+   const gitRow = geometryRows.findIndex((line: string) => /▾ GIT/.test(line));
+   const diffRow = geometryRows.findIndex((line: string) => /▾ CHANGES/.test(line));
+   assert.ok(diffRow >= 0);
+   const cardSpan = diffRow - gitRow;
+   const available = scroll.viewportHeight;
+   // Both cards keep an equal share of the viewport; the separating row between
+   // them (painted on tinted, absorbed by the card chrome on transparent) is
+   // not part of either card's span.
+   const separator = 1;
+   assert.ok(Math.abs(cardSpan - separator - (available - cardSpan)) <= 1, `${surface}/${style}: unequal card spans ${cardSpan - separator}/${available - cardSpan}`);
+   assert.ok(geometryRows.length <= scroll.viewportHeight, `${surface}/${style}: no viewport overflow`);
+   assert.match(stripAnsi(frame().lines.join("\n")), /history 0/, surface);
+   assert.doesNotMatch(frame().lines.join("\n"), /\x1b\[33mGIT/, surface);
+   assert.equal(scroll.handleMouse(event("move", heading()))?.handled, true);
+   assert.match(frame().lines.join("\n"), /\x1b\[33mGIT/, surface);
+   assert.equal(scroll.handleMouse(event("move", heading() + 1))?.handled, true);
+   assert.doesNotMatch(frame().lines.join("\n"), /\x1b\[33mGIT/, surface);
+   assert.equal(scroll.handleMouse(event("move", heading()))?.handled, true);
+   assert.match(frame().lines.join("\n"), /\x1b\[33mGIT/, surface);
+   root.handleMouse({ ...event("move", 0), type: "move", button: "none" });
+   assert.doesNotMatch(frame().lines.join("\n"), /\x1b\[33mGIT/, surface);
+   const before = stripAnsi(frame().lines.join("\n"));
+   const headerLine = before.split("\n").findIndex(line => /▾ GIT/.test(line));
+   const tabsLine = before.split("\n").findIndex(line => / MAIN +GIT /.test(line));
+   assert.ok(tabsLine >= 0, "navigation is visible above both cards");
+   assert.deepEqual(scroll.handleMouse(event("wheel", heading() + 1, -3)), { handled: true, render: false });
+   assert.equal(stripAnsi(frame().lines.join("\n")), before);
+   assert.deepEqual(scroll.handleMouse({ ...event("wheel", heading() + 1, 3), x: 0 }), { handled: true, render: true });
+   const after = stripAnsi(frame().lines.join("\n"));
+   assert.match(after, /history 3/, `${surface}/${style}: border wheel scrolls history`);
+   assert.equal(scroll.scrollTop, 0, `${surface}/${style}: outer rail stays fixed`);
+   assert.equal(after.split("\n").findIndex(line => /▾ GIT/.test(line)), headerLine);
+   assert.equal(after.split("\n").findIndex(line => / MAIN +GIT /.test(line)), tabsLine);
+   assert.doesNotMatch(after, /[▐█]/, `${surface}/${style}: no outer scrollbar`);
+   assert.equal(scroll.handleMouse({ ...event("wheel", heading() + 1, 999), x: 49 })?.handled, true);
+   const last = stripAnsi(frame().lines.join("\n"));
+   assert.match(last, /history 49/, `${surface}/${style}: last commit is reachable`);
+   assert.deepEqual(scroll.handleMouse(event("wheel", heading() + 1, 3)), { handled: true, render: false });
+   assert.equal(stripAnsi(frame().lines.join("\n")), last);
+   assert.equal(scroll.scrollTop, 0);
+   assert.equal(scroll.handleMouse(event("wheel", heading(), -999))?.handled, true);
+   assert.match(stripAnsi(frame().lines.join("\n")), /history 0/);
+   assert.equal(scroll.handleMouse(event("wheel", heading(), 3))?.handled, true);
+   frame();
+   assert.equal(scroll.handleMouse(event("click", heading()))?.handled, true);
+   let text = stripAnsi(frame().lines.join("\n"));
+   assert.match(text, /▸ GIT[^\n]*feature/, surface); assert.doesNotMatch(text, /history \d/, surface);
+   assert.equal(scroll.handleMouse(event("click", heading()))?.handled, true);
+   text = stripAnsi(frame().lines.join("\n"));
+   assert.match(text, /▾ GIT[^\n]*feature/, surface); assert.match(text, /history 3/, surface);
+  } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+ }
+});
+
+test("Changes reports unavailable counts and keeps small viewport fold and file targets aligned", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "off", diff: "on" }));
+ let release!: () => void;
+ const { pi, handlers } = fakePi();
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+  activeProfile: () => undefined, rootExists: () => true,
+  gitRunner: () => async args => {
+   if (args[0] === "status") { await new Promise<void>(resolve => { release = resolve; }); return { code: 0, stdout: " M binary.dat\0" }; }
+   if (args[0] === "diff") return { code: 1, stdout: "" };
+   return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0\0" : args[1] === "--show-toplevel" ? "/repo\n" : "abc" };
+  },
+ });
+ const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 12, columns: 160 }, layoutRoot: root, requestRender() {} };
+ const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 12, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  frame(); for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(release);
+  const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+  const rows = () => scroll.render(50).map(stripAnsi);
+  const click = (y: number) => scroll.handleMouse({ type: "click", button: "left", x: 8, y, screenX: 118, screenY: y, width: 50, height: 8, shift: false, alt: false, ctrl: false });
+  assert.match(rows().join("\n"), /Loading changes…/);
+  assert.doesNotMatch(rows().join("\n"), /Counts unavailable/);
+  release();
+  for (let i = 0; i < 100 && !rows().join("\n").includes("binary.dat"); i++) { await new Promise(resolve => setTimeout(resolve, 5)); frame(); }
+  assert.match(rows().join("\n"), /Counts unavailable/);
+  assert.match(rows().join("\n"), /binary\.dat.*\[diff\]/);
+  assert.equal(click(rows().findIndex((line: string) => line.includes("▾ CHANGES")) + 1)?.handled, true);
+  assert.equal(ui.overlayView, undefined);
+  assert.equal(click(rows().findIndex((line: string) => line.includes("▾ CHANGES")))?.handled, true); frame();
+  assert.doesNotMatch(rows().join("\n"), /binary\.dat|Counts unavailable/);
+  assert.equal(click(rows().findIndex((line: string) => line.includes("▸ CHANGES")))?.handled, true); frame();
+  assert.equal(click(rows().findIndex((line: string) => line.includes("binary.dat")))?.handled, true);
+  assert.ok(ui.overlayView); ui.closeOverlay?.();
+ } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("the two GIT cards sit side by side with a full-width separating row, never nested", async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface: "tinted", density: "compact" }, { gentlePiConfigHome: home });
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "on", gitHistory: "on", diff: "on" }));
+	// 30 commits and files fill both viewports, so the only full-width row
+	// between the two cards is the separating row this test pins.
+	const snapshots = [{ numstat: Array.from({ length: 30 }, (_, i) => `2\t1\tdir/f${String(i).padStart(2, "0")}.ts`).join("\n"), porcelain: Array.from({ length: 30 }, (_, i) => `${i === 0 ? "A " : " M"} dir/f${String(i).padStart(2, "0")}.ts\x00`).join("") }];
+	const { pi, handlers } = fakePi(snapshots);
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { rootExists: () => true, resolveWorktree: () => ({ root: "/repo", commonDir: "/repo/.git" }) as never, gitRunner: () => async args => ({ code: 0, stdout: args[1] === "--show-toplevel" ? "/repo\n" : args[0] === "worktree" ? "worktree /repo\x00branch refs/heads/main\x00\x00worktree /other\x00branch refs/heads/other\x00\x00" : args[0] === "status" ? snapshots[0]!.porcelain : args[0] === "diff" ? snapshots[0]!.numstat : args[0] === "symbolic-ref" ? "main" : `* \x1e8d2f1aa\x1f\x1ffix: commit ${args[0]}\x1e\n${Array.from({ length: 29 }, (_, i) => `* \x1e${(0x8d2f1a0 + i).toString(16)}\x1f\x1ffix: keep the rail ${i}\x1e`).join("\n")}` }) });
+	const { ctx, ui } = fakeContext({ entries: [{ type: "custom", customType: "gentle-pi.session-worktree/v1", data: { sessionId: "shell-session", root: "/other", evidence: "test" } }] }); await fire(handlers, "session_start", ctx);
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+	const painted = { ...plainTheme, bg: (_role: string, value: string) => `\x1b[44m${value}\x1b[49m` };
+	const footer = (ui.footerFactory as any)(host, painted, footerData);
+	try {
+		const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+		const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+		const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+		const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+		assert.ok(tabX >= 0, "GIT tab is visible");
+		nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+		frame(); await fire(handlers, "agent_end", ctx); await changesSettled();
+		for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("f00.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
+		const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+		const rows = (): string[] => scroll.render(50).map(stripAnsi);
+		const gitHeader = rows().findIndex(line => line.includes("▾ GIT"));
+		const changesHeader = rows().findIndex(line => line.includes("▾ CHANGES"));
+		assert.ok(gitHeader >= 0 && changesHeader > gitHeader + 1, `both cards are painted:\n${rows().join("\n")}`);
+		const between = rows().slice(gitHeader + 1, changesHeader);
+		assert.ok(between.some(row => row.length === 50 && row.trim() === ""), `a full-width separating row sits between the cards: ${JSON.stringify(between)}`);
+	} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("Git and Diff share the viewport, route border wheels independently, and fold", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
+ const snapshots = [{ numstat: Array.from({ length: 30 }, (_, i) => `2\t1\tdir/f${String(i).padStart(2, "0")}.ts`).join("\n"), porcelain: Array.from({ length: 30 }, (_, i) => `${i === 0 ? "A " : " M"} dir/f${String(i).padStart(2, "0")}.ts\0`).join("") }];
+ const { pi, handlers } = fakePi(snapshots);
+ const calls: string[] = [];
+ let holdStatus = false, releaseStatus: (() => void) | undefined;
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, rootExists: () => true, resolveWorktree: () => ({ root: "/repo", commonDir: "/repo/.git" }) as never, gitRunner: root => async args => { calls.push(`${root}:${args[0]}`); const porcelain = snapshots[0]!.porcelain; if (holdStatus && args[0] === "status") { holdStatus = false; await new Promise<void>(resolve => { releaseStatus = resolve; }); } return { code: 0, stdout: args[1] === "--show-toplevel" ? "/repo\n" : args[0] === "worktree" ? "worktree /repo\0branch refs/heads/main\0\0worktree /other\0branch refs/heads/other\0\0" : args[0] === "status" ? porcelain : args[0] === "diff" ? snapshots[0]!.numstat : args[0] === "symbolic-ref" ? "main" : "abc" }; } });
+ const { ctx, ui } = fakeContext({ entries: [{ type: "custom", customType: "gentle-pi.session-worktree/v1", data: { sessionId: "shell-session", root: "/other", evidence: "test" } }] }); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+ const colorTheme = { ...plainTheme, fg: (role: string, text: string) => `\x1b[${({ muted: 34, text: 37, success: 32, error: 31, accent: 35 } as Record<string, number>)[role] ?? 36}m${text}\x1b[39m` };
+ const footer = (ui.footerFactory as any)(host, colorTheme, footerData);
+ try {
+  const frame = () => renderLayoutFrame(root, 160, 24, () => {});
+  const boxes = (box: any): any[] => [box, ...box.children.flatMap(boxes)];
+  const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   "));
+  const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("GIT");
+  assert.ok(tabX >= 0, "GIT tab is visible");
+  nav.component.handleMouse({ type: "click", button: "left", x: tabX, y: 0, screenX: nav.rect.x + tabX, screenY: 0, width: 50, height: 3, shift: false, alt: false, ctrl: false });
+  frame(); await fire(handlers, "agent_end", ctx); await changesSettled();
+  for (let i = 0; i < 100 && !stripAnsi(frame().lines.join("\n")).includes("f00.ts"); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  const scroll = boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+  const rows = () => scroll.render(50).map(stripAnsi);
+  const heading = () => rows().findIndex((line: string) => /▾ CHANGES/.test(line));
+  const mouse = (type: string, x: number, y: number, wheelDelta = 0) => ({ type, button: type === "click" ? "left" : "none", x, y, screenX: 110 + x, screenY: y, width: 50, height: 20, shift: false, alt: false, ctrl: false, wheelDelta });
+  assert.match(rows().join("\n"), /▾ CHANGES/);
+  assert.match(rows().join("\n"), /\+60 -30 *(?:│|\n|$)/);
+  const summaryRow = heading() + 1;
+  assert.equal(scroll.handleMouse(mouse("click", 8, summaryRow))?.handled, true);
+  assert.equal(ui.overlayView, undefined, "summary does not open a file");
+  assert.match(rows().join("\n"), /A dir\/f00\.ts +\+2 -1 \[diff\]/);
+  const colored = scroll.render(50).join("\n");
+  assert.match(colored, /\x1b\[32m\+60\x1b\[39m \x1b\[31m-30\x1b\[39m/);
+  assert.match(colored, /\x1b\[34mdir\/\x1b\[39m\x1b\[37mf00\.ts/);
+  assert.match(colored, /\x1b\[32m\+2\x1b\[39m \x1b\[31m-1\x1b\[39m \x1b\[35m\[diff\]/);
+  const before = heading(); assert.ok(before >= 8 && before <= 11, `Diff starts near the viewport midpoint, got ${before}`);
+  assert.equal(scroll.handleMouse(mouse("wheel", 0, before + 1, 999))?.handled, true); frame();
+  assert.match(rows().join("\n"), /f29\.ts/); assert.doesNotMatch(rows().join("\n"), /f00\.ts/);
+  assert.equal(scroll.scrollTop, 0);
+  assert.equal(scroll.handleMouse(mouse("click", 8, heading()))?.handled, true); frame();
+  assert.match(rows().join("\n"), /▸ CHANGES/); assert.doesNotMatch(rows().join("\n"), /f29\.ts/);
+  const collapsed = rows().findIndex((line: string) => /▸ CHANGES/.test(line));
+  assert.equal(scroll.handleMouse(mouse("click", 8, collapsed))?.handled, true); frame();
+  const fileRow = rows().findIndex((line: string) => /f29\.ts/.test(line));
+  scroll.handleMouse(mouse("click", 0, fileRow));
+  assert.equal(ui.overlayView, undefined, "card border cannot open a file");
+  assert.equal(scroll.handleMouse(mouse("click", 8, fileRow))?.handled, true);
+  assert.ok(ui.overlayView, "a file opens the Changes overlay");
+  const overlayText = stripAnsi(ui.overlayView!.render(80).join("\n"));
+  assert.match(overlayText, /dir\/f29\.ts/);
+  assert.doesNotMatch(overlayText, /other/, "sidebar overlay excludes other registered roots");
+  holdStatus = true;
+  ui.overlayView!.handleInput("r"); await new Promise(resolve => setImmediate(resolve));
+  assert.ok(releaseStatus);
+  snapshots[0]!.porcelain += " M newer.ts\0";
+  ui.overlayView!.handleInput("r"); await new Promise(resolve => setImmediate(resolve));
+  releaseStatus!();
+  for (let attempt = 0; attempt < 100 && !stripAnsi(ui.overlayView!.render(80).join("\n")).includes("newer.ts"); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.match(stripAnsi(ui.overlayView!.render(80).join("\n")), /newer\.ts/, "overlapping refreshes retain the newer result");
+  calls.length = 0;
+  ui.overlayView!.handleInput("r"); await new Promise(resolve => setImmediate(resolve));
+  assert.ok(calls.some(call => call === "/repo:status"));
+  assert.equal(calls.some(call => call.startsWith("/other:")), false, "overlay refresh does not scan other roots");
+  const closedOverlay = ui.overlayView;
+  scroll.handleMouse(mouse("click", 8, fileRow));
+  assert.equal(ui.overlayView, closedOverlay, "repeated clicks cannot stack overlays");
+  holdStatus = true; releaseStatus = undefined;
+  closedOverlay!.handleInput("r");
+  for (let attempt = 0; attempt < 100 && !releaseStatus; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(releaseStatus);
+  closedOverlay!.handleInput("r");
+  closedOverlay!.handleInput("q");
+  await new Promise(resolve => setImmediate(resolve));
+  const closedText = stripAnsi(closedOverlay!.render(80).join("\n"));
+  calls.length = 0;
+  releaseStatus!(); await new Promise(resolve => setTimeout(resolve, 50));
+  closedOverlay!.handleInput("r"); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [], "ordinary close cancels queued and future refreshes");
+  assert.equal(stripAnsi(closedOverlay!.render(80).join("\n")), closedText, "ordinary close discards late results");
+  scroll.handleMouse(mouse("click", 8, fileRow));
+  const firstOverlay = ui.overlayView;
+  assert.notEqual(firstOverlay, closedOverlay, "a closed overlay can be reopened");
+  holdStatus = true; releaseStatus = undefined;
+  firstOverlay!.handleInput("r");
+  for (let attempt = 0; attempt < 100 && !releaseStatus; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(releaseStatus, "refresh is in flight");
+  firstOverlay!.handleInput("r");
+  const replacement = fakeContext();
+  await fire(handlers, "session_start", replacement.ctx);
+  const beforeLate = stripAnsi(firstOverlay!.render(80).join("\n"));
+  calls.length = 0;
+  releaseStatus!(); await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(stripAnsi(firstOverlay!.render(80).join("\n")), beforeLate, "late refresh cannot update a replaced session");
+  assert.deepEqual(calls, [], "session replacement cancels queued refreshes");
+  const previousCalls = ui.widgetSets; calls.length = 0;
+  firstOverlay!.handleInput("r"); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [], "closed session cannot start a refresh");
+  assert.equal(ui.widgetSets, previousCalls, "closed session cannot update its widgets from an open overlay");
+  ui.closeOverlay?.();
+ } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("disabled destinations fall back to MAIN without changing saved preferences", async t => {
+ const home = scopedDoubleEscCancelConfigHome(t);
+ const path = join(home, "sidebar-tabs.json");
+ const saved = JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "off", git: "off" });
+ writeFileSync(path, saved);
+ const { pi, handlers } = fakePi();
+ gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined });
+ const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+ const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+ const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+ const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map([["test", "fallback integration"]]), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+ try {
+  const text = stripAnsi(renderLayoutFrame(root, 160, 24, () => {}).lines.join("\n"));
+  assert.match(text, /INTEGRATIONS/);
+  assert.doesNotMatch(text, / MAIN (?= {2})| GIT (?= {2})/);
+  assert.equal(readFileSync(path, "utf8"), saved);
+ } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+});
+
+test("a worktree resolver that throws at startup does not change GIT eligibility", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on" }));
+	const frameFor = async (resolveWorktree: () => undefined): Promise<string> => {
+		const { pi, handlers } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, resolveWorktree });
+		const { ctx, ui } = fakeContext();
+		await fire(handlers, "session_start", ctx);
+		assert.equal(typeof ui.footerFactory, "function", "startup still installs the footer");
+		const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+		const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+		const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, plainTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		try { return stripAnsi(renderLayoutFrame(root, 160, 24, () => {}).lines.join("\n")); }
+		finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+	};
+	const noGitRoot = await frameFor(() => undefined);
+	const throwing = await frameFor(() => { throw new Error("git is not installed"); });
+	assert.match(throwing, /CHANGES/);
+	assert.match(noGitRoot, / MAIN +GIT /, "GIT eligibility comes from configuration, not the resolver");
+	assert.equal(throwing, noGitRoot, "a throwing resolver leaves the same inactive sidebar");
+});
+
+test("live Tabs choices preserve production fallback", async (t) => {
+	{
+		const home = scopedDoubleEscCancelConfigHome(t);
+		const { pi, handlers, commands } = fakePi();
+		gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined });
+		const { ctx, ui, overlayReady } = fakeContext();
+		(ctx.model as { provider: string }).provider = "test";
+		await fire(handlers, "session_start", ctx);
+		const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+		let renders = 0;
+		const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+		const fixtureTheme = { ...plainTheme, fg: (_role: string, text: string) => `\x1b[35m${text}\x1b[39m` };
+		const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, fixtureTheme, { getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		try {
+			const text = () => stripAnsi(renderLayoutFrame(root, 160, 24, () => {}).lines.join("\n"));
+			const check = () => assert.doesNotMatch(text(), / MAIN (?= {2})| GIT (?= {2})|GIT PREVIEW/);
+			check();
+			const pending = commands.get("gentle:customize")!.handler("", ctx); await overlayReady;
+			for (const [choice, policy] of [["shown", "on"], ["hidden", "off"]] as const) {
+				const before = renders;
+				await customizeAction(ui, `Tabs: ${choice}`);
+				assert.equal(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).policy, policy);
+				assert.ok(renders > before, "the installed sidebar requests a live redraw");
+				if (policy === "on") assert.match(text(), / MAIN (?= {2}).*GIT/);
+				else check();
+			}
+			ui.overlayView!.handleInput("\x1b"); await pending;
+		} finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
 	}
 });
 
@@ -921,6 +2726,26 @@ test("profile reader follows store changes and rejects missing or invalid active
 	assert.equal(read(), "team");
 	rmSync(path);
 	assert.equal(read(), undefined);
+});
+
+test("profile reader exposes configured name and cached routing without re-reading", (t) => {
+	const root = mkdtempSync(join(tmpdir(), "shell-profile-routes-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const read = createActiveProfileReader({ GENTLE_PI_CONFIG_HOME: root });
+	assert.equal(read.configured(), undefined);
+	assert.deepEqual(read.routes(), []);
+	writeFileSync(join(root, "profiles.json"), JSON.stringify({
+		kind: "gentle-pi.agent_model_profiles", version: 1, active: "team",
+		profiles: { team: { explore: { model: "gemini/flash" }, orchestrator: { model: "anthropic/opus" } }, other: {} },
+	}));
+	assert.equal(read(), "team");
+	assert.equal(read.configured(), "team");
+	assert.deepEqual(read.routes(), [{ role: "explore", model: "gemini/flash", effort: undefined }], "the orchestrator is not a role");
+	assert.deepEqual(read.routes("other"), []);
+	assert.deepEqual(read.routes("missing"), []);
+	writeFileSync(join(root, "profiles.json"), JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, active: "team", profiles: { team: {} } }));
+	assert.equal(read(), "team", "cached until the file identity changes");
+	assert.deepEqual(read.routes(), [], "routing follows the same cached read");
 });
 
 test("bound profile reader follows pin precedence and keeps frames free of resolution", (t) => {
@@ -3665,6 +5490,167 @@ test("customize Editor rows preview global preference without applying until Ent
 	ui.overlayView!.handleInput("\x1b"); await pending;
 });
 
+test("customize Layout persists global Tabs and preserves Task summary", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const { pi, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx);
+	await overlayReady;
+	assert.ok(findCustomizeRow(ui, "Task summary: on (current)"));
+	assert.ok(findCustomizeRow(ui, "Tabs: shown"));
+	let frame = ui.overlayView!.render(90).join("\n");
+	assert.match(frame, /Layout ·/);
+	assert.doesNotMatch(frame, /Configure tabs/);
+	assert.equal(existsSync(join(home, "sidebar-tabs.json")), false);
+	await customizeAction(ui, "Tabs: shown");
+	assert.equal(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).policy, "on");
+	frame = ui.overlayView!.render(90).join("\n");
+	assert.match(frame, /Surface[\s\S]*Tabs\s+● shown\s+○ hidden[\s\S]*Configure tabs/);
+	assert.ok(findCustomizeRow(ui, "Configure tabs"));
+	ui.overlayView!.handleInput("\r");
+	frame = ui.overlayView!.render(90).join("\n");
+	for (const name of ["MAIN", "GIT", "TREE", "PROFILE", "MEM", "STAT"]) assert.match(frame, new RegExp(name));
+	assert.doesNotMatch(frame, /MEMORY · coming soon|STATS · coming soon/);
+	assert.match(frame, /MAIN\s+● on\s+○ off/);
+	assert.match(frame, /GIT\s+● on\s+○ off/);
+	assert.match(frame, /TREE\s+○ on\s+● off[\s\S]*PROFILE\s+○ on\s+● off/);
+	assert.match(frame, /\[x\] Git history/);
+	assert.match(frame, /\[x\] Diff/);
+	assert.match(frame, /MEM\s+○ on\s+● off[\s\S]*STAT\s+○ on\s+● off/);
+	ui.overlayView!.handleInput("\x1b[B"); ui.overlayView!.handleInput("\x1b[B"); ui.overlayView!.handleInput(" ");
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).gitHistory, "off");
+	assert.match(ui.overlayView!.render(90).join("\n"), /\[ \] Git history/);
+	ui.overlayView!.handleInput("\x1b[B"); ui.overlayView!.handleInput(" ");
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).diff, "off");
+	ui.overlayView!.handleInput("\x1b[A"); ui.overlayView!.handleInput(" "); await new Promise(resolve => setImmediate(resolve));
+	ui.overlayView!.handleInput("\x1b[B"); ui.overlayView!.handleInput(" "); await new Promise(resolve => setImmediate(resolve));
+	ui.overlayView!.handleInput("\x1b[A"); ui.overlayView!.handleInput("\x1b[A"); ui.overlayView!.handleInput("\x1b[A");
+	ui.overlayView!.handleInput("\x1b[C");
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).main, "off");
+	ui.overlayView!.handleInput("\x1b[B"); ui.overlayView!.handleInput("\x1b[C");
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).git, "off");
+	assert.doesNotMatch(ui.overlayView!.render(90).join("\n"), /\[x\] Git history|\[x\] Diff/);
+	ui.overlayView!.handleInput("\x1b");
+	assert.match(ui.overlayView!.render(90).join("\n"), /▸\s+Configure tabs/);
+	await customizeAction(ui, "Tabs: hidden");
+	assert.equal(JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8")).policy, "off");
+	assert.doesNotMatch(ui.overlayView!.render(90).join("\n"), /Configure tabs/);
+	ui.overlayView!.handleInput("\x1b"); await pending;
+});
+
+test("customize Layout carries STAT as the last destination and persists its own preference", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const { pi, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx);
+	await overlayReady;
+	await customizeAction(ui, "Tabs: shown");
+	assert.ok(findCustomizeRow(ui, "Configure tabs"));
+	ui.overlayView!.handleInput("\r");
+	// STAT is off for a preference written before it existed, and it is the last row.
+	const frame = ui.overlayView!.render(90).join("\n");
+	assert.match(frame, /STAT\s+○ on\s+● off/);
+	assert.doesNotMatch(frame, /coming soon/);
+	const renderedDestinations = frame.split("\n")
+		.map(line => /(?:^|│)\s*(?:▸\s*)?(MAIN|GIT|TREE|PROFILE|MEM|STAT)\s+[●○›]/.exec(stripAnsi(line))?.[1])
+		.filter(name => name !== undefined);
+	assert.deepEqual(renderedDestinations, ["MAIN", "GIT", "TREE", "PROFILE", "MEM", "STAT"], "STAT closes the destination list");
+	assert.ok(findCustomizeRow(ui, "STAT: on"));
+	// focus selects the on choice without applying it; Enter applies that choice.
+	ui.overlayView!.handleInput("\r");
+	await new Promise(resolve => setImmediate(resolve));
+	assert.match(ui.overlayView!.render(90).join("\n"), /STAT\s+● on\s+○ off/);
+	const saved = JSON.parse(readFileSync(join(home, "sidebar-tabs.json"), "utf8"));
+	assert.deepEqual([saved.stats, saved.mem, saved.policy], ["on", "off", "on"]);
+	ui.overlayView!.handleInput("\x1b"); // Leave the nested destination settings.
+	ui.overlayView!.handleInput("\x1b"); await pending;
+});
+
+test("Tabs survive fresh instances and profile changes without exposing empty production navigation", async (t) => {
+	const previousStyle = cardStyle();
+	const previousSurface = chromeSurface();
+	const previousContent = cardContent();
+	t.after(() => { setCardStyle(previousStyle); setChromeSurface(previousSurface); setCardContent(previousContent); });
+	const home = scopedDoubleEscCancelConfigHome(t);
+	let profile = "first";
+	for (const policy of ["on", "off"] as const) {
+		const setup = fakePi();
+		gentleShell(setup.pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => profile });
+		const { ctx, ui, overlayReady } = fakeContext();
+		(ctx.model as { provider: string }).provider = "test";
+		await fire(setup.handlers, "session_start", ctx);
+		const pending = setup.commands.get("gentle:customize")!.handler("", ctx);
+		await overlayReady;
+		await customizeAction(ui, `Tabs: ${policy === "on" ? "shown" : "hidden"}`);
+		ui.overlayView!.handleInput("\x1b"); await pending;
+		profile = "second";
+		const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+		const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() {} };
+		// Use a distinct theme signature so this fixture does not populate the shared
+		// geometry cache under the signature of another test's differently painted theme.
+		const fixtureTheme = { ...plainTheme, fg: (_role: string, text: string) => `\x1b[36m${text}\x1b[39m` };
+		const footer = (ui.footerFactory as (host: unknown, theme: ShellBarTheme, data: unknown) => { dispose(): void })(host, fixtureTheme,
+			{ getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {} });
+		const text = stripAnsi(renderLayoutFrame(root, 160, 24, () => {}).lines.join("\n"));
+		assert.match(text, /TRANSCRIPT/);
+		if (policy === "on") assert.match(text, / MAIN (?= {2}).*GIT/);
+		else assert.doesNotMatch(text, / MAIN (?= {2})| GIT (?= {2})/);
+		assert.doesNotMatch(text, /GIT PREVIEW|Demo only/);
+		footer.dispose(); await fire(setup.handlers, "session_shutdown", ctx);
+		const fresh = fakePi();
+		gentleShell(fresh.pi, { GENTLE_PI_CONFIG_HOME: home }, { activeProfile: () => "third" });
+		const next = fakeContext();
+		const reopened = fresh.commands.get("gentle:customize")!.handler("", next.ctx);
+		await next.overlayReady;
+		assert.ok(findCustomizeRow(next.ui, `Tabs: ${policy === "on" ? "shown" : "hidden"}`));
+		assert.match(next.ui.overlayView!.render(90).join("\n"), new RegExp(`Tabs\\s+.*● ${policy === "on" ? "shown" : "hidden"}`));
+		next.ui.overlayView!.handleInput("\x1b"); await reopened;
+	}
+});
+
+test("Tabs malformed policy is visible and cannot be overwritten through Customize", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const path = join(home, "sidebar-tabs.json");
+	writeFileSync(path, "broken");
+	const { pi, commands } = fakePi(); gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx); await overlayReady;
+	assert.ok(findCustomizeRow(ui, "Tabs: shown"));
+	assert.match(ui.overlayView!.render(90).join("\n"), /malformed or unreadable/i);
+	assert.doesNotMatch(ui.overlayView!.render(90).join("\n"), /Configure tabs/);
+	await customizeAction(ui, "Tabs: shown");
+	assert.match(ui.notices.at(-1)!, /malformed or unreadable/i);
+	assert.equal(readFileSync(path, "utf8"), "broken");
+	ui.overlayView!.handleInput("\x1b"); await pending;
+});
+
+test("Tabs write failure reports an error and preserves the saved preference", async (t) => {
+	// chmod does not make a directory unwritable on Windows, so the seam this
+	// test needs cannot be built there.
+	if (process.platform === "win32") { t.skip("Windows chmod cannot make a directory unwritable"); return; }
+	const home = scopedDoubleEscCancelConfigHome(t);
+	const path = join(home, "sidebar-tabs.json");
+	writeFileSync(path, '{"schema":"gentle-pi.sidebar-tabs/v1","policy":"off"}\n');
+	const original = readFileSync(path, "utf8");
+	const { pi, commands } = fakePi(); gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home });
+	const { ctx, ui, overlayReady } = fakeContext();
+	const pending = commands.get("gentle:customize")!.handler("", ctx); await overlayReady;
+	chmodSync(home, 0o500);
+	try {
+		// Root can bypass directory permissions; never claim EACCES in that case.
+		if (process.getuid?.() === 0) { t.skip("root bypasses directory write permissions"); return; }
+		await customizeAction(ui, "Tabs: shown");
+		assert.match(ui.notices.at(-1)!, /EACCES|permission denied/i);
+		assert.equal(readFileSync(path, "utf8"), original);
+	} finally { chmodSync(home, 0o700); ui.overlayView!.handleInput("\x1b"); await pending; }
+});
+
 test("customize History rows persist prompt history capture and keep stored history", async (t) => {
 	const home = scopedDoubleEscCancelConfigHome(t);
 	const { pi, commands } = fakePi();
@@ -5465,6 +7451,26 @@ test("explicit registration validates the clone, and a clean registered root sho
 	assert.match(ui.notices.join("\n"), /No uncommitted changes/);
 	assert.equal(ui.overlay, undefined);
 	await fire(handlers, "session_shutdown", ctx);
+});
+
+test("native Changes preserves overlapping refresh coalescing", async () => {
+ const { pi, handlers, commands } = fakePi();
+ let hold = false, release: (() => void) | undefined, count = 0;
+ gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { activeProfile: () => undefined, rootExists: () => true, resolveWorktree: () => ({ root: "/repo", commonDir: "/repo/.git" }) as never, gitRunner: () => async args => {
+  if (args[0] === "status") { count++; if (hold) { hold = false; await new Promise<void>(resolve => { release = resolve; }); } return { code: 0, stdout: " M file.ts\0" }; }
+  return { code: 0, stdout: args[0] === "worktree" ? "worktree /repo\0branch refs/heads/main\0\0" : args[0] === "diff" ? "" : "main" };
+ } });
+ const { ctx, ui, overlayReady } = fakeContext();
+ await fire(handlers, "session_start", ctx);
+ const opened = commands.get("gentle:changes")!.handler("", ctx); await overlayReady;
+ try {
+  const view = ui.overlayView!; view.handleInput("\r"); await new Promise(resolve => setTimeout(resolve, 20));
+  hold = true; view.handleInput("r");
+  for (let i = 0; i < 100 && !release; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(release); view.handleInput("r"); const before = count; release!();
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(count, before, "native tracker preserves baseline overlap behavior");
+ } finally { ui.closeOverlay?.(); await opened; await fire(handlers, "session_shutdown", ctx); }
 });
 
 test("a registered worktree opens Changes as its own group", async () => {
@@ -8629,6 +10635,532 @@ test("on a transparent rail hovering a section card's title paints it in the hov
 		const row = rail.render(50).find((line) => plain(line).includes("INTEGRATIONS"))!;
 		assert.match(row, hovered, `${style}: the hovered card title is painted in the hover role`);
 		assert.equal((plain(row).match(/[▾▸✿]/g) ?? []).length, 1, `${style}: one glyph, the section's own`);
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+test("TREE production panel owns one chrome and preserves logical mouse rows", async t => {
+ const previousStyle = cardStyle(), previousSurface = chromeSurface();
+ t.after(() => { setCardStyle(previousStyle); setChromeSurface(previousSurface); });
+ for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) for (const density of ["comfortable", "compact", "minimal"] as const) for (const background of [true, false]) {
+  await t.test(`${surface}/${style}/${density}/${background ? "painted" : "fallback"}`, async t => {
+   const home = scopedDoubleEscCancelConfigHome(t);
+   writeCardStyle(style, { gentlePiConfigHome: home });
+   writeVisualSettings({ ...DEFAULT_VISUAL_SETTINGS, surface, density }, { gentlePiConfigHome: home });
+   writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "off", tree: "on", profile: "off" }));
+   const entry = (name: string, directory = false) => ({ name, isDirectory: () => directory, isSymbolicLink: () => false });
+   const reads: string[] = [], previews: Array<[string, string]> = [];
+   const pending: Array<(entries: ReturnType<typeof entry>[]) => void> = [];
+   let finishMain: ((entries: ReturnType<typeof entry>[]) => void) | undefined;
+   // Shared panel indentation is replaced by chrome on transparent cards.
+   // The remaining body width pays four connector columns, two icon columns,
+   // one icon/name gap, and (for status rows) a gap plus the badge.
+   const useful = surface === "transparent" && style === CARD_STYLE.FLOAT && background ? 44 : 46;
+   const fit = "c".repeat(useful - 7), over = "d".repeat(useful - 6);
+   const badgeFit = "e".repeat(useful - 9), badgeOver = "f".repeat(useful - 8);
+   const { pi, handlers } = fakePi();
+   gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+    activeProfile: () => undefined, rootExists: () => true,
+    gitRunner: () => async args => ({ code: 0, stdout: args[0] === "worktree" ? "worktree /main\0\0worktree /repo\0\0" : args[0] === "rev-parse" ? "/repo\n" : args[0] === "status" ? ` M ${badgeFit}\0 M ${badgeOver}\0` : "" }),
+    treeReadDirectory: async path => {
+     reads.push(path);
+     if (path === "/main") return new Promise(resolve => { finishMain = resolve; });
+     if (path.endsWith("/folder")) return new Promise(resolve => pending.push(resolve));
+     return [entry("folder", true), entry("a.ts"), entry("b".repeat(90)), ...[fit, over, badgeFit, badgeOver].map(name => entry(name)), ...Array.from({ length: 40 }, (_, i) => entry(`file-${String(i).padStart(2, "0")}.ts`))];
+    },
+    treeReadFile: async (root, path) => { previews.push([root, path]); return { kind: "text", text: "preview", language: "typescript" } as never; },
+   });
+   const { ctx, ui } = fakeContext(); await fire(handlers, "session_start", ctx);
+   const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+   let renders = 0;
+   const host = { mode: "fullscreen", terminal: { rows: 24, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+   const painted = { ...plainTheme, bg: (_role: string, text: string) => background ? `\x1b[44m${text}\x1b[49m` : text };
+   const footer = (ui.footerFactory as any)(host, painted, footerData);
+   try {
+    const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+    const frame = () => renderLayoutFrame(root, 160, host.terminal.rows, () => {});
+    const nav = boxes(frame().root).find(box => stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes(" MAIN   ") && typeof (box.component as any).getContentWidth !== "function")!;
+    const tabX = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf("TREE");
+    assert.ok(tabX >= 0, "TREE tab is visible");
+    nav.component.handleMouse?.({ type: "click", button: "left", x: tabX, y: 0, width: 50, height: 2 } as TuiMouseEvent);
+    frame(); await settle(); frame(); frame();
+    const scrollBox = boxes(frame().root).find(box => typeof (box.component as any).getContentWidth === "function")!;
+    const scroll = scrollBox.component as any;
+    const rows = (): string[] => { frame(); return scroll.render(50).map(stripAnsi); };
+    const mouse = (x: number, y: number, wheelDelta?: number) => scroll.handleMouse({ type: wheelDelta === undefined ? "click" : "wheel", button: wheelDelta === undefined ? "left" : "none", x, y, wheelDelta, width: 50, height: scrollBox.rect.height, screenX: scrollBox.rect.x + x, screenY: scrollBox.rect.y + y, shift: false, alt: false, ctrl: false });
+    let shown = rows();
+    assert.ok(shown.every(row => visibleWidth(row) <= 50), shown.join("\n"));
+    assert.ok(shown.slice(1).every(row => visibleWidth(row) === 50), "panel rows fill the outer rail width");
+    assert.equal(visibleWidth(shown[0]!), surface === "tinted" ? 50 : style === CARD_STYLE.FLOAT && background ? 46 : 48, "loose selector uses the shared logical render width");
+    assert.equal(shown.filter(row => row.includes("╭")).length, surface === "transparent" && (style === CARD_STYLE.NEON || !background) ? 1 : 0, "only shared chrome owns a frame");
+    assert.ok(shown.length <= scrollBox.rect.height, "selector, header and chrome fit the viewport");
+    const short = shown.find(row => row.includes("a.ts"))!;
+    assert.ok(short); assert.doesNotMatch(short, /…/);
+    assert.match(shown.find(row => row.includes("bbbb"))!, /…/, "genuinely long names truncate");
+    const boundaryRow = (prefix: string) => shown.find(row => row.includes(prefix.repeat(4)))!;
+    assert.ok(boundaryRow("c").includes(fit)); assert.doesNotMatch(boundaryRow("c"), /…/, "exact-fit filename is not shortened");
+    assert.ok(boundaryRow("d").includes("d".repeat(over.length - 2) + "…"));
+    assert.ok(!boundaryRow("d").includes(over), "one-over filename loses only the overflowing column and ellipsis column");
+    assert.ok(boundaryRow("e").includes(badgeFit)); assert.doesNotMatch(boundaryRow("e"), /…/, "exact fit includes badge reservation");
+    assert.ok(boundaryRow("f").includes("f".repeat(badgeOver.length - 2) + "…"));
+    for (const prefix of ["e", "f"]) {
+     const row = boundaryRow(prefix);
+     assert.equal(row.indexOf("M"), row.indexOf(prefix.repeat(4)) + (useful - 7) - 1, "badge keeps the final body column");
+    }
+    const beforeEdges = { reads: [...reads], previews: [...previews], renders };
+    const fileY = shown.findIndex(row => row.includes("a.ts"));
+    for (const x of [0, 49]) assert.equal(mouse(x, fileY), undefined, "left/right body chrome is inert");
+    assert.deepEqual(reads, beforeEdges.reads); assert.deepEqual(previews, beforeEdges.previews);
+    assert.equal(renders, beforeEdges.renders); assert.deepEqual(rows(), shown);
+    const selectorY = shown.findIndex(row => row.includes("WORKTREE"));
+    assert.equal(selectorY, 0, "selector remains outside the group");
+    assert.match(shown[0]!, /^ +MAIN │ WORKTREE *$/);
+    const mainX = shown[0]!.indexOf("MAIN"), wtX = shown[0]!.indexOf("WORKTREE");
+    assert.equal(mouse(mainX - 1, selectorY), undefined);
+    for (let x = mainX + 4; x < wtX; x++) assert.equal(mouse(x, selectorY), undefined);
+    assert.equal(mouse(wtX + 8, selectorY), undefined);
+    const headerY = shown.findIndex(row => row.includes("REPO") && !row.includes("WORKTREE"));
+    const beforeHeader = reads.length; mouse(8, headerY); assert.equal(reads.length, beforeHeader);
+    assert.deepEqual(rows(), shown, "header stays inert");
+    let folderY = shown.findIndex(row => row.includes("folder"));
+    assert.equal(mouse(8, folderY)?.handled, true); frame();
+    assert.equal(reads.at(-1), "/repo/folder");
+    mouse(8, rows().findIndex(row => row.includes("folder"))); frame();
+    const beforeLate = renders; pending.shift()!([entry("stale-child")]); await settle();
+    assert.equal(renders, beforeLate); assert.doesNotMatch(rows().join("\n"), /stale-child/);
+    mouse(8, rows().findIndex(row => row.includes("folder"))); frame();
+    const beforeLoad = renders; pending.shift()!([entry("fresh-child")]); await settle();
+    assert.ok(renders > beforeLoad); assert.match(rows().join("\n"), /fresh-child/);
+    mouse(8, rows().findIndex(row => row.includes("folder"))); frame();
+    shown = rows(); mouse(8, shown.findIndex(row => row.includes("a.ts"))); await settle();
+    assert.deepEqual(previews, [["/repo", "/repo/a.ts"]]); ui.closeOverlay?.(); await settle();
+    mouse(8, selectorY, 5); shown = rows();
+    assert.doesNotMatch(shown.join("\n"), /a\.ts/); assert.match(shown.join("\n"), /file-/);
+    assert.equal(scroll.scrollTop, 0, "wheel on selector scrolls TREE, not the surrounding rail");
+    mouse(8, selectorY, -100); rows();
+    assert.equal(mouse(mainX, selectorY)?.handled, true); await settle();
+    shown = rows(); assert.match(scroll.render(50)[0], /\x1b\[4mWORKTREE\x1b\[24m/, "pending selection still names the painted root");
+    assert.equal(reads.at(-1), "/main"); assert.ok(finishMain);
+    mouse(8, shown.findIndex(row => row.includes("a.ts"))); await settle();
+    assert.deepEqual(previews.at(-1), ["/repo", "/repo/a.ts"], "pending-root click opens painted path and root");
+    ui.closeOverlay?.(); await settle();
+    const beforeMain = renders; finishMain!([entry("a.ts")]); await settle();
+    assert.ok(renders > beforeMain, "root completion invalidates the prepared layout");
+    shown = rows(); assert.match(scroll.render(50)[0], /\x1b\[4mMAIN\x1b\[24m/);
+    assert.doesNotMatch(scroll.render(50)[0], /\x1b\[4mWORKTREE/);
+    assert.equal(shown[0]!.indexOf("MAIN"), mainX); assert.equal(shown[0]!.indexOf("WORKTREE"), wtX);
+    mouse(8, shown.findIndex(row => row.includes("a.ts"))); await settle();
+    assert.deepEqual(previews.at(-1), ["/main", "/main/a.ts"]); ui.closeOverlay?.(); await settle();
+    shown = rows();
+    const lastBody = shown.findIndex(row => row.includes("a.ts"));
+    const bottomY = lastBody + 1;
+    assert.ok(bottomY < scrollBox.rect.height);
+    const beforeBottom = { reads: [...reads], previews: [...previews], renders };
+    for (const x of [0, 8, 49]) assert.equal(mouse(x, bottomY), undefined, "bottom card chrome / tinted fill is inert");
+    assert.deepEqual(reads, beforeBottom.reads); assert.deepEqual(previews, beforeBottom.previews);
+    assert.equal(renders, beforeBottom.renders); assert.deepEqual(rows(), shown);
+    // Drive real layout resizing, including the viewport where the selector
+    // consumes all logical room and the card group has no header/body rows.
+    for (const height of [1, 2, 3, 4, 5, 6]) {
+     const bars = density === "comfortable" ? 5 : 3;
+     host.terminal.rows = bars + height;
+     for (let pass = 0; pass < 6; pass++) frame();
+     const tiny = boxes(frame().root).find(box => box.component === scroll)!;
+     const tinyRows: string[] = scroll.render(50).map(stripAnsi);
+     assert.equal(tiny.rect.height, height, "actual integrated viewport height");
+     assert.equal(scroll.scrollTop, 0);
+     assert.ok(tinyRows.length <= height, `${height}: ${JSON.stringify(tinyRows)}`);
+     assert.match(scroll.render(50)[0], /\x1b\[4mMAIN\x1b\[24m/, "selector spends the first viewport row");
+     if (height === 1) {
+      assert.equal(tinyRows.length, 1); assert.doesNotMatch(tinyRows.join("\n"), /╭|╰|▎|a\.ts/, "empty group paints no phantom chrome");
+     }
+    }
+   } finally { footer.dispose(); await fire(handlers, "session_shutdown", ctx); }
+  });
+ }
+});
+
+test("Git and TREE selectors share geometry while switching roots independently", async t => {
+ const priorStyle = cardStyle(), priorSurface = chromeSurface(); t.after(() => { setCardStyle(priorStyle); setChromeSurface(priorSurface); });
+ for (const surface of ["tinted", "transparent"] as const) for (const style of [CARD_STYLE.NEON, CARD_STYLE.FLOAT]) {
+  const home = scopedDoubleEscCancelConfigHome(t); writeCardStyle(style, {gentlePiConfigHome:home});
+  writeVisualSettings({...DEFAULT_VISUAL_SETTINGS, surface}, {gentlePiConfigHome:home});
+  writeFileSync(join(home,"sidebar-tabs.json"), JSON.stringify({schema:"gentle-pi.sidebar-tabs/v1",policy:"on",main:"on",git:"on",gitHistory:"on",diff:"off",tree:"on"}));
+  const base = mkdtempSync(join(tmpdir(), "tree-geometry-")); t.after(() => rmSync(base, { recursive: true, force: true }));
+  const main = join(base, "main"), wt = join(base, "worktree"); mkdirSync(main); mkdirSync(wt);
+  for (const dir of [main, wt]) { writeFileSync(join(dir, `00-${dir === main ? "main" : "worktree"}-only.ts`), "x"); for (let i = 0; i < 40; i++) writeFileSync(join(dir, `file-${String(i).padStart(2, "0")}.ts`), "x"); }
+  const {pi, handlers} = fakePi(); gentleShell(pi,{GENTLE_PI_CONFIG_HOME:home,GENTLE_PI_SHELL_CHANGES_WATCH_MS:"off"},{activeProfile:()=>undefined,rootExists:()=>true,resolveWorktree:()=>({root:wt,commonDir:base}),gitRunner:()=>async args=>({code:0,stdout:args[0]==="worktree"?`worktree ${main}\0\0worktree ${wt}\0\0`:args[0]==="rev-parse"?`${wt}\n`:args[0]==="-c"?"* \x1eabc\x1f\x1fhistory\x1e\n":""})});
+  const {ctx,ui}=fakeContext(); (ctx.sessionManager as unknown as {getCwd():string}).getCwd=()=>wt; await fire(handlers,"session_start",ctx);
+  const layout=new VStack([{component:{render:()=>["TRANSCRIPT"],invalidate(){}},basis:0,grow:1}]);
+  const host={mode:"fullscreen",terminal:{rows:24,columns:160},layoutRoot:layout,requestRender(){}};
+  const painted={...plainTheme,fg:(_role:string,text:string)=>text,bg:(_role:string,text:string)=>`\x1b[48;5;22m${text}\x1b[49m`}; const footer=(ui.footerFactory as any)(host,painted,footerData);
+  try {
+   const frame=()=>renderLayoutFrame(layout,160,24,()=>{}); const boxes=(box:any):any[]=>[box,...box.children.flatMap(boxes)];
+   const navigate=(label:string)=>{const nav=boxes(frame().root).find(box=>stripAnsi(box.component.render(box.rect.width)[0]??"").includes("TREE")); const row=stripAnsi(nav.component.render(nav.rect.width)[0]); nav.component.handleMouse({type:"click",button:"left",x:row.indexOf(label),y:0,screenX:0,screenY:0,width:nav.rect.width,height:nav.rect.height,shift:false,alt:false,ctrl:false});};
+   const geometry=async(label:string)=>{
+    navigate(label);
+    const ready = label === "TREE" ? "file-00.ts" : "WORKTREE";
+    for(let i=0;i<100&&!stripAnsi(frame().lines.join("\n")).includes(ready);i++) await new Promise(resolve=>setTimeout(resolve,5));
+    const scroll=boxes(frame().root).find(box=>typeof box.component.getContentWidth==="function").component;
+    const rows=()=>scroll.render(50).map(stripAnsi);
+    const click=(x:number,y:number)=>scroll.handleMouse({type:"click",button:"left",x,y,screenX:x,screenY:y,width:50,height:scroll.viewportHeight,shift:false,alt:false,ctrl:false});
+    const results=[];
+    for (const root of ["MAIN", "WORKTREE"]) {
+     let y=rows().findIndex((row:string)=>row.includes("WORKTREE")); assert.ok(y>=0);
+     let row=rows()[y]; const mainX=row.indexOf("MAIN"), wtX=row.indexOf("WORKTREE");
+     assert.equal(click(mainX-1,y),undefined); assert.equal(click(wtX+8,y),undefined);
+     assert.equal(click(root === "MAIN" ? mainX : wtX+7,y)?.handled,true);
+     const active = () => scroll.render(50)[y].includes(`\x1b[4m${root}\x1b[24m`);
+     for(let i=0;i<100;i++){frame(); if(active() && (label !== "TREE" || rows().join("\n").includes(`00-${root.toLowerCase()}-only.ts`))) break; await new Promise(resolve=>setTimeout(resolve,5));}
+     assert.ok(active(),`${label}/${root}: ${scroll.render(50)[y]}`);
+     if(label === "TREE") assert.ok(rows().join("\n").includes(`00-${root.toLowerCase()}-only.ts`), `${root}: selected root content visible`);
+     const rawRows=scroll.render(50); const rawCard=rawRows.slice(y+1).find((value:string)=>/[╭▎]/.test(stripAnsi(value)) || (surface === "tinted" && stripAnsi(value).includes(label === "TREE" ? root : "GIT"))); assert.ok(rawCard,JSON.stringify(rows()));
+     const card=stripAnsi(rawCard); const left=surface === "tinted" ? 0 : Math.max(card.indexOf("╭"),card.indexOf("▎")); const right=surface === "tinted" ? card.length-1 : card.includes("╮") ? card.indexOf("╮") : stripAnsi(rawCard.slice(0,rawCard.lastIndexOf("\x1b[49m"))).length-1;
+     assert.ok(left>=0 && right>left); results.push({main:mainX,worktree:wtX,cardLeft:left,cardRight:right,cardWidth:right-left+1});
+    }
+    return results;
+   };
+   const git=await geometry("GIT"), tree=await geometry("TREE"); assert.deepEqual(tree,git,`${surface}/${style} TREE versus GIT`);
+  } finally {footer.dispose(); await fire(handlers,"session_shutdown",ctx);}
+ }
+});
+
+test("MEM polls only while visible and discards responses from earlier activations", { timeout: 5000 }, async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "off", diff: "off", tree: "off", profile: "off", mem: "on", memLocal: "on", memCloud: "off" }));
+	const oldBin = process.env.ENGRAM_BIN, oldData = process.env.ENGRAM_DATA_DIR;
+	process.env.ENGRAM_BIN = join(home, "absent-engram");
+	process.env.ENGRAM_DATA_DIR = home;
+	t.after(() => {
+		if (oldBin === undefined) delete process.env.ENGRAM_BIN; else process.env.ENGRAM_BIN = oldBin;
+		if (oldData === undefined) delete process.env.ENGRAM_DATA_DIR; else process.env.ENGRAM_DATA_DIR = oldData;
+	});
+	// Remove real filesystem scheduling from the manually stepped poll rounds.
+	const fsPromises = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+	const originalReadFile = fsPromises.readFile;
+	const cloudRead = t.mock.method(fsPromises, "readFile", ((path: unknown, ...args: unknown[]) =>
+		path === join(home, "cloud.json") ? Promise.resolve("{}") : Reflect.apply(originalReadFile, fsPromises, [path, ...args])) as typeof originalReadFile);
+	syncBuiltinESMExports();
+	t.after(() => { cloudRead.mock.restore(); syncBuiltinESMExports(); });
+	const requests: Array<{ path: string; signal?: AbortSignal | null; finish(body: unknown): void }> = [];
+	let requestStarted: (() => void) | undefined;
+	const waitForRequests = async (count: number) => {
+		while (requests.length < count) await new Promise<void>(resolve => { requestStarted = resolve; });
+	};
+	t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+		const url = new URL(String(input));
+		assert.equal(url.hostname, "127.0.0.1", "only the fake daemon is queried");
+		return new Promise<Response>(resolve => {
+			requests.push({ path: url.pathname, signal: init?.signal, finish: body => resolve(Response.json(body)) });
+			requestStarted?.();
+		});
+	});
+	const { pi, handlers } = fakePi();
+	installGentleShell(pi, isolatedEnv({ GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }), { activeProfile: () => undefined });
+	const { ctx, ui } = fakeContext({ cwd: home });
+	await fire(handlers, "session_start", ctx);
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	let renders = 0;
+	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+	const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+	const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+	const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+	const select = (label: string) => {
+		const nav = boxes(frame().root).find(box => {
+			const row = stripAnsi(box.component.render(box.rect.width)[0] ?? "");
+			return box.children.length === 0 && row.includes("MAIN") && row.includes("MEM");
+		});
+		assert.ok(nav, "MEM navigation is visible");
+		const x = stripAnsi(nav.component.render(nav.rect.width)[0]).indexOf(label);
+		assert.ok(nav.component.handleMouse?.({ type: "click", button: "left", x, y: 0, width: nav.rect.width, height: nav.rect.height } as TuiMouseEvent)?.handled);
+		frame();
+	};
+	const realInterval = setInterval;
+	let tick: (() => void) | undefined;
+	t.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
+		if (delay === 2_000) { tick = callback; return realInterval(callback, 60_000); }
+		return realInterval(callback, delay);
+	});
+	try {
+		frame();
+		assert.equal(requests.length, 0, "MAIN does not poll MEM");
+		select("MEM");
+		await waitForRequests(1);
+		assert.equal(requests[0].path, "/observations");
+		assert.ok(tick, "MEM registered an interval");
+		const staleTick = tick;
+		tick(); tick();
+		await settle();
+		assert.equal(requests.length, 1, "interval ticks do not start overlapping reads");
+		select("MAIN");
+		const hiddenRenders = renders;
+		assert.equal(requests[0].signal?.aborted, true, "leaving cancels the active fetch");
+		staleTick();
+		requests[0].finish([]);
+		await settle();
+		assert.equal(requests.length, 1, "leaving during observations prevents all next-stage reads");
+		assert.equal(renders, hiddenRenders, "hidden MEM does not request a repaint");
+
+		select("MEM");
+		await waitForRequests(2);
+		requests[1].finish([]);
+		await waitForRequests(5);
+		assert.deepEqual(requests.slice(2, 5).map(request => request.path), ["/health", "/stats", "/sync/status"]);
+		select("MAIN");
+		select("MEM");
+		await waitForRequests(8);
+		assert.deepEqual(requests.slice(5, 8).map(request => request.path), ["/health", "/stats", "/sync/status"]);
+		const finishBatch = (start: number, observations: number) => {
+			requests[start].finish({ status: "ok" });
+			requests[start + 1].finish({ total_observations: observations, total_sessions: 1 });
+			requests[start + 2].finish({ enabled: false });
+		};
+		const memoRows = () => stripAnsi(frame().lines.join("\n"));
+		finishBatch(5, 42);
+		for (let i = 0; i < 20 && !/42 observations/.test(memoRows()); i++) await settle();
+		assert.match(memoRows(), /42 observations/);
+		const freshRenders = renders;
+		finishBatch(2, 99);
+		await settle();
+		assert.equal(renders, freshRenders, "a previous activation cannot request a repaint");
+		assert.match(memoRows(), /42 observations/);
+		assert.doesNotMatch(memoRows(), /99 observations/);
+
+		assert.ok(tick);
+		const previousClock = Date.now;
+		t.mock.method(Date, "now", () => previousClock() + 2_000);
+		tick();
+		await waitForRequests(11);
+		finishBatch(8, 42);
+		await settle();
+		assert.equal(renders, freshRenders, "identical visible data does not request a repaint on a later tick");
+		assert.match(memoRows(), /42 observations/);
+
+		tick();
+		await waitForRequests(14);
+		finishBatch(11, 43);
+		await settle();
+		assert.equal(renders, freshRenders + 1, "a new observation count still requests a repaint");
+		assert.match(memoRows(), /43 observations/);
+
+		tick();
+		await waitForRequests(17);
+		footer.dispose();
+		const disposedRenders = renders;
+		finishBatch(14, 77);
+		tick();
+		await settle();
+		assert.equal(requests.length, 17, "disposed MEM cannot start another probe");
+		assert.equal(renders, disposedRenders, "disposal prevents a late repaint");
+	} finally {
+		footer.dispose();
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+
+test("MEM rechecks explicit enrollment if a queued refresh cannot run before leaving", { timeout: 5000 }, async t => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "off", diff: "off", tree: "off", profile: "off", mem: "on", memLocal: "off", memCloud: "on" }));
+	writeFileSync(join(home, "cloud.json"), JSON.stringify({ server_url: "https://example.invalid" }));
+	const bin = join(home, "engram-fixture");
+	for (const [key, value] of Object.entries({ ENGRAM_BIN: bin, ENGRAM_DATA_DIR: home })) {
+		const old = process.env[key];
+		process.env[key] = value;
+		t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+	}
+	const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+	const original = childProcess.execFile;
+	const commands: string[][] = [];
+	let enrolled = false;
+	let finishEnrollment: (() => void) | undefined;
+	const hook = t.mock.method(childProcess, "execFile", ((file: string, args: string[], options: unknown, callback: (error: null, stdout: string, stderr: string) => void) => {
+		if (file !== bin) return Reflect.apply(original, undefined, [file, args, options, callback]);
+		commands.push(args);
+		if (args[1] === "enroll") {
+			finishEnrollment = () => { enrolled = true; callback(null, "", ""); };
+		} else {
+			queueMicrotask(() => callback(null, `Project enrollment: ${enrolled ? "enrolled" : "not enrolled"}`, ""));
+		}
+	}) as typeof original);
+	syncBuiltinESMExports();
+	t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+	const paths: string[] = [];
+	let holdStats = false;
+	let finishStats: ((body: Response) => void) | undefined;
+	t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+		const url = new URL(String(input));
+		assert.equal(url.hostname, "127.0.0.1");
+		paths.push(url.pathname);
+		if (holdStats && url.pathname === "/stats") {
+			holdStats = false;
+			return new Promise<Response>(resolve => { finishStats = resolve; });
+		}
+		return Response.json(url.pathname === "/health" ? { status: "ok" } : url.pathname === "/sync/status" ? { enabled: true, phase: "healthy" } : url.pathname === "/observations" ? [] : {});
+	});
+	const { pi, handlers } = fakePi();
+	installGentleShell(pi, isolatedEnv({ GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }), { activeProfile: () => undefined });
+	const { ctx, ui } = fakeContext({ cwd: home });
+	let confirmed = false;
+	const confirmations: string[][] = [];
+	ctx.ui.confirm = async (title, message) => { confirmations.push([title, message]); return confirmed; };
+	await fire(handlers, "session_start", ctx);
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	let renders = 0;
+	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() { renders++; } };
+	const footer = (ui.footerFactory as any)(host, plainTheme, footerData);
+	const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+	const boxes = (box: LayoutBox): LayoutBox[] => [box, ...box.children.flatMap(boxes)];
+	const click = (label: string) => {
+		const card = label === "Enroll this project";
+		const box = boxes(frame().root).find(box => {
+			if (card) return "getContentWidth" in box.component;
+			const row = stripAnsi(box.component.render(box.rect.width)[0] ?? "");
+			return box.children.length === 0 && row.includes("MAIN") && row.includes("MEM");
+		});
+		assert.ok(box, `missing component for ${label}`);
+		const rows = box.component.render(box.rect.width).map(stripAnsi);
+		const y = rows.findIndex(row => row.includes(label));
+		assert.ok(y >= 0, `missing row for ${label}`);
+		const x = rows[y].indexOf(label);
+		assert.ok(box.component.handleMouse?.({ type: "click", button: "left", x, y, width: box.rect.width, height: box.rect.height } as TuiMouseEvent)?.handled);
+	};
+	const waitForText = async (label: string) => {
+		for (let i = 0; i < 100; i++) {
+			if (stripAnsi(frame().lines.join("\n")).includes(label)) return;
+			await new Promise(resolve => setTimeout(resolve, 5));
+		}
+		assert.fail(`never painted ${label}`);
+	};
+	const realInterval = setInterval;
+	let tick: (() => void) | undefined;
+	t.mock.method(globalThis, "setInterval", (callback: () => void, delay: number) => {
+		if (delay === 2_000) { tick = callback; return realInterval(callback, 60_000); }
+		return realInterval(callback, delay);
+	});
+	try {
+		click("MEM");
+		await waitForText("Enroll this project");
+		assert.equal(commands.length, 1);
+		const project = commands[0][3];
+		const status = ["cloud", "status", "--project", project];
+		assert.deepEqual(commands, [status]);
+		click("Enroll this project");
+		await settle();
+		assert.deepEqual(commands, [status], "declining does not execute enrollment");
+		confirmed = true;
+		click("Enroll this project");
+		await settle();
+		const enroll = ["cloud", "enroll", project];
+		assert.deepEqual(commands, [status, enroll]);
+		assert.deepEqual(confirmations, Array(2).fill(["Engram Cloud", `Enroll project "${project}" for cloud sync?`]));
+		holdStats = true;
+		assert.ok(tick);
+		tick();
+		assert.ok(finishStats);
+		assert.ok(finishEnrollment);
+		finishEnrollment();
+		const beforeLeave = paths.length;
+		click("MAIN");
+		const hiddenRenders = renders;
+		finishStats(Response.json({}));
+		await settle();
+		assert.deepEqual(commands, [status, enroll], "do not refresh enrollment while hidden");
+		assert.equal(paths.length, beforeLeave, "hidden MEM starts no new requests");
+		assert.equal(renders, hiddenRenders, "hidden MEM does not repaint");
+		click("MEM");
+		await waitForText("Synced");
+		assert.deepEqual(commands, [status, enroll, status], "the next activation rechecks enrollment exactly once");
+	} finally {
+		footer.dispose();
+		await fire(handlers, "session_shutdown", ctx);
+	}
+});
+
+test("independent STAT public lifecycle: results, cache, subscription, folding and MAIN preservation", async (t) => {
+	const home = scopedDoubleEscCancelConfigHome(t);
+	writeFileSync(join(home, "sidebar-tabs.json"), JSON.stringify({ schema: "gentle-pi.sidebar-tabs/v1", policy: "on", main: "on", git: "off", gitHistory: "on", diff: "on", tree: "off", profile: "off", mem: "off", memLocal: "on", memCloud: "on", stats: "on" }));
+	const { pi, handlers } = fakePi();
+	pi.getAllTools = () => [];
+	let network = 0;
+	gentleShell(pi, { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+		activeProfile: () => undefined,
+		fetch: async () => { network++; assert.fail("no integration must not request health"); },
+	});
+	const entries = [
+		{ type: "message", message: { role: "assistant", model: "provider/model", usage: { input: 100, output: 20, cacheRead: 600, cacheWrite: 300, cost: { total: 1.5 } } } },
+		{ type: "message", message: { role: "toolResult", toolName: "bash", isError: true } },
+	];
+	const { ctx, ui } = fakeContext({ entries });
+	let oauth = true;
+	let leaf = "a";
+	ctx.modelRegistry.isUsingOAuth = () => oauth;
+	(ctx.sessionManager as any).getLeafId = () => leaf;
+	(ctx.sessionManager as any).getEntryCount = () => entries.length;
+	await fire(handlers, "session_start", ctx);
+	const root = new VStack([{ component: { render: () => ["TRANSCRIPT"], invalidate() {} }, basis: 0, grow: 1 }]);
+	const host = { mode: "fullscreen", terminal: { rows: 60, columns: 160 }, layoutRoot: root, requestRender() {} };
+	const footer = (ui.footerFactory as any)(host, plainTheme, {
+		getGitBranch: () => "main", getExtensionStatuses: () => new Map(), getAvailableProviderCount: () => 1, onBranchChange: () => () => {},
+	});
+	const boxes = (box: any): any[] => [box, ...(box.children ?? []).flatMap(boxes)];
+	const frame = () => renderLayoutFrame(root, 160, 60, () => {});
+	const scroll = () => boxes(frame().root).find(box => typeof box.component.getContentWidth === "function").component;
+	const rows = (): string[] => scroll().render(50).map(stripAnsi);
+	const text = () => rows().join("\n");
+	const select = (label: string) => {
+		const box = boxes(frame().root).find(box => box.children.length === 0 && stripAnsi(box.component.render(box.rect.width)[0] ?? "").includes("STAT"));
+		assert.ok(box);
+		const x = stripAnsi(box.component.render(box.rect.width)[0]).indexOf(label);
+		assert.ok(x >= 0);
+		box.component.handleMouse({ type: "click", button: "left", x, y: 0, width: 50, height: 3 });
+	};
+	try {
+		const main = text();
+		select("STAT"); frame();
+		await new Promise(resolve => setImmediate(resolve));
+		assert.match(text(), /SESSION[\s\S]*TOOLS[\s\S]*ECOSYSTEM/);
+		assert.doesNotMatch(text(), /HISTORY|Scanning/);
+		assert.match(text(), /60% hit · 600 read/);
+		assert.match(text(), /bash\s+1 call · 1 failed/);
+		assert.match(text(), /\$1\.50 sub/);
+		assert.match(text(), /Pi\s+\d+\.\d+\.\d+\s+runtime/);
+		assert.doesNotMatch(text(), /Engram/);
+		oauth = false;
+		assert.doesNotMatch(text(), / sub/);
+		assert.match(text(), /\$1\.50/);
+		// Only identity changes: aggregate tool calls and failures remain equal.
+		entries[1].message.toolName = "provider/failure";
+		leaf = "b";
+		assert.match(text(), /provider\/failure/);
+		assert.doesNotMatch(text(), /bash/);
+		const y = rows().findIndex(row => /▾ TOOLS/.test(row));
+		assert.ok(y >= 0);
+		scroll().handleMouse({ type: "move", button: "none", x: 4, y, width: 50, height: 55 });
+		scroll().handleMouse({ type: "click", button: "left", x: 4, y, width: 50, height: 55 });
+		assert.match(text(), /▸ TOOLS/);
+		assert.doesNotMatch(text(), /provider\/failure/);
+		select("MAIN");
+		oauth = true;
+		entries[1].message.toolName = "bash";
+		leaf = "c";
+		assert.equal(text(), main);
+		select("STAT");
+		assert.match(text(), /▸ TOOLS/);
+		assert.equal(network, 0);
+		select("MAIN");
+		pi.getAllTools = () => [{ name: "mem_current_project", sourceInfo: { origin: "package", source: "npm:gentle-engram", path: "/fixture/engram/index.ts" } } as ReturnType<typeof pi.getAllTools>[number]];
+		const health: string[] = [];
+		t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+			const url = new URL(String(input));
+			assert.equal(url.hostname, "127.0.0.1");
+			health.push(url.pathname);
+			return Response.json({ status: "ok", version: "3.7.0" });
+		});
+		select("STAT");
+		await settle();
+		assert.deepEqual(health, ["/health"], "STAT reads its own Engram version without activating MEM");
+		assert.match(text(), /Engram\s+3\.7\.0\s+running/);
+	} finally {
+		footer.dispose();
 		await fire(handlers, "session_shutdown", ctx);
 	}
 });

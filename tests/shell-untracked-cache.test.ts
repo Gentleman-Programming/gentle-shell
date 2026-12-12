@@ -24,7 +24,7 @@ async function fixture(t: TestContext) {
 		const io = {
 			lstat: async (path: string) => {
 				const { bytes, mtimeMs } = files.get(path.slice(repo.length + 1))!;
-				return { isFile: () => true, size: bytes.length, mtimeMs };
+				return { isFile: () => true, size: bytes.length, mtimeMs, dev: 1n, ino: 1n, ctimeNs: 1_000_001n, mtimeNs: BigInt(mtimeMs) * 1_000_000n };
 			},
 			read: async (path: string, length: number, offset: number) => {
 				const relative = path.slice(repo.length + 1);
@@ -80,6 +80,19 @@ test("changes to either size or mtime force a new read, never unchanged siblings
 	await after.close();
 });
 
+test("a saved count without a file identity is cold even when size and mtime match", async (t) => {
+	const f = await fixture(t);
+	f.put("text", "a\na\n\n");
+	await fs.mkdir(f.directory, { recursive: true });
+	await fs.writeFile(f.cacheFile, JSON.stringify({ version: 1, entries: { text: { size: 5, mtimeMs: 1, added: 1 } } }));
+	const cold = f.session(); await cold.start(); await cold.close();
+	assert.deepEqual(cold.counts(), [count("text", 3)]);
+	assert.deepEqual(cold.reads, ["text"]);
+	const warm = f.session(); await warm.start(); await warm.close();
+	assert.deepEqual(warm.counts(), cold.counts());
+	assert.deepEqual(warm.reads, []);
+});
+
 test("paths that leave the Git inventory are pruned from the saved snapshot", async (t) => {
 	const f = await fixture(t);
 	f.put("gone", "a\n"); f.put("live", "b\n");
@@ -88,7 +101,7 @@ test("paths that leave the Git inventory are pruned from the saved snapshot", as
 	const after = f.session(); await after.start(); await after.close();
 	assert.deepEqual(after.counts(), [count("live", 1)]);
 	assert.deepEqual(after.reads, []);
-	assert.deepEqual(await f.readCache(), { version: 1, entries: { live: { size: 2, mtimeMs: 1, added: 1 } } });
+	assert.deepEqual(await f.readCache(), { version: 1, entries: { live: { size: 2, mtimeMs: 1, identity: "1:1:1000001:1000000", added: 1 } } });
 	f.files.clear();
 	const empty = f.session(); await empty.start(); await empty.close();
 	assert.deepEqual(empty.counts(), []);
@@ -99,13 +112,14 @@ test("malformed JSON, another version and malformed entries fall back to recount
 	const f = await fixture(t);
 	f.put("text", "one\ntwo\n");
 	await fs.mkdir(f.directory, { recursive: true });
-	for (const data of ["{", JSON.stringify({ version: 2, entries: { text: { size: 8, mtimeMs: 1, added: 100 } } }),
-		JSON.stringify({ version: 1, entries: { text: { size: 8, mtimeMs: 1, added: "not a number" }, "../outside": { size: 2, mtimeMs: 1, added: 1 } } })]) {
+	const identity = "1:1:1000001:1000000";
+	for (const data of ["{", JSON.stringify({ version: 2, entries: { text: { size: 8, mtimeMs: 1, identity, added: 1 } } }),
+		JSON.stringify({ version: 1, entries: { text: { size: 8, mtimeMs: 1, identity, added: "not a number" }, "../outside": { size: 2, mtimeMs: 1, identity, added: 1 } } })]) {
 		await fs.writeFile(f.cacheFile, data);
 		const session = f.session(); await session.start(); await session.close();
 		assert.deepEqual(session.counts(), [count("text", 2)]);
 		assert.deepEqual(session.reads, ["text"]);
-		assert.deepEqual(await f.readCache(), { version: 1, entries: { text: { size: 8, mtimeMs: 1, added: 2 } } });
+		assert.deepEqual(await f.readCache(), { version: 1, entries: { text: { size: 8, mtimeMs: 1, identity: "1:1:1000001:1000000", added: 2 } } });
 	}
 });
 

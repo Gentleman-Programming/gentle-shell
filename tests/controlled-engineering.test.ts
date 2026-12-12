@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { after, before } from "node:test";
+import test, { after, before, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxProvider, getCurrentSystemPrompt, type FauxResponseFactory } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
@@ -176,8 +176,7 @@ test("S2/S6: an organic primary with the option on gets the writer section verba
 	assert.doesNotMatch(VERIFIER, /codegraph/i);
 });
 
-test("the first work request after a transition carries one reminder, including an overflow continuation", async (t) => {
-	writeProfiles();
+async function bindWorkRequests(t: TestContext, resumed = false) {
 	const cwd = join(root, "project");
 	const faux = fauxProvider({ models: [{ id: "first" }, { id: "second" }] });
 	const modelRuntime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "models.json"), allowModelNetwork: false, refreshOnCreate: false });
@@ -189,7 +188,9 @@ test("the first work request after a transition carries one reminder, including 
 		extensionFactories: [createGentleAiExtension({ processEnv: fixtureEnvironment, nativeReviewCli: null, candidateViews: null, resolveTelemetryTriggerBinary: () => { throw new Error("offline fixture"); } })],
 	});
 	await resourceLoader.reload();
-	const { session } = await createAgentSession({ cwd, agentDir: root, modelRuntime, model: faux.getModel(), resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(cwd), noTools: "all" });
+	const sessionManager = SessionManager.inMemory(cwd);
+	if (resumed) sessionManager.appendCustomEntry("fixture.previous-session", {});
+	const { session } = await createAgentSession({ cwd, agentDir: root, modelRuntime, model: faux.getModel(), resourceLoader, settingsManager, sessionManager, noTools: "all" });
 	t.after(() => session.dispose());
 	const errors: string[] = [];
 	await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
@@ -204,6 +205,28 @@ test("the first work request after a transition carries one reminder, including 
 		await session.prompt(label);
 		assert.deepEqual(received.splice(0), [{ rules, reminders }], label);
 	};
+	return { session, faux, received, capture, check, errors };
+}
+
+test("enabling Controlled Engineering after a profile-less resume reminds on the first work request only", async (t) => {
+	writeFileSync(join(configHome, "profiles.json"), JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, profiles: {} }));
+	const { check, errors } = await bindWorkRequests(t, true);
+	writeProfiles({ orchestratorMode: "organic", controlledEngineering: true });
+	await check("first request since enabling", true, 1);
+	await check("unchanged enabled policy", true, 0);
+	assert.deepEqual(errors, []);
+});
+
+test("Controlled Engineering already enabled at startup adds the section without a transition reminder", async (t) => {
+	writeProfiles({ orchestratorMode: "organic", controlledEngineering: true });
+	const { check, errors } = await bindWorkRequests(t);
+	await check("enabled at startup", true, 0);
+	assert.deepEqual(errors, []);
+});
+
+test("the first work request after a transition carries one reminder, including an overflow continuation", async (t) => {
+	writeProfiles();
+	const { session, faux, received, capture, check, errors } = await bindWorkRequests(t);
 	await check("startup", false, 0);
 	writeProfiles({ orchestratorMode: "organic", controlledEngineering: true });
 	await check("off to on", true, 1);

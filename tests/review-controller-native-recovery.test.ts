@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
@@ -423,6 +423,32 @@ test("a committed ABANDON drops the abandoned lineage's dispatch binding (#3482)
 	const result = await __testing.executeReviewControllerOperation({ operation: "abandon", lineageId: "stranded", input: JSON.stringify({ actor: "maintainer", reason: "operator_disposition" }) }, repo, abandonedInventoryNative(calls), undefined, registry, interactiveContext(true));
 	assert.equal(result.mutation_outcome, "committed");
 	assert.equal(registry.hasCurrentBinding(repo), false);
+	assert.equal(existsSync(view.root), false);
+});
+
+// Windows 8.3 short names (C:\Users\AORELL~1) and case-insensitive spellings
+// both name one directory twice; the JS realpath keeps either spelling, so the
+// lineage root key must come from the native realpath (#3482).
+test("ABANDON binds a lineage created through another spelling of the same root (#3482)", async (t) => {
+	const repo = realpathSync.native(mkdtempSync(join(tmpdir(), "gentle-abandon-spelling-")));
+	t.after(() => rmSync(repo, { recursive: true, force: true }));
+	const spelling = join(dirname(repo), basename(repo).toUpperCase());
+	if (!existsSync(spelling) || realpathSync(spelling) === repo) {
+		t.skip("the filesystem exposes no second spelling of one directory");
+		return;
+	}
+	execFileSync("git", ["init", "-q", repo]);
+	execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base"], { cwd: repo });
+	const registry = new CandidateViewRegistry();
+	t.after(() => registry.cleanupAll());
+	const view = registry.create({ contributorRoot: spelling });
+	registry.bindCurrent({ token: view.token, lineageId: "stranded", selectedLenses: ["review-risk"] });
+	assert.equal(registry.resolveWorkspaceRoot("stranded"), repo);
+	assert.equal(registry.currentLineageId(repo), "stranded");
+	const calls: Array<Record<string, unknown>> = [];
+	const result = await __testing.executeReviewControllerOperation({ operation: "abandon", lineageId: "stranded", input: JSON.stringify({ actor: "maintainer", reason: "operator_disposition" }) }, repo, abandonedInventoryNative(calls), undefined, registry, interactiveContext(true));
+	assert.equal(result.mutation_outcome, "committed");
+	assert.equal(registry.hasCurrentBinding(spelling), false);
 	assert.equal(existsSync(view.root), false);
 });
 

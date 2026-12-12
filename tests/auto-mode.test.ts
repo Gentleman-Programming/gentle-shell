@@ -56,7 +56,9 @@ test("production hook classifies companion updates without granting permission t
   assert.equal((await h.call("write",{path:join(h.home,name),content:"{}"})).block,true);
  }
  assert.equal(h.requests.length,3,"a classifier allow cannot override protected authority");
- assert.equal(h.confirmations(),0);
+ // Only the classifier deny offers the one-action approval dialog (#3533, declined by this harness);
+ // protected authority files are blocked before any classifier call or dialog.
+ assert.equal(h.confirmations(),1);
 });
 
 test("normal mode preserves previous guard behavior and named children do not inherit Auto",async t=>{

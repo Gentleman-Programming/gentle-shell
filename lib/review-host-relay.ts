@@ -758,6 +758,7 @@ export async function prepareReviewHostRelaySlot(
 				...reviewerStreamLimits(preparedRequest.environment!),
 				...(preparedRequest.signal === undefined ? {} : { signal: preparedRequest.signal }),
 				routingKey: preparedRequest.routingKey!,
+				...(preparedRequest.routingSource === undefined ? {} : { routingSource: preparedRequest.routingSource }),
 			},
 			{ registry: preparedRequest.reviewerRegistry!, complete: completeSimple,
 				onProgress: publishReviewerProgress,

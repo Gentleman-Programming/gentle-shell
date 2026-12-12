@@ -645,6 +645,7 @@ for (const incompatible of [false, true]) {
    assert.equal(live.outcome.status, "indeterminate");
    ${incompatible ? 'assert.equal(live.attachment.bind("rejected", {}).status, "indeterminate");' : ""}
    ${incompatible ? 'assert.deepEqual(live.attachment.bindStartup("repo", "rejected", {}), { status: "indeterminate", state: { status: "indeterminate", reason: "unavailable-lifecycle" } });' : ""}
+   ${incompatible ? 'assert.deepEqual(live.attachment.bindSnapshot("rejected", {}, "digest"), { status: "indeterminate", state: { status: "indeterminate", reason: "unavailable-lifecycle" } }); assert.deepEqual(live.attachment.bindSnapshot("rejected", {}, "digest"), live.attachment.bind("rejected", {}));' : ""}
    assert.equal(JSON.stringify(manager.getEntries()), before);
    process.stdout.write(JSON.stringify({ status: live.outcome.status, calls, unchanged: true }));
   `;

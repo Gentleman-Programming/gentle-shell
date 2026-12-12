@@ -112,6 +112,8 @@ export interface InProcessReviewerRequest {
 	readonly sessionId?: string;
 	/** e.g. "review-risk" — only used to name the routing config key in refusal messages. */
 	readonly routingKey: string;
+	/** Where the routing's effort is set (e.g. "frozen session profile"); only named in refusal remedies. */
+	readonly routingSource?: string;
 }
 
 export type InProcessReviewerOutcome =
@@ -222,7 +224,11 @@ export function classifyEmptyOutput(assistant: Pick<AssistantMessage, "stopReaso
  * outcome, never a candidate issue, and this message is what a blocked capture
  * returns as its `reason`.
  */
-function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage, requestedMaxTokens: number | undefined): string {
+function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage, requestedMaxTokens: number | undefined, effort: string | undefined, routingSource: string | undefined): string {
+	// The effort in effect and where it is set, so the remedy points at the routing the reviewer actually read.
+	// With no effort set the model still reasons, at its own default, so it is never called "off".
+	const effortState = effort === undefined ? "none set, so the model's default applies" : `now ${effort}`;
+	const effortInEffect = routingSource === undefined ? effortState : `${effortState}; routing from ${routingSource}`;
 	const output = reportedCounter(assistant.usage?.output);
 	const reasoning = reportedCounter(assistant.usage?.reasoning);
 	const facts = [
@@ -233,9 +239,9 @@ function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, rou
 	if (cause === INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET) {
 		// #1483: a stop below the output ceiling is the provider's limit, not the output budget.
 		if (requestedMaxTokens !== undefined && output !== undefined && output < requestedMaxTokens) {
-			return `Reviewer model ${reviewerModel} spent ${output} output tokens on reasoning and the provider stopped below the ${requestedMaxTokens}-token output ceiling before emitting a verdict for ${routingKey} (${facts}). Route this lens to another reviewer model or reduce reasoning. No candidate issue is inferred from this generation failure.`;
+			return `Reviewer model ${reviewerModel} spent ${output} output tokens on reasoning and the provider stopped below the ${requestedMaxTokens}-token output ceiling before emitting a verdict for ${routingKey} (${facts}). Route this lens to another reviewer model or lower its reasoning effort (${effortInEffect}). No candidate issue is inferred from this generation failure.`;
 		}
-		return `Reviewer model ${reviewerModel} exhausted its ${output}-token output budget on reasoning before emitting a verdict for ${routingKey} (${facts}). Route this lens to a reviewer model with a sufficient output ceiling, raise the output budget, or reduce reasoning. No candidate issue is inferred from this generation failure.`;
+		return `Reviewer model ${reviewerModel} exhausted its ${output}-token output budget on reasoning before emitting a verdict for ${routingKey} (${facts}). Lower the reasoning effort for ${routingKey} (${effortInEffect}), or route this lens to a reviewer model with a larger output ceiling. No candidate issue is inferred from this generation failure.`;
 	}
 	return `The provider returned no completion for ${routingKey} from reviewer model ${reviewerModel} (${facts}). Retry the slot. No candidate issue is inferred from this generation failure.`;
 }
@@ -612,7 +618,7 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				// message, so no other empty shape changes its refusal.
 				return finish(cause === undefined
 					? refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, `Reviewer produced no text for ${request.routingKey} (stopReason: ${stopReason ?? "unknown"}).`)
-					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant, requestedMaxTokens), { cause }));
+					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant, requestedMaxTokens, requestedReasoning, request.routingSource), { cause }));
 			}
 
 			const textBytes = Buffer.byteLength(text, "utf8");

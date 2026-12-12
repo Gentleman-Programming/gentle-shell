@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { isolateProcessConfigHome } from "./isolated-config-home.ts";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import {
 	createAgentSessionFromServices,
@@ -18,6 +19,8 @@ import {
 	grantReviewSessionPermission,
 	hasReviewSessionPermission,
 } from "../lib/review-session-standing-permission.ts";
+
+isolateProcessConfigHome();
 
 const LIFECYCLE_SYMBOL = Symbol.for("gentle-pi.test.review-session-permission-lifecycle");
 

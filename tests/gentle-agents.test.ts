@@ -10006,12 +10006,20 @@ test("subagent_send_message is one-way, names subagent_parent_message for interm
 		// S4: the exact message reaches the child unchanged on the normal and
 		// urgent paths, and the success acknowledgements keep their original text.
 		const exact = "Also check lib/ and keep the \u001B[2J escape and\ttab";
+		// The idle urgent message differs from the normal one, so an earlier
+		// normal steer cannot satisfy the urgent assertion.
+		const urgentIdle = "Urgent: report lib/ now, keep the \u001B[2J escape and\ttab";
+		const outboundStart = child.written.length;
 		const queued = await send.execute("plain", { task_id: id, message: exact }, undefined, undefined, ctx);
 		assert.equal(queued.content[0].text, `Message queued for task ${id}.`);
-		const urgentSteered = await send.execute("urgent-steered", { task_id: id, message: exact, urgent: true }, undefined, undefined, ctx);
+		const urgentSteered = await send.execute("urgent-steered", { task_id: id, message: urgentIdle, urgent: true }, undefined, undefined, ctx);
 		assert.equal(urgentSteered.content[0].text, `Message queued for task ${id}.`);
 		await tick();
-		assert.equal(child.written.filter((command) => command.type === "steer").at(-1)?.message, exact);
+		assert.deepEqual(
+			child.written.slice(outboundStart).map(({ id: _requestId, ...command }) => command),
+			[{ type: "steer", message: exact }, { type: "steer", message: urgentIdle }],
+			"the normal and idle urgent messages are each steered once, unchanged and in order",
+		);
 		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
 		await tick();
 		const urgent = await send.execute("urgent", { task_id: id, message: exact, urgent: true }, undefined, undefined, ctx);

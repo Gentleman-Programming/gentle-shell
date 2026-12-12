@@ -51,21 +51,44 @@ test("only the worker declares the parent notification channel; explore and veri
 	}
 });
 
+// Validates the worker's level-2 headings before any slicing, so a missing,
+// duplicated, or rearranged heading fails instead of letting a slice silently
+// cover unintended text.
+function workerSections(worker: string) {
+	const headings = [...worker.matchAll(/^## (.+?)\r?$/gm)].map((match) => ({ title: match[1], index: match.index! }));
+	const find = (title: string) => {
+		const found = headings.filter((heading) => heading.title === title);
+		assert.equal(found.length, 1, `worker must have exactly one "## ${title}" heading`);
+		return headings.indexOf(found[0]);
+	};
+	const section = (title: string, next: string) => {
+		const at = find(title);
+		assert.equal(at + 1, find(next), `"## ${title}" must be followed directly by "## ${next}"`);
+		return worker.slice(headings[at].index, headings[at + 1].index);
+	};
+	const introStart = worker.indexOf("You are the package-owned");
+	assert.ok(introStart >= 0, "worker must open with its role intro");
+	assert.equal(worker.indexOf("You are the package-owned", introStart + 1), -1, "worker must have exactly one role intro");
+	assert.ok(headings.length > 0 && introStart < headings[0].index, "the role intro must precede every section heading");
+	assert.equal(headings[0].title, "Parent notification", "the role intro must be followed directly by \"## Parent notification\"");
+	const intro = worker.slice(introStart, headings[0].index);
+	const rule = section("Parent notification", "Native review boundary");
+	const safety = section("Tool safety", "Memory safety");
+	assert.ok(find("Native review boundary") < find("Tool safety"), "the parent notification rule must precede Tool safety");
+	return { intro, rule, safety };
+}
+
 test("worker body permits parent messages only as best-effort notifications and keeps every other subagent_* ban", () => {
 	const worker = readFileSync(join(agents, "gentle-ai-worker.md"), "utf8");
 	assert.doesNotMatch(worker, /Never delegate or invoke `subagent_\*` tools\./, "the unqualified intro ban contradicts the declared channel");
 	assert.doesNotMatch(worker, /or any `subagent_\*` tool\./, "the unqualified tool-safety ban contradicts the declared channel");
-	const introStart = worker.indexOf("You are the package-owned");
-	const intro = worker.slice(introStart, worker.indexOf("\n## ", introStart));
-	const safety = worker.slice(worker.indexOf("## Tool safety"), worker.indexOf("## Memory safety"));
+	const { intro, rule, safety } = workerSections(worker);
 	for (const [where, text] of [["intro", intro], ["Tool safety", safety]] as const) {
 		assert.match(text, /Never delegate\.|Never stage, commit, push, publish, release, or delegate\./, `${where} keeps the delegation ban`);
 		assert.match(text, /any other `subagent_\*` tool/, `${where} keeps every other subagent_* tool banned`);
 		assert.match(text, /`subagent_parent_message`/, `${where} names the single exception`);
 		assert.match(text, /`kind: "notification"`/, `${where} restricts the exception to notifications`);
 	}
-	const rule = worker.slice(worker.indexOf("## Parent notification"), worker.indexOf("## Native review boundary"));
-	assert.ok(worker.includes("## Parent notification"), "worker documents the parent notification rule");
 	assert.match(rule, /time-sensitive question/);
 	assert.match(rule, /continue (?:the |your )?independent authorized work/);
 	assert.match(rule, /Never send `kind: "query"`/);

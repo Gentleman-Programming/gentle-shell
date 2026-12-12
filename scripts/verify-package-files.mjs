@@ -145,6 +145,11 @@ export const requiredPaths = [
   "lib/agent-assets.ts",
   "lib/telemetry-trigger.ts",
   "lib/session-scratch.ts",
+  // Engram vault: the command, tools, broker client, state and panel.
+  "extensions/gentle-vault.ts",
+  "lib/vault-broker.ts",
+  "lib/vault-state.ts",
+  "lib/vault-panel.ts",
 	"runtime/child-package-injection.mjs",
 	"runtime/gentle-ai-binary.mjs",
 	"runtime/gentle-shell-launcher.mjs",

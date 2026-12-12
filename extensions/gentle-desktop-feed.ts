@@ -46,7 +46,7 @@ import { createSessionStatsFold, type SessionStatsFold } from "../lib/desktop-fe
 import { replayTodo, TODO_DETAILS_KEY, TODO_PROGRESS_EVENT, TODO_TOOL_NAME, type TodoState } from "../lib/shell-todo.ts";
 import { discoverYoloUiAdapter, SUPER_YOLO_STATUS_TEXT, YOLO_DISPLAY, YOLO_STATUS_TEXT, type YoloUiAdapter } from "../lib/yolo-session-policy.ts";
 import { NOTIFICATION_ATTENTION_EVENT } from "../lib/notification-events.ts";
-import { FINISHED_STATUSES } from "../lib/agents-protocol.ts";
+import { desktopSessionBusy } from "../lib/desktop-activity.ts";
 
 // Gentle Shell Desktop feed (odd/tasks/herdr-desktop.md T4, S2): every live
 // Gentle Shell session keeps one bounded JSON snapshot of what its TUI shows
@@ -204,14 +204,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		let live: Live | undefined;
 
 		// Busy: the agent works, or a background job or a subagent of this session runs.
-		const busyNow = (session: Live): boolean => {
-			let working = session.working;
-			try { working = working || session.ctx.isIdle?.() === false; } catch { /* stale context */ }
-			return working
-				|| (session.jobs ?? []).some((job) => job.status === "running")
-				|| (session.agents ?? []).some((agent) => !FINISHED_STATUSES.includes(agent.status));
-		};
-		const markActivity = (session: Live) => { try { session.activity.set(busyNow(session)); } catch { /* never break the feed */ } };
+		const markActivity = (session: Live) => { try { session.activity.set(desktopSessionBusy(session)); } catch { /* never break the feed */ } };
 
 		const owns = (ctx: ExtensionContext | undefined): boolean => {
 			if (!live || live.closed || !ctx) return false;
@@ -330,7 +323,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 				if (session.store.write(snapshot)) session.lastDigest = digest;
 			} catch { /* The feed is display data: it never interrupts Pi. */ }
 		};
-		const scheduler = createDesktopFeedScheduler(flush, timers, { now, busy: () => (live && !live.closed ? busyNow(live) : false) });
+		const scheduler = createDesktopFeedScheduler(flush, timers, { now, busy: () => (live && !live.closed ? desktopSessionBusy(live) : false) });
 		const schedule = () => {
 			const session = live;
 			if (!session || session.closed) return;

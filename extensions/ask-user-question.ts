@@ -12,6 +12,7 @@ import {
 } from "../lib/questionnaire/questionnaire-view.ts";
 import { validateQuestionnaire, type QuestionnaireError } from "../lib/questionnaire/validate.ts";
 import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
+import { DESKTOP_VAULT_PASSPHRASE_MARKER } from "../lib/desktop-rpc.ts";
 
 const QUESTION_TOOL_NAME = "ask_user_question";
 const ASK_USER_QUESTION_BLOCKED_EVENT = "gentle-pi:ask-user-question:blocked";
@@ -23,8 +24,26 @@ const CALL_SUMMARY_LIMIT = 120;
 interface QuestionnaireDetails {
 	cancelled?: boolean;
 	answers?: AnswerRow[];
-	error?: QuestionnaireError;
+	error?: QuestionnaireError | ReservedMarkerError;
 	errorKind?: string;
+}
+
+/** A question or header carrying the vault passphrase marker, which the desktop app shows as a masked field. */
+interface ReservedMarkerError {
+	code: "reserved_marker";
+	message: string;
+	questionIndex: number;
+}
+
+function reservedMarkerError(params: QuestionParams): ReservedMarkerError | undefined {
+	const questions: readonly unknown[] = Array.isArray(params?.questions) ? params.questions : [];
+	const questionIndex = questions.findIndex((question) => {
+		const { question: text, header } = (question ?? {}) as { question?: unknown; header?: unknown };
+		// The dialog title is `${header}: ${question}`.
+		return [text, header, `${String(header)}: ${String(text)}`].some((value) => typeof value === "string" && value.includes(DESKTOP_VAULT_PASSPHRASE_MARKER));
+	});
+	if (questionIndex === -1) return undefined;
+	return { code: "reserved_marker", message: `A question or header may not contain ${DESKTOP_VAULT_PASSPHRASE_MARKER}.`, questionIndex };
 }
 
 /** Content plus details returned by `execute`. */
@@ -39,7 +58,7 @@ interface QuestionnaireToolResult {
  * sentence in `content` plus a machine-readable payload in `details`
  * (`extensions/gentle-todo.ts` returns `Error: ...` with `details.error`).
  */
-function invalidQuestionnaireResult(error: QuestionnaireError): QuestionnaireToolResult {
+function invalidQuestionnaireResult(error: QuestionnaireError | ReservedMarkerError): QuestionnaireToolResult {
 	return {
 		content: [{ type: "text", text: `Invalid questionnaire: ${error.message}` }],
 		details: { error, errorKind: error.code },
@@ -298,7 +317,7 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
 			_onUpdate: undefined,
 			ctx,
 		): Promise<QuestionnaireToolResult> {
-			const error = validateQuestionnaire(params);
+			const error = reservedMarkerError(params) ?? validateQuestionnaire(params);
 			if (error) return invalidQuestionnaireResult(error);
 			const captureAnswers = captureQuestionnaireAnswers(ctx, _toolCallId, params, _signal);
 			if (ctx.mode !== "tui") {

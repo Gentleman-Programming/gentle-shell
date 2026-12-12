@@ -23,7 +23,7 @@ test("the store starts with the canvas defaults and no system field", () => {
 		closeTimer: 0,
 		comments: [],
 		filter: "open",
-		mode: "send",
+		mode: "collect",
 		activeId: null,
 		designCount: 0,
 		focus: null,
@@ -44,6 +44,7 @@ test("the store starts with the canvas defaults and no system field", () => {
 		selected: null,
 		space: false,
 		minimap: true,
+		markers: true,
 		language: "en",
 		languageChoice: "auto",
 	});
@@ -127,7 +128,7 @@ test("the single-field mutators set their one field", () => {
 	const handoffs = { slug: "alpha", chosen: "01-a.html", handoffs: {} };
 	store.setHover(board);
 	store.setCommenting(true);
-	store.setMode("collect");
+	store.setMode("send");
 	store.setHandoffs(handoffs);
 	store.setCompare(compare);
 	store.setToastTimer(9);
@@ -135,6 +136,8 @@ test("the single-field mutators set their one field", () => {
 	store.setMenu(menu);
 	assert.equal(store.state.hoverBoard, board);
 	assert.equal(store.state.commenting, true);
+	assert.equal(store.state.mode, "send");
+	store.setMode("collect");
 	assert.equal(store.state.mode, "collect");
 	assert.equal(store.state.handoffs, handoffs);
 	assert.equal(store.state.compare, compare);
@@ -186,4 +189,18 @@ test("the panel's tab is one of two names, set through setTab", () => {
 	store.setTab("comments");
 	assert.equal(store.state.tab, "comments");
 	assert.throws(() => { (store.state as any).tab = "quality"; }, TypeError);
+});
+
+test("marker visibility starts shown and changes only through setMarkers", () => {
+	const store = createStore();
+	assert.equal(store.state.markers, true, "markers start visible each session");
+	store.setMarkers(false);
+	assert.equal(store.state.markers, false);
+	store.setMarkers(true);
+	assert.equal(store.state.markers, true);
+	store.setMarkers(0 as any);
+	assert.equal(store.state.markers, false, "coerced to boolean");
+	store.setMarkers(1 as any);
+	assert.equal(store.state.markers, true, "coerced to boolean");
+	assert.throws(() => { (store.state as any).markers = false; }, TypeError);
 });

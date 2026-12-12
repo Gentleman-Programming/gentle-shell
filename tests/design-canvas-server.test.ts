@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import type { TestContext } from "node:test";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { DESIGN_CANVAS_ASSETS } from "../lib/design-canvas-assets.ts";
+import { MAX_DESIGN_COMMENTS } from "../lib/design-comments.ts";
 import { designCommentBatchContent, designCommentContent, describeWatchFailure, formatDesignComment, formatDesignCommentBatch, startDesignCanvasServer, type DesignCanvasServerOptions, type DesignComment, type DesignImplementPartRequest } from "../lib/design-canvas-server.ts";
 
 const TOKEN = "test-token-0123456789abcdef";
@@ -1935,4 +1936,259 @@ test("canvas-layout S17: an edited comment's message names it as an edit and quo
 test("describeWatchFailure names the exhausted inotify limit (gentle-shell#3156)", () => {
 	assert.match(describeWatchFailure(Object.assign(new Error("watch failed"), { code: "ENOSPC" })), /fs\.watch failed: ENOSPC .*fs\.inotify\.max_user_watches/);
 	assert.match(describeWatchFailure(new Error("boom")), /fs\.watch failed: /);
+});
+
+test("POST comments/<id>/delete removes open, sent and resolved comments with screenshots, enforces origin/method/content-type rules, and serializes with send-all", async (t) => {
+	const { port, root, base } = await start(t);
+	await postComment(port, { ...VALID, mode: "collect", screenshot: SHOT });
+	await postComment(port, { ...VALID, mode: "send", comment: "Already sent" });
+	await postComment(port, { ...VALID, mode: "collect", comment: "Will resolve" });
+	await postComment(port, { ...VALID, mode: "collect", comment: "Stay" });
+	const [open, sent, resolved, keep] = storedComments(root);
+	assert.equal((await postJson(port, `api/designs/alpha/comments/${resolved.id}/status`, { status: "resolved" })).status, 200);
+	const shotFile = join(root, "alpha", ".screenshots", `${open.id}.png`);
+	assert.equal(existsSync(shotFile), true);
+
+	for (const id of [open.id, sent.id, resolved.id]) {
+		const reply = await postJson(port, `api/designs/alpha/comments/${id}/delete`, {});
+		assert.equal(reply.status, 200, reply.body);
+		assert.deepEqual(JSON.parse(reply.body), { ok: true, id });
+	}
+	assert.equal(existsSync(shotFile), false, "deleted comment screenshot is unlinked");
+	assert.deepEqual(storedComments(root).map((comment) => comment.id), [keep.id]);
+
+	const path = `${base}api/designs/alpha/comments/${keep.id}/delete`;
+	const own = { Origin: `http://127.0.0.1:${port}`, "Content-Type": "application/json" };
+	const file = join(root, "alpha", "comments.json");
+	const before = readFileSync(file, "utf8");
+	assert.equal((await postJson(port, "api/designs/alpha/comments/zzzzzz/delete", {})).status, 404);
+	assert.equal((await postJson(port, "api/designs/missing/comments/zzzzzz/delete", {})).status, 404);
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: { ...own, Origin: "http://evil.example" }, body: "{}" })).status, 403);
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: { ...own, "Content-Type": "text/plain" }, body: "{}" })).status, 415);
+	assert.equal((await rawRequest(port, path, { method: "GET" })).status, 405);
+	assert.equal((await rawRequest(port, path, { method: "DELETE", headers: own })).status, 405);
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: own, body: "not json" })).status, 400);
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: own, body: "{}", host: `evil.example:${port}` })).status, 421);
+	assert.equal(readFileSync(file, "utf8"), before, "refused deletes write nothing");
+
+	// Serializes with an in-flight send-all under exclusive(slug): delete waits until send-all finishes.
+	let releaseBatch!: () => void;
+	const batchHeld = new Promise<void>((resolve) => { releaseBatch = resolve; });
+	let batchStarted!: () => void;
+	const entered = new Promise<void>((resolve) => { batchStarted = resolve; });
+	const { root: gatedRoot } = fixture(t);
+	const gated = await startDesignCanvasServer({ designRoot: gatedRoot, onComment: () => {}, onComments: async () => { batchStarted(); await batchHeld; }, randomToken: () => TOKEN });
+	t.after(() => gated.close());
+	await postComment(gated.port, { ...VALID, mode: "collect" });
+	const [queued] = storedComments(gatedRoot);
+	const sendAllReq = postJson(gated.port, "api/designs/alpha/comments/send-all", {});
+	await entered;
+	let deleteSettled = false;
+	const deleteReq = postJson(gated.port, `api/designs/alpha/comments/${queued.id}/delete`, {}).then((res) => { deleteSettled = true; return res; });
+	await new Promise((resolve) => setTimeout(resolve, 40));
+	assert.equal(deleteSettled, false, "delete waits for in-flight send-all");
+	releaseBatch();
+	assert.equal((await sendAllReq).status, 202);
+	assert.equal((await deleteReq).status, 200);
+	assert.deepEqual(storedComments(gatedRoot), []);
+});
+
+test("POST comments/<id>/delete answers 200 with screenshotError and deletes the record when screenshot cleanup fails with EACCES", async (t) => {
+	if (process.getuid?.() === 0) return t.skip("running as root bypasses 0o555 directory permissions");
+	const { port, root } = await start(t);
+	await postComment(port, { ...VALID, mode: "collect", screenshot: SHOT });
+	const [comment] = storedComments(root);
+	const shotsDir = join(root, "alpha", ".screenshots");
+	const shotFile = join(shotsDir, `${comment.id}.png`);
+	assert.equal(existsSync(shotFile), true);
+	t.after(() => { if (existsSync(shotsDir)) chmodSync(shotsDir, 0o755); });
+	chmodSync(shotsDir, 0o555);
+	let reply: Reply;
+	try {
+		reply = await postJson(port, `api/designs/alpha/comments/${comment.id}/delete`, {});
+	} finally {
+		chmodSync(shotsDir, 0o755);
+	}
+	assert.equal(reply.status, 200, reply.body);
+	assert.deepEqual(JSON.parse(reply.body), {
+		ok: true,
+		id: comment.id,
+		screenshotError: {
+			path: `design/alpha/.screenshots/${comment.id}.png`,
+			reason: "EACCES",
+		},
+	});
+	assert.equal(reply.body.includes(root), false, "response body must not leak host path");
+	assert.deepEqual(storedComments(root), [], "deleted comment record is removed from comments.json");
+	assert.equal(existsSync(shotFile), true, "screenshot file remains on disk when unlink is denied");
+});
+
+test("POST comments/delete removes a batch with screenshots, reports unknown ids, omits screenshotErrors when empty, enforces validation and security rules, and serializes with send-all", async (t) => {
+	const { port, root, base } = await start(t);
+	await postComment(port, { ...VALID, mode: "collect", comment: "Open with shot", screenshot: SHOT });
+	await postComment(port, { ...VALID, mode: "send", comment: "Already sent" });
+	await postComment(port, { ...VALID, mode: "collect", comment: "Will resolve", screenshot: SHOT });
+	await postComment(port, { ...VALID, mode: "collect", comment: "Keep me", screenshot: SHOT });
+	const [open, sent, resolved, keep] = storedComments(root);
+	assert.equal((await postJson(port, `api/designs/alpha/comments/${resolved.id}/status`, { status: "resolved" })).status, 200);
+	const openShot = join(root, "alpha", ".screenshots", `${open.id}.png`);
+	const resolvedShot = join(root, "alpha", ".screenshots", `${resolved.id}.png`);
+	const keepShot = join(root, "alpha", ".screenshots", `${keep.id}.png`);
+	assert.equal(existsSync(openShot), true);
+	assert.equal(existsSync(resolvedShot), true);
+	assert.equal(existsSync(keepShot), true);
+
+	const batchReply = await postJson(port, "api/designs/alpha/comments/delete", { ids: [resolved.id, open.id, sent.id, open.id, "ghost1", "ghost1"] });
+	assert.equal(batchReply.status, 200, batchReply.body);
+	const parsed = JSON.parse(batchReply.body);
+	assert.deepEqual(parsed, { ok: true, deleted: [open.id, sent.id, resolved.id], unknown: ["ghost1"] });
+	assert.equal("screenshotErrors" in parsed, false, "screenshotErrors is omitted when empty");
+	assert.equal(existsSync(openShot), false, "open screenshot is unlinked");
+	assert.equal(existsSync(resolvedShot), false, "resolved screenshot is unlinked");
+	assert.equal(existsSync(keepShot), true, "kept comment screenshot remains");
+	assert.deepEqual(storedComments(root).map((comment) => comment.id), [keep.id]);
+
+	// All-unknown batch returns 200 without rewriting comments.json.
+	const file = join(root, "alpha", "comments.json");
+	const before = readFileSync(file, "utf8");
+	utimesSync(file, 1000, 1000);
+	const beforeMtime = statSync(file).mtimeMs;
+	const noneReply = await postJson(port, "api/designs/alpha/comments/delete", { ids: ["ghost2"] });
+	assert.equal(noneReply.status, 200, noneReply.body);
+	const noneBody = JSON.parse(noneReply.body);
+	assert.deepEqual(noneBody, { ok: true, deleted: [], unknown: ["ghost2"] });
+	assert.equal("screenshotErrors" in noneBody, false);
+	assert.equal(readFileSync(file, "utf8"), before);
+	assert.equal(statSync(file).mtimeMs, beforeMtime, "all-unknown delete writes nothing");
+
+	// Validation: empty, missing, non-array, invalid id, over-limit ids -> 400 invalid-ids.
+	const overLimit = Array.from({ length: MAX_DESIGN_COMMENTS + 1 }, (_, index) => `c${index}`);
+	for (const body of [{}, { ids: [] }, { ids: "abc123" }, { ids: ["../evil"] }, { ids: [keep.id, "bad id"] }, { ids: [123] }, { ids: overLimit }]) {
+		const reply = await postJson(port, "api/designs/alpha/comments/delete", body);
+		assert.equal(reply.status, 400, JSON.stringify(body).slice(0, 60));
+		assert.deepEqual(JSON.parse(reply.body), { error: "invalid-ids" }, JSON.stringify(body).slice(0, 60));
+	}
+
+	// Unknown slug -> 404.
+	assert.equal((await postJson(port, "api/designs/missing/comments/delete", { ids: [keep.id] })).status, 404);
+	assert.equal((await postJson(port, "api/designs/Not_A_Slug/comments/delete", { ids: [keep.id] })).status, 404);
+
+	// Security & protocol checks: Origin, Content-Type, method, Host, token, malformed JSON, body limit.
+	const path = `${base}api/designs/alpha/comments/delete`;
+	const own = { Origin: `http://127.0.0.1:${port}`, "Content-Type": "application/json" };
+	const validBody = JSON.stringify({ ids: [keep.id] });
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: { "Content-Type": "application/json" }, body: validBody })).status, 403, "missing Origin");
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: { ...own, Origin: "http://evil.example" }, body: validBody })).status, 403, "foreign Origin");
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: { ...own, Origin: "null" }, body: validBody })).status, 403, "null Origin");
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: { ...own, "Content-Type": "text/plain" }, body: validBody })).status, 415);
+	const getReply = await rawRequest(port, path, { method: "GET" });
+	assert.equal(getReply.status, 405);
+	assert.equal(getReply.headers.allow, "POST");
+	assert.equal((await rawRequest(port, path, { method: "DELETE", headers: own })).status, 405);
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: own, body: validBody, host: `evil.example:${port}` })).status, 421);
+	assert.equal((await rawRequest(port, `/wrong-token-0123456789abcdef/api/designs/alpha/comments/delete`, { method: "POST", headers: own, body: validBody })).status, 404);
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: own, body: "not json" })).status, 400);
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: own, body: "[]" })).status, 400);
+	assert.equal((await rawRequest(port, path, { method: "POST", headers: own, body: JSON.stringify({ ids: [keep.id], pad: "x".repeat(33 * 1024) }) })).status, 413);
+	assert.equal(readFileSync(file, "utf8"), before, "all refused requests leave comments.json untouched");
+
+	// Corrupt comments.json -> 422 invalid-comments without overwriting.
+	writeFileSync(file, "{ broken");
+	const corrupt = await postJson(port, "api/designs/alpha/comments/delete", { ids: [keep.id] });
+	assert.equal(corrupt.status, 422);
+	assert.equal(JSON.parse(corrupt.body).error, "invalid-comments");
+	assert.equal(readFileSync(file, "utf8"), "{ broken", "corrupt comments.json is never overwritten");
+
+	// Serializes under exclusive(slug) with an in-flight send-all.
+	let releaseBatch!: () => void;
+	const batchHeld = new Promise<void>((resolve) => { releaseBatch = resolve; });
+	let batchStarted!: () => void;
+	const entered = new Promise<void>((resolve) => { batchStarted = resolve; });
+	const { root: gatedRoot } = fixture(t);
+	const gated = await startDesignCanvasServer({ designRoot: gatedRoot, onComment: () => {}, onComments: async () => { batchStarted(); await batchHeld; }, randomToken: () => TOKEN });
+	t.after(() => gated.close());
+	await postComment(gated.port, { ...VALID, mode: "collect", comment: "First queued" });
+	await postComment(gated.port, { ...VALID, mode: "collect", comment: "Second queued" });
+	const queued = storedComments(gatedRoot);
+	const sendAllReq = postJson(gated.port, "api/designs/alpha/comments/send-all", {});
+	await entered;
+	let deleteSettled = false;
+	const deleteReq = postJson(gated.port, "api/designs/alpha/comments/delete", { ids: queued.map((comment) => comment.id) }).then((res) => { deleteSettled = true; return res; });
+	await new Promise((resolve) => setTimeout(resolve, 40));
+	assert.equal(deleteSettled, false, "batch delete waits for in-flight send-all");
+	releaseBatch();
+	assert.equal((await sendAllReq).status, 202);
+	const deleteRes = await deleteReq;
+	assert.equal(deleteRes.status, 200);
+	assert.deepEqual(JSON.parse(deleteRes.body), { ok: true, deleted: queued.map((comment) => comment.id), unknown: [] });
+	assert.deepEqual(storedComments(gatedRoot), []);
+});
+
+test("POST comments/delete answers 200 with screenshotErrors and no host path leaked when screenshot cleanup fails with EACCES", async (t) => {
+	if (process.getuid?.() === 0) return t.skip("running as root bypasses 0o555 directory permissions");
+	const { port, root } = await start(t);
+	await postComment(port, { ...VALID, mode: "collect", comment: "First", screenshot: SHOT });
+	await postComment(port, { ...VALID, mode: "collect", comment: "Plain" });
+	await postComment(port, { ...VALID, mode: "collect", comment: "Second", screenshot: SHOT });
+	const [first, plain, second] = storedComments(root);
+	const shotsDir = join(root, "alpha", ".screenshots");
+	const firstShot = join(shotsDir, `${first.id}.png`);
+	const secondShot = join(shotsDir, `${second.id}.png`);
+	assert.equal(existsSync(firstShot), true);
+	assert.equal(existsSync(secondShot), true);
+	t.after(() => { if (existsSync(shotsDir)) chmodSync(shotsDir, 0o755); });
+	chmodSync(shotsDir, 0o555);
+	let reply: Reply;
+	try {
+		reply = await postJson(port, "api/designs/alpha/comments/delete", { ids: [first.id, plain.id, second.id, "ghost1"] });
+	} finally {
+		chmodSync(shotsDir, 0o755);
+	}
+	assert.equal(reply.status, 200, reply.body);
+	assert.deepEqual(JSON.parse(reply.body), {
+		ok: true,
+		deleted: [first.id, plain.id, second.id],
+		unknown: ["ghost1"],
+		screenshotErrors: [
+			{ id: first.id, path: `design/alpha/.screenshots/${first.id}.png`, reason: "EACCES" },
+			{ id: second.id, path: `design/alpha/.screenshots/${second.id}.png`, reason: "EACCES" },
+		],
+	});
+	assert.equal(reply.body.includes(root), false, "response body must not leak host path");
+	assert.deepEqual(storedComments(root), [], "deleted comment records are removed from comments.json");
+	assert.equal(existsSync(firstShot), true, "first PNG remains on disk when unlink is denied");
+	assert.equal(existsSync(secondShot), true, "second PNG remains on disk when unlink is denied");
+});
+
+test("POST comments/delete accepts a full 500-comment batch of 32-char ids and localhost Origin/Host", async (t) => {
+	const { port, root, base } = await start(t);
+	const ids32 = Array.from({ length: 500 }, (_, index) => `comment_id_${String(index).padStart(21, "0")}`);
+	const file = join(root, "alpha", "comments.json");
+	writeFileSync(file, JSON.stringify({
+		version: 1,
+		comments: ids32.map((id) => ({
+			id,
+			file: VALID.file,
+			selector: VALID.selector,
+			excerpt: VALID.excerpt,
+			comment: VALID.comment,
+			createdAt: "2026-10-26T10:00:00.000Z",
+			status: "open",
+			sentAt: null,
+			resolvedAt: null,
+		})),
+	}));
+	const reply = await rawRequest(port, `${base}api/designs/alpha/comments/delete`, {
+		method: "POST",
+		host: `localhost:${port}`,
+		headers: { Origin: `http://localhost:${port}`, "Content-Type": "application/json" },
+		body: JSON.stringify({ ids: ids32 }),
+	});
+	assert.equal(reply.status, 200, reply.body);
+	const body = JSON.parse(reply.body);
+	assert.equal(body.ok, true);
+	assert.equal(body.deleted.length, 500);
+	assert.deepEqual(body.unknown, []);
+	assert.equal("screenshotErrors" in body, false);
+	assert.deepEqual(storedComments(root), []);
 });

@@ -140,6 +140,7 @@ export function boot(win, doc) {
 		modeSend: $("gd-mode-send"),
 		modeCollect: $("gd-mode-collect"),
 		sendAll: $("gd-send-all"),
+		markersToggle: $("gd-pins-toggle"),
 		panelToggle: $("gd-panel-toggle"),
 		panel: $("gd-panel"),
 		tabs: $("gd-tabs"),
@@ -151,6 +152,13 @@ export function boot(win, doc) {
 		quality: $("gd-quality"),
 		filterOpen: $("gd-filter-open"),
 		filterResolved: $("gd-filter-resolved"),
+		deleteAll: $("gd-delete-all"),
+		deleteAllConfirm: $("gd-delete-all-confirm"),
+		deleteAllQuestion: $("gd-delete-all-question"),
+		deleteAllYes: $("gd-delete-all-yes"),
+		deleteAllNo: $("gd-delete-all-no"),
+		selectAllRow: $("gd-select-all-row"),
+		selectAll: $("gd-select-all"),
 		panelEmpty: $("gd-panel-empty"),
 		list: $("gd-comment-list"),
 		parts: $("gd-parts"),
@@ -203,6 +211,7 @@ export function boot(win, doc) {
 	ctx.i18n.startLanguage();
 	actions.startTheme();
 	actions.setMode(actions.storedMode());
+	actions.setMarkers(true);
 	actions.startRail();
 	actions.startSizes();
 	actions.startTokens();

@@ -41,7 +41,7 @@ export function createStore(initial = {}) {
 		comments: freezeComments([]),
 		filter: "open",
 		// canvas-boot.js restores the stored send mode before anything reads it.
-		mode: "send",
+		mode: "collect",
 		activeId: null,
 		designCount: 0,
 		// The focused board, and the view to restore when focus mode ends.
@@ -77,6 +77,8 @@ export function createStore(initial = {}) {
 		space: false,
 		// The minimap shows (M toggles it).
 		minimap: true,
+		// The comment pins on the artboards show (the top bar's Markers button toggles them for this session).
+		markers: true,
 		// The canvas language (canvas-i18n.js): the one it shows, "es" or "en", and the choice in Settings, "es", "en" or "auto" (the browser's).
 		language: "en",
 		languageChoice: "auto",
@@ -123,6 +125,7 @@ export function createStore(initial = {}) {
 		setSelected(board) { state.selected = board; },
 		setSpace(space) { state.space = space; },
 		setMinimap(show) { state.minimap = show; },
+		setMarkers(show) { state.markers = Boolean(show); },
 		/** The language choice and the language it resolves to. */
 		setLanguage(choice, language) {
 			state.languageChoice = choice;

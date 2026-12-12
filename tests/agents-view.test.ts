@@ -195,7 +195,7 @@ test("fullscreen retains every semantic block and hides Stop for unowned active 
 		for (const line of frame.slice(1, 6)) seen.add(line);
 		view.handleMouse(mouse(4, 2, 60, 8, "wheel", 1));
 	}
-	assert.match([...seen].join("\n"), /Thinking[\s\S]*reasoning retained[\s\S]*Text[\s\S]*answer retained[\s\S]*Tool[\s\S]*output 39[\s\S]*Note[\s\S]*final retained note/);
+	assert.match([...seen].join("\n"), /reasoning retained[\s\S]*answer retained[\s\S]*bash[\s\S]*output 9[\s\S]*output 39[\s\S]*final retained note/);
 	view.handleInput("s");
 	assert.deepEqual(events, []);
 	assert.deepEqual(store.thread("a"), thread, "presentation does not mutate retention");
@@ -229,19 +229,18 @@ test("presentation changes invalidate pointer geometry before another frame", ()
 });
 
 test("renderThreadItem renders labeled text, thinking, tool-output, and note blocks", () => {
-	assert.deepEqual(renderThreadItem({ kind: "text", text: "one two three four" }, plainTheme, 9), ["Text", "  one two", "  three", "  four"]);
-	assert.deepEqual(renderThreadItem({ kind: "thinking", text: "deep\nthoughts" }, plainTheme, 20), ["Thinking", "  deep", "  thoughts"]);
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "one two three four" }, plainTheme, 9), [" one two ", " three   ", " four    "]);
+	assert.deepEqual(renderThreadItem({ kind: "thinking", text: "deep\nthoughts" }, plainTheme, 20), [" deep               ", " thoughts           "]);
 	const output = Array.from({ length: 10 }, (_, index) => `line ${index}`).join("\n");
 	const tool = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: { command: "ls  -la" }, output, running: true, isError: false }, plainTheme, 30);
-	assert.equal(tool[0], "Tool · bash · Running");
-	assert.equal(tool.length, 12, "head, output label, and every retained output line");
-	assert.equal(tool[1], "  Output");
-	assert.equal(tool[2], "    line 0");
-	assert.equal(tool[11], "    line 9");
+	assert.equal(tool.length, 13, "padding rows, the generic head, and every retained output line");
+	assert.equal(tool[1], " bash command=\"ls  -la\"       ");
+	assert.equal(tool[2], " line 0                       ");
+	assert.equal(tool[11], " line 9                       ");
 	// A long output line wraps instead of being clipped, so nothing is hidden.
 	const wide = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: {}, output: "alpha beta gamma delta", running: false, isError: false }, plainTheme, 12);
-	assert.deepEqual(wide.slice(2), ["    alpha", "    beta", "    gamma", "    delta"]);
-	assert.deepEqual(renderThreadItem({ kind: "note", text: "error: boom" }, plainTheme, 30), ["Note", "  error: boom"]);
+	assert.deepEqual(wide.slice(2), [" alpha beta ", " gamma      ", " delta      ", "            "]);
+	assert.deepEqual(renderThreadItem({ kind: "note", text: "error: boom" }, plainTheme, 30), [" error: boom                  "]);
 	assert.equal(taskHeader(task("a"), 61_000), "explore · running · gpt-5.6-terra · 34k · $0.270 · 1m00s");
 });
 
@@ -262,11 +261,11 @@ test("AgentsView renders the frame with the task list and the selected thread's 
 	assert.equal(plain.length, 8);
 	assert.match(plain[0], /^╭─ ❀ Agents · this session · 1 active · 1 finished ─+ \[F Fullscreen\] \[× Close\]╮$/);
 	assert.match(plain[1], /▸ └ ◐ Subagent explore.*explore · running · gpt-5\.6-terra · 34k · \$0\.270 · 1m00s/);
-	assert.match(plain[2], /line 3/, "the thread window follows the tail");
-	assert.match(plain[3], /line 4/);
+	assert.match(plain[2], /line 2/, "the thread window follows the tail");
+	assert.match(plain[3], /line 3/);
 	assert.match(plain.join("\n"), /Subagent worker/, "the session's own finished task now stays listed as history");
 	assert.doesNotMatch(plain.join("\n"), /orchestrator/i);
-	assert.match(plain[4], /line 5/);
+	assert.match(plain[4], /line 4/);
 	assert.match(plain[6], /\[ Follow \].*\[ Open session \].*\[Stop\]/);
 	assert.match(plain[7], /^╰─+╯$/);
 });
@@ -285,15 +284,15 @@ test("AgentsView keys move the selection, scroll, follow, cancel, open, and clos
 	assert.deepEqual(events, ["cancel:a", "open:a"]);
 	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `l${index}\n` }, 2000);
 	view.handleInput("\x1b[5~");
-	assert.match(stripAnsi(view.render(80)[2]), /│ Text +│$/, "page up leaves follow mode and shows the top block label");
-	assert.match(stripAnsi(view.render(80)[3]), /│   l0 +│$/, "page up leaves follow mode and shows the top block body");
+	assert.match(stripAnsi(view.render(80)[2]), /  l0 +│$/, "page up leaves follow mode and shows the top frameless row");
+	assert.match(stripAnsi(view.render(80)[3]), /  l1 +│$/, "page up leaves follow mode and shows the second frameless row");
 	view.handleInput("\x0a");
-	assert.match(stripAnsi(view.render(80)[2]), /│   l3 +│$/, "ctrl+j scrolls one page down across the labeled block");
+	assert.match(stripAnsi(view.render(80)[2]), /  l4 +│$/, "ctrl+j scrolls one page down across the frameless rows");
 	view.handleInput("\x0b");
-	assert.match(stripAnsi(view.render(80)[2]), /│ Text +│$/, "ctrl+k scrolls one page up to the labeled block");
-	assert.match(stripAnsi(view.render(80)[3]), /│   l0 +│$/, "ctrl+k restores the top block body");
+	assert.match(stripAnsi(view.render(80)[2]), /  l0 +│$/, "ctrl+k scrolls one page up to the top frameless row");
+	assert.match(stripAnsi(view.render(80)[3]), /  l1 +│$/, "ctrl+k restores the second frameless row");
 	view.handleInput("f");
-	assert.match(stripAnsi(view.render(80)[2]), /│   l9 +│$/, "f follows the tail again");
+	assert.match(stripAnsi(view.render(80)[2]), /  l8 +│$/, "f follows the tail again");
 	view.handleInput("\x1b");
 	assert.deepEqual(events, ["cancel:a", "open:a", "close"]);
 });
@@ -304,21 +303,21 @@ test("AgentsView clamps thread scrolling at the bottom so the first upward key m
 		try {
 			store.add(task("a"));
 			for (let i = 0; i < 30; i++) store.apply("a", { type: TASK_EVENT.TEXT, text: `line ${i}\n` }, 2000);
-			const bottom = view.render(80).slice(1, 5);
+			const bottom = view.render(80).slice(1, 6);
 			assert.match(bottom.join("\n"), /line 29/);
 			view.handleInput(up);
-			const previousPage = view.render(80).slice(1, 5);
+			const previousPage = view.render(80).slice(1, 6);
 			assert.notDeepEqual(previousPage, bottom, "ordinary upward scrolling still moves one page");
 			view.handleInput(down);
-			assert.deepEqual(view.render(80).slice(1, 5), bottom, "ordinary downward scrolling returns to the bottom");
+			assert.deepEqual(view.render(80).slice(1, 6), bottom, "ordinary downward scrolling returns to the bottom");
 			for (let i = 0; i < 7; i++) {
 				view.handleInput(down);
-				assert.deepEqual(view.render(80).slice(1, 5), bottom, "extra downward presses leave the bottom visible");
+				assert.deepEqual(view.render(80).slice(1, 6), bottom, "extra downward presses leave the bottom visible");
 			}
 			view.handleInput(up);
-			assert.deepEqual(view.render(80).slice(1, 5), previousPage, "the first upward press moves immediately without consuming hidden offset");
+			assert.deepEqual(view.render(80).slice(1, 6), previousPage, "the first upward press moves immediately without consuming hidden offset");
 			view.handleInput("f");
-			assert.deepEqual(view.render(80).slice(1, 5), bottom, "follow still restores the tail");
+			assert.deepEqual(view.render(80).slice(1, 6), bottom, "follow still restores the tail");
 		} finally {
 			view.dispose();
 		}
@@ -414,7 +413,7 @@ test("AgentsView pointer regions hover and select task rows without activating, 
 	assert.deepEqual(events, [], "click selects the task only; it never opens or cancels");
 	view.render(80);
 	assert.equal(view.handleMouse(mouse(50, 2, 80, lines.length, "wheel", -1))?.handled, true, "thread wheel is handled by its viewport");
-	assert.match(stripAnsi(view.render(80)[2]), /thread 6/, "thread wheel moves only the selected thread");
+	assert.match(stripAnsi(view.render(80)[2]), /thread 5/, "thread wheel moves only the selected thread");
 	assert.equal(view.handleMouse(mouse(4, 2, 80, lines.length, "wheel", 1))?.handled, true, "list wheel is handled by its viewport");
 	assert.match(stripAnsi(view.render(80)[1]), / b /, "list wheel changes only the task-list viewport");
 	assert.equal(view.handleMouse(mouse(50, 2, 80, lines.length, "click")), undefined, "thread clicks are inert");
@@ -466,7 +465,7 @@ test("AgentsView narrow drilldown has explicit Back, independent wheel and Open,
 	assert.equal(view.handleMouse(mouse(backX, 0, 40, frame.length, "click"))?.handled, true, "Back is an explicit pointer control");
 	assert.match(view.render(40).map(stripAnsi).join("\n"), /Subagent b/, "Back restores the local List viewport");
 	view.handleInput("\t");
-	assert.match(view.render(40).map(stripAnsi).join("\n"), /thread 7/, "Tab enters Details only for a selected task");
+	assert.match(view.render(40).map(stripAnsi).join("\n"), /thread 5/, "Tab enters Details only for a selected task");
 	view.handleInput("\t");
 	assert.match(view.render(40).map(stripAnsi).join("\n"), /Subagent b/, "Tab returns to List");
 	view.handleInput("\t");
@@ -631,13 +630,13 @@ test("AgentsView footer buttons follow, open only a session-backed selection, an
 	assert.match(stripAnsi(lines.at(-2) ?? ""), /\[ Follow \].*\[ Open session \]/, "buttons render only after the full key-hint row fits");
 
 	view.handleInput("\x1b[5~");
-	assert.match(stripAnsi(view.render(width)[2]), /line 5/, "page up leaves follow mode before the button restores it");
+	assert.match(stripAnsi(view.render(width)[2]), /line 4/, "page up leaves follow mode before the button restores it");
 	assert.equal(view.handleMouse(mouse(followX, footerY, width, lines.length))?.render, true, "button hover requests a distinct frame");
 	assert.equal(view.handleMouse(mouse(followX, footerY, width, lines.length, "press")), undefined, "press is inert");
 	assert.equal(view.handleMouse({ ...mouse(followX, footerY, width, lines.length, "click"), button: "right" }), undefined, "right click is inert");
 	assert.equal(view.handleMouse({ ...mouse(followX, footerY, width, lines.length, "click"), button: "middle" }), undefined, "middle click is inert");
 	assert.equal(view.handleMouse(mouse(followX, footerY, width, lines.length, "click"))?.handled, true);
-	assert.match(stripAnsi(view.render(width)[2]), /line 9/, "Follow returns the selected thread to its tail");
+	assert.match(stripAnsi(view.render(width)[2]), /line 8/, "Follow returns the selected thread to its tail");
 	assert.equal(view.handleMouse(mouse(openX, footerY, width, lines.length, "click"))?.handled, true);
 	assert.deepEqual(events, ["open:a"], "Open delegates the selected task to the existing callback");
 	assert.equal(view.handleMouse(mouse(followX, footerY, width + 1, lines.length, "click")), undefined, "a pre-render resize makes the prior footer geometry inert");
@@ -717,12 +716,12 @@ test("AgentsView rejects cached-height pointer input before the live resize rend
 	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `l${index}\n` }, 2000);
 	view.handleInput("\x1b[5~");
 	const oldFrame = view.render(80);
-	assert.match(stripAnsi(oldFrame[3] ?? ""), /l0/, "manual scrolling establishes a stable pre-resize position");
+	assert.match(stripAnsi(oldFrame[3] ?? ""), /l1/, "manual scrolling establishes a stable pre-resize position");
 	rows = 6;
 	assert.equal(view.handleMouse(mouse(50, 2, 80, oldFrame.length, "wheel", 1)), undefined, "old-height wheel input is inert before the resize frame");
 	const resized = view.render(80);
-	assert.match(stripAnsi(resized[3] ?? ""), /l0/, "the stale wheel leaves manual thread scroll unchanged");
+	assert.match(stripAnsi(resized[3] ?? ""), /l1/, "the stale wheel leaves manual thread scroll unchanged");
 	assert.equal(view.handleMouse(mouse(50, 2, 80, resized.length, "wheel", 1))?.handled, true, "the new-height wheel reaches the rendered thread region");
-	assert.match(stripAnsi(view.render(80)[2] ?? ""), /l0/, "the live wheel scrolls past the semantic block label after the new frame");
+	assert.match(stripAnsi(view.render(80)[2] ?? ""), /l1/, "the live wheel scrolls past the top frameless row after the new frame");
 	view.dispose();
 });

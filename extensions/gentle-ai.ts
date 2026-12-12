@@ -7672,8 +7672,8 @@ function appendSessionProfileStartupRecord(
  * Warn when the current session profile record cannot be read: an invalid record
  * or one from a newer version blocks affected launches instead of falling back.
  */
-function notifySessionProfileProblem(ctx: ExtensionContext): void {
-	const state = readCurrentSessionProfileOutcome(ctx.sessionManager)?.state;
+function notifySessionProfileProblem(ctx: ExtensionContext, outcome?: SessionProfileAppendOutcome): void {
+	const state = (outcome ?? readCurrentSessionProfileOutcome(ctx.sessionManager))?.state;
 	if (state?.status !== "invalid" && state?.status !== "unsupported") return;
 	const file = ctx.sessionManager.getSessionFile?.() ?? "this in-memory session";
 	const where = `${sanitizeTerminalText(file)} entry ${state.entryIndex ?? "?"}${state.lineNumber === undefined ? "" : ` (line ${state.lineNumber})`}`;
@@ -13125,8 +13125,10 @@ function createGentleAiExtensionForTesting(
 			const workflow = resolveSessionWorkflow(ctx, permissionEnvironment);
 			previouslyControlled = workflow.orchestratorMode === "organic" && workflow.controlledEngineering === true;
 		}
-		readSessionProfileAuthority(ctx.sessionManager);
-		if (ctx.hasUI) notifySessionProfileProblem(ctx);
+		// Reuse only this synchronous authority read; later events must revalidate.
+		const observedProfile: { outcome?: SessionProfileAppendOutcome } = {};
+		readSessionProfileAuthority(ctx.sessionManager, observedProfile);
+		if (ctx.hasUI) notifySessionProfileProblem(ctx, observedProfile.outcome);
 		auto.reset();
 		yolo.reset(ctx);
 		// Package-owned children reset local state but never initialize primary defaults.

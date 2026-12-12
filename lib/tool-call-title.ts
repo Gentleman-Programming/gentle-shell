@@ -5,9 +5,8 @@ import { sanitizeTerminalText } from "./terminal-theme.ts";
 
 // The quiet tools' call headline: the one painted line a read, bash, grep,
 // find, ls, edit or write card titles a call with. The main transcript's
-// quiet cards (extensions/quiet-tools.ts) and the Agents overlay's thread
-// cards (lib/agents-thread-view.ts) both format through formatToolCall, so
-// a call reads with the same words in the same roles on either surface:
+// quiet cards (extensions/quiet-tools.ts) format their headline through
+// formatToolCall, so a call reads with the same words in the same roles:
 // the verb in toolTitle (bold), the command, pattern or path in accent,
 // the line range in warning, the secondary details in toolOutput or muted.
 

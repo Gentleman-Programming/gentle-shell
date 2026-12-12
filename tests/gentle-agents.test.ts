@@ -9673,7 +9673,8 @@ test("the orchestrator's usage limit moves the session to the profile's orchestr
 	assert.ok(parent.dialogs.some((line) => /orchestrator: orx\/main hit its usage limit; continuing on orx\/backup \(3\.0x the price\)/.test(line)), parent.dialogs.join("\n"));
 	assert.equal(parent.entries.filter((entry) => entry.customType === "gentle-pi.model-fallback/v1").length, 1);
 	assert.equal(parent.userMessages.length, 1);
-	assert.match(String(parent.userMessages[0]!.content), /continue/i);
+	// The primary failed before any tool ran, so the fallback starts over (#3869).
+	assert.match(String(parent.userMessages[0]!.content), /from the beginning/i);
 	const child = await run({ GENTLE_PI_AGENTS_CHILD: "1" });
 	assert.deepEqual(child.selected, [], "a child leaves its fallback to the parent's runner");
 });

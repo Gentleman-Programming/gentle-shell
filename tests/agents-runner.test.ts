@@ -2798,6 +2798,8 @@ test("a subagent that runs out of quota switches its child to the next model in 
 	const h = harness({ state: { model: { provider: "fb-a", id: "primary" } }, onFallback: (task, change) => { fallbacks.push({ task: task.id, ...change }); } });
 	const task = h.runner.run(request({ model: { provider: "fb-a", id: "primary" }, thinking: "high", fallbacks: [{ model: "fb-b/second", thinking: "medium" }, { model: "fb-c/third" }] }));
 	await tick();
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: { path: "README.md" } });
+	h.children[0].emit({ type: "tool_execution_end", toolCallId: "c1", result: { content: [] }, isError: false });
 	h.children[0].emit(quotaEnd);
 	h.children[0].emit({ type: "agent_settled" });
 	await tick(); await tick(); await tick();
@@ -2815,6 +2817,45 @@ test("a subagent that runs out of quota switches its child to the next model in 
 	const done = await h.runner.waitFor(task.id);
 	assert.equal(done.status, TASK_STATUS.COMPLETED);
 	assert.equal(done.result, "done on the fallback");
+});
+
+test("a fallback after a failure before any work starts the task over; after work it continues (#3869)", async () => {
+	const h = harness({ state: { model: { provider: "fb-sa", id: "dead" } } });
+	const task = h.runner.run(request({ model: { provider: "fb-sa", id: "dead" }, fallbacks: [{ model: "fb-sb/two" }, { model: "fb-sc/three" }] }));
+	await tick();
+	h.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "503 upstream_auth_failed" }] });
+	h.children[0].emit({ type: "agent_settled" });
+	await tick(); await tick(); await tick();
+	assert.equal(h.store.get(task.id)?.model, "fb-sb/two");
+	assert.match(String(h.children[0].written.at(-1)?.message), /from the beginning/);
+	assert.doesNotMatch(String(h.children[0].written.at(-1)?.message), /Continue the task from where it stopped/);
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "c1", toolName: "read", args: { path: "README.md" } });
+	h.children[0].emit({ type: "tool_execution_end", toolCallId: "c1", result: { content: [] }, isError: false });
+	h.children[0].emit(quotaEnd);
+	h.children[0].emit({ type: "agent_settled" });
+	await tick(); await tick(); await tick();
+	assert.equal(h.store.get(task.id)?.model, "fb-sc/three");
+	assert.match(String(h.children[0].written.at(-1)?.message), /Continue the task from where it stopped/);
+});
+
+test("a continued task whose session already ran tools continues on the fallback even when it fails before any new tool (#3869)", async () => {
+	const session = "/sessions/continued.jsonl";
+	const h = harness({ state: { model: { provider: "fb-ca", id: "dead" }, sessionFile: session } });
+	const first = h.runner.run(request({ model: { provider: "fb-ca", id: "dead" } }));
+	await tick();
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "c1", toolName: "edit", args: { path: "a.ts" } });
+	h.children[0].emit({ type: "tool_execution_end", toolCallId: "c1", result: { content: [] }, isError: false });
+	h.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "edited" }], stopReason: "stop" }] });
+	h.children[0].emit({ type: "agent_settled" });
+	assert.equal((await h.runner.waitFor(first.id)).status, TASK_STATUS.COMPLETED);
+	const second = h.runner.run(request({ model: { provider: "fb-ca", id: "dead" }, resumeSessionPath: session, fallbacks: [{ model: "fb-cb/two" }] }));
+	await tick();
+	assert.equal(h.store.get(second.id)?.toolCalls, 0, "the continuation starts its own count at zero");
+	h.children[1].emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "503 upstream_auth_failed" }] });
+	h.children[1].emit({ type: "agent_settled" });
+	await tick(); await tick(); await tick();
+	assert.equal(h.store.get(second.id)?.model, "fb-cb/two");
+	assert.match(String(h.children[1].written.at(-1)?.message), /Continue the task from where it stopped/);
 });
 
 test("errors another model would repeat, or an exhausted chain, fail the subagent as before", async () => {

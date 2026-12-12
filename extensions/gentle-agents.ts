@@ -2090,13 +2090,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		deliveryRetries = 0;
 		endPromptStart();
 	});
-	// The last attempt's messages, kept until the run settles: Pi fires agent_end
-	// on every failed attempt and decides on a retry afterwards.
+	// Every attempt's messages, kept until the run settles: Pi fires agent_end
+	// on every failed attempt and decides on a retry afterwards, and each retry
+	// is a new run whose messages do not carry the earlier attempts' tool work.
 	let lastRunMessages: readonly unknown[] = [];
 	pi.on("agent_end", (event) => {
 		activeAgentRuns = Math.max(0, activeAgentRuns - 1);
 		flushAll();
-		lastRunMessages = event?.messages ?? [];
+		lastRunMessages = [...lastRunMessages, ...(event?.messages ?? [])];
 	});
 	pi.on("message_start", (event, ctx) => {
 		if (!ownsInboundDisplay(ctx) || event.message.role !== "custom") return;

@@ -32,6 +32,11 @@ export function fallbackContinuePrompt(from: string | undefined, to: string, cat
 	return `The previous model${from ? ` (${from})` : ""} stopped with a provider error (${category}). You are now running on ${to}. Continue the task from where it stopped; do not repeat steps that already completed.`;
 }
 
+/** The message for a fallback model when the previous one failed before doing any work: there is nothing to continue. */
+export function fallbackStartOverPrompt(from: string | undefined, to: string, category: TerminalErrorCategory): string {
+	return `The previous model${from ? ` (${from})` : ""} failed with a provider error (${category}) before doing any work: no tools ran and nothing was produced. You are now running on ${to}. Start the task from the beginning, using your tools as needed.`;
+}
+
 /** One line for the human; a pricier fallback says by how much, an unpriced one says so. */
 export function fallbackNotice(change: FallbackChange, prices?: ModelPriceLookup): string {
 	let price = "";

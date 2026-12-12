@@ -1,6 +1,6 @@
 import { pickModel, sharedCooldown, shouldFallBack, type ModelCooldown } from "./model-fallback-policy.ts";
 import type { FallbackChain } from "./model-fallback-store.ts";
-import { fallbackContinuePrompt } from "./model-fallback-notice.ts";
+import { fallbackContinuePrompt, fallbackStartOverPrompt } from "./model-fallback-notice.ts";
 import { isSessionChangeEvidence, type SessionChangeEvidence } from "./session-changes.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -1201,7 +1201,12 @@ export class AgentRunner {
 			const updated = this.store.get(id);
 			try { if (updated) this.hooks.onFallback?.(updated, { from: current ?? "default", to, category: category! }); }
 			catch { /* A notice failure must not stop the switch. */ }
-			const resumed = await this.send(id, { type: "prompt", message: fallbackContinuePrompt(current, to, category!) });
+			// A primary that failed before any tool ran left nothing to continue: the model starts over.
+			// A continuation's own count starts at zero, so earlier tasks of the same session count too.
+			const sessionPath = this.store.get(id)?.sessionPath;
+			const worked = (this.store.get(id)?.toolCalls ?? 0) > 0 || (sessionPath ? this.store.list().some((task) => task.sessionPath === sessionPath && task.toolCalls > 0) : false);
+			const message = worked ? fallbackContinuePrompt(current, to, category!) : fallbackStartOverPrompt(current, to, category!);
+			const resumed = await this.send(id, { type: "prompt", message });
 			if (resumed.success === false) fail(`could not continue on ${to}: ${String(resumed.error ?? "prompt rejected")}`);
 		})().catch((error) => fail(`could not continue: ${error instanceof Error ? error.message : String(error)}`));
 		return true;

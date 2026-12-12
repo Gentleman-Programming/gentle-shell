@@ -4,6 +4,7 @@ import { ModelCooldown } from "../lib/model-fallback-policy.ts";
 import { createOrchestratorFallback } from "../lib/orchestrator-fallback.ts";
 
 const failed = (errorMessage: string) => [{ role: "user", content: "hi" }, { role: "assistant", content: [], stopReason: "error", errorMessage }];
+const worked = (errorMessage: string) => [{ role: "user", content: "hi" }, { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], stopReason: "toolUse" }, { role: "toolResult", toolCallId: "c1", content: [] }, ...failed(errorMessage).slice(1)];
 const ok = [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }];
 
 function setup(options: { chain?: Array<{ model: string; thinking?: "low" | "high" }>; catalog?: string[]; refuse?: string[]; throwing?: string[] } = {}) {
@@ -22,7 +23,7 @@ function setup(options: { chain?: Array<{ model: string; thinking?: "low" | "hig
 		},
 		setThinking: (level) => log.push(`thinking ${level}`),
 		announce: (change) => log.push(`notice ${change.from}->${change.to} ${change.category}`),
-		resume: (message) => log.push(`resume ${/continue/i.test(message)}`),
+		resume: (message) => log.push(`resume ${/from the beginning/.test(message) ? "start-over" : /continue/i.test(message) ? "continue" : "other"}`),
 		thinking: () => "medium",
 		cooldown: new ModelCooldown(),
 		now: () => 1000,
@@ -32,9 +33,21 @@ function setup(options: { chain?: Array<{ model: string; thinking?: "low" | "hig
 
 test("an orchestrator turn that hits its usage limit switches the session model and resumes", async () => {
 	const { fallback, log, current } = setup();
-	assert.equal(await fallback.onSettled(failed("insufficient_quota: monthly usage limit")), true);
+	assert.equal(await fallback.onSettled(worked("insufficient_quota: monthly usage limit")), true);
 	assert.equal(current(), "orc/second");
-	assert.deepEqual(log, ["model orc/second", "thinking high", "notice orc/primary->orc/second quota", "resume true"]);
+	assert.deepEqual(log, ["model orc/second", "thinking high", "notice orc/primary->orc/second quota", "resume continue"]);
+});
+
+test("an orchestrator turn that failed before any tool ran starts over on the fallback; work earlier in the episode keeps the continue wording (#3869)", async () => {
+	const fresh = setup();
+	assert.equal(await fresh.fallback.onSettled(failed("503 upstream_auth_failed")), true);
+	assert.equal(fresh.log.at(-1), "resume start-over");
+	assert.equal(await fresh.fallback.onSettled(failed("503 upstream_auth_failed")), true);
+	assert.equal(fresh.log.at(-1), "resume start-over", "still nothing done after a second failure");
+	const later = setup();
+	assert.equal(await later.fallback.onSettled(worked("overloaded")), true);
+	assert.equal(await later.fallback.onSettled(failed("overloaded")), true);
+	assert.deepEqual(later.log.filter((line) => line.startsWith("resume")), ["resume continue", "resume continue"], "the work of an earlier attempt still counts");
 });
 
 test("the orchestrator never switches on errors another model would repeat, on success or without a chain", async () => {
@@ -79,4 +92,11 @@ test("a fallback step without its own effort runs at the session's original effo
 	await fallback.onSettled(failed("insufficient_quota"));
 	await fallback.onSettled(failed("insufficient_quota"));
 	assert.deepEqual(log.filter((line) => line.startsWith("thinking")), ["thinking high", "thinking medium"]);
+});
+
+test("tool work of an attempt that ended in a non-fallback error still makes the next fallback continue (#3869)", async () => {
+	const { fallback, log } = setup({ chain: [{ model: "orc/second" }] });
+	assert.equal(await fallback.onSettled(worked("prompt is too long: maximum context length")), false);
+	assert.equal(await fallback.onSettled(failed("network error")), true);
+	assert.equal(log.at(-1), "resume continue");
 });

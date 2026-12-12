@@ -241,7 +241,8 @@ async function tailnetAddress(ui: IntercomPairUi, tailnet: IntercomTailnetReader
 	if (choice === undefined) return "cancelled";
 	const device = devices[labels.indexOf(choice)];
 	if (!device) return undefined;
-	const port = await ui.input(`Intercom port on ${device.name}, shown on its pairing screen`, `Enter keeps ${INTERCOM_DEFAULT_PORT}`);
+	// Each title names its default or hint too: Pi's input dialog does not show the placeholder.
+	const port = await ui.input(`Intercom port on ${device.name}, shown on its pairing screen (Enter for ${INTERCOM_DEFAULT_PORT})`, `Enter keeps ${INTERCOM_DEFAULT_PORT}`);
 	if (port === undefined) return "cancelled";
 	return { address: `${device.ipv4}:${port.trim() || INTERCOM_DEFAULT_PORT}`, name: device.name };
 }
@@ -251,12 +252,12 @@ export async function runIntercomLinkFlow(input: { agentHome: string; ui: Interc
 	const { ui } = input;
 	const found = input.address === undefined ? await tailnetAddress(ui, input.tailnet) : undefined;
 	if (found === "cancelled") return CANCELLED;
-	const typed = (found?.address ?? input.address ?? await ui.input("Address of the machine to link, as host:port", "shown on its pairing screen"))?.trim();
+	const typed = (found?.address ?? input.address ?? await ui.input("Address of the machine to link, as host:port, shown on its pairing screen", "shown on its pairing screen"))?.trim();
 	if (!typed) return CANCELLED;
 	const address = parseAddress(typed);
 	if ("error" in address) return outcome("failed", address.error);
 	const suggested = suggestedName(found?.name ?? address.host);
-	const named = await ui.input(`Name for ${typed} on this machine`, `Enter keeps ${suggested}`);
+	const named = await ui.input(`Name for ${typed} on this machine (Enter for ${suggested})`, `Enter keeps ${suggested}`);
 	if (named === undefined) return CANCELLED;
 	const name = named.trim() || suggested;
 	const code = await ui.custom<string | undefined>((tui, theme, _keybindings, done) => new MaskedCodeInput(theme, done, () => tui.requestRender()), { blocked: { kind: "question", message: "Pairing code awaiting input" } });

@@ -136,7 +136,9 @@ test("A on Tailscale picks B from its tailnet, gives only the port, and links af
 	assert.deepEqual(outcome, { status: "linked", text: "Linked to workbox." });
 	assert.deepEqual(lists[0], ["workbox  127.0.0.1  (workbox.tail1234.ts.net)", "nas  100.64.0.9", "Type an address"]);
 	assert.match(titles[0]!, /^Machine to link, from your Tailscale devices/);
-	assert.equal(titles[1], `Intercom port on workbox, shown on its pairing screen | Enter keeps ${INTERCOM_DEFAULT_PORT}`);
+	// Each default is in the title too: Pi's input dialog does not show the placeholder.
+	assert.equal(titles[1], `Intercom port on workbox, shown on its pairing screen (Enter for ${INTERCOM_DEFAULT_PORT}) | Enter keeps ${INTERCOM_DEFAULT_PORT}`);
+	assert.equal(titles[2], `Name for 127.0.0.1:${b.daemon.port} on this machine (Enter for workbox) | Enter keeps workbox`);
 	const read = readIntercomPeers(agentHome);
 	assert.equal(read.status, "valid");
 	const [peer] = read.status === "valid" ? read.config.peers : [];
@@ -160,11 +162,11 @@ test("A without Tailscale, with no online device, or choosing to type, is asked 
 	for (const tailnet of [undefined, async () => undefined, tailnetWith([])]) {
 		const { ui, titles } = scriptedUi({ inputs: [undefined] });
 		assert.deepEqual(await runIntercomLinkFlow({ agentHome: join(tempDir(), "agent-a"), ui, tailnet }), { status: "cancelled", text: "Pairing cancelled; nothing was saved." });
-		assert.deepEqual(titles, ["Address of the machine to link, as host:port | shown on its pairing screen"]);
+		assert.deepEqual(titles, ["Address of the machine to link, as host:port, shown on its pairing screen | shown on its pairing screen"]);
 	}
 	const { ui, titles } = scriptedUi({ pick: (options) => options.at(-1), inputs: ["nonsense"] });
 	assert.equal((await runIntercomLinkFlow({ agentHome: join(tempDir(), "agent-a"), ui, tailnet: tailnetWith([OWN_DEVICE("100.64.0.2")]) })).text, "the address must be <host:port>");
-	assert.equal(titles[1], "Address of the machine to link, as host:port | shown on its pairing screen");
+	assert.equal(titles[1], "Address of the machine to link, as host:port, shown on its pairing screen | shown on its pairing screen");
 });
 
 test("A given an address does not read Tailscale; a dismissed device list or port cancels", async () => {
@@ -173,7 +175,7 @@ test("A given an address does not read Tailscale; a dismissed device list or por
 	const given = scriptedUi({ inputs: [undefined] });
 	assert.equal((await runIntercomLinkFlow({ agentHome: join(tempDir(), "agent-a"), ui: given.ui, address: "127.0.0.1:1", tailnet: counted })).status, "cancelled");
 	assert.equal(read, 0);
-	assert.match(given.titles[0]!, /^Name for 127\.0\.0\.1:1 on this machine/);
+	assert.equal(given.titles[0], "Name for 127.0.0.1:1 on this machine (Enter for peer-127-0-0-1) | Enter keeps peer-127-0-0-1");
 	for (const script of [{ pick: () => undefined }, { pick: (options: string[]) => options[0], inputs: [undefined] }]) {
 		const { ui } = scriptedUi(script);
 		assert.equal((await runIntercomLinkFlow({ agentHome: join(tempDir(), "agent-a"), ui, tailnet: counted })).status, "cancelled");

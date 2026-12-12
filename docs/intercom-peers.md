@@ -59,7 +59,8 @@ commands.
 2. On **A**, run `/gentle:intercom link <host:port>` with B's address. On
    Tailscale, `/gentle:intercom link` alone lists the devices of your tailnet to
    pick B from, and asks only for B's port (Enter keeps 8443). A asks
-   which name to store B under, then takes the code in a hidden field. Each
+   which name to store B under (Enter keeps the name the prompt suggests), then
+   takes the code in a hidden field. Each
    character shows as a dot.
 3. A checks that B holds this code for the certificate it presented. A wrong
    code, or another machine in between, stops here as *unverified*, before the

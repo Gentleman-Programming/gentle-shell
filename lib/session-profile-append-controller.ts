@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import {
  hasSessionProfileCandidateMetadata,
+ readCapturedSessionProfileDisk,
  readSessionProfileDisk,
  type DiskProfileResult,
  type SessionProfileSource,
@@ -265,39 +266,84 @@ export function createSessionProfileAppendController(
   }
   return state;
  }
- function stable(c: Capture): boolean {
-  const now = capture();
+ function unchanged(c: Capture, now: Capture): boolean {
   return sameScope(c, now) && isDeepStrictEqual(c.branch, now.branch);
  }
- function authority(c: Capture, s: Scope) {
-  let missing = c.file === undefined;
-  const state = readSessionProfileDisk(source, {
+ function stable(c: Capture): boolean {
+  return unchanged(c, capture());
+ }
+ function diskOptions(s: Scope, track: { missing: boolean }) {
+  return {
    knownFailedEntryIds: s.failed,
-   readFile(file) {
+   readFile(file: string) {
     try {
      if (!readFile) throw new Error("detached-reader");
      const text = readFile(file);
      s.established = true;
      return text;
     } catch (error) {
-     missing = (error as NodeJS.ErrnoException)?.code === "ENOENT";
-     if (!missing) s.established = true;
+     track.missing = (error as NodeJS.ErrnoException)?.code === "ENOENT";
+     if (!track.missing) s.established = true;
      throw error;
     }
    },
-  });
-  // Accepted observable evidence, not proof of first flush. Only append's exact
-  // NEW record or this controller's still-exact pending selection can activate.
-  // A fresh refresh never restores older unwritten branch entries.
+  };
+ }
+ // Accepted observable evidence, not proof of first flush. Only append's exact
+ // NEW record or this controller's still-exact pending selection can activate.
+ // A fresh refresh never restores older unwritten branch entries.
+ function preflush(
+  missing: boolean,
+  c: Capture,
+  s: Scope,
+  current: () => boolean,
+ ): boolean {
+  return (
+   missing &&
+   !s.established &&
+   !s.ambiguous &&
+   s.failed.size === 0 &&
+   noConversation(c.branch) &&
+   current()
+  );
+ }
+ // Append path: the reader takes its own captures around the file read.
+ function authority(c: Capture, s: Scope) {
+  const track = { missing: c.file === undefined };
+  const state = readSessionProfileDisk(source, diskOptions(s, track));
+  return { state, preflush: preflush(track.missing, c, s, () => stable(c)) };
+ }
+ // Refresh path: `c` is the one capture before the disk read, and exactly one
+ // fresh capture follows it (inside the reader after a successful file read,
+ // otherwise here). That capture is compared in full with `c` and decides both
+ // source stability and preflush; it is never reused by another call.
+ // Two captures suffice because the scope and the branch can only change while
+ // something else runs: nothing here awaits, and the file read is synchronous.
+ // A source whose own getters mutate what they read would defeat any number of
+ // observations, and a cheaper proxy such as the leaf id cannot see that either.
+ function capturedAuthority(c: Capture, s: Scope) {
+  const track = { missing: c.file === undefined };
+  const after: { capture?: Capture; threw?: boolean } = {};
+  const state = readCapturedSessionProfileDisk(
+   { sessionId: c.session, path: c.file, branch: c.branch },
+   diskOptions(s, track),
+   () => {
+    try {
+     after.capture = capture();
+    } catch (error) {
+     after.threw = true;
+     throw error;
+    }
+    return unchanged(c, after.capture);
+   },
+  );
+  // An unobservable post-read source fails the refresh as before.
+  if (after.threw) throw new Error("source");
+  const current = unchanged(c, after.capture ?? capture());
   return {
    state,
-   preflush:
-    missing &&
-    !s.established &&
-    !s.ambiguous &&
-    s.failed.size === 0 &&
-    noConversation(c.branch) &&
-    stable(c),
+   current,
+   preflush: preflush(track.missing, c, s, () => current),
   };
  }
  function selected(c: Capture, s: Scope): Entry | undefined {
@@ -321,8 +367,8 @@ export function createSessionProfileAppendController(
     latest = selected(c, s);
    if (s.pending && !isDeepStrictEqual(s.pending, latest))
     s.pending = undefined;
-   const observed = authority(c, s);
-   if (!stable(c)) {
+   const observed = capturedAuthority(c, s);
+   if (!observed.current) {
     s.pending = undefined;
     return unavailable("source-changed");
    }

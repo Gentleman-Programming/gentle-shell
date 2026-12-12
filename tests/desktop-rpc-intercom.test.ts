@@ -364,7 +364,10 @@ describe("Desktop RPC intercom pairing", { skip: process.platform === "win32" &&
 		const closed = await daemonFor(join(tempDir(), "agent-c"));
 		const port = closed.port;
 		await closed.close();
-		assert.equal(error(await a.call("intercom_link_start", { address: `127.0.0.1:${port}`, code: started.code })).code, "intercom_link_unreachable");
+		assert.deepEqual(error(await a.call("intercom_link_start", { address: `127.0.0.1:${port}`, code: started.code })), {
+			code: "intercom_link_unreachable",
+			message: `peer-127-0-0-1 could not be reached; check that it is serving intercom and that its firewall and, on Tailscale, the tailnet ACL allow TCP port ${port}`,
+		});
 		assert.equal(peersOf(a.agentHome), "missing");
 	});
 

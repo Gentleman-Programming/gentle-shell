@@ -84,7 +84,9 @@ async function daemonClient(socketPath: string, ui: IntercomPairUi, serve: (addr
 	if (running) return running;
 	const self = (await tailnet?.())?.self;
 	const offered = self === undefined ? undefined : showAddress(self, INTERCOM_DEFAULT_PORT);
-	const typed = (await ui.input("Intercom is not serving on this machine. Address to serve on, as host:port", offered ? `Enter keeps ${offered}, this machine's Tailscale address` : "this machine's Tailscale or LAN address and a free port"))?.trim();
+	// The title names the default too: Pi's input dialog does not show the placeholder.
+	const kept = offered ? `${offered}, this machine's Tailscale address` : undefined;
+	const typed = (await ui.input(`Intercom is not serving on this machine. Address to serve on, as host:port${kept ? ` (Enter for ${kept})` : ""}`, kept ? `Enter keeps ${kept}` : "this machine's Tailscale or LAN address and a free port"))?.trim();
 	if (typed === undefined || (typed === "" && offered === undefined)) return CANCELLED;
 	return servedClient(socketPath, typed || offered!, serve);
 }

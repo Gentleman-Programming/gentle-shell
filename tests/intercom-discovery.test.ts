@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -181,6 +182,20 @@ test("A given an address does not read Tailscale; a dismissed device list or por
 	assert.equal((await runIntercomLinkFlow({ agentHome: join(tempDir(), "agent-a"), ui, tailnet: counted })).text, "the address must be <host:port> with a host name or IP address and a port from 1 to 65535");
 });
 
+test("A cannot reach B's address: the failure keeps its prefix, hints at serving, the firewall and the tailnet ACL, and stores nothing", async () => {
+	const free = createServer();
+	await new Promise<void>((resolve) => free.listen(0, "127.0.0.1", resolve));
+	const port = (free.address() as { port: number }).port;
+	await new Promise<void>((resolve) => free.close(() => resolve()));
+	const agentHome = join(tempDir(), "agent-a");
+	const { ui } = scriptedUi({ inputs: ["workbox"], code: "ABCD-EFGH" });
+	assert.deepEqual(await runIntercomLinkFlow({ agentHome, ui, address: `127.0.0.1:${port}` }), {
+		status: "failed",
+		text: `Pairing failed: workbox could not be reached; check that it is serving intercom and that its firewall and, on Tailscale, the tailnet ACL allow TCP port ${port}.`,
+	});
+	assert.deepEqual(readIntercomPeers(agentHome), { status: "missing" });
+});
+
 /** B with no daemon yet: `serve` records the address and starts a real daemon on loopback, as the spawned one would. */
 async function bWithoutDaemon() {
 	const root = tempDir();
@@ -200,7 +215,8 @@ test("B on Tailscale serves on its tailnet address and the default port when its
 	const { ui, titles } = scriptedUi({ inputs: [""] });
 	const outcome = await runIntercomPairFlow({ socketPath: b.socketPath, ui, serve: b.serve, tailnet: tailnetWith([], "100.64.0.1") });
 	assert.deepEqual(b.served, [`100.64.0.1:${INTERCOM_DEFAULT_PORT}`]);
-	assert.equal(titles[0], `Intercom is not serving on this machine. Address to serve on, as host:port | Enter keeps 100.64.0.1:${INTERCOM_DEFAULT_PORT}, this machine's Tailscale address`);
+	// The title carries the default: Pi's input dialog does not show the placeholder.
+	assert.equal(titles[0], `Intercom is not serving on this machine. Address to serve on, as host:port (Enter for 100.64.0.1:${INTERCOM_DEFAULT_PORT}, this machine's Tailscale address) | Enter keeps 100.64.0.1:${INTERCOM_DEFAULT_PORT}, this machine's Tailscale address`);
 	assert.match(titles[1]!, /^Pairing code: /);
 	assert.equal(outcome.status, "cancelled");
 });

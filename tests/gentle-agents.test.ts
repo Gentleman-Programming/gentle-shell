@@ -9887,11 +9887,11 @@ test("S19: subagent_send_message with urgent interrupts the running tool; withou
 		assert.equal((send.parameters as { properties: Record<string, { type: string }> }).properties.urgent?.type, "boolean");
 		assert.match((send as unknown as { description: string }).description, /urgent/);
 		const queued = await send.execute("plain", { task_id: id, message: "Also check lib/" }, undefined, undefined, ctx);
-		assert.equal(queued.content[0].text, `Message queued for task ${id}. (one-way; to receive an intermediate reply ask the child to call subagent_parent_message; best-effort, not guaranteed)`);
+		assert.equal(queued.content[0].text, `Message queued for task ${id}.`);
 		await tick();
 		assert.deepEqual(child.written.filter((command) => command.type === "steer" || command.type === "abort").map((command) => command.type), ["steer"], "a plain message keeps today's steer");
 		const urgent = await send.execute("urgent", { task_id: id, message: "Stop and report now", urgent: true }, undefined, undefined, ctx);
-		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt. (one-way; to receive an intermediate reply ask the child to call subagent_parent_message; best-effort, not guaranteed)`);
+		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt.`);
 		await tick();
 		assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
 		assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, "Stop and report now");
@@ -9919,19 +9919,18 @@ test("subagent_send_message is one-way, names subagent_parent_message for interm
 		assert.match(description, /queued/);
 		assert.doesNotMatch(description, /reaches the child/);
 		// S4: the exact message reaches the child unchanged on the normal and
-		// urgent paths, and each success acknowledgement keeps its leading text
-		// verbatim while appending the one-way best-effort hint.
+		// urgent paths, and the success acknowledgements keep their original text.
 		const exact = "Also check lib/ and keep the \u001B[2J escape and\ttab";
 		const queued = await send.execute("plain", { task_id: id, message: exact }, undefined, undefined, ctx);
-		assert.equal(queued.content[0].text, `Message queued for task ${id}. (one-way; to receive an intermediate reply ask the child to call subagent_parent_message; best-effort, not guaranteed)`);
+		assert.equal(queued.content[0].text, `Message queued for task ${id}.`);
 		const urgentSteered = await send.execute("urgent-steered", { task_id: id, message: exact, urgent: true }, undefined, undefined, ctx);
-		assert.equal(urgentSteered.content[0].text, `Message queued for task ${id}. (one-way; to receive an intermediate reply ask the child to call subagent_parent_message; best-effort, not guaranteed)`);
+		assert.equal(urgentSteered.content[0].text, `Message queued for task ${id}.`);
 		await tick();
 		assert.equal(child.written.filter((command) => command.type === "steer").at(-1)?.message, exact);
 		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
 		await tick();
 		const urgent = await send.execute("urgent", { task_id: id, message: exact, urgent: true }, undefined, undefined, ctx);
-		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt. (one-way; to receive an intermediate reply ask the child to call subagent_parent_message; best-effort, not guaranteed)`);
+		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt.`);
 		await tick();
 		assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, exact);
 		// Error behavior is untouched: an unknown task still reports "not running".

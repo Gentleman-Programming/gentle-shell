@@ -192,6 +192,19 @@ test("persistent delivery failure is bounded and hidden or disposed work cannot 
 	assert.strictEqual(f.delivered(), last);
 });
 
+test("the Changes header shows no file count until the status was read", async () => {
+	const f = fixture({ history: false, diff: true });
+	f.hold(MAIN);
+	f.cards.enter(MAIN);
+	const header = () => f.cards.changesRows(theme, 80, 4)[0]!;
+	assert.match(f.render().join("\n"), /Loading changes…/);
+	assert.doesNotMatch(header(), /\d/, "a loading card must not claim zero changes");
+	f.release(MAIN);
+	await f.settle();
+	assert.match(header(), /CHANGES\s+1\s*$/);
+	f.cards.dispose();
+});
+
 test("initial pending is not an error or a reusable settled snapshot", async () => {
 	const f = fixture();
 	f.hold(WT);

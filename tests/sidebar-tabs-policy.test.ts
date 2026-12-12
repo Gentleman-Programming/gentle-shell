@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { resolveSidebarTabs, writeSidebarTabs } from "../lib/sidebar-tabs-policy.ts";
 
-test("destination preferences persist independently of global Tabs and legacy files remain enabled", t => {
+test("destination preferences persist independently of global Tabs and a file without destinations enables them", t => {
  const home = mkdtempSync(join(tmpdir(), "sidebar-tabs-destinations-"));
  t.after(() => rmSync(home, { recursive: true, force: true }));
  const options = { gentlePiConfigHome: home };
@@ -19,7 +19,7 @@ test("destination preferences persist independently of global Tabs and legacy fi
  assert.deepEqual([resolveSidebarTabs(options).policy, resolveSidebarTabs(options).main, resolveSidebarTabs(options).git], ["on", "off", "on"]);
 });
 
-test("Git card choices persist independently and legacy preferences enable both", t => {
+test("Git card choices persist independently and a file without them enables both", t => {
  const home = mkdtempSync(join(tmpdir(), "sidebar-tabs-cards-"));
  t.after(() => rmSync(home, { recursive: true, force: true }));
  const options = { gentlePiConfigHome: home };

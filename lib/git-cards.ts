@@ -247,7 +247,8 @@ export class SidebarGitCards {
 			if (card) card.changesFrame = cacheable ? { digest, statusRead, placeholderSettled, width, viewport, offset, collapsed, hovered, theme, signature, rows } : undefined;
 			return rows;
 		};
-		const rows = [renderPanelHeader(theme, width, { title: "Changes", count: `${files.length}`, open: !collapsed, hovered })];
+		// Before the first status read the file list is unknown, not empty.
+		const rows = [renderPanelHeader(theme, width, { title: "Changes", count: statusRead ? `${files.length}` : "", open: !collapsed, hovered })];
 		// The tinted surface paints per occupied cell: BODY rows fill the full
 		// width via renderPanelRow (the transparent card path strips that indent).
 		// The header never goes through it: the card chrome parses the leading

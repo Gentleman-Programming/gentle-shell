@@ -1,4 +1,3 @@
-import { truncateToWidth } from "@earendil-works/pi-tui";
 import type { GitRunner } from "./shell-changes.ts";
 import { sanitizeTerminalText } from "./terminal-theme.ts";
 import { renderPanelHeader, renderPanelRow } from "./shell-panel.ts";

@@ -279,3 +279,58 @@ test("S1: a named-agent run stays unreminded across continuation settles until i
 	const result = await session.settle("Implemented.\nRisk: item 3 (shared parser)");
 	assert.equal(result?.continue, true, "the primary run is reminded once the named run settled");
 });
+
+// #3696 regression: Markdown-formatted `Risk: item N` declarations are recognized by both admission and settle reminder,
+// while prose mentions, invalid items, and non-sentence separators remain unrecognized.
+for (const [label, line] of [
+	["bold whole declaration", "**Risk: item 2** (auth guard)"],
+	["code-span whole declaration", "`Risk: item 2` (auth guard)"],
+	["bold label with colon", "**Risk:** item 2 (auth guard)"],
+	["bold label before colon", "**Risk**: item 2 (auth guard)"],
+	["bare bold", "**Risk: item 2**"],
+	["underscore bold", "__Risk: item 2__"],
+	["italic label", "*Risk:* item 2"],
+	["italic whole declaration", "*Risk: item 2*"],
+	["styled item value", "Risk: `item 2` (auth guard)"],
+	["bold item value", "Risk: **item 2** (auth guard)"],
+	["dash list item with bold", "- **Risk: item 2**"],
+	["asterisk list item with bold", "* **Risk: item 2**"],
+	["sentence-start bold", "Done. **Risk: item 2**"],
+	["sentence-start code-span", "Done. `Risk: item 2`"],
+] as const) {
+	test(`#3696: declaredHighRiskItem recognizes Markdown form (${label})`, () => {
+		assert.equal(declaredHighRiskItem(line), 2, line);
+		assert.equal(declaredHighRiskItem(`Summary.\n${line}`), 2, `multiline: ${line}`);
+	});
+}
+
+test("#3696: Markdown prose mentions, none, invalid items, and non-sentence separators stay undefined", () => {
+	for (const text of [
+		"Do not write **Risk: item 3** here.",
+		"Do not write `Risk: item 3` here.",
+		"Do not write **Risk:** item 3 here.",
+		"Done.\n**Risk: none**",
+		"Done.\n`Risk: none`",
+		"Done.\n**Risk:** none",
+		"**Risk: item 7**",
+		"**Risk: item 0**",
+		"**Risk: item 12**",
+		"`Risk: item 12`",
+		"Independent verification; **Risk: item 2** (auth guard).",
+		"Verification of the parser, **Risk: item 2** (auth guard).",
+		"Verify it.**Risk: item 2**",
+	]) {
+		assert.equal(declaredHighRiskItem(text), undefined, text);
+	}
+});
+
+test("#3696: the settle reminder fires for Markdown-formatted Risk declarations", async () => {
+	const reminders = createVerifierSettleReminders<string>();
+	reminders.userPrompt("s");
+	assert.equal(reminders.beforeSettle("s", "Done.\n**Risk: item 2** (auth guard)"), verifierSettleReminderText(2));
+	const session = hookedExtension();
+	await session.input();
+	const result = await session.settle("Implemented.\n`Risk: item 2` (auth guard)");
+	assert.equal(result?.continue, true);
+	assert.equal(result?.entries?.[0]?.content, verifierSettleReminderText(2));
+});

@@ -12,10 +12,11 @@ import { contextBackstopReached, type MeasuredContext } from "./context-backstop
 // context backstop. The agent catalog has no generic verifier alias, so only `gentle-ai-verify` is gated.
 export const VERIFIER_NAMES = ["gentle-ai-verify"];
 // A declaration that starts a line (optionally as a list item) or a sentence (after `.`, `!` or `?` and a space) with
-// `Risk:` whose first entry is `item N` with N in 1-6, for example `Risk: item 3 (shared parser)`, `- Risk: item 2,
-// item 3 (reason)` or `... on top of ebf3f35. Risk: item 1 (migration)`. `Risk: none` and a mention inside a
-// sentence ("Do not write Risk: item 3") do not start one. The capture is the first named item.
-const HIGH_RISK_ITEM_LINE = /(?:^[ \t]*(?:[-*+][ \t]+)?|[.!?][ \t]+)Risk:[ \t]*item[ \t]+([1-6])(?!\d)/m;
+// `Risk:` whose first entry is `item N` with N in 1-6, allowing optional Markdown emphasis/code-span markers (`*`, `_`,
+// `` ` ``) around `Risk:` and/or `item N`, for example `Risk: item 3 (shared parser)`, `**Risk: item 2** (auth guard)`,
+// `- Risk: item 2, item 3 (reason)` or `... on top of ebf3f35. Risk: item 1 (migration)`. `Risk: none` and a mention
+// inside a sentence ("Do not write Risk: item 3") do not start one. The capture is the first named item.
+const HIGH_RISK_ITEM_LINE = /(?:^[ \t]*(?:[-*+][ \t]+)?|[.!?][ \t]+)[*_`]{0,3}Risk[*_`]{0,3}:[*_`]{0,3}[ \t]*[*_`]{0,3}item[ \t]+([1-6])(?!\d)/m;
 export const VERIFIER_RISK_REJECTION =
 	"An independent verifier runs only for a change that declares a named high-risk item (`Risk: item N` from the Task Size list in the task). A supported `Risk: item N` declaration starts a line (optionally after a list marker like `- `) or a sentence (after `.`, `!` or `?` and a space), for example `Risk: item 2 (authorization tokens)`; a declaration after another separator such as `; ` or `,` is not recognized. No supported `Risk: item N` declaration was recognized in the launch `task` or `context`: run its focused test and suite inline yourself now; do not retry the launch, and never add a Risk line or create a feature document only to get a verifier admitted.";
 

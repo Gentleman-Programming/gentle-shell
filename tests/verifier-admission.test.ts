@@ -187,6 +187,42 @@ test("S2/S5: placement grammar admits line/sentence starts and blocks other sepa
 	assert.equal(verdict("Spec: odd/tasks/missing.md"), true, "a missing feature document does not admit");
 });
 
+// gentle-shell#3696: Markdown emphasis/code-span forms declare `Risk: item N` while keeping the #2478 placement strictness.
+test("#3696: Markdown Risk declarations admit the verifier and keep #2478 strictness", (t) => {
+	const root = workspace(false);
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const verdict = (task: string) => rejectUnriskedVerifierLaunch({ agent: "gentle-ai-verify", task }, { root, contextUsage: quiet })?.block === true;
+	for (const task of [
+		"Verify.\n**Risk: item 2** (auth guard)",
+		"Verify.\n`Risk: item 2` (auth guard)",
+		"Verify.\n**Risk:** item 2 (auth guard)",
+		"Verify.\n__Risk: item 2__",
+		"Verify.\n*Risk:* item 2",
+		"Verify.\n- **Risk: item 2**",
+		"Verify.\n* **Risk: item 2**",
+		"Verify.\n- Risk: item 2",
+		"Done. **Risk: item 2**",
+	]) {
+		assert.equal(verdict(task), false, `${JSON.stringify(task)} must admit`);
+	}
+	assert.equal(
+		rejectUnriskedVerifierLaunch({ agent: "gentle-ai-verify", task: "Verify it.", context: "**Risk: item 2** (auth guard)" }, { root, contextUsage: quiet }),
+		undefined,
+		"Markdown form in context admits",
+	);
+	for (const task of [
+		"Do not write **Risk: item 3** here.",
+		"Do not write `Risk: item 3` here.",
+		"Independent verification; **Risk: item 2** (auth guard).",
+		"Verification of the parser, **Risk: item 2** (auth guard).",
+		"Verify.\n**Risk: none**",
+		"Verify.\n**Risk: item 7**",
+		"Verify it.**Risk: item 2**",
+	]) {
+		assert.equal(verdict(task), true, `${JSON.stringify(task)} must block`);
+	}
+});
+
 // gentle-shell#2478 S2-S4: the docs section states the strict grammar, the assessment≠admission split, and that the
 // post-denial disposition is launch-scoped with no gate-level retry. Covers S2, S3, S4.
 test("S2/S3/S4: delegated-verification documents placement, assessment≠admission and post-denial disposition", () => {

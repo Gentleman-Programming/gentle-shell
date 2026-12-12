@@ -51,7 +51,7 @@ const TEXT = Object.freeze({
 	showMarkersTitle: "Show markers",
 });
 
-const LIMITS = { pins: 500 };
+const LIMITS = { pins: 500, batch: 500 };
 const MODE_KEY = "gentle-design:send-mode";
 
 export function init(ctx) {
@@ -342,6 +342,10 @@ export function init(ctx) {
 		return deleteWarning.text;
 	}
 
+	function activeDeleteWarning() {
+		return currentDeleteWarning(state.slug);
+	}
+
 	async function loadComments() {
 		const slug = state.slug;
 		if (!slug) return;
@@ -357,14 +361,14 @@ export function init(ctx) {
 			return;
 		}
 		if (token !== loadToken || slug !== state.slug || !Array.isArray(comments)) return;
-		const activeGone = Boolean(state.activeId && !comments.some((comment) => comment.id === state.activeId));
-		const previousActiveId = activeGone ? state.activeId : null;
-		const clearedBoard = activeGone ? boardForComment(previousActiveId) : null;
-		store.setComments({ comments });
-		if (activeGone) {
-			store.setComments({ activeId: null });
-			clearHighlight(clearedBoard, previousActiveId);
-		}
+		if (deleteWarning && !deleteWarning.keepAcrossRefresh) deleteWarning = null;
+		const nextIds = new Set(comments.map((comment) => comment.id));
+		const vanished = state.comments
+			.filter((comment) => !nextIds.has(comment.id))
+			.map((comment) => [comment.id, state.boards.find((board) => board.artboard.file === comment.file) ?? null]);
+		const activeGone = Boolean(state.activeId && !nextIds.has(state.activeId));
+		store.setComments({ comments, ...(activeGone ? { activeId: null } : {}) });
+		for (const [id, board] of vanished) clearHighlight(board, id);
 		eachSurface(sendPins);
 		renderComments();
 	}
@@ -426,8 +430,9 @@ export function init(ctx) {
 		}
 		if (slug !== state.slug) return;
 		if (!reply.ok) {
-			deleteWarning = null;
-			setStatus(T.notDeleted(reply.body.reason || reply.body.error || T.error), true);
+			const failureText = T.notDeleted(reply.body.reason || reply.body.error || T.error);
+			deleteWarning = { slug, text: failureText, keepAcrossRefresh: false };
+			setStatus(failureText, true);
 			renderComments();
 			await loadComments();
 			if (slug !== state.slug) return;
@@ -436,7 +441,7 @@ export function init(ctx) {
 		}
 		if (reply.body?.screenshotError && typeof reply.body.screenshotError.path === "string") {
 			const warning = T.deletedScreenshotFailed(reply.body.screenshotError.path, reply.body.screenshotError.reason || T.error);
-			deleteWarning = { slug, text: warning };
+			deleteWarning = { slug, text: warning, keepAcrossRefresh: true };
 			setStatus(warning, true);
 		} else {
 			deleteWarning = null;
@@ -468,47 +473,66 @@ export function init(ctx) {
 		confirmingDeleteAll = false;
 		ids.forEach((id) => deleting.add(deleteKey(slug, id)));
 		renderComments();
-		let reply;
+		const deletedIds = [];
+		const unknownIds = [];
+		const screenshotErrors = [];
+		let failedReply = null;
 		try {
-			reply = await postJson(`api/designs/${encodeURIComponent(slug)}/comments/delete`, { ids }).catch((error) => ({ ok: false, body: { error: error.message } }));
+			for (let start = 0; start < ids.length; start += LIMITS.batch) {
+				const chunk = ids.slice(start, start + LIMITS.batch);
+				const reply = await postJson(`api/designs/${encodeURIComponent(slug)}/comments/delete`, { ids: chunk }).catch((error) => ({ ok: false, body: { error: error.message } }));
+				if (!reply.ok) {
+					failedReply = reply;
+					break;
+				}
+				const chunkDeleted = Array.isArray(reply.body?.deleted) ? reply.body.deleted : chunk;
+				const chunkUnknown = Array.isArray(reply.body?.unknown) ? reply.body.unknown : [];
+				const chunkErrors = Array.isArray(reply.body?.screenshotErrors) ? reply.body.screenshotErrors : [];
+				deletedIds.push(...chunkDeleted);
+				unknownIds.push(...chunkUnknown);
+				screenshotErrors.push(...chunkErrors);
+			}
 		} finally {
 			deletingAllSlugs.delete(slug);
 			ids.forEach((id) => deleting.delete(deleteKey(slug, id)));
 		}
 		if (slug !== state.slug) return;
-		if (!reply.ok) {
-			deleteWarning = null;
-			setStatus(T.notDeletedAll(reply.body?.reason || reply.body?.error || T.error), true);
+		const absentIds = [...deletedIds, ...unknownIds];
+		const absentSet = new Set(absentIds);
+		if (absentIds.length > 0) {
+			const boardById = new Map(ids.map((id) => [id, boardForComment(id) ?? initialBoardById.get(id) ?? null]));
+			for (const id of absentIds) {
+				selected.delete(id);
+				clearHighlight(boardById.get(id) ?? boardForComment(id), id);
+			}
+			const nextComments = state.comments.filter((comment) => !absentSet.has(comment.id));
+			store.setComments({ comments: nextComments, ...(state.activeId && absentSet.has(state.activeId) ? { activeId: null } : {}) });
+			eachSurface(sendPins);
+		}
+		const screenshotWarning = screenshotErrors.length > 0
+			? screenshotErrors.length === 1 && typeof screenshotErrors[0]?.path === "string"
+				? T.deletedAllScreenshotFailedOne(deletedIds.length, screenshotErrors[0].path, screenshotErrors[0].reason || T.error)
+				: T.deletedAllScreenshotFailedMany(deletedIds.length, screenshotErrors.length)
+			: null;
+		if (failedReply) {
+			const failureText = T.notDeletedAll(failedReply.body?.reason || failedReply.body?.error || T.error);
+			const message = screenshotWarning ? `${screenshotWarning} (${failureText})` : failureText;
+			deleteWarning = { slug, text: message, keepAcrossRefresh: Boolean(screenshotWarning) };
+			setStatus(message, true);
 			renderComments();
 			await loadComments();
 			if (slug !== state.slug) return;
 			if (needsViewportFocus()) els.viewport.focus();
 			return;
 		}
-		const deletedIds = Array.isArray(reply.body?.deleted) ? reply.body.deleted : ids;
-		const boardById = new Map(ids.map((id) => [id, boardForComment(id) ?? initialBoardById.get(id) ?? null]));
 		ids.forEach((id) => selected.delete(id));
-		for (const id of deletedIds) {
-			clearHighlight(boardById.get(id) ?? boardForComment(id), id);
-		}
-		const screenshotErrors = Array.isArray(reply.body?.screenshotErrors) ? reply.body.screenshotErrors : [];
-		if (screenshotErrors.length > 0) {
-			let warning;
-			if (screenshotErrors.length === 1 && typeof screenshotErrors[0]?.path === "string") {
-				warning = T.deletedAllScreenshotFailedOne(deletedIds.length, screenshotErrors[0].path, screenshotErrors[0].reason || T.error);
-			} else {
-				warning = T.deletedAllScreenshotFailedMany(deletedIds.length, screenshotErrors.length);
-			}
-			deleteWarning = { slug, text: warning };
-			setStatus(warning, true);
+		if (screenshotWarning) {
+			deleteWarning = { slug, text: screenshotWarning, keepAcrossRefresh: true };
+			setStatus(screenshotWarning, true);
 		} else {
 			deleteWarning = null;
 			setStatus(T.deletedAllDone(deletedIds.length), false);
 		}
-		const deletedSet = new Set(deletedIds);
-		const nextComments = state.comments.filter((comment) => !deletedSet.has(comment.id));
-		store.setComments({ comments: nextComments, ...(state.activeId && deletedSet.has(state.activeId) ? { activeId: null } : {}) });
-		eachSurface(sendPins);
 		renderComments();
 		await loadComments();
 		if (slug !== state.slug) return;
@@ -534,6 +558,7 @@ export function init(ctx) {
 		sendingAll = false;
 		if (!reply.ok) setStatus(T.notSentAll(reply.body.reason || reply.body.error || T.error), true);
 		else setStatus(reply.body.sent ? T.sentAll(reply.body.sent) : T.noneUnsent, false);
+		renderList();
 		await loadComments();
 	});
 
@@ -656,5 +681,5 @@ export function init(ctx) {
 
 	els.comment.addEventListener("click", () => setCommenting(!state.commenting));
 
-	return { relabel, storedMode, sendPins, detachedKey, renderPins, renderList, renderComments, loadComments, setMode, setPanel, setMarkers, closePinMenu, readRects, setCommenting };
+	return { relabel, storedMode, sendPins, detachedKey, renderPins, renderList, renderComments, loadComments, activeDeleteWarning, setMode, setPanel, setMarkers, closePinMenu, readRects, setCommenting };
 }

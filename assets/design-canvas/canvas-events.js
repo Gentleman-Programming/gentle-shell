@@ -15,12 +15,33 @@ export function init(ctx) {
 	function connectEvents() {
 		const source = new win.EventSource(`${base}events`);
 		let disconnectText = null;
+		let stashedStatus = null;
 		source.addEventListener("open", () => {
-			if (disconnectText !== null && els.status.textContent === disconnectText) setStatus("", false);
+			if (disconnectText !== null && els.status.textContent === disconnectText) {
+				if (stashedStatus && stashedStatus.slug === state.slug && actions.activeDeleteWarning?.() === stashedStatus.warning) {
+					setStatus(stashedStatus.text, stashedStatus.isError);
+				} else setStatus("", false);
+			}
 			disconnectText = null;
+			stashedStatus = null;
 		});
 		source.addEventListener("error", () => {
-			disconnectText = T.disconnected;
+			if (disconnectText !== null && els.status.textContent !== disconnectText) {
+				disconnectText = null;
+				stashedStatus = null;
+			}
+			if (stashedStatus && stashedStatus.slug !== state.slug) {
+				disconnectText = null;
+				stashedStatus = null;
+			}
+			if (disconnectText === null) {
+				const warning = actions.activeDeleteWarning?.() ?? null;
+				if (warning && els.status.textContent && els.status.textContent !== T.disconnected) {
+					stashedStatus = { text: els.status.textContent, isError: els.status.classList.contains("gd-error"), slug: state.slug, warning };
+				}
+			}
+			const baseText = stashedStatus && stashedStatus.slug === state.slug && stashedStatus.isError && actions.activeDeleteWarning?.() === stashedStatus.warning ? stashedStatus.warning : null;
+			disconnectText = baseText ? `${baseText} (${T.disconnected})` : T.disconnected;
 			setStatus(disconnectText, true);
 		});
 		source.addEventListener("show", (event) => {

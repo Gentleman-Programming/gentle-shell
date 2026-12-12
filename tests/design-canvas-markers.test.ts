@@ -1332,11 +1332,19 @@ test("loadComments sends gd:clear when a refresh removes the active comment (inc
 	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
 	const clearsAfterSelect = canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear").length;
 
-	// Refresh that still contains c1 must NOT send gd:clear.
+	// Refresh that drops non-active c2 while retaining c1 sends id-scoped gd:clear only for vanished c2 and keeps c1 active.
 	canvas.replies[COMMENTS_URL] = { comments: [c1] };
 	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
 	await settle();
-	assert.equal(canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear").length, clearsAfterSelect, "highlight preserved when active comment still exists");
+	const clearsAfterDropC2 = canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear");
+	assert.equal(clearsAfterDropC2.length, clearsAfterSelect + 1, "vanished non-active comment c2 receives gd:clear");
+	assert.deepEqual(clearsAfterDropC2.at(-1), { type: "gd:clear", id: "c2" });
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
+
+	// Refresh that drops nothing sends no gd:clear and keeps c1 active.
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear").length, clearsAfterSelect + 1, "highlight preserved when nothing vanished");
 	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
 
 	// Start bulk delete of c1; SSE comments.json refresh completes BEFORE bulk delete response resolves.
@@ -1346,7 +1354,9 @@ test("loadComments sends gd:clear when a refresh removes the active comment (inc
 	canvas.replies[COMMENTS_URL] = { comments: [] };
 	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
 	await settle();
-	assert.equal(canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear").length, clearsAfterSelect + 1, "loadComments sends gd:clear when active comment disappears");
+	const clearsAfterDropC1 = canvas.boards[0].frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear");
+	assert.equal(clearsAfterDropC1.length, clearsAfterSelect + 2, "loadComments sends gd:clear when active comment disappears");
+	assert.deepEqual(clearsAfterDropC1.at(-1), { type: "gd:clear", id: "c1" });
 	assert.equal(cardItems(canvas).length, 0);
 
 	bulkDel.resolve({ ok: true, deleted: ["c1"], unknown: [] });
@@ -1436,10 +1446,11 @@ test("delayed SSE comments.json refresh failures after single and bulk deletion 
 	assert.equal($(canvas, "gd-status").textContent, `${singleWarning1} (comments.json for alpha cannot be read: sse read failed 1)`);
 	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
 
-	// Stale first refresh resolving later must not clobber status or rendered cards; second SSE failure must not nest parentheses.
-	firstSingleRefresh.resolve({ comments: [c2, c3, c4, c5] });
+	// Stale first refresh resolving later with a distinct snapshot must not clobber status or rendered cards; second SSE failure must not nest parentheses.
+	firstSingleRefresh.resolve({ comments: [c1, c2, c3, c4, c5] });
 	await settle();
 	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c2", "c3", "c4", "c5"]);
+	assert.equal($(canvas, "gd-status").textContent, `${singleWarning1} (comments.json for alpha cannot be read: sse read failed 1)`);
 	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "sse read failed 2" };
 	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
 	await settle();
@@ -1492,9 +1503,10 @@ test("delayed SSE comments.json refresh failures after single and bulk deletion 
 	assert.equal($(canvas, "gd-status").textContent, `${bulkWarning} (comments.json for alpha cannot be read: bulk pending sse fail)`);
 	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
 
-	firstBulkRefresh.resolve({ comments: [c5] });
+	firstBulkRefresh.resolve({ comments: [c3, c4, c5] });
 	await settle();
 	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c5"]);
+	assert.equal($(canvas, "gd-status").textContent, `${bulkWarning} (comments.json for alpha cannot be read: bulk pending sse fail)`);
 	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "bulk sse fail 2" };
 	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
 	await settle();
@@ -1844,13 +1856,35 @@ test("live reload open event clears only its own disconnected status and preserv
 	assert.equal(status.textContent, warning1, "live reload open without prior disconnect preserves deletion warning");
 	assert.equal(status.classes.has("gd-error"), true);
 
-	// Subsequent failing comments.json refresh still combines with the preserved deleteWarning.
+	// Disconnect while cleanup warning is active combines without dropping it, repeated errors do not nest, and reconnect restores it.
+	await canvas.serverEvent("error", {});
+	assert.equal(status.textContent, `${warning1} (Live reload disconnected, retrying…)`);
+	assert.equal(status.classes.has("gd-error"), true);
+	await canvas.serverEvent("error", {});
+	assert.equal(status.textContent, `${warning1} (Live reload disconnected, retrying…)`, "repeated disconnect errors do not nest");
+	await canvas.serverEvent("open", {});
+	assert.equal(status.textContent, warning1, "reconnect restores active cleanup warning");
+	assert.equal(status.classes.has("gd-error"), true);
+
+	// Subsequent failing comments.json refresh still combines with the preserved deleteWarning after reconnect.
 	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "refresh failed" };
 	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
 	await settle();
-	assert.equal(status.textContent, `${warning1} (comments.json for alpha cannot be read: refresh failed)`);
+	const combinedRefreshWarning = `${warning1} (comments.json for alpha cannot be read: refresh failed)`;
+	assert.equal(status.textContent, combinedRefreshWarning);
 
-	// Disconnect followed by reconnect clears its own disconnected error.
+	// Disconnect and reconnect while combined warning+refresh error is shown still preserves the warning and restores it.
+	await canvas.serverEvent("error", {});
+	assert.equal(status.textContent, `${warning1} (Live reload disconnected, retrying…)`);
+	assert.equal(status.classes.has("gd-error"), true);
+	await canvas.serverEvent("open", {});
+	assert.equal(status.textContent, combinedRefreshWarning, "reconnect restores pre-disconnect combined warning status");
+	assert.equal(status.classes.has("gd-error"), true);
+
+	// Normal empty-status disconnect followed by reconnect displays disconnected and clears to empty.
+	$(canvas, "gd-comment").dispatch("click");
+	$(canvas, "gd-comment").dispatch("click");
+	assert.equal(status.textContent, "");
 	await canvas.serverEvent("error", {});
 	assert.equal(status.textContent, "Live reload disconnected, retrying…");
 	assert.equal(status.classes.has("gd-error"), true);
@@ -1868,6 +1902,13 @@ test("live reload open event clears only its own disconnected status and preserv
 	await canvas.serverEvent("open", {});
 	assert.equal(status.textContent, warning2, "reconnect never wipes a newer deletion cleanup warning");
 	assert.equal(status.classes.has("gd-error"), true);
+
+	// Disconnect while warning2 is active, switch design to beta, then reconnect: alpha's warning is never restored on beta.
+	await canvas.serverEvent("error", {});
+	assert.equal($(canvas, "gd-status").textContent, `${warning2} (Live reload disconnected, retrying…)`);
+	await canvas.serverEvent("show", { slug: "beta" });
+	await canvas.serverEvent("open", {});
+	assert.equal($(canvas, "gd-status").textContent.includes(warning2), false, "design switch prevents restoring prior design warning on reconnect");
 });
 
 test("failed loadComments refresh after single delete, bulk delete, or SSE keeps remaining comments, pins, and active highlight intact", async () => {
@@ -2156,4 +2197,348 @@ test("comment send mode defaults to Collect on fresh, unavailable, or unknown st
 	const sendPos = html.indexOf(sendRadio);
 	assert.ok(collectPos > 0, "index.html marks Collect radio as checked by default");
 	assert.ok(sendPos > collectPos, "index.html places Collect before Send now");
+});
+
+test("single and bulk delete POST failures are preserved when the immediate follow-up loadComments fails and cleared after a successful refresh", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2] },
+		},
+	});
+	const status = $(canvas, "gd-status");
+
+	// Single delete POST fails AND immediate follow-up GET fails: both failure reasons are preserved.
+	canvas.replies[`${COMMENTS_URL}/c1/delete`] = { __http: 500, reason: "write failed" };
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "refresh down" };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	assert.equal(status.textContent, "Comment not deleted: write failed (comments.json for alpha cannot be read: refresh down)");
+	assert.equal(status.classes.has("gd-error"), true);
+	assert.equal(cardControls(cardItems(canvas)[0]).children[1].disabled, false);
+
+	// Once a refresh succeeds, a later standalone refresh failure must not resurrect the old single delete failure.
+	canvas.replies[COMMENTS_URL] = { comments: [c1, c2] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "later standalone fail" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(status.textContent, "comments.json for alpha cannot be read: later standalone fail");
+	assert.equal(status.classes.has("gd-error"), true);
+
+	// Single delete POST fails while immediate follow-up GET succeeds: later standalone failure must not resurrect it.
+	canvas.replies[COMMENTS_URL] = { comments: [c1, c2] };
+	cardControls(cardItems(canvas)[0]).children[1].dispatch("click");
+	await settle();
+	assert.equal(status.textContent, "Comment not deleted: write failed");
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "after ok single refresh" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(status.textContent, "comments.json for alpha cannot be read: after ok single refresh");
+
+	// Bulk delete POST fails AND immediate follow-up GET fails: both failure reasons are preserved.
+	canvas.replies[COMMENTS_URL] = { comments: [c1, c2] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	canvas.replies[BULK_DELETE_URL] = { __http: 500, reason: "bulk write failed" };
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "bulk refresh down" };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal(status.textContent, "Comments not deleted: bulk write failed (comments.json for alpha cannot be read: bulk refresh down)");
+	assert.equal(status.classes.has("gd-error"), true);
+	assert.equal($(canvas, "gd-delete-all").disabled, false);
+
+	// After a successful refresh, a later standalone refresh failure must not resurrect the old bulk delete failure.
+	canvas.replies[COMMENTS_URL] = { comments: [c1, c2] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "after ok bulk refresh" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	assert.equal(status.textContent, "comments.json for alpha cannot be read: after ok bulk refresh");
+});
+
+test("Send all re-enables when a failed follow-up loadComments retains unsent comments", async () => {
+	const c1 = makeComment("c1", "01-a.html", { sentAt: null });
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			[COMMENTS_URL]: { comments: [c1] },
+			[`${COMMENTS_URL}/send-all`]: { __http: 500, reason: "session offline" },
+		},
+	});
+	const sendAll = $(canvas, "gd-send-all");
+	assert.equal(sendAll.textContent, "Send all (1)");
+	assert.equal(sendAll.disabled, false);
+
+	// Failed send-all POST + failed follow-up GET: button re-enables from retained unsent snapshot.
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "disk busy" };
+	sendAll.dispatch("click");
+	await settle();
+	assert.equal(sendAll.disabled, false, "Send all re-enables after failed send-all and failed follow-up GET");
+	assert.equal(sendAll.textContent, "Send all (1)");
+
+	// Succeeded send-all POST + failed follow-up GET: button re-enables because retained snapshot still has unsent comments.
+	canvas.replies[`${COMMENTS_URL}/send-all`] = { ok: true, sent: 1 };
+	sendAll.dispatch("click");
+	await settle();
+	assert.equal(sendAll.disabled, false, "Send all re-enables when failed follow-up GET retains unsent snapshot");
+	assert.equal(sendAll.textContent, "Send all (1)");
+
+	// Once follow-up GET succeeds with sentAt populated, Send all disables cleanly.
+	canvas.replies[COMMENTS_URL] = { comments: [makeComment("c1", "01-a.html", { sentAt: "2026-10-26T12:00:00.000Z" })] };
+	sendAll.dispatch("click");
+	await settle();
+	assert.equal(sendAll.disabled, true);
+	assert.equal(sendAll.textContent, "Send all (0)");
+});
+
+test("loadComments refresh clears outlines for vanished non-active comments across surfaces while keeping another board's active comment", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c3 = makeComment("c3", "01-a.html");
+	const c2 = makeComment("c2", "02-b.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: { [COMMENTS_URL]: { comments: [c1, c3, c2] } },
+	});
+	const clearsOf = (frame: FakeElement) => frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear");
+
+	// Cross-board: highlight c1 on board 0, then activate c2 on board 1; SSE removes c1 and c3 on board 0 while retaining active c2.
+	withClass(cardItems(canvas)[0], "gd-comment-show")[0].dispatch("click");
+	withClass(cardItems(canvas)[2], "gd-comment-show")[0].dispatch("click");
+	assert.equal(cardItems(canvas)[2].classes.has("gd-active"), true);
+	const b0Before = clearsOf(canvas.boards[0].frame).length;
+	const b1Before = clearsOf(canvas.boards[1].frame).length;
+
+	canvas.replies[COMMENTS_URL] = { comments: [c2] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+
+	const b0Clears = clearsOf(canvas.boards[0].frame);
+	assert.equal(b0Clears.length, b0Before + 2, "board 0 receives id-scoped gd:clear for both vanished non-active comments");
+	assert.deepEqual(b0Clears.slice(-2), [{ type: "gd:clear", id: "c1" }, { type: "gd:clear", id: "c3" }]);
+	assert.equal(clearsOf(canvas.boards[1].frame).length, b1Before, "board 1 active comment c2 is not cleared");
+	assert.equal(cardItems(canvas).length, 1);
+	assert.equal(cardItems(canvas)[0].dataset.id, "c2");
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true, "activeId stays strictly unchanged when still present");
+
+	// Focus + All sizes on board 0: SSE removes non-active c1 while keeping c3 active -> every surface of board 0 receives gd:clear for c1.
+	canvas.replies[COMMENTS_URL] = { comments: [c1, c3] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	click(canvas.boards[0].shield!, 200, 200);
+	$(canvas, "gd-device").dispatch("click");
+	findAll($(canvas, "gd-device-menu"), (element) => element.dataset.size === "all")[0].dispatch("click");
+	const sizeFrames = findAll(canvas.viewport, (element) => element.classes.has("gd-size-iframe"));
+	assert.equal(sizeFrames.length, 3);
+	const board0Frames = [canvas.boards[0].frame, ...sizeFrames];
+	withClass(cardItems(canvas)[1], "gd-comment-show")[0].dispatch("click");
+	assert.equal(cardItems(canvas)[1].classes.has("gd-active"), true);
+	const allBefore = board0Frames.map((frame) => clearsOf(frame).length);
+
+	canvas.replies[COMMENTS_URL] = { comments: [c3] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+
+	for (let i = 0; i < board0Frames.length; i++) {
+		const clears = clearsOf(board0Frames[i]);
+		assert.equal(clears.length, allBefore[i] + 1, "every surface of focused board 0 receives id-scoped gd:clear for vanished c1");
+		assert.deepEqual(clears.at(-1), { type: "gd:clear", id: "c1" });
+	}
+	assert.equal(cardItems(canvas).length, 1);
+	assert.equal(cardItems(canvas)[0].dataset.id, "c3");
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
+});
+
+test("bulk delete removes comments confirmed unknown locally while counting only deleted ids in status", async () => {
+	const c1 = makeComment("c1", "01-a.html");
+	const c2 = makeComment("c2", "01-a.html");
+	const c3 = makeComment("c3", "01-a.html");
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: {
+			[COMMENTS_URL]: { comments: [c1, c2, c3] },
+		},
+	});
+	const clearsOf = (frame: FakeElement) => frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear");
+	reportPins(canvas, 0, [
+		{ id: "c1", rect: { x: 20, y: 20, width: 30, height: 20 } },
+		{ id: "c2", rect: { x: 60, y: 30, width: 30, height: 20 } },
+		{ id: "c3", rect: { x: 100, y: 40, width: 30, height: 20 } },
+	]);
+
+	// Activate c2 (which the server will report as already absent / unknown).
+	pinsOf(canvas, 0)[1].dispatch("click");
+	assert.equal(cardItems(canvas)[1].classes.has("gd-active"), true);
+	assert.equal(pinsOf(canvas, 0)[1].classes.has("gd-pin-active"), true);
+
+	// Select c1 and c2; bulk response reports deleted: ["c1"], unknown: ["c2"] while follow-up GET fails so local reconciliation is proven directly.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	const clearsBefore = clearsOf(canvas.boards[0].frame).length;
+	canvas.replies[BULK_DELETE_URL] = { ok: true, deleted: ["c1"], unknown: ["c2"] };
+	canvas.replies[COMMENTS_URL] = { __http: 500, reason: "disk busy" };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+
+	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c3"], "both deleted and unknown comments are removed locally");
+	assert.deepEqual(pinsOf(canvas, 0).map((pin) => pin.dataset.id), ["c3"], "unknown comment pin is also removed locally");
+	assert.equal(cardItems(canvas).every((item) => !item.classes.has("gd-active")), true, "activeId clears when active comment is in unknown");
+	assert.equal(pinsOf(canvas, 0).every((pin) => !pin.classes.has("gd-pin-active")), true);
+	assert.equal(clearsOf(canvas.boards[0].frame).length, clearsBefore + 2, "gd:clear sent for both deleted and unknown comments");
+	assert.deepEqual(clearsOf(canvas.boards[0].frame).slice(-2), [{ type: "gd:clear", id: "c1" }, { type: "gd:clear", id: "c2" }]);
+
+	// When follow-up GET succeeds, status uses only deleted.length (1 deleted + 1 unknown -> "Deleted 1 comment").
+	canvas.replies[COMMENTS_URL] = { comments: [c1, c2, c3] };
+	await canvas.serverEvent("change", { slug: "alpha", file: "comments.json" });
+	await settle();
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[1]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	canvas.replies[BULK_DELETE_URL] = {
+		ok: true,
+		deleted: ["c1"],
+		unknown: ["c2"],
+		screenshotErrors: [{ id: "c1", path: "design/alpha/.screenshots/c1.png", reason: "EACCES" }],
+	};
+	canvas.replies[COMMENTS_URL] = { comments: [c3] };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "Deleted 1 comment, but screenshot design/alpha/.screenshots/c1.png could not be removed: EACCES");
+	assert.deepEqual(cardItems(canvas).map((item) => item.dataset.id), ["c3"]);
+
+	// When all selected comments are already absent (deleted: [], unknown: ["c3"]): removed locally, status reports 0 deleted.
+	toggleCheckbox(cardCheckbox(cardItems(canvas)[0]), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	canvas.replies[BULK_DELETE_URL] = { ok: true, deleted: [], unknown: ["c3"] };
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal(cardItems(canvas).length, 0);
+	assert.equal($(canvas, "gd-status").textContent, "Deleted 0 comments");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), false);
+});
+
+test("bulk delete chunks selections over 500 ids sequentially, aggregates results, and reconciles earlier chunks on mid-batch failure", async () => {
+	const makeMany = (count: number) => Array.from({ length: count }, (_, index) => makeComment(`c${index + 1}`, "01-a.html"));
+
+	// 1. 502 comments: sends 2 sequential POSTs (500 then 2), aggregates deleted, unknown, and screenshotErrors.
+	const many502 = makeMany(502);
+	const canvas = await loadMarkers({
+		markup: true,
+		replies: { [COMMENTS_URL]: { comments: many502 } },
+	});
+	const clearsOf = (frame: FakeElement) => frame.contentWindow!.posted.filter((m: { type: string }) => m.type === "gd:clear");
+	withClass(cardItems(canvas)[0], "gd-comment-show")[0].dispatch("click");
+	assert.equal(cardItems(canvas)[0].classes.has("gd-active"), true);
+
+	const chunkRequests: string[][] = [];
+	Object.defineProperty(canvas.replies, BULK_DELETE_URL, {
+		configurable: true,
+		enumerable: true,
+		get() {
+			const ids = (canvas.posts.at(-1)!.body as { ids: string[] }).ids;
+			chunkRequests.push(ids);
+			if (chunkRequests.length === 1) {
+				return {
+					ok: true,
+					deleted: ids.slice(0, -1),
+					unknown: [ids[ids.length - 1]],
+					screenshotErrors: [{ id: ids[0], path: "design/alpha/.screenshots/c1.png", reason: "EACCES" }],
+				};
+			}
+			return {
+				ok: true,
+				deleted: ids,
+				unknown: [],
+				screenshotErrors: [{ id: ids[0], path: "design/alpha/.screenshots/c501.png", reason: "EPERM" }],
+			};
+		},
+	});
+	toggleCheckbox($(canvas, "gd-select-all"), true);
+	$(canvas, "gd-delete-all").dispatch("click");
+	const clearsBefore = clearsOf(canvas.boards[0].frame).length;
+	canvas.replies[COMMENTS_URL] = { comments: [] };
+	$(canvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+
+	assert.deepEqual(chunkRequests.map((chunk) => chunk.length), [500, 2], "splits 502 selected ids into 500 + 2 chunks");
+	assert.equal(chunkRequests[0][0], "c1");
+	assert.equal(chunkRequests[0][499], "c500");
+	assert.deepEqual(chunkRequests[1], ["c501", "c502"]);
+	assert.equal(cardItems(canvas).length, 0);
+	assert.equal(clearsOf(canvas.boards[0].frame).length, clearsBefore + 502, "all deleted and unknown ids receive gd:clear");
+	assert.equal($(canvas, "gd-status").textContent, "Deleted 501 comments, but 2 screenshots could not be removed");
+	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
+
+	// 2. 1001 comments where chunk 1 succeeds (with 1 screenshotError and 1 unknown) and chunk 2 fails:
+	// stops before chunk 3, reconciles chunk 1 locally, keeps chunk 2+3 selected, and combines screenshot warning + chunk failure.
+	const many1001 = makeMany(1001);
+	const partialCanvas = await loadMarkers({
+		markup: true,
+		replies: { [COMMENTS_URL]: { comments: many1001 } },
+	});
+	withClass(cardItems(partialCanvas)[0], "gd-comment-show")[0].dispatch("click");
+	assert.equal(cardItems(partialCanvas)[0].classes.has("gd-active"), true);
+
+	const partialChunks: string[][] = [];
+	Object.defineProperty(partialCanvas.replies, BULK_DELETE_URL, {
+		configurable: true,
+		enumerable: true,
+		get() {
+			const ids = (partialCanvas.posts.at(-1)!.body as { ids: string[] }).ids;
+			partialChunks.push(ids);
+			if (partialChunks.length === 1) {
+				return {
+					ok: true,
+					deleted: ids.slice(0, 499),
+					unknown: [ids[499]],
+					screenshotErrors: [{ id: ids[0], path: "design/alpha/.screenshots/c1.png", reason: "EACCES" }],
+				};
+			}
+			return { __http: 500, reason: "disk full" };
+		},
+	});
+	toggleCheckbox($(partialCanvas, "gd-select-all"), true);
+	$(partialCanvas, "gd-delete-all").dispatch("click");
+	const partialClearsBefore = clearsOf(partialCanvas.boards[0].frame).length;
+	// Fail follow-up GET so local reconciliation of chunk 1 is verified directly, while also checking warning+failure+refresh combination.
+	partialCanvas.replies[COMMENTS_URL] = { __http: 500, reason: "refresh failed" };
+	$(partialCanvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+
+	assert.deepEqual(partialChunks.map((chunk) => chunk.length), [500, 500], "stops after chunk 2 fails without sending chunk 3");
+	assert.equal(cardItems(partialCanvas).length, 501, "chunk 1 deleted+unknown comments are removed locally while remaining 501 stay");
+	assert.equal(cardItems(partialCanvas)[0].dataset.id, "c501");
+	assert.equal(cardItems(partialCanvas).every((item) => !item.classes.has("gd-active")), true, "activeId from chunk 1 is cleared");
+	assert.equal(clearsOf(partialCanvas.boards[0].frame).length, partialClearsBefore + 500, "chunk 1 confirmed ids receive gd:clear");
+	assert.equal($(partialCanvas, "gd-delete-all").textContent, "Delete (501)", "remaining unselected-to-delete chunk 2+3 comments stay selected");
+	assert.equal(
+		$(partialCanvas, "gd-status").textContent,
+		"Deleted 499 comments, but screenshot design/alpha/.screenshots/c1.png could not be removed: EACCES (Comments not deleted: disk full) (comments.json for alpha cannot be read: refresh failed)",
+	);
+	assert.equal($(partialCanvas, "gd-status").classes.has("gd-error"), true);
+
+	// 3. Exactly 500 comments sends a single POST request as before.
+	const exact500 = makeMany(500);
+	const exactCanvas = await loadMarkers({
+		markup: true,
+		replies: {
+			[COMMENTS_URL]: { comments: exact500 },
+			[BULK_DELETE_URL]: { ok: true, deleted: exact500.map((c) => c.id), unknown: [] },
+		},
+	});
+	toggleCheckbox($(exactCanvas, "gd-select-all"), true);
+	$(exactCanvas, "gd-delete-all").dispatch("click");
+	exactCanvas.replies[COMMENTS_URL] = { comments: [] };
+	$(exactCanvas, "gd-delete-all-yes").dispatch("click");
+	await settle();
+	assert.equal(exactCanvas.posts.filter((post) => post.url === BULK_DELETE_URL).length, 1, "500 comments use a single POST");
+	assert.equal((exactCanvas.posts.at(-1)!.body as { ids: string[] }).ids.length, 500);
 });

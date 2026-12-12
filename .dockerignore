@@ -1,0 +1,32 @@
+# Build context for Dockerfile.test. Dependencies are installed in the image;
+# local state, credentials and keys never enter it.
+**/node_modules
+.env
+.env.*
+**/.env
+**/.env.*
+**/auth.json
+**/*.pem
+**/*.key
+**/*.p12
+**/id_rsa*
+**/id_ed25519*
+.npmrc
+**/.npmrc
+.pi
+.pi-lens
+.atl
+.gentle-ai
+.npm
+coverage
+**/*.log
+.DS_Store
+# Committed test fixture (a throwaway TLS key the proxy test reads); the key rules above must not drop it.
+!tests/fixtures/**
+# Git: keep objects and refs for the E4 base checkout, drop local-only state.
+.git/hooks
+.git/logs
+.git/*.lock
+.git/COMMIT_EDITMSG
+.git/FETCH_HEAD
+.git/ORIG_HEAD

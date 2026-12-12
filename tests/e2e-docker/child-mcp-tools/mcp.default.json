@@ -1,0 +1,8 @@
+{
+	"mcpServers": {
+		"fake": {
+			"command": "node",
+			"args": ["__FAKE_SERVER__"]
+		}
+	}
+}

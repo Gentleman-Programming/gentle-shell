@@ -2303,13 +2303,25 @@ test("live-only directory traverses presence overflow, excludes expired and othe
 function missingToolsChild(env: NodeJS.ProcessEnv, toolNames: string[] | (() => string[])) {
 	const child = fakePi();
 	Object.assign(child.pi, { getAllTools: () => (typeof toolNames === "function" ? toolNames() : toolNames).map((name) => ({ name })) });
-	gentleAgents(child.pi, { GENTLE_PI_AGENTS_CHILD: "1", ...env });
+	// Exact MCP names are re-checked on a timer; the tests run it by hand.
+	const timers: Array<{ fn: () => void; ms: number }> = [];
+	gentleAgents(child.pi, { GENTLE_PI_AGENTS_CHILD: "1", ...env }, { schedule: (fn, ms) => { timers.push({ fn, ms }); return () => {}; } });
 	const notes: Array<{ message: string; type: unknown }> = [];
 	const ctx = { hasUI: true, ui: { notify: (message: string, type?: unknown) => notes.push({ message, type }) } } as unknown as ExtensionContext;
 	return {
 		start: () => child.fire("session_start", ctx, { type: "session_start", reason: "startup" }),
 		prompt: () => child.fire("before_agent_start", ctx, { type: "before_agent_start", prompt: "go", systemPrompt: "base", systemPromptOptions: {} }),
 		notes,
+		timers,
+		/** Runs scheduled re-checks until none is pending; returns the total waited. */
+		runTimers: () => {
+			let waited = 0;
+			for (let timer = timers.shift(); timer; timer = timers.shift()) {
+				waited += timer.ms;
+				timer.fn();
+			}
+			return waited;
+		},
 	};
 }
 
@@ -2350,6 +2362,32 @@ test("a child stays quiet when every checkable requested tool exists or nothing 
 		assert.ok(results.every((result) => result === undefined), label);
 		assert.deepEqual(child.notes, [], label);
 	}
+});
+
+// #3856: MCP tools register only after their server connects, so an exact
+// `mcp__<server>__<tool>` name is checked after a bounded wait that never holds
+// the prompt; a bare `mcp__<server>` prefix and `*` patterns are not tool names.
+test("a child reports an exact MCP tool still missing after the MCP wait, never a server prefix or pattern (#3856)", async () => {
+	const tools = ["read", "codemode", "subagent_parent_message"];
+	const child = missingToolsChild({ [REQUESTED_TOOLS_ENV]: "read,codemode,mcp__fake__explore,mcp__ghost__tool,mcp__codegraph,mcp__fake__explore*,subagent_parent_message" }, () => tools);
+	await child.start();
+	assert.deepEqual(await child.prompt(), [undefined], "the check never alters or holds the prompt");
+	assert.deepEqual(child.notes, [], "MCP servers may still be connecting at the first prompt");
+	tools.push("mcp__fake__explore");
+	const waited = child.runTimers();
+	assert.ok(waited > 0 && waited <= 10_000, `the MCP wait is bounded by Pi's 10 s startup wait, got ${waited} ms`);
+	assert.deepEqual(child.notes, [{ message: `${MISSING_TOOLS_NOTE_PREFIX} mcp__ghost__tool`, type: "warning" }]);
+	await child.prompt();
+	assert.equal(child.runTimers(), 0, "later prompts schedule no new check");
+	assert.equal(child.notes.length, 1);
+});
+
+test("a child schedules no MCP re-check when every exact MCP tool is already registered (#3856)", async () => {
+	const child = missingToolsChild({ [REQUESTED_TOOLS_ENV]: "read,mcp__fake__explore,mcp__fake" }, ["read", "mcp__fake__explore"]);
+	await child.start();
+	await child.prompt();
+	assert.deepEqual(child.timers, []);
+	assert.deepEqual(child.notes, []);
 });
 
 test("the missing-tools check never throws into before_agent_start", async () => {

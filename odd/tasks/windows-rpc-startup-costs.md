@@ -7,7 +7,7 @@ S2. «ok» to «¿Avanzamos con ambas optimizaciones, manteniendo los mismos cri
 
 ## Tasks
 T1 | S1 | inline | done | Windows RPC worktree resolution | 41ee3ec99
-T2 | S2 | inline | in progress | Terminal-only views in gentle-agents | commit pending
+T2 | S2 | inline | scoped checks passed; broader suite not green | Terminal-only views in gentle-agents | e99026024
 
 ## Log
 L1. «hay alguna optimizacion mas que podamos hacer?»
@@ -18,3 +18,4 @@ L5. T1 verified: 30 independent checks, typecheck and 28 runtime modules passed;
 L6. T2 RED: both view imports observed. GREEN: isolated loading test passed. Compared three Jobs and five Agents UI cases to the previous source; both passed. Typecheck, 28 generated modules and package files passed. Risk: item 3 (shared TUI handlers).
 L7. Broader suite: 533/541 passed, all eight failures reproduced at the same assertions with both original main sources. Seven fake worktree resolvers use POSIX separators on Windows; the workspace display case passed with a 103-character temp path. No test exclusions or out-of-scope fixes.
 L8. Approved comparison with earlier traces (not a paired benchmark). All 12 runs matched the 61-entry catalog. Git processes in a repository: 11 to 6; outside: 14 unchanged. Median get_state across eight runs without custom instrumentation: 3567.5 to 4281 ms. No demonstrated end-to-end speedup.
+L9. T2: 131 targeted tests passed independently and on parent readback. Review review-997024cd1e2681b7 closed approved. R3-001 is a separate suggestion for deterministic session switch/shutdown tests during import. The wider Windows suite still has the pre-existing fixture failures in L7. No installation or dependency changes.

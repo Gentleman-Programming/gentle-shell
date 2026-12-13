@@ -60,7 +60,8 @@ Each of these needs a requirement that names it; otherwise leave it out:
 Verify in proportion:
 - Run the relevant existing tests and test each changed rule. If an at-risk
   contract is not covered, add the smallest regression test that would
-  catch its loss. Do not duplicate coverage or test hypothetical uses.
+  catch its loss. Only that missing regression test overrides the test-first
+  rule to "add no other cases". Do not duplicate coverage or test hypothetical uses.
 - Anything beyond that (a scratch copy, an isolated environment, an extra
   script, a second pass) needs a reason from the request or a named risk.
   Say what you are about to do and why, in one line, before doing it.

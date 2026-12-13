@@ -8,7 +8,7 @@ import {
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
-import { createRequire, registerHooks } from "node:module";
+import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { bundledGentlePiAgentHome } from "../lib/agent-home.ts";
 import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
@@ -34,8 +34,7 @@ function prettySdkHook() {
 	const bundle = new URL("./index.js", cli);
 	if (!existsSync(bundle)) return;
 	const sdk = new URL("../index.js", cli).href;
-	const entry = createRequire(import.meta.url).resolve("@heyhuynhgiabuu/pi-pretty");
-	const prettyDir = new URL(".", pathToFileURL(entry)).href;
+	const prettyDir = new URL(".", import.meta.resolve("@heyhuynhgiabuu/pi-pretty")).href;
 	return registerHooks({
 		resolve(specifier, context, next) {
 			const resolved = next(specifier, context);

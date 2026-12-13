@@ -875,6 +875,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// session instead of flooding the UI. Reset on every `session_start`.
 	let notifiedRpcActivityErrors: Set<string> | undefined;
 	const overlays = new Set<AgentsView>();
+	let agentsView: typeof import("../lib/agents-view.ts") | undefined;
 	const startPresence = (manager: ExtensionContext["sessionManager"]) => {
 		scopeCache.clear();
 		const sessionId = manager.getSessionId() ?? "";
@@ -2451,9 +2452,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			ctx.ui.notify("The agents overlay requires TUI mode.", "warning");
 			return;
 		}
-		const sessionId = activeSessionId();
-		const { AgentsView } = await import("../lib/agents-view.ts");
-		if (shuttingDown || sessionId !== activeSessionId()) return;
+		if (shuttingDown || !agentsView) return;
+		const { AgentsView } = agentsView;
 		let view: AgentsView | undefined;
 		let overlayHost: { requestRender(force?: boolean): void; stop(): void; start(): void } | undefined;
 		const chosen = await ctx.ui.custom<TaskRecord | null>(
@@ -3706,7 +3706,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// Job notices remain owner-scoped and survive until their session resumes.
 		resetParentDelivery(ctx);
 		presence?.dispose();
-		registryFor(ctx);
+		const registry = registryFor(ctx);
+		// Row clicks open synchronously, so load the view before exposing the TUI widget.
+		if (ctx.hasUI && ctx.mode === "tui" && !agentsView) {
+			agentsView = await import("../lib/agents-view.ts");
+			if (shuttingDown || worktrees !== registry) return;
+		}
 		showWidget(ctx);
 		emitHerdrTasks(activeSessionId());
 		if (activeSessionId()) emitHerdrJobs(activeSessionId()!);

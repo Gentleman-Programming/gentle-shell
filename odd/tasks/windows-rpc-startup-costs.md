@@ -6,11 +6,15 @@ S1. «hay alguna optimizacion mas que podamos hacer?» → «adelante» → «ok
 S2. «ok» to «¿Avanzamos con ambas optimizaciones, manteniendo los mismos criterios de compatibilidad?». Defer unnecessary extension loading while retaining functionality. Check the RPC command catalog and TUI overlays. Work in source only, without changing dependencies or the installed app.
 
 ## Tasks
-T1 | S1 | inline | in progress | Windows RPC worktree resolution | commit pending
-T2 | S2 | inline | pending | Terminal-only views in gentle-agents | commit pending
+T1 | S1 | inline | done | Windows RPC worktree resolution | 41ee3ec99
+T2 | S2 | inline | in progress | Terminal-only views in gentle-agents | commit pending
 
 ## Log
 L1. «hay alguna optimizacion mas que podamos hacer?»
 L2. «adelante» — profiled the source at c38c8d98b. Five pairs of Git calls in a repository; no negative caching outside repositories. The 61-entry RPC catalog matched in 12 runs.
 L3. «ok» — both changes authorized locally. Profile and compare to the identical source merged in #3893. No publication requested.
 L4. T1: Windows refused the fixture directory symlink (EPERM). Approved use of a junction on Windows. RED observed two processes instead of one. GREEN: 35 tests across worktree registry, startup HOME and profile binding. Compared TUI, headless and Desktop RPC with the base: same status, stdout, stderr and identities in a Unicode repository, linked worktree and non-repository. Risk: item 3 (shared resolver).
+L5. T1 verified: 30 independent checks, typecheck and 28 runtime modules passed; native review review-e674004ecf8f9a44 closed approved. No cross-platform run.
+L6. T2 RED: both view imports observed. GREEN: isolated loading test passed. Compared three Jobs and five Agents UI cases to the previous source; both passed. Typecheck, 28 generated modules and package files passed. Risk: item 3 (shared TUI handlers).
+L7. Broader suite: 533/541 passed, all eight failures reproduced at the same assertions with both original main sources. Seven fake worktree resolvers use POSIX separators on Windows; the workspace display case passed with a 103-character temp path. No test exclusions or out-of-scope fixes.
+L8. Approved comparison with earlier traces (not a paired benchmark). All 12 runs matched the 61-entry catalog. Git processes in a repository: 11 to 6; outside: 14 unchanged. Median get_state across eight runs without custom instrumentation: 3567.5 to 4281 ms. No demonstrated end-to-end speedup.

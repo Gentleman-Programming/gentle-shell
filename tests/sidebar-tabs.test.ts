@@ -178,3 +178,51 @@ test("malformed provider entries are ignored", t => {
 		assert.equal(f.events.at(-1), "main");
 	}
 });
+
+test("C1: a descriptor mutated before repaint is stale, so a click is inert", t => {
+	const items = two(undefined as never);
+	const f = fixture(t, rail => { items[1]!.rail = rail; return items; });
+	const nav = f.nav()!;
+	items[1]!.label = "A MUCH LONGER LABEL";
+	assert.equal(f.click(nav, 40), undefined, "click must not resolve against geometry that was never painted");
+});
+
+test("C2: labels that cannot fit fall back to MAIN instead of stranding the selection", t => {
+	const f = fixture(t, two);
+	f.click(f.nav()!, 40); f.frame();
+	assert.equal(f.events.at(-1), "fake");
+	f.setItems([{ id: "main", label: "MAIN" }, { id: "fake", label: "L".repeat(60), rail: f.fake }]);
+	assert.match(text(f), /MAIN CARD/);
+	assert.equal(f.events.at(-1), "main");
+	assert.equal(f.nav(), undefined);
+});
+
+test("C3: destination wheel is validated, delivered once, and consumed when declined", t => {
+	const wheels: unknown[] = [];
+	let reply: ReturnType<NonNullable<SidebarRail["handleMouse"]>> = { handled: false, render: true };
+	const f = fixture(t, rail => two({ ...rail, handleMouse: event => { if (event.type === "wheel") wheels.push(event); return reply; } }));
+	f.click(f.nav()!, 40);
+	const scroll = boxes(f.frame().root).find(box => box.component instanceof ScrollView)!.component as ScrollView;
+	const wheel = (y: number) => ({ type: "wheel", button: "none", wheelDelta: 3, x: 1, y, screenX: 111, screenY: y, width: 50, height: 16, shift: false, alt: false, ctrl: false }) as const;
+	for (const y of [0, 2, 12]) {
+		wheels.length = 0;
+		const result = scroll.handleMouse(wheel(y));
+		assert.equal(result?.handled, true, "declined wheel is consumed");
+		assert.equal(result?.render, true, "its render request survives");
+		assert.equal(wheels.length, 1, `delivered once at y=${y}`);
+	}
+	reply = undefined as never;
+	assert.equal(scroll.handleMouse(wheel(2))?.handled, true);
+	wheels.length = 0;
+	f.host.terminal.columns = 150;
+	assert.equal(scroll.handleMouse(wheel(2))?.handled, true);
+	assert.equal(wheels.length, 0, "stale layout width never reaches the destination");
+});
+
+test("C4: onDestination reports undefined when the destination render throws", t => {
+	const f = fixture(t, rail => two({ ...rail, render: () => { throw new Error("boom"); } }));
+	f.frame();
+	assert.equal(f.events.at(-1), "main");
+	f.click(f.nav()!, 40); f.frame();
+	assert.equal(f.events.at(-1), undefined);
+});

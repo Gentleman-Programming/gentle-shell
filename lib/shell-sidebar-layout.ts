@@ -165,8 +165,8 @@ const DESTINATION = "$destination";
 
 /**
  * Installs the fullscreen rail: wraps the host layout root with the [rail, transcript] hstack and returns a disposer restoring the original layout.
- * An optional navigation provider adds destinations next to MAIN (a navigation row appears from two); `onDestination` reports the visible one
- * (undefined when no rail shows) and `onViewport` the rows its rail can paint. A destination repaints through its own `digest()` plus `requestRender`.
+ * An optional navigation provider adds destinations next to MAIN (a navigation row appears from two); `onDestination` reports each change of the
+ * visible one (undefined when no rail shows, which is also the starting state, so it is not reported) and `onViewport` the rows its rail can paint. A destination repaints through its own `digest()` plus `requestRender`.
  */
 export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => StatusPlacement = () => "auto", headerPlacement: () => HeaderPlacement = () => "split", density: () => Density = () => "comfortable", navigationProvider: SidebarNavigationProvider = () => undefined, onDestination: (id: string | undefined) => void = () => {}, onViewport: (id: string, height: number) => void = () => {}): () => void {
 	if (!tui.terminal) return () => {};
@@ -195,8 +195,10 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	const destinations = (): SidebarDestination[] => {
 		try {
 			const seen = new Set<string>();
-			const value = (navigationProvider() ?? []).filter(item => typeof item?.id === "string" && item.id && typeof item.label === "string" && item.label && (item.id === "main" || typeof item.rail?.render === "function") && !seen.has(item.id) && !!seen.add(item.id));
-			return value.length >= 2 && seen.has("main") ? value : [];
+			// Copies, so a provider mutating its own objects is seen as a change by sameDestinations.
+			const value = (navigationProvider() ?? []).filter(item => typeof item?.id === "string" && item.id && typeof item.label === "string" && item.label && (item.id === "main" || typeof item.rail?.render === "function") && !seen.has(item.id) && !!seen.add(item.id)).map(({ id, label, rail }) => ({ id, label, rail }));
+			// Labels that cannot fit the rail leave no navigation, so MAIN is all there is.
+			return value.length >= 2 && seen.has("main") && tabGeometry(value, RAIL_WIDTH).length > 0 ? value : [];
 		} catch { return []; }
 	};
 	const sameDestinations = (a: readonly SidebarDestination[], b: readonly SidebarDestination[]) => a.length === b.length && a.every((item, i) => item.id === b[i]?.id && item.label === b[i]?.label && item.rail === b[i]?.rail);
@@ -327,17 +329,20 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	};
 	const tabbedRail = new VStack([{ component: navigation }, { component: scroll, basis: 0, grow: 1, shrink: 1, minSize: 1 }]);
 	const nativeMouse = scroll.handleMouse.bind(scroll);
+	// Whether the prepared layout is still the one on screen; every part-bound mouse event checks it.
+	const layoutValid = (current: PreparedRail, event: TuiMouseEvent) => !stale(current) && !stopped && !failed && current.active && current.revision === cache.revision &&
+		host.mode === "fullscreen" && tui.terminal.columns === current.width && host.layoutRoot === current.root && scroll.getContentWidth(event.width) === current.contentWidth;
+	let delivered = false;
 	const dispatchPartMouse = (event: TuiMouseEvent) => {
 		const current = prepared;
-		if (!current || stale(current) || stopped || failed || !current.active || current.revision !== cache.revision ||
-			host.mode !== "fullscreen" || tui.terminal.columns !== current.width || host.layoutRoot !== current.root ||
-			scroll.getContentWidth(event.width) !== current.contentWidth || event.x < 0 ||
+		if (!current || !layoutValid(current, event) || event.x < 0 ||
 			event.x >= current.contentWidth || event.y < 0 || event.y >= event.height) return undefined;
 		const contentY = scroll.scrollTop + event.y;
 		const hit = current.hits.find((candidate) => contentY >= candidate.startY && contentY < candidate.startY + candidate.height);
 		if (!hit || (hit.key === DESTINATION ? current.activeRail : state.parts.get(hit.key)) !== hit.component) return undefined;
 		if (!hit.wholeRow && (event.x < hit.x || event.x >= hit.x + hit.width)) return undefined;
 		// The part sees the event in the frame it rendered: its own width and all its rows.
+		delivered = true;
 		return hit.component.handleMouse?.({
 			...event,
 			x: Math.max(0, Math.min(hit.frameWidth - 1, event.x - hit.x)),
@@ -351,12 +356,18 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			const current = prepared;
 			// A stale destination map or rail never scrolls the new one.
 			if (current && stale(current)) return { handled: true, render: false };
+			// A destination owns its whole viewport, chrome included: a valid wheel reaches it exactly once
+			// and is consumed even when it declines; a stale one is consumed without reaching it.
+			if (current?.activeRail) {
+				if (!layoutValid(current, event)) return { handled: true, render: false };
+				delivered = false;
+				const result = dispatchPartMouse(event) ?? (delivered ? undefined : current.activeRail.handleMouse?.({ ...event, x: 0, y: 0 }));
+				return { ...result, handled: true };
+			}
 			// A bounded section (Todo) owns its inner viewport. Only wheel
 			// events it declines should move the surrounding rail.
 			const sectionResult = dispatchPartMouse(event);
 			if (sectionResult?.handled) return sectionResult;
-			// A destination owns its whole viewport, chrome included: a wheel over it never scrolls the outer rail.
-			if (!stopped && !failed && current?.activeRail && current.active) return current.activeRail.handleMouse?.({ ...event, x: 0, y: 0 }) ?? { handled: true };
 			// Consume even at the boundary or over blank rail space: Pi 0.85.1
 			// can send unconsumed delta to the primary transcript despite containment.
 			scroll.scrollBy(event.wheelDelta ?? 0);
@@ -403,7 +414,6 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		const items = destinations();
 		const activeDestination = destination(items);
 		if (selected !== activeDestination) { selected = activeDestination; scroll.scrollTo(0); }
-		report(activeDestination);
 		const activeRail = activeDestination === "main" ? undefined : items.find(item => item.id === activeDestination)?.rail;
 		// A hidden destination or an inactive MAIN section is neither digested nor rendered.
 		const parts = [...state.parts.entries()].filter(([key]) => !activeRail || key === "header" || key === "statusbar");
@@ -422,6 +432,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			statusLines = prepared.statusLines;
 			fillRow = prepared.fillRow;
 			state.active = prepared.active;
+			report(prepared.active ? activeDestination : undefined);
 			return prepared.active;
 		}
 		try {
@@ -523,9 +534,11 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			const viewportOverhead = activeRail ? Math.max(0, railLines.length - (sections.find(section => section.key === DESTINATION)?.lines.length ?? 0)) : 0;
 			prepared = { activeRail, destinations: items, destination: activeDestination, viewportOverhead, revision: cache.revision, width, mode: host.mode, headerPlacement: headerPlacement(), density: density(), surface: chromeSurface(), cardStyle: style, root, theme, themeSignature: signature, parts, digests, contentWidth, active, lines: railLines, hits, headerLines, statusLines, fillRow, headerActive: headerLines.length > 0 };
 			state.active = active;
+			report(active ? activeDestination : undefined);
 			return active;
 		} catch {
 			failed = true;
+			report(undefined);
 			return false;
 		}
 	};

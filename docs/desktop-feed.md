@@ -262,7 +262,9 @@ run carried a provider decision (a `gentle-ai.review-integration.consent/…` or
 `maintainer_authorization`), or when the call's own options carry the consent
 answers (`granted` / `declined`) or such an envelope. Every file is removed once
 read; a fresh file that does not parse yet is read again 250 ms later (it may
-still be written).
+still be written). The session watches its inbox with `fs.watch` and rescans it
+every second as a fallback so actions still arrive when `fs.watch` fails or
+delivers no events.
 
 The answer is `{ schema: "gentle-shell.desktop-action-result/v1", id, sessionId,
 kind, ok, data | error, finishedAt }`, `0600`, `data` at most 4 KiB. Owner errors

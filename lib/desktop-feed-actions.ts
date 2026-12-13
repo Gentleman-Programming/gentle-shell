@@ -63,6 +63,8 @@ export const DESKTOP_ACTION_LIMITS = {
 	/** A file that does not parse yet is waited for this long (it may still be written). */
 	partialMs: 2_000,
 	retryMs: 250,
+	/** Fallback rescan interval when fs.watch throws, emits error, or delivers no events. */
+	pollMs: 1_000,
 	/** Files handled per scan; the rest wait for the next one. */
 	perScan: 32,
 	/** Ids remembered so an action never runs twice. */
@@ -490,15 +492,65 @@ export interface DesktopActionInbox {
 	close(): void;
 }
 
-/** fs.watch on the inbox folder; a failed watch leaves only the start scan. */
-export function watchDesktopActionInbox(dir: string, onChange: () => void): () => void {
+export interface WatchDesktopActionInboxOptions {
+	/** Fallback rescan interval in ms (defaults to `DESKTOP_ACTION_LIMITS.pollMs`; 0 disables polling). */
+	pollMs?: number;
+	/** Directory watch primitive (tests); defaults to `fs.watch`. */
+	watch?: (dir: string, options: { persistent: false }, listener: () => void) => Pick<fs.FSWatcher, "on" | "close">;
+	/** Periodic fallback scheduler (tests); defaults to an unref'd `setInterval`. */
+	interval?: (fn: () => void, ms: number) => () => void;
+}
+
+function unrefInterval(fn: () => void, ms: number): () => void {
+	const timer = setInterval(fn, ms);
+	timer.unref?.();
+	return () => clearInterval(timer);
+}
+
+/**
+ * Watches the inbox folder with `fs.watch` and a periodic fallback rescan so
+ * actions still run when `fs.watch` throws, emits `error`, or delivers no
+ * events.
+ */
+export function watchDesktopActionInbox(
+	dir: string,
+	onChange: () => void,
+	options: WatchDesktopActionInboxOptions = {},
+): () => void {
+	let closed = false;
+	let watcher: Pick<fs.FSWatcher, "on" | "close"> | undefined;
+	const notify = () => { if (!closed) onChange(); };
+	const closeWatcher = () => {
+		const active = watcher;
+		watcher = undefined;
+		if (!active) return;
+		try { active.close(); } catch { /* already closed */ }
+	};
 	try {
-		const watcher = fs.watch(dir, { persistent: false }, () => onChange());
-		watcher.on("error", () => { try { watcher.close(); } catch { /* already closed */ } });
-		return () => { try { watcher.close(); } catch { /* already closed */ } };
+		watcher = options.watch
+			? options.watch(dir, { persistent: false }, notify)
+			: fs.watch(dir, { persistent: false }, notify);
+		watcher.on("error", closeWatcher);
 	} catch {
-		return () => {};
+		closeWatcher();
 	}
+	const pollMs = options.pollMs ?? DESKTOP_ACTION_LIMITS.pollMs;
+	let stopPoll: (() => void) | undefined;
+	if (Number.isFinite(pollMs) && pollMs > 0) {
+		try {
+			stopPoll = (options.interval ?? unrefInterval)(notify, pollMs);
+		} catch {
+			stopPoll = undefined;
+		}
+	}
+	return () => {
+		if (closed) return;
+		closed = true;
+		closeWatcher();
+		const stop = stopPoll;
+		stopPoll = undefined;
+		try { stop?.(); } catch { /* already cleared */ }
+	};
 }
 
 const owned = (stat: fs.Stats) => process.platform === "win32" || stat.uid === process.getuid?.();

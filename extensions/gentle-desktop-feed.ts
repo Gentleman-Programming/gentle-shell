@@ -78,7 +78,7 @@ export interface DesktopFeedOptions {
 	realpath?: (path: string) => string | undefined;
 	rootExists?: (root: string) => boolean;
 	sweep?: (agentDir: string, keep: string) => void;
-	/** Watches the action inbox (T7); defaults to fs.watch. */
+	/** Watches the action inbox (T7); defaults to fs.watch with a periodic fallback rescan. */
 	actionWatch?: (dir: string, onChange: () => void) => () => void;
 	/** The file clock the activity timeline uses (T7); defaults to Date.now. */
 	activityClock?: () => number;

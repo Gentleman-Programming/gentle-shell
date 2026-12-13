@@ -46,6 +46,26 @@ test("one destination or none: no navigation row and MAIN output matches the no-
 	assert.match(text(plain), /MAIN CARD/);
 });
 
+test("a lone non-MAIN destination paints its rail without a navigation row", t => {
+	const f = fixture(t, rail => [{ id: "fake", label: "FAKE", rail }]);
+	assert.equal(f.nav(), undefined);
+	const painted = text(f);
+	assert.match(painted, /fake body/);
+	assert.doesNotMatch(painted, /MAIN CARD/);
+	assert.equal(f.events.at(-1), "fake");
+	assert.equal(f.counts.mainRender, 0, "MAIN sections are not rendered behind it");
+	f.setItems([]);
+	assert.match(text(f), /MAIN CARD/, "no destination left falls back to MAIN");
+	assert.equal(f.events.at(-1), "main");
+});
+
+test("without MAIN, two destinations keep the navigation row and start on the first", t => {
+	const f = fixture(t, rail => [{ id: "fake", label: "FAKE", rail }, { id: "other", label: "OTHER", rail: { digest: () => "o", render: () => ["▾ OTHER"], invalidate() {} } }]);
+	assert.match(f.frame().lines.map(strip)[0] ?? "", / {5,}FAKE {5,}OTHER {5,}/, "navigation row present");
+	assert.match(text(f), /fake body/);
+	assert.equal(f.events.at(-1), "fake");
+});
+
 test("two destinations render the distributed, centered, accent reverse-video navigation row", t => {
 	const f = fixture(t, two);
 	const nav = f.nav()!;

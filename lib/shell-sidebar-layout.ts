@@ -165,7 +165,7 @@ const DESTINATION = "$destination";
 
 /**
  * Installs the fullscreen rail: wraps the host layout root with the [rail, transcript] hstack and returns a disposer restoring the original layout.
- * An optional navigation provider adds destinations next to MAIN (a navigation row appears from two); `onDestination` reports each change of the
+ * An optional navigation provider lists the destinations: none is the plain MAIN rail, one paints alone, and a navigation row appears from two; `onDestination` reports each change of the
  * visible one (undefined when no rail shows, which is also the starting state, so it is not reported) and `onViewport` the rows its rail can paint. A destination repaints through its own `digest()` plus `requestRender`.
  */
 export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => StatusPlacement = () => "auto", headerPlacement: () => HeaderPlacement = () => "split", density: () => Density = () => "comfortable", navigationProvider: SidebarNavigationProvider = () => undefined, onDestination: (id: string | undefined) => void = () => {}, onViewport: (id: string, height: number) => void = () => {}): () => void {
@@ -191,18 +191,19 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		reported = id;
 		try { onDestination(id); } catch { /* Consumer failure stays the consumer's. */ }
 	};
-	// Fewer than two destinations, or none named "main", is the plain MAIN rail.
+	// No destination is the plain MAIN rail; one paints alone, without a navigation row.
 	const destinations = (): SidebarDestination[] => {
 		try {
 			const seen = new Set<string>();
 			// Copies, so a provider mutating its own objects is seen as a change by sameDestinations.
 			const value = (navigationProvider() ?? []).filter(item => typeof item?.id === "string" && item.id && typeof item.label === "string" && item.label && (item.id === "main" || typeof item.rail?.render === "function") && !seen.has(item.id) && !!seen.add(item.id)).map(({ id, label, rail }) => ({ id, label, rail }));
 			// Labels that cannot fit the rail leave no navigation, so MAIN is all there is.
-			return value.length >= 2 && seen.has("main") && tabGeometry(value, RAIL_WIDTH).length > 0 ? value : [];
+			if (value.length === 1 && value[0]!.id === "main") return [];
+			return value.length < 2 || tabGeometry(value, RAIL_WIDTH).length > 0 ? value : [];
 		} catch { return []; }
 	};
 	const sameDestinations = (a: readonly SidebarDestination[], b: readonly SidebarDestination[]) => a.length === b.length && a.every((item, i) => item.id === b[i]?.id && item.label === b[i]?.label && item.rail === b[i]?.rail);
-	const destination = (items: readonly SidebarDestination[]) => items.some(item => item.id === selected) ? selected : "main";
+	const destination = (items: readonly SidebarDestination[]) => items.some(item => item.id === selected) ? selected : items.some(item => item.id === "main") ? "main" : items[0]?.id ?? "main";
 	const stale = (current: PreparedRail) => { const items = destinations(); return !sameDestinations(current.destinations, items) || current.destination !== destination(items); };
 	// One rendered-lines cache per rail section key, independent of the
 	// whole-rail `prepared` memo below: a section with its own digest is

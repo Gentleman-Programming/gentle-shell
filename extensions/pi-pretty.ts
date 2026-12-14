@@ -7,7 +7,11 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
 import { bundledGentlePiAgentHome } from "../lib/agent-home.ts";
+import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import { keepNativeWorkingRow, shellEnabled } from "../lib/shell-bar.ts";
 import {
 	mergeDisabledTools,
@@ -19,8 +23,40 @@ type PiPrettyExtension = (pi: unknown, deps?: unknown) => unknown;
 
 let piPrettyExtensionPromise: Promise<PiPrettyExtension> | undefined;
 
+// Native imports inside pi-pretty bypass Pi's extension aliases. Reuse the
+// running CLI's bundle only for pi-pretty's own copy of that exact SDK.
+function prettySdkHook() {
+	if (process.platform !== "win32" || !process.argv[1]) return;
+	const mode = process.argv.indexOf("--mode", 2);
+	if (mode < 0 || !isInteractiveRpcHost(process.argv[mode + 1] ?? "")) return;
+	const cli = pathToFileURL(process.argv[1]);
+	if (!cli.pathname.endsWith("/@earendil-works/pi-coding-agent/dist/bundle/cli.js")) return;
+	const bundle = new URL("./index.js", cli);
+	if (!existsSync(bundle)) return;
+	const sdk = new URL("../index.js", cli).href;
+	const prettyDir = new URL(".", import.meta.resolve("@heyhuynhgiabuu/pi-pretty")).href;
+	return registerHooks({
+		resolve(specifier, context, next) {
+			const resolved = next(specifier, context);
+			if (specifier === "@earendil-works/pi-coding-agent" && resolved.url === sdk && context.parentURL?.startsWith(prettyDir)) {
+				return next(bundle.href, context);
+			}
+			return resolved;
+		},
+	});
+}
+
+async function importPiPretty() {
+	const hook = prettySdkHook();
+	try {
+		return await import("@heyhuynhgiabuu/pi-pretty");
+	} finally {
+		hook?.deregister();
+	}
+}
+
 async function loadPiPrettyExtension(): Promise<PiPrettyExtension> {
-	return piPrettyExtensionPromise ??= import("@heyhuynhgiabuu/pi-pretty").then(
+	return piPrettyExtensionPromise ??= importPiPretty().then(
 		(piPrettyModule) => {
 			const moduleCandidate: unknown = piPrettyModule;
 			const extension =

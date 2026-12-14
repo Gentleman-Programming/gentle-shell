@@ -75,9 +75,17 @@ export function discoverOrchestrators(profile: string, peers: readonly PresenceR
 		const activations = peers.filter(peer => peer.sessionId === sessionId);
 		if (page.unavailable || page.overflow || page.rejected || activations.length !== 1) return unknown;
 		const matches = page.entries.filter(h => h.sessionHash === sessionHash(sessionId));
-		// Even a stale duplicate could represent another process with the same ID.
-		if (matches.length !== 1) return unknown;
-		const header = matches[0];
+		// Even a stale duplicate could represent another process with the same ID, so
+		// several headers fail closed. The one exception is a resumed session: the
+		// header of an earlier incarnation is never reclaimed, but it cannot be the
+		// routed process when the live header is the only recent one and its metadata
+		// is bound to the registry's routing activation. A heartbeat in the future is
+		// not recent but not stale either, so it still fails closed.
+		const recent = matches.filter(h => h.recent);
+		const stale = matches.filter(h => !h.recent && h.heartbeat <= now);
+		const header = matches.length === 1 ? matches[0]
+			: recent.length === 1 && stale.length === matches.length - 1 && readDiscovery(profile, recent[0])?.activation === activationHash(activations[0]) ? recent[0] : undefined;
+		if (!header) return unknown;
 		const metadata = readDiscovery(profile, header);
 		if (!metadata && header.recent && discoveryAbsent(profile, header)) return { ...unknown, legacyLabel: header.label };
 		if (metadata?.activation !== activationHash(activations[0])) return unknown;

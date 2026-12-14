@@ -303,13 +303,31 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
 			const captureAnswers = captureQuestionnaireAnswers(ctx, _toolCallId, params, _signal);
 			if (ctx.mode !== "tui") {
 				if (!isInteractiveRpcHost(ctx.mode, process.env)) return unavailableResult();
+				// Gentle Shell Desktop answers a session outside Herdr app through this handle too:
+				// first answer wins, the losing dialog (or session pick) is discarded by the race
+				// and `finished` refuses any later pick, so no handle leaks past this call. The
+				// handle itself refuses multi-question and multiSelect lists, as in the TUI.
+				let finished = false;
+				let resolveSessionAnswer!: (result: QuestionnaireResult) => void;
+				const sessionAnswer = new Promise<QuestionnaireResult>((resolve) => { resolveSessionAnswer = resolve; });
+				const complete = (result: QuestionnaireResult) => {
+					if (finished) return;
+					finished = true;
+					resolveSessionAnswer(result);
+				};
+				publishQuestionnaireAnswerHandle(_toolCallId, params.questions, complete, () => finished);
 				try {
 					pi.events.emit(ASK_USER_QUESTION_BLOCKED_EVENT, { active: true });
-					const result = await askThroughDialogs(ctx, params);
+					const sessionResult = sessionAnswer.then((session): QuestionnaireToolResult => ({
+						content: [{ type: "text", text: answersText(session.answers) }],
+						details: { answers: session.answers },
+					}));
+					const result = await Promise.race([askThroughDialogs(ctx, params), sessionResult]);
 					if (!result.details.cancelled) captureAnswers(result.details.answers);
 					return result;
 				}
 				finally {
+					finished = true;
 					pi.events.emit(ASK_USER_QUESTION_BLOCKED_EVENT, { active: false });
 				}
 			}

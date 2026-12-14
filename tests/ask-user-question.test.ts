@@ -3,6 +3,7 @@ import test from "node:test";
 import { Container, stripTerminalSequences, Text, TuiAltScreen, visibleWidth, type Component, type Terminal } from "@earendil-works/pi-tui";
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import askUserQuestion, { askMultiSelect } from "../extensions/ask-user-question.ts";
+import { askAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 
 /** Plain theme fake: identity styling keeps rendered assertions readable. */
@@ -259,6 +260,62 @@ test("ask_user_question stays unavailable on a plain rpc host without the intera
 	assert.equal(result.details.errorKind, "unavailable_outside_tui");
 	assert.equal(selectCalls, 0);
 	assert.deepEqual(emitted, []);
+});
+
+test("ask_user_question publishes a desktop answer handle on an interactive RPC host and a session answer wins the race", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerQuestionTool();
+	let releaseSelect!: (value: string | undefined) => void;
+	const selectPromise = new Promise<string | undefined>((resolve) => { releaseSelect = resolve; });
+	const ctx = { mode: "rpc", hasUI: true, ui: { select: async () => selectPromise, input: async () => undefined } };
+	const pending = tool.execute("call-q-rpc-session", { questions: single() }, new AbortController().signal, undefined, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	const handle = askAnswerHandle("call-q-rpc-session");
+	assert.ok(handle, "the RPC branch must publish the desktop answer handle");
+	assert.equal(handle.answer({ option: 1 }), true);
+	const result = await pending;
+	assert.equal(result.content[0]?.text, "1. Proceed? — Beta");
+	assert.deepEqual(result.details.answers, [{ questionIndex: 0, question: "Proceed?", kind: "option", answer: "Beta" }]);
+	// The losing dialog resolves late and must not change the answer or leak the handle.
+	releaseSelect("Alpha");
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(handle.answer({ option: 0 }), false, "a second answer after the race is refused");
+	assert.equal(askAnswerHandle("call-q-rpc-session"), undefined, "the handle is gone once finished");
+});
+
+test("ask_user_question answers a session text pick through the handle on an interactive RPC host", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerQuestionTool();
+	let releaseSelect!: (value: string | undefined) => void;
+	const selectPromise = new Promise<string | undefined>((resolve) => { releaseSelect = resolve; });
+	const ctx = { mode: "rpc", hasUI: true, ui: { select: async () => selectPromise, input: async () => undefined } };
+	const pending = tool.execute("call-q-rpc-text", { questions: single() }, new AbortController().signal, undefined, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	const handle = askAnswerHandle("call-q-rpc-text");
+	assert.ok(handle, "the RPC branch must publish the desktop answer handle");
+	assert.equal(handle.answer({ text: "from the desktop" }), true);
+	const result = await pending;
+	assert.deepEqual(result.details.answers, [{ questionIndex: 0, question: "Proceed?", kind: "custom", answer: "from the desktop" }]);
+	releaseSelect(undefined);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(askAnswerHandle("call-q-rpc-text"), undefined);
+});
+
+test("ask_user_question lets the RPC dialog win and refuses a late session answer", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerQuestionTool();
+	let releaseSelect!: (value: string | undefined) => void;
+	const selectPromise = new Promise<string | undefined>((resolve) => { releaseSelect = resolve; });
+	const ctx = { mode: "rpc", hasUI: true, ui: { select: async () => selectPromise, input: async () => undefined } };
+	const pending = tool.execute("call-q-rpc-dialog", { questions: single() }, new AbortController().signal, undefined, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	const handle = askAnswerHandle("call-q-rpc-dialog");
+	assert.ok(handle, "the RPC branch must publish the desktop answer handle");
+	releaseSelect("Alpha");
+	const result = await pending;
+	assert.deepEqual(result.details.answers, [{ questionIndex: 0, question: "Proceed?", kind: "option", answer: "Alpha" }]);
+	assert.equal(handle.answer({ option: 1 }), false, "the losing session path is refused");
+	assert.equal(askAnswerHandle("call-q-rpc-dialog"), undefined, "no handle leaks after the dialog wins");
 });
 
 test("ask_user_question resolves a single-select answer through RPC dialogs on an interactive host", async (t) => {

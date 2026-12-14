@@ -601,6 +601,7 @@ test("S4: `rpc` is true only for declared commands; undeclared extension command
 		commands: [
 			{ name: "gentle:status", description: "notify only", source: "extension" },
 			{ name: "gentle:persona", description: "select + notify", source: "extension" },
+			{ name: "gentle:review-session-permission", description: "RDD prompts", source: "extension" },
 			{ name: "gentle:panel", description: "ui.custom sheet", source: "extension" },
 			{ name: "gentle:customize", description: "refuses outside the TUI", source: "extension" },
 			{ name: "gentle:guide", description: "TUI only", source: "extension" },
@@ -612,7 +613,7 @@ test("S4: `rpc` is true only for declared commands; undeclared extension command
 	}));
 	const rpc = Object.fromEntries(snapshot.commands.items.filter((item) => item.source !== "builtin").map((item) => [item.name, item.rpc]));
 	assert.deepEqual(rpc, {
-		"gentle:status": true, "gentle:persona": true,
+		"gentle:status": true, "gentle:persona": true, "gentle:review-session-permission": true,
 		"gentle:panel": false, "gentle:customize": false, "gentle:guide": false, "third-party:thing": false, "gentle:status:2": false,
 		review: true, "skill:odd": true,
 	});

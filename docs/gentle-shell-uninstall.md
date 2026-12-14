@@ -57,7 +57,7 @@ its builds. The isolated home's own folder is removed with the data above.
 Pi with Gentle AI uses the same files in the config home, so they are kept by
 default: `profiles.json`, `profiles.export.json`, `banner.json`,
 `builtin-codemode-optout.json`, `background-subagents.json`,
-`double-esc-cancel.json`, `runtime-guardrails.json` and `persona.json`.
+`background-subagents-default-on.json`, `double-esc-cancel.json`, `runtime-guardrails.json` and `persona.json`.
 
 - In a terminal, after you confirm the plan, a separate question asks whether
   to remove them; the default is No, and so is end of input (Ctrl-D).

@@ -342,7 +342,7 @@ import { RDD_MODE_CONTROL_CHANNEL, type RddModeControl } from "../lib/rdd-mode-c
 import { AutoPermissionRuntime, updateAutoPrompt, type AutoRuntimeClassifier } from "../lib/auto-permission-runtime.ts";
 import { AutoPermissionClassifier } from "../lib/auto-permission-classifier.ts";
 import { acquireChildStandingReviewPermissionClient, type ChildStandingReviewPermissionClient } from "../lib/review-session-standing-permission-ipc.ts";
-import { isPiConsentV3, presentReviewConsentUi } from "../lib/review-consent-ui.ts";
+import { DESKTOP_REVIEW_SESSION_PERMISSION_LABEL, isPiConsentV3, presentReviewConsentUi } from "../lib/review-consent-ui.ts";
 import {
 	captureReviewSessionIdentity,
 	grantReviewSessionPermission,
@@ -14036,7 +14036,7 @@ function createGentleAiExtensionForTesting(
 	});
 
 	pi.registerCommand("gentle:review-session-permission", {
-		description: "Show or revoke the process-memory review permission for this exact Pi session and Git repository (status|revoke).",
+		description: "Configure RDD prompts in Desktop for this session and repository, or check or revoke permission (status|revoke).",
 		handler: async (args, ctx) => {
 			const subAction = args.trim().length === 0 ? "status" : args.trim();
 			if (subAction !== "status" && subAction !== "revoke") {
@@ -14050,8 +14050,36 @@ function createGentleAiExtensionForTesting(
 			}
 			const identity = await refreshReviewSessionPermissionStatus(ctx);
 			if (identity === undefined) {
-				ctx.ui.notify("Review session permission is unavailable: it requires the interactive Pi TUI, a non-child session, a nonempty session ID, and a canonical Git worktree.", "info");
+				ctx.ui.notify("Review session permission requires an interactive Desktop or TUI parent session with a session ID and a Git worktree.", "info");
 				return;
+			}
+			if (ctx.mode === "rpc" && args.trim() === "") {
+				const epoch = reviewSessionPermissionEpoch(identity);
+				if (epoch === undefined) {
+					ctx.ui.notify("The review session permission registry is unavailable.", "warning");
+					return;
+				}
+				const ask = "Ask every time";
+				const allow = DESKTOP_REVIEW_SESSION_PERMISSION_LABEL;
+				const choice = await ctx.ui.select([
+					"RDD review permission — " + identity.worktreeRoot,
+					"Current: " + (hasReviewSessionPermission(identity) ? allow : ask),
+					"Allow eligible reviews without asking in this session, including sibling worktrees of this clone. Does not authorize delivery.",
+				].join("\n"), [ask, allow]);
+				if (choice !== ask && choice !== allow) return;
+				const current = await capturePermissionIdentity(ctx);
+				const live = reviewSessionManagerAndId(ctx);
+				if (!current || !sameReviewSessionIdentity(identity, current) || live?.manager !== current.sessionManager ||
+					live.sessionId !== current.sessionId || reviewSessionPermissionEpoch(current) !== epoch) {
+					ctx.ui.notify("Review permission changed or this session or repository is no longer current. Reopen the picker.", "warning");
+					return;
+				}
+				if (choice === ask) revokeReviewSessionPermission(current);
+				else if (!grantReviewSessionPermission(current, epoch)) {
+					ctx.ui.notify("Could not store review permission for this session.", "warning");
+					return;
+				}
+				setReviewSessionPermissionStatus(ctx, hasReviewSessionPermission(current));
 			}
 			ctx.ui.notify(hasReviewSessionPermission(identity)
 				? "Reviews are allowed for this Pi session and Git repository. Use /gentle:review-session-permission revoke to ask again."

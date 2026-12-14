@@ -4,6 +4,9 @@ import type { ReviewConsentEnvelope, ReviewConsentV3 } from "./review-integratio
 
 export const HOST_REVIEW_SESSION_PERMISSION_LABEL = "Review and allow this session";
 
+// English RPC fallback. Desktop renders its localized labels but returns these exact values.
+export const DESKTOP_REVIEW_SESSION_PERMISSION_LABEL = "Always allow (this session and repository)";
+
 const HOST_REVIEW_SESSION_PERMISSION_EFFECT =
 	"Reviews this change and allows later reviews in this session and repository; revoke anytime.";
 
@@ -24,7 +27,8 @@ export function isPiConsentV3(consent: ReviewConsentEnvelope): consent is Review
 	return consent.schema === "gentle-ai.review-integration.consent/v3" && consent.agent === "pi";
 }
 
-export function formatReviewConsentUi(consent: ReviewConsentV3): ReviewConsentUiModel {
+export function formatReviewConsentUi(consent: ReviewConsentV3, mode?: ExtensionContext["mode"]): ReviewConsentUiModel {
+	const sessionLabel = mode === "rpc" ? DESKTOP_REVIEW_SESSION_PERMISSION_LABEL : HOST_REVIEW_SESSION_PERMISSION_LABEL;
 	const evidence = consent.riskEvidence.map((item) => `- ${item}`).join("\n");
 	const title = [
 		consent.headline,
@@ -45,7 +49,7 @@ export function formatReviewConsentUi(consent: ReviewConsentV3): ReviewConsentUi
 	const options = [
 		`1. ${consent.choices[0].label}\nEffect: ${consent.choices[0].effect}`,
 		`2. ${consent.choices[1].label}\nEffect: ${consent.choices[1].effect}`,
-		`3. ${HOST_REVIEW_SESSION_PERMISSION_LABEL}\nEffect: ${HOST_REVIEW_SESSION_PERMISSION_EFFECT}`,
+		`3. ${sessionLabel}\nEffect: ${HOST_REVIEW_SESSION_PERMISSION_EFFECT}`,
 	] as const;
 	return {
 		title,
@@ -64,7 +68,7 @@ export function formatReviewConsentUi(consent: ReviewConsentV3): ReviewConsentUi
 			actions: [
 				{ label: consent.choices[0].label, effect: consent.choices[0].effect },
 				{ label: consent.choices[1].label, effect: consent.choices[1].effect },
-				{ label: HOST_REVIEW_SESSION_PERMISSION_LABEL, effect: HOST_REVIEW_SESSION_PERMISSION_EFFECT },
+				{ label: sessionLabel, effect: HOST_REVIEW_SESSION_PERMISSION_EFFECT },
 			],
 		},
 	};
@@ -75,7 +79,7 @@ export async function presentReviewConsentUi(
 	consent: ReviewConsentEnvelope,
 ): Promise<ReviewConsentUiSelection | undefined> {
 	if (!isPiConsentV3(consent)) return undefined;
-	const model = formatReviewConsentUi(consent);
+	const model = formatReviewConsentUi(consent, context.mode);
 	try {
 		if (context.mode === "tui") {
 			return await context.ui.custom<ReviewConsentUiSelection | undefined>((tui, theme, keybindings, done) => {

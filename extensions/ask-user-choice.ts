@@ -242,6 +242,17 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 		],
 		parameters: ChoiceParamsSchema,
 		executionMode: "sequential",
+		prepareArguments(args) {
+			const params = args as ChoiceParams;
+			// Only ordinary choices may omit every value. Never invent a closed or partial token set.
+			if (params?.allowCustomResponse !== undefined && params.allowCustomResponse !== true) return params;
+			if (!Array.isArray(params?.options) || !params.options.every(option =>
+				option && typeof option === "object" && !Object.hasOwn(option, "value") &&
+				typeof option.label === "string" && option.label.trim() && typeof option.description === "string"
+			)) return params;
+			if (new Set(params.options.map(option => option.label)).size !== params.options.length) return params;
+			return { ...params, options: params.options.map((option, i) => ({ ...option, value: `choice-${i + 1}` })) };
+		},
 		async execute(_toolCallId, params: ChoiceParams, _signal, _onUpdate, ctx) {
 			const captureAnswer = captureChoiceAnswer(ctx, _toolCallId, params, _signal);
 			if (ctx.mode !== "tui") {

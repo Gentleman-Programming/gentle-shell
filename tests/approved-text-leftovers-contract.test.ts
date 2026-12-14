@@ -92,7 +92,8 @@ test("PD-74: skill-resolution fallback values are scoped to non-package agents",
 
 test("PD-42: the verifier-setup relaunch names its antecedent, keeping once and unasked", () => {
 	const verification = read("assets/orchestrator-verification.md");
-	assert.ok(verification.includes("needs no decision; if it made none, relaunch once with the corrected command, unasked."));
+	// gentle-shell#3698: the unasked relaunch carries the corrected command or the missing inputs.
+	assert.ok(verification.includes("needs no decision; if it made none, relaunch once with the corrected command or missing inputs, unasked."));
 	assert.ok(!verification.includes("needs no decision; if none, relaunch"), "the ambiguous antecedent must go");
 });
 

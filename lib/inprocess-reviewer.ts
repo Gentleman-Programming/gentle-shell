@@ -8,8 +8,9 @@
 // reviewer completion: it resolves
 // the caller's "provider/id" selection through pi's live model registry,
 // authenticates through the registry's own resolver, and completes exactly
-// one frozen prompt as a single user message — no systemPrompt, no tools, no
-// session, and none of pi's tool/skill/prompt extension hooks. Extension
+// one frozen prompt as a single user message under one fixed reviewer system
+// prompt (INPROCESS_REVIEWER_SYSTEM_PROMPT) — no tools, no session, and none
+// of pi's own system prompt or tool/skill/prompt extension hooks. Extension
 // *providers* are the opposite: they are explicitly in scope. Reading the
 // earlier "no extension hooks" wording as "no extension providers" is what
 // produced gentle-shell#1304, where every extension-registered model was
@@ -25,6 +26,7 @@ import type { Api, AssistantMessage, Context, Model, ProviderEnv, ProviderHeader
 import type { completeSimple } from "@earendil-works/pi-ai/compat";
 import { SAFE_MODEL_ID_PATTERN, type ServiceTier } from "./model-routing-authority.ts";
 import { applyOpenAITier, supportsOpenAIFast } from "./openai-fast-tier.ts";
+import { redactedLine } from "./agents-protocol.ts";
 import { readReviewerStream, type ReviewerStream, type ReviewerProgressObserver } from "./reviewer-stream.ts";
 
 // ---------------------------------------------------------------------------
@@ -110,6 +112,8 @@ export interface InProcessReviewerRequest {
 	readonly sessionId?: string;
 	/** e.g. "review-risk" — only used to name the routing config key in refusal messages. */
 	readonly routingKey: string;
+	/** Where the routing's effort is set (e.g. "frozen session profile"); only named in refusal remedies. */
+	readonly routingSource?: string;
 }
 
 export type InProcessReviewerOutcome =
@@ -141,6 +145,11 @@ export const INPROCESS_REVIEWER_OUTPUT_MAX_BYTES = 4 * 1024 * 1024;
 const THINKING_LABELS = new Set<ThinkingLevel>(["minimal", "low", "medium", "high", "xhigh", "max"]);
 const ERROR_EXCERPT_MAX_CHARS = 512;
 
+// gentle-shell#3522: with no system prompt, a bridge's agent preset
+// (pi-claude-bridge's default `claude_code`) made the tool-less validator
+// answer its "when you can run commands" recipe in prose instead of JSON.
+export const INPROCESS_REVIEWER_SYSTEM_PROMPT = "You have no tools and cannot run commands. Answer only with what the user message asks for.";
+
 function parseSelection(selection: string): { provider: string; modelId: string } | undefined {
 	if (typeof selection !== "string" || selection.length === 0 || !SAFE_MODEL_ID_PATTERN.test(selection)) return undefined;
 	const separatorIndex = selection.indexOf("/");
@@ -164,10 +173,9 @@ function resolveReasoning(thinking: string | undefined, model: Model<Api>): Reas
 	return model.reasoning === false ? { ok: true } : { ok: true, reasoning: thinking as ThinkingLevel };
 }
 
-function sanitizeErrorExcerpt(error: unknown): string {
-	const raw = error instanceof Error ? error.message : String(error);
-	const collapsed = raw.replace(/\s+/g, " ").trim();
-	return collapsed.length <= ERROR_EXCERPT_MAX_CHARS ? collapsed : `${collapsed.slice(0, ERROR_EXCERPT_MAX_CHARS - 1)}…`;
+/** One bounded line of a provider's own error text with credentials, URLs and home paths redacted (S3, #1259). */
+export function sanitizeErrorExcerpt(error: unknown): string {
+	return redactedLine(error instanceof Error ? error.message : String(error), ERROR_EXCERPT_MAX_CHARS);
 }
 
 function refuse(code: InProcessReviewerFailureCode, message: string, evidence?: Record<string, unknown>): Extract<InProcessReviewerOutcome, { kind: "refused" }> {
@@ -216,7 +224,11 @@ export function classifyEmptyOutput(assistant: Pick<AssistantMessage, "stopReaso
  * outcome, never a candidate issue, and this message is what a blocked capture
  * returns as its `reason`.
  */
-function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage): string {
+function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, routingKey: string, reviewerModel: string, assistant: AssistantMessage, requestedMaxTokens: number | undefined, effort: string | undefined, routingSource: string | undefined): string {
+	// The effort in effect and where it is set, so the remedy points at the routing the reviewer actually read.
+	// With no effort set the model still reasons, at its own default, so it is never called "off".
+	const effortState = effort === undefined ? "none set, so the model's default applies" : `now ${effort}`;
+	const effortInEffect = routingSource === undefined ? effortState : `${effortState}; routing from ${routingSource}`;
 	const output = reportedCounter(assistant.usage?.output);
 	const reasoning = reportedCounter(assistant.usage?.reasoning);
 	const facts = [
@@ -225,7 +237,11 @@ function emptyOutputRefusalMessage(cause: InProcessReviewerEmptyOutputCause, rou
 		...(reasoning === undefined ? [] : [`reasoning: ${reasoning}`]),
 	].join("; ");
 	if (cause === INPROCESS_REVIEWER_EMPTY_OUTPUT_CAUSE.REASONING_EXHAUSTED_OUTPUT_BUDGET) {
-		return `Reviewer model ${reviewerModel} exhausted its ${output}-token output budget on reasoning before emitting a verdict for ${routingKey} (${facts}). Route this lens to a reviewer model with a sufficient output ceiling, raise the output budget, or reduce reasoning. No candidate issue is inferred from this generation failure.`;
+		// #1483: a stop below the output ceiling is the provider's limit, not the output budget.
+		if (requestedMaxTokens !== undefined && output !== undefined && output < requestedMaxTokens) {
+			return `Reviewer model ${reviewerModel} spent ${output} output tokens on reasoning and the provider stopped below the ${requestedMaxTokens}-token output ceiling before emitting a verdict for ${routingKey} (${facts}). Route this lens to another reviewer model or lower its reasoning effort (${effortInEffect}). No candidate issue is inferred from this generation failure.`;
+		}
+		return `Reviewer model ${reviewerModel} exhausted its ${output}-token output budget on reasoning before emitting a verdict for ${routingKey} (${facts}). Lower the reasoning effort for ${routingKey} (${effortInEffect}), or route this lens to a reviewer model with a larger output ceiling. No candidate issue is inferred from this generation failure.`;
 	}
 	return `The provider returned no completion for ${routingKey} from reviewer model ${reviewerModel} (${facts}). Retry the slot. No candidate issue is inferred from this generation failure.`;
 }
@@ -431,6 +447,8 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 	let authStarted: number | undefined, completionStarted: number | undefined;
 	let authDurationMs: number | undefined, completionDurationMs: number | undefined;
 	let finalEvidence: Record<string, unknown> | undefined;
+	// Request facts (#1259, #1607): the ceiling asked for and the reasoning label forwarded.
+	let requestedMaxTokens: number | undefined, requestedReasoning: ThinkingLevel | undefined;
 	/** Capture allowlisted facts at one instant, including unfinished phase durations. */
 	const snapshot = (): Record<string, unknown> => {
 		const evidence: Record<string, unknown> = { phase };
@@ -442,6 +460,8 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 		duration("durationMs", now - began);
 		duration("authDurationMs", authDurationMs ?? (authStarted === undefined ? undefined : now - authStarted));
 		duration("completionDurationMs", completionDurationMs ?? (completionStarted === undefined ? undefined : now - completionStarted));
+		if (requestedMaxTokens !== undefined) evidence.requestedMaxTokens = requestedMaxTokens;
+		if (requestedReasoning !== undefined) evidence.reasoning = requestedReasoning;
 		if (resolvedModel !== undefined) {
 			if (typeof resolvedModel.provider === "string" && typeof resolvedModel.id === "string") {
 				evidence.reviewerModel = `${resolvedModel.provider}/${resolvedModel.id}`.slice(0, 512);
@@ -508,7 +528,15 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 			// matching pi's core merge order for explicit header sources.
 			const attributionHeaders = openCodeSessionAttributionHeaders(requestModel, request.sessionId);
 
+			// Evidence only (#1607, #1259): pi-ai already asks for the registry's output
+			// ceiling and reserves answer tokens under a thinking budget; recording it
+			// is what makes a `length` stop interpretable.
+			const modelMaxTokens = requestModel.maxTokens;
+			requestedMaxTokens = Number.isSafeInteger(modelMaxTokens) && modelMaxTokens > 0 ? modelMaxTokens : undefined;
+			requestedReasoning = reasoning.reasoning;
+
 			const context: Context = {
+				systemPrompt: INPROCESS_REVIEWER_SYSTEM_PROMPT,
 				messages: [
 					{
 						role: "user",
@@ -564,14 +592,14 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				// own: that is a provider failure, and its partial text is not a review.
 				return finish(refuse(
 					INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
-					`Reviewer completion failed for ${request.routingKey}: the provider reported an aborted completion (${assistant.errorMessage ?? "no provider message"}).`,
+					`Reviewer completion failed for ${request.routingKey}: the provider reported an aborted completion (${sanitizeErrorExcerpt(assistant.errorMessage ?? "no provider message")}).`,
 				));
 			}
 
 			if (assistant.stopReason === "error") {
 				return finish(refuse(
 					INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
-					`Reviewer completion failed for ${request.routingKey}: ${assistant.errorMessage ?? "unknown provider error"}`,
+					`Reviewer completion failed for ${request.routingKey}: ${sanitizeErrorExcerpt(assistant.errorMessage ?? "unknown provider error")}`,
 				));
 			}
 			if (assistant.content.some((part) => part.type === "toolCall")) {
@@ -590,7 +618,7 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				// message, so no other empty shape changes its refusal.
 				return finish(cause === undefined
 					? refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, `Reviewer produced no text for ${request.routingKey} (stopReason: ${stopReason ?? "unknown"}).`)
-					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant), { cause }));
+					: refuse(INPROCESS_REVIEWER_FAILURE.EMPTY_OUTPUT, emptyOutputRefusalMessage(cause, request.routingKey, `${model.provider}/${model.id}`, assistant, requestedMaxTokens, requestedReasoning, request.routingSource), { cause }));
 			}
 
 			const textBytes = Buffer.byteLength(text, "utf8");

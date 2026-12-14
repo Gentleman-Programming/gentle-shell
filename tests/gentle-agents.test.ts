@@ -11,7 +11,7 @@ import { installSessionChangeCapture } from "../lib/session-change-capture.ts";
 import { SessionChanges, type SessionChangeEvidence } from "../lib/session-changes.ts";
 import test, { after, afterEach, before, mock } from "node:test";
 import type { TestContext } from "node:test";
-import { generateUnifiedPatch, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createLocalBashOperations, generateUnifiedPatch, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { sidebarState } from "../lib/shell-sidebar.ts";
@@ -31,11 +31,14 @@ import { stripAnsi } from "../lib/terminal-theme.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { CHILD_QUERY_TIMEOUT_MS } from "../lib/agents-messaging.ts";
 import { AgentRunner, REQUESTED_TOOLS_ENV, type TaskRequest } from "../lib/agents-runner.ts";
+import { writePermissionModePolicy } from "../lib/permission-mode-policy.ts";
+import { PARENT_SUPER_YOLO_ENV, registerYoloSessionPolicy } from "../lib/yolo-session-policy.ts";
 import { bindSessionRepositoryPreparation } from "../lib/bounded-writer-admission.ts";
 import { bindSessionProfile, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { taskHeader } from "../lib/agents-view.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { CHILD_METRICS_EVENT } from "../lib/runtime-metrics-children.ts";
+import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { isolatedConfigEnv, keymapsConfigHome, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
 
@@ -97,7 +100,8 @@ function mouse(
 ): TuiMouseEvent {
 	return { type, button, x, y, screenX: x, screenY: y, width, height, shift: false, alt: false, ctrl: false };
 }
-const root = realpathSync(mkdtempSync(join(tmpdir(), "gentle-agents-ext-")));
+// Leave room for the test runner’s temporary directory under the 120-character workspace limit.
+const root = realpathSync(mkdtempSync(join(tmpdir(), "ga-")));
 const activeSessionTeardowns = new Set<() => Promise<void>>();
 const stopActiveSessions = () => Promise.all([...activeSessionTeardowns].map((shutdown) => shutdown()));
 afterEach(stopActiveSessions);
@@ -111,13 +115,20 @@ afterEach(() => resetFrozenInheritedProfilesForTesting());
 // this file's expectations never depend on the developer's own global
 // policy file (a real "on" file on the runner's machine would otherwise
 // flip every unrelated fixture's default mode to background).
+// The built-in default is now on, so this file pins the policy off: its fixtures
+// exercise the task-mode default (tests/background-subagents-default-mode.test.ts
+// owns the default-on mode resolution).
 const previousGentlePiConfigHome = process.env.GENTLE_PI_CONFIG_HOME;
+const previousBackgroundSubagents = process.env.GENTLE_PI_BACKGROUND_SUBAGENTS;
 process.env.GENTLE_PI_CONFIG_HOME = join(root, "gentle-ai-config-home");
+process.env.GENTLE_PI_BACKGROUND_SUBAGENTS = "off";
 after(async () => {
 	try { await stopActiveSessions(); }
 	finally {
 		if (previousGentlePiConfigHome === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
 		else process.env.GENTLE_PI_CONFIG_HOME = previousGentlePiConfigHome;
+		if (previousBackgroundSubagents === undefined) delete process.env.GENTLE_PI_BACKGROUND_SUBAGENTS;
+		else process.env.GENTLE_PI_BACKGROUND_SUBAGENTS = previousBackgroundSubagents;
 		rmSync(root, TEST_DIR_REMOVAL);
 	}
 });
@@ -301,6 +312,53 @@ for (const scenario of ["background", "task", "append-failure", "overflow", "byt
 		}
 	});
 }
+
+// path-consent-reads-and-children S2: a launch from a session settled in Super Yolo tells the
+// child so; the launcher never forwards a value from its own environment.
+for (const [mode, inherited] of [["super-yolo", undefined], ["normal", undefined], ["yolo", undefined], ["normal", "1"]] as const) {
+	test(`subagent_run hands Super Yolo to the child only from a launching session settled in it: ${mode}${inherited ? " with an inherited value" : ""}`, async t => {
+		const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+		const modeHome = mkdtempSync(join(tmpdir(), "super-yolo-launch-"));
+		t.after(() => rmSync(modeHome, TEST_DIR_REMOVAL));
+		writePermissionModePolicy(mode, { gentlePiConfigHome: modeHome });
+		const yolo = registerYoloSessionPolicy({ registerCommand() {}, events: { on() {}, emit() {} } } as unknown as ExtensionAPI, { GENTLE_PI_CONFIG_HOME: modeHome }, { resolveIdentity: async () => "clone" });
+		assert.equal(await yolo.mode(ctx), mode, "the launching session settles its mode first, as session_start does");
+		if (inherited) runtime.deps.env = { ...runtime.deps.env, [PARENT_SUPER_YOLO_ENV]: inherited };
+		gentleAgents(h.pi, {}, runtime.deps);
+		await h.fire("session_start", ctx);
+		const run = t.mock.method(AgentRunner.prototype, "run", (request: TaskRequest) => ({ id: "launched", agent: "explore", label: "Map", mode: request.mode,
+			status: TASK_STATUS.COMPLETED, cwd, prompt: request.prompt, parentSessionId: request.parentSessionId,
+			createdAt: 1, startedAt: 1, endedAt: 2, model: "fixture", thinking: undefined, sessionPath: null, error: null, result: "Done", lastStep: "Done",
+			lastActivityAt: 2, turns: 1, toolCalls: 0, tokens: 0, cost: 0 }));
+		await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		assert.equal(run.mock.callCount(), 1);
+		assert.equal((run.mock.calls[0]!.arguments[0] as TaskRequest).env[PARENT_SUPER_YOLO_ENV], mode === "super-yolo" ? "1" : undefined);
+		yolo.reset(ctx);
+		await h.fire("session_shutdown", ctx);
+	});
+}
+
+test("subagent_run stops handing Super Yolo to the next child once the session switches to normal (S2)", async t => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	const modeHome = mkdtempSync(join(tmpdir(), "super-yolo-switch-"));
+	t.after(() => rmSync(modeHome, TEST_DIR_REMOVAL));
+	writePermissionModePolicy("super-yolo", { gentlePiConfigHome: modeHome });
+	const yolo = registerYoloSessionPolicy({ registerCommand() {}, events: { on() {}, emit() {} } } as unknown as ExtensionAPI, { GENTLE_PI_CONFIG_HOME: modeHome }, { resolveIdentity: async () => "clone" });
+	assert.equal(await yolo.mode(ctx), "super-yolo");
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	const run = t.mock.method(AgentRunner.prototype, "run", (request: TaskRequest) => ({ id: "launched", agent: "explore", label: "Map", mode: request.mode,
+		status: TASK_STATUS.COMPLETED, cwd, prompt: request.prompt, parentSessionId: request.parentSessionId,
+		createdAt: 1, startedAt: 1, endedAt: 2, model: "fixture", thinking: undefined, sessionPath: null, error: null, result: "Done", lastStep: "Done",
+		lastActivityAt: 2, turns: 1, toolCalls: 0, tokens: 0, cost: 0 }));
+	const launch = () => h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+	await launch();
+	assert.equal(await yolo.setMode("normal", ctx), true);
+	await launch();
+	assert.deepEqual(run.mock.calls.map(call => (call.arguments[0] as TaskRequest).env[PARENT_SUPER_YOLO_ENV]), ["1", undefined]);
+	yolo.reset(ctx);
+	await h.fire("session_shutdown", ctx);
+});
 
 test("orchestrator_session_id accepts a JSON-string state with actionable errors", async t => {
 	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
@@ -1605,6 +1663,84 @@ test("a child without owned IPC never registers background job tools even with t
 	assert.deepEqual([...child.tools.keys()], []);
 });
 
+// Use a foreground wrapper like a package-script launcher, not a bare shell PID.
+// A nonce identifies the listener; teardown never kills by port or by PID.
+for (const stop of ["job_stop", "session_shutdown"] as const) {
+	test(`owned nested listener: ${stop} through a child job registry`, async () => {
+		const dir = mkdtempSync(join(tmpdir(), "gentle-job-listener-"));
+		const token = crypto.randomUUID();
+		writeFileSync(join(dir, "wrapper.cjs"), `require('node:child_process').spawn(process.execPath, ['server.cjs'], {stdio:'inherit'})`);
+		writeFileSync(join(dir, "server.cjs"), `
+			const server = require('node:http').createServer((req, res) => {
+				res.end('${token}');
+				if (req.url === '/close/${token}') server.close();
+			});
+			server.listen(0, '127.0.0.1', () => {
+				const fs = require('node:fs');
+				fs.writeFileSync('port.tmp', String(server.address().port));
+				fs.renameSync('port.tmp', 'ready');
+			});
+			setTimeout(() => process.exit(1), 20000).unref();`);
+		const { child } = childJobsChild({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }, {
+			jobShell: () => ({ operations: createLocalBashOperations() }), jobOutputDir: () => dir,
+		});
+		const { ctx } = fakeContext();
+		Object.assign(ctx, { cwd: dir });
+		let url: string | undefined;
+		const probe = async (target: string) => {
+			try { return await (await fetch(target, { headers: { connection: "close" }, redirect: "error", signal: AbortSignal.timeout(2000) })).text(); }
+			catch (error) {
+				if (error instanceof TypeError && (error.cause as NodeJS.ErrnoException)?.code === "ECONNREFUSED") return undefined;
+				throw error;
+			}
+		};
+		try {
+			await child.tools.get("bash_background")!.execute("start", { command: "node wrapper.cjs", label: "listener" }, undefined, undefined, ctx);
+			await eventually(() => existsSync(join(dir, "ready")), "nested server did not start");
+			const endpoint = `http://127.0.0.1:${readFileSync(join(dir, "ready"), "utf8")}`;
+			assert.equal(await probe(endpoint), token);
+			url = endpoint;
+			if (stop === "job_stop") {
+				const result = await child.tools.get(stop)!.execute("stop", { job_id: "job-1" }, undefined, undefined, ctx);
+				assert.match(toolText(result), /runner ended.*process-tree termination is unconfirmed/i);
+			} else await child.fire(stop, ctx);
+			assert.equal(await probe(url), undefined, `owned listener still responds after ${stop}`);
+			url = undefined;
+			assert.equal(child.sent.length, 0);
+		} finally {
+			// Only for failure cleanup. A concurrent kill may reset the request;
+			// even a fixture that never advertised readiness expires on its own.
+			if (url && await probe(url).catch(() => undefined) === token) await probe(`${url}/close/${token}`).catch(() => undefined);
+			rmSync(dir, TEST_DIR_REMOVAL);
+		}
+	});
+}
+
+test("job_stop does not report a stopped runner or release child drain while cancellation is pending", async () => {
+	const jobs = fakeJobShell();
+	const release = Promise.withResolvers<{ exitCode: number }>();
+	let signal: AbortSignal | undefined;
+	const { child, frames } = childJobsChild({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }, {
+		jobShell: () => ({ operations: { exec: (_command, _cwd, options) => { signal = options.signal; return release.promise; } } }), jobOutputDir: () => jobs.dir,
+	});
+	const { ctx } = fakeContext();
+	try {
+		await child.tools.get("bash_background")!.execute("start", { command: "serve", label: "listener" }, undefined, undefined, ctx);
+		const result = child.tools.get("job_stop")!.execute("stop", { job_id: "job-1" }, undefined, undefined, ctx);
+		assert.ok(signal?.aborted);
+		const list = await child.tools.get("job_list")!.execute("list", {}, undefined, undefined, ctx);
+		assert.match(toolText(list), /job-1 · stopping · listener/);
+		await child.fire("agent_settled", ctx);
+		assert.equal(frames.at(-1)?.message, JSON.stringify({ running: 1, pending: true }));
+		const pending = await result;
+		assert.match(toolText(pending), /stop requested.*runner has not ended/i);
+		assert.equal((pending.details.gentleJobs as { status: string }).status, "stopping");
+		release.resolve({ exitCode: 0 });
+		await eventually(() => frames.at(-1)?.message === JSON.stringify({ running: 0, pending: false }), "release drain after the runner ends");
+		assert.equal(child.sent.length, 0);
+	} finally { release.resolve({ exitCode: 0 }); await jobIo(); jobs.cleanup(); }
+});
+
 test("a child reports its background job state to the parent and delivers the exit notice to its own session", async () => {
 	const jobs = fakeJobShell();
 	const { child, frames } = childJobsChild({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }, { jobShell: jobs.shell, jobOutputDir: () => jobs.dir, now: () => 1_000 });
@@ -2257,7 +2393,7 @@ for (const matching of [true, false]) {
   ctx.sessionManager.getBranch=(()=>h.entries) as any;
   d.deps.resolveWorktree=(path,base)=>{
    const full=resolve(base,path);
-   return full===target||full.startsWith(target+"/")?{root:target,commonDir:"/fixture/common"}:undefined;
+   return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
   };
   const spawn=d.deps.spawn!;
   d.deps.spawn=(...args)=>{
@@ -2607,7 +2743,7 @@ test("a mutation dropped for lacking any session-change evidence explains itself
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === cwd || full.startsWith(cwd + "/") ? { root: cwd, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(cwd, full) ? { root: cwd, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2641,7 +2777,7 @@ test("a mutation dropped for evidence pointing at a different worktree root expl
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2678,7 +2814,7 @@ test("a mutation dropped for an unreadable evidence target explains itself once"
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2714,7 +2850,7 @@ test("a mutation dropped for mismatched session-change evidence explains itself 
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2749,7 +2885,7 @@ test("a successfully attributed mutation adds no drop note", async () => {
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2844,7 +2980,7 @@ test("default Node spawn adapter distinguishes IPC-only and permission-capable c
 			const scratch = captured[index]?.options.env.TMPDIR;
 			assert.match(scratch ?? "", /[\\/]ga[A-Za-z0-9]{6}$/, "each child receives its own TMPDIR");
 			const scratchEnv = process.platform === "win32" ? { TMPDIR: scratch, TMP: scratch, TEMP: scratch } : { TMPDIR: scratch };
-			assert.deepEqual(captured[index]?.options.env, { PATH: "/bin", FIXTURE: fixture, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_OWNED_IPC: ownedIpc, ...(permissionChannel ? { GENTLE_PI_AGENTS_PARENT_PERMISSION_FD: "3" } : {}), [REQUESTED_TOOLS_ENV]: "read,grep,subagent_parent_message", ...scratchEnv });
+			assert.deepEqual(captured[index]?.options.env, { PATH: "/bin", FIXTURE: fixture, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_OWNED_IPC: ownedIpc, ...(permissionChannel ? { GENTLE_PI_AGENTS_PARENT_PERMISSION_FD: "3" } : {}), [REQUESTED_TOOLS_ENV]: "read,grep,subagent_parent_message", GENTLE_PI_PATH_CONSENT_PARENT_ASKS: "1", ...scratchEnv });
 			assert.equal(captured[index]?.options.shell, undefined, "the adapter does not invoke a shell");
 			assert.equal(captured[index]?.options.windowsHide, true, "the adapter always hides a Windows console");
 			assert.equal(captured[index]?.options.detached, process.platform !== "win32", "the adapter forwards the runner's platform selection");
@@ -3012,6 +3148,8 @@ test("foreign clone tool requires consent before queueing and never enters paren
 		assert.equal(runtime.children.length, 3, "later launches wait in the runner queue");
 		await run.execute("same-clone", { agent: "explore", task: "Map parent", workspace_root: parent, mode: "background" }, undefined, undefined, ctx);
 		assert.equal(typeof (runnerRun.mock.calls.at(-1)?.arguments[0] as { authorizeParentStandingReviewPermission?: unknown }).authorizeParentStandingReviewPermission, "function", "same-clone child retains parent review permission channel");
+		// #3612 S3: the repository the human approved reaches later children for reads and writes.
+		assert.deepEqual(JSON.parse((runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS ?? "null"), [foreign]);
 		const { ctx: successor } = fakeContext();
 		successor.sessionManager.getCwd = () => parent;
 		await h.fire("session_start", successor);
@@ -3267,6 +3405,75 @@ test("foreign selector rejects RPC and retired SDD selections before consent", a
 	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
 });
 
+test("foreign selector allows interactive RPC host through consent while rejecting headless RPC, child, non-UI, print and declined consent", async () => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-interactive-rpc-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const base = { agent: "explore", task: "Map", repository_root: foreign, mode: "background" };
+
+		// 1. Headless RPC with hasUI=true (no GENTLE_SHELL_INTERACTIVE_HOST) must be rejected before consent.
+		const headless = fakePi(), headlessRuntime = deps();
+		headlessRuntime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(headless.pi, {}, headlessRuntime.deps);
+		const headlessUi = fakeContext(fakeTui, async () => true);
+		headlessUi.ctx.sessionManager.getCwd = () => parent;
+		await headless.fire("session_start", headlessUi.ctx);
+		headlessUi.ctx.mode = "rpc";
+		headlessUi.ctx.hasUI = true;
+		await assert.rejects(headless.tools.get("subagent_run")!.execute("rpc-headless", base, undefined, undefined, headlessUi.ctx), /interactive parent session/);
+		assert.equal(headlessUi.dialogs.length, 0);
+		assert.equal(headlessRuntime.spawned.length, 0);
+		await headless.fire("session_shutdown", headlessUi.ctx);
+
+		// 2. Child process with interactive host flag set must remain blocked.
+		const childHost = fakePi();
+		gentleAgents(childHost.pi, { GENTLE_PI_AGENTS_CHILD: "1", [INTERACTIVE_HOST_ENV]: "1" }, deps().deps);
+		assert.equal(childHost.tools.has("subagent_run"), false);
+		const childGuard = fakePi(), childGuardRuntime = deps();
+		childGuardRuntime.deps.resolveWorktree = resolveSessionWorktree;
+		childGuardRuntime.deps.env = { ...childGuardRuntime.deps.env, GENTLE_PI_AGENTS_CHILD: "1", [INTERACTIVE_HOST_ENV]: "1" };
+		gentleAgents(childGuard.pi, { [INTERACTIVE_HOST_ENV]: "1" }, childGuardRuntime.deps);
+		const childUi = fakeContext(fakeTui, async () => true);
+		childUi.ctx.sessionManager.getCwd = () => parent;
+		await childGuard.fire("session_start", childUi.ctx);
+		childUi.ctx.mode = "rpc";
+		childUi.ctx.hasUI = true;
+		await assert.rejects(childGuard.tools.get("subagent_run")!.execute("rpc-child", base, undefined, undefined, childUi.ctx), /interactive parent session/);
+		assert.equal(childUi.dialogs.length, 0);
+		assert.equal(childGuardRuntime.spawned.length, 0);
+		await childGuard.fire("session_shutdown", childUi.ctx);
+
+		// 3. Interactive RPC host: reject print and hasUI=false, honor declined consent without side effects, and allow approved consent.
+		const h = fakePi(), runtime = deps();
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		runtime.deps.env = { ...runtime.deps.env, [INTERACTIVE_HOST_ENV]: "1" };
+		gentleAgents(h.pi, { [INTERACTIVE_HOST_ENV]: "1" }, runtime.deps);
+		let allowConsent = false;
+		const { ctx, dialogs } = fakeContext(fakeTui, async () => allowConsent);
+		ctx.sessionManager.getCwd = () => parent;
+		await h.fire("session_start", ctx);
+		const run = h.tools.get("subagent_run")!;
+		ctx.mode = "print";
+		await assert.rejects(run.execute("print", { ...base, mode: "task" }, undefined, undefined, ctx), /interactive parent session/);
+		ctx.mode = "rpc";
+		ctx.hasUI = false;
+		await assert.rejects(run.execute("rpc-no-ui", base, undefined, undefined, ctx), /interactive parent session/);
+		assert.equal(dialogs.length, 0);
+		ctx.hasUI = true;
+		await assert.rejects(run.execute("rpc-declined", base, undefined, undefined, ctx), /interactive human consent/);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:")).length, 1);
+		assert.equal(runtime.spawned.length, 0);
+		allowConsent = true;
+		const launched = await run.execute("rpc-interactive", base, undefined, undefined, ctx);
+		assert.equal((launched.details.gentleAgents as { cwd: string }).cwd, foreign);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:")).length, 2, "declined consent must not record a grant");
+		assert.equal(runtime.spawned.length, 1);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
 test("foreign clone rejects aliases, absent UI, decline and changed session before any child starts", async () => {
 	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-denials-")));
 	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
@@ -3302,6 +3509,56 @@ test("foreign clone rejects aliases, absent UI, decline and changed session befo
 		assert.equal(runtime.spawned.length, 0);
 		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:")).length, 3);
 		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
+// #3612 S3: only a repository the human approved reaches later children, and only
+// while the session that approved it is the current one.
+test("an approved repository_root reaches later children of the session; a refused, non-canonical or stale one does not", async (t) => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-roots-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const h = fakePi(), runtime = deps();
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		const runnerRun = t.mock.method(AgentRunner.prototype, "run");
+		gentleAgents(h.pi, {}, runtime.deps);
+		let decision!: (answer: boolean) => void;
+		const { ctx, dialogs } = fakeContext(fakeTui, () => new Promise(resolve => { decision = resolve; }));
+		ctx.sessionManager.getCwd = () => parent;
+		let id = "original";
+		ctx.sessionManager.getSessionId = () => id;
+		await h.fire("session_start", ctx);
+		const run = h.tools.get("subagent_run")!;
+		const foreignArgs = (path: string) => ({ agent: "explore", task: "Map", repository_root: path, mode: "background" });
+		const launchedRoots = async (callId: string) => {
+			await run.execute(callId, { agent: "explore", task: "Map the parent", mode: "background" }, undefined, undefined, ctx);
+			const roots = (runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS;
+			return roots === undefined ? undefined : JSON.parse(roots);
+		};
+		const confirms = () => dialogs.filter(dialog => dialog.startsWith("confirm:")).length;
+
+		await assert.rejects(run.execute("alias", foreignArgs(`${foreign}/.`), undefined, undefined, ctx), /canonical independent Git repository/);
+		assert.equal(confirms(), 0, "a non-canonical root never reaches the human");
+		assert.equal(await launchedRoots("after-alias"), undefined);
+
+		const refused = run.execute("refused", foreignArgs(foreign), undefined, undefined, ctx);
+		await tick(); decision(false);
+		await assert.rejects(refused, /interactive/);
+		assert.equal(await launchedRoots("after-refusal"), undefined);
+
+		const approved = run.execute("approved", foreignArgs(foreign), undefined, undefined, ctx);
+		await tick(); decision(true);
+		await approved;
+		assert.deepEqual(JSON.parse((runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS ?? "null"), [foreign]);
+		assert.deepEqual(await launchedRoots("later-same-clone"), [foreign]);
+		assert.deepEqual(await launchedRoots("another-same-clone"), [foreign]);
+		assert.equal(confirms(), 2);
+
+		id = "replacement";
+		assert.equal(await launchedRoots("after-session-change"), undefined);
 		await h.fire("session_shutdown", ctx);
 	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
 });
@@ -4899,6 +5156,38 @@ test("the Stale agent result card previews its truthful warning when collapsed",
 	assert.match(render(entry, { expanded: true }, plainTheme).render(80).map(stripAnsi).join("\n"), /subagent_status and subagent_result/);
 	assert.deepEqual(render(entry, { expanded: false }, plainTheme).render(0), []);
 });
+
+// #3612 S1: the launch returns at once, the human sees the dialog, and the child
+// waits for the answer; a headless parent still cancels it.
+for (const hasUI of [true, false]) {
+	test(`a background child's outside-path confirmation ${hasUI ? "reaches the host UI while the child waits" : "is cancelled without a host UI"}`, async () => {
+		const { pi, tools, fire } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		let answer!: (value: boolean) => void;
+		const { ctx, dialogs } = fakeContext(fakeTui, () => new Promise<boolean>((resolve) => { answer = resolve; }));
+		(ctx as { hasUI: boolean }).hasUI = hasUI;
+		await fire("session_start", ctx);
+		await tools.get("subagent_run")!.execute("bg", { agent: "explore", task: "Read the clone", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		const child = harness.children[0];
+		child.emit({ type: "extension_ui_request", id: "p1", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /outside/notes.md" });
+		await tick();
+		await tick();
+		const responses = () => child.written.filter((command) => command.type === "extension_ui_response");
+		if (hasUI) {
+			assert.deepEqual(dialogs, ["confirm:❀ Allow access outside the session worktree?:read: /outside/notes.md"]);
+			assert.deepEqual(responses(), [], "the child waits for the human");
+			answer(true);
+			await tick();
+			assert.deepEqual(responses(), [{ type: "extension_ui_response", id: "p1", confirmed: true }]);
+		} else {
+			assert.deepEqual(dialogs.filter((dialog) => dialog.startsWith("confirm:")), []);
+			assert.deepEqual(responses(), [{ type: "extension_ui_response", id: "p1", cancelled: true }]);
+		}
+		await fire("session_shutdown", ctx);
+	});
+}
 
 test("a task-mode child's dialog reaches the host UI and the answer goes back to the child", async () => {
 	const { pi, tools, fire } = fakePi();
@@ -7361,6 +7650,43 @@ test("between agent_end and agent_settled the parent run is still active, so chi
 	await fire("session_shutdown", ctx);
 });
 
+// #1517: Pi settles a run even when its agent_end never reached extensions
+// (a failed run whose failure events threw). The host is idle again and no
+// further turn boundary is coming, so child content that settles afterwards
+// must reach the parent at once instead of waiting for a boundary.
+for (const kind of ["completion", "notification"] as const) {
+	test(`#1517 a ${kind} after a run that settled without agent_end reaches the idle parent at once`, async () => {
+		const { pi, tools, fire, sent, userMessages, delivery } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		await fire("session_start", ctx);
+		await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Missed agent_end", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		await fire("agent_start", ctx);
+		await fire("agent_settled", ctx);
+		if (kind === "completion") {
+			harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+			harness.children[0].emit({ type: "agent_settled" });
+		} else {
+			harness.children[0].message({ id: "n1", kind: "notification", message: "progress" });
+		}
+		await tick();
+		const type = kind === "completion" ? "gentle-agents.result" : "gentle-agents.message";
+		assert.deepEqual(sent.map((entry) => [entry.message.customType, entry.options]), [[type, { triggerTurn: false }]], "the content is stored for the idle parent without a later boundary");
+		assert.equal(userMessages.length, 1, "the idle parent is woken once");
+		assert.deepEqual(delivery, [`custom:${type}`, "user"]);
+		await fire("agent_start", ctx);
+		await fire("turn_end", ctx);
+		await fire("agent_end", ctx);
+		await fire("agent_settled", ctx);
+		await tick();
+		assert.equal(sent.length, 1, "later boundaries never replay it");
+		assert.equal(userMessages.length, 1, "later boundaries never repeat the wake");
+		await fire("session_shutdown", ctx);
+	});
+}
+
 // sendUserMessage is fire-and-forget: an input handler can swallow the wake,
 // or the host can reject it, and neither emits an extension event. A wake
 // that never starts a run must not suppress later wakes beyond a bounded grace.
@@ -8401,7 +8727,7 @@ test("Herdr snapshot requests and session resume replay running jobs without cha
 		await h.fire("session_start", owner, { reason: "resume" });
 		assert.deepEqual((snapshots().at(-1)!.data as any).snapshot.jobs.map(({ id, label }: any) => ({ id, label })), [{ id: "job-1", label: "Build" }]);
 		assert.match(toolText(await h.tools.get("job_list")!.execute("list", {}, undefined, undefined, owner)), /job-1 · running · Build/);
-		assert.match(toolText(await h.tools.get("job_stop")!.execute("stop", { job_id: "job-1" }, undefined, undefined, owner)), /Stopped job-1/);
+		assert.match(toolText(await h.tools.get("job_stop")!.execute("stop", { job_id: "job-1" }, undefined, undefined, owner)), /Stop requested for job-1/);
 	} finally { await h.fire("session_shutdown", owner); jobs.cleanup(); }
 });
 
@@ -8490,8 +8816,8 @@ test("job_list and job_stop cover this session's jobs; stopped jobs send no noti
 		const listed = toolText(await tools.get("job_list")!.execute("l1", {}, undefined, undefined, ctx));
 		assert.match(listed, /job-1 · running · long/);
 		assert.match(listed, /job-2 · running · npm run dev/);
-		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stopped job-1/);
-		assert.equal(jobs.runs[0]!.signal?.aborted, true, "the job's process tree is killed");
+		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stop requested for job-1/);
+		assert.equal(jobs.runs[0]!.signal?.aborted, true, "the owned runner receives cancellation");
 		await assert.rejects(async () => tools.get("job_stop")!.execute("s2", { job_id: "job-9" }, undefined, undefined, ctx), /No background job job-9 in this session/);
 		await jobIo();
 		assert.equal(sent.length, 0, "a stopped job sends no exit notice");
@@ -8778,7 +9104,7 @@ test("monitor events wait for a busy parent's turn boundary and coalesce into on
 		assert.deepEqual(sent[0]!.options, { deliverAs: "steer", triggerTurn: true });
 		assert.match(String(sent[0]!.message.content), /reported 2 new lines:\nERROR a\nERROR b/);
 		// job_stop ends the monitor without any further notice.
-		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stopped job-1/);
+		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stop requested for job-1/);
 		jobs.runs[0]!.onData(Buffer.from("ERROR c\n"));
 		timers.run(200);
 		timers.run(60_000);
@@ -9622,3 +9948,397 @@ test("cross-session coordination tools are hidden behind codemode and named by a
 		await fire("session_shutdown", ctx);
 	}
 });
+
+// S19: a message reaches a child stuck in a command, and the parent sees which
+// command runs, since when and its latest output (redacted).
+async function runningExplore() {
+	const { pi, tools, fire } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	const started = await tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Long job", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	const status = async () => (await tools.get("subagent_status")!.execute("status", { task_id: id }, undefined, undefined, ctx)) as { content: Array<{ text: string }>; details: Record<string, unknown> };
+	return { tools, fire, ctx, id, child: harness.children[0], status };
+}
+
+test("S19: subagent_send_message with urgent interrupts the running tool; without it the message is still steered", async () => {
+	const { tools, fire, ctx, id, child } = await runningExplore();
+	try {
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
+		await tick();
+		const send = tools.get("subagent_send_message")!;
+		assert.equal((send.parameters as { properties: Record<string, { type: string }> }).properties.urgent?.type, "boolean");
+		assert.match((send as unknown as { description: string }).description, /urgent/);
+		const queued = await send.execute("plain", { task_id: id, message: "Also check lib/" }, undefined, undefined, ctx);
+		assert.equal(queued.content[0].text, `Message queued for task ${id}.`);
+		await tick();
+		assert.deepEqual(child.written.filter((command) => command.type === "steer" || command.type === "abort").map((command) => command.type), ["steer"], "a plain message keeps today's steer");
+		const urgent = await send.execute("urgent", { task_id: id, message: "Stop and report now", urgent: true }, undefined, undefined, ctx);
+		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt.`);
+		await tick();
+		assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
+		assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, "Stop and report now");
+		const status = await tools.get("subagent_status")!.execute("status", { task_id: id }, undefined, undefined, ctx);
+		assert.match(status.content[0].text, new RegExp(`^${id} · explore · running`));
+		const missing = await send.execute("missing", { task_id: "nope", message: "x", urgent: true }, undefined, undefined, ctx);
+		assert.equal(missing.content[0].text, "Error: task nope is not running.");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+test("S19: subagent_status shows the running tool, its redacted command, the elapsed time and the redacted latest output", async () => {
+	const { fire, ctx, child, status } = await runningExplore();
+	try {
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "GITHUB_TOKEN=ghp_abcdefghijklmnop pnpm test" } });
+		await tick();
+		assert.match((await status()).content[0].text, /\nrunning: bash · "GITHUB_TOKEN=\[redacted\] pnpm test" · since \d+s · no output yet$/);
+		child.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: "ok 1\nok 2\npassword: hunter2\n" }] } });
+		await tick();
+		const text = (await status()).content[0].text;
+		assert.match(text, /\nrunning: bash · "GITHUB_TOKEN=\[redacted\] pnpm test" · since \d+s · last output:\n  ok 1\n  ok 2\n  password: \[redacted\]$/);
+		assert.doesNotMatch(text, /ghp_|hunter2/);
+		child.emit({ type: "tool_execution_end", toolCallId: "t1", isError: false });
+		await tick();
+		assert.doesNotMatch((await status()).content[0].text, /running: /, "no line once the tool ended");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// S16 (#3357): the owning parent can check the live task's scratch assignment;
+// other sessions, task listings and finished tasks never expose it.
+test("S16: subagent_status names the live scratch only for the owning session's running task", async () => {
+	const { tools, fire, ctx, id, child, status } = await runningExplore();
+	try {
+		const first = await status();
+		const path = /\nscratch: (.+)$/m.exec(first.content[0].text)?.[1];
+		assert.ok(path && isAbsolute(path) && existsSync(path), "the owner sees the live assignment");
+		assert.equal(JSON.stringify(first.details).includes(path), false, "details never carry the path");
+		const listed = (await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx)).content[0].text;
+		assert.equal(listed.includes(path) || listed.includes("scratch:"), false, "task listings never expose the path");
+		const own = ctx.sessionManager.getSessionId;
+		ctx.sessionManager.getSessionId = () => "another-session";
+		try {
+			assert.doesNotMatch((await status()).content[0].text, /scratch:/, "another session never sees it");
+		} finally {
+			ctx.sessionManager.getSessionId = own;
+		}
+		rmSync(path, { recursive: true, force: true });
+		assert.match((await status()).content[0].text, /\nscratch: unavailable \(the scratch directory was removed\)$/m);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		await tick();
+		const finished = (await status()).content[0].text;
+		assert.match(finished, /· completed ·/);
+		assert.doesNotMatch(finished, /scratch:/, "a finished task exposes nothing");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// odd/tasks/rdd-root-causes.md S6: human decisions go through one prompt queue; each waiting dialog is a Herdr
+// blocked interval and automatic work never displaces a pending decision.
+const herdrBlocked = (h: { events: Array<{ name: string; data: unknown }> }) => h.events.filter(e => e.name === "herdr:blocked").map(e => e.data);
+const pendingAnswers = () => {
+	const answers: Array<(value: string | undefined) => void> = [];
+	const select = (_title: string, _options: string[]) => new Promise<string | undefined>(resolve => { answers.push(resolve); });
+	return { answers, select };
+};
+
+test("S6 #1466: parallel orchestrator_send_message calls each get their own consent prompt in turn", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toA = tool.execute("send-a", { recipient_session_id: "peer-a", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
+	const toB = tool.execute("send-b", { recipient_session_id: "peer-b", message: "to b", reason: "because peer B needs it" }, undefined, undefined, ctx);
+	await tick();
+	assert.equal(dialogs.length, 1, "the second consent prompt waits for the first instead of colliding with it");
+	assert.match(dialogs[0]!, /to peer-a\?/);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }], "#3679: the waiting consent reports Herdr blocked");
+	answers[0]!("Deny");
+	assert.match((await toA).content[0].text, /denied by user/);
+	await tick();
+	assert.equal(dialogs.length, 2, "the second prompt is shown once the first is answered");
+	assert.match(dialogs[1]!, /to peer-b\?/);
+	answers[1]!("Allow once");
+	assert.match((await toB).content[0].text, /accepted for delivery/);
+	assert.deepEqual(sent, ["peer-b"], "consent answers keep their meaning: Deny sends nothing, Allow once sends");
+	assert.deepEqual(herdrBlocked(h), [
+		{ active: true, label: "Cross-orchestrator message consent" }, { active: false },
+		{ active: true, label: "Cross-orchestrator message consent" }, { active: false },
+	]);
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 #1466: a session grant chosen in the first parallel prompt covers the queued send to the same recipient", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${sent.length}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const first = tool.execute("send-1", { recipient_session_id: "peer", message: "one", reason: "because the first update is needed" }, undefined, undefined, ctx);
+	const second = tool.execute("send-2", { recipient_session_id: "peer", message: "two", reason: "because the next update is needed" }, undefined, undefined, ctx);
+	await tick();
+	answers[0]!("Allow for this session");
+	await first;
+	assert.match((await second).content[0].text, /accepted for delivery/);
+	assert.equal(dialogs.length, 1, "the queued send re-checks the grant after the first prompt");
+	assert.deepEqual(sent, ["peer", "peer"]);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }, { active: false }], "#3679: a live grant opens no dialog and emits no edge");
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 #3679: foreign clone consent emits herdr:blocked while the dialog waits and clears it after", async () => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-3679-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const h = fakePi(), runtime = deps();
+		runtime.deps.env = { PATH: "/bin" };
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		let resolveConsent!: (answer: boolean) => void;
+		const { ctx } = fakeContext(fakeTui, () => new Promise<boolean>(resolve => { resolveConsent = resolve; }));
+		ctx.sessionManager.getCwd = () => parent;
+		await h.fire("session_start", ctx);
+		const pending = h.tools.get("subagent_run")!.execute("foreign", { agent: "explore", task: "Map", repository_root: foreign, mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Foreign clone consent" }]);
+		resolveConsent(true);
+		await pending;
+		assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Foreign clone consent" }, { active: false }]);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
+test("S6 #3657: relayed subagent dialogs report Herdr blocked and reach the host UI one at a time", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await fire("session_start", ctx);
+	const running = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask me" }, undefined, undefined, ctx);
+	await tick();
+	const child = harness.children[0]!;
+	child.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts", "b.ts"] });
+	child.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src", "lib"] });
+	await tick();
+	await tick();
+	assert.deepEqual(dialogs, ["select:❀ Which file?:a.ts|b.ts"], "the second relayed dialog waits for the first");
+	assert.deepEqual(herdrBlocked({ events }), [{ active: true, label: "Subagent dialog awaiting input" }]);
+	answers[0]!("b.ts");
+	await tick();
+	await tick();
+	assert.deepEqual(dialogs, ["select:❀ Which file?:a.ts|b.ts", "select:❀ Which dir?:src|lib"]);
+	answers[1]!("lib");
+	await tick();
+	await tick();
+	assert.deepEqual(child.written.filter((frame: { type?: string }) => frame.type === "extension_ui_response"), [
+		{ type: "extension_ui_response", id: "u1", value: "b.ts" },
+		{ type: "extension_ui_response", id: "u2", value: "lib" },
+	]);
+	assert.deepEqual(herdrBlocked({ events }), [
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+	]);
+	child.emit({ type: "agent_end", messages: [] });
+	child.emit({ type: "agent_settled" });
+	await running;
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 #3631: an automatic wake waits while a relayed human decision is pending and goes out after the answer", async () => {
+	const { pi, tools, fire, userMessages } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	let answer!: (value: boolean) => void;
+	const { ctx, dialogs } = fakeContext(undefined, () => new Promise<boolean>(resolve => { answer = resolve; }));
+	await fire("session_start", ctx);
+	await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask", mode: "background" }, undefined, undefined, ctx);
+	await tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Finish", mode: "background" }, undefined, undefined, ctx);
+	await tick();
+	const [asker, finisher] = harness.children;
+	// A background child relays only the outside-path consent (#3612); the parent is idle meanwhile.
+	asker!.emit({ type: "extension_ui_request", id: "u1", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /elsewhere" });
+	await tick();
+	assert.equal(dialogs.length, 1, "the human decision is pending");
+	finisher!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	finisher!.emit({ type: "agent_settled" });
+	await tick();
+	await tick();
+	assert.equal(userMessages.length, 0, "no automatic turn starts while the decision is pending");
+	answer(true);
+	await tick();
+	await tick();
+	assert.equal(userMessages.length, 1, "the owed wake goes out once the decision is answered");
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 R3-001: a queued send whose tool call is aborted is cancelled at once, never prompts and opens no Herdr interval", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toA = tool.execute("send-a", { recipient_session_id: "peer-a", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const toB = tool.execute("send-b", { recipient_session_id: "peer-b", message: "to b", reason: "because peer B needs it" }, call.signal, undefined, ctx);
+	await tick();
+	call.abort();
+	const settled = await Promise.race([toB.then(result => result.content[0].text), tick().then(() => "still pending")]);
+	assert.equal(settled, "Cross-orchestrator communication was cancelled.", "the aborted send does not wait for the unrelated earlier dialog");
+	answers[0]!("Deny");
+	assert.match((await toA).content[0].text, /denied by user/);
+	await tick();
+	await tick();
+	assert.equal(dialogs.length, 1, "the aborted send never shows its consent prompt");
+	assert.deepEqual(sent, []);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }, { active: false }]);
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 R4-001: a queued recipient selection whose tool call is aborted returns the cancelled result and never shows the select", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const records = [
+		{ version: 1, sessionId: "alpha", endpoint: "/alpha.sock", createdAt: 1 },
+		{ version: 1, sessionId: "beta", endpoint: "/beta.sock", createdAt: 2 },
+	];
+	const registry = { list: async () => [], listActivations: async () => records };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toAlpha = tool.execute("send-a", { recipient_session_id: "alpha", message: "to alpha", reason: "because alpha needs it" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const picked = tool.execute("send-pick", { message: "to someone", reason: "because a peer needs it" }, call.signal, undefined, ctx);
+	await tick();
+	call.abort();
+	const result = await picked;
+	assert.equal(result.content[0].text, "Message selection was cancelled.");
+	assert.equal((result.details as { error?: string }).error, "cancelled");
+	answers[0]!("Deny");
+	assert.match((await toAlpha).content[0].text, /denied by user/);
+	await tick();
+	await tick();
+	assert.equal(dialogs.length, 1, "the aborted selection never shows its select");
+	assert.ok(!dialogs.some(dialog => dialog.startsWith("select:Select recipient orchestrator")));
+	assert.deepEqual(sent, []);
+	await h.fire("session_shutdown", ctx);
+});
+
+// Pi dismisses a dialog whose `signal` aborts; a dismissed select resolves undefined.
+const dismissibleSelect = () => {
+	const shown: string[] = [];
+	const answers: Array<(value: string | undefined) => void> = [];
+	const select = (title: string, _options: string[], opts?: { signal?: AbortSignal }) => new Promise<string | undefined>(resolve => {
+		shown.push(title);
+		answers.push(resolve);
+		opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+	});
+	return { shown, answers, select };
+};
+
+test("S6 R4-001: a relayed dialog whose child exits while it is shown is dismissed and the next decision is shown", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	const { shown, answers, select } = dismissibleSelect();
+	(ctx.ui as { select: unknown }).select = select;
+	await fire("session_start", ctx);
+	const first = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask first" }, undefined, undefined, ctx);
+	const second = tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Ask second" }, undefined, undefined, ctx);
+	await tick();
+	const [exiting, waiting] = harness.children;
+	exiting!.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts"] });
+	await tick();
+	waiting!.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src"] });
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?"]);
+	exiting!.exit(1);
+	await first;
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?", "❀ Which dir?"], "the exited child's dialog is dismissed and the queue continues");
+	answers[1]!("src");
+	await tick();
+	await tick();
+	assert.deepEqual(waiting!.written.filter((frame: { type?: string }) => frame.type === "extension_ui_response"), [{ type: "extension_ui_response", id: "u2", value: "src" }]);
+	assert.deepEqual(herdrBlocked({ events }), [
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+	]);
+	waiting!.emit({ type: "agent_end", messages: [] });
+	waiting!.emit({ type: "agent_settled" });
+	await second;
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 R4-001: a queued relayed dialog of a child that is cancelled is skipped and the queue continues", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	const { shown, answers, select } = dismissibleSelect();
+	(ctx.ui as { select: unknown }).select = select;
+	await fire("session_start", ctx);
+	const first = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask first" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const second = tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Ask second" }, call.signal, undefined, ctx);
+	await tick();
+	const [asking, cancelled] = harness.children;
+	asking!.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts"] });
+	await tick();
+	cancelled!.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src"] });
+	await tick();
+	call.abort();
+	cancelled!.exit(1);
+	await second;
+	answers[0]!("a.ts");
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?"], "the cancelled child's queued dialog is never shown");
+	assert.deepEqual(herdrBlocked({ events }), [{ active: true, label: "Subagent dialog awaiting input" }, { active: false }]);
+	asking!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	asking!.emit({ type: "agent_settled" });
+	await first;
+	await fire("session_shutdown", ctx);
+});
+

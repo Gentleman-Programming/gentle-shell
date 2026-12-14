@@ -214,6 +214,15 @@ test("parseAgentsConfig resolves the tool-call stall ceiling above the idle sile
 	assert.equal(parseAgentsConfig({ stall_timeout_ms: 45 * 60_000, tool_stall_timeout_ms: 1_000 }, undefined).toolStallTimeoutMs, 45 * 60_000, "the tool ceiling must never fall below the idle budget");
 });
 
+test("S18: parseAgentsConfig reads the verifier's total budget in minutes, 60 by default", () => {
+	assert.equal(parseAgentsConfig(undefined, undefined).verifyBudgetMs, 60 * 60_000);
+	assert.equal(parseAgentsConfig({ verify_budget_minutes: 90 }, undefined).verifyBudgetMs, 90 * 60_000);
+	assert.equal(parseAgentsConfig({ verify_budget_minutes: 90 }, { verify_budget_minutes: 20 }).verifyBudgetMs, 20 * 60_000, "the project wins");
+	for (const invalid of ["long", 0, -5, 1.5, null]) {
+		assert.equal(parseAgentsConfig({ verify_budget_minutes: invalid }, undefined).verifyBudgetMs, 60 * 60_000, `invalid verify_budget_minutes ${String(invalid)} must fall back to the default`);
+	}
+});
+
 test("parseAgentsConfig bounds the delivered child report at 16,384 bytes unless report_max_bytes says otherwise", () => {
 	assert.equal(parseAgentsConfig(undefined, undefined).reportMaxBytes, 16_384);
 	assert.equal(parseAgentsConfig({ report_max_bytes: 8_192 }, undefined).reportMaxBytes, 8_192);

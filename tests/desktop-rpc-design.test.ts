@@ -149,6 +149,8 @@ test("createDesignCanvas reports state and observes actual open/refresh/stop tra
 				show: (slug) => { void slug; return pages.connected; },
 			} as DesignCanvasServer),
 			openBrowser: async () => ({ opened: true }),
+			// Never inherit the host's GENTLE_DESIGN_OPEN_BROWSER (Gentle Shell exports 0).
+			env: {},
 		},
 	);
 	canvas.observe((transition) => transitions.push(transition));
@@ -202,6 +204,7 @@ test("failed and no-op canvas actions emit no transition", async () => {
 		{
 			startServer: async () => ({ port: 4100, token: "tok", url: "http://127.0.0.1:4100/tok/", close: async () => {}, connectedClients: () => 0, show: () => 0 } as DesignCanvasServer),
 			openBrowser: async () => ({ opened: false, error: "spawn xdg-open ENOENT" }),
+			env: {},
 		},
 	);
 	canvas.observe((transition) => transitions.push(transition));
@@ -219,7 +222,7 @@ test("failed and no-op canvas actions emit no transition", async () => {
 	// A server that cannot start is also failed and emits nothing.
 	const broken = createDesignCanvas(
 		() => ({ queued: false }),
-		{ startServer: async () => { throw new Error("bind EADDRINUSE private-port"); }, openBrowser: async () => ({ opened: true }) },
+		{ startServer: async () => { throw new Error("bind EADDRINUSE private-port"); }, openBrowser: async () => ({ opened: true }), env: {} },
 	);
 	const brokenTransitions: DesignCanvasTransition[] = [];
 	broken.observe((transition) => brokenTransitions.push(transition));
@@ -632,6 +635,11 @@ test("the Desktop transport advertises the design method and event", async (t) =
 		"list_jobs",
 		"cancel_job",
 		"get_job_output",
+		"voice_status",
+		"voice_install",
+		"voice_start",
+		"voice_stop",
+		"voice_cancel",
 		"apply_profile",
 		"list_subagents",
 		"cancel_subagent",
@@ -655,7 +663,7 @@ test("the Desktop transport advertises the design method and event", async (t) =
 		"get_telemetry",
 		"set_telemetry",
 	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 });
 
 test("get_design_canvas answers design_unavailable through the transport without an owner extension", async (t) => {

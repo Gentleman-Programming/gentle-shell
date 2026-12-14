@@ -268,6 +268,16 @@ jobs:
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/native-review-consent.test.ts
 
+      - name: Run Windows verifier preparation
+        shell: pwsh
+        run: pnpm exec node --experimental-strip-types --test tests/verifier-preparation.test.ts
+
+      # os.tmpdir() is an 8.3 short path on the runner, so the #3482 lineage
+      # tests compare two spellings of one root only here.
+      - name: Run Windows review lineage recovery
+        shell: pwsh
+        run: pnpm exec node --experimental-strip-types --test tests/review-controller-native-recovery.test.ts
+
   # The installer suites import only Node built-ins and repository files, so no
   # dependency installation is needed.
   installer:

@@ -316,14 +316,17 @@ interface ToolText {
 	terminate?: boolean;
 }
 
+// Timers never keep a process alive on their own.
+const unrefSchedule: AgentsDeps["schedule"] = (fn, ms) => {
+	const timer = setTimeout(fn, ms);
+	timer.unref?.();
+	return () => clearTimeout(timer);
+};
+
 const defaultDeps = (env: NodeJS.ProcessEnv): AgentsDeps => ({
 	spawn: (command, args, options) => spawn(command, args, { cwd: options.cwd, env: options.env, stdio: options.stdio ?? ["pipe", "pipe", "pipe"], windowsHide: true, detached: options.detached }),
 	now: () => Date.now(),
-	schedule: (fn, ms) => {
-		const timer = setTimeout(fn, ms);
-		timer.unref?.();
-		return () => clearTimeout(timer);
-	},
+	schedule: unrefSchedule,
 	pi: piCommand(),
 	resolvePi: () => piCommand(),
 	home: os.homedir(),
@@ -392,22 +395,46 @@ function declaredToolInventory(agent: AgentDefinition): string {
 // reports them once through the one notify the parent keeps. The check runs
 // at the first before_agent_start, not session_start: Pi runs session_start
 // handlers in extension load order, so an extension loaded after this one may
-// still register its tools there. MCP tools register later still, and entries
-// that cannot be tool names (the `"*": false` frontmatter entry) are not
-// checkable.
-function registerMissingToolsCheck(pi: ExtensionAPI, env: NodeJS.ProcessEnv): void {
-	const requested = (env[REQUESTED_TOOLS_ENV] ?? "").split(",").map((name) => name.trim())
-		.filter((name) => /^[A-Za-z0-9_.:-]+$/.test(name) && !name.startsWith("mcp__"));
-	if (requested.length === 0) return;
+// still register its tools there. Entries that cannot be tool names (the
+// `"*": false` frontmatter entry, `*` patterns) are not checkable.
+//
+// MCP tools register only once their server connects, which Pi awaits before
+// the first prompt only for direct-exposure tools. Exact `mcp__<server>__<tool>`
+// names are therefore re-checked on a timer for up to Pi's own 10 s MCP startup
+// wait, without holding the prompt (#3856). A bare `mcp__<server>` is a prefix,
+// not a tool name, and stays unchecked.
+const MCP_TOOLS_WAIT_MS = 10_000;
+const MCP_TOOLS_POLL_MS = 500;
+
+function registerMissingToolsCheck(pi: ExtensionAPI, env: NodeJS.ProcessEnv, schedule: AgentsDeps["schedule"]): void {
+	const names = (env[REQUESTED_TOOLS_ENV] ?? "").split(",").map((name) => name.trim())
+		.filter((name) => /^[A-Za-z0-9_.:-]+$/.test(name));
+	const requested = names.filter((name) => !name.startsWith("mcp__"));
+	const requestedMcp = names.filter((name) => /^mcp__.+__./.test(name));
+	if (requested.length === 0 && requestedMcp.length === 0) return;
+	const missing = (wanted: readonly string[]) => {
+		const available = new Set(pi.getAllTools().map((tool) => tool.name));
+		return [...new Set(wanted.filter((name) => !available.has(name)))];
+	};
+	const report = (ctx: ExtensionContext, names: readonly string[]) => {
+		if (names.length > 0) ctx.ui.notify(`${MISSING_TOOLS_NOTE_PREFIX} ${names.join(", ")}`, "warning");
+	};
+	const checkMcp = (ctx: ExtensionContext, remainingMs: number) => {
+		try {
+			const absent = missing(requestedMcp);
+			if (absent.length === 0) return;
+			if (remainingMs <= 0) report(ctx, absent);
+			else schedule(() => checkMcp(ctx, remainingMs - MCP_TOOLS_POLL_MS), MCP_TOOLS_POLL_MS);
+		} catch { /* A diagnostic must never break the child. */ }
+	};
 	let reported = false;
 	pi.on("before_agent_start", (_event, ctx) => {
 		if (reported) return;
 		reported = true;
 		try {
-			const available = new Set(pi.getAllTools().map((tool) => tool.name));
-			const missing = [...new Set(requested.filter((name) => !available.has(name)))];
-			if (missing.length > 0) ctx.ui.notify(`${MISSING_TOOLS_NOTE_PREFIX} ${missing.join(", ")}`, "warning");
+			report(ctx, missing(requested));
 		} catch { /* A diagnostic must never break the child's first prompt. */ }
+		if (requestedMcp.length > 0) checkMcp(ctx, MCP_TOOLS_WAIT_MS);
 	});
 }
 
@@ -782,7 +809,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			registerChildMessaging(pi, childIpc);
 			if (env[CHILD_JOBS_ENV] === "1") registerChildBackgroundJobs(pi, env, overrides, childIpc);
 		}
-		registerMissingToolsCheck(pi, env);
+		registerMissingToolsCheck(pi, env, overrides.schedule ?? unrefSchedule);
 		return;
 	}
 	if (!agentsEnabled(env)) return;

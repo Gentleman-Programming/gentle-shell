@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { applyToolOverlay, loadToolOverlays } from "../lib/agent-tool-overlay.ts";
-import { discoverAgents } from "../lib/agents-config.ts";
+import { AGENT_MODE, discoverAgents, discoverAgentsIn } from "../lib/agents-config.ts";
+import { childArguments } from "../lib/agents-runner.ts";
 
 function writeJson(path: string, value: unknown): void {
 	mkdirSync(dirname(path), { recursive: true });
@@ -86,4 +87,34 @@ test("discoverAgents applies the overlay and reports overlay keys naming no agen
 	assert.ok(worker, "worker must be discovered");
 	assert.deepEqual(worker.tools, ["read", "bash_background"]);
 	assert.ok(notices.includes('overlay names unknown agent "ghost"'));
+});
+
+// #3856 (R7): an overlay that swaps the broad `mcp` sentinel for one exact MCP
+// tool must reach the child's --tools with that tool and a route to it, and no
+// other MCP tool. The overlay `remove` runs before expansion, so the `codemode`
+// the expansion adds for the exact name is expected; Pi's `mcp__` allowlist
+// keeps it limited to the listed tool.
+test("an overlay naming one exact MCP tool reaches --tools with its route and no other MCP tool (#3856)", (t) => {
+	const root = tempRoot();
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const cwd = join(root, "cwd");
+	const agentsDir = join(root, "agent", "agents");
+	const configHome = join(root, "config");
+	mkdirSync(agentsDir, { recursive: true });
+	writeFileSync(join(agentsDir, "mapper.md"), "---\nname: mapper\ntools:\n  - read\n  - grep\n  - mcp\n---\nbody");
+	writeJson(join(configHome, "tools.json"), {
+		mapper: { add: ["mcp__codegraph__codegraph_explore"], remove: ["mcp", "codemode", "tool_search"] },
+	});
+
+	const { agents, errors, notices } = discoverAgentsIn({ cwd, home: join(root, "home"), configHome }, [{ dir: agentsDir, scope: "global", source: "user" }]);
+	assert.deepEqual(errors, []);
+	assert.deepEqual(notices, []);
+	const mapper = agents.find((agent) => agent.name === "mapper");
+	assert.ok(mapper, "mapper must be discovered");
+	const args = childArguments({
+		agent: mapper, prompt: "Map", label: undefined, context: undefined, mode: AGENT_MODE.TASK, cwd, parentSessionId: "s1",
+		model: undefined, thinking: undefined, sessionDir: join(root, "sessions"), resumeSessionPath: undefined, env: {},
+		mcpTools: ["mcp__codegraph__codegraph_explore", "mcp__rea__unset_bookmark", "mcp__context7__query-docs"],
+	});
+	assert.equal(args[args.indexOf("--tools") + 1], "read,grep,codemode,mcp__codegraph__codegraph_explore,subagent_parent_message");
 });

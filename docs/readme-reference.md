@@ -1218,6 +1218,35 @@ Overlay sources, lowest to highest precedence (the highest wins when one source 
 
 `add` appends tools (deduplicated); `remove` removes tools, including ones the package ships, and removing an absent tool is a no-op. An invalid overlay file or entry is ignored and reported as a notice next to agent parse errors; an overlay entry naming an agent that does not exist is reported the same way. A tool name the child runtime does not provide is passed through and surfaced by the child's own missing-tools notice.
 
+### MCP tools in a subagent's `--tools`
+
+The overlay `remove` runs before MCP expansion. Each MCP entry in an agent's tools, from its frontmatter or an overlay, then expands as follows (#3856):
+
+| Entry | Child `--tools` |
+| --- | --- |
+| `mcp` | `codemode`, `tool_search`, and **every** MCP tool the parent has. |
+| `mcp__<server>` matching active tools | `codemode`, `tool_search`, and only that server's tools. |
+| An exact tool name such as `mcp__codegraph__codegraph_explore` | `codemode` plus that name, unchanged. |
+| A pattern such as `mcp__codegraph__*` | `codemode` plus the pattern, unchanged. Pi matches it. |
+| An exact-looking name that no parent tool matches | `codemode` plus the name, unchanged, because the server may connect later in the child. |
+| `mcp__<server>` with no active tools | Omitted, as before. |
+
+Exact names are recognized by comparing them with the parent's active MCP tools, not by splitting the name: a server name can contain `_` or `-`.
+
+`codemode` is added for exact names and patterns because MCP tools default to `codemode` exposure. Such a tool can be called only through `codemode`, even when `--tools` names it. A tool set to `direct` in `mcp.json` (`toolExposure`) is declared directly as well. The parent does not predict the child's exposure. Project trust, demotion and late connections decide it in the child.
+
+The added `codemode` stays limited. Once any `--tools` entry starts with `mcp__`, Pi registers only the MCP tools that `--tools` lists or matches, so a `codemode` script cannot see any other MCP tool. For example, this overlay leaves `mapper` with `read`, `grep`, `codemode` and `mcp__codegraph__codegraph_explore`, and no other MCP tool:
+
+```json
+{
+  "mapper": { "add": ["mcp__codegraph__codegraph_explore"], "remove": ["mcp", "codemode", "tool_search"] }
+}
+```
+
+The `mcp` sentinel grants `codemode`, `tool_search` and every MCP tool of the parent, including tools that change data. A read-only agent should name exact tools or a server prefix instead.
+
+A child warns about an exact MCP tool name only after waiting for its MCP servers for up to 10 seconds, without holding the prompt. Server prefixes and patterns are never reported.
+
 ## Agent-model profiles
 
 ```text

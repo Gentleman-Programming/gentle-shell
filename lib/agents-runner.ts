@@ -1166,7 +1166,13 @@ export class AgentRunner {
 		// The next selectable step: one with a provider, untried and not cooling down.
 		const next = () => {
 			for (;;) {
-				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried });
+				// An unresolved current (an inherited "default" whose get_state reply is still
+				// in flight in the same chunk, or arrived with no model) must not reach
+				// pickModel as "inherit and usable": with an empty tried set that returns a
+				// non-fallback pick and settlement would fail the task without trying the
+				// chain. The sentinel marks the unknown current as already tried, so
+				// pickModel walks the chain for its first untried, available step.
+				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried: current === undefined ? new Set([...tried, ""]) : tried });
 				if (!pick?.fallback || !pick.model) return undefined;
 				tried.add(pick.model);
 				if (parseModelRef(pick.model)?.provider) return pick;

@@ -68,7 +68,7 @@ import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
 import { OrchestratorStateCache } from "../lib/orchestrator-state.ts";
 import { TODO_PROGRESS_EVENT, type TodoProgress } from "../lib/shell-todo.ts";
 import { normalizeTaskSubject } from "../lib/orchestrator-alias.ts";
-import { decodeWorkDescriptor } from "../lib/orchestrator-work.ts";
+import { decodeWorkDescriptor, describeInvalidWork } from "../lib/orchestrator-work.ts";
 import { validateWorkFilter, searchPublishedWork } from "../lib/orchestrator-work-search.ts";
 import { OrchestratorScopeCache, type RepositoryFact } from "../lib/orchestrator-scope.ts";
 import { createRpcActivityPublisher, type RpcActivityPublisher } from "../lib/agents-rpc-publisher.ts";
@@ -3479,7 +3479,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 		async (params, ctx, signal) => {
 			requireSessionProfileAuthority(ctx.sessionManager);
-			const work = Object.hasOwn(params, "work") ? decodeWorkDescriptor(params.work) : undefined;
+			// Optional metadata cannot abort a delegation: an invalid descriptor is dropped with a warning.
+			let work: ReturnType<typeof decodeWorkDescriptor> | undefined, workWarning: string | undefined;
+			if (Object.hasOwn(params, "work")) {
+				try { work = decodeWorkDescriptor(params.work); }
+				catch { workWarning = `Warning: work classification dropped and not recorded; the task still ran. ${describeInvalidWork(params.work)}.`; }
+			}
 			const manager = ctx.sessionManager, sessionId = manager.getSessionId();
 			if (typeof params.agent !== "string" || !params.agent.trim() || typeof params.task !== "string" || !params.task.trim() || (params.context !== undefined && typeof params.context !== "string") || (params.label !== undefined && typeof params.label !== "string")) throw new Error("Subagent dispatch requires a named agent, non-empty task and string context/label.");
 			if (params.mode !== undefined && params.mode !== AGENT_MODE.TASK && params.mode !== AGENT_MODE.BACKGROUND) throw new Error("Subagent mode must be task or background.");
@@ -3510,7 +3515,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					if (current()) publication.status = "recorded";
 				} catch { /* Optional metadata cannot invalidate an allocated task. */ }
 			} : undefined);
-			if (!work) return result;
+			const warned = (r: typeof result) => workWarning ? { ...r, content: [...r.content, { type: "text" as const, text: workWarning }], details: { ...r.details, workDropped: true } } : r;
+			if (!work) return warned(result);
 			if (!current()) publication.status = "unavailable";
 			const note = publication.status === "recorded"
 				? "Work recorded in local curated state; peer advertisement is best-effort."

@@ -262,6 +262,9 @@ function removalTargets(args: readonly Token[]): string[] | undefined {
  * nothing, so it yields no body. Heredoc bodies stay data, as elsewhere.
  * A `#` at word start outside quotes opens a comment to end of line: quotes
  * and backticks inside it are inert, as they are in the shell (#3689).
+ * Word start follows only shell whitespace (space, tab, newline) or an
+ * operator, and a `#` inside an unquoted `${...}` expansion is expansion
+ * text, never a comment (#3913).
  */
 function backtickBodies(command: string): Array<{ body: string; index: number; end: number }> {
 	const bodies: Array<{ body: string; index: number; end: number }> = [];
@@ -269,6 +272,7 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 	let quote: "'" | '"' | undefined;
 	let inComment = false;
 	let wordStart = true;
+	let expansionDepth = 0;
 	for (let index = 0; index < text.length; index++) {
 		const char = text[index];
 		if (inComment) {
@@ -278,13 +282,21 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 		} else if (char === "\\") {
 			index++;
 			wordStart = false;
-		} else if (char === "#" && quote === undefined && wordStart) {
+		} else if (char === "#" && quote === undefined && wordStart && expansionDepth === 0) {
 			inComment = true;
 		} else if (char === "'" && quote === undefined) {
 			quote = "'";
 			wordStart = false;
 		} else if (char === '"') {
 			quote = quote === '"' ? undefined : '"';
+			wordStart = false;
+		} else if (char === "$" && quote === undefined && (text[index + 1] === "{" || text[index + 1] === "$")) {
+			// `${` opens an expansion; `$$` is the PID, so a following `{` is literal.
+			if (text[index + 1] === "{") expansionDepth++;
+			index++;
+			wordStart = false;
+		} else if (char === "}" && quote === undefined && expansionDepth > 0) {
+			expansionDepth--;
 			wordStart = false;
 		} else if (char === "`") {
 			let end = index + 1;
@@ -293,7 +305,7 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 			bodies.push({ body: text.slice(index + 1, end).replace(/\\([\\$`])/g, "$1"), index, end: end + 1 });
 			index = end;
 			wordStart = false;
-		} else if (/[\s;&|()<>]/.test(char)) {
+		} else if (/[ \t\n;&|()<>]/.test(char)) {
 			wordStart = true;
 		} else {
 			wordStart = false;

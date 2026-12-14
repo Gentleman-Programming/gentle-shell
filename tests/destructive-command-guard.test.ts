@@ -167,6 +167,40 @@ test("shell comments do not hide backtick substitutions, and comment backticks r
 	assert.equal(both.filter((match) => match.kind === "filesystem").length, 1);
 });
 
+// CodeRabbit on #3913: a `#` inside an unquoted parameter expansion is part
+// of the expansion word, not a comment, so it must not hide a backtick
+// substitution; a genuine comment after the expansion closes still hides it.
+test("a # inside a parameter expansion does not hide a backtick substitution (#3913)", () => {
+	for (const command of [
+		"echo ${review_missing:- #`rm -rf data`}",
+		"echo ${a:-${b:- #`rm -rf data`}}",
+		"echo ${a:-`rm -rf data`}",
+		'echo ${a:- "#`rm -rf data`"}',
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ${a:-foo} # `rm -rf data`",
+		"echo $${a:- #`rm -rf data`}",
+		"echo '${' # `rm -rf data`",
+		"echo \\${a:- #`rm -rf data`}",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: shell word-start whitespace is only space, tab and
+// newline; CR and NBSP are word characters, so a `#` after them is literal
+// and cannot hide a backtick substitution.
+test("CR and NBSP before a # do not open a comment (#3913)", () => {
+	for (const command of [
+		"echo x\r#`rm -rf data`",
+		"echo x\u00a0#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo x #`rm -rf data`",
+		"echo x\t#`rm -rf data`",
+		"echo x\n#`rm -rf data`",
+		"echo x\r\n#`rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
 // Only a direct, unwrapped, unquoted `rm` exposes its literal targets; the
 // YOLO temp-scratch waiver has nothing to inspect anywhere else.
 test("exposes literal removal targets only for a direct top-level rm that runs before every other segment", () => {

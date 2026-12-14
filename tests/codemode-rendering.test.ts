@@ -46,7 +46,10 @@ function context(overrides: Partial<ToolRenderContext> = {}): ToolRenderContext 
 		args: { code: "await tools.read({path: '/private/argument'});" },
 		toolCallId: "code-1", invalidate() {}, lastComponent: undefined, state: {}, cwd: "/fixture",
 		executionStarted: true, argsComplete: true, isPartial: false, expanded: false, showImages: false,
-		isError: false, durationMs: undefined, outputPad: 0, ...overrides,
+		isError: false, durationMs: undefined, outputPad: 0,
+		// Pi 1.5 adds required key-hint helpers to the render context; Pi 1.4 ignores them.
+		keyText: (_keybinding: string) => "", keyHint: (_keybinding: string, description: string) => description,
+		...overrides,
 	};
 	return fixture;
 }
@@ -178,7 +181,7 @@ test("actual upstream execution publishes observed calls and keeps failed-script
 	const updates: AgentToolResult<unknown>[] = [];
 	const child = { ...tool, name: "observed", description: "fixture", execute: async () => result() };
 	const ctx = {
-		tools: [child], sessionManager: { getBranch: () => [] }, modelRegistry: {},
+		tools: [child], sessionManager: { getBranch: () => [], getSessionId: () => "codemode-rendering-session" }, modelRegistry: {},
 		executeTool: async (name: string, args: unknown) => {
 			assert.equal(name, "observed");
 			assert.deepEqual(args, { code: "private argument" });

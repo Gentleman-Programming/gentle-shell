@@ -44,33 +44,80 @@ function containsAll(text: string, clauses: readonly string[], label: string): v
 test("S1: verifier makes one isolated preparation attempt before checks", () => {
 	containsAll(verify, [
 		"Make one isolated preparation attempt",
-		"If preparation succeeds, run the authorized checks and independent spec-derived probes",
+		// Cost-speed P8 B2: the verifier runs its evidence commands and probes, never the writer's reported suite.
+		"If preparation succeeds, run your evidence commands and independent spec-derived probes",
 	], "preparation bound");
 });
 
 test("S2: preparation failure reports a concrete blocker and exact unrun checks", () => {
 	containsAll(verify, [
-		"At the first inability to prepare a required copy, environment, dependency, or helper, stop setup",
+		"At a second failure, or at any missing or unavailable prerequisite of the preparation itself (network, space, permission), stop setup",
+		"is not a setup prerequisite: when it is missing in the probe environment, report each check that needs it unverified",
+		"Those toolchain locations are the user's own: no probe may install or download into them",
 		"report one concrete setup blocker and the exact checks left unrun as unverified, not passed",
 		"list every scratch directory you created by exact path",
 	], "setup failure");
 });
 
 test("S3: setup failures do not trigger repair loops or automatic relaunch", () => {
-	containsAll(verify, ["Do not retry setup or enter repair-helper loops"], "verifier setup");
+	containsAll(verify, [
+		"When it fails on a deterministic error in a command or environment you constructed (a wrong flag, conflicting config, a typo, a path you chose), make exactly one corrected attempt without asking anyone and report both attempts.",
+		"No further setup retries and no repair-helper loops.",
+	], "verifier setup");
+	assert.ok(!verify.includes("Do not retry setup"), "verifier self-correction replaces the blanket no-retry rule");
 	containsAll(verification, [
-		"Do not automatically relaunch the verifier for the same missing prerequisite",
-		"Distinguish setup or infrastructure failure from genuine code findings",
-		"stop with one **Needs your decision** result identifying the missing prerequisite and exact unrun checks",
-		"Do not keep repairing helpers",
-		"Auxiliary tooling defects remain subject to the existing correction bound",
+		"A verifier's self-fix of its own setup error (one correction in the same verification) needs no decision;",
+		"If setup still fails or lacks prerequisites, stop verifying: name the blocker and exact unrun checks as unverified",
+		"never repair helpers more or auto-relaunch for it",
+		"Setup/infrastructure failures aren't code findings.",
+		"does not reset the prior attempt or unrelated budgets",
+		"Auxiliary verifier tooling defects have a separate correction bound: one fix per failing check, a second only if it still fails after a real fix.",
+		"If still failing, report `status: partial` with command and output. Setup failure never resets it.",
 	], "parent setup");
+});
+
+// gentle-shell#3698: a verifier admitted without the inputs it binds to found the gap mid-setup and was relaunched with
+// the same handoff. The parent checks the handoff before launching, the verifier returns missing inputs before any
+// setup, and the unasked relaunch needs a corrected command or the missing inputs.
+test("#3698: the parent checks the verify handoff before launching", () => {
+	containsAll(verification, [
+		"the baseline commit, the candidate (its commit, or its isolated worktree when no commit is authorized), and the probe command forms",
+		"its exact failing command, error text, tool versions and configuration. Launch when complete.",
+	], "verify handoff preflight");
+});
+
+test("#3698: a verifier missing a required input returns it before any setup", () => {
+	containsAll(verify, [
+		"Before any setup, check that the handoff names the baseline and candidate (a commit, or an isolated worktree when no commit is authorized), the spec reference or Risk item, and the probe command forms. If any is missing, return one `missing input` result naming each one: create no scratch, run no probes and make no partial verdicts.",
+	], "verifier input check");
+	assert.ok(verify.indexOf("Before any setup, check that the handoff") < verify.indexOf("Before isolated setup, establish the required payload"), "the input check comes before setup");
+});
+
+// An uncommitted candidate is supported (item 2's isolated worktree, probes that stay uncommitted, a preparer that
+// copies HEAD plus the index and working tree), so naming one is a complete handoff, never a missing input.
+test("#3698: an uncommitted candidate in its isolated worktree is a complete handoff", () => {
+	containsAll(verify, [
+		"names the baseline and candidate (a commit, or an isolated worktree when no commit is authorized),",
+	], "verifier input check");
+	assert.ok(!verification.includes("the candidate commit"), "the parent never requires a committed candidate");
+	assert.ok(!verify.includes("candidate commit"), "the verifier never requires a committed candidate");
+});
+
+test("#3698: the unasked relaunch needs a corrected command or the missing inputs", () => {
+	containsAll(verification, [
+		"if it made none, relaunch once with the corrected command or missing inputs, unasked.",
+	], "parent relaunch");
+});
+
+test("S3: parent setup rule keeps the human-requested relaunch after a repaired prerequisite", () => {
+	assert.doesNotMatch(verification, /never[^.]*\brelaunch for (that|the same)[^.]*prerequisite/);
+	assert.match(verification, /auto-?(matically )?relaunch/);
 });
 
 test("S2-S3: setup recovery references the always-on bounded policy", () => {
 	containsAll(verification, [
 		"Follow **Authorized work continuity** for setup and worker recovery; scratch: `gentle-ai-verify`.",
-		"Do not automatically relaunch the verifier for the same missing prerequisite",
+		"auto-relaunch for it",
 	], "parent setup recovery");
 });
 
@@ -80,7 +127,7 @@ test("S3: scratch preparation establishes capacity and a complete payload before
 		"A smaller copy is permitted only when it includes all source, test/build files, baseline material, and dependencies needed for every authorized probe.",
 		"If a prerequisite cannot be established, report it as missing instead of blindly copying or omitting required inputs",
 		"If setup fails before probes, preserve the failed attempt and report zero tests run",
-		"never `git worktree`, `git stash`, or a symlink into the workspace",
+		"never run `git worktree` or `git stash` yourself or create a link into the workspace (the helper's dependency links are the only ones)",
 		"No network, no installs, no writes outside the scratch directory",
 		"under the system temp directory, never inside the workspace",
 	], "scratch isolation remains required");
@@ -90,6 +137,9 @@ test("S5: documentation identifies the instruction as policy rather than runtime
 	const docs = read("docs/delegated-verification.md");
 	containsAll(docs, [
 		"one isolated preparation attempt",
+		"the verifier makes exactly one corrected attempt without asking and reports both",
+		"the parent relaunches it once with the corrected command, without asking a human",
+		"automatically relaunching for the same prerequisite",
 		"prompt policy, not a runtime-enforced limit",
 		"unverified, not passed",
 	], "delegated verification documentation");
@@ -98,7 +148,7 @@ test("S5: documentation identifies the instruction as policy rather than runtime
 test("S4: successful setup retains independent probes, isolation, consent and finding correction", () => {
 	containsAll(verify, [
 		"independent probes required by the risk tier",
-		"never `git worktree`, `git stash`, or a symlink into the workspace",
+		"never run `git worktree` or `git stash` yourself or create a link into the workspace (the helper's dependency links are the only ones)",
 		"No network, no installs, no writes outside the scratch directory",
 		"one correction batch and one recheck limited to the reported blockers",
 	], "verification safeguards");
@@ -133,9 +183,95 @@ test("T16: verify probes on its first launch inside a fresh mktemp scratch copy 
 test("T16/W1: the scratch copy method cannot write outside the scratch directory", () => {
 	containsAll(verify, [
 		"copy the workspace files without `.git`",
-		"never `git worktree`, `git stash`, or a symlink into the workspace",
-		"set `HOME` and `TMPDIR` inside the scratch directory",
+		"never run `git worktree` or `git stash` yourself or create a link into the workspace (the helper's dependency links are the only ones)",
+		// S23: the probe runner sets them there.
+		"`HOME`, `TMPDIR` and `NODE_COMPILE_CACHE` inside `$s`",
 	], "scratch copy method");
+});
+
+// Verifier shared-clone preparation (odd/tasks/verifier-shared-preparation.md S8): the helper prepares every Git
+// workspace through a shared clone with linked dependencies; the tar copy is only for a non-Git workspace, and
+// the old copy limits (512MiB staged-patch buffer, 60-second budget, links rejected) are gone.
+test("S8: the helper prepares every Git workspace with linked dependencies; tar only outside Git", () => {
+	containsAll(verify, [
+		"For every Git workspace, prepare with the packaged helper exposed by `GENTLE_PI_VERIFIER_PREPARER`.",
+		`'{"checks":["exact authorized command"],"baseline":"full-commit-object-id"}'`,
+		"`$s/work` is a `git clone --shared` holding HEAD, the index, staged and unstaged tracked bytes and tracked symlinks, with its own refs, config, index and stash",
+		"with `baseline`, `$s/baseline` holds that commit: run baseline commands there",
+		"Optional `include` names only required untracked source.",
+		"are linked, not copied, and listed in the receipt's `linkedDependencies`",
+		"Linked dependencies are shared with the workspace: no probe may install into, generate code into, or delete from them (package installs, `prisma generate`); report such a probe unverified with its exact command, and point tool caches (`XDG_CACHE_HOME` and the like) inside the scratch.",
+		"The clones have no remote; never push or fetch toward the workspace.",
+		"A Python virtual environment (`pyvenv.cfg`) is mirrored down to its interpreter directory and `site-packages`, where each editable install naming the workspace is rewritten to name the same path in the scratch tree (listed in the receipt's `retargetedEditables`; one that cannot be rewritten is a setup blocker): run Python as the scratch tree's `.venv/bin/python` (`.venv\\Scripts\\python.exe` on Windows), with `-m` for tools, never through activation scripts or console-script launchers, which name the workspace interpreter.",
+		"When the receipt's `dependencyManifestChanges` is non-empty, baseline and candidate share dependencies installed for the candidate: report every baseline-vs-candidate difference that depends on them unverified.",
+		"Each initialized submodule is a `git clone --shared` at the commit the index records (an uninitialized one stays an empty directory), listed in the receipt's `submodules`; its uncommitted changes are not copied, so for a submodule with `drift` true report every check that depends on it unverified.",
+		"Unmerged entries, unsupported history or inputs outside the repository are setup blockers.",
+		"Limits are 20000 files and 256MiB, counting only bytes copied from the live workspace (unstaged tracked changes and `include`), within a 300-second budget.",
+		"The runtime deletes the scratch, clones included, when you end.",
+		"missing helper never permits a metadata-free fallback in a Git workspace",
+		"Only for a workspace that is not a Git repository, build it: copy the workspace files without `.git`",
+	], "verifier shared-clone preparation");
+	const copyRule = verify.split("\n").find((line) => SCRATCH_COPY.test(line)) ?? "";
+	assert.ok(copyRule.indexOf("Only for a workspace that is not a Git repository") >= 0 && copyRule.indexOf("Only for a workspace that is not a Git repository") < copyRule.search(SCRATCH_COPY), "the tar copy is scoped to a non-Git workspace");
+	for (const removed of ["512MiB staged-patch buffer", "60-second", "links, submodules", "submodules, unmerged entries", "For checks independent of Git metadata", "For checks requiring Git publication/index semantics", "Include required untracked source and ignored dependencies explicitly"]) {
+		assert.ok(!verify.includes(removed), `verify still carries the retired copy wording: ${removed}`);
+	}
+	const docs = read("docs/delegated-verification.md");
+	containsAll(docs, [
+		"For every Git workspace, the verifier prepares with the packaged `scripts/prepare-verifier.mjs`",
+		"optional `include` (only required untracked source: tracked files, including staged and unstaged changes, come automatically)",
+		"`$s/work` is a `git clone --shared` of the workspace: it reads Git objects through alternates, while its refs, config, index and stash stay independent",
+		"With `baseline`, `$s/baseline` holds that commit and the verifier runs baseline commands there.",
+		"are linked, not copied",
+		"Linked dependencies are shared with the workspace, so no probe may install into, generate code into, or delete from them (package installs, `prisma generate`)",
+		"has no remote, so no probe can push or fetch toward the workspace",
+		"each editable install whose `.pth` path line or `__editable__` finder string literal names the workspace is rewritten to name the same path in the scratch tree, listed in the receipt's `retargetedEditables`; an editable install that names the workspace any other way is a setup blocker naming the file.",
+		"Probes run Python through that interpreter path (`-m` for tools), never through activation scripts or console-script launchers, which name the workspace interpreter.",
+		"when it is non-empty, baseline-vs-candidate differences that depend on those dependencies are unverified",
+		"Limits are 20000 files and 256MiB, counting only bytes copied from the live workspace (unstaged tracked changes and `include`), never tracked files Git materializes, and a 300-second checked preparation budget.",
+		"the runtime deletes the verifier's scratch, clones included, when the verifier ends",
+		"The Bash `pipefail` tar copy is retained only for a workspace that is not a Git repository.",
+		"Each initialized submodule (nested ones too) is a `git clone --shared` of the source submodule at the commit the index records, and an uninitialized one is an empty directory",
+		"Unmerged entries, shallow/shared/sparse/partial/replaced history and inputs outside the root are setup blockers",
+	], "delegated verification preparation docs");
+	for (const removed of ["512MiB staged-patch buffer", "60-second", "It rejects links, submodules", "submodules, unmerged entries", "for probes independent of Git metadata"]) {
+		assert.ok(!docs.includes(removed), `docs still carry the retired copy wording: ${removed}`);
+	}
+});
+
+// S10 / #3304: the clean probe env dropped Windows system roots (`ProgramFiles` and the like), so
+// `docker compose` (a CLI plugin under %ProgramFiles%), `cmd` and other system tools broke.
+const WINDOWS_ROOTS = ["SystemRoot", "windir", "ComSpec", "PATHEXT", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432", "ProgramData"];
+// S23 (Josh, Windows: first probe start exit 134 with empty system variables): the runner, not the model,
+// builds that environment, so the prompt names the runner's clean env and never asks for `env -i`.
+test("S10 / S23: the probe runner builds the clean env, keeping Windows system roots; the model never assembles env -i", () => {
+	const runnerLine = verify.split("\n").find((line) => line.includes("$GENTLE_PI_VERIFIER_PROBE_RUNNER")) ?? "";
+	containsAll(runnerLine, [
+		"It starts every probe from a clean environment so parent-session variables do not leak (only `PATH`; `HOME`, `TMPDIR` and `NODE_COMPILE_CACHE` inside `$s`; the real locations of installed toolchains and package caches such as `RUSTUP_HOME`, `CARGO_HOME` and `GOPATH`; Windows system roots; `NO_UPDATE_NOTIFIER=1` for every probe); never wrap it in `env -i`.",
+		"adding `--env NAME=value` only for variables the handoff authorizes",
+	], "verify runner-built clean env");
+	assert.ok(!verify.includes("`env -i` with an explicit"), "the prompt no longer asks the model to assemble env -i");
+	const docs = read("docs/delegated-verification.md");
+	containsAll(docs, [
+		"The probe runner builds the clean probe environment itself; the verifier passes `--scratch \"$s\"` and never assembles `env -i`.",
+		"nothing else from the parent environment reaches the probe",
+		"On Windows it also passes the parent's",
+		...WINDOWS_ROOTS.map((name) => `\`${name}\``),
+	], "docs runner clean env and Windows system roots");
+	assert.ok(!docs.includes("clean probe environment (`env -i`)"), "docs no longer describe a model-built env -i");
+});
+
+// S18 (Discord, L11): probes ran without any bound, so a hung command left the verifier
+// with no verdict; a stuck command is now restarted once and then reported unverified.
+test("S18: every probe runs through the packaged probe runner and a budget stop returns a verdict", () => {
+	containsAll(verify, [
+		"Run every probe command (tests, builds, CLI runs and spec examples) through the packaged probe runner: `node \"$GENTLE_PI_VERIFIER_PROBE_RUNNER\" --scratch \"$s\" --window 300 -- '<exact command>'`",
+		"kills and restarts a stuck one once",
+		"exit 124 with `stoppedBy` `stuck` or `budget` leaves that check unverified with its exact command, never passed",
+		"Never add your own timeout loop or further retries.",
+		"When told \"Verification budget exhausted\", stop probing and return your verdict now: what passed, what failed, and the exact checks left unrun.",
+	], "verify probe runner");
+	containsAll(read("docs/delegated-verification.md"), ["`GENTLE_PI_VERIFIER_PROBE_RUNNER`", "a stuck one is killed and restarted once"], "docs probe runner");
 });
 
 // gentle-shell#2818: the prompt asked for a copy without `.git` but named only
@@ -226,17 +362,26 @@ test("#3009: a failed extractor cannot run probes", () => {
 test("#3009: the prescribed tar copy skips a live Unix socket and keeps candidate input", { skip: process.platform === "win32" }, async (t) => {
 	const command = verify.match(SCRATCH_COPY)?.[1];
 	assert.ok(command);
-	const workspace = mkdtempSync(join(scratch, "socket-source-"));
-	mkdirSync(join(workspace, ".codegraph"));
-	writeFileSync(join(workspace, "intended-untracked.txt"), "candidate\n");
-	const socket = join(workspace, ".codegraph", "daemon.sock");
+	// Keep the socket under the OS pathname limit even with a nested TMPDIR.
+	const workspace = mkdtempSync(join(tmpdir(), "sock-"));
 	const server = createServer();
+	t.after(async () => {
+		try {
+			if (server.listening) {
+				await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+			}
+		} finally {
+			rmSync(workspace, { recursive: true, force: true });
+		}
+	});
+	mkdirSync(join(workspace, ".cache"));
+	writeFileSync(join(workspace, "intended-untracked.txt"), "candidate\n");
+	const socket = join(workspace, ".cache", "socket");
 	await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(socket, resolve); });
-	t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
 	const s = mkdtempSync(join(scratch, "socket-copy-"));
 	const result = spawnSync("bash", ["-c", command], { cwd: workspace, env: { ...process.env, s }, encoding: "utf8" });
 	assert.equal(result.status, 0, result.stderr);
-	assert.equal(existsSync(join(s, "work", ".codegraph", "daemon.sock")), false);
+	assert.equal(existsSync(join(s, "work", ".cache", "socket")), false);
 	assert.equal(readFileSync(join(s, "work", "intended-untracked.txt"), "utf8"), "candidate\n");
 	assert.equal(existsSync(socket), true, "the live source socket is untouched");
 });
@@ -270,7 +415,7 @@ test("T22: verify blockers get one correction batch and one scoped recheck", () 
 		"one correction batch that fixes every reported blocker",
 		"one re-verify limited to those blockers",
 		"never a new full sweep",
-		"Blockers still open after that stop as one **Needs your decision**",
+		"Blockers still open after that leave the unit `status: partial`, naming any genuine human decision; independent authorized work continues",
 		"Advisories never start a correction",
 		"A second correction runs automatically only when the recheck shows the same blocker still failing",
 		"a new finding never earns one",

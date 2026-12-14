@@ -5,7 +5,7 @@
 // path helpers and the thin read/write wrappers at the bottom; the extension
 // panel owns all TUI and orchestration concerns.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
@@ -19,6 +19,24 @@ import {
 
 export const PROFILES_KIND = "gentle-pi.agent_model_profiles";
 export const PROFILES_VERSION = 1;
+
+/**
+ * B1 (gentle-shell#3840): digest of a normalized profile definition, used only
+ * as source-changed notice evidence for a private snapshot. Canonical key
+ * order; it never routes and is never a lookup key.
+ */
+export function profileDefinitionDigest(config: AgentModelConfig): string {
+	const normalized = normalizeModelConfig(config) ?? {};
+	const canonical = Object.fromEntries(
+		Object.keys(normalized)
+			.sort()
+			.map((name) => {
+				const route = normalized[name] as Record<string, unknown>;
+				return [name, Object.fromEntries(Object.keys(route).sort().map((key) => [key, route[key]]))];
+			}),
+	);
+	return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
 export const PROFILE_EXPORT_KIND = "gentle-pi.agent_model_profile";
 export const PROFILE_EXPORT_VERSION = 1;
 
@@ -38,6 +56,11 @@ export const DEFAULT_ORCHESTRATOR_MODE: OrchestratorMode = "organic";
 
 export interface ProfileWorkflow {
 	orchestratorMode: OrchestratorMode;
+	/**
+	 * Controlled Engineering (controlled-engineering S1): authoring rules against
+	 * unrequested machinery. Off by default and never written while off.
+	 */
+	controlledEngineering?: boolean;
 }
 
 export interface AgentProfilesFile {
@@ -229,13 +252,15 @@ function normalizeWorkflowMap(
 			dropped.push({ profile: name, mode: described });
 			continue;
 		}
-		workflow[name] = { orchestratorMode: rawMode };
+		// Only exactly `true` turns Controlled Engineering on; any other value reads as off.
+		const controlledEngineering = isRecord(rawEntry) && rawEntry.controlledEngineering === true;
+		workflow[name] = persistedWorkflow({ orchestratorMode: rawMode, controlledEngineering });
 	}
 	if (dropped.length > 0) drops.droppedWorkflow = dropped;
-	// An all-organic map carries no information: keep the file identical to the
+	// An all-default map carries no information: keep the file identical to the
 	// pre-change shape so an opted-out file never grows a `workflow` key.
 	const meaningful = Object.fromEntries(
-		Object.entries(workflow).filter(([, entry]) => entry.orchestratorMode !== DEFAULT_ORCHESTRATOR_MODE),
+		Object.entries(workflow).filter(([, entry]) => isMeaningfulWorkflow(entry)),
 	);
 	return Object.keys(meaningful).length === 0 ? undefined : meaningful;
 }
@@ -281,7 +306,7 @@ export function serializeProfilesFile(file: AgentProfilesFile): string {
 	return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
-/** The subset of a workflow map worth persisting: declared profiles, non-default modes. */
+/** The subset of a workflow map worth persisting: declared profiles with a non-default setting. */
 function meaningfulWorkflowMap(
 	workflow: Record<string, ProfileWorkflow> | undefined,
 	profiles: Record<string, AgentModelConfig>,
@@ -289,10 +314,22 @@ function meaningfulWorkflowMap(
 	if (workflow === undefined) return undefined;
 	const kept = Object.fromEntries(
 		Object.entries(workflow)
-			.filter(([name, entry]) => hasOwn(profiles, name) && entry.orchestratorMode !== DEFAULT_ORCHESTRATOR_MODE)
-			.map(([name, entry]) => [name, { orchestratorMode: entry.orchestratorMode }]),
+			.filter(([name, entry]) => hasOwn(profiles, name) && isMeaningfulWorkflow(entry))
+			.map(([name, entry]) => [name, persistedWorkflow(entry)]),
 	);
 	return Object.keys(kept).length === 0 ? undefined : kept;
+}
+
+/** Whether an entry differs from the defaults (organic, Controlled Engineering off). */
+function isMeaningfulWorkflow(entry: ProfileWorkflow): boolean {
+	return entry.orchestratorMode !== DEFAULT_ORCHESTRATOR_MODE || entry.controlledEngineering === true;
+}
+
+/** The stored shape of an entry: the mode always, the option only while on. */
+function persistedWorkflow(entry: ProfileWorkflow): ProfileWorkflow {
+	return entry.controlledEngineering === true
+		? { orchestratorMode: entry.orchestratorMode, controlledEngineering: true }
+		: { orchestratorMode: entry.orchestratorMode };
 }
 
 // ---- Store mutations (each returns a new file and never mutates the input) ----
@@ -335,7 +372,7 @@ export function duplicateProfile(
 		throw new AgentProfileError("duplicate_name", `Profile already exists: ${to}.`);
 	}
 	const created = createProfile(file, to, file.profiles[from]);
-	return setProfileOrchestratorMode(created, to, readProfileWorkflow(file, from).orchestratorMode);
+	return withProfileWorkflow(created, to, readProfileWorkflow(file, from));
 }
 
 export function renameProfile(
@@ -408,7 +445,10 @@ export function setActiveProfile(file: AgentProfilesFile, name: string): AgentPr
  */
 export function readProfileWorkflow(file: AgentProfilesFile, name: string): ProfileWorkflow {
 	const entry = file.workflow !== undefined && hasOwn(file.workflow, name) ? file.workflow[name] : undefined;
-	return { orchestratorMode: entry?.orchestratorMode ?? DEFAULT_ORCHESTRATOR_MODE };
+	return {
+		orchestratorMode: entry?.orchestratorMode ?? DEFAULT_ORCHESTRATOR_MODE,
+		controlledEngineering: entry?.controlledEngineering === true,
+	};
 }
 
 /**
@@ -420,12 +460,30 @@ export function setProfileOrchestratorMode(
 	name: string,
 	mode: OrchestratorMode,
 ): AgentProfilesFile {
+	return withProfileWorkflow(file, name, { ...readProfileWorkflow(file, name), orchestratorMode: mode });
+}
+
+/** Turns Controlled Engineering on or off for one profile, keeping its mode. */
+export function setProfileControlledEngineering(
+	file: AgentProfilesFile,
+	name: string,
+	enabled: boolean,
+): AgentProfilesFile {
+	return withProfileWorkflow(file, name, { ...readProfileWorkflow(file, name), controlledEngineering: enabled });
+}
+
+/** Stores one profile's workflow, removing the entry when it holds only defaults. */
+function withProfileWorkflow(
+	file: AgentProfilesFile,
+	name: string,
+	workflow: ProfileWorkflow,
+): AgentProfilesFile {
 	requireValidName(name);
 	if (!hasOwn(file.profiles, name)) {
 		throw new AgentProfileError("missing_profile", `Profile does not exist: ${name}.`);
 	}
-	if (mode === DEFAULT_ORCHESTRATOR_MODE) return { ...file, workflow: workflowWithout(file.workflow, name) };
-	return { ...file, workflow: { ...file.workflow, [name]: { orchestratorMode: mode } } };
+	if (!isMeaningfulWorkflow(workflow)) return { ...file, workflow: workflowWithout(file.workflow, name) };
+	return { ...file, workflow: { ...file.workflow, [name]: persistedWorkflow(workflow) } };
 }
 
 /** The mode the focused profile would get from one key press (panel `d`). */
@@ -761,4 +819,23 @@ export function writeJsonFileAtomicallySync(path: string, text: string): void {
 
 export function writeProfilesFileSync(path: string, file: AgentProfilesFile): void {
 	writeJsonFileAtomicallySync(path, serializeProfilesFile(file));
+}
+
+/**
+ * Read-merge-write (#3739): applies `mutate` to the store as it is on disk right
+ * now, not to a copy loaded earlier, so changes another session saved to other
+ * profiles survive. A missing store reads as empty; an invalid one is never
+ * overwritten. A mutation that throws writes nothing. Returns the written file.
+ */
+export function updateProfilesFile(
+	path: string,
+	mutate: (current: AgentProfilesFile) => AgentProfilesFile,
+): AgentProfilesFile {
+	const read = readProfilesFileResult(path);
+	if (read.status === "invalid") {
+		throw new Error(`${path} is invalid JSON or not a profiles file; it was left unchanged.`);
+	}
+	const next = mutate(read.status === "valid" ? read.file : emptyProfilesFile());
+	writeProfilesFileSync(path, next);
+	return next;
 }

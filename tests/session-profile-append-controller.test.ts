@@ -5,7 +5,7 @@ import {
  type SessionProfileAppendOutcome,
 } from "../lib/session-profile-append-controller.ts";
 import { normalizeModelConfig } from "../lib/model-routing-authority.ts";
-import { SESSION_PROFILE_CUSTOM_TYPE as customType } from "../lib/session-profile-persistence.ts";
+import { SESSION_PROFILE_CUSTOM_TYPE as customType, createSessionProfileSnapshotBind } from "../lib/session-profile-persistence.ts";
 
 function fixture() {
  let id = "session",
@@ -789,6 +789,54 @@ test("detached and reloaded attachments reject bindStartup, bind and clear witho
  assert.equal(calls, 1);
  owner.attach(f.source, counted, { reason: "reload" }, { readFile: f.readFile });
  assert.deepEqual(attempt(), [rejected, rejected, rejected]);
+ assert.deepEqual(f.rows, entries);
+ assert.equal(calls, 1);
+});
+// B1 (gentle-shell#3840): bindSnapshot shares the attachment lifecycle of bind.
+test("the attachment appends one snapshot bind record exactly as the codec encodes it", () => {
+ const f = fixture();
+ f.mode = "disk";
+ const edited = { worker: { model: "provider/edited", thinking: "low" as const } };
+ const startup = { origin: "repo" as const, name: "team", modelProfiles: { worker: { model: "provider/team" } } };
+ const outcome = f.controller.bindSnapshot("team", edited, "digest-1", startup);
+ const data = createSessionProfileSnapshotBind("team", edited, "digest-1", startup);
+ assert.deepEqual(outcome, { status: "persisted", state: { status: "bound", binding: data, entryIndex: 0, lineNumber: 2 } });
+ assert.equal(f.rows.length, 1);
+ assert.equal(f.rows[0].customType, customType);
+ assert.deepEqual(f.rows[0].data, data);
+});
+test("detached and reloaded attachments reject bindSnapshot without appending", () => {
+ const f = fixture();
+ f.mode = "disk";
+ let calls = 0;
+ const counted = (t: string, d: unknown) => {
+  calls++;
+  f.append(t, d);
+ };
+ const owner = createSessionProfileAppendController(f.source, counted, {
+  readFile: f.readFile,
+ }) as ReturnType<typeof createSessionProfileAppendController> & {
+  detach(): void;
+  attach(
+   source: typeof f.source,
+   appendEntry: (type: string, data: unknown) => void,
+   context: { reason: string },
+   options?: { readFile: typeof f.readFile },
+  ): typeof f.controller;
+ };
+ const team = { worker: { model: "provider/team" } };
+ assert.equal(owner.bindSnapshot("team", team, "digest-1").status, "persisted");
+ const rejected = {
+  status: "indeterminate",
+  state: { status: "indeterminate", reason: "detached-source" },
+ };
+ const entries = structuredClone(f.rows);
+ owner.detach();
+ assert.deepEqual(owner.bindSnapshot("stale", team, "digest-2"), rejected);
+ assert.deepEqual(f.rows, entries);
+ assert.equal(calls, 1);
+ owner.attach(f.source, counted, { reason: "reload" }, { readFile: f.readFile });
+ assert.deepEqual(owner.bindSnapshot("stale", team, "digest-2"), rejected);
  assert.deepEqual(f.rows, entries);
  assert.equal(calls, 1);
 });

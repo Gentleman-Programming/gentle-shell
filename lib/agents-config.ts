@@ -1,6 +1,10 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gentlePiConfigHome } from "./agent-home.ts";
+import { applyToolOverlay, loadToolOverlays } from "./agent-tool-overlay.ts";
 import type { AgentProfilesFile } from "./agent-profiles.ts";
+import { DEFAULT_REPORT_MAX_BYTES } from "./agents-report-cap.ts";
 import { THINKING_LEVELS as ROUTING_THINKING_LEVELS, isServiceTier, type AgentModelConfig, type ServiceTier, type ThinkingLevel as RoutingThinkingLevel } from "./model-routing-authority.ts";
 
 // Gentle Agents configuration. Agent definitions are markdown files with YAML
@@ -73,8 +77,12 @@ export interface AgentsConfig {
 	modelProfiles: Record<string, ModelProfile>;
 	stallTimeoutMs: number;
 	toolStallTimeoutMs: number;
+	/** Total run time of a `gentle-ai-verify` child before it is asked for its verdict (`verify_budget_minutes`). */
+	verifyBudgetMs: number;
 	maxConcurrency: number;
 	historyMaxTasks: number;
+	/** UTF-8 bytes of a child report delivered into the parent's context (`report_max_bytes`); subagent_result always returns the full text. */
+	reportMaxBytes: number;
 }
 
 export interface ProfileSources {
@@ -93,11 +101,13 @@ export interface DiscoveryRoots {
 	cwd: string;
 	home: string;
 	agentHome?: string;
+	configHome?: string;
 }
 
 export interface DiscoveryResult {
 	agents: AgentDefinition[];
 	errors: string[];
+	notices: string[];
 }
 
 export type FrontmatterValue = string | string[];
@@ -109,6 +119,7 @@ export interface Frontmatter {
 
 const DEFAULT_STALL_TIMEOUT_MS = 4 * 60_000;
 const DEFAULT_TOOL_STALL_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_VERIFY_BUDGET_MINUTES = 60;
 const DEFAULT_MAX_CONCURRENCY = 5;
 const DEFAULT_HISTORY_MAX_TASKS = 200;
 const THINKING_LEVELS: readonly string[] = ROUTING_THINKING_LEVELS;
@@ -183,6 +194,13 @@ function scalar(value: FrontmatterValue | undefined): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
+const KNOWN_AGENT_FRONTMATTER_KEYS: readonly string[] = ["name", "description", "model", "thinking", "effort", "thinking_level", "subagent_mode", "mode", "tools"];
+
+// gentle-shell#3386: a key nothing reads (for example `extensions:`) used to be dropped silently.
+export function unknownFrontmatterKeys(text: string): string[] {
+	return Object.keys(parseFrontmatter(text).data).filter((key) => !KNOWN_AGENT_FRONTMATTER_KEYS.includes(key));
+}
+
 export function parseAgentDefinition(text: string, filePath: string, scope: AgentScope): AgentDefinition | AgentDefinitionError {
 	const { data, body } = parseFrontmatter(text);
 	const thinking = parseThinking(scalar(data.thinking) ?? scalar(data.effort) ?? scalar(data.thinking_level));
@@ -221,19 +239,82 @@ export function agentDirectories(roots: DiscoveryRoots): Array<{ dir: string; sc
 	];
 }
 
-export function discoverAgents(roots: DiscoveryRoots): DiscoveryResult {
+/** Where a discovered definition came from, in `/gentle:profiles` terms. */
+export type AgentSource = "builtin" | "user" | "project";
+
+export interface AgentDirectory {
+	dir: string;
+	scope: AgentScope;
+	source: AgentSource;
+}
+
+const PACKAGE_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+
+/** The agent directories of the bundled pi-subagents package, in lookup order. */
+export function builtinAgentDirectories(cwd: string, home: string, packageRoot = PACKAGE_ROOT): string[] {
+	return [
+		join(packageRoot, "..", "pi-subagents-j0k3r", "agents"),
+		join(cwd, ".pi", "npm", "node_modules", "pi-subagents-j0k3r", "agents"),
+		join(home, ".local", "lib", "node_modules", "pi-subagents-j0k3r", "agents"),
+		join(packageRoot, "..", "pi-subagents", "agents"),
+		join(cwd, ".pi", "npm", "node_modules", "pi-subagents", "agents"),
+		join(home, ".local", "lib", "node_modules", "pi-subagents", "agents"),
+	];
+}
+
+/**
+ * Every root `/gentle:profiles` lists, lowest precedence first: the built-in package
+ * agents, the agent home, `~/.agents`, `<cwd>/.agents`, then `<cwd>/.pi`.
+ */
+export function profileAgentDirectories(roots: DiscoveryRoots, builtinDirs: readonly string[] = builtinAgentDirectories(roots.cwd, roots.home)): AgentDirectory[] {
+	const agentHome = profileRoot(roots);
+	return [
+		...builtinDirs.map((dir) => ({ dir, scope: AGENT_SCOPE.GLOBAL, source: "builtin" as const })),
+		{ dir: join(agentHome, "agents"), scope: AGENT_SCOPE.GLOBAL, source: "user" },
+		{ dir: join(agentHome, "subagents"), scope: AGENT_SCOPE.GLOBAL, source: "user" },
+		{ dir: join(roots.home, ".agents"), scope: AGENT_SCOPE.GLOBAL, source: "user" },
+		{ dir: join(roots.cwd, ".agents"), scope: AGENT_SCOPE.PROJECT, source: "project" },
+		{ dir: join(roots.cwd, ".pi", "agents"), scope: AGENT_SCOPE.PROJECT, source: "project" },
+		{ dir: join(roots.cwd, ".pi", "subagents"), scope: AGENT_SCOPE.PROJECT, source: "project" },
+	];
+}
+
+export interface SourcedDiscoveryResult extends DiscoveryResult {
+	/** The source of each returned agent, by name. */
+	sources: Map<string, AgentSource>;
+}
+
+/** Discovery over explicit directories; a later directory overrides an earlier one by name. */
+export function discoverAgentsIn(roots: DiscoveryRoots, directories: readonly AgentDirectory[]): SourcedDiscoveryResult {
+	const overlays = loadToolOverlays(roots.configHome ?? gentlePiConfigHome(), roots.cwd);
 	const agents = new Map<string, AgentDefinition>();
+	const sources = new Map<string, AgentSource>();
 	const errors: string[] = [];
-	for (const { dir, scope } of agentDirectories(roots)) {
+	for (const { dir, scope, source } of directories) {
 		if (!existsSync(dir)) continue;
 		for (const file of readdirSync(dir).filter((entry) => entry.toLowerCase().endsWith(".md")).sort()) {
 			const filePath = join(dir, file);
-			const parsed = parseAgentDefinition(readFileSync(filePath, "utf8"), filePath, scope);
+			const text = readFileSync(filePath, "utf8");
+			const parsed = parseAgentDefinition(text, filePath, scope);
 			if ("error" in parsed) errors.push(`${filePath}: ${parsed.error}`);
-			else agents.set(parsed.name, parsed);
+			else {
+				for (const key of unknownFrontmatterKeys(text)) overlays.notices.push(`${filePath}: unknown frontmatter key "${key}" is ignored`);
+				const tools = applyToolOverlay(parsed.tools, overlays.entries[parsed.name]);
+				agents.set(parsed.name, { ...parsed, tools });
+				sources.set(parsed.name, source);
+			}
 		}
 	}
-	return { agents: [...agents.values()].sort((a, b) => a.name.localeCompare(b.name)), errors };
+	for (const name of Object.keys(overlays.entries).filter((name) => !agents.has(name))) {
+		overlays.notices.push(`overlay names unknown agent "${name}"`);
+	}
+	return { agents: [...agents.values()].sort((a, b) => a.name.localeCompare(b.name)), errors, notices: overlays.notices, sources };
+}
+
+export function discoverAgents(roots: DiscoveryRoots): DiscoveryResult {
+	const directories = agentDirectories(roots).map(({ dir, scope }) => ({ dir, scope, source: scope === AGENT_SCOPE.PROJECT ? "project" as const : "user" as const }));
+	const { agents, errors, notices } = discoverAgentsIn(roots, directories);
+	return { agents, errors, notices };
 }
 
 type RawConfig = Record<string, unknown> | undefined;
@@ -281,23 +362,51 @@ export function parseAgentsConfig(global: RawConfig, project: RawConfig): Agents
 		// longer ceiling; the idle budget still bounds a genuinely quiet child and
 		// remains the hard floor for this one.
 		toolStallTimeoutMs: Math.max(positiveInteger(merged.tool_stall_timeout_ms, DEFAULT_TOOL_STALL_TIMEOUT_MS), stallTimeoutMs),
+		verifyBudgetMs: positiveInteger(merged.verify_budget_minutes, DEFAULT_VERIFY_BUDGET_MINUTES) * 60_000,
 		maxConcurrency: positiveInteger(merged.max_concurrency, DEFAULT_MAX_CONCURRENCY),
 		historyMaxTasks: positiveInteger(merged.history_max_tasks, DEFAULT_HISTORY_MAX_TASKS),
+		reportMaxBytes: positiveInteger(merged.report_max_bytes, DEFAULT_REPORT_MAX_BYTES),
 	};
 }
 
 function readJson(path: string): RawConfig {
-	if (!existsSync(path)) return undefined;
+	const read = readSubagentsFileResult(path);
+	return read.status === "valid" ? read.value : undefined;
+}
+
+/** The two stores `subagents.json` is assembled from, global first. */
+export function subagentsConfigPaths(roots: DiscoveryRoots): { global: string; project: string } {
+	return {
+		global: join(profileRoot(roots), "subagents.json"),
+		project: join(roots.cwd, ".pi", "subagents.json"),
+	};
+}
+
+/**
+ * Read-side status of one `subagents.json`, kept apart from `loadAgentsConfig`'s
+ * forgiving merge so a caller can report a missing layer separately from a
+ * malformed one. It never writes and never repairs the file.
+ */
+export type SubagentsFileReadResult =
+	| { status: "missing" }
+	| { status: "invalid" }
+	| { status: "valid"; value: Record<string, unknown> };
+
+export function readSubagentsFileResult(path: string): SubagentsFileReadResult {
+	if (!existsSync(path)) return { status: "missing" };
 	try {
 		const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? { status: "valid", value: parsed as Record<string, unknown> }
+			: { status: "invalid" };
 	} catch {
-		return undefined;
+		return { status: "invalid" };
 	}
 }
 
 export function loadAgentsConfig(roots: DiscoveryRoots): AgentsConfig {
-	return parseAgentsConfig(readJson(join(profileRoot(roots), "subagents.json")), readJson(join(roots.cwd, ".pi", "subagents.json")));
+	const paths = subagentsConfigPaths(roots);
+	return parseAgentsConfig(readJson(paths.global), readJson(paths.project));
 }
 
 export function withPinnedModelProfiles(

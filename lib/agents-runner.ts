@@ -2,20 +2,22 @@ import { pickModel, sharedCooldown, shouldFallBack, type ModelCooldown } from ".
 import type { FallbackChain } from "./model-fallback-store.ts";
 import { fallbackContinuePrompt } from "./model-fallback-notice.ts";
 import { isSessionChangeEvidence, type SessionChangeEvidence } from "./session-changes.ts";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { Duplex, type Readable, type Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
+import { fileURLToPath } from "node:url";
 import { withoutInteractiveHost } from "./rpc-host.ts";
+import { PATH_CONSENT_TITLE } from "./path-consent-fence.ts";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
-import { CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
+import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
 import { ParentStandingReviewPermissionBroker } from "./review-session-standing-permission-ipc.ts";
-import { isFinished, normalizeRpcEvent, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
+import { isFinished, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
 
@@ -77,6 +79,8 @@ export interface RunnerLimits {
 	// Longer ceiling used while an announced tool call is in flight. Optional so
 	// callers that only bound silence keep the idle budget as the tool ceiling.
 	toolStallTimeoutMs?: number;
+	// Total run time of a gentle-ai-verify child before it is asked for its verdict (S18); none when absent.
+	verifyBudgetMs?: number;
 	// Bounded asynchronous cleanup window allowed after settlement before escalating to SIGTERM/SIGKILL.
 	cleanupTimeoutMs?: number;
 	// One bounded drain granted when agent_settled arrives while a child background job still runs.
@@ -146,6 +150,8 @@ export interface TaskRequest {
 	sessionDir: string;
 	resumeSessionPath: string | undefined;
 	env: NodeJS.ProcessEnv;
+	// Active parent MCP tools for dynamic runtime capability expansion (#1686).
+	mcpTools?: readonly string[] | string[];
 	// Host-provided only: the launcher's package injection signal (#1690) or
 	// the curated fallback. Never derived from tool input or agent definitions.
 	extensionPaths?: string[];
@@ -202,15 +208,35 @@ interface Pending {
 interface PendingQuery {
 	cancel: () => void;
 	replying: boolean;
+	/** When the query expires; the stall watchdog never fires before it. */
+	deadline: number;
 }
 
 interface PendingReply {
 	resolve(value: boolean): void;
 }
 
+/** S19: a tool call the child announced and has not ended; bounded, redacted, never persisted. */
+export interface RunningTool {
+	name: string;
+	startedAt: number;
+	/** The command (or the arguments) as one redacted line of at most 200 characters. */
+	command: string;
+	/** The last lines of its partial output, redacted: at most 5 lines and 600 characters. */
+	tail: string;
+}
+
 interface LiveTask {
 	child: ChildLike;
 	sawRunEvent: boolean;
+	/** A gentle-ai-verify child: bounded by the verification budget and asked for a verdict before it is stopped (S18). */
+	verifier: boolean;
+	/** Urgent messages waiting for the aborted run to go idle (S19); while set, that run's aborted end never ends the task. */
+	interrupt?: { messages: string[] };
+	/** The verifier was already asked for its verdict; the grace timer then owns the stop. */
+	verdictDemanded?: boolean;
+	/** Cancels the pending verification budget timer, or the verdict grace once it started. */
+	cancelVerdict: () => void;
 	/** The category of the last failed final response, for the fallback decision. */
 	errorCategory?: TerminalErrorCategory;
 	/** Models this run already used or tried, so a chain never loops. */
@@ -222,6 +248,8 @@ interface LiveTask {
 	queries: Map<string, PendingQuery>;
 	replies: Map<string, PendingReply>;
 	cancelStall: () => void;
+	/** True while the armed stall budget was lengthened to cover a pending query. */
+	stallCoversQuery?: boolean;
 	cancelGrace: () => void;
 	processGroup: number | undefined;
 	terminal: { status: TaskRecord["status"]; error: string | null } | undefined;
@@ -230,6 +258,8 @@ interface LiveTask {
 	instructionsTransportDir?: string;
 	/** The child's own TMPDIR, removed when the child ends unless its exit is unconfirmed. */
 	scratchDir?: string;
+	/** The identity of scratchDir when it was created, so a replaced directory is never reported as it (#3357). */
+	scratchIdentity?: { realPath: string; dev: number; ino: number };
 	cleanupDeadlineAt: number | undefined;
 	/** The child's last reported background-job state, if any (#2266). */
 	childJobState?: { running: number; pending: boolean };
@@ -244,8 +274,8 @@ interface LiveTask {
 	mutationStarts: Map<string, { toolName: "write" | "edit"; toolCallId: string; path: string }>;
 	// Tool calls the child announced and has not ended yet. A call in flight is
 	// live work, so the watchdog gives it the tool ceiling instead of the idle
-	// silence budget. Keyed by call id, holding the announced tool name.
-	inFlightTools: Map<string, string>;
+	// silence budget. Keyed by call id, in announcement order.
+	inFlightTools: Map<string, RunningTool>;
 	argumentProgress: ToolArgumentProgress;
 	// Bounded ring buffer of the child's raw stderr output, capped to the last
 	// STDERR_TAIL_MAX characters. Only surfaced on the stall and pre-settle exit
@@ -264,8 +294,20 @@ const IPC_MARKER = "GENTLE_PI_AGENTS_OWNED_IPC";
 /** Forwarded to the child only when a declared `bash_background` admitted its policy (#2266). */
 export const CHILD_JOBS_ENV = "GENTLE_PI_AGENTS_CHILD_JOBS";
 const PARENT_NOTIFICATION_TOOL = "subagent_parent_message";
+const VERIFIER_AGENT = "gentle-ai-verify";
+/** The private job tools a child registers once its `bash_background` is admitted (#2266). */
+const CHILD_JOB_TOOLS: ReadonlySet<string> = new Set(["bash_background", "job_stop", "job_list"]);
+/** What a verifier is told when its total budget runs out (S18). */
+export const VERIFY_BUDGET_MESSAGE = "Verification budget exhausted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.";
+/** How long an interrupted verifier has to return its verdict before it is stopped (S18). */
+export const VERDICT_GRACE_MS = 3 * 60_000;
+const RUNNING_COMMAND_MAX = 200;
+const RUNNING_TAIL_LINES = 5;
+const RUNNING_TAIL_MAX = 600;
 /** The exact --tools list, so the child can report requested names Pi dropped silently (#1690). */
 export const REQUESTED_TOOLS_ENV = "GENTLE_PI_AGENTS_REQUESTED_TOOLS";
+/** Set only for the package-owned generic agents: the child drops Pi's skills catalog. */
+export const CHILD_SKILLS_CATALOG_ENV = "GENTLE_PI_AGENTS_NO_SKILLS_CATALOG";
 const DEFAULT_TOOLS: readonly string[] = [];
 const TERMINATION_GRACE_MS = 250;
 const GROUP_CONFIRM_MS = 25;
@@ -284,10 +326,25 @@ const QUERY_REJECTION_ERRORS = new Set([
 	"task parent is not the active host session",
 	"duplicate query request",
 	"too many pending parent queries",
-	"parent query timed out",
+	CHILD_QUERY_TIMEOUT_ERROR,
 	"parent rejected query",
 ]);
 const QUERY_REJECTION = Symbol("query rejection");
+// Queries that settled unanswered (expired or closed) stay answerable once as a
+// steering message; bounded per task and across tasks.
+const CLOSED_QUERIES_PER_TASK = 16;
+const CLOSED_QUERY_TASKS = 64;
+// A child waiting on its query is not stalled: the watchdog waits for the
+// query's own deadline plus this margin, then the normal budget returns.
+export const QUERY_STALL_MARGIN_MS = 5_000;
+
+/** What a late answer to a closed query became; see `AgentRunner.replyLate`. */
+export type LateReply = "delivered" | "not running" | "too large";
+
+/** The steering text a late answer reaches the child with. */
+export function lateQueryAnswer(requestId: string, message: string): string {
+	return `Answer to your earlier question (${requestId}; it expired before the reply arrived): ${message}`;
+}
 
 function rejectQuery(error: string): never {
 	throw { [QUERY_REJECTION]: error };
@@ -309,9 +366,42 @@ export function formatChildExit(code: number | null | undefined, signal?: string
 
 const hostProcess: ProcessControl = { platform: process.platform, kill: (pid, signal) => process.kill(pid, signal) };
 
+/**
+ * Expands declared agent tools for Pi 1.0 native MCP execution (#1686).
+ * When `mcp` is declared, it is treated as a runtime capability sentinel:
+ * 1. Omit the retired literal `mcp` token.
+ * 2. Add `codemode` and `tool_search` to enable Pi 1.0 native MCP execution and discovery.
+ * 3. Add all active parent MCP tools (`mcp__*`).
+ * When a scoped prefix like `mcp__<server>` is declared, it expands to `codemode`,
+ * `tool_search`, and matching `mcp__<server>__*` tools only when matching active tools exist.
+ * If no matching tools exist for that server prefix, discovery tools are omitted.
+ * Agents without `mcp` retain strict isolation with no MCP tools added.
+ */
+export function expandChildTools(tools: readonly string[], activeMcpTools: readonly string[] = []): string[] {
+	if (tools.length === 0) return [];
+	const expanded: string[] = [];
+	for (const tool of tools) {
+		// The packaged YAML deny-all rule is policy, not a Pi tool selector.
+		if (tool === '"*": false') continue;
+		if (tool === "mcp") {
+			expanded.push("codemode", "tool_search", ...activeMcpTools);
+		} else if (/^mcp__[a-zA-Z0-9_-]+$/.test(tool)) {
+			const prefix = `${tool}__`;
+			const matched = activeMcpTools.filter((t) => t.startsWith(prefix));
+			if (matched.length > 0) {
+				expanded.push("codemode", "tool_search", ...matched);
+			}
+		} else {
+			expanded.push(tool);
+		}
+	}
+	return [...new Set([...expanded, PARENT_NOTIFICATION_TOOL])];
+}
+
 // The --tools value, or undefined when Pi keeps its default tools.
 function requestedTools(request: TaskRequest): string | undefined {
-	const tools = request.agent.tools.length > 0 ? [...new Set([...request.agent.tools, PARENT_NOTIFICATION_TOOL])] : DEFAULT_TOOLS;
+	const rawTools = request.agent.tools;
+	const tools = rawTools.length > 0 ? expandChildTools(rawTools, request.mcpTools) : DEFAULT_TOOLS;
 	return tools.length > 0 ? tools.join(",") : undefined;
 }
 
@@ -338,6 +428,21 @@ function requestedWebPackagePaths(request: TaskRequest): string[] {
 		// Missing/incompatible package remains an observable child capability gap.
 		return [];
 	}
+}
+
+// The package-owned generic agents receive the exact skill paths they need in
+// the task and read them with `read`, so their children drop Pi's skills
+// catalog (extensions/child-context.ts). Identified by name plus the global
+// `agents/` directory the package installs into; a project or `subagents/`
+// agent reusing a name keeps the catalog.
+const NO_SKILLS_CATALOG_AGENTS = new Set(["gentle-ai-worker", "gentle-ai-explore", "gentle-ai-verify"]);
+
+function installedByPackage(agent: TaskRequest["agent"]): boolean {
+	return agent.scope === "global" && basename(dirname(agent.filePath)) === "agents" && basename(agent.filePath) === `${agent.name}.md`;
+}
+
+function dropsSkillsCatalog(agent: TaskRequest["agent"]): boolean {
+	return NO_SKILLS_CATALOG_AGENTS.has(agent.name) && installedByPackage(agent);
 }
 
 export function childArguments(request: TaskRequest, instructionsPath?: string): string[] {
@@ -526,6 +631,7 @@ export class AgentRunner {
 	private readonly waiters = new Map<string, Array<(task: TaskRecord) => void>>();
 	private readonly queryWaiters = new Map<string, Array<(query: TaskQuery | undefined) => void>>();
 	private readonly firstQueries = new Map<string, TaskQuery>();
+	private readonly closedQueries = new Map<string, string[]>();
 	private readonly writers = new WriterSurfaceRegistry();
 	private counter = 0;
 
@@ -546,6 +652,7 @@ export class AgentRunner {
 			mode: request.mode,
 			prompt: request.prompt,
 			label: taskLabel(request.prompt, request.label),
+			explicitLabel: taskLabel("", request.label) || undefined,
 			cwd: request.cwd,
 			parentSessionId: request.parentSessionId,
 			status: TASK_STATUS.QUEUED,
@@ -584,6 +691,30 @@ export class AgentRunner {
 		return task;
 	}
 
+	/**
+	 * The scratch directory assigned to a live task of this runner, never
+	 * persisted (#3357). Undefined when the task is not live here; the path only
+	 * while it is still the very directory created at launch.
+	 */
+	liveScratch(id: string): { path: string } | { unavailable: string } | undefined {
+		const live = this.live.get(id);
+		const task = this.store.get(id);
+		if (!live || live.terminal || !task || isFinished(task.status)) return undefined;
+		if (!live.scratchDir) return { unavailable: "no scratch directory was allocated for this task" };
+		if (!live.scratchIdentity) return { unavailable: "the scratch directory identity was not recorded at launch" };
+		let current: { realPath: string; dev: number; ino: number; directory: boolean };
+		try {
+			const stat = statSync(live.scratchDir);
+			current = { realPath: realpathSync(live.scratchDir), dev: stat.dev, ino: stat.ino, directory: stat.isDirectory() };
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { unavailable: "the scratch directory was removed" };
+			return { unavailable: `the scratch directory cannot be checked: ${(error as NodeJS.ErrnoException).code ?? "error"}` };
+		}
+		const original = live.scratchIdentity;
+		if (!current.directory || current.dev !== original.dev || current.ino !== original.ino || current.realPath !== original.realPath) return { unavailable: "the scratch directory was replaced after launch" };
+		return { path: live.scratchDir };
+	}
+
 	waitFor(id: string): Promise<TaskRecord> {
 		const current = this.store.get(id);
 		if (!current) return Promise.reject(new Error(`no task ${id}`));
@@ -619,8 +750,32 @@ export class AgentRunner {
 			query.cancel();
 			live.queries.delete(requestId);
 			this.hooks.onQuerySettled?.(id, requestId, "replied");
+			this.restoreStall(id, live);
 		}
 		return accepted;
+	}
+
+	/** A reply to a query that settled unanswered: delivered once through `steer`
+	 * while the task runs; otherwise reported as not running. Undefined when the
+	 * request was never a closed query of this owner, or was already answered. */
+	replyLate(id: string, requestId: string, message: string, parentSessionId: string): LateReply | undefined {
+		const task = this.store.get(id);
+		const closed = this.closedQueries.get(id);
+		if (!task || task.parentSessionId !== parentSessionId || !closed?.includes(requestId)) return undefined;
+		// Too large is reported, not consumed: a shorter answer can still go.
+		if (Buffer.byteLength(message, "utf8") > CHILD_MESSAGE_MAX_BYTES) return "too large";
+		if (!validChildMessage(message)) return undefined;
+		closed.splice(closed.indexOf(requestId), 1);
+		const live = this.live.get(id);
+		if (!live || live.terminal || isFinished(task.status)) return "not running";
+		return this.steer(id, lateQueryAnswer(requestId, message)) ? "delivered" : "not running";
+	}
+
+	private recordClosedQuery(taskId: string, requestId: string): void {
+		const closed = this.closedQueries.get(taskId) ?? [];
+		this.closedQueries.delete(taskId);
+		this.closedQueries.set(taskId, [...closed.filter((id) => id !== requestId), requestId].slice(-CLOSED_QUERIES_PER_TASK));
+		if (this.closedQueries.size > CLOSED_QUERY_TASKS) this.closedQueries.delete(this.closedQueries.keys().next().value!);
 	}
 
 	cancel(id: string, reason = "cancelled"): boolean {
@@ -652,6 +807,68 @@ export class AgentRunner {
 		void this.send(id, { type: "steer", message });
 		this.store.apply(id, { type: TASK_EVENT.NOTE, text: `steered: ${message}` }, this.deps.now());
 		return true;
+	}
+
+	/**
+	 * An urgent message (S19). Pi's `steer` waits for the running tool, so with a
+	 * tool in flight the run is aborted (Pi aborts its tools too) and the message
+	 * becomes the child's next prompt once it is idle; that abort never ends the
+	 * task. Without a tool in flight the message is steered. Undefined when the
+	 * task is not running here.
+	 */
+	interrupt(id: string, message: string): "interrupted" | "steered" | undefined {
+		const live = this.live.get(id);
+		const task = this.store.get(id);
+		if (!live || live.terminal || !task || isFinished(task.status)) return undefined;
+		if (live.interrupt) {
+			live.interrupt.messages.push(message);
+			return "interrupted";
+		}
+		const tool = live.inFlightTools.values().next().value;
+		if (!tool) return this.steer(id, message) ? "steered" : undefined;
+		const interrupt = { messages: [message] };
+		live.interrupt = interrupt;
+		this.store.apply(id, { type: TASK_EVENT.NOTE, text: `interrupted ${tool.name} to deliver an urgent message` }, this.deps.now());
+		// Pi answers `abort` only once the run is idle, after its agent_end and agent_settled.
+		void this.send(id, { type: "abort" }).then((response) => {
+			if (this.live.get(id) !== live || live.terminal || live.interrupt !== interrupt) return;
+			live.interrupt = undefined;
+			const text = interrupt.messages.join("\n\n");
+			if (response.success === false) {
+				this.steer(id, text);
+				return;
+			}
+			void this.send(id, { type: "prompt", message: text }).then((prompted) => {
+				if (prompted.success === false) this.requestStop(id, TASK_STATUS.FAILED, `could not deliver an urgent message: ${String(prompted.error ?? "prompt rejected")}`);
+			});
+		});
+		return "interrupted";
+	}
+
+	/** S19: the oldest tool call still in flight in a live task of this runner. */
+	runningTool(id: string): RunningTool | undefined {
+		const live = this.live.get(id);
+		if (!live || live.terminal) return undefined;
+		const tool = live.inFlightTools.values().next().value;
+		return tool ? { ...tool } : undefined;
+	}
+
+	/**
+	 * S18: asks the verifier for its verdict instead of killing it silently, then
+	 * stops it after a grace, keeping its last answer text as the result.
+	 */
+	private demandVerdict(id: string, live: LiveTask, message: string, reason: string): void {
+		live.verdictDemanded = true;
+		live.cancelVerdict();
+		this.interrupt(id, message);
+		live.cancelVerdict = this.deps.schedule(() => {
+			if (this.live.get(id) !== live || live.terminal) return;
+			if (!this.store.get(id)?.result) {
+				const answer = this.store.thread(id).items.findLast((item) => item.kind === THREAD_ITEM.TEXT);
+				if (answer?.kind === THREAD_ITEM.TEXT) this.store.update(id, { result: answer.text });
+			}
+			this.requestStop(id, TASK_STATUS.TIMED_OUT, reason);
+		}, VERDICT_GRACE_MS);
 	}
 
 	private pump(): void {
@@ -688,21 +905,38 @@ export class AgentRunner {
 		// Do not forward stale legacy child selection or authorization.
 		delete env.GENTLE_PI_SDD_REMEDIATION_PLAN;
 		delete env.GENTLE_PI_RESEARCH_SELECTION;
-		const tools = requestedTools(request);
+		if (request.agent.name === VERIFIER_AGENT) {
+			env.GENTLE_PI_VERIFIER_PREPARER = fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url));
+			env.GENTLE_PI_VERIFIER_PROBE_RUNNER = fileURLToPath(new URL("../scripts/run-probe.mjs", import.meta.url));
+		} else {
+			delete env.GENTLE_PI_VERIFIER_PREPARER;
+			delete env.GENTLE_PI_VERIFIER_PROBE_RUNNER;
+		}
+		delete env[CHILD_JOBS_ENV];
 		if (request.agent.tools.includes("bash_background")) {
 			const policy = resolveBackgroundSubagentsPolicy(request.cwd, { env: request.env, gentlePiConfigHome: gentlePiConfigHome(request.env) });
-			if (policy.policy === "off") {
+			if (policy.policy === "on") {
+				// Admission passed: the child registers its own private job tools and is
+				// trusted to report job state for the settlement drain.
+				env[CHILD_JOBS_ENV] = "1";
+			} else if (request.agent.name === VERIFIER_AGENT && installedByPackage(request.agent) && request.agent.tools.some((tool) => !CHILD_JOB_TOOLS.has(tool))) {
+				// The packaged verifier still runs without its job tools: its prompt
+				// reports every server-dependent probe unverified with its command.
+				// An empty remainder fails below instead: no --tools would give the
+				// child Pi's default tools (edit, write), not an allowlist.
+				request = { ...request, agent: { ...request.agent, tools: request.agent.tools.filter((tool) => !CHILD_JOB_TOOLS.has(tool)) } };
+			} else {
 				const file = policy.source === "global_file" ? policy.globalFile : policy.projectFile;
 				this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
 				this.finish(id, TASK_STATUS.FAILED, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${file} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
 				return;
 			}
-			// Admission passed: the child registers its own private job tools and is
-			// trusted to report job state for the settlement drain.
-			env[CHILD_JOBS_ENV] = "1";
-		} else delete env[CHILD_JOBS_ENV];
+		}
+		const tools = requestedTools(request);
 		if (tools !== undefined) env[REQUESTED_TOOLS_ENV] = tools;
 		else delete env[REQUESTED_TOOLS_ENV];
+		if (dropsSkillsCatalog(request.agent)) env[CHILD_SKILLS_CATALOG_ENV] = "1";
+		else delete env[CHILD_SKILLS_CATALOG_ENV];
 		let instructionsTransportDir: string | undefined;
 		let instructionsTransportPath: string | undefined;
 		if (Buffer.byteLength(request.agent.instructions, "utf8") > MAX_INLINE_INSTRUCTIONS_BYTES) {
@@ -727,6 +961,7 @@ export class AgentRunner {
 		// instead of asking the parent. Best effort: without it the child keeps
 		// the inherited TMPDIR.
 		let scratchDir: string | undefined;
+		let scratchIdentity: LiveTask["scratchIdentity"];
 		try {
 			const inherited = request.env.TMPDIR?.trim();
 			// A relative TMPDIR would resolve against this process, not the child cwd.
@@ -737,7 +972,16 @@ export class AgentRunner {
 			try { chmodSync(scratchDir, DIR_MODE); } catch { /* best effort */ }
 			env.TMPDIR = scratchDir;
 			if (this.processControl.platform === "win32") { env.TMP = scratchDir; env.TEMP = scratchDir; }
+			try {
+				const created = statSync(scratchDir);
+				scratchIdentity = { realPath: realpathSync(scratchDir), dev: created.dev, ino: created.ino };
+			} catch { /* Without an identity the assignment is reported unavailable, never guessed. */ }
 		} catch { scratchDir = undefined; }
+		if (request.agent.name === VERIFIER_AGENT) {
+			// A default for local stdio servers, not an override of server env or CLI flags.
+			if (scratchDir && scratchIdentity) env.PLAYWRIGHT_MCP_OUTPUT_DIR = join(scratchDir, ".playwright-mcp");
+			else delete env.PLAYWRIGHT_MCP_OUTPUT_DIR;
+		}
 		let child: ChildLike;
 		const launch = this.launchRequest(id, request);
 		try {
@@ -760,7 +1004,7 @@ export class AgentRunner {
 		}
 		launch.announce?.();
 		const processGroup = detached && typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
-		const live: LiveTask = { child, sawRunEvent: false, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
+		const live: LiveTask = { child, sawRunEvent: false, verifier: request.agent.name === VERIFIER_AGENT, cancelVerdict: () => {}, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, scratchIdentity, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
 		if (request.prepareResponseObservations) {
 			let ready = false;
 			live.observationPreparation = () => ready;
@@ -799,6 +1043,13 @@ export class AgentRunner {
 		}
 		child.stdin.on("error", () => {});
 		this.armStall(id, live);
+		const budget = this.limits.verifyBudgetMs;
+		if (live.verifier && budget) {
+			live.cancelVerdict = this.deps.schedule(() => {
+				if (this.live.get(id) !== live || live.terminal || live.verdictDemanded) return;
+				this.demandVerdict(id, live, VERIFY_BUDGET_MESSAGE, `verification budget of ${Math.round(budget / 60_000)} min exhausted; no verdict ${VERDICT_GRACE_MS / 60_000} min after asking for one`);
+			}, budget);
+		}
 		const lines = new JsonLines((value) => this.receive(id, request, value));
 		child.stdout.setEncoding("utf8");
 		child.stdout.on("data", (chunk: string) => lines.push(chunk));
@@ -849,14 +1100,24 @@ export class AgentRunner {
 	// A finished tool call returns the task to idle silence.
 	private armStall(id: string, live: LiveTask): void {
 		live.cancelStall();
-		const tool = live.inFlightTools.values().next().value;
-		const budget = tool === undefined ? this.limits.stallTimeoutMs : Math.max(this.limits.toolStallTimeoutMs ?? this.limits.stallTimeoutMs, this.limits.stallTimeoutMs);
+		const tool = live.inFlightTools.values().next().value?.name;
+		const base = tool === undefined ? this.limits.stallTimeoutMs : Math.max(this.limits.toolStallTimeoutMs ?? this.limits.stallTimeoutMs, this.limits.stallTimeoutMs);
+		const now = this.deps.now();
+		let queryWait = 0;
+		for (const query of live.queries.values()) queryWait = Math.max(queryWait, query.deadline - now + QUERY_STALL_MARGIN_MS);
+		const budget = Math.max(base, queryWait);
+		live.stallCoversQuery = budget > base;
 		live.cancelStall = this.deps.schedule(() => {
 			const lastStep = this.store.get(id)?.lastStep ?? "starting";
 			const minutes = Math.round(budget / 60_000);
 			if (tool === undefined) {
 				const boundary = lastStep === "prompt accepted" && !live.sawRunEvent ? `; no first run event received for model: ${this.store.get(id)?.model}` : "";
 				this.requestStop(id, TASK_STATUS.TIMED_OUT, `stalled for ${minutes} min after: ${lastStep}${boundary}${this.stderrSuffix(live)}`);
+			}
+			else if (live.verifier && !live.verdictDemanded) {
+				// S18: a stuck probe is interrupted and the verifier asked for its verdict, never killed silently.
+				this.demandVerdict(id, live, `The probe running in tool "${tool}" made no progress for ${minutes} min and was interrupted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.`,
+					`stalled for ${minutes} min with tool "${tool}" still running after: ${lastStep}; no verdict ${VERDICT_GRACE_MS / 60_000} min after the interrupt${this.stderrSuffix(live)}`);
 			}
 			else this.requestStop(id, TASK_STATUS.TIMED_OUT, `stalled for ${minutes} min with tool "${tool}" still running after: ${lastStep}${this.stderrSuffix(live)}`);
 		}, budget);
@@ -996,8 +1257,12 @@ export class AgentRunner {
 		try {
 			if (live.queries.has(parsed.frame.id)) rejectQuery("duplicate query request");
 			if (live.queries.size >= CHILD_QUERY_MAX_INFLIGHT) rejectQuery("too many pending parent queries");
-			query = { replying: false, cancel: this.deps.schedule(() => this.expireQuery(id, live, parsed.frame!.id), CHILD_QUERY_TIMEOUT_MS) };
+			query = { replying: false, deadline: this.deps.now() + CHILD_QUERY_TIMEOUT_MS, cancel: () => {} };
 			live.queries.set(parsed.frame.id, query);
+			// Lengthen the stall budget first, so the query's own deadline stays the last timer armed.
+			this.armStall(id, live);
+			const admitted = query;
+			admitted.cancel = this.deps.schedule(() => this.expireQuery(id, live, parsed.frame!.id), CHILD_QUERY_TIMEOUT_MS);
 			if (!this.hooks.onQuery) rejectQuery("task parent cannot accept queries");
 			if (this.hooks.onQuery(task, parsed.frame.id, parsed.frame.message) === false) rejectQuery("task parent is not the active host session");
 			if (task.mode === AGENT_MODE.TASK && !this.firstQueries.has(id)) {
@@ -1010,6 +1275,7 @@ export class AgentRunner {
 			if (query && live.queries.get(parsed.frame.id) === query) {
 				query.cancel();
 				live.queries.delete(parsed.frame.id);
+				this.restoreStall(id, live);
 			}
 			this.sendQueryError(live, parsed.frame.id, queryRejection(error));
 		}
@@ -1021,7 +1287,16 @@ export class AgentRunner {
 		live.queries.delete(id);
 		this.hooks.onQuerySettled?.(taskId, id, "expired");
 		if (query.replying) this.settleReply(live, id, false);
-		else this.sendQueryError(live, id, "parent query timed out");
+		else {
+			this.recordClosedQuery(taskId, id);
+			this.sendQueryError(live, id, CHILD_QUERY_TIMEOUT_ERROR);
+		}
+		this.restoreStall(taskId, live);
+	}
+
+	/** After a query settles, a stall budget lengthened for it returns to normal. */
+	private restoreStall(taskId: string, live: LiveTask): void {
+		if (live.stallCoversQuery && !live.terminal && this.live.get(taskId) === live) this.armStall(taskId, live);
 	}
 
 	private sendQueryError(live: LiveTask, id: string, error: string): void {
@@ -1059,8 +1334,11 @@ export class AgentRunner {
 	private closeIpc(live: LiveTask): void {
 		if (live.ipcClosed) return;
 		live.ipcClosed = true;
+		const taskId = [...this.live].find(([, entry]) => entry === live)?.[0];
+		for (const [requestId, query] of live.queries) if (taskId !== undefined && !query.replying) this.recordClosedQuery(taskId, requestId);
 		for (const query of live.queries.values()) query.cancel();
 		live.queries.clear();
+		if (taskId !== undefined) this.restoreStall(taskId, live);
 		for (const pending of live.replies.values()) pending.resolve(false);
 		live.replies.clear();
 		live.child.channel?.unref?.();
@@ -1126,11 +1404,18 @@ export class AgentRunner {
 				}
 				continue; // Separate from store persistence, UI totals and notifications.
 			}
+			// The run an urgent message aborted ends without ending the task (S19).
+			if (live.interrupt && ((event.type === TASK_EVENT.AGENT_END && event.outcome === "aborted") || event.type === TASK_EVENT.AGENT_SETTLED)) continue;
 			live.sawRunEvent = true;
 			if (event.type === TASK_EVENT.AGENT_END) live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
 			this.store.apply(id, event, this.deps.now());
+			if (event.type === TASK_EVENT.TOOL_UPDATE) {
+				const running = live.inFlightTools.get(event.callId);
+				if (running) running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
+			}
 			if (event.type === TASK_EVENT.TOOL_START && event.callId) {
-				live.inFlightTools.set(event.callId, event.name);
+				const shown = typeof event.args.command === "string" ? event.args.command : JSON.stringify(event.args);
+				live.inFlightTools.set(event.callId, { name: event.name, startedAt: this.deps.now(), command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "" });
 				live.mutationStarts.delete(event.callId);
 				if ((event.name === "write" || event.name === "edit") && typeof event.args.path === "string" && event.args.path.trim()) {
 					live.mutationStarts.set(event.callId, { toolName: event.name, toolCallId: event.callId, path: event.args.path });
@@ -1164,10 +1449,12 @@ export class AgentRunner {
 	}
 
 	// Task-mode subagents may ask the human through the host; background ones
-	// get their dialog cancelled so they never block on nobody.
+	// get their dialog cancelled so they never block on nobody. #3612: the
+	// outside-path confirmation goes to the host in both modes; a host without
+	// a UI cancels it, and a background child waits only while the human answers.
 	private async answer(id: string, request: TaskRequest, live: LiveTask, ask: AskRequest, raw: Record<string, unknown>): Promise<void> {
 		let answer: AskAnswer = { cancelled: true };
-		if (request.mode === "task") {
+		if (request.mode === "task" || (ask.method === "confirm" && ask.title === PATH_CONSENT_TITLE)) {
 			try {
 				answer = await this.hooks.askUser(id, ask, raw);
 			} catch {
@@ -1346,6 +1633,7 @@ export class AgentRunner {
 		live.permissionBroker?.close();
 		this.closeIpc(live);
 		live.cancelStall();
+		live.cancelVerdict();
 		live.cancelGrace();
 		live.drain?.cancel();
 		live.drain = undefined;

@@ -10,7 +10,9 @@ import {
 	REPLY_LANGUAGE_ANCHOR_TYPE,
 	humanLanguageExcerpt,
 	isHumanInput,
+	placePersistedReplyAnchors,
 	replyLanguageAnchor,
+	replyLanguageAnchorPosition,
 } from "../lib/reply-language-anchor.ts";
 
 // ---------------------------------------------------------------------------
@@ -91,9 +93,13 @@ function hookFixture(t: TestContext, child = false) {
 	const cwd = mkdtempSync(join(tmpdir(), "reply-language-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const handlers = new Map<string, Handler>();
+	const contextHandlers: Handler[] = [];
 	const sent: Array<{ message: { customType: string; content: string; display: boolean }; options: unknown }> = [];
 	const pi = {
-		on(name: string, handler: Handler) { handlers.set(name, handler); },
+		on(name: string, handler: Handler) {
+			if (name === "context_with_system") contextHandlers.push(handler);
+			else handlers.set(name, handler);
+		},
 		events: { on() {}, emit() {} }, registerCommand() {}, registerTool() {},
 		getActiveTools: () => ["read"], getFlag: () => undefined,
 		sendMessage(message: never, options: unknown) { sent.push({ message, options }); },
@@ -110,7 +116,15 @@ function hookFixture(t: TestContext, child = false) {
 	return {
 		sent,
 		input: (text: string, source = "interactive") => handlers.get("input")!({ type: "input", text, source }, ctx),
-		context: (messages: unknown[]) => handlers.get("context")?.({ type: "context", messages }, ctx) as { messages?: unknown[] } | undefined,
+		// P1: the anchor runs in `context_with_system`, so a changed list never folds Pi's system messages.
+		context: async (messages: unknown[]) => {
+			let result: { messages: unknown[] } | undefined;
+			for (const handler of contextHandlers) {
+				const next = await handler({ type: "context_with_system", messages: result?.messages ?? messages }, ctx) as typeof result;
+				if (next) result = next;
+			}
+			return result;
+		},
 	};
 }
 
@@ -171,3 +185,16 @@ test("S9: the anchor Pi flushes at turn_end, after the tool round, is not re-add
 	assert.equal(replyLanguageAnchor(flushed as never, HUMAN), undefined);
 });
 
+
+// P1 (cost-speed-painpoints S10): Pi saves the anchor after the reply, so each saved copy records where its request
+// carried it and is moved back there; one whose predecessor is gone, or saved without a placement, stays put.
+test("P1: a saved anchor is moved back after the message it followed, with its request's timestamp", () => {
+	const anchor = (details?: unknown) => ({ role: "custom", customType: REPLY_LANGUAGE_ANCHOR_TYPE, content: "a", display: false, details, timestamp: 50 });
+	const tail = custom("gentle-agents.result");
+	const saved = anchor({ after: replyLanguageAnchorPosition(tail), at: 7 });
+	const placed = placePersistedReplyAnchors([user(HUMAN), tail, assistant(), toolResult(), saved]);
+	assert.deepEqual(placed, [user(HUMAN), tail, { ...saved, timestamp: 7 }, assistant(), toolResult()]);
+	assert.equal(placePersistedReplyAnchors(placed!), undefined, "an anchor already in place is left alone");
+	assert.equal(placePersistedReplyAnchors([user(HUMAN), assistant(), saved]), undefined, "its predecessor compacted away: it stays put");
+	assert.equal(placePersistedReplyAnchors([user(HUMAN), tail, assistant(), anchor()]), undefined, "saved by an earlier version: it stays put");
+});

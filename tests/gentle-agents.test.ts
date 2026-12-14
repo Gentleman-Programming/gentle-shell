@@ -11,12 +11,13 @@ import { installSessionChangeCapture } from "../lib/session-change-capture.ts";
 import { SessionChanges, type SessionChangeEvidence } from "../lib/session-changes.ts";
 import test, { after, afterEach, before, mock } from "node:test";
 import type { TestContext } from "node:test";
-import { generateUnifiedPatch, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createLocalBashOperations, generateUnifiedPatch, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { sidebarState } from "../lib/shell-sidebar.ts";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "../lib/child-package-injection.ts";
 import installGentleAgents, { agentRuntimePaths, agentsCollapseKey, agentsEnabled, agentsStopKey, agentsViewKey, agentResultPreview, answerThroughUi, childContextExtensionPaths, completionText, createDefaultSessionTransport, legacySubagentsInstalled, HOLD_RECHECK_MS, INPUT_PROMPT_GRACE_MS, PARENT_WAKE_GRACE_MS, type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
+import { createHerdrDesktopStatusExtension } from "../extensions/gentle-herdr-desktop-status.ts";
 import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener } from "../lib/windows-session-transport.ts";
 import { historyDir, loadHistory, loadStoredTask, saveTask } from "../lib/agents-history.ts";
@@ -28,12 +29,16 @@ import { OrchestratorScopeCache } from "../lib/orchestrator-scope.ts";
 import { TODO_PROGRESS_EVENT } from "../lib/shell-todo.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
+import { CHILD_QUERY_TIMEOUT_MS } from "../lib/agents-messaging.ts";
 import { AgentRunner, REQUESTED_TOOLS_ENV, type TaskRequest } from "../lib/agents-runner.ts";
+import { writePermissionModePolicy } from "../lib/permission-mode-policy.ts";
+import { PARENT_SUPER_YOLO_ENV, registerYoloSessionPolicy } from "../lib/yolo-session-policy.ts";
 import { bindSessionRepositoryPreparation } from "../lib/bounded-writer-admission.ts";
 import { bindSessionProfile, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { taskHeader } from "../lib/agents-view.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { CHILD_METRICS_EVENT } from "../lib/runtime-metrics-children.ts";
+import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { isolatedConfigEnv, keymapsConfigHome, removeIsolatedConfigHomes } from "./isolated-config-home.ts";
 
@@ -95,7 +100,8 @@ function mouse(
 ): TuiMouseEvent {
 	return { type, button, x, y, screenX: x, screenY: y, width, height, shift: false, alt: false, ctrl: false };
 }
-const root = realpathSync(mkdtempSync(join(tmpdir(), "gentle-agents-ext-")));
+// Leave room for the test runner’s temporary directory under the 120-character workspace limit.
+const root = realpathSync(mkdtempSync(join(tmpdir(), "ga-")));
 const activeSessionTeardowns = new Set<() => Promise<void>>();
 const stopActiveSessions = () => Promise.all([...activeSessionTeardowns].map((shutdown) => shutdown()));
 afterEach(stopActiveSessions);
@@ -109,13 +115,20 @@ afterEach(() => resetFrozenInheritedProfilesForTesting());
 // this file's expectations never depend on the developer's own global
 // policy file (a real "on" file on the runner's machine would otherwise
 // flip every unrelated fixture's default mode to background).
+// The built-in default is now on, so this file pins the policy off: its fixtures
+// exercise the task-mode default (tests/background-subagents-default-mode.test.ts
+// owns the default-on mode resolution).
 const previousGentlePiConfigHome = process.env.GENTLE_PI_CONFIG_HOME;
+const previousBackgroundSubagents = process.env.GENTLE_PI_BACKGROUND_SUBAGENTS;
 process.env.GENTLE_PI_CONFIG_HOME = join(root, "gentle-ai-config-home");
+process.env.GENTLE_PI_BACKGROUND_SUBAGENTS = "off";
 after(async () => {
 	try { await stopActiveSessions(); }
 	finally {
 		if (previousGentlePiConfigHome === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
 		else process.env.GENTLE_PI_CONFIG_HOME = previousGentlePiConfigHome;
+		if (previousBackgroundSubagents === undefined) delete process.env.GENTLE_PI_BACKGROUND_SUBAGENTS;
+		else process.env.GENTLE_PI_BACKGROUND_SUBAGENTS = previousBackgroundSubagents;
 		rmSync(root, TEST_DIR_REMOVAL);
 	}
 });
@@ -247,7 +260,7 @@ function fakeContext(tui: { requestRender(): void } = fakeTui, confirmResult: (t
 		const factory = widgets.get("gentle-agents");
 		return factory ? factory(tui, plainTheme).render(72).map(stripAnsi) : undefined;
 	};
-	const widgetComponent = () => widgets.get("gentle-agents")?.(tui, plainTheme) as Component | undefined;
+	const widgetComponent = () => widgets.get("gentle-agents")?.(tui, plainTheme) as unknown as Component | undefined;
 	return { ctx, widget, widgetComponent, widgets, dialogs, overlays, customCompletions, customOptions };
 }
 
@@ -299,6 +312,71 @@ for (const scenario of ["background", "task", "append-failure", "overflow", "byt
 		}
 	});
 }
+
+// path-consent-reads-and-children S2: a launch from a session settled in Super Yolo tells the
+// child so; the launcher never forwards a value from its own environment.
+for (const [mode, inherited] of [["super-yolo", undefined], ["normal", undefined], ["yolo", undefined], ["normal", "1"]] as const) {
+	test(`subagent_run hands Super Yolo to the child only from a launching session settled in it: ${mode}${inherited ? " with an inherited value" : ""}`, async t => {
+		const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+		const modeHome = mkdtempSync(join(tmpdir(), "super-yolo-launch-"));
+		t.after(() => rmSync(modeHome, TEST_DIR_REMOVAL));
+		writePermissionModePolicy(mode, { gentlePiConfigHome: modeHome });
+		const yolo = registerYoloSessionPolicy({ registerCommand() {}, events: { on() {}, emit() {} } } as unknown as ExtensionAPI, { GENTLE_PI_CONFIG_HOME: modeHome }, { resolveIdentity: async () => "clone" });
+		assert.equal(await yolo.mode(ctx), mode, "the launching session settles its mode first, as session_start does");
+		if (inherited) runtime.deps.env = { ...runtime.deps.env, [PARENT_SUPER_YOLO_ENV]: inherited };
+		gentleAgents(h.pi, {}, runtime.deps);
+		await h.fire("session_start", ctx);
+		const run = t.mock.method(AgentRunner.prototype, "run", (request: TaskRequest) => ({ id: "launched", agent: "explore", label: "Map", mode: request.mode,
+			status: TASK_STATUS.COMPLETED, cwd, prompt: request.prompt, parentSessionId: request.parentSessionId,
+			createdAt: 1, startedAt: 1, endedAt: 2, model: "fixture", thinking: undefined, sessionPath: null, error: null, result: "Done", lastStep: "Done",
+			lastActivityAt: 2, turns: 1, toolCalls: 0, tokens: 0, cost: 0 }));
+		await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+		assert.equal(run.mock.callCount(), 1);
+		assert.equal((run.mock.calls[0]!.arguments[0] as TaskRequest).env[PARENT_SUPER_YOLO_ENV], mode === "super-yolo" ? "1" : undefined);
+		yolo.reset(ctx);
+		await h.fire("session_shutdown", ctx);
+	});
+}
+
+test("subagent_run stops handing Super Yolo to the next child once the session switches to normal (S2)", async t => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	const modeHome = mkdtempSync(join(tmpdir(), "super-yolo-switch-"));
+	t.after(() => rmSync(modeHome, TEST_DIR_REMOVAL));
+	writePermissionModePolicy("super-yolo", { gentlePiConfigHome: modeHome });
+	const yolo = registerYoloSessionPolicy({ registerCommand() {}, events: { on() {}, emit() {} } } as unknown as ExtensionAPI, { GENTLE_PI_CONFIG_HOME: modeHome }, { resolveIdentity: async () => "clone" });
+	assert.equal(await yolo.mode(ctx), "super-yolo");
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	const run = t.mock.method(AgentRunner.prototype, "run", (request: TaskRequest) => ({ id: "launched", agent: "explore", label: "Map", mode: request.mode,
+		status: TASK_STATUS.COMPLETED, cwd, prompt: request.prompt, parentSessionId: request.parentSessionId,
+		createdAt: 1, startedAt: 1, endedAt: 2, model: "fixture", thinking: undefined, sessionPath: null, error: null, result: "Done", lastStep: "Done",
+		lastActivityAt: 2, turns: 1, toolCalls: 0, tokens: 0, cost: 0 }));
+	const launch = () => h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Map", mode: "background" }, undefined, undefined, ctx);
+	await launch();
+	assert.equal(await yolo.setMode("normal", ctx), true);
+	await launch();
+	assert.deepEqual(run.mock.calls.map(call => (call.arguments[0] as TaskRequest).env[PARENT_SUPER_YOLO_ENV]), ["1", undefined]);
+	yolo.reset(ctx);
+	await h.fire("session_shutdown", ctx);
+});
+
+test("orchestrator_session_id accepts a JSON-string state with actionable errors", async t => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_session_id")!;
+	const before = h.entries.length;
+	// A JSON-encoded string publishes exactly like the equivalent object.
+	const result = await tool.execute("string", { state: JSON.stringify({ objective: "From string", work: { area: "gentle-ai", topic: "string-state" } }) }, undefined, undefined, ctx);
+	assert.match(result.content[0].text, /Current alias \(CURRENT TASK\): string-state/);
+	const published = h.entries.at(-1)!.data as { state: { objective: string } };
+	assert.equal(published.state.objective, "From string");
+	assert.equal(h.entries.length, before + 1);
+	// Malformed JSON fails with an actionable message, never a schema riddle.
+	await assert.rejects(tool.execute("bad-json", { state: "{objective:" }, undefined, undefined, ctx), /JSON/);
+	// A valid JSON string with a flat shape names the nesting rule.
+	await assert.rejects(tool.execute("bad-shape", { state: JSON.stringify({ objective: "x", area: "flat" }) }, undefined, undefined, ctx), /work/);
+});
 
 test("invalid run work rejects before foreign consent or allocation", async t => {
 	const h = fakePi(), runtime = deps(), { ctx, dialogs } = fakeContext();
@@ -683,6 +761,347 @@ test("host query delivery exposes correlation and accepts one current-session re
 	assert.equal((await tools.get("subagent_reply")!.execute("reply", { task_id: taskId, request_id: "q1", message: "src/a.ts" }, undefined, undefined, ctx)).content[0].text, "Reply accepted for delivery.");
 	assert.deepEqual(harness.children[0].sent.at(-1), { id: "q1", kind: "reply", message: "src/a.ts" });
 	assert.match((await tools.get("subagent_reply")!.execute("duplicate", { task_id: taskId, request_id: "q1", message: "again" }, undefined, undefined, ctx)).content[0].text, /unavailable/);
+});
+
+test("Herdr task snapshots preserve child queries through replies and session replacement", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	const started = await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Ask", label: "Inspect files", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	const snapshot = () => (h.events.filter(e => e.name === "gentle-pi:herdr-desktop:tasks").at(-1)?.data as { sessionId: string; tasks: Array<{ id: string; label: string; pendingQuery: boolean }> });
+	assert.equal(snapshot().sessionId, "s1");
+	assert.equal(snapshot().tasks.find(t => t.id === id)?.label, "Inspect files");
+	assert.equal(snapshot().tasks.find(t => t.id === id)?.pendingQuery, false);
+	runtime.children[0].message({ id: "q1", kind: "query", message: "First?" });
+	runtime.children[0].message({ id: "q2", kind: "query", message: "Second?" });
+	await tick(); assert.equal(snapshot().tasks.find(t => t.id === id)?.pendingQuery, true);
+	const reply = h.tools.get("subagent_reply")!;
+	assert.equal((await reply.execute("reply", { task_id: id, request_id: "q1", message: "answer" }, undefined, undefined, ctx)).content[0].text, "Reply accepted for delivery.");
+	assert.equal(snapshot().tasks.find(t => t.id === id)?.pendingQuery, true);
+	ctx.sessionManager.getSessionId = () => "s2"; await h.fire("session_start", ctx);
+	ctx.sessionManager.getSessionId = () => "s1"; await h.fire("session_start", ctx);
+	assert.equal(snapshot().tasks.find(t => t.id === id)?.pendingQuery, true);
+	assert.equal((await reply.execute("reply", { task_id: id, request_id: "q2", message: "answer" }, undefined, undefined, ctx)).content[0].text, "Reply accepted for delivery.");
+	assert.equal(snapshot().tasks.find(t => t.id === id)?.pendingQuery, false);
+	runtime.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	runtime.children[0].emit({ type: "agent_settled" }); await tick();
+	assert.ok(!snapshot().tasks.some(t => t.id === id));
+});
+
+test("S11 Herdr task events separate explicit titles from prompt-derived local card labels", async () => {
+	for (const [supplied, local, explicit] of [[undefined, "Private prompt sentence", undefined], ["   ", "Private prompt sentence", undefined], ["  Inspect   files  ", "Inspect files", "Inspect files"]] as const) {
+		const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+		gentleAgents(h.pi, {}, runtime.deps); await h.fire("session_start", ctx);
+		const started = await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Private prompt sentence. More detail", ...(supplied === undefined ? {} : { label: supplied }), mode: "background" }, undefined, undefined, ctx);
+		const details = started.details.gentleAgents as { taskId: string; label: string };
+		assert.equal(details.label, local, "the local card keeps taskLabel() behavior");
+		await tick();
+		const active = (h.events.filter(e => e.name === "gentle-pi:herdr-desktop:tasks").at(-1)!.data as { sessionId: string; tasks: Array<any> });
+		assert.equal(active.sessionId, "s1");
+		assert.deepEqual(active.tasks.find(t => t.id === details.taskId), { id: details.taskId, agent: "explore", label: local, explicitLabel: explicit, status: "running", pendingQuery: false });
+		runtime.children[0].exit(1);
+		await eventually(() => h.events.some(e => e.name === "gentle-pi:herdr-desktop:task-finished"), "failure event");
+		const finished = h.events.filter(e => e.name === "gentle-pi:herdr-desktop:task-finished").at(-1)!.data;
+		assert.deepEqual(finished, { sessionId: "s1", task: { id: details.taskId, agent: "explore", label: local, explicitLabel: explicit, status: "failed", pendingQuery: false } });
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("S4 failed subagent reaches OSC without changing the active-only tasks snapshot", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	const writes: string[] = [];
+	const setWidget = ctx.ui.setWidget.bind(ctx.ui);
+	let statusWidget: { dispose?: () => void } | undefined;
+	ctx.ui.setWidget = ((key: string, factory: any, ...args: any[]) => {
+		if (key !== "gentle-shell:herdr-desktop-status") return (setWidget as Function)(key, factory, ...args);
+		statusWidget?.dispose?.();
+		statusWidget = typeof factory === "function" ? factory({ terminal: { write: (value: string) => writes.push(value), setProgramStatus: () => { throw new Error("root"); } } }, plainTheme) : undefined;
+	}) as typeof ctx.ui.setWidget;
+	createHerdrDesktopStatusExtension({ env: { HC_TERMINAL_ID: "terminal", PI_PROGRAM_STATUS_APP: "gentle-shell" }, now: () => 1000, schedule: () => () => {} })(h.pi);
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx);
+	const started = await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Map", label: "Inspect", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick(); runtime.children[0].exit(1);
+	await eventually(() => h.events.some(e => e.name === "gentle-pi:herdr-desktop:task-finished"), "failure must reach Herdr");
+	const snapshots = h.events.filter(e => e.name === "gentle-pi:herdr-desktop:tasks").map(e => e.data as { tasks: Array<{ id: string; status: string }> });
+	assert.ok(snapshots.some(s => s.tasks.some(t => t.id === id)));
+	assert.ok(snapshots.every(s => s.tasks.every(t => !["completed", "failed", "cancelled", "timed_out"].includes(t.status))), "existing tasks consumers still receive active tasks only");
+	assert.deepEqual(snapshots.at(-1)!.tasks, []);
+	assert.deepEqual(writes, [`\x1b]7501;state=working:title=SW5zcGVjdA==:id=subagents/${id}\x1b\\`,
+		`\x1b]7501;state=error:title=SW5zcGVjdA==:msg=ZmFpbGVk:id=subagents/${id}\x1b\\`]);
+	await h.fire("session_shutdown", ctx);
+	assert.deepEqual(writes, [`\x1b]7501;state=working:title=SW5zcGVjdA==:id=subagents/${id}\x1b\\`,
+		`\x1b]7501;state=error:title=SW5zcGVjdA==:msg=ZmFpbGVk:id=subagents/${id}\x1b\\`, `\x1b]7501;state=clear:id=subagents/${id}\x1b\\`]);
+});
+
+test("Herdr consult start and finally settlement report success and discovery failure without changing receipts", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	let ready = false, resolveRead!: (value: any[]) => void, rejectRead!: (error: Error) => void;
+	let pendingRead: Promise<any[]> | undefined;
+	const registry = { list: async () => [], listActivations: async () => pendingRead ?? [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => { ready = true; }, close: async () => {} }),
+		createClient: () => ({ close() {}, sendNotification: async () => { throw new Error("unexpected send"); } }),
+	};
+	gentleAgents(h.pi, {}, runtime.deps); await h.fire("session_start", ctx); await eventually(() => ready, "transport ready");
+	const tool = h.tools.get("orchestrator_consult")!;
+	const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:consult").map(e => e.data as { sessionId: string; target: string; callId: string; phase: string });
+	for (const fail of [false, true]) {
+		pendingRead = new Promise((resolve, reject) => { resolveRead = resolve; rejectRead = reject; });
+		const pending = tool.execute("consult", { recipient_session_id: "peer" }, undefined, undefined, ctx);
+		const start = reports().at(-1)!; assert.equal(start.phase, "start"); assert.equal(start.target, "peer"); assert.equal(start.sessionId, "s1"); assert.ok(start.callId);
+		if (fail) rejectRead(new Error("discovery failed")); else resolveRead([]);
+		const result = JSON.parse((await pending).content[0].text); assert.equal(result.status, "unavailable");
+		assert.deepEqual(reports().at(-1), { ...start, phase: "settle" });
+	}
+	const before = reports().length;
+	await assert.rejects(tool.execute("invalid", {}, undefined, undefined, ctx), /Invalid metadata/);
+	assert.equal(reports().length, before);
+});
+
+test("Herdr consult events are not reported for revoke-reasoning, which is not a consultation", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	let ready = false;
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => { ready = true; }, close: async () => {} }),
+		createClient: () => ({ close() {}, sendNotification: async () => { throw new Error("unexpected send"); } }),
+	};
+	gentleAgents(h.pi, {}, runtime.deps); await h.fire("session_start", ctx); await eventually(() => ready, "transport ready");
+	const tool = h.tools.get("orchestrator_consult")!;
+	await tool.execute("revoke", { kind: "revoke-reasoning", recipient_session_id: "peer" }, undefined, undefined, ctx).catch(() => undefined);
+	assert.equal(h.events.filter(e => e.name === "gentle-pi:herdr-desktop:consult").length, 0);
+});
+
+test("Herdr consult failure clears the actual terminal record through the two registered extensions", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	const writes: string[] = [];
+	let ready = false, rejectRead!: (error: Error) => void;
+	const pendingRead = new Promise<any[]>((_resolve, reject) => { rejectRead = reject; });
+	const registry = { list: async () => [], listActivations: async () => pendingRead };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => { ready = true; }, close: async () => {} }),
+		createClient: () => ({ close() {}, sendNotification: async () => { throw new Error("unexpected send"); } }),
+	};
+	const setWidget = ctx.ui.setWidget.bind(ctx.ui);
+	let statusWidget: { dispose?: () => void } | undefined;
+	ctx.ui.setWidget = ((key: string, factory: any, ...args: any[]) => {
+		if (key !== "gentle-shell:herdr-desktop-status") return (setWidget as Function)(key, factory, ...args);
+		statusWidget?.dispose?.();
+		statusWidget = typeof factory === "function" ? factory({ terminal: { write: (value: string) => writes.push(value), setProgramStatus: () => { throw new Error("root"); } } }, plainTheme) : undefined;
+	}) as typeof ctx.ui.setWidget;
+	createHerdrDesktopStatusExtension({ env: { HC_TERMINAL_ID: "terminal", PI_PROGRAM_STATUS_APP: "gentle-shell" } })(h.pi);
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx); await eventually(() => ready, "transport ready");
+	const pending = h.tools.get("orchestrator_consult")!.execute("consult", { recipient_session_id: "peer" }, undefined, undefined, ctx);
+	assert.deepEqual(writes, ["\x1b]7501;state=working:msg=Y29uc3VsdGluZyBwZWVy:id=wait/peer\x1b\\"]);
+	rejectRead(new Error("failed"));
+	assert.equal(JSON.parse((await pending).content[0].text).status, "unavailable");
+	assert.deepEqual(writes, ["\x1b]7501;state=working:msg=Y29uc3VsdGluZyBwZWVy:id=wait/peer\x1b\\", "\x1b]7501;state=clear:id=wait/peer\x1b\\"]);
+});
+
+test("Herdr send events occur only after acceptance and preserve the existing send result", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	let ready = false, settle!: (value: { id: string; accepted: true }) => void, reject!: (error: Error) => void;
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => { ready = true; }, close: async () => {} }),
+		createClient: () => ({ close() {}, sendNotification: () => new Promise((resolve, fail) => { settle = resolve; reject = fail; }) }),
+	};
+	gentleAgents(h.pi, {}, runtime.deps); await h.fire("session_start", ctx); await eventually(() => ready, "transport ready");
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:send").map(e => e.data);
+	const params = { recipient_session_id: "peer", message: "hello", reason: "because the peer needs an update" };
+	let pending = tool.execute("send", params, undefined, undefined, ctx);
+	await eventually(() => !!settle, "send pending"); assert.deepEqual(reports(), []);
+	settle({ id: "m1", accepted: true }); const accepted = await pending;
+	assert.match(accepted.content[0].text, /accepted for delivery; it is not a delivery or read receipt/);
+	assert.deepEqual(reports(), [{ sessionId: "s1", target: "peer" }]);
+	pending = tool.execute("send", params, undefined, undefined, ctx); await tick(); reject(new Error("rejected"));
+	assert.equal((await pending).details.error, "not accepted"); assert.equal(reports().length, 1);
+});
+
+test("Herdr send keeps an accepted receipt when the transport is replaced before acceptance resolves", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+	let starts = 0, settle!: (value: { id: string; accepted: true }) => void;
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => { starts++; }, close: async () => {} }),
+		createClient: () => ({ close() {}, sendNotification: () => new Promise((resolve) => { settle = resolve; }) }),
+	};
+	gentleAgents(h.pi, {}, runtime.deps); await h.fire("session_start", ctx); await eventually(() => starts === 1, "transport ready");
+	const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:send").map(e => e.data);
+	const pending = h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "peer", message: "hello", reason: "because the peer needs an update" }, undefined, undefined, ctx);
+	await eventually(() => !!settle, "send pending");
+	await h.fire("session_start", ctx); await eventually(() => starts === 2, "transport replaced");
+	settle({ id: "m1", accepted: true });
+	const result = await pending;
+	assert.equal(result.content[0].text, "Message m1 from s1 to peer accepted for delivery; it is not a delivery or read receipt.");
+	assert.equal(result.details.error, undefined);
+	const receipt = result.details.gentleAgents as { messageId: string; senderSessionId: string; recipientSessionId: string; state: string };
+	assert.deepEqual([receipt.messageId, receipt.senderSessionId, receipt.recipientSessionId, receipt.state], ["m1", "s1", "peer", "accepted"]);
+	assert.deepEqual(reports(), []);
+});
+
+test("Herdr send keeps an accepted receipt when the session is replaced and the old ctx turns stale before acceptance resolves", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext(), { ctx: next } = fakeContext();
+	Object.assign(ctx.sessionManager, { getSessionName: () => "Origin" });
+	Object.assign(next.sessionManager, { getSessionId: () => "s2", getSessionName: () => "Replacement" });
+	let starts = 0, settle!: (value: { id: string; accepted: true }) => void;
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => { starts++; }, close: async () => {} }),
+		createClient: () => ({ close() {}, sendNotification: () => new Promise((resolve) => { settle = resolve; }) }),
+	};
+	gentleAgents(h.pi, {}, runtime.deps); await h.fire("session_start", ctx); await eventually(() => starts === 1, "transport ready");
+	const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:send").map(e => e.data);
+	const pending = h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "peer", message: "hello", reason: "because the peer needs an update" }, undefined, undefined, ctx);
+	await eventually(() => !!settle, "send pending");
+	await h.fire("session_start", next); await eventually(() => starts === 2, "session replaced");
+	Object.defineProperty(ctx, "sessionManager", { get() { throw new Error("This extension ctx is stale after session replacement or reload."); } });
+	settle({ id: "m1", accepted: true });
+	const result = await pending;
+	assert.equal(result.content[0].text, "Message m1 from s1 to peer accepted for delivery; it is not a delivery or read receipt.");
+	assert.equal(result.details.error, undefined);
+	const receipt = result.details.gentleAgents as { messageId: string; senderSessionId: string; senderLabel: string; recipientSessionId: string; state: string };
+	assert.deepEqual([receipt.messageId, receipt.senderSessionId, receipt.senderLabel, receipt.recipientSessionId, receipt.state], ["m1", "s1", "Origin", "peer", "accepted"]);
+	assert.deepEqual(reports(), []);
+});
+
+// S15 P9a: a parent busy past the query deadline still gets its answer to the
+// child, as a steering message, and the tool result says what happened.
+function expiringQueryHarness() {
+	const h = fakePi();
+	const harness = deps();
+	const timers: Array<{ fn: () => void; ms: number }> = [];
+	harness.deps.schedule = (fn, ms) => { timers.push({ fn, ms }); return () => {}; };
+	gentleAgents(h.pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	const reply = async (requestId: string, message: string) => (await h.tools.get("subagent_reply")!.execute("reply", { task_id: taskId, request_id: requestId, message }, undefined, undefined, ctx));
+	let taskId = "";
+	let sessionStarted = false;
+	const begin = async () => { if (!sessionStarted) await h.fire("session_start", ctx); sessionStarted = true; };
+	const start = async () => {
+		await begin();
+		const started = await h.tools.get("subagent_run")!.execute("query", { agent: "explore", task: "Ask once", mode: "background" }, undefined, undefined, ctx);
+		taskId = (started.details.gentleAgents as { taskId: string }).taskId;
+		await tick();
+		harness.children[0].message({ id: "q1", kind: "query", message: "Which file?" });
+		await tick();
+		return taskId;
+	};
+	const expire = () => timers.filter((timer) => timer.ms === CHILD_QUERY_TIMEOUT_MS).at(-1)!.fn();
+	const steers = () => harness.children[0].written.filter((command) => command.type === "steer").map((command) => command.message);
+	return { h, ctx, harness, timers, reply, begin, start, expire, steers };
+}
+
+test("Herdr clears a child's pending-query flag when its query expires", async () => {
+	const q = expiringQueryHarness();
+	const taskId = await q.start();
+	const snapshot = () => (q.h.events.filter(e => e.name === "gentle-pi:herdr-desktop:tasks").at(-1)!.data as { tasks: Array<{ id: string; pendingQuery: boolean }> }).tasks.find(t => t.id === taskId);
+	assert.equal(snapshot()?.pendingQuery, true);
+	q.expire();
+	assert.equal(snapshot()?.pendingQuery, false);
+});
+
+test("S14 inactive query expiry preserves active session failure tracking", async () => {
+	const q = expiringQueryHarness();
+	const a = await q.start();
+	q.ctx.sessionManager.getSessionId = () => "s2";
+	await q.h.fire("session_start", q.ctx);
+	const started = await q.h.tools.get("subagent_run")!.execute("run-b", { agent: "explore", task: "Private B prompt", label: "Build B", mode: "background" }, undefined, undefined, q.ctx);
+	const b = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	const snapshots = () => q.h.events.filter(e => e.name === "gentle-pi:herdr-desktop:tasks").map(e => e.data as { sessionId: string; tasks: Array<{ id: string; status: string }> });
+	assert.ok(snapshots().some(s => s.sessionId === "s2" && s.tasks.some(t => t.id === b && t.status === "running")));
+	assert.notEqual(a, b);
+	q.expire();
+	const beforeFailure = snapshots().length;
+	q.harness.children[1].exit(1);
+	await eventually(() => snapshots().slice(beforeFailure).some(s => s.sessionId === "s2" && !s.tasks.some(t => t.id === b)), "B failure snapshot");
+	const finished = q.h.events.filter(e => e.name === "gentle-pi:herdr-desktop:task-finished").map(e => e.data);
+	assert.deepEqual(finished, [{ sessionId: "s2", task: { id: b, agent: "explore", label: "Build B", explicitLabel: "Build B", status: "failed", pendingQuery: false } }]);
+});
+
+test("a query that expires while the parent is busy still reaches the parent once, marked expired", async () => {
+	const q = expiringQueryHarness();
+	await q.begin();
+	await q.h.fire("agent_start", q.ctx);
+	const sentBefore = q.h.sent.length;
+	const taskId = await q.start();
+	const asks = () => q.h.sent.slice(sentBefore).filter((entry) => String(entry.message.content).startsWith("Subagent "));
+	assert.equal(asks().length, 0, "a busy parent holds the question");
+	q.expire();
+	await q.h.fire("agent_end", q.ctx);
+	await tick();
+	assert.equal(asks().length, 1);
+	assert.equal(String(asks()[0]!.message.content), `Subagent explore asks:\nTask ID: ${taskId}\nRequest ID: q1\nQuestion: Which file?\nThis query expired before it reached you; a reply is delivered to the task as a message.`);
+	assert.equal((await q.reply("q1", "src/a.ts")).content[0].text, `Query q1 had expired; the answer was delivered to task ${taskId} as a message.`);
+	await q.h.fire("agent_settled", q.ctx);
+	await tick();
+	assert.equal(asks().length, 1, "shown once");
+});
+
+test("an oversize late reply says the limit and leaves the request answerable", async () => {
+	const q = expiringQueryHarness();
+	const taskId = await q.start();
+	q.expire();
+	assert.equal((await q.reply("q1", "x".repeat(8193))).content[0].text, "Error: the reply exceeds the 8192-byte message limit and was not delivered; query q1 can still be answered with a shorter reply.");
+	assert.equal((await q.reply("q1", "short")).content[0].text, `Query q1 had expired; the answer was delivered to task ${taskId} as a message.`);
+});
+
+test("a reply after the query expired is delivered to the running task as a prefixed message", async () => {
+	const h = expiringQueryHarness();
+	const taskId = await h.start();
+	h.expire();
+	const result = await h.reply("q1", "src/a.ts");
+	await tick();
+	assert.equal(result.content[0].text, `Query q1 had expired; the answer was delivered to task ${taskId} as a message.`);
+	assert.deepEqual(h.steers(), ["Answer to your earlier question (q1; it expired before the reply arrived): src/a.ts"]);
+	assert.equal(h.harness.children[0].sent.some((frame) => frame.kind === "reply" && "message" in frame), false, "no reply frame reaches a settled query");
+});
+
+test("a reply after the query expired and the task finished says it was not delivered", async () => {
+	const h = expiringQueryHarness();
+	const taskId = await h.start();
+	h.expire();
+	h.harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }] });
+	h.harness.children[0].emit({ type: "agent_settled" });
+	for (let index = 0; index < 5; index += 1) await tick();
+	const result = await h.reply("q1", "src/a.ts");
+	await tick();
+	assert.equal(result.content[0].text, `Error: query q1 had expired and task ${taskId} is no longer running, so the answer was not delivered. Pass it with subagent_continue.`);
+	assert.deepEqual(h.steers(), []);
+});
+
+test("a second reply to an expired query is rejected", async () => {
+	const h = expiringQueryHarness();
+	await h.start();
+	h.expire();
+	await h.reply("q1", "src/a.ts");
+	assert.equal((await h.reply("q1", "again")).content[0].text, "Error: query is unavailable.");
+	await tick();
+	assert.equal(h.steers().length, 1);
+});
+
+test("a query waits 120 s and a reply before expiry keeps its exact result", async () => {
+	const h = expiringQueryHarness();
+	await h.start();
+	assert.equal(CHILD_QUERY_TIMEOUT_MS, 120_000);
+	assert.equal(h.timers.some((timer) => timer.ms === 120_000), true);
+	assert.equal((await h.reply("q1", "src/a.ts")).content[0].text, "Reply accepted for delivery.");
+	await tick();
+	assert.deepEqual(h.harness.children[0].sent.at(-1), { id: "q1", kind: "reply", message: "src/a.ts" });
+	assert.deepEqual(h.steers(), []);
 });
 
 test("first foreground query yields while its child runs and delivers one completion", async () => {
@@ -1242,6 +1661,84 @@ test("a child without owned IPC never registers background job tools even with t
 	const child = fakePi();
 	gentleAgents(child.pi, { GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_CHILD_JOBS: "1" });
 	assert.deepEqual([...child.tools.keys()], []);
+});
+
+// Use a foreground wrapper like a package-script launcher, not a bare shell PID.
+// A nonce identifies the listener; teardown never kills by port or by PID.
+for (const stop of ["job_stop", "session_shutdown"] as const) {
+	test(`owned nested listener: ${stop} through a child job registry`, async () => {
+		const dir = mkdtempSync(join(tmpdir(), "gentle-job-listener-"));
+		const token = crypto.randomUUID();
+		writeFileSync(join(dir, "wrapper.cjs"), `require('node:child_process').spawn(process.execPath, ['server.cjs'], {stdio:'inherit'})`);
+		writeFileSync(join(dir, "server.cjs"), `
+			const server = require('node:http').createServer((req, res) => {
+				res.end('${token}');
+				if (req.url === '/close/${token}') server.close();
+			});
+			server.listen(0, '127.0.0.1', () => {
+				const fs = require('node:fs');
+				fs.writeFileSync('port.tmp', String(server.address().port));
+				fs.renameSync('port.tmp', 'ready');
+			});
+			setTimeout(() => process.exit(1), 20000).unref();`);
+		const { child } = childJobsChild({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }, {
+			jobShell: () => ({ operations: createLocalBashOperations() }), jobOutputDir: () => dir,
+		});
+		const { ctx } = fakeContext();
+		Object.assign(ctx, { cwd: dir });
+		let url: string | undefined;
+		const probe = async (target: string) => {
+			try { return await (await fetch(target, { headers: { connection: "close" }, redirect: "error", signal: AbortSignal.timeout(2000) })).text(); }
+			catch (error) {
+				if (error instanceof TypeError && (error.cause as NodeJS.ErrnoException)?.code === "ECONNREFUSED") return undefined;
+				throw error;
+			}
+		};
+		try {
+			await child.tools.get("bash_background")!.execute("start", { command: "node wrapper.cjs", label: "listener" }, undefined, undefined, ctx);
+			await eventually(() => existsSync(join(dir, "ready")), "nested server did not start");
+			const endpoint = `http://127.0.0.1:${readFileSync(join(dir, "ready"), "utf8")}`;
+			assert.equal(await probe(endpoint), token);
+			url = endpoint;
+			if (stop === "job_stop") {
+				const result = await child.tools.get(stop)!.execute("stop", { job_id: "job-1" }, undefined, undefined, ctx);
+				assert.match(toolText(result), /runner ended.*process-tree termination is unconfirmed/i);
+			} else await child.fire(stop, ctx);
+			assert.equal(await probe(url), undefined, `owned listener still responds after ${stop}`);
+			url = undefined;
+			assert.equal(child.sent.length, 0);
+		} finally {
+			// Only for failure cleanup. A concurrent kill may reset the request;
+			// even a fixture that never advertised readiness expires on its own.
+			if (url && await probe(url).catch(() => undefined) === token) await probe(`${url}/close/${token}`).catch(() => undefined);
+			rmSync(dir, TEST_DIR_REMOVAL);
+		}
+	});
+}
+
+test("job_stop does not report a stopped runner or release child drain while cancellation is pending", async () => {
+	const jobs = fakeJobShell();
+	const release = Promise.withResolvers<{ exitCode: number }>();
+	let signal: AbortSignal | undefined;
+	const { child, frames } = childJobsChild({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }, {
+		jobShell: () => ({ operations: { exec: (_command, _cwd, options) => { signal = options.signal; return release.promise; } } }), jobOutputDir: () => jobs.dir,
+	});
+	const { ctx } = fakeContext();
+	try {
+		await child.tools.get("bash_background")!.execute("start", { command: "serve", label: "listener" }, undefined, undefined, ctx);
+		const result = child.tools.get("job_stop")!.execute("stop", { job_id: "job-1" }, undefined, undefined, ctx);
+		assert.ok(signal?.aborted);
+		const list = await child.tools.get("job_list")!.execute("list", {}, undefined, undefined, ctx);
+		assert.match(toolText(list), /job-1 · stopping · listener/);
+		await child.fire("agent_settled", ctx);
+		assert.equal(frames.at(-1)?.message, JSON.stringify({ running: 1, pending: true }));
+		const pending = await result;
+		assert.match(toolText(pending), /stop requested.*runner has not ended/i);
+		assert.equal((pending.details.gentleJobs as { status: string }).status, "stopping");
+		release.resolve({ exitCode: 0 });
+		await eventually(() => frames.at(-1)?.message === JSON.stringify({ running: 0, pending: false }), "release drain after the runner ends");
+		assert.equal(child.sent.length, 0);
+	} finally { release.resolve({ exitCode: 0 }); await jobIo(); jobs.cleanup(); }
 });
 
 test("a child reports its background job state to the parent and delivers the exit notice to its own session", async () => {
@@ -1818,11 +2315,11 @@ function missingToolsChild(env: NodeJS.ProcessEnv, toolNames: string[] | (() => 
 }
 
 test("a child warns once about requested tools it does not have", async () => {
-	const child = missingToolsChild({ [REQUESTED_TOOLS_ENV]: "read,gentle_review_scope,grep,codegraph,subagent_parent_message" }, ["read", "grep", "subagent_parent_message"]);
+	const child = missingToolsChild({ [REQUESTED_TOOLS_ENV]: "read,gentle_review_scope,grep,subagent_parent_message" }, ["read", "grep", "subagent_parent_message"]);
 	await child.start();
 	assert.deepEqual(child.notes, [], "session_start runs before later extensions register their tools");
 	assert.deepEqual(await child.prompt(), [undefined], "the check never alters the prompt");
-	assert.deepEqual(child.notes, [{ message: `${MISSING_TOOLS_NOTE_PREFIX} gentle_review_scope, codegraph`, type: "warning" }]);
+	assert.deepEqual(child.notes, [{ message: `${MISSING_TOOLS_NOTE_PREFIX} gentle_review_scope`, type: "warning" }]);
 	await child.start();
 	assert.deepEqual(await child.prompt(), [undefined]);
 	assert.equal(child.notes.length, 1, "later prompts and session replacements do not repeat the warning");
@@ -1857,7 +2354,7 @@ test("a child stays quiet when every checkable requested tool exists or nothing 
 });
 
 test("the missing-tools check never throws into before_agent_start", async () => {
-	const child = missingToolsChild({ [REQUESTED_TOOLS_ENV]: "read,codegraph" }, () => { throw new Error("tool registry unavailable"); });
+	const child = missingToolsChild({ [REQUESTED_TOOLS_ENV]: "read" }, () => { throw new Error("tool registry unavailable"); });
 	await child.start();
 	assert.deepEqual(await child.prompt(), [undefined]);
 	assert.deepEqual(child.notes, []);
@@ -1896,7 +2393,7 @@ for (const matching of [true, false]) {
   ctx.sessionManager.getBranch=(()=>h.entries) as any;
   d.deps.resolveWorktree=(path,base)=>{
    const full=resolve(base,path);
-   return full===target||full.startsWith(target+"/")?{root:target,commonDir:"/fixture/common"}:undefined;
+   return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
   };
   const spawn=d.deps.spawn!;
   d.deps.spawn=(...args)=>{
@@ -2246,7 +2743,7 @@ test("a mutation dropped for lacking any session-change evidence explains itself
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === cwd || full.startsWith(cwd + "/") ? { root: cwd, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(cwd, full) ? { root: cwd, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2280,7 +2777,7 @@ test("a mutation dropped for evidence pointing at a different worktree root expl
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2317,7 +2814,7 @@ test("a mutation dropped for an unreadable evidence target explains itself once"
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2353,7 +2850,7 @@ test("a mutation dropped for mismatched session-change evidence explains itself 
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2388,7 +2885,7 @@ test("a successfully attributed mutation adds no drop note", async () => {
 	ctx.sessionManager.getBranch = (() => h.entries) as typeof ctx.sessionManager.getBranch;
 	d.deps.resolveWorktree = (path, base) => {
 		const full = resolve(base, path);
-		return full === target || full.startsWith(target + "/") ? { root: target, commonDir: "/fixture/common" } : undefined;
+		return containsResolvedPath(target, full) ? { root: target, commonDir: "/fixture/common" } : undefined;
 	};
 	const spawn = d.deps.spawn!;
 	d.deps.spawn = (...args) => {
@@ -2483,7 +2980,7 @@ test("default Node spawn adapter distinguishes IPC-only and permission-capable c
 			const scratch = captured[index]?.options.env.TMPDIR;
 			assert.match(scratch ?? "", /[\\/]ga[A-Za-z0-9]{6}$/, "each child receives its own TMPDIR");
 			const scratchEnv = process.platform === "win32" ? { TMPDIR: scratch, TMP: scratch, TEMP: scratch } : { TMPDIR: scratch };
-			assert.deepEqual(captured[index]?.options.env, { PATH: "/bin", FIXTURE: fixture, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_OWNED_IPC: ownedIpc, ...(permissionChannel ? { GENTLE_PI_AGENTS_PARENT_PERMISSION_FD: "3" } : {}), [REQUESTED_TOOLS_ENV]: "read,grep,subagent_parent_message", ...scratchEnv });
+			assert.deepEqual(captured[index]?.options.env, { PATH: "/bin", FIXTURE: fixture, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_OWNED_IPC: ownedIpc, ...(permissionChannel ? { GENTLE_PI_AGENTS_PARENT_PERMISSION_FD: "3" } : {}), [REQUESTED_TOOLS_ENV]: "read,grep,subagent_parent_message", GENTLE_PI_PATH_CONSENT_PARENT_ASKS: "1", ...scratchEnv });
 			assert.equal(captured[index]?.options.shell, undefined, "the adapter does not invoke a shell");
 			assert.equal(captured[index]?.options.windowsHide, true, "the adapter always hides a Windows console");
 			assert.equal(captured[index]?.options.detached, process.platform !== "win32", "the adapter forwards the runner's platform selection");
@@ -2651,6 +3148,8 @@ test("foreign clone tool requires consent before queueing and never enters paren
 		assert.equal(runtime.children.length, 3, "later launches wait in the runner queue");
 		await run.execute("same-clone", { agent: "explore", task: "Map parent", workspace_root: parent, mode: "background" }, undefined, undefined, ctx);
 		assert.equal(typeof (runnerRun.mock.calls.at(-1)?.arguments[0] as { authorizeParentStandingReviewPermission?: unknown }).authorizeParentStandingReviewPermission, "function", "same-clone child retains parent review permission channel");
+		// #3612 S3: the repository the human approved reaches later children for reads and writes.
+		assert.deepEqual(JSON.parse((runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS ?? "null"), [foreign]);
 		const { ctx: successor } = fakeContext();
 		successor.sessionManager.getCwd = () => parent;
 		await h.fire("session_start", successor);
@@ -2906,6 +3405,75 @@ test("foreign selector rejects RPC and retired SDD selections before consent", a
 	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
 });
 
+test("foreign selector allows interactive RPC host through consent while rejecting headless RPC, child, non-UI, print and declined consent", async () => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-interactive-rpc-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const base = { agent: "explore", task: "Map", repository_root: foreign, mode: "background" };
+
+		// 1. Headless RPC with hasUI=true (no GENTLE_SHELL_INTERACTIVE_HOST) must be rejected before consent.
+		const headless = fakePi(), headlessRuntime = deps();
+		headlessRuntime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(headless.pi, {}, headlessRuntime.deps);
+		const headlessUi = fakeContext(fakeTui, async () => true);
+		headlessUi.ctx.sessionManager.getCwd = () => parent;
+		await headless.fire("session_start", headlessUi.ctx);
+		headlessUi.ctx.mode = "rpc";
+		headlessUi.ctx.hasUI = true;
+		await assert.rejects(headless.tools.get("subagent_run")!.execute("rpc-headless", base, undefined, undefined, headlessUi.ctx), /interactive parent session/);
+		assert.equal(headlessUi.dialogs.length, 0);
+		assert.equal(headlessRuntime.spawned.length, 0);
+		await headless.fire("session_shutdown", headlessUi.ctx);
+
+		// 2. Child process with interactive host flag set must remain blocked.
+		const childHost = fakePi();
+		gentleAgents(childHost.pi, { GENTLE_PI_AGENTS_CHILD: "1", [INTERACTIVE_HOST_ENV]: "1" }, deps().deps);
+		assert.equal(childHost.tools.has("subagent_run"), false);
+		const childGuard = fakePi(), childGuardRuntime = deps();
+		childGuardRuntime.deps.resolveWorktree = resolveSessionWorktree;
+		childGuardRuntime.deps.env = { ...childGuardRuntime.deps.env, GENTLE_PI_AGENTS_CHILD: "1", [INTERACTIVE_HOST_ENV]: "1" };
+		gentleAgents(childGuard.pi, { [INTERACTIVE_HOST_ENV]: "1" }, childGuardRuntime.deps);
+		const childUi = fakeContext(fakeTui, async () => true);
+		childUi.ctx.sessionManager.getCwd = () => parent;
+		await childGuard.fire("session_start", childUi.ctx);
+		childUi.ctx.mode = "rpc";
+		childUi.ctx.hasUI = true;
+		await assert.rejects(childGuard.tools.get("subagent_run")!.execute("rpc-child", base, undefined, undefined, childUi.ctx), /interactive parent session/);
+		assert.equal(childUi.dialogs.length, 0);
+		assert.equal(childGuardRuntime.spawned.length, 0);
+		await childGuard.fire("session_shutdown", childUi.ctx);
+
+		// 3. Interactive RPC host: reject print and hasUI=false, honor declined consent without side effects, and allow approved consent.
+		const h = fakePi(), runtime = deps();
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		runtime.deps.env = { ...runtime.deps.env, [INTERACTIVE_HOST_ENV]: "1" };
+		gentleAgents(h.pi, { [INTERACTIVE_HOST_ENV]: "1" }, runtime.deps);
+		let allowConsent = false;
+		const { ctx, dialogs } = fakeContext(fakeTui, async () => allowConsent);
+		ctx.sessionManager.getCwd = () => parent;
+		await h.fire("session_start", ctx);
+		const run = h.tools.get("subagent_run")!;
+		ctx.mode = "print";
+		await assert.rejects(run.execute("print", { ...base, mode: "task" }, undefined, undefined, ctx), /interactive parent session/);
+		ctx.mode = "rpc";
+		ctx.hasUI = false;
+		await assert.rejects(run.execute("rpc-no-ui", base, undefined, undefined, ctx), /interactive parent session/);
+		assert.equal(dialogs.length, 0);
+		ctx.hasUI = true;
+		await assert.rejects(run.execute("rpc-declined", base, undefined, undefined, ctx), /interactive human consent/);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:")).length, 1);
+		assert.equal(runtime.spawned.length, 0);
+		allowConsent = true;
+		const launched = await run.execute("rpc-interactive", base, undefined, undefined, ctx);
+		assert.equal((launched.details.gentleAgents as { cwd: string }).cwd, foreign);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:")).length, 2, "declined consent must not record a grant");
+		assert.equal(runtime.spawned.length, 1);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
 test("foreign clone rejects aliases, absent UI, decline and changed session before any child starts", async () => {
 	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-denials-")));
 	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
@@ -2941,6 +3509,56 @@ test("foreign clone rejects aliases, absent UI, decline and changed session befo
 		assert.equal(runtime.spawned.length, 0);
 		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:")).length, 3);
 		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
+// #3612 S3: only a repository the human approved reaches later children, and only
+// while the session that approved it is the current one.
+test("an approved repository_root reaches later children of the session; a refused, non-canonical or stale one does not", async (t) => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-roots-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const h = fakePi(), runtime = deps();
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		const runnerRun = t.mock.method(AgentRunner.prototype, "run");
+		gentleAgents(h.pi, {}, runtime.deps);
+		let decision!: (answer: boolean) => void;
+		const { ctx, dialogs } = fakeContext(fakeTui, () => new Promise(resolve => { decision = resolve; }));
+		ctx.sessionManager.getCwd = () => parent;
+		let id = "original";
+		ctx.sessionManager.getSessionId = () => id;
+		await h.fire("session_start", ctx);
+		const run = h.tools.get("subagent_run")!;
+		const foreignArgs = (path: string) => ({ agent: "explore", task: "Map", repository_root: path, mode: "background" });
+		const launchedRoots = async (callId: string) => {
+			await run.execute(callId, { agent: "explore", task: "Map the parent", mode: "background" }, undefined, undefined, ctx);
+			const roots = (runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS;
+			return roots === undefined ? undefined : JSON.parse(roots);
+		};
+		const confirms = () => dialogs.filter(dialog => dialog.startsWith("confirm:")).length;
+
+		await assert.rejects(run.execute("alias", foreignArgs(`${foreign}/.`), undefined, undefined, ctx), /canonical independent Git repository/);
+		assert.equal(confirms(), 0, "a non-canonical root never reaches the human");
+		assert.equal(await launchedRoots("after-alias"), undefined);
+
+		const refused = run.execute("refused", foreignArgs(foreign), undefined, undefined, ctx);
+		await tick(); decision(false);
+		await assert.rejects(refused, /interactive/);
+		assert.equal(await launchedRoots("after-refusal"), undefined);
+
+		const approved = run.execute("approved", foreignArgs(foreign), undefined, undefined, ctx);
+		await tick(); decision(true);
+		await approved;
+		assert.deepEqual(JSON.parse((runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS ?? "null"), [foreign]);
+		assert.deepEqual(await launchedRoots("later-same-clone"), [foreign]);
+		assert.deepEqual(await launchedRoots("another-same-clone"), [foreign]);
+		assert.equal(confirms(), 2);
+
+		id = "replacement";
+		assert.equal(await launchedRoots("after-session-change"), undefined);
 		await h.fire("session_shutdown", ctx);
 	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
 });
@@ -3505,8 +4123,99 @@ test("a queued launch keeps the session routing frozen across a rebind", async t
 	}
 });
 
-// gentle-shell#1064 slice 3b-ii: a parent session without an explicit Enter
-// binding freezes p → P → G at session_start; later default changes only show
+	// gentle-shell#1064 A4: two concurrent parent sessions in the same clone select
+	// different profiles; neither launch observes the other's binding, and the
+	// shared routing files are byte-identical afterwards.
+	test("two concurrent parent sessions keep separate bindings without shared writes", async t => {
+	t.after(() => resetSessionProfileBindingsForTesting());
+	const base = pinFixture("two-parents");
+	base.writeStore({
+		first: { explore: { model: "openai/alpha", thinking: "minimal" } },
+		second: { explore: { model: "openai/beta" } },
+	});
+	base.writePin("first");
+	const sharedFiles = [join(base.configHome, "profiles.json"), base.localPinPath];
+	const before = sharedFiles.map((path) => readFileSync(path, "utf8"));
+	const model = (args: string[]) => args[args.indexOf("--model") + 1];
+	const launchAs = async (sessionId: string, profile: string, routing: Record<string, unknown>, label: string) => {
+		const harness = deps();
+		harness.deps.resolveWorktree = () => ({ root: base.root, commonDir: base.commonDir });
+		harness.deps.env = { PATH: "/bin", GENTLE_PI_CONFIG_HOME: base.configHome };
+		const { pi, tools, fire } = fakePi();
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		ctx.sessionManager.getSessionId = () => sessionId;
+		bindSessionProfile(sessionId, profile, routing as never);
+		await fire("session_start", ctx);
+		try {
+			await tools.get("subagent_run")!.execute(`two-parents-${label}`, { agent: "explore", task: `Map ${label}`, mode: "background" }, undefined, undefined, ctx);
+			await tick();
+			return { model: model(harness.spawned[0]), shutdown: async () => { await fire("session_shutdown", ctx); await tick(); } };
+		} catch (error) {
+			await fire("session_shutdown", ctx);
+			await tick();
+			throw error;
+		}
+	};
+	const parentA = await launchAs("s1", "first", { explore: { model: "openai/alpha", thinking: "minimal" } }, "a");
+	const parentB = await launchAs("s2", "second", { explore: { model: "openai/beta" } }, "b");
+	try {
+		assert.equal(parentA.model, "openai/alpha:minimal", "parent A's child launches on its own binding");
+		assert.equal(parentB.model, "openai/beta:high", "parent B's child launches on its own binding, not A's");
+		assert.deepEqual(sharedFiles.map((path) => readFileSync(path, "utf8")), before, "no session wrote to the shared profiles store or pin layers");
+	} finally {
+		await parentA.shutdown();
+		await parentB.shutdown();
+	}
+	});
+
+	// gentle-shell#1064 A4: the running half of child stability. The queued half is
+	// pinned above; here the child is already spawned and running when the parent
+	// rebinds, and its frozen routing must survive both the rebind and its own
+	// settlement.
+	test("a running child keeps the routing resolved at its launch across a mid-flight rebind", async t => {
+	t.after(() => resetSessionProfileBindingsForTesting());
+	const base = pinFixture("running-freeze");
+	base.writeStore({
+		first: { explore: { model: "openai/alpha", thinking: "minimal" } },
+		second: { explore: { model: "openai/beta" } },
+	});
+	bindSessionProfile("s1", "first", { explore: { model: "openai/alpha", thinking: "minimal" } });
+	const harness = deps();
+	harness.deps.resolveWorktree = () => ({ root: base.root, commonDir: base.commonDir });
+	harness.deps.env = { PATH: "/bin", GENTLE_PI_CONFIG_HOME: base.configHome };
+	const { pi, tools, fire } = fakePi();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	try {
+		const model = (args: string[]) => args[args.indexOf("--model") + 1];
+		await tools.get("subagent_run")!.execute("running-1", { agent: "explore", task: "Map first", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		// The child is spawned and still running here; only after confirming it is
+		// live does the parent rebind.
+		assert.equal(harness.spawned.length, 1, "the first child is already spawned before the rebind");
+		const runningModel = model(harness.spawned[0]);
+		bindSessionProfile("s1", "second", { explore: { model: "openai/beta" } });
+		assert.equal(model(harness.spawned[0]), runningModel, "the running child's spawn routing is untouched by the rebind");
+		// The running child settles normally under the new binding.
+		const child = harness.children[0]!;
+		child.emit({ type: "agent_end", messages: [] });
+		child.emit({ type: "agent_settled" });
+		child.exit(0);
+		await tick();
+		await tools.get("subagent_run")!.execute("running-2", { agent: "explore", task: "Map second", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.equal(runningModel, "openai/alpha:minimal", "the child ran on the routing frozen at its launch");
+		assert.equal(model(harness.spawned[1]), "openai/beta:high", "only a child launched after the rebind resolves the new binding");
+	} finally {
+		await fire("session_shutdown", ctx);
+		await tick();
+	}
+	});
+
+	// gentle-shell#1064 slice 3b-ii: a parent session without an explicit Enter
+	// binding freezes p → P → G at session_start; later default changes only show
 // a drift notice once per change. GENTLE_PI_PROFILE_FOLLOW=1 keeps the live
 // resolution.
 async function launchSession(base: ReturnType<typeof pinFixture>, env: Record<string, string> = {}) {
@@ -3831,7 +4540,7 @@ test("subagent_list_agents publishes each agent's declared tool inventory so rou
 	const fixture = mkdtempSync(join(tmpdir(), "capability-catalog-"));
 	const agentHome = join(fixture, "agent-home");
 	mkdirSync(join(agentHome, ".pi", "agent", "agents"), { recursive: true });
-	writeFileSync(join(agentHome, ".pi", "agent", "agents", "explore.md"), "---\ndescription: maps things\ntools: [read, grep, find, codegraph]\n---\nYou map things.");
+	writeFileSync(join(agentHome, ".pi", "agent", "agents", "explore.md"), "---\ndescription: maps things\ntools: [read, grep, find]\n---\nYou map things.");
 	writeFileSync(join(agentHome, ".pi", "agent", "agents", "open.md"), "---\ndescription: no allowlist\n---\nYou are open.");
 	writeFileSync(join(agentHome, ".pi", "agent", "agents", "unknown.md"), "---\ndescription: unverified name\ntools: [glob]\n---\nYou explore.");
 	writeFileSync(join(agentHome, ".pi", "agent", "agents", "lens.md"), "---\ndescription: review lane\ntools:\n  - \"*\": false\n  - read\n  - grep\n  - gentle_review_scope\n---\nYou review.");
@@ -3843,7 +4552,7 @@ test("subagent_list_agents publishes each agent's declared tool inventory so rou
 		const { ctx } = fakeContext();
 		await h.fire("session_start", ctx);
 		const listed = await h.tools.get("subagent_list_agents")!.execute("c0", {}, undefined, undefined, ctx);
-		assert.match(listed.content[0].text, /- explore \(global\): maps things \[declared tools \(not verified\): read, grep, find, codegraph\]/);
+		assert.match(listed.content[0].text, /- explore \(global\): maps things \[declared tools \(not verified\): read, grep, find\]/);
 		// gentle-shell#1269: a definition without an allowlist keeps Pi's default
 		// tool set, so the catalog must never render it as having no tools at all.
 		assert.match(listed.content[0].text, /- open \(global\): no allowlist \[declared tools: Pi defaults \(no allowlist\)\]/);
@@ -4165,6 +4874,146 @@ test("once the last task is done the card asks for one frame when its finished r
 	assert.equal(timers.filter((timer) => !timer.cancelled && timer.ms === 60_000).length, 0, "nothing is rescheduled once the card is empty");
 });
 
+// P9b: the report delivered into the parent's context is capped; the stored
+// result and subagent_result keep the full text.
+const reportNotice = (id: string, first: number, last: number, full: number) => `Report truncated: the first ${first} and the last ${last} of ${full} bytes were delivered. Call subagent_result with task_id ${id} for the full text.`;
+const finishChild = (child: FakeChild, answer: string) => {
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: answer }] }] });
+	child.emit({ type: "agent_settled" });
+};
+
+test("a background report over the cap is delivered truncated with the notice, and subagent_result returns the full text", async () => {
+	const { pi, tools, fire, sent } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	const started = await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Big job", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	const report = "row of a long table\n".repeat(1000); // 20,000 bytes
+	finishChild(harness.children[0], report);
+	await tick();
+	const results = sent.filter((entry) => entry.message.customType === "gentle-agents.result");
+	assert.equal(results.length, 1);
+	const head = "row of a long table\n".repeat(818) + "row of a long table"; // cut back to the last line break inside the cap: 16,379 bytes
+	const tail = "row of a long table\n".repeat(102); // the end of the report, from the first line break of its last 2,048 bytes: 2,040 bytes
+	assert.equal(String(results[0]!.message.content), `Subagent explore (task ${id}, "Big job") finished.\n\n${head}\n\n${reportNotice(id, 16_379, 2040, 20_000)}\n\n${tail}`);
+	const details = (results[0]!.message.details as { gentleAgents: Record<string, unknown> }).gentleAgents;
+	assert.deepEqual([details.taskId, details.status, details.reportTruncated, details.reportBytes, details.reportDeliveredBytes], [id, "completed", true, 20_000, 16_379 + 2040]);
+	const full = await tools.get("subagent_result")!.execute("c2", { task_id: id }, undefined, undefined, ctx);
+	assert.equal(full.content[0].text, report, "subagent_result is the explicit uncapped route");
+	assert.equal((full.details.gentleAgents as Record<string, unknown>).reportTruncated, undefined);
+	await fire("session_shutdown", ctx);
+});
+
+test("task-mode run and continue results over the cap are truncated without splitting a multi-byte character", async () => {
+	const { pi, tools, fire } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	const report = `${"a".repeat(16_383)}€${"z".repeat(3000)}€${"y".repeat(2046)}`; // a € straddles both cuts
+	const run = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Wide", mode: "task" }, undefined, undefined, ctx);
+	await tick();
+	finishChild(harness.children[0], report);
+	const result = await run;
+	const id = (result.details.gentleAgents as { taskId: string }).taskId;
+	const notice = reportNotice(id, 16_383, 2046, 21_435);
+	assert.equal(result.content[0].text, `Subagent explore (task ${id}, "Wide") finished.\n\n${"a".repeat(16_383)}\n\n${notice}\n\n${"y".repeat(2046)}`);
+	assert.equal(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(result.content[0].text, "utf8")), result.content[0].text, "valid UTF-8");
+	assert.deepEqual((({ reportTruncated, reportBytes, reportDeliveredBytes }) => [reportTruncated, reportBytes, reportDeliveredBytes])(result.details.gentleAgents as Record<string, unknown>), [true, 21_435, 16_383 + 2046]);
+	assert.equal((await tools.get("subagent_result")!.execute("c2", { task_id: id }, undefined, undefined, ctx)).content[0].text, report);
+	const resumed = tools.get("subagent_continue")!.execute("c3", { task_id: id, prompt: "Again", mode: "task" }, undefined, undefined, ctx);
+	await tick();
+	await tick();
+	const closing = ["## Summary", "", "- The end of the report is kept."].join("\n"); // 44 bytes
+	finishChild(harness.children[1], `${"line\n".repeat(4000)}${closing}`);
+	const continued = await resumed;
+	const continuedId = (continued.details.gentleAgents as { taskId: string }).taskId;
+	const end = `${"line\n".repeat(400)}${closing}`; // the last 2,048 bytes start mid-line; the tail starts at the next line: 2,044 bytes
+	assert.ok(continued.content[0].text.endsWith(`\n\n${reportNotice(continuedId, 16_379, 2044, 20_044)}\n\n${end}`));
+	await fire("session_shutdown", ctx);
+});
+
+test("reports at the cap or one byte under keep today's exact text and details in task mode and background delivery", async () => {
+	for (const size of [16_384, 16_383, 9]) {
+		const { pi, tools, fire, sent } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		await fire("session_start", ctx);
+		const report = size === 9 ? "All done." : "r".repeat(size);
+		const run = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Edge", mode: "task" }, undefined, undefined, ctx);
+		await tick();
+		finishChild(harness.children[0], report);
+		const result = await run;
+		const id = (result.details.gentleAgents as { taskId: string }).taskId;
+		assert.equal(result.content[0].text, `Subagent explore (task ${id}, "Edge") finished.\n\n${report}`);
+		assert.equal("reportTruncated" in (result.details.gentleAgents as object), false);
+		const started = await tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Edge bg", mode: "background" }, undefined, undefined, ctx);
+		const bgId = (started.details.gentleAgents as { taskId: string }).taskId;
+		await tick();
+		finishChild(harness.children[1], report);
+		await tick();
+		const delivered = sent.filter((entry) => entry.message.customType === "gentle-agents.result");
+		assert.equal(String(delivered[0]!.message.content), `Subagent explore (task ${bgId}, "Edge bg") finished.\n\n${report}`);
+		assert.equal("reportTruncated" in (delivered[0]!.message.details as { gentleAgents: object }).gentleAgents, false);
+		await fire("session_shutdown", ctx);
+	}
+});
+
+test("report_max_bytes from subagents.json sets the delivered report cap", async () => {
+	const agentHome = join(root, "report-cap-profile", "agent");
+	mkdirSync(join(agentHome, "agents"), { recursive: true });
+	copyFileSync(join(home, ".pi", "agent", "agents", "explore.md"), join(agentHome, "agents", "explore.md"));
+	writeFileSync(join(agentHome, "subagents.json"), JSON.stringify({ report_max_bytes: 64 }));
+	const { pi, tools, fire, sent } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, { ...harness.deps, agentHome });
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	const started = await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Small cap", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	// A line break at byte 2 is outside the 16-byte window of a 64-byte cap: the head keeps all 64 bytes.
+	finishChild(harness.children[0], `ab\n${"x".repeat(3000)}`);
+	await tick();
+	const delivered = sent.filter((entry) => entry.message.customType === "gentle-agents.result");
+	assert.equal(String(delivered[0]!.message.content), `Subagent explore (task ${id}, "Small cap") finished.\n\nab\n${"x".repeat(61)}\n\n${reportNotice(id, 64, 2048, 3003)}\n\n${"x".repeat(2048)}`);
+	await fire("session_shutdown", ctx);
+});
+
+// Verifier blocker 4: strict-JSON reports would arrive as invalid JSON plus a notice.
+test("strict-JSON agents and single JSON documents over the cap are delivered whole; prose is still truncated", async () => {
+	const agentHome = join(root, "report-cap-json", "agent");
+	mkdirSync(join(agentHome, "agents"), { recursive: true });
+	for (const name of ["explore", "review-risk"]) copyFileSync(join(home, ".pi", "agent", "agents", "explore.md"), join(agentHome, "agents", `${name}.md`));
+	writeFileSync(join(agentHome, "subagents.json"), JSON.stringify({ report_max_bytes: 64 }));
+	const { pi, tools, fire } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, { ...harness.deps, agentHome });
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	const json = JSON.stringify({ schema: "compact-v2", findings: [{ id: "F1", text: "x".repeat(200) }] });
+	const runOnce = async (agent: string, answer: string, child: number) => {
+		const run = tools.get("subagent_run")!.execute(`c${child}`, { agent, task: "Judge", mode: "task" }, undefined, undefined, ctx);
+		await tick();
+		finishChild(harness.children[child], answer);
+		const result = await run;
+		return { text: result.content[0].text as string, id: (result.details.gentleAgents as { taskId: string }).taskId, details: result.details.gentleAgents as Record<string, unknown> };
+	};
+	const strict = await runOnce("review-risk", `\`\`\`json\n${json}\n\`\`\``, 0);
+	assert.equal(strict.text, `Subagent review-risk (task ${strict.id}, "Judge") finished.\n\n\`\`\`json\n${json}\n\`\`\``);
+	assert.deepEqual(JSON.parse(strict.text.split("\n\n").slice(1).join("\n\n").replace(/^```json\n|\n```$/g, "")), JSON.parse(json));
+	assert.equal("reportTruncated" in strict.details, false);
+	const generic = await runOnce("explore", json, 1);
+	assert.equal(generic.text, `Subagent explore (task ${generic.id}, "Judge") finished.\n\n${json}`);
+	const prose = await runOnce("explore", "x".repeat(3000), 2);
+	assert.equal(prose.text, `Subagent explore (task ${prose.id}, "Judge") finished.\n\n${"x".repeat(64)}\n\n${reportNotice(prose.id, 64, 2048, 3000)}\n\n${"x".repeat(2048)}`);
+	await fire("session_shutdown", ctx);
+});
+
 test("completionText names the outcome before the answer", () => {
 	const base = { id: "t1", agent: "explore", mode: "background", prompt: "p", label: "map lib", cwd: "/r", parentSessionId: "s", status: "failed" as const, createdAt: 1, startedAt: 1, endedAt: 2, model: "m", thinking: undefined, sessionPath: null, error: "pi exited with code 1", result: null, lastStep: "x", lastActivityAt: 2, turns: 0, toolCalls: 0, tokens: 0, cost: 0 };
 	assert.equal(completionText(base), 'Subagent explore (task t1, "map lib") failed.\n\nSubagent explore failed: pi exited with code 1');
@@ -4307,6 +5156,38 @@ test("the Stale agent result card previews its truthful warning when collapsed",
 	assert.match(render(entry, { expanded: true }, plainTheme).render(80).map(stripAnsi).join("\n"), /subagent_status and subagent_result/);
 	assert.deepEqual(render(entry, { expanded: false }, plainTheme).render(0), []);
 });
+
+// #3612 S1: the launch returns at once, the human sees the dialog, and the child
+// waits for the answer; a headless parent still cancels it.
+for (const hasUI of [true, false]) {
+	test(`a background child's outside-path confirmation ${hasUI ? "reaches the host UI while the child waits" : "is cancelled without a host UI"}`, async () => {
+		const { pi, tools, fire } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		let answer!: (value: boolean) => void;
+		const { ctx, dialogs } = fakeContext(fakeTui, () => new Promise<boolean>((resolve) => { answer = resolve; }));
+		(ctx as { hasUI: boolean }).hasUI = hasUI;
+		await fire("session_start", ctx);
+		await tools.get("subagent_run")!.execute("bg", { agent: "explore", task: "Read the clone", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		const child = harness.children[0];
+		child.emit({ type: "extension_ui_request", id: "p1", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /outside/notes.md" });
+		await tick();
+		await tick();
+		const responses = () => child.written.filter((command) => command.type === "extension_ui_response");
+		if (hasUI) {
+			assert.deepEqual(dialogs, ["confirm:❀ Allow access outside the session worktree?:read: /outside/notes.md"]);
+			assert.deepEqual(responses(), [], "the child waits for the human");
+			answer(true);
+			await tick();
+			assert.deepEqual(responses(), [{ type: "extension_ui_response", id: "p1", confirmed: true }]);
+		} else {
+			assert.deepEqual(dialogs.filter((dialog) => dialog.startsWith("confirm:")), []);
+			assert.deepEqual(responses(), [{ type: "extension_ui_response", id: "p1", cancelled: true }]);
+		}
+		await fire("session_shutdown", ctx);
+	});
+}
 
 test("a task-mode child's dialog reaches the host UI and the answer goes back to the child", async () => {
 	const { pi, tools, fire } = fakePi();
@@ -4485,16 +5366,23 @@ test("a task that finishes live stays visible as history, in both scopes, and it
 	const started = await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Persist me", mode: "background" }, undefined, undefined, ctx);
 	const id = (started.details.gentleAgents as { taskId: string }).taskId;
 	await tick();
-	harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Kept." }] }] });
-	harness.children[0].emit({ type: "agent_settled" });
-	await tick();
 	const tasksDir = join(home, ".pi", "agent", "gentle-agents", "tasks");
 	let stored = await loadHistory(tasksDir);
 	for (let attempt = 0; attempt < 40 && !stored.some((entry) => entry.task.id === id); attempt += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		stored = await loadHistory(tasksDir);
 	}
-	assert.ok(stored.some((entry) => entry.task.id === id && entry.task.result === "Kept."), "the finished task is on disk");
+	assert.ok(stored.some((entry) => entry.task.id === id && entry.task.result !== "Kept."), "observe the launch record before the child finishes");
+	harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Kept." }] }] });
+	harness.children[0].emit({ type: "agent_settled" });
+	await tick();
+	// The last observed history can still contain the durable launch record.
+	const hasFinishedResult = () => stored.some((entry) => entry.task.id === id && entry.task.status === TASK_STATUS.COMPLETED && entry.task.result === "Kept.");
+	for (let attempt = 0; attempt < 40 && !hasFinishedResult(); attempt += 1) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		stored = await loadHistory(tasksDir);
+	}
+	assert.ok(hasFinishedResult(), "the finished task is on disk");
 
 	// A completely different session still resolves it by id on demand, with
 	// nothing restored in advance.
@@ -5651,7 +6539,7 @@ test("orchestrator_list flags classified-work peers that never publish state (#2
 		assert.equal(result.content[0].text, "Advertised sessions (reachability is unknown):\n"
 			+ "- peer · Silent worker · Session name: Silent worker · Current alias (CURRENT TASK): unknown · Initial alias (FIRST TASK): unknown · recorded workspace: /repo"
 			+ " · repository: unknown · metadata: recent\n  recorded catalog (not Git identity): {\"tasks\":[],\"registered\":[],\"omittedTasks\":0,\"omittedRegistered\":0} · work state: never published"
-			+ "\n1 of 1 advertised sessions have never published work state. Publication is mandatory for classified work: each owner session publishes state (objective, work.topic) at session start and again on every task-topic change via orchestrator_session_id.");
+			+ "\n1 of 1 advertised sessions have never published work state. Progress publishes automatically from the todo list; an owner session publishes objective, work.topic, decisions or blockers via orchestrator_session_id only when they change.");
 		assert.equal((result.details.gentleAgents as any).candidates[0].statePublished, false);
 		publisher.updateDiscovery(peer, { workspace: "/repo", tasks: [], state: {
 			schema: 2, sessionId: "peer", cwd: "/repo", recordedAt: 1, source: "owner-curated",
@@ -6535,7 +7423,7 @@ for (const boundary of ["session_compact", "session_compact_failed"] as const) {
 // router: an idle parent must be woken through the prompt lifecycle, a busy
 // run keeps the follow-up route, and a parent compacting without a run holds
 // the message for the next boundary.
-async function orchestratorHost() {
+async function orchestratorHost(agentHome?: string) {
 	const host = fakePi();
 	const harness = deps();
 	const timers = recordTimers(harness.deps);
@@ -6547,13 +7435,128 @@ async function orchestratorHost() {
 			return { registry, start: async () => {}, close: async () => {} };
 		},
 	};
-	gentleAgents(host.pi, {}, harness.deps);
+	gentleAgents(host.pi, {}, { ...harness.deps, ...(agentHome ? { agentHome } : {}) });
 	const { ctx } = fakeContext();
 	await host.fire("session_start", ctx);
 	await eventually(() => received !== undefined, "session transport listener starts");
-	const notify = (message: string) => received!({ id: "m1", senderSessionId: "peer", message });
+	const notify = (message: string, id = "m1", senderSessionId = "peer") => received!({ id, senderSessionId, message });
 	return { ...host, ctx, timers, notify };
 }
+
+test("S14 idle inbound records retain their name and settle after the run that receives stored content", async () => {
+	const profile = join(root, "herdr-inbound-profile");
+	mkdirSync(profile, { recursive: true });
+	const publisher = PresencePublisher.start({ profile, sessionId: "peer", label: "Alice", activity: [] });
+	try {
+		const h = await orchestratorHost(profile);
+		const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:inbound").map(e => e.data);
+		await h.notify("hello idle"); await tick();
+		assert.deepEqual(h.sent[0], { message: { customType: "gentle-agents.orchestrator-message", content: "Session message from peer (correlation m1): hello idle", display: true,
+			details: { gentleAgents: { senderSessionId: "peer", recipientSessionId: "s1", correlationId: "m1", direction: "incoming", message: "hello idle", senderLabel: "Alice", recipientLabel: "" } } }, options: { triggerTurn: false } });
+		assert.deepEqual(reports(), [{ sessionId: "s1", peer: "peer", peerName: "Alice", id: "m1", phase: "received" }]);
+		await h.fire("turn_end", h.ctx); assert.equal(reports().length, 1);
+		await h.fire("agent_start", h.ctx); await h.fire("turn_end", h.ctx);
+		assert.deepEqual(reports().at(-1), { sessionId: "s1", peer: "peer", peerName: "Alice", id: "m1", phase: "handled" });
+		await h.fire("agent_settled", h.ctx); assert.equal(reports().length, 2);
+	} finally { publisher.dispose(); }
+});
+
+test("S14 follow-ups settle only after their own message enters a subsequent turn", async () => {
+	const h = await orchestratorHost();
+	const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:inbound").map(e => e.data);
+	await h.fire("agent_start", h.ctx);
+	await h.notify("first", "one"); await h.notify("second", "two");
+	assert.deepEqual(reports(), ["one", "two"].map(id => ({ sessionId: "s1", peer: "peer", id, phase: "received" })));
+	await h.fire("turn_end", h.ctx); assert.equal(reports().length, 2, "follow-ups are not part of the current turn");
+	await h.fire("message_start", h.ctx, { message: { role: "custom", ...h.sent[0]!.message } });
+	await h.fire("turn_end", h.ctx);
+	assert.deepEqual(reports().at(-1), { sessionId: "s1", peer: "peer", id: "one", phase: "handled" });
+	await h.fire("message_start", h.ctx, { message: { role: "custom", ...h.sent[1]!.message } });
+	await h.fire("agent_settled", h.ctx);
+	assert.deepEqual(reports().at(-1), { sessionId: "s1", peer: "peer", id: "two", phase: "handled" });
+});
+
+test("S14 held peer messages do not settle at a boundary before their delivery", async () => {
+	const h = await orchestratorHost(); const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:inbound").map(e => e.data);
+	h.setIdle(false); await h.notify("held");
+	assert.deepEqual(reports(), [{ sessionId: "s1", peer: "peer", id: "m1", phase: "received" }]);
+	await h.fire("turn_end", h.ctx); assert.equal(reports().length, 1);
+	await h.fire("agent_start", h.ctx); await h.fire("turn_end", h.ctx);
+	assert.equal(h.sent.length, 1); assert.deepEqual(h.sent[0]!.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.equal(reports().length, 1);
+	await h.fire("message_start", h.ctx, { message: { role: "custom", ...h.sent[0]!.message } });
+	await h.fire("turn_end", h.ctx);
+	assert.deepEqual(reports().at(-1), { sessionId: "s1", peer: "peer", id: "m1", phase: "handled" });
+});
+
+test("S14 unrelated session boundaries cannot settle this session's inbound messages", async () => {
+	const h = await orchestratorHost(), other = fakeContext().ctx;
+	const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:inbound").map(e => e.data);
+	await h.notify("idle", "one");
+	await h.fire("agent_start", other); await h.fire("turn_end", other);
+	assert.equal(reports().length, 1, "a stale run did not consume this session's stored message");
+	await h.fire("agent_start", h.ctx); await h.fire("agent_settled", other);
+	assert.equal(reports().length, 1, "a stale settlement cannot clear this session's turn");
+	await h.fire("turn_end", h.ctx);
+	assert.deepEqual(reports().at(-1), { sessionId: "s1", peer: "peer", id: "one", phase: "handled" });
+	await h.fire("agent_start", h.ctx); await h.notify("queued", "two");
+	const message = { role: "custom", ...h.sent.at(-1)!.message };
+	await h.fire("message_start", other, { message }); await h.fire("turn_end", h.ctx);
+	assert.equal(reports().length, 3, "a foreign message_start cannot mark a follow-up consumed");
+	await h.fire("message_start", h.ctx, { message }); await h.fire("turn_end", h.ctx);
+	assert.deepEqual(reports().at(-1), { sessionId: "s1", peer: "peer", id: "two", phase: "handled" });
+});
+
+test("S14 received and handled events publish and clear a real peer record", async () => {
+	const h = fakePi(), runtime = deps(), { ctx } = fakeContext(), writes: string[] = [];
+	let received: ((notification: { id: string; senderSessionId: string; message: string }) => Promise<void>) | undefined;
+	runtime.deps.sessionTransport = { ...inertSessionTransport, createListener: (registry, _id, callback) => {
+		received = callback; return { registry, start: async () => {}, close: async () => {} };
+	} };
+	const setWidget = ctx.ui.setWidget.bind(ctx.ui);
+	let statusWidget: { dispose?: () => void } | undefined;
+	ctx.ui.setWidget = ((key: string, factory: any, ...args: any[]) => {
+		if (key !== "gentle-shell:herdr-desktop-status") return (setWidget as Function)(key, factory, ...args);
+		statusWidget?.dispose?.(); statusWidget = typeof factory === "function" ? factory({ terminal: { write: (value: string) => writes.push(value) } }, plainTheme) : undefined;
+	}) as typeof ctx.ui.setWidget;
+	createHerdrDesktopStatusExtension({ env: { HC_TERMINAL_ID: "terminal", PI_PROGRAM_STATUS_APP: "gentle-shell" } })(h.pi);
+	gentleAgents(h.pi, {}, runtime.deps);
+	await h.fire("session_start", ctx); await eventually(() => !!received, "inbound transport ready");
+	await h.fire("agent_start", ctx); await received!({ id: "one", senderSessionId: "peer", message: "hello" });
+	assert.deepEqual(writes, ["\x1b]7501;state=blocked:kind=question:title=cGVlcg==:msg=cXVlc3Rpb24gZnJvbSBwZWVy:id=ask/peer\x1b\\"]);
+	await h.fire("turn_end", ctx); assert.equal(writes.length, 1);
+	await h.fire("message_start", ctx, { message: { role: "custom", ...h.sent[0]!.message } });
+	await h.fire("turn_end", ctx); assert.equal(writes.at(-1), "\x1b]7501;state=clear:id=ask/peer\x1b\\");
+});
+
+test("S14 dropped held messages clear and session replacement cancels expiry", async () => {
+	const h = await orchestratorHost(); const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:inbound").map(e => e.data);
+	h.setIdle(false); await h.notify("held"); h.setIdle(true);
+	const send = h.pi.sendMessage; h.pi.sendMessage = (() => { throw new Error("delivery failed"); }) as typeof h.pi.sendMessage;
+	await h.fire("turn_end", h.ctx); h.pi.sendMessage = send;
+	assert.deepEqual(reports().map((event: any) => event.phase), ["received", "handled"]);
+	await h.notify("later", "m2"); await h.fire("session_start", h.ctx, { reason: "new" });
+	assert.equal(h.timers.run(300_000), 0);
+	assert.deepEqual(reports().map((event: any) => event.phase), ["received", "handled", "received"]);
+});
+
+test("S14 a swallowed wake cannot leave an inbound status forever", async () => {
+	const h = await orchestratorHost(); const reports = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:inbound").map(e => e.data);
+	await h.notify("unhandled");
+	assert.equal(h.timers.run(300_000), 1);
+	assert.deepEqual(reports(), [{ sessionId: "s1", peer: "peer", id: "m1", phase: "received" }, { sessionId: "s1", peer: "peer", id: "m1", phase: "handled" }]);
+});
+
+test("S14 inbound display observer failure does not change delivery or errors", async () => {
+	const h = await orchestratorHost(); const emit = h.pi.events.emit.bind(h.pi.events);
+	h.pi.events.emit = ((name: string, data: unknown) => { if (name === "gentle-pi:herdr-desktop:inbound") throw new Error("display failed"); return emit(name, data); }) as typeof h.pi.events.emit;
+	await h.fire("agent_start", h.ctx); await h.notify("original");
+	assert.deepEqual(h.sent[0]!.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.equal(h.sent[0]!.message.content, "Session message from peer (correlation m1): original");
+	Object.assign(h.ctx, { isIdle: () => { throw new Error("stale"); } });
+	await assert.rejects(h.notify("rejected", "m2"), /stale/);
+	assert.equal(h.sent.length, 1);
+});
 
 test("an orchestrator message to an idle parent is stored without a direct turn and wakes the parent once", async () => {
 	const { fire, ctx, sent, userMessages, delivery, notify } = await orchestratorHost();
@@ -6646,6 +7649,43 @@ test("between agent_end and agent_settled the parent run is still active, so chi
 	assert.equal(userMessages.length, 0);
 	await fire("session_shutdown", ctx);
 });
+
+// #1517: Pi settles a run even when its agent_end never reached extensions
+// (a failed run whose failure events threw). The host is idle again and no
+// further turn boundary is coming, so child content that settles afterwards
+// must reach the parent at once instead of waiting for a boundary.
+for (const kind of ["completion", "notification"] as const) {
+	test(`#1517 a ${kind} after a run that settled without agent_end reaches the idle parent at once`, async () => {
+		const { pi, tools, fire, sent, userMessages, delivery } = fakePi();
+		const harness = deps();
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		await fire("session_start", ctx);
+		await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Missed agent_end", mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		await fire("agent_start", ctx);
+		await fire("agent_settled", ctx);
+		if (kind === "completion") {
+			harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+			harness.children[0].emit({ type: "agent_settled" });
+		} else {
+			harness.children[0].message({ id: "n1", kind: "notification", message: "progress" });
+		}
+		await tick();
+		const type = kind === "completion" ? "gentle-agents.result" : "gentle-agents.message";
+		assert.deepEqual(sent.map((entry) => [entry.message.customType, entry.options]), [[type, { triggerTurn: false }]], "the content is stored for the idle parent without a later boundary");
+		assert.equal(userMessages.length, 1, "the idle parent is woken once");
+		assert.deepEqual(delivery, [`custom:${type}`, "user"]);
+		await fire("agent_start", ctx);
+		await fire("turn_end", ctx);
+		await fire("agent_end", ctx);
+		await fire("agent_settled", ctx);
+		await tick();
+		assert.equal(sent.length, 1, "later boundaries never replay it");
+		assert.equal(userMessages.length, 1, "later boundaries never repeat the wake");
+		await fire("session_shutdown", ctx);
+	});
+}
 
 // sendUserMessage is fire-and-forget: an input handler can swallow the wake,
 // or the host can reject it, and neither emits an extension event. A wake
@@ -7391,6 +8431,76 @@ function fakeJobShell() {
 const jobIo = () => new Promise((done) => setTimeout(done, 50));
 const toolText = (result: { content: Array<{ text?: string }> }) => result.content.map((part) => part.text ?? "").join("\n");
 
+async function jobTextHarness(t: TestContext, provider?: string) {
+	const h = fakePi(provider), jobs = fakeJobShell(), { ctx } = fakeContext();
+	gentleAgents(h.pi, {}, { ...deps().deps, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	t.after(async () => {
+		try { await h.fire("session_shutdown", ctx); } finally { jobs.cleanup(); }
+	});
+	await h.fire("session_start", ctx);
+	const notices = () => h.sent.filter(({ message }) => message.customType === "gentle-jobs.notice");
+	return { ...h, jobs, ctx, notices };
+}
+
+for (const { name, input, provider, heading, intro, resume } of [
+	{
+		name: "bash_background", input: { command: "make build", label: "Build" }, provider: "claude-bridge",
+		heading: 'Started background job job-1 ("Build").', intro: "You will be notified once when it exits.",
+		resume: "Resume dependent work on the exit notice.",
+	},
+	{
+		name: "monitor", input: { command: "watch checks", label: "Checks", timeout_seconds: 30 }, provider: "openai-codex",
+		heading: 'Started monitor job-1 ("Checks") for up to 30s.', intro: "Each new output line reaches you as an event.",
+		resume: "Resume work on relevant events or the exit notice.",
+	},
+]) {
+	test(`${name} launch says to continue independent work before ending the turn to wait`, async (t) => {
+		const { tools, jobs, ctx } = await jobTextHarness(t, provider);
+		const result = await tools.get(name)!.execute("start", input, undefined, undefined, ctx);
+		assert.equal(toolText(result), `${heading}\nOutput: ${join(jobs.dir, "job-1.log")}\n${intro} Continue independent in-scope work now; end the turn to wait only when none remains. ${resume} Stop it with job_stop.`);
+	});
+
+	test(`${name} starts at once and still delivers one exit notice to its owner only`, async (t) => {
+		const { tools, jobs, ctx, fire, notices, events, delivery } = await jobTextHarness(t, provider);
+		const { ctx: other } = fakeContext();
+		other.sessionManager.getSessionId = () => "other";
+		const run = await tools.get(name)!.execute("start", input, undefined, undefined, ctx);
+		assert.equal(jobs.runs.length, 1);
+		assert.equal(jobs.runs[0]!.command, input.command);
+		assert.deepEqual(run.details.gentleJobs, {
+			jobId: "job-1", kind: name === "monitor" ? "monitor" : "command", label: input.label,
+			status: "running", exitCode: null, outputPath: join(jobs.dir, "job-1.log"),
+		});
+		assert.deepEqual(delivery, []);
+		await fire("session_start", other, { reason: "new" });
+		jobs.runs[0]!.exit(0);
+		await eventually(() => events.some(({ name }) => name === "gentle-pi:herdr-desktop:job-settled"), "job settles while the other session is active");
+		assert.deepEqual(delivery, [], "the other session does not receive the notice or wake");
+		await fire("session_start", ctx, { reason: "resume" });
+		await fire("turn_end", ctx);
+		await eventually(() => notices().length === 1, "the owner receives the retained notice");
+		assert.deepEqual(notices()[0]!.options, { triggerTurn: false });
+		await fire("agent_settled", ctx);
+		await fire("turn_end", ctx);
+		assert.deepEqual(delivery, ["custom:gentle-jobs.notice", provider === "claude-bridge" ? "user" : "custom:gentle-agents.wake"]);
+	});
+}
+
+test("job exit notices themselves tell the parent to continue and diagnose a failed exit as an obstacle", async (t) => {
+	const { tools, jobs, ctx, notices } = await jobTextHarness(t);
+	const start = tools.get("bash_background")!;
+	await start.execute("a", { command: "passing check" }, undefined, undefined, ctx);
+	await start.execute("b", { command: "failing check" }, undefined, undefined, ctx);
+	jobs.runs[0]!.exit(0);
+	jobs.runs[1]!.exit(7);
+	await eventually(() => notices().length === 2, "both results reach the idle parent");
+	const continuation = (jobId: string) => String(notices().find(({ message }) => String(message.content).startsWith(`Background job ${jobId} `))!.message.content).split("\n").at(-1);
+	assert.deepEqual([continuation("job-1"), continuation("job-2")], [
+		"This result does not end the task: read it and continue the authorized work that depended on this job.",
+		"This failure is an obstacle, not the end of the task: read the result, diagnose the cause, and continue the authorized work that depended on this job.",
+	]);
+});
+
 test("standalone bash sleep is blocked only while background work is active (#1903)", async () => {
 	const { pi, tools, fire, sent } = fakePi();
 	const jobs = fakeJobShell();
@@ -7408,7 +8518,8 @@ test("standalone bash sleep is blocked only while background work is active (#19
 			const blocked = await call("bash", command);
 			assert.equal(blocked?.block, true, command);
 			assert.match(blocked!.reason!, /background work is active/);
-			assert.match(blocked!.reason!, /End the turn/);
+			assert.match(blocked!.reason!, /Continue independent in-scope work; end the turn to wait only when none remains\./);
+			assert.doesNotMatch(blocked!.reason!, /End the turn now/);
 		}
 		// Real wait conditions, mixed commands and the sanctioned background tools stay allowed.
 		for (const command of ["until curl -s x; do sleep 1; done", "sleep 5 && gh run view 42", "for i in 1 2; do sleep 1; echo $i; done", "sleep $N"]) {
@@ -7463,6 +8574,207 @@ test("bash_background returns at once, and an idle parent gets one stored exit n
 	}
 });
 
+test("S4 real background exit status reaches the terminal as an error record", async () => {
+	const h = fakePi(), jobs = fakeJobShell(), { ctx } = fakeContext();
+	const writes: string[] = [];
+	const setWidget = ctx.ui.setWidget.bind(ctx.ui);
+	let statusWidget: { dispose?: () => void } | undefined;
+	ctx.ui.setWidget = ((key: string, factory: any, ...args: any[]) => {
+		if (key !== "gentle-shell:herdr-desktop-status") return (setWidget as Function)(key, factory, ...args);
+		statusWidget?.dispose?.();
+		statusWidget = typeof factory === "function" ? factory({ terminal: { write: (value: string) => writes.push(value), setProgramStatus: () => { throw new Error("root"); } } }, plainTheme) : undefined;
+	}) as typeof ctx.ui.setWidget;
+	createHerdrDesktopStatusExtension({ env: { HC_TERMINAL_ID: "terminal", PI_PROGRAM_STATUS_APP: "gentle-shell" }, now: () => 1000, schedule: () => () => {} })(h.pi);
+	gentleAgents(h.pi, {}, { ...deps().deps, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	try {
+		await h.fire("session_start", ctx);
+		await h.tools.get("bash_background")!.execute("start", { command: "make build", label: "Build" }, undefined, undefined, ctx);
+		jobs.runs[0]!.exit(7);
+		await eventually(() => writes.length === 2, "job failure must reach the terminal");
+		assert.deepEqual(writes, ["\x1b]7501;state=working:title=QnVpbGQ=:id=bg/job-1\x1b\\", "\x1b]7501;state=error:title=QnVpbGQ=:msg=ZXhpdGVkIDc=:id=bg/job-1\x1b\\"]);
+		await h.fire("session_shutdown", ctx);
+		assert.deepEqual(writes, ["\x1b]7501;state=working:title=QnVpbGQ=:id=bg/job-1\x1b\\", "\x1b]7501;state=error:title=QnVpbGQ=:msg=ZXhpdGVkIDc=:id=bg/job-1\x1b\\", "\x1b]7501;state=clear:id=bg/job-1\x1b\\"]);
+	} finally { await h.fire("session_shutdown", ctx); jobs.cleanup(); }
+});
+
+test("S12 live and replay job snapshots retain local labels and carry only explicit Herdr labels", async () => {
+	const h = fakePi(), jobs = fakeJobShell(), { ctx } = fakeContext();
+	gentleAgents(h.pi, {}, { ...deps().deps, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	const rows = (name: string) => (h.events.filter(e => e.name === name).at(-1)!.data as { sessionId: string; snapshot: { jobs: Array<any> } });
+	const project = (snapshot: ReturnType<typeof rows>) => snapshot.snapshot.jobs.map(({ id, label, explicitLabel, kind, status, exitCode }) => ({ id, label, explicitLabel, kind, status, exitCode })).sort((a, b) => a.id.localeCompare(b.id));
+	try {
+		await h.fire("session_start", ctx);
+		await h.tools.get("bash_background")!.execute("a", { command: "build --private-value" }, undefined, undefined, ctx);
+		await h.tools.get("monitor")!.execute("b", { command: "watch --private-value", timeout_seconds: 30 }, undefined, undefined, ctx);
+		await h.tools.get("bash_background")!.execute("c", { command: "make build", label: "  Build  " }, undefined, undefined, ctx);
+		const expected = [
+			{ id: "job-1", label: "build --private-value", explicitLabel: undefined, kind: "command", status: undefined, exitCode: undefined },
+			{ id: "job-2", label: "watch --private-value", explicitLabel: undefined, kind: "monitor", status: undefined, exitCode: undefined },
+			{ id: "job-3", label: "Build", explicitLabel: "Build", kind: "command", status: undefined, exitCode: undefined },
+		];
+		assert.equal(rows("gentle-ai:jobs-sidebar").sessionId, "s1");
+		assert.deepEqual(project(rows("gentle-ai:jobs-sidebar")), expected);
+		h.pi.events.emit("gentle-pi:herdr-desktop:tasks-request", { sessionId: "s1" });
+		assert.deepEqual(project(rows("gentle-pi:herdr-desktop:jobs")), expected);
+		jobs.runs[0]!.exit(7);
+		await eventually(() => project(rows("gentle-ai:jobs-sidebar")).some(row => row.id === "job-1" && row.status === "exited"), "finished sidebar event");
+		assert.deepEqual(project(rows("gentle-ai:jobs-sidebar")).find(row => row.id === "job-1"), { ...expected[0], status: "exited", exitCode: 7 });
+	} finally { await h.fire("session_shutdown", ctx); jobs.cleanup(); }
+});
+
+test("S19 each failing job emits a command-free settled event while the sidebar stays capped", async () => {
+	const h = fakePi(), jobs = fakeJobShell(), { ctx } = fakeContext();
+	let clock = 1000;
+	gentleAgents(h.pi, {}, { ...deps().deps, now: () => clock++, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	const sidebar = () => h.events.filter(e => e.name === "gentle-ai:jobs-sidebar").map(e => e.data as { sessionId: string; snapshot: { jobs: Array<any> } });
+	const settled = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:job-settled").map(e => e.data as { sessionId: string; job: any });
+	try {
+		await h.fire("session_start", ctx);
+		await h.tools.get("bash_background")!.execute("a", { command: "build --private-a", label: "  Build  " }, undefined, undefined, ctx);
+		await h.tools.get("monitor")!.execute("b", { command: "watch --private-b", timeout_seconds: 30 }, undefined, undefined, ctx);
+		await h.tools.get("bash_background")!.execute("c", { command: "build --private-c" }, undefined, undefined, ctx);
+		await h.tools.get("bash_background")!.execute("d", { command: "build --private-d", label: "Tests" }, undefined, undefined, ctx);
+		const running = sidebar().at(-1)!.snapshot.jobs;
+		assert.equal(running.length, 4);
+		const started = new Map(running.map(job => [job.id, job.startedAt]));
+		const before = sidebar().length;
+		for (const [index, run] of jobs.runs.entries()) run.exit(index + 1);
+		await eventually(() => settled().length === 4, "each failure must emit a settled event");
+		const firstFinished = sidebar().slice(before)[0]!.snapshot.jobs.filter(job => job.status !== undefined);
+		assert.equal(firstFinished.length, 3);
+		assert.deepEqual(firstFinished.map(job => job.id), ["job-4", "job-3", "job-2"]);
+		assert.ok(sidebar().slice(before).every(event => event.snapshot.jobs.filter(job => job.status !== undefined).length <= 3));
+		const edges = settled().sort((a, b) => a.job.id.localeCompare(b.job.id));
+		assert.deepEqual(edges.map(({ sessionId, job }) => ({ sessionId, id: job.id, explicitLabel: job.explicitLabel, kind: job.kind, startedAt: job.startedAt, status: job.status, exitCode: job.exitCode })), [
+			{ sessionId: "s1", id: "job-1", explicitLabel: "Build", kind: "command", startedAt: started.get("job-1"), status: "exited", exitCode: 1 },
+			{ sessionId: "s1", id: "job-2", explicitLabel: undefined, kind: "monitor", startedAt: started.get("job-2"), status: "exited", exitCode: 2 },
+			{ sessionId: "s1", id: "job-3", explicitLabel: undefined, kind: "command", startedAt: started.get("job-3"), status: "exited", exitCode: 3 },
+			{ sessionId: "s1", id: "job-4", explicitLabel: "Tests", kind: "command", startedAt: started.get("job-4"), status: "exited", exitCode: 4 },
+		]);
+		for (const { job } of edges) {
+			assert.equal(Object.hasOwn(job, "label"), false);
+			assert.equal(typeof job.endedAt, "number"); assert.ok(job.endedAt >= job.startedAt);
+			assert.deepEqual(Object.keys(job).sort(), ["endedAt", "exitCode", "explicitLabel", "id", "kind", "startedAt", "status"]);
+		}
+		assert.doesNotMatch(JSON.stringify(edges), /private/);
+	} finally { await h.fire("session_shutdown", ctx); jobs.cleanup(); }
+});
+
+test("S19 failed and successful registry settlements emit once, while a stop keeps its existing sidebar path", async () => {
+	const h = fakePi(), jobs = fakeJobShell(), { ctx } = fakeContext();
+	const fakeShell = jobs.shell();
+	const shell: NonNullable<AgentsDeps["jobShell"]> = () => ({ operations: {
+		exec(command, cwd, options) {
+			return command === "reject --private" ? Promise.reject(new Error("private failure")) : fakeShell.operations.exec(command, cwd, options);
+		},
+	} });
+	gentleAgents(h.pi, {}, { ...deps().deps, jobShell: shell, jobOutputDir: () => jobs.dir });
+	const settled = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:job-settled").map(e => e.data as { sessionId: string; job: any });
+	try {
+		await h.fire("session_start", ctx);
+		await h.tools.get("bash_background")!.execute("a", { command: "reject --private", label: "Fail" }, undefined, undefined, ctx);
+		await eventually(() => settled().length === 1, "failed startup settlement");
+		await h.tools.get("bash_background")!.execute("b", { command: "ok --private" }, undefined, undefined, ctx);
+		jobs.runs[0]!.exit(0);
+		await eventually(() => settled().length === 2, "successful settlement");
+		await h.tools.get("bash_background")!.execute("c", { command: "stop --private" }, undefined, undefined, ctx);
+		await h.tools.get("job_stop")!.execute("stop", { job_id: "job-3" }, undefined, undefined, ctx);
+		await jobIo();
+		assert.deepEqual(settled().map(({ sessionId, job }) => ({ sessionId, id: job.id, explicitLabel: job.explicitLabel, kind: job.kind, status: job.status, exitCode: job.exitCode })), [
+			{ sessionId: "s1", id: "job-1", explicitLabel: "Fail", kind: "command", status: "failed", exitCode: undefined },
+			{ sessionId: "s1", id: "job-2", explicitLabel: undefined, kind: "command", status: "exited", exitCode: 0 },
+		]);
+		assert.ok(settled().every(({ job }) => !Object.hasOwn(job, "label")));
+		const sidebar = h.events.filter(e => e.name === "gentle-ai:jobs-sidebar").at(-1)!.data as { snapshot: { jobs: Array<{ id: string; status?: string }> } };
+		assert.equal(sidebar.snapshot.jobs.find(job => job.id === "job-3")?.status, "stopped");
+	} finally { await h.fire("session_shutdown", ctx); jobs.cleanup(); }
+});
+
+test("S19 a job settling after a session switch reports its owner, not the active session", async () => {
+	const h = fakePi(), jobs = fakeJobShell(), { ctx: owner } = fakeContext(), { ctx: other } = fakeContext();
+	other.sessionManager.getSessionId = () => "s2";
+	gentleAgents(h.pi, {}, { ...deps().deps, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	try {
+		await h.fire("session_start", owner);
+		await h.tools.get("bash_background")!.execute("start", { command: "build --private" }, undefined, undefined, owner);
+		await h.fire("session_start", other, { reason: "new" });
+		jobs.runs[0]!.exit(5);
+		await eventually(() => h.events.some(e => e.name === "gentle-pi:herdr-desktop:job-settled"), "inactive owner settlement");
+		const edges = h.events.filter(e => e.name === "gentle-pi:herdr-desktop:job-settled");
+		assert.equal(edges.length, 1);
+		const data = edges[0]!.data as { sessionId: string; job: any };
+		assert.equal(data.sessionId, "s1"); assert.equal(data.job.exitCode, 5);
+		assert.equal(Object.hasOwn(data.job, "label"), false);
+	} finally { await h.fire("session_shutdown", other); jobs.cleanup(); }
+});
+
+test("Herdr snapshot requests and session resume replay running jobs without changing job commands", async () => {
+	const h = fakePi(), jobs = fakeJobShell();
+	gentleAgents(h.pi, {}, { ...deps().deps, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	const { ctx: owner } = fakeContext(), { ctx: other } = fakeContext();
+	other.sessionManager.getSessionId = () => "s2";
+	const snapshots = () => h.events.filter(e => e.name === "gentle-pi:herdr-desktop:jobs");
+	const sidebar = () => h.events.filter(e => e.name === "gentle-ai:jobs-sidebar");
+	try {
+		await h.fire("session_start", owner);
+		await h.tools.get("bash_background")!.execute("start", { command: "make build", label: "Build" }, undefined, undefined, owner);
+		const before = snapshots().length, sidebarBefore = sidebar().length;
+		h.pi.events.emit("gentle-pi:herdr-desktop:tasks-request", { sessionId: "s1" });
+		assert.equal(snapshots().length, before + 1);
+		assert.equal(sidebar().length, sidebarBefore, "Herdr replay must not replace finished sidebar tails");
+		assert.deepEqual((snapshots().at(-1)!.data as any).snapshot.jobs.map(({ id, label }: any) => ({ id, label })), [{ id: "job-1", label: "Build" }]);
+		await h.fire("session_start", other, { reason: "new" });
+		await h.fire("session_start", owner, { reason: "resume" });
+		assert.deepEqual((snapshots().at(-1)!.data as any).snapshot.jobs.map(({ id, label }: any) => ({ id, label })), [{ id: "job-1", label: "Build" }]);
+		assert.match(toolText(await h.tools.get("job_list")!.execute("list", {}, undefined, undefined, owner)), /job-1 · running · Build/);
+		assert.match(toolText(await h.tools.get("job_stop")!.execute("stop", { job_id: "job-1" }, undefined, undefined, owner)), /Stop requested for job-1/);
+	} finally { await h.fire("session_shutdown", owner); jobs.cleanup(); }
+});
+
+test("a job notice survives session switching and is delivered only to its owner (#3205)", async () => {
+	const { pi, tools, fire, sent } = fakePi();
+	const jobs = fakeJobShell();
+	gentleAgents(pi, {}, { ...deps().deps, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	const { ctx: owner } = fakeContext();
+	const { ctx: other } = fakeContext();
+	Object.assign(other.sessionManager, { getSessionId: () => "s2" });
+	const notices = () => sent.filter((entry) => entry.message.customType === "gentle-jobs.notice");
+	try {
+		await fire("session_start", owner);
+		await fire("agent_start", owner);
+		await tools.get("bash_background")!.execute("b1", { command: "make build", label: "owner job" }, undefined, undefined, owner);
+		jobs.runs[0]!.exit(0);
+		await jobIo();
+		assert.equal(notices().length, 0, "the busy owner holds the exit notice");
+
+		await fire("session_start", other, { reason: "new" });
+		await fire("agent_settled", other);
+		await fire("turn_end", other);
+		assert.equal(notices().length, 0, "the inactive owner's notice is never delivered to another session");
+
+		await fire("session_start", owner, { reason: "resume" });
+		// The owner's run ended while its session was away: settle it, because a
+		// notice queued after the last boundary is flushed by queueJobNotice itself
+		// only while no agent run is active (the busy-parent test below keeps its
+		// run and fires its own turn boundaries instead).
+		await fire("agent_end", owner);
+		await fire("agent_settled", owner);
+		await fire("turn_end", owner);
+		// The retained notice lands when the job log closes, which can outlast the resume boundary
+		// under load (the busy-parent test below allows the same); give it a wider bounded window.
+		for (let attempt = 0; attempt < 400 && notices().length === 0; attempt++) {
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		assert.equal(notices().length, 1, "resuming the owner delivers its retained notice");
+		assert.match(String(notices()[0]!.message.content), /job-1 \(\"owner job\"\) exited with code 0/);
+		await fire("turn_end", owner);
+		assert.equal(notices().length, 1, "the retained notice is delivered exactly once");
+	} finally {
+		await fire("session_shutdown", owner);
+		jobs.cleanup();
+	}
+});
+
 test("a busy parent gets the exit notice steered into its run at the next turn boundary", async () => {
 	const { pi, tools, fire, sent, userMessages } = fakePi();
 	const jobs = fakeJobShell();
@@ -7504,8 +8816,8 @@ test("job_list and job_stop cover this session's jobs; stopped jobs send no noti
 		const listed = toolText(await tools.get("job_list")!.execute("l1", {}, undefined, undefined, ctx));
 		assert.match(listed, /job-1 · running · long/);
 		assert.match(listed, /job-2 · running · npm run dev/);
-		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stopped job-1/);
-		assert.equal(jobs.runs[0]!.signal?.aborted, true, "the job's process tree is killed");
+		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stop requested for job-1/);
+		assert.equal(jobs.runs[0]!.signal?.aborted, true, "the owned runner receives cancellation");
 		await assert.rejects(async () => tools.get("job_stop")!.execute("s2", { job_id: "job-9" }, undefined, undefined, ctx), /No background job job-9 in this session/);
 		await jobIo();
 		assert.equal(sent.length, 0, "a stopped job sends no exit notice");
@@ -7739,6 +9051,38 @@ test("monitor delivers line events to an idle parent with one wake, and reports 
 	}
 });
 
+test("the monitor deadline stops watching and wakes the parent with the agent-configured limit", async () => {
+	const { pi, tools, fire, sent, userMessages } = fakePi();
+	const harness = deps();
+	const timers = recordTimers(harness.deps);
+	const jobs = fakeJobShell();
+	gentleAgents(pi, {}, { ...harness.deps, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+	const { ctx } = fakeContext();
+	try {
+		await fire("session_start", ctx);
+		await tools.get("monitor")!.execute("m1", { command: "tail -f log", label: "checks", timeout_seconds: 17 }, undefined, undefined, ctx);
+		assert.equal(jobs.runs.length, 1);
+		assert.equal(sent.length, 0, "a running monitor has not reached its deadline");
+		assert.equal(timers.run(17_000), 1, "fire the monitor controller's scheduled deadline");
+		assert.equal(jobs.runs[0]!.signal?.aborted, true, "the limit stops the running monitor");
+		await eventually(() => userMessages.length === 1, "the deadline notice wakes the idle parent");
+		const outputPath = join(jobs.dir, "job-1.log");
+		const notices = sent.filter(({ message }) => message.customType === "gentle-jobs.notice");
+		assert.equal(notices.length, 1);
+		assert.deepEqual(notices[0]!.options, { triggerTurn: false });
+		assert.deepEqual(notices[0]!.message.details, {
+			gentleJobs: { jobId: "job-1", kind: "monitor", label: "checks", status: "stopped", exitCode: null, outputPath, event: "timeout" },
+		});
+		assert.equal(notices[0]!.message.content,
+			`Monitor job-1 ("checks") reached its 17s timeout after 0 events and ended. This is the limit you set with timeout_seconds, not a failure or a user stop. Start a new monitor only if watching is still needed for authorized work and other limits allow it.\nFull output: ${outputPath}`);
+		assert.equal(timers.pending(17_000), 0, "the deadline is not rearmed");
+		assert.equal(jobs.runs.length, 1, "a new watch was not started automatically");
+	} finally {
+		await fire("session_shutdown", ctx);
+		jobs.cleanup();
+	}
+});
+
 test("monitor events wait for a busy parent's turn boundary and coalesce into one notice", async () => {
 	const { pi, tools, fire, sent } = fakePi();
 	const harness = deps();
@@ -7760,7 +9104,7 @@ test("monitor events wait for a busy parent's turn boundary and coalesce into on
 		assert.deepEqual(sent[0]!.options, { deliverAs: "steer", triggerTurn: true });
 		assert.match(String(sent[0]!.message.content), /reported 2 new lines:\nERROR a\nERROR b/);
 		// job_stop ends the monitor without any further notice.
-		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stopped job-1/);
+		assert.match(toolText(await tools.get("job_stop")!.execute("s1", { job_id: "job-1" }, undefined, undefined, ctx)), /Stop requested for job-1/);
 		jobs.runs[0]!.onData(Buffer.from("ERROR c\n"));
 		timers.run(200);
 		timers.run(60_000);
@@ -8577,3 +9921,424 @@ test("a job notice held for a parent busy without a run is delivered by the held
 		jobs.cleanup();
 	}
 });
+
+// P3 (tools by mode): the rarely used cross-session tools leave the primary
+// request only while codemode, which the appended route names, reaches them.
+test("cross-session coordination tools are hidden behind codemode and named by a route; direct without codemode", async () => {
+	const { pi, tools, fire } = fakePi();
+	gentleAgents(pi, {}, deps().deps);
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	try {
+		type Hook = (loadout: { declared: Array<{ name: string }> }) => { hiddenDeclarations?: readonly string[] } | undefined;
+		const registered = [...tools.keys()];
+		const hidden = (names: string[]) => registered.flatMap((name) => ((tools.get(name) as unknown as { prepareLoadout?: Hook }).prepareLoadout?.({ declared: names.map((tool) => ({ name: tool })) })?.hiddenDeclarations ?? []));
+		const coordination = ["orchestrator_consult", "orchestrator_list", "orchestrator_send_message"];
+		assert.deepEqual(hidden([...registered, "codemode"]).sort(), coordination);
+		assert.deepEqual(hidden(registered), [], "without codemode every tool stays declared");
+		assert.deepEqual(hidden([...registered.filter((name) => name !== "orchestrator_list"), "codemode"]).sort(), ["orchestrator_consult", "orchestrator_send_message"], "an inactive tool is never hidden");
+		const route = /Cross-session tools orchestrator_list, orchestrator_consult and orchestrator_send_message are not declared: call them from codemode as `tools\.<name>\(args\)`/;
+		const withRoute = { appendSystemPrompt: "", selectedTools: [...registered, "codemode"] };
+		await fire("before_agent_start", ctx, { type: "before_agent_start", prompt: "hi", systemPrompt: "", systemPromptOptions: withRoute });
+		assert.match(withRoute.appendSystemPrompt, route);
+		const direct = { appendSystemPrompt: "", selectedTools: registered };
+		await fire("before_agent_start", ctx, { type: "before_agent_start", prompt: "hi", systemPrompt: "", systemPromptOptions: direct });
+		assert.doesNotMatch(direct.appendSystemPrompt, route);
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// S19: a message reaches a child stuck in a command, and the parent sees which
+// command runs, since when and its latest output (redacted).
+async function runningExplore() {
+	const { pi, tools, fire } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	await fire("session_start", ctx);
+	const started = await tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Long job", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	const status = async () => (await tools.get("subagent_status")!.execute("status", { task_id: id }, undefined, undefined, ctx)) as { content: Array<{ text: string }>; details: Record<string, unknown> };
+	return { tools, fire, ctx, id, child: harness.children[0], status };
+}
+
+test("S19: subagent_send_message with urgent interrupts the running tool; without it the message is still steered", async () => {
+	const { tools, fire, ctx, id, child } = await runningExplore();
+	try {
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
+		await tick();
+		const send = tools.get("subagent_send_message")!;
+		assert.equal((send.parameters as { properties: Record<string, { type: string }> }).properties.urgent?.type, "boolean");
+		assert.match((send as unknown as { description: string }).description, /urgent/);
+		const queued = await send.execute("plain", { task_id: id, message: "Also check lib/" }, undefined, undefined, ctx);
+		assert.equal(queued.content[0].text, `Message queued for task ${id}.`);
+		await tick();
+		assert.deepEqual(child.written.filter((command) => command.type === "steer" || command.type === "abort").map((command) => command.type), ["steer"], "a plain message keeps today's steer");
+		const urgent = await send.execute("urgent", { task_id: id, message: "Stop and report now", urgent: true }, undefined, undefined, ctx);
+		assert.equal(urgent.content[0].text, `Interrupted bash in task ${id}; the message is delivered as its next prompt.`);
+		await tick();
+		assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
+		assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, "Stop and report now");
+		const status = await tools.get("subagent_status")!.execute("status", { task_id: id }, undefined, undefined, ctx);
+		assert.match(status.content[0].text, new RegExp(`^${id} · explore · running`));
+		const missing = await send.execute("missing", { task_id: "nope", message: "x", urgent: true }, undefined, undefined, ctx);
+		assert.equal(missing.content[0].text, "Error: task nope is not running.");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+test("S19: subagent_status shows the running tool, its redacted command, the elapsed time and the redacted latest output", async () => {
+	const { fire, ctx, child, status } = await runningExplore();
+	try {
+		child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "GITHUB_TOKEN=ghp_abcdefghijklmnop pnpm test" } });
+		await tick();
+		assert.match((await status()).content[0].text, /\nrunning: bash · "GITHUB_TOKEN=\[redacted\] pnpm test" · since \d+s · no output yet$/);
+		child.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: "ok 1\nok 2\npassword: hunter2\n" }] } });
+		await tick();
+		const text = (await status()).content[0].text;
+		assert.match(text, /\nrunning: bash · "GITHUB_TOKEN=\[redacted\] pnpm test" · since \d+s · last output:\n  ok 1\n  ok 2\n  password: \[redacted\]$/);
+		assert.doesNotMatch(text, /ghp_|hunter2/);
+		child.emit({ type: "tool_execution_end", toolCallId: "t1", isError: false });
+		await tick();
+		assert.doesNotMatch((await status()).content[0].text, /running: /, "no line once the tool ended");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// S16 (#3357): the owning parent can check the live task's scratch assignment;
+// other sessions, task listings and finished tasks never expose it.
+test("S16: subagent_status names the live scratch only for the owning session's running task", async () => {
+	const { tools, fire, ctx, id, child, status } = await runningExplore();
+	try {
+		const first = await status();
+		const path = /\nscratch: (.+)$/m.exec(first.content[0].text)?.[1];
+		assert.ok(path && isAbsolute(path) && existsSync(path), "the owner sees the live assignment");
+		assert.equal(JSON.stringify(first.details).includes(path), false, "details never carry the path");
+		const listed = (await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx)).content[0].text;
+		assert.equal(listed.includes(path) || listed.includes("scratch:"), false, "task listings never expose the path");
+		const own = ctx.sessionManager.getSessionId;
+		ctx.sessionManager.getSessionId = () => "another-session";
+		try {
+			assert.doesNotMatch((await status()).content[0].text, /scratch:/, "another session never sees it");
+		} finally {
+			ctx.sessionManager.getSessionId = own;
+		}
+		rmSync(path, { recursive: true, force: true });
+		assert.match((await status()).content[0].text, /\nscratch: unavailable \(the scratch directory was removed\)$/m);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Done." }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		await tick();
+		const finished = (await status()).content[0].text;
+		assert.match(finished, /· completed ·/);
+		assert.doesNotMatch(finished, /scratch:/, "a finished task exposes nothing");
+	} finally {
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// odd/tasks/rdd-root-causes.md S6: human decisions go through one prompt queue; each waiting dialog is a Herdr
+// blocked interval and automatic work never displaces a pending decision.
+const herdrBlocked = (h: { events: Array<{ name: string; data: unknown }> }) => h.events.filter(e => e.name === "herdr:blocked").map(e => e.data);
+const pendingAnswers = () => {
+	const answers: Array<(value: string | undefined) => void> = [];
+	const select = (_title: string, _options: string[]) => new Promise<string | undefined>(resolve => { answers.push(resolve); });
+	return { answers, select };
+};
+
+test("S6 #1466: parallel orchestrator_send_message calls each get their own consent prompt in turn", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toA = tool.execute("send-a", { recipient_session_id: "peer-a", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
+	const toB = tool.execute("send-b", { recipient_session_id: "peer-b", message: "to b", reason: "because peer B needs it" }, undefined, undefined, ctx);
+	await tick();
+	assert.equal(dialogs.length, 1, "the second consent prompt waits for the first instead of colliding with it");
+	assert.match(dialogs[0]!, /to peer-a\?/);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }], "#3679: the waiting consent reports Herdr blocked");
+	answers[0]!("Deny");
+	assert.match((await toA).content[0].text, /denied by user/);
+	await tick();
+	assert.equal(dialogs.length, 2, "the second prompt is shown once the first is answered");
+	assert.match(dialogs[1]!, /to peer-b\?/);
+	answers[1]!("Allow once");
+	assert.match((await toB).content[0].text, /accepted for delivery/);
+	assert.deepEqual(sent, ["peer-b"], "consent answers keep their meaning: Deny sends nothing, Allow once sends");
+	assert.deepEqual(herdrBlocked(h), [
+		{ active: true, label: "Cross-orchestrator message consent" }, { active: false },
+		{ active: true, label: "Cross-orchestrator message consent" }, { active: false },
+	]);
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 #1466: a session grant chosen in the first parallel prompt covers the queued send to the same recipient", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${sent.length}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const first = tool.execute("send-1", { recipient_session_id: "peer", message: "one", reason: "because the first update is needed" }, undefined, undefined, ctx);
+	const second = tool.execute("send-2", { recipient_session_id: "peer", message: "two", reason: "because the next update is needed" }, undefined, undefined, ctx);
+	await tick();
+	answers[0]!("Allow for this session");
+	await first;
+	assert.match((await second).content[0].text, /accepted for delivery/);
+	assert.equal(dialogs.length, 1, "the queued send re-checks the grant after the first prompt");
+	assert.deepEqual(sent, ["peer", "peer"]);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }, { active: false }], "#3679: a live grant opens no dialog and emits no edge");
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 #3679: foreign clone consent emits herdr:blocked while the dialog waits and clears it after", async () => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-3679-")));
+	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign"), template = join(fixture, "template");
+	mkdirSync(template);
+	try {
+		for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+		const h = fakePi(), runtime = deps();
+		runtime.deps.env = { PATH: "/bin" };
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		let resolveConsent!: (answer: boolean) => void;
+		const { ctx } = fakeContext(fakeTui, () => new Promise<boolean>(resolve => { resolveConsent = resolve; }));
+		ctx.sessionManager.getCwd = () => parent;
+		await h.fire("session_start", ctx);
+		const pending = h.tools.get("subagent_run")!.execute("foreign", { agent: "explore", task: "Map", repository_root: foreign, mode: "background" }, undefined, undefined, ctx);
+		await tick();
+		assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Foreign clone consent" }]);
+		resolveConsent(true);
+		await pending;
+		assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Foreign clone consent" }, { active: false }]);
+		await h.fire("session_shutdown", ctx);
+	} finally { rmSync(fixture, TEST_DIR_REMOVAL); }
+});
+
+test("S6 #3657: relayed subagent dialogs report Herdr blocked and reach the host UI one at a time", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await fire("session_start", ctx);
+	const running = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask me" }, undefined, undefined, ctx);
+	await tick();
+	const child = harness.children[0]!;
+	child.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts", "b.ts"] });
+	child.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src", "lib"] });
+	await tick();
+	await tick();
+	assert.deepEqual(dialogs, ["select:❀ Which file?:a.ts|b.ts"], "the second relayed dialog waits for the first");
+	assert.deepEqual(herdrBlocked({ events }), [{ active: true, label: "Subagent dialog awaiting input" }]);
+	answers[0]!("b.ts");
+	await tick();
+	await tick();
+	assert.deepEqual(dialogs, ["select:❀ Which file?:a.ts|b.ts", "select:❀ Which dir?:src|lib"]);
+	answers[1]!("lib");
+	await tick();
+	await tick();
+	assert.deepEqual(child.written.filter((frame: { type?: string }) => frame.type === "extension_ui_response"), [
+		{ type: "extension_ui_response", id: "u1", value: "b.ts" },
+		{ type: "extension_ui_response", id: "u2", value: "lib" },
+	]);
+	assert.deepEqual(herdrBlocked({ events }), [
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+	]);
+	child.emit({ type: "agent_end", messages: [] });
+	child.emit({ type: "agent_settled" });
+	await running;
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 #3631: an automatic wake waits while a relayed human decision is pending and goes out after the answer", async () => {
+	const { pi, tools, fire, userMessages } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	let answer!: (value: boolean) => void;
+	const { ctx, dialogs } = fakeContext(undefined, () => new Promise<boolean>(resolve => { answer = resolve; }));
+	await fire("session_start", ctx);
+	await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask", mode: "background" }, undefined, undefined, ctx);
+	await tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Finish", mode: "background" }, undefined, undefined, ctx);
+	await tick();
+	const [asker, finisher] = harness.children;
+	// A background child relays only the outside-path consent (#3612); the parent is idle meanwhile.
+	asker!.emit({ type: "extension_ui_request", id: "u1", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /elsewhere" });
+	await tick();
+	assert.equal(dialogs.length, 1, "the human decision is pending");
+	finisher!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	finisher!.emit({ type: "agent_settled" });
+	await tick();
+	await tick();
+	assert.equal(userMessages.length, 0, "no automatic turn starts while the decision is pending");
+	answer(true);
+	await tick();
+	await tick();
+	assert.equal(userMessages.length, 1, "the owed wake goes out once the decision is answered");
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 R3-001: a queued send whose tool call is aborted is cancelled at once, never prompts and opens no Herdr interval", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toA = tool.execute("send-a", { recipient_session_id: "peer-a", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const toB = tool.execute("send-b", { recipient_session_id: "peer-b", message: "to b", reason: "because peer B needs it" }, call.signal, undefined, ctx);
+	await tick();
+	call.abort();
+	const settled = await Promise.race([toB.then(result => result.content[0].text), tick().then(() => "still pending")]);
+	assert.equal(settled, "Cross-orchestrator communication was cancelled.", "the aborted send does not wait for the unrelated earlier dialog");
+	answers[0]!("Deny");
+	assert.match((await toA).content[0].text, /denied by user/);
+	await tick();
+	await tick();
+	assert.equal(dialogs.length, 1, "the aborted send never shows its consent prompt");
+	assert.deepEqual(sent, []);
+	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }, { active: false }]);
+	await h.fire("session_shutdown", ctx);
+});
+
+test("S6 R4-001: a queued recipient selection whose tool call is aborted returns the cancelled result and never shows the select", async () => {
+	const h = fakePi(), runtime = deps(), sent: string[] = [];
+	const records = [
+		{ version: 1, sessionId: "alpha", endpoint: "/alpha.sock", createdAt: 1 },
+		{ version: 1, sessionId: "beta", endpoint: "/beta.sock", createdAt: 2 },
+	];
+	const registry = { list: async () => [], listActivations: async () => records };
+	runtime.deps.sessionTransport = {
+		createRegistry: async () => registry,
+		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
+	} as never;
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { answers, select } = pendingAnswers();
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
+	await h.fire("session_start", ctx);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const toAlpha = tool.execute("send-a", { recipient_session_id: "alpha", message: "to alpha", reason: "because alpha needs it" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const picked = tool.execute("send-pick", { message: "to someone", reason: "because a peer needs it" }, call.signal, undefined, ctx);
+	await tick();
+	call.abort();
+	const result = await picked;
+	assert.equal(result.content[0].text, "Message selection was cancelled.");
+	assert.equal((result.details as { error?: string }).error, "cancelled");
+	answers[0]!("Deny");
+	assert.match((await toAlpha).content[0].text, /denied by user/);
+	await tick();
+	await tick();
+	assert.equal(dialogs.length, 1, "the aborted selection never shows its select");
+	assert.ok(!dialogs.some(dialog => dialog.startsWith("select:Select recipient orchestrator")));
+	assert.deepEqual(sent, []);
+	await h.fire("session_shutdown", ctx);
+});
+
+// Pi dismisses a dialog whose `signal` aborts; a dismissed select resolves undefined.
+const dismissibleSelect = () => {
+	const shown: string[] = [];
+	const answers: Array<(value: string | undefined) => void> = [];
+	const select = (title: string, _options: string[], opts?: { signal?: AbortSignal }) => new Promise<string | undefined>(resolve => {
+		shown.push(title);
+		answers.push(resolve);
+		opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+	});
+	return { shown, answers, select };
+};
+
+test("S6 R4-001: a relayed dialog whose child exits while it is shown is dismissed and the next decision is shown", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	const { shown, answers, select } = dismissibleSelect();
+	(ctx.ui as { select: unknown }).select = select;
+	await fire("session_start", ctx);
+	const first = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask first" }, undefined, undefined, ctx);
+	const second = tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Ask second" }, undefined, undefined, ctx);
+	await tick();
+	const [exiting, waiting] = harness.children;
+	exiting!.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts"] });
+	await tick();
+	waiting!.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src"] });
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?"]);
+	exiting!.exit(1);
+	await first;
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?", "❀ Which dir?"], "the exited child's dialog is dismissed and the queue continues");
+	answers[1]!("src");
+	await tick();
+	await tick();
+	assert.deepEqual(waiting!.written.filter((frame: { type?: string }) => frame.type === "extension_ui_response"), [{ type: "extension_ui_response", id: "u2", value: "src" }]);
+	assert.deepEqual(herdrBlocked({ events }), [
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+		{ active: true, label: "Subagent dialog awaiting input" }, { active: false },
+	]);
+	waiting!.emit({ type: "agent_end", messages: [] });
+	waiting!.emit({ type: "agent_settled" });
+	await second;
+	await fire("session_shutdown", ctx);
+});
+
+test("S6 R4-001: a queued relayed dialog of a child that is cancelled is skipped and the queue continues", async () => {
+	const { pi, tools, fire, events } = fakePi();
+	const harness = deps();
+	gentleAgents(pi, {}, harness.deps);
+	const { ctx } = fakeContext();
+	const { shown, answers, select } = dismissibleSelect();
+	(ctx.ui as { select: unknown }).select = select;
+	await fire("session_start", ctx);
+	const first = tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Ask first" }, undefined, undefined, ctx);
+	const call = new AbortController();
+	const second = tools.get("subagent_run")!.execute("c2", { agent: "explore", task: "Ask second" }, call.signal, undefined, ctx);
+	await tick();
+	const [asking, cancelled] = harness.children;
+	asking!.emit({ type: "extension_ui_request", id: "u1", method: "select", title: "Which file?", options: ["a.ts"] });
+	await tick();
+	cancelled!.emit({ type: "extension_ui_request", id: "u2", method: "select", title: "Which dir?", options: ["src"] });
+	await tick();
+	call.abort();
+	cancelled!.exit(1);
+	await second;
+	answers[0]!("a.ts");
+	await tick();
+	await tick();
+	assert.deepEqual(shown, ["❀ Which file?"], "the cancelled child's queued dialog is never shown");
+	assert.deepEqual(herdrBlocked({ events }), [{ active: true, label: "Subagent dialog awaiting input" }, { active: false }]);
+	asking!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] });
+	asking!.emit({ type: "agent_settled" });
+	await first;
+	await fire("session_shutdown", ctx);
+});
+

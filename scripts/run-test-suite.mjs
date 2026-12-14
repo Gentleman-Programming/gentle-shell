@@ -11,12 +11,29 @@
 
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// `node --test` runs one file per CPU by default. On a 32-core host that is 32 processes loading the
+// whole runtime at once, and the session job the shell ships (3 GiB committed, 64 processes) kills the
+// run with `Zone Allocation failed` before the first hundred tests. The stage states its own bound.
+// GENTLE_SHELL_TEST_CONCURRENCY raises it for a host or a larger job budget.
+export const UNIT_TEST_CONCURRENCY_CEILING = 4;
+
+export function unitTestConcurrency(env = process.env, parallelism = availableParallelism()) {
+	const host = Number.isFinite(parallelism) && parallelism > 0 ? Math.floor(parallelism) : 1;
+	const requested = Number.parseInt(env.GENTLE_SHELL_TEST_CONCURRENCY ?? "", 10);
+	const wanted = Number.isFinite(requested) && requested > 0 ? requested : UNIT_TEST_CONCURRENCY_CEILING;
+	return Math.max(1, Math.min(wanted, host));
+}
+
+export function unitTestStageCommand(concurrency = unitTestConcurrency()) {
+	return `node --experimental-strip-types --test --test-concurrency=${concurrency} tests/*.test.ts`;
+}
+
 export const DEFAULT_STAGES = Object.freeze([
-	{ name: "unit-tests", command: "node --experimental-strip-types --test tests/*.test.ts" },
+	{ name: "unit-tests", command: unitTestStageCommand() },
 	{ name: "provider-contract", command: "pnpm run check:provider-contract" },
 	{ name: "runtime-harness", command: "pnpm run test:harness" },
 ]);

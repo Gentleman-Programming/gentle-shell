@@ -33,7 +33,10 @@ import {
 	buildPiInvocation,
 	checkPiVersion,
 	decideTakeOver,
+	describeSetupCheck,
+	describeSetupCheckError,
 	describeVersion,
+	describeVersionJson,
 	discoverLooseExtensionEntries,
 	findGentlePiDeclaration,
 	forceJsonFieldIfAbsentInOriginal,
@@ -43,11 +46,12 @@ import {
 	launcherConfigPath,
 	MIN_SETUP_GENTLE_AI_VERSION,
 	missingPiMessage,
-	needsProvisioning,
 	otherPackageInjections,
 	parseLauncherArgs,
 	parseLauncherConfig,
+	parseTowerArgs,
 	parseRawLauncherConfig,
+	parseSetupCheckArgs,
 	planSpawn,
 	POST_INSTALL_REMOVAL_SOURCES,
 	withLauncherPackagesExcluded,
@@ -59,6 +63,9 @@ import {
 	resolvePiRuntime,
 	restoreJsonField,
 	separateHomeHint,
+	setupCheck,
+	setupCheckErrorMessage,
+	SETUP_CHECK_ERROR_EXIT_CODE,
 	shellQuote,
 	standaloneConfigHome,
 	userPiHome,
@@ -73,7 +80,9 @@ import {
 	ENGRAM_RECOVERY_NOTICE,
 	ENGRAM_START_FAILED_NOTICE,
 	GENTLE_SHELL_CONFIG_HOME_ENV,
+	engramContractMismatchNotice,
 	engramProbeAllowed,
+	engramSupportsDaemonLifecycle,
 	sharedEngramEnv,
 	piVersionOrHelpRequested,
 	probeEngramEndpoint,
@@ -86,6 +95,8 @@ import {
 	bundledUpdatePlan,
 	nodeBundledFs,
 	parseBundledUpgradeArgs,
+	parseEngramRuntimeContract,
+	probeEngramRuntimeContract,
 	resolveBundledInstall,
 	withBundledNpmCommand,
 	withoutMissingBundledNpmCommand,
@@ -230,23 +241,37 @@ async function classifyBundledMemory() {
 }
 
 // Like other agents' hooks, Shell starts the shared server when nothing
-// listens: the verified core's plain `serve` on Engram's own default port and
-// data directory, detached so it outlives Pi. Its environment drops the user's
-// Engram settings and GitHub tokens and skips the update check. Ready means the
-// same /compatibility contract any reused server must answer, so a concurrent
-// launch that wins the bind converges too: after the child exits, polling
-// continues for a short grace within the overall bound.
+// listens. Cores with the daemon lifecycle (>= 3.7.0) become a first-class
+// daemon through `engram run -d`, so the standard engram verbs manage them;
+// anything else (older cores, a failed daemon handoff) keeps the legacy
+// detached plain `serve` on Engram's own default port and data directory, so it
+// outlives Pi. Both paths' environment drops the user's Engram settings and
+// GitHub tokens and skips the update check. Ready means the same
+// /compatibility contract any reused server must answer, and a concurrent
+// launch that wins the bind converges through it within the overall bounds.
 const ENGRAM_START_TIMEOUT_MS = 10000;
 const ENGRAM_START_EXIT_GRACE_MS = 2000;
+// `engram run -d` itself waits up to 15 s for its daemon's readiness before the
+// wrapper exits (engram cmd/engram/run.go), so the daemon wrapper await can run
+// slightly longer than the serve-only start budget.
+const ENGRAM_DAEMON_START_TIMEOUT_MS = 16000;
 
 async function startSharedEngram() {
 	const failed = { policy: "disabled", notice: ENGRAM_START_FAILED_NOTICE };
 	const core = verifiedBundledCore();
 	if (core === undefined) return failed;
+	const env = sharedEngramEnv(process.env);
+	// Cores with the daemon lifecycle (>= 3.7.0) start through `engram run -d`:
+	// the pidfile it keeps is what `engram ps/stop/logs/restart` manage, so the
+	// shared server becomes a first-class daemon (engram#2346). Anything short of
+	// a compatible running server falls back to the legacy detached serve below,
+	// which is the only option an older core would have had anyway.
+	if (engramSupportsDaemonLifecycle(engramPinVersion) && (await startEngramDaemon(core, env))) {
+		return { policy: "allow", url: ENGRAM_DEFAULT_URL };
+	}
 	let deadline = Date.now() + ENGRAM_START_TIMEOUT_MS;
 	const exited = () => { deadline = Math.min(deadline, Date.now() + ENGRAM_START_EXIT_GRACE_MS); };
 	try {
-		const env = sharedEngramEnv(process.env);
 		const child = spawn(core, ["serve"], { cwd: homedir(), env, detached: true, stdio: "ignore", windowsHide: true });
 		child.once("error", exited);
 		child.once("exit", exited);
@@ -260,6 +285,34 @@ async function startSharedEngram() {
 		await new Promise((resolve) => setTimeout(resolve, 100));
 	}
 	return failed;
+}
+
+// Runs `engram run -d` to completion and reports whether a compatible server is
+// listening: the wrapper exits 0 after the daemon reported readiness and exits
+// non-zero on failure; a concurrent launch that wins the bind converges through
+// the same probed contract as serve. Spawn errors and a wrapper that never ends
+// are cut off at the start budget. Bounded either way.
+async function startEngramDaemon(core, env) {
+	try {
+		const child = spawn(core, ["run", "-d"], { cwd: homedir(), env, stdio: "ignore", windowsHide: true });
+		await Promise.race([
+			new Promise((resolve, reject) => {
+				child.once("error", reject);
+				child.once("exit", (status) => resolve(typeof status === "number" ? status : -1));
+			}),
+			new Promise((_, reject) => setTimeout(() => reject(new Error("engram run -d start budget exceeded")), ENGRAM_DAEMON_START_TIMEOUT_MS)),
+		]);
+		const deadline = Date.now() + ENGRAM_START_EXIT_GRACE_MS;
+		while (Date.now() < deadline) {
+			const endpoint = await probeEngramEndpoint({ timeoutMs: 500 });
+			if (endpoint.kind === "listening" && endpoint.compatible) return true;
+			await new Promise((resolve) => setTimeout(resolve, 100));
+		}
+	} catch {
+		// Spawn error or the wrapper outlived the start budget: fall back to the
+		// legacy detached serve.
+	}
+	return false;
 }
 
 const LEGACY_ENGRAM_COMPANION_SOURCE = "npm:gentle-engram@0.4.2";
@@ -323,10 +376,56 @@ async function migrateManagedEngramCompanion(home, homeHadContentBeforeBootstrap
 	}
 }
 
+// A stderr write that resolves once the bytes are handed to the stream. When
+// stderr is a pipe (a parent process, a test harness) Node writes
+// asynchronously, so an immediate process.exit() truncates the message. Anything
+// written right before the process exits must go through this.
+function writeStderrAndFlush(text) {
+	return new Promise((resolve) => { process.stderr.write(text, () => resolve()); });
+}
+
+// Companion-vs-core contract gate (S1, S3, S4), warn only: a companion whose
+// runtime contract differs from the bundled core's is still installed and run,
+// and the mismatch is only announced loudly — never a failure, never an exit
+// code change, never a rewritten selection. A missing or malformed contract
+// file is not an error: without a parsed digest there is nothing to compare.
+function warnEngramContractMismatch(home) {
+	try {
+		const contract = parseEngramRuntimeContract(JSON.parse(readJsonIfExists(join(home.dir, "npm", "node_modules", "gentle-engram", "runtime-contract.json")) ?? "null"));
+		const notice = engramContractMismatchNotice(contract?.digest, engramPinVersion);
+		if (notice) process.stderr.write(`gentle-shell: ${notice}\n`);
+	} catch {
+		// Warn only: an unreadable contract file never blocks anything.
+	}
+}
+
+// At launch, after the shared server is ready: compare the digest the running
+// server answers on GET /runtime-contract with the companion's own contract
+// file, and warn loudly on a mismatch. Warn only: a probe failure, an
+// unparseable answer or a missing file never disables memory or changes the
+// exit code, and the selection is never rewritten.
+async function warnLiveEngramContractMismatch(home) {
+	try {
+		const companion = parseEngramRuntimeContract(JSON.parse(readJsonIfExists(join(home.dir, "npm", "node_modules", "gentle-engram", "runtime-contract.json")) ?? "null"));
+		if (companion === undefined) return;
+		const live = await probeEngramRuntimeContract();
+		// Without a well-formed live answer the core side is unknown: the gate is
+		// silent here, and the companion-vs-pinned check already warned above.
+		if (live === undefined) return;
+		const notice = engramContractMismatchNotice(companion.digest, engramPinVersion, live, "the running Engram server");
+		if (notice) process.stderr.write(`gentle-shell: ${notice}\n`);
+	} catch {
+		// Warn only: an unreadable contract file never blocks anything.
+	}
+}
+
 // Use Pi's install command, never an alternate extension loader. A user's
 // selected companion stays selected; missing or unverified capability is only
 // warned about, while the guard continues to protect unverified stores.
 async function ensureEngramCompanion(home, runtime, stdio, timeoutMs, homeHadContentBeforeBootstrap) {
+	// S1/S3/S4: warn on a companion whose contract does not match the bundled
+	// core, but never fail, never change the exit code, never rewrite the selection.
+	warnEngramContractMismatch(home);
 	const metadata = join(home.dir, "npm", "node_modules", "gentle-engram", "package.json");
 	let packages;
 	try {
@@ -1452,6 +1551,34 @@ async function removePostInstallSources(sources, index, home, runtime, stdio, ti
 	return removePostInstallSources(sources, index + 1, home, runtime, stdio, timeoutMs);
 }
 
+// `gentle-shell [home selectors] setup --check [--json]`: whether the resolved
+// home needs setup and why, from the same config marker, pin and gentle-pi
+// version automatic setup compares (setupCheck). Only reads: no bootstrap,
+// no config write, no download, no Pi. Exit 0 set up, 1 needs setup, 3 when
+// the config or home cannot be read. It compares this running copy's pin and
+// version, the ones automatic setup in this same copy uses; a bundled launch
+// only moves to another copy after an update accepted at its interactive
+// startup prompt, which never runs for a command.
+function handleSetupCheck(args, json) {
+	let home, result, foreign;
+	try {
+		home = resolveHome({ args, env: process.env, homedir: homedir(), config: loadConfig() });
+		if (home.mode === "path") home = { ...home, dir: resolvePath(home.dir) };
+		// A missing home just needs setup; one that exists but cannot be listed
+		// is a read error (exit 3), not a home to report as empty.
+		if (existsSync(home.dir)) readdirSync(home.dir);
+		result = setupCheck(readRawConfig(resolveConfigPath()), safeRealpath(home.dir), resolveSetupGentleAiPin(), ownPackageVersion());
+		// Automatic setup never touches a --link home, so it is foreign here too.
+		foreign = home.mode === "link" || homeIsForeign(home, result.previous, homeHasContent(home.dir));
+	} catch (error) {
+		const report = describeSetupCheckError(setupCheckErrorMessage(error), json);
+		(json ? process.stdout : process.stderr).write(`${report}\n`);
+		return SETUP_CHECK_ERROR_EXIT_CODE;
+	}
+	process.stdout.write(`${describeSetupCheck(result, { home, foreign, json })}\n`);
+	return result.needsSetup ? 1 : 0;
+}
+
 // CLI entry for `gentle-shell [home selectors] setup [--dry-run]`: parses
 // --dry-run, runs the shared flow with the child's stdio inherited (today's
 // behavior, unchanged), then exits with its result — this is the one place
@@ -1537,6 +1664,17 @@ async function bootstrapOwnedHome(home) {
 	mkdirSync(home.dir, { recursive: true, mode: 0o700 });
 	await installIsolatedTuiModeSetting(home.dir);
 	writeHomeOwnershipMarker(home); // R3-001: lets a failed first auto-provision attempt still be retried later
+}
+
+// Whether `dir` exists with at least one entry; unreadable counts as empty.
+// The ownership signal homeIsForeign takes, read before any bootstrap.
+function homeHasContent(dir) {
+	if (!existsSync(dir)) return false;
+	try {
+		return readdirSync(dir).length > 0;
+	} catch {
+		return false;
+	}
 }
 
 function homeNeedsBootstrap(dir) {
@@ -1670,9 +1808,11 @@ async function maybeAutoProvisionHome(home, runtime, { homeHadContentBeforeBoots
 	const pin = resolveSetupGentleAiPin();
 	const gentlePiVersion = ownPackageVersion();
 	const beforeConfig = readRawConfig(configPath);
-	if (!needsProvisioning(beforeConfig, homeKey, pin, gentlePiVersion)) return undefined;
+	// The same comparison `setup --check` reports (setupCheck), so the two never drift.
+	const check = setupCheck(beforeConfig, homeKey, pin, gentlePiVersion);
+	if (!check.needsSetup) return undefined;
 
-	const previous = provisionedEntry(beforeConfig, homeKey);
+	const previous = check.previous;
 	if (homeIsForeign(home, previous, homeHadContentBeforeBootstrap)) {
 		const reason =
 			safeRealpath(home.dir) === safeRealpath(defaultPiAgentDir())
@@ -1692,11 +1832,11 @@ async function maybeAutoProvisionHome(home, runtime, { homeHadContentBeforeBoots
 			);
 		} else {
 			// A marker written before gentle-pi version tracking existed (S8)
-			// has no `gentlePi` field: needsProvisioning above already treats
+			// has no `gentlePi` field: setupCheck above already reports
 			// that as changed, so this reports "unknown" as its prior value
 			// instead of "undefined".
-			const gentleAiChanged = previous.gentleAi !== pin;
-			const gentlePiChanged = previous.gentlePi !== gentlePiVersion;
+			const gentleAiChanged = check.reasons.includes("gentle-ai-changed");
+			const gentlePiChanged = check.reasons.includes("gentle-pi-changed");
 			if (gentleAiChanged && gentlePiChanged) {
 				process.stderr.write(
 					`gentle-shell: gentle-ai pin changed (${previous.gentleAi} -> ${pin}) and gentle-pi changed (${previous.gentlePi ?? "unknown"} -> ${gentlePiVersion}): updating ${home.dir}\n`,
@@ -1778,12 +1918,73 @@ async function handleUpgradeCommand(commandArgs) {
 			packageRoot,
 			currentVersion: ownPackageVersion(),
 			adapters: { fetch: globalThis.fetch, ...managers, migrate },
+			progressStream: process.stdin.isTTY && process.stderr.isTTY && process.stdout.isTTY && !process.env.CI && process.env.TERM !== "dumb" ? process.stderr : undefined,
 			out,
 		});
 	} catch (error) {
 		if (error instanceof MainChannelError) fail(`gentle-shell upgrade: ${error.message}`, error.code === "upgrade-usage" ? 2 : 1);
 		throw error;
 	}
+	if (process.exitCode === 0) await refreshDesktopAfterUpgrade(undefined);
+}
+
+// After a forward upgrade the new Gentle Shell refreshes Gentle Shell Desktop's
+// gentle-* mods and layout, only when `gentle-shell desktop` installed them (its
+// state file); a user who never ran desktop gets nothing installed. The old
+// process cannot do it: the new mods ship with the new package. A target
+// without the desktop command (an older release) would take `desktop` as a
+// prompt for the model, so it is never launched. `upgrade --rollback` never
+// calls this.
+async function refreshDesktopAfterUpgrade(bundled) {
+	let stateFile;
+	let supportsDesktop;
+	try {
+		// After an npm upgrade this package folder holds the new version, which may not ship desktop.
+		const desktop = await import("../runtime/gentle-shell-desktop.mjs");
+		stateFile = desktop.desktopPaths(process.env, homedir()).stateFile;
+		supportsDesktop = desktop.supportsDesktop;
+	} catch {
+		return;
+	}
+	if (!existsSync(stateFile)) return;
+	const warn = (reason) => process.stderr.write(`gentle-shell upgrade: could not refresh Gentle Shell Desktop's mods (${reason}); run 'gentle-shell desktop'.\n`);
+	try {
+		const next = bundled
+			? await resolveStartupRelaunch({ root: bundled.root, home: homedir(), platform: process.platform, env: process.env, argv: ["desktop", "--refresh"] })
+			: { command: process.execPath, args: [join(packageRoot, "bin", "gentle-shell.mjs"), "desktop", "--refresh"], env: process.env };
+		// next.args[0] is the target's bin/gentle-shell.mjs.
+		if (!supportsDesktop(dirname(dirname(next.args[0])))) return;
+		const result = spawnSync(next.command, next.args, { stdio: "inherit", env: next.env });
+		if (result.error) warn(result.error.message);
+		else if (result.status !== 0) warn(`exit ${result.status}`);
+	} catch (error) {
+		warn(error.message);
+	}
+}
+
+// `gentle-shell desktop` (Gentle Shell Desktop): before any Pi runtime check,
+// since it never runs Pi; lib/gentle-shell-desktop.ts owns the decisions.
+async function handleDesktopCommand(commandArgs) {
+	const { nodeDesktopIO, runDesktop } = await import("../runtime/gentle-shell-desktop.mjs");
+	const { askLine } = await import("../runtime/gentle-shell-uninstall.mjs");
+	return runDesktop({
+		args: commandArgs,
+		env: process.env,
+		home: homedir(),
+		platform: process.platform,
+		arch: process.arch,
+		cwd: process.cwd(),
+		interactive: process.stdin.isTTY === true && process.stdout.isTTY === true,
+		packageRoot,
+		shellVersion: ownPackageVersion(),
+		io: {
+			...nodeDesktopIO(),
+			// End of input or Ctrl+C answers No.
+			ask: (question) => askLine(question, { input: process.stdin, output: process.stdout }).catch(() => ""),
+			out: (line) => process.stdout.write(`${line}\n`),
+			err: (line) => process.stderr.write(`${line}\n`),
+		},
+	});
 }
 
 // `gentle-shell upgrade` in a bundled install: the latest release installed
@@ -1814,11 +2015,12 @@ async function handleBundledUpgrade(bundled, commandArgs) {
 			adapters: { latest: () => latestRelease(globalThis.fetch), distribution: (version) => fetchDistribution({ version }) },
 			out,
 		});
-		return 0;
 	} catch (error) {
 		process.stderr.write(`gentle-shell upgrade: ${error.message}${error.stderr ? `\n${error.stderr}` : ""}\n`);
 		return 1;
 	}
+	await refreshDesktopAfterUpgrade(bundled);
+	return 0;
 }
 
 // `gentle-shell update` in a bundled install: the newest published
@@ -1995,6 +2197,17 @@ async function startupUpdate(bundled, args, startupEnv) {
 	});
 }
 
+// Tells `gentle-shell upgrade` that this process still runs from its version folder, so prune keeps it.
+// A lease that cannot be written only means the version may be pruned early: never fatal.
+async function holdBundledVersion(bundled) {
+	if (!bundled) return;
+	try {
+		const { holdVersion, prefixLayout } = await import("../scripts/bundled-install.mjs");
+		const release = holdVersion(prefixLayout({ platform: process.platform, env: process.env, home: homedir(), root: bundled.root }), bundled.id);
+		process.once("exit", release);
+	} catch {}
+}
+
 async function main() {
 	// One launch only: never leak the update handoff opt-out into Pi or its tools.
 	const startupEnv = { ...process.env };
@@ -2002,7 +2215,7 @@ async function main() {
 	const args = parseLauncherArgs(process.argv.slice(2));
 	if (args.error !== undefined) fail(`${args.error}\nRun 'gentle-shell --help' for usage.`, 2);
 	if (args.help) {
-		process.stdout.write("Pi updates: update reinstalls the verified supplier of the Pi this launcher runs (a global Pi, or the\nShell package whose adjacent peer it is, at the same Shell version) and reads the resulting Pi version back.\nA linked source Shell updates its local Pi with its project manager and one matching lockfile;\npnpm may be newer than the declared minimum; npm must match its pin. No manager is downloaded;\nGit roots only, no lifecycle scripts or range changes. Root-only pnpm configuration is preserved;\nmulti-project/ancestor workspaces and conflicting lockfiles refuse before installation. Unknown ownership refuses; update --extensions-only stays Pi-only.\nPrefix-bundled Pi updates with gentle-shell upgrade.\n");
+		process.stdout.write("Pi updates: update resolves the newest published stable Pi and updates its verified supplier\n(a global Pi, or its Shell package at the same Shell version), then reads the Pi version back.\npnpm temporarily exempts only Pi and the @earendil-works packages it pins exactly (transitively) from\nminimumReleaseAge, merged into their existing exclusions; other exclusions and policy stay in force.\nA linked source Shell updates local Pi, and the directly declared @earendil-works packages (pi-ai, pi-tui)\nto the exact versions that Pi pins, with its project manager and one matching lockfile;\npnpm may be newer than the declared minimum; npm must match its pin. No manager is downloaded;\nGit roots only, no lifecycle scripts or manifest range changes. Root-only pnpm configuration is preserved;\nmulti-project/ancestor workspaces and conflicting lockfiles refuse before installation. Unknown ownership refuses; update --extensions-only stays Pi-only.\nPrefix-bundled update also selects the latest stable Pi; upgrade updates Shell.\n");
 		process.stdout.write(`${helpText()}\nBundled Engram memory: Shell shares the global Engram server on 127.0.0.1:7437, like other agents' hooks.\nA running server is reused only with verified /compatibility evidence; when nothing listens, Shell starts the\nbundled core's engram serve (default ~/.engram) and waits for that evidence. Otherwise ENGRAM_BIN is Shell's\nguard and memory stays off for that launch. Matching versions or updating alone do not prove compatibility.\nBack up existing data before manual changes; do not delete it or bypass the safety check.\nShell rechecks on every launch and remains usable without memory.\nAn explicit ENGRAM_BIN or ENGRAM_URL is kept and bypasses the guard.\n`);
 		process.exit(0);
 	}
@@ -2011,9 +2224,36 @@ async function main() {
 		else handleHomeCommand(args.commandArgs);
 		return;
 	}
+	if (args.command === "desktop") {
+		process.exitCode = await handleDesktopCommand(args.commandArgs);
+		return;
+	}
+	// `gentle-shell tower`: the same local web view as /gentle:tower, without a
+	// session or a Pi runtime; serves until SIGINT/SIGTERM.
+	if (args.command === "tower") {
+		const tower = parseTowerArgs(args.commandArgs);
+		if (tower.error !== undefined) fail(`gentle-shell tower: ${tower.error}\nRun 'gentle-shell --help' for usage.`, 2);
+		// The tower server is long-lived: keep its version folder from being pruned.
+		await holdBundledVersion(resolveBundledInstall({ packageRoot, platform: process.platform, fs: bundledFs }));
+		const { runTower } = await import("../runtime/tower-open.mjs");
+		process.exitCode = await runTower({ env: process.env, open: tower.open, port: tower.port, json: tower.json === true,
+			stdout: (text) => process.stdout.write(text), stderr: (text) => process.stderr.write(text) });
+		return;
+	}
+	// `setup --check [--json]`: read-only, so it runs before the bundled-install
+	// resolution, the startup update check, Pi resolution and the home bootstrap.
+	if (args.command === "setup") {
+		const setupArgs = parseSetupCheckArgs(args.commandArgs);
+		if (setupArgs.check) {
+			if (setupArgs.unrecognized !== undefined) fail(`Unrecognized argument for 'gentle-shell setup': ${setupArgs.unrecognized}\nRun 'gentle-shell --help' for usage.`, 2);
+			process.exitCode = handleSetupCheck(args, setupArgs.json);
+			return;
+		}
+	}
 	// The verification input applies to `--version` only (scripts/bundled-install.mjs upgradeBundled).
 	const verifying = args.version && args.command === undefined ? process.env[BUNDLED_VERIFY_ENV] : undefined;
 	const bundled = resolveBundledInstall({ packageRoot, platform: process.platform, fs: bundledFs, verifying });
+	await holdBundledVersion(bundled);
 	if (args.command === "memory") {
 		if (args.commandArgs.length !== 2 || args.commandArgs[0] !== "migrate" || args.commandArgs[1] !== "--confirm-quiescent") {
 			process.stderr.write(MIGRATION_USAGE);
@@ -2085,7 +2325,8 @@ async function main() {
 	if (!versionCheck.ok && !managedSelfUpdate) fail(versionCheck.message, 1);
 
 	if (args.version) {
-		process.stdout.write(`${describeVersion({ gentlePiVersion: ownPackageVersion(), piVersion: versionCheck.version, home })}\n`);
+		const describe = args.json === true ? describeVersionJson : describeVersion;
+		process.stdout.write(`${describe({ gentlePiVersion: ownPackageVersion(), piVersion: versionCheck.version, home })}\n`);
 		process.exit(0);
 	}
 
@@ -2120,14 +2361,7 @@ async function main() {
 	// brand-new --home directory with its own settings.json — after that
 	// bootstrap runs, "did this home already have content" can no longer be
 	// answered by looking at the directory.
-	let homeHadContentBeforeBootstrap = false;
-	if (existsSync(home.dir)) {
-		try {
-			homeHadContentBeforeBootstrap = readdirSync(home.dir).length > 0;
-		} catch {
-			homeHadContentBeforeBootstrap = false;
-		}
-	}
+	const homeHadContentBeforeBootstrap = homeHasContent(home.dir);
 
 	// Isolated-home bootstrap: only on a home gentle-shell has not seen before
 	// (link never bootstraps — it reuses the user's own pi agent home as-is).
@@ -2317,6 +2551,9 @@ async function main() {
 			// Only this final decision starts the shared server, and Pi gets its
 			// URL only once the server verified.
 			if (bundledMemory.spawn) bundledMemory = await startSharedEngram();
+			// S1/S4: with the shared server ready, the live GET /runtime-contract is
+			// compared with the companion's file. Warn only.
+			if (bundledMemory.policy === "allow") await warnLiveEngramContractMismatch(home);
 			if (bundledMemory.notice) process.stderr.write(`gentle-shell: ${bundledMemory.notice}\n`);
 		}
 		bundledEnv = bundledProcessEnv();
@@ -2371,7 +2608,7 @@ async function main() {
 		resumeHandoff?.dispose();
 		fail(`Could not start pi: ${error.message}`, 1);
 	});
-	child.on("exit", (code, signal) => {
+	child.on("exit", async (code, signal) => {
 		const exitCode = signal ? signalExitCode(signal) : ((code ?? 1) || updateExitCode);
 		if (resumeHandoff) {
 			const hint = planResumeHint({
@@ -2391,6 +2628,30 @@ async function main() {
 				process.stdout.once("error", () => process.exit(exitCode));
 				process.stdout.write(hint, () => process.exit(exitCode));
 				return;
+			}
+		}
+		// T4 (S2, S5): after the `pi update --extensions` child completes for a
+		// bundled, Shell-owned home, run the same companion verification that setup
+		// and launch run, instead of skipping it because a piSubcommand is set: the
+		// migration above un-pins the source, Pi replaces it with @latest, and
+		// nothing else re-verifies the replaced companion. Warn only: a successful
+		// update is never reported as failed because of this, the user's package
+		// selection is never rewritten or deleted, and the version found after the
+		// update is reported. A signal-killed child did not complete; the next
+		// launch re-verifies as always.
+		// `signal` is null, not undefined, on a normal exit; keep the truthiness the
+		// exit code above already relies on.
+		if (bundled && extensionUpdate && !signal && ownsCompanionHome(home, homeHadContentBeforeBootstrap)) {
+			try {
+				const companion = await ensureEngramCompanion(home, runtime, ["ignore", 2, 2], 10000, homeHadContentBeforeBootstrap);
+				if (companion.ok) {
+					const version = JSON.parse(readJsonIfExists(join(home.dir, "npm", "node_modules", "gentle-engram", "package.json")) ?? "null")?.version;
+					if (typeof version === "string") await writeStderrAndFlush(`gentle-shell: gentle-engram ${version} verified after the extensions update\n`);
+				} else {
+					await writeStderrAndFlush(`${companion.message}\n`);
+				}
+			} catch (error) {
+				await writeStderrAndFlush(`gentle-shell: could not verify the gentle-engram companion after the extensions update (${error.message}); continuing\n`);
 			}
 		}
 		process.exit(exitCode);

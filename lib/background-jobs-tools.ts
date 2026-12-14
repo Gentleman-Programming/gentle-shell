@@ -4,9 +4,9 @@
 // delivery router), so this module never sends messages itself.
 
 import { keyHint, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BASH_BACKGROUND_TOOL, MAX_RUNNING_JOBS, MONITOR_TOOL, type JobRecord, type JobRegistry } from "./background-jobs.ts";
+import { BASH_BACKGROUND_TOOL, MAX_RUNNING_JOBS, MONITOR_TOOL, waitForJobStop, type JobRecord, type JobRegistry } from "./background-jobs.ts";
 import { MONITOR_BATCH_MS, MONITOR_FLOOD_LINES, MONITOR_FLOOD_WINDOW_MS, MONITOR_LINES_PER_NOTICE, MONITOR_MAX_TIMEOUT_SECONDS, type MonitorBatch, type MonitorController, type MonitorStopReason } from "./background-monitor.ts";
-import { CARD_TONE, renderCard, type CardTheme } from "./shell-card.ts";
+import { CARD_TONE, cachedCard, renderCard } from "./shell-card.ts";
 import { sanitizeTerminalText } from "./terminal-theme.ts";
 
 export const JOB_NOTICE_TYPE = "gentle-jobs.notice";
@@ -23,6 +23,12 @@ export function formatJobDuration(ms: number): string {
 const quoted = (job: JobRecord) => `${job.id} ("${job.label}")`;
 const noun = (job: JobRecord) => (job.kind === "monitor" ? "Monitor" : "Background job");
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+const JOB_WAIT_TEXT = "Continue independent in-scope work now; end the turn to wait only when none remains.";
+
+/** What changed on the registry, so a listener can ignore a no-op stop. */
+export type BackgroundJobsChange =
+	| { kind: "start"; job: JobRecord }
+	| { kind: "stop"; job: JobRecord; changed: boolean };
 
 /** One-line outcome, shared by the notice, the list, and the jobs view. */
 export function jobOutcome(job: JobRecord): string {
@@ -42,6 +48,13 @@ export function jobNoticeText(job: JobRecord): string {
 	if (job.tail.length > 0) lines.push("Last output:", ...job.tail);
 	else lines.push("No output.");
 	lines.push(`Full output: ${job.outputPath} (read it with the read tool if you need more).`);
+	const failed = job.status === "failed" || (job.status === "exited" && job.exitCode !== 0);
+	// A human stop is an explicit limit on this job, never an obstacle to work around.
+	lines.push(job.status === "stopped"
+		? "The user stopped this job: that is an explicit limit on it. Do not restart it; continue only independent authorized work."
+		: failed
+			? "This failure is an obstacle, not the end of the task: read the result, diagnose the cause, and continue the authorized work that depended on this job."
+			: "This result does not end the task: read it and continue the authorized work that depended on this job.");
 	return lines.join("\n");
 }
 
@@ -58,14 +71,14 @@ export function monitorStoppedText(job: JobRecord, reason: MonitorStopReason): s
 	const output = `Full output: ${job.outputPath}`;
 	if (reason === "timeout") {
 		const limit = job.timeoutSeconds === undefined ? "its timeout" : `its ${job.timeoutSeconds}s timeout`;
-		return `Monitor ${quoted(job)} reached ${limit} after ${events} and was stopped. Start a new monitor if you still need to watch it.\n${output}`;
+		return `Monitor ${quoted(job)} reached ${limit} after ${events} and ended. This is the limit you set with timeout_seconds, not a failure or a user stop. Start a new monitor only if watching is still needed for authorized work and other limits allow it.\n${output}`;
 	}
 	return `Monitor ${quoted(job)} was stopped: it printed more than ${MONITOR_FLOOD_LINES} lines within ${MONITOR_FLOOD_WINDOW_MS / 1000}s (${events}). Narrow the command's filter before watching it again.\n${output}`;
 }
 
-function listLine(job: JobRecord, now: number): string {
+function listLine(job: JobRecord, now: number, stopping: boolean): string {
 	const ended = job.endedAt ?? now;
-	const status = `${job.kind === "monitor" ? "monitor " : ""}${job.status === "exited" ? `exited ${job.exitCode ?? "?"}` : job.status}`;
+	const status = `${job.kind === "monitor" ? "monitor " : ""}${stopping ? "stopping" : job.status === "exited" ? `exited ${job.exitCode ?? "?"}` : job.status}`;
 	return `${job.id} · ${status} · ${job.label} · ${formatJobDuration(ended - job.startedAt)} · ${job.outputPath}`;
 }
 
@@ -79,7 +92,7 @@ export interface BackgroundJobToolsOptions {
 	sessionId(ctx: ExtensionContext): string;
 	now(): number;
 	/** Called after a job starts or stops, so views can refresh. */
-	onChange?(): void;
+	onChange?(change: BackgroundJobsChange): void;
 	/** Starts and stops monitors; without it the monitor tool is not offered. */
 	monitors?: MonitorController;
 }
@@ -95,10 +108,10 @@ export function registerBackgroundJobTools(pi: ExtensionAPI, options: Background
 		name: BASH_BACKGROUND_TOOL,
 		label: "Bash (background)",
 		description: [
-			"Run a shell command in the background and return a job id at once. You are notified once, automatically, when it exits (exit code, last output lines, output file); do not poll, sleep, or delegate a subagent to wait.",
-			"Use synchronous bash for local, finite, deterministic checks reasonably expected to finish within 30 seconds, with an explicit timeout <= 30 seconds (30 included). Use bash_background for longer or unknown duration, external waits, CI, builds, and servers, including deploys and long tests. Report a timeout as failure; never automatically retry, restart, or migrate it to background. Preserve RED/GREEN and public-check exit codes, stdout, and stderr; do not defer or batch Engram bugfix saves and session summaries or bypass RDD. This is guidance, not a performance guarantee.",
-			"Put the wait condition inside the command so its exit is the event, e.g. `gh run watch <run-id> --exit-status` or `until curl -sf localhost:3000/health; do sleep 1; done`.",
-			`Output goes to a file you can read with the read tool. Stop a job with job_stop; list jobs with job_list. At most ${MAX_RUNNING_JOBS} run at once.`,
+			"Run a shell command in background; return a job id at once. One automatic exit notice gives the exit code, tail and log path. Do not poll, sleep, or delegate a subagent to wait.",
+			"Use synchronous bash for local, finite, deterministic checks likely to finish within 30s (explicit timeout <= 30s, inclusive). Use bash_background for longer or unknown duration, external waits, CI, builds, servers, deploys, and long tests. Report synchronous timeouts as failures. Read output and diagnose the cause. Rerun with a fix within explicit limits, never the same timed-out invocation. If duration is the cause, say so; the same command may run in background. Preserve RED/GREEN and public-check exit codes, stdout, and stderr; do not defer or batch Engram bugfix saves and session summaries or bypass RDD. Guidance, not a performance guarantee.",
+			"Put the wait condition in the command so exit notifies, e.g. `gh run watch <run-id> --exit-status` or `until curl -sf localhost:3000/health; do sleep 1; done`.",
+			`Read the log with read. Stop with job_stop; list with job_list. Max ${MAX_RUNNING_JOBS} running jobs.`,
 		].join(" "),
 		parameters: {
 			type: "object",
@@ -113,9 +126,9 @@ export function registerBackgroundJobTools(pi: ExtensionAPI, options: Background
 			const input = params as { command?: unknown; label?: unknown };
 			if (typeof input.command !== "string" || !input.command.trim()) throw new Error("bash_background requires a non-empty command");
 			const job = registry.start({ command: input.command, cwd: ctx.cwd, ownerSessionId: options.sessionId(ctx), label: typeof input.label === "string" ? input.label : undefined });
-			options.onChange?.();
+			options.onChange?.({ kind: "start", job });
 			return text(
-				`Started background job ${quoted(job)}.\nOutput: ${job.outputPath}\nYou will be notified once when it exits; keep working or end your turn. Stop it with job_stop.`,
+				`Started background job ${quoted(job)}.\nOutput: ${job.outputPath}\nYou will be notified once when it exits. ${JOB_WAIT_TEXT} Resume dependent work on the exit notice. Stop it with job_stop.`,
 				jobDetails(job),
 			);
 		},
@@ -146,9 +159,9 @@ export function registerBackgroundJobTools(pi: ExtensionAPI, options: Background
 			if (typeof input.command !== "string" || !input.command.trim()) throw new Error("monitor requires a non-empty command");
 			const timeoutSeconds = typeof input.timeout_seconds === "number" ? input.timeout_seconds : Number.NaN;
 			const job = monitors.start({ command: input.command, cwd: ctx.cwd, ownerSessionId: options.sessionId(ctx), label: typeof input.label === "string" ? input.label : undefined, timeoutSeconds });
-			options.onChange?.();
+			options.onChange?.({ kind: "start", job });
 			return text(
-				`Started monitor ${quoted(job)} for up to ${timeoutSeconds}s.\nOutput: ${job.outputPath}\nEach new output line reaches you as an event; keep working or end your turn. Stop it with job_stop.`,
+				`Started monitor ${quoted(job)} for up to ${timeoutSeconds}s.\nOutput: ${job.outputPath}\nEach new output line reaches you as an event. ${JOB_WAIT_TEXT} Resume work on relevant events or the exit notice. Stop it with job_stop.`,
 				jobDetails(job),
 			);
 		},
@@ -157,17 +170,31 @@ export function registerBackgroundJobTools(pi: ExtensionAPI, options: Background
 	pi.registerTool({
 		name: "job_stop",
 		label: "Stop background job",
-		description: "Stop a background job started with bash_background, killing its whole process tree. A stopped job sends no exit notice.",
+		description: "Request cancellation of this session's background job or monitor. Wait briefly for its shell runner to end; this does not verify descendant termination. A stopped job sends no exit notice.",
 		parameters: { type: "object", additionalProperties: false, required: ["job_id"], properties: { job_id: { type: "string" } } } as never,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const id = (params as { job_id?: unknown }).job_id;
 			const job = typeof id === "string" ? owned(ctx, id) : undefined;
 			if (!job) throw new Error(`No background job ${String(id)} in this session. Use job_list to see this session's jobs.`);
-			const wasRunning = job.status === "running";
+			const stopping = registry.isStopping(job.id);
+			if (job.status !== "running" && !stopping) {
+				options.onChange?.({ kind: "stop", job, changed: false });
+				const caveat = job.status === "stopped" ? " Process-tree termination is unconfirmed." : "";
+				return text(`${quoted(job)} was already ${jobOutcome(job)}.${caveat}`, jobDetails(job));
+			}
 			options.monitors?.cancel(job.id);
-			registry.stop(job.id);
-			options.onChange?.();
-			return text(wasRunning ? `Stopped ${quoted(job)}.` : `${quoted(job)} was already ${jobOutcome(job)}.`, jobDetails(job));
+			const run = registry.requestStop(job.id);
+			if (run) {
+				// Report the real settlement even if it happens after our deadline.
+				await waitForJobStop(run.then(() => {
+					if (!stopping) options.onChange?.({ kind: "stop", job, changed: true });
+				}));
+			}
+			const details = jobDetails(job);
+			if (registry.isStopping(job.id)) {
+				return text(`Stop requested for ${quoted(job)}; the runner has not ended.`, { gentleJobs: { ...details.gentleJobs, status: "stopping" } });
+			}
+			return text(`Stop requested for ${quoted(job)}. The shell runner ended; process-tree termination is unconfirmed.`, details);
 		},
 	});
 
@@ -180,7 +207,7 @@ export function registerBackgroundJobTools(pi: ExtensionAPI, options: Background
 			const jobs = registry.list(options.sessionId(ctx));
 			if (jobs.length === 0) return text("No background jobs in this session.");
 			const now = options.now();
-			return text(jobs.map((job) => listLine(job, now)).join("\n"), { gentleJobs: { count: jobs.length } });
+			return text(jobs.map((job) => listLine(job, now, registry.isStopping(job.id))).join("\n"), { gentleJobs: { count: jobs.length } });
 		},
 	});
 
@@ -190,13 +217,13 @@ export function registerBackgroundJobTools(pi: ExtensionAPI, options: Background
 		const lines = sanitizeTerminalText(content).split("\n");
 		const tone = details?.event === "events" ? CARD_TONE.INFO
 			: details?.status === "exited" && details.exitCode === 0 ? CARD_TONE.SUCCESS : CARD_TONE.ERROR;
-		let hint: string;
-		try { hint = keyHint("app.tools.expand", renderOptions.expanded ? "collapse" : "expand"); } catch { hint = renderOptions.expanded ? "collapse" : "expand"; }
-		return {
-			render(width: number) {
-				return renderCard({ title: details?.kind === "monitor" ? "Monitor" : "Background job", subtitle: details?.label, body: lines, tone, glyph: JOB_GLYPH }, theme as CardTheme, width, { expanded: renderOptions.expanded, previewRows: 3, hint });
-			},
-			invalidate() {},
-		};
+		const expanded = renderOptions.expanded;
+		const card = { title: details?.kind === "monitor" ? "Monitor" : "Background job", subtitle: details?.label, body: lines, tone, glyph: JOB_GLYPH };
+		return cachedCard((width) => {
+			const action = expanded ? "collapse" : "expand";
+			let hint: string;
+			try { hint = keyHint("app.tools.expand", action); } catch { hint = action; }
+			return renderCard(card, theme, width, { expanded, previewRows: 3, hint });
+		});
 	});
 }

@@ -11,6 +11,7 @@ A custom entry uses `customType: "gentle-pi.session-profile/v1"` and one payload
 ```json
 {"kind":"bind","origin":"user","name":"work","modelProfiles":{"worker":{"model":"provider/model"},"orchestrator":{"thinking":"high"}}}
 {"kind":"bind","origin":"user","name":"work","modelProfiles":{"worker":{"model":"provider/model"}},"startup":"none"}
+{"kind":"bind","origin":"user","name":"work","modelProfiles":{"worker":{"model":"provider/edited"}},"snapshot":true,"sourceDigest":"<sha256 hex>"}
 {"kind":"bind","origin":"local","name":"team","modelProfiles":{"worker":{"model":"provider/model"},"orchestrator":{"model":"provider/model"}}}
 {"kind":"clear"}
 {"kind":"clear","startup":"none"}
@@ -19,6 +20,7 @@ A custom entry uses `customType: "gentle-pi.session-profile/v1"` and one payload
 | Payload | Meaning |
 | --- | --- |
 | `bind`, origin `user` | An explicit choice (Use in this session). An optional `startup` field holds the session's startup state: `{"origin","name","modelProfiles"}` with origin `local`, `repo` or `global`, or `"none"`. |
+| `bind`, origin `user`, with `snapshot: true` | A private snapshot (gentle-shell#3840): an edited copy bound to this session only. `name` is the saved profile it was edited from — provenance, never a routing lookup. Optional `sourceDigest` is the digest of the saved definition at snapshot time, notice evidence only. |
 | `bind`, origin `local`, `repo` or `global` | A startup record: the profile the session started with and the layer it came from. `modelProfiles` is the full normalized definition, `orchestrator` included; launch routing uses its role entries only. |
 | `clear` | A legacy clear: no session profile, startup state unknown. |
 | `clear` with `startup: "none"` | The session started with no profile in any layer. |
@@ -27,13 +29,62 @@ The decoder accepts the closed origin set `user`, `local`, `repo`, and `global`.
 A malformed `startup` field is dropped, so the record keeps the routing a v1
 reader gives it, and a `startup` on a clear other than `"none"` reads as a
 legacy clear. A v1 reader ignores `startup`, reads a startup record as an
-explicit choice and a clear with `startup: "none"` as a clear; launch routing
-is the same except in the case gentle-shell#2742 section 2 documents (a session
-that started with no profile, resumed by a v1 version after a default
-appeared). A bound empty snapshot is not a
-clear. Snapshots are detached, known invalid fields reject the whole binding,
-and unknown extra fields carry no routing meaning. Existing route normalization
-supports legacy model strings and `effort`; valid `thinking` takes precedence.
+explicit choice and a clear with `startup: "none"` as a clear. Launch routing
+is the same except in the documented divergences:
+
+| Case | Current version | A v1 reader |
+| --- | --- | --- |
+| No profile at start, a default appeared since (gentle-shell#2742 section 2) | Keeps no session profile | Routes the default that appeared |
+| `follow` mode on a recorded startup bind (gentle-shell#1064 A3) | Ignores the startup bind and resolves the current defaults; an explicit choice still wins | Routes the recorded bind |
+| A session recorded at its own start, resumed (gentle-shell#1064 A3) | Resumes on the recorded startup state, origin and full definition included | Reads the same record as an explicit choice and routes it |
+
+A bound empty snapshot is not a clear. Snapshots are detached, known invalid
+fields reject the whole binding, and unknown extra fields carry no routing
+meaning. Existing route normalization supports legacy model strings and
+`effort`; valid `thinking` takes precedence.
+
+## Startup record
+
+A session records its startup state at its own start, at the same moment it
+freezes it in memory: the startup bind with its origin and full normalized
+definition, orchestrator included, or the `clear` marked `startup: "none"` when
+no profile resolves in any layer. Nothing else is a session's start, so a
+resume, fork, reload or child session writes no record. A session from before
+this record was introduced writes nothing and keeps its previous behavior: it
+freezes on resume, and clear appends a legacy clear. A session with no session
+file has nothing to append, so only the in-memory freeze carries its state.
+
+A `follow` session never writes a startup record and, when reading, ignores a
+startup bind and resolves the current defaults; an explicit choice still wins.
+The Fast tier follows the same rule, so a `follow` session reads the default
+tier of its own start rather than a recorded startup orchestrator.
+
+On resume the record supplies the startup state reviewers and the Fast tier
+read, orchestrator included. The live model is not switched again: Pi restores
+the session's model from its own `model_change` entries.
+
+## Private snapshot (B1)
+
+Use in this session with unsaved routing edits binds the edited copy as a
+private snapshot and writes nothing to `profiles.json`; without edits it binds
+the saved profile exactly as before. The copy is the authority: launches,
+reviewers and resume route it whether or not the saved profile still exists or
+still matches. The snapshot is not a saved profile — it has no store entry,
+cannot be made default, and is not listed as a store profile. Saving it on
+purpose is B3 (gentle-shell#2716).
+
+The marker is v1-additive: a v1 reader decodes the record as an ordinary
+explicit choice and routes the same copy. Only the label differs — the current
+version shows `name (snapshot)`, a v1 version shows `name (session)` — and a v1
+version raises its definition-drift notice when the copy differs from the
+store, which is factually true. The current version suppresses that notice for
+snapshots: divergence from the store is their purpose. Instead, when
+`sourceDigest` is present and the saved definition's digest
+(`profileDefinitionDigest` in `lib/agent-profiles.ts`) differs, one
+informational notice per distinct source change says the saved profile changed
+since the snapshot and the session keeps its edited copy. A deleted source
+stays silent. Clear, fork, branch switch, follow mode and child sessions
+follow the same rules as any explicit choice.
 
 ## Replay
 

@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { YoloSessionPolicy, YOLO_DIRECTIVE, YOLO_STATUS_TEXT, SUPER_YOLO_STATUS_TEXT, AUTO_MODE_NOTICE, updateYoloPrompt, registerYoloSessionPolicy, discoverYoloUiAdapter } from "../lib/yolo-session-policy.ts";
+import { YoloSessionPolicy, YOLO_DIRECTIVE, YOLO_STATUS_TEXT, SUPER_YOLO_STATUS_TEXT, AUTO_MODE_NOTICE, updateYoloPrompt, registerYoloSessionPolicy, discoverYoloUiAdapter, isSuperYoloSession } from "../lib/yolo-session-policy.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ReviewSessionIdentity } from "../lib/review-session-standing-permission.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
@@ -66,6 +66,8 @@ test("active-only structured directive qualifies defaults and is removed from re
 	// standing-permitted: no permission questions for those reads.
 	assert.match(YOLO_DIRECTIVE, /non-sensitive.*outside the workspace/is);
 	assert.match(YOLO_DIRECTIVE, /skills/);
+	// A program may load a secret file the agent never reads (odd/tasks/sensitive-path-program-arguments.md S4).
+	assert.ok(YOLO_DIRECTIVE.includes("Running a project command that makes another program load sensitive files is allowed; opening, printing, copying or transmitting their contents is not."));
 	updateYoloPrompt(options, false);
 	assert.equal(options.appendSystemPrompt, "existing harness");
 });
@@ -325,4 +327,21 @@ test("legacy mode and default commands retain their independent session and save
 	assert.equal(h.changes(), before);
 	assert.equal(h.prompts.length, 0);
 	assert.equal(h.confirms(), 0);
+});
+
+// path-consent-reads-and-children S2: the launcher reads which session is settled in Super Yolo.
+test("only the live session settled in Super Yolo is shared with the launcher; leaving it, or the session, revokes it", async t => {
+	const h = selectorHost(t);
+	const manager = h.context.sessionManager;
+	assert.equal(isSuperYoloSession(manager), false);
+	await h.run("gentle:mode", "super-yolo");
+	assert.equal(isSuperYoloSession(manager), true);
+	for (const mode of ["normal", "auto", "yolo"]) {
+		await h.run("gentle:mode", mode);
+		assert.equal(isSuperYoloSession(manager), false, mode);
+	}
+	await h.run("gentle:mode", "super-yolo");
+	h.setSession();
+	assert.equal(isSuperYoloSession(manager), false, "a replaced session id never inherits the grant");
+	assert.equal(isSuperYoloSession(undefined), false);
 });

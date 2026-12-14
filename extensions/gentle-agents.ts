@@ -5,14 +5,18 @@ import type { ThinkingLevel } from "../lib/model-routing-authority.ts";
 import { agentsViewKey, agentsCollapseKey, agentsStopKey } from "../lib/agents-keys.ts";
 import { loadKeymaps } from "../lib/keymaps.ts";
 import { CHILD_TIER_ENV } from "../lib/openai-fast-tier.ts";
+import { CONTROLLED_ENGINEERING_ENV, workflowFromProfile, type ControlledEngineeringRole } from "../lib/orchestrator-mode-policy.ts";
 import { spawn } from "node:child_process";
 import { Type } from "typebox";
 import { recordReviewMutation } from "../lib/review-reminder-receipt.ts";
 import { SESSION_CHANGE_RELAY } from "../lib/session-changes.ts";
 import { publishForeignSessionChange } from "../lib/session-change-capture.ts";
+import { grantedChildPaths, PATH_CONSENT_PARENT_ASKS_ENV, recordRepositoryRootGrant } from "../lib/path-consent-fence.ts";
+import { isSuperYoloSession, PARENT_SUPER_YOLO_ENV } from "../lib/yolo-session-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, SessionWorktreeRegistry, nativeRootSpelling, resolveSessionWorktree, type WorktreeResolver } from "../lib/session-worktree-registry.ts";
 import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
+import { createPromptQueue } from "../lib/prompt-queue.ts";
 import { MESSAGING_REASON_MAX_UTF8_BYTES, MESSAGING_REASON_MIN_CHARACTERS, normalizeMessagingReason, SessionMessagingGrants } from "../lib/session-messaging-grants.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -21,10 +25,12 @@ import os from "node:os";
 import { join, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLocalBashOperations, keyHint, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createJobRegistry, isStandaloneSleep, type JobExecOperations, type JobRecord } from "../lib/background-jobs.ts";
-import { JOB_GLYPH, JOB_NOTICE_TYPE, jobDetails, jobNoticeText, monitorEventsText, monitorStoppedText, registerBackgroundJobTools } from "../lib/background-jobs-tools.ts";
+import { createJobRegistry, isStandaloneSleep, waitForJobStop, type JobExecOperations, type JobRecord } from "../lib/background-jobs.ts";
+import { JOB_GLYPH, JOB_NOTICE_TYPE, jobDetails, jobNoticeText, monitorEventsText, monitorStoppedText, registerBackgroundJobTools, type BackgroundJobsChange } from "../lib/background-jobs-tools.ts";
 import { createMonitorController, mergeMonitorBatches, type MonitorNotice } from "../lib/background-monitor.ts";
-import { JobsView } from "../lib/jobs-view.ts";
+import { DESKTOP_JOBS_SERVICE_CHANNEL, DESKTOP_JOBS_SERVICE_SCHEMA, projectDesktopJob, projectDesktopJobOutput, selectDesktopJobs, type DesktopJobsCancelOutcome, type DesktopJobsOutputOutcome, type DesktopJobsOwnerRead, type DesktopJobsService } from "../lib/desktop-rpc-jobs.ts";
+import { DESKTOP_AGENTS_SERVICE_CHANNEL, DESKTOP_AGENTS_SERVICE_SCHEMA, accumulateTaskUsage, projectDesktopAgent, projectDesktopAgentThread, selectDesktopAgents, type DesktopAgentsCancelOutcome, type DesktopAgentsOwnerRead, type DesktopAgentsService, type DesktopAgentsThreadOutcome } from "../lib/desktop-rpc-agents.ts";
+import type { JobsView } from "../lib/jobs-view.ts";
 import { JOBS_FINISHED_TTL_MS } from "../lib/jobs-widget.ts";
 import { JOBS_SIDEBAR_EVENT, JOBS_STATUS_KEY } from "../lib/jobs-sidebar-state.ts";
 import { Text, truncateToWidth, type Component, type TUI } from "@earendil-works/pi-tui";
@@ -34,6 +40,7 @@ import { NativePointerRegion } from "../lib/native-pointer-region.ts";
 import { resolveVisualSettings } from "../lib/visual-customization-policy.ts";
 import { createCompletionQueue } from "../lib/agents-completion-delivery.ts";
 import { createAgentMessageQueue, type PendingAgentMessage } from "../lib/agents-message-delivery.ts";
+import { capReport, withReportCap } from "../lib/agents-report-cap.ts";
 import { parseModelRef, AGENT_MODE, PROFILE_SOURCE, PROVIDER_REVIEW_ROLES, discoverAgents, formatModelRef, loadAgentsConfig, resolveAgentProfile, unmatchedProfileKeys, withPinnedModelProfiles, type AgentDefinition, type AgentMode, type ProfileSource } from "../lib/agents-config.ts";
 import { freezeSessionProfileAtStartup, inheritedProfileDriftNotice, resolveSessionProfile, sessionProfileRoutingAt, type InheritedProfileOptions, type SessionProfileResolution } from "../lib/session-profile-freeze.ts";
 import { resolveProfilePin, resolveUnversionedProjectProfile } from "../lib/agent-profile-pin.ts";
@@ -41,16 +48,16 @@ import { requireSessionProfileAuthority } from "../lib/session-profile-authority
 import { resolveBackgroundSubagentsPolicy } from "../lib/background-subagents-policy.ts";
 import { installBackgroundCacheWarming } from "../lib/background-cache-warming.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, TASK_EVENT, TASK_STATUS, TaskStore, type AskRequest, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type RunningTool, type TaskRequest } from "../lib/agents-runner.ts";
 import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
-import { ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
+import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
 import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
 import { hasReviewSessionPermission, resolveCanonicalGitRepositoryIdentitySync, type ReviewSessionManager } from "../lib/review-session-standing-permission.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask, type StoredTask } from "../lib/agents-history.ts";
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
-import { AgentsView } from "../lib/agents-view.ts";
+import type { AgentsView } from "../lib/agents-view.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
 import { PresencePublisher, sanitizeDisplayLabel, listPresence, sessionHash } from "../lib/orchestrator-presence.ts";
 import { incomingMessageCard, outgoingMessageCall, outgoingMessageResult, type OrchestratorMessageDetails } from "../lib/orchestrator-message-card.ts";
@@ -65,18 +72,21 @@ import { decodeWorkDescriptor } from "../lib/orchestrator-work.ts";
 import { validateWorkFilter, searchPublishedWork } from "../lib/orchestrator-work-search.ts";
 import { OrchestratorScopeCache, type RepositoryFact } from "../lib/orchestrator-scope.ts";
 import { createRpcActivityPublisher, type RpcActivityPublisher } from "../lib/agents-rpc-publisher.ts";
-import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
+import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { HERDR_BUSY_CHANNEL, nextHerdrBusyAction, type HerdrBusyEmitted } from "../lib/herdr-busy.ts";
-import { AGENTS_GLYPH, agentsCardTone, agentsSpend, agentsSummary, renderAgentsAlert, renderAgentsCard, renderAgentsSection, widgetExpiryMs, widgetRows } from "../lib/agents-widget.ts";
-import { CARD_TONE, cardAwaitingResult, cardBodyRows, cardBottom, cardInnerWidth, cardRunningLine, cardTop, floatRows, headingFits, markCardResult, panelHeaderRow, panelInnerWidth, renderCard, type CardRowContext, type CardTheme, type CardTone } from "../lib/shell-card.ts";
+import { HERDR_DESKTOP_TASKS, HERDR_DESKTOP_TASKS_REQUEST, HERDR_DESKTOP_TASK_FINISHED, HERDR_DESKTOP_JOBS, HERDR_DESKTOP_JOB_SETTLED, HERDR_DESKTOP_CONSULT, HERDR_DESKTOP_SEND, HERDR_DESKTOP_INBOUND, type HerdrDesktopInbound, type HerdrDesktopJobSettled } from "../lib/herdr-desktop-events.ts";
+import { AGENTS_GLYPH, agentsCardTone, agentsSpend, agentsSummary, formatElapsed, renderAgentsAlert, renderAgentsCard, renderAgentsSection, widgetExpiryMs, widgetRows } from "../lib/agents-widget.ts";
+import { CARD_TONE, cachedCard, cardAwaitingResult, cardBodyRows, cardBottom, cardInnerWidth, cardRunningLine, cardTop, floatRows, headingFits, markCardResult, panelHeaderRow, panelInnerWidth, renderCard, type CardRowContext, type CardTheme, type CardTone } from "../lib/shell-card.ts";
 import { openInExternalEditor } from "./gentle-shell.ts";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
 import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
 import { allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
 import { CHILD_METRICS_EVENT, CHILD_METRICS_REVOKED, childEvent, launchSelection, type LaunchSelection } from "../lib/runtime-metrics-children.ts";
 import { runtimeMetricsEnvAllows, type RuntimeMetricsPolicyDeps } from "../lib/runtime-metrics-policy.ts";
-import { publishTaskStatusChanges } from "../lib/notification-events.ts";
+import { NOTIFICATION_ATTENTION_EVENT, publishTaskStatusChanges } from "../lib/notification-events.ts";
+import { appendSystemPromptOnce } from "../lib/append-system-prompt.ts";
+import { codemodeReaches, COORDINATION_TOOLS_ROUTE, hideBehindCodemode } from "../lib/hidden-tools.ts";
 
 // Gentle Agents: subagents as isolated `pi --mode rpc` children, a task
 // store that notifies per task, and a Gentle Shell card above the editor.
@@ -86,8 +96,6 @@ import { publishTaskStatusChanges } from "../lib/notification-events.ts";
 export const AGENTS_WIDGET_KEY = "gentle-agents";
 export const AGENTS_COMMAND_NAME = "gentle:agents";
 export const JOBS_COMMAND_NAME = "gentle:jobs";
-// How long session shutdown waits for stopped jobs to close their logs.
-const JOBS_SHUTDOWN_GRACE_MS = 2000;
 export const AGENTS_RESULT_TYPE = "gentle-agents.result";
 export const AGENTS_MESSAGE_TYPE = "gentle-agents.message";
 export const AGENTS_ORCHESTRATOR_MESSAGE_TYPE = "gentle-agents.orchestrator-message";
@@ -161,6 +169,8 @@ export const INPUT_PROMPT_GRACE_MS = 2000;
 // after the grace at most this many times in a row, so a permanently broken
 // runtime never retries forever.
 const PARENT_DELIVERY_RETRY_LIMIT = 3;
+// A swallowed wake or aborted delivery may never start a consuming turn.
+const HERDR_INBOUND_TTL_MS = 300_000;
 
 const retiredSddAgent = (name: string): boolean => /^sdd(?:-|$)/.test(name);
 
@@ -188,6 +198,13 @@ export interface SessionTransportFactory {
 	createListener(registry: SessionTransportRegistry, sessionId: string, onNotification: (notification: ReceivedNotification) => Promise<void>): SessionTransportListener;
 	createClient(registry: SessionTransportRegistry, sessionId: string): SessionTransportClient;
 }
+
+/** Which Controlled Engineering section each child agent gets (controlled-engineering S3). */
+const CONTROLLED_ENGINEERING_AGENT_ROLES: Partial<Record<string, ControlledEngineeringRole>> = {
+	"gentle-ai-worker": "writer",
+	"jd-fix-agent": "writer",
+	"gentle-ai-verify": "verify",
+};
 
 export interface AgentsDeps extends RunnerDeps {
 	home: string;
@@ -447,7 +464,8 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	// agent_settled reports the jobs still running so the runner can drain before
 	// it requests the orderly shutdown.
 	pi.on("agent_settled", () => reportJobs());
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", async () => {
+		await waitForJobStop(jobs.stopAll(), overrides.schedule);
 		if (!outputDir) return;
 		const dir = outputDir;
 		outputDir = undefined;
@@ -498,10 +516,16 @@ function taskDetails(task: TaskRecord): Record<string, unknown> {
 	return { gentleAgents: { taskId: task.id, agent: task.agent, status: task.status, mode: task.mode, cwd: task.cwd, label: task.label, turns: task.turns, toolCalls: task.toolCalls, lastStep: task.lastStep, model: task.model, ...(task.thinking ? { thinking: task.thinking } : {}), ...(task.error ? { error: task.error } : {}) } };
 }
 
-export function describeTask(task: TaskRecord): string {
+export function describeTask(task: TaskRecord, liveLines: readonly string[] = []): string {
 	const head = `${task.id} · ${task.agent} · ${task.status} · ${task.mode}`;
 	const detail = task.error ? `\n${task.error}` : "";
-	return `${head} · cwd: ${task.cwd} · ${task.turns} turns · ${task.toolCalls} tool calls · last: ${task.lastStep}${detail}`;
+	return `${head} · cwd: ${task.cwd} · ${task.turns} turns · ${task.toolCalls} tool calls · last: ${task.lastStep}${detail}${liveLines.map((line) => `\n${line}`).join("")}`;
+}
+
+// S19: which command a live task runs, since when, and its latest output (bounded and redacted by the runner).
+function runningToolLine(tool: RunningTool, now: number): string {
+	const output = tool.tail ? `last output:\n${tool.tail.split("\n").map((line) => `  ${line}`).join("\n")}` : "no output yet";
+	return `running: ${tool.name} · "${tool.command}" · since ${formatElapsed(now - tool.startedAt)} · ${output}`;
 }
 
 function finishedText(task: TaskRecord): string {
@@ -702,9 +726,9 @@ export function resolveDefaultSubagentMode(input: {
 
 // What the model reads when a background task ends: the outcome first, then
 // the answer itself. The expanded card shows the same text.
-export function completionText(task: TaskRecord): string {
+export function completionText(task: TaskRecord, report: string = finishedText(task)): string {
 	const outcome = task.status === "completed" ? "finished" : task.status.replace("_", " ");
-	return `Subagent ${task.agent} (task ${task.id}, "${task.label}") ${outcome}.\n\n${finishedText(task)}`;
+	return `Subagent ${task.agent} (task ${task.id}, "${task.label}") ${outcome}.\n\n${report}`;
 }
 
 const COMPLETION_HEADER = /^Subagent [^\n]+ \(task [^\n]*\) [^\n]+\.$/;
@@ -720,20 +744,21 @@ export function agentResultPreview(text: string): string {
 }
 
 // Host-side answer to a child's dialog: the same ctx.ui the human already
-// uses, so a subagent's question looks like any other pi dialog.
-export async function answerThroughUi(ui: ExtensionContext["ui"] | undefined, ask: AskRequest, raw: Record<string, unknown>): Promise<AskAnswer> {
+// uses, so a subagent's question looks like any other pi dialog. `signal` dismisses
+// the dialog (Pi's editor takes no signal, so an open editor waits for the human).
+export async function answerThroughUi(ui: ExtensionContext["ui"] | undefined, ask: AskRequest, raw: Record<string, unknown>, signal?: AbortSignal): Promise<AskAnswer> {
 	if (!ui) return { cancelled: true };
 	const title = `${AGENTS_GLYPH} ${ask.title}`;
 	switch (ask.method) {
 		case "select": {
 			const options = Array.isArray(raw.options) ? raw.options.map(String) : [];
-			const value = await ui.select(title, options);
+			const value = await ui.select(title, options, { signal });
 			return value === undefined ? { cancelled: true } : { value };
 		}
 		case "confirm":
-			return { confirmed: await ui.confirm(title, typeof raw.message === "string" ? raw.message : "") };
+			return { confirmed: await ui.confirm(title, typeof raw.message === "string" ? raw.message : "", { signal }) };
 		case "input": {
-			const value = await ui.input(title, typeof raw.placeholder === "string" ? raw.placeholder : undefined);
+			const value = await ui.input(title, typeof raw.placeholder === "string" ? raw.placeholder : undefined, { signal });
 			return value === undefined ? { cancelled: true } : { value };
 		}
 		case "editor": {
@@ -850,6 +875,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// session instead of flooding the UI. Reset on every `session_start`.
 	let notifiedRpcActivityErrors: Set<string> | undefined;
 	const overlays = new Set<AgentsView>();
+	let agentsView: typeof import("../lib/agents-view.ts") | undefined;
 	const startPresence = (manager: ExtensionContext["sessionManager"]) => {
 		scopeCache.clear();
 		const sessionId = manager.getSessionId() ?? "";
@@ -958,6 +984,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	let worktreeManager: ExtensionContext["sessionManager"] | undefined;
 	let worktreeAuthority: (() => boolean) | undefined;
 	const foreignGrants = new ForeignTargetGrants();
+	// S6 (#1466, #3679, #3657): every human decision this extension raises waits its turn in one queue, and each
+	// dialog that waits for the human reports Herdr blocked on the parent's bus; an owed wake goes out once none is pending.
+	const decisions = createPromptQueue(event => pi.events.emit(NOTIFICATION_ATTENTION_EVENT, event), () => requestWake());
 	const messagingGrants = new SessionMessagingGrants();
 	const foreignTasks = new Map<string, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
 	const foreignRequests = new WeakMap<TaskRequest, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
@@ -1198,11 +1227,100 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// conversation.
 	const completions = createCompletionQueue<TaskRecord>();
 	const messages = createAgentMessageQueue();
+	// Display-only query tracking follows the runner's enqueue/settle hooks, not
+	// the delivery queue: a delivered question still blocks until answered.
+	const herdrQueries = new Map<string, Set<string>>();
+	const emitHerdr = (name: string, data: unknown) => {
+		try { pi.events.emit(name, data); } catch { /* Display must never affect a tool or runner. */ }
+	};
+	// Display-only correlation: idle messages are already in session context;
+	// run-time follow-ups enter it only when Pi emits their custom message_start.
+	type InboundDisplay = { event: Omit<HerdrDesktopInbound, "phase">; state: "held" | "idle" | "queued" | "consumed"; cancel: () => void };
+	const inboundDisplay = new Map<string, InboundDisplay>();
+	const inboundKey = (sessionId: string, peer: string, id: string) => JSON.stringify([sessionId, peer, id]);
+	const inboundDetails = (message: Parameters<ExtensionAPI["sendMessage"]>[0], sessionId: string) => {
+		const details = (message.details as { gentleAgents?: OrchestratorMessageDetails } | undefined)?.gentleAgents;
+		if (message.customType !== AGENTS_ORCHESTRATOR_MESSAGE_TYPE || typeof details?.senderSessionId !== "string"
+			|| typeof details.correlationId !== "string" || details.recipientSessionId !== sessionId) return undefined;
+		return { sessionId, peer: details.senderSessionId, ...(details.senderLabel ? { peerName: details.senderLabel } : {}), id: details.correlationId };
+	};
+	const finishInboundDisplay = (key: string, entry: InboundDisplay) => {
+		try {
+			if (inboundDisplay.get(key) !== entry) return;
+			inboundDisplay.delete(key);
+			try { entry.cancel(); } catch { /* Display timer cleanup is best-effort. */ }
+			emitHerdr(HERDR_DESKTOP_INBOUND, { ...entry.event, phase: "handled" });
+		} catch { /* Display must never affect delivery or lifecycle. */ }
+	};
+	const receiveInboundDisplay = (message: Parameters<ExtensionAPI["sendMessage"]>[0], sessionId: string, state: InboundDisplay["state"]) => {
+		try {
+			const event = inboundDetails(message, sessionId);
+			if (!event) return;
+			const key = inboundKey(sessionId, event.peer, event.id);
+			if (inboundDisplay.has(key)) return;
+			let entry: InboundDisplay;
+			const cancel = deps.schedule(() => finishInboundDisplay(key, entry), HERDR_INBOUND_TTL_MS);
+			entry = { event, state, cancel }; inboundDisplay.set(key, entry);
+			emitHerdr(HERDR_DESKTOP_INBOUND, { ...event, phase: "received" });
+		} catch { /* Display must never affect delivery or lifecycle. */ }
+	};
+	const updateInboundDisplay = (message: Parameters<ExtensionAPI["sendMessage"]>[0], sessionId: string, state: InboundDisplay["state"] | "dropped") => {
+		try {
+			const event = inboundDetails(message, sessionId);
+			if (!event) return;
+			const key = inboundKey(sessionId, event.peer, event.id), entry = inboundDisplay.get(key);
+			if (!entry) return;
+			if (state === "dropped") finishInboundDisplay(key, entry); else entry.state = state;
+		} catch { /* Display must never affect delivery or lifecycle. */ }
+	};
+	const settleInboundDisplay = () => {
+		for (const [key, entry] of inboundDisplay) if (entry.state === "consumed") finishInboundDisplay(key, entry);
+	};
+	let herdrTaskSession: string | undefined;
+	let herdrActiveTasks = new Set<string>();
+	const emitHerdrTasks = (sessionId: string | undefined) => {
+		if (!sessionId) return;
+		try {
+			if (sessionId !== activeSessionId()) return;
+			const all = store.list(sessionId);
+			const previous = herdrTaskSession === sessionId ? herdrActiveTasks : new Set<string>();
+			const tasks = all.filter(task => !isFinished(task.status)).map(task => ({
+				id: task.id, agent: task.agent, label: task.label, explicitLabel: task.explicitLabel, status: task.status,
+				pendingQuery: (herdrQueries.get(task.id)?.size ?? 0) > 0,
+			}));
+			herdrTaskSession = sessionId;
+			herdrActiveTasks = new Set(tasks.map(task => task.id));
+			// Send the terminal edge before the active-only snapshot removes the
+			// record; existing snapshot consumers retain their original contract.
+			for (const task of all) if (previous.has(task.id) && (task.status === "failed" || task.status === "timed_out")) {
+				emitHerdr(HERDR_DESKTOP_TASK_FINISHED, { sessionId, task: {
+					id: task.id, agent: task.agent, label: task.label, explicitLabel: task.explicitLabel, status: task.status, pendingQuery: false,
+				} });
+			}
+			emitHerdr(HERDR_DESKTOP_TASKS, { sessionId, tasks });
+		} catch { /* A stale display observer never affects the owner. */ }
+	};
+	const removeHerdrQuery = (taskId: string, requestId: string) => {
+		const queries = herdrQueries.get(taskId);
+		if (!queries?.delete(requestId)) return;
+		if (queries.size === 0) herdrQueries.delete(taskId);
+		emitHerdrTasks(store.get(taskId)?.parentSessionId);
+	};
+	const unsubscribeHerdrTasks = pi.events.on(HERDR_DESKTOP_TASKS_REQUEST, (value: unknown) => {
+		const sessionId = (value as { sessionId?: unknown } | null)?.sessionId;
+		if (typeof sessionId === "string" && sessionId === activeSessionId()) {
+			emitHerdrTasks(sessionId);
+			emitHerdrJobs(sessionId);
+		}
+	});
 	// A job's exit, or a monitor's line events and harness stop, waiting for
 	// the parent delivery router.
 	type JobNotice = { job: JobRecord; kind: "exit" } | MonitorNotice;
 	const jobNotices: JobNotice[] = [];
 	let jobOutputDir: string | undefined;
+	// Shutdown stops every job through stopAll and then refreshes once; that
+	// final refresh must not notify Desktop consumers (the channel is closing).
+	let shuttingDown = false;
 	const jobs = createJobRegistry({
 		outputDir: deps.jobOutputDir ?? (() => (jobOutputDir ??= mkdtempSync(join(os.tmpdir(), "gentle-jobs-")))),
 		now: deps.now,
@@ -1212,12 +1330,214 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}),
 		onSettled: (job) => settleJob(job),
 	});
+	// Replay the existing registry's running rows on status subscription or
+	// resume; finished sidebar tails cannot contribute a Herdr record.
+	const emitHerdrJobs = (sessionId: string) => {
+		try {
+			const running = jobs.list(sessionId).filter(job => job.status === "running")
+				.sort((a, b) => b.startedAt - a.startedAt)
+				.map(({ id, label, explicitLabel, kind, startedAt }) => ({ id, label, explicitLabel, kind, startedAt }));
+			emitHerdr(HERDR_DESKTOP_JOBS, { sessionId, snapshot: { jobs: running } });
+		} catch { /* Display-only replay. */ }
+	};
 	const monitors = createMonitorController({
 		registry: jobs,
 		schedule: (fn, ms) => deps.schedule(fn, ms),
 		now: deps.now,
 		deliver: (notice) => queueJobNotice(notice),
 	});
+	// Desktop's jobs slice reaches the single parent registry and monitor
+	// controller only through this versioned, adapter-shaped seam — the jobs
+	// analogue of the usage/design owner services. The adapter never runs or
+	// stops a job itself: `cancel` is `job_stop`'s exact stop path
+	// (`monitors.cancel` then `registry.stop`), `output` reads the registry's
+	// own bounded in-memory tail, and `observe` is driven by the same actual
+	// registry changes below. There is no second registry, process
+	// manager, or store.
+	const desktopJobsObservers = new Set<(sessionId: string) => void>();
+	const notifyDesktopJobs = (sessionId: string): void => {
+		if (desktopJobsObservers.size === 0) return;
+		for (const observer of [...desktopJobsObservers]) {
+			try { observer(sessionId); } catch { /* an observer never breaks jobs */ }
+		}
+	};
+	const unsubscribeDesktopJobsService = pi.events.on(DESKTOP_JOBS_SERVICE_CHANNEL, (payload: unknown) => {
+		if (!payload || typeof payload !== "object") return;
+		const request = payload as Partial<{ context: ExtensionContext; respond(service: DesktopJobsService): void }>;
+		if (typeof request.respond !== "function" || !request.context) return;
+		const ctx = request.context;
+		try {
+			let disposed = false;
+			const subscriptions = new Set<(sessionId: string) => void>();
+			const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+			const read = (): DesktopJobsOwnerRead => ({
+				sessionId,
+				jobs: disposed ? [] : selectDesktopJobs(jobs.list(sessionId), deps.now()),
+			});
+			const cancel = (id: string): DesktopJobsCancelOutcome => {
+				if (disposed) return { kind: "not_found" };
+				const job = jobs.get(id);
+				// The same ownership check job_stop performs: a foreign or unknown
+				// id is a typed not_found, never a stop of someone else's job.
+				if (!job || job.ownerSessionId !== sessionId) return { kind: "not_found" };
+				const wasRunning = job.status === "running";
+				monitors.cancel(job.id);
+				jobs.stop(job.id);
+				return { kind: "ok", job: projectDesktopJob(job), changed: wasRunning };
+			};
+			const output = (id: string): DesktopJobsOutputOutcome => {
+				if (disposed) return { kind: "not_found" };
+				const job = jobs.get(id);
+				// The same ownership rule list_jobs and cancel apply: a foreign or
+				// unknown id is a typed not_found, never another session's output.
+				if (!job || job.ownerSessionId !== sessionId) return { kind: "not_found" };
+				return { kind: "ok", view: projectDesktopJobOutput(job) };
+			};
+			request.respond({
+				schema: DESKTOP_JOBS_SERVICE_SCHEMA,
+				read,
+				cancel,
+				output,
+				observe: (onChange) => {
+					if (disposed) return () => {};
+					subscriptions.add(onChange);
+					desktopJobsObservers.add(onChange);
+					return () => {
+						subscriptions.delete(onChange);
+						desktopJobsObservers.delete(onChange);
+					};
+				},
+				dispose: () => {
+					disposed = true;
+					for (const onChange of subscriptions) desktopJobsObservers.delete(onChange);
+					subscriptions.clear();
+				},
+			});
+		} catch {
+			/* obsolete trusted context: discovery expires closed */
+		}
+	});
+	// Desktop subagents owner adapter: the agents analogue of the jobs/usage
+	// owner services. The adapter never runs, stops, or spawns a subagent
+	// itself: `cancel` is the exact `runner.cancel` stop path the agents panel
+	// stop uses, `read` projects the single `TaskStore`, and `observe` is
+	// driven by the same actual TaskStore transitions below. There is no second
+	// store, runner, or process manager. `runner` is declared later in this
+	// module; the adapter closes over the binding lazily.
+	const desktopAgentsObservers = new Set<(sessionId: string) => void>();
+	const notifyDesktopAgents = (sessionId: string): void => {
+		if (desktopAgentsObservers.size === 0) return;
+		for (const observer of [...desktopAgentsObservers]) {
+			try { observer(sessionId); } catch { /* an observer never breaks agents */ }
+		}
+	};
+	const unsubscribeDesktopAgentsService = pi.events.on(DESKTOP_AGENTS_SERVICE_CHANNEL, (payload: unknown) => {
+		if (!payload || typeof payload !== "object") return;
+		const request = payload as Partial<{ context: ExtensionContext; respond(service: DesktopAgentsService): void }>;
+		if (typeof request.respond !== "function" || !request.context) return;
+		const ctx = request.context;
+		try {
+			let disposed = false;
+			const subscriptions = new Set<(sessionId: string) => void>();
+			const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
+			const read = (): DesktopAgentsOwnerRead => ({
+				sessionId,
+				agents: disposed ? [] : selectDesktopAgents(store.list(sessionId), (id) => store.thread(id)),
+			});
+			const cancel = (id: string): DesktopAgentsCancelOutcome => {
+				if (disposed) return { kind: "not_found" };
+				const before = store.get(id);
+				// The same ownership check the agents panel stop performs: a foreign
+				// or unknown id is a typed not_found, never a stop of someone else's task.
+				if (!before || before.parentSessionId !== sessionId) return { kind: "not_found" };
+				// The same owner path the agents panel stop uses: runner.cancel. Its
+				// boolean is honored verbatim, and `changed` reflects the store's actual
+				// synchronous transition, not the request. A queued task transitions to
+				// cancelled here; a running task's cancellation is asynchronous (no
+				// synchronous transition), so a repeated in-flight cancel is `changed:
+				// false` and never emits an immediate fabricated event.
+				const requested = runner.cancel(id, "cancelled: stopped from desktop");
+				const after = store.get(id) ?? before;
+				const changed = requested && after.status !== before.status;
+				return { kind: "ok", agent: projectDesktopAgent(after, store.thread(id)), requested, changed };
+			};
+			// A pure read of the single TaskStore through the activity widget's own
+			// projection, behind the same ownership check `cancel` applies: a foreign
+			// or unknown id is a typed not_found, never another session's thread.
+			const thread = (id: string): DesktopAgentsThreadOutcome => {
+				if (disposed) return { kind: "not_found" };
+				const task = store.get(id);
+				if (!task || task.parentSessionId !== sessionId) return { kind: "not_found" };
+				return { kind: "ok", thread: projectDesktopAgentThread(id, store.thread(id)) };
+			};
+			request.respond({
+				schema: DESKTOP_AGENTS_SERVICE_SCHEMA,
+				read,
+				cancel,
+				thread,
+				observe: (onChange) => {
+					if (disposed) return () => {};
+					subscriptions.add(onChange);
+					desktopAgentsObservers.add(onChange);
+					return () => {
+						subscriptions.delete(onChange);
+						desktopAgentsObservers.delete(onChange);
+					};
+				},
+				dispose: () => {
+					disposed = true;
+					for (const onChange of subscriptions) desktopAgentsObservers.delete(onChange);
+					subscriptions.clear();
+				},
+			});
+		} catch {
+			/* obsolete trusted context: discovery expires closed */
+		}
+	});
+	// Actual TaskStore transitions (task add and every status change) notify the
+	// Desktop bridge. Restored-from-disk snapshots are silent, matching the
+	// status-change notification contract. The usage breakdown recorded at
+	// completion is a status-unchanged update, so `onFinish` notifies it
+	// explicitly; the bridge coalesces both into one event.
+	// Progress inside a running task (a turn ends, a tool starts or finishes,
+	// usage grows) changes no status, so it reaches the bridge through each
+	// active task's own listener, at most once per session every
+	// DESKTOP_AGENTS_PROGRESS_MS. Status changes still notify at once.
+	const DESKTOP_AGENTS_PROGRESS_MS = 500;
+	const desktopProgressTasks = new Map<string, () => void>();
+	const desktopProgressTimers = new Map<string, () => void>();
+	const notifyDesktopAgentsProgress = (sessionId: string): void => {
+		if (desktopAgentsObservers.size === 0 || desktopProgressTimers.has(sessionId)) return;
+		desktopProgressTimers.set(sessionId, deps.schedule(() => {
+			desktopProgressTimers.delete(sessionId);
+			notifyDesktopAgents(sessionId);
+		}, DESKTOP_AGENTS_PROGRESS_MS));
+	};
+	const stopAgentsStatusNotifications = store.subscribeStatusChanges((change) => {
+		notifyDesktopAgents(change.sessionId);
+		if (isFinished(change.status)) {
+			// The store drops a finished task's listeners itself.
+			desktopProgressTasks.delete(change.taskId);
+		} else if (!desktopProgressTasks.has(change.taskId)) {
+			const sessionId = change.sessionId;
+			// Only a change to this task's wire projection is progress: streamed text
+			// moves `lastActivityAt` (which reorders the store's list) but no
+			// projected field, so it never schedules a notification.
+			let lastProjection: string | undefined;
+			desktopProgressTasks.set(change.taskId, store.subscribe(change.taskId, (task, thread) => {
+				const projection = JSON.stringify(projectDesktopAgent(task, thread));
+				if (projection === lastProjection) return;
+				lastProjection = projection;
+				notifyDesktopAgentsProgress(sessionId);
+			}));
+		}
+	});
+	const stopAgentsProgressNotifications = (): void => {
+		for (const unsubscribe of desktopProgressTasks.values()) unsubscribe();
+		desktopProgressTasks.clear();
+		for (const cancel of desktopProgressTimers.values()) cancel();
+		desktopProgressTimers.clear();
+	};
 	// A parent that sleeps while background work runs only burns the turn: each
 	// completion already arrives as a session message (#1903). bash_background
 	// and monitor stay allowed because they are the sanctioned way to wait.
@@ -1232,7 +1552,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (tasks + running === 0) return undefined;
 		return {
 			block: true,
-			reason: `Standalone sleep is blocked while background work is active (${tasks} task(s), ${running} job(s)). End the turn now; each completion arrives automatically as a session message and starts a new turn.`,
+			reason: `Standalone sleep is blocked while background work is active (${tasks} task(s), ${running} job(s)). Continue independent in-scope work; end the turn to wait only when none remains. Each completion arrives automatically as a session message and starts a new turn.`,
 		};
 	});
 	let activeAgentRuns = 0;
@@ -1241,6 +1561,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// session_start context is kept for it and dropped at shutdown; a stale
 	// context throws instead of answering, so delivery fails closed.
 	let parentCtx: ExtensionContext | undefined;
+	const ownsInboundDisplay = (ctx: ExtensionContext) => {
+		try { return !!parentCtx && ctx.sessionManager === parentCtx.sessionManager && ctx.sessionManager === sessions && ctx.sessionManager.getSessionId() === activeSessionId(); }
+		catch { return false; }
+	};
 	const helperPermission = new HelperCostPermission(() => parentCtx && activeTransportFor(parentCtx) ? parentCtx : undefined);
 	pi.on("session_before_switch", () => helperPermission.clear());
 	pi.on("session_before_fork", () => helperPermission.clear());
@@ -1373,6 +1697,19 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		return parentRunActive ? "run" : "hold";
 	};
+	// Child content waits for a turn boundary only while the host still runs the
+	// parent. Pi settles a run even when its agent_end never reached extensions
+	// (#1517), so the counter defers to the host: an idle parent has no boundary
+	// coming and gets the content at once. A context that cannot answer keeps
+	// the counter's decision.
+	const awaitsTurnBoundary = (): boolean => {
+		if (activeAgentRuns === 0) return false;
+		try {
+			if (!parentCtx?.isIdle()) return true;
+		} catch { return true; }
+		activeAgentRuns = 0;
+		return false;
+	};
 
 	const endPromptStart = () => {
 		promptStarting = false;
@@ -1420,7 +1757,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 	const dispatchWake = () => {
 		wakeQueued = false;
-		if (!wakeOwed || promptStarting) return;
+		// S6 (#3631): an automatic turn never displaces a pending human decision; the wake stays owed until it settles.
+		if (!wakeOwed || promptStarting || decisions.pending) return;
 		let route: ParentRoute;
 		try { route = parentRoute(); } catch { return; }
 		// A run in progress already carries the stored content; a parent busy
@@ -1473,7 +1811,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// Ownership is consulted at delivery time, matching onNotification and
 		// onQuery: a completion owned by another session is dropped, not delivered.
 		if (activeSessionId() !== task.parentSessionId) return;
-		sendToParent({ customType: AGENTS_RESULT_TYPE, content: completionText(task), display: true, details: taskDetails(task) }, route);
+		// P9b: only the delivered copy is capped; subagent_result keeps the full text.
+		let cwd = process.cwd();
+		try { cwd = sessions?.getCwd() ?? cwd; } catch { /* A stale manager keeps the process directory, like the runner's config. */ }
+		const capped = capReport(finishedText(task), loadAgentsConfig({ cwd, home: deps.home, agentHome }).reportMaxBytes, task.id, task.agent);
+		sendToParent({ customType: AGENTS_RESULT_TYPE, content: completionText(task, capped.text), display: true, details: withReportCap(taskDetails(task), capped) }, route);
 	};
 
 	// Incoming orchestrator session messages. The transport has already
@@ -1488,9 +1830,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (route === "hold") {
 			heldOrchestratorMessages.push({ message, recipientSessionId });
 			armHoldRecheck();
+			receiveInboundDisplay(message, recipientSessionId, "held");
 			return;
 		}
 		sendToParent(message, route, "followUp");
+		receiveInboundDisplay(message, recipientSessionId, route === "idle" ? "idle" : "queued");
 	};
 	const flushOrchestratorMessages = () => {
 		if (heldOrchestratorMessages.length === 0) return;
@@ -1500,8 +1844,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		heldOrchestratorMessages = [];
 		for (const { message, recipientSessionId } of held) {
 			if (activeSessionId() !== recipientSessionId) continue;
-			try { sendToParent(message, route, "followUp"); }
-			catch { /* Best-effort delivery: at most once, even if forwarding fails. */ }
+			try {
+				sendToParent(message, route, "followUp");
+				updateInboundDisplay(message, recipientSessionId, route === "idle" ? "idle" : "queued");
+			} catch {
+				updateInboundDisplay(message, recipientSessionId, "dropped");
+				/* Best-effort delivery: at most once, even if forwarding fails. */
+			}
 		}
 	};
 
@@ -1584,22 +1933,26 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const flushJobNotices = () => {
 		const route = deliveryRoute(false);
 		if (!route) return;
-		const failed: JobNotice[] = [];
+		const retained: JobNotice[] = [];
+		let deliveryFailed = false;
 		for (const notice of jobNotices.splice(0)) {
 			const { job } = notice;
-			if (activeSessionId() !== job.ownerSessionId) continue;
+			if (activeSessionId() !== job.ownerSessionId) {
+				retained.push(notice);
+				continue;
+			}
 			const content = notice.kind === "events" ? monitorEventsText(job, notice.batch)
 				: notice.kind === "stopped" ? monitorStoppedText(job, notice.reason) : jobNoticeText(job);
 			const event = notice.kind === "events" ? "events" : notice.kind === "stopped" ? notice.reason : undefined;
 			try {
 				sendToParent({ customType: JOB_NOTICE_TYPE, content, display: true, details: jobDetails(job, event) }, route);
 			} catch {
-				failed.push(notice);
+				retained.push(notice);
+				deliveryFailed = true;
 			}
 		}
-		if (failed.length === 0) return;
-		jobNotices.unshift(...failed);
-		if (route === "idle") armDeliveryRetry();
+		jobNotices.unshift(...retained);
+		if (deliveryFailed && route === "idle") armDeliveryRetry();
 	};
 
 	const flushAll = () => {
@@ -1625,6 +1978,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 
 	// Session changes discard every pending wake and boundary flush.
 	const resetParentDelivery = (ctx: ExtensionContext | undefined) => {
+		herdrTaskSession = undefined; herdrActiveTasks.clear();
 		helperPermission.clear(); // Revoke before dropping old callback authority.
 		parentCtx = ctx;
 		restoreBridgeWakeIdentity(ctx);
@@ -1632,6 +1986,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		parentRunActive = false;
 		wakeOwed = false;
 		heldOrchestratorMessages = [];
+		for (const entry of inboundDisplay.values()) { try { entry.cancel(); } catch { /* Display only. */ } }
+		inboundDisplay.clear();
 		completionsMaybePending = false;
 		endPromptStart();
 		stopHoldRecheck();
@@ -1656,10 +2012,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (sessionId) {
 			try {
 				pi.events.emit(JOBS_SIDEBAR_EVENT, { sessionId, snapshot: { jobs: [
-					...running.map(({ id, label, startedAt }) => ({ id, label, startedAt })),
-					...finished.map(({ id, label, startedAt, status, endedAt, exitCode }) => ({ id, label, startedAt, status, endedAt, exitCode })),
+					...running.map(({ id, label, explicitLabel, kind, startedAt }) => ({ id, label, explicitLabel, kind, startedAt })),
+					...finished.map(({ id, label, explicitLabel, kind, startedAt, status, endedAt, exitCode }) => ({ id, label, explicitLabel, kind, startedAt, status, endedAt, exitCode })),
 				] } });
 			} catch { /* Display only. */ }
+			// Every actual registry change funnels through this refresh, including
+			// monitor self-timeout/flood stops (their `stopFor` delivers a notice
+			// here). Notify Desktop consumers; the bridge dedupes byte-identical
+			// lists so a stop that also flushes pending lines still emits once.
+			if (!shuttingDown) notifyDesktopJobs(sessionId);
 		}
 	};
 
@@ -1679,9 +2040,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		refreshJobStatus();
 		requestRender();
-		if (activeAgentRuns === 0) flushAll();
+		if (!awaitsTurnBoundary()) flushAll();
 	};
 	const settleJob = (job: JobRecord) => {
+		if (job.status !== "running") {
+			const { id, explicitLabel, kind, startedAt, status, endedAt, exitCode } = job;
+			const event: HerdrDesktopJobSettled = { sessionId: job.ownerSessionId, job: { id, explicitLabel, kind, startedAt, status, endedAt, exitCode } };
+			emitHerdr(HERDR_DESKTOP_JOB_SETTLED, event);
+		}
 		// A monitor's pending lines are delivered before its end.
 		if (job.kind === "monitor") monitors.finish(job);
 		queueJobNotice({ job, kind: "exit" });
@@ -1695,7 +2061,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		messages.invalidateTask(task.id);
 		completions.enqueue(task, deps.now());
 		completionsMaybePending = true;
-		if (activeAgentRuns === 0) flushAll();
+		if (!awaitsTurnBoundary()) flushAll();
 	};
 
 	// `agent_start`/`agent_end` bracket a parent agent run; `turn_end` fires at
@@ -1710,12 +2076,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// compaction ran inside or right before the run. `before_agent_start`
 	// marks a prompt that is about to start a run, and the compaction events
 	// release content held while the parent compacted without a run.
-	pi.on("before_agent_start", () => {
+	pi.on("before_agent_start", (event) => {
 		if (!parentRunActive) beginPromptStart();
+		const options = event?.systemPromptOptions;
+		if (codemodeReaches(options?.selectedTools) && ["orchestrator_list", "orchestrator_consult", "orchestrator_send_message"].some((name) => options?.selectedTools?.includes(name))) appendSystemPromptOnce(options, COORDINATION_TOOLS_ROUTE);
 	});
-	pi.on("agent_start", () => {
+	pi.on("agent_start", (_event, ctx) => {
 		activeAgentRuns += 1;
 		parentRunActive = true;
+		if (ownsInboundDisplay(ctx)) for (const entry of inboundDisplay.values()) if (entry.state === "idle") entry.state = "consumed";
 		// The run carries everything stored while the parent was idle.
 		wakeOwed = false;
 		endDeliveryRetry();
@@ -1730,7 +2099,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		flushAll();
 		lastRunMessages = event?.messages ?? [];
 	});
+	pi.on("message_start", (event, ctx) => {
+		if (!ownsInboundDisplay(ctx) || event.message.role !== "custom") return;
+		const sessionId = activeSessionId();
+		if (sessionId) updateInboundDisplay(event.message, sessionId, "consumed");
+	});
 	pi.on("agent_settled", (event, ctx) => {
+		if (ownsInboundDisplay(ctx)) settleInboundDisplay();
 		parentRunActive = false;
 		endPromptStart();
 		flushAll();
@@ -1739,7 +2114,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// A child's own failures are handled by the parent's runner, never by the child.
 		if (deps.env.GENTLE_PI_AGENTS_CHILD !== "1" && ctx) void orchestratorFallbackFor(ctx).onSettled(messages, { aborted: event?.aborted === true }).catch((error: unknown) => ui?.notify(`Model fallback failed: ${error instanceof Error ? error.message : String(error)}`, "error"));
 	});
-	pi.on("turn_end", () => flushAll());
+	pi.on("turn_end", (_event, ctx) => { if (ownsInboundDisplay(ctx)) settleInboundDisplay(); flushAll(); });
 	pi.on("session_compact", scheduleBoundaryFlush);
 	pi.on("session_compact_failed", scheduleBoundaryFlush);
 	pi.on("session_tree", scheduleBoundaryFlush);
@@ -1761,11 +2136,18 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	const runner = new AgentRunner(store, loadAgentsConfig({ cwd: process.cwd(), home: deps.home, agentHome }), deps, {
-		askUser: (_taskId, ask, raw) => answerThroughUi(ui, ask, raw),
+		// R4-001: a child that becomes terminal dismisses its shown dialog or skips its queued one.
+		askUser: (taskId, ask, raw) => {
+			const childEnded = new AbortController();
+			const current = store.get(taskId);
+			if (!current || isFinished(current.status)) childEnded.abort();
+			const unsubscribe = childEnded.signal.aborted ? () => {} : store.subscribe(taskId, task => { if (isFinished(task.status)) childEnded.abort(); });
+			return decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => answerThroughUi(queued.ui, ask, raw, childEnded.signal), childEnded.signal).finally(unsubscribe);
+		},
 		onNotification: (task, message) => {
 			if (activeSessionId() !== task.parentSessionId || isFinished(task.status)) return false;
 			messages.enqueueNotification(task, message, deps.now());
-			if (activeAgentRuns === 0) flushMessages();
+			if (!awaitsTurnBoundary()) flushMessages();
 			return true;
 		},
 		onQuery: (task, requestId, message) => {
@@ -1774,9 +2156,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (task.mode === AGENT_MODE.TASK) yieldedTaskIds.add(task.id);
 			try {
 				messages.enqueueQuery(task, requestId, message, deps.now());
-				if (activeAgentRuns === 0) flushMessages(true);
+				if (!awaitsTurnBoundary()) flushMessages(true);
+				const queries = herdrQueries.get(task.id) ?? new Set<string>();
+				queries.add(requestId); herdrQueries.set(task.id, queries);
+				emitHerdrTasks(task.parentSessionId);
 				return true;
 			} catch (error) {
+				removeHerdrQuery(task.id, requestId);
 				messages.expireQuery(task.id, requestId);
 				if (task.mode === AGENT_MODE.TASK && !hadYield) yieldedTaskIds.delete(task.id);
 				throw error;
@@ -1784,7 +2170,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 		onQuerySettled: (taskId, requestId, outcome) => {
 			if (outcome === "replied") messages.consumeQuery(taskId, requestId);
-			else messages.expireQuery(taskId, requestId);
+			// A busy parent still sees a question that expired in its queue (S15 P9a).
+			else messages.markQueryExpired(taskId, requestId);
+			removeHerdrQuery(taskId, requestId);
 		},
 		onFallback: (task, change) => announceFallback({ agent: task.agent, from: change.from, to: change.to, category: change.category, ...(change.launch ? { launch: true } : {}) }, task.parentSessionId, task.id),
 		onSuccessfulMutation: (task, tool) => {
@@ -1837,6 +2225,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (!foreignTask) recordReviewMutation(pi, sessions, root, { source: "subagent", taskId: task.id, toolName: tool.toolName, toolCallId: tool.toolCallId, ...runtimeWriterProfile(task) });
 		},
 		onFinish: (task, observations) => {
+			herdrQueries.delete(task.id);
 			// Completion is the only forwarding opportunity. No pending event, policy
 			// query or promise survives this callback; the receiver drops when busy.
 			const { id, parentSessionId, status } = task;
@@ -1851,17 +2240,30 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				}
 			} catch { /* Metrics must never interrupt task finalization. */ }
 			try {
+				// Record the final-assistant token breakdown so the Desktop list can
+				// project per-helper usage; in-flight tasks stay without it. This is a
+				// status-unchanged update, so the agents owner notifies explicitly and
+				// the Desktop bridge coalesces it with the terminal status change.
+				if (observations && observations.responses.length > 0) {
+					store.update(task.id, { usage: accumulateTaskUsage(observations.responses) });
+					notifyDesktopAgents(parentSessionId);
+				}
+			} catch { /* Best-effort usage bookkeeping cannot strand runner waiters. */ }
+			try {
 				ownedTaskIds.delete(task.id);
 				messages.invalidateTask(task.id);
 				requestRender();
-				persist(task);
+				// Persist the post-breakdown record so a restored finished task keeps
+				// its final usage. `task` is the onFinish argument, which predates the
+				// usage update above; the store now carries the merged record.
+				persist(store.get(task.id) ?? task);
 				const yielded = yieldedTaskIds.delete(task.id);
 				if ((task.mode === AGENT_MODE.BACKGROUND && task.status !== TASK_STATUS.CANCELLED) || (yielded && task.status !== TASK_STATUS.CANCELLED && activeSessionId() === task.parentSessionId)) settleCompletion(task);
 			} catch { /* Best-effort completion bookkeeping cannot strand runner waiters. */ }
 		},
 	});
 
-	registerBackgroundJobTools(pi, { registry: jobs, monitors, sessionId: (ctx) => ctx.sessionManager.getSessionId() ?? "", now: deps.now, onChange: () => { refreshJobStatus(); requestRender(); } });
+	registerBackgroundJobTools(pi, { registry: jobs, monitors, sessionId: (ctx) => ctx.sessionManager.getSessionId() ?? "", now: deps.now, onChange: (change: BackgroundJobsChange) => { refreshJobStatus(); requestRender(); } });
 
 	pi.registerMessageRenderer(AGENTS_MESSAGE_TYPE, (message, options, theme) => {
 		const details = (message.details as { gentleAgents?: { taskId?: unknown; agent?: unknown } } | undefined)?.gentleAgents;
@@ -1882,23 +2284,21 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const content = message.content as string | Array<{ type: string; text?: string }>;
 		const text = typeof content === "string" ? content : content.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("\n");
 		const tone = details?.status === "completed" ? CARD_TONE.SUCCESS : CARD_TONE.ERROR;
-		const hint = expandHint(options.expanded);
+		const expanded = options.expanded;
+		const hint = expandHint(expanded);
 		// The same answer card as the tool result: iris chrome, the state pill
 		// on top, the answer below ("answer" keeps its name through the flow).
 		const t = agentTheme(theme, tone);
 		const facts = details?.status ? statusCardFacts({ gentleAgents: details }) : undefined;
 		const chips = [details?.agent, modelChip(facts?.model), facts?.thinking ? sanitizeTerminalText(facts.thinking) : undefined];
-		const answer = options.expanded ? text.split("\n") : agentResultPreview(text).split("\n").filter((line) => line.trim() !== "");
+		const answer = expanded ? text.split("\n") : agentResultPreview(text).split("\n").filter((line) => line.trim() !== "");
 		const body = facts ? [statusCardRows(facts, t, false)[0], ...answer] : answer;
-		return {
-			render(width: number) {
-				// Same one-line heading budget as the tool cards: the answer card's
-				// inner columns are the style's, not the terminal's.
-				const subtitle = fitSubject({ title: "Agent answer", tone, glyph: ACTION_GLYPH.result }, hint, panelInnerWidth(theme, width, tone), chips);
-				return renderCard({ title: "Agent answer", subtitle, body, tone, glyph: ACTION_GLYPH.result }, t, width, { expanded: options.expanded, previewRows: 3, hint });
-			},
-			invalidate() {},
-		};
+		return cachedCard((width) => {
+			// Same one-line heading budget as the tool cards: the answer card's
+			// inner columns are the style's, not the terminal's.
+			const subtitle = fitSubject({ title: "Agent answer", tone, glyph: ACTION_GLYPH.result }, hint, panelInnerWidth(theme, width, tone), chips);
+			return renderCard({ title: "Agent answer", subtitle, body, tone, glyph: ACTION_GLYPH.result }, t, width, { expanded, previewRows: 3, hint });
+		});
 	});
 
 	// A stale completion is appended as a custom entry: durable transcript
@@ -2052,6 +2452,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			ctx.ui.notify("The agents overlay requires TUI mode.", "warning");
 			return;
 		}
+		if (shuttingDown || !agentsView) return;
+		const { AgentsView } = agentsView;
 		let view: AgentsView | undefined;
 		let overlayHost: { requestRender(force?: boolean): void; stop(): void; start(): void } | undefined;
 		const chosen = await ctx.ui.custom<TaskRecord | null>(
@@ -2145,6 +2547,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// A status change is worth a frame right away; deltas inside a task are
 	// coalesced so a chatty child cannot flood the terminal.
 	store.subscribeSummary(() => {
+		emitHerdrTasks(activeSessionId());
 		refreshHerdrBusy();
 		publishActivity();
 		if (sidebarTui) invalidateSidebar(sidebarTui);
@@ -2270,7 +2673,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		};
 	};
 
-	const roots = (ctx: ExtensionContext) => ({ cwd: ctx.sessionManager.getCwd(), home: deps.home, agentHome });
+	const roots = (ctx: ExtensionContext) => ({ cwd: ctx.sessionManager.getCwd(), home: deps.home, agentHome, configHome: gentlePiConfigHome(deps.env) });
 	// Issue #2400: parent sessions already told about model_profiles keys that
 	// match no agent and suggest none, so the notice fires once per session.
 	const unmatchedKeysNotifiedSessions = new Set<string>();
@@ -2324,7 +2727,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// An explicit target is validated before any queue or session-dir writes.
 		const parentIdentity = deps.resolveWorktree(parentCwd, parentCwd);
 		if (repositoryRoot !== undefined && workspaceRoot !== undefined) throw new Error("repository_root and workspace_root are mutually exclusive.");
-		if (repositoryRoot !== undefined && (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || ctx.mode !== "tui" || !ctx.hasUI)) throw new Error("Foreign repository launch requires an interactive parent session.");
+		if (repositoryRoot !== undefined && (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !isInteractiveMode(ctx.mode, deps.env) || !ctx.hasUI)) throw new Error("Foreign repository launch requires an interactive parent session.");
 		const selectedRoot = repositoryRoot ?? workspaceRoot;
 		// Preserve ordinary non-Git continuation, without admitting any new root.
 		const sameNonGitContinuation = resume !== undefined && repositoryRoot === undefined && selectedRoot === parentCwd && !parentIdentity;
@@ -2341,7 +2744,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				const canonicalParent = resolveSessionWorktree(parentCwd, parentCwd);
 				const spelling = nativeRootSpelling(selectedRoot);
 				if (!identity || (canonicalParent && identity.commonDir === canonicalParent.commonDir) || spelling !== identity.root || !isAbsolute(spelling) || realpathSync(spelling) !== spelling) throw new Error("repository_root must select a canonical independent Git repository.");
-				await foreignGrants.authorize(ctx, identity, { continuation: resume !== undefined, signal });
+				await decisions.decide("Foreign clone consent", ctx, queued => foreignGrants.authorize(queued, identity, { continuation: resume !== undefined, signal }), signal);
+				// #3612: the human approved this repository; later children may read and write it.
+				recordRepositoryRootGrant(ctx.sessionManager, ctx.sessionManager.getSessionId(), identity.root);
 				foreignIdentity = identity;
 				foreignParent = canonicalParent;
 				target = identity.root;
@@ -2438,9 +2843,29 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const parentRepositoryIdentity = resolveCanonicalGitRepositoryIdentitySync(parentWorktreeRoot);
 		const childEnv = { ...deps.env };
 		delete childEnv[CHILD_TIER_ENV];
+		// #3612: what the human approved in this session reaches the child.
+		for (const [key, paths] of Object.entries(grantedChildPaths(ctx.sessionManager))) {
+			delete childEnv[key];
+			if (paths.length > 0) childEnv[key] = JSON.stringify(paths);
+		}
+		// #3612: with a UI here, the child's outside-path confirmation reaches the human.
+		delete childEnv[PATH_CONSENT_PARENT_ASKS_ENV];
+		if (ctx.hasUI) childEnv[PATH_CONSENT_PARENT_ASKS_ENV] = "1";
+		// Super Yolo reaches subagents: only this session's settled mode sets it, never an inherited value.
+		delete childEnv[PARENT_SUPER_YOLO_ENV];
+		if (isSuperYoloSession(ctx.sessionManager)) childEnv[PARENT_SUPER_YOLO_ENV] = "1";
 		const childModel = profile.model ?? ctx.model;
 		if (profile.tier && childModel?.provider && childModel.id) {
 			childEnv[CHILD_TIER_ENV] = JSON.stringify({ tier: profile.tier, model: `${childModel.provider}/${childModel.id}` });
+		}
+		// controlled-engineering S3: only the writers and the verifier, and only when
+		// the launching session's profile enables the option; read live per launch.
+		const sessionProfileName = sessionProfile.kind === "explicit" ? sessionProfile.name : sessionProfile.profile?.name;
+		delete childEnv[CONTROLLED_ENGINEERING_ENV];
+		const controlledRole = CONTROLLED_ENGINEERING_AGENT_ROLES[agent.name];
+		if (controlledRole !== undefined && sessionProfileName !== undefined
+			&& workflowFromProfile(profileConfigHome, sessionProfileName).controlledEngineering === true) {
+			childEnv[CONTROLLED_ENGINEERING_ENV] = controlledRole;
 		}
 		if (foreign) for (const key of inheritedUnsafeGitEnvironmentKeys(childEnv)) delete childEnv[key];
 		const extensions = childExtensionRequest(deps.env, deps.childExtensionPaths);
@@ -2448,6 +2873,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const fastPath = fileURLToPath(new URL("./gentle-fast.ts", import.meta.url));
 			if (existsSync(fastPath)) extensions.extensionPaths = [...new Set([...(extensions.extensionPaths ?? []), fastPath])];
 		}
+		const activeMcpTools = typeof pi.getAllTools === "function"
+			? pi.getAllTools().map((tool) => tool.name).filter((name) => name.startsWith("mcp__"))
+			: undefined;
 		const request: TaskRequest = {
 			agent,
 			prompt,
@@ -2456,6 +2884,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			mode,
 			cwd: target ?? parentWorktreeRoot,
 			parentSessionId,
+			...(activeMcpTools && activeMcpTools.length > 0 ? { mcpTools: activeMcpTools } : {}),
 			...(admittedModel === undefined ? {} : { beforeSpawn: () => {
 				if (!current()) throw new Error("Writer session changed before spawn.");
 				registry.validate(originalCwd);
@@ -2473,8 +2902,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			thinking: profile.thinking,
 			...(() => {
 				// The chain of the profile this launch resolved, else the active profile's.
-				const name = sessionProfile.kind === "explicit" ? sessionProfile.name : sessionProfile.profile?.name;
-				const fallbacks = profileFallbackChain(profileConfigHome, name, agent.name);
+				const fallbacks = profileFallbackChain(profileConfigHome, sessionProfileName, agent.name);
 				return fallbacks.length ? { fallbacks } : {};
 			})(),
 			sessionDir,
@@ -2579,7 +3007,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			messages.invalidateTask(finished.id);
 			// The id rides in the text too: details never reach the model, which
 			// otherwise guesses ordinal ids for subagent_continue (#1731 T19).
-			return text(completionText(finished), taskDetails(finished));
+			const capped = capReport(finishedText(finished), loadAgentsConfig(roots(ctx)).reportMaxBytes, finished.id, finished.agent);
+			return text(completionText(finished, capped.text), withReportCap(taskDetails(finished), capped));
 		} finally {
 			signal?.removeEventListener("abort", onAbort);
 		}
@@ -2718,20 +3147,21 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 						facts?.thinking ? headingText(facts.thinking) : undefined,
 					]
 					: [];
-				return {
-					render(width: number) {
-						if (width <= 0) return [];
-						const hint = expandHint(options.expanded);
-						return floatRows(tone, iris, width, (inner) => ({
-							...(ownHeading ? {
-								head: [cardTop({ title: heading, subtitle: fitSubject({ title: heading, tone, glyph }, hint, inner, ownChips), body: [], tone, glyph }, iris, inner, hint)],
-							} : { afterHeading: true }),
-							body: cardBodyRows(fitRows ? rows.map((row) => truncateToWidth(row, cardInnerWidth(inner), "…")) : rows, tone, iris, inner, { expanded: options.expanded, previewRows: ownHeading ? 3 : undefined }),
-							bottom: cardBottom(tone, iris, inner),
-						}));
-					},
-					invalidate() {},
+				const expanded = options.expanded;
+				const render = (width: number) => {
+					if (width <= 0) return [];
+					const hint = expandHint(expanded);
+					return floatRows(tone, iris, width, (inner) => ({
+						...(ownHeading ? {
+							head: [cardTop({ title: heading, subtitle: fitSubject({ title: heading, tone, glyph }, hint, inner, ownChips), body: [], tone, glyph }, iris, inner, hint)],
+						} : { afterHeading: true }),
+						body: cardBodyRows(fitRows ? rows.map((row) => truncateToWidth(row, cardInnerWidth(inner), "…")) : rows, tone, iris, inner, { expanded, previewRows: ownHeading ? 3 : undefined }),
+						bottom: cardBottom(tone, iris, inner),
+					}));
 				};
+				// Pi reconstructs the result on output, expansion, and theme changes;
+				// the separate call still reads its live task and shared state.
+				return options.isPartial === false ? cachedCard(render) : { render, invalidate() {} };
 			},
 			async execute(_id, params, signal, _onUpdate, ctx) {
 				return execute(params as Record<string, unknown>, ctx, signal);
@@ -2742,11 +3172,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.registerTool({
 		name: "orchestrator_session_id",
 		label: "Orchestrator session ID",
-		description: "Return this session's stable routing ID, Initial alias (FIRST TASK), Current alias (CURRENT TASK), and separate human Session name. Subject updates Current even when named; Initial is the first declared branch topic, unknown for legacy history. Without subject, explicit state.work.topic updates Current; keep it current as tasks change. Before delegation or cross-session coordination, declare a short recognizable non-sensitive subject, not a prompt. Do not require a subject declaration for small direct tasks. Do not query all peers. Names never authenticate. Existing Pi names and human renames are preserved. Progress is published automatically from the todo list; publish state only for objective, decisions, blockers or work, never just progress. Classified work must publish objective and work.topic/area at session start and every task-topic change; never retain old task state. Catalog flags never-published peers. Owner-curated state: 2048 UTF-8 bytes total; null withdraws, omission leaves unchanged. Never include credentials, internal instructions, or raw prompts. Historical notes are not consent or an owner reply.",
+		description: "Return this session's stable routing ID, Initial alias (FIRST TASK), Current alias (CURRENT TASK), and separate human Session name. Subject updates Current even when named; Initial is the first declared branch topic, unknown for legacy history. Without subject, explicit state.work.topic updates Current; keep it current as tasks change. Before delegation or cross-session coordination, declare a short recognizable non-sensitive subject, not a prompt. Do not require a subject declaration for small direct tasks. Do not query all peers. Names never authenticate. Existing Pi names and human renames are preserved. Progress is published automatically from the todo list; publish state only for objective, decisions, blockers or work, never just progress. If you publish classified work, keep objective and work.topic/area current on each task-topic change; never retain old task state. Catalog flags never-published peers. Owner-curated state: 2048 UTF-8 bytes total; null withdraws, omission leaves unchanged. Never include credentials, internal instructions, or raw prompts. Historical notes are not consent or an owner reply.",
 		...orchestratorToolRenderers("session", expandHint),
 		parameters: { type: "object", additionalProperties: false, properties: {
 			subject: { type: "string", maxLength: 120, description: "Short task subject; updates aliases independently of human names and names unnamed Pi sessions." },
-			state: { anyOf: [{ type: "null" }, { type: "object", additionalProperties: false, properties: {
+			state: { anyOf: [{ type: "null" }, { type: "string" }, { type: "object", additionalProperties: false, properties: {
 				objective: { type: "string" }, progress: { type: "string" }, decisions: { type: "string" }, blockers: { type: "string" },
 				work: { type: "object", additionalProperties: false,
 					description: "Historical, non-authoritative; topic requires area. Text and work JSON share 2048 UTF-8 bytes. Reject exact duplicate tags/refs; no ref resolution or routing.",
@@ -2762,7 +3192,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const transport = activeTransportFor(ctx);
 			if (!transport) return text("Error: session messaging is not ready.", { error: "not ready" });
-			const { subject, state } = params as { subject?: unknown; state?: unknown };
+			const { subject, state: rawState } = params as { subject?: unknown; state?: unknown };
+			// Agents sometimes serialize the state object as a JSON string; accept
+			// it with the same rules instead of a cryptic schema rejection, and
+			// name the nesting rule when the parsed shape is flat.
+			let state = rawState;
+			if (typeof rawState === "string") {
+				try { state = JSON.parse(rawState); }
+				catch { throw new Error("invalid-state-json: state must be a JSON object string with objective/progress/decisions/blockers and optional work{area,topic,tags,refs,tasks} nested under \"work\"."); }
+				if (state !== null && (typeof state !== "object" || Array.isArray(state))) throw new Error("invalid-state-json: the JSON string must encode an object or null.");
+				if (state && Object.keys(state).some(key => !["objective", "progress", "decisions", "blockers", "work"].includes(key))) throw new Error("invalid-state-json: unknown top-level fields; area/topic/tags/refs/tasks must be nested under \"work\", not at the top level of state.");
+			}
 			const declared = normalizeTaskSubject(subject);
 			// An owner object without `progress` keeps the automatic todo progress still on
 			// display; null and an explicit `progress` win, and an over-budget merge does not fail the call.
@@ -2791,6 +3231,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.registerTool({
 		name: "orchestrator_consult",
 		label: "Consult published context",
+		prepareLoadout: hideBehindCodemode("orchestrator_consult"),
 		...orchestratorToolRenderers("consult", expandHint),
 		description: "Read published metadata (default), request bounded helper reasoning with explicit UI model-cost permission and a question, or revoke-reasoning for an exact target. Never an owner reply, consent or private context access.",
 		parameters: { type: "object", additionalProperties: false, required: ["recipient_session_id"], properties: {
@@ -2810,37 +3251,44 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					|| Buffer.byteLength(input.question) > 1024 || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(input.question)))
 				|| (input.cursor !== undefined && (typeof input.cursor !== "string" || input.cursor.length > 1024))) throw new Error("Invalid metadata consultation parameters.");
 			const selection = { recipientSessionId: input.recipient_session_id, cursor: input.cursor as string | undefined };
-			const transport = activeTransportFor(ctx);
-			const result = (receipt: MetadataReceipt) => {
-				const output = kind === "metadata" ? receipt : { status: "unavailable", code: receipt.unknowns[0], source: "helper_advice", ownerReply: false, authority: "none" };
-				return text(JSON.stringify(output), { gentleAgents: { senderSessionId: transport?.sessionId, receipt: output } });
-			};
-			if (!transport) return result(unavailableMetadata(selection.recipientSessionId, "not-ready"));
-			const reply = (receipt: unknown) => text(JSON.stringify(receipt), { gentleAgents: { senderSessionId: transport.sessionId, receipt } });
-			if (kind === "revoke-reasoning") {
-				helperPermission.revoke(selection.recipientSessionId);
-				return reply({ status: "revoked", source: "helper_advice", ownerReply: false, authority: "none" });
-			}
+			const consult = { sessionId: ctx.sessionManager.getSessionId() ?? "", target: selection.recipientSessionId, callId: randomUUID() };
+			// Revoking prior reasoning is not a consultation; Herdr Desktop shows nothing for it.
+			const reportsConsult = kind !== "revoke-reasoning";
+			if (reportsConsult) emitHerdr(HERDR_DESKTOP_CONSULT, { ...consult, phase: "start" });
 			try {
-				const activations = await transport.listener.registry.listActivations(transport.sessionId);
-				if (activeTransportFor(ctx) !== transport) return result(unavailableMetadata(selection.recipientSessionId, "source-session-changed"));
-				const receipt = consultPublishedMetadata(agentHome, activations, selection);
-				if (kind === "metadata") return result(receipt);
-				const current = () => activeTransportFor(ctx) === transport && parentCtx?.sessionManager === ctx.sessionManager;
-				const readSource = async () => {
-					const peers = await transport.listener.registry.listActivations(transport.sessionId);
-					return current() ? consultPublishedMetadata(agentHome, peers, selection)
-						: unavailableMetadata(selection.recipientSessionId, "source-session-changed");
+				const transport = activeTransportFor(ctx);
+				const result = (receipt: MetadataReceipt) => {
+					const output = kind === "metadata" ? receipt : { status: "unavailable", code: receipt.unknowns[0], source: "helper_advice", ownerReply: false, authority: "none" };
+					return text(JSON.stringify(output), { gentleAgents: { senderSessionId: transport?.sessionId, receipt: output } });
 				};
-				const advice = await helperPermission.run({ receipt, question: input.question as string, signal: _signal,
-					readSource, isSourceCurrent: () => current() && consultPublishedMetadata(agentHome, activations, selection).digest === receipt.digest });
-				return reply(advice);
-			} catch { return result(unavailableMetadata(selection.recipientSessionId, "discovery-unavailable")); }
+				if (!transport) return result(unavailableMetadata(selection.recipientSessionId, "not-ready"));
+				const reply = (receipt: unknown) => text(JSON.stringify(receipt), { gentleAgents: { senderSessionId: transport.sessionId, receipt } });
+				if (kind === "revoke-reasoning") {
+					helperPermission.revoke(selection.recipientSessionId);
+					return reply({ status: "revoked", source: "helper_advice", ownerReply: false, authority: "none" });
+				}
+				try {
+					const activations = await transport.listener.registry.listActivations(transport.sessionId);
+					if (activeTransportFor(ctx) !== transport) return result(unavailableMetadata(selection.recipientSessionId, "source-session-changed"));
+					const receipt = consultPublishedMetadata(agentHome, activations, selection);
+					if (kind === "metadata") return result(receipt);
+					const current = () => activeTransportFor(ctx) === transport && parentCtx?.sessionManager === ctx.sessionManager;
+					const readSource = async () => {
+						const peers = await transport.listener.registry.listActivations(transport.sessionId);
+						return current() ? consultPublishedMetadata(agentHome, peers, selection)
+							: unavailableMetadata(selection.recipientSessionId, "source-session-changed");
+					};
+					const advice = await helperPermission.run({ receipt, question: input.question as string, signal: _signal,
+						readSource, isSourceCurrent: () => current() && consultPublishedMetadata(agentHome, activations, selection).digest === receipt.digest });
+					return reply(advice);
+				} catch { return result(unavailableMetadata(selection.recipientSessionId, "discovery-unavailable")); }
+			} finally { if (reportsConsult) emitHerdr(HERDR_DESKTOP_CONSULT, { ...consult, phase: "settle" }); }
 		},
 	});
 	pi.registerTool({
 		name: "orchestrator_list",
 		label: "List orchestrators",
+		prepareLoadout: hideBehindCodemode("orchestrator_list"),
 		...orchestratorToolRenderers("list", expandHint),
 		description: "List other sessions advertised by the trusted local profile. Omit filter for the existing list; filter searches published classified work only: bounded, non-exhaustive, no authority, unknown reachability. Classified work must publish at session start and each task-topic change; flag peers doing classified work who never published state.",
 		parameters: Type.Object({
@@ -2908,8 +3356,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				});
 				if (peers.length === 0) return text("No other sessions are currently advertised. Advertisements have unknown reachability and do not guarantee a live session.");
 				const unlisted = peers.filter(peer => peer.freshness === "recent" && peer.legacyLabel === undefined && !peer.state && !peer.statePublished);
-				const mandate = unlisted.length > 0 ? `\n${unlisted.length} of ${peers.length} advertised sessions have never published work state. Publication is mandatory for classified work: each owner session publishes state (objective, work.topic) at session start and again on every task-topic change via orchestrator_session_id.` : "";
-				return text(`Advertised sessions (reachability is unknown):\n${rows.join("\n")}${mandate}`, { gentleAgents: { candidates: peers } });
+				const unpublishedNote = unlisted.length > 0 ? `\n${unlisted.length} of ${peers.length} advertised sessions have never published work state. Progress publishes automatically from the todo list; an owner session publishes objective, work.topic, decisions or blockers via orchestrator_session_id only when they change.` : "";
+				return text(`Advertised sessions (reachability is unknown):\n${rows.join("\n")}${unpublishedNote}`, { gentleAgents: { candidates: peers } });
 			} catch (error) {
 				// SessionPresenceError codes are a fixed enum with no record content,
 				// so surfacing the reason is safe and keeps diagnosis possible.
@@ -2921,6 +3369,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.registerTool({
 		name: "orchestrator_send_message",
 		label: "Send orchestrator message",
+		prepareLoadout: hideBehindCodemode("orchestrator_send_message"),
 		renderShell: "self",
 		renderCall(args, theme, context) {
 			return outgoingMessageCall(args as { message?: unknown }, theme, context, expandHint(context.expanded));
@@ -2968,7 +3417,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					} else {
 						const labels = recipientSelectionLabels(agentHome, candidates, activations);
 						if (!ctx.hasUI) return text(`Several recipient orchestrators are available. Ask the user to choose one of these recipient labels; do not ask for a session ID:\n${labels.map((label) => `- ${label}`).join("\n")}\nSending still requires interactive human consent.`, { gentleAgents: { candidates: candidates.map((candidate, index) => ({ label: labels[index]!, sessionId: candidate.sessionId })) } });
-						const selected = await ctx.ui.select("Select recipient orchestrator", labels, { signal });
+						const selected = await decisions.decide("Recipient selection awaiting input", ctx, queued => queued.ui.select("Select recipient orchestrator", labels, { signal }), signal)
+							.catch(error => { if (signal?.aborted) return undefined; throw error; });
 						if (selected === undefined || activeTransportFor(ctx) !== transport || signal?.aborted) return text("Message selection was cancelled.", { error: "cancelled" });
 						const index = labels.indexOf(selected);
 						if (index < 0) return text("Message selection was cancelled.", { error: "cancelled" });
@@ -2983,14 +3433,21 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (recipient === undefined || !validTransportSessionId(recipient)) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
 			if (recipient === transport.sessionId) return text("Error: cannot send a message to the active session.", { error: "self" });
 			try {
-				await messagingGrants.authorize(ctx, recipient, { message, reason, signal });
+				await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal }), signal);
 			} catch (error) {
 				if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 				return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
 			}
 			try {
+				// Read the sender label while ctx is live: Pi invalidates it on session replacement.
+				const senderLabel = sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? "");
 				const accepted = await transport.client.sendNotification(recipient, message, { signal, expectedActivation: activation, beforeConnect: () => activeTransportFor(ctx) === transport });
-				return activeTransportFor(ctx) === transport ? text(`Message ${accepted.id} from ${transport.sessionId} to ${recipient} accepted for delivery; it is not a delivery or read receipt.`, { gentleAgents: { messageId: accepted.id, senderSessionId: transport.sessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel: sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? ""), recipientLabel: messagePeerLabel(agentHome, recipient) } }) : text("Error: session messaging is not ready.", { error: "stale" });
+				// The peer already accepted: a replaced transport or stale ctx only suppresses the
+				// display event, never the receipt, or a retry would duplicate the message.
+				let current = false;
+				try { current = activeTransportFor(ctx) === transport; } catch { /* stale ctx: the session was replaced */ }
+				if (current) emitHerdr(HERDR_DESKTOP_SEND, { sessionId: transport.sessionId, target: recipient });
+				return text(`Message ${accepted.id} from ${transport.sessionId} to ${recipient} accepted for delivery; it is not a delivery or read receipt.`, { gentleAgents: { messageId: accepted.id, senderSessionId: transport.sessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: messagePeerLabel(agentHome, recipient) } });
 			} catch {
 				return text("Error: session message was not accepted.", { error: "not accepted" });
 			}
@@ -2998,26 +3455,26 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	tool("list_agents", "List the subagents defined for this project and user, with their descriptions and declared tool inventory.", { properties: {} }, async (_params, ctx) => {
-		const { agents, errors } = discoverAgents(roots(ctx));
+		const { agents, errors, notices } = discoverAgents(roots(ctx));
 		const lines = agents.map((agent) => `- ${agent.name} (${agent.scope}): ${agent.description || "no description"} ${declaredToolInventory(agent)}`);
-		const problems = errors.map((error) => `! ${error}`);
+		const problems = [...errors, ...notices].map((problem) => `! ${problem}`);
 		return text(lines.length === 0 ? "No subagents defined." : [...lines, ...problems].join("\n"));
 	});
 
 	tool(
 		"run",
-		"Delegate a task to a named subagent. Task mode waits for the answer; background mode returns a task id immediately.",
+		"Delegate a task to a named subagent. Admission rejects writers without repository-relative `## Allowed edit surfaces`; below the context backstop, organic writers without `Spec: odd/tasks/<existing>.md, T<n>` (2+ disjoint writers alone in one message pass) and `gentle-ai-verify` without that or `Risk: item N`.",
 		{
 			required: ["agent", "task"],
 			properties: {
 				agent: { type: "string", description: "Subagent name from subagent_list_agents." },
 				task: { type: "string", description: "What the subagent must do, self-contained." },
-				label: { type: "string", description: "Three to six words naming the work, shown on the agents card, e.g. 'map footer data sources'." },
+				label: { type: "string", description: "Three to six words naming the work for the agents card, e.g. 'map footer data sources'." },
 				context: { type: "string", description: "Optional extra context appended to the task." },
 				work: workDescriptorSchema,
-				workspace_root: { type: "string", description: "Optional canonical main or linked Git worktree within the parent's same clone only; mutually exclusive with repository_root." },
-				repository_root: { type: "string", description: "Optional canonical independent Git repository; requires direct interactive session-scoped consent before queueing; mutually exclusive with workspace_root." },
-				mode: { type: "string", enum: ["task", "background"], description: "task waits for the result (default); background returns immediately." },
+				workspace_root: { type: "string", description: "Optional canonical main or linked Git worktree within the parent's clone only; exclusive with repository_root." },
+				repository_root: { type: "string", description: "Optional canonical independent Git repository; needs direct interactive session-scoped consent before queueing; exclusive with workspace_root." },
+				mode: { type: "string", enum: ["task", "background"], description: "task waits for the result (default); background returns a task id at once." },
 			},
 		},
 		async (params, ctx, signal) => {
@@ -3062,9 +3519,20 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 	);
 
+	// Live-only lines of a task, never persisted: the running tool (S19) and, for
+	// the owning session alone, the scratch assignment (S16, #3357).
+	const liveTaskLines = (task: TaskRecord, withScratch: boolean): string[] => {
+		const lines: string[] = [];
+		const scratch = withScratch && ownedTaskIds.has(task.id) && task.parentSessionId === activeSessionId() ? runner.liveScratch(task.id) : undefined;
+		if (scratch) lines.push("path" in scratch ? `scratch: ${scratch.path}` : `scratch: unavailable (${scratch.unavailable})`);
+		const running = runner.runningTool(task.id);
+		if (running) lines.push(runningToolLine(running, deps.now()));
+		return lines;
+	};
+
 	tool("status", "Report the status of one subagent task.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
 		const task = await resolveTask(String(params.task_id));
-		return task ? text(describeTask(task), taskDetails(task)) : unknownTask(params.task_id, ctx);
+		return task ? text(describeTask(task, liveTaskLines(task, true)), taskDetails(task)) : unknownTask(params.task_id, ctx);
 	});
 
 	tool("result", "Return the final answer of a finished subagent task, or its current state if it is still running.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
@@ -3089,14 +3557,21 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			}
 		}
 		const reconciledTasks = store.list(sessionId);
-		return text(reconciledTasks.length === 0 ? "No subagent tasks in this session." : reconciledTasks.map(describeTask).join("\n"));
+		return text(reconciledTasks.length === 0 ? "No subagent tasks in this session." : reconciledTasks.map((task) => describeTask(task, liveTaskLines(task, false))).join("\n"));
 	});
 
-	tool("reply", "Reply once to a live query from a child of the current parent session.", { required: ["task_id", "request_id", "message"], properties: { task_id: { type: "string" }, request_id: { type: "string" }, message: { type: "string" } } }, async (params, ctx) => {
+	tool("reply", "Reply once to a child query; a late reply arrives as a message.", { required: ["task_id", "request_id", "message"], properties: { task_id: { type: "string" }, request_id: { type: "string" }, message: { type: "string" } } }, async (params, ctx) => {
 		const taskId = String(params.task_id);
 		const requestId = String(params.request_id);
-		const accepted = await runner.reply(taskId, requestId, typeof params.message === "string" ? params.message : "", ctx.sessionManager.getSessionId() ?? "");
-		return accepted ? text("Reply accepted for delivery.") : text("Error: query is unavailable.", { error: "query unavailable" });
+		const message = typeof params.message === "string" ? params.message : "";
+		const sessionId = ctx.sessionManager.getSessionId() ?? "";
+		if (await runner.reply(taskId, requestId, message, sessionId)) return text("Reply accepted for delivery.");
+		// S15 P9a: a busy parent answers after the deadline; the answer still reaches a running child.
+		const late = runner.replyLate(taskId, requestId, message, sessionId);
+		if (late === "delivered") return text(`Query ${requestId} had expired; the answer was delivered to task ${taskId} as a message.`);
+		if (late === "too large") return text(`Error: the reply exceeds the ${CHILD_MESSAGE_MAX_BYTES}-byte message limit and was not delivered; query ${requestId} can still be answered with a shorter reply.`, { error: "reply too large" });
+		if (late === "not running") return text(`Error: query ${requestId} had expired and task ${taskId} is no longer running, so the answer was not delivered. Pass it with subagent_continue.`, { error: "query expired" });
+		return text("Error: query is unavailable.", { error: "query unavailable" });
 	});
 
 	tool("cancel",  "Cancel a queued or running subagent task.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params) => {
@@ -3105,9 +3580,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		return runner.cancel(id, "cancelled by the cancel tool") ? text(`Cancelled task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
-	tool("send_message", "Steer a running subagent with a message delivered before its next model call.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" } } }, async (params) => {
+	tool("send_message", "Steer a running subagent with a message delivered before its next model call. A plain message waits for a running tool call to finish; set urgent to interrupt that tool call (for example a stuck command) and deliver the message as the subagent's next prompt.", { required: ["task_id", "message"], properties: { task_id: { type: "string" }, message: { type: "string" }, urgent: { type: "boolean", description: "Interrupt the running tool call to deliver the message now." } } }, async (params) => {
 		const id = String(params.task_id);
-		return runner.steer(id, String(params.message ?? "")) ? text(`Message queued for task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
+		const message = String(params.message ?? "");
+		if (params.urgent === true) {
+			const running = runner.runningTool(id);
+			const delivery = runner.interrupt(id, message);
+			if (delivery === "interrupted") return text(`Interrupted ${running?.name ?? "the running tool"} in task ${id}; the message is delivered as its next prompt.`);
+			if (delivery === "steered") return text(`Message queued for task ${id}.`);
+			return text(`Error: task ${id} is not running.`, { error: "not running" });
+		}
+		return runner.steer(id, message) ? text(`Message queued for task ${id}.`) : text(`Error: task ${id} is not running.`, { error: "not running" });
 	});
 
 	tool(
@@ -3149,6 +3632,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				ctx.ui.notify("The jobs overlay requires TUI mode.", "warning");
 				return;
 			}
+			const sessionId = activeSessionId();
+			const { JobsView } = await import("../lib/jobs-view.ts");
+			if (shuttingDown || sessionId !== activeSessionId()) return;
 			let view: JobsView | undefined;
 			await ctx.ui.custom<null>((tui, theme, _keybindings, done) => {
 				const close = withOverlayRepaint(tui, done);
@@ -3196,6 +3682,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		publishActivityPrompt();
 	});
 	pi.on("session_start", async (event, ctx) => {
+		shuttingDown = false;
 		// gentle-shell#1064 slice 3b-ii: a parent session that has no explicit
 		// profile binding freezes `p → P → G` now. This handler is parent-only (a
 		// child returns before registering it) and runs for every reason Pi
@@ -3212,15 +3699,22 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			});
 		} catch { /* A launch freezes lazily through the same resolver. */ }
 		stateCache.load(ctx.sessionManager);
-		// A resumed, reloaded, or replaced session starts with an empty completion
-		// queue so nothing pending from another session can replay here.
+		// A resumed, reloaded, or replaced session starts with empty completion
+		// and message queues so nothing pending from another session can replay here.
 		completions.dropAll();
 		messages.dropAll();
-		jobNotices.length = 0;
+		// Job notices remain owner-scoped and survive until their session resumes.
 		resetParentDelivery(ctx);
 		presence?.dispose();
-		registryFor(ctx);
+		const registry = registryFor(ctx);
+		// Row clicks open synchronously, so load the view before exposing the TUI widget.
+		if (ctx.hasUI && ctx.mode === "tui" && !agentsView) {
+			agentsView = await import("../lib/agents-view.ts");
+			if (shuttingDown || worktrees !== registry) return;
+		}
 		showWidget(ctx);
+		emitHerdrTasks(activeSessionId());
+		if (activeSessionId()) emitHerdrJobs(activeSessionId()!);
 		// An explicit in-session /resume always brings this session's own
 		// finished subagents back from disk. Pi also reports "startup" (not
 		// "resume") when the CLI is launched directly into an existing session
@@ -3275,6 +3769,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("agent_start", (_event, ctx) => rearmSessionTransport(ctx));
 	pi.on("turn_end", (_event, ctx) => rearmSessionTransport(ctx));
 	pi.on("session_shutdown", async () => {
+		shuttingDown = true;
+		stopAgentsStatusNotifications();
+		stopAgentsProgressNotifications();
+		// Both Desktop owner services leave the bus with the session, so a
+		// replaced runtime is never discovered through a stale owner.
+		unsubscribeDesktopJobsService();
+		unsubscribeDesktopAgentsService();
+		unsubscribeHerdrTasks();
+		herdrQueries.clear();
 		completions.dropAll();
 		messages.dropAll();
 		// No stale busy may survive the runtime.
@@ -3308,10 +3811,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		await stopped;
 		// The default log directory goes with the session once every log is
 		// closed, but a process that ignores its stop must not hang shutdown.
-		await new Promise<void>((done) => {
-			const cancel = deps.schedule(done, JOBS_SHUTDOWN_GRACE_MS);
-			void jobsStopped.then(() => { cancel(); done(); });
-		});
+		await waitForJobStop(jobsStopped, deps.schedule);
 		if (jobOutputDir) {
 			const dir = jobOutputDir;
 			jobOutputDir = undefined;

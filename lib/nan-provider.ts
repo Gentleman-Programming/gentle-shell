@@ -1,5 +1,8 @@
+// Pi's per-API subpath is the stable way to reach the completions factory, and compat is
+// slated for deletion with the ModelManager migration. An older Pi that does not export the
+// subpath still works through compat, and neither is loaded at module load.
 import * as piAi from "@earendil-works/pi-ai";
-import type { Provider, ProviderStreams, RefreshModelsContext } from "@earendil-works/pi-ai";
+import type { Provider, RefreshModelsContext } from "@earendil-works/pi-ai";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
 export const NAN_PROVIDER_ID = "nan";
@@ -13,38 +16,39 @@ export interface NanProviderOptions {
 
 type NanChatModelConfig = Extract<ProviderModelConfig, { type?: "chat" }>;
 
-// Pi requires numeric rates; NaN access is quota-based, so zero avoids inventing per-token pricing.
+// Pi requires numeric rates; NaN does not publish per-token prices. Zero is a placeholder, not a free-price claim.
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 // Maintained chat subset from https://nan.builders/docs/models.
-// Decimal bounds conservatively interpret the documented 1M/262K/131K labels.
+// Decimal bounds conservatively interpret the documented 1M/262K/131K/393K/64K labels.
 // Pi models text/image inputs only; documented audio/video inputs are not advertised.
-// Reasoning shares max_tokens with the answer: 65,536 leaves answer room after a
-// 32,768 reasoning budget; DeepSeek gets a generous 131,072 output budget: NaN counts reasoning
-// against max_tokens and dense review prompts exceed 16K reasoning tokens (gentle-shell#2840). Qwen 3.8 retains its
-// published 131K output maximum. The remaining 32,768 caps are configured, not NaN-published limits.
-// Pi requires explicit max mappings to offer that level; a null hides a level Pi would otherwise
-// offer, and missing ordinary levels pass through. Each map exposes exactly the efforts NaN's
-// reasoning contract declares and sends only values NaN accepts.
-// GLM 5.3 / GLM 5.3 Flash: low · medium · high · max, fully controllable and without an off.
+// Pi sends max_completion_tokens (DeepSeek Flash: max_tokens); NaN treats both as a total
+// reasoning-plus-answer budget. DeepSeek Flash uses its exact published 393,216 budget and
+// GLM 5.3 Flash and GLM 5.4 their exact published 131,072 (NaN lowers anything above);
+// Qwen 3.8 Flash retains 131,000 and Gemma 4, Qwen 3.6 and Qwen 4 35B A3B retain 65,536. The larger models publish Max answer caps (Kimi K3.1
+// Pro 1M, Qwen 3.8 Max and Qwen 4 Max 131K, DeepSeek V4 Pro 393K, Claude 128,000, Hy4 and
+// Hy4 Flash 64K); glm5.3 publishes no maximum, keeps 32,768, and is text-only (no image input).
+// The GPT models NaN serves are omitted: on chat completions they reject function tools
+// (Terra unless reasoning is none), and every Pi agent request carries tools.
+// Pi requires explicit xhigh/max mappings to offer those levels; missing ordinary
+// levels pass through. GLM always reasons, while none disables all other models.
 const GLM_THINKING_LEVEL_MAP: NanChatModelConfig["thinkingLevelMap"] = {
-	off: null, minimal: null, xhigh: null, max: "max",
+	off: null, xhigh: "xhigh", max: "max",
 };
-// Qwen 3.6 and Gemma 4 honor none · minimal · low · medium · high · max as depth controls.
-// DeepSeek V4 Flash, Qwen 3.8 Flash, and MiMo accept the same values while NaN manages their
-// depth itself; none disables reasoning only where NaN honors it.
 const EXTENDED_THINKING_LEVEL_MAP: NanChatModelConfig["thinkingLevelMap"] = {
-	off: "none", xhigh: null, max: "max",
+	off: "none", xhigh: "xhigh", max: "max",
+};
+// GLM 5.4 accepts only low, high and max; NaN applies minimal as low, medium as high and xhigh as max.
+const GLM54_THINKING_LEVEL_MAP: NanChatModelConfig["thinkingLevelMap"] = {
+	off: null, minimal: "low", medium: "high", xhigh: "max", max: "max",
+};
+// MiMo and Claude accept minimal and xhigh as aliases for low and max respectively.
+const LOW_MAX_ALIAS_THINKING_LEVEL_MAP: NanChatModelConfig["thinkingLevelMap"] = {
+	off: "none", minimal: "low", xhigh: "max", max: "max",
 };
 
-/**
- * NaN accepts `reasoning_effort` for these models but manages their depth itself, so the selected
- * level never changes it. Qwen 3.6 and Gemma 4 share the extended map yet honor the level as a
- * reasoning budget, so the distinction lives here and the shell labels only these three automatic.
- */
-export const NAN_ADAPTIVE_REASONING_MODEL_IDS: ReadonlySet<string> = new Set([
-	"deepseek-v4-flash", "qwen3.8-flash", "mimo-v2.6-flash",
-]);
+/** @deprecated The old automatic-depth classification is obsolete; efforts can affect depth. */
+export const NAN_ADAPTIVE_REASONING_MODEL_IDS: ReadonlySet<string> = new Set();
 
 export function isNanAdaptiveReasoningModel(model: { provider: string; id: string } | undefined): boolean {
 	return model !== undefined && model.provider === NAN_PROVIDER_ID && NAN_ADAPTIVE_REASONING_MODEL_IDS.has(model.id);
@@ -52,18 +56,18 @@ export function isNanAdaptiveReasoningModel(model: { provider: string; id: strin
 
 const CHAT_MODELS: NanChatModelConfig[] = ([
 	{
-		id: "glm5.3", name: "GLM 5.3", input: ["text", "image"], contextWindow: 1_000_000,
+		id: "glm5.3", name: "GLM 5.3", input: ["text"], contextWindow: 1_000_000,
 		thinkingLevelMap: GLM_THINKING_LEVEL_MAP,
 	},
 	{
 		id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", input: ["text", "image"], contextWindow: 1_000_000,
-		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 131_072,
-		// NaN's DeepSeek route enforces this field, not max_completion_tokens.
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 393_216,
+		// Preserve the established field; NaN accepts both fields as a shared reasoning/answer budget.
 		compat: { maxTokensField: "max_tokens" },
 	},
 	{
 		id: "glm5.3-flash", name: "GLM 5.3 Flash", input: ["text", "image"], contextWindow: 1_000_000,
-		thinkingLevelMap: GLM_THINKING_LEVEL_MAP,
+		thinkingLevelMap: GLM_THINKING_LEVEL_MAP, maxTokens: 131_072,
 	},
 	{
 		id: "qwen3.8-flash", name: "Qwen 3.8 Flash", input: ["text", "image"], contextWindow: 1_048_576,
@@ -71,7 +75,35 @@ const CHAT_MODELS: NanChatModelConfig[] = ([
 	},
 	{
 		id: "mimo-v2.6-flash", name: "MiMo V2.6 Flash", input: ["text", "image"], contextWindow: 1_000_000,
-		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP,
+		thinkingLevelMap: LOW_MAX_ALIAS_THINKING_LEVEL_MAP,
+	},
+	{
+		id: "hy4-flash", name: "Hy4 Flash", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 64_000,
+	},
+	{
+		id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 1_000_000,
+	},
+	{
+		id: "qwen3.8-max", name: "Qwen 3.8 Max", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 131_000,
+	},
+	{
+		id: "qwen4-max", name: "Qwen 4 Max", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 131_000,
+	},
+	{
+		id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", input: ["text"], contextWindow: 1_000_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 393_000,
+	},
+	{
+		id: "hy4", name: "Hy4", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 64_000,
+	},
+	{
+		id: "qwen4-35b-a3b", name: "Qwen 4 35B A3B", input: ["text", "image"], contextWindow: 262_000,
+		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 65_536,
 	},
 	{
 		id: "gemma4", name: "Gemma 4", input: ["text", "image"], contextWindow: 262_000,
@@ -81,6 +113,22 @@ const CHAT_MODELS: NanChatModelConfig[] = ([
 		id: "qwen3.6", name: "Qwen 3.6", input: ["text", "image"], contextWindow: 262_000,
 		thinkingLevelMap: EXTENDED_THINKING_LEVEL_MAP, maxTokens: 65_536,
 	},
+	{
+		id: "glm5.4", name: "GLM 5.4", input: ["text", "image"], contextWindow: 1_048_576,
+		thinkingLevelMap: GLM54_THINKING_LEVEL_MAP, maxTokens: 131_072,
+	},
+	{
+		id: "claude-haiku-5-5", name: "Claude Haiku 5.5", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: LOW_MAX_ALIAS_THINKING_LEVEL_MAP, maxTokens: 128_000,
+	},
+	{
+		id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: LOW_MAX_ALIAS_THINKING_LEVEL_MAP, maxTokens: 128_000,
+	},
+	{
+		id: "claude-opus-5-5", name: "Claude Opus 5.5", input: ["text", "image"], contextWindow: 1_000_000,
+		thinkingLevelMap: LOW_MAX_ALIAS_THINKING_LEVEL_MAP, maxTokens: 128_000,
+	},
 ] satisfies Partial<NanChatModelConfig>[]).map((model) => ({
 	...model,
 	api: "openai-completions",
@@ -88,6 +136,9 @@ const CHAT_MODELS: NanChatModelConfig[] = ([
 	cost: ZERO_COST,
 	maxTokens: model.maxTokens ?? 32_768,
 }));
+
+/** The maintained chat catalog's ids; anything else NaN reports (a retired model) is not ours to show. */
+export const NAN_CHAT_MODEL_IDS: ReadonlySet<string> = new Set(CHAT_MODELS.map((model) => model.id));
 
 // The cold/offline baseline declares documented chat support, not key entitlement.
 // A successful live catalog remains authoritative for the credential that fetched it.
@@ -98,7 +149,8 @@ function cloneModel(model: NanChatModelConfig): NanChatModelConfig {
 		...model,
 		input: [...model.input],
 		cost: { ...model.cost },
-		thinkingLevelMap: model.thinkingLevelMap ? { ...model.thinkingLevelMap } : undefined,
+		// structuredClone keeps the declared type: Pi 1.5 types the map `unknown` under strict: false, which a spread rejects.
+		thinkingLevelMap: model.thinkingLevelMap ? structuredClone(model.thinkingLevelMap) : undefined,
 		...(model.compat ? { compat: { ...model.compat } } : {}),
 	};
 }
@@ -166,16 +218,37 @@ function cloneCatalog(models: readonly NanChatModelConfig[]): NanChatModelConfig
 	return models.map(cloneModel);
 }
 
+/**
+ * Returns true when importing Pi's per-API subpath fails because the subpath is missing or
+ * unexported. Under Pi 1.8.0 extension loader aliasing, the stable subpath fails as CommonJS
+ * `MODULE_NOT_FOUND` (without the `ERR_` prefix) and must also fall back to compat.
+ */
+export function shouldFallbackToCompatCompletionsApi(error: unknown): boolean {
+	if (!isRecord(error)) return false;
+	return error.code === "ERR_MODULE_NOT_FOUND"
+		|| error.code === "ERR_PACKAGE_PATH_NOT_EXPORTED"
+		|| error.code === "MODULE_NOT_FOUND";
+}
+
+/**
+ * Prefers Pi's stable per-API subpath and falls back to compat for a Pi that predates it
+ * or whose extension loader aliases pi-ai through CommonJS resolution.
+ * Loaded on the first stream, so a Pi without either entrypoint fails that stream rather
+ * than the module import that the extension and the published host entrypoint depend on.
+ */
+async function loadCompletionsApi() {
+	const stable = await import("@earendil-works/pi-ai/api/openai-completions.lazy").catch((error: unknown) => {
+		if (!shouldFallbackToCompatCompletionsApi(error)) throw error;
+		return undefined;
+	});
+	if (stable) return stable.openAICompletionsApi();
+	return (await import("@earendil-works/pi-ai/compat")).openAICompletionsApi();
+}
+
 /** Native auth belongs to the provider; Pi persists only a successful login result. */
 export function createNanProviderConfig(options: NanProviderOptions = {}): Provider<"openai-completions"> {
 	const config = createCatalogConfig(options);
-	// Pi's extension loader aliases the bare root to compat, which exposes this
-	// host-owned lazy API factory. Do not import an SDK implementation subpath.
-	const api = piAi.lazyApi(async () => {
-		const runtime = piAi as typeof piAi & { openAICompletionsApi?: () => ProviderStreams };
-		if (!runtime.openAICompletionsApi) throw new Error("NaN requires Pi's OpenAI completions API factory");
-		return runtime.openAICompletionsApi();
-	});
+	const api = piAi.lazyApi(loadCompletionsApi);
 	return {
 		id: NAN_PROVIDER_ID,
 		name: "NaN",

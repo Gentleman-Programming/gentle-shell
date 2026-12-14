@@ -9,15 +9,20 @@ import { defaultCacheRoot, ImageDiskCache } from "../lib/image-disk-cache.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { openInExternalEditor, type ExternalEditorHost } from "../lib/external-editor.ts";
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { lstat, readFile } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { createShellGitWorker, failedGitRead, gitExecResult, type GitExecError, type ShellGitWorkerRead } from "../lib/shell-git-worker.ts";
+import { shellUntrackedLines } from "../lib/shell-untracked-lines.ts";
+import { createIdleChanges, scheduleChangesIdle, type ChangesIdleScheduler } from "../lib/shell-idle-changes.ts";
 import { profilesFilePath, profileRoleEntries, readProfilesFileResult } from "../lib/agent-profiles.ts";
 import { resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles } from "../lib/session-profile-freeze.ts";
 import * as os from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { buildShellHeaderModel, renderShellBar, renderShellBelowInputFloat, renderShellBottomOnlyBar, renderShellHeaderChrome, renderShellSidebarBar, renderShellStatusBar, renderShellStatusSections, renderShellChromeBar, renderShellChromePad, renderShellTitleRow, type StatusSection, type StatusTarget, keepNativeWorkingRow, shellEnabled, shellHeaderUsageHit, shellJobsCount, type ShellBarModel, type ShellBarTheme } from "../lib/shell-bar.ts";
-import { CHANGE_STATUS, DIFF_MAX_BYTES, DIFF_MAX_LINES, DIFF_TOO_LARGE, WorktreeChangesTracker, changesDigest, renderChangesWidget, type ChangedFile, type ChangesModel, type FileRevision, type GitRunner, type LineCounter, type WorktreeChanges } from "../lib/shell-changes.ts";
+import { DIFF_MAX_BYTES, WorktreeChangesTracker, changesDigest, renderChangesWidget, type ChangedFile, type ChangesModel, type FileRevision, type GitRunner, type UntrackedLineCounts, type WorktreeChanges } from "../lib/shell-changes.ts";
 import { WorktreeChangesView } from "../lib/shell-changes-view.ts";
+import { changeDirectoryInsideRoot, loadFileDiff, repositoryGitDirectories, runFileDiff } from "../lib/change-diff.ts";
+import { DESKTOP_CHANGES_SERVICE_CHANNEL, DESKTOP_CHANGES_SERVICE_SCHEMA, projectDesktopChanges, projectDesktopDiff, type DesktopChangesService } from "../lib/desktop-rpc-changes.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { windowsProcessTreeKiller, type ProcessTreeKiller } from "../lib/native-review-cli.ts";
 import { SessionWorktreeRegistry, resolveSessionWorktree, worktreeGitEnvironment, type WorktreeResolver, type WorktreeIdentity } from "../lib/session-worktree-registry.ts";
@@ -33,23 +38,24 @@ import { NATIVE_REVIEW_MODE_SOURCE } from "../lib/native-review-cli.ts";
 import { VisualCustomizeView, type CustomizeCategory, type CustomizeRow, type ProfileActions } from "../lib/visual-customize-view.ts";
 import { deleteVisualProfile, getVisualProfile, listVisualProfiles, resetVisualProfiles, saveVisualProfile } from "../lib/visual-profiles.ts";
 import { gaugePaintFor } from "../lib/gauge-theme.ts";
+import { isTokenCount, readCompactionThreshold } from "../lib/compaction-threshold.ts";
 import type { GaugePaint } from "../lib/shell-gauge.ts";
 import { sourcePalettePreview } from "../lib/theme-customization.ts";
 import { applyVisualPreset, CHROME_SURFACE, DEFAULT_VISUAL_SETTINGS, DENSITY, HEADER_PLACEMENT, STATUS_PLACEMENT, VISUAL_PRESET, VISUAL_SECTION_KEYS, resolveVisualSettings, visualPresetOf, writeVisualSettings, type VisualPreset } from "../lib/visual-customization-policy.ts";
 import { BANNER_COLORS, DEFAULT_BANNER_CONFIG, readBannerConfig, readBannerConfigForEdit, writeBannerConfig } from "./startup-banner.ts";
 import { commandKeymapId, commandKeymapIds, effectiveKey, keymapCommand, keymapLabel, keymapSavedNotice, loadKeymaps, prepareKeymapChange, writeKeymaps, type KeymapBindings, type PiKeybindings } from "../lib/keymaps.ts";
 import { GentleAiDevBinaryOverrideError, resolveGentleAiDevBinaryOverride } from "../lib/gentle-ai-binary.ts";
-import { DOUBLE_ESC_CANCEL_HINT, floatPromptRow, framePromptLines, panelPromptRow, resolvePromptLayout, IDLE_ESC_CLEAR_HINT, PANEL_BUTTON, PROMPT_HINT, PROMPT_STATE, SHELL_PULSE_WATCHDOG_MS, withPromptHint, type PromptState } from "../lib/shell-prompt.ts";
+import { DOUBLE_ESC_CANCEL_HINT, floatPromptRow, framePromptLines, panelPromptRow, resolvePromptLayout, IDLE_ESC_CLEAR_HINT, PANEL_BUTTON, PROMPT_HINT, PROMPT_STATE, SHELL_PULSE_MS, SHELL_PULSE_WATCHDOG_MS, withPromptHint, workingTick, type PromptState } from "../lib/shell-prompt.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { oddPhaseRegistry } from "../lib/odd-phase.ts";
 import { CLAUDE_BRIDGE_PROVIDER, priceBridgeMessage } from "../lib/bridge-cost.ts";
 import { inferOddPhase } from "../lib/odd-phase-inference.ts";
 import { isInteractiveMode } from "../lib/rpc-host.ts";
-import { gentlePiConfigHome } from "../lib/agent-home.ts";
-import { isNanAdaptiveReasoningModel } from "../lib/nan-provider.ts";
+import { gentlePiConfigHome, resolveGentlePiAgentHome } from "../lib/agent-home.ts";
 import { resolveAnimationPolicy, writeAnimationPolicy, type AnimationPolicy } from "../lib/animation-policy.ts";
 import { resolveVimPolicy, writeVimPolicy, type VimPolicy } from "../lib/vim-policy.ts";
 import { resolveHistoryCapture, writeHistoryCapturePolicy } from "../lib/history-capture-policy.ts";
+import { resolveTpsSettings, writeTpsSettings } from "../lib/tps-policy.ts";
 import { HERDR_TASK_SUMMARY_CHANGED, resolveHerdrTaskSummarySettings, writeHerdrTaskSummarySettings } from "../lib/herdr-task-summary-policy.ts";
 import { createRequire } from "node:module";
 import { createVimEditorAdapter, isAuditedPiEditorVersion } from "../lib/vim-editor-adapter.ts";
@@ -130,6 +136,15 @@ import {
 	type DoubleEscCancelResolution,
 } from "../lib/double-esc-cancel-policy.ts";
 import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_QUOTA_URL, parseCodexUsage, parseNanQuota, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
+import {
+	DESKTOP_USAGE_SERVICE_CHANNEL,
+	DESKTOP_USAGE_SERVICE_SCHEMA,
+	isRefreshableUsageProvider,
+	isSupportedUsageProvider,
+	type DesktopUsageOwnerRead,
+	type DesktopUsageRecordedSnapshot,
+	type DesktopUsageService,
+} from "../lib/desktop-rpc-usage.ts";
 import { UsageView } from "../lib/shell-usage-view.ts";
 import { releaseSidebarHover, setSidebarHover, sidebarHeader, sidebarPart, sidebarState, sidebarStatusBar, VISUAL_SETTINGS_CHANGED, type SidebarRail } from "../lib/shell-sidebar.ts";
 import { installSidebar, invalidateSidebar, narrowStatusOwner, SIDEBAR_BREAKPOINT, STATUS_OWNER } from "../lib/shell-sidebar-layout.ts";
@@ -191,6 +206,10 @@ export interface ShellDeps {
 	gitRunner(cwd: string, maxBuffer?: number): GitRunner;
 	/** A root Changes may scan: removed worktrees and leftover directories are skipped. */
 	rootExists(root: string): boolean;
+	scheduleChangesIdle: ChangesIdleScheduler;
+	/** Override the per-user untracked count cache directory. */
+	changesCacheDirectory?: string;
+	changesLineCache(directory?: string): UntrackedLineCounts;
 	vimRuntimeVersion?(): string | undefined;
 	/** Clipboard image source for the prompt's attachment chips; tests inject a fake. */
 	readClipboardImage?(): Promise<ClipboardImage | null>;
@@ -284,7 +303,7 @@ function ambientDevBinary(): DevBinaryNotice | undefined {
 	}
 }
 
-const defaultShellDeps: Omit<ShellDeps, "activeProfile"> = { fetch: (input, init) => globalThis.fetch(input, init), now: () => Date.now(), devBinary: ambientDevBinary, resolveWorktree: resolveSessionWorktree, gitRunner: (cwd, maxBuffer) => shellGitRunner(cwd, process.env, execFile, maxBuffer), rootExists: (root) => existsSync(join(root, ".git")) };
+const defaultShellDeps: Omit<ShellDeps, "activeProfile" | "gitRunner"> = { fetch: (input, init) => globalThis.fetch(input, init), now: () => Date.now(), devBinary: ambientDevBinary, resolveWorktree: resolveSessionWorktree, rootExists: (root) => existsSync(join(root, ".git")), scheduleChangesIdle, changesLineCache: (directory) => shellUntrackedLines(undefined, undefined, directory) };
 
 interface AssistantUsageEntry {
 	type: string;
@@ -346,6 +365,12 @@ function sessionStats(ctx: ExtensionContext): ShellSessionStats {
 	return stats;
 }
 
+function contextHeadroom(pi: ExtensionAPI, model: ExtensionContext["model"], usage: ShellSessionStats["usage"]): ShellBarModel["contextHeadroom"] {
+	const threshold = readCompactionThreshold(pi, model, usage?.contextWindow ?? model?.contextWindow);
+	if (typeof threshold !== "number") return threshold;
+	return isTokenCount(usage?.tokens) ? Math.max(0, threshold - usage.tokens) : null;
+}
+
 export function buildShellBarModel(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -355,7 +380,6 @@ export function buildShellBarModel(
 	const home = options.home ?? os.homedir();
 	const { usage, costTotal } = sessionStats(ctx);
 	const model = ctx.model;
-	const adaptiveReasoning = isNanAdaptiveReasoningModel(model);
 	const entries = Array.from(footerData.getExtensionStatuses().entries())
 		.filter(([key]) => key !== "gentle-fast" && (options.jobs === undefined || key !== JOBS_STATUS_KEY))
 		.sort(([a], [b]) => a.localeCompare(b));
@@ -374,9 +398,10 @@ export function buildShellBarModel(
 		dirty: options.dirty,
 		sessionName: ctx.sessionManager.getSessionName(),
 		modelId: model?.id ?? "no-model",
-		effort: model?.reasoning ? (adaptiveReasoning ? "auto" : pi.getThinkingLevel()) : undefined,
+		effort: model?.reasoning ? pi.getThinkingLevel() : undefined,
 		contextPercent: usage?.percent ?? null,
 		contextWindow: usage?.contextWindow ?? model?.contextWindow ?? 0,
+		contextHeadroom: contextHeadroom(pi, model, usage),
 		costTotal,
 		// claude-bridge runs on a Claude subscription without a Pi OAuth credential.
 		subscription: model ? model.provider === CLAUDE_BRIDGE_PROVIDER || ctx.modelRegistry.isUsingOAuth(model) : false,
@@ -415,17 +440,17 @@ export function createFooterStatusMemo(deps: FooterStatusMemoDeps): { key(): str
 	let cache: { key: string; model: ShellBarModel } | undefined;
 	const key = (): string => {
 		const statsKey = sessionStatsKey(ctx);
+		const stats = sessionStats(ctx);
 		const model = ctx.model;
 		return JSON.stringify([
-			// Session statistics identity by value: without leaf identity the
-			// computed stats ride the key, so those hosts keep exactly the pre-memo
-			// digest honesty. The model rides its value pieces (id, contextWindow,
-			// effort lookup, OAuth state) because that is all buildShellBarModel
-			// reads — serializing the model object itself would bloat every digest.
-			statsKey ? [statsKey[0], statsKey[1], statsKey[2]] : sessionStats(ctx),
+			// Without leaf identity, use the computed stats by value. Keep the
+			// live compaction setting in the key even when the session is idle.
+			statsKey ? [statsKey[0], statsKey[1], statsKey[2]] : stats,
+			contextHeadroom(pi, model, stats.usage),
 			model?.id ?? null,
+			model?.provider ?? null,
 			model?.contextWindow ?? null,
-			model?.reasoning ? (isNanAdaptiveReasoningModel(model) ? "auto" : pi.getThinkingLevel()) : undefined,
+			model?.reasoning ? pi.getThinkingLevel() : undefined,
 			model ? ctx.modelRegistry.isUsingOAuth(model) : false,
 			footerData.getGitBranch(),
 			deps.profile(),
@@ -518,7 +543,7 @@ interface PromptEditorDeps {
 	/** Pasted images become atomic `[Image#N]` chips; absent, Pi's paste handler runs unchanged. */
 	attachments?: ImageAttachments;
 	readClipboardImage?: () => Promise<ClipboardImage | null>;
-	/** Injectable silence-watchdog window; production and tests default to SHELL_PULSE_WATCHDOG_MS. */
+	/** Injectable coarse-animation window; production and tests default to SHELL_PULSE_WATCHDOG_MS. */
 	watchdogMs?: number;
 	/** Read on every render: true while the wide IDE chrome shows, so the editor draws its panel frame. */
 	panelChrome?: () => boolean;
@@ -568,7 +593,6 @@ export function extractQueuedText(combined: string, draft: string): string | und
 
 export class GentlePromptEditor extends CustomEditor {
 	private promptState: PromptState = PROMPT_STATE.IDLE;
-	private tick = 0;
 	private animationPolicy: AnimationPolicy = "quality";
 	private vimPolicy: VimPolicy = "off";
 	private vimRejected = false;
@@ -585,9 +609,6 @@ export class GentlePromptEditor extends CustomEditor {
 	private visualObjectPending: "i" | "a" | undefined;
 	private visualAnchor: { line: number; col: number } | undefined;
 	private watchdog: NodeJS.Timeout | undefined;
-	// Last time a frame painted (or the watchdog forced one) while working; the
-	// quality watchdog repaints only when now() drifts past its window.
-	private lastRenderAt = 0;
 	private readonly deps: PromptEditorDeps;
 	private readonly pointerTui: TUI;
 	private floatMouseLayout?: ReturnType<typeof resolvePromptLayout>;
@@ -815,20 +836,22 @@ export class GentlePromptEditor extends CustomEditor {
 		this.deps.requestRender();
 	}
 
+	/** Current animation phase: elapsed working time at the policy cadence. */
+	private workingPhase(): number {
+		// potato never animates (no timer, static petal); quality steps per
+		// SHELL_PULSE_MS window; performance keeps the coarse watchdog cadence.
+		if (this.animationPolicy === "potato") return 0;
+		return workingTick(this.deps.now(), this.animationPolicy === "quality" ? SHELL_PULSE_MS : (this.deps.watchdogMs ?? SHELL_PULSE_WATCHDOG_MS));
+	}
+
 	private startWatchdog(): void {
+		// Time-based animation: the phase comes from workingPhase(), so this
+		// timer only keeps repaints flowing while working — quality pulses at
+		// SHELL_PULSE_MS so silent tool runs stay on cadence; potato gets no
+		// timer at all (its coarse frames paint only when a repaint happens).
 		if (this.animationPolicy === "potato") return;
-		const windowMs = this.deps.watchdogMs ?? SHELL_PULSE_WATCHDOG_MS;
-		this.lastRenderAt = this.deps.now();
-		this.watchdog = setInterval(() => {
-			// Render-driven petal (gentle-shell#994): streaming frames already
-			// advance the animation in render(), so under quality the watchdog
-			// stays silent unless no frame painted within its window. performance
-			// keeps its coarse cadence regardless of render traffic.
-			if (this.animationPolicy === "quality" && this.deps.now() - this.lastRenderAt < windowMs) return;
-			this.tick += 1;
-			this.lastRenderAt = this.deps.now();
-			this.deps.requestRender();
-		}, windowMs);
+		const windowMs = this.animationPolicy === "quality" ? SHELL_PULSE_MS : (this.deps.watchdogMs ?? SHELL_PULSE_WATCHDOG_MS);
+		this.watchdog = setInterval(() => this.deps.requestRender(), windowMs);
 		this.watchdog.unref();
 	}
 
@@ -1384,13 +1407,9 @@ export class GentlePromptEditor extends CustomEditor {
 	}
 
 	render(width: number): string[] {
-		// Render-driven petal (gentle-shell#994): every frame the host already
-		// paints while working advances the animation for free, so no fast
-		// timer forces renders during streaming.
-		if (this.promptState === PROMPT_STATE.WORKING && this.animationPolicy === "quality") {
-			this.tick += 1;
-			this.lastRenderAt = this.deps.now();
-		}
+		// Time-based animation: the phase is read from the clock per frame, so a
+		// streaming render burst cannot strobe the wave and silent tool runs
+		// advance it via the working pulse timer.
 		const layout = resolvePromptLayout(width, cardStyle(), this.deps.bg, this.deps.panelChrome?.() ?? false);
 		this.floatMouseLayout = layout.background || layout.panel ? layout : undefined;
 		const inner = layout.nativeWidth;
@@ -1417,7 +1436,7 @@ export class GentlePromptEditor extends CustomEditor {
 			? visibleCount! + 2 : editorLines.length;
 		const framed = framePromptLines(editorLines.slice(0, borderEnd), width, {
 			state,
-			tick: this.tick,
+			tick: this.workingPhase(),
 			borderColor: (text) => layout.background || layout.panel ? this.borderColor(text) : this.deps.fg(PROMPT_FRAME_ROLE, text),
 			fg: this.deps.fg,
 			bold: this.deps.bold,
@@ -1497,7 +1516,6 @@ export class GentlePromptEditor extends CustomEditor {
 	private stopWatchdog(): void {
 		if (this.watchdog) clearInterval(this.watchdog);
 		this.watchdog = undefined;
-		this.tick = 0;
 	}
 }
 
@@ -1648,17 +1666,35 @@ const COMMANDS_COMMAND_NAME = "gentle:commands";
 // calling back; cut them after this grace so the scan still settles.
 const GIT_TREE_KILL_GRACE_MS = 1_000;
 
-export function shellGitRunner(cwd: string, env: NodeJS.ProcessEnv = process.env, run: typeof execFile = execFile, maxBuffer = Infinity, killProcessTree: ProcessTreeKiller | undefined = process.platform === "win32" ? windowsProcessTreeKiller : undefined): GitRunner {
+const GIT_WORKER_SHUTDOWN_MS = GIT_TIMEOUT_MS + GIT_TREE_KILL_GRACE_MS;
+const standaloneGitWorker = createShellGitWorker(GIT_WORKER_SHUTDOWN_MS);
+
+export function shellGitRunner(cwd: string, env: NodeJS.ProcessEnv = process.env, run: typeof execFile = execFile, maxBuffer = Infinity, killProcessTree: ProcessTreeKiller | undefined = process.platform === "win32" ? windowsProcessTreeKiller : undefined, timeoutMs = GIT_TIMEOUT_MS, readGitOnWorker: ShellGitWorkerRead = standaloneGitWorker.read): GitRunner {
 	// Pi exec cannot replace the inherited environment. Use argv directly and
 	// a complete sanitized environment for discovery, status, and lazy diffs.
 	const childEnv = worktreeGitEnvironment(env);
+	const options = {
+		env: childEnv,
+		encoding: "utf8",
+		shell: false,
+		windowsHide: true,
+		// Only a single diff passes a bound, and is told when it hit it.
+		// Large porcelain inventories must not become partial successful scans.
+		maxBuffer,
+	} as const;
+	// execFile's UTF-8 maxBuffer slices the boundary chunk in string units
+	// after tracking bytes. Moving that reader to a worker changes chunking
+	// (notably during a UI stall), and can change the text of a bounded diff.
+	// Keep lazy, bounded reads on the legacy reader; inventory stays off-thread.
+	if (maxBuffer === Infinity && process.platform !== "win32" && !killProcessTree && run === execFile) {
+		return (args) => readGitOnWorker(["-C", cwd, ...args], { ...options, timeout: timeoutMs });
+	}
 	// A timed-out Git scan on Windows is more than one process: `git` hands the
 	// status work to a descendant, and that descendant survives the direct child
 	// Node itself kills, so a large repository whose scan passes the timeout
 	// leaks another orphaned git.exe on every poll until physical memory is
 	// exhausted (#927). Windows therefore owns the deadline below, so the tree
-	// kill lands while the parent is still alive for taskkill to walk; everywhere
-	// else execFile's own timeout stays exactly as it was.
+	// kill lands while the parent is still alive for taskkill to walk.
 	const treeKiller = killProcessTree;
 	return (args) => new Promise((resolve) => {
 		let deadline: ReturnType<typeof setTimeout> | undefined;
@@ -1667,28 +1703,19 @@ export function shellGitRunner(cwd: string, env: NodeJS.ProcessEnv = process.env
 		// A scan that passed its deadline is a failed scan, never a partial
 		// success, even if the direct child exited 0 before its pipes closed.
 		let timedOut = false;
-		const settle = (error: { code?: unknown; killed?: boolean } | null, stdout: string): void => {
+		const settle = (error: GitExecError | null, stdout: string): void => {
 			settled = true;
 			if (deadline !== undefined) clearTimeout(deadline);
 			if (grace !== undefined) clearTimeout(grace);
-			if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") { resolve({ stdout, code: 1, truncated: true }); return; }
-			const code = timedOut ? 1 : error ? typeof error.code === "number" ? error.code : 1 : 0;
 			// Without a tree killer execFile owns the timeout and reports its kill on the error.
-			resolve({ stdout, code, ...(timedOut || (treeKiller === undefined && error?.killed) ? { timedOut: true } : {}) });
+			resolve(gitExecResult(error, stdout, timedOut || Boolean(treeKiller === undefined && error?.killed)));
 		};
 		let child: ReturnType<typeof execFile>;
 		try {
 			child = run("git", ["-C", cwd, ...args], {
-				env: childEnv,
-				encoding: "utf8",
-				shell: false,
-				windowsHide: true,
-				...(treeKiller === undefined ? { timeout: GIT_TIMEOUT_MS } : {}),
-				// Pi exec accumulates output without a maxBuffer cap. In particular,
-				// large porcelain inventories must not become partial successful scans.
-				// Only a single diff passes a bound, and is told when it hit it.
-				maxBuffer,
-			}, (error, stdout) => settle(error, stdout));
+				...options,
+				...(treeKiller === undefined ? { timeout: timeoutMs } : {}),
+			}, settle);
 		} catch (error) {
 			// A spawn that throws (invalid options, an injected runner) is a failed scan.
 			settle(error as { code?: unknown }, "");
@@ -1711,26 +1738,15 @@ export function shellGitRunner(cwd: string, env: NodeJS.ProcessEnv = process.env
 				child.stderr?.destroy();
 			}, GIT_TREE_KILL_GRACE_MS);
 			grace.unref?.();
-		}, GIT_TIMEOUT_MS);
+		}, timeoutMs);
 		deadline.unref?.();
 	});
 }
 
-export async function loadFileDiff(git: GitRunner, file: ChangedFile): Promise<string> {
-	const args = file.status === CHANGE_STATUS.UNTRACKED ? ["diff", "--no-index", "--", "/dev/null", file.path] : ["diff", "HEAD", "--", file.path];
-	const result = await git(args);
-	if (result.truncated || result.stdout.length > DIFF_MAX_BYTES || result.stdout.split("\n", DIFF_MAX_LINES + 2).length > DIFF_MAX_LINES + 1) return DIFF_TOO_LARGE;
-	return !result.timedOut && (result.code === 0 || result.code === 1) ? result.stdout : "";
-}
+// One file's diff lives in lib/change-diff.ts so the panel and Desktop RPC show the same text.
+export { loadFileDiff };
 
-// Untracked files have no numstat; count their lines without reading past the diff bound.
-const untrackedLines = (root: string): LineCounter => async (path) => {
-	const target = join(root, path);
-	const info = await lstat(target);
-	if (!info.isFile() || info.size > DIFF_MAX_BYTES) return 0;
-	const text = await readFile(target, "utf8");
-	return text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
-};
+export { shellUntrackedLines };
 // Same-count edits still change size or mtime, so an open diff reloads.
 const fileRevision = (root: string): FileRevision => async (path) => {
 	const info = await lstat(join(root, path));
@@ -2019,8 +2035,8 @@ async function fetchFromSource(source: UsageSource, apiKey: string | undefined, 
 	}
 }
 
-// Changes refreshes started without awaiting (turn end, worktree registration)
-// are tracked so tests can wait for them instead of guessing a delay.
+// Fire-and-forget Changes refreshes are tracked so tests can wait for them
+// instead of guessing a delay.
 const backgroundChangeRefreshes = new Set<Promise<void>>();
 function trackChangeRefresh(refresh: Promise<void>): void {
 	const tracked = refresh.catch(() => {}).finally(() => { backgroundChangeRefreshes.delete(tracked); });
@@ -2055,7 +2071,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		ctx.ui.notify(`Keymaps: ${keymaps.path} is unreadable or malformed; using the default keys.`, "warning");
 	});
 	const profileReader = createActiveProfileReader(env);
-	const deps: ShellDeps = { ...defaultShellDeps, activeProfile: profileReader, ...overrides };
+	const deps = { ...defaultShellDeps, activeProfile: profileReader, ...overrides };
 	let closeCustomize: (() => void) | undefined;
 	let customizeGeneration = 0;
 	let profilePoll: ReturnType<typeof setInterval> | undefined;
@@ -2083,17 +2099,6 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	// overlapping refreshes of the SAME source (or of builtins) can otherwise
 	// let an older failure settle after a newer success and poison it.
 	const usageGenerations = new Map<string, number>();
-	// NaN accepts a thinking level for DeepSeek V4 Flash, Qwen 3.8 Flash, and MiMo
-	// but manages their depth itself, so the header reports `auto` and the shell says
-	// why once per model instead of repeating it on every level change.
-	const adaptiveReasoningNotices = new Set<string>();
-	const announceAdaptiveReasoning = (ctx: ExtensionContext, model: { provider: string; id: string; name?: string } | undefined) => {
-		if (!ctx.hasUI || !isNanAdaptiveReasoningModel(model)) return;
-		const key = `${model.provider}/${model.id}`;
-		if (adaptiveReasoningNotices.has(key)) return;
-		adaptiveReasoningNotices.add(key);
-		ctx.ui.notify(`${model.name || model.id} chooses its reasoning depth automatically; the selected thinking level is accepted but does not change it.`, "info");
-	};
 	// One spelling of the config home, so the pin resolver, the global profiles
 	// store and the profile reader cannot drift onto two different stores.
 	const usageConfigHome = gentlePiConfigHome(env);
@@ -2220,6 +2225,75 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				.map((provider) => refreshProvider(ctx, provider, usageSources.get(provider), force, now)),
 		);
 	};
+	// Desktop's usage slice reaches the owner only through this versioned,
+	// adapter-shaped seam — the usage analogue of the YOLO host-ui adapter. It
+	// wraps the existing UsageStore / UsageSourceRegistry / refreshUsage /
+	// after_provider_response closures; there is no second store, fetcher, or
+	// auth resolver. Header-driven snapshots are broadcast to every subscribed
+	// Desktop consumer through the shared observer set below, already parsed.
+	const desktopUsageObservers = new Set<(recorded: DesktopUsageRecordedSnapshot) => void>();
+	pi.events.on(DESKTOP_USAGE_SERVICE_CHANNEL, (payload: unknown) => {
+		if (!payload || typeof payload !== "object") return;
+		const request = payload as Partial<{ context: ExtensionContext; respond(service: DesktopUsageService): void }>;
+		if (typeof request.respond !== "function" || !request.context) return;
+		const ctx = request.context;
+		try {
+			let disposed = false;
+			const subscriptions = new Set<(recorded: DesktopUsageRecordedSnapshot) => void>();
+			const read = (provider?: string, outOfScope = false): DesktopUsageOwnerRead => {
+				if (disposed) return { providers: [] };
+				const scope = provider === undefined ? resolveUsageScope(ctx) : [provider];
+				return {
+					providers: scope.map((name) => ({
+						provider: name,
+						supported: isSupportedUsageProvider(name, usageSources.has(name)),
+						refreshable: isRefreshableUsageProvider(name, usageSources.has(name)),
+						failed: usageFailures.has(name),
+						...(outOfScope ? { outOfScope: true } : {}),
+						snapshot: usage.get(name),
+					})),
+				};
+			};
+			const refresh = async (provider?: string): Promise<DesktopUsageOwnerRead> => {
+				if (disposed) return { providers: [] };
+				// Resolve the scope BEFORE delegation: a filtered refresh for a provider
+				// outside the current session scope would never fetch anything (refreshUsage
+				// filters by scope), so it answers a truthful out_of_scope no-op instead of
+				// an ambiguous pending, and never attempts the fetch.
+				const scope = resolveUsageScope(ctx);
+				if (provider !== undefined && !scope.includes(provider)) {
+					return read(provider, true);
+				}
+				// The same API-key/auth logic the panel uses: refreshUsage resolves
+				// the scope, the credentials, and the fetch window itself. Anthropic
+				// is skipped there because it has no usage endpoint, so a refresh
+				// for it is a truthful no-op rather than a fabricated snapshot.
+				await refreshUsage(ctx, true, provider);
+				return read(provider);
+			};
+			request.respond({
+				schema: DESKTOP_USAGE_SERVICE_SCHEMA,
+				read,
+				refresh,
+				observe: (onSnapshot) => {
+					if (disposed) return () => {};
+					subscriptions.add(onSnapshot);
+					desktopUsageObservers.add(onSnapshot);
+					return () => {
+						subscriptions.delete(onSnapshot);
+						desktopUsageObservers.delete(onSnapshot);
+					};
+				},
+				dispose: () => {
+					disposed = true;
+					for (const onSnapshot of subscriptions) desktopUsageObservers.delete(onSnapshot);
+					subscriptions.clear();
+				},
+			});
+		} catch {
+			/* obsolete trusted context: discovery expires closed */
+		}
+	});
 	// Subscribed once, for the life of the extension: a registration can
 	// arrive before the first session_start (the owning extension's factory
 	// runs first) or after it (its own session_start fires later, or it
@@ -2248,6 +2322,11 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		// A snapshot that arrived with a response is evidence the provider is
 		// answering: a failure some earlier refresh recorded no longer stands.
 		usageFailures.delete(parsed.provider);
+		// Desktop consumers subscribed through the owner service get the already-
+		// parsed snapshot (Claude's 5h/7d windows included), never header text.
+		for (const onSnapshot of [...desktopUsageObservers]) {
+			try { onSnapshot({ provider: parsed.provider, usage: parsed }); } catch { /* a listener never breaks usage */ }
+		}
 		renderHost?.invalidateSidebar?.();
 		renderHost?.requestRender();
 	});
@@ -2340,7 +2419,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 						const host = (sidebarTui ?? tui) as TUI;
 						const rows = Math.max(4, (host.terminal?.rows ?? 24) - SHEET_RESERVED_ROWS);
 						const state = sidebarState(host);
-						const parts = new Map([...state.parts].filter(([key]) => key !== "todo" || state.visibility?.todo !== false));
+						const parts = new Map([...state.parts].filter(([key]) => key !== "todo" || state.visibility?.todo !== false).map(([key, rail]): [string, { render(width: number): string[] }] => [key, { render: (w: number) => [...rail.render(w)] }]));
 						const sheet = renderPanelSheet(parts, theme, width, { rows, scrollTop, backHovered });
 						maxScroll = sheet.maxScroll;
 						scrollTop = Math.min(scrollTop, maxScroll);
@@ -2464,6 +2543,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		gentlePiConfigHome: doubleEscCancelConfigHome,
 	}).policy;
 	let changes: WorktreeChangesTracker | undefined;
+	let changesGit: { run: ShellDeps["gitRunner"]; dispose(): Promise<void> } | undefined;
+	let changesIdle: ReturnType<typeof createIdleChanges> | undefined;
 	let registry: SessionWorktreeRegistry | undefined;
 	let currentContext: ExtensionContext | undefined;
 	let disposeFooter: (() => void) | undefined;
@@ -2499,23 +2580,105 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		shown = fingerprint;
 		showChanges(ctx, model, visualSettings.visibility.changes, (width) => groupedChangesOwner(width));
 	};
-	const gitForRoot = (root: string) => deps.gitRunner(root);
-	// Changes is the Git state of the session's roots that still exist: read
-	// at turn end, on panel open and by the panel's poll, never at startup.
-	const changesTracker = (ctx: ExtensionContext) => {
+	// Changes inventories the session's surviving roots. The first background
+	// scan waits until after startup and the first quiet paint.
+	const changesTracker = (ctx: ExtensionContext, git: ShellDeps["gitRunner"]) => {
 		const sessionId = ctx.sessionManager.getSessionId();
 		const roots = () => {
 			try { return sessionChangeRoots(sessionId, ctx.sessionManager.getEntries()).filter((root) => deps.rootExists(root) && !isHomeOrBroadUserDirectory(root)); }
 			catch { return []; }
 		};
-		return new WorktreeChangesTracker(gitForRoot(ctx.cwd), gitForRoot, untrackedLines, roots, fileRevision);
+		// An injected environment without an agent home stays isolated from the
+		// user's cache unless the caller explicitly supplies a cache directory.
+		const directory = deps.changesCacheDirectory ?? (env === process.env || env.GENTLE_PI_AGENT_HOME || env.PI_CODING_AGENT_DIR
+			? join(resolveGentlePiAgentHome(env), "cache", "gentle-shell-untracked-lines") : undefined);
+		return new WorktreeChangesTracker(git(ctx.cwd), (root) => git(root), undefined, roots, fileRevision, deps.changesLineCache(directory));
 	};
-	const refreshChanges = async (ctx: ExtensionContext) => {
+	const refreshChangesTracker = async (tracker: WorktreeChangesTracker, fromIdle = false) => {
+		// Opening the panel (or another explicit refresh) can cover a waiting
+		// idle scan. Concurrent callers still share the tracker's in-flight scan.
+		const idle = changes === tracker ? changesIdle : undefined;
+		const turn = idle?.scanStarted();
+		const model = await tracker.refresh();
+		idle?.scanFinished(tracker.untrackedCountsPendingFiles, model, tracker.failedRoots.length, fromIdle ? turn : undefined);
+		return model;
+	};
+	const refreshChanges = async (ctx: ExtensionContext, fromIdle = false) => {
 		const tracker = changes;
 		if (!tracker || !ctx.hasUI || registry?.sessionId !== ctx.sessionManager.getSessionId()) return;
-		const model = await tracker.refresh();
+		const model = await refreshChangesTracker(tracker, fromIdle);
 		if (changes === tracker) applyChanges(ctx, model);
 	};
+	// Desktop's changes slice reaches this tracker only through a versioned,
+	// adapter-shaped seam (the changes analogue of the usage seam above). Both
+	// reads refresh the tracker the way the panel does and answer only from its
+	// own file list: a diff is served for a file in the current change set of a
+	// root this adapter named, through the same Git arguments as the panel.
+	// Roots cross as opaque ids; the absolute path never leaves this closure.
+	pi.events.on(DESKTOP_CHANGES_SERVICE_CHANNEL, (payload: unknown) => {
+		if (!payload || typeof payload !== "object") return;
+		const request = payload as Partial<{ context: ExtensionContext; respond(service: DesktopChangesService): void }>;
+		if (typeof request.respond !== "function" || !request.context) return;
+		let sessionId: string;
+		try { sessionId = request.context.sessionManager.getSessionId(); } catch { return; }
+		const git = changesGit;
+		if (!git || !changes || registry?.sessionId !== sessionId) return;
+		let disposed = false;
+		const ids = new Map<string, string>();
+		const idFor = (root: string) => {
+			let id = ids.get(root);
+			if (id === undefined) ids.set(root, id = `root-${ids.size + 1}`);
+			return id;
+		};
+		// No tracked worktree, a failed root, or a replaced session is
+		// unavailable: a failed scan is never reported as a clean root.
+		const scan = async (maxPasses = 1): Promise<WorktreeChangesTracker | undefined> => {
+			const tracker = changes;
+			if (disposed || !tracker || changesGit !== git || registry?.sessionId !== sessionId) return undefined;
+			for (let pass = 0; pass < maxPasses; pass++) {
+				await refreshChangesTracker(tracker);
+				if (disposed || changes !== tracker) return undefined;
+				if (!tracker.untrackedCountsPending || tracker.failedRoots.length > 0) break;
+			}
+			if (currentContext) applyChanges(currentContext, tracker.model);
+			return tracker.scannedRootCount === 0 || tracker.failedRoots.length > 0 ? undefined : tracker;
+		};
+		try {
+			request.respond({
+				schema: DESKTOP_CHANGES_SERVICE_SCHEMA,
+				async read() {
+					// One extra pass handles inventories just over 64 MiB, without
+					// letting a huge or continuously edited tree hold an RPC open.
+					const tracker = await scan(2);
+					return tracker ? projectDesktopChanges(tracker.worktrees, idFor) : undefined;
+				},
+				async diff(rootId, path) {
+					const tracker = await scan();
+					if (!tracker) return { kind: "unavailable" };
+					const root = [...ids].find(([, id]) => id === rootId)?.[0];
+					const tree = root === undefined ? undefined : tracker.worktrees.find((candidate) => candidate.root === root);
+					// Exact match on the owner's own list: the file object (and so its
+					// status and Git arguments) is the owner's, never the request's.
+					const file = tree?.model.files.find((candidate) => candidate.path === path);
+					if (!tree || !file) return { kind: "not_found" };
+					// Git lists files behind a directory link (a Windows junction) as
+					// part of the tree; Desktop never serves content outside the root,
+					// nor the repository's own git dir reached through an alias in it.
+					const gitDirectories = await repositoryGitDirectories(git.run(tree.root), tree.root);
+					if (disposed || !gitDirectories) return { kind: "unavailable" };
+					if (!(await changeDirectoryInsideRoot(tree.root, file.path, gitDirectories))) return { kind: "not_found" };
+					// Unlike the panel, never run a command the repository's config
+					// names (textconv, external diff, fsmonitor) for a Desktop read.
+					const projected = projectDesktopDiff(await runFileDiff(git.run(tree.root, DIFF_MAX_BYTES), file, { inertRepositoryCommands: true }));
+					if (disposed || !projected) return { kind: "unavailable" };
+					return { kind: "ok", ...projected };
+				},
+				dispose() { disposed = true; },
+			});
+		} catch {
+			/* a responder that throws is ignored */
+		}
+	});
 	pi.registerTool({
 		name: "session_worktree_register",
 		renderShell: "self",
@@ -2530,6 +2693,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		},
 	});
 	pi.on("session_start", async (_event, ctx) => {
+		changesIdle?.dispose();
+		changesIdle = undefined;
 		customizeGeneration++;
 		if (imagesDiskCachePolicy === "session") {
 			const cacheRoot = defaultCacheRoot(env);
@@ -2542,16 +2707,13 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		}
 		closeCustomize?.();
 		runningJobs = undefined;
-		adaptiveReasoningNotices.clear();
-		// A restored or default session never emits model_select, so the startup model
-		// announces itself here when it manages its own depth.
-		announceAdaptiveReasoning(ctx, ctx.model);
 		if (review) {
 			review = undefined;
 			redrawReview();
 		}
 		stopProfilePoll();
 		registry?.close();
+		void changes?.closeUntrackedCounts();
 		currentContext = ctx;
 		changes = undefined;
 		registry = new SessionWorktreeRegistry(pi, ctx.sessionManager, ctx.cwd, deps.resolveWorktree);
@@ -2572,8 +2734,27 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			}, 2_000);
 			profilePoll.unref?.();
 		}
-		changes = changesTracker(ctx);
+		void changesGit?.dispose();
+		const worker = createShellGitWorker(GIT_WORKER_SHUTDOWN_MS);
+		const git: NonNullable<typeof changesGit> = {
+			run(cwd, maxBuffer) {
+				const run = overrides.gitRunner?.(cwd, maxBuffer) ?? shellGitRunner(cwd, process.env, execFile, maxBuffer, undefined, GIT_TIMEOUT_MS, worker.read);
+				// A stale scan may request more Git work after its current call
+				// settles. It must never start a worker for a closed session.
+				return (args) => changesGit === git ? run(args) : Promise.resolve(failedGitRead());
+			},
+			dispose: worker.dispose,
+		};
+		changesGit = git;
+		changes = changesTracker(ctx, git.run);
 		const tracker = changes;
+		const idle = changesIdle = createIdleChanges({
+			isIdle: () => ctx.isIdle(),
+			refresh: () => trackChangeRefresh(refreshChanges(ctx, true)),
+			// Observe only: returning undefined neither consumes nor rewrites the input.
+			observeInput: (listener) => ctx.ui.onTerminalInput?.(() => { listener(); return undefined; }),
+			schedule: deps.scheduleChangesIdle,
+		});
 		ctx.ui.setFooter((tui, theme, footerData) => {
 			disposeFooter?.();
 			sidebarTui = tui;
@@ -2899,6 +3080,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			return { ...part,
 				render(width: number) {
 					if (disposed) return [];
+					idle.firstPaint();
 					// Running-only: a finished tail must never paint a ⧗ 0 jobs row.
 					const compactRunningJobs = runningJobs?.filter((job) => job.status === undefined);
 					if (visualSettings.statusPlacement === "hidden" && (tui as TUI & { mode?: string }).mode !== "fullscreen" && compactRunningJobs?.length) {
@@ -2959,6 +3141,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		if (changes !== tracker) return;
 		shown = "";
 		applyChanges(ctx, tracker.model);
+		idle.started();
 	});
 	// Chips still in the submitted draft travel as real image attachments, so
 	// the model sees the image without calling `read` on a temp-file path.
@@ -2974,7 +3157,12 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		}
 		return { action: "transform", text: submitted.text, images: [...(event.images ?? []), ...submitted.images] };
 	});
-	pi.on("session_shutdown", (_event, ctx) => {
+	pi.on("session_shutdown", async (_event, ctx) => {
+		const gitStopped = changesGit?.dispose();
+		const countsSaved = changes?.closeUntrackedCounts();
+		changesGit = undefined;
+		changesIdle?.dispose();
+		changesIdle = undefined;
 		customizeGeneration++;
 		disposeFooter?.();
 		imageAttachments.dispose();
@@ -3005,11 +3193,13 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		registry = undefined;
 		changes = undefined;
 		currentContext = undefined;
+		await Promise.all([gitStopped, countsSaved]);
 	});
 	const openChanges = async (ctx: ExtensionContext) => {
-		if (!changes) return;
+		const git = changesGit;
+		if (!changes || !git) return;
 		const tracker = changes;
-		const model = await tracker.refresh();
+		const model = await refreshChangesTracker(tracker);
 		if (changes !== tracker) return;
 		applyChanges(ctx, model);
 		// A failed root scan is unknown, never clean: say so whenever one failed.
@@ -3026,7 +3216,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			return;
 		}
 		if (failed > 0) ctx.ui.notify(`Git status failed for ${failed} ${failed === 1 ? "root" : "roots"}; ${failed === 1 ? "its" : "their"} changes are not listed.`, "warning");
-		await showChangesOverlay(ctx, { loadDiff: (root, file) => loadFileDiff(deps.gitRunner(root, DIFF_MAX_BYTES), file), worktrees: () => tracker.worktrees, refresh: () => tracker.refresh(), apply: applyChanges, pollMs: changesPollMs(env) });
+		await showChangesOverlay(ctx, { loadDiff: (root, file) => loadFileDiff(git.run(root, DIFF_MAX_BYTES), file), worktrees: () => tracker.worktrees, refresh: () => refreshChangesTracker(tracker), apply: applyChanges, pollMs: changesPollMs(env) });
 	};
 	pi.registerCommand(IMAGES_COMMAND_NAME, {
 		description: "List the on-disk paths of images pasted in this draft (needs GENTLE_PI_IMAGES_DISK_CACHE=session).",
@@ -3111,7 +3301,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		});
 	}
 	pi.registerCommand("gentle:customize", {
-		description: "Configure appearance, task summary publishing, audio notifications, Vim editing, RDD, session permissions and global Auto/YOLO defaults, and prompt history capture.",
+		description: "Configure appearance, task summary publishing, TPS usage notification, audio notifications, Vim editing, RDD, session permissions and global Auto/YOLO defaults, and prompt history capture.",
 		handler: async (_args, ctx) => {
 			if (ctx.mode !== "tui" || !ctx.hasUI) {
 				if (ctx.hasUI) ctx.ui.notify("Customization requires an interactive terminal.", "warning");
@@ -3335,8 +3525,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			});
 			for (const mode of ["normal", "auto", "yolo", "super-yolo"] as const) rows.push({
 				category,
-				label: () => `Session permissions: ${mode.toUpperCase()}${mode === "auto" ? " (beta)" : ""}${permissionDisplay === mode ? " (current)" : ""}`,
-				choice: explicitChoice("Session permissions", mode === "auto" ? "AUTO (beta)" : mode.toUpperCase(), () => permissionDisplay === mode),
+				label: () => `Session permissions: ${mode.toUpperCase()}${permissionDisplay === mode ? " (current)" : ""}`,
+				choice: explicitChoice("Session permissions", mode.toUpperCase(), () => permissionDisplay === mode),
 				preview: () => ({ title: "Permissions · current session", sample: mode === "auto"
 					? "independent session-model action checks · extra inference cost · hard safety and native consent remain"
 					: mode === "yolo" ? "ordinary scoped delivery permission · destructive confirmations remain"
@@ -3350,8 +3540,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			});
 			for (const mode of ["normal", "auto", "yolo", "super-yolo"] as const) rows.push({
 				category,
-				label: () => `Default permissions: ${mode.toUpperCase()}${mode === "auto" ? " (beta)" : ""}${permissionDefault === mode ? " (saved)" : ""}`,
-				choice: explicitChoice("Default permissions", mode === "auto" ? "AUTO (beta)" : mode.toUpperCase(), () => permissionDefault === mode),
+				label: () => `Default permissions: ${mode.toUpperCase()}${permissionDefault === mode ? " (saved)" : ""}`,
+				choice: explicitChoice("Default permissions", mode.toUpperCase(), () => permissionDefault === mode),
 				preview: () => ({ title: "Permissions · user-global default", sample: `New primary sessions start in ${mode.toUpperCase()}; current session stays unchanged. ${mode === "auto" ? "Additional classifier inference uses the session model; usage is separate." : "Independent safety and consent remain."}` }),
 				action: async () => {
 					if (closed) return;
@@ -3383,6 +3573,30 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 					const result = historyCapture();
 					if (result.envOverride) ctx.ui.notify(`Prompt history capture preference saved: ${result.preference}. GENTLE_PI_HISTORY_CAPTURE=${result.envOverride} overrides it; capture stays ${result.envOverride}.`, "warning");
 					else ctx.ui.notify(result.enabled ? "Prompt history capture: on. Applies from the next prompt; stored history is kept." : "Prompt history capture: off. New prompts are not recorded; stored history is kept.", "info");
+				},
+			});
+			// The TPS extension rereads this preference at every agent end, so a change
+			// applies from the next run without reload. Fail open keeps a broken file
+			// notifying like today; an explicit toggle here replaces that file.
+			const tpsPolicy = () => resolveTpsSettings({ gentlePiConfigHome: doubleEscCancelConfigHome });
+			category = "Notifications";
+			for (const enabled of [true, false] as const) rows.push({
+				category,
+				label: () => `TPS usage notification: ${enabled ? "ON" : "OFF"}${tpsPolicy().settings.enabled === enabled ? " (current)" : ""}`,
+				choice: explicitChoice("TPS usage notification", enabled ? "ON" : "OFF", () => tpsPolicy().settings.enabled === enabled),
+				preview: () => {
+					const current = tpsPolicy();
+					return { title: "TPS usage notification · end-of-run summary", sample: enabled
+						? `Shows one info line after each agent run: "TPS 410.0 tok/s. out …, cache r/w …, total …, 2.5s".${current.malformed ? " The saved file is malformed; saving replaces it." : ""}`
+						: "Hides the per-run token/latency summary; nothing else changes." };
+				},
+				action: async () => {
+					writeTpsSettings({ enabled }, { gentlePiConfigHome: doubleEscCancelConfigHome });
+					const result = tpsPolicy();
+					if (result.settings.enabled !== enabled) throw new Error(`TPS preference did not persist; inspect ${result.globalFile}`);
+					ctx.ui.notify(enabled
+						? "TPS usage notification: on. Applies from the next agent run."
+						: "TPS usage notification: off. Applies from the next agent run; nothing is collected while hidden.", "info");
 				},
 			});
 			rows.push(...buildNotificationRows(ctx));
@@ -3672,6 +3886,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		},
 	});
 	pi.on("agent_start", (_event, ctx) => {
+		if (registry?.sessionId === ctx.sessionManager.getSessionId()) changesIdle?.turnStarted();
 		// A turn can start any other way (the user sending the draft, an
 		// extension, a shortcut) before the aborted run's own agent_settled
 		// below has delivered the pending text. Nothing is sent from here: Pi
@@ -3729,14 +3944,9 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		}
 	});
 	pi.on("agent_end", async (_event, ctx) => {
+		if (registry?.sessionId === ctx.sessionManager.getSessionId()) changesIdle?.turnEnded();
 		// A slow or failing Git never holds the turn end.
 		trackChangeRefresh(refreshChanges(ctx));
 		void refreshUsage(ctx, false);
-	});
-	pi.on("model_select", (event, ctx) => {
-		announceAdaptiveReasoning(ctx, event.model);
-	});
-	pi.on("thinking_level_select", (_event, ctx) => {
-		announceAdaptiveReasoning(ctx, ctx.model);
 	});
 }

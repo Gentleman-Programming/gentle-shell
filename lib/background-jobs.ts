@@ -12,7 +12,7 @@
 // (`createLocalBashOperations`), so the configured shell, the command
 // transport, process groups, and process-tree kill match native Bash.
 
-import { createWriteStream, type WriteStream } from "node:fs";
+import { createWriteStream } from "node:fs";
 import { join } from "node:path";
 
 /** The background sibling of Pi's native `bash` tool. */
@@ -54,8 +54,11 @@ export function createOutputTail() {
 	const complete: string[] = [];
 	let partial = "";
 	let partialTruncated = false;
+	// Sticky: some output was dropped or shortened, so the tail is not complete.
+	let lost = false;
 	const bound = (line: string, truncated: boolean) => {
 		const cut = line.length > MAX_TAIL_LINE_CHARS;
+		if (cut) lost = true;
 		const kept = cut ? line.slice(-MAX_TAIL_LINE_CHARS) : line;
 		return cut || truncated ? `…${kept}` : kept;
 	};
@@ -66,17 +69,26 @@ export function createOutputTail() {
 			partial = parts.pop() ?? "";
 			for (const [index, part] of parts.entries()) {
 				complete.push(bound(clean(part), index === 0 && partialTruncated));
-				if (complete.length > TAIL_LINES) complete.shift();
+				if (complete.length > TAIL_LINES) {
+					complete.shift();
+					lost = true;
+				}
 				if (index === 0) partialTruncated = false;
 			}
 			if (partial.length > MAX_TAIL_LINE_CHARS) {
 				partial = partial.slice(-MAX_TAIL_LINE_CHARS);
 				partialTruncated = true;
+				lost = true;
 			}
 		},
 		lines(): string[] {
 			const all = partial.length > 0 ? [...complete, bound(clean(partial), partialTruncated)] : [...complete];
+			if (all.length > TAIL_LINES) lost = true;
 			return all.slice(-TAIL_LINES);
+		},
+		/** True once any output was dropped or shortened: the tail is not the whole output. */
+		truncated(): boolean {
+			return lost;
 		},
 	};
 }
@@ -94,6 +106,8 @@ export interface JobRecord {
 	readonly id: string;
 	readonly kind: JobKind;
 	readonly label: string;
+	/** The supplied label only; label itself can fall back to the command. */
+	readonly explicitLabel?: string;
 	readonly command: string;
 	readonly cwd: string;
 	readonly ownerSessionId: string;
@@ -105,6 +119,8 @@ export interface JobRecord {
 	endedAt?: number;
 	/** Last output lines; refreshed until the job ends. */
 	tail: string[];
+	/** True once the tail dropped earlier lines or shortened a line. */
+	tailTruncated?: boolean;
 	/** Monitor only: output lines reported as events so far. */
 	events?: number;
 	/** Monitor only: the mandatory timeout it was started with. */
@@ -131,20 +147,26 @@ export interface JobRegistryDeps {
 	onSettled(job: JobRecord): void;
 }
 
+// Use the session shutdown grace for a single stop as well: an executor may
+// never acknowledge cancellation. A deadline is not evidence that it exited.
+export async function waitForJobStop(run: Promise<void>, schedule = (fn: () => void, ms: number) => {
+	const timer = setTimeout(fn, ms);
+	return () => clearTimeout(timer);
+}): Promise<void> {
+	await new Promise<void>((done, fail) => {
+		const cancel = schedule(done, 2000);
+		void run.then(() => { cancel(); done(); }, (error: unknown) => { cancel(); fail(error); });
+	});
+}
+
 export function createJobRegistry(deps: JobRegistryDeps) {
 	const jobs = new Map<string, JobRecord>();
 	const aborts = new Map<string, AbortController>();
 	// Every job's run, until its log file is closed and its exit reported.
-	const runs = new Set<Promise<void>>();
+	const runs = new Map<string, Promise<void>>();
 	let counter = 0;
 
 	const running = () => [...jobs.values()].filter((job) => job.status === "running").length;
-
-	const finish = async (job: JobRecord, output: WriteStream, update: () => void) => {
-		update();
-		await new Promise<void>((resolve) => output.end(resolve));
-		aborts.delete(job.id);
-	};
 
 	const start = (request: JobStartRequest): JobRecord => {
 		if (running() >= MAX_RUNNING_JOBS) {
@@ -152,10 +174,12 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 		}
 		const { operations, commandPrefix } = deps.shell(request.cwd);
 		const id = `job-${++counter}`;
+		const explicitLabel = request.label?.trim() || undefined;
 		const job: JobRecord = {
 			id,
 			kind: request.kind ?? "command",
-			label: request.label?.trim() || request.command,
+			label: explicitLabel || request.command,
+			explicitLabel,
 			command: request.command,
 			cwd: request.cwd,
 			ownerSessionId: request.ownerSessionId,
@@ -190,6 +214,7 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 			if (rest) {
 				tail.push(rest);
 				job.tail = tail.lines();
+				job.tailTruncated = tail.truncated();
 			}
 			emitLines(rest, true);
 		};
@@ -198,37 +223,50 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 			const text = decoder.decode(data, { stream: true });
 			tail.push(text);
 			job.tail = tail.lines();
+			job.tailTruncated = tail.truncated();
 			emitLines(text, false);
 		};
+		const finish = async (outcome: () => void) => {
+			flushDecoder();
+			if (job.status === "running") {
+				if (abort.signal.aborted) job.status = "stopped";
+				else outcome();
+				job.endedAt = deps.now();
+			}
+			aborts.delete(id);
+			await new Promise<void>((resolve) => output.end(resolve));
+		};
 		const run = operations.exec(execCommand, request.cwd, { onData, signal: abort.signal }).then(
-			({ exitCode }) => finish(job, output, () => {
-				flushDecoder();
-				if (job.status !== "running") return;
+			({ exitCode }) => finish(() => {
 				job.status = "exited";
 				job.exitCode = exitCode;
-				job.endedAt = deps.now();
 			}),
-			(error: unknown) => finish(job, output, () => {
-				flushDecoder();
-				if (job.status !== "running") return;
+			(error: unknown) => finish(() => {
 				job.status = "failed";
 				job.error = error instanceof Error ? error.message : String(error);
-				job.endedAt = deps.now();
 			}),
 		).then(() => {
 			if (job.status === "exited" || job.status === "failed") deps.onSettled(job);
-		}).finally(() => runs.delete(run));
-		runs.add(run);
+		}).finally(() => runs.delete(id));
+		runs.set(id, run);
 		return job;
+	};
+
+	// Pi owns the process and its tree-kill attempt. Only the exec promise
+	// observes the shell's end; AbortController.abort() does not wait for it.
+	const requestStop = (id: string) => {
+		if (jobs.get(id)?.status === "running") aborts.get(id)?.abort();
+		return runs.get(id);
 	};
 
 	const stop = (id: string): JobRecord | undefined => {
 		const job = jobs.get(id);
 		if (!job) return undefined;
 		if (job.status === "running") {
+			// Synchronous user/monitor cancellation ends tracking immediately.
+			requestStop(id);
 			job.status = "stopped";
 			job.endedAt = deps.now();
-			aborts.get(id)?.abort();
 		}
 		return job;
 	};
@@ -236,6 +274,8 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 	return {
 		start,
 		stop,
+		requestStop,
+		isStopping: (id: string) => aborts.get(id)?.signal.aborted === true,
 		get: (id: string) => jobs.get(id),
 		/** Jobs in start order, optionally only those one session owns. */
 		list: (ownerSessionId?: string) => [...jobs.values()].filter((job) => ownerSessionId === undefined || job.ownerSessionId === ownerSessionId),
@@ -245,7 +285,7 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 		/** Stops every running job and resolves once every log file is closed. */
 		stopAll: async () => {
 			for (const id of jobs.keys()) stop(id);
-			await Promise.allSettled([...runs]);
+			await Promise.allSettled(runs.values());
 		},
 	};
 }

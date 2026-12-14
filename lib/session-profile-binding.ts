@@ -29,12 +29,18 @@ export interface SessionProfileBinding {
 	readonly origin: SessionProfileOrigin;
 	readonly modelProfiles: AgentModelConfig;
 	readonly startup?: SessionProfileStartupState;
+	/** B1 (gentle-shell#3840): an edited private copy; the name is provenance, the copy is the authority. */
+	readonly snapshot?: true;
+	/** Digest of the source definition at snapshot time; notice evidence only, never routing. */
+	readonly sourceDigest?: string;
 }
 
 /** Record provenance for one binding; omitted fields keep today's explicit choice. */
 export interface SessionProfileBindingProvenance {
 	origin?: SessionProfileOrigin;
 	startup?: SessionProfileStartupState;
+	snapshot?: true;
+	sourceDigest?: string;
 }
 
 const bindingsRegistryKey = Symbol.for("gentle-pi:session-profile-bindings");
@@ -55,14 +61,46 @@ function startupNoneSessions(): Set<string> {
 	return (holder[startupNoneRegistryKey] ??= new Set());
 }
 
+// Observers of binding changes (the Desktop `profile_binding_changed` event),
+// shared on `globalThis` for the same reason as the store itself.
+const observersRegistryKey = Symbol.for("gentle-pi:session-profile-binding-observers");
+
+function bindingObservers(): Set<(sessionId: string) => void> {
+	const holder = globalThis as { [observersRegistryKey]?: Set<(sessionId: string) => void> };
+	return (holder[observersRegistryKey] ??= new Set());
+}
+
+function notifyBindingChange(sessionId: string): void {
+	for (const observer of [...bindingObservers()]) {
+		try { observer(sessionId); } catch { /* an observer never breaks a bind */ }
+	}
+}
+
+/**
+ * Observe every write to the binding store (bind, clear, recorded startup
+ * without a profile), whoever made it: the `/gentle:profiles` screen, a resume,
+ * or the Desktop. The observer receives the session id only and reads the
+ * resulting state itself. Returns the unsubscribe function.
+ */
+export function observeSessionProfileBindings(observer: (sessionId: string) => void): () => void {
+	bindingObservers().add(observer);
+	return () => { bindingObservers().delete(observer); };
+}
+
 /** Copy one routing snapshot level deep — the layer a defensive copy needs, so a binding never aliases its source or its readers. */
 function cloneProfiles(profiles: AgentModelConfig): AgentModelConfig {
 	return Object.fromEntries(Object.entries(profiles).map(([agent, entry]) => [agent, { ...entry }]));
 }
 
 function cloneBinding(binding: SessionProfileBinding): SessionProfileBinding {
-	const { startup } = binding;
-	const copy = { name: binding.name, origin: binding.origin, modelProfiles: cloneProfiles(binding.modelProfiles) };
+	const { startup, snapshot, sourceDigest } = binding;
+	const copy = {
+		name: binding.name,
+		origin: binding.origin,
+		modelProfiles: cloneProfiles(binding.modelProfiles),
+		...(snapshot === true ? { snapshot } : {}),
+		...(sourceDigest === undefined ? {} : { sourceDigest }),
+	};
 	if (startup === undefined) return copy;
 	return { ...copy, startup: startup === "none" ? startup : { ...startup, modelProfiles: cloneProfiles(startup.modelProfiles) } };
 }
@@ -79,9 +117,17 @@ export function bindSessionProfile(
 	modelProfiles: AgentModelConfig,
 	provenance: SessionProfileBindingProvenance = {},
 ): void {
-	const { origin = "user", startup } = provenance;
+	const { origin = "user", startup, snapshot, sourceDigest } = provenance;
 	startupNoneSessions().delete(sessionId);
-	bindingsBySession().set(sessionId, cloneBinding({ name, origin, modelProfiles, ...(startup === undefined ? {} : { startup }) }));
+	bindingsBySession().set(sessionId, cloneBinding({
+		name,
+		origin,
+		modelProfiles,
+		...(startup === undefined ? {} : { startup }),
+		...(snapshot === true ? { snapshot } : {}),
+		...(sourceDigest === undefined ? {} : { sourceDigest }),
+	}));
+	notifyBindingChange(sessionId);
 }
 
 /**
@@ -99,12 +145,14 @@ export function readSessionProfileBinding(sessionId: string | undefined): Sessio
 export function clearSessionProfileBinding(sessionId: string): void {
 	bindingsBySession().delete(sessionId);
 	startupNoneSessions().delete(sessionId);
+	notifyBindingChange(sessionId);
 }
 
 /** Record that the session's newest record says it started with no profile in any layer; replaces its binding. */
 export function recordSessionProfileStartupNone(sessionId: string): void {
 	bindingsBySession().delete(sessionId);
 	startupNoneSessions().add(sessionId);
+	notifyBindingChange(sessionId);
 }
 
 /** Whether the session's newest record says it started with no profile in any layer. */
@@ -112,10 +160,37 @@ export function readSessionProfileStartupNone(sessionId: string | undefined): bo
 	return sessionId !== undefined && startupNoneSessions().has(sessionId);
 }
 
+// gentle-shell#3639: /new replaces the extension runtime, so the profile a
+// session leaves behind is handed to the next session's start process-wide.
+const leftByNewRegistryKey = Symbol.for("gentle-pi:session-profile-left-by-new");
+
+type ProfileLeftByNew = { readonly name: string; readonly targetSessionFile?: string };
+
+function leftByNewHolder(): { [leftByNewRegistryKey]?: ProfileLeftByNew } {
+	return globalThis as { [leftByNewRegistryKey]?: ProfileLeftByNew };
+}
+
+/** Remember the session profile a session leaves behind on `/new`, or forget any earlier one. */
+export function rememberSessionProfileLeftByNew(name: string | undefined, targetSessionFile?: string): void {
+	const holder = leftByNewHolder();
+	if (name === undefined) delete holder[leftByNewRegistryKey];
+	else holder[leftByNewRegistryKey] = { name, ...(targetSessionFile === undefined ? {} : { targetSessionFile }) };
+}
+
+/** Take, once, the profile the previous session left behind for this new session. */
+export function takeSessionProfileLeftByNew(sessionFile: string | undefined): string | undefined {
+	const holder = leftByNewHolder();
+	const left = holder[leftByNewRegistryKey];
+	delete holder[leftByNewRegistryKey];
+	if (left === undefined) return undefined;
+	return left.targetSessionFile === undefined || sessionFile === undefined || left.targetSessionFile === sessionFile ? left.name : undefined;
+}
+
 /** Testing-only reset of every binding. */
 export function resetSessionProfileBindingsForTesting(): void {
 	bindingsBySession().clear();
 	startupNoneSessions().clear();
+	delete leftByNewHolder()[leftByNewRegistryKey];
 }
 
 /**

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import gentleDesign, { DESIGN_COMMAND_NAME } from "../extensions/gentle-design.ts";
 import { formatDesignComment, formatDesignCommentBatch, startDesignCanvasServer, type DesignCanvasServer, type DesignCanvasServerOptions, type DesignComment } from "../lib/design-canvas-server.ts";
+import { designImplementMessage, designImplementPartMessage, designVariantMessage } from "../lib/gentle-design.ts";
 import type { OpenInBrowserResult } from "../lib/design-open-browser.ts";
 import { __testing } from "../extensions/skill-registry.ts";
 
@@ -76,6 +77,14 @@ function writeDesign(cwd: string, slug: string, title: string, mtimeSeconds?: nu
 	writeFileSync(join(cwd, "design", slug, "01-a.html"), "<h1>A</h1>");
 	if (mtimeSeconds !== undefined) utimesSync(manifest, mtimeSeconds, mtimeSeconds);
 }
+
+// Gentle Shell exports GENTLE_DESIGN_OPEN_BROWSER=0, and the canvas reads process.env when
+// no env is passed; tests that want it pass an explicit env, so the host's value never leaks.
+const hostOpenBrowser = process.env.GENTLE_DESIGN_OPEN_BROWSER;
+delete process.env.GENTLE_DESIGN_OPEN_BROWSER;
+after(() => {
+	if (hostOpenBrowser !== undefined) process.env.GENTLE_DESIGN_OPEN_BROWSER = hostOpenBrowser;
+});
 
 const unexpectedServer = async (): Promise<DesignCanvasServer> => { throw new Error("no canvas server expected"); };
 const unexpectedBrowser = async (): Promise<OpenInBrowserResult> => { throw new Error("no browser expected"); };
@@ -255,6 +264,33 @@ test("when the browser cannot open, the URL is still printed with a manual hint"
 	assert.equal(notices.length, 1);
 	assert.equal(notices[0].level, "warning");
 	assert.equal(notices[0].message, "Design canvas: http://127.0.0.1:4100/tok/d/login/\nThe browser could not be opened (spawn xdg-open ENOENT). Open the URL manually.");
+});
+
+test("GENTLE_DESIGN_OPEN_BROWSER=0 shows the canvas without opening the system browser and still prints the URL", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	const { pi, command } = fakePi();
+	const canvas = fakeCanvas();
+	gentleDesign(pi, { ...canvas, env: { GENTLE_DESIGN_OPEN_BROWSER: "0" } });
+	const { ctx, notices } = fakeContext(cwd);
+	await command().handler("open login", ctx);
+	assert.equal(canvas.starts.length, 1, "the canvas server still starts");
+	assert.deepEqual(canvas.opens, [], "the system browser is not opened");
+	assert.equal(notices.length, 1);
+	assert.equal(notices[0].level, "info");
+	assert.equal(notices[0].message, "Design canvas: http://127.0.0.1:4100/tok/d/login/\nThe system browser was not opened (GENTLE_DESIGN_OPEN_BROWSER=0).");
+});
+
+test("any GENTLE_DESIGN_OPEN_BROWSER value other than 0 keeps opening the system browser", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	const { pi, command } = fakePi();
+	const canvas = fakeCanvas();
+	gentleDesign(pi, { ...canvas, env: { GENTLE_DESIGN_OPEN_BROWSER: "1" } });
+	const { ctx, notices } = fakeContext(cwd);
+	await command().handler("open login", ctx);
+	assert.deepEqual(canvas.opens, ["http://127.0.0.1:4100/tok/d/login/"]);
+	assert.equal(notices[0].message, "Design canvas: http://127.0.0.1:4100/tok/d/login/");
 });
 
 test("an unknown or invalid slug warns with the available slugs and starts nothing", async () => {
@@ -671,6 +707,37 @@ test("the gentle_design_comments tool names a comment's screenshot for the read 
 	assert.equal(text.match(/Screenshot:/g)?.length, 1);
 });
 
+test("S7: the gentle_design_comments tool lists a comment's viewport, and only for comments that have one", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	seedComments(cwd, "login", [{ id: "aaa111" }, { id: "bbb222" }]);
+	const path = join(cwd, "design", "login", "comments.json");
+	const document = JSON.parse(readFileSync(path, "utf8"));
+	document.comments[0].viewport = { width: 390, height: 844 };
+	writeFileSync(path, JSON.stringify(document));
+	const { pi, tool } = fakePi();
+	gentleDesign(pi);
+	const result = await tool("gentle_design_comments")!.execute("1", { action: "list", slug: "login" }, undefined, undefined, fakeContext(cwd).ctx);
+	const text = toolText(result);
+	assert.match(text, /\[aaa111\][^]*\n  Viewport: Phone 390 × 844 \(edit for this width\)\n[^]*- \[bbb222\]/);
+	assert.equal(text.match(/Viewport:/g)?.length, 1);
+	assert.deepEqual((result.details as { comments: Array<{ id: string; viewport?: unknown }> }).comments.map((entry) => entry.viewport), [{ width: 390, height: 844 }, undefined]);
+});
+
+test("S7: the handoff message names the viewport of the open comments that have one", () => {
+	const text = designImplementMessage({
+		slug: "login",
+		artboard: { file: "01-a.html", title: "A", tradeoff: "" },
+		systemTokens: false,
+		comments: [
+			{ id: "aaa111", selector: "#cta", excerpt: "Go", comment: "Wider.", viewport: { width: 390, height: 844 } },
+			{ id: "bbb222", selector: "h1", excerpt: "", comment: "Bolder." },
+		],
+	});
+	assert.match(text, /\n   Excerpt: "Go"\n   Viewport: Phone 390 × 844 \(edit for this width\)\n   Comment:\n/);
+	assert.equal(text.match(/Viewport:/g)?.length, 1);
+});
+
 test("the gentle_design_comments tool resolves comments by id and writes comments.json", async () => {
 	const cwd = scratchCwd();
 	writeDesign(cwd, "login", "Login screen");
@@ -691,6 +758,83 @@ test("the gentle_design_comments tool resolves comments by id and writes comment
 	writeFileSync(join(cwd, "design", "login", "comments.json"), "{ broken");
 	await assert.rejects(tool("gentle_design_comments")!.execute("5", { action: "list", slug: "login" }, undefined, undefined, ctx), /comments\.json/);
 	assert.equal(readFileSync(join(cwd, "design", "login", "comments.json"), "utf8"), "{ broken");
+});
+
+// S5: the agent's one-line reply on a resolved comment, in comments.json.
+
+async function resolveWith(cwd: string, params: Record<string, unknown>) {
+	const { pi, tool } = fakePi();
+	gentleDesign(pi);
+	return tool("gentle_design_comments")!.execute("1", { action: "resolve", slug: "login", ...params }, undefined, undefined, fakeContext(cwd).ctx);
+}
+
+const storedComments = (cwd: string) => JSON.parse(readFileSync(join(cwd, "design", "login", "comments.json"), "utf8")).comments;
+
+test("S5: the comments tool takes an optional note of at most 500 characters and says so", () => {
+	const { pi, tool } = fakePi();
+	gentleDesign(pi);
+	const comments = tool("gentle_design_comments") as unknown as { description: string; parameters: { properties: Record<string, { maxLength?: number; description?: string }>; required?: string[] } };
+	assert.equal(comments.parameters.properties.note?.maxLength, 500);
+	assert.match(comments.parameters.properties.note?.description ?? "", /resolve/);
+	assert.ok(!comments.parameters.required?.includes("note"), "the note is optional");
+	assert.match(comments.description, /note/);
+});
+
+test("S5: resolve with a note stores it as the comment's resolution, with no version history (canvas-trim S3)", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	seedComments(cwd, "login", [{ id: "aaa111" }, { id: "bbb222" }]);
+	writeFileSync(join(cwd, "design", "login", "01-a.html"), "<h1>A, bigger</h1>");
+	const result = await resolveWith(cwd, { ids: ["aaa111"], note: "  Made the title 32px.  " });
+	assert.equal(toolText(result), "Resolved 1 comment in design/login: aaa111.");
+	const stored = storedComments(cwd);
+	assert.equal(stored[0].resolution, "Made the title 32px.");
+	assert.equal("resolution" in stored[1], false);
+	assert.equal(existsSync(join(cwd, "design", "login", ".history")), false, "nothing is written to .history");
+});
+
+test("S5: two comments resolved at once on one artboard both keep the note", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	seedComments(cwd, "login", [{ id: "aaa111" }, { id: "bbb222" }]);
+	await resolveWith(cwd, { ids: ["aaa111", "bbb222"], note: "Both done." });
+	assert.deepEqual(storedComments(cwd).map((comment: { resolution?: string }) => comment.resolution), ["Both done.", "Both done."]);
+});
+
+test("S5: a note over 500 characters is refused and comments.json does not change", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	seedComments(cwd, "login", [{ id: "aaa111" }]);
+	const path = join(cwd, "design", "login", "comments.json");
+	const before = readFileSync(path, "utf8");
+	await assert.rejects(resolveWith(cwd, { ids: ["aaa111"], note: "x".repeat(501) }), /500/);
+	assert.equal(readFileSync(path, "utf8"), before);
+	const kept = await resolveWith(cwd, { ids: ["aaa111"], note: "y".repeat(500) });
+	assert.match(toolText(kept), /Resolved 1 comment/);
+	assert.equal(storedComments(cwd)[0].resolution.length, 500);
+});
+
+test("S5: resolve without a note still works and stores no resolution", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	seedComments(cwd, "login", [{ id: "aaa111" }]);
+	const result = await resolveWith(cwd, { ids: ["aaa111"] });
+	assert.match(toolText(result), /^Resolved 1 comment in design\/login: aaa111\.$/);
+	assert.deepEqual(result.details, { slug: "login", resolved: ["aaa111"], unknown: [] });
+	assert.equal(storedComments(cwd)[0].status, "resolved");
+	assert.equal("resolution" in storedComments(cwd)[0], false);
+});
+
+test("S5: the hint that lists open comments asks for a one-line note when resolving", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	seedComments(cwd, "login", [{ id: "aaa111" }]);
+	const { pi, tool } = fakePi();
+	gentleDesign(pi);
+	const listed = toolText(await tool("gentle_design_comments")!.execute("1", { action: "list", slug: "login" }, undefined, undefined, fakeContext(cwd).ctx));
+	assert.match(listed, /resolve it with gentle_design_comments \(action "resolve", slug, ids, note\)[^\n]*one line/);
+	const handoff = designImplementMessage({ slug: "login", artboard: { file: "01-a.html", title: "A", tradeoff: "" }, systemTokens: false, comments: [{ id: "aaa111", selector: "h1", excerpt: "", comment: "Bigger." }] });
+	assert.match(handoff, /action "resolve", slug "login", ids \["aaa111"\], note[^\n]*one line/);
 });
 
 // Advisory 8: the command and the canvas server list designs with one containment rule.
@@ -780,6 +924,80 @@ test("the skill's Design system sync section names both files and the self-check
 	for (const part of ["design/system.md", "design/system.html", "1440", "Self-check", "never edit"]) {
 		assert.ok(section.includes(part), `the section mentions ${part}`);
 	}
+});
+
+test("the skill's sync records motion apart from shadows, and 3D briefs get a scene under stated limits", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Design system sync");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of ["motion (durations, easing curves, stagger, and reduced-motion behavior)", "Keep shadows and motion in separate `##` sections", "shadows, motion)"]) {
+		assert.ok(section.includes(part), `the sync section mentions ${part}`);
+	}
+	const gates = source.slice(source.indexOf("## Decision Gates"), source.indexOf("## Before designing"));
+	const row = gates.split("\n").find((line) => line.includes("3D, WebGL, a camera journey, or timeline animation"));
+	assert.ok(row, "a decision gate routes 3D and timeline briefs");
+	for (const part of ["cannot load from a CDN", "Self-contained 3D scenes", "Vendored libraries", "motion-and-spatial.md", "never a runtime fetch of a model or a texture"]) assert.ok(row.includes(part), `the gate says ${part}`);
+});
+
+// A vendored library is the one exception to the self-contained artboard, so its conditions are the contract.
+test("a vendored library is allowed only with its provenance, its license and a scene that still degrades", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Vendored libraries");
+	assert.ok(start > 0, "the skill documents the vendored libraries rule");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of [
+		"design/<slug>/vendor/",
+		"same-origin with a relative path",
+		"vendor/README.md",
+		"sha256",
+		"the license text ships beside it",
+		"One library per design",
+		"connect-src 'none'",
+		"self-contained for everything else",
+		"still degrades",
+	]) assert.ok(section.includes(part), `the rule states ${part}`);
+	const hardRules = source.slice(source.indexOf("## Hard Rules"), source.indexOf("## Decision Gates"));
+	assert.ok(hardRules.includes("Vendored libraries"), "the self-contained hard rule names its one exception");
+});
+
+// A hand-written scene is allowed; the limits that make it safe and visible are what the skill must state.
+test("the self-contained 3D rule names its limits and the traps that cost a debugging session", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Self-contained 3D scenes");
+	assert.ok(start > 0, "the skill documents the self-contained 3D scenes rule");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of [
+		"Hand-write the WebGL",
+		"experimental-webgl",
+		"transform-style: preserve-3d",
+		"One turn, then still",
+		"prefers-reduced-motion: reduce",
+		"canvas[hidden]",
+		"node --check",
+		"frustum",
+	]) assert.ok(section.includes(part), `the rule states ${part}`);
+	for (const banned of ["three.js", "GLTF"]) assert.ok(/never|no |without/i.test(section), `the rule constrains ${banned} by naming what it excludes`);
+});
+
+const SERVER_PATH = fileURLToPath(new URL("../lib/design-canvas-server.ts", import.meta.url));
+
+// The gate tells the agent what the artboard policy blocks, so the wording and the directives have to
+// move together: relaxing the policy (WebAssembly support, a cross-origin source) fails here instead
+// of leaving the guidance quietly wrong.
+test("the 3D gate's CSP claim matches the directives the artboard policy actually sets", () => {
+	const server = readFileSync(SERVER_PATH, "utf8");
+	const start = server.indexOf("function artboardCsp");
+	const end = server.indexOf("\n\tasync function serveFile", start);
+	assert.ok(start > 0, "the artboard policy is still declared as artboardCsp");
+	const policy = server.slice(start, end === -1 ? server.length : end);
+	assert.match(policy, /"sandbox allow-scripts"/, "the policy slice covers the whole directive list");
+	assert.match(policy, /connect-src 'none'/, "network loads are blocked by connect-src 'none'");
+	assert.doesNotMatch(policy, /'unsafe-eval'|'wasm-unsafe-eval'/, "WebAssembly stays blocked without an eval source");
+	assert.doesNotMatch(policy, /https:|\*/, "no cross-origin source is allowed");
+	assert.doesNotMatch(policy, /script-src/, "scripts follow default-src, so no script-src widens them");
+	const gate = readFileSync(SKILL_PATH, "utf8").split("\n").find((line) => line.includes("3D, WebGL"));
+	assert.ok(gate, "the skill gates 3D and WebGL briefs");
+	for (const mechanism of ["cross-origin modules", "network loads", "WebAssembly"]) assert.ok(gate.includes(mechanism), `the gate names ${mechanism}, which the policy blocks`);
 });
 
 test("skills/design/SKILL.md is named gentle-design and documents the manifest fields", () => {
@@ -955,6 +1173,18 @@ test("gentle_design open starts the canvas once, returns its URL, and /gentle:de
 	await fake.command().handler("stop", ctx);
 	assert.equal(canvas.closes(), 1);
 	assert.equal(fake.sent.length, 0);
+});
+
+test("gentle_design open with GENTLE_DESIGN_OPEN_BROWSER=0 returns the URL with opened false and browserDisabled", async () => {
+	const cwd = scratchCwd();
+	writeDesign(cwd, "login", "Login screen");
+	const fake = fakePi();
+	const canvas = fakeCanvas();
+	gentleDesign(fake.pi, { ...canvas, env: { GENTLE_DESIGN_OPEN_BROWSER: "0" } });
+	const opened = await designTool(fake)({ action: "open", slug: "login" }, fakeContext(cwd).ctx);
+	assert.equal(toolText(opened), "Design canvas: http://127.0.0.1:4100/tok/d/login/\nThe system browser was not opened (GENTLE_DESIGN_OPEN_BROWSER=0).");
+	assert.deepEqual(opened.details, { url: "http://127.0.0.1:4100/tok/d/login/", opened: false, browserDisabled: true });
+	assert.deepEqual(canvas.opens, []);
 });
 
 test("gentle_design open refreshes a connected canvas page, and opens the browser once none is connected", async () => {
@@ -1320,6 +1550,108 @@ test("integration: the canvas Implement route records the handoff and answers qu
 	assert.equal(handoffsFile(cwd).chosen, "02-card.html");
 });
 
+// T2/S3: the canvas "Try another direction from this…" route asks the session for the next artboard.
+
+const VARIANT_TEXT = [
+	"Add another direction to the design design/login/, based on the artboard design/login/01-split.html",
+	"",
+	"Source artboard: design/login/01-split.html",
+	"Title: Split layout",
+	"",
+	"What should change:",
+	"  More compact for phones",
+	"  and a calmer palette",
+	"",
+	'Follow the gentle-design skill ("Save and try a different approach"): write the next artboard (the next NN after the existing ones, NN-<name>.html) in design/login/, starting from the source file, and append it to design/login/design.json with its title, tradeoff, width and height. Keep every existing artboard and its file as they are.',
+	"Take colors, typography, spacing, radius and shadows from design/system.md, the project's token source.",
+	'When it is written, refresh the canvas with the gentle_design tool (action "open", slug "login").',
+].join("\n");
+
+const variantInput = { slug: "login", artboard: { file: "01-split.html", title: "Split layout" }, instruction: "More compact for phones\nand a calmer palette", systemTokens: true };
+
+test("the variant message names the source file, the instruction, the skill gate and keeping the others", () => {
+	assert.equal(designVariantMessage(variantInput), VARIANT_TEXT);
+	const bare = designVariantMessage({ ...variantInput, systemTokens: false });
+	assert.ok(!bare.includes("design/system.md"), "no token line without design/system.md");
+	assert.equal(bare, VARIANT_TEXT.split("\n").filter((line) => !line.startsWith("Take colors")).join("\n"));
+});
+
+async function variantSession(t: { after(fn: () => unknown): void }, idle: boolean, system = true) {
+	const cwd = scratchCwd();
+	writeLinkedDesign(cwd, "login");
+	if (system) writeFileSync(join(cwd, "design", "system.md"), "# Tokens");
+	const { pi, sent, emit, command } = fakePi();
+	const opens: string[] = [];
+	gentleDesign(pi, { openBrowser: async (url) => { opens.push(url); return { opened: true }; } });
+	t.after(() => emit("session_shutdown", { type: "session_shutdown", reason: "quit" }));
+	const session = fakeContext(cwd, idle);
+	await command().handler("open login", session.ctx);
+	const url = new URL(opens[0]);
+	const token = url.pathname.split("/")[1];
+	const page = await new Promise<string>((resolve, reject) => {
+		httpRequest({ host: "127.0.0.1", port: url.port, path: `/${token}/`, method: "GET" }, (res) => {
+			let body = "";
+			res.setEncoding("utf8");
+			res.on("data", (chunk: string) => { body += chunk; });
+			res.on("end", () => resolve(body));
+		}).on("error", reject).end();
+	});
+	const post = (body: unknown, headers: Record<string, string> = { Origin: url.origin }) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+		const req = httpRequest({ host: "127.0.0.1", port: url.port, path: `/${token}/api/designs/login/variant`, method: "POST", headers: { "Content-Type": "application/json", ...headers } }, (res) => {
+			let text = "";
+			res.setEncoding("utf8");
+			res.on("data", (chunk: string) => { text += chunk; });
+			res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+		});
+		req.on("error", reject);
+		req.end(JSON.stringify(body));
+	});
+	return { cwd, sent, session, post, page };
+}
+
+test("integration: the canvas variant route sends the session one message and the page config advertises it", async (t) => {
+	const { cwd, sent, post, page } = await variantSession(t, true);
+	const config = JSON.parse(/<script id="gd-config" type="application\/json">([^<]*)<\/script>/.exec(page)![1]);
+	assert.deepEqual(config.delivery, { comment: true, batch: true, implement: true, variant: true, part: true });
+	const reply = await post({ file: "01-split.html", instruction: "  More compact for phones\r\nand a calmer palette " });
+	assert.equal(reply.status, 202);
+	assert.deepEqual(JSON.parse(reply.body), { ok: true, slug: "login", file: "01-split.html", queued: false });
+	assert.equal(sent.length, 1, "exactly one message");
+	assert.equal(sent[0].content, VARIANT_TEXT);
+	assert.equal(sent[0].options, undefined, "an idle agent runs it now");
+	assert.equal(existsSync(join(cwd, "design", "login", "handoffs.json")), false, "a variant is not a handoff");
+});
+
+test("integration: the canvas variant route is queued as a follow-up while the agent is busy, and idle again runs it now", async (t) => {
+	const { sent, session, post } = await variantSession(t, false);
+	const busy = await post({ file: "02-card.html", instruction: "Bolder" });
+	assert.equal(busy.status, 202);
+	assert.equal(JSON.parse(busy.body).queued, true);
+	assert.deepEqual(sent[0].options, { deliverAs: "followUp" });
+	assert.match(String(sent[0].content), /^Add another direction to the design design\/login\/, based on the artboard design\/login\/02-card\.html\n/);
+	session.state.idle = true;
+	const idle = await post({ file: "02-card.html", instruction: "Bolder" });
+	assert.equal(JSON.parse(idle.body).queued, false);
+	assert.equal(sent.length, 2);
+	assert.equal(sent[1].options, undefined);
+});
+
+test("integration: a refused canvas variant request sends the session nothing", async (t) => {
+	const { sent, post } = await variantSession(t, true);
+	assert.equal((await post({ file: "01-split.html", instruction: "" })).status, 400);
+	assert.equal((await post({ file: "01-split.html", instruction: "x".repeat(2001) })).status, 400);
+	assert.equal((await post({ file: "nope.html", instruction: "Bolder" })).status, 400);
+	assert.equal((await post({ file: "01-split.html", instruction: "Bolder" }, { Origin: "http://evil.example" })).status, 403);
+	assert.equal((await post({ file: "01-split.html", instruction: "Bolder" }, {})).status, 403);
+	assert.equal(sent.length, 0);
+});
+
+test("integration: without design/system.md the canvas variant message has no token line", async (t) => {
+	const { sent, post } = await variantSession(t, true, false);
+	assert.equal((await post({ file: "01-split.html", instruction: "More compact for phones\nand a calmer palette" })).status, 202);
+	assert.ok(!String(sent[0].content).includes("design/system.md"));
+});
+
 test("the gentle_design tool schema and description name the handoff action", () => {
 	const fake = fakePi();
 	gentleDesign(fake.pi);
@@ -1331,4 +1663,157 @@ test("the gentle_design tool schema and description name the handoff action", ()
 test("the skill tells the agent to report handoff progress and to name the chosen artboard in the ODD Log", () => {
 	const source = readFileSync(SKILL_PATH, "utf8");
 	for (const part of ['action "handoff"', '"in_progress"', '"implemented"', "previewUrl", "chosen artboard"]) assert.ok(source.includes(part), `SKILL.md mentions ${part}`);
+});
+
+// P3: without design/ (and with codemode) the design tools are not declared;
+// the skill names the codemode route once, before its first tool call.
+test("skills/design/SKILL.md names the codemode route for undeclared design tools once", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const route = "When `gentle_design` or `gentle_design_comments` is not declared, call it from `codemode` as `tools.gentle_design({...})` or `tools.gentle_design_comments({...})` with the same arguments.";
+	assert.equal(source.split(route).length - 1, 1, "the route sentence appears exactly once");
+	assert.ok(source.indexOf(route) < source.indexOf("Run this gate before every new brief"), "it precedes the list gate");
+});
+
+// ---- canvas-implement-part: "Implement only this" (S4-S6)
+
+const PART_TEXT = [
+	"Implement only one part of the design artboard design/login/02-card.html",
+	"",
+	"Artboard: design/login/02-card.html",
+	"Title: Centered card",
+	"Part id: abc123",
+	"Element: nav.side > ul",
+	'Excerpt: "Home Tours"',
+	"Note:",
+	"solo el menú",
+	"sin la cabecera",
+	"",
+	"Build only this element in the project's real stack, as the shared piece the app would reuse (a layout or component) when it has one. Use the artboard as the visual spec for it: map it to the project's existing components and styles, and do not copy the artboard HTML verbatim. Leave the rest of the artboard unbuilt: this does not choose a direction, and the other artboards stay open.",
+	"Take colors, typography, spacing, radius and shadows from design/system.md, the project's token source.",
+	'Report progress with the gentle_design tool: action "handoff", target "login/02-card.html", part "abc123", status "in_progress" when you start; status "implemented" when it is done, with a one-line note on where it lives in the project.',
+	"This design is not linked to an ODD feature document: size it under the project's ODD rules as usual.",
+	"This handoff itself commits nothing.",
+].join("\n");
+
+const partInput = {
+	slug: "login",
+	artboard: { file: "02-card.html", title: "Centered card" },
+	part: { id: "abc123", selector: "nav.side > ul", excerpt: "Home Tours", instruction: "solo el menú\nsin la cabecera" },
+	systemTokens: true,
+};
+
+test("implement-part S5: the message asks to build only that element, names it, keeps the directions open and says how to report", () => {
+	assert.equal(designImplementPartMessage(partInput), PART_TEXT);
+	const bare = designImplementPartMessage({ ...partInput, systemTokens: false, part: { id: "abc123", selector: "nav.side > ul", excerpt: "" }, feature: "odd/tasks/tours.md" });
+	assert.ok(bare.includes("Excerpt: (none)\nNote: (none)"), "no excerpt and no note");
+	assert.ok(!bare.includes("Take colors"), "no token line without design/system.md");
+	assert.ok(bare.includes("This design belongs to an ODD feature: track this part in odd/tasks/tours.md (add or reopen its task there and log this handoff)."));
+});
+
+async function partSession(t: { after(fn: () => unknown): void }, idle: boolean) {
+	const cwd = scratchCwd();
+	writeLinkedDesign(cwd, "login");
+	writeFileSync(join(cwd, "design", "system.md"), "# Tokens");
+	const { pi, sent, emit, command } = fakePi();
+	const opens: string[] = [];
+	gentleDesign(pi, { openBrowser: async (url) => { opens.push(url); return { opened: true }; } });
+	t.after(() => emit("session_shutdown", { type: "session_shutdown", reason: "quit" }));
+	const session = fakeContext(cwd, idle);
+	await command().handler("open login", session.ctx);
+	const url = new URL(opens[0]);
+	const token = url.pathname.split("/")[1];
+	const post = (body: unknown, headers: Record<string, string> = { Origin: url.origin }) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+		const req = httpRequest({ host: "127.0.0.1", port: url.port, path: `/${token}/api/designs/login/implement-part`, method: "POST", headers: { "Content-Type": "application/json", ...headers } }, (res) => {
+			let text = "";
+			res.setEncoding("utf8");
+			res.on("data", (chunk: string) => { text += chunk; });
+			res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+		});
+		req.on("error", reject);
+		req.end(JSON.stringify(body));
+	});
+	return { cwd, sent, session, post };
+}
+
+const PART_BODY = { file: "02-card.html", selector: "nav.side > ul", excerpt: "Home Tours", note: "solo el menú\r\nsin la cabecera " };
+const partsFile = (cwd: string) => JSON.parse(readFileSync(join(cwd, "design", "login", "parts.json"), "utf8"));
+
+test("implement-part integration: the canvas route records the part and sends the session exactly the part message, choosing nothing", async (t) => {
+	const { cwd, sent, post } = await partSession(t, true);
+	const reply = await post(PART_BODY);
+	assert.equal(reply.status, 202);
+	const { id, queued } = JSON.parse(reply.body);
+	assert.equal(queued, false);
+	assert.equal(partsFile(cwd).parts[0].id, id);
+	assert.equal(sent.length, 1, "exactly one message");
+	assert.equal(sent[0].content, PART_TEXT.replaceAll("abc123", id));
+	assert.equal(sent[0].options, undefined, "an idle agent runs it now");
+	assert.equal(existsSync(join(cwd, "design", "login", "handoffs.json")), false, "no direction is chosen");
+});
+
+test("implement-part integration: queued as a follow-up while the agent is busy; a refused request sends nothing and records nothing", async (t) => {
+	const busy = await partSession(t, false);
+	const reply = await busy.post(PART_BODY);
+	assert.equal(JSON.parse(reply.body).queued, true);
+	assert.deepEqual(busy.sent[0].options, { deliverAs: "followUp" });
+	assert.equal(partsFile(busy.cwd).parts[0].queued, true);
+
+	const idle = await partSession(t, true);
+	assert.equal((await idle.post({ ...PART_BODY, file: "nope.html" })).status, 400);
+	assert.equal((await idle.post({ ...PART_BODY, selector: "" })).status, 400);
+	assert.equal((await idle.post(PART_BODY, { Origin: "http://evil.example" })).status, 403);
+	assert.equal(idle.sent.length, 0);
+	assert.equal(existsSync(join(idle.cwd, "design", "login", "parts.json")), false);
+});
+
+test("implement-part S6: gentle_design handoff with a part moves that part, leaves handoffs.json alone, and refuses an unknown part or another artboard's", async () => {
+	const cwd = scratchCwd();
+	writeLinkedDesign(cwd, "login");
+	mkdirSync(join(cwd, "design", "login"), { recursive: true });
+	writeFileSync(join(cwd, "design", "login", "parts.json"), JSON.stringify({ version: 1, parts: [{ id: "abc123", file: "02-card.html", selector: "nav.side", excerpt: "Home", status: "sent", queued: false, sentAt: "2026-10-31T10:00:00.000Z", startedAt: null, implementedAt: null }] }));
+	const fake = fakePi();
+	gentleDesign(fake.pi, { startServer: unexpectedServer, openBrowser: unexpectedBrowser });
+	const run = designTool(fake);
+	const { ctx } = fakeContext(cwd);
+	const started = await run({ action: "handoff", target: "login/02-card.html", part: "abc123", status: "in_progress", note: "Sidebar first" }, ctx);
+	assert.equal(toolText(started), "Part abc123 of design/login/02-card.html (nav.side): in progress. No direction is chosen by it.");
+	const done = await run({ action: "handoff", target: "login/02-card.html", part: "abc123", status: "implemented", note: "src/layout/Sidebar.tsx" }, ctx);
+	assert.equal(toolText(done), "Part abc123 of design/login/02-card.html (nav.side): implemented. No direction is chosen by it.");
+	const part = partsFile(cwd).parts[0];
+	assert.equal(part.status, "implemented");
+	assert.equal(part.note, "src/layout/Sidebar.tsx");
+	assert.deepEqual(done.details, { target: "login/02-card.html", part });
+	assert.equal(existsSync(join(cwd, "design", "login", "handoffs.json")), false, "handoffs.json is untouched");
+	await assert.rejects(run({ action: "handoff", target: "login/02-card.html", part: "nope", status: "implemented" }, ctx), /No part "nope"/);
+	await assert.rejects(run({ action: "handoff", target: "login/01-split.html", part: "abc123", status: "implemented" }, ctx), /belongs to 02-card\.html/);
+	await assert.rejects(run({ action: "handoff", target: "login/02-card.html", part: "abc123" }, ctx), /status "in_progress" or "implemented"/);
+	assert.equal(fake.sent.length, 0, "the tool sends no user message");
+});
+
+test("implement-part S6: gentle_design list names each design's parts with their state; the schema has part", async () => {
+	const cwd = scratchCwd();
+	writeLinkedDesign(cwd, "login");
+	writeFileSync(join(cwd, "design", "login", "parts.json"), JSON.stringify({ version: 1, parts: [
+		{ id: "abc123", file: "02-card.html", selector: "nav.side", excerpt: "Home", status: "implemented", queued: false, sentAt: "2026-10-31T10:00:00.000Z", startedAt: "2026-10-31T10:01:00.000Z", implementedAt: "2026-10-31T10:02:00.000Z" },
+		{ id: "def456", file: "01-split.html", selector: "footer", excerpt: "", status: "sent", queued: true, sentAt: "2026-10-31T10:03:00.000Z", startedAt: null, implementedAt: null },
+	] }));
+	const fake = fakePi();
+	gentleDesign(fake.pi, fakeCanvas());
+	const run = designTool(fake);
+	const { ctx } = fakeContext(cwd);
+	const text = toolText(await run({ action: "list" }, ctx));
+	assert.ok(text.includes([
+		"- login: Login screen",
+		"  - 01-split.html: Split layout",
+		"  - 02-card.html: Centered card",
+		"  Parts handed off on their own (2): abc123 02-card.html nav.side (implemented); def456 01-split.html footer (sent, queued)",
+	].join("\n")), text);
+	const tool = fake.tool("gentle_design") as unknown as { description: string; parameters: { properties: Record<string, unknown> } };
+	assert.ok("part" in tool.parameters.properties, "the schema has part");
+	assert.ok(tool.description.includes("part"), "the description names part");
+});
+
+test("skills/design/SKILL.md tells the sync to write tokens as the rows design/system.md is read with", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	assert.ok(source.includes("For each CSS custom property, use a table row under a `##` section, with the backticked token name in the first cell and its backticked value in the second cell."), "the sync names the token row format");
 });

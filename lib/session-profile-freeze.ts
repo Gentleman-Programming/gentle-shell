@@ -19,6 +19,11 @@
 // mode the orchestrator is still chosen at startup while children follow later
 // defaults: an accepted, documented limitation.
 //
+// `follow` never records its startup state and never reads one back
+// (gentle-shell#1064 A3 S4): a startup bind in the record is ignored and the
+// current defaults resolve, the documented v1 divergence. An explicit choice
+// still wins over follow.
+//
 // The frozen state is in-process only, like the explicit binding of slice 2: it
 // lives on `globalThis` behind a `Symbol.for` key because Pi evaluates this
 // module once per extension entrypoint. A resumed session (`--resume`,
@@ -29,7 +34,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { normalizeModelConfig, normalizeRoutingEntry, readModelConfigFile, type AgentModelConfig, type AgentRoutingEntry } from "./model-routing-authority.ts";
-import { profileRoleEntries, profilesFilePath, readProfilesFileResult } from "./agent-profiles.ts";
+import { profileDefinitionDigest, profileRoleEntries, profilesFilePath, readProfileOrchestrator, readProfilesFileResult } from "./agent-profiles.ts";
 import { readProfilePinStatus, resolveProfilePin, resolveUnversionedProjectProfile } from "./agent-profile-pin.ts";
 import { readSessionProfileBinding, readSessionProfileStartupNone } from "./session-profile-binding.ts";
 import type { SessionProfileStartupState } from "./session-profile-persistence.ts";
@@ -51,7 +56,7 @@ export interface InheritedProfile {
 /** A frozen session: `profile` is `undefined` when no layer had a profile at startup. */
 export interface FrozenInheritedProfile {
 	readonly profile: InheritedProfile | undefined;
-	/** Pi's global default orchestrator, separate from the role-only routing. */
+	/** The frozen orchestrator, separate from the role-only routing. */
 	readonly defaultOrchestrator?: AgentRoutingEntry;
 }
 
@@ -60,7 +65,17 @@ export interface FrozenInheritedProfile {
  * without a profile); `follow` and `live` carry the current defaults.
  */
 export type SessionProfileResolution =
-	| { kind: "explicit"; name: string; modelProfiles: AgentModelConfig }
+	| {
+		kind: "explicit";
+		name: string;
+		modelProfiles: AgentModelConfig;
+		/** B1 (gentle-shell#3840): the edited private copy, whose name is provenance only. */
+		snapshot?: true;
+		/** Digest of the saved definition at snapshot time; source-changed evidence only, never routing. */
+		sourceDigest?: string;
+		/** Presentation only: the saved source currently holds this snapshot's copy, so nothing is unsaved. */
+		matchesSaved?: true;
+	}
 	| { kind: "inherited"; profile: InheritedProfile | undefined }
 	| { kind: "follow"; profile: InheritedProfile | undefined }
 	| { kind: "live"; profile: InheritedProfile | undefined };
@@ -180,11 +195,15 @@ export function readFrozenDefaultOrchestrator(sessionId: string | undefined): Ag
 	return entry ? { ...entry } : undefined;
 }
 
-/** An explicit Make default may update only the applying session's snapshot. */
+/** Own start and explicit Make default update only this session's snapshot. */
 export function setFrozenDefaultOrchestrator(sessionId: string | undefined, value: AgentRoutingEntry | undefined): void {
 	if (!sessionId) return;
 	const entry = normalizeRoutingEntry(value);
-	registry().orchestrators.set(sessionId, entry?.model && entry.tier ? { model: entry.model, tier: entry.tier } : null);
+	registry().orchestrators.set(sessionId, entry?.model ? {
+		model: entry.model,
+		...(entry.thinking === undefined ? {} : { thinking: entry.thinking }),
+		...(entry.tier === undefined ? {} : { tier: entry.tier }),
+	} : null);
 }
 
 function freezes(options: SessionProfileOptions): boolean {
@@ -222,7 +241,11 @@ function startupDefinition(options: SessionProfileOptions, profile: InheritedPro
  */
 export function freezeSessionProfileAtOwnStart(options: SessionProfileOptions): void {
 	freezeSessionProfileAtStartup(options);
-	if (freezes(options)) registry().ownStart.add(options.sessionId!);
+	if (!freezes(options) || registry().ownStart.has(options.sessionId!)) return;
+	registry().ownStart.add(options.sessionId!);
+	const startup = readSessionProfileOwnStartup(options.sessionId);
+	const orchestrator = startup && startup !== "none" ? readProfileOrchestrator(startup.modelProfiles) : undefined;
+	setFrozenDefaultOrchestrator(options.sessionId, orchestrator);
 }
 
 /**
@@ -254,16 +277,26 @@ export function freezeSessionProfileAtStartup(options: SessionProfileOptions): v
  * extension's `session_start` ran first.
  */
 export function resolveSessionProfile(options: SessionProfileOptions): SessionProfileResolution {
+	const env = options.env ?? process.env;
 	const recorded = readSessionProfileBinding(options.sessionId);
-	if (recorded?.origin === "user") return { kind: "explicit", name: recorded.name, modelProfiles: recorded.modelProfiles };
+	if (recorded?.origin === "user")
+		return {
+			kind: "explicit",
+			name: recorded.name,
+			modelProfiles: recorded.modelProfiles,
+			...(recorded.snapshot === true ? { snapshot: true as const } : {}),
+			...(recorded.sourceDigest === undefined ? {} : { sourceDigest: recorded.sourceDigest }),
+			...(recorded.snapshot === true && savedDefinitionMatches(options.configHome, recorded.name, recorded.modelProfiles) ? { matchesSaved: true as const } : {}),
+		};
 	// gentle-shell#2742: a startup record is the session's inherited profile,
-	// taken as recorded instead of freezing again, and routed in `follow` mode
-	// too, as v1 routes any bind. Like the freeze, it keeps role routing only.
-	if (recorded !== undefined)
+	// taken as recorded instead of freezing again. Like the freeze, it keeps role
+	// routing only. gentle-shell#1064 A3 S4: a `follow` session ignores that
+	// record and resolves the current defaults below; an explicit choice above
+	// still wins.
+	if (recorded !== undefined && !profileFollowEnabled(env))
 		return { kind: "inherited", profile: { name: recorded.name, origin: recorded.origin, modelProfiles: roleRouting(recorded.modelProfiles) } };
 	if (freezes(options) && readSessionProfileStartupNone(options.sessionId)) return { kind: "inherited", profile: undefined };
 	if (freezes(options)) return { kind: "inherited", profile: frozenOrFreeze(options).profile };
-	const env = options.env ?? process.env;
 	const profile = resolveInheritedProfile(options);
 	return isChildSession(env) || !profileFollowEnabled(env) ? { kind: "live", profile } : { kind: "follow", profile };
 }
@@ -299,9 +332,23 @@ export function sessionProfileRoutingAt(
 	return resolveInheritedProfile(target)?.modelProfiles;
 }
 
-/** The status label, spelled as before: `name (session)`, `name (local)`, `name (repo)`, or the bare global name. */
+// B1 real-session follow-up (gentle-shell#3840): Save or Make default of the
+// snapshot's own edits makes the saved source equal its copy. The record keeps
+// its marker; only the presentation reads this. A deleted source never matches.
+function savedDefinitionMatches(configHome: string, name: string, copy: AgentModelConfig): boolean {
+	const file = readProfilesFileResult(profilesFilePath(configHome));
+	return file.status === "valid" && Object.hasOwn(file.file.profiles, name)
+		&& profileDefinitionDigest(file.file.profiles[name]!) === profileDefinitionDigest(copy);
+}
+
+/** Whether a resolution presents as an edited snapshot: a private copy that differs from its saved source right now. */
+export function presentsEditedSnapshot(resolution: SessionProfileResolution): boolean {
+	return resolution.kind === "explicit" && resolution.snapshot === true && resolution.matchesSaved !== true;
+}
+
+/** The status label: `name (snapshot)` for a private copy that differs from its saved source, and as before `name (session)`, `name (local)`, `name (repo)`, or the bare global name. */
 export function sessionProfileLabel(resolution: SessionProfileResolution): string | undefined {
-	if (resolution.kind === "explicit") return `${resolution.name} (session)`;
+	if (resolution.kind === "explicit") return `${resolution.name} (${presentsEditedSnapshot(resolution) ? "snapshot" : "session"})`;
 	const profile = resolution.profile;
 	if (profile === undefined) return undefined;
 	return profile.origin === "global" ? profile.name : `${profile.name} (${profile.origin})`;
@@ -356,12 +403,13 @@ export function inheritedProfileDriftNotice(options: SessionProfileOptions): str
 // inherited notice names the drift; the comparison never adopts the edit.
 function bindingDefinitionDriftNotice(
 	options: SessionProfileOptions,
-	resolution: { kind: "explicit"; name: string; modelProfiles: AgentModelConfig },
+	resolution: { kind: "explicit"; name: string; modelProfiles: AgentModelConfig; snapshot?: true; sourceDigest?: string },
 ): string | undefined {
 	const file = readProfilesFileResult(profilesFilePath(options.configHome));
 	if (file.status !== "valid") return undefined;
 	const definition = file.file.profiles[resolution.name];
 	if (definition === undefined) return undefined;
+	if (resolution.snapshot === true) return snapshotSourceChangedNotice(options, resolution, definition);
 	// Both sides normalize through the store's own route normalizer: a bound
 	// snapshot taken from the panel holds normalized routes, while raw string
 	// forms from other callers must hash equal to the same definition.
@@ -376,6 +424,33 @@ function bindingDefinitionDriftNotice(
 	seen.add(key);
 	notified.set(options.sessionId!, seen);
 	return `el Gentleman: the profile definition changed to "${resolution.name}" (profiles.json), this session keeps the binding from selection. Open /gentle:profiles and choose Use in this session to adopt one.`;
+}
+
+// B1 (gentle-shell#3840, section 6): a snapshot's copy differs from the store
+// by design, so #2231's definition-drift comparison says nothing useful. What
+// it can report is the source profile it came from changing; the same
+// once-per-change machine names it, and a deleted source stays silent because
+// the private copy keeps serving the session.
+function snapshotSourceChangedNotice(
+	options: SessionProfileOptions,
+	resolution: { name: string; modelProfiles: AgentModelConfig; sourceDigest?: string },
+	definition: AgentModelConfig,
+): string | undefined {
+	const sessionId = options.sessionId;
+	if (!sessionId || resolution.sourceDigest === undefined) return undefined;
+	const key = profileDefinitionDigest(definition);
+	if (key === resolution.sourceDigest) return undefined;
+	// Saving the snapshot's own edits makes the store match this session's copy;
+	// that is the session's own change, not the source moving under it.
+	if (key === profileDefinitionDigest(resolution.modelProfiles)) return undefined;
+	// One per-session key space in `notified`, shared with the inherited and
+	// #2231 definition-drift notices.
+	const notified = registry().notified;
+	const seen = notified.get(sessionId) ?? new Set<string>();
+	if (seen.has(key)) return undefined;
+	seen.add(key);
+	notified.set(sessionId, seen);
+	return `el Gentleman: the saved profile "${resolution.name}" changed since this session's snapshot; this session keeps its edited copy. Open /gentle:profiles to review or save it.`;
 }
 
 /** Testing-only reset of every frozen snapshot and drift memory. */

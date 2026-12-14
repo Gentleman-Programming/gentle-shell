@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { assertCandidateOwnerParent, decodeWindowsAclProbe, WindowsOwnerValidationError } from "../lib/review-candidate-view-owner.ts";
+import { assertCandidateOwnerParent, decodeWindowsAclProbe, prepareCandidateOwnerParent, WindowsOwnerValidationError } from "../lib/review-candidate-view-owner.ts";
 
 const user = "S-1-5-21-1-2-3-1001";
 const administrator = "S-1-5-21-1-2-3-500";
@@ -60,4 +60,29 @@ test("Windows probe failures and foreign owners block without retrying invalid a
 	payload = JSON.stringify({ ...response(), entries: [0, 1, 2].map(index => ({ index, owner: "S-1-5-21-9-8-7-1002", dacl })) });
 	assert.throws(() => assertCandidateOwnerParent(root, "win32"), WindowsOwnerValidationError);
 	assert.equal(calls, 2, "a valid transport response with untrusted authority is not retried");
+});
+
+// #3676: rewriting an inheritable DACL re-propagates it through the whole Git common directory,
+// which timed out owner preparation (ETIMEDOUT) on native Windows; a boundary the probe reads back
+// as exactly private is kept as is.
+test("#3676: owner preparation keeps an already-private Windows boundary without rewriting its DACLs", { skip: process.platform !== "win32" }, t => {
+	const parent = realpathSync(tmpdir()); const root = mkdtempSync(join(parent, "rdd-probe-private-"));
+	mkdirSync(join(root, "gentle-ai", "candidate-views"), { recursive: true });
+	const original = childProcess.execFileSync;
+	let calls = 0;
+	t.mock.method(childProcess, "execFileSync", ((file: string, args: string[], options: unknown) => {
+		if (file.toLowerCase().endsWith("powershell.exe")) {
+			calls++;
+			return JSON.stringify({ ...response(), entries: [0, 1, 2].map(index => ({ index, owner: user, dacl })) });
+		}
+		return original(file, args, options as never);
+	}) as typeof childProcess.execFileSync);
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll(); syncBuiltinESMExports();
+		assert.equal(dirname(root), parent); assert.ok(root.startsWith(join(parent, "rdd-probe-private-"))); assert.equal(realpathSync(root), root);
+		rmSync(root, { recursive: true, force: true });
+	});
+	assert.equal(prepareCandidateOwnerParent(root, "win32"), join(root, "gentle-ai", "candidate-views"));
+	assert.equal(calls, 1, "an already-private boundary is probed once and never rewritten");
 });

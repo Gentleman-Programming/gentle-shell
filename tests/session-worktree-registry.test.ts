@@ -29,7 +29,7 @@ function fixture(t: test.TestContext) {
 	mkdirSync(join(linked, "src"));
 	writeFileSync(join(linked, "src", "file.ts"), "preexisting\n");
 	const alias = join(dir, "alias");
-	symlinkSync(linked, alias, "dir");
+	symlinkSync(linked, alias, process.platform === "win32" ? "junction" : "dir");
 	return { dir, main, linked, other, alias };
 }
 
@@ -54,6 +54,29 @@ test("canonical roots include cwd, dedupe aliases immediately and reject unrelat
 	assert.throws(() => registry.register(f.other, "explicit"), /subagent_run with repository_root/);
 	assert.throws(() => registry.register(join(f.dir, "missing"), "explicit"), /worktree/);
 	assert.equal(resolveSessionWorktree(f.alias, f.main)?.root, f.linked);
+});
+
+test("startup registers a cwd whose clone sets core.worktree outside the cwd", (t) => {
+	// A stray `D:\.git` with `core.worktree = E:/`: Git answers the cwd with a
+	// root it cannot rediscover from, which must not fail session startup.
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "session-worktrees-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const outer = join(dir, "outer");
+	const elsewhere = join(dir, "elsewhere");
+	const cwd = join(outer, "project");
+	mkdirSync(elsewhere);
+	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+	Object.assign(env, { GIT_CONFIG_GLOBAL: join(elsewhere, "config"), GIT_CONFIG_NOSYSTEM: "1" });
+	writeFileSync(join(elsewhere, "config"), "");
+	execFileSync("git", ["init", outer], { env, stdio: ["ignore", "pipe", "pipe"] });
+	execFileSync("git", ["-C", outer, "config", "core.worktree", elsewhere], { env, stdio: ["ignore", "pipe", "pipe"] });
+	mkdirSync(cwd);
+	const h = host(cwd);
+	const registry = h.registry();
+	registry.start();
+	const entries = h.session.getEntries().filter((entry) => entry.type === "custom" && entry.customType === SESSION_WORKTREE_ENTRY);
+	assert.deepEqual(entries.map((entry) => (entry as { data?: unknown }).data), [{ sessionId: h.session.getSessionId(), root: elsewhere, evidence: "session:cwd" }]);
+	assert.throws(() => registry.register(elsewhere, "explicit"), /same Git clone/);
 });
 
 test("a registry constructed before Git init adopts only its original cwd in the same session", (t) => {
@@ -267,6 +290,38 @@ function countGitSpawns(t: test.TestContext): () => number {
 	t.after(() => { childProcess.execFileSync = original; syncBuiltinESMExports(); });
 	return () => spawns;
 }
+
+test("Windows Desktop RPC resolves a linked worktree in one hidden Git process", { skip: process.platform !== "win32" }, (t) => {
+	const f = fixture(t);
+	const argv = process.argv;
+	const host = process.env.GENTLE_SHELL_INTERACTIVE_HOST;
+	t.after(() => {
+		process.argv = argv;
+		if (host === undefined) delete process.env.GENTLE_SHELL_INTERACTIVE_HOST;
+		else process.env.GENTLE_SHELL_INTERACTIVE_HOST = host;
+	});
+	process.argv = [process.execPath, "pi", "--mode", "rpc"];
+	process.env.GENTLE_SHELL_INTERACTIVE_HOST = "1";
+	const spawns = countGitSpawns(t);
+	const expected = { root: f.linked, commonDir: join(f.main, ".git") };
+	assert.deepEqual(resolveSessionWorktreeWithGit("src", f.linked), expected);
+	assert.equal(spawns(), 1);
+	const run = ((command: string, args: readonly string[], options: Record<string, unknown>) => {
+		assert.equal(command, "git");
+		assert.deepEqual(args.slice(-3), ["--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
+		assert.equal(options.windowsHide, true);
+		assert.equal(options.shell, false);
+		return f.linked + "\r\n" + expected.commonDir + "\r\n";
+	}) as typeof execFileSync;
+	assert.deepEqual(resolveSessionWorktreeWithGit("src", f.linked, run), expected);
+	for (const output of [f.linked, f.linked + "\n.", f.linked + "\n" + expected.commonDir + "\nextra"]) {
+		const malformed = (() => output) as unknown as typeof execFileSync;
+		assert.equal(resolveSessionWorktreeWithGit("src", f.linked, malformed), undefined);
+	}
+	delete process.env.GENTLE_SHELL_INTERACTIVE_HOST;
+	assert.deepEqual(resolveSessionWorktreeWithGit("src", f.linked), expected);
+	assert.equal(spawns(), 3, "headless RPC still uses separate queries");
+});
 
 test("repeated startup resolutions of one cwd share a single Git resolution", (t) => {
 	const f = fixture(t);

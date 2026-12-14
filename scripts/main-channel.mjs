@@ -120,9 +120,22 @@ function tarCommand(platform) {
 	return platform === "win32" ? win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
 }
 
-function sealedGoEnvironment(goPath, buildDirectory, platform) {
+// Exactly the six proxy names a Go download honours cross the seal (#3645):
+// behind a mandatory proxy the pinned module cannot be fetched otherwise.
+// Nothing else from the parent environment does, and the pins in the base
+// below (GOPROXY, GOSUMDB, and the exact-commit resolution verified
+// afterwards) still decide what is built, so a proxy can route the traffic
+// but cannot substitute the module. Mirrors gentle-ai-installer.mjs.
+const GO_PROXY_ENV_NAMES = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"];
+
+function sealedGoEnvironment(goPath, buildDirectory, platform, parentEnv = process.env) {
 	const temporary = join(buildDirectory, "tmp");
+	const proxyEnv = {};
+	for (const name of GO_PROXY_ENV_NAMES) {
+		if (parentEnv?.[name] !== undefined) proxyEnv[name] = parentEnv[name];
+	}
 	const base = {
+		...proxyEnv,
 		// -modcacherw: Go makes its module cache read-only, which would stop its removal.
 		GOENV: "off", GOFLAGS: "-modcacherw", GOWORK: "off", GOTOOLCHAIN: "local", GOSUMDB: "sum.golang.org",
 		GONOSUMDB: "", GOPRIVATE: "", GONOPROXY: "", GOINSECURE: "", GOPROXY: "https://proxy.golang.org", CGO_ENABLED: "0",
@@ -147,7 +160,7 @@ export async function buildMainGentleAi({ commit, ctx, platform, goPath, run, fs
 	// on one filesystem, and uninstall already accepts a leftover .build.
 	const staging = join(buildDirectory, commit);
 	await fs.rm(buildDirectory, { recursive: true, force: true });
-	const env = sealedGoEnvironment(goPath, buildDirectory, platform);
+	const env = sealedGoEnvironment(goPath, buildDirectory, platform, ctx.env);
 	for (const path of [env.GOBIN, env.GOPATH, env.GOMODCACHE, env.GOCACHE, join(buildDirectory, "tmp")]) await fs.mkdir(path, { recursive: true });
 	try {
 		const install = await run(goPath, ["install", `${GENTLE_AI_MAIN_PACKAGE}@${commit}`], { env, cwd: buildDirectory, deadlineMs: deadlines.build, stderrTail: 4096 });

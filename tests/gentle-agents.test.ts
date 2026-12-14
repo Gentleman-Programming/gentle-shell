@@ -336,6 +336,7 @@ for (const [name, work, hint] of [
 		assert.match(warning, hint);
 		assert.doesNotMatch(warning, /odd\/tasks\/x\.md/);
 		assert.equal(result.details.workPublication, undefined);
+		assert.equal(result.details.workDropped, true);
 		assert.equal(h.entries.length, before, "nothing is recorded");
 	});
 }

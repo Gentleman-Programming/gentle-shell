@@ -301,6 +301,28 @@ test("ask_user_question answers a session text pick through the handle on an int
 	assert.equal(askAnswerHandle("call-q-rpc-text"), undefined);
 });
 
+test("ask_user_question never opens the custom input when a session answer already won while select was pending", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerQuestionTool();
+	let releaseSelect!: (value: string | undefined) => void;
+	const selectPromise = new Promise<string | undefined>((resolve) => { releaseSelect = resolve; });
+	let inputCalls = 0;
+	const ctx = { mode: "rpc", hasUI: true, ui: { select: async () => selectPromise, input: async () => { inputCalls++; return "late free text"; } } };
+	const pending = tool.execute("call-q-rpc-late-custom", { questions: single() }, new AbortController().signal, undefined, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	const handle = askAnswerHandle("call-q-rpc-late-custom");
+	assert.ok(handle, "the RPC branch must publish the desktop answer handle");
+	assert.equal(handle.answer({ option: 1 }), true);
+	const result = await pending;
+	assert.equal(result.content[0]?.text, "1. Proceed? \u2014 Beta");
+	// The losing dialog resolves late to the custom row: it must not open a spurious input.
+	releaseSelect(TYPE_SOMETHING);
+	await new Promise((resolve) => setImmediate(resolve));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(inputCalls, 0, "no ctx.ui.input after the session answer finished the race");
+	assert.equal(askAnswerHandle("call-q-rpc-late-custom"), undefined, "the handle is gone once finished");
+});
+
 test("ask_user_question lets the RPC dialog win and refuses a late session answer", async (t) => {
 	withInteractiveHostEnv(t);
 	const { tool } = registerQuestionTool();

@@ -87,7 +87,12 @@ async function askCustomAnswer(
 	ctx: Pick<ExtensionContext, "ui">,
 	question: QuestionData,
 	selected: readonly string[] = [],
+	isFinished: () => boolean = () => false,
 ): Promise<AnswerRow | undefined> {
+	// Guard (custom answer, before input): a session answer may have won
+	// the race while the preceding select was pending; the losing branch
+	// must not surface this input at all. Covers single- and multi-select.
+	if (isFinished()) return undefined;
 	const text = await ctx.ui.input(`${question.header}: ${question.question}`, CUSTOM_INPUT_PLACEHOLDER);
 	if (text === undefined || text.trim().length === 0) return undefined;
 	return {
@@ -138,17 +143,22 @@ function finishMultiSelect(question: QuestionData, toggled: readonly boolean[]):
 export async function askMultiSelect(
 	ctx: Pick<ExtensionContext, "ui">,
 	question: QuestionData,
+	isFinished: () => boolean = () => false,
 ): Promise<AnswerRow | undefined> {
 	const toggled = question.options.map(() => false);
 	const roundCap = multiSelectRoundCap(question.options.length);
 	for (let round = 0; round < roundCap; round++) {
+		// Guard (multiSelect rounds, before next select): stop opening new
+		// toggle rounds once the race finished elsewhere. The custom-input
+		// guard in askCustomAnswer covers the free-text row in a round.
+		if (isFinished()) return undefined;
 		const roundOptions = multiSelectRoundOptions(question, toggled);
 		const picked = await ctx.ui.select(`${question.header}: ${question.question}`, roundOptions);
 		if (picked === undefined) return undefined;
 		const pickedIndex = roundOptions.indexOf(picked);
 		if (pickedIndex === question.options.length) return finishMultiSelect(question, toggled); // explicit Done
 		if (pickedIndex === question.options.length + 1) {
-			return askCustomAnswer(ctx, question, question.options.filter((_choiceOption, index) => toggled[index]).map((choiceOption) => choiceOption.label));
+			return askCustomAnswer(ctx, question, question.options.filter((_choiceOption, index) => toggled[index]).map((choiceOption) => choiceOption.label), isFinished);
 		}
 		if (pickedIndex === -1) return undefined; // unrecognised answer: never commit a partial state
 		toggled[pickedIndex] = !toggled[pickedIndex];
@@ -163,11 +173,14 @@ export async function askMultiSelect(
 async function askSingleSelect(
 	ctx: Pick<ExtensionContext, "ui">,
 	question: QuestionData,
+	isFinished: () => boolean = () => false,
 ): Promise<AnswerRow | undefined> {
 	const labels = question.options.map((choiceOption) => choiceOption.label);
 	const picked = await ctx.ui.select(`${question.header}: ${question.question}`, [...labels, CUSTOM_ROW_LABEL]);
 	if (picked === undefined) return undefined;
-	if (picked === CUSTOM_ROW_LABEL) return askCustomAnswer(ctx, question);
+	// After select, the only further UI is the custom input, guarded inside
+	// askCustomAnswer via isFinished (checked before ctx.ui.input).
+	if (picked === CUSTOM_ROW_LABEL) return askCustomAnswer(ctx, question, [], isFinished);
 	const chosen = question.options.find((choiceOption) => choiceOption.label === picked);
 	return {
 		questionIndex: -1, // overwritten by the caller with the question's position
@@ -189,13 +202,17 @@ async function askSingleSelect(
 async function askThroughDialogs(
 	ctx: Pick<ExtensionContext, "ui">,
 	params: QuestionParams,
+	isFinished: () => boolean = () => false,
 ): Promise<QuestionnaireToolResult> {
 	const answers: AnswerRow[] = [];
 	for (let questionIndex = 0; questionIndex < params.questions.length; questionIndex++) {
+		// Guard (question loop, before next select): never open a later
+		// question's dialog after the race finished on an earlier step.
+		if (isFinished()) return cancelledResult();
 		const question = params.questions[questionIndex]!;
 		const answer = question.multiSelect
-			? await askMultiSelect(ctx, question)
-			: await askSingleSelect(ctx, question);
+			? await askMultiSelect(ctx, question, isFinished)
+			: await askSingleSelect(ctx, question, isFinished);
 		if (answer === undefined) return cancelledResult();
 		answers.push({ ...answer, questionIndex });
 	}
@@ -322,7 +339,7 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
 						content: [{ type: "text", text: answersText(session.answers) }],
 						details: { answers: session.answers },
 					}));
-					const result = await Promise.race([askThroughDialogs(ctx, params), sessionResult]);
+					const result = await Promise.race([askThroughDialogs(ctx, params, () => finished), sessionResult]);
 					if (!result.details.cancelled) captureAnswers(result.details.answers);
 					return result;
 				}

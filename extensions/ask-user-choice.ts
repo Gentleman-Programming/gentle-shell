@@ -210,11 +210,15 @@ function choiceToolResult(params: ChoiceParams, selection: ChoiceResult | undefi
 async function askThroughDialogs(
 	ctx: Pick<ExtensionContext, "ui">,
 	params: ChoiceParams,
+	isFinished: () => boolean = () => false,
 ): Promise<ChoiceResult | undefined> {
 	const labels = params.options.map((choiceOption) => choiceOption.label);
 	const offerCustom = allowsCustomResponse(params) && !labels.includes(CUSTOM_RESPONSE_LABEL);
 	const dialogOptions = offerCustom ? [...labels, CUSTOM_RESPONSE_LABEL] : labels;
 	const picked = await ctx.ui.select(params.question, dialogOptions);
+	// Guard (choice, after select): a session answer may have won the race
+	// while this select was pending; never open the losing branch's input.
+	if (isFinished()) return undefined;
 	if (picked === undefined) return undefined;
 	if (offerCustom && picked === CUSTOM_RESPONSE_LABEL) {
 		const customResponse = await ctx.ui.input(params.question, CUSTOM_RESPONSE_PLACEHOLDER);
@@ -274,7 +278,7 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 				publishChoiceAnswerHandle(_toolCallId, params, finish, () => finished);
 				try {
 					pi.events.emit(ASK_USER_CHOICE_BLOCKED_EVENT, { active: true });
-					rpcSelection = await Promise.race([askThroughDialogs(ctx, params), sessionAnswer]);
+					rpcSelection = await Promise.race([askThroughDialogs(ctx, params, () => finished), sessionAnswer]);
 				}
 				finally {
 					finished = true;

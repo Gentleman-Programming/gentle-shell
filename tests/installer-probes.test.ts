@@ -995,6 +995,21 @@ test("host fs adapter is read-only and bounded", async () => {
 	}
 });
 
+test("host fs adapter creates a missing directory recursively", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gentle-probes-mkdir-"));
+	const target = join(dir, "a", "b", "pnpm-home");
+	try {
+		const { fs } = hostAdapters();
+		assert.equal(await fs.isDirectory(target), false);
+		await fs.mkdir(target);
+		assert.equal(await fs.isDirectory(target), true);
+		await fs.mkdir(target);
+		assert.equal(await fs.isDirectory(target), true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("host run settles at the deadline even when the child's stdout never closes", async () => {
 	const { EventEmitter } = await import("node:events");
 	const killed: string[] = [];

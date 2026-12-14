@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { posix, win32 } from "node:path";
 import {
 	gentleAiBinaryPath,
@@ -770,13 +771,18 @@ export async function runStandardInstall(request, adapters) {
 	const child = childEnvironment(env, platform, globalBin, { privateHome });
 	const pnpm = await pnpmInvocation(env, platform, adapters.fs).catch(() => null);
 	if (!pnpm) return blocked("pnpm-unavailable");
-	const runPnpm = (args, deadlineMs, environment = child, options = {}) => {
-		try {
-			if (globalBin?.pnpmHome) {
-				adapters.fs?.mkdirSync?.(globalBin.pnpmHome, { recursive: true });
-			}
-		} catch {}
-		return adapters.run(pnpm.command, [...pnpm.prefix, ...args], { env: environment, deadlineMs, cwd: globalBin.pnpmHome, ...options });
+	let pnpmHomeReady = null;
+	const ensurePnpmHome = () => {
+		if (!globalBin?.pnpmHome || typeof adapters.fs?.mkdir !== "function") return Promise.resolve();
+		pnpmHomeReady ??= Promise.resolve()
+			.then(() => adapters.fs.mkdir(globalBin.pnpmHome))
+			.catch(() => {});
+		return pnpmHomeReady;
+	};
+	const runPnpm = async (args, deadlineMs, environment = child, options = {}) => {
+		const { cwd = globalBin.pnpmHome, ...rest } = options;
+		if (cwd === globalBin.pnpmHome) await ensurePnpmHome();
+		return adapters.run(pnpm.command, [...pnpm.prefix, ...args], { env: environment, deadlineMs, cwd, ...rest });
 	};
 	const home = adapters.home ?? (platform === "win32" ? env.USERPROFILE : env.HOME);
 	let setupDetail = null;
@@ -1091,7 +1097,10 @@ export async function runStandardInstall(request, adapters) {
 		// Resolve before any package/runtime installation; never trust registry output
 		// as an argument until it is an exact stable version meeting the minimum.
 		steps.unshift(["resolve-pi-version", async () => {
-			const result = await runPnpm(["view", `${PI_PACKAGE}@latest`, "version"], deadlines.probe);
+			// Probe from the system temp directory: PNPM_HOME may not exist yet on
+			// a first install, and a project tree there could reject the probe via
+			// devEngines.packageManager. Other pnpm calls keep PNPM_HOME as cwd.
+			const result = await runPnpm(["view", `${PI_PACKAGE}@latest`, "version"], deadlines.probe, child, { cwd: tmpdir() });
 			const version = String(result.stdout ?? "").trim();
 			if (!succeeded(result) || result.truncated === true || !atLeast(version, requirements.pi) ||
 				(installedPi && !atLeast(version, installedPi.version))) return false;

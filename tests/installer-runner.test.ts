@@ -211,6 +211,7 @@ function harness({ env = {}, results = {}, files = [] as string[], integrity = {
 		},
 		fs: {
 			isFile: async (path: string) => fileSet.has(path),
+			mkdir: async (path: string) => { fileSet.add(path); },
 			realpath: async (path: string) => {
 				if (!(path in realpaths)) throw new Error(`ENOENT ${path}`);
 				return realpaths[path];
@@ -1122,6 +1123,33 @@ test("an existing pnpm-global npm shim first on PATH satisfies check-npm without
 	assert.equal(blocked.reason, "npm-unavailable");
 });
 
+test("a missing PNPM_HOME is created before the first pnpm spawn; the version probe runs outside it (#2943)", async () => {
+	const h = harness();
+	const pnpmHome = PNPM_HOME;
+	const createdBeforeSpawn: boolean[] = [];
+	type FS = { mkdir?: (path: string) => Promise<void> };
+	const adapters = {
+		...h.adapters,
+		fs: { ...(h.adapters.fs as FS), mkdir: async (path: string) => { assert.equal(path, pnpmHome); (h.adapters.fs as FS).mkdir?.(path); } },
+		run: async (command: string, args: string[], options: { env: Record<string, string>; deadlineMs: number; stderrTail?: number; cwd?: string }) => {
+			if (options.cwd === pnpmHome) {
+				createdBeforeSpawn.push((h.adapters.fs as { isFile: (path: string) => Promise<boolean> }).isFile(pnpmHome) as unknown as boolean);
+				// A missing cwd makes the real spawn fail with ENOENT (code null).
+				const exists = await (h.adapters.fs as { isFile: (path: string) => Promise<boolean> }).isFile(pnpmHome);
+				if (!exists) return { code: null, signal: null, timedOut: false, truncated: false, stdout: "" };
+			}
+			return h.adapters.run(command, args, options);
+		},
+	};
+	// Start from a world where PNPM_HOME does not exist yet (first install).
+	const result = await runStandardInstall({ plan: plan(), consent: true }, adapters);
+	assert.equal(result.outcome, "ready");
+	assert.ok(createdBeforeSpawn.length > 0 && createdBeforeSpawn.every(Boolean), "PNPM_HOME must exist before every spawn that uses it as cwd");
+	const view = h.calls.find((call) => call.args.slice(1).join(" ") === PI_VIEW);
+	assert.ok(view, "the registry probe ran");
+	assert.notEqual(view?.cwd, pnpmHome, "the registry probe must not run from PNPM_HOME (#2943)");
+});
+
 test("npm prefix is set only when inside the pnpm store and not explicit; never overwritten", async () => {
 	const set = `pm-npm config set prefix ${PNPM_HOME} --location=user`;
 	const cases: [object, object][] = [
@@ -1144,7 +1172,7 @@ test("npm prefix is set only when inside the pnpm store and not explicit; never 
 			const storeCall = h.calls.find((call) => call.args.slice(1).join(" ") === "store path");
 			assert.equal(storeCall?.cwd, PNPM_HOME, "pnpm store path must run with cwd set to PNPM_HOME (#2886)");
 		}
-		const pnpmExecutions = h.calls.filter((call) => call.args[0] === ENTRY);
+		const pnpmExecutions = h.calls.filter((call) => call.args[0] === ENTRY && call.args.slice(1).join(" ") !== PI_VIEW);
 		for (const call of pnpmExecutions) {
 			assert.equal(call.cwd, PNPM_HOME, `pnpm ${call.args.slice(1).join(" ")} must run with cwd set to PNPM_HOME (#2886)`);
 		}

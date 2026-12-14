@@ -1,6 +1,6 @@
 import { spawn as spawnProcess } from "node:child_process";
 import { constants } from "node:fs";
-import { access, lstat, readFile, realpath, stat } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { posix, win32 } from "node:path";
 import { gentleAiBinaryPath } from "../runtime/gentle-ai-binary.mjs";
 import { pnpmGlobalBin, requirements } from "./installer-preflight.mjs";
@@ -166,6 +166,9 @@ export function hostAdapters({ maxOutputBytes = 1024 * 1024, maxTextBytes = 1024
 	const fs = {
 		isFile: async (path) => (await stat(path).catch(() => null))?.isFile() === true,
 		isDirectory: async (path) => (await stat(path).catch(() => null))?.isDirectory() === true,
+		// The one write the installer runner needs: PNPM_HOME must exist before
+		// the first pnpm spawn uses it as cwd, or spawn fails with ENOENT.
+		mkdir: (path) => mkdir(path, { recursive: true }),
 		// Only a missing entry is absent; an unreadable one exists (and is then not a writable directory).
 		exists: async (path) => {
 			const result = await info(path, false);

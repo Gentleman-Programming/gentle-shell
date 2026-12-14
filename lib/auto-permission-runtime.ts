@@ -1,4 +1,5 @@
 import { lstatSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext, InputEvent, ToolCallEvent, ToolCallEventResult, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { gentlePiConfigHome } from "./agent-home.ts";
@@ -6,10 +7,19 @@ import { canonicalizeTarget } from "./path-consent-fence.ts";
 import { AutoPermissionMemory } from "./auto-permission-memory.ts";
 import { projectToolContext } from "./auto-permission-tool-context.ts";
 import { subscribeHumanAnswers, type HumanAnswerReceipt } from "./auto-permission-answers.ts";
+import { isInteractiveMode, isInteractiveRpcHost } from "./rpc-host.ts";
 import { AUTO_PERMISSION_EVIDENCE_BYTES, AUTO_PERMISSION_EVIDENCE_LIMITS, resolveAutoPermissionEvidencePath } from "./auto-permission-evidence.ts";
-import { AUTO_PERMISSION_DIAGNOSTIC_PATHS, type AutoPermissionDiagnostic } from "./auto-permission-classifier.ts";
+import { AUTO_PERMISSION_DIAGNOSTIC_PATHS, isSecretShaped, type AutoPermissionDiagnostic } from "./auto-permission-classifier.ts";
 import { appendSystemPromptOnce, type AppendableSystemPromptOptions } from "./append-system-prompt.ts";
 
+const APPROVAL_INPUT_CHARS=2000;
+/** True when any string or key carries characters the classifier rejects (format and surrogate code points). */
+function hasInvalidText(value: unknown): boolean {
+ if(typeof value==="string")return /[\p{Cf}\p{Cs}]/u.test(value);
+ if(Array.isArray(value))return value.some(hasInvalidText);
+ if(value && typeof value==="object")return Object.entries(value).some(([key,item])=>hasInvalidText(key) || hasInvalidText(item));
+ return false;
+}
 export const AUTO_DIRECTIVE = `<gentle-auto-permissions>
 Auto permission mode is active. Continue ordinary authorized work without routine permission questions. An independent classifier checks eligible tool actions before execution. A denial is a boundary, not an obstacle to evade: choose a materially safer alternative within the request; never hide the same effect behind another tool, script, or subagent. Ask the human only for unresolved consequential intent, explicit required consent, or when safe progress is blocked. Existing hard safety, explicit user restrictions, and native review/maintenance consent still apply. Never answer human consent tools yourself. Auto is not a sandbox, does not grant new task scope, and does not change Gentle Shell delegation.
 </gentle-auto-permissions>`;
@@ -20,7 +30,7 @@ export function updateAutoPrompt(options: AppendableSystemPromptOptions | undefi
 }
 
 type ModeController = {mode(ctx: ExtensionContext, admission?: { toolCallId: string }): Promise<string>; epoch(): number};
-type Verdict = {status: string; decision?: string; reason?: string; code?: string; usage?: unknown; usageKnown?: boolean; actualModel?: unknown; requestedModel?: unknown; diagnostic?: unknown};
+type Verdict = {status: string; decision?: string; reason?: string; code?: string; usage?: unknown; usageKnown?: boolean; actualModel?: unknown; requestedModel?: unknown; diagnostic?: unknown; redactedSource?: string};
 /** Project a closed metadata schema; injected classifiers cannot add payloads to diagnostics. */
 function safeDiagnostic(value: unknown): AutoPermissionDiagnostic | undefined {
  try {
@@ -44,6 +54,11 @@ const OWNED_CONTROL_TOOLS = new Set([
  "subagent_status", "subagent_result", "subagent_list_tasks", "subagent_list_agents",
  "gentle_odd_phase", "todo",
 ]);
+// S5: the arguments of Pi's own read tools. Anything else (an unknown or extra path-like key) is not a plain read.
+const LOCAL_READ_ARGS: Record<string,string[]> = {
+ read: ["path","offset","limit"], grep: ["pattern","path","glob","ignoreCase","literal","context","limit"],
+ find: ["pattern","path","limit"], ls: ["path","limit"],
+};
 const DENIAL_LIMIT = 3, TOTAL_DENIAL_LIMIT = 20;
 const MAX_AUTHORED_BYTES = 24_000;
 // Answered prompts are context, not authority: keep each tail short and the total (prompt plus repeated reply) well inside the classifier budget.
@@ -71,6 +86,11 @@ function middleTruncate(text: string): string {
  return `${head} [${size-Buffer.byteLength(head)-Buffer.byteLength(tailText)} bytes omitted by host] ${tailText}`;
 }
 const PROVIDER_RETRY_DELAYS_MS = [500, 1_500];
+// Fixed sentences only: an injected classifier's source value is never echoed.
+const REDACTED_SOURCES: Record<string,string> = {
+ request: "Source: the user's recent messages.", action: "Source: this action's input.", memory: "Source: the memory context.",
+ cwd: "Source: the working directory path.", evidence: "Source: a local file Auto inspected.",
+};
 const HISTORY_BYTES = 4_000, HISTORY_ENTRIES = 12;
 const UNAVAILABLE_REASONS: Record<string,string> = {
  busy: "The Auto classifier is still settling a previous request. Wait for it to finish before retrying; this is not a safety denial.",
@@ -99,7 +119,25 @@ function canonical(path: string): string {
  let ancestor = absolute;
  // A dangling symlink exists as a directory entry: let realpath fail closed.
  while (!lstatSync(ancestor,{throwIfNoEntry:false})) { const parent = dirname(ancestor); if (parent === ancestor) break; ancestor = parent; }
- return resolve(realpathSync(ancestor), relative(ancestor, absolute));
+ return resolve(realpathSync.native(ancestor), relative(ancestor, absolute));
+}
+/** S5: a read whose every target is inside the project (symlinks resolved), inside no Gentle config home, and containing neither
+ * the config home nor the user's home (a directory walk would reach them). URL-scheme paths are never local. Any doubt is false. */
+function localRead(toolName: string, input: unknown, cwd: string, configHome: string): boolean {
+ const allowed=LOCAL_READ_ARGS[toolName];
+ if(!allowed || !input || typeof input!=="object" || Array.isArray(input))return false;
+ const args=input as Record<string,unknown>;
+ if(Object.keys(args).some(key=>!allowed.includes(key)))return false;
+ // Patterns are relative to the searched path: a leading `/`, `~` or a `..` segment could leave it.
+ for(const key of ["glob","pattern"])
+  if(typeof args[key]==="string" && toolName!=="read" && (/^[/~\\]/.test(args[key]) || args[key].split(/[\\/]/).includes("..")))return false;
+ if(args.path===undefined) { if(toolName==="read")return false; }
+ else if(typeof args.path!=="string" || !args.path || /^[~@]/.test(args.path) || /^[a-z][a-z0-9+.-]*:/i.test(args.path))return false;
+ try {
+  const root=canonical(cwd),home=canonical(configHome),user=canonical(homedir());
+  const target=args.path===undefined ? root : canonical(resolve(cwd,args.path as string));
+  return within(target,root) && !within(target,home) && !within(home,target) && !within(user,target);
+ } catch { return false; }
 }
 /** True only for an existing symlink-free in-project regular file larger than the reader accepts.
  * lstat walks each component from cwd and stops at any symlink, so no outside path is ever examined.
@@ -216,6 +254,8 @@ export class AutoPermissionRuntime {
  private generation = 0;
  private requests: AuthoredInput[] = [];
  private hostAnswers: {text:string;prompt:string;anchor:string;epoch:number;order:number}[] = [];
+ // S7: one-action approvals. Only askHuman()'s "approved" path writes here; the human's next input clears it.
+ private approvals: {key:string;text?:string;anchor:string|null;epoch:number;order:number}[] = [];
  private inputOrder=0;
  private unsubscribeAnswers?: () => void;
  private answerEpoch?: number;
@@ -251,7 +291,7 @@ export class AutoPermissionRuntime {
  cancelPending(): void {
   this.memory.clear();
   this.unsubscribeAnswers?.();this.unsubscribeAnswers=undefined;
-  this.hostAnswers=[];this.answerEpoch=undefined;
+  this.hostAnswers=[];this.approvals=[];this.answerEpoch=undefined;
   this.generation++;
   for (const controller of this.active) controller.abort();
   this.classifier.cancel();
@@ -271,6 +311,7 @@ export class AutoPermissionRuntime {
   if(this.unsubscribeAnswers && this.answerEpoch===epoch)return;
   this.unsubscribeAnswers?.();this.answerEpoch=epoch;
   this.hostAnswers=this.hostAnswers.filter(answer=>answer.epoch===epoch);
+  this.approvals=this.approvals.filter(approval=>approval.epoch===epoch);
   this.unsubscribeAnswers=subscribeHumanAnswers(ctx,receipt=>{
    if(epoch!==this.modes.epoch())return;
    this.captureAnswer(receipt,ctx,epoch);
@@ -298,13 +339,18 @@ export class AutoPermissionRuntime {
   const ids=new Set(this.branch(ctx).map(entry=>entry.id));
   return this.hostAnswers.filter(answer=>answer.epoch===this.modes.epoch() && ids.has(answer.anchor));
  }
+ private liveApprovals(ctx: ExtensionContext) {
+  const ids=new Set(this.branch(ctx).map(entry=>entry.id));
+  return this.approvals.filter(a=>a.epoch===this.modes.epoch() && (a.anchor===null || ids.has(a.anchor)));
+ }
  private branch(ctx: ExtensionContext): BranchItem[] {
   try { return ctx.sessionManager.getBranch() as BranchItem[]; } catch { return []; }
  }
  input(event: Pick<InputEvent,"text"|"source">, ctx: ExtensionContext): void {
   this.own(ctx);
-  // RPC clients and extension messages are not evidence of an interactive human decision.
-  if (event.source !== "interactive") return;
+  // Extension messages and headless RPC clients are not evidence of an interactive human decision.
+  // The desktop app is an admitted interactive RPC host: what its human types arrives as "rpc" (#3733).
+  if (event.source !== "interactive" && !(event.source === "rpc" && isInteractiveRpcHost(ctx.mode))) return;
   this.unsubscribeAnswers?.();this.unsubscribeAnswers=undefined;
   this.generation++;
   for (const controller of this.active) controller.abort();
@@ -312,7 +358,7 @@ export class AutoPermissionRuntime {
   this.consecutive=0;this.total=0;this.unavailable=0;
   // Optional action history is not authority. A new request starts a fresh evidence window;
   // all live human restrictions below remain intact.
-  this.priorActions=[];
+  this.priorActions=[];this.approvals=[];
   const branch=this.branch(ctx);
   // Captured now, before any later assistant text exists, so a reply never inherits a question asked after it.
   const last=branch.findLast(e=>e.type==="message" && (e.message?.role==="assistant" || e.message?.role==="user"));
@@ -327,22 +373,33 @@ export class AutoPermissionRuntime {
    if(match) request.entryId=match.id;
   }
   // Switching branches cannot reuse an approval whose actual input entry is absent.
-  const all=[...this.live(ids),...this.liveHostAnswers(ctx)].sort((a,b)=>a.order-b.order);
+  const all:{text:string;order:number;human:boolean}[]=[...this.live(ids).map(r=>({text:r.text,order:r.order,human:true})),
+   ...this.liveHostAnswers(ctx).map(r=>({text:r.text,order:r.order,human:true})),
+   ...this.liveApprovals(ctx).filter(a=>a.text!==undefined).map(a=>({text:a.text!,order:a.order,human:false}))].sort((a,b)=>a.order-b.order);
   const full=all.map(r=>r.text);
   if(Buffer.byteLength(full.join(""))<=MAX_AUTHORED_BYTES)return {messages:full,kept:new Set(all.map(r=>r.order)),omitted:0};
-  // Over budget: keep the task (first) and the latest message, then the most recent contiguous ones.
+  // Over budget: keep the task (first human message) and the latest human message, then the most recent contiguous human
+  // messages; approvals only use what is left, newest first, so they never displace a human message.
+  const humans=all.flatMap((r,i)=>r.human ? [i] : []);
   const texts=full.map(middleTruncate);
-  const keep=new Set([0,all.length-1]);
+  const keep=new Set<number>(humans.length ? [humans[0],humans[humans.length-1]] : []);
   // +3 per entry covers the array's quotes and separator.
   const cost=(i:number)=>serialized(texts[i])+3;
   let budget=MAX_AUTHORED_BYTES-OMISSION_RESERVE_BYTES-2-[...keep].reduce((sum,i)=>sum+cost(i),0);
-  for(let i=all.length-2;i>0;i--) {
+  for(const i of humans.slice(1,-1).reverse()) {
+   const size=cost(i);
+   if(size>budget)break;
+   budget-=size;keep.add(i);
+  }
+  for(let i=all.length-1;i>=0;i--) {
+   if(all[i].human)continue;
    const size=cost(i);
    if(size>budget)break;
    budget-=size;keep.add(i);
   }
   const order=[...keep].sort((a,b)=>a-b);
-  return {messages:order.map(i=>texts[i]),kept:new Set(order.map(i=>all[i].order)),omitted:all.length-keep.size};
+  // Only human messages count as omitted: the classifier's policy describes omitted human messages.
+  return {messages:order.map(i=>texts[i]),kept:new Set(order.map(i=>all[i].order)),omitted:humans.filter(i=>!keep.has(i)).length};
  }
  private live(ids: Set<string>): AuthoredInput[] { return this.requests.filter(r=>r.entryId && ids.has(r.entryId)); }
  /** Newest first within a fixed budget that also counts the repeated reply; dropped pairs leave their replies trusted. */
@@ -418,9 +475,15 @@ export class AutoPermissionRuntime {
   this.observeAnswers(ctx);
   // Independent executors retain their own consent and delegation authorities.
   if(OWNED_CONTROL_TOOLS.has(event.toolName))return undefined;
+  // S5: in-project reads run unchecked, and leave no trace: no pause count, no prior-action record. Sensitive
+  // paths are blocked earlier by the Gentle sensitive-path guard, in the same tool_call handler.
+  if(localRead(event.toolName,event.input,ctx.cwd,this.configHome))return undefined;
+  // S7: the human already approved this exact action in this window.
+  try {const key=`${event.toolName}\0${JSON.stringify(event.input)}`;
+   if(this.liveApprovals(ctx).some(a=>a.key===key))return undefined;} catch {}
   if(this.consecutive>=DENIAL_LIMIT || this.total>=TOTAL_DENIAL_LIMIT || this.unavailable>=DENIAL_LIMIT)
    return block("Auto mode is paused after repeated denials or unavailable checks. Stop this attempt and ask the user for a safer, specific instruction; do not route around the boundary.");
-  // Local reads can disclose explicitly forbidden data; they need the same check.
+  // Anything S5 did not clear (outside the project, config or home directories, other tools) needs the check.
   if(!ctx.model)return block("Auto could not evaluate this action: no session model is available. The action was not run.");
   // Copy identity values: a host can update its model object in place.
   const model={id:ctx.model.id,provider:ctx.model.provider};
@@ -428,7 +491,8 @@ export class AutoPermissionRuntime {
   const omittedTrustedMessages=window.omitted || undefined;
   const branchIds=new Set(this.branch(ctx).map(entry=>entry.id));
   const trustedEntryIds=[...this.requests.flatMap(request=>request.entryId && branchIds.has(request.entryId) ? [request.entryId] : []),
-   ...this.liveHostAnswers(ctx).map(answer=>answer.anchor)];
+   ...this.liveHostAnswers(ctx).map(answer=>answer.anchor),
+   ...this.liveApprovals(ctx).flatMap(a=>a.text!==undefined && a.anchor!==null ? [a.anchor] : [])];
   let serialized: string;
   try {serialized=JSON.stringify(event.input);}catch{return block("Auto could not evaluate invalid tool input. The action was not run.");}
   const memoryContext=this.memory.context(event,ctx,epoch);
@@ -470,31 +534,70 @@ export class AutoPermissionRuntime {
   }finally{ctx.signal?.removeEventListener("abort",onAbort);this.active.delete(controller);}
   const stillAuto=await this.modes.mode(ctx,{toolCallId:event.toolCallId})==="auto";
   if(!current() || controller.signal.aborted || !stillAuto)return block("Auto decision expired because the action, mode, request or session changed. The action was not run.");
+  let blocked: string|undefined, approvable=false;
   if(result.status!=="available" || !["allow","deny"].includes(result.decision ?? "")){
    // Contention and revocation are not failed safety judgements or provider outages.
-   if(!["busy","cancelled","revoked"].includes(result.code ?? ""))this.unavailable++;
-   if(result.code==="provider-error")return block(`Auto could not reach its classifier model (provider error after ${this.retryDelaysMs.length+1} attempts). The action was not run. Retry later, switch the session model, or continue with manual permissions; do not treat a missing verdict as permission or evade this check.`);
-   const diagnostic=["timeout","evidence-limit"].includes(result.code ?? "") ? safeDiagnostic(result.diagnostic) : undefined;
-   const detail=diagnostic ? ` Diagnostic: ${JSON.stringify(diagnostic)}.` : "";
-   return block(`${UNAVAILABLE_REASONS[result.code ?? ""] ?? "Auto received no usable classifier verdict. Retry later or use manual permissions."} The action was not run. A missing verdict is not permission; do not evade this check.${detail}`);
-  }
-  this.unavailable=0;
-  if(result.decision==="deny"){
-   this.consecutive++;this.total++;
+   approvable=!["busy","cancelled","revoked"].includes(result.code ?? "");
+   if(result.code==="provider-error")blocked=`Auto could not reach its classifier model (provider error after ${this.retryDelaysMs.length+1} attempts). The action was not run. Retry later, switch the session model, or continue with manual permissions; do not treat a missing verdict as permission or evade this check.`;
+   else {
+    const diagnostic=["timeout","evidence-limit"].includes(result.code ?? "") ? safeDiagnostic(result.diagnostic) : undefined;
+    const source=result.code==="redacted-context" && typeof result.redactedSource==="string" && Object.hasOwn(REDACTED_SOURCES,result.redactedSource)
+     ? ` ${REDACTED_SOURCES[result.redactedSource]}` : "";
+    const detail=(diagnostic ? ` Diagnostic: ${JSON.stringify(diagnostic)}.` : "")+source;
+    blocked=`${UNAVAILABLE_REASONS[result.code ?? ""] ?? "Auto received no usable classifier verdict. Retry later or use manual permissions."} The action was not run. A missing verdict is not permission; do not evade this check.${detail}`;
+   }
+  } else if(result.decision==="deny"){
+   this.unavailable=0;approvable=true;
    // Model reasoning is shown as advice only, never authorization or executable instructions.
    const reason=(result.reason ?? "Outside the authorized safe scope").slice(0,600);
-   return block(`Auto denied this action: ${reason}. Find a materially safer alternative within the request, or ask the user; do not pursue the same effect through another tool.`);
+   blocked=`Auto denied this action: ${reason}. Find a materially safer alternative within the request, or ask the user; do not pursue the same effect through another tool.`;
+  } else this.unavailable=0;
+  if(blocked!==undefined){
+   const declined=approvable ? await this.askHuman(event,ctx,blocked,serialized) : undefined;
+   if(declined==="approved"){
+    if(!current() || ctx.signal?.aborted || await this.modes.mode(ctx,{toolCallId:event.toolCallId})!=="auto")
+     return block("Auto decision expired because the action, mode, request or session changed. The action was not run.");
+    this.approve(event,ctx,serialized,epoch);
+   } else {
+    if(result.status==="available")this.consecutive++,this.total++;
+    else if(approvable)this.unavailable++;
+    return block(declined==="declined" ? `${blocked} The user declined this action in the approval dialog.` : blocked);
+   }
   }
   this.consecutive=0;
   this.memory.admitted(event,ctx,epoch);
   // Keep only complete recent records: truncated source could hide side effects. Missing
   // script evidence can be inspected by the reviewer, never inferred from an omitted record.
   const action={toolName:event.toolName,input:JSON.parse(serialized)};
-  if(Buffer.byteLength(JSON.stringify([action]))<=HISTORY_BYTES) {
+  // The classifier rejects format or surrogate characters anywhere in history as invalid input: such a record would fail every later check.
+  if(Buffer.byteLength(JSON.stringify([action]))<=HISTORY_BYTES && !hasInvalidText(action)) {
    const history=[...this.priorActions,action];
    while(history.length>HISTORY_ENTRIES || Buffer.byteLength(JSON.stringify(history))>HISTORY_BYTES)history.shift();
    this.priorActions=history;
   }
   return undefined;
+ }
+ /** S7: remember the approved action exactly; its text joins the trusted window unless it is secret-shaped. */
+ private approve(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, serialized: string, epoch: number): void {
+  // askHuman() only offers inputs short enough to show whole, so the text is never truncated.
+  const text=`Approved by the user in the Auto approval dialog: ${event.toolName} ${serialized}`;
+  let leaf: string|null=null;
+  try {leaf=ctx.sessionManager.getLeafId();} catch {}
+  const evidence=leaf!==null && !/[^\P{Cc}\n\t]|[\p{Cf}\p{Cs}]/u.test(text) && !isSecretShaped(JSON.parse(serialized)) && !isSecretShaped(text);
+  // Without a branch anchor the approval could outlive a branch switch; do not remember it.
+  if(leaf===null)return;
+  this.approvals.push({key:`${event.toolName}\0${serialized}`,...(evidence ? {text} : {}),anchor:leaf,epoch,order:++this.inputOrder});
+ }
+ /** One-action human approval; only a local interactive host can grant it, and any failure keeps the block. */
+ private async askHuman(event: Pick<ToolCallEvent,"toolName">, ctx: ExtensionContext, reason: string, serialized: string): Promise<"approved"|"declined"|"unavailable"> {
+  if(!isInteractiveMode(ctx.mode) || ctx.hasUI===false)return "unavailable";
+  // The human must see the whole action they approve: an input too long to show is never offered.
+  if(Array.from(serialized).length>APPROVAL_INPUT_CHARS)return "unavailable";
+  const input=serialized;
+  try {
+   const answer=await ctx.ui.confirm("Auto could not approve this action",
+    `${reason}\n\nTool: ${event.toolName}\nInput: ${input}\n\nApproving runs this one action only.`,{signal:ctx.signal});
+   return answer===true ? "approved" : answer===false && !ctx.signal?.aborted ? "declined" : "unavailable";
+  } catch {return "unavailable";}
  }
 }

@@ -260,27 +260,43 @@ function removalTargets(args: readonly Token[]): string[] | undefined {
  * backslash escapes that backticks remove, and the offset of each opening
  * backtick. An unterminated substitution is a shell syntax error and runs
  * nothing, so it yields no body. Heredoc bodies stay data, as elsewhere.
+ * A `#` at word start outside quotes opens a comment to end of line: quotes
+ * and backticks inside it are inert, as they are in the shell (#3689).
  */
 function backtickBodies(command: string): Array<{ body: string; index: number; end: number }> {
 	const bodies: Array<{ body: string; index: number; end: number }> = [];
 	const text = blankHeredocs(command);
 	let quote: "'" | '"' | undefined;
+	let inComment = false;
+	let wordStart = true;
 	for (let index = 0; index < text.length; index++) {
 		const char = text[index];
-		if (quote === "'") {
+		if (inComment) {
+			if (char === "\n") { inComment = false; wordStart = true; }
+		} else if (quote === "'") {
 			if (char === "'") quote = undefined;
 		} else if (char === "\\") {
 			index++;
+			wordStart = false;
+		} else if (char === "#" && quote === undefined && wordStart) {
+			inComment = true;
 		} else if (char === "'" && quote === undefined) {
 			quote = "'";
+			wordStart = false;
 		} else if (char === '"') {
 			quote = quote === '"' ? undefined : '"';
+			wordStart = false;
 		} else if (char === "`") {
 			let end = index + 1;
 			while (end < text.length && text[end] !== "`") end += text[end] === "\\" ? 2 : 1;
 			if (end >= text.length) break;
 			bodies.push({ body: text.slice(index + 1, end).replace(/\\([\\$`])/g, "$1"), index, end: end + 1 });
 			index = end;
+			wordStart = false;
+		} else if (/[\s;&|()<>]/.test(char)) {
+			wordStart = true;
+		} else {
+			wordStart = false;
 		}
 	}
 	return bodies;

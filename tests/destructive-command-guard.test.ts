@@ -147,6 +147,26 @@ for (const command of [
 	});
 }
 
+// gentle-shell#3689: a `#` comment (word-start only, outside quotes) must
+// not hide later backtick substitutions via an apostrophe in the comment,
+// and a backtick inside a comment runs nothing.
+test("shell comments do not hide backtick substitutions, and comment backticks run nothing (#3689)", () => {
+	for (const command of [
+		"# don't\necho `rm -rf data`",
+		"echo ok; # don't\necho `rm -rf data`",
+		'echo "# not a comment"; echo `rm -rf data`',
+		"echo '# not a comment'; echo `rm -rf data`",
+		"echo foo#bar `rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ok # `rm -rf data`",
+		"# `rm -rf data`",
+		"echo ok # don't `rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+	const both = recognizeDestructiveCommands("echo ok # `rm -rf ignored`\necho `rm -rf data`");
+	assert.equal(both.filter((match) => match.kind === "filesystem").length, 1);
+});
+
 // Only a direct, unwrapped, unquoted `rm` exposes its literal targets; the
 // YOLO temp-scratch waiver has nothing to inspect anywhere else.
 test("exposes literal removal targets only for a direct top-level rm that runs before every other segment", () => {

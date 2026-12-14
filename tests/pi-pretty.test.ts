@@ -75,17 +75,45 @@ test("delegated children never load upstream pi-pretty", async () => {
 	assert.equal(result, undefined);
 });
 
-// S9: outside a bundled install Pi's deps reach pi-pretty unchanged, so its
-// FFF store stays where it always was ($HOME/.pi/agent, or none without HOME).
+// S9/#3771: outside a bundled install with no explicit agent home, Pi's deps
+// reach pi-pretty unchanged, so its FFF store stays where it always was
+// ($HOME/.pi/agent, or none without HOME).
 test("outside a bundled install pi-pretty gets Pi's deps unchanged", async () => {
 	const given = { TextComponent: "text" };
-	for (const env of [{}, { PI_CODING_AGENT_DIR: "/agent-home" }, { PI_CODING_AGENT_DIR: "/agent-home", GENTLE_PI_SHELL: "0" }, { GENTLE_SHELL_PREFIX: "/not-ours" }]) {
+	for (const env of [{}, { GENTLE_SHELL_PREFIX: "/not-ours" }, { PI_CODING_AGENT_DIR: "" }]) {
 		for (const deps of [undefined, given]) {
 			let received: unknown = "unset";
 			await pretty({ on() {} }, deps, async (_api: unknown, forwarded: unknown) => { received = forwarded; }, env);
 			assert.equal(received, deps, JSON.stringify(env));
 		}
 	}
+});
+
+// #3771: an explicitly host-set agent home reaches pi-pretty as deps.sdk
+// outside a bundled install too, so its FFF store follows that home instead
+// of $HOME/.pi/agent. GENTLE_PI_AGENT_HOME wins over PI_CODING_AGENT_DIR,
+// as in the launcher/resolver precedence.
+test("outside a bundled install an explicitly host-set agent home reaches pi-pretty as deps.sdk (#3771)", async () => {
+	const given = { TextComponent: "text" };
+	const cases = [
+		{ env: { PI_CODING_AGENT_DIR: "/agent-home" }, home: "/agent-home" },
+		{ env: { PI_CODING_AGENT_DIR: "/agent-home", GENTLE_PI_SHELL: "0" }, home: "/agent-home" },
+		{ env: { GENTLE_PI_AGENT_HOME: "/host-agent" }, home: "/host-agent" },
+		{ env: { GENTLE_PI_AGENT_HOME: "/host-agent", PI_CODING_AGENT_DIR: "/agent-home" }, home: "/host-agent" },
+	];
+	for (const { env, home } of cases) {
+		for (const deps of [undefined, given]) {
+			let received: any = "unset";
+			await pretty({ on() {} }, deps, async (_api: unknown, forwarded: unknown) => { received = forwarded; }, env);
+			assert.equal(received.sdk.getAgentDir(), home, JSON.stringify(env));
+			assert.equal(received.TextComponent, deps === given ? "text" : undefined, "the host's other deps are kept");
+		}
+	}
+	// A host that already passes its own sdk keeps it.
+	const sdk = { getAgentDir: () => "/host" };
+	let kept: any;
+	await pretty({ on() {} }, { sdk }, async (_api: unknown, deps: unknown) => { kept = deps; }, { PI_CODING_AGENT_DIR: "/agent-home" });
+	assert.equal(kept.sdk, sdk);
 });
 
 // In a bundled install the FFF store follows the agent home. The testing

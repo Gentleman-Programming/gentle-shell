@@ -109,16 +109,43 @@ function bundledInstall(t: test.TestContext): string {
 	return prefix;
 }
 
+// #3771: outside a bundled install, an explicitly host-set agent home is the
+// home bundled-only consumers (pi-pretty, prompt history) must follow instead
+// of writing under $HOME. Precedence mirrors the launcher/resolver:
+// GENTLE_PI_AGENT_HOME, then PI_CODING_AGENT_DIR, empty counts as unset.
+test("an explicitly host-set agent home resolves outside a bundled install (#3771)", (t) => {
+	isolatedHome(t);
+	// Neither set and not bundled: undefined, unchanged.
+	assert.equal(bundledGentlePiAgentHome({}), undefined);
+	assert.equal(bundledGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "", PI_CODING_AGENT_DIR: "" }), undefined);
+	assert.equal(bundledGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "/host/agent" }), "/host/agent");
+	assert.equal(bundledGentlePiAgentHome({ PI_CODING_AGENT_DIR: "/pi/agent" }), "/pi/agent");
+	assert.equal(bundledGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "", PI_CODING_AGENT_DIR: "/pi/agent" }), "/pi/agent");
+	// Both set: GENTLE_PI_AGENT_HOME wins, as in resolveGentlePiAgentHome.
+	assert.equal(bundledGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "/host/agent", PI_CODING_AGENT_DIR: "/pi/agent" }), "/host/agent");
+});
+
+test("in a bundled install the agent home keeps the launcher precedence (#3771)", (t) => {
+	isolatedHome(t);
+	const prefix = bundledInstall(t);
+	const base = { GENTLE_SHELL_PREFIX: prefix };
+	assert.equal(bundledGentlePiAgentHome({ ...base, GENTLE_PI_AGENT_HOME: "/host/agent", PI_CODING_AGENT_DIR: "/pi/agent" }), "/host/agent");
+	assert.equal(bundledGentlePiAgentHome({ ...base, PI_CODING_AGENT_DIR: "/pi/agent" }), "/pi/agent");
+	// Bundled with neither set: the ~/.pi/agent fallback, unchanged.
+	assert.equal(bundledGentlePiAgentHome(base), join(homedir(), ".pi", "agent"));
+});
+
 test("a bundled install derives the config home inside its prefix and the agent home from Pi's", (t) => {
 	isolatedHome(t);
 	const prefix = bundledInstall(t);
 	const env = { GENTLE_SHELL_PREFIX: prefix, GENTLE_PI_CONFIG_HOME: "/home/ana/.pi/gentle-ai", PI_CODING_AGENT_DIR: "/agent" };
 	assert.equal(gentlePiConfigHome(env), join(prefix, "config", "gentle-ai"));
 	assert.equal(bundledGentlePiAgentHome(env), "/agent");
-	// Another prefix, or none, is not this install: everything stays as before.
+	// Another prefix, or none, is not this install: the config home stays as
+	// before, but an explicitly host-set agent home still resolves there (#3771).
 	for (const other of [{ GENTLE_PI_CONFIG_HOME: "/custom" }, { GENTLE_SHELL_PREFIX: join(prefix, "other"), GENTLE_PI_CONFIG_HOME: "/custom" }]) {
 		assert.equal(gentlePiConfigHome(other), "/custom");
-		assert.equal(bundledGentlePiAgentHome({ ...other, PI_CODING_AGENT_DIR: "/agent" }), undefined);
+		assert.equal(bundledGentlePiAgentHome({ ...other, PI_CODING_AGENT_DIR: "/agent" }), "/agent");
 	}
 	assert.equal(gentlePiConfigHome({ GENTLE_PI_CONFIG_HOME: "" }), join(homedir(), ".pi", "gentle-ai"));
 });

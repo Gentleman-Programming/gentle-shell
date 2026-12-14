@@ -22,9 +22,12 @@ export function gentlePiConfigHome(env: NodeJS.ProcessEnv = process.env): string
 	return resolveGentlePiConfigHome(env, homedir());
 }
 
-// The agent home Pi runs with, only in a bundled Gentle Shell (S9): there the
-// extensions that otherwise write under ~/.pi/agent keep their files in it.
-// Undefined elsewhere, where they keep their existing locations.
+// The agent home Pi runs with, in a bundled Gentle Shell (S9) or when a host
+// sets one explicitly (#3771): there the extensions that otherwise write under
+// ~/.pi/agent keep their files in it. Undefined elsewhere, where they keep
+// their existing locations. Precedence is the resolver's own: GENTLE_PI_AGENT_HOME
+// before PI_CODING_AGENT_DIR, empty values count as unset.
 export function bundledGentlePiAgentHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
-	return runningBundledPrefix(env) === undefined ? undefined : resolveGentlePiAgentHome(env);
+	const explicit = env.GENTLE_PI_AGENT_HOME || env.PI_CODING_AGENT_DIR;
+	return runningBundledPrefix(env) === undefined && !explicit ? undefined : resolveGentlePiAgentHome(env);
 }

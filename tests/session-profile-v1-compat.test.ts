@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { __testing } from "../extensions/gentle-ai.ts";
-import { profileRoleEntries } from "../lib/agent-profiles.ts";
+import { profileDefinitionDigest, profileRoleEntries } from "../lib/agent-profiles.ts";
 import type { AgentModelConfig } from "../lib/model-routing-authority.ts";
 import {
 	createSessionProfileBind,
@@ -79,6 +79,23 @@ test("v1 replay of a legacy clear freezes the resume-time default", () => {
 	assert.equal(observed.kind, "inherited");
 	assert.equal(observed.label, "frontier");
 	assert.deepEqual(observed.routing, FRONTIER);
+});
+
+// B1 (gentle-shell#3840): a private snapshot is v1-additive. The v1 reader
+// decodes it as an ordinary explicit choice and routes the same edited copy;
+// the current version labels it as the snapshot it is, beside v1's label.
+test("v1 reads a private snapshot as an explicit choice of the edited copy", () => {
+	const edited: AgentModelConfig = { worker: { model: "ollama/llama" } };
+	const record = { ...userBind("local", edited), snapshot: true, sourceDigest: profileDefinitionDigest(profiles.local!) };
+	const transcript: Transcript = { records: [record], defaults: { profiles, active: "frontier" } };
+	const observed = replay("v1", transcript);
+	assert.equal(observed.authority, true);
+	assert.equal(observed.kind, "explicit");
+	assert.equal(observed.label, "local (session)");
+	assert.deepEqual(observed.routing, edited);
+	assert.deepEqual(observed.foreignRouting, edited);
+	assert.deepEqual(replay("current", transcript).routing, observed.routing);
+	assert.equal(replay("current", transcript).label, "local (snapshot)", "the current version names the private copy");
 });
 
 // A2 shapes, written by the current codec (section 5): the v1 observation is

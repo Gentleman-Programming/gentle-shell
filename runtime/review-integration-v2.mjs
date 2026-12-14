@@ -686,6 +686,12 @@ function decodeReviewEscalationV1(value         , label        )                
 
 
 
+
+
+
+
+
+
 // consent/v3 (gentle-ai >= 2.3.0, capabilities/v2.1+): the same per-candidate
 // blocking question with one net-new required member, the provider-fixed
 // `agent` runtime binding. Everything shared with v2 keeps its exact shape so

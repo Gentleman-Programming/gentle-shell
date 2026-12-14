@@ -50,7 +50,9 @@ function fixture(t: test.TestContext) {
 					const flags = directory ? "OICI" : "ID";
 					const protection = directory && !(nonPrivateUntilEnforced && !probes.enforce.includes(request.path)) ? "P" : "";
 					return { index, owner: (replacedMarker && request.path.endsWith(".owner.json")) || request.path === foreignPath ? "S-1-5-21-9-8-7-1002" : user,
-						dacl: request.path === malformedDaclPath ? "D:P(A;OICI;FA;;SY)" : `D:${protection}(A;${flags};FA;;;${user})(A;${flags};FA;;;SY)(A;${flags};FA;;;BA)` };
+						// Unparseable as an SDDL DACL (unclosed first ACE): structural, unlike a
+						// well-formed DACL failing validation (e.g. ace-shape), which is repaired.
+						dacl: request.path === malformedDaclPath ? "D:P(A;OICI;FA;;;SY" : `D:${protection}(A;${flags};FA;;;${user})(A;${flags};FA;;;SY)(A;${flags};FA;;;BA)` };
 				}) });
 			}
 			if (script.includes("SetAccessControl")) {

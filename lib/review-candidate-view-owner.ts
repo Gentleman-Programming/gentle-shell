@@ -267,14 +267,17 @@ function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false
 	// (the whole Git common directory), which times out on large repositories. A DACL this probe
 	// already read back as exactly private is the state enforcement would write, so it is kept and the
 	// setter never runs for it. A well-formed DACL that fails the exact rules is repaired below (with
-	// fresh post-write validation inside enforcePrivateWindowsDacl); a structurally malformed DACL
-	// observation (not an SDDL DACL of parenthesized ACEs, or an ACE validatePrivateWindowsDacl cannot
-	// parse into its six fields) fails here, before any boundary is rewritten.
+	// fresh post-write validation inside enforcePrivateWindowsDacl) — including an "ace-shape"
+	// validation failure (an ACE that is not six fields), which is well-formed SDDL enforcement
+	// exists to repair. Only a structurally malformed DACL observation — a string that cannot parse
+	// as an SDDL DACL of parenthesized ACEs at all (the regex below; it accepts the D: control
+	// letters Windows emits, e.g. "PAI"), or a non-validation error — fails here, before any
+	// boundary is rewritten.
 	const repairs: string[] = [];
 	for (const entry of snapshot.entries) {
-		if (!/^D:(?:P)?(?:\([^()]*\))*$/.test(entry.dacl)) throw new WindowsDaclValidationError("ace-shape");
+		if (!/^D:(?:PAI|P|AI)?(?:\([^()]*\))*$/.test(entry.dacl)) throw new WindowsDaclValidationError("ace-shape");
 		try { validatePrivateWindowsDacl(entry.dacl, identity.user, true, identity.localAdministrator); } catch (error) {
-			if (!(error instanceof WindowsDaclValidationError) || error.reason === "ace-shape") throw error;
+			if (!(error instanceof WindowsDaclValidationError)) throw error;
 			repairs.push(boundary[entry.index]!);
 		}
 	}

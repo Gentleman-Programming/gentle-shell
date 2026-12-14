@@ -499,11 +499,14 @@ for (const command of [
 
 // Over-denial is the accepted trade for that fail-open list, so the prose case
 // is pinned too: a commit message that spells a path after a `/` is denied.
-test("bash accepts over-denial of prose that spells a path after a slash (gentle-shell#2349)", async () => {
+// Gentle-shell#838: an env template spelled that way is no longer denied,
+// while a real env file spelled that way still is.
+test("bash accepts over-denial of prose that spells a path after a slash, except env templates (gentle-shell#2349, gentle-shell#838)", async () => {
 	const call = toolCall();
-	assert.deepEqual(await call("bash", { command: 'git commit -m "add ./.env.example"' }), {
+	assert.equal(await call("bash", { command: 'git commit -m "add ./.env.example"' }), undefined);
+	assert.deepEqual(await call("bash", { command: 'git commit -m "add ./.env"' }), {
 		block: true,
-		reason: reason("add ./.env.example"),
+		reason: reason("add ./.env"),
 	});
 });
 
@@ -574,6 +577,98 @@ test("the guard and the verifier preparer share one sensitive-path list (gentle-
 test("the guard does not see the preparer's JSON plan: the preparer enforces the policy itself (gentle-shell#3401)", async () => {
 	const call = toolCall();
 	assert.equal(await call("bash", { command: `node "$GENTLE_PI_VERIFIER_PREPARER" "$PWD" "$s" '{"include":[".env"],"checks":["true"]}'` }), undefined);
+});
+
+// gentle-shell#838: env template files are meant to be shared, so the
+// evidenced template suffixes (example/sample/template/dist, including
+// compound middles and the underscore separator) are not sensitive paths.
+// Real env files, ambiguous trailing forms such as `.env.example.local`,
+// `.env.testing` (a possible secret-bearing fixture, deferred from this
+// slice), and templates under independently sensitive parents stay blocked.
+const envTemplatePaths = [
+	".env.example",
+	".env.sample",
+	".env.template",
+	".env.dist",
+	".env.production.example",
+	".env.staging.example",
+	".env_example",
+	".env_sample",
+	"back/.env.production.example",
+	"services/api/.env.example",
+] as const;
+
+const blockedEnvPaths = [
+	".env",
+	".env.local",
+	".env.production",
+	".env.production.local",
+	".env.testing",
+	".env.example.local",
+	"secrets/.env.example",
+	".ssh/.env.example",
+	".env.example/id_rsa",
+	".env.pem",
+] as const;
+
+test("env templates are allowed for read, write, edit, grep, and ls (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const path of envTemplatePaths) {
+		assert.equal(await call("read", { path }), undefined, `read ${path}`);
+		assert.equal(await call("write", { path, content: "KEY=\n" }), undefined, `write ${path}`);
+		assert.equal(await call("edit", { path, edits: [] }), undefined, `edit ${path}`);
+		assert.equal(await call("grep", { pattern: "KEY", path }), undefined, `grep ${path}`);
+		assert.equal(await call("ls", { path }), undefined, `ls ${path}`);
+	}
+});
+
+test("real and ambiguous env files stay blocked for read, write, and edit (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const path of blockedEnvPaths) {
+		assert.deepEqual(await call("read", { path }), { block: true, reason: reason(path) }, `read ${path}`);
+		assert.deepEqual(await call("write", { path, content: "x" }), { block: true, reason: reason(path) }, `write ${path}`);
+		assert.deepEqual(await call("edit", { path, edits: [] }), { block: true, reason: reason(path) }, `edit ${path}`);
+	}
+});
+
+test("env templates are allowed in bash reader and write forms (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const command of [
+		"grep -n KEY .env.example",
+		"cat .env.example",
+		"cat .env.production.example",
+		"cat .env_example",
+		"cat back/.env.production.example",
+		"printf 'KEY=\\n' > .env.example",
+		"cp .env.example /tmp/x",
+		". ./.env.example",
+		"git add .env.example",
+	]) {
+		assert.equal(await call("bash", { command }), undefined, command);
+	}
+});
+
+test("real and ambiguous env files stay blocked in bash (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const [command, path] of [
+		["cat .env.local", ".env.local"],
+		["grep TOKEN .env.production", ".env.production"],
+		["cat .env.testing", ".env.testing"],
+		["cat .env.example.local", ".env.example.local"],
+		["cat secrets/.env.example", "secrets/.env.example"],
+	] as const) {
+		assert.deepEqual(await call("bash", { command }), { block: true, reason: reason(path) }, command);
+	}
+});
+
+test("the shared sensitive-path list treats env templates as non-sensitive (gentle-shell#838)", async () => {
+	const { isSensitiveRepositoryPath, matchesSensitivePathPattern } = await import("../lib/sensitive-paths.ts");
+	for (const path of envTemplatePaths) {
+		assert.equal(isSensitiveRepositoryPath(path), false, path);
+		assert.equal(matchesSensitivePathPattern(path.toLowerCase().replace(/\\/g, "/")), false, path);
+	}
+	assert.equal(isSensitiveRepositoryPath(".ENV.EXAMPLE"), false, ".ENV.EXAMPLE");
+	for (const path of blockedEnvPaths) assert.equal(isSensitiveRepositoryPath(path), true, path);
 });
 
 test("auth.json matching is exact for the shared list and the guard's read tool (gentle-shell#3401)", async () => {

@@ -2621,7 +2621,8 @@ function hasWritableEngramTool(pi: ExtensionAPI): boolean {
 //     before it, so the inner read stays allowed.
 // Over-denial is accepted where it protects the deny: a word that matches is
 // denied even inside a heredoc body, and prose that spells a path after a `/`
-// such as `git commit -m "add ./.env.example"` is denied too.
+// such as `git commit -m "add ./.env"` is denied too (env templates such as
+// `.env.example` are exempted by the shared list, gentle-shell#838).
 //
 // A program may load a secret file the agent never reads (odd/tasks/
 // sensitive-path-program-arguments.md S1): `docker compose --env-file .env`,

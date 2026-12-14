@@ -30,7 +30,16 @@ Work the way the project already works:
   flags.
 - Do not create a new environment, container, database, test harness or
   tool path when the project has one. If the documented one fails, report
-  the failure with its output; do not build a replacement.`;
+  the failure with its output; do not build a replacement.
+
+Preserve current contracts:
+- If a change could break an existing guarantee, identify the caller,
+  documented behavior, domain invariant, reproduced fault or safety
+  boundary that establishes it. Reuse the rule that already enforces it.
+- Verify the effect where it matters: can the intended recipient use the
+  result? A success signal alone is not proof. On rejection, check that
+  protected state stayed intact. If you cannot observe the effect, say
+  what remains unverified. Do not add an abstraction just to prove it.`;
 const WRITER_BLOCK = `Before writing:
 - Name the evidence for each thing you will build: the user's words, a
   failing test, an observed failure, or a caller that exists today. A case
@@ -46,11 +55,13 @@ Each of these needs a requirement that names it; otherwise leave it out:
 - an interface, layer, wrapper or generic parameter with a single use
 - a second copy or recomputation of something another place already owns
 - a schema, contract version or compatibility path for data nothing ships
-- variants, extra artifacts or checks the request did not name
+- variants, extra artifacts or checks without evidence of a current need
 
 Verify in proportion:
-- The project's existing tests for what you changed, plus the test of each
-  rule you changed, are complete verification unless the user asked for more.
+- Run the relevant existing tests and test each changed rule. If an at-risk
+  contract is not covered, add the smallest regression test that would
+  catch its loss. Only that missing regression test overrides the test-first
+  rule to "add no other cases". Do not duplicate coverage or test hypothetical uses.
 - Anything beyond that (a scratch copy, an isolated environment, an extra
   script, a second pass) needs a reason from the request or a named risk.
   Say what you are about to do and why, in one line, before doing it.
@@ -68,8 +79,9 @@ change. Remove what has no reason. Close with \`Additions: none\` or one line
 per addition with its reason.`;
 const VERIFIER_BLOCK = `Verify in proportion:
 - Run the project's documented commands for what changed, in your copy of
-  the repository, plus the checks your task names. That is complete
-  verification unless your task asks for more.
+  the repository, plus the checks your task names. For an at-risk contract,
+  cite the covering test or report the concrete gap. Do not demand changes
+  for hypothetical uses or a preferred design alone.
 - Never create a container, database, toolchain or environment of your own.
   If a documented command cannot run from your copy, report that check as
   not verified, with the reason and the output; do not build a replacement.

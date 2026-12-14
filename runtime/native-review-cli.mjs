@@ -2434,7 +2434,8 @@ export class NativeReviewCliV216                            {
 			const path = contextExecutable ?? measureStatusSync("resolution", () => this.executablePath(NATIVE_REVIEW_OPERATION.STATUS, false));
 			const execution = await this.invoke(NATIVE_REVIEW_OPERATION.STATUS, request.cwd, statusArguments, false, request.signal, path, [], true, boundSelectionLineage === undefined ? undefined : true);
 			measureStatusSync("decode", () => assertSupportedNextTransitionOperation(execution.body));
-			const status = decode(NATIVE_REVIEW_OPERATION.STATUS, false, () => decodeReviewStatusV3(execution.body, { boundSelectionLineage }));
+			// gentle-ai#5698: stamp the executable this STATUS ran on, so a relayed withdraw hint runs the same pinned binary rather than whatever `gentle-ai` PATH resolves.
+			const status                 = { ...decode(NATIVE_REVIEW_OPERATION.STATUS, false, () => decodeReviewStatusV3(execution.body, { boundSelectionLineage })), executable: path };
 			for (const input of status.nextTransition?.collect?.inputs ?? []) {
 				const tokens = input.submission?.argumentTokens;
 				if (boundSelectionLineage !== undefined && input.captureOperation === "external.select_intended_untracked" && tokens?.[3] === `--lineage=${boundSelectionLineage}`) this.boundSelectionOffers.set(Object.freeze(tokens), { cwd, baseRef });

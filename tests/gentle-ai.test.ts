@@ -18,7 +18,7 @@ import type {
 	ToolCallEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { __testing, applyModelConfig, applyModelConfigAsync, createGentleAiExtension } from "../extensions/gentle-ai.ts";
-import { PROFILES_KIND, PROFILES_VERSION, bootstrapProfilesFile, readProfilesFileResult, readProfileWorkflow, type AgentProfilesFile } from "../lib/agent-profiles.ts";
+import { PROFILES_KIND, PROFILES_VERSION, bootstrapProfilesFile, profileExportPath, readProfilesFileResult, readProfileWorkflow, serializeProfileExport, type AgentProfilesFile } from "../lib/agent-profiles.ts";
 import { bindSessionProfile, readSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
 import { freezeSessionProfileAtOwnStart, freezeSessionProfileAtStartup, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { createSessionProfileBind, createSessionProfileClear, createSessionProfileStartupBind, SESSION_PROFILE_CUSTOM_TYPE } from "../lib/session-profile-persistence.ts";
@@ -4718,6 +4718,439 @@ test("the panel Make default still saves unsaved routing edits first (#3840)", a
 	const store = readValidProfilesStore(storePath);
 	assert.equal(store.profiles.team?.worker?.model, "openai/edited", "Make default saves what you see");
 	assert.equal(store.active, "team");
+});
+
+// #3739: a profiles screen keeps the store it loaded at open. Every write must
+// re-read the store and apply only this screen's change, so another session's
+// saved change survives. `other` runs once the screen is open, standing in for
+// a second session saving to the same profiles.json. A string action is a key
+// pressed on that visit's screen, so the screen itself answers (its own Save).
+async function staleProfilesScreen(
+	t: test.TestContext,
+	options: {
+		profiles: Record<string, unknown>;
+		active?: string;
+		shown: string;
+		other: (writeStore: (profiles: Record<string, unknown>, active?: string) => void, storePath: string) => void;
+		actions: unknown[];
+		confirm?: boolean;
+		input?: string;
+		/** Corre después de abrir la pantalla y antes de la acción: simula otra sesión o una falla. */
+		beforeAction?: (fixture: { agentHome: string }) => void;
+	},
+): Promise<{ storePath: string; afterOther: string; confirms: number; screens: string[]; reopened: Array<{ config?: AgentModelConfig } | undefined> }> {
+	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore(options.profiles, options.active);
+	const manager = profileActionManager(fixture.root);
+	const tui = { terminal: { rows: 40 }, requestRender() {} };
+	const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+	let afterOther = "";
+	let confirms = 0;
+	const screens: string[] = [];
+	const reopened: Array<{ config?: AgentModelConfig } | undefined> = [];
+	const ui = {
+		notify() {},
+		confirm: async () => { confirms += 1; return options.confirm ?? true; },
+		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
+			if (screens.length === 0) {
+				options.other(writeStore, storePath);
+				afterOther = readFileSync(storePath, "utf8");
+			}
+			const panel = factory(tui, theme, undefined, () => {});
+			screens.push(flatScreen(stripAnsi(panel.render(400).join("\n"))));
+			// Press u to read back the routing this visit shows.
+			let shown: { config?: AgentModelConfig } | undefined;
+			factory(tui, theme, undefined, (value) => { shown = value as { config?: AgentModelConfig }; }).handleInput("u");
+			reopened.push(shown);
+			options.beforeAction?.(fixture);
+			const action = options.actions[screens.length - 1];
+			if (typeof action === "string") {
+				let pressed: unknown;
+				factory(tui, theme, undefined, (value) => { pressed = value; }).handleInput(action);
+				return pressed ?? { type: "close" };
+			}
+			return action ?? { type: "close" };
+		},
+		input: async () => options.input,
+	};
+	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
+	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
+	await __testing.openProfilesPanelLoop(ctx, live, options.shown);
+	return { storePath, afterOther, confirms, screens, reopened };
+}
+
+/** A profile as the store reads it back, without the undefined keys normalization adds. */
+const storedProfile = (value: unknown) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+
+const staleTeamBefore = { worker: { model: "openai/alpha" } };
+const staleTeamAfter = { orchestrator: { model: "openai/omega", thinking: "high" }, worker: { model: "openai/alpha" } };
+
+test("Save keeps another session's change to a profile this screen did not touch (#3739 R1a)", async (t) => {
+	const { storePath } = await staleProfilesScreen(t, {
+		profiles: { team: { orchestrator: { model: "openai/beta", thinking: "low" }, worker: { model: "openai/alpha" } }, fast: { worker: { model: "openai/beta" } } },
+		shown: "fast",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }),
+		actions: [{ type: "save", name: "fast", config: { worker: { model: "openai/gamma" } } }],
+	});
+	const store = readValidProfilesStore(storePath);
+	assert.deepEqual(storedProfile(store.profiles.team), staleTeamAfter, "the other session's team change survives");
+	assert.deepEqual(storedProfile(store.profiles.fast), { worker: { model: "openai/gamma" } }, "this screen's save lands");
+});
+
+test("Save keeps an orchestrator another session added to a profile this screen did not touch (#3739 R1d)", async (t) => {
+	const { storePath } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+		shown: "fast",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }),
+		actions: [{ type: "save", name: "fast", config: { worker: { model: "openai/gamma" } } }],
+	});
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team?.orchestrator), { model: "openai/omega", thinking: "high" });
+});
+
+test("Make default answered Yes keeps another session's change to another profile (#3739 R1c)", async (t) => {
+	for (const config of [{ worker: { model: "openai/gamma" } }, { worker: { model: "openai/beta" } }]) {
+		const { storePath, confirms } = await staleProfilesScreen(t, {
+			profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+			active: "team",
+			shown: "fast",
+			other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }, "team"),
+			actions: [{ type: "apply-global", name: "fast", config }],
+			confirm: true,
+		});
+		const store = readValidProfilesStore(storePath);
+		assert.equal(confirms, 1);
+		assert.deepEqual(storedProfile(store.profiles.team), staleTeamAfter, "the other session's team change survives");
+		assert.deepEqual(storedProfile(store.profiles.fast), config, "Make default saves what you see");
+		assert.equal(store.active, "fast");
+	}
+});
+
+test("Make default answered No leaves profiles.json byte-identical, even with unsaved edits (#3739 R1c, S3)", async (t) => {
+	const { storePath, afterOther, confirms } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+		active: "team",
+		shown: "fast",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }, "team"),
+		actions: [{ type: "apply-global", name: "fast", config: { worker: { model: "openai/gamma" } } }],
+		confirm: false,
+	});
+	assert.equal(confirms, 1, "the confirmation was asked");
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "No writes nothing");
+});
+
+test("Save refuses a profile another session changed since this screen showed it, keeping the draft (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore },
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamAfter }),
+		actions: [{ type: "save", name: "team", config: edited }],
+	});
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), staleTeamAfter, "the other session's change is not silently lost");
+	assert.ok(
+		(screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'),
+		screens[1],
+	);
+	assert.deepEqual(storedProfile(reopened[1]?.config), { ...staleTeamAfter, ...edited }, "the saved values with the edit on top");
+});
+
+test("Make default refuses to save a profile another session changed, writing nothing (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, afterOther, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: edited }],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the save nor the claim was written");
+	assert.ok(
+		(screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'),
+		screens[1],
+	);
+	assert.deepEqual(storedProfile(reopened[1]?.config), { ...staleTeamAfter, ...edited }, "the saved values with the edit on top");
+});
+
+test("Save after a refused conflict writes the edits over the refreshed saved values (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore },
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamAfter }),
+		actions: [{ type: "save", name: "team", config: edited }, "s"],
+	});
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), { ...staleTeamAfter, ...edited }, "the orchestrator the other session added survives");
+});
+
+// The real two-session reproduction: A saves team's orchestrator while B, on
+// the same tab, edits only review-refuter. B's refused draft must not carry
+// the orchestrator B never touched back over A's.
+const rebaseTeamBefore = { orchestrator: { model: "openai/alpha-large", thinking: "high" }, "review-refuter": { model: "openai/alpha" } };
+const rebaseTeamAfter = { orchestrator: { model: "openai/gamma-edit", thinking: "low" }, "review-refuter": { model: "openai/alpha" } };
+
+test("a refused Save reopens the other session's saved values with only this screen's edits (#3739 S1, S4)", async (t) => {
+	const draft = { orchestrator: { model: "openai/alpha-large", thinking: "high" }, "review-refuter": { model: "openai/alpha-small" } };
+	const { storePath, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: rebaseTeamBefore },
+		shown: "team",
+		other: (writeStore) => writeStore({ team: rebaseTeamAfter }),
+		actions: [{ type: "save", name: "team", config: draft }, "s"],
+	});
+	const merged = { orchestrator: { model: "openai/gamma-edit", thinking: "low" }, "review-refuter": { model: "openai/alpha-small" } };
+	assert.ok((screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'), screens[1]);
+	assert.deepEqual(storedProfile(reopened[1]?.config), merged, "the other session's orchestrator and this screen's review-refuter edit");
+	assert.match(screens[1] ?? "", /Orchestrator openai\/gamma-edit low/);
+	assert.ok(!(screens[1] ?? "").includes("openai/alpha-large"), screens[1]);
+	assert.ok((screens[1] ?? "").includes("● 1 unsaved"), "only this screen's own edit is unsaved");
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), merged, "the second Save keeps the other session's orchestrator");
+	assert.ok((screens[2] ?? "").includes('Saved "team".'), screens[2]);
+});
+
+test("a refused Save keeps this screen's value only for the fields it edited, workflow included (#3739 S4)", async (t) => {
+	// B edits the orchestrator model (A changed it too) and the orchestrator mode;
+	// A also changed the orchestrator effort, review-refuter and Controlled Engineering.
+	const draft = { orchestrator: { model: "openai/beta-mine", thinking: "high" }, "review-refuter": { model: "openai/alpha" } };
+	const { storePath, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: rebaseTeamBefore },
+		shown: "team",
+		other: (_writeStore, path) => writeFileSync(path, `${JSON.stringify({
+			kind: PROFILES_KIND,
+			version: PROFILES_VERSION,
+			profiles: { team: { orchestrator: { model: "openai/gamma-edit", thinking: "low" }, "review-refuter": { model: "openai/delta" } } },
+			workflow: { team: { orchestratorMode: "organic", controlledEngineering: true } },
+		}, null, 2)}\n`),
+		actions: [{ type: "save", name: "team", config: draft, orchestratorMode: "full-delegation", controlledEngineering: false }, "s"],
+	});
+	const merged = { orchestrator: { model: "openai/beta-mine", thinking: "low" }, "review-refuter": { model: "openai/delta" } };
+	const shown = reopened[1] as { config?: AgentModelConfig; orchestratorMode?: string; controlledEngineering?: boolean } | undefined;
+	assert.deepEqual(storedProfile(shown?.config), merged);
+	assert.equal(shown?.orchestratorMode, "full-delegation", "this screen's mode edit stays");
+	assert.equal(shown?.controlledEngineering, true, "the other session's Controlled Engineering shows");
+	assert.ok((screens[1] ?? "").includes("● 2 unsaved"), "the model and the mode are this screen's edits");
+	const store = readValidProfilesStore(storePath);
+	assert.deepEqual(storedProfile(store.profiles.team), merged, "this screen's model wins; the other fields keep the saved values");
+	assert.deepEqual(readProfileWorkflow(store, "team"), { orchestratorMode: "full-delegation", controlledEngineering: true });
+});
+
+test("a refused Save and switch keeps the screen on the other session's saved values with only its edits (#3739 S4)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" }, worker: { model: "openai/alpha" } }, other: {} }, "team");
+	let frame = "";
+	let visits = 0;
+	fixture.onInput((panel) => {
+		visits += 1;
+		if (visits > 1) {
+			panel.handleInput("\x1b");
+			return;
+		}
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		writeStore({ team: { orchestrator: { model: "openai/beta", thinking: "low" }, worker: { model: "openai/alpha" } }, other: {} }, "team");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s"); // Save and switch: refused
+		frame = flatScreen(stripAnsi(renderComponent(panel)));
+		panel.handleInput("s"); // Save again
+	});
+	await fixture.run("gentle:profiles");
+	assert.match(frame, /"team" was changed in another session/);
+	assert.match(frame, /Orchestrator openai\/beta low/);
+	assert.match(frame, /worker openai\/beta/);
+	assert.ok(frame.includes("● 1 unsaved"), frame);
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), { orchestrator: { model: "openai/beta", thinking: "low" }, worker: { model: "openai/beta" } });
+});
+
+const staleTeamDeleted = '"team" was deleted in another session. Your edits are still on screen; save to create it again, or switch profiles to discard them.';
+
+test("Save refuses a profile another session deleted, keeping the draft on its tab (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, afterOther, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+		shown: "team",
+		other: (writeStore) => writeStore({ fast: { worker: { model: "openai/beta" } } }),
+		actions: [{ type: "save", name: "team", config: edited }],
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "nothing is written, so team stays deleted");
+	assert.ok((screens[1] ?? "").includes(staleTeamDeleted), screens[1]);
+	assert.equal((reopened[1] as { name?: string } | undefined)?.name, "team", "the team tab stays on screen");
+	assert.deepEqual(reopened[1]?.config, edited, "the draft stays on screen");
+	assert.ok((screens[1] ?? "").includes("openai/edited"), screens[1]);
+});
+
+test("Save after a refused deletion creates the profile again from the draft (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+		shown: "team",
+		other: (writeStore) => writeStore({ fast: { worker: { model: "openai/beta" } } }),
+		actions: [{ type: "save", name: "team", config: edited }, { type: "save", name: "team", config: edited }],
+	});
+	const store = readValidProfilesStore(storePath);
+	assert.deepEqual(storedProfile(store.profiles.team), edited, "team is created again from the draft");
+	assert.deepEqual(storedProfile(store.profiles.fast), { worker: { model: "openai/beta" } }, "the other profile is unchanged");
+	assert.deepEqual(Object.keys(store.profiles).sort(), ["fast", "team"]);
+	assert.ok((screens[2] ?? "").includes('Saved "team".'), screens[2]);
+});
+
+test("Make default refuses a profile another session deleted, writing nothing (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, afterOther, screens, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: edited }],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the save nor the claim was written");
+	assert.ok((screens[1] ?? "").includes(staleTeamDeleted), screens[1]);
+	assert.equal((reopened[1] as { name?: string } | undefined)?.name, "team", "the team tab stays on screen");
+	assert.deepEqual(reopened[1]?.config, edited, "the draft stays on screen");
+});
+
+test("Make default with no edits refuses a profile another session changed, writing nothing (#3739 S1, S4)", async (t) => {
+	const { storePath, afterOther, screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamAfter, old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the claim nor a save was written");
+	assert.ok((screens[1] ?? "").includes('"team" was changed in another session. Reopened it with the saved values.'), screens[1]);
+});
+
+test("Make default with no edits still claims an unchanged profile (#3739 S3)", async (t) => {
+	const { storePath } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ team: staleTeamBefore, old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }],
+		confirm: true,
+	});
+	const store = readValidProfilesStore(storePath);
+	assert.equal(store.active, "team");
+	assert.deepEqual(storedProfile(store.profiles.team), staleTeamBefore);
+});
+
+test("Make default with no edits refuses a profile another session deleted, writing nothing (#3739 S4)", async (t) => {
+	const { storePath, afterOther, screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the claim nor a save was written");
+	assert.ok((screens[1] ?? "").includes('"team" was deleted in another session. It is no longer on screen.'), screens[1]);
+});
+
+test("a failed Make default with no previous default clears the claim it made (#3739 review)", async (t) => {
+	const { storePath, screens } = await staleProfilesScreen(t, {
+		profiles: { team: { worker: { model: "openai/alpha" } }, old: {} },
+		shown: "team",
+		beforeAction: ({ agentHome }) => writeFileSync(join(agentHome, "settings.json"), "{ not json\n"),
+		other: (writeStore) => writeStore({ team: { worker: { model: "openai/alpha" } }, old: {} }),
+		actions: [{ type: "apply-global", name: "team", config: { worker: { model: "openai/alpha" }, orchestrator: { model: "openai/alpha", thinking: "high" } } }],
+		confirm: true,
+	});
+	assert.equal(readValidProfilesStore(storePath).active, undefined, "a profile whose apply failed is not left as the default");
+	assert.ok(!(screens[1] ?? "").includes("Restored: active marker"), screens[1]);
+});
+
+// A failed apply still restores the default it replaced. The race the fix guards
+// (another session claiming between this claim and the rollback) has no public
+// seam to drive, so it is not pinned here.
+test("a rolled-back Make default restores the previous default it replaced (#3739 review, F2)", async (t) => {
+	const { storePath, screens } = await staleProfilesScreen(t, {
+		profiles: { team: { orchestrator: { model: "openai/alpha", thinking: "high" }, worker: { model: "openai/alpha" } }, old: {} },
+		active: "old",
+		shown: "team",
+		// An unreadable settings.json makes the orchestrator write fail after the claim.
+		beforeAction: ({ agentHome }) => writeFileSync(join(agentHome, "settings.json"), "{ not json\n"),
+		other: (writeStore) => writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" }, worker: { model: "openai/alpha" } }, old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: { orchestrator: { model: "openai/alpha", thinking: "high" }, worker: { model: "openai/alpha" } } }],
+		confirm: true,
+	});
+	assert.equal(readValidProfilesStore(storePath).active, "old", "the previous default is restored");
+	assert.ok(!(screens[1] ?? "").includes("Restored: active marker"), screens[1]);
+	assert.match(screens[1] ?? "", /was not made the default/);
+});
+
+test("Make default with no edits does not report a save (#3739 S5)", async (t) => {
+	const { screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: () => {},
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }],
+		confirm: true,
+	});
+	assert.ok(!(screens[1] ?? "").includes('Saved "team"'), screens[1]);
+	assert.ok((screens[1] ?? "").includes('"team" is the default for new sessions.'), screens[1]);
+});
+
+test("a screen with no edits refused on a deleted profile has nothing to save (#3739 S4)", async (t) => {
+	const { storePath, afterOther, screens } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: structuredClone(staleTeamBefore) }, "s"],
+		confirm: true,
+	});
+	assert.equal(readFileSync(storePath, "utf8"), afterOther, "a no-edit screen never re-creates the deleted profile");
+	assert.ok((screens[1] ?? "").includes('"team" was deleted in another session.'), screens[1]);
+	// With nothing to keep, the screen moves off the deleted tab instead of offering to re-create it.
+	assert.ok(!(screens[1] ?? "").includes("● 1 unsaved"), screens[1]);
+	assert.ok(!(screens[2] ?? "").includes('Saved "team".'), screens[2]);
+});
+
+test("a Save refused on a deleted profile keeps the workflow edits for the retry (#3739 S4)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore },
+		shown: "team",
+		other: (writeStore) => writeStore({}),
+		actions: [{ type: "save", name: "team", config: edited, orchestratorMode: "full-delegation", controlledEngineering: false }, "s"],
+	});
+	const shown = reopened[1] as { orchestratorMode?: string; controlledEngineering?: boolean } | undefined;
+	assert.equal(shown?.orchestratorMode, "full-delegation", "the mode edit stays on screen");
+	assert.equal(shown?.controlledEngineering, false, "the Controlled Engineering edit stays on screen");
+	const store = readValidProfilesStore(storePath);
+	assert.deepEqual(storedProfile(store.profiles.team), edited, "the second Save recreates the profile");
+	assert.equal(readProfileWorkflow(store, "team").orchestratorMode, "full-delegation", "with the mode");
+	assert.equal(readProfileWorkflow(store, "team").controlledEngineering, false, "and the option");
+});
+
+test("rename, delete, duplicate, create and import keep another session's change to another profile (#3739 S2)", async (t) => {
+	const cases: Array<{ action: unknown; input?: string; expect: (store: AgentProfilesFile) => void }> = [
+		{ action: { type: "rename", name: "fast" }, input: "quick", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["quick", "team"]) },
+		{ action: { type: "delete", name: "fast" }, expect: (store) => assert.deepEqual(Object.keys(store.profiles), ["team"]) },
+		{ action: { type: "duplicate", name: "fast" }, input: "fast2", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["fast", "fast2", "team"]) },
+		{ action: { type: "create" }, input: "fresh", expect: (store) => assert.deepEqual(Object.keys(store.profiles).sort(), ["fast", "fresh", "team"]) },
+		{ action: { type: "import-profile" }, expect: (store) => assert.deepEqual(storedProfile(store.profiles.imported), { worker: { model: "openai/delta" } }) },
+	];
+	for (const { action, input, expect } of cases) await t.test((action as { type: string }).type, async (st) => {
+		const { storePath } = await staleProfilesScreen(st, {
+			profiles: { team: staleTeamBefore, fast: { worker: { model: "openai/beta" } } },
+			shown: "fast",
+			other: (writeStore, path) => {
+				writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } });
+				writeFileSync(profileExportPath(dirname(path)), serializeProfileExport("imported", { worker: { model: "openai/delta" } }));
+			},
+			actions: [action],
+			confirm: true,
+			input,
+		});
+		const store = readValidProfilesStore(storePath);
+		assert.deepEqual(storedProfile(store.profiles.team), staleTeamAfter, "the other session's team change survives");
+		expect(store);
+	});
 });
 
 test("a workflow toggle persists without saving the routing draft it rides with (#3840)", async (t) => {

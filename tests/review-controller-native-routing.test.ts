@@ -463,16 +463,21 @@ test("approved acknowledgement reports the burn truthfully when candidate-view c
 	const lineageId = "acknowledge-approved-deferred-cleanup";
 	const contributorRoot = candidateRepository(t);
 	writeFileSync(join(contributorRoot, "tracked.txt"), "candidate\n");
-	let failWorktreeRemove = true;
-	const registry = new CandidateViewRegistry((file, arguments_, options) => {
-		if (failWorktreeRemove && arguments_[0] === "worktree" && arguments_[1] === "remove") {
-			failWorktreeRemove = false;
-			throw Object.assign(new Error("simulated worktree removal failure"), { status: 128 });
-		}
-		return execFileSync(file, arguments_, options);
-	});
+	const registry = new CandidateViewRegistry();
 	t.after(() => registry.cleanupAll());
 	const view = registry.create({ contributorRoot });
+	// The view is an isolated clone removed as a directory; its first removal fails once.
+	let failViewRemoval = true;
+	const rmSyncOriginal = fs.rmSync;
+	t.mock.method(fs, "rmSync", (path: Parameters<typeof fs.rmSync>[0], options?: Parameters<typeof fs.rmSync>[1]) => {
+		if (failViewRemoval && path === view.root) {
+			failViewRemoval = false;
+			throw Object.assign(new Error("simulated view removal failure"), { code: "EBUSY" });
+		}
+		return rmSyncOriginal(path, options);
+	});
+	syncBuiltinESMExports();
+	t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
 	registry.retain(view.token, lineageId);
 	const statusRequests: unknown[] = [];
 	let acknowledgements = 0;
@@ -492,7 +497,7 @@ test("approved acknowledgement reports the burn truthfully when candidate-view c
 	assert.equal(completed.mutation_outcome, "committed");
 	assert.deepEqual(completed.candidate_view_cleanup, {
 		status: "deferred",
-		diagnostics: { code: "candidate-view-git-failure", message: "candidate-view Git command worktree failed; inspect the candidate state before any new START" },
+		diagnostics: { code: "candidate-view-cleanup-failed" },
 		next_action: "retry-candidate-view-cleanup-or-remove-the-view-out-of-band",
 	});
 	assert.ok(existsSync(view.root), "a failed teardown preserves the candidate view");

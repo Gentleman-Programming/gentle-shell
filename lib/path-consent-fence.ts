@@ -2,7 +2,6 @@ import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from "nod
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export function isWithinPath(root: string, target: string): boolean {
 	const rel = relative(root, target);
@@ -75,39 +74,73 @@ export function isTempTarget(target: string, env: NodeJS.ProcessEnv): boolean {
 	});
 }
 
-// Both producers publish only host-indexed, exact files. Snapshot their real
-// destinations: a later retargeted symlink must not inherit the exemption.
-// Pi loads extension entries independently with Jiti's module cache disabled.
-const indexedSkillsKey = Symbol.for("gentle-pi.path-consent.indexed-skills");
-type SkillIndex = WeakMap<object, { sessionId: string; cwd: string; pi?: Set<string>; registry?: Set<string> }>;
-const indexedSkills = ((globalThis as typeof globalThis & { [indexedSkillsKey]?: SkillIndex })[indexedSkillsKey] ??= new WeakMap());
-
-export function clearPathConsentSkills(ctx: ExtensionContext): void {
-	indexedSkills.delete(ctx.sessionManager);
+export function hidePiSkillCatalog(options: { skills?: unknown } | null | undefined): void {
+	if (options && Array.isArray(options.skills)) options.skills.length = 0;
 }
 
-export function setPathConsentSkills(ctx: ExtensionContext, source: "pi" | "registry", paths: readonly string[]): void {
-	const manager = ctx.sessionManager;
-	const sessionId = manager?.getSessionId?.();
-	if (!sessionId) return;
-	let index = indexedSkills.get(manager);
-	if (!index || index.sessionId !== sessionId || index.cwd !== ctx.cwd) {
-		index = { sessionId, cwd: ctx.cwd };
-		indexedSkills.set(manager, index);
-	}
-	const exact = new Set<string>();
-	for (const path of paths) {
-		if (!isAbsolute(path)) continue;
-		try {
-			const real = realpathSync.native(path);
-			if (statSync(real).isFile()) exact.add(real);
-		} catch { /* A missing or inaccessible skill supplies no exemption. */ }
-	}
-	index[source] = exact;
+// #3612: approved exact targets (every tool) and human-approved repository roots
+// (every tool, everything under them) reach the child too.
+export const PATH_CONSENT_TARGETS_ENV = "GENTLE_PI_PATH_CONSENT_TARGETS";
+export const PATH_CONSENT_ROOTS_ENV = "GENTLE_PI_PATH_CONSENT_ROOTS";
+// #3612: set by a launching parent with an interactive UI, which relays the
+// child's outside-path confirmation to the human, in task and background mode.
+export const PATH_CONSENT_PARENT_ASKS_ENV = "GENTLE_PI_PATH_CONSENT_PARENT_ASKS";
+/** The title of the outside-path confirmation; the runner relays it for background children too. */
+export const PATH_CONSENT_TITLE = "Allow access outside the session worktree?";
+
+// Shared across extension entries (Pi loads them with Jiti's module cache
+// disabled): the launcher reads the grants the fence recorded for the same session manager.
+const grantsKey = Symbol.for("gentle-pi.path-consent.grants");
+type PathGrants = WeakMap<object, { sessionId: string; targets: Set<string>; repositoryRoots: Set<string> }>;
+const grants = ((globalThis as typeof globalThis & { [grantsKey]?: PathGrants })[grantsKey] ??= new WeakMap());
+
+type GrantSession = { getSessionId?: () => string | undefined };
+const currentGrant = (manager: object | undefined) => {
+	const grant = manager && grants.get(manager);
+	return grant && grant.sessionId === (manager as GrantSession).getSessionId?.() ? grant : undefined;
+};
+
+export function clearPathGrants(manager: object): void {
+	grants.delete(manager);
 }
 
-export function isIndexedSkillTarget(ctx: ExtensionContext, target: string): boolean {
-	const index = indexedSkills.get(ctx.sessionManager);
-	return index !== undefined && index.sessionId === ctx.sessionManager.getSessionId() && index.cwd === ctx.cwd
-		&& (index.pi?.has(target) === true || index.registry?.has(target) === true);
+/** Records one human approval of an exact target. */
+export function recordPathGrant(manager: object, sessionId: string, target: string): void {
+	// The caller's session id, captured before the dialog: an approval never moves to a later session.
+	sessionGrant(manager, sessionId).targets.add(target);
+}
+
+function sessionGrant(manager: object, sessionId: string) {
+	const existing = grants.get(manager);
+	const grant = existing?.sessionId === sessionId ? existing : { sessionId, targets: new Set<string>(), repositoryRoots: new Set<string>() };
+	grants.set(manager, grant);
+	return grant;
+}
+
+/** Records a repository_root the human approved for a launch; only children honor it. */
+export function recordRepositoryRootGrant(manager: object, sessionId: string, root: string): void {
+	sessionGrant(manager, sessionId).repositoryRoots.add(root);
+}
+
+/** The approvals of this session a launched child receives, by environment variable. */
+export function grantedChildPaths(manager: object | undefined): Record<string, string[]> {
+	const grant = currentGrant(manager);
+	return {
+		[PATH_CONSENT_TARGETS_ENV]: [...grant?.targets ?? []],
+		[PATH_CONSENT_ROOTS_ENV]: [...grant?.repositoryRoots ?? []],
+	};
+}
+
+/** Absolute paths a launching parent handed to this child; a primary session never honors the variables. */
+function inheritedPaths(env: NodeJS.ProcessEnv, key: string): string[] {
+	if (env.GENTLE_PI_AGENTS_CHILD !== "1") return [];
+	try {
+		const paths: unknown = JSON.parse(env[key] ?? "[]");
+		return Array.isArray(paths) ? paths.filter((path): path is string => typeof path === "string" && isAbsolute(path)) : [];
+	} catch { return []; }
+}
+
+export function isGrantedPathTarget(manager: object | undefined, env: NodeJS.ProcessEnv, target: string): boolean {
+	return currentGrant(manager)?.targets.has(target) === true || inheritedPaths(env, PATH_CONSENT_TARGETS_ENV).includes(target)
+		|| inheritedPaths(env, PATH_CONSENT_ROOTS_ENV).some(root => isWithinPath(root, target));
 }

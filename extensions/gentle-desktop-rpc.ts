@@ -22,6 +22,7 @@ import { DESKTOP_DESIGN_EVENTS, DESKTOP_DESIGN_METHODS } from "../lib/desktop-rp
 import { DesktopDesignBridge } from "../lib/desktop-design-service.ts";
 import { DESKTOP_JOBS_EVENTS, DESKTOP_JOBS_METHODS } from "../lib/desktop-rpc-jobs.ts";
 import { DesktopJobsBridge } from "../lib/desktop-jobs-service.ts";
+import { DESKTOP_VOICE_EVENTS, DESKTOP_VOICE_METHODS, DesktopVoiceBridge } from "../lib/desktop-rpc-voice.ts";
 import { DESKTOP_AGENTS_EVENTS, DESKTOP_AGENTS_METHODS } from "../lib/desktop-rpc-agents.ts";
 import { DesktopAgentsBridge } from "../lib/desktop-agents-service.ts";
 import { DESKTOP_CHANGES_EVENTS, DESKTOP_CHANGES_METHODS } from "../lib/desktop-rpc-changes.ts";
@@ -36,6 +37,9 @@ import { DesktopReviewBridge } from "../lib/desktop-review-service.ts";
 import { DESKTOP_STATS_EVENTS, DESKTOP_STATS_METHODS } from "../lib/desktop-rpc-stats.ts";
 import { DesktopStatsBridge } from "../lib/desktop-stats-service.ts";
 import { DESKTOP_UPDATES_EVENTS, DESKTOP_UPDATES_METHODS } from "../lib/desktop-rpc-updates.ts";
+import { DESKTOP_TELEMETRY_EVENTS, DESKTOP_TELEMETRY_METHODS } from "../lib/desktop-rpc-telemetry.ts";
+import { DesktopTelemetryBridge } from "../lib/desktop-telemetry-service.ts";
+import type { ExecFileAdapter } from "../lib/native-review-cli.ts";
 import { DesktopUpdatesBridge, type UpdateSourcesFactory } from "../lib/desktop-updates-service.ts";
 import { DESKTOP_AGENT_DEFINITIONS_EVENTS, DESKTOP_AGENT_DEFINITIONS_METHODS } from "../lib/desktop-rpc-agent-definitions.ts";
 import { DesktopAgentDefinitionsBridge, type AgentDefinitionsLocationFactory } from "../lib/desktop-agent-definitions-service.ts";
@@ -56,6 +60,11 @@ export interface DesktopRpcExtensionOptions {
 	/** Test seams for `get_update_status`; production reads the real update sources. */
 	updateSources?: UpdateSourcesFactory;
 	updateTimeoutMs?: number;
+	/** Test seams for `get_telemetry` and `set_telemetry`; production runs the resolved gentle-ai binary. */
+	telemetryExec?: ExecFileAdapter;
+	telemetryResolveBinary?: () => string;
+	/** Test seam for `telemetry_changed`: where gentle-ai keeps `telemetry.json`. */
+	telemetryStateDirectory?: () => string;
 	/** Test seam for `list_agent_definitions`; production uses the session's discovery roots. */
 	agentDefinitionsLocation?: AgentDefinitionsLocationFactory;
 }
@@ -91,13 +100,16 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	// usage stats delegate to the existing `/gentle:stats` owner and its one
 	// cached loader; update status reads Gentle Shell's own channel and version
 	// resolution and Pi's own package update check, keeping refresh results in
-	// memory only. None has a store of its own.
+	// memory only; telemetry consent reads and writes delegate to the gentle-ai
+	// binary's own `telemetry` commands (the state stays in its `telemetry.json`).
+	// None has a store of its own.
 	const changeTimers = options.timers === undefined ? {} : { timers: options.timers };
 	const permissions = new DesktopPermissionBridge(pi, undefined, changeTimers);
 	const config = new DesktopConfigBridge({}, { ...changeTimers, ...(options.watch === undefined ? {} : { watch: options.watch }) });
 	const usage = new DesktopUsageBridge(pi);
 	const design = new DesktopDesignBridge(pi);
 	const jobs = new DesktopJobsBridge(pi);
+	const voice = new DesktopVoiceBridge();
 	const agents = new DesktopAgentsBridge(pi);
 	const profiles = new DesktopProfilesBridge(pi);
 	const sessions = new DesktopSessionBridge(pi);
@@ -117,6 +129,15 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	const updates = new DesktopUpdatesBridge({
 		...(options.updateSources === undefined ? {} : { sources: options.updateSources }),
 		...(options.updateTimeoutMs === undefined ? {} : { timeoutMs: options.updateTimeoutMs }),
+	});
+	const telemetry = new DesktopTelemetryBridge({
+		...(options.telemetryExec === undefined ? {} : { exec: options.telemetryExec }),
+		...(options.telemetryResolveBinary === undefined ? {} : { resolveBinary: options.telemetryResolveBinary }),
+		watch: {
+			...(options.watch === undefined ? {} : { watch: options.watch }),
+			...(options.timers === undefined ? {} : { timers: options.timers }),
+			...(options.telemetryStateDirectory === undefined ? {} : { stateDirectory: options.telemetryStateDirectory }),
+		},
 	});
 	const packageStatus = new DesktopStatusBridge(pi);
 	const auth = new DesktopAuthBridge();
@@ -147,6 +168,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			if (designOutcome !== undefined) return designOutcome;
 			const jobsOutcome = await jobs.handle(method, params);
 			if (jobsOutcome !== undefined) return jobsOutcome;
+			const voiceOutcome = await voice.handle(method, params);
+			if (voiceOutcome !== undefined) return voiceOutcome;
 			const profilesOutcome = await profiles.handle(method, params);
 			if (profilesOutcome !== undefined) return profilesOutcome;
 			const bindingOutcome = await profileBinding.handle(method, params);
@@ -165,14 +188,17 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			if (authOutcome !== undefined) return authOutcome;
 			const backgroundOutcome = await backgroundSubagents.handle(method, params, backgroundGeneration);
 			if (backgroundOutcome !== undefined) return backgroundOutcome;
+			const telemetryOutcome = await telemetry.handle(method, params);
+			if (telemetryOutcome !== undefined) return telemetryOutcome;
 			return updates.handle(method, params);
 		})();
 	};
-	const events = [...DESKTOP_CONFIG_EVENTS, DESKTOP_PERMISSION_EVENT, ...DESKTOP_USAGE_EVENTS, ...DESKTOP_DESIGN_EVENTS, ...DESKTOP_JOBS_EVENTS, ...DESKTOP_PROFILES_EVENTS, ...DESKTOP_AGENTS_EVENTS, ...DESKTOP_SESSIONS_EVENTS, ...DESKTOP_CHANGES_EVENTS, ...DESKTOP_REVIEW_EVENTS, ...DESKTOP_STATS_EVENTS, ...DESKTOP_UPDATES_EVENTS, ...DESKTOP_AGENT_DEFINITIONS_EVENTS, ...DESKTOP_STATUS_EVENTS, ...DESKTOP_BACKGROUND_SUBAGENTS_EVENTS, ...DESKTOP_PROFILE_BINDING_EVENTS, ...DESKTOP_AUTH_EVENTS];
+	const events = [...DESKTOP_CONFIG_EVENTS, DESKTOP_PERMISSION_EVENT, ...DESKTOP_USAGE_EVENTS, ...DESKTOP_DESIGN_EVENTS, ...DESKTOP_JOBS_EVENTS, ...DESKTOP_VOICE_EVENTS, ...DESKTOP_PROFILES_EVENTS, ...DESKTOP_AGENTS_EVENTS, ...DESKTOP_SESSIONS_EVENTS, ...DESKTOP_CHANGES_EVENTS, ...DESKTOP_REVIEW_EVENTS, ...DESKTOP_STATS_EVENTS, ...DESKTOP_UPDATES_EVENTS, ...DESKTOP_AGENT_DEFINITIONS_EVENTS, ...DESKTOP_STATUS_EVENTS, ...DESKTOP_BACKGROUND_SUBAGENTS_EVENTS, ...DESKTOP_PROFILE_BINDING_EVENTS, ...DESKTOP_AUTH_EVENTS];
 	const router = new DesktopRpcRouter(
-		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS],
+		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_VOICE_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS, ...DESKTOP_TELEMETRY_METHODS],
 		// `session_snapshot` is advertised only while the feed owner seam is wired.
-		() => (sessions.wired ? [...events, ...DESKTOP_SESSION_EVENTS] : events),
+		// `telemetry_changed` likewise: only while its state-directory watcher is open.
+		() => [...events, ...(telemetry.wired ? DESKTOP_TELEMETRY_EVENTS : []), ...(sessions.wired ? DESKTOP_SESSION_EVENTS : [])],
 		() => config.snapshotState(),
 		domain,
 		(params) => sessions.snapshot(params),
@@ -189,6 +215,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		usage.reset();
 		design.reset();
 		jobs.reset();
+		voice.reset();
 		profiles.reset();
 		agents.reset();
 		sessions.reset();
@@ -202,12 +229,15 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		backgroundSubagents.reset();
 		profileBinding.reset();
 		auth.reset();
+		telemetry.reset();
 		router.stop();
 		activePublish = undefined;
 		retiredPublish = undefined;
 		if (!isInteractiveRpcHost(ctx.mode)) return;
 		design.attach(ctx);
 		jobs.attach(ctx);
+		voice.attach(ctx);
+		voice.wire((event, data) => router.emit(event, data));
 		agents.attach(ctx);
 		sessions.attach(ctx);
 		activePublish = publisher(ctx);
@@ -248,6 +278,11 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		// resume restoring the record) become `profile_binding_changed` events.
 		profileBinding.attach(ctx);
 		profileBinding.wire((event, data) => router.emit(event, data));
+		// Telemetry changes made outside Desktop RPC (`gentle-ai telemetry
+		// enable|disable`, another process) become `telemetry_changed` events; the
+		// Desktop's own `set_telemetry` is not echoed. Unwired when the directory
+		// cannot be watched, and then not advertised.
+		telemetry.wire((event, data) => router.emit(event, data));
 	});
 
 	pi.on("session_shutdown", () => {
@@ -265,6 +300,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		usage.reset();
 		design.reset();
 		jobs.reset();
+		voice.reset();
 		profiles.reset();
 		agents.reset();
 		sessions.reset();
@@ -278,6 +314,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		backgroundSubagents.reset();
 		profileBinding.reset();
 		auth.reset();
+		telemetry.reset();
 		router.stop();
 	});
 
@@ -299,6 +336,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			usage.attach(ctx);
 			design.attach(ctx);
 			jobs.attach(ctx);
+			voice.attach(ctx);
 			profiles.attach(ctx);
 			agents.attach(ctx);
 			sessions.attach(ctx);

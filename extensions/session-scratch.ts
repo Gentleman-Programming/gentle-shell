@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { lstatSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
 import {
 	checkArtifact,
@@ -72,8 +73,45 @@ interface ActiveSession {
 // one that re-evaluates the module (Pi's loader) recovers it from the ledger.
 const activeSessions = new WeakMap<NodeJS.ProcessEnv, ActiveSession>();
 
+// Interpose only at the stock mktemp's PATH position. User-supplied tools earlier
+// on PATH keep precedence; never put a session-writable scratch directory on PATH.
+const darwinSessionBin = fileURLToPath(new URL("../bin/darwin-session", import.meta.url));
+function insertDarwinSessionBin(env: NodeJS.ProcessEnv): (() => void) | undefined {
+	const entries = env.PATH?.split(":");
+	if (!entries || darwinSessionBin.includes(":")) return;
+	const system = entries.findIndex(entry => /^\/usr\/bin\/*$/.test(entry));
+	if (system < 0 || entries.slice(0, system).some(entry => entry.replace(/\/+$/, "") === darwinSessionBin)) return;
+	// PATH lookup treats dir and dir/ alike. Keep a distinct spelling so teardown
+	// removes only our exact entry, never a normalized or inherited lookalike.
+	let inserted = darwinSessionBin;
+	while (entries.includes(inserted)) inserted += "/";
+	entries.splice(system, 0, inserted);
+	env.PATH = entries.join(":");
+	return () => {
+		const live = env.PATH?.split(":");
+		const index = live?.indexOf(inserted) ?? -1;
+		if (live && index >= 0) {
+			live.splice(index, 1);
+			env.PATH = live.join(":");
+		}
+	};
+}
+
 export function createSessionScratchExtension(options: SessionScratchOptions = {}): (pi: ExtensionAPI) => void {
 	const env = options.env ?? process.env;
+	const darwin = (options.platform ?? process.platform) === "darwin";
+	const inheritedMktempScratch = env.GENTLE_PI_MKTEMP_SCRATCH;
+	let publishedMktempScratch: string | undefined;
+	let removeSessionBin: (() => void) | undefined;
+	const restoreSessionPath = () => {
+		removeSessionBin?.();
+		removeSessionBin = undefined;
+		if (publishedMktempScratch && env.GENTLE_PI_MKTEMP_SCRATCH === publishedMktempScratch) {
+			if (inheritedMktempScratch === undefined) delete env.GENTLE_PI_MKTEMP_SCRATCH;
+			else env.GENTLE_PI_MKTEMP_SCRATCH = inheritedMktempScratch;
+		}
+		publishedMktempScratch = undefined;
+	};
 	const now = options.now ?? Date.now;
 	const alive = options.isProcessAlive ?? isProcessAlive;
 	const startToken = options.processStartToken ?? processStartToken;
@@ -131,6 +169,7 @@ export function createSessionScratchExtension(options: SessionScratchOptions = {
 
 	const endSession = (session: ActiveSession) => {
 		const { ledger } = session;
+		restoreSessionPath();
 		// A running or quarantined subagent's TMPDIR stays; the scratch then stays in the ledger for a later sweep.
 		const removal = removeSessionScratch(ledger, heldBy(listLedgersSync(configHome()))(session.path, ledger), { ownRoot: ledger.tempRoot ?? undefined, liveSubagentDirs: subagentDirs() });
 		if (removal === "removed" || removal === "absent") ledger.scratchDir = null;
@@ -340,13 +379,27 @@ export function createSessionScratchExtension(options: SessionScratchOptions = {
 	};
 
 	return (pi: ExtensionAPI) => {
-		if (env.GENTLE_PI_AGENTS_CHILD === "1") return;
+		if (env.GENTLE_PI_AGENTS_CHILD === "1") {
+			// A delegated child inherits the shim but owns a different scratch root.
+			if (darwin && inheritedMktempScratch && env.TMPDIR) env.GENTLE_PI_MKTEMP_SCRATCH = env.TMPDIR;
+			return;
+		}
 		pi.on("session_start", (event, ctx) => {
-			try { startSession(ctx, (event as { reason?: string }).reason ?? "startup"); } catch { /* The session keeps the inherited TMPDIR. */ }
+			try {
+				startSession(ctx, (event as { reason?: string }).reason ?? "startup");
+				const scratch = activeSessions.get(env)?.ledger.scratchDir;
+				if (darwin && scratch) {
+					publishedMktempScratch = env.GENTLE_PI_MKTEMP_SCRATCH = scratch;
+					removeSessionBin ??= insertDarwinSessionBin(env);
+				}
+			} catch { /* The session keeps the inherited TMPDIR. */ }
 		});
 		pi.on("session_shutdown", (event) => {
 			// A reload continues the same session and keeps its scratch.
-			if ((event as { reason?: string }).reason === "reload") return;
+			if ((event as { reason?: string }).reason === "reload") {
+				restoreSessionPath(); // The next extension instance owns its own insertion.
+				return;
+			}
 			const session = activeSessions.get(env);
 			try { if (session) endSession(session); } catch { /* best effort */ }
 		});

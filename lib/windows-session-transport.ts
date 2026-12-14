@@ -58,21 +58,25 @@ export type WindowsSessionRegistryPhaseEvent = Readonly<{ phase: WindowsSessionR
 export type WindowsSessionRegistryPhaseObserver = (event: WindowsSessionRegistryPhaseEvent) => undefined;
 const bootstrapDiagnosticCategories = ["compiler", "argument", "invalid-operation", "not-supported", "security", "assembly-load", "type-load", "other"] as const;
 const bootstrapRejectionStages = ["volume-open", "ancestor-open", "routing-open", "transport-create-or-open", "transport-assert-owned", "presence-create-or-open", "presence-assert-owned", "unknown"] as const;
-/** A fixed code derived from the helper's known bootstrap stderr markers; no stderr text, path, SID, or status crosses it. */
-export type WindowsSessionBootstrapDiagnosticCode = `diagnostic-${typeof bootstrapDiagnosticCategories[number]}` | `rejection-${typeof bootstrapRejectionStages[number]}`;
+const powershellScriptsDisabled = "diagnostic-powershell-scripts-disabled";
+/** A fixed code derived from known startup stderr; no stderr text, path, SID, or status crosses it. */
+export type WindowsSessionBootstrapDiagnosticCode = typeof powershellScriptsDisabled | `diagnostic-${typeof bootstrapDiagnosticCategories[number]}` | `rejection-${typeof bootstrapRejectionStages[number]}`;
 export type WindowsSessionBootstrapDiagnosticObserver = (code: WindowsSessionBootstrapDiagnosticCode) => undefined;
-const bootstrapDiagnosticCodes: ReadonlySet<string> = new Set([...bootstrapDiagnosticCategories.map((category) => `diagnostic-${category}`), ...bootstrapRejectionStages.map((stage) => `rejection-${stage}`)]);
+const bootstrapDiagnosticCodes: ReadonlySet<string> = new Set([powershellScriptsDisabled, ...bootstrapDiagnosticCategories.map((category) => `diagnostic-${category}`), ...bootstrapRejectionStages.map((stage) => `rejection-${stage}`)]);
 export const isWindowsSessionBootstrapDiagnosticCode = (value: unknown): value is WindowsSessionBootstrapDiagnosticCode => typeof value === "string" && bootstrapDiagnosticCodes.has(value);
-/** Classify one helper stderr line. Anything but an exact known marker is dropped. */
-function classifyBootstrapStderr(line: string): WindowsSessionBootstrapDiagnosticCode | undefined {
+/** Classify one startup stderr line, without inferring a policy or its scope. */
+function classifyBootstrapStderr(line: string, beforeScriptEntry: boolean): WindowsSessionBootstrapDiagnosticCode | undefined {
 	let value: unknown;
-	try { value = JSON.parse(line); } catch { return undefined; }
+	try { value = JSON.parse(line); } catch {
+		// PowerShell localizes the refusal sentence but not its help topic name, so that token also identifies it.
+		return beforeScriptEntry && (/^(?:File .+ cannot be loaded because )?running scripts is disabled on this system(?:\.|$)/.test(line) || line.includes("about_Execution_Policies")) ? powershellScriptsDisabled : undefined;
+	}
 	if (!plainRecord(value) || Object.getPrototypeOf(value) !== Object.prototype) return undefined;
 	const keys = Object.keys(value).sort().join(",");
 	let code: string | undefined;
 	if (value.kind === "windows-session-bootstrap-diagnostic" && keys === "category,compilerCodes,kind,languageMode,reason") code = `diagnostic-${String(value.category)}`;
 	else if (value.kind === "windows-session-bootstrap-rejection" && keys === "kind,ntstatus,stage") code = `rejection-${String(value.stage)}`;
-	return isWindowsSessionBootstrapDiagnosticCode(code) ? code : undefined;
+	return code !== powershellScriptsDisabled && isWindowsSessionBootstrapDiagnosticCode(code) ? code : undefined;
 }
 export type WindowsSessionRegistryObservation = Readonly<{
 	availability: "unavailable" | "observed";
@@ -143,6 +147,24 @@ const transportError = (message: string, code: WindowsSessionRegistryPhaseErrorC
 	transportFailureCodes.set(error, code);
 	return error;
 };
+/**
+ * A failed helper reply keeps the one code its caller must distinguish. The helper
+ * answers `busy` when the presence directory is over its bound, and collapsing that
+ * into `io_error` would report an occupied directory as a missing host. Every other
+ * failure stays the generic protocol error, and phase observation still reports the
+ * protocol code it reports for all of them.
+ */
+const windowsReplyFailure = (reply: HostReply): Error | undefined => {
+	if (reply.ok) return undefined;
+	if (reply.error === "busy") {
+		// The message stays the one every failed reply reports, so a caller that only
+		// reads text keeps its contract; only the class and code carry the distinction.
+		const error = new SessionPresenceError("busy", "Windows transport request unavailable");
+		transportFailureCodes.set(error, "protocol");
+		return error;
+	}
+	return transportError("Windows transport request unavailable", "protocol");
+};
 // This sink intentionally captures no host state. It prevents a late stream error from
 // becoming unhandled after bounded cleanup times out but before the child confirms close.
 const lateChildErrorSink = () => {};
@@ -210,7 +232,8 @@ export function parseWindowsHostFrame(line: string): HostReply {
 		const result = frame.result as Record<string, unknown>;
 		const partial = Object.keys(result).length === 1 && result.state === "partial";
 		const initialized = Object.keys(result).length === 2 && result.state === "initialized" && result.bootstrap === "complete";
-		const enumerated = Object.keys(result).length === 3 && result.state === "initialized" && result.bootstrap === "complete" && typeof result.entries === "number" && Number.isSafeInteger(result.entries) && result.entries >= 0 && result.entries <= 64;
+		// The wire ceiling matches the helper's enumeration ceiling in runtime/windows-session-transport.ps1 (largest list scan window, 256): both sides share the number.
+		const enumerated = Object.keys(result).length === 3 && result.state === "initialized" && result.bootstrap === "complete" && typeof result.entries === "number" && Number.isSafeInteger(result.entries) && result.entries >= 0 && result.entries <= 256;
 		let publicResult: HostReply["result"];
 		if (partial || initialized || enumerated) publicResult = Object.freeze({ ...result }) as HostState;
 		else {
@@ -328,7 +351,12 @@ export class WindowsSessionTransportHost {
 		if (this.started) return this.started;
 		if (this.stopped) return Promise.reject(transportError("Windows transport host exited", "stopped"));
 		try {
-			this.child = this.spawnProcess(FIXED_WINDOWS_POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", this.runtimeScript], { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] }) as SpawnedHost;
+			// A stock Windows client resolves an undefined policy to Restricted, and PowerShell
+			// then refuses a -File script before it can emit a single startup marker. Bypass is
+			// scoped to this child process: it reads and writes no user or machine policy, and a
+			// Group Policy that sets MachinePolicy or UserPolicy still wins, which stays visible
+			// as the classified disabled-scripts diagnostic instead of an opaque exit.
+			this.child = this.spawnProcess(FIXED_WINDOWS_POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", this.runtimeScript], { shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] }) as SpawnedHost;
 		} catch { return Promise.reject(transportError("Windows transport host unavailable", "spawn")); }
 		this.child.stdout.on("data", this.onStdoutData);
 		this.child.stdout.on("error", this.onStdoutError);
@@ -429,8 +457,8 @@ export class WindowsSessionTransportHost {
 		this.startupMarker = marker;
 		return true;
 	}
-	// stderr is always consumed. Only the first exact known bootstrap marker becomes a
-	// fixed code; unknown, malformed, or oversized lines are dropped unread.
+	// stderr stays attached through exit until child cleanup, so startup errors can
+	// arrive after the start promise rejects. Only the first known diagnostic is kept.
 	private onDiagnosticOutput(chunk: Buffer) {
 		if (!Buffer.isBuffer(chunk)) return;
 		const output = this.diagnosticOutput.length === 0 ? chunk : Buffer.concat([this.diagnosticOutput, chunk]);
@@ -441,7 +469,7 @@ export class WindowsSessionTransportHost {
 			const overflowed = this.diagnosticOverflow;
 			this.diagnosticOverflow = false;
 			if (overflowed || this.bootstrapDiagnosticCode !== null || bytes.length > MAX_CONTROL_BYTES) continue;
-			const code = classifyBootstrapStderr(bytes.toString("utf8").replace(/\r$/, ""));
+			const code = classifyBootstrapStderr(bytes.toString("utf8").replace(/\r$/, ""), this.startupMarker === null && !this.startupReplyObserved);
 			if (!code) continue;
 			this.bootstrapDiagnosticCode = code;
 			try { this.onBootstrapDiagnostic?.(code); } catch { /* an observer never disturbs the helper */ }
@@ -482,7 +510,7 @@ export class WindowsSessionTransportHost {
 				}
 				const reply = parseWindowsHostFrame(line);
 				if (reply.requestId === "start-1") this.startupReplyObserved = true;
-				this.settle(reply.requestId, reply.ok ? undefined : transportError("Windows transport request unavailable", "protocol"), reply.result);
+				this.settle(reply.requestId, windowsReplyFailure(reply), reply.result);
 			} catch (error) {
 				// Only a schema-validated private event can isolate its embedded client wire.
 				if (error instanceof InvalidClientWireError) continue;
@@ -722,7 +750,7 @@ export class WindowsSessionPresenceRegistry {
 	presencePath(_record: PresenceRecord) { throw new SessionPresenceError("unsafe_path", "unsafe transport path"); }
 	async publish(record: PresenceRecord) { try { await this.host.request("publish", { record: validRecord(record as unknown as Record<string, unknown>) }); } catch { registryError(undefined); } }
 	async list(excludeSessionId?: string): Promise<readonly SessionPresenceCandidate[]> { return (await this.listActivations(excludeSessionId)).map((record) => Object.freeze({ sessionId: record.sessionId, reachability: "unknown" as const })); }
-	async listActivations(excludeSessionId?: string): Promise<readonly WindowsRecord[]> { try { const value = await this.host.request("list", { ...(excludeSessionId === undefined ? {} : { excludeSessionId }) }); if (!Array.isArray(value.records) || value.records.length > 64) throw new Error(); return Object.freeze(value.records.map((record) => validRecord(record))); } catch { registryError(undefined); } }
+	async listActivations(excludeSessionId?: string): Promise<readonly WindowsRecord[]> { try { const value = await this.host.request("list", { ...(excludeSessionId === undefined ? {} : { excludeSessionId }) }); if (!Array.isArray(value.records) || value.records.length > 64) throw new Error(); return Object.freeze(value.records.map((record) => validRecord(record))); } catch (error) { registryError(error); } }
 	async resolve(sessionId: string): Promise<WindowsRecord> { try { return validRecord(await this.host.request("resolve", { sessionId })); } catch { registryError(undefined); } }
 	async removeOwn(record: PresenceRecord) { try { await this.host.request("remove", { record: validRecord(record as unknown as Record<string, unknown>) }); } catch { /* identity-bound owned cleanup is intentionally best effort */ } }
 	async startListener(sessionId: string): Promise<WindowsRecord> {

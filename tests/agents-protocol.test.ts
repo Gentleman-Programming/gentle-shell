@@ -13,6 +13,8 @@ import {
 	TERMINAL_RETENTION,
 	THREAD_ITEM,
 	isFinished,
+	redactedLine,
+	redactedTail,
 	type TaskRecord,
 } from "../lib/agents-protocol.ts";
 
@@ -22,36 +24,84 @@ function terminalError(message: Record<string, unknown>) {
 	return event as Extract<typeof event, { type: typeof TASK_EVENT.AGENT_END }>;
 }
 
-test("terminal assistant errors expose one closed category, never provider text (#2322)", () => {
-	const cases: Array<[string, Record<string, unknown>, string]> = [
-		["rate limit error type", { errorMessage: "429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}" }, "rate_limit"],
-		["too many requests", { errorMessage: "Too Many Requests" }, "rate_limit"],
-		["bare 429 status", { errorMessage: "429: {}" }, "rate_limit"],
-		["quota on a 429", { errorMessage: "429 You exceeded your current quota (insufficient_quota)" }, "quota"],
-		["invalid key", { errorMessage: "401 invalid x-api-key" }, "auth"],
-		["forbidden status", { errorMessage: "Provider (403): {}" }, "auth"],
-		["prompt too long", { errorMessage: "400 prompt is too long: 210000 tokens > 200000 maximum" }, "context_length"],
-		["context window raw stop reason", { rawStopReason: "model_context_window_exceeded" }, "context_length"],
-		["timed out", { errorMessage: "Request timed out." }, "timeout"],
-		["diagnostic timeout code", { diagnostics: [{ type: "stream", timestamp: 1, error: { message: "x", code: "ETIMEDOUT" } }] }, "timeout"],
-		["fetch failed", { errorMessage: "fetch failed" }, "network"],
-		["connection reset", { errorMessage: "read ECONNRESET" }, "network"],
-		["overloaded", { errorMessage: "529 {\"type\":\"overloaded_error\"}" }, "provider_unavailable"],
-		["bad gateway status", { errorMessage: "502: <html>" }, "provider_unavailable"],
-		["invalid request", { errorMessage: "400 invalid_request_error: messages.0 is malformed" }, "invalid_request"],
-		["unmatched provider text", { errorMessage: "Provider finish_reason: content_filter" }, "unavailable"],
-		["token count is not a status", { errorMessage: "stopped after 500 tokens" }, "unavailable"],
-		["no error message", {}, "unavailable"],
-		["non-string error message", { errorMessage: { status: 429 } }, "unavailable"],
-		["raw stop reason that is not an identifier", { rawStopReason: "rate limit <script>" }, "unavailable"],
-		["signal beyond the scan bound", { errorMessage: `${"x".repeat(5000)} rate limit` }, "unavailable"],
+test("terminal assistant errors expose one closed category plus the sanitized provider cause (#2322, #3027)", () => {
+	const cases: Array<[string, Record<string, unknown>, string, string | undefined]> = [
+		["rate limit error type", { errorMessage: "429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}" }, "rate_limit", "429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}"],
+		["too many requests", { errorMessage: "Too Many Requests" }, "rate_limit", "Too Many Requests"],
+		["bare 429 status", { errorMessage: "429: {}" }, "rate_limit", "429: {}"],
+		["quota on a 429", { errorMessage: "429 You exceeded your current quota (insufficient_quota)" }, "quota", "429 You exceeded your current quota (insufficient_quota)"],
+		["invalid key", { errorMessage: "401 invalid x-api-key" }, "auth", "401 invalid x-api-key"],
+		["forbidden status", { errorMessage: "Provider (403): {}" }, "auth", "Provider (403): {}"],
+		["prompt too long", { errorMessage: "400 prompt is too long: 210000 tokens > 200000 maximum" }, "context_length", "400 prompt is too long: 210000 tokens > 200000 maximum"],
+		["context window raw stop reason", { rawStopReason: "model_context_window_exceeded" }, "context_length", undefined],
+		["timed out", { errorMessage: "Request timed out." }, "timeout", "Request timed out."],
+		["diagnostic timeout code", { diagnostics: [{ type: "stream", timestamp: 1, error: { message: "x", code: "ETIMEDOUT" } }] }, "timeout", undefined],
+		["fetch failed", { errorMessage: "fetch failed" }, "network", "fetch failed"],
+		["connection reset", { errorMessage: "read ECONNRESET" }, "network", "read ECONNRESET"],
+		["overloaded", { errorMessage: "529 {\"type\":\"overloaded_error\"}" }, "provider_unavailable", "529 {\"type\":\"overloaded_error\"}"],
+		["bad gateway status", { errorMessage: "502: <html>" }, "provider_unavailable", "502: <html>"],
+		["invalid request", { errorMessage: "400 invalid_request_error: messages.0 is malformed" }, "invalid_request", "400 invalid_request_error: messages.0 is malformed"],
+		["unmatched provider text", { errorMessage: "Provider finish_reason: content_filter" }, "unavailable", "Provider finish_reason: content_filter"],
+		["token count is not a status", { errorMessage: "stopped after 500 tokens" }, "unavailable", "stopped after 500 tokens"],
+		["no error message", {}, "unavailable", undefined],
+		["non-string error message", { errorMessage: { status: 429 } }, "unavailable", undefined],
+		["raw stop reason that is not an identifier", { rawStopReason: "rate limit <script>" }, "unavailable", undefined],
+		["signal beyond the scan bound", { errorMessage: `${"x".repeat(5000)} rate limit` }, "unavailable", undefined],
 	];
-	for (const [name, message, category] of cases) {
-		assert.deepEqual(terminalError(message), { type: TASK_EVENT.AGENT_END, text: "", outcome: "error", diagnostic: `assistant reported an error (${category})`, errorCategory: category }, name);
+	for (const [name, message, category, detail] of cases) {
+		const expected = detail === undefined
+			? { type: TASK_EVENT.AGENT_END, text: "", outcome: "error", diagnostic: `assistant reported an error (${category})`, errorCategory: category }
+			: { type: TASK_EVENT.AGENT_END, text: "", outcome: "error", diagnostic: `assistant reported an error (${category}): ${detail}`, errorCategory: category, detail };
+		assert.deepEqual(terminalError(message), expected, name);
 	}
 });
 
-test("terminal error categories never carry provider payload into the event or the task (#2322)", () => {
+test("terminal error detail is one bounded line with secrets, URLs and home paths redacted (#3027)", () => {
+	const cases: Array<[string, string, string]> = [
+		["key=value", "WebSocket error: secret=never-copy", "WebSocket error: secret=[redacted]"],
+		["bearer", "401 Authorization: Bearer never-copy-abc", "401 Authorization: [redacted]"],
+		["token label", "invalid token: never-copy-abc", "invalid token: [redacted]"],
+		["json secret field", "400 {\"api_key\":\"never-copy\",\"error\":\"bad\"}", "400 {\"api_key\":\"[redacted]\",\"error\":\"bad\"}"],
+		["provider key shape", "401 incorrect key sk-proj-nevercopy123", "401 incorrect key [redacted]"],
+		["url query and userinfo", "connect failed https://user:never-copy@private.example/v1?key=never-copy", "connect failed [url]"],
+		["home path", "ENOENT open /Users/someone/.config/settings.json", "ENOENT open ~/.config/settings.json"],
+		["linux home path", "ENOENT open /home/someone/x", "ENOENT open ~/x"],
+		["windows home path", "ENOENT open C:\\Users\\someone\\x", "ENOENT open ~\\x"],
+		["multi-line collapses", "503 Service Unavailable\n\tupstream connect error", "503 Service Unavailable upstream connect error"],
+	];
+	for (const [name, errorMessage, detail] of cases) {
+		const event = terminalError({ errorMessage });
+		assert.equal(event.detail, detail, name);
+		assert.equal(JSON.stringify(event).includes("never-copy"), false, name);
+		assert.equal(JSON.stringify(event).includes("someone"), false, name);
+	}
+	const long = terminalError({ errorMessage: `request too large ${"word ".repeat(200)}` });
+	assert.equal(long.detail?.length, 300);
+	assert.ok(long.detail?.startsWith("request too large word"));
+	assert.ok(long.detail?.endsWith("…"));
+	assert.equal(/[\r\n]/.test(long.diagnostic ?? ""), false);
+});
+
+// T3 (L18): provider token shapes and secret labels followed by a space reached the detail and the running-command tail.
+for (const token of /* fixtures assembled at runtime so secret scanners never see a token-shaped literal */ ["github" + "_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz", "npm" + "_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "glpat" + "-ABCDEFGHIJ1234567890", "xo" + "xb-1234567890-0987654321-ABCDEFGHIJKLmnopqrstuv"]) { test(`S15/S19: ${token.slice(0, 6)} tokens are redacted`, () => { assert.ok(!redactedLine(`429 from provider: ${token} retry`, 300).includes(token.slice(-12))); assert.ok(!redactedTail(`a\n${token}\nb`, 5, 600).includes(token.slice(-12))); }); }
+
+test("S15/S19: a secret label followed by a space redacts its value and leaves ordinary prose intact", () => {
+	const cases: Array<[string, string]> = [
+		["auth failed: aws_secret_access_key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY rejected", "auth failed: aws_secret_access_key [redacted] rejected"],
+		["401 API key abcd1234efgh5678 is invalid", "401 API key [redacted] is invalid"],
+		["401 api key: never-copy-1 is invalid", "401 api key: [redacted] is invalid"],
+		["login with password hunter22 failed", "login with password [redacted] failed"],
+		["token ghx-never-copy-9 expired", "token [redacted] expired"],
+		["401 Invalid API key provided; the token expired, rotate the secret manager password soon", "401 Invalid API key provided; the token expired, rotate the secret manager password soon"],
+		["400 prompt is too long: 210000 tokens > 200000 maximum", "400 prompt is too long: 210000 tokens > 200000 maximum"],
+	];
+	for (const [input, expected] of cases) {
+		assert.equal(redactedLine(input, 300), expected, input);
+		assert.equal(redactedTail(`a\n${input}`, 5, 600), `a\n${expected}`, input);
+	}
+});
+
+test("terminal error categories never carry provider secrets into the event or the task (#2322)", () => {
 	const secret = "sk-live-never-copy-7f3a";
 	const event = terminalError({ errorMessage: `429 rate limit for key ${secret} at https://private.example/v1`, rawStopReason: "error", diagnostics: [{ type: "stream", timestamp: 1, error: { message: secret, code: secret } }] });
 	assert.equal(event.errorCategory, "rate_limit");
@@ -61,8 +111,8 @@ test("terminal error categories never carry provider payload into the event or t
 	store.add(record({ status: TASK_STATUS.RUNNING }));
 	store.apply("t1", event, 2);
 	const task = store.get("t1");
-	assert.equal(task?.error, "assistant reported an error (rate_limit)");
-	assert.equal(task?.lastStep, "assistant reported an error (rate_limit)");
+	assert.equal(task?.error, "assistant reported an error (rate_limit): 429 rate limit for key [redacted] at [url]");
+	assert.equal(task?.lastStep, "assistant reported an error (rate_limit): 429 rate limit for key [redacted] at [url]");
 	assert.equal(task?.result, null);
 	assert.equal(JSON.stringify(task).includes("never-copy"), false);
 	assert.equal(JSON.stringify(store.thread("t1")).includes("never-copy"), false);
@@ -153,7 +203,7 @@ test("normalizeRpcEvent maps pi RPC events to task deltas and ignores the rest",
 	assert.deepEqual(normalizeRpcEvent({ type: "tool_execution_end", toolCallId: "c1", toolName: "bash", isError: true, result: { content: [{ type: "text", text: "boom" }] } }), [{ type: TASK_EVENT.TOOL_END, callId: "c1", output: "boom", isError: true }]);
 	assert.deepEqual(normalizeRpcEvent({ type: "turn_end" }), [{ type: TASK_EVENT.TURN_END }]);
 	assert.deepEqual(normalizeRpcEvent({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done." }], stopReason: "stop" }] }), [{ type: TASK_EVENT.AGENT_END, text: "done.", outcome: "success" }]);
-	assert.deepEqual(normalizeRpcEvent({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "WebSocket error with untrusted provider payload" }] }), [{ type: TASK_EVENT.AGENT_END, text: "", outcome: "error", diagnostic: "assistant reported an error (network)", errorCategory: "network" }]);
+	assert.deepEqual(normalizeRpcEvent({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "WebSocket error with untrusted provider payload" }] }), [{ type: TASK_EVENT.AGENT_END, text: "", outcome: "error", diagnostic: "assistant reported an error (network): WebSocket error with untrusted provider payload", errorCategory: "network", detail: "WebSocket error with untrusted provider payload" }]);
 	assert.deepEqual(normalizeRpcEvent({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "aborted" }] }), [{ type: TASK_EVENT.AGENT_END, text: "", outcome: "aborted", diagnostic: "assistant aborted" }]);
 	assert.deepEqual(normalizeRpcEvent({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "stop" }] }), [{ type: TASK_EVENT.AGENT_END, text: "", outcome: "empty", diagnostic: "assistant returned no final report" }]);
 	assert.deepEqual(normalizeRpcEvent({ type: "agent_settled" }), [{ type: TASK_EVENT.AGENT_SETTLED }]);

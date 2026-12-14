@@ -29,12 +29,18 @@ export interface SessionProfileBinding {
 	readonly origin: SessionProfileOrigin;
 	readonly modelProfiles: AgentModelConfig;
 	readonly startup?: SessionProfileStartupState;
+	/** B1 (gentle-shell#3840): an edited private copy; the name is provenance, the copy is the authority. */
+	readonly snapshot?: true;
+	/** Digest of the source definition at snapshot time; notice evidence only, never routing. */
+	readonly sourceDigest?: string;
 }
 
 /** Record provenance for one binding; omitted fields keep today's explicit choice. */
 export interface SessionProfileBindingProvenance {
 	origin?: SessionProfileOrigin;
 	startup?: SessionProfileStartupState;
+	snapshot?: true;
+	sourceDigest?: string;
 }
 
 const bindingsRegistryKey = Symbol.for("gentle-pi:session-profile-bindings");
@@ -87,8 +93,14 @@ function cloneProfiles(profiles: AgentModelConfig): AgentModelConfig {
 }
 
 function cloneBinding(binding: SessionProfileBinding): SessionProfileBinding {
-	const { startup } = binding;
-	const copy = { name: binding.name, origin: binding.origin, modelProfiles: cloneProfiles(binding.modelProfiles) };
+	const { startup, snapshot, sourceDigest } = binding;
+	const copy = {
+		name: binding.name,
+		origin: binding.origin,
+		modelProfiles: cloneProfiles(binding.modelProfiles),
+		...(snapshot === true ? { snapshot } : {}),
+		...(sourceDigest === undefined ? {} : { sourceDigest }),
+	};
 	if (startup === undefined) return copy;
 	return { ...copy, startup: startup === "none" ? startup : { ...startup, modelProfiles: cloneProfiles(startup.modelProfiles) } };
 }
@@ -105,9 +117,16 @@ export function bindSessionProfile(
 	modelProfiles: AgentModelConfig,
 	provenance: SessionProfileBindingProvenance = {},
 ): void {
-	const { origin = "user", startup } = provenance;
+	const { origin = "user", startup, snapshot, sourceDigest } = provenance;
 	startupNoneSessions().delete(sessionId);
-	bindingsBySession().set(sessionId, cloneBinding({ name, origin, modelProfiles, ...(startup === undefined ? {} : { startup }) }));
+	bindingsBySession().set(sessionId, cloneBinding({
+		name,
+		origin,
+		modelProfiles,
+		...(startup === undefined ? {} : { startup }),
+		...(snapshot === true ? { snapshot } : {}),
+		...(sourceDigest === undefined ? {} : { sourceDigest }),
+	}));
 	notifyBindingChange(sessionId);
 }
 
@@ -141,10 +160,37 @@ export function readSessionProfileStartupNone(sessionId: string | undefined): bo
 	return sessionId !== undefined && startupNoneSessions().has(sessionId);
 }
 
+// gentle-shell#3639: /new replaces the extension runtime, so the profile a
+// session leaves behind is handed to the next session's start process-wide.
+const leftByNewRegistryKey = Symbol.for("gentle-pi:session-profile-left-by-new");
+
+type ProfileLeftByNew = { readonly name: string; readonly targetSessionFile?: string };
+
+function leftByNewHolder(): { [leftByNewRegistryKey]?: ProfileLeftByNew } {
+	return globalThis as { [leftByNewRegistryKey]?: ProfileLeftByNew };
+}
+
+/** Remember the session profile a session leaves behind on `/new`, or forget any earlier one. */
+export function rememberSessionProfileLeftByNew(name: string | undefined, targetSessionFile?: string): void {
+	const holder = leftByNewHolder();
+	if (name === undefined) delete holder[leftByNewRegistryKey];
+	else holder[leftByNewRegistryKey] = { name, ...(targetSessionFile === undefined ? {} : { targetSessionFile }) };
+}
+
+/** Take, once, the profile the previous session left behind for this new session. */
+export function takeSessionProfileLeftByNew(sessionFile: string | undefined): string | undefined {
+	const holder = leftByNewHolder();
+	const left = holder[leftByNewRegistryKey];
+	delete holder[leftByNewRegistryKey];
+	if (left === undefined) return undefined;
+	return left.targetSessionFile === undefined || sessionFile === undefined || left.targetSessionFile === sessionFile ? left.name : undefined;
+}
+
 /** Testing-only reset of every binding. */
 export function resetSessionProfileBindingsForTesting(): void {
 	bindingsBySession().clear();
 	startupNoneSessions().clear();
+	delete leftByNewHolder()[leftByNewRegistryKey];
 }
 
 /**

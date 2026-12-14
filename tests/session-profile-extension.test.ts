@@ -6,6 +6,7 @@ import {
  mkdirSync,
  mkdtempSync,
  readFileSync,
+ realpathSync,
  renameSync,
  rmSync,
  writeFileSync,
@@ -56,6 +57,7 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
  agents?: boolean;
  routing?: Record<string, AgentRoutingEntry>;
  headless?: boolean;
+ name?: string;
 }) {
  const root = mkdtempSync(join(tmpdir(), "u3-public-"));
  const config = join(root, "config"),
@@ -320,6 +322,7 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
  const manager = memory
   ? SessionManager.inMemory(root)
   : SessionManager.create(root, join(root, "sessions"));
+ if (startup?.name) manager.appendSessionInfo(startup.name);
  if (flushed)
   manager.appendMessage({ role: "user", content: "fixture", timestamp: 1 });
  const first = await make(manager, {
@@ -622,6 +625,47 @@ test("U3 actual new/resume/tree/reload revoke stale public contexts without rest
  assert.ok(f.events.includes("start:resume"));
 });
 
+const droppedProfileNotice = /applied only to the previous session/;
+
+test("#3639 /new says the session profile stayed with the previous session", async (t) => {
+ const f = await fixture(t, false, false, "live", { env: {} });
+ await f.enter("team");
+ const before = f.notices.length;
+ await f.runtime.newSession();
+ assert.deepEqual([f.binding()?.name, f.binding()?.origin], ["live", "global"], "/new still starts from the shared profile, not the previous session's choice");
+ assert.deepEqual(
+  f.notices.slice(before).filter((n) => droppedProfileNotice.test(n.text)),
+  [{
+   text: 'Session profile "team" applied only to the previous session; this new session uses "live". To use "team" here, open /gentle:profiles and choose Use in this session.',
+   severity: "info",
+  }],
+ );
+});
+
+test("#3639 reload, /new without a choice, and a choice equal to the new start add no dropped-profile notice", async (t) => {
+ const f = await fixture(t, false, true, "live", { env: {} });
+ await f.enter("team");
+ await f.runtime.session.reload();
+ assert.equal(f.binding()?.name, "team", "reload keeps the session profile");
+ await f.runtime.newSession();
+ await f.runtime.newSession();
+ await f.enter("live");
+ await f.runtime.newSession();
+ assert.equal(f.notices.filter((n) => droppedProfileNotice.test(n.text)).length, 1, "only the /new that left team behind");
+});
+
+test("#3639 in follow mode /new compares the dropped profile with the current defaults", async (t) => {
+ const f = await fixture(t, false, true, "live", { env: { GENTLE_PI_PROFILE_FOLLOW: "1" } });
+ await f.enter("live");
+ await f.runtime.newSession();
+ assert.equal(f.notices.some((n) => droppedProfileNotice.test(n.text)), false, "the new session follows live, the profile it left");
+ await f.enter("team");
+ await f.runtime.newSession();
+ assert.deepEqual(f.notices.filter((n) => droppedProfileNotice.test(n.text)).map((n) => n.text), [
+  'Session profile "team" applied only to the previous session; this new session uses "live". To use "team" here, open /gentle:profiles and choose Use in this session.',
+ ]);
+});
+
 for (const transition of ["fork", "tree", "reload", "new"] as const)
  test(`U3 pending Enter serializes before ${transition} on actual public SDK`, async (t) => {
   const f = await fixture(t);
@@ -822,8 +866,17 @@ for (const reason of ["new", "resume", "fork"] as const)
   f.settingsUnchanged();
  });
 
+test("#3417 a fresh named session applies and announces its worktree profile", async (t) => {
+ const f = await fixture(t, false, false, "team", { env: {}, layer: "repo", name: "test" });
+ assert.deepEqual({
+  model: f.runtime.session.model?.id,
+  thinking: f.runtime.session.thinkingLevel,
+  announced: f.notices.some((n) => n.text.includes('profile "live"') && n.text.includes("This session now runs on openai/gpt-5.2 · high.")),
+ }, { model: "gpt-5.2", thinking: "high", announced: true });
+});
+
 test("A3 an existing conversation does not switch at process startup", async (t) => {
- const f = await fixture(t, false, true, "live", { env: {} });
+ const f = await fixture(t, false, true, "live", { env: {}, name: "test" });
  assert.equal(f.runtime.session.model?.id, "gpt-4o");
  assert.equal(f.authCalls(), 0);
  assert.equal(f.family().length, 0, "A3 S3: a session from before A2 writes nothing");
@@ -901,7 +954,8 @@ for (const active of ["live", undefined] as const)
   assert.ok(frozen, "own start froze the session's inherited routing");
   assert.equal(frozen.profile?.name, active);
   f.settingsUnchanged();
-  const foreign = join(f.root, "foreign");
+  // repository_root must be canonical; macOS tmpdir() is a symlink (/var -> /private/var).
+  const foreign = join(realpathSync(f.root), "foreign");
   execFileSync("git", ["init", "--quiet", `--template=${join(f.root, "git-template")}`, foreign]);
   const foreignIdentity = resolveSessionWorktree(foreign, f.root)!;
   assert.ok(foreignIdentity);

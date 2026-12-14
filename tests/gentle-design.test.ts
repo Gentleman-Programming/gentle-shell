@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import gentleDesign, { DESIGN_COMMAND_NAME } from "../extensions/gentle-design.ts";
@@ -77,6 +77,14 @@ function writeDesign(cwd: string, slug: string, title: string, mtimeSeconds?: nu
 	writeFileSync(join(cwd, "design", slug, "01-a.html"), "<h1>A</h1>");
 	if (mtimeSeconds !== undefined) utimesSync(manifest, mtimeSeconds, mtimeSeconds);
 }
+
+// Gentle Shell exports GENTLE_DESIGN_OPEN_BROWSER=0, and the canvas reads process.env when
+// no env is passed; tests that want it pass an explicit env, so the host's value never leaks.
+const hostOpenBrowser = process.env.GENTLE_DESIGN_OPEN_BROWSER;
+delete process.env.GENTLE_DESIGN_OPEN_BROWSER;
+after(() => {
+	if (hostOpenBrowser !== undefined) process.env.GENTLE_DESIGN_OPEN_BROWSER = hostOpenBrowser;
+});
 
 const unexpectedServer = async (): Promise<DesignCanvasServer> => { throw new Error("no canvas server expected"); };
 const unexpectedBrowser = async (): Promise<OpenInBrowserResult> => { throw new Error("no browser expected"); };
@@ -916,6 +924,80 @@ test("the skill's Design system sync section names both files and the self-check
 	for (const part of ["design/system.md", "design/system.html", "1440", "Self-check", "never edit"]) {
 		assert.ok(section.includes(part), `the section mentions ${part}`);
 	}
+});
+
+test("the skill's sync records motion apart from shadows, and 3D briefs get a scene under stated limits", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Design system sync");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of ["motion (durations, easing curves, stagger, and reduced-motion behavior)", "Keep shadows and motion in separate `##` sections", "shadows, motion)"]) {
+		assert.ok(section.includes(part), `the sync section mentions ${part}`);
+	}
+	const gates = source.slice(source.indexOf("## Decision Gates"), source.indexOf("## Before designing"));
+	const row = gates.split("\n").find((line) => line.includes("3D, WebGL, a camera journey, or timeline animation"));
+	assert.ok(row, "a decision gate routes 3D and timeline briefs");
+	for (const part of ["cannot load from a CDN", "Self-contained 3D scenes", "Vendored libraries", "motion-and-spatial.md", "never a runtime fetch of a model or a texture"]) assert.ok(row.includes(part), `the gate says ${part}`);
+});
+
+// A vendored library is the one exception to the self-contained artboard, so its conditions are the contract.
+test("a vendored library is allowed only with its provenance, its license and a scene that still degrades", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Vendored libraries");
+	assert.ok(start > 0, "the skill documents the vendored libraries rule");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of [
+		"design/<slug>/vendor/",
+		"same-origin with a relative path",
+		"vendor/README.md",
+		"sha256",
+		"the license text ships beside it",
+		"One library per design",
+		"connect-src 'none'",
+		"self-contained for everything else",
+		"still degrades",
+	]) assert.ok(section.includes(part), `the rule states ${part}`);
+	const hardRules = source.slice(source.indexOf("## Hard Rules"), source.indexOf("## Decision Gates"));
+	assert.ok(hardRules.includes("Vendored libraries"), "the self-contained hard rule names its one exception");
+});
+
+// A hand-written scene is allowed; the limits that make it safe and visible are what the skill must state.
+test("the self-contained 3D rule names its limits and the traps that cost a debugging session", () => {
+	const source = readFileSync(SKILL_PATH, "utf8");
+	const start = source.indexOf("## Self-contained 3D scenes");
+	assert.ok(start > 0, "the skill documents the self-contained 3D scenes rule");
+	const section = source.slice(start, source.indexOf("\n## ", start + 1));
+	for (const part of [
+		"Hand-write the WebGL",
+		"experimental-webgl",
+		"transform-style: preserve-3d",
+		"One turn, then still",
+		"prefers-reduced-motion: reduce",
+		"canvas[hidden]",
+		"node --check",
+		"frustum",
+	]) assert.ok(section.includes(part), `the rule states ${part}`);
+	for (const banned of ["three.js", "GLTF"]) assert.ok(/never|no |without/i.test(section), `the rule constrains ${banned} by naming what it excludes`);
+});
+
+const SERVER_PATH = fileURLToPath(new URL("../lib/design-canvas-server.ts", import.meta.url));
+
+// The gate tells the agent what the artboard policy blocks, so the wording and the directives have to
+// move together: relaxing the policy (WebAssembly support, a cross-origin source) fails here instead
+// of leaving the guidance quietly wrong.
+test("the 3D gate's CSP claim matches the directives the artboard policy actually sets", () => {
+	const server = readFileSync(SERVER_PATH, "utf8");
+	const start = server.indexOf("function artboardCsp");
+	const end = server.indexOf("\n\tasync function serveFile", start);
+	assert.ok(start > 0, "the artboard policy is still declared as artboardCsp");
+	const policy = server.slice(start, end === -1 ? server.length : end);
+	assert.match(policy, /"sandbox allow-scripts"/, "the policy slice covers the whole directive list");
+	assert.match(policy, /connect-src 'none'/, "network loads are blocked by connect-src 'none'");
+	assert.doesNotMatch(policy, /'unsafe-eval'|'wasm-unsafe-eval'/, "WebAssembly stays blocked without an eval source");
+	assert.doesNotMatch(policy, /https:|\*/, "no cross-origin source is allowed");
+	assert.doesNotMatch(policy, /script-src/, "scripts follow default-src, so no script-src widens them");
+	const gate = readFileSync(SKILL_PATH, "utf8").split("\n").find((line) => line.includes("3D, WebGL"));
+	assert.ok(gate, "the skill gates 3D and WebGL briefs");
+	for (const mechanism of ["cross-origin modules", "network loads", "WebAssembly"]) assert.ok(gate.includes(mechanism), `the gate names ${mechanism}, which the policy blocks`);
 });
 
 test("skills/design/SKILL.md is named gentle-design and documents the manifest fields", () => {

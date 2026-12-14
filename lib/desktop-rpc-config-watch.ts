@@ -5,7 +5,8 @@
 // that turns "something in one of these owner directories changed" into one
 // debounced callback. Neither ever throws into the caller: a directory that
 // cannot be watched (missing, unsupported platform, watcher limits) is skipped,
-// and a watcher that later errors is closed. Revisions stay the source of truth;
+// and a watcher that later errors is closed and re-armed, a bounded number of
+// times per directory. Revisions stay the source of truth;
 // this module only decides *when* to recompute them.
 
 import { existsSync, watch as fsWatch } from "node:fs";
@@ -36,14 +37,18 @@ export const realDesktopChangeTimers: DesktopChangeTimers = {
  * cannot be watched; the caller treats a throw as "no watcher here". When the
  * directory itself disappears the watcher closes itself and calls `onChange`
  * one last time with `removed: true`, so the caller can watch for its return.
+ * `onClosed`, when given, is called if the watcher closes itself on a runtime
+ * error, so the caller knows it is no longer open.
  */
 export type DesktopDirectoryWatch = (
 	dir: string,
 	onChange: (filename: string | undefined, removed?: boolean) => void,
+	onClosed?: () => void,
 ) => () => void;
 
 /**
- * `fs.watch` on a directory, non-persistent; a runtime error closes it silently.
+ * `fs.watch` on a directory, non-persistent; a runtime error closes it and
+ * calls `onClosed`, so the caller can re-arm it.
  *
  * When the watched directory itself is removed, Windows keeps reporting events
  * for it indefinitely, which keeps the process alive and never reaches the
@@ -51,7 +56,7 @@ export type DesktopDirectoryWatch = (
  * next event and reports `removed`; `DesktopDirectoryWatcher` then watches the
  * nearest existing ancestor until the directory comes back.
  */
-export const watchDesktopDirectory: DesktopDirectoryWatch = (dir, onChange) => {
+export const watchDesktopDirectory: DesktopDirectoryWatch = (dir, onChange, onClosed) => {
 	let closed = false;
 	const close = () => {
 		if (closed) return;
@@ -71,7 +76,10 @@ export const watchDesktopDirectory: DesktopDirectoryWatch = (dir, onChange) => {
 		}
 		onChange(typeof filename === "string" && filename.length > 0 ? basename(filename) : undefined);
 	});
-	watcher.on("error", close);
+	watcher.on("error", () => {
+		close();
+		onClosed?.();
+	});
 	return close;
 };
 
@@ -116,6 +124,9 @@ export function createDesktopDebouncer(timers: DesktopChangeTimers, ms: number, 
 	};
 }
 
+/** Re-arms after runtime watcher errors with no event in between before giving up. */
+const MAX_CONSECUTIVE_REARMS = 3;
+
 /** One owner directory and the entry names in it that belong to a store. */
 export interface DesktopWatchTarget {
 	dir: string;
@@ -137,6 +148,9 @@ export interface DesktopDirectoryWatcherOptions {
  * a recompute; an event without a name is always relevant, because some
  * platforms never report one.
  *
+ * A watcher that closes itself on a runtime `error` is re-armed the same way
+ * (the directory, else its nearest ancestor), a bounded number of times.
+ *
  * A target directory that does not exist yet (a project without `.pi/`, a fresh
  * `<git common dir>/gentle-ai/`) is watched through its nearest existing
  * ancestor, non-recursively, for the creation of the next path segment only.
@@ -152,6 +166,8 @@ export class DesktopDirectoryWatcher {
 	private readonly debouncer: DesktopDebouncer;
 	private readonly closers = new Set<() => void>();
 	private disposed = false;
+	/** Runtime-error re-arms per target directory since its last delivered event; bounded so a persistent error cannot spin. */
+	private readonly rearms = new Map<string, number>();
 
 	constructor(onChange: () => void, options: DesktopDirectoryWatcherOptions = {}) {
 		this.watch = options.watch ?? watchDesktopDirectory;
@@ -176,6 +192,11 @@ export class DesktopDirectoryWatcher {
 		return this.closers.size;
 	}
 
+	/** Whether at least one directory or ancestor watcher is currently open. */
+	get active(): boolean {
+		return !this.disposed && this.closers.size > 0;
+	}
+
 	/** Whether a detected change is still waiting for its debounced recompute. */
 	hasPending(): boolean {
 		return !this.disposed && this.debouncer.pending();
@@ -198,7 +219,7 @@ export class DesktopDirectoryWatcher {
 			present = false;
 		}
 		if (present) {
-			const close = this.open(dir, (filename, removed) => {
+			const close = this.open(dir, dir, (filename, removed) => {
 				if (removed) {
 					// The real watcher already closed itself; watch for the directory
 					// to come back, and recompute: its stores just changed.
@@ -209,13 +230,13 @@ export class DesktopDirectoryWatcher {
 				}
 				if (filename !== undefined && !names.has(filename)) return;
 				this.debouncer.schedule();
-			});
+			}, () => this.rearm(dir, names));
 			return;
 		}
 		const pending = this.nearestExisting(dir);
 		if (!pending) return;
 		let upgraded = false;
-		const close = this.open(pending.ancestor, (filename) => {
+		const close = this.open(pending.ancestor, dir, (filename) => {
 			if (upgraded) return;
 			if (filename !== undefined && filename !== basename(pending.next)) return;
 			let created: boolean;
@@ -229,7 +250,23 @@ export class DesktopDirectoryWatcher {
 			if (close) this.release(close);
 			this.arm(dir, names);
 			this.debouncer.schedule();
-		});
+		}, () => this.rearm(dir, names));
+	}
+
+	/**
+	 * A watcher closed itself on a runtime error (Windows can report a deleted
+	 * directory this way): watch the directory again, or its nearest ancestor if
+	 * it is gone, and recompute once because its stores may have changed while
+	 * unwatched. Bounded: consecutive errors with no event in between stop
+	 * re-arming (counted per directory, so a healthy neighbour cannot reset the
+	 * cap), and a re-arm that cannot open leaves the watcher inactive.
+	 */
+	private rearm(dir: string, names: ReadonlySet<string>): void {
+		const count = this.rearms.get(dir) ?? 0;
+		if (this.disposed || count >= MAX_CONSECUTIVE_REARMS) return;
+		this.rearms.set(dir, count + 1);
+		this.arm(dir, names);
+		this.debouncer.schedule();
 	}
 
 	/** The closest existing ancestor of `dir` and the missing child below it. */
@@ -248,16 +285,29 @@ export class DesktopDirectoryWatcher {
 		return undefined;
 	}
 
-	/** Opens one watcher, or none: a directory that cannot be watched is skipped. */
+	/** Opens one watcher on `dir` for the target `key`, or none: a directory that cannot be watched is skipped. */
 	private open(
 		dir: string,
+		key: string,
 		onEvent: (filename: string | undefined, removed?: boolean) => void,
+		onError?: () => void,
 	): (() => void) | undefined {
 		try {
-			const close = this.watch(dir, (filename, removed) => {
-				if (this.disposed) return;
-				onEvent(filename, removed);
-			});
+			let opened: (() => void) | undefined;
+			const close = this.watch(
+				dir,
+				(filename, removed) => {
+					if (this.disposed) return;
+					this.rearms.delete(key);
+					onEvent(filename, removed);
+				},
+				// A watcher that closed itself on a runtime error is no longer open.
+				() => {
+					if (opened) this.closers.delete(opened);
+					onError?.();
+				},
+			);
+			opened = close;
 			if (this.disposed) {
 				safeClose(close);
 				return undefined;

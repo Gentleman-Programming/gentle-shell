@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import test from "node:test";
 import { requiredPaths } from "../scripts/verify-package-files.mjs";
 
@@ -11,6 +11,7 @@ const references = [
 	"references/browse-and-compare.md",
 	"references/composition-and-feedback.md",
 	"references/adaptive-interfaces.md",
+	"references/motion-and-spatial.md",
 ];
 const read = (path: string) => readFileSync(join(skillDir, path), "utf8");
 
@@ -39,10 +40,10 @@ test("the skill loads its bundled guidance through local links", () => {
 	}
 });
 
-test("the package contains only the skill and its four guidance documents", () => {
+test("the package contains only the skill and its five guidance documents", () => {
 	const files = readdirSync(skillDir, { recursive: true, withFileTypes: true })
 		.filter((entry) => entry.isFile())
-		.map((entry) => join(entry.parentPath, entry.name).slice(skillDir.length + 1));
+		.map((entry) => join(entry.parentPath, entry.name).slice(skillDir.length + 1).split(sep).join("/"));
 	assert.deepEqual(files.sort(), ["SKILL.md", ...references].sort());
 });
 

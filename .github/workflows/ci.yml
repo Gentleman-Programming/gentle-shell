@@ -75,7 +75,7 @@ jobs:
           GENTLE_PI_SKIP_GENTLE_AI_INSTALL: "1"
 
       - name: Run Darwin session transport tests
-        run: pnpm exec node --experimental-strip-types --test tests/agents-session-transport.test.ts tests/agents-session-transport-process.test.ts tests/gentle-agents.test.ts
+        run: pnpm exec node --experimental-strip-types --test tests/agents-session-transport.test.ts tests/agents-session-transport-process.test.ts tests/gentle-agents.test.ts tests/session-scratch.test.ts
 
       - name: Run coordinator portability tests
         run: pnpm exec node --experimental-strip-types --test tests/review-coordinator-runtime.test.ts
@@ -267,6 +267,16 @@ jobs:
       - name: Run Windows native consent boundary
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/native-review-consent.test.ts
+
+      - name: Run Windows verifier preparation
+        shell: pwsh
+        run: pnpm exec node --experimental-strip-types --test tests/verifier-preparation.test.ts
+
+      # os.tmpdir() is an 8.3 short path on the runner, so the #3482 lineage
+      # tests compare two spellings of one root only here.
+      - name: Run Windows review lineage recovery
+        shell: pwsh
+        run: pnpm exec node --experimental-strip-types --test tests/review-controller-native-recovery.test.ts
 
   # The installer suites import only Node built-ins and repository files, so no
   # dependency installation is needed.

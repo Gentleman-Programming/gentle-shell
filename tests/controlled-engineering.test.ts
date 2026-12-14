@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after, before } from "node:test";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxProvider, getCurrentSystemPrompt, type FauxResponseFactory } from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 
 // ---------------------------------------------------------------------------
@@ -29,7 +30,16 @@ Work the way the project already works:
   flags.
 - Do not create a new environment, container, database, test harness or
   tool path when the project has one. If the documented one fails, report
-  the failure with its output; do not build a replacement.`;
+  the failure with its output; do not build a replacement.
+
+Preserve current contracts:
+- If a change could break an existing guarantee, identify the caller,
+  documented behavior, domain invariant, reproduced fault or safety
+  boundary that establishes it. Reuse the rule that already enforces it.
+- Verify the effect where it matters: can the intended recipient use the
+  result? A success signal alone is not proof. On rejection, check that
+  protected state stayed intact. If you cannot observe the effect, say
+  what remains unverified. Do not add an abstraction just to prove it.`;
 const WRITER_BLOCK = `Before writing:
 - Name the evidence for each thing you will build: the user's words, a
   failing test, an observed failure, or a caller that exists today. A case
@@ -45,11 +55,13 @@ Each of these needs a requirement that names it; otherwise leave it out:
 - an interface, layer, wrapper or generic parameter with a single use
 - a second copy or recomputation of something another place already owns
 - a schema, contract version or compatibility path for data nothing ships
-- variants, extra artifacts or checks the request did not name
+- variants, extra artifacts or checks without evidence of a current need
 
 Verify in proportion:
-- The project's existing tests for what you changed, plus the test of each
-  rule you changed, are complete verification unless the user asked for more.
+- Run the relevant existing tests and test each changed rule. If an at-risk
+  contract is not covered, add the smallest regression test that would
+  catch its loss. Only that missing regression test overrides the test-first
+  rule to "add no other cases". Do not duplicate coverage or test hypothetical uses.
 - Anything beyond that (a scratch copy, an isolated environment, an extra
   script, a second pass) needs a reason from the request or a named risk.
   Say what you are about to do and why, in one line, before doing it.
@@ -67,8 +79,9 @@ change. Remove what has no reason. Close with \`Additions: none\` or one line
 per addition with its reason.`;
 const VERIFIER_BLOCK = `Verify in proportion:
 - Run the project's documented commands for what changed, in your copy of
-  the repository, plus the checks your task names. That is complete
-  verification unless your task asks for more.
+  the repository, plus the checks your task names. For an at-risk contract,
+  cite the covering test or report the concrete gap. Do not demand changes
+  for hypothetical uses or a preferred design alone.
 - Never create a container, database, toolchain or environment of your own.
   If a documented command cannot run from your copy, report that check as
   not verified, with the reason and the output; do not build a replacement.
@@ -81,6 +94,7 @@ const WRITER = `${COMMON}\n\n${WRITER_BLOCK}`;
 const VERIFIER = `${COMMON}\n\n${VERIFIER_BLOCK}`;
 
 const CHILD_FLAG = "GENTLE_PI_CONTROLLED_ENGINEERING";
+const REMINDER = "Continue the current task under Controlled Engineering. If the next change has no supporting evidence, do not make that change.";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 
@@ -174,6 +188,59 @@ test("S2/S6: an organic primary with the option on gets the writer section verba
 	assert.doesNotMatch(VERIFIER, /codegraph/i);
 });
 
+test("the first work request after a transition carries one reminder, including an overflow continuation", async (t) => {
+	writeProfiles();
+	const cwd = join(root, "project");
+	const faux = fauxProvider({ models: [{ id: "first" }, { id: "second" }] });
+	const modelRuntime = await ModelRuntime.create({ authPath: join(root, "auth.json"), modelsPath: null, modelsStorePath: join(root, "models.json"), allowModelNetwork: false, refreshOnCreate: false });
+	modelRuntime.registerNativeProvider(faux.provider);
+	await modelRuntime.setRuntimeApiKey(faux.provider.id, "fixture");
+	const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: true, keepRecentTokens: 1 } });
+	const resourceLoader = new DefaultResourceLoader({
+		cwd, agentDir: root, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+		extensionFactories: [createGentleAiExtension({ processEnv: fixtureEnvironment, nativeReviewCli: null, candidateViews: null, resolveTelemetryTriggerBinary: () => { throw new Error("offline fixture"); } })],
+	});
+	await resourceLoader.reload();
+	const { session } = await createAgentSession({ cwd, agentDir: root, modelRuntime, model: faux.getModel(), resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(cwd), noTools: "all" });
+	t.after(() => session.dispose());
+	const errors: string[] = [];
+	await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
+	const received: Array<{ rules: boolean; reminders: number }> = [];
+	const capture = (reply = fauxAssistantMessage("Done.")): FauxResponseFactory => context => {
+		const system = getCurrentSystemPrompt(context.messages);
+		received.push({ rules: system.includes(WRITER), reminders: occurrences(JSON.stringify(context.messages), REMINDER) });
+		return reply;
+	};
+	const check = async (label: string, rules: boolean, reminders: number) => {
+		faux.setResponses([capture()]);
+		await session.prompt(label);
+		assert.deepEqual(received.splice(0), [{ rules, reminders }], label);
+	};
+	await check("startup", false, 0);
+	writeProfiles({ orchestratorMode: "organic", controlledEngineering: true });
+	await check("off to on", true, 1);
+	await session.setModel(faux.getModel());
+	await check("same model, same enabled policy", true, 0);
+	await session.setModel(faux.getModel("second")!);
+	await check("different model", true, 1);
+	const summary = capture(fauxAssistantMessage("## Summary\nContinue."));
+	faux.setResponses([summary, summary]); // Pi may also summarize a split turn's prefix.
+	await session.compact();
+	assert.ok(received.length > 0);
+	for (const request of received.splice(0)) assert.deepEqual(request, { rules: false, reminders: 0 }, "no reminder to the summarizer");
+	await session.setModel(faux.getModel());
+	await check("compaction plus model switch", true, 1);
+	await check("ordinary turn", true, 0);
+	faux.setResponses([capture(fauxAssistantMessage("", { stopReason: "error", errorMessage: "maximum context length exceeded" })), summary, summary, capture()]);
+	await session.prompt("Recover and continue working.");
+	assert.deepEqual(received.splice(0), [{ rules: true, reminders: 0 }, { rules: false, reminders: 0 }, { rules: false, reminders: 0 }, { rules: true, reminders: 1 }], "overflow retry retains the rules and gets the reminder");
+	await check("after retry", true, 0);
+	writeProfiles();
+	await session.setModel(faux.getModel("second")!);
+	await check("disabled destination", false, 0);
+	assert.deepEqual(errors, []);
+});
+
 test("S1/S2: turning the option off removes either section and leaves the prompt of a profile that never had it", async () => {
 	writeProfiles();
 	const today = await build({ appendSystemPrompt: "" }, "ce-primary-toggle");
@@ -241,4 +308,71 @@ test("S3: a child with any other mark value, the old 1 included, or no mark gets
 		assert.equal(occurrences(prompt, VERIFIER), 0, `value=${String(value)}`);
 		assert.doesNotMatch(prompt, /## Controlled Engineering/, `value=${String(value)}`);
 	}
+});
+
+// ---------------------------------------------------------------------------
+// The English reminder must not flip the reply language: whenever it is injected, the
+// reply-language anchor is the last message of the request.
+// ---------------------------------------------------------------------------
+
+const ANCHOR_TYPE = "gentle-pi.reply-language";
+const REMINDER_TYPE = "gentle-pi.controlled-engineering-reminder";
+const HUMAN_TEXT = "Che, revisá por qué el writer no arranca";
+
+/** Real handlers; a model change on the second request triggers the reminder. */
+async function reminderRequest(sessionId: string, processEnv: NodeJS.ProcessEnv, messages: unknown[], recorded: string | undefined = HUMAN_TEXT, changeModel = true): Promise<Array<{ role?: string; customType?: string; content?: unknown }>> {
+	const handlers = new Map<string, Handler>();
+	const contextHandlers: Handler[] = [];
+	const pi = {
+		on(name: string, handler: Handler) { if (name === "context_with_system") contextHandlers.push(handler); else handlers.set(name, handler); },
+		events: { on() {}, emit() {} }, registerCommand() {}, registerTool() {}, getActiveTools: () => [], getFlag: () => undefined, sendMessage() {},
+	} as unknown as ExtensionAPI;
+	createGentleAiExtension({
+		nativeReviewCli: null,
+		processEnv: { ...fixtureEnvironment, GENTLE_PI_AGENTS_CHILD: "0", ...processEnv, GENTLE_AI_TELEMETRY: "0" },
+		resolveTelemetryTriggerBinary: () => join(root, "never-executed"),
+		telemetryTriggerSpawn: () => assert.fail("prompt fixtures must not spawn telemetry"),
+	})(pi);
+	const base = ctx(sessionId) as unknown as Record<string, unknown>;
+	const withModel = (id: string) => ({ ...base, model: { provider: "p", id } }) as unknown as ExtensionContext;
+	if (recorded !== undefined) await handlers.get("input")!({ type: "input", text: recorded, source: "interactive" }, withModel("a"));
+	await handlers.get("before_agent_start")!({ systemPrompt: "base", systemPromptOptions: { appendSystemPrompt: "" } }, withModel("a"));
+	const run = async (id: string, list: unknown[]) => {
+		let current = list;
+		for (const handler of contextHandlers) {
+			const next = await handler({ type: "context_with_system", messages: current }, withModel(id)) as { messages: unknown[] } | undefined;
+			if (next) current = next.messages;
+		}
+		return current;
+	};
+	await run("a", []);
+	return await run(changeModel ? "b" : "a", messages) as never;
+}
+const humanMessage = { role: "user", content: [{ type: "text", text: HUMAN_TEXT }], timestamp: 1 };
+const anchorMessage = { role: "custom", customType: ANCHOR_TYPE, content: `anchor «${HUMAN_TEXT}»`, display: false, timestamp: 2 };
+const summarize = (messages: Array<{ role?: string; customType?: string }>) => messages.map(message => message.customType ?? message.role);
+
+test("reminder with the human message at the tail: the request ends with [reminder, anchor] naming the human", async () => {
+	writeProfiles({ orchestratorMode: "organic", controlledEngineering: true });
+	const result = await reminderRequest("ce-anchor-tail", {}, [humanMessage]);
+	assert.deepEqual(summarize(result), ["user", REMINDER_TYPE, ANCHOR_TYPE]);
+	assert.ok(String(result.at(-1)!.content).includes(`«${HUMAN_TEXT}»`));
+});
+
+test("reminder with an anchor already at the tail: the reminder sits before it and there is one anchor", async () => {
+	writeProfiles({ orchestratorMode: "organic", controlledEngineering: true });
+	const result = await reminderRequest("ce-anchor-present", {}, [humanMessage, { role: "custom", customType: "gentle-agents.result", content: "done", display: true, timestamp: 1 }]);
+	assert.deepEqual(summarize(result), ["user", "gentle-agents.result", REMINDER_TYPE, ANCHOR_TYPE]);
+	assert.equal(summarize(result).filter(type => type === ANCHOR_TYPE).length, 1);
+});
+
+test("reminder in a delegated child: the reminder only, no anchor", async () => {
+	const result = await reminderRequest("ce-anchor-child", { GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_CONTROLLED_ENGINEERING: "writer" }, [humanMessage], undefined);
+	assert.deepEqual(summarize(result), ["user", REMINDER_TYPE]);
+});
+
+test("no reminder: the request is unchanged", async () => {
+	writeProfiles({ orchestratorMode: "organic", controlledEngineering: true });
+	const result = await reminderRequest("ce-anchor-none", {}, [humanMessage], HUMAN_TEXT, false);
+	assert.deepEqual(summarize(result), ["user"]);
 });

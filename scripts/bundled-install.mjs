@@ -383,13 +383,27 @@ const ownedRuntime = (directory, url, entry) => read(pathFor(process.platform).j
 // EACCES). Only those codes, and only on Windows, are retried after each
 // delay; a lock that never clears surfaces the original error.
 const WINDOWS_RENAME_RETRY_DELAYS_MS = [200, 400, 800, 1600];
+const retryable = (error, attempt, delays) => attempt < delays.length && ["EPERM", "EBUSY", "EACCES"].includes(error?.code);
 export async function renameWithWindowsRetry(from, to, { platform = process.platform, rename = renameSync, delays = WINDOWS_RENAME_RETRY_DELAYS_MS } = {}) {
 	if (platform !== "win32") return rename(from, to);
 	for (let attempt = 0; ; attempt += 1) {
 		try { return rename(from, to); }
 		catch (error) {
-			if (attempt >= delays.length || !["EPERM", "EBUSY", "EACCES"].includes(error?.code)) throw error;
+			if (!retryable(error, attempt, delays)) throw error;
 			await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+		}
+	}
+}
+/** renameWithWindowsRetry for the synchronous `current` swap and launcher
+ * replacement: the same schedule and error codes, sleeping with Atomics.wait.
+ */
+export function renameWithWindowsRetrySync(from, to, { platform = process.platform, rename = renameSync, delays = WINDOWS_RENAME_RETRY_DELAYS_MS } = {}) {
+	if (platform !== "win32") return rename(from, to);
+	for (let attempt = 0; ; attempt += 1) {
+		try { return rename(from, to); }
+		catch (error) {
+			if (!retryable(error, attempt, delays)) throw error;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[attempt]);
 		}
 	}
 }
@@ -850,9 +864,12 @@ export function activeVersion(layout) {
 function readHistory(layout) {
 	return (read(layout.history) ?? "").split("\n").filter((id) => VERSION_ID.test(id) && !id.includes(".."));
 }
+function siblingTemp(path) {
+	return pathFor(process.platform).join(pathFor(process.platform).dirname(path), `.${pathFor(process.platform).basename(path)}-${randomBytes(6).toString("hex")}`);
+}
 /** Replaces `path` by one rename of a freshly written sibling. */
 function replaceAtomically(path, write) {
-	const temp = pathFor(process.platform).join(pathFor(process.platform).dirname(path), `.${pathFor(process.platform).basename(path)}-${randomBytes(6).toString("hex")}`);
+	const temp = siblingTemp(path);
 	try {
 		write(temp);
 		renameSync(temp, path);
@@ -861,28 +878,76 @@ function replaceAtomically(path, write) {
 		throw error;
 	}
 }
+/** replaceAtomically for a file a Windows scanner or a running process may hold
+ * for a moment (`current`, the launcher): the rename is retried like a runtime
+ * publication (renameWithWindowsRetrySync; `retry` carries its test seams).
+ */
+function replaceAtomicallyWithRetry(path, write, retry = {}) {
+	const temp = siblingTemp(path);
+	try {
+		write(temp);
+		renameWithWindowsRetrySync(temp, path, retry);
+	} catch (error) {
+		if (stat(temp)) unlinkSync(temp);
+		throw error;
+	}
+}
 
 /** Switches `current` to an installed version with one rename (a relative
  * symlink on POSIX, a pointer file on Windows) and records it first in the
- * activation history. Returns { id, previous }.
+ * activation history; a transient Windows lock on the swap is retried
+ * (`retry`: renameWithWindowsRetry's options). Returns { id, previous }.
  */
-export function activateVersion(layout, id) {
+export function activateVersion(layout, id, retry = {}) {
 	versionDirectory(layout, id);
 	if (!installedVersion(layout, id)) throw new Error(`${id} is not an installed version`);
 	const previous = activeVersion(layout);
-	replaceAtomically(layout.current, (temp) => {
+	replaceAtomicallyWithRetry(layout.current, (temp) => {
 		if (layout.currentKind === "symlink") symlinkSync(`versions/${id}`, temp);
 		else writeFileSync(temp, `${id}\n`, { flag: "wx", mode: 0o600 });
-	});
+	}, retry);
 	const history = [...new Set([id, ...(previous ? [previous] : []), ...readHistory(layout)])];
 	replaceAtomically(layout.history, (temp) => writeFileSync(temp, `${history.join("\n")}\n`, { flag: "wx", mode: 0o600 }));
 	return { id, previous };
 }
 
+const LEASES = ".leases";
+/** Records that this process runs from versions/<id>: an empty file
+ * versions/.leases/<id>.<pid>. pruneVersions keeps a version while any of its
+ * leases names a live process. Returns the function that removes the lease
+ * (the caller runs it when the process exits; it never throws, and a lease it
+ * or a crash leaves behind is removed by the next prune once its pid is gone).
+ */
+export function holdVersion(layout, id, { pid = process.pid } = {}) {
+	versionDirectory(layout, id);
+	const directory = pathFor(process.platform).join(layout.versions, LEASES);
+	mkdirSync(directory, { recursive: true, mode: 0o700 });
+	const lease = pathFor(process.platform).join(directory, `${id}.${pid}`);
+	writeFileSync(lease, "", { mode: 0o600 });
+	// Runs from an exit listener: a lease that cannot be removed stays for a later prune, like a crashed process's.
+	return () => {
+		try { rmSync(lease, { force: true }); } catch {}
+	};
+}
+/** Whether a live process holds versions/<id>; leases of gone processes are removed.
+ * A pid reused by another process only keeps the version longer.
+ */
+function versionHeld(layout, id) {
+	const directory = pathFor(process.platform).join(layout.versions, LEASES);
+	let held = false;
+	for (const name of (stat(directory) ? readdirSync(directory) : []).filter((entry) => entry.startsWith(`${id}.`) && /^[0-9]+$/.test(entry.slice(id.length + 1)))) {
+		if (processAlive(Number(name.slice(id.length + 1)))) held = true;
+		else rmSync(pathFor(process.platform).join(directory, name), { force: true });
+	}
+	return held;
+}
+
 /** Deletes installed versions beyond the active one and the most recently
  * activated others, `keep` in all. Nothing is deleted unless `current` names an
- * installed version; the active one, unfinished installs and any folder
- * without our marker are never deleted. Returns the deleted ids.
+ * installed version; the active one, unfinished installs, any folder without
+ * our marker and any version a live Gentle Shell process still runs from
+ * (holdVersion) are never deleted; a held one is pruned by a later run. Returns
+ * the deleted ids.
  */
 export function pruneVersions(layout, keep = 2) {
 	const active = activeVersion(layout);
@@ -891,7 +956,7 @@ export function pruneVersions(layout, keep = 2) {
 	for (const id of readHistory(layout)) if (kept.size < Math.max(keep, 1) && installedVersion(layout, id)) kept.add(id);
 	const removed = [];
 	for (const name of readdirSync(layout.versions).sort()) {
-		if (name.startsWith(".") || kept.has(name) || !VERSION_ID.test(name) || !installedVersion(layout, name)) continue;
+		if (name.startsWith(".") || kept.has(name) || !VERSION_ID.test(name) || !installedVersion(layout, name) || versionHeld(layout, name)) continue;
 		rmSync(versionDirectory(layout, name), { recursive: true });
 		removed.push(name);
 	}
@@ -1218,7 +1283,7 @@ export function ensureLauncher(layout) {
 	}
 	if (existing && readFileSync(layout.launcher, "utf8") === text) return { written: false };
 	ensureDirectory(layout.bin, layout.platform);
-	replaceAtomically(layout.launcher, (temp) => {
+	replaceAtomicallyWithRetry(layout.launcher, (temp) => {
 		writeFileSync(temp, text, { flag: "wx", mode: 0o755 });
 		if (layout.platform !== "win32") chmodSync(temp, 0o755);
 	});

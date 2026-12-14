@@ -523,6 +523,8 @@ test("a sensitive outside path still denies first with its existing message", as
 });
 
 const autoDenied = { block: true, reason: "Auto denied this action: Fixture restriction. Find a materially safer alternative within the request, or ask the user; do not pursue the same effect through another tool." };
+// #3533: an interactive host offers the one-action Auto approval dialog after a denial; declining keeps the denial.
+const autoDeclined = { block: true, reason: `${autoDenied.reason} The user declined this action in the approval dialog.` };
 
 test("Normal asks for outside access and does not invoke Auto", async t => {
 	const f = fixture(t, { mode: "normal", approve: true });
@@ -532,9 +534,13 @@ test("Normal asks for outside access and does not invoke Auto", async t => {
 });
 
 test("Auto still classifies after outside consent, and its denial still wins", async t => {
-	const f = fixture(t, { mode: "auto", approve: true });
-	assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), autoDenied);
-	assert.deepEqual(f.prompts, [prompt("write", outside)]);
+	// The human grants the outside-path consent, then declines the separate Auto approval dialog.
+	let answers = 0;
+	const f = fixture(t, { mode: "auto", confirm: async () => ++answers === 1 });
+	assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), autoDeclined);
+	assert.equal(f.prompts.length, 2);
+	assert.deepEqual(f.prompts[0], prompt("write", outside));
+	assert.equal(f.prompts[1][0], "Auto could not approve this action");
 	assert.equal(f.classifications(), 1);
 });
 
@@ -581,7 +587,8 @@ test("Auto allows an unchanged worktree alias without asking", { skip: process.p
 	writeFileSync(inside, "fixture");
 	symlinkSync(inside, join(f.repo, "alias"), "file");
 	assert.equal(await f.call("read", { path: "alias" }), undefined);
-	assert.equal(f.classifications(), 1);
+	// An in-project read whose alias resolves inside the project runs without the classifier (#3533 S5).
+	assert.equal(f.classifications(), 0);
 	assert.deepEqual(f.prompts, []);
 	assert.deepEqual(f.permissionEvents, []);
 });
@@ -601,8 +608,9 @@ test("Auto is honored after an in-process subagent ends while the review reminde
 	const options = { appendSystemPrompt: "base" };
 	await f.emit("before_agent_start", { type: "before_agent_start", prompt: "task", systemPrompt: "", systemPromptOptions: options, agent: { name: "worker" } });
 	await f.emit("agent_end", { type: "agent_end", messages: [] });
-	assert.deepEqual(await f.call("read", { path: outside }), autoDenied);
-	assert.deepEqual(f.prompts, []);
+	assert.deepEqual(await f.call("read", { path: outside }), autoDeclined);
+	assert.equal(f.prompts.length, 1, "only the Auto approval dialog, declined by this fixture");
+	assert.equal(f.prompts[0][0], "Auto could not approve this action");
 	assert.equal(f.classifications(), 1);
 });
 

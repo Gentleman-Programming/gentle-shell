@@ -20,8 +20,8 @@ import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
 // Background subagents policy (issue #256).
 //
 // The policy loader mirrors loadRuntimeGuardrailsConfig: project file >
-// global file > env var > default off, strict schema decode, fail-closed to
-// "off" on any malformed input.
+// global file > env var > default on, strict schema decode, fail-closed to
+// "off" on any malformed file.
 //
 // Capability answers one question: is `subagent_run` callable? The live pi
 // tool registry answers it directly and wins when it carries any signal. With
@@ -128,15 +128,15 @@ test("strict decode rejects malformed shapes", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Cascade: project > global > env > default off
+// Cascade: project > global > env > default on
 // ---------------------------------------------------------------------------
 
-test("default is off with no file and no env", () => {
+test("default is on with no file and no env", () => {
 	const cwd = makeScratch("gp-bg-none-");
 	const configHome = join(makeScratch("gp-bg-home-"), "gentle-ai");
 	assert.equal(
 		loadBackgroundSubagentsPolicy(cwd, { gentlePiConfigHome: configHome, env: EMPTY_ENV }),
-		"off",
+		"on",
 	);
 });
 
@@ -177,14 +177,21 @@ test("env var applies only when no policy file exists, and only exact on|off", (
 		}),
 		"on",
 	);
+	assert.equal(
+		loadBackgroundSubagentsPolicy(cwd, {
+			gentlePiConfigHome: configHome,
+			env: { GENTLE_PI_BACKGROUND_SUBAGENTS: "off" },
+		}),
+		"off",
+	);
 	for (const invalid of ["1", "true", "ON", "yes", ""]) {
 		assert.equal(
 			loadBackgroundSubagentsPolicy(cwd, {
 				gentlePiConfigHome: configHome,
 				env: { GENTLE_PI_BACKGROUND_SUBAGENTS: invalid },
 			}),
-			"off",
-			`env value "${invalid}" must fail closed to off`,
+			"on",
+			`env value "${invalid}" is ignored, so the built-in default decides`,
 		);
 	}
 });
@@ -432,7 +439,7 @@ test("the resolver attributes the built-in default when nothing else decides", (
 		gentlePiConfigHome: configHome,
 		env: { GENTLE_PI_BACKGROUND_SUBAGENTS: "yes" },
 	});
-	assert.equal(resolution.policy, "off");
+	assert.equal(resolution.policy, "on");
 	assert.equal(resolution.source, "default");
 	assert.equal(
 		resolution.envValue,
@@ -606,8 +613,8 @@ test("no argument reports the effective policy, the deciding default, and the ca
 	assert.equal(
 		notice.message,
 		[
-			"background subagents: off (decided by built-in default; capability: absent)",
-			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default off.",
+			"background subagents: on (decided by built-in default; capability: absent)",
+			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default on.",
 		].join("\n"),
 	);
 });
@@ -649,7 +656,7 @@ test("no argument opens a selectable menu and applies the chosen sub-action", as
 		[
 			`background subagents: on (decided by global file ${globalFile}; capability: absent)`,
 			`Wrote on to the global file ${globalFile}.`,
-			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default off.",
+			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default on.",
 		].join("\n"),
 	);
 	assert.deepEqual(JSON.parse(readFileSync(globalFile, "utf8")), {
@@ -671,7 +678,7 @@ test("status names the project file that decided and the global file it shadows"
 		[
 			`background subagents: on (decided by project file ${join(cwd, ".pi", "gentle-ai", "background-subagents.json")}; capability: ready)`,
 			`The global file ${join(configHome, "background-subagents.json")} exists but is outranked by that project file.`,
-			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default off.",
+			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default on.",
 		].join("\n"),
 	);
 });
@@ -708,7 +715,7 @@ test("status calls an unrecognized environment value inert instead of silently i
 	});
 	assert.equal(
 		notice.message.split("\n")[0],
-		"background subagents: off (decided by built-in default; capability: absent)",
+		"background subagents: on (decided by built-in default; capability: absent)",
 	);
 	assert.ok(
 		notice.message.includes(
@@ -754,7 +761,7 @@ test("enable writes the global file and reports that it decides", async (t) => {
 		[
 			`background subagents: on (decided by global file ${globalFile}; capability: absent)`,
 			`Wrote on to the global file ${globalFile}.`,
-			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default off.",
+			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default on.",
 		].join("\n"),
 	);
 });
@@ -798,7 +805,7 @@ test("enable under an outranking project file writes the global file and says it
 			`background subagents: off (decided by project file ${projectFile}; capability: absent)`,
 			`Wrote on to the global file ${globalFile}.`,
 			`That global write does not take effect here: the project file ${projectFile} outranks it. Edit or remove that project file to let the global setting decide.`,
-			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default off.",
+			"Resolution order (first hit wins): project file, global file, GENTLE_PI_BACKGROUND_SUBAGENTS, built-in default on.",
 		].join("\n"),
 	);
 });

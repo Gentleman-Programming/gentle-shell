@@ -30,7 +30,9 @@ export const VOICE_SESSION_DEFAULTS = {
 } as const;
 
 const MAX_LINE = 64 * 1024;
-const MAX_LINES = 16;
+// Live partials (S3) can emit one line per cadence window for the whole
+// recording, far past the old handful of protocol messages.
+const MAX_LINES = 1024;
 const MAX_TEXT = 16 * 1024;
 const RECORDING_MARGIN_MS = 10_000;
 
@@ -122,6 +124,9 @@ export interface VoiceSessionOptions {
 	transcribeTimeoutMs?: number;
 	exitGraceMs?: number;
 	onStateChange?: (state: VoiceSessionState) => void;
+	// Live partials (S3): when set, the worker re-decodes while recording and
+	// each text so far arrives here. The TUI leaves it unset: no partials.
+	onPartial?: (text: string) => void;
 	// The pinned manifests are the default; overriding them selects other
 	// installed components under the same voice home, as the installer allows.
 	manifests?: { model?: VoiceModelManifest; runtime?: VoiceRuntimeManifest };
@@ -130,7 +135,7 @@ export interface VoiceSessionOptions {
 	nodeVersion?: string;
 }
 
-type WorkerMessage = { type: "recording" } | { type: "transcribing" } | { type: "result"; text: string; truncated: boolean } | { type: "error"; code: WorkerErrorCode };
+type WorkerMessage = { type: "recording" } | { type: "transcribing" } | { type: "partial"; text: string } | { type: "result"; text: string; truncated: boolean } | { type: "error"; code: WorkerErrorCode };
 
 const hasExactKeys = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 
@@ -149,6 +154,9 @@ function parseWorkerLine(line: string): WorkerMessage | undefined {
 		case "recording":
 		case "transcribing":
 			return hasExactKeys(record, ["schema", "type"]) ? { type: record.type } : undefined;
+		case "partial":
+			if (!hasExactKeys(record, ["schema", "type", "text"]) || typeof record.text !== "string" || record.text.length > MAX_TEXT) return undefined;
+			return { type: "partial", text: record.text };
 		case "result":
 			if (!hasExactKeys(record, ["schema", "type", "text", "truncated"]) || typeof record.text !== "string" || record.text.length > MAX_TEXT || typeof record.truncated !== "boolean") return undefined;
 			return { type: "result", text: record.text, truncated: record.truncated };
@@ -314,6 +322,7 @@ export class VoiceSession {
 			schema: VOICE_WORKER_SCHEMA,
 			type: "start",
 			target,
+			partials: this.options.onPartial !== undefined,
 			maxRecordingMs: this.options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs,
 			numThreads: VOICE_SESSION_DEFAULTS.numThreads,
 			runtime: { root, files: runtime.packages.flatMap((pkg) => pkg.requiredFiles.map((file) => `node_modules/${pkg.name}/${file}`)) },
@@ -389,6 +398,11 @@ export class VoiceSession {
 				// Sent after stop(), or on its own when the recording limit is reached.
 				if (this.currentState === "recording") this.enterTranscribing();
 				else if (this.currentState !== "transcribing") this.abort("protocol");
+				return;
+			case "partial":
+				// Live text so far; only meaningful while recording. Without a
+				// callback (the TUI) partials are dropped, never an error.
+				if (this.currentState === "recording") this.options.onPartial?.(message.text);
 				return;
 			case "result":
 				if (this.currentState !== "transcribing") return this.abort("protocol");

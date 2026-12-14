@@ -4,10 +4,26 @@ import { resolveGentlePiConfigHome, runningBundledPrefix } from "./gentle-shell-
 
 export { GENTLE_SHELL_CONFIG_HOME_ENV } from "./gentle-shell-bundled.ts";
 
+// Expand a leading tilde the way Pi and resolveAgentHomeDirectory do: a bare
+// `~` is the OS home and `~/...` (on Windows also `~\...`) hangs under it.
+// A `~user` form is not a lookup we invent, so it stays literal. Without this
+// a host-set `~/custom-agent` would be joined verbatim by consumers and land
+// under <cwd>/~/custom-agent instead of the home directory.
+function expandAgentHomeTilde(value: string, homeDir: string): string {
+	if (value === "~") return homeDir;
+	if (value.startsWith("~/") || (process.platform === "win32" && value.startsWith("~\\"))) {
+		return join(homeDir, value.slice(2));
+	}
+	return value;
+}
+
 // Pi Subagents resolves its global directory as `PI_CODING_AGENT_DIR || ~/.pi/agent`,
 // so an empty value must fall through here too or the two homes diverge again.
-export function resolveGentlePiAgentHome(env: NodeJS.ProcessEnv = process.env): string {
-	return env.GENTLE_PI_AGENT_HOME || env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+// `homeDir` defaults to the OS home; resolveAgentHomeDirectory passes its
+// caller's home so an injected home stays isolated in tests and hosts that
+// resolve against a home other than the process one.
+export function resolveGentlePiAgentHome(env: NodeJS.ProcessEnv = process.env, homeDir: string = homedir()): string {
+	return expandAgentHomeTilde(env.GENTLE_PI_AGENT_HOME || env.PI_CODING_AGENT_DIR || join(homeDir, ".pi", "agent"), homeDir);
 }
 
 // The Gentle AI config directory outside `~/.pi/agent`: everything the extension

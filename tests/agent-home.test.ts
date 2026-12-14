@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { bundledGentlePiAgentHome, gentlePiConfigHome } from "../lib/agent-home.ts";
+import { bundledGentlePiAgentHome, gentlePiConfigHome, resolveGentlePiAgentHome } from "../lib/agent-home.ts";
 import { setBundledInstallForTesting } from "../lib/gentle-shell-bundled.ts";
 
 // The two Pi homes: `~/.pi/agent` holds Pi's own agent definitions and
@@ -123,6 +123,28 @@ test("an explicitly host-set agent home resolves outside a bundled install (#377
 	assert.equal(bundledGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "", PI_CODING_AGENT_DIR: "/pi/agent" }), "/pi/agent");
 	// Both set: GENTLE_PI_AGENT_HOME wins, as in resolveGentlePiAgentHome.
 	assert.equal(bundledGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "/host/agent", PI_CODING_AGENT_DIR: "/pi/agent" }), "/host/agent");
+});
+
+// A host may spell its agent home with a leading tilde, as Pi itself
+// accepts; the shared resolver must expand it against the OS home before
+// any consumer joins it, or paths land under <cwd>/~/... (#3910).
+test("a tilde host-set agent home expands under the OS home (#3910)", (t) => {
+	const home = isolatedHome(t);
+	assert.equal(resolveGentlePiAgentHome({ PI_CODING_AGENT_DIR: "~/custom-agent" }), join(home, "custom-agent"));
+	assert.equal(resolveGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "~/custom-agent" }), join(home, "custom-agent"));
+	assert.equal(resolveGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "~" }), home);
+	assert.equal(bundledGentlePiAgentHome({ PI_CODING_AGENT_DIR: "~/custom-agent" }), join(home, "custom-agent"));
+	assert.equal(bundledGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "~/custom-agent" }), join(home, "custom-agent"));
+	// GENTLE_PI_AGENT_HOME still wins, tilde or not.
+	assert.equal(resolveGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "~/host-agent", PI_CODING_AGENT_DIR: "~/pi-agent" }), join(home, "host-agent"));
+	// Only a bare ~ or ~/... expands (the semantics resolveAgentHomeDirectory
+	// already uses); a ~user form stays literal rather than inventing a lookup.
+	assert.equal(resolveGentlePiAgentHome({ PI_CODING_AGENT_DIR: "~other/custom-agent" }), "~other/custom-agent");
+	// An injected homeDir (resolveAgentHomeDirectory's caller home) is the
+	// tilde base and the unset fallback, keeping synthetic homes isolated.
+	assert.equal(resolveGentlePiAgentHome({ PI_CODING_AGENT_DIR: "~/custom-agent" }, "/injected/home"), join("/injected/home", "custom-agent"));
+	assert.equal(resolveGentlePiAgentHome({ GENTLE_PI_AGENT_HOME: "~" }, "/injected/home"), "/injected/home");
+	assert.equal(resolveGentlePiAgentHome({}, "/injected/home"), join("/injected/home", ".pi", "agent"));
 });
 
 test("in a bundled install the agent home keeps the launcher precedence (#3771)", (t) => {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -100,6 +100,9 @@ test("outside a bundled install an explicitly host-set agent home reaches pi-pre
 		{ env: { PI_CODING_AGENT_DIR: "/agent-home", GENTLE_PI_SHELL: "0" }, home: "/agent-home" },
 		{ env: { GENTLE_PI_AGENT_HOME: "/host-agent" }, home: "/host-agent" },
 		{ env: { GENTLE_PI_AGENT_HOME: "/host-agent", PI_CODING_AGENT_DIR: "/agent-home" }, home: "/host-agent" },
+		// A tilde-spelled host home expands under the OS home (#3910).
+		{ env: { PI_CODING_AGENT_DIR: "~/custom-agent" }, home: join(homedir(), "custom-agent") },
+		{ env: { GENTLE_PI_AGENT_HOME: "~/host-agent" }, home: join(homedir(), "host-agent") },
 	];
 	for (const { env, home } of cases) {
 		for (const deps of [undefined, given]) {

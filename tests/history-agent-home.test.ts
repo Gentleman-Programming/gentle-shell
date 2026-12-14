@@ -71,6 +71,15 @@ test("outside a bundled install an explicitly host-set agent home receives promp
   assert.ok(holds(path.join(osHome, ".pi", "agent", "history"), "default home prompt"));
 });
 
+// A tilde-spelled host home expands under the OS home instead of writing
+// under <cwd>/~/... (#3910).
+test("a tilde host-set agent home receives prompt history under the OS home (#3910)", async () => {
+  await load({ PI_CODING_AGENT_DIR: "~/custom-agent-history" })("tilde pi prompt");
+  assert.ok(holds(path.join(osHome, "custom-agent-history", "history"), "tilde pi prompt"));
+  await load({ GENTLE_PI_AGENT_HOME: "~/custom-host-history" })("tilde host prompt");
+  assert.ok(holds(path.join(osHome, "custom-host-history", "history"), "tilde host prompt"));
+});
+
 test("in a bundled install prompt history lives under the agent home Pi runs with", async (t) => {
   const agentHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-history-agent-home-"));
   const prefix = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-history-prefix-")));

@@ -179,9 +179,8 @@ export default class GentleStatus extends View {
         .child("Agents").child(div().font_family(c.mono).child(String(f.agents.active ?? 0))).child("running"));
     }
     bar = bar.child(div().flex_1());
-    if (integrations) {
-      const ready = integrations.filter((i) => i.ok).length;
-      bar = bar.child(div().child(`Integrations ${ready}/${integrations.length}`));
+    if (integrations?.length) {
+      bar = bar.child(div().child(`Integrations ${integrations.length}`));
     }
     return bar.child(h_flex().id("palette").gap(6).items_center().cursor_pointer().hover((s) => s.text_color(c.text))
       .on_click(() => run("mod.open", { name: "gentle-palette" }))

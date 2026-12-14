@@ -454,16 +454,15 @@ export default class GentleInspector extends View {
       ["Subagent spend", money(f.agents?.spend?.cost ?? 0)],
     ];
     const models = (st.models ?? []).map((m) => [`${prettyModel(m.model) ?? m.model} · ${m.turns} ${m.turns === 1 ? "turn" : "turns"}`, money(m.cost)]);
-    const integrations = Array.isArray(f.integrations) ? f.integrations : null;
+    const integrations = Array.isArray(f.integrations) ? f.integrations : [];
     return [this.h2(c, "Session"),
       v_flex().gap(10).child(this.kv(c, rows))
         .when(models.length > 0, (el) => el.child(this.subhead(c, "By model")).child(this.kv(c, models))),
       v_flex().mt(14).gap(10).child(this.subhead(c, "Integrations"))
-        .when(!integrations, (el) => el.child(this.note(c, "Engram and MCP status are not published by this session yet")))
-        .when(Boolean(integrations), (el) => el.child(v_flex().gap(1).children(integrations.map((it, i) => h_flex().id(`int-${i}`).min_w(0).overflow_hidden().min_h(28).px(6).py(5).gap(8).items_center()
-          .child(svg(ICON(/engram/i.test(it.name) ? "db" : "plug")).size(13).flex_none().text_color(c.muted))
-          .child(div().flex_1().min_w(0).truncate().child(String(it.name ?? "")))
-          .child(state(c, it.ok ? "done" : "idle", String(it.state ?? "")))))))];
+        .when(!integrations.length, (el) => el.child(this.note(c, "No Engram or MCP rows reported by /panel")))
+        .when(integrations.length > 0, (el) => el.child(v_flex().gap(1).children(integrations.map((it) => h_flex().id(`int-${it.key}`).min_w(0).min_h(28).px(6).py(5).gap(8).items_center()
+          .child(svg(ICON(it.key === "engram" ? "db" : "plug")).size(13).flex_none().text_color(c.muted))
+          .child(div().flex_1().min_w(0).child(it.text))))))];
   }
 
   empty(c) {

@@ -13,9 +13,11 @@ import {
 	INVALID_PROFILE_BINDING_PARAMS,
 	PROFILE_BINDING_BUSY,
 	PROFILE_BINDING_UNAVAILABLE,
+	readDesktopProfileBinding,
 } from "../lib/desktop-rpc-profile-binding.ts";
 import { DESKTOP_PROFILES_SERVICE_SCHEMA, type DesktopProfilesService } from "../lib/desktop-rpc-profiles.ts";
 import { bindSessionProfile, clearSessionProfileBinding, resetSessionProfileBindingsForTesting } from "../lib/session-profile-binding.ts";
+import { resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
 // get_profile_binding / clear_profile_binding / profile_binding_changed
@@ -78,6 +80,28 @@ test("the Desktop transport advertises both methods and the change event once", 
 });
 
 // ---- Read ----
+
+test("Desktop only resolves the worktree when the session needs live profile layers", (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "desktop-profile-lookup-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	t.after(resetSessionProfileBindingsForTesting);
+	t.after(resetFrozenInheritedProfilesForTesting);
+	let lookups = 0;
+	const options = { configHome: cwd, env: {}, resolveWorktree: () => { lookups++; return undefined; } };
+	const inherited = { kind: "inherited", profile: null, origin: null };
+	assert.deepEqual(readDesktopProfileBinding(cwd, "frozen", options), inherited);
+	assert.equal(lookups, 1);
+	assert.deepEqual(readDesktopProfileBinding(cwd, "frozen", options), inherited);
+	assert.equal(lookups, 1, "the frozen profile is already known");
+	bindSessionProfile("chosen", "fast", {});
+	assert.deepEqual(readDesktopProfileBinding(cwd, "chosen", options), { kind: "explicit", profile: "fast", origin: "session" });
+	assert.equal(lookups, 1, "an explicit binding takes precedence over Git");
+	const follow = { ...options, env: { GENTLE_PI_PROFILE_FOLLOW: "1" } };
+	for (const expected of [2, 3]) {
+		assert.deepEqual(readDesktopProfileBinding(cwd, "live", follow), { kind: "follow", profile: null, origin: null });
+		assert.equal(lookups, expected);
+	}
+});
 
 test("get_profile_binding answers the explicit session choice, including one made outside Desktop", async (t) => {
 	const f = fixture(t);

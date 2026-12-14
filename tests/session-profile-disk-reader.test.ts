@@ -7,7 +7,11 @@ import {
 	type DiskProfileIndeterminateReason,
 	readSessionProfileDisk,
 } from "../lib/session-profile-disk-reader.ts";
-import { SESSION_PROFILE_CUSTOM_TYPE as customType } from "../lib/session-profile-persistence.ts";
+import { profileDefinitionDigest } from "../lib/agent-profiles.ts";
+import {
+	SESSION_PROFILE_CUSTOM_TYPE as customType,
+	createSessionProfileSnapshotBind,
+} from "../lib/session-profile-persistence.ts";
 
 const header = { type: "session", id: "session", version: 3 };
 function entry(id = "selected", data: unknown = { kind: "clear" }) {
@@ -279,6 +283,21 @@ test("unserializable memory and malformed own candidate metadata fail closed", (
 			"indeterminate",
 		);
 	}
+});
+
+// B1 (gentle-shell#3840, section 4): a persisted snapshot replays from disk as
+// the edited copy with its marker and source digest; no store lookup.
+test("a persisted snapshot record reads back bound with its marker, digest and edited copy", (t) => {
+	const edited = { worker: { model: "ollama/llama", thinking: "low" as const } };
+	const sourceDigest = profileDefinitionDigest({ worker: { model: "ollama/qwen" } });
+	const data = createSessionProfileSnapshotBind("local", edited, sourceDigest);
+	const result = fixture(t, [entry("selected", data)]).read();
+	assert.equal(result.status, "bound");
+	if (result.status !== "bound") throw new Error("expected binding");
+	assert.deepEqual(result.binding, data);
+	assert.equal(result.binding.snapshot, true);
+	assert.equal(result.binding.sourceDigest, sourceDigest);
+	assert.deepEqual(result.binding.modelProfiles, edited);
 });
 
 test("all origins, legacy routes and orchestrator are detached and preserved", (t) => {

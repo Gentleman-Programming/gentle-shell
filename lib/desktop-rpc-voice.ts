@@ -1,0 +1,355 @@
+// Gentle Desktop voice slice: the `voice` Desktop RPC domain. It drives the
+// existing local dictation pipeline (`lib/voice-session.ts` → the separate
+// `scripts/voice-worker.cjs` process) and the pinned installer
+// (`lib/voice-install.ts`) directly — the TUI `/gentle:voice` command is not
+// involved, and nothing here loads native code into this process. One bridge
+// owns at most one dictation session and one install at a time; the transcript
+// crosses only as the `voice_stop` answer and is never inserted or submitted
+// here. Error strings on the wire are fixed codes/messages: raw install or
+// worker failures can carry paths and device names, so none of them cross.
+
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
+import { installVoiceModel, installVoiceRuntime, readVoiceStatus, type VoiceInstallProgress } from "./voice-install.ts";
+import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformProbe } from "./voice-platform.ts";
+import { createVoiceSession, VoiceSessionError, type VoiceSession, type VoiceSessionOptions } from "./voice-session.ts";
+import { readVoiceMaxRecordingMinutes, type VoiceSettingsOptions } from "./voice-settings.ts";
+import type { VoiceTarget } from "./voice-artifacts.ts";
+
+export const DESKTOP_VOICE_METHODS = ["voice_status", "voice_install", "voice_start", "voice_stop", "voice_cancel"] as const;
+export const DESKTOP_VOICE_EVENT = "voice_update";
+export const DESKTOP_VOICE_EVENTS = [DESKTOP_VOICE_EVENT] as const;
+
+/** Install progress as the app reads it: overall bytes across runtime + model. */
+export interface DesktopVoiceDownload {
+	done_bytes: number;
+	total_bytes: number;
+}
+
+/** The `voice_status` answer and the `voice_update` event's status fields. */
+export interface DesktopVoiceStatus {
+	installed: boolean;
+	installing: boolean;
+	download: DesktopVoiceDownload | null;
+	recording: boolean;
+	transcribing: boolean;
+	/** The last failure's code (never a raw message), cleared by the next successful start/install/cancel. */
+	error: string | null;
+}
+
+/** A finished dictation's transcript, delivered exactly once in a `voice_update`. */
+export interface DesktopVoiceTranscript {
+	text: string;
+	truncated: boolean;
+}
+
+/** The `voice_update` event payload: status fields plus the one-shot transcript. */
+export interface DesktopVoiceUpdate extends DesktopVoiceStatus {
+	transcript?: DesktopVoiceTranscript;
+	/** Live text so far while recording (S3); one-shot per event, like transcript. */
+	partial?: string;
+}
+
+export const INVALID_VOICE_PARAMS = { code: "invalid_request", message: "Invalid voice parameters" } as const;
+export const VOICE_UNAVAILABLE = { code: "voice_unavailable", message: "Voice dictation is unavailable on this system" } as const;
+
+const VOICE_ERRORS = {
+	not_installed: { code: "not_installed", message: "The voice runtime and model are not installed" },
+	already_installed: { code: "already_installed", message: "The voice runtime and model are already installed" },
+	already_installing: { code: "already_installing", message: "A voice install is already running" },
+	already_recording: { code: "already_recording", message: "A dictation is already recording" },
+	not_recording: { code: "not_recording", message: "No dictation is recording" },
+	capture_failed: { code: "capture_failed", message: "Voice dictation could not start" },
+	no_speech: { code: "no_speech", message: "No speech was recognized" },
+	decode_failed: { code: "decode_failed", message: "Transcription failed" },
+} as const;
+
+type VoiceErrorCode = keyof typeof VOICE_ERRORS;
+
+/** Test seams; production uses the real platform probe, install status, installers and sessions. */
+export interface DesktopVoiceBridgeOptions {
+	probe?: () => VoicePlatformProbe;
+	voiceHome?: string;
+	env?: NodeJS.ProcessEnv;
+	createSession?: (options: VoiceSessionOptions) => VoiceSession;
+	installRuntime?: typeof installVoiceRuntime;
+	installModel?: typeof installVoiceModel;
+	readStatus?: typeof readVoiceStatus;
+	maxRecordingMinutes?: (options?: VoiceSettingsOptions) => number | undefined;
+}
+
+type Emit = (event: string, data: Record<string, unknown>) => void;
+
+/** Install progress events are throttled so a fast download cannot flood the transport. */
+const PROGRESS_THROTTLE_MS = 250;
+const DEFAULT_MAX_RECORDING_MINUTES = 2;
+
+function startErrorCode(error: unknown): VoiceErrorCode | "voice_unavailable" {
+	if (error instanceof VoiceSessionError) {
+		switch (error.code) {
+			case "not-installed": return "not_installed";
+			case "no-input-device":
+			case "unsupported-input":
+			case "capture": return "capture_failed";
+			case "unsupported":
+			case "node-version": return "voice_unavailable";
+			case "invalid-state": return "already_recording";
+			default: return "capture_failed";
+		}
+	}
+	return "capture_failed";
+}
+
+function stopErrorCode(error: unknown): VoiceErrorCode {
+	if (error instanceof VoiceSessionError) {
+		switch (error.code) {
+			case "empty-audio":
+			case "no-speech": return "no_speech";
+			case "invalid-state": return "not_recording";
+			default: return "decode_failed";
+		}
+	}
+	return "decode_failed";
+}
+
+/**
+ * The Desktop domain slice for `voice_status`, `voice_install`, `voice_start`,
+ * `voice_stop`, `voice_cancel`, and the `voice_update` event. The dictation
+ * session is session-scoped: a reset (session replacement or shutdown) cancels
+ * any recording so no microphone survives the session. The install is
+ * machine-scoped (a verified download into the voice home) and survives a
+ * reset; the next session reads its progress through `voice_status`.
+ */
+export class DesktopVoiceBridge {
+	private readonly options: DesktopVoiceBridgeOptions;
+	private host: ExtensionContext | undefined;
+	private emit: Emit | undefined;
+	private generation = 0;
+	private session: VoiceSession | undefined;
+	private stopping = false;
+	private pendingTranscript: DesktopVoiceTranscript | undefined;
+	private pendingPartial: string | undefined;
+	private installTask: Promise<void> | undefined;
+	private installProgress: DesktopVoiceDownload | null = null;
+	private lastError: string | null = null;
+	private lastEmitted: string | undefined;
+	private lastProgressEmit = 0;
+	private emitChain: Promise<void> = Promise.resolve();
+
+	constructor(options: DesktopVoiceBridgeOptions = {}) {
+		this.options = options;
+	}
+
+	/** The live interactive context of this Desktop session; bound per command. */
+	attach(context: ExtensionContext): void {
+		this.host = context;
+	}
+
+	/** Route `voice_update` events through the router's sequencer. */
+	wire(emit: Emit): void {
+		this.emit = emit;
+	}
+
+	/** Session start/shutdown: cancel any recording; a previous host is invalid. */
+	reset(): void {
+		this.generation += 1;
+		const session = this.session;
+		this.session = undefined;
+		if (session) void session.cancel().catch(() => {});
+		this.host = undefined;
+		this.emit = undefined;
+		this.lastEmitted = undefined;
+		this.lastError = null;
+		this.stopping = false;
+		this.pendingTranscript = undefined;
+		this.pendingPartial = undefined;
+	}
+
+	async handle(method: string, params: Record<string, unknown>): Promise<DesktopRpcOutcome | undefined> {
+		if (!(DESKTOP_VOICE_METHODS as readonly string[]).includes(method)) return undefined;
+		if (!this.host) return { ok: false, error: VOICE_UNAVAILABLE };
+		// Every voice method takes an empty object; parse before any owner work.
+		if (Object.keys(params).length !== 0) return { ok: false, error: INVALID_VOICE_PARAMS };
+		switch (method) {
+			case "voice_status": return { ok: true, data: (await this.status()) as unknown as Record<string, unknown> };
+			case "voice_install": return this.install();
+			case "voice_start": return this.start();
+			case "voice_stop": return this.stop();
+			case "voice_cancel": return this.cancel();
+			default: return undefined;
+		}
+	}
+
+	private target(): VoiceTarget | undefined {
+		return diagnoseVoicePlatform((this.options.probe ?? readVoicePlatformProbe)()).target;
+	}
+
+	private async status(): Promise<DesktopVoiceStatus> {
+		const target = this.target();
+		let installed = false;
+		if (target) {
+			const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome: this.options.voiceHome, env: this.options.env, target });
+			installed = read.model.state === "installed" && read.runtime?.state === "installed";
+		}
+		const state = this.session?.state;
+		return {
+			installed,
+			installing: this.installTask !== undefined,
+			download: this.installProgress,
+			recording: state === "starting" || state === "recording",
+			transcribing: state === "transcribing",
+			error: this.lastError,
+		};
+	}
+
+	/** Serialized, deduped status events; a missing wire (reset) drops them. */
+	private queueStatus(): void {
+		this.emitChain = this.emitChain
+			.then(async () => {
+				const emit = this.emit;
+				if (!emit) return;
+				const status = await this.status();
+				const transcript = this.pendingTranscript;
+				const partial = this.pendingPartial;
+				const payload: DesktopVoiceUpdate = { ...status };
+				if (transcript) payload.transcript = transcript;
+				if (partial !== undefined) payload.partial = partial;
+				const key = JSON.stringify(payload);
+				if (key === this.lastEmitted) return;
+				this.lastEmitted = key;
+				// The transcript and the live partial cross exactly once, with this event.
+				this.pendingTranscript = undefined;
+				this.pendingPartial = undefined;
+				emit(DESKTOP_VOICE_EVENT, payload as unknown as Record<string, unknown>);
+			})
+			.catch(() => {});
+	}
+
+	private async install(): Promise<DesktopRpcOutcome> {
+		const target = this.target();
+		if (!target) return { ok: false, error: VOICE_UNAVAILABLE };
+		if ((await this.status()).installed) return { ok: false, error: VOICE_ERRORS.already_installed };
+		if (this.installTask) return { ok: false, error: VOICE_ERRORS.already_installing };
+		const onProgress = (progress: VoiceInstallProgress) => {
+			this.installProgress = { done_bytes: progress.overallReceivedBytes, total_bytes: progress.overallTotalBytes };
+			const now = Date.now();
+			if (now - this.lastProgressEmit >= PROGRESS_THROTTLE_MS) {
+				this.lastProgressEmit = now;
+				this.queueStatus();
+			}
+		};
+		const common = { voiceHome: this.options.voiceHome, env: this.options.env, onProgress };
+		const task = (async () => {
+			await (this.options.installRuntime ?? installVoiceRuntime)({ ...common, target });
+			await (this.options.installModel ?? installVoiceModel)(common);
+		})();
+		this.installTask = task;
+		this.lastError = null;
+		this.queueStatus();
+		void task.then(
+			() => {
+				if (this.installTask !== task) return;
+				this.installTask = undefined;
+				this.installProgress = null;
+				this.lastError = null;
+				this.queueStatus();
+			},
+			() => {
+				if (this.installTask !== task) return;
+				this.installTask = undefined;
+				this.installProgress = null;
+				// Raw install errors carry URLs and paths; only the code crosses.
+				this.lastError = "install_failed";
+				this.queueStatus();
+			},
+		);
+		return { ok: true, data: { started: true } };
+	}
+
+	private async start(): Promise<DesktopRpcOutcome> {
+		const target = this.target();
+		if (!target) return { ok: false, error: VOICE_UNAVAILABLE };
+		if (this.session && this.session.state !== "finished") return { ok: false, error: VOICE_ERRORS.already_recording };
+		if (!(await this.status()).installed) return { ok: false, error: VOICE_ERRORS.not_installed };
+		const minutes = (this.options.maxRecordingMinutes ?? readVoiceMaxRecordingMinutes)({ env: this.options.env }) ?? DEFAULT_MAX_RECORDING_MINUTES;
+		const session = (this.options.createSession ?? createVoiceSession)({
+			target,
+			voiceHome: this.options.voiceHome,
+			env: this.options.env,
+			maxRecordingMs: minutes * 60_000,
+			onPartial: (text) => {
+				this.pendingPartial = text;
+				this.queueStatus();
+			},
+			onStateChange: (state) => {
+				this.queueStatus();
+				// The recording limit ends capture by itself: collect the outcome
+				// exactly like a stop, so the transcript still crosses once.
+				if (state === "finished" && this.session === session && !this.stopping) this.collect(session);
+			},
+		});
+		this.session = session;
+		const generation = this.generation;
+		// The serial Desktop RPC channel must not wait for the microphone: the
+		// start settles in the background and its state travels in events.
+		void session.start().then(
+			() => {
+				if (generation !== this.generation) {
+					if (this.session === session) this.session = undefined;
+					void session.cancel().catch(() => {});
+					return;
+				}
+				this.lastError = null;
+				this.queueStatus();
+			},
+			(error) => {
+				if (this.session === session) this.session = undefined;
+				this.lastError = startErrorCode(error);
+				this.queueStatus();
+			},
+		);
+		return { ok: true, data: { ok: true } };
+	}
+
+	private async stop(): Promise<DesktopRpcOutcome> {
+		const session = this.session;
+		if (!session || session.state === "idle" || session.state === "starting" || this.stopping) {
+			return { ok: false, error: VOICE_ERRORS.not_recording };
+		}
+		this.collect(session);
+		return { ok: true, data: { ok: true } };
+	}
+
+	/** End recording and deliver the outcome through `voice_update`, once. */
+	private collect(session: VoiceSession): void {
+		this.stopping = true;
+		void session.stop().then(
+			(transcript) => {
+				if (this.session === session) this.session = undefined;
+				this.stopping = false;
+				this.lastError = null;
+				this.pendingPartial = undefined;
+				this.pendingTranscript = { text: transcript.text, truncated: transcript.truncated };
+				this.queueStatus();
+			},
+			(error) => {
+				if (this.session === session) this.session = undefined;
+				this.stopping = false;
+				this.pendingPartial = undefined;
+				this.lastError = stopErrorCode(error);
+				this.queueStatus();
+			},
+		);
+	}
+
+	private async cancel(): Promise<DesktopRpcOutcome> {
+		const session = this.session;
+		this.session = undefined;
+		this.pendingTranscript = undefined;
+		this.pendingPartial = undefined;
+		if (session) await session.cancel().catch(() => {});
+		this.lastError = null;
+		this.queueStatus();
+		return { ok: true, data: { ok: true } };
+	}
+}

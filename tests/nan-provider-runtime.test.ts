@@ -109,7 +109,7 @@ try {
 	for await (const event of stream) events.push(event);
 	const result = await stream.result();
 	const types = events.map(event => event.type);
-	assert.equal(requests, 1, "including HTTP failures: retries must remain disabled");
+	assert.equal(requests, 1, "including HTTP failures: retries must remain disabled (" + result.errorMessage + ")");
 	assert.equal(unexpectedRequests, 0);
 	assert.equal(types.filter(type => type === "done" || type === "error").length, 1);
 	if (scenario === "http-error") {
@@ -144,6 +144,77 @@ try {
 	globalThis.fetch = originalFetch;
 }
 `;
+
+// Pi 1.8.0's unbundled Node build resolves extension imports through jiti's alias view:
+// `@earendil-works/pi-ai/<subpath>` becomes `<pi-ai-extension-view.js>/<subpath>`, so the
+// stable completions subpath fails as a CommonJS MODULE_NOT_FOUND. The provider must still
+// serve the stream there, through compat (gentle-shell#3700). `dependencyEntry` is that
+// unbundled entry, even when the suite above prefers the bundled one.
+test("NaN alias-view loader → text stream (unbundled entry)", { timeout: 30_000 }, async (t) => {
+	const workspace = await mkdtemp(join(tmpdir(), "nan-runtime-test-"));
+	try {
+		const { stdout } = await run(process.execPath, ["--input-type=module", "--eval", probe,
+			dependencyEntry, extensionPath, workspace, "text"], {
+			timeout: 25_000,
+			env: { HOME: workspace, PI_CODING_AGENT_DIR: join(workspace, "agent"), PI_OFFLINE: "1",
+				TMPDIR: workspace, TMP: workspace, TEMP: workspace },
+		});
+		const evidence = JSON.parse(stdout.trim());
+		assert.equal(evidence.requests, 1);
+		assert.equal(evidence.stopReason, "stop");
+		t.diagnostic(`SDK ${evidence.sdkVersion} alias-view: ${dependencyEntry}`);
+	} finally {
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+// The lazy completions import is the only seam the fallback owns: a CommonJS
+// MODULE_NOT_FOUND from Pi 1.8.0's alias view must route to compat and reach the network,
+// while any other resolution error must fail the stream instead of being swallowed.
+const seamProbe = String.raw`
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+const [providerPath, code] = process.argv.slice(1);
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		if (specifier === "@earendil-works/pi-ai/api/openai-completions.lazy") {
+			throw Object.assign(new Error("injected " + code), { code });
+		}
+		return nextResolve(specifier, context);
+	},
+});
+const { createNanProviderConfig } = await import(providerPath);
+const provider = createNanProviderConfig();
+const model = provider.getModels().find(m => m.id === "deepseek-v4-flash");
+assert.ok(model);
+let requests = 0;
+const stream = provider.streamSimple(model, {
+	messages: [{ role: "user", content: [{ type: "text", text: "Synthetic request" }], timestamp: 1 }],
+}, {
+	apiKey: "synthetic-key", maxTokens: 16, timeoutMs: 5000, maxRetries: 0,
+	fetch: async () => { requests++; throw new Error("synthetic network"); },
+});
+for await (const event of stream) void event;
+const result = await stream.result();
+console.log(JSON.stringify({ requests, stopReason: result.stopReason, errorMessage: result.errorMessage ?? null }));
+`;
+
+const providerPath = fileURLToPath(new URL("../lib/nan-provider.ts", import.meta.url));
+
+for (const [code, expected] of [
+	["MODULE_NOT_FOUND", { requests: 1, error: /synthetic network/, rejected: /injected MODULE_NOT_FOUND/ }],
+	["EACCES", { requests: 0, error: /^injected EACCES$/, rejected: /synthetic network/ }],
+] as const) {
+	test(`NaN completions import seam → ${code}`, { timeout: 30_000 }, async () => {
+		const { stdout } = await run(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", seamProbe,
+			providerPath, code], { timeout: 25_000 });
+		const evidence = JSON.parse(stdout.trim());
+		assert.equal(evidence.requests, expected.requests);
+		assert.equal(evidence.stopReason, "error");
+		assert.match(evidence.errorMessage, expected.error);
+		assert.doesNotMatch(evidence.errorMessage, expected.rejected);
+	});
+}
 
 for (const cache of ["default filesystem-cache env", "JITI_FS_CACHE=false"] as const) {
 	for (const scenario of ["text", "http-error", "tool", "kimi-high", "deepseek-pro-max", "hy4-off", "hy4-high"] as const) {

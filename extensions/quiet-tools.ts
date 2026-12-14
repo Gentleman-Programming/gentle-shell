@@ -9,7 +9,6 @@ import {
 	keyHint,
 } from "@earendil-works/pi-coding-agent";
 import { Text, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { resolveGentleAiDevBinaryOverride, type GentleAiDevBinaryOverride } from "../lib/gentle-ai-binary.ts";
 import { CARD_CONTENT, cardContent } from "../lib/card-content-policy.ts";
@@ -23,13 +22,9 @@ import {
 	type CardRowContext, type CardTheme,
 } from "../lib/shell-card.ts";
 import { sanitizeTerminalText, stripAnsi } from "../lib/terminal-theme.ts";
+import { formatToolCall, type QuietToolName } from "../lib/tool-call-title.ts";
 
-type QuietToolName = "read" | "bash" | "grep" | "find" | "ls" | "edit" | "write";
 type RegisteredToolName = Exclude<QuietToolName, "bash">;
-type ThemeLike = {
-	bold(value: string): string;
-	fg(color: string, value: string): string;
-};
 
 const TOOL_CREATORS = {
 	read: createReadToolDefinition,
@@ -89,16 +84,6 @@ function getBuiltInTools(cwd: string): Record<RegisteredToolName, any> {
 		toolCache.set(cwd, tools);
 	}
 	return tools;
-}
-
-function shortenPath(path: unknown): string {
-	if (typeof path !== "string" || path.length === 0) return "";
-	const home = homedir();
-	return path.startsWith(home) ? `~${path.slice(home.length)}` : path;
-}
-
-function asString(value: unknown, fallback = ""): string {
-	return typeof value === "string" && value.length > 0 ? value : fallback;
 }
 
 export function countNonEmptyLines(text: string): number {
@@ -464,13 +449,6 @@ export function formatToolResultOutput(
 	return "";
 }
 
-function lineRangeSuffix(args: Record<string, unknown>, theme: ThemeLike): string {
-	if (args.offset === undefined && args.limit === undefined) return "";
-	const startLine = typeof args.offset === "number" ? args.offset : 1;
-	const endLine = typeof args.limit === "number" ? startLine + args.limit - 1 : undefined;
-	return theme.fg("warning", `:${startLine}${endLine === undefined ? "" : `-${endLine}`}`);
-}
-
 interface ToolRenderContextLike {
 	args?: Record<string, unknown>;
 	argsComplete?: boolean;
@@ -487,69 +465,6 @@ interface ToolRenderContextLike {
 
 // Columns of the card's top rule around the call: `╭─ <glyph> ` before it and ` ─ … ╮` after.
 const CARD_TOP_CHROME = 8;
-// A collapsed minimal bash card says what the command does in one row: its
-// first line without leading `cd <dir> &&` hops, and how many lines fold behind.
-function bashSummary(command: string, width: number): string {
-	const lines = command.replace(/\s+$/, "").split("\n");
-	const first = lines.findIndex((line) => line.trim() !== "");
-	const line = lines[first] ?? "";
-	const action = line.replace(/^\s*(?:cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*)+/, "").trim() || line.trim();
-	const folded = lines.length - first - 1;
-	const suffix = folded > 0 ? ` … +${folded} line${folded === 1 ? "" : "s"}` : "";
-	const room = Math.max(1, width - visibleWidth(suffix));
-	return `${clipPlain(action, room)}${suffix}`;
-}
-
-// Clips plain text to `width` columns with a trailing ellipsis and no SGR reset,
-// so the caller's title style still covers the suffix that follows.
-function clipPlain(text: string, width: number): string {
-	if (visibleWidth(text) <= width) return text;
-	let clipped = Array.from(text);
-	while (clipped.length > 0 && visibleWidth(clipped.join("")) > width - 1) clipped = clipped.slice(0, -1);
-	return `${clipped.join("")}…`;
-}
-
-function formatToolCall(toolName: QuietToolName, args: Record<string, unknown>, theme: ThemeLike, summary?: { width: number }): string {
-	switch (toolName) {
-		case "read": {
-			const path = safeText(shortenPath(args.path) || "...");
-			return `${theme.fg("toolTitle", theme.bold("read"))} ${theme.fg("accent", path)}${lineRangeSuffix(args, theme)}`;
-		}
-		case "bash": {
-			const command = safeText(asString(args.command, "..."));
-			const timeout = typeof args.timeout === "number" ? theme.fg("muted", ` (timeout ${args.timeout}s)`) : "";
-			// Minimal cards title bash with the bare command; the card glyph supplies the `$` prompt.
-			// Collapsed, they keep it to one summary row; expanding shows every line.
-			const title = cardContent() !== CARD_CONTENT.MINIMAL ? `bash $ ${command}`
-				: summary ? bashSummary(command, Math.max(1, summary.width - visibleWidth(timeout))) : command;
-			return `${theme.fg("toolTitle", theme.bold(title))}${timeout}`;
-		}
-		case "grep": {
-			let text = `${theme.fg("toolTitle", theme.bold("grep"))} ${theme.fg("accent", `/${safeText(asString(args.pattern))}/`)} in ${safeText(shortenPath(args.path) || ".")}`;
-			if (typeof args.glob === "string") text += theme.fg("toolOutput", ` (${safeText(args.glob)})`);
-			if (typeof args.limit === "number") text += theme.fg("toolOutput", ` limit ${args.limit}`);
-			return text;
-		}
-		case "find": {
-			let text = `${theme.fg("toolTitle", theme.bold("find"))} ${theme.fg("accent", safeText(asString(args.pattern, "*")))} in ${safeText(shortenPath(args.path) || ".")}`;
-			if (typeof args.limit === "number") text += theme.fg("toolOutput", ` limit ${args.limit}`);
-			return text;
-		}
-		case "ls": {
-			let text = `${theme.fg("toolTitle", theme.bold("ls"))} ${theme.fg("accent", safeText(shortenPath(args.path) || "."))}`;
-			if (typeof args.limit === "number") text += theme.fg("toolOutput", ` limit ${args.limit}`);
-			return text;
-		}
-		case "edit":
-			return `${theme.fg("toolTitle", theme.bold("edit"))} ${theme.fg("accent", safeText(shortenPath(args.path) || "..."))}`;
-		case "write": {
-			const content = typeof args.content === "string" ? args.content : "";
-			const lineInfo = content.length > 0 ? theme.fg("muted", ` (${content.split("\n").length} lines)`) : "";
-			return `${theme.fg("toolTitle", theme.bold("write"))} ${theme.fg("accent", safeText(shortenPath(args.path) || "..."))}${lineInfo}`;
-		}
-	}
-}
-
 interface BoundedRowSection {
 	text: string;
 	rows: number;

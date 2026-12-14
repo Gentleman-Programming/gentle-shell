@@ -7,7 +7,7 @@ const agents = join(process.cwd(), "assets", "agents");
 const roles: Record<string, string[]> = {
 	"gentle-ai-explore.md": ["read", "grep", "find", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"],
 	"gentle-ai-worker.md": ["read", "grep", "find", "edit", "write", "bash", "codemode", "mem_save"],
-	"gentle-ai-verify.md": ["read", "grep", "find", "bash", "codemode"],
+	"gentle-ai-verify.md": ["read", "grep", "find", "bash", "codemode", "bash_background", "job_stop", "job_list"],
 };
 
 function tools(file: string): string[] {

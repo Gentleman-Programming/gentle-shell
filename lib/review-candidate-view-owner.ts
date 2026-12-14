@@ -258,18 +258,27 @@ function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false
 	}
 	if (!enforce) return assertWindowsAclObservations(boundary.map(path => ({ path, kind: "directory", protectedDacl: true })));
 	// Take the identity from the same probe that later reads owners and DACLs
-	// back, so enforcement never compares two different identity sources. The
-	// DACLs are not validated yet: this boundary is about to rewrite them.
+	// back, so enforcement never compares two different identity sources, and
+	// classify every fresh DACL before any setter runs (see below).
 	const snapshot = windowsAclProbe(boundary.map(path => ({ path, kind: "directory" })));
 	const identity = { user: snapshot.user, localAdministrator: snapshot.localAdministrator };
 	for (const entry of snapshot.entries) validatePrivateWindowsOwner(entry.owner, identity.user);
-	// #3676: rewriting an inheritable DACL makes Windows re-propagate it through every descendant
+	// #3676/#3580: rewriting an inheritable DACL makes Windows re-propagate it through every descendant
 	// (the whole Git common directory), which times out on large repositories. A DACL this probe
-	// already read back as exactly private is the state enforcement would write, so it is kept.
+	// already read back as exactly private is the state enforcement would write, so it is kept and the
+	// setter never runs for it. A well-formed DACL that fails the exact rules is repaired below (with
+	// fresh post-write validation inside enforcePrivateWindowsDacl); a structurally malformed DACL
+	// observation (not an SDDL DACL of parenthesized ACEs, or an ACE validatePrivateWindowsDacl cannot
+	// parse into its six fields) fails here, before any boundary is rewritten.
+	const repairs: string[] = [];
 	for (const entry of snapshot.entries) {
-		try { validatePrivateWindowsDacl(entry.dacl, identity.user, true, identity.localAdministrator); continue; } catch { /* Not private yet: enforce it below. */ }
-		enforcePrivateWindowsDacl(boundary[entry.index]!, identity);
+		if (!/^D:(?:P)?(?:\([^()]*\))*$/.test(entry.dacl)) throw new WindowsDaclValidationError("ace-shape");
+		try { validatePrivateWindowsDacl(entry.dacl, identity.user, true, identity.localAdministrator); } catch (error) {
+			if (!(error instanceof WindowsDaclValidationError) || error.reason === "ace-shape") throw error;
+			repairs.push(boundary[entry.index]!);
+		}
 	}
+	for (const path of repairs) enforcePrivateWindowsDacl(path, identity);
 	return identity;
 }
 

@@ -256,6 +256,9 @@ export const NATIVE_REVIEW_RECOVER_DISPOSITION = ["scope_changed", "invalidated"
 
 
 
+	                                                        
+
+
 
 
 
@@ -1733,20 +1736,30 @@ class NativeReviewPlainCli {
 			["predecessorLineage", request.predecessorLineage],
 			["expectedPredecessorRevision", request.expectedPredecessorRevision],
 			["successorLineage", request.successorLineage],
-			["actor", request.actor],
-			["reason", request.reason],
 		]         ) {
 			if (!isCanonicalProcessString(value)) throw new TypeError(`Native RECOVER ${name} must be a non-empty, trimmed, NUL-free string`);
 		}
-		// The maintainer authorization is an exact multi-line LF-only binding, so
-		// LF is the only permitted control character.
-		if (request.maintainerAuthorization !== undefined && (request.maintainerAuthorization.length === 0 || /[\u0000-\u0009\u000b-\u001f\u007f]/.test(request.maintainerAuthorization))) {
-			throw new TypeError("Native RECOVER maintainerAuthorization must be a non-empty LF-only binding");
+		if (!(NATIVE_REVIEW_RECOVER_DISPOSITION                     ).includes(request.disposition)) throw new TypeError("Native RECOVER disposition must be scope_changed, invalidated, or escalated");
+		// #3635: escalated recovery derives its own binding natively, so actor,
+		// reason, and maintainerAuthorization must be omitted — never forwarded.
+		const escalated = request.disposition === "escalated";
+		if (escalated) {
+			if (request.actor !== undefined) throw new TypeError("Native RECOVER actor must be omitted for escalated disposition");
+			if (request.reason !== undefined) throw new TypeError("Native RECOVER reason must be omitted for escalated disposition");
+			if (request.maintainerAuthorization !== undefined) throw new TypeError("Native RECOVER maintainerAuthorization must be omitted for escalated disposition");
+		} else {
+			for (const [name, value] of [["actor", request.actor], ["reason", request.reason]]         ) {
+				if (!isCanonicalProcessString(value)) throw new TypeError(`Native RECOVER ${name} must be a non-empty, trimmed, NUL-free string`);
+			}
+			// The maintainer authorization is an exact multi-line LF-only binding, so
+			// LF is the only permitted control character.
+			if (request.maintainerAuthorization !== undefined && (request.maintainerAuthorization.length === 0 || /[\u0000-\u0009\u000b-\u001f\u007f]/.test(request.maintainerAuthorization))) {
+				throw new TypeError("Native RECOVER maintainerAuthorization must be a non-empty LF-only binding");
+			}
 		}
 		if (request.baseRef !== undefined && !isCanonicalProcessString(request.baseRef)) throw new TypeError("Native RECOVER baseRef must be a non-empty, trimmed, NUL-free string");
 		if (request.baseRef !== undefined && request.committedOnly !== true) throw new TypeError("Native RECOVER baseRef requires explicit committedOnly acknowledgement");
 		if (request.baseRef === undefined && request.committedOnly !== undefined) throw new TypeError("Native RECOVER committedOnly requires an explicit baseRef");
-		if (!(NATIVE_REVIEW_RECOVER_DISPOSITION                     ).includes(request.disposition)) throw new TypeError("Native RECOVER disposition must be scope_changed, invalidated, or escalated");
 		const { body } = await this.execute(NATIVE_REVIEW_OPERATION.RECOVER, request.cwd, [
 			"review", "recover", "--cwd", request.cwd,
 			...(request.baseRef === undefined ? [] : ["--base-ref", request.baseRef, "--committed-only"]),
@@ -1754,9 +1767,8 @@ class NativeReviewPlainCli {
 			"--expected-predecessor-revision", request.expectedPredecessorRevision,
 			"--successor-lineage", request.successorLineage,
 			"--disposition", request.disposition,
-			"--actor", request.actor,
-			"--reason", request.reason,
-			...(request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
+			...(escalated ? [] : ["--actor", request.actor , "--reason", request.reason ]),
+			...(escalated || request.maintainerAuthorization === undefined ? [] : ["--maintainer-authorization", request.maintainerAuthorization]),
 		], true, request.signal);
 		return { record: body };
 	}
@@ -1819,7 +1831,7 @@ export function nativeReviewAbandonAuthorization(request                        
  * the `review.recover` eligibility binding (`status.target_identity`), which is
  * the identity the successor's initial snapshot takes.
  */
-export function nativeReviewRecoverAuthorization(request                                                                                                                                          )         {
+export function nativeReviewRecoverAuthorization(request                                                                                                                                                    )         {
 	return [
 		"gentle-ai.review-recovery-authorization/v1",
 		`predecessor_lineage=${request.predecessorLineage}`,

@@ -7,8 +7,11 @@ import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
+import { isolateProcessConfigHome } from "./isolated-config-home.ts";
 import installGentleTodo from "../extensions/gentle-todo.ts";
 import { REPLY_LANGUAGE_ANCHOR_TYPE, humanLanguageExcerpt } from "../lib/reply-language-anchor.ts";
+
+isolateProcessConfigHome();
 
 // cost-speed-painpoints S10/S15 (P1). pi-claude-bridge warned that an extension adds a
 // message to every request without saving it, so every request rewrote the whole prompt

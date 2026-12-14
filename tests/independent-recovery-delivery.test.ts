@@ -83,14 +83,14 @@ test("S3-S5 parsed worker and verifier contracts retain confinement and proof li
   assert.match(worker.instructions, /After a repeated-cause stop, do not start a fresh correction cycle or treat a new session as a reset/);
   assert.match(worker.instructions, /missing proof still blocks completion and delivery/);
   const verify = agent("verify");
-  assert.deepEqual(verify.tools, ["read", "grep", "find", "bash", "codemode"]);
+  assert.deepEqual(verify.tools, ["read", "grep", "find", "bash", "codemode", "bash_background", "job_stop", "job_list"]);
   assert.match(verify.instructions, /Before isolated setup[^\n]*space and inodes/);
   assert.match(verify.instructions, /smaller copy[^\n]*all source, test\/build files, baseline material, and dependencies/);
   assert.match(verify.instructions, /deterministic error in a command or environment you constructed[^\n]*exactly one corrected attempt/);
   assert.match(verify.instructions, /second failure, or at any missing or unavailable prerequisite[^\n]*stop setup/);
   assert.match(verify.instructions, /setup fails before probes[^\n]*zero tests run/);
   assert.match(verify.instructions, /No further setup retries and no repair-helper loops/);
-  for (const guard of ["system temp directory", "a symlink into the workspace", "No network, no installs, no writes outside", "NODE_COMPILE_CACHE", "NO_UPDATE_NOTIFIER=1"]) assert.ok(verify.instructions.includes(guard), guard);
+  for (const guard of ["system temp directory", "create a link into the workspace (the helper's dependency links are the only ones)", "No network, no installs, no writes outside", "NODE_COMPILE_CACHE", "NO_UPDATE_NOTIFIER=1"]) assert.ok(verify.instructions.includes(guard), guard);
 });
 
 test("S2-S5 user recovery docs retain the independent-proof and native-authority boundaries", () => {

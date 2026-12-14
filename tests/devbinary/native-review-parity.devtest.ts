@@ -401,7 +401,7 @@ test("dev-binary: an empty candidate exposes the current STATUS refusal and neve
 	assert.equal(calls.filter((arguments_) => arguments_.at(0) === "review" && arguments_.at(1) === "start").length, 0);
 });
 
-test("dev-binary: v7 intended-untracked selection decodes both selected statuses before START", { skip: !RUNNABLE }, async (t) => {
+test("dev-binary: v9 intended-untracked selection decodes both selected statuses before START", { skip: !RUNNABLE }, async (t) => {
 	const cwd = repository(t);
 	writeFileSync(join(cwd, "app.ts"), "export const value = 1;\n");
 	git(cwd, "add", "app.ts");
@@ -446,7 +446,7 @@ test("dev-binary: v7 intended-untracked selection decodes both selected statuses
 	const candidateViews = new CandidateViewRegistry(), retainedSelections = new Map();
 	await enableReview(native, cwd);
 	const initial = await __testing.executeReviewControllerOperation({ operation: "status" }, cwd, native, undefined, candidateViews, undefined, retainedSelections);
-	assert.equal((initial.result as Record<string, unknown> | undefined)?.schema, "gentle-ai.review-integration.status/v7", "initial status.schema");
+	assert.equal((initial.result as Record<string, unknown> | undefined)?.schema, "gentle-ai.review-integration.status/v9", "initial status.schema");
 	assert.equal(typeof initial.selectionBinding, "string", "initial selectionBinding");
 	const result = await __testing.executeReviewControllerOperation({ operation: "select-intended-untracked", selectionBinding: initial.selectionBinding as string, intendedUntracked: ["chosen.md"] } as never, cwd, native, undefined, candidateViews, undefined, retainedSelections);
 
@@ -458,7 +458,7 @@ test("dev-binary: v7 intended-untracked selection decodes both selected statuses
 	assert.equal(selectedStatusCalls, 2, "intended-selection STATUS call count");
 	assert.equal(selectedStatuses.length, 2, "decoded intended-selection STATUS count");
 	for (const [index, status] of selectedStatuses.entries()) {
-		assert.equal(status.raw.schema, "gentle-ai.review-integration.status/v7", `selected STATUS call ${index + 1} status.schema`);
+		assert.equal(status.raw.schema, "gentle-ai.review-integration.status/v9", `selected STATUS call ${index + 1} status.schema`);
 		assert.deepEqual(status.projection.intendedUntracked, ["chosen.md"], `selected STATUS call ${index + 1} status.projection.intended_untracked`);
 		assert.equal(status.nextTransition?.kind, "execute", `selected STATUS call ${index + 1} status.next_transition.kind`);
 		assert.equal(status.nextTransition?.execute?.operation, "review.start", `selected STATUS call ${index + 1} status.next_transition.execute.operation`);

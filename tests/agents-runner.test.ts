@@ -3,15 +3,16 @@ import test from "node:test";
 import fs, { existsSync, readFileSync, statSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { AGENT_MODE, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
 import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type TaskRecord } from "../lib/agents-protocol.ts";
-import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
+import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, VERDICT_GRACE_MS, VERIFY_BUDGET_MESSAGE, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
+import { PATH_CONSENT_TITLE } from "../lib/path-consent-fence.ts";
 
 // Gentle Agents runner: every subagent is a child `pi --mode rpc` process.
 // The host only parses JSON lines, applies deltas to the store, answers
@@ -34,7 +35,7 @@ interface Harness {
 	advance(ms: number): void;
 }
 
-function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}): Harness {
+function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; verifyBudgetMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}): Harness {
 	const children: FakeChild[] = [];
 	const timers: Harness["timers"] = [];
 	const asks: Harness["asks"] = [];
@@ -75,7 +76,7 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 		pi: { command: "pi", args: [] },
 	};
 	const store = new TaskStore();
-	const runner = new AgentRunner(store, { maxConcurrency: options.maxConcurrency ?? 2, stallTimeoutMs: options.stallTimeoutMs ?? 10_000, toolStallTimeoutMs: options.toolStallTimeoutMs, cleanupTimeoutMs: options.cleanupTimeoutMs, drainTimeoutMs: options.drainTimeoutMs }, deps, {
+	const runner = new AgentRunner(store, { maxConcurrency: options.maxConcurrency ?? 2, stallTimeoutMs: options.stallTimeoutMs ?? 10_000, toolStallTimeoutMs: options.toolStallTimeoutMs, verifyBudgetMs: options.verifyBudgetMs, cleanupTimeoutMs: options.cleanupTimeoutMs, drainTimeoutMs: options.drainTimeoutMs }, deps, {
 		askUser: async (taskId, ask) => {
 			asks.push({ taskId, method: ask.method });
 			return options.answer ?? { value: "yes" };
@@ -98,6 +99,25 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+test("S2: only a verifier with allocated scratch redirects Playwright MCP output", async () => {
+	for (const [name, tmp] of [["gentle-ai-verify", tmpdir()], ["explore", tmpdir()], ["gentle-ai-verify", import.meta.filename]]) {
+		const h = harness();
+		const parent = { TMPDIR: tmp, PLAYWRIGHT_MCP_OUTPUT_DIR: "/parent-output" };
+		const task = h.runner.run(request({ agent: { ...explorer, name }, env: parent }));
+		await tick();
+		const scratch = h.runner.liveScratch(task.id);
+		const childEnv = h.spawnOptions[0].env;
+		h.runner.cancel(task.id); await tick();
+		if (name !== "gentle-ai-verify") assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, parent.PLAYWRIGHT_MCP_OUTPUT_DIR);
+		else if (tmp === import.meta.filename) assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, undefined);
+		else {
+			assert.ok(scratch && "path" in scratch);
+			assert.equal(childEnv.PLAYWRIGHT_MCP_OUTPUT_DIR, join(scratch.path, ".playwright-mcp"));
+		}
+		assert.equal(parent.PLAYWRIGHT_MCP_OUTPUT_DIR, "/parent-output");
+	}
+});
+
 test("#3009: runner exposes the packaged preparer only to the verifier", async () => {
 	for (const name of ["gentle-ai-verify", "explore"]) {
 		const h = harness();
@@ -111,31 +131,29 @@ test("#3009: runner exposes the packaged preparer only to the verifier", async (
 });
 
 for (const mode of [AGENT_MODE.TASK, AGENT_MODE.BACKGROUND]) {
-	for (const policy of [undefined, "off", "malformed"] as const) {
-		test(`background capability admission rejects ${mode} with ${policy ?? "default"} policy`, async (t) => {
+	for (const policy of ["off", "malformed"] as const) {
+		test(`background capability admission rejects ${mode} with ${policy} policy`, async (t) => {
 			const root = fs.mkdtempSync(join(tmpdir(), "admission-"));
 			t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 			const config = join(root, "config");
 			const file = join(config, "background-subagents.json");
 			fs.mkdirSync(config);
 			const raw = policy === "malformed" ? "{broken" : JSON.stringify({ schema: "gentle-pi.background-subagents/v1", policy });
-			if (policy) fs.writeFileSync(file, raw);
+			fs.writeFileSync(file, raw);
 			const h = harness({ maxConcurrency: 1 });
 			let launches = 0;
 			const env = { GENTLE_PI_CONFIG_HOME: config, ...(policy === "malformed" ? { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" } : {}) };
 			const task = h.runner.run(request({ cwd: root, env, mode, agent: { ...explorer, tools: ["read", "bash_background"] }, onLaunch: () => { launches++; } }));
 			await tick();
 			assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
-			const target = policy ? file : join(root, ".pi", "gentle-ai", "background-subagents.json");
-			assert.equal(h.store.get(task.id)?.error, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${target} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
+			assert.equal(h.store.get(task.id)?.error, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${file} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
 			assert.equal(h.children.length, 0);
 			assert.equal(h.spawnOptions.length, 0);
 			assert.equal(h.timers.length, 0);
 			assert.equal(launches, 0);
 			assert.deepEqual(h.finishes, [task.id]);
 			assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
-			assert.equal(existsSync(file), policy !== undefined);
-			if (policy) assert.equal(readFileSync(file, "utf8"), raw);
+			assert.equal(readFileSync(file, "utf8"), raw);
 			const next = h.runner.run(request({ cwd: root, env }));
 			await tick();
 			assert.equal(h.store.get(next.id)?.status, TASK_STATUS.RUNNING);
@@ -148,8 +166,9 @@ for (const mode of [AGENT_MODE.TASK, AGENT_MODE.BACKGROUND]) {
 for (const { tools, policy } of [
 	...[undefined, "off"].flatMap(policy => [["read", "unknown_tool"], []].map(tools => ({ tools, policy }))),
 	{ tools: ["read", "bash_background", "grep"], policy: "on" },
+	{ tools: ["read", "bash_background", "grep"], policy: undefined },
 ]) {
-	test(`background capability admission preserves launch for ${tools.join(",") || "default tools"} with ${policy ?? "default off"} policy`, async (t) => {
+	test(`background capability admission preserves launch for ${tools.join(",") || "default tools"} with ${policy ?? "default on"} policy`, async (t) => {
 		const root = fs.mkdtempSync(join(tmpdir(), "admission-"));
 		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 		const h = harness();
@@ -206,6 +225,46 @@ for (const { tools, forwarded } of [
 		await tick();
 		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
 		assert.equal(h.spawnOptions[0].env.GENTLE_PI_AGENTS_CHILD_JOBS, forwarded ? "1" : undefined);
+		h.runner.cancel(task.id);
+		await tick();
+	});
+}
+
+// The packaged verifier declares the job tools so it can keep a scratch dev
+// server running for browser probes; with the policy off it still launches,
+// without them, while every other agent keeps the explicit admission failure.
+const VERIFY_TOOLS = ["read", "grep", "find", "bash", "codemode", "bash_background", "job_stop", "job_list"];
+const PACKAGE_VERIFY = { name: "gentle-ai-verify", scope: "global" as const, filePath: "/home/.pi/agent/agents/gentle-ai-verify.md" };
+for (const { label, agentFields, tools = VERIFY_TOOLS, policy, launched, jobs } of [
+	{ label: "the packaged verifier", agentFields: PACKAGE_VERIFY, policy: "off", launched: true, jobs: false },
+	// Filtering the job tools must never leave an empty list: Pi would then start
+	// the child with its default tools (edit, write) instead of an allowlist.
+	{ label: "a packaged verifier declaring only job tools", agentFields: PACKAGE_VERIFY, tools: ["bash_background", "job_stop", "job_list"], policy: "off", launched: false, jobs: false },
+	{ label: "a project agent named like the verifier", agentFields: { ...PACKAGE_VERIFY, scope: "project" as const, filePath: "/repo/.pi/agents/gentle-ai-verify.md" }, policy: "off", launched: false, jobs: false },
+	{ label: "another agent", agentFields: { name: "explore" }, policy: "off", launched: false, jobs: false },
+	{ label: "the packaged verifier", agentFields: PACKAGE_VERIFY, policy: "on", launched: true, jobs: true },
+]) {
+	test(`background capability admission for ${label} declaring job tools with policy ${policy}`, async (t) => {
+		const root = fs.mkdtempSync(join(tmpdir(), "verify-jobs-"));
+		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+		const h = harness();
+		const env = { GENTLE_PI_CONFIG_HOME: join(root, "config"), GENTLE_PI_BACKGROUND_SUBAGENTS: policy, GENTLE_PI_AGENTS_CHILD_JOBS: "1" };
+		const agent: AgentDefinition = { ...explorer, ...agentFields, tools };
+		const task = h.runner.run(request({ cwd: root, env, agent }));
+		await tick();
+		if (!launched) {
+			assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
+			assert.equal(h.store.get(task.id)?.error, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${join(root, ".pi", "gentle-ai", "background-subagents.json")} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
+			assert.equal(h.spawnOptions.length, 0);
+			return;
+		}
+		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+		assert.equal(h.store.get(task.id)?.error, null);
+		const expected = [...(jobs ? VERIFY_TOOLS : ["read", "grep", "find", "bash", "codemode"]), "subagent_parent_message"].join(",");
+		assert.equal(h.spawnOptions[0].env[REQUESTED_TOOLS_ENV], expected);
+		const args = h.spawnOptions[0].args;
+		assert.equal(args[args.indexOf("--tools") + 1], expected);
+		assert.equal(h.spawnOptions[0].env.GENTLE_PI_AGENTS_CHILD_JOBS, jobs ? "1" : undefined);
 		h.runner.cancel(task.id);
 		await tick();
 	});
@@ -831,6 +890,21 @@ test("response buffering is disabled by default and absent for tasks cancelled b
 	assert.deepEqual(snapshots, [undefined, undefined]);
 	assert.equal(h.store.get(task.id)?.tokens, 7);
 });
+
+for (const allowed of [["read", "grep", "find"], []]) {
+	test(`child launch excludes the YAML deny-all marker and allows only ${[...allowed, "subagent_parent_message"].join(",")}`, async () => {
+		const h = harness();
+		const task = h.runner.run(request({ agent: { ...explorer, tools: ['"*": false', ...allowed] } }));
+		await tick();
+		const { args, env } = h.spawnOptions[0];
+		const expected = [...allowed, "subagent_parent_message"].join(",");
+		assert.ok(args.includes("--tools"), "a marker-only list must not enable Pi defaults");
+		assert.equal(args[args.indexOf("--tools") + 1], expected);
+		assert.equal(env[REQUESTED_TOOLS_ENV], expected);
+		h.runner.cancel(task.id);
+		await tick();
+	});
+}
 
 test("childArguments builds an rpc launch with model, thinking, tools, session dir, and instructions", () => {
 	const args = childArguments(request());
@@ -1517,6 +1591,27 @@ test("AgentRunner classifies terminal assistant outcomes only after settlement",
 		assert.equal(finished.status, scenario.status, scenario.name);
 		if (scenario.error) assert.match(finished.error ?? "", scenario.error);
 		else assert.equal(finished.result, "final report");
+		assert.equal(JSON.stringify(finished).includes("never-copy"), false, `${scenario.name} never copies the secret`);
+	}
+});
+
+// #3027: the terminal failure names the provider's own cause, sanitized and bounded.
+test("AgentRunner fails a provider error with its sanitized cause, never its secrets (#3027)", async () => {
+	const cases = [
+		["WebSocket error: read ECONNRESET secret=never-copy", "assistant reported an error (network): WebSocket error: read ECONNRESET secret=[redacted]"],
+		["503 Service Unavailable", "assistant reported an error (provider_unavailable): 503 Service Unavailable"],
+		["413 request too large for https://api.example/v1?key=never-copy", "assistant reported an error (invalid_request): 413 request too large for [url]"],
+	] as const;
+	for (const [errorMessage, expected] of cases) {
+		const { runner, children } = harness();
+		const task = runner.run(request());
+		await tick();
+		children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage }] });
+		children[0].emit({ type: "agent_settled" });
+		const finished = await runner.waitFor(task.id);
+		assert.equal(finished.status, TASK_STATUS.FAILED);
+		assert.equal(finished.error, expected);
+		assert.equal(JSON.stringify(finished).includes("never-copy"), false);
 	}
 });
 
@@ -1717,6 +1812,79 @@ test("AgentRunner answers dialogs through askUser in task mode and cancels them 
 	assert.deepEqual(children[1].written.at(-1), { type: "extension_ui_response", id: "u2", cancelled: true });
 	assert.equal(store.get(background.id)?.status, TASK_STATUS.RUNNING);
 	assert.equal(store.get(task.id)?.status, TASK_STATUS.RUNNING, "answered questions do not leave the task waiting");
+});
+
+// #3612 S1: the outside-path confirmation of a background child reaches the host,
+// which shows it when it has a UI; the child waits for the answer.
+test("AgentRunner relays a background child's outside-path confirmation through askUser and still cancels its other dialogs", async () => {
+	const { runner, children, asks } = harness({ answer: { confirmed: true } });
+	const background = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	children[0].emit({ type: "extension_ui_request", id: "path", method: "confirm", title: "Allow access outside the session worktree?", message: "read: /outside/notes.md" });
+	children[0].emit({ type: "extension_ui_request", id: "other", method: "confirm", title: "Delete?" });
+	await tick();
+	await tick();
+	assert.deepEqual(asks, [{ taskId: background.id, method: "confirm" }]);
+	const responses = children[0].written.filter((command) => command.type === "extension_ui_response");
+	assert.deepEqual(responses.find((command) => command.id === "path"), { type: "extension_ui_response", id: "path", confirmed: true });
+	assert.deepEqual(responses.find((command) => command.id === "other"), { type: "extension_ui_response", id: "other", cancelled: true });
+	runner.cancel(background.id);
+});
+
+test("AgentRunner relays for a background child only a confirm with the exact outside-path title (#3612)", async () => {
+	const { runner, children, asks } = harness({ answer: { confirmed: true } });
+	const background = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	const lookalikes: Array<[string, Record<string, unknown>]> = [
+		["select", { method: "select", title: PATH_CONSENT_TITLE, options: ["Yes", "No"] }],
+		["input", { method: "input", title: PATH_CONSENT_TITLE }],
+		["editor", { method: "editor", title: PATH_CONSENT_TITLE }],
+		["glyph", { method: "confirm", title: `❀ ${PATH_CONSENT_TITLE}` }],
+		["trailing", { method: "confirm", title: `${PATH_CONSENT_TITLE} ` }],
+		["lowercase", { method: "confirm", title: PATH_CONSENT_TITLE.toLowerCase() }],
+		["untitled", { method: "confirm" }],
+	];
+	children[0].emit({ type: "extension_ui_request", id: "exact", method: "confirm", title: PATH_CONSENT_TITLE, message: "read: /outside/notes.md" });
+	for (const [id, ask] of lookalikes) children[0].emit({ type: "extension_ui_request", id, message: "read: /outside/notes.md", ...ask });
+	await tick();
+	await tick();
+	assert.deepEqual(asks, [{ taskId: background.id, method: "confirm" }]);
+	const responses = children[0].written.filter((command) => command.type === "extension_ui_response");
+	assert.deepEqual(responses.find((command) => command.id === "exact"), { type: "extension_ui_response", id: "exact", confirmed: true });
+	for (const [id] of lookalikes) assert.deepEqual(responses.find((command) => command.id === id), { type: "extension_ui_response", id, cancelled: true }, id);
+	runner.cancel(background.id);
+});
+
+test("AgentRunner cancels a relayed outside-path confirmation when askUser throws, and answers nothing after the task is cancelled (#3612)", async () => {
+	const children: FakeChild[] = [];
+	let answer!: (value: { confirmed: boolean }) => void;
+	const askUser: RunnerHooks["askUser"] = async (_taskId, ask) => {
+		if (ask.id === "throws") throw new Error("fixture UI failed");
+		return new Promise((resolve) => { answer = resolve; });
+	};
+	const runner = new AgentRunner(new TaskStore(), { maxConcurrency: 2, stallTimeoutMs: 10_000 }, {
+		spawn: () => { const fake = fakeChild(); children.push(fake); return fake.child; },
+		now: () => 1,
+		schedule: () => () => {},
+		pi: { command: "pi", args: [] },
+	}, { askUser });
+	const failing = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	const cancelled = runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	children[0].emit({ type: "extension_ui_request", id: "throws", method: "confirm", title: PATH_CONSENT_TITLE });
+	children[1].emit({ type: "extension_ui_request", id: "pending", method: "confirm", title: PATH_CONSENT_TITLE });
+	await tick();
+	await tick();
+	const responses = (child: FakeChild) => child.written.filter((command) => command.type === "extension_ui_response");
+	assert.deepEqual(responses(children[0]), [{ type: "extension_ui_response", id: "throws", cancelled: true }]);
+	assert.deepEqual(responses(children[1]), [], "the child waits while the human decides");
+	runner.cancel(cancelled.id);
+	await tick();
+	answer({ confirmed: true });
+	await tick();
+	await tick();
+	assert.deepEqual(responses(children[1]), [], "a cancelled task gets no late answer");
+	runner.cancel(failing.id);
 });
 
 test("AgentRunner cancels and fails when the child exits early", async () => {
@@ -2358,6 +2526,65 @@ test("each child gets its own TMPDIR under the parent's temp dir, removed with i
 	assert.equal(existsSync(childTmp), false, "the child's TMPDIR and everything mktemp created in it are removed");
 });
 
+// #3357: the owner can check the live task's scratch assignment; a removed or
+// replaced directory is never presented as the original one.
+test("liveScratch returns the live task's own scratch, unavailable once removed or replaced, undefined when finished (#3357)", async () => {
+	const launch = async () => {
+		const fake = fakeChild();
+		let childTmp = "";
+		const runner = scratchRunner((env) => { childTmp = env.TMPDIR ?? ""; return fake.child; });
+		const task = runner.run(request({ env: { ...process.env, TMPDIR: tmpdir() } }));
+		assert.equal(runner.liveScratch(task.id), undefined, "a queued task has no live assignment");
+		await tick();
+		return { fake, runner, task, childTmp };
+	};
+
+	const live = await launch();
+	assert.deepEqual(live.runner.liveScratch(live.task.id), { path: live.childTmp });
+	assert.equal(live.runner.liveScratch("no-such-task"), undefined);
+	live.fake.exit(0);
+	await live.runner.waitFor(live.task.id);
+	assert.equal(live.runner.liveScratch(live.task.id), undefined, "a finished task exposes nothing");
+
+	const removed = await launch();
+	fs.rmSync(removed.childTmp, { recursive: true, force: true });
+	assert.deepEqual(removed.runner.liveScratch(removed.task.id), { unavailable: "the scratch directory was removed" });
+	removed.fake.exit(0);
+	await removed.runner.waitFor(removed.task.id);
+
+	const replaced = await launch();
+	// Hold the original inode open so the new directory cannot reuse its number.
+	const held = process.platform === "win32" ? undefined : fs.openSync(replaced.childTmp, "r");
+	try {
+		fs.rmSync(replaced.childTmp, { recursive: true, force: true });
+		fs.mkdirSync(replaced.childTmp);
+		assert.deepEqual(replaced.runner.liveScratch(replaced.task.id), { unavailable: "the scratch directory was replaced after launch" });
+	} finally {
+		if (held !== undefined) fs.closeSync(held);
+	}
+	replaced.fake.exit(0);
+	await replaced.runner.waitFor(replaced.task.id);
+	assert.equal(existsSync(replaced.childTmp), false, "the runtime still removes the path at the end");
+});
+
+test("liveScratch names a live task without an allocated scratch as unavailable (#3357)", async () => {
+	const fake = fakeChild();
+	const blocker = fs.mkdtempSync(join(tmpdir(), "ga-file-"));
+	try {
+		// A TMPDIR that is a file makes mkdtemp fail, so no scratch is allocated.
+		const file = join(blocker, "not-a-dir");
+		fs.writeFileSync(file, "");
+		const runner = scratchRunner(() => fake.child);
+		const task = runner.run(request({ env: { TMPDIR: file } }));
+		await tick();
+		assert.deepEqual(runner.liveScratch(task.id), { unavailable: "no scratch directory was allocated for this task" });
+		fake.exit(0);
+		await runner.waitFor(task.id);
+	} finally {
+		fs.rmSync(blocker, { recursive: true, force: true });
+	}
+});
+
 test("a child TMPDIR is removed when spawn throws", async () => {
 	let childTmp = "";
 	const runner = scratchRunner((env) => { childTmp = env.TMPDIR ?? ""; throw new Error("spawn failed intentionally"); });
@@ -2724,4 +2951,199 @@ test("a task cancelled after Pi accepted the new model records that model", asyn
 	const done = await h.runner.waitFor(task.id);
 	assert.equal(done.model, "fb-za/two");
 	assert.equal(done.fallbackFrom, "fb-z/one");
+});
+
+// S19: a message to a child stuck in a command reaches it. Pi's `steer` waits
+// for the running tool, so an urgent message aborts the run and arrives as the
+// next prompt once the child is idle; the abort never ends the task.
+const verifier: AgentDefinition = { ...explorer, name: "gentle-ai-verify" };
+const holdAbort = { state: {}, hold: (command: Record<string, unknown>) => command.type === "abort" };
+
+function abortRun(child: FakeChild, callId = "t1"): void {
+	child.emit({ type: "tool_execution_end", toolCallId: callId, isError: true, result: { content: [{ type: "text", text: "Command aborted" }] } });
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "aborted" }] });
+	child.emit({ type: "agent_settled", aborted: true });
+}
+
+function answerAbort(child: FakeChild): void {
+	const abort = child.written.find((command) => command.type === "abort");
+	assert.ok(abort, "the runner asked the child to abort its run");
+	child.emit({ type: "response", id: abort.id, command: "abort", success: true });
+}
+
+test("S19: an urgent message interrupts the running tool, arrives as the next prompt and the task keeps running", async () => {
+	const h = harness(holdAbort);
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "sleep 999" } });
+	await tick();
+	assert.equal(h.runner.interrupt(task.id, "Stop and report what you have"), "interrupted");
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
+	assert.equal(child.written.some((command) => command.type === "steer"), false, "an urgent message never waits behind the running tool");
+	abortRun(child);
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "prompt").length, 1, "the message waits until the aborted run is idle");
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING, "the interrupt-originated abort is not a terminal outcome");
+	answerAbort(child);
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, "Stop and report what you have");
+	const running = h.store.get(task.id)!;
+	assert.equal(running.status, TASK_STATUS.RUNNING);
+	assert.equal(running.error, null);
+	assert.ok(h.store.thread(task.id).items.some((item) => item.kind === THREAD_ITEM.NOTE && item.text === "interrupted bash to deliver an urgent message"));
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Partial report." }] }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "Partial report.");
+});
+
+test("S19: an urgent message without a tool in flight is steered, and a plain abort still ends the task", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	assert.equal(h.runner.interrupt(task.id, "Also check lib/"), "steered");
+	await tick();
+	assert.equal(child.written.some((command) => command.type === "abort"), false);
+	assert.equal(child.written.filter((command) => command.type === "steer").at(-1)?.message, "Also check lib/");
+	assert.equal(h.runner.interrupt("no-such-task", "x"), undefined);
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "aborted" }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED, "an abort the parent did not request keeps its terminal outcome");
+	assert.equal(done.error, "assistant aborted");
+});
+
+test("S19: the running tool reports its start, a bounded redacted command and the redacted tail of its output", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	assert.equal(h.runner.runningTool(task.id), undefined, "no tool in flight");
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: `API_TOKEN=sk-live-abcdefghijklmnop pnpm test \\\n  --reporter dot ${"x".repeat(300)}` } });
+	await tick();
+	const started = h.runner.runningTool(task.id)!;
+	assert.equal(started.name, "bash");
+	assert.equal(typeof started.startedAt, "number");
+	assert.equal(started.tail, "");
+	assert.equal(started.command.length, 200);
+	assert.match(started.command, /^API_TOKEN=\[redacted\] pnpm test \\ --reporter dot x+…$/);
+	assert.doesNotMatch(started.command, /sk-live/);
+	const output = ["one", "two", "three", "four", "five", "six", "Authorization: Bearer abc.def.ghi", "", "done 7/9"].join("\n");
+	child.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: output }] } });
+	await tick();
+	assert.equal(h.runner.runningTool(task.id)?.tail, "four\nfive\nsix\nAuthorization: [redacted]\ndone 7/9");
+	child.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: "y".repeat(2000) }] } });
+	await tick();
+	assert.equal(h.runner.runningTool(task.id)?.tail.length, 600, "the tail is bounded");
+	child.emit({ type: "tool_execution_start", toolCallId: "t2", toolName: "read", args: { path: "lib/a.ts" } });
+	child.emit({ type: "tool_execution_end", toolCallId: "t1", isError: false });
+	await tick();
+	assert.equal(h.runner.runningTool(task.id)?.command, '{"path":"lib/a.ts"}', "a tool without a command shows its arguments");
+	child.emit({ type: "tool_execution_end", toolCallId: "t2", isError: false });
+	await tick();
+	assert.equal(h.runner.runningTool(task.id), undefined);
+	assert.doesNotMatch(JSON.stringify(h.store.get(task.id)), /API_TOKEN|reporter dot|done 7\/9/, "the task record persists no running-tool command or output");
+	h.runner.cancel(task.id);
+	await h.runner.waitFor(task.id);
+});
+
+test("S18: at the verification budget the verifier is interrupted and asked for its verdict, which completes the task", async () => {
+	const budget = 60 * 60_000;
+	const h = harness({ ...holdAbort, verifyBudgetMs: budget, stallTimeoutMs: 2 * budget, toolStallTimeoutMs: 2 * budget });
+	const task = h.runner.run(request({ agent: verifier }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "pnpm test" } });
+	await tick();
+	h.advance(budget);
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "abort").length, 1, "the budget interrupts the running probe");
+	abortRun(child);
+	answerAbort(child);
+	await tick();
+	assert.equal(child.written.filter((command) => command.type === "prompt").at(-1)?.message, VERIFY_BUDGET_MESSAGE);
+	assert.equal(VERIFY_BUDGET_MESSAGE, "Verification budget exhausted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.");
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "partial: unit passed, e2e unrun" }] }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "partial: unit passed, e2e unrun");
+	assert.ok(h.timers.filter((timer) => timer.ms === VERDICT_GRACE_MS).every((timer) => timer.cancelled), "the grace ends with the task");
+});
+
+test("S18: a verifier that gives no verdict within the grace times out with its last answer kept", async () => {
+	const budget = 60 * 60_000;
+	const h = harness({ ...holdAbort, verifyBudgetMs: budget, stallTimeoutMs: 2 * budget, toolStallTimeoutMs: 2 * budget });
+	const task = h.runner.run(request({ agent: verifier }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Unit tests passed; running e2e." } });
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "pnpm e2e" } });
+	await tick();
+	h.advance(budget);
+	await tick();
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING, "the budget asks for a verdict before stopping");
+	assert.equal(VERDICT_GRACE_MS, 3 * 60_000);
+	h.advance(VERDICT_GRACE_MS);
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.TIMED_OUT);
+	assert.equal(done.error, "verification budget of 60 min exhausted; no verdict 3 min after asking for one");
+	assert.equal(done.result, "Unit tests passed; running e2e.", "the last answer text is kept as the result");
+});
+
+test("S18: a verifier's tool stall interrupts the probe and asks for a verdict instead of a silent kill", async () => {
+	const h = harness({ ...holdAbort, stallTimeoutMs: FOUR_MIN_MS, toolStallTimeoutMs: 30 * 60_000 });
+	const task = h.runner.run(request({ agent: verifier }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "pnpm test" } });
+	await tick();
+	const toolTimer = h.timers.filter((timer) => timer.ms === 30 * 60_000 && !timer.cancelled).at(-1)!;
+	toolTimer.fn();
+	await tick();
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+	assert.equal(child.written.filter((command) => command.type === "abort").length, 1);
+	assert.ok(h.store.thread(task.id).items.some((item) => item.kind === THREAD_ITEM.NOTE && item.text === "interrupted bash to deliver an urgent message"));
+	const grace = h.timers.filter((timer) => timer.ms === VERDICT_GRACE_MS && !timer.cancelled);
+	assert.equal(grace.length, 1);
+	grace[0].fn();
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.TIMED_OUT);
+	assert.equal(done.error, 'stalled for 30 min with tool "bash" still running after: bash; no verdict 3 min after the interrupt');
+});
+
+test("S18: the verification budget and verdict grace apply to gentle-ai-verify only", async () => {
+	const budget = 60 * 60_000;
+	const h = harness({ verifyBudgetMs: budget, stallTimeoutMs: FOUR_MIN_MS, toolStallTimeoutMs: 30 * 60_000 });
+	const task = h.runner.run(request());
+	await tick();
+	assert.equal(h.timers.filter((timer) => timer.ms === budget).length, 0, "no budget for other agents");
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "pnpm test" } });
+	await tick();
+	h.timers.filter((timer) => timer.ms === 30 * 60_000 && !timer.cancelled).at(-1)!.fn();
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.TIMED_OUT);
+	assert.equal(done.error, 'stalled for 30 min with tool "bash" still running after: bash');
+	assert.equal(h.children[0].written.some((command) => command.type === "abort"), false);
+});
+
+test("S18: runner exposes the packaged probe runner only to the verifier", async () => {
+	for (const agent of [verifier, explorer]) {
+		const h = harness();
+		const task = h.runner.run(request({ agent, env: { GENTLE_PI_VERIFIER_PROBE_RUNNER: "/stale/runner" } }));
+		await tick();
+		const runner = h.spawnOptions[0].env.GENTLE_PI_VERIFIER_PROBE_RUNNER;
+		if (agent === verifier) {
+			assert.ok(runner && isAbsolute(runner));
+			assert.equal(basename(runner), "run-probe.mjs");
+			assert.equal(basename(dirname(runner)), "scripts");
+			assert.equal(dirname(runner), dirname(h.spawnOptions[0].env.GENTLE_PI_VERIFIER_PREPARER!));
+		} else assert.equal(runner, undefined);
+		h.runner.cancel(task.id);
+		await tick();
+	}
 });

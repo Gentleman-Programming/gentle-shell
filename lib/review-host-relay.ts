@@ -40,6 +40,7 @@ import {
 	INPROCESS_REVIEWER_FAILURE,
 	resolveInProcessReviewerModel,
 	runInProcessReviewer,
+	sanitizeErrorExcerpt,
 	type InProcessReviewerFailureCode,
 	type InProcessReviewerOutcome,
 	type InProcessReviewerRegistry,
@@ -757,6 +758,7 @@ export async function prepareReviewHostRelaySlot(
 				...reviewerStreamLimits(preparedRequest.environment!),
 				...(preparedRequest.signal === undefined ? {} : { signal: preparedRequest.signal }),
 				routingKey: preparedRequest.routingKey!,
+				...(preparedRequest.routingSource === undefined ? {} : { routingSource: preparedRequest.routingSource }),
 			},
 			{ registry: preparedRequest.reviewerRegistry!, complete: completeSimple,
 				onProgress: publishReviewerProgress,
@@ -766,7 +768,7 @@ export async function prepareReviewHostRelaySlot(
 		throw new ReviewHostRelayError(
 			REVIEW_HOST_RELAY_FAILURE.PI_FAILED,
 			"pi",
-			`the reviewer completion could not run: ${error instanceof Error ? error.message : String(error)}`,
+			`the reviewer completion could not run: ${sanitizeErrorExcerpt(error)}`,
 			{ elapsedMs: Date.now() - startedAt, timeoutMs: piTimeoutMs, ...(reviewerEvidence === undefined ? {} : { reviewerEvidence }) },
 		);
 	}

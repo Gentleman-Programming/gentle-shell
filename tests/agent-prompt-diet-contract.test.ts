@@ -77,8 +77,8 @@ test("S4 reports: every child report is compact, cites exact commands with exit 
 test("S4 verifier setup pitfalls: clean env, short scratch, one file per config role, flag check, no executing entry points", () => {
 	containsAll(agents.verify, [
 		"Setup pitfalls:",
-		"start every probe from a clean environment so parent-session variables do not leak",
-		"set `HOME` and `TMPDIR` inside the scratch directory",
+		"starts every probe from a clean environment so parent-session variables do not leak",
+		"`HOME`, `TMPDIR` and `NODE_COMPILE_CACHE` inside `$s`",
 		"keep the scratch path short",
 		"give each config role its own file",
 		"check that a flag exists for the exact subcommand before using it",
@@ -88,8 +88,9 @@ test("S4 verifier setup pitfalls: clean env, short scratch, one file per config 
 	], "verify setup pitfalls");
 });
 
+// S23: the probe runner builds that env for every probe; the model never assembles `env -i`.
 test("S4 verifier env applies to every probe", () => {
-	assert.match(agents.verify, /NO_UPDATE_NOTIFIER=1`?[^.;]*for every probe|env -i`[^)]*NODE_COMPILE_CACHE[^)]*NO_UPDATE_NOTIFIER/);
+	assert.match(agents.verify, /PROBE_RUNNER" --scratch "\$s"[^\n]*starts every probe from a clean environment[^\n]*NODE_COMPILE_CACHE[^\n]*`NO_UPDATE_NOTIFIER=1` for every probe[^\n]*never wrap it in `env -i`/);
 });
 
 test("S4 continuation never blocks unread material", () => {

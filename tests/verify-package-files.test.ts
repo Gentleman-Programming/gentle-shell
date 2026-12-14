@@ -220,6 +220,10 @@ test("required package paths include every browser installation wizard file", ()
 	assert.deepEqual(missingRequiredPaths(repositoryRoot, installerPaths), []);
 });
 
+test("required package paths include the verifier's preparation helper and probe runner", () => {
+	for (const relativePath of ["scripts/prepare-verifier.mjs", "scripts/run-probe.mjs"]) assert.ok(requiredPaths.includes(relativePath), relativePath);
+});
+
 test("missing required paths are reported, including directories in place of files", () => {
 	const fixtureRoot = makeFixtureRoot();
 	try {

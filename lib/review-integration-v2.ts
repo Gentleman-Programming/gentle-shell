@@ -639,6 +639,12 @@ export interface ReviewStatusV3 {
 	 * data only; nothing routes on it.
 	 */
 	nonBlockingFindings?: ReviewNonBlockingFindingsV1;
+	/**
+	 * Client-stamped, never decoded from provider bytes (gentle-ai#5698): the
+	 * absolute executable whose STATUS produced this result. A relayed runnable
+	 * hint anchors to it instead of the provider's bare canonical `gentle-ai`.
+	 */
+	executable?: string;
 	raw: Readonly<Record<string, unknown>>;
 }
 

@@ -23,6 +23,7 @@ import {
 	TODO_DETAILS_KEY,
 	TODO_GLYPH,
 	TODO_PROGRESS_EVENT,
+	TODO_SNAPSHOT_ENTRY,
 	TODO_TOOL_NAME,
 	todoCardTone,
 	TODO_CLOSED_STATE,
@@ -321,6 +322,8 @@ export default function gentleTodo(pi: ExtensionAPI, env: NodeJS.ProcessEnv = pr
 			const current = session(ctx);
 			const result = applyTodo(current.state, params as TodoParams, current.turn);
 			if (!result.error) {
+				// Codemode records only its outer result, not the nested todo tool result.
+				if (params.action !== "list") pi.appendEntry?.(TODO_SNAPSHOT_ENTRY, result.state);
 				current.state = result.state;
 				current.clearOnNextTurn = false;
 				if (params.action !== "list") {

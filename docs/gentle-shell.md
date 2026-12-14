@@ -438,6 +438,8 @@ The session refuses a `git commit` run through `bash` or `bash_background` when 
 
 The `todo` tool and its card replace the third-party todo extension (remove `npm:@juicesharp/rpiv-todo` from your pi packages; sessions written by it replay into the new card).
 
+When you resume a saved session, the current TODO list is restored from that branch, including changes made inside Codemode. Successful changes are saved separately from the conversation; `list` and rejected changes do not save a new snapshot. Older sessions still restore from their native Gentle Todo or rpiv-todo results.
+
 ```text
 ╭─ ❀ Todos · 1 of 3 ──────────────────────────────────────╮
 │ ✓ Add quiet tool rendering                              │

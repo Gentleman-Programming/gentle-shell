@@ -165,6 +165,33 @@ test("native reclaim and recover preserve their exact authority bindings", async
 	]);
 });
 
+// #3635: escalated recovery is the self-derived shape — native derives its own
+// binding, so the adapter argv omits --actor, --reason, and
+// --maintainer-authorization entirely; supplying them is refused before launch.
+test("native escalated recover omits actor, reason, and maintainer-authorization from argv (#3635)", async () => {
+	const queue = queuedAdapter([
+		{ stdout: JSON.stringify({ schema: "gentle-ai.review-recovery/v1", predecessor_lineage: "stuck", successor_lineage: "recovered" }) },
+	]);
+	const review = client(queue.adapter);
+	assert.equal((await review.recover({
+		cwd: "/repo",
+		predecessorLineage: "stuck",
+		expectedPredecessorRevision: "revision-1",
+		successorLineage: "recovered",
+		disposition: "escalated",
+	})).record.successor_lineage, "recovered");
+	assert.deepEqual(queue.calls.map((call) => call.arguments), [
+		["review", "recover", "--cwd", "/repo", "--predecessor-lineage", "stuck", "--expected-predecessor-revision", "revision-1", "--successor-lineage", "recovered", "--disposition", "escalated"],
+	]);
+	for (const extra of [{ actor: "maintainer" }, { reason: "recovery required" }, { maintainerAuthorization: "approved\nbinding" }]) {
+		await assert.rejects(
+			() => review.recover({ cwd: "/repo", predecessorLineage: "stuck", expectedPredecessorRevision: "revision-1", successorLineage: "recovered", disposition: "escalated", ...extra }),
+			/Native RECOVER (actor|reason|maintainerAuthorization) must be omitted for escalated disposition/,
+		);
+	}
+	assert.equal(queue.calls.length, 1);
+});
+
 test("native ABANDON rejects free-text reasons before launching native", async () => {
 	const queue = queuedAdapter([]);
 	const request = {
@@ -630,6 +657,62 @@ test("RECOVER and RESET keep provider inputs and failures authority-scoped", asy
 	const resetUnavailable = await __testing.executeReviewControllerOperation({ operation: "reset", input: JSON.stringify({ lineage: "stuck", actor: "maintainer", reason: "incomplete" }) }, process.cwd(), null);
 	assert.equal(resetUnavailable.outcome, "native-recovery-unavailable");
 
+});
+
+// #3635: an escalated RECOVER is representable with only the four
+// provider-issued fields; the facade forwards no actor/reason/binding because
+// native derives its own. Non-escalated dispositions keep actor/reason
+// (covered by the provider-bound authorization test above).
+test("escalated RECOVER commits without actor/reason and forwards no maintainer binding (#3635)", async () => {
+	const requests: Array<Record<string, unknown>> = [];
+	const prompts: string[] = [];
+	const native = {
+		targetStatus: async () => recoveryStatus({ disposition: "escalated" }),
+		recover: async (request: Record<string, unknown>) => { requests.push(request); return { record: { schema: "gentle-ai.review-recovery/v1", lineage: "successor" } }; },
+	} as unknown as import("../lib/native-review-cli.ts").NativeReviewCli;
+	const recording = { ...interactiveContext(true), ui: { confirm: async (_title: string, body: string) => { prompts.push(body); return true; } } } as unknown as ExtensionContext;
+	const input = { predecessorLineage: "predecessor", expectedPredecessorRevision: "revision-1", successorLineage: "successor", disposition: "escalated" };
+	const result = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify(input) }, process.cwd(), native, undefined, undefined, recording);
+	assert.equal(result.mutation_outcome, "committed");
+	assert.equal(requests.length, 1);
+	assert.equal(requests[0]?.disposition, "escalated");
+	assert.equal("actor" in requests[0]!, false);
+	assert.equal("reason" in requests[0]!, false);
+	assert.equal("maintainerAuthorization" in requests[0]!, false);
+	assert.equal(prompts.length, 1);
+	assert.doesNotMatch(prompts[0]!, /^actor=/m);
+	assert.match(prompts[0]!, /derives its own/);
+});
+
+test("escalated RECOVER strips caller actor/reason instead of forwarding them (#3635)", async () => {
+	const requests: Array<Record<string, unknown>> = [];
+	const native = {
+		targetStatus: async () => recoveryStatus({ disposition: "escalated" }),
+		recover: async (request: Record<string, unknown>) => { requests.push(request); return { record: { schema: "gentle-ai.review-recovery/v1", lineage: "successor" } }; },
+	} as unknown as import("../lib/native-review-cli.ts").NativeReviewCli;
+	const input = { predecessorLineage: "predecessor", expectedPredecessorRevision: "revision-1", successorLineage: "successor", disposition: "escalated", actor: "maintainer", reason: "recover authority" };
+	const result = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify(input) }, process.cwd(), native, undefined, undefined, interactiveContext(true));
+	assert.equal(result.mutation_outcome, "committed");
+	assert.equal(requests.length, 1);
+	assert.equal("actor" in requests[0]!, false);
+	assert.equal("reason" in requests[0]!, false);
+	assert.equal("maintainerAuthorization" in requests[0]!, false);
+});
+
+test("RECOVER missing-input matrix is disposition-aware (#3635)", async () => {
+	const native = {
+		recover: async () => { throw new Error("must not recover"); },
+	} as unknown as import("../lib/native-review-cli.ts").NativeReviewCli;
+	const escalated = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify({ predecessorLineage: "predecessor", disposition: "escalated" }) }, process.cwd(), native);
+	assert.equal(escalated.outcome, "native-input-required");
+	assert.deepEqual(escalated.missing_input, ["expectedPredecessorRevision", "successorLineage"]);
+	assert.equal(escalated.mutation_outcome, "none");
+	for (const disposition of ["invalidated", "scope_changed"] as const) {
+		const missing = await __testing.executeReviewControllerOperation({ operation: "recover", input: JSON.stringify({ predecessorLineage: "predecessor", expectedPredecessorRevision: "revision-1", successorLineage: "successor", disposition }) }, process.cwd(), native);
+		assert.equal(missing.outcome, "native-input-required");
+		assert.deepEqual(missing.missing_input, ["actor", "reason"]);
+		assert.equal(missing.mutation_outcome, "none");
+	}
 });
 
 test("destructive maintenance remains UI-gated and derives authorization at the public controller boundary", async () => {

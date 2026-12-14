@@ -4,12 +4,13 @@ import {
 	SESSION_PROFILE_CUSTOM_TYPE,
 	createSessionProfileBind,
 	createSessionProfileClear,
+	createSessionProfileSnapshotBind,
 	createSessionProfileStartupBind,
 	readSessionProfileEntry,
 	replaySessionProfileBranch,
 } from "../lib/session-profile-persistence.ts";
 
-import { normalizeModelConfig } from "../lib/model-routing-authority.ts";
+import { normalizeModelConfig, type AgentModelConfig } from "../lib/model-routing-authority.ts";
 import {
 	normalizeProfilesFile,
 	PROFILES_KIND,
@@ -388,4 +389,49 @@ test("a malformed startup state is ignored, never invalidating the record", () =
 		startup: "none",
 		entryIndex: 1,
 	});
+});
+
+// B1 private snapshot identity (gentle-shell#3840): v1-additive optional fields
+// on a user bind. The copy is the authority; the name is provenance.
+test("snapshot writer emits the marker and optional digest on a user bind", () => {
+	assert.deepEqual(createSessionProfileSnapshotBind("work", {}), { ...bind(), snapshot: true });
+	assert.deepEqual(createSessionProfileSnapshotBind("work", {}, "deadbeef"), {
+		...bind(),
+		snapshot: true,
+		sourceDigest: "deadbeef",
+	});
+	const startup = { origin: "global", name: "team", modelProfiles: {} } as const;
+	assert.deepEqual(createSessionProfileSnapshotBind("work", {}, undefined, startup), {
+		...bind(),
+		snapshot: true,
+		startup,
+	});
+	assert.deepEqual(createSessionProfileSnapshotBind("work", {}, "deadbeef", "none"), {
+		...bind(),
+		snapshot: true,
+		sourceDigest: "deadbeef",
+		startup: "none",
+	});
+	assert.throws(() => createSessionProfileSnapshotBind("../work", {}), TypeError);
+	assert.throws(() => createSessionProfileSnapshotBind("work", { worker: "bad model" } as unknown as AgentModelConfig), TypeError);
+});
+
+test("snapshot decoder keeps valid markers and drops malformed ones without invalidating", () => {
+	const snapshotBind = { ...bind(), snapshot: true, sourceDigest: "deadbeef" };
+	assert.deepEqual(readSessionProfileEntry(custom(snapshotBind)), { status: "bound", binding: snapshotBind });
+	// A malformed optional field carries no meaning; the selection still routes.
+	for (const malformed of [{ snapshot: "yes" }, { snapshot: false }, { sourceDigest: 7 }, { sourceDigest: "" }]) {
+		assert.deepEqual(readSessionProfileEntry(custom({ ...bind(), ...malformed })), { status: "bound", binding: bind() });
+	}
+	assert.deepEqual(readSessionProfileEntry(custom({ ...bind(), snapshot: true, sourceDigest: 7 })), {
+		status: "bound",
+		binding: { ...bind(), snapshot: true },
+	});
+	// Only an explicit choice carries the marker; startup records never do.
+	for (const origin of ["local", "repo", "global"]) {
+		assert.deepEqual(readSessionProfileEntry(custom({ ...bind(), origin, snapshot: true, sourceDigest: "x" })), {
+			status: "bound",
+			binding: { ...bind(), origin },
+		});
+	}
 });

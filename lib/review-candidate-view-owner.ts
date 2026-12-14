@@ -275,7 +275,9 @@ function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false
 	// boundary is rewritten.
 	const repairs: string[] = [];
 	for (const entry of snapshot.entries) {
-		if (!/^D:(?:PAI|P|AI)?(?:\([^()]*\))*$/.test(entry.dacl)) throw new WindowsDaclValidationError("ace-shape");
+		// An ACE group admits one level of nested parentheses (a conditional ACE's single
+		// parenthesized condition); deeper nesting stays a structural failure here.
+		if (!/^D:(?:PAI|P|AI)?(?:\((?:[^()]|\([^()]*\))*\))*$/.test(entry.dacl)) throw new WindowsDaclValidationError("ace-shape");
 		try { validatePrivateWindowsDacl(entry.dacl, identity.user, true, identity.localAdministrator); } catch (error) {
 			if (!(error instanceof WindowsDaclValidationError)) throw error;
 			repairs.push(boundary[entry.index]!);

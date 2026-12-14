@@ -123,7 +123,44 @@ class CodemodeCard implements Component {
 	}
 }
 
-/** Replace presentation only: execute, schema and every loadout/exposure field retain their references. */
+// 300s matches upstream's own minutes-long (image generation) example: long enough for legitimate slow scripts, short enough to recover from a hung call.
+export const CODEMODE_DEFAULT_TIMEOUT_MS = 300_000;
+const CODEMODE_OPTIONS_PREFIX = "// @options:";
+const CODEMODE_SUPPORTED_OPTIONS = new Set(["max_output_tokens", "timeout_ms"]);
+
+/**
+ * Inject the default `timeout_ms` into a codemode script, mirroring upstream
+ * `parseCodemodeSource` first-line semantics: only a first line whose
+ * trimmed-start begins with `// @options:` counts, and an `@options` line on
+ * any later line is upstream's error to report, so such code passes through
+ * unchanged. Malformed JSON, a non-object, unsupported keys, or an existing
+ * `timeout_ms` also pass through untouched (fail open to upstream).
+ */
+function withDefaultCodemodeTimeout(code: string): string {
+	if (code.trim() === "") return code;
+	const lines = code.split("\n");
+	if (lines.slice(1).some((line) => line.trimStart().startsWith(CODEMODE_OPTIONS_PREFIX))) return code;
+	const newline = code.indexOf("\n");
+	const firstLine = (newline === -1 ? code : code.slice(0, newline)).replace(/\r$/, "");
+	const trimmed = firstLine.trimStart();
+	const rest = newline === -1 ? "" : code.slice(newline);
+	if (!trimmed.startsWith(CODEMODE_OPTIONS_PREFIX)) {
+		return `${CODEMODE_OPTIONS_PREFIX} {"timeout_ms":${CODEMODE_DEFAULT_TIMEOUT_MS}}\n${code}`;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(trimmed.slice(CODEMODE_OPTIONS_PREFIX.length).trim());
+	} catch {
+		return code;
+	}
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return code;
+	const fields = parsed as Record<string, unknown>;
+	if (!Object.keys(fields).every((key) => CODEMODE_SUPPORTED_OPTIONS.has(key))) return code;
+	if ("timeout_ms" in fields) return code;
+	const indent = firstLine.slice(0, firstLine.length - trimmed.length);
+	return `${indent}${CODEMODE_OPTIONS_PREFIX} ${JSON.stringify({ ...fields, timeout_ms: CODEMODE_DEFAULT_TIMEOUT_MS })}${rest}`;
+}
+
 /**
  * Appended after Pi's own codemode guideline, which only says to batch calls.
  * Pi adds a tool's guidelines to the system prompt while the tool is active, so
@@ -140,11 +177,25 @@ export const CODEMODE_GUIDELINES: readonly string[] = [
 	"In codemode, discover unfamiliar tools with searchTools() and describeTool() before calling them instead of inventing names or arguments; respect direct-only tools, permissions, consent, and sandbox boundaries, which codemode never bypasses; prefer a direct tool call when a script adds no real benefit.",
 ];
 
+/**
+ * Replace presentation, plus one bounded exception (#3818): execute is wrapped only to
+ * inject a default `timeout_ms` when the script sets none, because upstream's deadline
+ * is `timeoutMs ?? Infinity` and one hung awaited call would freeze the session forever.
+ * Explicit values pass through verbatim, and schema and every loadout/exposure field
+ * retain their references.
+ */
 export function decorateCodemodeTool(tool: ToolDefinition): ToolDefinition {
 	return {
 		...tool,
 		promptGuidelines: [...(tool.promptGuidelines ?? []), ...CODEMODE_GUIDELINES],
 		renderShell: "self",
+		execute(toolCallId, params, signal, onUpdate, ctx) {
+			const code = record(params).code;
+			if (typeof code !== "string") return tool.execute(toolCallId, params, signal, onUpdate, ctx);
+			const bounded = withDefaultCodemodeTimeout(code);
+			if (bounded === code) return tool.execute(toolCallId, params, signal, onUpdate, ctx);
+			return tool.execute(toolCallId, { ...(params as Record<string, unknown>), code: bounded } as Parameters<ToolDefinition["execute"]>[1], signal, onUpdate, ctx);
+		},
 		renderCall(args, theme, context) {
 			const tone = context.isError ? CARD_TONE.ERROR : context.isPartial ? CARD_TONE.WARNING : CARD_TONE.INFO;
 			const code = record(args).code;

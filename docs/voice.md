@@ -1,8 +1,10 @@
 # Optional local voice dictation
 
 Voice dictation is optional. It transcribes speech locally with NVIDIA Parakeet
-through sherpa-onnx, with no API key and no cloud inference. Everything happens
-from `/gentle:voice`; nothing described here runs at startup.
+through sherpa-onnx, with no API key and no cloud inference. In the terminal,
+everything happens from `/gentle:voice`; the desktop app drives the same
+pipeline through Desktop RPC (see [Desktop app](#desktop-app-desktop-rpc)).
+Nothing described here runs at startup.
 
 ## Quick path
 
@@ -29,11 +31,39 @@ from `/gentle:voice`; nothing described here runs at startup.
 | Insertion | The recognized text goes through Pi's editor paste pipeline, which may collapse long text into a paste marker. A blank result pastes nothing. |
 | One at a time | A second `/gentle:voice` while a download or dictation runs is refused with a notice. A Space hold during either one types spaces as usual. |
 | Cancel and shutdown | Esc, reload or session shutdown aborts the download or cancels the session. A transcript that arrives afterwards is dropped. |
-| Where it runs | Interactive TUI parent sessions only. RPC, print, JSON and delegated child sessions refuse it. No model-callable tool exists. |
+| Where it runs | `/gentle:voice` runs in interactive TUI parent sessions only; print, JSON and delegated child sessions refuse it. The desktop app uses the separate Desktop RPC voice domain below. No model-callable tool exists. |
 | Errors | Fixed messages with the action to take, such as installing ALSA or the Visual C++ runtime. Gentle AI never runs those installers. |
 
 The command is tested with fake dialogs, downloads and sessions only. No real
 download, native load or microphone recording has been exercised through it.
+
+## Desktop app (Desktop RPC)
+
+The Gentle Shell desktop app dictates through the `voice` Desktop RPC domain
+(`lib/desktop-rpc-voice.ts`), which drives the same installer and dictation
+session directly — the TUI command and its push-to-talk are not involved.
+
+| Method | Behavior |
+|--------|----------|
+| `voice_status` | `{ installed, installing, download, recording, transcribing, error }`. `download` is `{ done_bytes, total_bytes }` or null; `error` is the last failure's code, never a raw message. |
+| `voice_install` | Starts the pinned install (runtime first, then the model) in the background and answers `{ started: true }`. The app shows its own download confirmation first. Refuses `already_installed` / `already_installing`. |
+| `voice_start` | Answers `{ ok: true }` immediately after the synchronous checks; the microphone opens in the background and `voice_update` carries `recording: true` or the failure code. Refuses `not_installed`, `already_recording`, `voice_unavailable`. |
+| `voice_stop` | Answers `{ ok: true }` immediately (ends recording); the transcript arrives later in a `voice_update` event as `transcript: { text, truncated }`, or the failure as `error: "no_speech" | "decode_failed"`. Refuses `not_recording`. |
+| `voice_cancel` | Discards the recording without transcribing; a no-op when nothing records. |
+
+No voice method blocks the serial Desktop RPC channel on capture or decode.
+While recording, the worker re-decodes the accumulated audio every few seconds
+and each text so far travels as a one-shot `partial` in `voice_update` (the
+start request enables it; the TUI never does, so its behavior is unchanged).
+The `voice_update` event carries the same fields as `voice_status` plus the
+one-shot `transcript` and `partial`: install progress (throttled), recording
+state changes, the recording-limit auto-stop (which delivers its transcript
+the same way), transcript delivery, live partials, and failures. A session reset cancels any recording so no
+microphone survives the session; an install in flight survives the reset and
+the next session reads its progress through `voice_status`. The transcript
+crosses only in `voice_update`; the app inserts it into the composer draft and
+never sends it automatically. Like the TUI command, this domain is tested with
+fake installers and sessions only.
 
 ## Recording limit
 

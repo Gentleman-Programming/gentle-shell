@@ -625,7 +625,7 @@ test("S10: send_prompt bounds through the inbox: 4000 characters and multi-line 
 	assert.deepEqual(h.inboxFiles(), []);
 });
 
-test("S10: via session never answers a relayed consent, another call id or a multi-select list", async (t) => {
+test("S10/S3: via session answers a relayed consent; never another call id or a multi-select list", async (t) => {
 	const h = harness(t);
 	await h.start();
 	const answered: unknown[] = [];
@@ -636,8 +636,8 @@ test("S10: via session never answers a relayed consent, another call id or a mul
 	h.drop("v1.json", h.action("v1", "answer_question", { toolCallId: "call-c", option: 0, via: "session" }));
 	h.drop("v2.json", h.action("v2", "answer_question", { toolCallId: "call-c", text: "granted", via: "session" }));
 	await h.deliver();
-	assert.deepEqual(h.result("v1").error, { code: "answer_in_terminal", message: "Answer this question in the Terminal view" });
-	assert.equal(h.result("v2").error.code, "answer_in_terminal");
+	assert.deepEqual(h.result("v1").data, { toolCallId: "call-c", answered: true });
+	assert.equal(h.result("v2").error.code, "invalid_action", "this list takes no typed answer");
 	h.fire("tool_execution_end", { toolCallId: "call-c", toolName: "ask_user_choice", isError: false, result: {} }, h.ctx);
 	// A consent relayed after a provider decision envelope in this run's tool results.
 	h.fire("agent_start", {}, h.ctx);
@@ -647,7 +647,7 @@ test("S10: via session never answers a relayed consent, another call id or a mul
 	publishChoiceAnswerHandle("call-r", plain, (result) => answered.push(result), () => false);
 	h.drop("v3.json", h.action("v3", "answer_question", { toolCallId: "call-r", option: 0, via: "session" }));
 	await h.deliver();
-	assert.equal(h.result("v3").error.code, "answer_in_terminal");
+	assert.deepEqual(h.result("v3").data, { toolCallId: "call-r", answered: true });
 	h.fire("tool_execution_end", { toolCallId: "call-r", toolName: "ask_user_choice", isError: false, result: {} }, h.ctx);
 	// Another call id: the open question is call-o; a handle for call-x exists.
 	h.fire("agent_start", {}, h.ctx);
@@ -665,7 +665,7 @@ test("S10: via session never answers a relayed consent, another call id or a mul
 	h.drop("v5.json", h.action("v5", "answer_question", { toolCallId: "call-m", option: 0, via: "session" }));
 	await h.deliver();
 	assert.equal(h.result("v5").error.code, "answer_in_terminal");
-	assert.deepEqual(answered, [], "no handle was ever used");
+	assert.deepEqual(answered, [{ value: "granted", label: "Yes", index: 1 }, { value: "yes", label: "Yes", index: 1 }], "only the two consents were answered");
 	assert.deepEqual(h.sent, []);
 });
 
@@ -766,11 +766,12 @@ test("S1/S2: an extension confirm is published with its id and answered from the
 	const h = harness(t);
 	// A terminal dialog that stays open until it is answered or dismissed.
 	let dismissed = false;
-	h.ctx.ui.confirm = (_title: string, _message: string, opts?: { signal?: AbortSignal }) => new Promise<boolean>((resolve) => {
+	const ui = h.ctx.ui as unknown as { confirm(title: string, message: string, opts?: { signal?: AbortSignal }): Promise<boolean> };
+	ui.confirm = (_title, _message, opts) => new Promise<boolean>((resolve) => {
 		opts?.signal?.addEventListener("abort", () => { dismissed = true; resolve(false); }, { once: true });
 	});
 	await h.start();
-	const answer = h.ctx.ui.confirm("Authorize foreign clone subagent", "Launch a subagent in /other?");
+	const answer = ui.confirm("Authorize foreign clone subagent", "Launch a subagent in /other?");
 	h.clock.run();
 	await h.deliver();
 	const question = h.snapshot().pendingQuestion!;

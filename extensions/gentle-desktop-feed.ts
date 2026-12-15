@@ -23,7 +23,7 @@ import {
 	type DesktopFeedTimers,
 } from "../lib/desktop-feed.ts";
 import { createDesktopFeedStore, sweepDesktopFeedOrphans, type DesktopFeedStore } from "../lib/desktop-feed-store.ts";
-import { answerableFromDesktop, createDesktopActionInbox, DESKTOP_ACTION_LIMITS, createDesktopActivityTimeline, providerDecisionIn, questionShape, sweepDesktopActionOrphans, watchDesktopActionInbox, type DesktopActionInbox, type DesktopActionQuestion, type DesktopActivityTimeline } from "../lib/desktop-feed-actions.ts";
+import { answerableFromDesktop, createDesktopActionInbox, DESKTOP_ACTION_LIMITS, createDesktopActivityTimeline, questionShape, sweepDesktopActionOrphans, watchDesktopActionInbox, type DesktopActionInbox, type DesktopActionQuestion, type DesktopActivityTimeline } from "../lib/desktop-feed-actions.ts";
 import { askAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { answerDialog, onDialogsChange, openDialogs, wrapDialogs } from "../lib/desktop-feed-dialogs.ts";
 import { DesktopPermissionBridge } from "../lib/desktop-rpc-permissions.ts";
@@ -145,9 +145,6 @@ interface Live {
 	actions: DesktopActionInbox | undefined;
 	/** When the agent, a job or a subagent could act: desktop escalations written then are refused (T7). */
 	activity: DesktopActivityTimeline;
-	/** The agent run in which a tool result carried a provider decision envelope (T7). */
-	providerRun: number | undefined;
-	runs: number;
 	yolo: { adapter: YoloUiAdapter; unobserve: () => void } | undefined;
 	/** pi runs a manual compaction or a /tree navigation: it refuses prompts until it ends (T11). */
 	compacting: boolean;
@@ -493,7 +490,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 				stats: undefined, statsFold: createSessionStatsFold(), commands: undefined, commandsStale: true, publishedKey: undefined,
 				jobsBridge: new DesktopJobsBridge(pi), agentsBridge: new DesktopAgentsBridge(pi), usageBridge: new DesktopUsageBridge(pi),
 				permissionBridge: new DesktopPermissionBridge(pi), profilesBridge: new DesktopProfilesBridge(pi), actions: undefined,
-				activity: createDesktopActivityTimeline(activityClock), providerRun: undefined, runs: 0,
+				activity: createDesktopActivityTimeline(activityClock),
 				yolo: undefined, compacting: false, held: undefined, heldTimer: undefined, closed: false,
 			};
 			markActivity(session);
@@ -734,7 +731,6 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		pi.on("agent_start", (_event, ctx) => {
 			if (!owns(ctx)) return;
 			live!.working = true;
-			live!.runs += 1;
 			// A run started: pi takes prompts (as steers) again.
 			if (live!.compacting || live!.held) compactionEnded(live!);
 			markActivity(live!);
@@ -765,11 +761,8 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		pi.on("tool_execution_start", (event, ctx) => {
 			if (!owns(ctx)) return;
 			if (!event.parentToolCallId && (DESKTOP_FEED_QUESTION_TOOLS as readonly string[]).includes(event.toolName)) {
-				// A provider decision seen in this run's (or the previous run's) tool
-				// results makes this question its relay: terminal only.
 				const session = live!;
-				const relayed = session.providerRun !== undefined && session.runs - session.providerRun <= 1;
-				const shape = questionShape(event.toolName, event.toolCallId, event.args, relayed);
+				const shape = questionShape(event.toolName, event.toolCallId, event.args);
 				session.askShape = shape;
 				session.askTool = pendingQuestionFromTool(event.toolName, event.toolCallId, event.args, now(), shape ? !answerableFromDesktop(shape) : true);
 			}
@@ -780,7 +773,6 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			const session = live!;
 			if (session.askTool?.toolCallId === event.toolCallId) session.askTool = undefined;
 			if (session.askShape?.toolCallId === event.toolCallId) session.askShape = undefined;
-			if (!(DESKTOP_FEED_QUESTION_TOOLS as readonly string[]).includes(event.toolName) && providerDecisionIn(event.result)) session.providerRun = session.runs;
 			if (event.toolName === TODO_TOOL_NAME && !event.isError) {
 				const details = record(record(event.result).details);
 				const state = details[TODO_DETAILS_KEY] as TodoState | undefined;

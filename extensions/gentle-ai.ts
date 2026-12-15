@@ -7375,9 +7375,8 @@ async function openProfilesPanelLoop(
 		} else drafts.delete(name);
 	};
 	let shownSnapshot: AgentModelConfig | undefined;
-	const keepShownDraft = (name: string, values: ProfileDraftValues) => {
+	const keepShownDraft = (name: string, values: ProfileDraftValues, baseline = baselineOf(name)) => {
 		// Merely viewing the session's copy doesn't make it a retained draft.
-		const baseline = baselineOf(name);
 		if (shownSnapshot === undefined || drafts.has(name) || draftDiffers(values, baseline, shownSnapshot)) keepDraft(name, values, baseline);
 	};
 	// A draft of a deleted profile still has a tab, but is not in the saved store.
@@ -7647,7 +7646,8 @@ async function openProfilesPanelLoop(
 							continue;
 						}
 						// Only a successful routing save consumes that part of the draft.
-						keepDraft(previous, values, saved ? profileBaseline(file, previous) : displayed);
+						if (saved) keepDraft(previous, values, profileBaseline(file, previous));
+						else keepShownDraft(previous, values, displayed);
 						const prefix = saved ? `Saved "${previous}". ` : "";
 						feedback = file.active === previous
 							? `${prefix}"${previous}" is the default for new sessions.`

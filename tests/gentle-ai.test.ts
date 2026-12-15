@@ -6800,6 +6800,78 @@ test("only the ◉ tab loads the snapshot, with the existing Use button and noti
 	assert.doesNotMatch(plain, /edited snapshot|unsaved/);
 });
 
+test("r discards only the current tab's retained draft (#3845)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	writeStore({
+		team: { orchestrator: { model: "openai/alpha", thinking: "high" } },
+		other: { orchestrator: { model: "openai/beta", thinking: "medium" } },
+	}, "team");
+	const manager = profileActionManager(fixture.root);
+	fixture.useSessionManager(manager);
+	const sessionPath = manager.getSessionFile()!;
+	const bytes = () => [readFileSync(storePath, "utf8"), readFileSync(sessionPath, "utf8")];
+	const before = bytes();
+	const binding = readSessionProfileBinding(manager.getSessionId());
+	const left = "\x1b[D";
+	fixture.onInput((panel) => {
+		for (const key of ["e", left, "\r", "c", RIGHT_KEY, "e", left, "\r", "\x1b"]) {
+			panel.handleInput(key);
+		}
+	});
+	await fixture.run("gentle:profiles");
+
+	let edited = "", reverted = "", other = "";
+	fixture.onInput((panel) => {
+		const frame = () => stripAnsi(panel.render(120).join("\n"));
+		edited = frame();
+		panel.handleInput("r");
+		reverted = frame();
+		panel.handleInput(RIGHT_KEY);
+		other = frame();
+		panel.handleInput("\x1b");
+	});
+	await fixture.run("gentle:profiles");
+	const reopened = await openedScreen(fixture);
+	assert.deepEqual(bytes(), before);
+	assert.deepEqual(readSessionProfileBinding(manager.getSessionId()), binding);
+	assert.equal(existsSync(fixture.globalPath), false);
+	assert.match(edited, /Orchestrator\s+openai\/alpha\s+medium/);
+	assert.match(edited, /● 2 unsaved/);
+	assert.match(reverted, /Orchestrator\s+openai\/alpha\s+high/);
+	assert.match(edited, /r revert/);
+	assert.doesNotMatch(reverted, /unsaved|r revert/);
+	assert.match(other, /Orchestrator\s+openai\/beta\s+low/);
+	assert.match(other, /● 1 unsaved/);
+	assert.match(other, /r revert/);
+	assert.match(reopened, /Orchestrator\s+openai\/alpha\s+high/);
+	assert.doesNotMatch(reopened, /unsaved|r revert/);
+});
+
+test("r is a no-op on saved routing and types in the model picker (#3845)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" } } }, "team");
+	const before = readFileSync(storePath, "utf8");
+	fixture.onInput((panel) => {
+		const frame = () => stripAnsi(panel.render(120).join("\n"));
+		const clean = frame();
+		assert.doesNotMatch(clean, /r revert/);
+		panel.handleInput("r");
+		assert.equal(frame(), clean);
+		for (const key of ["e", "\x1b[D", "\r"]) panel.handleInput(key);
+		const edited = frame();
+		assert.match(edited, /● 1 unsaved/);
+		panel.handleInput("\r");
+		panel.handleInput("r");
+		assert.match(frame(), /⌕ r\s/);
+		panel.handleInput("\x1b");
+		assert.equal(frame(), edited, "typing into the picker did not revert the edited table");
+		panel.handleInput("\x1b");
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(readFileSync(storePath, "utf8"), before);
+	assert.equal(existsSync(fixture.globalPath), false);
+});
+
 test("declining Make default does not leave a draft on the former snapshot tab (#3845)", async (t) => {
 	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
 	const team = { worker: { model: "openai/alpha" } };

@@ -4401,7 +4401,7 @@ const ROUTING_TABLE_SHORT_BUTTONS: Partial<Record<RoutingTableButton, string>> =
  * The key hints in display order, each with a keep priority (lower stays
  * longer): narrow terminals drop whole hints instead of cutting one in half.
  */
-const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number }> = [
+const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number; requiresDifference?: true }> = [
 	{ text: "←→ profile", keep: 5 },
 	{ text: "↑↓ agent", keep: 6 },
 	{ text: "enter model", keep: 1 },
@@ -4413,6 +4413,7 @@ const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number }> = [
 	// terminals instead of displacing a hint the screen relies on.
 	{ text: "w mode", keep: 7.25 },
 	{ text: "s save", keep: 3 },
+	{ text: "r revert", keep: 0, requiresDifference: true },
 	{ text: "u use", keep: 7 },
 	{ text: "d default", keep: 8 },
 	{ text: "n new", keep: 10 },
@@ -4446,14 +4447,14 @@ type RoutingTableResult = RoutingTableAction & {
 	saveFirst?: AgentModelConfig;
 	saveFirstMode?: OrchestratorMode;
 	saveFirstControlledEngineering?: boolean;
-	/** Null is an explicit discard in the create/duplicate prompt. */
+	/** Null explicitly discards the draft, on revert or in the create/duplicate prompt. */
 	editorDraft?: ProfileDraftValues | null;
 };
 
 type RoutingTableButton = "use" | "default" | "save" | "switch-save" | "switch-discard" | "switch-stay";
 
-/** Switch tabs in place without flicker or waiting on the model catalog again. */
-type RoutingProfileSwitcher = (name: string, draft: ProfileDraftValues) => RoutingTablePanelRequest;
+/** Switch or revert tabs in place without flicker or waiting on the model catalog again. */
+type RoutingProfileSwitcher = (name: string, draft: ProfileDraftValues | null) => RoutingTablePanelRequest;
 
 type RoutingTableMouseAction =
 	| { kind: "tab"; name: string }
@@ -4795,7 +4796,7 @@ class RoutingTablePanel implements OverlayComponent {
 		if (this.completed) return;
 		const draft = { config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft };
 		if (result.type === "load" && this.switchProfile) {
-			this.showProfile(result.name, this.switchProfile(result.name, draft));
+			this.showProfile(result.name, this.switchProfile(result.name, result.editorDraft === null ? null : draft));
 			return;
 		}
 		this.completed = true;
@@ -4942,6 +4943,15 @@ class RoutingTablePanel implements OverlayComponent {
 		}
 		this.pending = result;
 		this.overlay = "switch";
+	}
+
+	private canRevert(): boolean {
+		// A draft of a deleted profile has no saved definition to revert to.
+		return !this.recreateProfile && hasOwnProfile(this.file.profiles, this.profileName) && profileDraftDiffers(
+			{ config: this.draft, orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft },
+			this.file.profiles[this.profileName],
+			readProfileWorkflow(this.file, this.profileName),
+		);
 	}
 
 	private switchTab(name: string): void {
@@ -5185,6 +5195,7 @@ class RoutingTablePanel implements OverlayComponent {
 		if (matchesKey(data, "c")) return this.toggleControlledEngineering();
 		if (matchesKey(data, "a")) return this.setAllFast();
 		if (matchesKey(data, "s") || matchesKey(data, "ctrl+s")) return this.pressButton("save");
+		if (matchesKey(data, "r") && this.canRevert()) return this.finish({ type: "load", name: this.profileName, editorDraft: null });
 		if (matchesKey(data, "u")) return this.pressButton("use");
 		if (matchesKey(data, "d")) return this.pressButton("default");
 		if (matchesKey(data, "n")) return this.openMenu("new");
@@ -5579,14 +5590,16 @@ class RoutingTablePanel implements OverlayComponent {
 		const budget = inner - 1;
 		const chosen = new Set<number>();
 		let used = 0;
-		const byPriority = ROUTING_TABLE_HINTS.map((hint, index) => ({ ...hint, index })).sort((a, b) => a.keep - b.keep);
+		const canRevert = this.canRevert();
+		const hints = ROUTING_TABLE_HINTS.filter((hint) => !hint.requiresDifference || canRevert);
+		const byPriority = hints.map((hint, index) => ({ ...hint, index })).sort((a, b) => a.keep - b.keep);
 		for (const hint of byPriority) {
 			const cost = visibleWidth(hint.text) + (chosen.size > 0 ? 2 : 0);
 			if (used + cost > budget) continue;
 			chosen.add(hint.index);
 			used += cost;
 		}
-		return ` ${ROUTING_TABLE_HINTS.filter((_, index) => chosen.has(index)).map((hint) => hint.text).join("  ")}`;
+		return ` ${hints.filter((_, index) => chosen.has(index)).map((hint) => hint.text).join("  ")}`;
 	}
 
 	/**
@@ -6244,6 +6257,16 @@ function profileBaseline(file: AgentProfilesFile, name: string): ProfileBaseline
 		config: cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {}),
 		workflow: readProfileWorkflow(file, name),
 	};
+}
+
+function profileDraftDiffers(
+	{ config, orchestratorMode, controlledEngineering }: ProfileDraftValues,
+	routing: AgentModelConfig,
+	workflow: ProfileBaseline["workflow"],
+): boolean {
+	return profileDefinitionDigest(config) !== profileDefinitionDigest(routing)
+		|| (orchestratorMode !== undefined && orchestratorMode !== workflow.orchestratorMode)
+		|| (controlledEngineering !== undefined && controlledEngineering !== (workflow.controlledEngineering === true));
 }
 
 /**
@@ -7364,12 +7387,8 @@ async function openProfilesPanelLoop(
 	let authorityAvailable = true;
 	// #3739 S4: a carried draft keeps the saved revision and values it was edited against.
 	const baselineOf = (name: string) => drafts.get(name)?.baseline ?? profileBaseline(file, name);
-	const draftDiffers = ({ config, orchestratorMode, controlledEngineering }: ProfileDraftValues, baseline: ProfileBaseline, routing = baseline.config) =>
-		profileDefinitionDigest(config) !== profileDefinitionDigest(routing)
-		|| (orchestratorMode !== undefined && orchestratorMode !== baseline.workflow.orchestratorMode)
-		|| (controlledEngineering !== undefined && controlledEngineering !== (baseline.workflow.controlledEngineering === true));
 	const keepDraft = (name: string, values: ProfileDraftValues, baseline = baselineOf(name), recreate = baseline.revision === undefined && drafts.has(name)) => {
-		if (recreate || draftDiffers(values, baseline)) {
+		if (recreate || profileDraftDiffers(values, baseline.config, baseline.workflow)) {
 			const { config, orchestratorMode, controlledEngineering } = values;
 			drafts.set(name, { config, orchestratorMode, controlledEngineering, baseline });
 		} else drafts.delete(name);
@@ -7377,7 +7396,7 @@ async function openProfilesPanelLoop(
 	let shownSnapshot: AgentModelConfig | undefined;
 	const keepShownDraft = (name: string, values: ProfileDraftValues, baseline = baselineOf(name)) => {
 		// Merely viewing the session's copy doesn't make it a retained draft.
-		if (shownSnapshot === undefined || drafts.has(name) || draftDiffers(values, baseline, shownSnapshot)) keepDraft(name, values, baseline);
+		if (shownSnapshot === undefined || drafts.has(name) || profileDraftDiffers(values, shownSnapshot, baseline.workflow)) keepDraft(name, values, baseline);
 	};
 	// A draft of a deleted profile still has a tab, but is not in the saved store.
 	const fileForTabs = (): AgentProfilesFile => {
@@ -7437,9 +7456,9 @@ async function openProfilesPanelLoop(
 		if (!writeDraft(name, values)) return undefined;
 		return { refreshDefault: file.active === name ? before : undefined };
 	};
-	const tabView = (name: string, tabs: AgentProfilesFile, feedback?: string): RoutingTablePanelRequest => {
+	const tabView = (name: string, tabs: AgentProfilesFile, feedback?: string, showSaved = false): RoutingTablePanelRequest => {
 		const launch = sessionLaunchProfile(ctx, authorityAvailable);
-		shownSnapshot = launch?.snapshot === true && launch.name === name ? launch.modelProfiles : undefined;
+		shownSnapshot = !showSaved && launch?.snapshot === true && launch.name === name ? launch.modelProfiles : undefined;
 		return {
 			name,
 			config: shownSnapshot ?? baselineOf(name).config,
@@ -7453,9 +7472,10 @@ async function openProfilesPanelLoop(
 		};
 	};
 	const switchProfile: RoutingProfileSwitcher = (name, draft) => {
-		keepShownDraft(selectedName!, draft);
+		if (draft === null) drafts.delete(selectedName!);
+		else keepShownDraft(selectedName!, draft);
 		selectedName = name;
-		return tabView(name, fileForTabs(), `Showing "${name}".`);
+		return tabView(name, fileForTabs(), draft === null ? `Showing saved "${name}".` : `Showing "${name}".`, draft === null);
 	};
 	// Pi's runner invalidates this command ctx in a microtask when a reload or
 	// session replacement lands, possibly while a panel or input step is still in

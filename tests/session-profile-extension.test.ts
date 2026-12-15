@@ -729,6 +729,50 @@ test("a resumed profile editor shows and saves the recorded copy, not a later dr
  assert.doesNotMatch(plain, /edited snapshot|unsaved/);
 });
 
+test("r shows saved routing without changing a snapshot binding until Use (#3845)", async (t) => {
+ const f = await fixture(t, false, true, "live");
+ const file = f.manager.getSessionFile()!;
+ let edited = false;
+ await f.editProfiles((panel) => {
+  if (edited) return panel.handleInput("\x1b");
+  edited = true;
+  for (const key of ["e", "\x1b[D", "\r", "u"]) panel.handleInput(key);
+ });
+ const snapshot = f.binding();
+ assert.equal(snapshot?.snapshot, true);
+ assert.equal(f.runtime.session.thinkingLevel, "medium");
+ const before = [readFileSync(file, "utf8"), ...f.protectedBytes()];
+ const entries = f.family().length;
+ const authCalls = f.authCalls();
+ let initial = "", reverted = "", applied = false;
+ let afterRevert: unknown;
+ await f.editProfiles((panel) => {
+  if (applied) return panel.handleInput("\x1b");
+  const frame = () => panel.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+  initial = frame();
+  panel.handleInput("r");
+  reverted = frame();
+  afterRevert = {
+   bytes: [readFileSync(file, "utf8"), ...f.protectedBytes()],
+   binding: f.binding(), entries: f.family().length, authCalls: f.authCalls(),
+   thinking: f.runtime.session.thinkingLevel,
+  };
+  applied = true;
+  panel.handleInput("u");
+ });
+ assert.match(initial, /Orchestrator\s+openai\/gpt-5\.2\s+medium/);
+ assert.match(reverted, /Orchestrator\s+openai\/gpt-5\.2\s+high/);
+ assert.match(initial, /r revert/);
+ assert.match(reverted, /Used in this session as an edited snapshot \(not saved\)\./);
+ assert.doesNotMatch(reverted, /● \d+ unsaved|r revert/);
+ assert.deepEqual(afterRevert, { bytes: before, binding: snapshot, entries, authCalls, thinking: "medium" });
+ assert.equal(f.family().length, entries + 1);
+ assert.deepEqual(data(f.family().at(-1)), { kind: "bind", origin: "user", name: "live", modelProfiles: f.profiles.live });
+ assert.equal(f.binding()?.snapshot, undefined);
+ assert.equal(f.runtime.session.thinkingLevel, "high");
+ assert.deepEqual(f.protectedBytes(), before.slice(1));
+});
+
 const droppedProfileNotice = /applied only to the previous session/;
 
 test("#3639 /new says the session profile stayed with the previous session", async (t) => {

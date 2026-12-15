@@ -12,6 +12,13 @@ export const NAN_MODELS_TIMEOUT_MS = 3_000;
 export interface NanProviderOptions {
 	fetchImpl?: typeof fetch;
 	timeoutMs?: number;
+	/**
+	 * Notified after a refresh changes the plan-derived provider name. Pi's provider-composer
+	 * reads `base.name` once when a models.json overlay composes this provider, freezing the
+	 * plan label in the composed provider, and Pi never recomposes after discovery. A host that
+	 * composed this provider (for example by re-registering it) must react to see the live plan.
+	 */
+	onPlanNameChange?: () => void;
 }
 
 type NanChatModelConfig = Extract<ProviderModelConfig, { type?: "chat" }>;
@@ -434,54 +441,64 @@ function createCatalogConfig(options: NanProviderOptions = {}): {
 	let planFromUsage: string | undefined;
 	let credentialRevision = 0;
 	const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+	const plan = (): string | undefined => (verified ? nanPlanLabel(discoveredIds) : undefined) ?? planFromUsage;
 
 	return {
 		// One source of truth lets Pi snapshot the new catalog inside publish.update.
 		getModels: () => cloneCatalog(catalog),
 		verified: () => verified,
 		// Verified Gentle ids win; otherwise the documented /v1/usage constants name the plan.
-		plan: () => (verified ? nanPlanLabel(discoveredIds) : undefined) ?? planFromUsage,
+		plan,
 		refreshModels: async (context: RefreshModelsContext) => {
-			const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
-			if (apiKey !== catalogKey) {
-				// A live catalog is authoritative only for the credential that discovered it.
-				catalogKey = apiKey;
-				credentialRevision++;
-				catalog = cloneCatalog(OFFLINE_MODELS);
-				verified = false;
-				discoveredIds = [];
-				planFromUsage = undefined;
-			}
-			const revision = credentialRevision;
-			if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
-				return;
-			}
+			// Captured before the reset below: a credential change re-derives the name from an
+			// empty state, and a composed provider still carries the previous key's plan.
+			const planBefore = plan();
+			try {
+				const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
+				if (apiKey !== catalogKey) {
+					// A live catalog is authoritative only for the credential that discovered it.
+					catalogKey = apiKey;
+					credentialRevision++;
+					catalog = cloneCatalog(OFFLINE_MODELS);
+					verified = false;
+					discoveredIds = [];
+					planFromUsage = undefined;
+				}
+				const revision = credentialRevision;
+				if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
+					return;
+				}
 
-			const [ids, credits] = await Promise.all([
-				fetchLiveModelIds({
-					apiKey,
-					signal: context.signal,
-					fetchImpl,
-					timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
-				}),
-				fetchUsageCredits({
-					apiKey,
-					signal: context.signal,
-					fetchImpl,
-					timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
-				}),
-			]);
-			if (revision !== credentialRevision || context.signal.aborted) {
-				return;
-			}
-			if (credits !== undefined) planFromUsage = nanPlanFromUsageCredits(credits);
-			if (ids === undefined) {
-				return;
-			}
+				const [ids, credits] = await Promise.all([
+					fetchLiveModelIds({
+						apiKey,
+						signal: context.signal,
+						fetchImpl,
+						timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
+					}),
+					fetchUsageCredits({
+						apiKey,
+						signal: context.signal,
+						fetchImpl,
+						timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
+					}),
+				]);
+				if (revision !== credentialRevision || context.signal.aborted) {
+					return;
+				}
+				if (credits !== undefined) planFromUsage = nanPlanFromUsageCredits(credits);
+				if (ids === undefined) {
+					return;
+				}
 
-			await context.publish({ update: () => {
-				if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); discoveredIds = [...ids]; verified = true; }
-			} });
+				await context.publish({ update: () => {
+					if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); discoveredIds = [...ids]; verified = true; }
+				} });
+			} finally {
+				// Without an overlay Pi serves this provider directly and reads `name` per call;
+				// with one, only recomposition re-reads the live name, so notify the host either way.
+				if (plan() !== planBefore) options.onPlanNameChange?.();
+			}
 		},
 	};
 }

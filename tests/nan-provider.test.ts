@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { RefreshModelsContext } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Provider } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import nanProviderExtension from "../extensions/nan-provider.ts";
 import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, nanPlanFromDisplayName, nanPlanFromUsageCredits, nanPlanSuggestion, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID, shouldFallbackToCompatCompletionsApi } from "../lib/nan-provider.ts";
 
@@ -785,4 +789,133 @@ test("the Gentle pair plus an unknown id is not the Gentle plan, while the exact
 	const exact = mk(["deepseek-v4-flash", "glm5.3-flash"]);
 	await exact.refreshModels!(refreshContext({ type: "api_key", key: "test-secret" }));
 	assert.equal(exact.name, "NaN · Gentle plan");
+});
+
+// --- Real Pi composition (provider-composer + ModelRuntime) -------------------------------------
+//
+// Pi composes this provider whenever models.json defines a nan entry. The composer snapshots
+// `base.name` into a plain string at compose time, and Pi recomposes only before discovery
+// (registration, credential changes), never after it completes. Without an overlay Pi serves
+// the builtin directly, so these tests run the real ModelRuntime to cover both paths.
+
+interface ComposedRuntime {
+	runtime: ModelRuntime;
+	/** Every provider object passed to the fake ExtensionAPI, in registration order. */
+	registrations: Provider[];
+	composed: () => Provider | undefined;
+}
+
+/**
+ * Registers the extension into a real ModelRuntime whose models.json lives in a temp dir, with
+ * `fetchImpl` installed as the process fetch for the whole flow: the extension's provider
+ * captures `globalThis.fetch` at construction, so the swap must precede registration.
+ * Tests delete the temp directory they create.
+ */
+async function withComposedNanProvider(
+	modelsJson: unknown,
+	fetchImpl: typeof fetch,
+	run: (composed: ComposedRuntime) => Promise<void>,
+): Promise<void> {
+	const dir = await mkdtemp(join(tmpdir(), "nan-composer-"));
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = fetchImpl;
+	try {
+		const modelsPath = join(dir, "models.json");
+		await writeFile(modelsPath, JSON.stringify(modelsJson));
+		const runtime = await ModelRuntime.create({
+			modelsPath,
+			credentials: new InMemoryCredentialStore(),
+			refreshOnCreate: false,
+		});
+		const registrations: Provider[] = [];
+		nanProviderExtension({
+			registerProvider(provider: Provider) {
+				registrations.push(provider);
+				runtime.registerNativeProvider(provider);
+			},
+		} as never);
+		// A runtime key synchronizes offline (no fetch), so the key is set before network refreshes.
+		await runtime.setRuntimeApiKey(NAN_PROVIDER_ID, "test-key");
+		await run({ runtime, registrations, composed: () => runtime.getProvider(NAN_PROVIDER_ID) });
+	} finally {
+		globalThis.fetch = originalFetch;
+		await rm(dir, { recursive: true, force: true });
+	}
+}
+
+/** Serves the exact Gentle pair from /models and denies /usage, so the label comes from ids alone. */
+const gentleDiscoveryFetch: typeof fetch = async (input) => {
+	assert.equal(String(input).startsWith(NAN_PROVIDER_BASE_URL), true, String(input));
+	return String(input).endsWith("/usage")
+		? jsonResponse({ error: "denied" }, 401)
+		: jsonResponse({ data: [{ id: "deepseek-v4-flash" }, { id: "glm5.3-flash" }] });
+};
+
+// A context-window override is the minimal models.json entry that triggers composition, and it
+// must keep composing models: the bug under test is only that the composed name freezes.
+const OVERRIDE_ONLY_MODELS_JSON = {
+	providers: { [NAN_PROVIDER_ID]: { modelOverrides: { "glm5.3-flash": { contextWindow: 500_000 } } } },
+};
+
+// The override composes the provider, the composer freezes "NaN · Unknown plan" at the
+// pre-discovery recompose, and only recomposition after discovery can show the plan. The
+// override itself must keep applying to the discovered models.
+test("a models.json override keeps the discovered plan live on the composed provider", async () => {
+	await withComposedNanProvider(OVERRIDE_ONLY_MODELS_JSON, gentleDiscoveryFetch, async ({ runtime, registrations, composed }) => {
+		await runtime.refresh({ allowNetwork: true, providers: [NAN_PROVIDER_ID] });
+		const provider = composed();
+		assert.ok(provider);
+		assert.equal(provider.name, "NaN · Gentle plan");
+		assert.deepEqual(provider.getModels().map((model) => model.id), ["deepseek-v4-flash", "glm5.3-flash"]);
+		assert.equal(provider.getModels().find((model) => model.id === "glm5.3-flash")?.contextWindow, 500_000);
+		// The plan change must have made the extension re-register the provider.
+		assert.ok(registrations.length >= 2, `registrations: ${registrations.length}`);
+	});
+});
+
+// The user's explicit models.json name keeps precedence over the discovered plan.
+test("an explicit models.json name survives discovery on the composed provider", async () => {
+	const modelsJson = {
+		providers: { [NAN_PROVIDER_ID]: { name: "My NaN", ...OVERRIDE_ONLY_MODELS_JSON.providers[NAN_PROVIDER_ID] } },
+	};
+	await withComposedNanProvider(modelsJson, gentleDiscoveryFetch, async ({ runtime, composed }) => {
+		await runtime.refresh({ allowNetwork: true, providers: [NAN_PROVIDER_ID] });
+		const provider = composed();
+		assert.ok(provider);
+		assert.equal(provider.name, "My NaN");
+		assert.equal(provider.getModels().find((model) => model.id === "glm5.3-flash")?.contextWindow, 500_000);
+	});
+});
+
+// Without a models.json entry Pi serves the builtin directly, whose name getter stays live.
+test("without a models.json entry the provider name stays live without re-registration", async () => {
+	await withComposedNanProvider({ providers: {} }, gentleDiscoveryFetch, async ({ runtime, registrations, composed }) => {
+		await runtime.refresh({ allowNetwork: true, providers: [NAN_PROVIDER_ID] });
+		const provider = composed();
+		assert.ok(provider);
+		assert.equal(provider.name, "NaN · Gentle plan");
+		assert.deepEqual(provider.getModels().map((model) => model.id), ["deepseek-v4-flash", "glm5.3-flash"]);
+		assert.ok(registrations.length >= 2, `registrations: ${registrations.length}`);
+	});
+});
+
+// A credential change must not leave the old key's plan on the composed provider, and the new
+// key's plan (here: Premium via /usage) must reach it after discovery.
+test("a credential change replaces the composed provider's plan", async () => {
+	const fetchImpl: typeof fetch = async (input, init) => {
+		const key = new Headers(init?.headers).get("authorization");
+		if (key === "Bearer second-key") {
+			return String(input).endsWith("/usage")
+				? jsonResponse({ credits: { allowance: 40_000 } })
+				: jsonResponse({ error: "denied" }, 401);
+		}
+		return gentleDiscoveryFetch(input, init);
+	};
+	await withComposedNanProvider(OVERRIDE_ONLY_MODELS_JSON, fetchImpl, async ({ runtime, composed }) => {
+		await runtime.refresh({ allowNetwork: true, providers: [NAN_PROVIDER_ID] });
+		assert.equal(composed()?.name, "NaN · Gentle plan");
+		await runtime.setRuntimeApiKey(NAN_PROVIDER_ID, "second-key");
+		await runtime.refresh({ allowNetwork: true, providers: [NAN_PROVIDER_ID] });
+		assert.equal(composed()?.name, "NaN · Premium");
+	});
 });

@@ -4453,8 +4453,8 @@ type RoutingTableResult = RoutingTableAction & {
 
 type RoutingTableButton = "use" | "default" | "save" | "switch-save" | "switch-discard" | "switch-stay";
 
-/** Switch or revert tabs in place without flicker or waiting on the model catalog again. */
-type RoutingProfileSwitcher = (name: string, draft: ProfileDraftValues | null) => RoutingTablePanelRequest;
+/** Switch or revert tabs in place; an error string leaves the current view and draft intact. */
+type RoutingProfileSwitcher = (name: string, draft: ProfileDraftValues | null) => RoutingTablePanelRequest | string;
 
 type RoutingTableMouseAction =
 	| { kind: "tab"; name: string }
@@ -4796,7 +4796,9 @@ class RoutingTablePanel implements OverlayComponent {
 		if (this.completed) return;
 		const draft = { config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft };
 		if (result.type === "load" && this.switchProfile) {
-			this.showProfile(result.name, this.switchProfile(result.name, result.editorDraft === null ? null : draft));
+			const next = this.switchProfile(result.name, result.editorDraft === null ? null : draft);
+			if (typeof next === "string") this.say(next);
+			else this.showProfile(result.name, next);
 			return;
 		}
 		this.completed = true;
@@ -4804,7 +4806,7 @@ class RoutingTablePanel implements OverlayComponent {
 	}
 
 	/** Replaces the shown profile on this same screen, as a fresh open on that tab would. */
-	private showProfile(name: string, next: ReturnType<RoutingProfileSwitcher>): void {
+	private showProfile(name: string, next: RoutingTablePanelRequest): void {
 		this.closeOverlay();
 		this.loadProfile(next.file, name, next.config, next.retainedDraft);
 		this.sessionBoundName = next.sessionBoundName;
@@ -7472,8 +7474,15 @@ async function openProfilesPanelLoop(
 		};
 	};
 	const switchProfile: RoutingProfileSwitcher = (name, draft) => {
-		if (draft === null) drafts.delete(selectedName!);
-		else keepShownDraft(selectedName!, draft);
+		if (draft === null) {
+			// Read without seeding or writing; don't discard the draft unless there's a saved version to show.
+			const current = readProfilesFileResult(path);
+			if (current.status !== "valid" || !hasOwnProfile(current.file.profiles, name)) {
+				return `"${name}" was not reverted: no saved definition is available.`;
+			}
+			file = current.file;
+			drafts.delete(name);
+		} else keepShownDraft(selectedName!, draft);
 		selectedName = name;
 		return tabView(name, fileForTabs(), draft === null ? `Showing saved "${name}".` : `Showing "${name}".`, draft === null);
 	};

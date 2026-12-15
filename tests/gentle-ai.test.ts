@@ -6847,6 +6847,64 @@ test("r discards only the current tab's retained draft (#3845)", async (t) => {
 	assert.doesNotMatch(reopened, /unsaved|r revert/);
 });
 
+for (const unavailable of ["missing store", "invalid store", "deleted profile"]) {
+	test(`r keeps the draft when it cannot read a saved definition (${unavailable}, #3845)`, async (t) => {
+		const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+		writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" } }, other: {} }, "team");
+		const stored = readFileSync(storePath, "utf8");
+		const bytes = () => existsSync(storePath) ? readFileSync(storePath, "utf8") : undefined;
+		fixture.onInput((panel) => {
+			for (const key of ["e", "\x1b[D", "\r"]) panel.handleInput(key);
+			if (unavailable === "missing store") fs.renameSync(storePath, `${storePath}.moved`);
+			else if (unavailable === "invalid store") writeFileSync(storePath, "{invalid");
+			else writeStore({ other: {} }, "other");
+			const before = bytes();
+			panel.handleInput("r");
+			assert.equal(bytes(), before);
+			const frame = stripAnsi(panel.render(120).join("\n"));
+			assert.match(frame, /Orchestrator\s+openai\/alpha\s+medium/);
+			assert.match(frame, /● 1 unsaved/);
+			assert.equal(profilesPanelFooter(frame), '"team" was not reverted: no saved definition is available.');
+			panel.handleInput("\x1b");
+			assert.equal(bytes(), before);
+		});
+		await fixture.run("gentle:profiles");
+		writeFileSync(storePath, stored);
+		const reopened = await openedScreen(fixture);
+		assert.match(reopened, /Orchestrator\s+openai\/alpha\s+medium/);
+		assert.match(reopened, /● 1 unsaved/);
+	});
+}
+
+test("r does not reset another tab's original Save baseline (#3845)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	writeStore({
+		team: { orchestrator: { model: "openai/alpha", thinking: "high" } },
+		other: { orchestrator: { model: "openai/beta", thinking: "medium" } },
+	}, "team");
+	let before: string | undefined;
+	fixture.onInput((panel) => {
+		if (before !== undefined) {
+			const frame = flatScreen(stripAnsi(panel.render(120).join("\n")));
+			assert.match(frame, /"other" was changed in another session\. Reopened it with the saved values; your edits are still on screen\./);
+			assert.match(frame, /Orchestrator openai\/alpha low/);
+			assert.match(frame, /● 1 unsaved/);
+			panel.handleInput("\x1b");
+			return;
+		}
+		const left = "\x1b[D";
+		for (const key of [RIGHT_KEY, "e", left, "\r", left, "e", left, "\r"]) panel.handleInput(key);
+		writeStore({
+			team: { orchestrator: { model: "openai/alpha", thinking: "low" } },
+			other: { orchestrator: { model: "openai/alpha", thinking: "medium" } },
+		}, "team");
+		before = readFileSync(storePath, "utf8");
+		for (const key of ["r", RIGHT_KEY, "s"]) panel.handleInput(key);
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(readFileSync(storePath, "utf8"), before);
+});
+
 test("r is a no-op on saved routing and types in the model picker (#3845)", async (t) => {
 	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
 	writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" } } }, "team");

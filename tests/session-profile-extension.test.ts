@@ -773,6 +773,40 @@ test("r shows saved routing without changing a snapshot binding until Use (#3845
  assert.deepEqual(f.protectedBytes(), before.slice(1));
 });
 
+test("r reads the saved profile changed while the SDK editor is open (#3845)", async (t) => {
+ const f = await fixture(t, false, true, "live");
+ const file = f.manager.getSessionFile()!;
+ const sessionBefore = readFileSync(file, "utf8");
+ const binding = f.binding();
+ const authCalls = f.authCalls();
+ let edited = "", reverted = "", applied = false;
+ let sharedAfterExternalSave: ReturnType<typeof f.protectedBytes>;
+ let afterRevert: unknown;
+ await f.editProfiles((panel) => {
+  if (applied) return panel.handleInput("\x1b");
+  const frame = () => panel.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+  for (const key of ["e", "\x1b[D", "\r"]) panel.handleInput(key);
+  edited = frame();
+  f.profiles.live.orchestrator = { model: "openai/gpt-5.2", thinking: "low" };
+  f.saveProfiles();
+  sharedAfterExternalSave = f.protectedBytes();
+  panel.handleInput("r");
+  reverted = frame();
+  afterRevert = { binding: f.binding(), authCalls: f.authCalls(), session: readFileSync(file, "utf8"), shared: f.protectedBytes() };
+  applied = true;
+  panel.handleInput("u");
+ });
+ assert.match(edited, /Orchestrator\s+openai\/gpt-5\.2\s+medium/);
+ assert.match(edited, /r revert/);
+ assert.match(reverted, /Orchestrator\s+openai\/gpt-5\.2\s+low/);
+ assert.doesNotMatch(reverted, /unsaved|r revert/);
+ assert.deepEqual(afterRevert, { binding, authCalls, session: sessionBefore, shared: sharedAfterExternalSave });
+ assert.equal(f.runtime.session.thinkingLevel, "low");
+ assert.deepEqual(data(f.family().at(-1)), { kind: "bind", origin: "user", name: "live", modelProfiles: f.profiles.live });
+ assert.equal(f.binding()?.snapshot, undefined);
+ assert.deepEqual(f.protectedBytes(), sharedAfterExternalSave);
+});
+
 const droppedProfileNotice = /applied only to the previous session/;
 
 test("#3639 /new says the session profile stayed with the previous session", async (t) => {

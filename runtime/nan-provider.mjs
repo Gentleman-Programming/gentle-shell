@@ -17,6 +17,13 @@ export const NAN_MODELS_TIMEOUT_MS = 3_000;
 
 
 
+
+
+
+
+
+
+
 // Pi requires numeric rates; NaN does not publish per-token prices. Zero is a placeholder, not a free-price claim.
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
@@ -378,54 +385,64 @@ function createCatalogConfig(options                     = {})
 	let planFromUsage                    ;
 	let credentialRevision = 0;
 	const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+	const plan = ()                     => (verified ? nanPlanLabel(discoveredIds) : undefined) ?? planFromUsage;
 
 	return {
 		// One source of truth lets Pi snapshot the new catalog inside publish.update.
 		getModels: () => cloneCatalog(catalog),
 		verified: () => verified,
 		// Verified Gentle ids win; otherwise the documented /v1/usage constants name the plan.
-		plan: () => (verified ? nanPlanLabel(discoveredIds) : undefined) ?? planFromUsage,
+		plan,
 		refreshModels: async (context                      ) => {
-			const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
-			if (apiKey !== catalogKey) {
-				// A live catalog is authoritative only for the credential that discovered it.
-				catalogKey = apiKey;
-				credentialRevision++;
-				catalog = cloneCatalog(OFFLINE_MODELS);
-				verified = false;
-				discoveredIds = [];
-				planFromUsage = undefined;
-			}
-			const revision = credentialRevision;
-			if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
-				return;
-			}
+			// Captured before the reset below: a credential change re-derives the name from an
+			// empty state, and a composed provider still carries the previous key's plan.
+			const planBefore = plan();
+			try {
+				const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
+				if (apiKey !== catalogKey) {
+					// A live catalog is authoritative only for the credential that discovered it.
+					catalogKey = apiKey;
+					credentialRevision++;
+					catalog = cloneCatalog(OFFLINE_MODELS);
+					verified = false;
+					discoveredIds = [];
+					planFromUsage = undefined;
+				}
+				const revision = credentialRevision;
+				if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
+					return;
+				}
 
-			const [ids, credits] = await Promise.all([
-				fetchLiveModelIds({
-					apiKey,
-					signal: context.signal,
-					fetchImpl,
-					timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
-				}),
-				fetchUsageCredits({
-					apiKey,
-					signal: context.signal,
-					fetchImpl,
-					timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
-				}),
-			]);
-			if (revision !== credentialRevision || context.signal.aborted) {
-				return;
-			}
-			if (credits !== undefined) planFromUsage = nanPlanFromUsageCredits(credits);
-			if (ids === undefined) {
-				return;
-			}
+				const [ids, credits] = await Promise.all([
+					fetchLiveModelIds({
+						apiKey,
+						signal: context.signal,
+						fetchImpl,
+						timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
+					}),
+					fetchUsageCredits({
+						apiKey,
+						signal: context.signal,
+						fetchImpl,
+						timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
+					}),
+				]);
+				if (revision !== credentialRevision || context.signal.aborted) {
+					return;
+				}
+				if (credits !== undefined) planFromUsage = nanPlanFromUsageCredits(credits);
+				if (ids === undefined) {
+					return;
+				}
 
-			await context.publish({ update: () => {
-				if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); discoveredIds = [...ids]; verified = true; }
-			} });
+				await context.publish({ update: () => {
+					if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); discoveredIds = [...ids]; verified = true; }
+				} });
+			} finally {
+				// Without an overlay Pi serves this provider directly and reads `name` per call;
+				// with one, only recomposition re-reads the live name, so notify the host either way.
+				if (plan() !== planBefore) options.onPlanNameChange?.();
+			}
 		},
 	};
 }

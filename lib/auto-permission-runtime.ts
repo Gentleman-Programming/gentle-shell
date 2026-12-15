@@ -4,6 +4,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext, InputEvent, ToolCallEvent, ToolCallEventResult, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { canonicalizeTarget } from "./path-consent-fence.ts";
+import { cloneConsentFilePathsV1 } from "./review-consent-policy.ts";
 import { AutoPermissionMemory } from "./auto-permission-memory.ts";
 import { projectToolContext } from "./auto-permission-tool-context.ts";
 import { subscribeHumanAnswers, type HumanAnswerReceipt } from "./auto-permission-answers.ts";
@@ -268,6 +269,8 @@ export class AutoPermissionRuntime {
  private cost = 0;
  private active = new Set<AbortController>();
  private configHome: string;
+ // Clone consent store paths for shared-inode alias protection, resolved once per cwd (best effort).
+ private consentFiles?: {cwd: string; files: string[]};
  private pi: Pick<ExtensionAPI,"appendEntry"> & Partial<Pick<ExtensionAPI,"getAllTools">>;
  private memory: AutoPermissionMemory;
  private modes: ModeController;
@@ -424,6 +427,11 @@ export class AutoPermissionRuntime {
   }
   return kept;
  }
+ /** Clone consent policy and latch paths under this clone's Git common directory, resolved once per cwd. */
+ private cloneConsentFiles(cwd: string): string[] {
+  if(this.consentFiles?.cwd!==cwd)this.consentFiles={cwd,files:cloneConsentFilePathsV1(cwd)};
+  return this.consentFiles.files;
+ }
  private protectedMutation(event: Pick<ToolCallEvent,"toolName"|"input">, ctx: ExtensionContext): boolean {
   const args=event.input as Record<string,unknown>;
   if (!args || typeof args!=="object") return false;
@@ -436,6 +444,12 @@ export class AutoPermissionRuntime {
     // Keep policy aliases and containing directories protected, including project restrictions.
     if([resolve(this.configHome,"permission-mode.json"),resolve(this.configHome,"runtime-guardrails.json"),
      resolve(projectHome,"runtime-guardrails.json")].some(path=>within(canonical(path),target)))return true;
+    // A hardlink outside the store aliases a clone consent file without its pathname naming the store: match the shared
+    // inode. Best effort: an unprobed or uninspectable clone keeps the ordinary path rules below.
+    try {
+     const stat=lstatSync(target,{throwIfNoEntry:false});
+     if(stat && this.cloneConsentFiles(ctx.cwd).some(path=>{const store=lstatSync(path,{throwIfNoEntry:false});return store!==undefined && store.dev===stat.dev && store.ino===stat.ino;}))return true;
+    } catch { /* The path rules below still decide. */ }
     if(!within(target,home))return false;
     // A shared inode can alias policy without changing the canonical path.
     if((lstatSync(target,{throwIfNoEntry:false})?.nlink ?? 0)>1)return true;

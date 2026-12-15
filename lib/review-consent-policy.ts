@@ -1,8 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
-import { assertManagedStorePathV1, resolveRepositoryAuthorityV1 } from "./review-repository.ts";
+import { assertManagedStorePathV1, resolveRepositoryAuthorityV1, reviewGitEnvironment } from "./review-repository.ts";
 
 // ---------------------------------------------------------------------------
 // Review consent policy — clone > global > default (manual)
@@ -90,6 +91,43 @@ function clonePolicyPath(cwd: string): string {
 }
 
 /**
+ * Identity-independent Git common-directory probe: unlike
+ * `resolveRepositoryAuthorityV1` it never reads or writes the pinned
+ * `IDENTITY`, so a corrupt or unreadable clone identity cannot decide whether
+ * a clone has a review-consent source at all. Returns the absolute common
+ * directory, or undefined when `cwd` is not inside a usable Git repository
+ * or Git cannot be probed safely.
+ */
+function gitCommonDirectoryV1(cwd: string): string | undefined {
+	try {
+		const output = execFileSync("git", ["-C", resolve(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+			encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], shell: false, env: reviewGitEnvironment(), windowsHide: true,
+		});
+		if (output.includes("\0")) return undefined;
+		const lines = output.split("\n").filter(Boolean);
+		return lines.length === 1 && isAbsolute(lines[0]) ? lines[0] : undefined;
+	} catch { return undefined; }
+}
+
+/** Clone store file names: the policy and Pi's one-time latch (`asked.json`, see review-consent-latch.ts). */
+const CLONE_CONSENT_STORE_FILES = ["policy.json", "asked.json"] as const;
+
+/** A present-but-unresolvable clone authority fails closed on the clone instead of falling to a looser global. */
+const CLONE_CONSENT_FAIL_CLOSED: ReviewConsentPolicyResolution = { preset: "manual", levels: SAFE_LEVELS, source: "clone", malformed: true };
+
+/**
+ * Best-effort absolute paths of the clone-local review consent files: the
+ * shared inodes a hardlink outside the store could alias without its
+ * pathname naming the store. Empty when `cwd` is not inside a usable Git
+ * clone. Identity-independent: a corrupt pinned identity must not blind the
+ * model-tool alias guard.
+ */
+export function cloneConsentFilePathsV1(cwd: string): string[] {
+	const common = gitCommonDirectoryV1(cwd);
+	return common === undefined ? [] : CLONE_CONSENT_STORE_FILES.map((file) => join(common, "gentle-pi", "review-consent", file));
+}
+
+/**
  * A policy that can approve reviews must be a regular file owned by the current user
  * that nobody else can write. Another account owning the file could rewrite it even
  * when its mode has no group or other write bits.
@@ -115,10 +153,6 @@ function decide(source: ReviewConsentPolicySource, path: string): ReviewConsentP
 		: { preset: stored.preset, levels: stored.levels, source, malformed: false };
 }
 
-function repositoryResolves(cwd: string): boolean {
-	try { resolveRepositoryAuthorityV1(cwd); return true; } catch { return false; }
-}
-
 function lstatExists(path: string): boolean {
 	return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
@@ -135,9 +169,19 @@ export function resolveReviewConsentPolicy(cwd: string, options: ReviewConsentPo
 		try {
 			clonePath = clonePolicyPath(cwd);
 		} catch {
-			// Not a usable Git clone: no clone source. A resolvable clone whose managed store is unsafe (for example a symlinked
-			// directory) fails closed on the clone instead of falling to a looser global.
-			if (repositoryResolves(cwd)) return { preset: "manual", levels: SAFE_LEVELS, source: "clone", malformed: true };
+			// Two distinct failures reach here. (1) The clone's review authority is unusable: not a Git clone, a corrupt or
+			// unreadable pinned identity, a shallow clone, or an unsafe review store. (2) The policy path itself is unsafe
+			// (for example a symlinked directory) while the authority resolves. A present clone policy fails closed on the
+			// clone in both cases instead of falling through to a looser global policy; a directory outside any Git
+			// repository still has no clone source and no clone policy path to inspect.
+			const common = gitCommonDirectoryV1(cwd);
+			if (common !== undefined) {
+				let policyPath: string | undefined;
+				try { policyPath = assertManagedStorePathV1(common, join(common, "gentle-pi", "review-consent", "policy.json")); } catch { policyPath = undefined; }
+				// An uninspectable policy path cannot be consulted safely; a resolvable path holding a policy file whose
+				// authority failed must not fall through either. Without a clone policy there is nothing to protect.
+				if (policyPath === undefined || lstatExists(policyPath)) return CLONE_CONSENT_FAIL_CLOSED;
+			}
 		}
 		if (clonePath !== undefined && lstatExists(clonePath)) return decide("clone", clonePath);
 		const globalPath = globalPolicyPath(options);

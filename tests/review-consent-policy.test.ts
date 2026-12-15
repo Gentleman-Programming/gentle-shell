@@ -4,6 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { IDENTITY_FILENAME } from "../lib/review-repository.ts";
 import {
 	clearReviewConsentPolicy,
 	resolveReviewConsentPolicy,
@@ -150,6 +151,28 @@ test("an unsafe clone store (symlinked directory or file) fails closed on the cl
 		assert.equal(resolution.malformed, true, kind);
 		assert.equal(reviewConsentActionForRisk(resolution, "high"), "ask", kind);
 	}
+});
+
+test("a corrupt pinned identity fails closed on the clone instead of falling to a looser global", (t) => {
+	const { root, options } = fixture(t);
+	writeReviewConsentPolicy("global", root, "unattended", options);
+	writeReviewConsentPolicy("clone", root, "manual", options);
+	const common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir");
+	writeFileSync(join(common, "gentle-ai", "reviews", IDENTITY_FILENAME), "{corrupt");
+	const resolution = resolveReviewConsentPolicy(root, options);
+	assert.equal(resolution.source, "clone");
+	assert.equal(resolution.preset, "manual");
+	assert.equal(resolution.malformed, true);
+	assert.equal(reviewConsentActionForRisk(resolution, "high"), "ask");
+	assert.equal(reviewConsentActionForRisk(resolution, "medium"), "ask");
+});
+
+test("outside any Git repository there is no clone source and the global policy still governs", (t) => {
+	const { other, options } = fixture(t);
+	writeReviewConsentPolicy("global", other, "unattended", options);
+	assert.deepEqual(resolveReviewConsentPolicy(other, options), {
+		preset: "unattended", levels: { medium: "approve", high: "approve" }, source: "global", malformed: false,
+	});
 });
 
 test("a symlinked or group/world-writable policy file is never honored", (t) => {

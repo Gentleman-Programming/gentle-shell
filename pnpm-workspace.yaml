@@ -21,6 +21,12 @@ minimumReleaseAge: 4320
 minimumReleaseAgeExclude:
   - '@earendil-works/*'
 
+# Pi pins minimatch 11.0.9 (GHSA cache-key weighting). Pi is a dev and peer
+# dependency here, never shipped with this package, so this fixes only this
+# repo's install. Drop it once Pi pins 11.0.10 or newer.
+overrides:
+  minimatch@11.0.9: 11.0.10
+
 # Refuse to install a package whose maintainer trust level has decreased
 # (e.g. previously verified publisher loses verification).
 trustPolicy: no-downgrade

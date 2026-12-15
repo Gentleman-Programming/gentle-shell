@@ -666,6 +666,11 @@ test("the Desktop transport advertises the usage methods and rate_limit event", 
 		"list_jobs",
 		"cancel_job",
 		"get_job_output",
+		"voice_status",
+		"voice_install",
+		"voice_start",
+		"voice_stop",
+		"voice_cancel",
 		"apply_profile",
 		"list_subagents",
 		"cancel_subagent",
@@ -695,7 +700,7 @@ test("the Desktop transport advertises the usage methods and rate_limit event", 
 		"intercom_link_start",
 		"intercom_link_decide",
 	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 });
 
 test("get_subscription_usage answers usage_unavailable through the transport without an owner extension", async (t) => {

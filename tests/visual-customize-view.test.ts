@@ -1166,7 +1166,7 @@ test("permission mouse press, preview arrows, explicit values, and hidden stale 
 		const hash = () => createHash("sha256").update(readFileSync(path)).digest("hex");
 		const before = hash();
 		let mode = "NORMAL", visible = true, height = 12;
-		const rows: CustomizeRow[] = ["NORMAL", "AUTO (beta)", "YOLO", "SUPER-YOLO"].map(value => ({
+		const rows: CustomizeRow[] = ["NORMAL", "AUTO", "YOLO", "SUPER-YOLO"].map(value => ({
 			category: "Editor", label: `Session permissions: ${value}`, visible: () => visible,
 			choice: { setting: "Session permissions", value, current: () => value === mode, applyOnMove: false },
 			action: () => { mode = value; writeFileSync(path, JSON.stringify({ mode })); },
@@ -1180,11 +1180,11 @@ test("permission mouse press, preview arrows, explicit values, and hidden stale 
 		else { view.handleMouse(boundaryMouseEvent(frame, "Session permissions")); view.handleInput("\x1b[C"); }
 		await tick(); assert.equal(hash(), before, "preview movement grants nothing");
 		frame = view.render(width);
-		view.handleMouse(boundaryMouseEvent(frame, "AUTO (beta)")); await tick();
-		assert.equal(mode, "AUTO (beta)");
+		view.handleMouse(boundaryMouseEvent(frame, "AUTO")); await tick();
+		assert.equal(mode, "AUTO");
 		const committed = hash();
 		frame = view.render(width);
-		const stale = boundaryMouseEvent(frame, "AUTO (beta)");
+		const stale = boundaryMouseEvent(frame, "AUTO");
 		visible = false; view.handleMouse(stale); assert.equal(hash(), committed);
 		visible = true; height = 3; view.handleMouse(stale); assert.equal(hash(), committed);
 		height = 12; view.dispose(); view.handleMouse(stale); assert.equal(hash(), committed);

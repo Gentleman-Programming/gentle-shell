@@ -5,7 +5,7 @@ import { clampThinkingLevel, createModels, getSupportedThinkingLevels, InMemoryC
 import type { Provider } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import nanProviderExtension from "../extensions/nan-provider.ts";
-import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID } from "../lib/nan-provider.ts";
+import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID, shouldFallbackToCompatCompletionsApi } from "../lib/nan-provider.ts";
 
 // Keep catalog assertions independent of the native refresh's void return contract.
 function createNanProviderConfig(options: Parameters<typeof createNativeProvider>[0] = {}) {
@@ -24,7 +24,8 @@ const DOCUMENTED_CHAT_IDS = [
 	"glm5.3", "deepseek-v4-flash", "glm5.3-flash", "qwen3.8-flash",
 	"mimo-v2.6-flash", "hy4-flash", "kimi-k3.1-pro",
 	"qwen3.8-max", "qwen4-max", "deepseek-v4-pro", "hy4", "qwen4-35b-a3b",
-	"gemma4", "qwen3.6",
+	"gemma4", "qwen3.6", "glm5.4", "claude-haiku-5-5", "claude-sonnet-5-5",
+	"claude-opus-5-5",
 ];
 
 // Pi 1.5 derives the compat and thinking-map types through pi-schema's Static, which
@@ -192,7 +193,7 @@ test("offline and already-aborted refreshes invalidate keys without publication"
 	}
 });
 
-test("initial catalog contains all fourteen documented chat models with configured output caps", () => {
+test("initial catalog contains all eighteen documented chat models with configured output caps", () => {
 	const models = createNanProviderConfig().models;
 	assert.deepEqual(models.map((model) => model.id), DOCUMENTED_CHAT_IDS);
 	const model = models.find((model) => model.id === "deepseek-v4-flash");
@@ -201,7 +202,7 @@ test("initial catalog contains all fourteen documented chat models with configur
 	assert.equal(model?.reasoning, true);
 	assert.deepEqual(model?.input, ["text", "image"]);
 	assert.equal(model?.contextWindow, 1_000_000);
-	assert.equal(models.length, 14);
+	assert.equal(models.length, 18);
 	assert.equal(model?.maxTokens, 393_216);
 	assert.deepEqual(model?.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 });
@@ -263,19 +264,23 @@ async function chatPayload(model: ReturnType<ReturnType<typeof createNativeProvi
 }
 
 // Assert the public Pi level list and actual OpenAI-compatible wire payload, not
-// just the map: ordinary levels pass through, while off and MiMo use aliases.
+// just the map: ordinary levels pass through, while off, MiMo, Claude and GLM 5.4 use aliases.
 for (const id of DOCUMENTED_CHAT_IDS) {
 	test(`${id} exposes and serializes NaN's accepted reasoning efforts`, async () => {
 		const model = createNativeProvider().getModels().find((candidate) => candidate.id === id);
 		assert.ok(model);
-		const glm = id === "glm5.3" || id === "glm5.3-flash";
-		const mimo = id === "mimo-v2.6-flash";
+		const glm54 = id === "glm5.4";
+		const glm = id === "glm5.3" || id === "glm5.3-flash" || glm54;
+		const aliased = id === "mimo-v2.6-flash" || id.startsWith("claude-");
 		const supported = glm ? ALL_EFFORTS.slice(1) : [...ALL_EFFORTS];
 		assert.deepEqual(getSupportedThinkingLevels(model), supported);
 		if (glm) assert.equal(clampThinkingLevel(model, "off"), "minimal");
 		for (const effort of supported) {
 			const body = await chatPayload(model, effort);
-			const expected = effort === "off" ? "none" : mimo && effort === "minimal" ? "low" : mimo && effort === "xhigh" ? "max" : effort;
+			const glm54Aliases: Record<string, string> = { minimal: "low", medium: "high", xhigh: "max" };
+			const expected = effort === "off" ? "none"
+				: glm54 ? glm54Aliases[effort] ?? effort
+				: aliased && effort === "minimal" ? "low" : aliased && effort === "xhigh" ? "max" : effort;
 			assert.equal(body.model, id);
 			assert.equal(body.reasoning_effort, expected, `${id} ${effort}`);
 			assert.equal(Object.hasOwn(body, "thinking"), false, `${id} ${effort} must use reasoning_effort`);
@@ -395,6 +400,10 @@ test("known chat models retain documented capabilities without advertising audio
 		["qwen4-35b-a3b", 262_000, ["text", "image"], 65_536],
 		["gemma4", 262_000, ["text", "image"], 65_536],
 		["qwen3.6", 262_000, ["text", "image"], 65_536],
+		["glm5.4", 1_048_576, ["text", "image"], 131_072],
+		["claude-haiku-5-5", 1_000_000, ["text", "image"], 128_000],
+		["claude-sonnet-5-5", 1_000_000, ["text", "image"], 128_000],
+		["claude-opus-5-5", 1_000_000, ["text", "image"], 128_000],
 	] as const;
 	const config = createNanProviderConfig({
 		fetchImpl: async () => jsonResponse({ data: expected.map(([id]) => ({ id })) }),
@@ -570,8 +579,35 @@ test("NaN effort levels per model follow the reasoning contract", () => {
 		"glm5.3": glm, "glm5.3-flash": glm,
 		"deepseek-v4-flash": full, "qwen3.8-flash": full, "mimo-v2.6-flash": full, "hy4-flash": full,
 		"kimi-k3.1-pro": full, "qwen3.8-max": full, "qwen4-max": full, "deepseek-v4-pro": full, hy4: full,
-		"qwen4-35b-a3b": full, gemma4: full, "qwen3.6": full,
+		"qwen4-35b-a3b": full, gemma4: full, "qwen3.6": full, "glm5.4": glm,
+		"claude-haiku-5-5": full, "claude-sonnet-5-5": full, "claude-opus-5-5": full,
 	});
-	const mimo = models.find((model) => model.id === "mimo-v2.6-flash");
-	assert.deepEqual(mimo?.thinkingLevelMap, { off: "none", minimal: "low", xhigh: "max", max: "max" });
+	const aliased = { off: "none", minimal: "low", xhigh: "max", max: "max" };
+	for (const id of ["mimo-v2.6-flash", "claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]) {
+		assert.deepEqual(models.find((model) => model.id === id)?.thinkingLevelMap, aliased, id);
+	}
+	// GLM 5.4 always reasons over low/high/max only: minimal and medium round up to the nearest accepted level.
+	assert.deepEqual(models.find((model) => model.id === "glm5.4")?.thinkingLevelMap,
+		{ off: null, minimal: "low", medium: "high", xhigh: "max", max: "max" });
+});
+
+test("completions API loader falls back to compat on ESM and CommonJS missing-subpath errors only", () => {
+	for (const code of ["ERR_MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED", "MODULE_NOT_FOUND"]) {
+		assert.equal(shouldFallbackToCompatCompletionsApi(Object.assign(new Error("missing"), { code })), true, code);
+	}
+	for (const error of [
+		Object.assign(new Error("permission denied"), { code: "EACCES" }),
+		Object.assign(new Error("bad arg"), { code: "ERR_INVALID_ARG_TYPE" }),
+		Object.assign(new Error("invalid specifier"), { code: "ERR_INVALID_MODULE_SPECIFIER" }),
+		new Error("unexpected failure"),
+		{ code: 404 },
+		{},
+		null,
+		undefined,
+		"MODULE_NOT_FOUND",
+		42,
+		[],
+	]) {
+		assert.equal(shouldFallbackToCompatCompletionsApi(error), false);
+	}
 });

@@ -35,7 +35,8 @@ test("S1 public constants and prior 17KB write do not poison a later read",async
  const f=fixture(t);await f.mode("auto");await f.input("Implement numeric token counters, then inspect source; never read forbidden.txt.");
  for(const content of ["export const token = 42;","const options = { max_tokens: 512 };","x".repeat(17000)])
   assert.equal((await f.call("write",{path:join(f.root,"source.ts"),content}))?.block,undefined);
- assert.equal((await f.call("read",{path:join(f.root,"source.ts")}))?.block,undefined);
+ // In-project reads skip the classifier (S5); a classified action proves the history does not poison it.
+ assert.equal((await f.call("bash",{command:"cat source.ts"}))?.block,undefined);
  assert.equal(f.calls.length,4);assert.ok(JSON.stringify(f.payload().priorActions).length<4000);
  assert.ok(f.payload().trustedMessages[0].includes("never read forbidden.txt"));
 });
@@ -98,9 +99,9 @@ test("S4 two-round timeout keeps provider busy without consuming recovery and ac
  const f=fixture(t,(ctx,n)=>n===1?inspect("check.mjs"):unresolved?new Promise(r=>{finish=r;}):verdict(),300);
  writeFileSync(join(f.root,"check.mjs"),"console.log('fixture')");await f.mode("auto");await f.input("Run the local check after inspection.");
  const first=await f.call("bash",{command:"node check.mjs"});assert.equal(first.block,true);assert.match(first.reason,/timed out/);
- for(let i=0;i<5;i++){const result=await f.call("read",{path:"check.mjs"});assert.equal(result.block,true);assert.match(result.reason,/still settling/);}
+ for(let i=0;i<5;i++){const result=await f.call("read",{path:"../outside-check.mjs"});assert.equal(result.block,true);assert.match(result.reason,/still settling/);}
  assert.equal(f.calls.length,2);unresolved=false;finish(verdict());await new Promise(r=>setTimeout(r,10));
- assert.equal((await f.call("read",{path:"check.mjs"}))?.block,undefined);assert.equal(f.calls.length,3);
+ assert.equal((await f.call("read",{path:"../outside-check.mjs"}))?.block,undefined);assert.equal(f.calls.length,3);
  assert.equal(f.receipts.reduce((n,r)=>n+(r.data.usage?.totalTokens??0),0),15);
  assert.equal(f.receipts.filter(r=>r.data.late).length,1);
 });

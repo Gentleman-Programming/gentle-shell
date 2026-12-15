@@ -119,6 +119,11 @@ test("capabilities advertise the wired permission domain and no agent tool", asy
 		"list_jobs",
 		"cancel_job",
 		"get_job_output",
+		"voice_status",
+		"voice_install",
+		"voice_start",
+		"voice_stop",
+		"voice_cancel",
 		"apply_profile",
 		"list_subagents",
 		"cancel_subagent",
@@ -148,7 +153,7 @@ test("capabilities advertise the wired permission domain and no agent tool", asy
 		"intercom_link_start",
 		"intercom_link_decide",
 	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 	assert.deepEqual(app.tools, [], "the control surface is never an agent-callable tool");
 });
 

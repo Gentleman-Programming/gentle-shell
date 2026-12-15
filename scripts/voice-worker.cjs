@@ -43,6 +43,10 @@ const MAX_TEXT = 16 * 1024;
 const TARGET_RATE = 16000;
 // Less than a tenth of a second of audio is treated as no audio at all.
 const MIN_SECONDS = 0.1;
+// Live partial cadence: a new partial only after this much new audio, and
+// never while a previous decode is still running.
+const PARTIAL_INTERVAL_MS = 1500;
+const PARTIAL_MIN_NEW_SECONDS = 1.2;
 const SAFE_SEGMENT = /^[A-Za-z0-9@_][A-Za-z0-9._@+-]*$/;
 // Integer formats are scaled to [-1, 1]; unsigned formats are centred first.
 const SAMPLE_FORMATS = {
@@ -74,7 +78,10 @@ const isSafeRelative = (value) => typeof value === "string" && value.split("/").
 const isInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 
 function parseStart(message) {
-	if (!hasExactKeys(message, ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"])) fail("invalid-request");
+	const baseKeys = ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"];
+	const withPartials = hasExactKeys(message, [...baseKeys, "partials"]);
+	if (!hasExactKeys(message, baseKeys) && !withPartials) fail("invalid-request");
+	if (withPartials && typeof message.partials !== "boolean") fail("invalid-request");
 	if (message.schema !== SCHEMA || message.type !== "start" || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
 	const { runtime, model } = message;
@@ -205,6 +212,17 @@ class MonoRecorder {
 		this.chunks = [];
 		return all;
 	}
+
+	// Non-destructive read for live partial decodes: capture keeps growing.
+	snapshot() {
+		const all = new Float32Array(this.length);
+		let at = 0;
+		for (const chunk of this.chunks) {
+			all.set(chunk, at);
+			at += chunk.length;
+		}
+		return all;
+	}
 }
 
 // Converts to 16 kHz. Downsampling averages each output sample's input window,
@@ -243,7 +261,15 @@ class WorkerSession {
 		this.modelVerified = undefined;
 		this.verification = new AbortController();
 		this.truncated = false;
+		// Live partials (S3): chunked re-decode of the accumulated audio while
+		// recording, only when the parent asked for them.
+		this.partials = false;
+		this.recognizer = undefined;
+		this.partialTimer = undefined;
+		this.partialBusy = false;
+		this.lastPartialSamples = 0;
 	}
+
 
 	send(message) {
 		this.io.write(`${JSON.stringify({ schema: SCHEMA, ...message })}\n`);
@@ -253,6 +279,7 @@ class WorkerSession {
 	async end(final) {
 		if (this.state === "ended") return;
 		this.state = "ended";
+		if (this.partialTimer) clearTimeout(this.partialTimer);
 		this.verification.abort();
 		await this.closeStream();
 		if (final) this.send(final);
@@ -295,6 +322,7 @@ class WorkerSession {
 		await validateRuntime(request.runtime, io.uid, usePulse ? [PULSE_ENTRY, pulseNative(request.target)] : []);
 		if (this.state !== "loading") return;
 		this.request = request;
+		this.partials = request.partials === true;
 		let cpal;
 		try {
 			cpal = io.loadModule(this.fromRuntime(captureEntry));
@@ -374,7 +402,9 @@ class WorkerSession {
 					void this.fail(new WorkerFailure("capture"));
 				},
 				autoStart: true,
-				queueCapacityBuffers: 64,
+				// Partial decodes block this loop briefly; a deeper queue keeps
+				// capture from overrunning while a partial is decoding.
+				queueCapacityBuffers: this.partials ? 512 : 64,
 			});
 		} catch {
 			fail("capture");
@@ -383,6 +413,44 @@ class WorkerSession {
 		this.state = "recording";
 		this.send({ type: "recording" });
 		this.verifyModel();
+		if (this.partials) {
+			this.modelVerified.then(() => this.schedulePartial()).catch(() => {});
+		}
+	}
+
+	// Live partials: once the model verified, re-decode the accumulated audio
+	// every cadence window and report the text so far. A partial failure is
+	// dropped: the final decode is the one that reports errors.
+	schedulePartial() {
+		if (this.state !== "recording" || !this.partials) return;
+		this.partialTimer = setTimeout(() => void this.runPartial(), PARTIAL_INTERVAL_MS);
+	}
+
+	async runPartial() {
+		if (this.state !== "recording" || !this.partials) return;
+		const { sampleRate } = this.recorder.config;
+		const captured = this.recorder.snapshot();
+		if (captured.length - this.lastPartialSamples < sampleRate * PARTIAL_MIN_NEW_SECONDS) return this.schedulePartial();
+		this.partialBusy = true;
+		try {
+			await this.modelVerified;
+			if (this.state !== "recording") return;
+			this.recognizer ??= this.loadRecognizer();
+			const samples = resample(captured, sampleRate);
+			const stream = this.recognizer.createStream();
+			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
+			this.recognizer.decode(stream);
+			const text = this.recognizer.getResult(stream)?.text;
+			this.lastPartialSamples = captured.length;
+			if (this.state === "recording" && typeof text === "string" && text.trim()) {
+				this.send({ type: "partial", text: text.trim().slice(0, MAX_TEXT) });
+			}
+		} catch {
+			// A partial is best effort; the final decode owns error reporting.
+		} finally {
+			this.partialBusy = false;
+		}
+		this.schedulePartial();
 	}
 
 	onData(data) {
@@ -395,6 +463,7 @@ class WorkerSession {
 
 	async transcribe() {
 		this.state = "transcribing";
+		if (this.partialTimer) clearTimeout(this.partialTimer);
 		this.send({ type: "transcribing" });
 		await this.closeStream();
 		if (this.state !== "transcribing") return;
@@ -406,7 +475,7 @@ class WorkerSession {
 		const captured = this.recorder.samples();
 		if (captured.length < sampleRate * MIN_SECONDS) fail("empty-audio");
 		const samples = resample(captured, sampleRate);
-		const recognizer = this.loadRecognizer();
+		const recognizer = (this.recognizer ??= this.loadRecognizer());
 		let text;
 		try {
 			const stream = recognizer.createStream();

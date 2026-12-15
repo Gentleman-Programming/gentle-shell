@@ -34,7 +34,7 @@ import { boundedFindingClaims, parseReviewCoordinatorInput, runReviewCoordinator
 import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
-import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
+import { resolveSessionWorktree, SESSION_GIT_DRIFT_RECOVERY, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
 import { canonicalizeTarget, clearPathGrants, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
@@ -11348,7 +11348,7 @@ async function executeReviewControllerOperationImpl(
 	const assertPreparationAuthority = () => {
 		if (allowsPreparation && signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 		if (preparationCurrent && !preparationCurrent()) {
-			throw new Error("Session Git authority or lifecycle changed; cannot prepare its review repository.");
+			throw new Error(`Session Git authority or lifecycle changed; cannot prepare its review repository. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		}
 	};
 	assertPreparationAuthority();

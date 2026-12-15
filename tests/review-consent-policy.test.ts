@@ -167,6 +167,18 @@ test("a corrupt pinned identity fails closed on the clone instead of falling to 
 	assert.equal(reviewConsentActionForRisk(resolution, "medium"), "ask");
 });
 
+test("a corrupt pinned identity without a clone policy still follows the global policy", (t) => {
+	const { root, options } = fixture(t);
+	writeReviewConsentPolicy("global", root, "risk-based", options);
+	const common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir");
+	mkdirSync(join(common, "gentle-ai", "reviews"), { recursive: true });
+	writeFileSync(join(common, "gentle-ai", "reviews", IDENTITY_FILENAME), "{corrupt");
+	const resolution = resolveReviewConsentPolicy(root, options);
+	assert.equal(resolution.source, "global");
+	assert.equal(resolution.preset, "risk-based");
+	assert.equal(resolution.malformed, false);
+});
+
 test("outside any Git repository there is no clone source and the global policy still governs", (t) => {
 	const { other, options } = fixture(t);
 	writeReviewConsentPolicy("global", other, "unattended", options);

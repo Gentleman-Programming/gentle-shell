@@ -331,6 +331,18 @@ test("A worktree file hardlinked to a clone consent store file is human-controll
  assert.equal((await f.execute("write",{path:join(f.cwd,"plain.txt"),content:"{}"})).executions,1);
 });
 
+test("A store alias created after git init in the same session is still human-controlled", t=>{
+ const f=fixture(t);f.input("Tidy the repository.");f.setMode("yolo");
+ // The first guarded write runs before the cwd is a Git clone, so no store exists yet.
+ writeFileSync(join(f.cwd,"early.txt"),"early\n");
+ assert.equal(f.runtime.guard({toolName:"write",input:{path:join(f.cwd,"early.txt"),content:"{}"}},f.ctx),undefined);
+ execFileSync("git",["init","-q"],{cwd:f.cwd});
+ const store=join(f.cwd,".git","gentle-pi","review-consent");mkdirSync(store,{recursive:true});
+ writeFileSync(join(store,"policy.json"),`{"schema":"gentle-pi.review-consent-policy/v1","preset":"manual"}\n`,{mode:0o600});
+ const path=join(f.cwd,"late-policy-alias.txt");linkSync(join(store,"policy.json"),path);
+ assert.equal(f.runtime.guard({toolName:"write",input:{path,content:"{}"}},f.ctx)?.block,true,"late alias aliases the store");
+});
+
 test("Permission authority, aliases and parent directories remain protected in every mode", async t=>{
  const f=fixture(t);f.input("Update companion tools without changing permissions.");
  const home=join(f.cwd,"config");mkdirSync(home);

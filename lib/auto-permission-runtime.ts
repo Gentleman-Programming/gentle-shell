@@ -427,9 +427,10 @@ export class AutoPermissionRuntime {
   }
   return kept;
  }
- /** Clone consent policy and latch paths under this clone's Git common directory, resolved once per cwd. */
+ /** Clone consent policy and latch paths under this clone's Git common directory, cached per cwd once found;
+  * an empty probe (not a clone yet, or a failed probe) is retried so a later git init stays protected. */
  private cloneConsentFiles(cwd: string): string[] {
-  if(this.consentFiles?.cwd!==cwd)this.consentFiles={cwd,files:cloneConsentFilePathsV1(cwd)};
+  if(this.consentFiles?.cwd!==cwd || this.consentFiles.files.length===0)this.consentFiles={cwd,files:cloneConsentFilePathsV1(cwd)};
   return this.consentFiles.files;
  }
  private protectedMutation(event: Pick<ToolCallEvent,"toolName"|"input">, ctx: ExtensionContext): boolean {

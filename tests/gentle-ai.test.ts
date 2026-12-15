@@ -5155,9 +5155,21 @@ test("rename, delete, duplicate, create and import keep another session's change
 		assert.deepEqual(storedProfile(store.profiles.team), staleTeamAfter, "the other session's team change survives");
 		expect(store);
 	});
+});
+
 // gentle-shell#3484: Save on the current default reuses the Make default path,
 // so new sessions read the edited routing instead of a stale models.json copy.
-async function saveFromPanel(t: test.TestContext, options: { active: string; saved: string; confirm?: boolean; bindFirst?: string; pin?: string; brokenSettings?: boolean; readOnlySettingsDir?: boolean }) {
+async function saveFromPanel(t: test.TestContext, options: {
+	active: string;
+	saved: string;
+	confirm?: boolean;
+	bindFirst?: string;
+	pin?: string;
+	brokenSettings?: boolean;
+	readOnlySettingsDir?: boolean;
+	/** Another session's default change, made once the screen is open (#3739). */
+	defaultElsewhere?: string;
+}) {
 	const { fixture, storePath, settingsPath, writeStore, writeSettings, writePin, localPinPath } = profilesStoreFixture(t);
 	writeSettings();
 	if (options.brokenSettings) writeFileSync(settingsPath, "[]\n");
@@ -5184,6 +5196,9 @@ async function saveFromPanel(t: test.TestContext, options: { active: string; sav
 		confirm: async (title: string) => { confirms.push(title); return options.confirm ?? true; },
 		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
 			screens.push(flatScreen(stripAnsi(factory(tui, theme, undefined, () => {}).render(400).join("\n"))));
+			if (screens.length === 1 && options.defaultElsewhere !== undefined) {
+				writeStore(readValidProfilesStore(storePath).profiles as Record<string, unknown>, options.defaultElsewhere);
+			}
 			return steps.shift() ?? { type: "close" };
 		},
 		input: async () => undefined,
@@ -5268,6 +5283,30 @@ test("a settings.json write that throws after saving the default rolls back inst
 	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback restores the pre-save default");
 	assert.ok(result.notifications.some((message) => /could not write .*settings\.json/.test(message)), "the original write error is reported");
 	assert.ok(result.notifications.some((message) => /could not apply profile "team"\. Restored: routing/.test(message)));
+	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("Save applies globally when another session made the profile the default after this screen opened (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "other", saved: "team", defaultElsewhere: "team" });
+	assert.equal(result.store.active, "team", "the other session's default stands");
+	assert.equal(result.models?.worker?.model, "openai/edited", "the save refreshes the default it re-read");
+	assert.equal(result.confirms.length, 1);
+	assert.match(result.lastScreen, /Saved "team"\. New sessions use the updated default\./);
+});
+
+test("Save does not apply globally when another session moved the default away after this screen opened (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", defaultElsewhere: "other" });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save lands");
+	assert.equal(result.store.active, "other", "the other session's default is never taken back");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
+	assert.deepEqual(result.confirms, [], "no apply dialog");
+	assert.doesNotMatch(result.lastScreen, /New sessions/);
+});
+
+test("a failed apply after saving a default made elsewhere restores that default's routing from before the save (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "other", saved: "team", defaultElsewhere: "team", brokenSettings: true });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback restores team as it was before the save, read from disk");
 	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
 });
 

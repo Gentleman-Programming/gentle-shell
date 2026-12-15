@@ -6266,6 +6266,8 @@ interface ProfilesPanelReport {
 	 */
 	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
 	selectedName?: string;
+	/** Set by apply-global only when the global apply completed; a declined, refused, or rolled-back apply leaves it unset. */
+	applied?: boolean;
 }
 
 /** A profile's saved state for conflict checks: routing digest plus workflow entry; undefined when absent (#3739). */
@@ -6990,6 +6992,7 @@ async function runProfilesPanelAction(
 				].join("\n") + orchestratorNote + pinNote,
 				"info",
 			);
+			report.applied = true;
 			return claimed;
 		}
 		case "create": {
@@ -7578,10 +7581,11 @@ async function openProfilesPanelLoop(
 					continue;
 				}
 				case "save": {
-					// The default's routing before this save, for a failed apply to restore (#3484).
-					const preSaveDefault = file.active === previous && hasOwnProfile(file.profiles, previous)
-						? cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {})
-						: undefined;
+					// The profile's routing before this save, for a failed apply to restore (#3484).
+					// The write below refuses unless the store on disk still holds this baseline, so it
+					// is what profiles.json had right before the save, even when another session
+					// changed the store after this screen opened (#3739).
+					const preSaveRouting = cloneModelConfig(baselineOf(previous).config);
 					if (!writeDraft(previous, result.config, result.orchestratorMode, result.controlledEngineering)) {
 						draftOverride ??= result.config;
 						continue;
@@ -7589,19 +7593,21 @@ async function openProfilesPanelLoop(
 					feedback = `Saved "${previous}".`;
 					// gentle-shell#3484: models.json is a copy of the default that only Make
 					// default refreshes, so saving the default runs that same guarded apply.
+					// `file` is the store the save just re-read and wrote, so the default is
+					// the one on disk now, not the one this screen opened with (#3739).
 					if (file.active !== previous) continue;
 					if (!beginDesktopProfileApply()) {
 						feedback = `Saved "${previous}". Gentle Desktop is applying a profile right now, so the global routing was not refreshed; Make default refreshes it.`;
 						continue;
 					}
 					try {
-						const before = file;
 						// A session bound through Enter, or in a repository whose pin wins, does not
 						// run the default, so its live orchestrator stays where it is.
+						const applyReport: ProfilesPanelReport = {};
 						const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable)
 							|| resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
-						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}) }, {}, { keepLiveSession, previousConfig: preSaveDefault }));
-						feedback = file !== before
+						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}) }, applyReport, { keepLiveSession, previousConfig: preSaveRouting }));
+						feedback = applyReport.applied === true
 							? `Saved "${previous}". New sessions use the updated default.`
 							: `Saved "${previous}". The global routing was not refreshed; Make default refreshes it.`;
 					} finally {

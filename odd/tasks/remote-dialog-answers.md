@@ -6,7 +6,7 @@ Companion feature in Neuros: `neuros/odd/tasks/remote-dialog-answers.md`.
 
 ## Specs
 
-- **S1 Every dialog is published with an answerable id.** Owner (L2): "Eso está mal, debo poder manejar las sesiones desde cualquier lado". Every `ctx.ui.confirm`, `select`, `input` and `editor` a session opens is published as `pendingQuestion` (`kind: "prompt"`) with a `toolCallId` naming that dialog, its title as `question`, its message (confirm) as `header`, its choices as `options` (confirm: `Yes`, `No`; select: its options), `custom: true` for input and editor, and `terminalOnly: false`.
+- **S1 Every dialog is published with an answerable id.** Owner (L1): "Eso está mal, debo poder manejar las sesiones desde cualquier lado". Every `ctx.ui.confirm`, `select` and `input` a session opens (an `editor` takes no signal, so it stays in the terminal) is published as `pendingQuestion` (`kind: "prompt"`) with a `toolCallId` naming that dialog, its title as `question`, its message (confirm) as `header`, its choices as `options` (confirm: `Yes`, `No`; select: its options), `custom: true` for input and editor, and `terminalOnly: false`.
 - **S2 Answering a dialog.** `answer_question` with `via: "session"` and that `toolCallId` answers the dialog exactly as the terminal would (confirm Yes/No, a select option, input/editor text) and closes it in the terminal. A dialog answered once (from either side) is never answered again: a later answer gets `question_mismatch`.
 - **S3 Consent too.** Owner (L3): "Dale, avanzá con todo en ambos repos" after the proposal "Los permisos de herramientas, el consentimiento de revisión y estas confirmaciones serían igual de contestables desde Neuros." Review consent (its TUI component and its select fallback) is published with its three choices and answered the same way; a provider consent relayed through an ask tool (`granted` / `declined`) is answerable through `via: "session"` too.
 - **S4 Unchanged.** The ask tool key path (`answer_question` without `via`) and every other action keep today's behavior. A dialog closed by its own signal or timeout is withdrawn from the snapshot.
@@ -14,9 +14,9 @@ Companion feature in Neuros: `neuros/odd/tasks/remote-dialog-answers.md`.
 
 ## Tasks
 
-- T1 [ ] S1, S2, S4 — dialog registry + `ctx.ui` wrapper in the desktop feed; publish and answer extension dialogs; tests. Route: inline. Risk: item 2 (an approval channel for guards). Commit: —
-- T2 [ ] S3 — review consent component/fallback and relayed consent answerable; tests. Route: inline. Risk: item 2. Commit: —
-- T3 [ ] S5 — docs/desktop-feed.md. Route: inline. Commit: —
+- T1 [x] S1, S2, S4 — dialog registry + `ctx.ui` wrapper in the desktop feed; publish and answer extension dialogs; tests. Route: inline. Risk: item 2 (an approval channel for guards). Commit: e761d9601
+- T2 [x] S3 — review consent component/fallback and relayed consent answerable; tests. Route: inline. Risk: item 2. Commit: 752be1d80
+- T3 [x] S5 — docs/desktop-feed.md, gentle-shell-desktop.md, desktop-rpc.md. Route: inline. Commit: 1cde0eea5
 - T4 [ ] all — independent verification (security guard change). Route: delegated verify. Commit: —
 
 ## Log
@@ -25,3 +25,6 @@ Companion feature in Neuros: `neuros/odd/tasks/remote-dialog-answers.md`.
 - L2 (2026-12-14): proposal accepted: add a remote answer action in Gentle Shell for confirmation dialogs, consent included, used by Neuros with its decision card.
 - L3 (2026-12-14, owner, verbatim): "Dale, avanzá con todo en ambos repos".
 - L4: map. Pi wraps the shared `ctx.ui` once (`runner.wrapUIPromptContext`) and every extension reads the same object (`ctx.ui` getter returns `runner.uiContext`); dialogs take `{ signal }`. Seam: wrap that object's `confirm/select/input/editor` in the desktop feed, race the real dialog with a remote answer, abort the loser. The main checkout holds another session's staged work, so this runs in its own worktree.
+- L5: T1 committed `e761d9601`. While doing T2: the inbox cannot tell Neuros from any other process of the same user, the agent's own tools included (lib/desktop-feed-actions.ts header: the gentle-ai.ts path guard is best effort). Answering consent and confirmations through it lets a misbehaving agent approve its own dialog. Stopped T2 (uncommitted: relay detection removed, consent tokens accepted) to ask the owner how to handle it.
+- L6 (2026-12-14, owner choice): "Aceptar el riesgo (Recommended)" — everything is answered from Neuros; same trust as today's ask answers and send_prompt; the gentle-ai.ts path guard stays. Docs must say so.
+- L7: T2 `752be1d80`, T3 `1cde0eea5`. Tests: on this Windows host tests/desktop-feed.test.ts hangs and 8 feed/RPC tests fail on origin/main too (path and symlink tests); the same set fails with these changes, every new test passes. Typecheck: no regressions. Escalation confirmations stay local by construction: the inbox runs one action at a time, so an answer waits behind the escalation it would confirm.

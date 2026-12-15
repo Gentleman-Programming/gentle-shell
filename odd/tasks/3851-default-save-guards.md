@@ -11,7 +11,7 @@ S5. "Abrir un PR de corrección encadenado al suyo, manteniendo su autoría y si
 
 ## Tasks
 - T1 [in progress] S1 S2 S4: worker, unify Save paths and correct recovery advice with public tests/docs. Commit: —
-- T2 S3 S4: worker, restore missing routing on failed apply with public regression. Commit: —
+- T2 [done] S3 S4: worker, restore missing routing on failed apply with public regression. Commit: a78a39dcf
 - T3 S4: parent, isolated real two-process Pi verification of all three cases. Commit: evidence only.
 - T4 S5: parent, draft reviewable delivery and check fork/base. Commit: none.
 
@@ -19,3 +19,5 @@ S5. "Abrir un PR de corrección encadenado al suyo, manteniendo su autoría y si
 - L1 Juan: "no lo podemos resolver nosotros sin joderlo? como una corrección? o implica mucho trabajo esto?"
 - L2 Juan: "ok dale"
 - L3 Baseline real tmux evidence: Save and switch persisted medium leaving low installed without a prompt. After declining a default Save with fast pinned, following "Make default refreshes it." repinned team. On settings write failure with models.json initially absent, rollback created high. Normal stale refusal and rollback with installed low passed. Keep T1 and T2 separately reviewable, target 400 changed lines each.
+
+- L4 Slice 89576b437..a78a39dcf (425 lines including tracking): S1 and S3 inseparable because switching would activate missing-file rollback. Native review-3cb42d23515d04a3 approved; 366 public and 7 independent passed. Typecheck clean, independent offline execution not established. S2 pending: stale pinned advice truncated at 80 columns.

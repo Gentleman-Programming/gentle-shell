@@ -5507,8 +5507,12 @@ for (const outcome of ["declined", "stale", "busy", "failed"] as const) {
 			if (outcome === "stale") writeStore(readValidProfilesStore(storePath).profiles, "other");
 			return outcome !== "declined";
 		});
+		let narrow = "";
 		fixture.onInput((panel) => {
-			if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+			if (fixture.panelVisits() > 1) {
+				narrow = profilesPanelFooter(stripAnsi(panel.render(80).join("\n")));
+				return panel.handleInput("\x1b");
+			}
 			panel.handleInput("\x1b[D");
 			assert.equal(shownProfile(panel), "team");
 			chooseOrchestrator(panel);
@@ -5531,9 +5535,10 @@ for (const outcome of ["declined", "stale", "busy", "failed"] as const) {
 		assert.deepEqual(fixture.liveSwitches, []);
 		if (outcome === "failed") assert.ok(fixture.notifications.some(({ message }) => /could not apply profile "team"\. Restored: routing/.test(message)));
 		if (outcome === "stale") assert.ok(fixture.notifications.some(({ message }) => /another session changed the default or "team".*nothing was applied/.test(message)));
+		assert.match(narrow, /unpinned repo/i);
 		if (outcome === "busy") assert.equal(beginDesktopProfileApply(), false, "the panel did not release Desktop's gate");
 		const footer = profilesPanelFooter(fixture.panels.at(-1)!);
-		assert.match(footer, /^Saved "team"\..*global routing was not refreshed\. Use Make default on the current default in an unpinned repo\.$/);
+		assert.match(footer, /^Saved "team"\..*global routing was not refreshed\. In an unpinned repo, use Make default on the current default\.$/);
 	});
 }
 

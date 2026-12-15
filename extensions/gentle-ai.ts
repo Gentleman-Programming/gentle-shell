@@ -7528,7 +7528,7 @@ async function openProfilesPanelLoop(
 		const saved = `Saved "${name}".`;
 		const hasWinningPin = () => resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
 		const notRefreshed = () => hasWinningPin()
-			? "global routing was not refreshed. Use Make default on the current default in an unpinned repo."
+			? "global routing was not refreshed. In an unpinned repo, use Make default on the current default."
 			: "global routing was not refreshed; Make default refreshes it.";
 		if (!beginDesktopProfileApply()) {
 			return `${saved} Gentle Desktop is applying a profile right now, so the ${notRefreshed()}`;

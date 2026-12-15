@@ -112,6 +112,7 @@ import {
 	createProfile,
 	deleteProfile,
 	duplicateProfile,
+	emptyProfilesFile,
 	formatOrchestratorSelection,
 	formatRoutingRow,
 	isProfileOrchestratorKey,
@@ -6241,6 +6242,8 @@ interface ProfilesPanelReport {
 	 * store read right before the claim, after the confirmation (#3739 S3).
 	 */
 	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
+	/** Saved-version apply only checks the revision; it does not mutate the definition. */
+	checkSavedProfile?: (current: AgentProfilesFile) => void;
 	hasDraft?: (name: string) => boolean;
 	selectedName?: string;
 	/** Set by apply-global only when the global apply completed; a declined, refused, or rolled-back apply leaves it unset. */
@@ -6652,13 +6655,18 @@ async function runProfilesPanelAction(
 			if (pinResolution) {
 				const localPath = pinResolution.status.localPath;
 				let pinNote: string;
-				if (report.saveDraft) {
-					try {
-						file = updateProfilesFile(path, report.saveDraft);
-					} catch (error) {
-						ctx.ui.notify(`el Gentleman could not save profile "${result.name}": ${profilesErrorMessage(error)}`, "warning");
-						return file;
+				try {
+					if (report.saveDraft) file = updateProfilesFile(path, report.saveDraft);
+					else if (report.checkSavedProfile) {
+						const read = readProfilesFileResult(path);
+						if (read.status === "invalid") throw new Error(`${path} is invalid JSON or not a profiles file; it was left unchanged.`);
+						const current = read.status === "valid" ? read.file : emptyProfilesFile();
+						report.checkSavedProfile(current);
+						file = current;
 					}
+				} catch (error) {
+					ctx.ui.notify(`el Gentleman could not ${report.saveDraft ? "save" : "apply"} profile "${result.name}": ${profilesErrorMessage(error)}`, "warning");
+					return file;
 				}
 				try {
 					writeProfilePinSync(localPath, result.name);
@@ -6816,6 +6824,7 @@ async function runProfilesPanelAction(
 			try {
 				claimed = updateProfilesFile(path, (current) => {
 					beforeClaim = current;
+					report.checkSavedProfile?.(current);
 					return setActiveProfile(report.saveDraft ? report.saveDraft(current) : current, result.name);
 				});
 			} catch (error) {
@@ -7418,11 +7427,14 @@ async function openProfilesPanelLoop(
 			controlledEngineering: values.controlledEngineering === (base.workflow.controlledEngineering === true) ? undefined : values.controlledEngineering,
 		}, saved, saved.revision === undefined);
 	};
+	const checkRevision = (current: AgentProfilesFile, name: string, baseline: ProfileBaseline, edited: boolean) => {
+		if (profileRevision(current, name) !== baseline.revision) throw new ProfileChangedElsewhereError(name, current, edited);
+	};
 	// This screen's save of one profile, applied to the store read right before the write.
 	// `edited` is false when the screen shows the stored routing as it was: the refusal then has no edits to keep.
 	const saveMutation = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean, edited = true, baseline = baselineOf(name)) =>
 		(current: AgentProfilesFile): AgentProfilesFile => {
-			if (profileRevision(current, name) !== baseline.revision) throw new ProfileChangedElsewhereError(name, current, edited);
+			checkRevision(current, name, baseline, edited);
 			let next = hasOwnProfile(current.profiles, name)
 				? updateProfile(current, name, cloneModelConfig(config))
 				: createProfile(current, name, cloneModelConfig(config));
@@ -7642,39 +7654,50 @@ async function openProfilesPanelLoop(
 						continue;
 					}
 					try {
-						// Make default saves what you see, but only once the guarded global
-						// apply is confirmed: the save rides in the same write as the claim,
-						// so No leaves the store untouched (#3739 S3). It runs with or without
-						// edits, so the conflict check also covers a stale screen pressing `d`.
-						const values = { ...drafts.get(previous), config: result.config };
-						const edited = profileDefinitionDigest(result.config) !== profileDefinitionDigest(displayed.config);
-						const hasEdits = edited || drafts.has(previous);
-						const mutate = saveMutation(previous, result.config, undefined, undefined, hasEdits, displayed);
+						const draft = drafts.get(previous);
+						const values = { ...draft, config: result.config };
+						const hasEdits = draft !== undefined || profileDraftDiffers(values, displayed.config, displayed.workflow);
+						const saveChoice = "Save and make default";
+						const savedChoice = "Make the saved version default";
+						const choice = hasEdits
+							? await step(() => ctx.ui.select(`Make default for "${previous}"?`, [saveChoice, savedChoice, "Cancel"]))
+							: saveChoice;
+						if (choice !== saveChoice && choice !== savedChoice) {
+							feedback = `"${previous}" was not made the default.`;
+							continue;
+						}
+						const savedOnly = choice === savedChoice;
+						// An untouched snapshot is not a draft. Only rebase it when the user tried to save it.
+						const rebaseEdits = savedOnly ? draft !== undefined : hasEdits;
+						const mutate = saveMutation(previous, values.config, values.orchestratorMode, values.controlledEngineering, rebaseEdits, displayed);
 						let refused: ProfileChangedElsewhereError | undefined;
-						const report: ProfilesPanelReport = {
-							saveDraft: (current) => {
-								try {
-									return mutate(current);
-								} catch (error) {
-									if (error instanceof ProfileChangedElsewhereError) refused = error;
-									throw error;
-								}
-							},
+						const captureConflict = <T>(action: (current: AgentProfilesFile) => T) => (current: AgentProfilesFile): T => {
+							try {
+								return action(current);
+							} catch (error) {
+								if (error instanceof ProfileChangedElsewhereError) refused = error;
+								throw error;
+							}
 						};
+						// The guard runs on the store read for the claim, after any diff confirmation.
+						// Saving rides in the same write; saved-only claims without editing the definition.
+						const report: ProfilesPanelReport = savedOnly
+							? { checkSavedProfile: captureConflict((current) => checkRevision(current, previous, displayed, rebaseEdits)) }
+							: { saveDraft: captureConflict(mutate) };
 						const beforeApply = file;
-						file = await step(() => runProfilesPanelAction(ctx, live, path, beforeApply, { type: "apply-global", name: previous, config: cloneModelConfig(result.config) }, report));
-						// A declined apply returns the same file, even if another session saved matching routing.
-						const saved = edited && file !== beforeApply && hasOwnProfile(file.profiles, previous)
-							&& profileDefinitionDigest(file.profiles[previous]) === profileDefinitionDigest(result.config);
+						const config = savedOnly ? displayed.config : values.config;
+						file = await step(() => runProfilesPanelAction(ctx, live, path, beforeApply, { type: "apply-global", name: previous, config }, report));
 						if (refused) {
-							if (hasEdits) refreshAfterConflict(refused, values, displayed);
+							if (rebaseEdits) refreshAfterConflict(refused, values, displayed);
 							else {
 								file = refused.current;
 								feedback = refused.message;
 							}
 							continue;
 						}
-						// Only a successful routing save consumes that part of the draft.
+						// A declined apply returns the same file, even if another session saved matching values.
+						const saved = !savedOnly && hasEdits && file !== beforeApply && hasOwnProfile(file.profiles, previous)
+							&& !profileDraftDiffers(values, file.profiles[previous], readProfileWorkflow(file, previous));
 						if (saved) keepDraft(previous, values, profileBaseline(file, previous));
 						else keepShownDraft(previous, values, displayed);
 						const prefix = saved ? `Saved "${previous}". ` : "";

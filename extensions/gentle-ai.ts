@@ -7581,10 +7581,10 @@ async function openProfilesPanelLoop(
 					continue;
 				}
 				case "save": {
-					// The profile's routing before this save, for a failed apply to restore (#3484).
-					// The write below refuses unless the store on disk still holds this baseline, so it
-					// is what profiles.json had right before the save, even when another session
-					// changed the store after this screen opened (#3739).
+					// The profile's routing before this save: what a failed apply restores when no
+					// readable models.json says what is installed (#3484). The write below refuses
+					// unless the store on disk still holds this baseline, so it is what profiles.json
+					// had right before the save, even when another session changed it (#3739).
 					const preSaveRouting = cloneModelConfig(baselineOf(previous).config);
 					if (!writeDraft(previous, result.config, result.orchestratorMode, result.controlledEngineering)) {
 						draftOverride ??= result.config;
@@ -7607,6 +7607,10 @@ async function openProfilesPanelLoop(
 						// the default or changed this profile meanwhile, it writes nothing and applies
 						// no routing, so neither change is taken back with stale values (#3739).
 						const savedRevision = profileRevision(file, previous);
+						// A declined or failed earlier apply leaves the installed routing behind the
+						// profile, so a failed apply restores models.json as installed, not the profile.
+						const installed = readModelConfigFile(modelConfigPath(ctx.cwd));
+						const rollbackRouting = installed.status === "valid" ? cloneModelConfig(installed.config) : preSaveRouting;
 						let changedMeanwhile = false;
 						const applyReport: ProfilesPanelReport = {
 							saveDraft: (current) => {
@@ -7617,7 +7621,7 @@ async function openProfilesPanelLoop(
 						};
 						const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable)
 							|| resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
-						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}) }, applyReport, { keepLiveSession, previousConfig: preSaveRouting }));
+						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}) }, applyReport, { keepLiveSession, previousConfig: rollbackRouting }));
 						feedback = applyReport.applied === true
 							? `Saved "${previous}". New sessions use the updated default.`
 							: changedMeanwhile

@@ -5171,6 +5171,10 @@ async function saveFromPanel(t: test.TestContext, options: {
 	defaultElsewhere?: string;
 	/** Another session's write while the apply dialog is open: a new default, or an edit to the saved profile. */
 	duringConfirm?: { active?: string; team?: Record<string, unknown> };
+	/** A first Save whose apply dialog is declined, so the saved profile runs ahead of the installed routing. */
+	declinedSaveFirst?: boolean;
+	/** models.json as installed before the panel opens. */
+	installed?: Record<string, unknown>;
 }) {
 	const { fixture, storePath, settingsPath, writeStore, writeSettings, writePin, localPinPath } = profilesStoreFixture(t);
 	writeSettings();
@@ -5182,6 +5186,7 @@ async function saveFromPanel(t: test.TestContext, options: {
 	if (options.pin !== undefined) writePin(localPinPath, options.pin);
 	const manager = profileActionManager(fixture.root);
 	const modelsPath = join(fixture.configHome, "models.json");
+	if (options.installed !== undefined) writeFileSync(modelsPath, `${JSON.stringify(options.installed, null, 2)}\n`);
 	const edited = { orchestrator: { model: "openai/beta", thinking: "high" as const }, worker: { model: "openai/edited" } };
 	const notifications: string[] = [];
 	const confirms: string[] = [];
@@ -5191,6 +5196,7 @@ async function saveFromPanel(t: test.TestContext, options: {
 	const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
 	const steps: unknown[] = [
 		...(options.bindFirst === undefined ? [] : [{ type: "use-session", name: options.bindFirst }, { type: "load", name: options.saved }]),
+		...(options.declinedSaveFirst ? [{ type: "save", name: options.saved, config: { worker: { model: "openai/declined" } } }] : []),
 		{ type: "save", name: options.saved, config: edited },
 	];
 	const ui = {
@@ -5202,6 +5208,7 @@ async function saveFromPanel(t: test.TestContext, options: {
 				const profiles = { ...current.profiles, ...(options.duringConfirm.team === undefined ? {} : { team: options.duringConfirm.team }) };
 				writeStore(profiles as Record<string, unknown>, options.duringConfirm.active ?? current.active);
 			}
+			if (options.declinedSaveFirst && confirms.length === 1) return false;
 			return options.confirm ?? true;
 		},
 		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
@@ -5318,6 +5325,13 @@ test("a failed apply after saving a default made elsewhere restores that default
 	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
 	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback restores team as it was before the save, read from disk");
 	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("a failed apply after an earlier declined one restores the installed routing, not the declined save (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", installed: { worker: { model: "openai/alpha" } }, declinedSaveFirst: true, brokenSettings: true });
+	assert.equal(result.confirms.length, 2, "both saves asked to apply");
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the last save stands");
+	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback reinstalls what was installed, never the declined routing");
 });
 
 test("a default moved by another session while the apply dialog is open is never taken back (#3484, #3739)", async (t) => {

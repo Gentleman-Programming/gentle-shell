@@ -6761,22 +6761,68 @@ test("a session profile edited in profiles.json after the freeze or the binding 
 	assert.equal(savedRoutingNotice(await openedScreen(fixture), "team"), true);
 });
 
-// B1 maintainer review (gentle-shell#3840): on a snapshot session, Use in this
-// session with the draft on screen re-binds the edited copy, so the screen
-// tells how to adopt the saved profile instead.
-test("a snapshot session's routing screen says how to adopt the saved profile (#3840)", async (t) => {
-	const { fixture, writeStore } = profilesStoreFixture(t);
-	writeStore({ team: { worker: { model: "openai/alpha" } } }, "team");
+test("only the ◉ tab loads the snapshot, with the existing Use button and notices (#3845)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	writeStore({ team: { worker: { model: "openai/alpha" } }, other: { worker: { model: "openai/gamma" } } }, "other");
+	const before = readFileSync(storePath, "utf8");
 	const snapshotNotice = 'This session runs an edited snapshot of "team", not the saved profile. Use in this session adopts the saved "team" once no unsaved edits are on screen.';
-	bindSessionProfile(fixture.sessionId, "team", { worker: { model: "openai/beta" } }, { snapshot: true });
-	const snapshot = flatScreen(await openedScreen(fixture));
-	assert.ok(snapshot.includes(snapshotNotice), snapshot);
-	assert.equal(savedRoutingNotice(snapshot, "team"), false, "the adopt advice is wrong for a snapshot");
+	const copy = { worker: { model: "openai/beta" } };
+	bindSessionProfile(fixture.sessionId, "team", copy, { snapshot: true });
+	const screens: string[] = [];
+	fixture.onInput((panel) => {
+		screens.push(stripAnsi(panel.render(120).join("\n")));
+		for (const key of [RIGHT_KEY, "\x1b[D"]) {
+			panel.handleInput(key);
+			screens.push(stripAnsi(panel.render(120).join("\n")));
+		}
+		panel.handleInput("\x1b");
+	});
+	await fixture.run("gentle:profiles");
+	assert.deepEqual(screens.map(selectedProfileTitle), ["team", "other", "team"]);
+	for (const snapshot of [screens[0]!, screens[2]!]) {
+		assert.match(screenTabLine(snapshot), /team ◉/);
+		assert.match(screenWorkerRow(snapshot), /openai\/beta/);
+		assert.match(snapshot, /Used in this session as an edited snapshot \(not saved\)\./);
+		assert.match(snapshot, /\[ u · Use in this session \]/);
+		assert.ok(flatScreen(snapshot).includes(snapshotNotice), snapshot);
+		assert.equal(savedRoutingNotice(snapshot, "team"), false);
+	}
+	assert.match(screenWorkerRow(screens[1]!), /openai\/gamma/);
+	assert.doesNotMatch(screens[1]!, /edited snapshot/);
+	assert.deepEqual(readSessionProfileBinding(fixture.sessionId)?.modelProfiles, copy);
+	assert.equal(readFileSync(storePath, "utf8"), before);
+	assert.equal(existsSync(fixture.globalPath), false);
 
-	bindSessionProfile(fixture.sessionId, "team", { worker: { model: "openai/beta" } });
-	const plain = flatScreen(await openedScreen(fixture));
+	bindSessionProfile(fixture.sessionId, "team", copy);
+	const plain = await openedScreen(fixture);
+	assert.match(screenWorkerRow(plain), /openai\/alpha/, "viewing the copy did not turn it into a retained draft");
 	assert.equal(savedRoutingNotice(plain, "team"), true, "a plain binding keeps the existing notice");
-	assert.ok(!plain.includes("edited snapshot of"));
+	assert.doesNotMatch(plain, /edited snapshot|unsaved/);
+});
+
+test("Make default from the snapshot tab still refuses a stale saved revision (#3852)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	const copy = { worker: { model: "openai/beta" } };
+	writeStore({ team: { worker: { model: "openai/alpha" } }, other: {} }, "other");
+	const globalBefore = '{"worker":{"model":"openai/alpha"}}\n';
+	writeFileSync(fixture.globalPath, globalBefore);
+	bindSessionProfile(fixture.sessionId, "team", copy, { snapshot: true });
+	let otherWrite: string | undefined;
+	fixture.onConfirm(async () => {
+		writeStore({ team: { worker: { model: "openai/alpha", thinking: "high" } }, other: {} }, "other");
+		otherWrite = readFileSync(storePath, "utf8");
+		return true;
+	});
+	applyOnce(fixture, "team");
+	await fixture.run("gentle:profiles");
+	assert.equal(fixture.confirmCalls.length, 1, "only the existing guarded confirmation is shown");
+	assert.match(fixture.confirmCalls[0]![1], /openai\/beta/);
+	assert.equal(readFileSync(storePath, "utf8"), otherWrite);
+	assert.equal(readFileSync(fixture.globalPath, "utf8"), globalBefore);
+	assert.deepEqual(readSessionProfileBinding(fixture.sessionId)?.modelProfiles, copy);
+	const reopened = fixture.panels.at(-1)!;
+	assert.match(flatScreen(reopened), /"team" was changed in another session\. Reopened it with the saved values; your edits are still on screen\./);
+	assert.match(screenWorkerRow(reopened), /openai\/beta\s+high/, "the refused draft takes precedence over the copy");
 });
 
 test("an Enter binding opens on its profile while another is the default (#2451)", async (t) => {

@@ -32,8 +32,8 @@ Quoted from #3845.
 
 ## Tasks
 
-- T1 [in progress] (S4, S5): drafts per process, keyed in the `Symbol.for` registry; closing the screen keeps them; resume starts clean. Route: inline or gentle-ai-worker. Commit: —
-- T2 (S1, S2, S3, S8): the `◉` tab of a snapshot session shows the session's copy. Route: same unit as T1 if the code overlaps, else separate. Commit: —
+- T1 [done] (S4, S5): drafts per process, keyed in the `Symbol.for` registry; closing the screen keeps them; resume starts clean. Route: worker. Commit: 4f0c83f0b.
+- T2 [in progress] (S1, S2, S3, S8): the `◉` tab of a snapshot session shows the session's copy. Route: same unit as T1 if the code overlaps, else separate. Commit: —
 - T3 (S7): `r` reverts the current tab to the saved definition; footer hint. Commit: —
 - T4 (S6, D1): Make default with unsaved edits asks between the three choices. Commit: —
 - T5 (S8): docs. Goes with the task that changes each behavior. Commit: —
@@ -45,3 +45,4 @@ Quoted from #3845.
 - L2: #3852 merged as 690d4434c. Its Make default changes apply here (D1). Its conflict refusal feeds the drafts (D3).
 - L3 (Juan): "1. mangengamos las dos\n2. ok\n3. ok\n4. pasame mensaje y se lo mando"
 - L4 (Juan): "listo ahora sigamos conk el 1064". Fast-forwarded to ebf0a6846. Review T1, T2, T3 and T4 separately with tests and T5 docs, aiming at 400 lines each. T6 spans all slices.
+- L5: T1 boundary 4f0c83f0b (783 changed lines). Panel lifecycle and stale-write guards must land together to avoid losing drafts. Includes the public regression tests and docs. Independent RED on ebf0a6846, GREEN on T1; 311/311, typecheck clean, review-3d3ac0fbb1f6738f approved. T2 starts separately.

@@ -672,6 +672,63 @@ test("profile drafts survive editor close and extension reload, but a resume sta
  assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], before);
 });
 
+test("a resumed profile editor shows and saves the recorded copy, not a later draft (#3845)", async (t) => {
+ const f = await fixture(t, false, true, "live");
+ const file = f.manager.getSessionFile()!;
+ const sharedBefore = f.protectedBytes();
+ const editEffort = (panel: ProfilesPanel) => {
+  for (const key of ["e", "\x1b[D", "\r"]) panel.handleInput(key);
+ };
+ const frames: string[] = [];
+ const drive = async (key: string, edit = false) => {
+  let acted = false;
+  await f.editProfiles((panel) => {
+   if (edit && !acted) editEffort(panel);
+   frames.push(panel.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, ""));
+   panel.handleInput(acted ? "\x1b" : key);
+   acted = true;
+  });
+ };
+ const entriesBefore = f.family().length;
+ await drive("u", true);
+ const copy = { orchestrator: { model: "openai/gpt-5.2", thinking: "medium" } };
+ assert.equal(f.family().length, entriesBefore + 1);
+ const { sourceDigest, ...selection } = data(f.family().at(-1)) as Record<string, unknown>;
+ assert.match(String(sourceDigest), /^[0-9a-f]{64}$/);
+ assert.deepEqual(selection, { kind: "bind", origin: "user", name: "live", modelProfiles: copy, snapshot: true });
+ assert.deepEqual(f.protectedBytes(), sharedBefore, "Use does not publish the copy");
+ const recorded = readFileSync(file, "utf8");
+ const medium = /Orchestrator\s+openai\/gpt-5\.2\s+medium/;
+ assert.match(frames.at(-1)!, medium);
+ await drive("\x1b", true);
+ await drive("\x1b");
+ assert.match(frames.at(-1)!, /Orchestrator\s+openai\/gpt-5\.2\s+low/, "the process draft takes precedence");
+ assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], [recorded, ...sharedBefore]);
+
+ await f.runtime.newSession();
+ resetSessionProfileBindingsForTesting();
+ await f.runtime.switchSession(file);
+ await drive("\x1b");
+ const resumed = frames.at(-1)!;
+ assert.match(resumed, /live ◉/);
+ assert.match(resumed, medium, "resume uses the disk record rather than the saved high or drafted low effort");
+ assert.match(resumed, /Used in this session as an edited snapshot \(not saved\)\./);
+ assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], [recorded, ...sharedBefore]);
+
+ await drive("s");
+ const [saved, ...otherShared] = f.protectedBytes();
+ assert.deepEqual(JSON.parse(saved as string).profiles.live, copy);
+ // "live" is the default, so Save refreshes global routing after the fixture's Yes (#3851):
+ // models.json and settings.json appear; no subagent routes are materialized.
+ assert.deepEqual(sharedBefore.slice(1), [false, false, false]);
+ assert.deepEqual(otherShared, [true, true, false]);
+ assert.equal(readFileSync(file, "utf8"), recorded, "Save publishes without rewriting the binding");
+ const plain = frames.at(-1)!;
+ assert.match(plain, medium);
+ assert.match(plain, /Used in this session\./);
+ assert.doesNotMatch(plain, /edited snapshot|unsaved/);
+});
+
 const droppedProfileNotice = /applied only to the previous session/;
 
 test("#3639 /new says the session profile stayed with the previous session", async (t) => {

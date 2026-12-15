@@ -528,14 +528,19 @@ test("credential changes discard previous live models before failed, offline, or
 });
 
 test("same-key failure retains an authoritative empty catalog", async () => {
+	// Counts only /models calls; /usage serves plan naming and never affects the catalog.
+	let modelsCalls = 0;
 	const config = createNanProviderConfig({
-		fetchImpl: async (input) => String(input).endsWith("/usage")
-			? jsonResponse({ credits: { allowance: 0 } })
-			: jsonResponse({ data: [] }),
+		fetchImpl: async (input) => {
+			if (String(input).endsWith("/usage")) return jsonResponse({ credits: { allowance: 0 } });
+			modelsCalls++;
+			return modelsCalls === 1 ? jsonResponse({ data: [] }) : jsonResponse({ error: "unavailable" }, 503);
+		},
 	});
 	const context = refreshContext({ type: "api_key", key: "empty-key" });
 	assert.deepEqual(await config.refreshModels?.(context), []);
 	assert.deepEqual(await config.refreshModels?.(context), []);
+	assert.equal(modelsCalls, 2);
 });
 
 test("cancelling discovery aborts fetch and does not restore the previous key's catalog", async () => {

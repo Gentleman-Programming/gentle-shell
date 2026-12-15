@@ -2640,6 +2640,7 @@ test("applying a populated profile whose routes already match skips the confirma
 	applyOnce(fixture);
 	await fixture.run("gentle:profiles");
 
+	assert.deepEqual(fixture.selectCalls, [], "a clean profile does not ask which version to use");
 	assert.equal(fixture.confirmCalls.length, 0, "a no-op populated apply must not ask for confirmation");
 	assert.ok(
 		fixture.notifications.some((entry) => entry.severity === "info" && /already matches the current global routing/.test(entry.message)),
@@ -4771,6 +4772,70 @@ for (const [choice, edits] of [
 		if (retainsDraft) assert.match(reopened, /● 1 unsaved/);
 		else assert.doesNotMatch(reopened, /unsaved/);
 		assert.ok(screenWorkerRow(reopened).includes((retainsDraft ? edited : expectedRouting).worker.model));
+	});
+}
+
+for (const [edit, approved] of [["workflow", false], ["workflow", true], ["routing", true]] as const) {
+	test(`Make default confirms ${edit} saves when global routing already matches (#3845): ${approved ? "Yes" : "No"}`, async (t) => {
+		const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+		const saved = { worker: { model: "openai/alpha" } };
+		const global = edit === "workflow" ? saved : { worker: { model: "openai/beta" } };
+		const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+		writeStore({ team: saved }, "team");
+		writeSettings();
+		writeFileSync(fixture.globalPath, json(global));
+		// Seed matching materialized routing so there is no routing effect to approve.
+		const workerPath = join(fixture.root, ".pi", "agents", "worker.md");
+		const subagentsPath = join(fixture.root, ".pi", "subagents.json");
+		writeMarkdown(workerPath, `---\nname: worker\ndescription: Worker\nmodel: ${global.worker.model}\n---\nbody\n`);
+		writeFileSync(subagentsPath, json({ model_profiles: { worker: global.worker } }));
+		const manager = profileActionManager(fixture.root);
+		fixture.useSessionManager(manager);
+		const paths = [storePath, fixture.globalPath, settingsPath, manager.getSessionFile()!, workerPath, subagentsPath, join(fixture.agentHome, "subagents.json")];
+		const bytes = () => paths.map((path) => existsSync(path) ? readFileSync(path, "utf8") : undefined);
+		const before = bytes();
+		fixture.answerSelect(saveAndDefault);
+		fixture.onConfirm(async (title, message) => {
+			assert.deepEqual(fixture.selectCalls, [['Make default for "team"?', defaultChoices]]);
+			assert.deepEqual(bytes(), before, "the first question alone must not save anything");
+			assert.equal(title, 'Apply profile "team"?');
+			assert.match(message, /already matches the current global routing/);
+			assert.match(message, /profiles\.json/);
+			if (edit === "workflow") {
+				assert.match(message, /Orchestrator mode: organic → full-delegation/);
+				assert.match(message, /Controlled Engineering: off → on/);
+			} else assert.match(message, /worker: openai\/alpha → openai\/beta/);
+			return approved;
+		});
+		let acted = false;
+		fixture.onInput((panel) => {
+			if (acted) return panel.handleInput("\x1b");
+			acted = true;
+			if (edit === "workflow") {
+				panel.handleInput("w");
+				panel.handleInput("c");
+			} else {
+				chooseAgent(panel, "worker");
+				chooseModel(panel, "beta");
+			}
+			panel.handleInput("d");
+		});
+		await fixture.run("gentle:profiles");
+		assert.equal(fixture.confirmCalls.length, 1, "saving a dirty profile must still confirm when routing matches");
+		assert.deepEqual(fixture.liveSwitches, []);
+		const footer = profilesPanelFooter(fixture.panels.at(-1)!);
+		if (approved) {
+			const workflow = edit === "workflow" ? { workflow: { team: { orchestratorMode: "full-delegation", controlledEngineering: true } } } : {};
+			assert.equal(readFileSync(storePath, "utf8"), json({ kind: PROFILES_KIND, version: PROFILES_VERSION, profiles: { team: global }, active: "team", ...workflow }));
+			assert.deepEqual(bytes().slice(1, 4), before.slice(1, 4), "global routing, settings and the session record stay byte-identical");
+			assert.equal(footer, 'Saved "team". "team" is the default for new sessions.');
+		} else {
+			assert.deepEqual(bytes(), before, "No leaves every file byte-identical");
+			assert.doesNotMatch(footer, /Saved/);
+		}
+		const reopened = await openedScreen(fixture);
+		if (approved) assert.doesNotMatch(reopened, /unsaved/);
+		else assert.match(reopened, /● 2 unsaved/, "both workflow edits are still drafts after reopening");
 	});
 }
 

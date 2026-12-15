@@ -6242,6 +6242,8 @@ interface ProfilesPanelReport {
 	 * store read right before the claim, after the confirmation (#3739 S3).
 	 */
 	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
+	/** The profile edits to confirm independently of the global routing diff. */
+	draftSaveNotice?: string;
 	/** Saved-version apply only checks the revision; it does not mutate the definition. */
 	checkSavedProfile?: (current: AgentProfilesFile) => void;
 	hasDraft?: (name: string) => boolean;
@@ -6726,6 +6728,7 @@ async function runProfilesPanelAction(
 					replacedRoutes.push(`${name}: ${formatOrchestratorSelection(from)} → ${formatOrchestratorSelection(to)}`);
 				}
 			}
+			const draftSave = report.draftSaveNotice ?? "";
 			if (!hasAgentRoutes) {
 				// A genuinely empty profile and an orchestrator-only profile both wipe
 				// every materialized agent route, but they read very differently to the
@@ -6734,11 +6737,11 @@ async function runProfilesPanelAction(
 				const [confirmTitle, confirmMessage] = orchestratorEntry !== undefined
 					? [
 						"Apply orchestrator-only profile?",
-						`Profile "${result.name}" has an orchestrator entry but no agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with the orchestrator entry alone, clear every materialized agent route so every agent returns to inherit its default model, set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model. Continue?`,
+						`Profile "${result.name}" has an orchestrator entry but no agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with the orchestrator entry alone, clear every materialized agent route so every agent returns to inherit its default model, set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model.${draftSave} Continue?`,
 					]
 					: [
 						"Apply empty profile?",
-						`Profile "${result.name}" has no routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with an empty configuration and return every agent to inherit its default model. Continue?`,
+						`Profile "${result.name}" has no routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with an empty configuration and return every agent to inherit its default model.${draftSave} Continue?`,
 					];
 				const approved = await ctx.ui.confirm(confirmTitle, confirmMessage);
 				if (!approved) return file;
@@ -6757,13 +6760,9 @@ async function runProfilesPanelAction(
 				const orchestratorEffects = orchestratorEntry !== undefined
 					? ", set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model"
 					: "";
-				// A profile whose agent routes already match the effective current routing
-				// and that moves no orchestrator changes nothing: re-selecting the active
-				// profile or verifying state would otherwise train users to approve a
-				// dialog without reading it, weakening the guard on the destructive cases
-				// (issue #1683). Any routing change, any orchestrator change, or an
-				// unreadable routing authority (the diff above cannot prove a no-op)
-				// keeps the confirmation exactly as #1349/#1384 defined it.
+				// Skip confirmation for a matching clean apply (#1683), not for a draft
+				// save: even if global routing and the orchestrator match, saving changes
+				// the shared profile definition.
 				// `applyOrchestratorSettings` treats an entry without a model as "leave
 				// settings.json alone", so such an entry is a no-op too, not a change.
 				// The live session is a fourth surface: applying re-asserts the profile's
@@ -6790,24 +6789,25 @@ async function runProfilesPanelAction(
 						&& liveOrchestrator.model === orchestratorEntry.model
 						&& liveOrchestrator.thinking === orchestratorEntry.thinking;
 				})();
-				if (savedRouting.status === "valid" && replacedRoutes.length === 0 && clearedRoutes.length === 0 && addedRoutes.length === 0 && orchestratorUnchanged) {
-					ctx.ui.notify(
-						`Profile "${result.name}" already matches the current global routing${orchestratorEntry !== undefined ? " and orchestrator" : ""}; applying it changed nothing.`,
-						"info",
-					);
+				const changes = [...replacedRoutes, ...clearedRoutes, ...addedRoutes];
+				const routingUnchanged = savedRouting.status === "valid" && changes.length === 0 && orchestratorUnchanged;
+				const matchesRouting = `Profile "${result.name}" already matches the current global routing${orchestratorEntry !== undefined ? " and orchestrator" : ""}`;
+				if (routingUnchanged && !draftSave) {
+					ctx.ui.notify(`${matchesRouting}; applying it changed nothing.`, "info");
 				} else {
 					let confirmMessage: string;
-					if (savedRouting.status !== "valid") {
+					if (routingUnchanged) {
+						confirmMessage = `${matchesRouting}.`;
+					} else if (savedRouting.status !== "valid") {
 						const modelsPath = sanitizeTerminalText(modelConfigPath(ctx.cwd));
-						confirmMessage = `Profile "${result.name}" has agent routing entries, but the current global routing in ${modelsPath} could not be read, so existing routes are not listed. Applying it will replace global routing in ${modelsPath} with this profile's routes, so every existing agent route may be replaced or cleared back to inherit${orchestratorEffects}. Continue?`;
+						confirmMessage = `Profile "${result.name}" has agent routing entries, but the current global routing in ${modelsPath} could not be read, so existing routes are not listed. Applying it will replace global routing in ${modelsPath} with this profile's routes, so every existing agent route may be replaced or cleared back to inherit${orchestratorEffects}.`;
 					} else {
-						const changes = [...replacedRoutes, ...clearedRoutes, ...addedRoutes];
 						const changeSummary = changes.length > 0
 							? changes.join("; ")
 							: "its agent routes already match the current global routing";
-						confirmMessage = `Profile "${result.name}" has agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with this profile's routes: ${changeSummary}${orchestratorEffects}. Continue?`;
+						confirmMessage = `Profile "${result.name}" has agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with this profile's routes: ${changeSummary}${orchestratorEffects}.`;
 					}
-					const approved = await ctx.ui.confirm(`Apply profile "${result.name}"?`, confirmMessage);
+					const approved = await ctx.ui.confirm(`Apply profile "${result.name}"?`, `${confirmMessage}${draftSave} Continue?`);
 					if (!approved) return file;
 				}
 			}
@@ -7679,11 +7679,33 @@ async function openProfilesPanelLoop(
 								throw error;
 							}
 						};
+						let draftSaveNotice: string | undefined;
+						if (!savedOnly && hasEdits) {
+							const changes: string[] = [];
+							const { config, workflow } = displayed;
+							const describeRoute = (entry: AgentRoutingEntry | undefined) => {
+								if (entry === undefined) return "not set";
+								const selection = formatOrchestratorSelection(entry);
+								return entry.model === undefined && entry.tier !== undefined ? `${selection} · ${entry.tier}` : selection;
+							};
+							for (const name of [...new Set([...Object.keys(config), ...Object.keys(values.config)])].sort()) {
+								const from = describeRoute(config[name]);
+								const to = describeRoute(values.config[name]);
+								if (from !== to) changes.push(`${sanitizeTerminalText(name)}: ${from} → ${to}`);
+							}
+							if (values.orchestratorMode !== undefined && values.orchestratorMode !== workflow.orchestratorMode) {
+								changes.push(`Orchestrator mode: ${workflow.orchestratorMode} → ${values.orchestratorMode}`);
+							}
+							if (values.controlledEngineering !== undefined && values.controlledEngineering !== (workflow.controlledEngineering === true)) {
+								changes.push(`Controlled Engineering: ${workflow.controlledEngineering ? "on" : "off"} → ${values.controlledEngineering ? "on" : "off"}`);
+							}
+							draftSaveNotice = ` This will save the draft to profiles.json${changes.length > 0 ? `: ${changes.join("; ")}` : ""}.`;
+						}
 						// The guard runs on the store read for the claim, after any diff confirmation.
 						// Saving rides in the same write; saved-only claims without editing the definition.
 						const report: ProfilesPanelReport = savedOnly
 							? { checkSavedProfile: captureConflict((current) => checkRevision(current, previous, displayed, rebaseEdits)) }
-							: { saveDraft: captureConflict(mutate) };
+							: { saveDraft: captureConflict(mutate), draftSaveNotice };
 						const beforeApply = file;
 						const config = savedOnly ? displayed.config : values.config;
 						file = await step(() => runProfilesPanelAction(ctx, live, path, beforeApply, { type: "apply-global", name: previous, config }, report));

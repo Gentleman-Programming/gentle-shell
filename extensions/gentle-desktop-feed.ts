@@ -12,6 +12,7 @@ import {
 	DESKTOP_FEED_LIMITS,
 	DESKTOP_FEED_QUESTION_TOOLS,
 	desktopFeedDigest,
+	pendingDialog,
 	pendingPrompt,
 	pendingQuestionFromTool,
 	realDesktopFeedTimers,
@@ -22,8 +23,9 @@ import {
 	type DesktopFeedTimers,
 } from "../lib/desktop-feed.ts";
 import { createDesktopFeedStore, sweepDesktopFeedOrphans, type DesktopFeedStore } from "../lib/desktop-feed-store.ts";
-import { answerableFromDesktop, createDesktopActionInbox, DESKTOP_ACTION_LIMITS, createDesktopActivityTimeline, providerDecisionIn, questionShape, sweepDesktopActionOrphans, watchDesktopActionInbox, type DesktopActionInbox, type DesktopActionQuestion, type DesktopActivityTimeline } from "../lib/desktop-feed-actions.ts";
+import { answerableFromDesktop, createDesktopActionInbox, DESKTOP_ACTION_LIMITS, createDesktopActivityTimeline, questionShape, sweepDesktopActionOrphans, watchDesktopActionInbox, type DesktopActionInbox, type DesktopActionQuestion, type DesktopActivityTimeline } from "../lib/desktop-feed-actions.ts";
 import { askAnswerHandle } from "../lib/desktop-feed-answers.ts";
+import { answerDialog, onDialogsChange, openDialogs, wrapDialogs } from "../lib/desktop-feed-dialogs.ts";
 import { DesktopPermissionBridge } from "../lib/desktop-rpc-permissions.ts";
 import { createDesktopFeedProfileReader, createUntrackedLineCounter, desktopFeedGitRunner, processAncestors, type DesktopFeedProfile, type ParentOf, type UntrackedLineCounter } from "../lib/desktop-feed-sources.ts";
 import { DesktopAgentsBridge } from "../lib/desktop-agents-service.ts";
@@ -143,9 +145,6 @@ interface Live {
 	actions: DesktopActionInbox | undefined;
 	/** When the agent, a job or a subagent could act: desktop escalations written then are refused (T7). */
 	activity: DesktopActivityTimeline;
-	/** The agent run in which a tool result carried a provider decision envelope (T7). */
-	providerRun: number | undefined;
-	runs: number;
 	yolo: { adapter: YoloUiAdapter; unobserve: () => void } | undefined;
 	/** pi runs a manual compaction or a /tree navigation: it refuses prompts until it ends (T11). */
 	compacting: boolean;
@@ -202,6 +201,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		const realpath = options.realpath ?? ((path: string) => { try { return realpathSync.native(path); } catch { return undefined; } });
 		const activityClock = options.activityClock ?? Date.now;
 		let live: Live | undefined;
+		let stopDialogs: (() => void) | undefined;
 
 		// Busy: the agent works, or a background job or a subagent of this session runs.
 		const busyNow = (session: Live): boolean => {
@@ -235,6 +235,10 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 
 		const pendingQuestion = (session: Live): DesktopFeedPendingQuestion | undefined => {
 			if (session.askTool) return session.askTool;
+			// remote-dialog-answers S1: the newest open dialog, answerable by its id.
+			const dialogs = openDialogs();
+			const dialog = dialogs[dialogs.length - 1];
+			if (dialog) return pendingDialog(dialog);
 			if (session.uiPrompt) return session.uiPrompt;
 			// A blocker with no content of its own (review consent, a guarded command):
 			// the desktop shows its label and answers through the terminal (T7).
@@ -446,6 +450,8 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			const session = live;
 			live = undefined;
 			scheduler.cancel();
+			stopDialogs?.();
+			stopDialogs = undefined;
 			if (!session) return;
 			session.closed = true;
 			if (session.heldTimer !== undefined) { try { timers.clear(session.heldTimer); } catch { /* gone */ } session.heldTimer = undefined; }
@@ -484,7 +490,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 				stats: undefined, statsFold: createSessionStatsFold(), commands: undefined, commandsStale: true, publishedKey: undefined,
 				jobsBridge: new DesktopJobsBridge(pi), agentsBridge: new DesktopAgentsBridge(pi), usageBridge: new DesktopUsageBridge(pi),
 				permissionBridge: new DesktopPermissionBridge(pi), profilesBridge: new DesktopProfilesBridge(pi), actions: undefined,
-				activity: createDesktopActivityTimeline(activityClock), providerRun: undefined, runs: 0,
+				activity: createDesktopActivityTimeline(activityClock),
 				yolo: undefined, compacting: false, held: undefined, heldTimer: undefined, closed: false,
 			};
 			markActivity(session);
@@ -595,6 +601,8 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 						if (!handle) return false;
 						try { return handle.answer(answer) === true; } catch { return false; }
 					},
+					// remote-dialog-answers S2: an open extension dialog, answered as the terminal would.
+					answerDialog: (id, answer) => (current(session) ? answerDialog(id, answer) : "closed"),
 					// S12: the TUI panel's r. The answer names each provider's status; the snapshot carries the rest.
 					refreshUsage: async (provider) => {
 						const outcome = await session.usageBridge.handle("refresh_subscription_usage", provider === undefined ? {} : { provider });
@@ -689,7 +697,12 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			close();
 			// The interactive TUI, or an interactive RPC host (the desktop app); never print/json.
 			if (!ctx.hasUI || (ctx.mode !== "tui" && !isInteractiveRpcHost(ctx.mode, env))) return;
-			try { open(ctx); } catch { close(); }
+			try {
+				open(ctx);
+				// remote-dialog-answers S1: every extension shares this UI object.
+				wrapDialogs(ctx.ui);
+				stopDialogs = onDialogsChange(() => schedule());
+			} catch { close(); }
 		});
 		pi.on("session_shutdown", (_event, ctx) => { if (owns(ctx)) close(); });
 		// S13: skills and prompt templates an extension adds are read again after pi rediscovers them.
@@ -718,7 +731,6 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		pi.on("agent_start", (_event, ctx) => {
 			if (!owns(ctx)) return;
 			live!.working = true;
-			live!.runs += 1;
 			// A run started: pi takes prompts (as steers) again.
 			if (live!.compacting || live!.held) compactionEnded(live!);
 			markActivity(live!);
@@ -749,11 +761,8 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		pi.on("tool_execution_start", (event, ctx) => {
 			if (!owns(ctx)) return;
 			if (!event.parentToolCallId && (DESKTOP_FEED_QUESTION_TOOLS as readonly string[]).includes(event.toolName)) {
-				// A provider decision seen in this run's (or the previous run's) tool
-				// results makes this question its relay: terminal only.
 				const session = live!;
-				const relayed = session.providerRun !== undefined && session.runs - session.providerRun <= 1;
-				const shape = questionShape(event.toolName, event.toolCallId, event.args, relayed);
+				const shape = questionShape(event.toolName, event.toolCallId, event.args);
 				session.askShape = shape;
 				session.askTool = pendingQuestionFromTool(event.toolName, event.toolCallId, event.args, now(), shape ? !answerableFromDesktop(shape) : true);
 			}
@@ -764,7 +773,6 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			const session = live!;
 			if (session.askTool?.toolCallId === event.toolCallId) session.askTool = undefined;
 			if (session.askShape?.toolCallId === event.toolCallId) session.askShape = undefined;
-			if (!(DESKTOP_FEED_QUESTION_TOOLS as readonly string[]).includes(event.toolName) && providerDecisionIn(event.result)) session.providerRun = session.runs;
 			if (event.toolName === TODO_TOOL_NAME && !event.isError) {
 				const details = record(record(event.result).details);
 				const state = details[TODO_DETAILS_KEY] as TodoState | undefined;

@@ -1,3 +1,4 @@
+import { fitsDesktop, registerDialog } from "./desktop-feed-dialogs.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ReviewConsentComponent, type ReviewConsentContent } from "./review-consent-component.ts";
 import type { ReviewConsentEnvelope, ReviewConsentV3 } from "./review-integration-v2.ts";
@@ -82,26 +83,44 @@ export async function presentReviewConsentUi(
 	const model = formatReviewConsentUi(consent, context.mode);
 	try {
 		if (context.mode === "tui") {
-			return await context.ui.custom<ReviewConsentUiSelection | undefined>((tui, theme, keybindings, done) => {
-				const component = new ReviewConsentComponent({
-					content: model.content,
-					theme,
-					keybindings,
-					terminalRows: () => tui.terminal.rows,
-					onSelect: (index) => done(index === 0 ? { kind: "provider", answer: "granted" }
-						: index === 1 ? { kind: "provider", answer: "declined" } : { kind: "host-session" }),
-					onCancel: () => done(undefined),
+			let remote: { close(): void } | undefined;
+			try {
+				return await context.ui.custom<ReviewConsentUiSelection | undefined>((tui, theme, keybindings, done) => {
+					const select = (index: number) => {
+						remote?.close();
+						done(index === 0 ? { kind: "provider", answer: "granted" }
+							: index === 1 ? { kind: "provider", answer: "declined" } : { kind: "host-session" });
+					};
+					// remote-dialog-answers S3: the desktop answers it with the same three choices.
+					// Only when the client can read every choice and its effect whole.
+					const spec = { kind: "consent" as const, title: model.title, message: null, options: [...model.options], custom: false };
+					if (fitsDesktop(spec)) remote = registerDialog(spec, (pick) => {
+						const index = pick.text === undefined && Number.isInteger(pick.option) ? pick.option as number : -1;
+						if (index < 0 || index > 2) return false;
+						select(index);
+						return true;
+					});
+					const component = new ReviewConsentComponent({
+						content: model.content,
+						theme,
+						keybindings,
+						terminalRows: () => tui.terminal.rows,
+						onSelect: select,
+						onCancel: () => { remote?.close(); done(undefined); },
+					});
+					return {
+						getActionOptions: () => component.getActionOptions(),
+						render: (width) => component.render(width),
+						invalidate: () => component.invalidate(),
+						handleInput: (data) => {
+							component.handleInput(data);
+							tui.requestRender();
+						},
+					};
 				});
-				return {
-					getActionOptions: () => component.getActionOptions(),
-					render: (width) => component.render(width),
-					invalidate: () => component.invalidate(),
-					handleInput: (data) => {
-						component.handleInput(data);
-						tui.requestRender();
-					},
-				};
-			});
+			} finally {
+				remote?.close();
+			}
 		}
 		const selected = await context.ui.select(model.title, [...model.options]);
 		if (selected === model.options[0]) return { kind: "provider", answer: "granted" };

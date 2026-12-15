@@ -306,7 +306,7 @@ export function nanPlanFromDisplayName(name                    )                
 /**
  * The two models each billable plan can call: the authoring one and the review one. Gentle and
  * Inference share a credit pool, so Flash goes furthest there; Premium can afford Pro and GLM 5.3.
- * Community has no models or API key, so it never drafts anything.
+ * Community includes no credits or API key, so it never drafts anything (credit-pack keys still call models).
  */
 const NAN_PLAN_SUGGESTION_MODELS                                                                            = new Map([
 	["Gentle plan", { authoring: "deepseek-v4-flash", review: "glm5.3-flash", other: "glm5.3-flash" }],

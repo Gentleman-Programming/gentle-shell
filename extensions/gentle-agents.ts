@@ -25,12 +25,12 @@ import os from "node:os";
 import { join, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLocalBashOperations, keyHint, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createJobRegistry, isStandaloneSleep, type JobExecOperations, type JobRecord } from "../lib/background-jobs.ts";
+import { createJobRegistry, isStandaloneSleep, waitForJobStop, type JobExecOperations, type JobRecord } from "../lib/background-jobs.ts";
 import { JOB_GLYPH, JOB_NOTICE_TYPE, jobDetails, jobNoticeText, monitorEventsText, monitorStoppedText, registerBackgroundJobTools, type BackgroundJobsChange } from "../lib/background-jobs-tools.ts";
 import { createMonitorController, mergeMonitorBatches, type MonitorNotice } from "../lib/background-monitor.ts";
 import { DESKTOP_JOBS_SERVICE_CHANNEL, DESKTOP_JOBS_SERVICE_SCHEMA, projectDesktopJob, projectDesktopJobOutput, selectDesktopJobs, type DesktopJobsCancelOutcome, type DesktopJobsOutputOutcome, type DesktopJobsOwnerRead, type DesktopJobsService } from "../lib/desktop-rpc-jobs.ts";
 import { DESKTOP_AGENTS_SERVICE_CHANNEL, DESKTOP_AGENTS_SERVICE_SCHEMA, accumulateTaskUsage, projectDesktopAgent, projectDesktopAgentThread, selectDesktopAgents, type DesktopAgentsCancelOutcome, type DesktopAgentsOwnerRead, type DesktopAgentsService, type DesktopAgentsThreadOutcome } from "../lib/desktop-rpc-agents.ts";
-import { JobsView } from "../lib/jobs-view.ts";
+import type { JobsView } from "../lib/jobs-view.ts";
 import { JOBS_FINISHED_TTL_MS } from "../lib/jobs-widget.ts";
 import { JOBS_SIDEBAR_EVENT, JOBS_STATUS_KEY } from "../lib/jobs-sidebar-state.ts";
 import { Text, truncateToWidth, type Component, type TUI } from "@earendil-works/pi-tui";
@@ -57,7 +57,7 @@ import { hasReviewSessionPermission, resolveCanonicalGitRepositoryIdentitySync, 
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask, type StoredTask } from "../lib/agents-history.ts";
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
-import { AgentsView } from "../lib/agents-view.ts";
+import type { AgentsView } from "../lib/agents-view.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
 import { PresencePublisher, sanitizeDisplayLabel, listPresence, sessionHash } from "../lib/orchestrator-presence.ts";
 import { incomingMessageCard, outgoingMessageCall, outgoingMessageResult, type OrchestratorMessageDetails } from "../lib/orchestrator-message-card.ts";
@@ -82,7 +82,7 @@ import { decodeWorkDescriptor } from "../lib/orchestrator-work.ts";
 import { validateWorkFilter, searchPublishedWork } from "../lib/orchestrator-work-search.ts";
 import { OrchestratorScopeCache, type RepositoryFact } from "../lib/orchestrator-scope.ts";
 import { createRpcActivityPublisher, type RpcActivityPublisher } from "../lib/agents-rpc-publisher.ts";
-import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
+import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { HERDR_BUSY_CHANNEL, nextHerdrBusyAction, type HerdrBusyEmitted } from "../lib/herdr-busy.ts";
 import { HERDR_DESKTOP_TASKS, HERDR_DESKTOP_TASKS_REQUEST, HERDR_DESKTOP_TASK_FINISHED, HERDR_DESKTOP_JOBS, HERDR_DESKTOP_JOB_SETTLED, HERDR_DESKTOP_CONSULT, HERDR_DESKTOP_SEND, HERDR_DESKTOP_INBOUND, type HerdrDesktopInbound, type HerdrDesktopJobSettled } from "../lib/herdr-desktop-events.ts";
@@ -106,8 +106,6 @@ import { codemodeReaches, COORDINATION_TOOLS_ROUTE, hideBehindCodemode } from ".
 export const AGENTS_WIDGET_KEY = "gentle-agents";
 export const AGENTS_COMMAND_NAME = "gentle:agents";
 export const JOBS_COMMAND_NAME = "gentle:jobs";
-// How long session shutdown waits for stopped jobs to close their logs.
-const JOBS_SHUTDOWN_GRACE_MS = 2000;
 export const AGENTS_RESULT_TYPE = "gentle-agents.result";
 export const AGENTS_MESSAGE_TYPE = "gentle-agents.message";
 export const AGENTS_ORCHESTRATOR_MESSAGE_TYPE = "gentle-agents.orchestrator-message";
@@ -480,7 +478,8 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	// agent_settled reports the jobs still running so the runner can drain before
 	// it requests the orderly shutdown.
 	pi.on("agent_settled", () => reportJobs());
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", async () => {
+		await waitForJobStop(jobs.stopAll(), overrides.schedule);
 		if (!outputDir) return;
 		const dir = outputDir;
 		outputDir = undefined;
@@ -890,6 +889,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// session instead of flooding the UI. Reset on every `session_start`.
 	let notifiedRpcActivityErrors: Set<string> | undefined;
 	const overlays = new Set<AgentsView>();
+	let agentsView: typeof import("../lib/agents-view.ts") | undefined;
 	const startPresence = (manager: ExtensionContext["sessionManager"]) => {
 		scopeCache.clear();
 		const sessionId = manager.getSessionId() ?? "";
@@ -2466,6 +2466,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			ctx.ui.notify("The agents overlay requires TUI mode.", "warning");
 			return;
 		}
+		if (shuttingDown || !agentsView) return;
+		const { AgentsView } = agentsView;
 		let view: AgentsView | undefined;
 		let overlayHost: { requestRender(force?: boolean): void; stop(): void; start(): void } | undefined;
 		const chosen = await ctx.ui.custom<TaskRecord | null>(
@@ -2739,7 +2741,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// An explicit target is validated before any queue or session-dir writes.
 		const parentIdentity = deps.resolveWorktree(parentCwd, parentCwd);
 		if (repositoryRoot !== undefined && workspaceRoot !== undefined) throw new Error("repository_root and workspace_root are mutually exclusive.");
-		if (repositoryRoot !== undefined && (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || ctx.mode !== "tui" || !ctx.hasUI)) throw new Error("Foreign repository launch requires an interactive parent session.");
+		if (repositoryRoot !== undefined && (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !isInteractiveMode(ctx.mode, deps.env) || !ctx.hasUI)) throw new Error("Foreign repository launch requires an interactive parent session.");
 		const selectedRoot = repositoryRoot ?? workspaceRoot;
 		// Preserve ordinary non-Git continuation, without admitting any new root.
 		const sameNonGitContinuation = resume !== undefined && repositoryRoot === undefined && selectedRoot === parentCwd && !parentIdentity;
@@ -3692,6 +3694,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				ctx.ui.notify("The jobs overlay requires TUI mode.", "warning");
 				return;
 			}
+			const sessionId = activeSessionId();
+			const { JobsView } = await import("../lib/jobs-view.ts");
+			if (shuttingDown || sessionId !== activeSessionId()) return;
 			let view: JobsView | undefined;
 			await ctx.ui.custom<null>((tui, theme, _keybindings, done) => {
 				const close = withOverlayRepaint(tui, done);
@@ -3870,7 +3875,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// Job notices remain owner-scoped and survive until their session resumes.
 		resetParentDelivery(ctx);
 		presence?.dispose();
-		registryFor(ctx);
+		const registry = registryFor(ctx);
+		// Row clicks open synchronously, so load the view before exposing the TUI widget.
+		if (ctx.hasUI && ctx.mode === "tui" && !agentsView) {
+			agentsView = await import("../lib/agents-view.ts");
+			if (shuttingDown || worktrees !== registry) return;
+		}
 		showWidget(ctx);
 		emitHerdrTasks(activeSessionId());
 		if (activeSessionId()) emitHerdrJobs(activeSessionId()!);
@@ -3973,10 +3983,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		await Promise.all([stopped, intercomClosed]);
 		// The default log directory goes with the session once every log is
 		// closed, but a process that ignores its stop must not hang shutdown.
-		await new Promise<void>((done) => {
-			const cancel = deps.schedule(done, JOBS_SHUTDOWN_GRACE_MS);
-			void jobsStopped.then(() => { cancel(); done(); });
-		});
+		await waitForJobStop(jobsStopped, deps.schedule);
 		if (jobOutputDir) {
 			const dir = jobOutputDir;
 			jobOutputDir = undefined;

@@ -13,6 +13,31 @@ Record the release URL, version, architecture, installation method and SHA-256 f
 | Gentle Shell CLI | Bundled installation uses Node, pnpm and a pinned Go toolchain on Windows. The separate installer is a different path. | Inventory scripts, runtimes, tools and their original suppliers. Do not assume the desktop signer covers them. Check which launcher actually starts. |
 | Gentle Shell GPUI | Portable ZIP or per-user Inno Setup installer. The 0.1.35 release record confirms `gentle-shell-server.exe` alongside `gentle-shell-gpui.exe` in the Windows ZIP. | Verify **both executables and the setup EXE**. Local tabs need the server from 0.1.32 onward. Test launching a local agent, not just opening the window. |
 
+## Compare installed and staged copies
+
+From the repository root in PowerShell 7 on Windows, run as the account being evaluated. The script reads metadata and hashes without launching the files. Use a stable local snapshot; Windows trust services may perform certificate lookups under system policy. Use an isolated environment if network access is prohibited.
+
+```powershell
+.\scripts\windows-inventory.ps1 > installed.json
+$LASTEXITCODE
+.\scripts\windows-inventory.ps1 -LiteralPath 'C:\Review', 'D:\Stage\engram.exe' > staged.json
+$LASTEXITCODE
+$reports = 'installed.json', 'staged.json' | ForEach-Object { Get-Content -Raw $_ | ConvertFrom-Json }
+$reports.errors
+$reports.files | Sort-Object path | Format-List path,fileVersion,productVersion,sha256,signature,publisher
+```
+
+**Default scope:** immediate files in absolute PATH directories and `%LOCALAPPDATA%\Programs\Gentle Shell`, plus these retained copies under both `%LOCALAPPDATA%\gentle-shell` and `%USERPROFILE%\.gentle-shell-bundle`:
+
+- `runtime\engram-*\engram.exe`
+- `versions\*\node_modules\gentle-pi\.gentle-ai\*\gentle-ai.exe`
+
+**`-LiteralPath` replaces defaults.** Supply absolute file or directory paths, not wildcards. Directories are not searched recursively. Only the four executable names in the table and `gentle-shell-gpui-<major.minor.patch>-windows-x86_64-setup.exe` qualify. No archives, renamed files, other runtimes, network paths, non-fixed drives or reparse points (including junctions). Stage actual copies on a fixed disk for excluded layouts. Missing default locations are ignored.
+
+**Exit 0** means the report completed, even with no matches or invalid signatures. **Exit 1** indicates an input or inspection failure; check `errors` and any partial rows. Each distinct normalized path (case-insensitive) gets a row. `signature` preserves Windows status such as `NotSigned`; `Unavailable` means no signature facility, `Error` a failed check. `publisher` is the signer certificate's subject, issuer and thumbprint, or null without a signer. Missing version resources are null.
+
+Compare each product's paths and hashes with an independently authenticated version inventory. Different hashes warrant investigation, not an automatic age ranking. Versions can be absent or misleading; nothing here establishes currency or approval. Protect reports containing account paths.
+
 ## Check identity without running the file
 
 In a managed Windows test environment, set `$file` to one actual downloaded or extracted executable. Repeat for the installer, installed files, updates and any repaired or replaced copies.

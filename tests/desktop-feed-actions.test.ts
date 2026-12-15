@@ -759,3 +759,43 @@ test("S10 (V9): a held prompt is dropped with a clear error when the session end
 	assert.deepEqual(h.ctx.notices, ["Gentle Shell Desktop: a prompt sent during compaction was not delivered (the session ended)."]);
 	assert.equal(h.clock.armed, 0);
 });
+
+// ---- remote-dialog-answers (odd/tasks/remote-dialog-answers.md) ----
+
+test("S1/S2: an extension confirm is published with its id and answered from the desktop", async (t) => {
+	const h = harness(t);
+	// A terminal dialog that stays open until it is answered or dismissed.
+	let dismissed = false;
+	h.ctx.ui.confirm = (_title: string, _message: string, opts?: { signal?: AbortSignal }) => new Promise<boolean>((resolve) => {
+		opts?.signal?.addEventListener("abort", () => { dismissed = true; resolve(false); }, { once: true });
+	});
+	await h.start();
+	const answer = h.ctx.ui.confirm("Authorize foreign clone subagent", "Launch a subagent in /other?");
+	h.clock.run();
+	await h.deliver();
+	const question = h.snapshot().pendingQuestion!;
+	assert.equal(question.kind, "prompt");
+	assert.equal(question.promptKind, "confirm");
+	assert.match(question.toolCallId!, /^dialog-\d+$/);
+	assert.equal(question.question, "Authorize foreign clone subagent");
+	assert.equal(question.header, "Launch a subagent in /other?");
+	assert.deepEqual(question.options.map((option) => option.label), ["Yes", "No"]);
+	assert.equal(question.terminalOnly, false);
+	h.drop("d0.json", h.action("d0", "answer_question", { toolCallId: question.toolCallId, option: 0 }));
+	await h.deliver();
+	assert.equal(h.result("d0").error.code, "question_mismatch", "a dialog is answered only through the session");
+	h.drop("d1.json", h.action("d1", "answer_question", { toolCallId: question.toolCallId, option: 5, via: "session" }));
+	await h.deliver();
+	assert.equal(h.result("d1").error.code, "invalid_action", "no such option");
+	h.drop("d2.json", h.action("d2", "answer_question", { toolCallId: question.toolCallId, option: 0, via: "session" }));
+	await h.deliver();
+	assert.deepEqual(h.result("d2").data, { toolCallId: question.toolCallId, answered: true });
+	assert.equal(await answer, true, "the caller gets Yes");
+	assert.equal(dismissed, true, "the terminal dialog is dismissed");
+	h.clock.run();
+	await h.deliver();
+	assert.equal(h.snapshot().pendingQuestion, null, "withdrawn");
+	h.drop("d3.json", h.action("d3", "answer_question", { toolCallId: question.toolCallId, option: 1, via: "session" }));
+	await h.deliver();
+	assert.equal(h.result("d3").error.code, "question_mismatch", "never answered twice");
+});

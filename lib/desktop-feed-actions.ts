@@ -308,6 +308,8 @@ export interface DesktopActionOwners {
 	 * editor does (`after: "compaction"`), or answers `compacting` when it already holds one.
 	 */
 	sendPrompt?(text: string, expand: boolean): { queued: boolean; after?: "compaction" } | { compacting: true };
+	/** Answers an open extension dialog (lib/desktop-feed-dialogs.ts) by its id. */
+	answerDialog?(id: string, answer: { option?: number; text?: string }): "answered" | "closed" | "invalid";
 	/** Answers the open ask tool question through the tool's own handle; false without one. */
 	answerQuestion?(toolCallId: string, answer: { option?: number; text?: string }): boolean;
 	/** The usage owner's forced refresh (the TUI panel's r), for the whole scope or one provider (S12). */
@@ -438,9 +440,15 @@ export async function runDesktopAction(action: DesktopAction, owners: DesktopAct
 			case "answer_question": {
 				const open = owners.question();
 				const toolCallId = action.args.toolCallId as string;
-				if (!open || open.toolCallId !== toolCallId) return fail("question_mismatch", "That question is no longer open");
 				const text = action.args.text as string | undefined;
 				const option = action.args.option as number | undefined;
+				// remote-dialog-answers S2: an extension dialog is answered through the session only.
+				if ((!open || open.toolCallId !== toolCallId) && action.args.via === "session" && owners.answerDialog) {
+					const outcome = owners.answerDialog(toolCallId, text !== undefined ? { text } : { option: option as number });
+					if (outcome === "answered") return { ok: true, data: { toolCallId, answered: true } };
+					if (outcome === "invalid") return fail("invalid_action", "That dialog cannot take this answer");
+				}
+				if (!open || open.toolCallId !== toolCallId) return fail("question_mismatch", "That question is no longer open");
 				const keys = answerKeys(open, { option, text });
 				if ("error" in keys) return { ok: false, error: keys.error };
 				if (action.args.via === "session") {

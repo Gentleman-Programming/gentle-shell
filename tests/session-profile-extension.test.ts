@@ -44,6 +44,7 @@ import { replay, type Transcript } from "./fixtures/session-profile-v1/replay.ts
 
 // The custom payload of one session-profile entry, as a public record holds it.
 const data = (entry: unknown) => (entry as { data?: unknown } | undefined)?.data;
+type ProfilesPanel = { handleInput(data: string): void; render(width: number): string[] };
 
 // Actual SDK factory loader, AgentSession and replacement runtime. Only resource,
 // auth and UI boundaries are fixture-owned. No prompts, provider streams or Git.
@@ -154,6 +155,7 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
   if (startup?.headless) console.error = boundConsoleError;
  });
  let selection: keyof typeof profiles | undefined;
+ let driveProfiles: ((panel: ProfilesPanel) => void) | undefined;
  let currentApi: ExtensionAPI | undefined;
  let cancel = false;
  const ui = {
@@ -178,7 +180,11 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
       resolve as never,
      ),
     ).then((panel) => {
-     if (selection === undefined) panel.handleInput?.("\x1b");
+     if (driveProfiles) {
+      assert.ok(panel.handleInput);
+      driveProfiles({ handleInput: panel.handleInput.bind(panel), render: (width) => [...panel.render(width)] });
+     }
+     else if (selection === undefined) panel.handleInput?.("\x1b");
      else {
       // Profiles are tabs in store order: left/right move one tab (a move may
       // reopen the screen), and u uses the shown profile in this session.
@@ -413,6 +419,15 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
   profiles,
   saveProfiles,
   enter,
+  async editProfiles(drive: NonNullable<typeof driveProfiles>) {
+   driveProfiles = drive;
+   try {
+    const runner = runtime.session.extensionRunner;
+    await runner.getCommand("gentle:profiles")!.handler("", runner.createCommandContext());
+   } finally {
+    driveProfiles = undefined;
+   }
+  },
   clear,
   binding,
   family,
@@ -623,6 +638,38 @@ test("U3 actual new/resume/tree/reload revoke stale public contexts without rest
  assert.equal(f.authCalls(), 0);
  assert.ok(f.events.includes("start:new"));
  assert.ok(f.events.includes("start:resume"));
+});
+
+test("profile drafts survive editor close and extension reload, but a resume starts clean", async (t) => {
+ const f = await fixture(t, false, true, "live");
+ const file = f.manager.getSessionFile()!;
+ const before = [readFileSync(file, "utf8"), ...f.protectedBytes()];
+ const frames: string[] = [];
+ await f.editProfiles((panel) => {
+  panel.handleInput("e");
+  panel.handleInput("\x1b[C");
+  panel.handleInput("\r");
+  panel.handleInput("w");
+  panel.handleInput("c");
+  frames.push(panel.render(120).join("\n"));
+  panel.handleInput("\x03");
+ });
+ assert.match(frames[0]!, /● 3 unsaved/);
+ await f.runtime.session.reload();
+ const readFrame = async () => f.editProfiles((panel) => {
+  frames.push(panel.render(120).join("\n"));
+  panel.handleInput("\x1b");
+ });
+ await readFrame();
+ assert.match(frames[1]!, /● 3 unsaved/);
+ assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], before);
+ await f.runtime.newSession();
+ await readFrame();
+ assert.doesNotMatch(frames[2]!, /unsaved/);
+ await f.runtime.switchSession(file);
+ await readFrame();
+ assert.doesNotMatch(frames[3]!, /unsaved/);
+ assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], before);
 });
 
 const droppedProfileNotice = /applied only to the previous session/;

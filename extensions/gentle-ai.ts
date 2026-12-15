@@ -7603,13 +7603,26 @@ async function openProfilesPanelLoop(
 					try {
 						// A session bound through Enter, or in a repository whose pin wins, does not
 						// run the default, so its live orchestrator stays where it is.
-						const applyReport: ProfilesPanelReport = {};
+						// The claim re-reads the store after the apply dialog: when another session moved
+						// the default or changed this profile meanwhile, it writes nothing and applies
+						// no routing, so neither change is taken back with stale values (#3739).
+						const savedRevision = profileRevision(file, previous);
+						let changedMeanwhile = false;
+						const applyReport: ProfilesPanelReport = {
+							saveDraft: (current) => {
+								if (current.active === previous && profileRevision(current, previous) === savedRevision) return current;
+								changedMeanwhile = true;
+								throw new Error(`another session changed the default or "${previous}" while the apply dialog was open; nothing was applied.`);
+							},
+						};
 						const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable)
 							|| resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}) }, applyReport, { keepLiveSession, previousConfig: preSaveRouting }));
 						feedback = applyReport.applied === true
 							? `Saved "${previous}". New sessions use the updated default.`
-							: `Saved "${previous}". The global routing was not refreshed; Make default refreshes it.`;
+							: changedMeanwhile
+								? `Saved "${previous}". Another session changed the default or this profile meanwhile, so the global routing was not refreshed; Make default refreshes it.`
+								: `Saved "${previous}". The global routing was not refreshed; Make default refreshes it.`;
 					} finally {
 						endDesktopProfileApply();
 					}

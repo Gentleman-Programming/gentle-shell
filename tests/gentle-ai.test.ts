@@ -5169,6 +5169,8 @@ async function saveFromPanel(t: test.TestContext, options: {
 	readOnlySettingsDir?: boolean;
 	/** Another session's default change, made once the screen is open (#3739). */
 	defaultElsewhere?: string;
+	/** Another session's write while the apply dialog is open: a new default, or an edit to the saved profile. */
+	duringConfirm?: { active?: string; team?: Record<string, unknown> };
 }) {
 	const { fixture, storePath, settingsPath, writeStore, writeSettings, writePin, localPinPath } = profilesStoreFixture(t);
 	writeSettings();
@@ -5193,7 +5195,15 @@ async function saveFromPanel(t: test.TestContext, options: {
 	];
 	const ui = {
 		notify(message: string) { notifications.push(message); },
-		confirm: async (title: string) => { confirms.push(title); return options.confirm ?? true; },
+		confirm: async (title: string) => {
+			confirms.push(title);
+			if (options.duringConfirm !== undefined) {
+				const current = readValidProfilesStore(storePath);
+				const profiles = { ...current.profiles, ...(options.duringConfirm.team === undefined ? {} : { team: options.duringConfirm.team }) };
+				writeStore(profiles as Record<string, unknown>, options.duringConfirm.active ?? current.active);
+			}
+			return options.confirm ?? true;
+		},
 		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
 			screens.push(flatScreen(stripAnsi(factory(tui, theme, undefined, () => {}).render(400).join("\n"))));
 			if (screens.length === 1 && options.defaultElsewhere !== undefined) {
@@ -5308,6 +5318,22 @@ test("a failed apply after saving a default made elsewhere restores that default
 	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
 	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback restores team as it was before the save, read from disk");
 	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("a default moved by another session while the apply dialog is open is never taken back (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", duringConfirm: { active: "other" } });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.store.active, "other", "the other session's default stands");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
+	assert.match(result.lastScreen, /Saved "team"\. Another session changed the default or this profile meanwhile, so the global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("a saved default edited by another session while the apply dialog is open is not applied with stale routing (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", duringConfirm: { team: { worker: { model: "openai/theirs" } } } });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/theirs", "the other session's edit stands");
+	assert.equal(result.store.active, "team");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written with the stale routing");
+	assert.match(result.lastScreen, /Another session changed the default or this profile meanwhile/);
 });
 
 test("saving the default keeps a session bound through Enter on its own profile and live model (#3484)", async (t) => {

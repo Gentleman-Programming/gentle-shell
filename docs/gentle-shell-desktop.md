@@ -312,7 +312,7 @@ session's terminal, through the session's own owners:
   desktop. The action file's time decides, and a file stamped up to 2 s before the activity also
   counts as written during it, because file clocks lag (Linux's coarse clock, 2 s FAT stamps).
 - Lowering the mode, stopping and cancelling are always accepted.
-- **Consent is never answered from the desktop.**
+- **This app answers consent only in the Terminal.** The feed itself lets a client answer consent and extension dialogs through the session (`answer_question` with `via: "session"`, [desktop-feed.md](desktop-feed.md)), trusting any process of your user; this app does not use that for consent.
 
 The session's desktop folder is private (`0700`/`0600`) and the agent's own file and shell tools
 are denied it. For the file formats and every refusal code, see

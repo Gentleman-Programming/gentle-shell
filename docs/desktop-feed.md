@@ -104,7 +104,9 @@ and `custom: true` for an input; the newest open dialog is the one shown. The
 feed wraps the `ctx.ui` object every extension shares once per session
 (lib/desktop-feed-dialogs.ts): whichever side answers first, the terminal or the
 desktop, wins, and a desktop answer dismisses the terminal dialog through its
-signal. An `editor` and other custom components have no such id.
+signal. An `editor` and other custom components have no such id, and neither has a dialog
+the feed cannot publish whole (more than 10 options, an option over 500 characters, or a title
+or message over 2000): it stays in the terminal, so a client never confirms what it cannot show.
 
 `terminalOnly` is `true` when the desktop must not pick an answer: several
 questions or a multi-select question, an `editor`, and a blocker without content.

@@ -1,4 +1,4 @@
-import { registerDialog } from "./desktop-feed-dialogs.ts";
+import { fitsDesktop, registerDialog } from "./desktop-feed-dialogs.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ReviewConsentComponent, type ReviewConsentContent } from "./review-consent-component.ts";
 import type { ReviewConsentEnvelope, ReviewConsentV3 } from "./review-integration-v2.ts";
@@ -92,7 +92,9 @@ export async function presentReviewConsentUi(
 							: index === 1 ? { kind: "provider", answer: "declined" } : { kind: "host-session" });
 					};
 					// remote-dialog-answers S3: the desktop answers it with the same three choices.
-					remote = registerDialog({ kind: "consent", title: model.title, message: null, options: [...model.options], custom: false }, (pick) => {
+					// Only when the client can read every choice and its effect whole.
+					const spec = { kind: "consent" as const, title: model.title, message: null, options: [...model.options], custom: false };
+					if (fitsDesktop(spec)) remote = registerDialog(spec, (pick) => {
 						const index = pick.text === undefined && Number.isInteger(pick.option) ? pick.option as number : -1;
 						if (index < 0 || index > 2) return false;
 						select(index);

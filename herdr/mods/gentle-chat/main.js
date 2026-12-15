@@ -577,9 +577,10 @@ export default class GentleChat extends View {
   async pressAnswer(cx, address, pq, answer) {
     try {
       if (!pq.toolCallId) throw new Error(address ? "Answer it in the Terminal view." : "Answer it in that session's terminal.");
-      if (!address) {
-        // Outside Herdr app: the question's own list takes the answer (T11, answer_question via the
-        // session); the session checks it is still the open one, as for the keys.
+      // Outside Herdr app, and for an extension dialog anywhere (it takes no keys): the question's
+      // own list takes the answer (T11, answer_question via the session); the session checks it is
+      // still the open one, as for the keys.
+      if (!address || pq.toolCallId.startsWith("dialog-")) {
         const r = await sendAction(cx, this.snap, "answer_question", { toolCallId: pq.toolCallId, ...answer, via: "session" });
         if (!r.ok) throw new Error(r.error?.code === "invalid_action" ? "Answer it in that session's terminal: it started before desktop answers." : errorText(r));
         cx.notify();

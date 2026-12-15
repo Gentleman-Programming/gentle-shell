@@ -8,6 +8,8 @@
 // A dialog that is not one of those three (a custom component, such as review
 // consent) registers itself with `registerDialog` and its own answer handler.
 
+import { DESKTOP_FEED_LIMITS } from "./desktop-feed.ts";
+
 /** One registry per process, whichever copy of this module an extension loaded. */
 const REGISTRY = Symbol.for("gentle-pi.desktop.dialogs/v1");
 const WRAPPED = Symbol.for("gentle-pi.desktop.dialogs.wrapped/v1");
@@ -81,6 +83,16 @@ export function answerDialog(id: string, pick: DialogPick): "answered" | "closed
 	return "answered";
 }
 
+/**
+ * Whether the feed publishes this dialog whole (lib/desktop-feed.ts DESKTOP_FEED_LIMITS): a
+ * remote answer is only taken for what the client could read in full, so a longer title or
+ * message, a clipped option, or more options than the feed lists keeps it in the terminal.
+ */
+export function fitsDesktop(spec: Pick<OpenDialog, "title" | "message" | "options">): boolean {
+	return spec.title.length <= DESKTOP_FEED_LIMITS.question && (spec.message ?? "").length <= DESKTOP_FEED_LIMITS.question
+		&& spec.options.length <= DESKTOP_FEED_LIMITS.options && spec.options.every((label) => label.length <= DESKTOP_FEED_LIMITS.text);
+}
+
 const optionAt = (pick: DialogPick, count: number): number | undefined =>
 	pick.text === undefined && Number.isInteger(pick.option) && (pick.option as number) >= 0 && (pick.option as number) < count ? pick.option : undefined;
 const typedText = (pick: DialogPick): string | undefined =>
@@ -95,7 +107,7 @@ type Show<T> = (opts: DialogOptions) => Promise<T>;
  * signal and timeout keep working.
  */
 async function race<T>(spec: Omit<OpenDialog, "id" | "openedAt">, opts: DialogOptions, show: Show<T>, value: (pick: DialogPick) => { ok: true; value: T } | undefined): Promise<T> {
-	if (opts?.signal?.aborted) return show(opts);
+	if (opts?.signal?.aborted || !fitsDesktop(spec)) return show(opts);
 	const controller = new AbortController();
 	const forward = () => controller.abort();
 	opts?.signal?.addEventListener("abort", forward, { once: true });

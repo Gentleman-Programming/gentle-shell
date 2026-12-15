@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { answerDialog, onDialogsChange, openDialogs, registerDialog, wrapDialogs } from "../lib/desktop-feed-dialogs.ts";
+import { answerDialog, fitsDesktop, onDialogsChange, openDialogs, registerDialog, wrapDialogs } from "../lib/desktop-feed-dialogs.ts";
 
 type Opts = { signal?: AbortSignal; timeout?: number } | undefined;
 
@@ -118,4 +118,21 @@ test("S3: a registered dialog (a custom component) is answered through its own h
 	assert.deepEqual(picks, [2]);
 	assert.deepEqual(openDialogs(), [], "an answered dialog is closed");
 	handle.close();
+});
+
+test("PR review: a dialog the feed cannot publish whole stays in the terminal (too many options, a clipped option)", async () => {
+	clear();
+	const { ui, open } = fakeUi();
+	wrapDialogs(ui);
+	const many = Array.from({ length: 11 }, (_, i) => `choice ${i}`);
+	const pickMany = ui.select("Pick one", many);
+	const pickLong = ui.select("Pick one", ["short", "x".repeat(501)]);
+	await tick();
+	assert.equal(open.length, 2, "both still open in the terminal");
+	assert.deepEqual(openDialogs(), [], "neither is published for a remote answer");
+	open[0].settle("choice 10");
+	open[1].settle("short");
+	assert.equal(await pickMany, "choice 10");
+	assert.equal(await pickLong, "short");
+	assert.equal(fitsDesktop({ title: "t", message: null, options: ["a", "b"] }), true);
 });

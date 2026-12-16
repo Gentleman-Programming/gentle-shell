@@ -1,7 +1,8 @@
 // The LAN intercom's security surface, pinned beyond the route tests: malformed and
 // oversized bodies (declared or counted), destination bounds, a generic 500 that leaks
 // nothing, no UDP while a send is still streaming, a credential revoked between list and
-// send, a fingerprint mismatch that writes no request, and two real hosts in process.
+// send, a fingerprint mismatch that writes no request, a wrong pin refused in the B-to-A
+// direction too, and two real hosts in process.
 
 import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
@@ -197,15 +198,18 @@ function tlsApplicationRecords(bytes: Buffer): number {
 }
 
 /** A transparent TCP hop in front of the bridge that keeps every client-to-server byte. */
-async function recordingHop(targetPort: number): Promise<{ port: number; sent: () => Buffer; reset: () => void; close: () => Promise<void> }> {
+async function recordingHop(targetPort: number): Promise<{ port: number; sent: () => Buffer; clientsClosed: () => Promise<void>; reset: () => void; close: () => Promise<void> }> {
 	let chunks: Buffer[] = [];
 	const sockets = new Set<Socket>();
+	// One per accepted client connection: once it closes, every byte that client sent is in `chunks`.
+	const clientClosed: Array<Promise<void>> = [];
 	const track = (socket: Socket) => {
 		sockets.add(socket);
 		socket.once("close", () => sockets.delete(socket));
 	};
 	const server = createNetServer((socket) => {
 		track(socket);
+		clientClosed.push(new Promise<void>((resolve) => socket.once("close", () => resolve())));
 		socket.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
 		const upstream = netConnect(targetPort, "127.0.0.1");
 		track(upstream);
@@ -217,6 +221,7 @@ async function recordingHop(targetPort: number): Promise<{ port: number; sent: (
 	const hop = {
 		port: (server.address() as AddressInfo).port,
 		sent: () => Buffer.concat(chunks),
+		clientsClosed: async () => { await Promise.all(clientClosed); },
 		reset: () => { chunks = []; },
 		close: () => new Promise<void>((resolve) => {
 			server.close(() => resolve());
@@ -451,7 +456,9 @@ test("a fingerprint mismatch refuses before any request byte, while the same hop
 	});
 	assert.equal(refused.status, "unreachable");
 	assert.match((refused as { message: string }).message, /fingerprint/);
-	await new Promise((resolve) => setTimeout(resolve, 100));
+	// The refused client closed its connection: once the hop sees that close, it holds
+	// every byte the client will ever send on it.
+	await hop.clientsClosed();
 
 	const refusedBytes = hop.sent();
 	assert.ok(refusedBytes.length > 0, "the handshake did reach the peer: the refusal is the pin, not a missing connection");
@@ -464,9 +471,33 @@ test("a fingerprint mismatch refuses before any request byte, while the same hop
 	hop.reset();
 	const admitted = await sendRemoteIntercomMessage({ peer: peerFor(hop.port, peer), to: "act-1", text: "sent after the pin check" });
 	assert.deepEqual(admitted, { status: "admitted" });
-	await new Promise((resolve) => setTimeout(resolve, 100));
+	// No wait needed: the hop records each chunk before forwarding it, and the bridge could
+	// only admit after the request bytes went through the hop.
 	assert.ok(tlsApplicationRecords(hop.sent()) >= 1, "the pinned send is what writes the request");
 	assert.deepEqual(f.drain("act-1"), ["sent after the pin check"]);
+});
+
+test("B dialling A with a wrong pinned fingerprint is refused and A admits nothing", async () => {
+	const a = await host("hosta");
+	const b = await host("hostb");
+	const aBackend = "act-a-backend";
+	a.activate({ sessionId: aBackend, alias: "Backend" });
+	const bToA = a.issue("hostb", ["intercom"]);
+
+	// B pins A's address to B's own certificate: a valid credential, the wrong identity.
+	const refused = await sendRemoteIntercomMessage({
+		peer: peerFor(a.bridge.port, bToA, certificateFingerprint(b.der)),
+		to: aBackend,
+		text: "never sent",
+	});
+	assert.equal(refused.status, "unreachable");
+	assert.match((refused as { message: string }).message, /fingerprint/);
+	assert.deepEqual(a.inbox(aBackend).drainLocal(), [], "A admits nothing for the refused send");
+
+	// Control: the same credential with A's real fingerprint is admitted, so the refusal is the pin.
+	const admitted = await sendRemoteIntercomMessage({ peer: peerFor(a.bridge.port, bToA, certificateFingerprint(a.der)), to: aBackend, text: "pinned to A" });
+	assert.deepEqual(admitted, { status: "admitted" });
+	assert.deepEqual(a.inbox(aBackend).drainLocal(), ["pinned to A"]);
 });
 
 // --- two hosts, in process ---------------------------------------------------------

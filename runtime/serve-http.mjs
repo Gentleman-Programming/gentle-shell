@@ -56,6 +56,11 @@ export function need(principal                       , scope            )       
 	return principal;
 }
 
+/**
+ * The request body as a JSON object, at most `limit` bytes. No timer here: a
+ * slow body is bounded by the HTTP server's `requestTimeout` (Node's default, 300 s),
+ * which ends the request and with it this read.
+ */
 export function readJsonBody(req                 , limit        )                                   {
 	const { promise, resolve: done, reject } = Promise.withResolvers                         ();
 	const declared = Number(req.headers["content-length"]);

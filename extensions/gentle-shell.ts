@@ -161,6 +161,7 @@ import { NativePointerRegion } from "../lib/native-pointer-region.ts";
 import { installSessionChangeCapture } from "../lib/session-change-capture.ts";
 import { SelectionEngine } from "../lib/selection-engine.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
+import { showGatedOverlay } from "../lib/overlay-input-gate.ts";
 import { buildNotificationRows } from "../lib/notification-customize.ts";
 
 // Gentle Shell: the visual layer gentle-pi puts on top of pi. It installs the
@@ -1811,7 +1812,8 @@ async function showChangesOverlay(ctx: ExtensionContext, deps: OverlayDeps): Pro
 	const poll = setInterval(() => void refresh().catch(() => {}), deps.pollMs);
 	poll.unref();
 	try {
-		const chosen = await ctx.ui.custom<{ root: string; file: ChangedFile } | null>(
+		const chosen = await showGatedOverlay<{ root: string; file: ChangedFile } | null>(
+			ctx.ui,
 			(tui, theme, _keybindings, done) => {
 				const close = withOverlayRepaint(tui, done);
 				host = tui;
@@ -1895,7 +1897,8 @@ async function showCommandPalette(pi: ExtensionAPI, ctx: ExtensionContext, env: 
 		return;
 	}
 	let piKeybindings: PiKeybindings | undefined;
-	const result = await ctx.ui.custom<CommandPaletteResult>(
+	const result = await showGatedOverlay<CommandPaletteResult>(
+		ctx.ui,
 		(tui, theme, keybindings, done) => {
 			if (typeof (keybindings as Partial<PiKeybindings> | undefined)?.getKeys === "function") piKeybindings = keybindings as PiKeybindings;
 			return new CommandPalette(groups, withOverlayRepaint(tui, done), theme, () => Math.max(0, tui.terminal.rows));
@@ -2402,7 +2405,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		return opened;
 	};
 	const showPanelSheet = (ctx: ExtensionContext) =>
-		ctx.ui.custom<null>(
+		showGatedOverlay<null>(
+			ctx.ui,
 			(tui, theme, _keybindings, done) => {
 				const close = withOverlayRepaint(tui, done);
 				let scrollTop = 0;
@@ -2453,7 +2457,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		handler: async (_args, ctx) => openPanelSheet(ctx),
 	});
 	const openUsage = (ctx: ExtensionContext) =>
-		ctx.ui.custom<null>(
+		showGatedOverlay<null>(
+			ctx.ui,
 			(tui, theme, _keybindings, done) => {
 				const view = new UsageView(usage, {
 					theme,
@@ -3772,7 +3777,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				unobserve = adapter?.observe(() => { void refreshYolo(); });
 				await refreshYolo();
 				if (closed) return;
-				await ctx.ui.custom<null>((tui, theme, keys, done) => {
+				await showGatedOverlay<null>(ctx.ui, (tui, theme, keys, done) => {
 					if (typeof (keys as Partial<PiKeybindings> | undefined)?.getKeys === "function") piKeybindings = keys as PiKeybindings;
 					finish = () => done(null);
 					if (closed) done(null);

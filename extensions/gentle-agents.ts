@@ -59,6 +59,7 @@ import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask, type S
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
 import type { AgentsView } from "../lib/agents-view.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
+import { showGatedOverlay } from "../lib/overlay-input-gate.ts";
 import { PresencePublisher, sanitizeDisplayLabel, listPresence, sessionHash } from "../lib/orchestrator-presence.ts";
 import { incomingMessageCard, outgoingMessageCall, outgoingMessageResult, type OrchestratorMessageDetails } from "../lib/orchestrator-message-card.ts";
 import { orchestratorToolRenderers } from "../lib/orchestrator-tool-card.ts";
@@ -2456,7 +2457,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const { AgentsView } = agentsView;
 		let view: AgentsView | undefined;
 		let overlayHost: { requestRender(force?: boolean): void; stop(): void; start(): void } | undefined;
-		const chosen = await ctx.ui.custom<TaskRecord | null>(
+		const chosen = await showGatedOverlay<TaskRecord | null>(
+			ctx.ui,
 			(tui, theme, _keybindings, done) => {
 				const close = withOverlayRepaint(tui, done);
 				overlayHost = tui;
@@ -3636,7 +3638,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const { JobsView } = await import("../lib/jobs-view.ts");
 			if (shuttingDown || sessionId !== activeSessionId()) return;
 			let view: JobsView | undefined;
-			await ctx.ui.custom<null>((tui, theme, _keybindings, done) => {
+			await showGatedOverlay<null>(ctx.ui, (tui, theme, _keybindings, done) => {
 				const close = withOverlayRepaint(tui, done);
 				view = new JobsView({
 					theme,

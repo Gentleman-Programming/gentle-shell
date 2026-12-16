@@ -168,6 +168,7 @@ import {
 	parseOrchestratorModelRef,
 } from "../lib/profiles-orchestrator.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
+import { showGatedOverlay } from "../lib/overlay-input-gate.ts";
 import {
 	DESKTOP_PROFILES_SERVICE_CHANNEL,
 	DESKTOP_PROFILES_SERVICE_SCHEMA,
@@ -6101,7 +6102,8 @@ async function showRoutingTablePanel(
 		fastModels = (await ctx.modelRegistry.getAvailable()).filter(supportsOpenAIFast).map((model) => `${model.provider}/${model.id}`);
 	} catch { /* Unknown catalog entries do not claim Fast compatibility. */ }
 	const agents = modelAssignmentNames(ctx.cwd);
-	return ctx.ui.custom<RoutingTableResult>(
+	return showGatedOverlay<RoutingTableResult>(
+		ctx.ui,
 		(tui, theme, _keybindings, done) => {
 			const panel = new RoutingTablePanel(
 				request.config,

@@ -4,6 +4,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { captureQuestionnaireAnswers } from "../lib/auto-permission-answers.ts";
 import { publishQuestionnaireAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
+import { overlayInputActive, waitForOverlayInputIdle } from "../lib/overlay-input-gate.ts";
 import { CUSTOM_ROW_LABEL, type QuestionData, type QuestionParams, QuestionParamsSchema } from "../lib/questionnaire/schema.ts";
 import {
 	QuestionnaireView,
@@ -317,6 +318,11 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
 			let selection: QuestionnaireResult | undefined;
 			try {
 				pi.events.emit(ASK_USER_QUESTION_BLOCKED_EVENT, { active: true });
+				// gentle-shell#2995: a docked question mounted under an open overlay menu
+				// takes focus invisibly and the first Escape silently cancels it. Wait
+				// until no capturing overlay owns input before docking. The idle path
+				// stays synchronous so an ordinary ask mounts in the same tick as before.
+				if (overlayInputActive()) await waitForOverlayInputIdle(_signal);
 				selection = await ctx.ui.custom<QuestionnaireResult>((tui, theme, keybindings, done) => {
 					let completed = false;
 					const complete = (result: QuestionnaireResult) => { if (!completed) { completed = true; done(result); } };

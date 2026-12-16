@@ -3,6 +3,7 @@ import test from "node:test";
 import { validateToolArguments, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import { getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import askUserChoice from "../extensions/ask-user-choice.ts";
+import { beginOverlayInput, overlayInputActive } from "../lib/overlay-input-gate.ts";
 
 interface ChoiceResult {
 	content: Array<{ type: string; text: string }>;
@@ -836,6 +837,77 @@ test("ask_user_choice reports Pi blocked (kind=question) while the choice is on 
 
 	assert.equal(customOptions?.blocked?.kind, "question");
 	assert.match(customOptions?.blocked?.message ?? "", /\S/);
+});
+
+test("ask_user_choice mounts in the same tick when no overlay owns input", async () => {
+	const { tool } = registerChoiceTool();
+	let mounted = false;
+	const ctx = {
+		mode: "tui",
+		ui: {
+			custom: () => {
+				mounted = true;
+				return { value: options[0].value, label: options[0].label, index: 1 };
+			},
+		},
+	};
+	const pending = tool.execute("call", { question: "Proceed?", options }, new AbortController().signal, undefined, ctx);
+	assert.equal(mounted, true, "the idle path keeps the previous same-tick mount");
+	await pending;
+});
+
+test("ask_user_choice defers its dock while a capturing overlay owns input", async () => {
+	const { tool, emittedEvents } = registerChoiceTool();
+	const release = beginOverlayInput();
+	try {
+		let mounted = false;
+		const ctx = {
+			mode: "tui",
+			ui: {
+				custom: async () => {
+					mounted = true;
+					return { value: options[0].value, label: options[0].label, index: 1 };
+				},
+			},
+		};
+		const pending = tool.execute("call", { question: "Proceed?", options }, new AbortController().signal, undefined, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false, "the dock must not mount invisibly beneath an open overlay");
+		assert.equal(overlayInputActive(), true);
+		assert.deepEqual(emittedEvents(), [
+			{ channel: "gentle-pi:ask-user-choice:blocked", data: { active: true } },
+		], "the pending choice is reported while it waits for the overlay");
+		release();
+		const result = await pending;
+		assert.equal(mounted, true, "the dock mounts once the overlay closes");
+		assert.equal(result.details.cancelled, undefined);
+		assert.deepEqual(emittedEvents().at(-1), { channel: "gentle-pi:ask-user-choice:blocked", data: { active: false } });
+		assert.equal(overlayInputActive(), false);
+	} finally {
+		release();
+	}
+});
+
+test("ask_user_choice aborts while deferred without ever mounting", async () => {
+	const { tool, emittedEvents } = registerChoiceTool();
+	const release = beginOverlayInput();
+	try {
+		let mounted = false;
+		const controller = new AbortController();
+		const ctx = {
+			mode: "tui",
+			ui: { custom: async () => { mounted = true; return undefined; } },
+		};
+		const pending = tool.execute("call", { question: "Proceed?", options }, controller.signal, undefined, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false);
+		controller.abort();
+		await assert.rejects(pending);
+		assert.equal(mounted, false, "an aborted choice must not dock after the overlay closes");
+		assert.deepEqual(emittedEvents().at(-1), { channel: "gentle-pi:ask-user-choice:blocked", data: { active: false } });
+	} finally {
+		release();
+	}
 });
 
 test("ask_user_choice RPC blank Type your answer input cancels like the TUI", async (t) => {

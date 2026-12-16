@@ -6,6 +6,7 @@ import { captureChoiceAnswer } from "../lib/auto-permission-answers.ts";
 import { publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { NativeChoiceList } from "../lib/native-choice-list.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
+import { overlayInputActive, waitForOverlayInputIdle } from "../lib/overlay-input-gate.ts";
 import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
 
 const CHOICE_TOOL_NAME = "ask_user_choice";
@@ -283,6 +284,11 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 			let selection: ChoiceResult | undefined;
 			try {
 				pi.events.emit(ASK_USER_CHOICE_BLOCKED_EVENT, { active: true });
+				// gentle-shell#2995: a docked choice mounted under an open overlay menu
+				// takes focus invisibly and the first Escape silently cancels it. Wait
+				// until no capturing overlay owns input before docking. The idle path
+				// stays synchronous so an ordinary ask mounts in the same tick as before.
+				if (overlayInputActive()) await waitForOverlayInputIdle(_signal);
 				selection = await ctx.ui.custom<ChoiceResult | undefined>((tui, theme, keybindings, done) => {
 					const list = new NativeChoiceList(items, {
 						selectedPrefix: (text) => theme.fg("accent", text),

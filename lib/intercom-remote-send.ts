@@ -7,7 +7,7 @@
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIPv4, type Socket } from "node:net";
-import { INTERCOM_LIMITS, INTERCOM_ROUTES } from "./intercom-bridge.ts";
+import { INTERCOM_LIMITS, INTERCOM_ROUTES, isIntercomActivationId } from "./intercom-bridge.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
 import { connectPinned } from "./serve-tls.ts";
 
@@ -214,12 +214,14 @@ export function intercomSendBody(to: string, text: string): string | undefined {
 
 /**
  * Delivers `text` to the activation `to` on `peer` and maps the bridge's answer to
- * its own status. The local pre-checks run before any connection: an oversized body
- * and a peer with no pinned fingerprint off this machine are refused here, so the
- * peer never receives a request for them.
+ * its own status. The local pre-checks run before any connection: a destination the
+ * bridge would refuse, an oversized body and a peer with no pinned fingerprint off
+ * this machine are refused here, so the peer never receives a request for them.
  */
 export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput): Promise<RemoteIntercomSendResult> {
 	const { peer, to, text } = input;
+	// The bridge's own rule; it answers 400 for a bad destination, which maps to `invalid-message` below.
+	if (!isIntercomActivationId(to)) return { status: "invalid-message" };
 	const body = intercomSendBody(to, text);
 	if (body === undefined) return { status: "too-large" };
 	const answer = await requestPeer(peer, {

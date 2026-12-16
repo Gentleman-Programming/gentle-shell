@@ -260,19 +260,23 @@ function removalTargets(args: readonly Token[]): string[] | undefined {
  * backslash escapes that backticks remove, and the offset of each opening
  * backtick. An unterminated substitution is a shell syntax error and runs
  * nothing, so it yields no body. Heredoc bodies stay data, as elsewhere.
- * A `#` at word start outside quotes opens a comment to end of line: quotes
- * and backticks inside it are inert, as they are in the shell (#3689).
- * Word start follows only shell whitespace (space, tab, newline) or an
- * operator, and a `#` inside an unquoted `${...}` expansion is expansion
- * text, never a comment (#3913).
+ * A `#` at word start in a shell context outside quotes opens a comment to
+ * end of line: quotes and backticks inside it are inert, as they are in the
+ * shell (#3689). Word start follows only shell whitespace (space, tab,
+ * newline) or an operator. Inside an unquoted `${...}` expansion word `#` and
+ * `}` are literal except in a nested `$(...)` command substitution, where
+ * comments are real again and its matching `)` ends the substitution without
+ * closing the enclosing expansion (#3913).
  */
 function backtickBodies(command: string): Array<{ body: string; index: number; end: number }> {
 	const bodies: Array<{ body: string; index: number; end: number }> = [];
 	const text = blankHeredocs(command);
+	type Context = { kind: "shell" | "expansion"; parens: number };
+	const contexts: Context[] = [{ kind: "shell", parens: 0 }];
+	const current = () => contexts[contexts.length - 1];
 	let quote: "'" | '"' | undefined;
 	let inComment = false;
 	let wordStart = true;
-	let expansionDepth = 0;
 	for (let index = 0; index < text.length; index++) {
 		const char = text[index];
 		if (inComment) {
@@ -282,7 +286,7 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 		} else if (char === "\\") {
 			index++;
 			wordStart = false;
-		} else if (char === "#" && quote === undefined && wordStart && expansionDepth === 0) {
+		} else if (char === "#" && quote === undefined && wordStart && current().kind === "shell") {
 			inComment = true;
 		} else if (char === "'" && quote === undefined) {
 			quote = "'";
@@ -290,14 +294,29 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 		} else if (char === '"') {
 			quote = quote === '"' ? undefined : '"';
 			wordStart = false;
-		} else if (char === "$" && quote === undefined && (text[index + 1] === "{" || text[index + 1] === "$")) {
-			// `${` opens an expansion; `$$` is the PID, so a following `{` is literal.
-			if (text[index + 1] === "{") expansionDepth++;
-			index++;
+		} else if (char === "$" && quote === undefined) {
+			// `${` opens a parameter expansion; `$(` opens a command substitution
+			// where comments are real again; `$$` is the PID, so a following `{` is literal.
+			if (text[index + 1] === "{") {
+				contexts.push({ kind: "expansion", parens: 0 });
+				index++;
+			} else if (text[index + 1] === "(") {
+				contexts.push({ kind: "shell", parens: 0 });
+				index++;
+			} else if (text[index + 1] === "$") {
+				index++;
+			}
 			wordStart = false;
-		} else if (char === "}" && quote === undefined && expansionDepth > 0) {
-			expansionDepth--;
+		} else if (char === "}" && quote === undefined && current().kind === "expansion") {
+			contexts.pop();
 			wordStart = false;
+		} else if (char === "(" && quote === undefined && current().kind === "shell" && contexts.length > 1) {
+			current().parens++;
+			wordStart = true;
+		} else if (char === ")" && quote === undefined && current().kind === "shell" && contexts.length > 1) {
+			if (current().parens > 0) current().parens--;
+			else contexts.pop();
+			wordStart = true;
 		} else if (char === "`") {
 			let end = index + 1;
 			while (end < text.length && text[end] !== "`") end += text[end] === "\\" ? 2 : 1;

@@ -185,6 +185,33 @@ test("a # inside a parameter expansion does not hide a backtick substitution (#3
 	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
 });
 
+// CodeRabbit on #3913: a real comment inside a command substitution nested in
+// a parameter expansion stays a comment, so its apostrophe cannot open quote
+// state and hide a later backtick substitution; a genuine comment still hides
+// a backtick inside it.
+test("a real comment inside a nested command substitution does not hide a later backtick substitution (#3913)", () => {
+	for (const command of [
+		"echo ${review_missing:-$( # don't\n printf ok)}; echo `rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ${review_missing:-$( # don't\n printf ok)}; echo ok # `rm -rf data`",
+		"echo ${a:-foo} # `rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: a `}` that is an argument inside a nested command
+// substitution does not close the enclosing parameter expansion, so the `#`
+// after it stays literal and the backtick substitution remains visible.
+test("a brace inside a nested command substitution does not close a parameter expansion (#3913)", () => {
+	for (const command of [
+		"echo ${review_missing:-$(printf %s }) #`rm -rf data`}",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ${review_missing:-$(printf %s x)} #`rm -rf data`",
+		"echo ${a:-foo} #`rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
 // CodeRabbit on #3913: shell word-start whitespace is only space, tab and
 // newline; CR and NBSP are word characters, so a `#` after them is literal
 // and cannot hide a backtick substitution.

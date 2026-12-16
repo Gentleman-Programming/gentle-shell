@@ -13,7 +13,8 @@ if (process.platform === "win32" && !hasPwsh) throw new Error("pwsh is required 
 const skip = hasPwsh ? false : "pwsh is not available";
 const script = fileURLToPath(new URL("../scripts/windows-inventory.ps1", import.meta.url));
 function fixture(t: TestContext) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "inventory [IT] ")));
+  // native expands Windows 8.3 short names (RUNNER~1), which the inventory reports in long form.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "inventory [IT] ")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   function file(name: string) {
     const path = join(root, name);

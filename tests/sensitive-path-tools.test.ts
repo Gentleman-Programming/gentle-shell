@@ -655,6 +655,24 @@ test("env templates are allowed in bash reader and write forms (gentle-shell#838
 	}
 });
 
+// A template-shaped shell word with shell syntax is not a literal path: the
+// shell expands it, so the template exemption must not skip the script-syntax
+// check (and the reader rule still applies). Plain fixed template paths stay
+// allowed.
+test("a shell-expanded env template word does not take the template exemption (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const [command, path] of [
+		["cat .env.$X.example", ".env.$X.example"],
+		["cat .env.`X`.example", ".env.X.example"],
+		["cat $DIR/.env.example", "$DIR/.env.example"],
+	] as const) {
+		assert.deepEqual(await call("bash", { command }), { block: true, reason: reason(path) }, command);
+	}
+	for (const command of ["cat .env.example", "cat .env.production.example", "git add .env.example"]) {
+		assert.equal(await call("bash", { command }), undefined, command);
+	}
+});
+
 test("real and ambiguous env files stay blocked in bash (gentle-shell#838)", async () => {
 	const call = toolCall();
 	for (const [command, path] of [

@@ -2773,7 +2773,11 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			// backtick is a substitution, so such a word is a script, not a path.
 			const path = word.replaceAll("`", "");
 			const normalized = normalizePolicyPath(path);
-			if (!matchesSensitivePathPattern(normalized)) continue;
+			// Backticks are dropped for the reported path and pattern check, so a
+			// backticked template word would look literal in `normalized`; check the
+			// raw word too so shell syntax still reaches the script deny below.
+			if (!matchesSensitivePathPattern(normalized) &&
+				!matchesSensitivePathPattern(normalizePolicyPath(word))) continue;
 			const inCommandPosition = index === 0;
 			const isScript = SHELL_SCRIPT_SYNTAX.test(word.replace(LEADING_VARIABLE_REFERENCE, ""));
 			const sourcesNonEnvFile = sourced && !isEnvFilePath(normalized);

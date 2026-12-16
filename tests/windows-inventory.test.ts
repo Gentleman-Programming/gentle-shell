@@ -55,7 +55,8 @@ test("literal staging excludes defaults, unrelated names and descendants; report
     assert.equal(row.fileVersion, null);
     assert.equal(row.productVersion, null);
     assert.equal(row.publisher, null);
-    assert.equal(row.signature, process.platform === "win32" ? "NotSigned" : "Unavailable");
+    // Fixtures are text, not PE files: Windows reports UnknownError for them (observed on windows-latest).
+    assert.equal(row.signature, process.platform === "win32" ? "UnknownError" : "Unavailable");
   }
 });
 

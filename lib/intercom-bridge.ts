@@ -15,7 +15,12 @@ import { createServeListener, type ServeTlsMaterial } from "./serve-tls.ts";
 export const INTERCOM_ROUTES = { list: "/api/intercom/activations", send: "/api/intercom/messages" } as const;
 
 export const INTERCOM_LIMITS = {
-	/** JSON body bound: above the inbox's own 4096-byte text bound, below a flood. */
+	/**
+	 * JSON body bound: above the inbox's own 4096-byte text bound, below a flood.
+	 * JSON escaping can push a legal 4096-byte text past it (a text of control
+	 * characters becomes `\u00XX` six bytes each); that text is refused as too
+	 * large, never admitted cut.
+	 */
 	bodyBytes: 8 * 1024,
 	/** A destination is an activation id supplied by the runtime, never a session name. */
 	activationIdChars: 128,
@@ -95,6 +100,7 @@ async function answer(req: IncomingMessage, res: ServerResponse, options: Interc
 		if (!isIntercomActivationId(body.to)) {
 			throw new HttpError(400, "invalid_destination", "to must be an activation id");
 		}
+		// An answer outside ADMISSION_ANSWERS leaves `answer` undefined: the request handler turns that into a plain 500 `internal`.
 		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text)];
 		if (answer.code === "admitted") return sendJson(res, answer.status, { status: answer.code });
 		throw new HttpError(answer.status, answer.code, answer.message);

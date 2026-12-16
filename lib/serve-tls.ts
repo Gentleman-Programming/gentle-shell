@@ -389,6 +389,7 @@ export function createServeListener(options: { tls?: ServeTlsMaterial; setup: (s
 		socket.once("close", sniffed);
 		const local = isLocalPeer(socket);
 		const timer = setTimeout(() => socket.destroy(), SNIFF_TIMEOUT_MS);
+		socket.once("close", () => clearTimeout(timer));
 		socket.once("data", (chunk: Buffer) => {
 			clearTimeout(timer);
 			sniffed();
@@ -426,6 +427,19 @@ export function createServeListener(options: { tls?: ServeTlsMaterial; setup: (s
 // --- client side -------------------------------------------------------------------
 
 /**
+ * The fingerprint of the server's certificate, or undefined when it sent none
+ * (`getPeerCertificate` then has no `raw`): the socket is destroyed and
+ * `reject` gets a `no_certificate` error instead of a throw in the handler.
+ */
+function peerFingerprintOrReject(socket: TLSSocket, reject: (error: Error) => void): string | undefined {
+	const raw = socket.getPeerCertificate(false).raw as Buffer | undefined;
+	if (raw) return certificateFingerprint(raw);
+	socket.destroy();
+	reject(Object.assign(new Error("the server presented no certificate"), { code: "no_certificate" }));
+	return undefined;
+}
+
+/**
  * A TLS connection that ends unless the server's certificate has `fingerprint`
  * (base64url SHA-256 of its DER): the check is the certificate, not a CA or a
  * name. Resolves after the handshake, before a byte of the request is sent.
@@ -435,7 +449,8 @@ export function connectPinned(target: { host: string; port: number } | { socket:
 	const socket = tlsConnect({ ...target, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] });
 	socket.once("error", reject);
 	socket.once("secureConnect", () => {
-		const seen = certificateFingerprint(socket.getPeerCertificate(false).raw);
+		const seen = peerFingerprintOrReject(socket, reject);
+		if (seen === undefined) return;
 		if (seen !== fingerprint) {
 			socket.destroy();
 			return reject(Object.assign(new Error(`certificate fingerprint ${seen} is not the pinned ${fingerprint}`), { code: "fingerprint_mismatch", seen }));
@@ -453,9 +468,11 @@ export function peekFingerprint(target: { host: string; port: number } | { socke
 	const socket = tlsConnect({ ...target, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] });
 	socket.once("error", reject);
 	socket.once("secureConnect", () => {
+		const fingerprint = peerFingerprintOrReject(socket, reject);
+		if (fingerprint === undefined) return;
 		socket.off("error", reject);
 		socket.on("error", () => socket.destroy());
-		resolve({ socket, fingerprint: certificateFingerprint(socket.getPeerCertificate(false).raw) });
+		resolve({ socket, fingerprint });
 	});
 	return promise;
 }

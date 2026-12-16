@@ -239,6 +239,8 @@ export class ServeAuth {
 			this.failures.push(now);
 			return { error: "invalid_code" };
 		}
+		// Consumed before the maxDevices check on purpose: a code is single use even
+		// when the device cannot be added, so a full server never keeps it guessable.
 		this.codes.delete(key);
 		if (this.devices.length >= this.limits.maxDevices) return { error: "too_many_devices" };
 		const token = `gss_${randomBytes(32).toString("base64url")}`;

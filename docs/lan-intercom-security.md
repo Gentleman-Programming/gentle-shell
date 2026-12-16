@@ -67,7 +67,7 @@ These changes came after `2078cf73c`. They are verified by the automated suites 
 
 ## Integrated-chain physical LAN run
 
-Code under test: commit `7a11ad284` of the intercom chain (bridge, peer config, pinned-TLS remote send, passive inbox, and local read). Hosts: `agent-dev` (192.168.200.10, Node v24.21.0) and `tars` (192.168.200.49, Node v24.14.1), each running its own bridge with pinned TLS on the fixed TCP port 8764, plus `agent-gentle` as a third party. All 25 checks passed, in both directions:
+Code under test: commit `7a11ad284` of the intercom chain (bridge, peer config, pinned-TLS remote send, passive inbox, and local read). Hosts: `agent-dev` (192.168.200.10, Node v24.21.0) and `tars` (192.168.200.49, Node v24.14.1), each running its own bridge with pinned TLS on the fixed TCP port 8764, plus `agent-gentle` as a third party. The outcomes recorded from that run:
 
 - **List:** over pinned TLS, the list showed only the activation that opted in.
 - **Send and read:** a send was admitted (19 ms) and read once, through the explicit local read, as one `intercom-untrusted` batch.

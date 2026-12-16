@@ -117,6 +117,8 @@ async function runLoop(root: string, scripted: unknown[], answers: string[] = []
 	manager.appendMessage({ role: "user", content: "isolated profile action", timestamp: 1 });
 	createSessionProfileIntegration().start(manager, (type, data) => { manager.appendCustomEntry(type, data); }, { reason: "startup" });
 	const ui = {
+		// Saving the default offers the Make default apply (#3484); these tests cover the save alone.
+		confirm: async () => false,
 		notify() {},
 		input: async () => answers.shift(),
 		custom: async (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: unknown) => void) => { render(width: number): string[]; handleInput(data: string): void }) => {

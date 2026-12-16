@@ -180,11 +180,26 @@ test("a corrupt pinned identity without a clone policy still follows the global 
 });
 
 test("outside any Git repository there is no clone source and the global policy still governs", (t) => {
-	const { other, options } = fixture(t);
-	writeReviewConsentPolicy("global", other, "unattended", options);
-	assert.deepEqual(resolveReviewConsentPolicy(other, options), {
+	const { options } = fixture(t);
+	// A real non-repository directory: tmpdir is outside the fixture repositories and has no repository ancestor.
+	const outside = mkdtempSync(join(tmpdir(), "gentle-pi-review-consent-outside-"));
+	t.after(() => rmSync(outside, { recursive: true, force: true }));
+	writeReviewConsentPolicy("global", outside, "unattended", options);
+	assert.deepEqual(resolveReviewConsentPolicy(outside, options), {
 		preset: "unattended", levels: { medium: "approve", high: "approve" }, source: "global", malformed: false,
 	});
+});
+
+test("an inherited GIT_DIR fails the clone probe closed to asking instead of falling to global unattended", (t) => {
+	const { root, options } = fixture(t);
+	writeReviewConsentPolicy("global", root, "unattended", options);
+	writeReviewConsentPolicy("clone", root, "manual", options);
+	const previous = process.env.GIT_DIR;
+	process.env.GIT_DIR = join(root, ".git");
+	t.after(() => { if (previous === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = previous; });
+	const resolution = resolveReviewConsentPolicy(root, options);
+	assert.equal(reviewConsentActionForRisk(resolution, "high"), "ask");
+	assert.equal(reviewConsentActionForRisk(resolution, "medium"), "ask");
 });
 
 test("a symlinked or group/world-writable policy file is never honored", (t) => {

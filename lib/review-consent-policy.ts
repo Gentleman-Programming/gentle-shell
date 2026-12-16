@@ -90,23 +90,37 @@ function clonePolicyPath(cwd: string): string {
 	return assertManagedStorePathV1(authority.common_directory, join(authority.common_directory, "gentle-pi", "review-consent", "policy.json"));
 }
 
+type GitCommonDirectoryProbe =
+	| { status: "found"; commonDirectory: string }
+	| { status: "not-a-repository" }
+	| { status: "failed" };
+
 /**
  * Identity-independent Git common-directory probe: unlike
  * `resolveRepositoryAuthorityV1` it never reads or writes the pinned
  * `IDENTITY`, so a corrupt or unreadable clone identity cannot decide whether
- * a clone has a review-consent source at all. Returns the absolute common
- * directory, or undefined when `cwd` is not inside a usable Git repository
- * or Git cannot be probed safely.
+ * a clone has a review-consent source at all. Distinguishes a confirmed
+ * non-repository from a failed or unsafe probe (for example an inherited
+ * `GIT_DIR`): callers must fail closed on `failed` instead of assuming there
+ * is no clone source.
  */
-function gitCommonDirectoryV1(cwd: string): string | undefined {
+function probeGitCommonDirectoryV1(cwd: string): GitCommonDirectoryProbe {
+	let env: NodeJS.ProcessEnv;
+	try { env = reviewGitEnvironment(); } catch { return { status: "failed" }; }
 	try {
 		const output = execFileSync("git", ["-C", resolve(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"], {
-			encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], shell: false, env: reviewGitEnvironment(), windowsHide: true,
+			encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], shell: false, env, windowsHide: true,
 		});
-		if (output.includes("\0")) return undefined;
+		if (output.includes("\0")) return { status: "failed" };
 		const lines = output.split("\n").filter(Boolean);
-		return lines.length === 1 && isAbsolute(lines[0]) ? lines[0] : undefined;
-	} catch { return undefined; }
+		return lines.length === 1 && isAbsolute(lines[0])
+			? { status: "found", commonDirectory: lines[0] }
+			: { status: "failed" };
+	} catch (error) {
+		const stderr = (error as { stderr?: unknown }).stderr;
+		const text = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString("utf8") : "";
+		return /not a git repository/i.test(text) ? { status: "not-a-repository" } : { status: "failed" };
+	}
 }
 
 /** Clone store file names: the policy and Pi's one-time latch (`asked.json`, see review-consent-latch.ts). */
@@ -123,8 +137,8 @@ const CLONE_CONSENT_FAIL_CLOSED: ReviewConsentPolicyResolution = { preset: "manu
  * model-tool alias guard.
  */
 export function cloneConsentFilePathsV1(cwd: string): string[] {
-	const common = gitCommonDirectoryV1(cwd);
-	return common === undefined ? [] : CLONE_CONSENT_STORE_FILES.map((file) => join(common, "gentle-pi", "review-consent", file));
+	const probe = probeGitCommonDirectoryV1(cwd);
+	return probe.status !== "found" ? [] : CLONE_CONSENT_STORE_FILES.map((file) => join(probe.commonDirectory, "gentle-pi", "review-consent", file));
 }
 
 /**
@@ -173,9 +187,12 @@ export function resolveReviewConsentPolicy(cwd: string, options: ReviewConsentPo
 			// unreadable pinned identity, a shallow clone, or an unsafe review store. (2) The policy path itself is unsafe
 			// (for example a symlinked directory) while the authority resolves. A present clone policy fails closed on the
 			// clone in both cases instead of falling through to a looser global policy; a directory outside any Git
-			// repository still has no clone source and no clone policy path to inspect.
-			const common = gitCommonDirectoryV1(cwd);
-			if (common !== undefined) {
+			// repository still has no clone source and no clone policy path to inspect. A probe that failed without
+			// confirming a non-repository (for example an inherited GIT_DIR) cannot rule out a clone policy, so it asks too.
+			const probe = probeGitCommonDirectoryV1(cwd);
+			if (probe.status === "failed") return CLONE_CONSENT_FAIL_CLOSED;
+			if (probe.status === "found") {
+				const common = probe.commonDirectory;
 				let policyPath: string | undefined;
 				try { policyPath = assertManagedStorePathV1(common, join(common, "gentle-pi", "review-consent", "policy.json")); } catch { policyPath = undefined; }
 				// An uninspectable policy path cannot be consulted safely; a resolvable path holding a policy file whose

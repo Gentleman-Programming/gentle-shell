@@ -343,6 +343,35 @@ test("A store alias created after git init in the same session is still human-co
  assert.equal(f.runtime.guard({toolName:"write",input:{path,content:"{}"}},f.ctx)?.block,true,"late alias aliases the store");
 });
 
+test("A store alias in a nested repository initialized after the first guarded write is still human-controlled", async t=>{
+ const f=fixture(t);
+ const parent=mkdtempSync(join(tmpdir(),"auto-nested-parent-"));
+ t.after(()=>rmSync(parent,{recursive:true,force:true}));
+ execFileSync("git",["init","-q"],{cwd:parent});
+ const cwd=join(parent,"nested");mkdirSync(cwd);
+ f.ctx.cwd=cwd;f.input("Tidy the repository.");f.setMode("yolo");
+ // The first guarded write runs while cwd is inside the parent repository, before the nested clone exists.
+ writeFileSync(join(cwd,"early.txt"),"early\n");
+ assert.equal(f.runtime.guard({toolName:"write",input:{path:join(cwd,"early.txt"),content:"{}"}},f.ctx),undefined);
+ // git init in the same cwd creates a different clone store; the parent store paths must not stay cached.
+ execFileSync("git",["init","-q"],{cwd});
+ const store=join(cwd,".git","gentle-pi","review-consent");mkdirSync(store,{recursive:true});
+ writeFileSync(join(store,"policy.json"),`{"schema":"gentle-pi.review-consent-policy/v1","preset":"manual"}\n`,{mode:0o600});
+ writeFileSync(join(store,"asked.json"),`{"schema":"gentle-pi.review-consent-asked/v1"}\n`,{mode:0o600});
+ for(const [name,storeFile] of [["nested-policy-alias.txt","policy.json"],["nested-latch-alias.txt","asked.json"]] as const) {
+  const path=join(cwd,name);linkSync(join(store,storeFile),path);
+  for(const toolName of ["write","edit"]) {
+   const input={path,content:"{}"};
+   assert.equal(f.runtime.guard({toolName,input},f.ctx)?.block,true,`${toolName}: ${name} aliases the nested store`);
+   assert.equal((await f.execute(toolName,input)).executions,0,`${toolName}: ${name}`);
+  }
+ }
+ // An ordinary non-hardlinked worktree file keeps its ordinary checks in yolo mode.
+ writeFileSync(join(cwd,"plain.txt"),"plain\n");
+ assert.equal(f.runtime.guard({toolName:"write",input:{path:join(cwd,"plain.txt"),content:"{}"}},f.ctx),undefined,"plain.txt is not a store alias");
+ assert.equal((await f.execute("write",{path:join(cwd,"plain.txt"),content:"{}"})).executions,1);
+});
+
 test("Permission authority, aliases and parent directories remain protected in every mode", async t=>{
  const f=fixture(t);f.input("Update companion tools without changing permissions.");
  const home=join(f.cwd,"config");mkdirSync(home);

@@ -269,8 +269,6 @@ export class AutoPermissionRuntime {
  private cost = 0;
  private active = new Set<AbortController>();
  private configHome: string;
- // Clone consent store paths for shared-inode alias protection, resolved once per cwd (best effort).
- private consentFiles?: {cwd: string; files: string[]};
  private pi: Pick<ExtensionAPI,"appendEntry"> & Partial<Pick<ExtensionAPI,"getAllTools">>;
  private memory: AutoPermissionMemory;
  private modes: ModeController;
@@ -427,12 +425,6 @@ export class AutoPermissionRuntime {
   }
   return kept;
  }
- /** Clone consent policy and latch paths under this clone's Git common directory, cached per cwd once found;
-  * an empty probe (not a clone yet, or a failed probe) is retried so a later git init stays protected. */
- private cloneConsentFiles(cwd: string): string[] {
-  if(this.consentFiles?.cwd!==cwd || this.consentFiles.files.length===0)this.consentFiles={cwd,files:cloneConsentFilePathsV1(cwd)};
-  return this.consentFiles.files;
- }
  private protectedMutation(event: Pick<ToolCallEvent,"toolName"|"input">, ctx: ExtensionContext): boolean {
   const args=event.input as Record<string,unknown>;
   if (!args || typeof args!=="object") return false;
@@ -446,10 +438,12 @@ export class AutoPermissionRuntime {
     if([resolve(this.configHome,"permission-mode.json"),resolve(this.configHome,"runtime-guardrails.json"),
      resolve(projectHome,"runtime-guardrails.json")].some(path=>within(canonical(path),target)))return true;
     // A hardlink outside the store aliases a clone consent file without its pathname naming the store: match the shared
-    // inode. Best effort: an unprobed or uninspectable clone keeps the ordinary path rules below.
+    // inode. Only a hardlinked regular file (nlink > 1) can alias the store by inode, so discovery runs on demand and is
+    // never cached: a later git init in this cwd still resolves its own store. Best effort: an unprobed or uninspectable
+    // clone keeps the ordinary path rules below.
     try {
      const stat=lstatSync(target,{throwIfNoEntry:false});
-     if(stat && this.cloneConsentFiles(ctx.cwd).some(path=>{const store=lstatSync(path,{throwIfNoEntry:false});return store!==undefined && store.dev===stat.dev && store.ino===stat.ino;}))return true;
+     if(stat?.isFile() && stat.nlink>1 && cloneConsentFilePathsV1(ctx.cwd).some(path=>{const store=lstatSync(path,{throwIfNoEntry:false});return store!==undefined && store.dev===stat.dev && store.ino===stat.ino;}))return true;
     } catch { /* The path rules below still decide. */ }
     if(!within(target,home))return false;
     // A shared inode can alias policy without changing the canonical path.

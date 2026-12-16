@@ -56,11 +56,14 @@ const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const TLS_FINGERPRINT = /^[A-Za-z0-9_-]{43}$/;
 const MAX_TOKEN_LENGTH = 512;
+// Linked machines and opted-in sessions are hand-made entries; a longer list is refused, not truncated.
+const MAX_ENTRIES = 256;
 const UNSAFE_SECRET_CHAR = /[\s\u0000-\u001f\u007f]/;
 // Whitespace, controls, and every character that would change a URL authority (user info,
-// port, IPv6 brackets, path, query, fragment). `:` is allowed only inside an IPv6 literal,
+// port, IPv6 brackets, path, query, fragment), plus `< > ^ | %` for defense in depth (so no
+// percent-encoding or IPv6 zone ID either). `:` is allowed only inside an IPv6 literal,
 // stored unbracketed because the socket connect that consumes `host` resolves `[::1]` as a name.
-const UNSAFE_HOST_CHAR = /[\s/\\@\[\]?#\u0000-\u001f\u007f]/;
+const UNSAFE_HOST_CHAR = /[\s/\\@\[\]?#<>^|%\u0000-\u001f\u007f]/;
 
 export function intercomPeersPath(agentHome        )         {
 	if (typeof agentHome !== "string" || agentHome.includes("\0") || !isAbsolute(agentHome)) {
@@ -114,6 +117,8 @@ function normalizeConfig(value         )                      {
 	if (!isRecord(value) || !Array.isArray(value.peers) || !Array.isArray(value.exposed)) {
 		invalid("intercom peers config must contain peers and exposed arrays");
 	}
+	if (value.peers.length > MAX_ENTRIES) invalid(`intercom peers config must list at most ${MAX_ENTRIES} peers`);
+	if (value.exposed.length > MAX_ENTRIES) invalid(`intercom peers config must list at most ${MAX_ENTRIES} exposed sessions`);
 
 	const peers                 = [];
 	const peerNames = new Set        ();
@@ -197,7 +202,7 @@ export function readIntercomPeers(agentHome        )                    {
 export function writeIntercomPeers(agentHome        , config                     )         {
 	const path = intercomPeersPath(agentHome);
 	const normalized = normalizeConfig(config);
-	mkdirSync(dirname(path), { recursive: true });
+	mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const temporary = `${path}.${randomUUID()}.tmp`;
 	try {
 		writeFileSync(temporary, `${JSON.stringify(normalized)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });

@@ -215,6 +215,7 @@ scope is refused, not narrowed.
 - On the connecting side, the credential is part of the peer entry in
   `<agentHome>/gentle-agents/intercom-peers.json`, under the agent home and
   owner-only. It is never stored in a repository.
+- On Windows the `0600`/`0700` modes are not enforced by POSIX permissions; the file is protected by the user profile's ACL.
 - On the listening side, `gentle-shell intercom devices [--json]` lists the
   credentials this machine issued (id, name, scopes, created, last used), never
   a token or its hash. `gentle-shell intercom revoke <id|name> [--json]` revokes

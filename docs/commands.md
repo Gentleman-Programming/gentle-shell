@@ -1,6 +1,6 @@
 # Command reference
 
-Every slash command registered by Gentle Shell, with its syntax, subcommands, defaults, in-overlay keys and the exact error strings you will see. Commands live in the `/gentle:` namespace, plus `/history`; two others are documented at the end.
+Every slash command registered by Gentle Shell, with its syntax, subcommands, defaults, in-overlay keys and the exact error strings you will see. Commands live in the `/gentle:` namespace, plus `/history` and `/skill-registry:refresh`; `/skill-creation` is a prompt template, not a registered command, and is documented at the end.
 
 **Scope.** This page covers *what each command accepts and does*. For why the harness works the way it does, see [readme-reference.md](readme-reference.md); for the shell's UI surfaces, see [gentle-shell.md](gentle-shell.md).
 
@@ -9,11 +9,12 @@ Every slash command registered by Gentle Shell, with its syntax, subcommands, de
 ```bash
 grep -rn 'registerCommand' extensions lib --include=*.ts
 grep -rn '_COMMAND_NAME[A-Z_]* = "' extensions lib --include=*.ts
+grep -rnE 'register(Banner|Toggle|Color)Command' extensions lib --include=*.ts
 ```
 
-Two commands are generated from a template — `gentle:install-delegation` and `gentle:install-review` come from `gentle:install-${owner}` — so a literal grep for the final name finds nothing. Anything not provable from the code was left out rather than guessed.
+Two commands are generated from a template — `gentle:install-delegation` and `gentle:install-review` come from `gentle:install-${owner}` — so a literal grep for the final name finds nothing. Helper wrappers hide their command names at the call site — the four startup banner commands are passed to `registerBannerCommand`, `registerToggleCommand` and `registerColorCommand` at `extensions/startup-banner.ts:662-665` — so include the helper definitions and call sites in the search. Anything not provable from the code was left out rather than guessed.
 
-**Reading the syntax.** `[a|b]` means "optional, one of these literal words". `<x>` means "you supply a value". A command with no bracket section takes no arguments; anything typed after it is ignored.
+**Reading the syntax.** `[a|b]` means "optional, one of these literal words". `<x>` means "you supply a value". A command whose syntax shows no optional section takes no arguments of its own; see each command's Errors/warnings for whether unexpected extra text is ignored or rejected.
 
 ---
 
@@ -87,7 +88,13 @@ Two commands are generated from a template — `gentle:install-delegation` and `
 | 37 | `/gentle:tower` | Opens Gentle Tower in the browser: every open Gentle Shell session as a floor of its project building | no |
 | 38 | `/gentle:voice` | Local Parakeet dictation that pastes the transcript into the draft and never sends it | yes |
 
-Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`, `/gentle:images`, `/gentle:rdd`, `/gentle:music`, `/gentle:stats`, `/gentle:scratch`, `/gentle:mode`, the banner group, the installers, `/gentle:status-timing`, `/gentle:tower` and `/history` are reachable only by typing them).
+### Skills
+
+| # | Command | What it does | TUI only |
+|---|---|---|---|
+| 39 | `/skill-registry:refresh` | Regenerates `.atl/skill-registry.md` from local skill sources | no |
+
+Of these 39, the [command palette](#4-gentlecommands) lists 22. The remaining 17 — `/gentle:commands` itself, `/gentle:panel`, `/gentle:images`, `/gentle:rdd`, `/gentle:music`, `/gentle:stats`, `/gentle:scratch`, `/gentle:mode`, the banner group, the installers, `/gentle:status-timing`, `/gentle:tower` and `/history` — are reachable only by typing them.
 
 ---
 
@@ -105,7 +112,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Keys: `escape` or `q` close, `down`/`j` and `up`/`k` scroll, the mouse wheel scrolls, left-clicking the back affordance closes.
   - Persists nothing; your draft stays visible below the sheet.
 - **Errors/warnings.** None.
-- **Source.** `extensions/gentle-shell.ts:2372`.
+- **Source.** `extensions/gentle-shell.ts:2451`.
 
 #### 2. `/gentle:changes`
 
@@ -119,7 +126,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **Errors/warnings.**
   - `No uncommitted changes in this session's repository or its subagents' worktrees.`
   - `Git status failed for <n> roots; their changes are not listed.`
-- **Source.** `extensions/gentle-shell.ts:3046`. Shortcut: `alt+g`.
+- **Source.** `extensions/gentle-shell.ts:3236`. Shortcut: `alt+g`.
 
 #### 3. `/gentle:images`
 
@@ -132,7 +139,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **Errors/warnings.**
   - `Image disk cache is off. Set GENTLE_PI_IMAGES_DISK_CACHE=session to enable it.`
   - `No pasted images are cached in this draft.`
-- **Source.** `extensions/gentle-shell.ts:3031`.
+- **Source.** `extensions/gentle-shell.ts:3221`.
 
 #### 4. `/gentle:commands`
 
@@ -144,7 +151,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Keys: type to search, `up`/`down` or `ctrl+k`/`ctrl+j` move, `enter` runs the selection as `/name`, `tab` captures the next key you press as that item's shortcut (`escape` cancels capture), `backspace`/`ctrl+u` edit the query, `escape`/`ctrl+c` closes.
   - Persists nothing itself, except that a `tab` binding writes `keymaps.json` under the Gentle config home.
 - **Errors/warnings.** `No Gentle commands are registered.`
-- **Source.** `extensions/gentle-shell.ts:3057`; catalog in `lib/command-palette-catalog.ts`. Shortcut: `alt+k`.
+- **Source.** `extensions/gentle-shell.ts:3247`; catalog in `lib/command-palette-catalog.ts`. Shortcut: `alt+k`.
 
 #### 5. `/gentle:agents`
 
@@ -156,7 +163,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Peer threads are presentation-only: they never enter the local task store and cannot be cancelled or opened.
   - Persists nothing.
 - **Errors/warnings.** `No editor configured. Set $VISUAL or $EDITOR.`
-- **Source.** `extensions/gentle-agents.ts:3175`; view in `lib/agents-view.ts`.
+- **Source.** `extensions/gentle-agents.ts:3661`; view in `lib/agents-view.ts`.
 
 #### 6. `/gentle:jobs`
 
@@ -168,7 +175,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Keys: `j`/`k` or `up`/`down` move, `tab` or `enter` toggles details, `s` stops the selected running job, `esc` backs out or closes, `q` closes.
   - Stopping a job finishes its monitors and queues the exit notice.
 - **Errors/warnings.** `The jobs overlay requires TUI mode.`
-- **Source.** `extensions/gentle-agents.ts:3144`; view in `lib/jobs-view.ts`.
+- **Source.** `extensions/gentle-agents.ts:3627`; view in `lib/jobs-view.ts`.
 
 #### 7. `/gentle:usage`
 
@@ -180,7 +187,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Keys: `r` refetches, `escape` or `q` closes. The footer shows `r refresh` and `esc close`.
   - Persists nothing.
 - **Errors/warnings.** None.
-- **Source.** `extensions/gentle-shell.ts:2398`. Shortcut: `alt+u`.
+- **Source.** `extensions/gentle-shell.ts:2477`. Shortcut: `alt+u`.
 
 #### 8. `/gentle:scratch`
 
@@ -189,12 +196,12 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **No-argument behavior.** `list`.
 - **What it does.**
   - `list` reports this session's scratch directory and size, plus scratch from ended sessions and every recorded clone and worktree.
-  - `clean` empties this session's scratch, then — after a single confirmation that names what will go and warns that ignored files inside those directories are deleted too — removes recorded worktrees and clones with no uncommitted changes and no unpushed commits.
-  - Kept on purpose: protected paths, live subagent directories, other live sessions' scratch, entries touched within the minute before the command started (a running command may be using them), and clones that still have linked worktrees.
+  - `clean` removes ended sessions' scratch directories and empties this session's scratch without asking; declining the artifact-removal confirmation does not prevent that scratch cleanup. Then, after a single confirmation that names the recorded clones and worktrees and warns that ignored files inside those directories are deleted too, it removes those with no uncommitted changes and no unpushed commits.
+  - Kept on purpose: protected paths, live subagent directories, other live sessions' scratch, clones that still have linked worktrees, and — for this session's scratch only — entries touched within the minute before the command started (a running command may be using them). The one-minute protection does not apply to ended-session scratch or recorded clones and worktrees.
   - Worktrees go with `git worktree remove` then prune; clones are deleted recursively at the recorded path only, refused if the path is now a symlink or is no longer the recorded Git root.
   - Without a UI, `clean` removes scratch only and reports the artifacts it did not touch.
 - **Errors/warnings.** `Usage: /gentle:scratch [list|clean]`
-- **Source.** `extensions/session-scratch.ts:369`.
+- **Source.** `extensions/session-scratch.ts:422`.
 
 #### 9. `/history`
 
@@ -226,28 +233,28 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **Errors/warnings.**
   - `Use /gentle:mode normal|auto|yolo|super-yolo|status or /gentle:mode default normal|auto|yolo|super-yolo. State unchanged.`
   - `Mode unchanged — interactive primary session required or the session changed.`
-- **Source.** `lib/yolo-session-policy.ts:354`.
+- **Source.** `lib/yolo-session-policy.ts:378`.
 
 #### 11. `/gentle:yolo`
 
-- **Purpose.** Toggle standing permission for ordinary work in this exact session.
+- **Purpose.** Choose the session permission mode, or toggle standing YOLO permission, for this exact session.
 - **Syntax.** `/gentle:yolo [enable|disable|status]`
-- **No-argument behavior.** With an interactive selector it opens the menu `🚀 Gentle YOLO 🔥 — standing permission (current: ON|OFF)` with `enable`, `disable`, `status`; without one it behaves as `status`.
+- **No-argument behavior.** With an interactive selector it opens the menu `Permissions for this session (current: NORMAL|AUTO|YOLO|SUPER-YOLO)` with four choices — `normal — standard permission prompts`, `auto — independent checks; extra model calls`, `yolo — scoped work; destructive actions ask` and `super-yolo — no permission prompts; private paths blocked; consent remains`; without one it behaves as `status`.
 - **What it does.**
-  - `enable` selects the session-scoped `yolo` mode for the live primary TUI plus its workspace identity; `disable` returns to `normal`; `status` reports.
-  - `status` prints `🚀 YOLO ON 🔥 — destructive confirmations remain` or `YOLO OFF`.
-  - Same session/workspace expiry as `/gentle:mode`. Destructive confirmations remain even when ON.
+  - A menu choice sets that mode for the live primary TUI plus its workspace identity (`Permissions: <MODE>`); `enable` selects `yolo`, `disable` returns to `normal`; `status` reports.
+  - `status` prints `🚀 YOLO ON 🔥 — destructive confirmations remain` for `yolo`, `💥 SUPER YOLO ON — no permission prompts; private paths stay blocked` for `super-yolo`, or `YOLO OFF` for other modes.
+  - Same session/workspace expiry as `/gentle:mode`. Destructive confirmations remain in `yolo`, while `super-yolo` asks no permission prompts and keeps private paths blocked.
   - Persists nothing globally: this is a live-session toggle, not a default.
 - **Errors/warnings.**
   - `Use /gentle:yolo enable|disable|status. State unchanged.`
   - `YOLO OFF — activation requires an interactive primary TUI session and an identifiable workspace.`
   - `YOLO unchanged — the session changed while the menu was open.`
-- **Source.** `lib/yolo-session-policy.ts:372`.
+- **Source.** `lib/yolo-session-policy.ts:396`.
 
 #### 12. `/gentle:rdd`
 
 - **Purpose.** Choose how receipt-driven development is enforced, through one interactive selector.
-- **Syntax.** `/gentle:rdd` — no arguments.
+- **Syntax.** `/gentle:rdd` — no arguments; any argument warns and returns without opening the selector.
 - **No-argument behavior.** Opens the RDD selector: it shows the effective mode and the source that decided it, then offers a repository change or an explicitly named machine-wide change.
 - **What it does.**
   - Cancelling changes nothing — both the mode and its source stay as they were.
@@ -255,7 +262,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Changing RDD grants no review consent and changes no permission mode: it decides *whether review runs*, never *what may be executed*.
   - `/gentle:review-mode` keeps its clone-scoped `status|enable|disable` behavior; `/gentle:rdd` is the wider control.
 - **Errors/warnings.** `Use /gentle:rdd without arguments to open the interactive selector. RDD unchanged.`
-- **Source.** `extensions/gentle-ai.ts:13207`.
+- **Source.** `extensions/gentle-ai.ts:14200`.
 
 #### 13. `/gentle:review-mode`
 
@@ -270,7 +277,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `Unknown /gentle:review-mode sub-action "…". Use status, disable, or enable.`
   - `That did not turn reviews back on: /gentle:review-mode enable only clears a clone-local override, which cannot override a global off. Run \`gentle-ai review mode enable --scope=global\` to turn them back on.`
   - `Gentle AI review mode is not available with the currently negotiated native version.`
-- **Source.** `extensions/gentle-ai.ts:13218`.
+- **Source.** `extensions/gentle-ai.ts:14211`.
 
 #### 14. `/gentle:review-session-permission`
 
@@ -286,7 +293,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `Review session permission is unavailable: it requires the interactive Pi TUI, a non-child session, a nonempty session ID, and a canonical Git worktree.`
   - `Reviews are allowed for this Pi session and Git repository. Use /gentle:review-session-permission revoke to ask again.`
   - `Review permission revoked for this Git repository in this Pi session. Provider review mode and authority were not changed.`
-- **Source.** `extensions/gentle-ai.ts:13045`.
+- **Source.** `extensions/gentle-ai.ts:14038`.
 
 #### 15. `/gentle:background-subagents`
 
@@ -296,10 +303,11 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **What it does.**
   - `enable` writes `on`, `disable` writes `off` to the global policy file.
   - Reports the effective policy, the source that decided it, and the `subagent_run` capability.
-  - Resolution order: project file, then global file, then `GENTLE_PI_BACKGROUND_SUBAGENTS`, then the built-in default `off`.
-  - The policy only decides how `subagent_run` is called; a single-shot mode such as `pi -p` cannot receive a background result and keeps task mode regardless.
+  - Resolution order: project file, then global file, then `GENTLE_PI_BACKGROUND_SUBAGENTS`, then the built-in default `on` (a malformed policy file fails closed to `off`).
+  - The policy also gates agent admission: an agent whose explicit tool list includes `bash_background` fails to start in either task or background mode when the policy is `off`, except the package-installed `gentle-ai-verify`, which launches without its job tools (`bash_background`, `job_list`, `job_stop`) when other tools remain. When the policy is `on`, the child receives the job capability.
+  - A single-shot mode such as `pi -p` cannot receive a background result and keeps task mode regardless.
 - **Errors/warnings.** `Unknown /gentle:background-subagents sub-action "…". Use status, enable, or disable.`
-- **Source.** `extensions/gentle-ai.ts:13311`.
+- **Source.** `extensions/gentle-ai.ts:14459`.
 
 ### Models and persona
 
@@ -311,13 +319,13 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **What it does.**
   - `export <name>` writes the profile to `profiles.export.json`; `import` reads it back and asks before overwriting a profile with the same name.
   - `publish <name>` toggles the committed repository declaration at `<worktree-root>/.pi/gentle-ai/profile.json`; run it again to remove the declaration.
-  - `export-routing` and `restore-routing` move the saved global `models.json` through `models.export.json`, asking first.
+  - `export-routing` writes the saved global `models.json` to `models.export.json`, replacing an existing export without confirmation; `restore-routing` replaces the saved global routing with `models.export.json`, then applies it after asking first.
   - `clear` ends this session's profile selection so it resumes on the startup state.
   - Persists to `profiles.json`, `models.json` and the repository pin file.
 - **Errors/warnings.**
   - `Usage: /gentle:profiles [export <name> | import | publish <name> | export-routing | restore-routing | clear]`
   - `No profile named "…".`
-- **Source.** `extensions/gentle-ai.ts:12936`.
+- **Source.** `extensions/gentle-ai.ts:13906`.
 
 #### 17. `/gentle:persona`
 
@@ -328,7 +336,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Writes the choice to the global `persona.json`, and to `.pi/gentle-ai/persona.json` when that project file already exists.
   - Notifies `el Gentleman persona set to: …`. Injected prompts change on the next `/reload`.
 - **Errors/warnings.** None.
-- **Source.** `extensions/gentle-ai.ts:12943`.
+- **Source.** `extensions/gentle-ai.ts:13936`.
 
 ### Appearance and input
 
@@ -343,7 +351,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Browsing previews without applying, except where a row says otherwise. The RDD row shows the state read when the card opened: applying it closes Customize and opens the `/gentle:rdd` selector, while merely highlighting it changes nothing.
   - Persists per row into the Gentle config home (`animations.json`, `vim.json`, `keymaps.json`, plus the visual/banner/history/profile stores); theme changes are saved by Pi itself.
 - **Errors/warnings.** `Customization requires an interactive terminal.`
-- **Source.** `extensions/gentle-shell.ts:3113`.
+- **Source.** `extensions/gentle-shell.ts:3303`.
 
 #### 19. `/gentle:animations`
 
@@ -355,7 +363,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Applies to the prompt immediately; banner motion changes at the next startup.
   - Persists to `animations.json` under the Gentle config home.
 - **Errors/warnings.** `Use /gentle:animations status|quality|performance|potato.`
-- **Source.** `extensions/gentle-shell.ts:3609`.
+- **Source.** `extensions/gentle-shell.ts:3823`.
 
 #### 20. `/gentle:vim`
 
@@ -367,7 +375,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Applies to the running prompt immediately.
   - Persists to `vim.json` under the Gentle config home.
 - **Errors/warnings.** `Use /gentle:vim status|enable|disable.`
-- **Source.** `extensions/gentle-shell.ts:3585`.
+- **Source.** `extensions/gentle-shell.ts:3799`.
 
 #### 21. `/gentle:double-esc-cancel`
 
@@ -380,7 +388,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Updates the in-memory Esc gate immediately.
   - Persists to `double-esc-cancel.json` under the Gentle config home; reports `double-esc-cancel: <policy> (decided by <source>)` plus `Wrote <value> to the global file <path>.` when it wrote.
 - **Errors/warnings.** `Unknown /gentle:double-esc-cancel sub-action "…". Use status, enable, or disable.`
-- **Source.** `extensions/gentle-shell.ts:3643`.
+- **Source.** `extensions/gentle-shell.ts:3857`.
 
 #### 22. `/gentle:banner`
 
@@ -392,7 +400,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Notifies `Startup banner: rose=on|off, text logo=on|off, color=…`, the config path, and `Changes apply on the next startup banner render.`
   - Persists to `banner.json`.
 - **Errors/warnings.** None.
-- **Source.** `extensions/startup-banner.ts:667`.
+- **Source.** `extensions/startup-banner.ts:662`.
 
 #### 23. `/gentle:banner-color`
 
@@ -403,7 +411,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - With a valid color it applies it directly; with an invalid one it falls back to the select instead of erroring.
   - Writes `banner.json` and notifies the same banner summary. Cancelling returns silently.
 - **Errors/warnings.** None (invalid input opens the selector).
-- **Source.** `extensions/startup-banner.ts:670`.
+- **Source.** `extensions/startup-banner.ts:665`.
 
 #### 24. `/gentle:toggle-rose`
 
@@ -412,7 +420,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **No-argument behavior.** Flips `showRose`, writes the config, notifies the banner summary.
 - **What it does.** One-key toggle for the same setting `/gentle:banner` exposes; applies at the next startup render.
 - **Errors/warnings.** None.
-- **Source.** `extensions/startup-banner.ts:668`.
+- **Source.** `extensions/startup-banner.ts:663`.
 
 #### 25. `/gentle:toggle-text-logo`
 
@@ -421,7 +429,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **No-argument behavior.** Flips `showTextLogo`, writes the config, notifies the banner summary.
 - **What it does.** One-key toggle for the same setting `/gentle:banner` exposes; applies at the next startup render.
 - **Errors/warnings.** None.
-- **Source.** `extensions/startup-banner.ts:669`.
+- **Source.** `extensions/startup-banner.ts:664`.
 
 ### Diagnostics and maintenance
 
@@ -434,7 +442,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Reports `el Gentleman package is active.`, the active persona, staleness of the global delegation and review assets, whether ODD is active, the global config, the saved routing state, and the dev-binary line when an override is live.
   - Read-only: it never repairs anything. Use `/gentle:install-delegation` or `/gentle:install-review` for that.
 - **Errors/warnings.** None.
-- **Source.** `extensions/gentle-ai.ts:13339`.
+- **Source.** `extensions/gentle-ai.ts:14487`.
 
 #### 27. `/gentle:doctor`
 
@@ -445,7 +453,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - Checks delegation and review asset staleness, the skill registry at `.atl/skill-registry.md`, the model config, the sensitive-path guard, memory tools, any dev-binary override and the Herdr hint.
   - Strictly read-only: it writes nothing.
 - **Errors/warnings.** None.
-- **Source.** `extensions/gentle-ai.ts:13010`.
+- **Source.** `extensions/gentle-ai.ts:14003`.
 
 #### 28. `/gentle:telemetry`
 
@@ -459,7 +467,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **Errors/warnings.**
   - `Unknown /gentle:telemetry sub-action "…". Use status, enable, disable, or preview.`
   - `gentle-ai telemetry … failed (exit …): …`
-- **Source.** `extensions/gentle-ai.ts:13261`.
+- **Source.** `extensions/gentle-ai.ts:14407`.
 
 #### 29. `/gentle:status-timing`
 
@@ -475,7 +483,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `Unknown /gentle:status-timing sub-action. Use enable, disable, or show.`
   - `STATUS timing armed for the next separately authorized STATUS-bearing tool call. No STATUS is invoked or retried. Use /gentle:status-timing show to consult the completed summary.`
   - `STATUS timing disabled; in-memory observations cleared.`
-- **Source.** `extensions/gentle-ai.ts:13069`; observer in `lib/status-timing-diagnostics.ts`.
+- **Source.** `extensions/gentle-ai.ts:14062`; observer in `lib/status-timing-diagnostics.ts`.
 
 #### 30. `/gentle:dev-binary`
 
@@ -484,7 +492,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **No-argument behavior.** Same as `status`: reports the active override with version and digest, or that there is none.
 - **What it does.**
   - `<absolute path>` is validated — absolute, a regular file, not a symlink, executable — then written as a persistent registration in `dev-binary.json`.
-  - `off` deletes the registration and restores the pinned binary.
+  - `off` deletes only the registration file; it restores the pinned binary only when `GENTLE_PI_GENTLE_AI_DEV_BINARY` is unset — unset that override and check `status` before relying on the pin.
   - The `GENTLE_PI_GENTLE_AI_DEV_BINARY` environment variable outranks the file.
   - Field-test only: it is a development affordance, not a supported configuration.
 - **Errors/warnings.**
@@ -492,7 +500,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `No dev binary registration to remove.`
   - `No dev binary override; the pinned Gentle AI binary is active.`
   - Typed validation errors such as `must name an absolute path…`, `which does not exist`, `which is not a POSIX executable`.
-- **Source.** `extensions/gentle-ai.ts:12985`.
+- **Source.** `extensions/gentle-ai.ts:13978`.
 
 #### 31. `/gentle:install-delegation`
 
@@ -504,7 +512,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `--force` refreshes managed copies instead of only filling gaps.
   - A separate command from `/gentle:install-review`; each touches only its own asset set.
 - **Errors/warnings.** None.
-- **Source.** `extensions/gentle-ai.ts:12923` (registered once per asset owner).
+- **Source.** `extensions/gentle-ai.ts:13893` (registered once per asset owner).
 - **Related.** Startup installs and refreshes the same assets; `/gentle:status` and `/gentle:doctor` are how you notice they are missing or stale.
 
 #### 32. `/gentle:install-review`
@@ -517,7 +525,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `--force` refreshes managed copies instead of only filling gaps.
   - A separate command from `/gentle:install-delegation`.
 - **Errors/warnings.** None.
-- **Source.** `extensions/gentle-ai.ts:12923` (registered once per asset owner).
+- **Source.** `extensions/gentle-ai.ts:13893` (registered once per asset owner).
 
 ### Feature commands
 
@@ -538,12 +546,12 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `No design "…" in design/.`
   - `No artboard "…" in design/<slug>/design.json.`
   - `Name the artboard to implement as <slug>/<artboard>.`
-- **Source.** `extensions/gentle-design.ts:119`; argument parsing in `lib/gentle-design.ts`.
+- **Source.** `extensions/gentle-design.ts:179`; argument parsing in `lib/gentle-design.ts`.
 
 #### 34. `/gentle:guide`
 
 - **Purpose.** Take a guided tour of what Gentle Shell can do.
-- **Syntax.** `/gentle:guide`, `/gentle:guide local`, `/gentle:guide stop`
+- **Syntax.** `/gentle:guide [local|stop]` — any other argument prints the usage line instead of starting the tour.
 - **No-argument behavior.** With a model available it asks the agent to start the tour (`Starting the guided tour with the agent…`), one step per turn; without a model it runs the local tour.
 - **What it does.**
   - Agent mode drives the `gentle_guide` tool (`start`, `next`, `previous`, `show`, `end`) and explains each step beside the region it describes.
@@ -555,7 +563,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `No guided tour is running.`
   - `Guided tour ended.`
   - `Tour finished. Run /gentle:guide any time to see it again.`
-- **Source.** `extensions/gentle-guide.ts:114`.
+- **Source.** `extensions/gentle-guide.ts:115`.
 
 #### 35. `/gentle:music`
 
@@ -570,7 +578,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `/gentle:music is not available on Windows yet: the gentle-stream player runs on macOS and Linux. It works when Gentle Shell runs inside WSL.`
   - `/gentle:music needs the interactive terminal.`
   - `/gentle:music needs gentle-stream, and neither gentle-stream nor uv is on PATH. Install uv (https://docs.astral.sh/uv/getting-started/installation/) and run /gentle:music again, or install gentle-stream with: uv tool install 'gentle-stream[samples] @ git+https://github.com/Gentleman-Programming/gentle-stream'`
-- **Source.** `extensions/gentle-music.ts:331`.
+- **Source.** `extensions/gentle-music.ts:333`.
 
 #### 36. `/gentle:stats`
 
@@ -585,7 +593,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `The stats overlay requires TUI mode.`
   - `Could not read local sessions: …`
   - `No usage recorded yet…`
-- **Source.** `extensions/gentle-stats.ts:86`; view in `lib/stats-view.ts`.
+- **Source.** `extensions/gentle-stats.ts:112`; view in `lib/stats-view.ts`.
 
 #### 37. `/gentle:tower`
 
@@ -593,7 +601,7 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
 - **Syntax.** `/gentle:tower` — no arguments; anything typed after it is ignored.
 - **No-argument behavior.** Starts the tower server if needed, notifies `Gentle Tower: <url>` and opens that URL in the browser.
 - **What it does.**
-  - Every top-level session of this profile publishes a snapshot (tasks, live helpers, cost, context, phase, permission and latest words) that the tower draws as a floor; a click opens the floor in the browser, where talk, tasks, artifacts, permissions and review controls act on that session.
+  - Every top-level session of this profile publishes a snapshot (tasks, live helpers, cost, context, phase, permission and latest words) unless it started with `GENTLE_TOWER=off` or runs as a delegated child; the tower draws a detailed floor from it, and a click opens the floor in the browser, where talk, tasks, artifacts, permissions and review controls act on that session. A session that does not publish a snapshot can still appear as a basic floor from the peer presence registry — name, project and live helpers only — with no tasks, cost or controls.
   - It serves until Ctrl+C in its terminal or until the session that opened it ends. The same view opens from any terminal with `gentle-shell tower`.
   - Starting it never sends a prompt and changes no session state beyond opening the server and publishing presence.
 - **Errors/warnings.**
@@ -617,7 +625,23 @@ Of these 38, the [command palette](#4-gentlecommands) lists 21 (`/gentle:panel`,
   - `Voice dictation is already running. Finish or cancel it first.`
   - `Recording reached the 2-minute limit…`
   - `Run /gentle:voice and download it again.`
-- **Source.** `lib/voice-command.ts:562`.
+- **Source.** `lib/voice-command.ts:571`.
+
+### Skills
+
+#### 39. `/skill-registry:refresh`
+
+- **Purpose.** Regenerate the project's skill registry from local skill sources.
+- **Syntax.** `/skill-registry:refresh` — no arguments; anything typed after it is ignored.
+- **No-argument behavior.** Runs the refresh immediately.
+- **What it does.**
+  - Deliberately overrides Git-tracked-target protection for `.atl/skill-registry.md`, its cache and `.atl/.gitignore`; recomputes from disk and does not rewrite byte-identical registry or cache files.
+  - Reports `Skill registry: <n> skill(s) written to .atl/skill-registry.md` or `Skill registry: <n> skill(s) unchanged in .atl/skill-registry.md`.
+  - Runs in the session working directory; the startup refresh and watcher use the same registry.
+- **Errors/warnings.**
+  - `Skill registry is unavailable: <path> is not writable (<code>). Restore write access, then run /skill-registry:refresh.`
+  - `Skill registry refresh failed: …`
+- **Source.** `extensions/skill-registry.ts:1012`.
 
 ---
 
@@ -631,4 +655,4 @@ These strings look like commands and are not: they exist in the source as state 
 | `gentle:auto-usage` | status-bar key set by the auto-permission runtime | `lib/auto-permission-runtime.ts` |
 | `gentle:runtime-metrics` | internal event name (`gentle:runtime-metrics:child/v1`) | `lib/runtime-metrics-children.ts` |
 
-Two more commands exist outside this namespace (besides `/history`, no. 9 above): `/skill-registry:refresh`, which regenerates `.atl/skill-registry.md`, and `/skill-creation`, which creates or updates a skill using the packaged skill-creator contract. `/gentle:desktop` is also registered, but only as the Gentle Desktop RPC channel (see [desktop-rpc.md](desktop-rpc.md)); its handler refuses to run outside an interactive RPC host, so it is not listed here as a user command.
+`/gentle:desktop` is also registered, but only as the Gentle Desktop RPC channel (see [desktop-rpc.md](desktop-rpc.md)); its handler refuses to run outside an interactive RPC host, so it is not listed here as a user command. `/skill-creation` is a prompt template (`prompts/skill-creation.md`), not a registered command.

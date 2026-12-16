@@ -62,6 +62,7 @@ import {
 	mkdir,
 	readFile,
 	readdir,
+	rm,
 	writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -3378,11 +3379,20 @@ function writeModelConfig(cwd: string, config: AgentModelConfig): void {
 	writeFileSync(path, `${JSON.stringify(cleaned, null, 2)}\n`);
 }
 
-async function writeModelConfigAsync(cwd: string, config: AgentModelConfig): Promise<void> {
+async function writeModelConfigAsync(cwd: string, config: AgentModelConfig, createOnly = false): Promise<void> {
 	const path = modelConfigPath(cwd);
 	await mkdir(dirname(path), { recursive: true });
 	const cleaned = normalizeModelConfig(config) ?? {};
-	await writeFile(path, `${JSON.stringify(cleaned, null, 2)}\n`);
+	const bytes = `${JSON.stringify(cleaned, null, 2)}\n`;
+	if (!createOnly) return writeFile(path, bytes);
+	// Create only if absent (#3851). Any failure other than EEXIST means `wx`
+	// created the file, so it is ours to remove; EEXIST is another writer's file.
+	try {
+		await writeFile(path, bytes, { flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") await rm(path, { force: true });
+		throw error;
+	}
 }
 
 function parseModelExport(value: unknown): AgentModelConfig | undefined {
@@ -4415,7 +4425,7 @@ const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number }> = [
 const ROUTING_MODEL_CARD_CHROME_ROWS = 11;
 
 type RoutingTableAction =
-	| { type: "load"; name: string }
+	| { type: "load"; name: string; refreshDefault?: AgentModelConfig }
 	| { type: "custom"; target: string; config: AgentModelConfig }
 	| { type: "use-session"; name: string; config?: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
 	| { type: "apply-global"; name: string; config: AgentModelConfig }
@@ -4456,9 +4466,12 @@ type RoutingTableButton = "use" | "default" | "save" | "switch-save" | "switch-d
  * means the save failed and the shown profile stays, edits intact; `refreshed`
  * is a save refused because another session changed the profile: the screen
  * shows its saved values with this screen's own edits on top (#3739 S4).
+ * `refreshDefault` carries the pre-save routing when the save already landed
+ * but its guarded refresh needs the async loop before showing the target tab.
  */
 type RoutingProfileSwitch =
 	| { file: AgentProfilesFile; sessionBoundName?: string; sessionBoundSnapshot?: boolean; pinWinner?: string; notices: string[]; feedback: string }
+	| { refreshDefault: AgentModelConfig }
 	| {
 		error: string;
 		refreshed?: { file: AgentProfilesFile; draft: AgentModelConfig; modeDraft?: OrchestratorMode; controlledEngineeringDraft?: boolean };
@@ -4809,16 +4822,20 @@ class RoutingTablePanel implements OverlayComponent {
 	private finish(result: RoutingTableResult): void {
 		if (this.completed) return;
 		if (result.type === "load" && this.switchProfile) {
-			this.showProfile(result.name, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering);
-			return;
+			const next = this.switchProfile(result.name, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering);
+			if (!("refreshDefault" in next)) {
+				this.showProfile(result.name, next);
+				return;
+			}
+			// The draft is already saved; only the guarded refresh and tab load remain.
+			result = { type: "load", name: result.name, refreshDefault: next.refreshDefault };
 		}
 		this.completed = true;
 		this.done(result);
 	}
 
 	/** Replaces the shown profile on this same screen, as a fresh open on that tab would. */
-	private showProfile(name: string, saveFirst?: AgentModelConfig, saveFirstMode?: OrchestratorMode, saveFirstControlledEngineering?: boolean): void {
-		const next = this.switchProfile!(name, saveFirst, saveFirstMode, saveFirstControlledEngineering);
+	private showProfile(name: string, next: Exclude<RoutingProfileSwitch, { refreshDefault: AgentModelConfig }>): void {
 		this.closeOverlay();
 		if ("error" in next) {
 			if (next.refreshed) {
@@ -6846,9 +6863,14 @@ async function runProfilesPanelAction(
 				return file;
 			}
 			const previousActive = beforeClaim.active;
-			// A saved default restores the routing it had before this save, not the save itself (#3484).
+			// Read the installed routing after confirmation, before any routing writes.
+			// A valid empty config owns the rollback just like a populated one (#3851).
+			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
+			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
+			// A dangling symlink still exists as a path, so it keeps the write-through path.
+			const deferRouting = installed?.status === "missing" && lstatSync(modelConfigPath(ctx.cwd), { throwIfNoEntry: false }) === undefined;
 			const previousActiveConfig = savedDefault !== undefined
-				? savedDefault.previousConfig
+				? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
 				: previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
 					? normalizeModelConfig(beforeClaim.profiles[previousActive]) ?? {}
 					: undefined;
@@ -6861,7 +6883,7 @@ async function runProfilesPanelAction(
 				let restored = previousActiveConfig === undefined ? "" : "routing";
 				if (routingWritten && previousActiveConfig !== undefined) {
 					try {
-						await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
+						if (!deferRouting) await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
 						// Materialize the previous profile again with the same
 						// replacement semantics, so the failed profile's routes do not
 						// linger in subagents.json or the agent frontmatter.
@@ -6911,18 +6933,20 @@ async function runProfilesPanelAction(
 				);
 				return restoredFile;
 			};
-			try {
-				await writeModelConfigAsync(ctx.cwd, normalized);
-			} catch (error) {
-				ctx.ui.notify(
-					`el Gentleman could not write ${sanitizeTerminalText(modelConfigPath(ctx.cwd))}: ${profilesErrorMessage(error)}`,
-					"warning",
-				);
-				return revertClaim(false);
-			}
-			// models.json holds the profile as written; the padding with clear
-			// entries only drives materialization, so agents the profile omits
-			// return to inherit instead of keeping a previously materialized route.
+			const publishRouting = async () => {
+				try {
+					await writeModelConfigAsync(ctx.cwd, normalized, deferRouting);
+					return true;
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not write ${sanitizeTerminalText(modelConfigPath(ctx.cwd))}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return false;
+				}
+			};
+			if (!deferRouting && !await publishRouting()) return revertClaim(false);
+			// Clear entries only drive materialization, not what goes into models.json.
 			let applyResult: { updated: number; skipped: number };
 			try {
 				applyResult = await applyModelConfigAsync(
@@ -6963,19 +6987,16 @@ async function runProfilesPanelAction(
 					orchestratorRollback = () => restoreOrchestratorSettings(settingsPath, previous);
 					orchestratorNote = `\nOrchestrator set to ${formatOrchestratorSelection(orchestratorEntry)} in ${sanitizeTerminalText(settingsPath)}.`;
 				}
-				// settings.json only governs future sessions. The session the user is
-				// sitting in keeps its model until told otherwise, which made a profile
-				// look applied while the orchestrator kept answering with the old one.
-				if (current()) {
-					if (orchestratorEntry.model) orchestratorNote += await switchLiveOrchestrator(ctx, live, orchestratorEntry, current, () => setFrozenDefaultOrchestrator(sessionId, orchestratorEntry));
-					else {
-						setFrozenDefaultOrchestrator(sessionId, undefined);
-						live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
-					}
+			}
+			// A deferred models.json publishes last, so rollback never creates or deletes it.
+			if (deferRouting && !await publishRouting()) return revertClaim(true);
+			// settings.json only governs future sessions; switch the live model separately.
+			if (current()) {
+				if (orchestratorEntry?.model) orchestratorNote += await switchLiveOrchestrator(ctx, live, orchestratorEntry, current, () => setFrozenDefaultOrchestrator(sessionId, orchestratorEntry));
+				else {
+					setFrozenDefaultOrchestrator(sessionId, undefined);
+					live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 				}
-			} else if (current()) {
-				setFrozenDefaultOrchestrator(sessionId, undefined);
-				live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 			}
 			// A pin that does not resolve changes nothing at launch, so the global apply
 			// above is what governs this repository. Saying so keeps a broken pin from
@@ -7454,11 +7475,19 @@ async function openProfilesPanelLoop(
 			return false;
 		}
 	};
+	const savePanelDraft = (name: string, config: AgentModelConfig, mode?: OrchestratorMode, controlled?: boolean) => {
+		// A refused write cannot use this baseline for rollback: it must match the
+		// store right before the save. The default comes from the store just written.
+		const before = cloneModelConfig(baselineOf(name).config);
+		if (!writeDraft(name, config, mode, controlled)) return undefined;
+		return { refreshDefault: file.active === name ? before : undefined };
+	};
 	const switchProfile: RoutingProfileSwitcher = (name, saveFirst, saveFirstMode, saveFirstControlledEngineering) => {
 		const previous = selectedName!;
 		// The open screen already took this visit's carried drafts; a refusal below sets fresh ones.
 		draftOverride = undefined;
-		if (saveFirst && !writeDraft(previous, saveFirst, saveFirstMode, saveFirstControlledEngineering)) {
+		const save = saveFirst && savePanelDraft(previous, saveFirst, saveFirstMode, saveFirstControlledEngineering);
+		if (saveFirst && !save) {
 			const error = feedback ?? `"${previous}" was not saved.`;
 			// A changed profile stays on screen rebased, as a reopen would show it (#3739 S4).
 			const refreshed = draftOverride !== undefined && hasOwnProfile(file.profiles, previous)
@@ -7470,6 +7499,7 @@ async function openProfilesPanelLoop(
 			controlledDraftOverride = undefined;
 			return refreshed ? { error, refreshed } : { error };
 		}
+		if (save?.refreshDefault !== undefined) return { refreshDefault: save.refreshDefault };
 		selectedName = name;
 		// The screen now shows this profile as the store holds it.
 		rememberBaseline(name);
@@ -7503,6 +7533,40 @@ async function openProfilesPanelLoop(
 		if (!isCommandContextActive(ctx)) throw stale;
 		return value;
 	};
+	// models.json follows the saved default through the same guarded apply as
+	// Make default (#3484), but refreshing it never re-pins or moves a pinned
+	// or explicitly bound session's live orchestrator.
+	async function refreshSavedDefault(name: string, preSaveRouting: AgentModelConfig): Promise<string> {
+		const saved = `Saved "${name}".`;
+		const hasWinningPin = () => resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
+		const notRefreshed = () => hasWinningPin()
+			? "global routing was not refreshed. In an unpinned repo, use Make default on the current default."
+			: "global routing was not refreshed; Make default refreshes it.";
+		if (!beginDesktopProfileApply()) {
+			return `${saved} Gentle Desktop is applying a profile right now, so the ${notRefreshed()}`;
+		}
+		try {
+			const savedRevision = profileRevision(file, name);
+			let changedMeanwhile = false;
+			const applyReport: ProfilesPanelReport = {
+				// Check the revision after confirmation: never take back a concurrent default or edit.
+				saveDraft: (current) => {
+					if (current.active === name && profileRevision(current, name) === savedRevision) return current;
+					changedMeanwhile = true;
+					throw new Error(`another session changed the default or "${name}" while the apply dialog was open; nothing was applied.`);
+				},
+			};
+			const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable) || hasWinningPin();
+			const config = cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {});
+			file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name, config }, applyReport, { keepLiveSession, previousConfig: preSaveRouting }));
+			if (applyReport.applied === true) return `${saved} New sessions use the updated default.`;
+			return changedMeanwhile
+				? `${saved} Another session changed the default or this profile meanwhile, so the ${notRefreshed()}`
+				: `${saved} The ${notRefreshed()}`;
+		} finally {
+			endDesktopProfileApply();
+		}
+	}
 	try {
 		await runProfilesPanelSteps();
 	} catch (error) {
@@ -7546,11 +7610,26 @@ async function openProfilesPanelLoop(
 			modeDraftOverride = undefined;
 			controlledDraftOverride = undefined;
 			const previous = selectedName;
-			if (result.saveFirst && !writeDraft(previous, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering)) {
-				draftOverride ??= result.saveFirst;
+			const saving = result.type === "save";
+			const draft = saving ? result.config : result.saveFirst;
+			let refreshDefault = result.type === "load" ? result.refreshDefault : undefined;
+			if (draft) {
+				const save = savePanelDraft(previous, draft,
+					saving ? result.orchestratorMode : result.saveFirstMode,
+					saving ? result.controlledEngineering : result.saveFirstControlledEngineering);
+				if (!save) {
+					draftOverride ??= draft;
+					continue;
+				}
+				refreshDefault = save.refreshDefault;
+			}
+			const saveStatus = refreshDefault !== undefined ? await refreshSavedDefault(previous, refreshDefault)
+				: draft ? `Saved "${previous}".` : "";
+			if (saving) {
+				feedback = saveStatus;
 				continue;
 			}
-			const savedNote = result.saveFirst ? `Saved "${previous}". ` : "";
+			const savedNote = saveStatus ? `${saveStatus} ` : "";
 			switch (result.type) {
 				case "close":
 					return;
@@ -7578,58 +7657,6 @@ async function openProfilesPanelLoop(
 					const keys = result.target === ROUTING_ALL_ROW ? modelAssignmentNames(ctx.cwd) : [result.target];
 					for (const key of keys) draftOverride[key] = { ...(draftOverride[key] ?? {}), model };
 					feedback = `${label}: model ${model}. Save keeps it in "${previous}".`;
-					continue;
-				}
-				case "save": {
-					// The profile's routing before this save: what a failed apply restores when no
-					// readable models.json says what is installed (#3484). The write below refuses
-					// unless the store on disk still holds this baseline, so it is what profiles.json
-					// had right before the save, even when another session changed it (#3739).
-					const preSaveRouting = cloneModelConfig(baselineOf(previous).config);
-					if (!writeDraft(previous, result.config, result.orchestratorMode, result.controlledEngineering)) {
-						draftOverride ??= result.config;
-						continue;
-					}
-					feedback = `Saved "${previous}".`;
-					// gentle-shell#3484: models.json is a copy of the default that only Make
-					// default refreshes, so saving the default runs that same guarded apply.
-					// `file` is the store the save just re-read and wrote, so the default is
-					// the one on disk now, not the one this screen opened with (#3739).
-					if (file.active !== previous) continue;
-					if (!beginDesktopProfileApply()) {
-						feedback = `Saved "${previous}". Gentle Desktop is applying a profile right now, so the global routing was not refreshed; Make default refreshes it.`;
-						continue;
-					}
-					try {
-						// A session bound through Enter, or in a repository whose pin wins, does not
-						// run the default, so its live orchestrator stays where it is.
-						// The claim re-reads the store after the apply dialog: when another session moved
-						// the default or changed this profile meanwhile, it writes nothing and applies
-						// no routing, so neither change is taken back with stale values (#3739).
-						const savedRevision = profileRevision(file, previous);
-						// A declined or failed earlier apply leaves the installed routing behind the
-						// profile, so a failed apply restores models.json as installed, not the profile.
-						const installed = readModelConfigFile(modelConfigPath(ctx.cwd));
-						const rollbackRouting = installed.status === "valid" ? cloneModelConfig(installed.config) : preSaveRouting;
-						let changedMeanwhile = false;
-						const applyReport: ProfilesPanelReport = {
-							saveDraft: (current) => {
-								if (current.active === previous && profileRevision(current, previous) === savedRevision) return current;
-								changedMeanwhile = true;
-								throw new Error(`another session changed the default or "${previous}" while the apply dialog was open; nothing was applied.`);
-							},
-						};
-						const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable)
-							|| resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
-						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name: previous, config: cloneModelConfig(normalizeModelConfig(file.profiles[previous]) ?? {}) }, applyReport, { keepLiveSession, previousConfig: rollbackRouting }));
-						feedback = applyReport.applied === true
-							? `Saved "${previous}". New sessions use the updated default.`
-							: changedMeanwhile
-								? `Saved "${previous}". Another session changed the default or this profile meanwhile, so the global routing was not refreshed; Make default refreshes it.`
-								: `Saved "${previous}". The global routing was not refreshed; Make default refreshes it.`;
-					} finally {
-						endDesktopProfileApply();
-					}
 					continue;
 				}
 				case "use-session": {

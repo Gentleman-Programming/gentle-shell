@@ -315,3 +315,17 @@ test("a token whose device was revoked is refused on the next request", async ()
 	assert.equal(auth.revoke(device.id), true);
 	assert.equal((await list(bridge, peer)).status, 401);
 });
+
+test("an admission answer the bridge does not know is a 500 that names nothing internal, and the bridge keeps serving", async () => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-intercom-bridge-"));
+	cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+	const auth = new ServeAuth({ devicesFile: join(root, "devices.json"), adminToken: "admin-token" });
+	const bridge = await startIntercomBridge({ auth, port: 0, inbox: { admit: () => "surprise" as unknown as PassiveIntercomAdmission }, list: async () => [] });
+	cleanups.push(() => bridge.close());
+	for (let i = 0; i < 2; i++) {
+		const answer = await httpCall(bridge.port, "POST", INTERCOM_ROUTES.send, { token: "admin-token", body: JSON.stringify({ to: "act-1", text: "hello" }) });
+		assert.equal(answer.status, 500);
+		assert.equal(answer.body.error.code, "internal");
+		assert.doesNotMatch(JSON.stringify(answer.body), /surprise/);
+	}
+});

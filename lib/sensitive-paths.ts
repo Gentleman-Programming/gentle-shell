@@ -15,7 +15,7 @@ const ENV_PATH_PATTERN = /(^|\/)\.env(?:$|[./_-])/;
 // cannot prove a file holds no secrets; it is the shared-template convention
 // this exception follows, and real or ambiguous names (`.env`, `.env.local`,
 // `.env.testing`) stay denied.
-const ENV_TEMPLATE_PATTERN = /(^|\/)\.env(?:[._-][^/._-]+?)?[._-](?:example|sample|template|dist)$/;
+const ENV_TEMPLATE_PATTERN = /(^|\/)\.env(?:[._-][^/._-]+)*[._-](?:example|sample|template|dist)$/;
 // The last path component is an env file name: `.env`, `.env.local`, not `.env/id_rsa`.
 const ENV_FILE_NAME = /(^|\/)\.env(?:[._-][^/]*)?$/;
 

@@ -592,9 +592,12 @@ const envTemplatePaths = [
 	".env.dist",
 	".env.production.example",
 	".env.staging.example",
+	".env.production.local.example",
+	".env.prod.eu.local.sample",
 	".env_example",
 	".env_sample",
 	"back/.env.production.example",
+	"back/.env.production.local.example",
 	"services/api/.env.example",
 ] as const;
 
@@ -605,6 +608,8 @@ const blockedEnvPaths = [
 	".env.production.local",
 	".env.testing",
 	".env.example.local",
+	".env.production.local.example.local",
+	".env.production.local.example/id_rsa",
 	"secrets/.env.example",
 	".ssh/.env.example",
 	".env.example/id_rsa",
@@ -637,8 +642,10 @@ test("env templates are allowed in bash reader and write forms (gentle-shell#838
 		"grep -n KEY .env.example",
 		"cat .env.example",
 		"cat .env.production.example",
+		"cat .env.production.local.example",
 		"cat .env_example",
 		"cat back/.env.production.example",
+		"cat back/.env.production.local.example",
 		"printf 'KEY=\\n' > .env.example",
 		"cp .env.example /tmp/x",
 		". ./.env.example",
@@ -655,6 +662,7 @@ test("real and ambiguous env files stay blocked in bash (gentle-shell#838)", asy
 		["grep TOKEN .env.production", ".env.production"],
 		["cat .env.testing", ".env.testing"],
 		["cat .env.example.local", ".env.example.local"],
+		["cat .env.production.local.example.local", ".env.production.local.example.local"],
 		["cat secrets/.env.example", "secrets/.env.example"],
 	] as const) {
 		assert.deepEqual(await call("bash", { command }), { block: true, reason: reason(path) }, command);

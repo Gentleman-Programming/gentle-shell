@@ -153,6 +153,7 @@ scope is refused, not narrowed.
 - On the connecting side, the credential is part of the peer entry in
   `<agentHome>/gentle-agents/intercom-peers.json`, under the agent home and
   owner-only. It is never stored in a repository.
+- On Windows the `0600`/`0700` modes are not enforced by POSIX permissions; the file is protected by the user profile's ACL.
 - Revocation takes effect at once: the device record is deleted, its outstanding
   tickets die, and any of its live streams are closed. The next list or send
   from that peer fails; nothing is queued for it, and re-linking requires a new

@@ -28,7 +28,10 @@ test("peer config is owner-only under the agent home and round-trips peers, cred
 		exposed: [{ sessionId: "session-backend", alias: "Backend" }],
 	};
 	assert.equal(writeIntercomPeers(home, config), path);
-	if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
+	if (process.platform !== "win32") {
+		assert.equal(statSync(path).mode & 0o777, 0o600);
+		assert.equal(statSync(dirname(path)).mode & 0o777, 0o700, "the directory holding the token file is owner-only");
+	}
 	assert.deepEqual(readIntercomPeers(home), { status: "valid", config });
 	assert.deepEqual(readdirSync(dirname(path)), ["intercom-peers.json"], "no temporary file is left behind");
 	assert.equal(JSON.parse(readFileSync(path, "utf8")).peers[0].token, WORKBOX.token, "the pairing token is stored for the peer");
@@ -104,6 +107,12 @@ test("a peer host with a character that changes a URL authority is rejected, whi
 		"tars.lan?x=1",
 		"tars.lan#frag",
 		"::1:8443:evil",
+		"tars<lan",
+		"tars>lan",
+		"tars^lan",
+		"tars|lan",
+		"tars%2elan",
+		"fe80::1%eth0",
 	];
 	for (const host of authorityChanging) {
 		assert.throws(
@@ -122,6 +131,54 @@ test("a peer host with a character that changes a URL authority is rejected, whi
 		const config: IntercomPeersConfig = { peers: [{ ...WORKBOX, host }], exposed: [] };
 		writeIntercomPeers(home, config);
 		assert.deepEqual(readIntercomPeers(home), { status: "valid", config }, host);
+	}
+});
+
+test("a peers or exposed list longer than 256 entries is refused on write and read, and nothing is used", (t) => {
+	const home = agentHome(t);
+	const path = intercomPeersPath(home);
+	const peers = Array.from({ length: 257 }, (_, index) => ({ ...TARS, name: `peer${index}` }));
+	const exposed = Array.from({ length: 257 }, (_, index) => ({ sessionId: `session${index}`, alias: `alias${index}` }));
+
+	const atCap: IntercomPeersConfig = { peers: peers.slice(0, 256), exposed: exposed.slice(0, 256) };
+	writeIntercomPeers(home, atCap);
+	assert.deepEqual(readIntercomPeers(home), { status: "valid", config: atCap }, "256 entries are accepted");
+	const before = readFileSync(path, "utf8");
+
+	assert.throws(() => writeIntercomPeers(home, { peers, exposed: [] }), {
+		name: "IntercomPeersError",
+		message: "intercom peers config must list at most 256 peers",
+	});
+	assert.throws(() => writeIntercomPeers(home, { peers: [WORKBOX], exposed }), {
+		name: "IntercomPeersError",
+		message: "intercom peers config must list at most 256 exposed sessions",
+	});
+	assert.equal(readFileSync(path, "utf8"), before, "the rejected writes changed nothing");
+
+	writeFileSync(path, JSON.stringify({ peers, exposed: [] }));
+	assert.deepEqual(readIntercomPeers(home), { status: "invalid", reason: "intercom peers config must list at most 256 peers" });
+	writeFileSync(path, JSON.stringify({ peers: [WORKBOX], exposed }));
+	assert.deepEqual(readIntercomPeers(home), { status: "invalid", reason: "intercom peers config must list at most 256 exposed sessions" });
+});
+
+test("a peers path that cannot be read is invalid, not missing, and nothing is used", (t) => {
+	const home = agentHome(t);
+	// A directory at the file path fails the read with EISDIR, not ENOENT.
+	mkdirSync(intercomPeersPath(home), { recursive: true });
+	assert.deepEqual(readIntercomPeers(home), { status: "invalid", reason: "intercom peers file could not be read" });
+});
+
+test("valid JSON with the wrong shape is invalid and nothing is used", (t) => {
+	const home = agentHome(t);
+	const path = intercomPeersPath(home);
+	mkdirSync(dirname(path), { recursive: true });
+	for (const shape of [[WORKBOX], { peers: [WORKBOX] }, { peers: {}, exposed: [] }, null]) {
+		writeFileSync(path, JSON.stringify(shape));
+		assert.deepEqual(
+			readIntercomPeers(home),
+			{ status: "invalid", reason: "intercom peers config must contain peers and exposed arrays" },
+			JSON.stringify(shape),
+		);
 	}
 });
 

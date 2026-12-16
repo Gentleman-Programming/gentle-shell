@@ -419,14 +419,14 @@ test("S8: the extension counts the lines of a session's untracked files", async 
 });
 
 test("GPUI-owned RPC keeps Herdr's file feed live and never publishes a failed status as clean", async (t) => {
-	let failed = false;
+	let status = { code: 0, stdout: " M file.ts\0" };
 	let statuses = 0;
 	const h = feedHarness(t, {
 		rootExists: () => true,
 		git: () => async (args) => {
 			if (args[0] === "status") {
 				statuses++;
-				return failed ? { code: 128, stdout: "" } : { code: 0, stdout: " M file.ts\0" };
+				return status;
 			}
 			return { code: 0, stdout: args[0] === "symbolic-ref" ? "main\n" : "" };
 		},
@@ -438,13 +438,21 @@ test("GPUI-owned RPC keeps Herdr's file feed live and never publishes a failed s
 	assert.equal(statuses, 1);
 	assert.equal(h.read().changes?.files[0].path, "file.ts");
 	assert.equal(h.read().project.dirty, 1);
-	failed = true;
+	status = { code: 128, stdout: "" };
 	h.fire("agent_settled", {}, ctx);
 	await settle();
 	h.clock.run();
 	assert.equal(statuses, 2);
 	assert.equal(h.read().changes, null);
 	assert.equal(h.read().project.dirty, null);
+
+	status = { code: 0, stdout: "" };
+	h.fire("agent_settled", {}, ctx);
+	await settle();
+	h.clock.run();
+	assert.equal(statuses, 3);
+	assert.deepEqual(h.read().changes?.files, []);
+	assert.equal(h.read().project.dirty, 0);
 });
 
 // ---- Store and debounce ----

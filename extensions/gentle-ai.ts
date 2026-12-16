@@ -44,7 +44,6 @@ import {
 	accessSync,
 	constants as fsConstants,
 	existsSync,
-	linkSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -63,6 +62,7 @@ import {
 	mkdir,
 	readFile,
 	readdir,
+	rm,
 	writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -3385,14 +3385,13 @@ async function writeModelConfigAsync(cwd: string, config: AgentModelConfig, crea
 	const cleaned = normalizeModelConfig(config) ?? {};
 	const bytes = `${JSON.stringify(cleaned, null, 2)}\n`;
 	if (!createOnly) return writeFile(path, bytes);
-	// Stage complete bytes, then link without replacing: a failed write or a
-	// concurrent creator leaves no models.json of ours behind (#3851).
-	const temporary = `${path}.${randomUUID()}.tmp`;
+	// Create only if absent (#3851). Any failure other than EEXIST means `wx`
+	// created the file, so it is ours to remove; EEXIST is another writer's file.
 	try {
-		await writeFile(temporary, bytes, { flag: "wx" });
-		linkSync(temporary, path);
-	} finally {
-		rmSync(temporary, { force: true });
+		await writeFile(path, bytes, { flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") await rm(path, { force: true });
+		throw error;
 	}
 }
 

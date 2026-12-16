@@ -5451,7 +5451,49 @@ test("Save and switch leaves missing models.json absent after a partial routing 
 	assert.match(profilesPanelFooter(reopened), /Saved "team"\. The global routing was not refreshed/);
 });
 
-test("#3851 verifier: Save and switch refreshes existing symlinked routing without replacing the link", { skip: process.platform === "win32" }, async (t) => {
+test("Save and switch keeps a models.json another session created before the deferred write (#3851)", async (t) => {
+	const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeStore({ team: staleTeamBefore, other: {} }, "team");
+	writeSettings();
+	const settingsBefore = readFileSync(settingsPath, "utf8");
+	const theirs = '{"worker":{"model":"openai/theirs"}}\n';
+	fixture.onInput((panel) => {
+		if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+		chooseOrchestrator(panel);
+		chooseModel(panel, "beta");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s");
+	});
+	let injected = false;
+	const write = fs.promises.writeFile;
+	try {
+		t.mock.method(fs.promises, "writeFile", async (...args: Parameters<typeof write>) => {
+			const data = args[1];
+			if (!injected && typeof data === "string" && data.includes('"orchestrator":') && data.includes('"worker":')) {
+				writeFileSync(fixture.globalPath, theirs);
+				injected = true;
+			}
+			return write(...args);
+		});
+		syncBuiltinESMExports();
+		await fixture.run("gentle:profiles");
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+
+	assert.equal(injected, true);
+	assert.equal(readFileSync(fixture.globalPath, "utf8"), theirs);
+	assert.deepEqual(fs.readdirSync(fixture.configHome).filter((name) => name.endsWith(".tmp")), []);
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), { orchestrator: { model: "openai/beta" }, worker: { model: "openai/beta" } });
+	assert.equal(readFileSync(settingsPath, "utf8"), settingsBefore);
+	assert.ok(fixture.notifications.some(({ message, severity }) => severity === "warning" && message.includes(fixture.globalPath) && /EEXIST/.test(message)));
+	assert.match(profilesPanelFooter(fixture.panels.at(-1)!), /Saved "team"\. The global routing was not refreshed/);
+});
+
+test("Save and switch refreshes an existing symlinked models.json through the link (#3851)", { skip: process.platform === "win32" }, async (t) => {
 	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
 	writeStore({ team: staleTeamBefore, other: {} }, "team");
 	writeSettings();

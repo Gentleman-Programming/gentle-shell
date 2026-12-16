@@ -228,6 +228,32 @@ test("CR and NBSP before a # do not open a comment (#3913)", () => {
 	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
 });
 
+// CodeRabbit on #3913: a `#` immediately after `$(` is at word start in the
+// new command substitution, so it opens a comment whose apostrophe cannot hide
+// the trailing backtick substitution.
+test("a # immediately after a command substitution opener opens a comment (#3913)", () => {
+	for (const command of [
+		"echo ${review_missing:-$(# don't\n printf ok)}; echo `rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo ${review_missing:-$(# don't\n printf ok)}; echo ok # `rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: closing `$()` does not end the shell word, so a `#`
+// immediately after it is literal and the backtick substitution remains
+// visible; a space before `#` still opens a genuine comment, and closing an
+// ordinary nested subshell keeps its operator word-start behavior.
+test("a # after a closing command substitution is literal, after a nested subshell is a comment (#3913)", () => {
+	for (const command of [
+		"echo $(printf ok)#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo $(printf ok) # `rm -rf data`",
+		"echo $( (printf ok)# `rm -rf data`\n)",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
 // Only a direct, unwrapped, unquoted `rm` exposes its literal targets; the
 // YOLO temp-scratch waiver has nothing to inspect anywhere else.
 test("exposes literal removal targets only for a direct top-level rm that runs before every other segment", () => {

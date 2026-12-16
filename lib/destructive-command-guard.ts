@@ -263,7 +263,9 @@ function removalTargets(args: readonly Token[]): string[] | undefined {
  * A `#` at word start in a shell context outside quotes opens a comment to
  * end of line: quotes and backticks inside it are inert, as they are in the
  * shell (#3689). Word start follows only shell whitespace (space, tab,
- * newline) or an operator. Inside an unquoted `${...}` expansion word `#` and
+ * newline) or an operator; a `$(` opener starts a new command word, while
+ * its closing `)` does not end the enclosing shell word (an ordinary nested
+ * subshell `)` keeps the operator behavior). Inside an unquoted `${...}` expansion word `#` and
  * `}` are literal except in a nested `$(...)` command substitution, where
  * comments are real again and its matching `)` ends the substitution without
  * closing the enclosing expansion (#3913).
@@ -297,16 +299,18 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 		} else if (char === "$" && quote === undefined) {
 			// `${` opens a parameter expansion; `$(` opens a command substitution
 			// where comments are real again; `$$` is the PID, so a following `{` is literal.
+			let opensCommandSubstitution = false;
 			if (text[index + 1] === "{") {
 				contexts.push({ kind: "expansion", parens: 0 });
 				index++;
 			} else if (text[index + 1] === "(") {
 				contexts.push({ kind: "shell", parens: 0 });
 				index++;
+				opensCommandSubstitution = true;
 			} else if (text[index + 1] === "$") {
 				index++;
 			}
-			wordStart = false;
+			wordStart = opensCommandSubstitution;
 		} else if (char === "}" && quote === undefined && current().kind === "expansion") {
 			contexts.pop();
 			wordStart = false;
@@ -314,9 +318,13 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 			current().parens++;
 			wordStart = true;
 		} else if (char === ")" && quote === undefined && current().kind === "shell" && contexts.length > 1) {
-			if (current().parens > 0) current().parens--;
-			else contexts.pop();
-			wordStart = true;
+			if (current().parens > 0) {
+				current().parens--;
+				wordStart = true;
+			} else {
+				contexts.pop();
+				wordStart = false;
+			}
 		} else if (char === "`") {
 			let end = index + 1;
 			while (end < text.length && text[end] !== "`") end += text[end] === "\\" ? 2 : 1;

@@ -26,7 +26,7 @@ import type { Api, AssistantMessage, Context, Model, ProviderEnv, ProviderHeader
 import type { completeSimple } from "@earendil-works/pi-ai/compat";
 import { SAFE_MODEL_ID_PATTERN, type ServiceTier } from "./model-routing-authority.ts";
 import { applyOpenAITier, supportsOpenAIFast } from "./openai-fast-tier.ts";
-import { redactedLine } from "./agents-protocol.ts";
+import { assistantErrorCategory, redactedLine, TERMINAL_ERROR_CATEGORY, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { readReviewerStream, type ReviewerStream, type ReviewerProgressObserver } from "./reviewer-stream.ts";
 
 // ---------------------------------------------------------------------------
@@ -114,6 +114,14 @@ export interface InProcessReviewerRequest {
 	readonly routingKey: string;
 	/** Where the routing's effort is set (e.g. "frozen session profile"); only named in refusal remedies. */
 	readonly routingSource?: string;
+	/**
+	 * Owner-configured fallback chain for this routing entry, in `profile-fallbacks`
+	 * form (`{ model: "provider/id", thinking? }`), never synthesized here. Walked
+	 * only on a terminal provider error: the next configured step runs the same
+	 * frozen prompt; the chain never gains a step and an exhausted chain refuses
+	 * exactly as before (no ambient default model, per the standing #4611 policy).
+	 */
+	readonly fallbacks?: ReadonlyArray<{ readonly model: string; readonly thinking?: string }>;
 }
 
 export type InProcessReviewerOutcome =
@@ -435,12 +443,30 @@ export function resolveInProcessReviewerModel(request: Pick<InProcessReviewerReq
 }
 
 /**
- * Runs one reviewer completion in-process: resolve the model, authenticate,
- * map the routing thinking label, and complete exactly one frozen prompt as
- * a single user message. Never retries, never falls back to another model,
- * never reads process.env — every seam is injected through `deps`.
+ * Terminal provider-error categories that advance the owner-configured chain:
+ * the policy set (limits move on, credentials move on, transient provider
+ * trouble moves on) plus the unknown-terminal catch-all, since a reviewer
+ * provider error the vocabulary does not recognize is exactly the observed
+ * quota case. Request-shaped refusals (`invalid_request`, `context_length`)
+ * never advance: another model would fail the same request the same way.
  */
-export async function runInProcessReviewer(request: InProcessReviewerRequest, deps: InProcessReviewerDeps): Promise<InProcessReviewerOutcome> {
+const REVIEWER_FALLBACKABLE: ReadonlySet<TerminalErrorCategory> = new Set([
+	TERMINAL_ERROR_CATEGORY.QUOTA,
+	TERMINAL_ERROR_CATEGORY.AUTH,
+	TERMINAL_ERROR_CATEGORY.RATE_LIMIT,
+	TERMINAL_ERROR_CATEGORY.PROVIDER_UNAVAILABLE,
+	TERMINAL_ERROR_CATEGORY.TIMEOUT,
+	TERMINAL_ERROR_CATEGORY.NETWORK,
+	TERMINAL_ERROR_CATEGORY.UNAVAILABLE,
+]);
+
+/**
+ * One reviewer completion attempt: resolve the model, authenticate, map the
+ * routing thinking label, and complete exactly one frozen prompt as a single
+ * user message. Never retries, never falls back to another model, never reads
+ * process.env — every seam is injected through `deps`.
+ */
+async function runOneInProcessReviewerAttempt(request: InProcessReviewerRequest, deps: InProcessReviewerDeps): Promise<InProcessReviewerOutcome> {
 	const began = performance.now();
 	let phase: "configuration" | "auth" | "completion" = "configuration";
 	let resolvedModel: Model<Api> | undefined, resolvedAssistant: AssistantMessage | undefined;
@@ -600,6 +626,8 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				return finish(refuse(
 					INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
 					`Reviewer completion failed for ${request.routingKey}: ${sanitizeErrorExcerpt(assistant.errorMessage ?? "unknown provider error")}`,
+					// Closed vocabulary only; an absent category is an aborted/deadline refusal.
+					{ errorCategory: assistantErrorCategory(assistant) },
 				));
 			}
 			if (assistant.content.some((part) => part.type === "toolCall")) {
@@ -638,4 +666,45 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 			if (observer !== undefined) void Promise.resolve(observer).catch(() => {});
 		} catch { /* Host diagnostics never affect classification or settlement. */ }
 	}
+}
+
+/** Owner-configured chain walking lives here alone: {@link runOneInProcessReviewerAttempt} is strictly single-shot. */
+export async function runInProcessReviewer(request: InProcessReviewerRequest, deps: InProcessReviewerDeps): Promise<InProcessReviewerOutcome> {
+	// Without a configured chain this is byte-for-byte the single-shot review;
+	// no additive evidence either.
+	if ((request.fallbacks ?? []).length === 0) return runOneInProcessReviewerAttempt(request, deps);
+	// Initial step first, then the chain in config order; a model already seen
+	// in this slot never re-runs, whatever the config repeated.
+	const chain: Array<{ model: string; thinking?: string }> = [{ model: request.selection, ...(request.thinking === undefined ? {} : { thinking: request.thinking }) }];
+	const seen = new Set<string>([request.selection]);
+	for (const step of request.fallbacks ?? []) {
+		if (seen.has(step.model)) continue;
+		seen.add(step.model);
+		chain.push(step);
+	}
+	const tried: string[] = [];
+	for (let index = 0; index < chain.length; index += 1) {
+		const step = chain[index]!;
+		const outcome = await runOneInProcessReviewerAttempt(
+			{ ...request, selection: step.model, ...(step.thinking === undefined ? {} : { thinking: step.thinking }) },
+			deps,
+		);
+		const category = outcome.kind === "refused" ? outcome.evidence?.errorCategory : undefined;
+		const fallbackable = outcome.kind === "refused" && outcome.code === INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED
+			&& typeof category === "string" && REVIEWER_FALLBACKABLE.has(category as TerminalErrorCategory);
+		if (fallbackable && index + 1 < chain.length) {
+			tried.push(step.model);
+			continue;
+		}
+		if (fallbackable && index + 1 === chain.length) {
+			tried.push(step.model);
+			return { ...outcome, evidence: { ...outcome.evidence, fallbackTried: tried } };
+		}
+		if (tried.length > 0) {
+			return { ...outcome, evidence: { ...outcome.evidence, fallbackTried: tried } };
+		}
+		return outcome;
+	}
+	// Unreachable: chain always starts with the initial step.
+	return runOneInProcessReviewerAttempt(request, deps);
 }

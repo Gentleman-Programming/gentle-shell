@@ -1113,3 +1113,28 @@ for (const transport of ["sse", "websocket", "websocket-cached", "auto", undefin
 		assert.equal(readLog(fixture.logPath).length, requests.length, "group preparation only materializes, never submits");
 	});
 }
+
+// #3779: the relay must thread the caller-owned fallbacks into the reviewer
+// completion request (nonempty chains verbatim, including thinking), and omit
+// the field entirely when the chain is absent or empty.
+test("a configured chain rides the reviewer completion request verbatim", async (t) => {
+	const fixture = harness(t);
+	const chain = [{ model: "b-nan/flash-3", thinking: "medium" }];
+	const { runReviewer, calls } = textReviewer(REVIEWER_TEXT);
+	await runReviewHostRelaySlot(relayRequest(fixture, { fallbacks: chain }), runReviewer);
+	assert.equal(calls.length, 1);
+	assert.deepEqual(calls[0]!.fallbacks, chain);
+	const preparedCalls = calls[0] as unknown as { fallbacks?: unknown };
+	assert.ok(preparedCalls.fallbacks !== undefined && Array.isArray(preparedCalls.fallbacks));
+});
+
+test("an absent or empty chain omits the fallbacks field from the completion request", async (t) => {
+	for (const fallbacks of [undefined, []] as const) {
+		const fixture = harness(t);
+		const { runReviewer, calls } = textReviewer(REVIEWER_TEXT);
+		const request = relayRequest(fixture, fallbacks === undefined ? {} : { fallbacks });
+		await runReviewHostRelaySlot(request, runReviewer);
+		assert.equal(calls.length, 1, `empty variant ${JSON.stringify(fallbacks)}`);
+		assert.equal(Object.hasOwn(calls[0] as object, "fallbacks"), false, `variant ${JSON.stringify(fallbacks)}`);
+	}
+});

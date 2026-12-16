@@ -44,6 +44,7 @@ import {
 	accessSync,
 	constants as fsConstants,
 	existsSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -3382,7 +3383,17 @@ async function writeModelConfigAsync(cwd: string, config: AgentModelConfig, crea
 	const path = modelConfigPath(cwd);
 	await mkdir(dirname(path), { recursive: true });
 	const cleaned = normalizeModelConfig(config) ?? {};
-	await writeFile(path, `${JSON.stringify(cleaned, null, 2)}\n`, createOnly ? { flag: "wx" } : undefined);
+	const bytes = `${JSON.stringify(cleaned, null, 2)}\n`;
+	if (!createOnly) return writeFile(path, bytes);
+	// Stage complete bytes, then link without replacing: a failed write or a
+	// concurrent creator leaves no models.json of ours behind (#3851).
+	const temporary = `${path}.${randomUUID()}.tmp`;
+	try {
+		await writeFile(temporary, bytes, { flag: "wx" });
+		linkSync(temporary, path);
+	} finally {
+		rmSync(temporary, { force: true });
+	}
 }
 
 function parseModelExport(value: unknown): AgentModelConfig | undefined {
@@ -6856,6 +6867,8 @@ async function runProfilesPanelAction(
 			// Read the installed routing after confirmation, before any routing writes.
 			// A valid empty config owns the rollback just like a populated one (#3851).
 			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
+			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
+			const deferRouting = installed?.status === "missing";
 			const previousActiveConfig = savedDefault !== undefined
 				? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
 				: previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
@@ -6870,7 +6883,7 @@ async function runProfilesPanelAction(
 				let restored = previousActiveConfig === undefined ? "" : "routing";
 				if (routingWritten && previousActiveConfig !== undefined) {
 					try {
-						if (savedDefault === undefined) await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
+						if (!deferRouting) await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
 						// Materialize the previous profile again with the same
 						// replacement semantics, so the failed profile's routes do not
 						// linger in subagents.json or the agent frontmatter.
@@ -6922,7 +6935,7 @@ async function runProfilesPanelAction(
 			};
 			const publishRouting = async () => {
 				try {
-					await writeModelConfigAsync(ctx.cwd, normalized, installed?.status === "missing");
+					await writeModelConfigAsync(ctx.cwd, normalized, deferRouting);
 					return true;
 				} catch (error) {
 					ctx.ui.notify(
@@ -6932,7 +6945,7 @@ async function runProfilesPanelAction(
 					return false;
 				}
 			};
-			if (savedDefault === undefined && !await publishRouting()) return revertClaim(false);
+			if (!deferRouting && !await publishRouting()) return revertClaim(false);
 			// Clear entries only drive materialization, not what goes into models.json.
 			let applyResult: { updated: number; skipped: number };
 			try {
@@ -6975,9 +6988,8 @@ async function runProfilesPanelAction(
 					orchestratorNote = `\nOrchestrator set to ${formatOrchestratorSelection(orchestratorEntry)} in ${sanitizeTerminalText(settingsPath)}.`;
 				}
 			}
-			// A saved default publishes last, so rollback never creates or deletes models.json.
-			// If it was missing, exclusive creation leaves a concurrent writer's file alone.
-			if (savedDefault !== undefined && !await publishRouting()) return revertClaim(true);
+			// A deferred models.json publishes last, so rollback never creates or deletes it.
+			if (deferRouting && !await publishRouting()) return revertClaim(true);
 			// settings.json only governs future sessions; switch the live model separately.
 			if (current()) {
 				if (orchestratorEntry?.model) orchestratorNote += await switchLiveOrchestrator(ctx, live, orchestratorEntry, current, () => setFrozenDefaultOrchestrator(sessionId, orchestratorEntry));

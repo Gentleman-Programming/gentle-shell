@@ -5393,12 +5393,82 @@ for (const installed of ["missing", "empty", "during confirmation"] as const) {
 		assert.equal(selectedProfileTitle(reopened), "other");
 		assert.match(profilesPanelFooter(reopened), /Saved "team"\. The global routing was not refreshed/);
 		if (installed === "missing") assert.equal(existsSync(fixture.globalPath), false);
-		else assert.equal(readFileSync(fixture.globalPath, "utf8"), installed === "empty" ? "{}\n" : otherRouting);
+		// Existing routing restores with 89576b437 semantics: content, not formatting.
+		else if (installed === "during confirmation") assert.deepEqual(JSON.parse(readFileSync(fixture.globalPath, "utf8")), JSON.parse(otherRouting));
+		else assert.equal(readFileSync(fixture.globalPath, "utf8"), "{}\n");
 		const agent = readFileSync(join(fixture.root, ".pi", "agents", "worker.md"), "utf8");
 		if (installed === "empty") assert.doesNotMatch(agent, /^model:/m);
 		else assert.match(agent, new RegExp(`^model: openai/${installed === "missing" ? "alpha" : "theirs"}$`, "m"));
 	});
 }
+
+test("Save and switch leaves missing models.json absent after a partial routing write (#3851)", async (t) => {
+	const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeStore({ team: staleTeamBefore, other: {} }, "team");
+	writeSettings();
+	const settingsBefore = readFileSync(settingsPath, "utf8");
+	const configFilesBefore = fs.readdirSync(fixture.configHome).sort();
+	fixture.onInput((panel) => {
+		if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+		chooseOrchestrator(panel);
+		chooseModel(panel, "beta");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s");
+	});
+	let injected = false;
+	const write = fs.promises.writeFile;
+	try {
+		t.mock.method(fs.promises, "writeFile", async (...args: Parameters<typeof write>) => {
+			const data = args[1];
+			if (typeof data !== "string" || !data.includes('"orchestrator":') || !data.includes('"worker":')) return write(...args);
+			await write(args[0], "{", args[2]);
+			injected = true;
+			throw Object.assign(new Error("ENOSPC: injected partial routing write"), { code: "ENOSPC" });
+		});
+		syncBuiltinESMExports();
+		await fixture.run("gentle:profiles");
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+
+	assert.equal(injected, true);
+	assert.deepEqual(fixture.confirmCalls.map(([title]) => title), ['Apply profile "team"?']);
+	const store = readValidProfilesStore(storePath);
+	assert.equal(store.active, "team");
+	assert.deepEqual(storedProfile(store.profiles.team), { orchestrator: { model: "openai/beta" }, worker: { model: "openai/beta" } });
+	assert.equal(existsSync(fixture.globalPath), false);
+	assert.equal(readFileSync(settingsPath, "utf8"), settingsBefore);
+	assert.deepEqual(fs.readdirSync(fixture.configHome).sort(), configFilesBefore, "no staging file remains");
+	assert.match(readFileSync(join(fixture.root, ".pi", "agents", "worker.md"), "utf8"), /^model: openai\/alpha$/m);
+	assert.deepEqual(fixture.liveSwitches, []);
+	assert.ok(fixture.notifications.some(({ message, severity }) => severity === "warning" && message.includes(fixture.globalPath) && /ENOSPC/.test(message)));
+	assert.ok(fixture.notifications.some(({ message }) => /could not apply profile "team"\. Restored: routing and settings\./.test(message)));
+	const reopened = fixture.panels.at(-1)!;
+	assert.equal(selectedProfileTitle(reopened), "other");
+	assert.match(profilesPanelFooter(reopened), /Saved "team"\. The global routing was not refreshed/);
+});
+
+test("#3851 verifier: Save and switch refreshes existing symlinked routing without replacing the link", { skip: process.platform === "win32" }, async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeStore({ team: staleTeamBefore, other: {} }, "team");
+	writeSettings();
+	const target = join(fixture.root, "managed-models.json");
+	writeFileSync(target, '{"worker":{"model":"openai/alpha"}}\n');
+	symlinkSync(target, fixture.globalPath);
+	fixture.onInput((panel) => {
+		if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s");
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(fs.readlinkSync(fixture.globalPath), target);
+	assert.equal(JSON.parse(readFileSync(target, "utf8")).worker.model, "openai/beta");
+});
 
 for (const { action, keys, target, approve, duplicate } of [
 	{ action: "tab (Yes)", keys: [RIGHT_KEY], target: "other", approve: true },

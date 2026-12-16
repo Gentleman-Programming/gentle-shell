@@ -378,7 +378,7 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 				if (inSubstitution && text.startsWith("case", index) && wordBoundary(index + 4) && current().commandPosition) {
 					current().cases.push("awaitIn");
 					current().commandPosition = false;
-				} else if (inSubstitution && text.startsWith("esac", index) && wordBoundary(index + 4) && (current().cases.at(-1) === "pattern" || current().cases.at(-1) === "body")) {
+				} else if (inSubstitution && text.startsWith("esac", index) && wordBoundary(index + 4) && current().commandPosition && (current().cases.at(-1) === "pattern" || current().cases.at(-1) === "body")) {
 					current().cases.pop();
 					current().commandPosition = false;
 				} else if (inSubstitution && text.startsWith("in", index) && wordBoundary(index + 2) && current().cases.at(-1) === "awaitIn") {

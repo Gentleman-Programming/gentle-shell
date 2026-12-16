@@ -270,6 +270,19 @@ test("a case-pattern terminator inside a command substitution does not close it 
 	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
 });
 
+// CodeRabbit on #3913: `esac` is a reserved word only in command position.
+// As an argument inside a case body it must not close the live case, or a
+// later pattern `)` would be mistaken for the substitution closer and hide a
+// backtick substitution behind `#`; whitespace before `#` still opens a comment.
+test("an esac argument inside a case body does not close the live case (#3913)", () => {
+	for (const command of [
+		"echo $(case x in x) printf esac;; y) printf ok;; esac)#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo $(case x in x) printf esac;; y) printf ok;; esac) # `rm -rf data`",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
 // CodeRabbit on #3913: `<(...)` and `>(...)` are word-producing process
 // substitutions, so a `#` immediately after their matching closer is literal
 // and the backtick substitution remains visible; `#` after whitespace or an

@@ -6868,7 +6868,8 @@ async function runProfilesPanelAction(
 			// A valid empty config owns the rollback just like a populated one (#3851).
 			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
 			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
-			const deferRouting = installed?.status === "missing";
+			// A dangling symlink still exists as a path, so it keeps the write-through path.
+			const deferRouting = installed?.status === "missing" && lstatSync(modelConfigPath(ctx.cwd), { throwIfNoEntry: false }) === undefined;
 			const previousActiveConfig = savedDefault !== undefined
 				? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
 				: previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)

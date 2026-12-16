@@ -5470,6 +5470,26 @@ test("#3851 verifier: Save and switch refreshes existing symlinked routing witho
 	assert.equal(JSON.parse(readFileSync(target, "utf8")).worker.model, "openai/beta");
 });
 
+// A dangling link (dotfile managers) keeps the 89576b437 path: write through it, do not defer.
+test("Save and switch writes through a dangling models.json symlink like the existing path (#3851)", { skip: process.platform === "win32" }, async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeStore({ team: staleTeamBefore, other: {} }, "team");
+	writeSettings();
+	const target = join(fixture.root, "managed-models.json");
+	symlinkSync(target, fixture.globalPath);
+	fixture.onInput((panel) => {
+		if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s");
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(fs.readlinkSync(fixture.globalPath), target);
+	assert.equal(JSON.parse(readFileSync(target, "utf8")).worker.model, "openai/beta");
+	assert.ok(!fixture.notifications.some(({ severity }) => severity === "warning"));
+});
+
 for (const { action, keys, target, approve, duplicate } of [
 	{ action: "tab (Yes)", keys: [RIGHT_KEY], target: "other", approve: true },
 	{ action: "tab (No)", keys: [RIGHT_KEY], target: "other", approve: false },

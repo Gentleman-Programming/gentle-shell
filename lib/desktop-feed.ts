@@ -16,6 +16,7 @@ import type { SessionStats } from "./shell-stats.ts";
 import type { DesktopJobEntry } from "./desktop-rpc-jobs.ts";
 import type { DesktopAgentEntry } from "./desktop-rpc-agents.ts";
 import type { DesktopUsageEntry } from "./desktop-rpc-usage.ts";
+import type { OpenDialog } from "./desktop-feed-dialogs.ts";
 import { oddPhaseLabel, type OddPhase } from "./odd-phase.ts";
 import { profileRoutingRows, readProfileOrchestrator, type OrchestratorMode } from "./agent-profiles.ts";
 import type { AgentModelConfig } from "./model-routing-authority.ts";
@@ -439,6 +440,16 @@ export function pendingQuestionFromTool(toolName: string, toolCallId: string, ar
 	const first = questions[0] ?? { question: "", header: null, options: [], multi: false, custom: false };
 	const desktop = !terminalOnly && questions.length === 1 && !first.multi && first.options.length > 0;
 	return { kind, tool: toolName, toolCallId: clipText(toolCallId), ...first, questions, promptKind: null, terminalOnly: !desktop, openedAt: new Date(now).toISOString() };
+}
+
+/** An open dialog the desktop may answer by its id (lib/desktop-feed-dialogs.ts; remote-dialog-answers S1, S3). */
+export function pendingDialog(dialog: OpenDialog): DesktopFeedPendingQuestion {
+	const question = clipText(dialog.title, DESKTOP_FEED_LIMITS.question);
+	const header = dialog.message ? clipText(dialog.message, DESKTOP_FEED_LIMITS.question) : null;
+	const options = dialog.options.slice(0, DESKTOP_FEED_LIMITS.options).map((label) => ({ label: clipText(label), description: null }));
+	const kind = dialog.kind === "consent" ? "consent" : "prompt";
+	const promptKind = dialog.kind === "consent" ? null : dialog.kind;
+	return { kind, tool: null, toolCallId: dialog.id, question, header, options, multi: false, custom: dialog.custom, questions: [{ question, header, options, multi: false, custom: dialog.custom }], promptKind, terminalOnly: false, openedAt: new Date(dialog.openedAt).toISOString() };
 }
 
 /** A pi extension dialog (select/confirm/input/editor) or a content-free blocker (consent, guarded command). */

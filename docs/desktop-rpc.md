@@ -1986,7 +1986,7 @@ Carries the session sections whose content changed since the last `session_snaps
   "kind": "event",
   "seq": 5,
   "event": "session_snapshot",
-  "data": { "sections": { "pendingQuestion": { "kind": "prompt", "question": "Pick one", "terminalOnly": true, "…": "…" } } }
+  "data": { "sections": { "pendingQuestion": { "kind": "prompt", "toolCallId": "dialog-1", "question": "Pick one", "terminalOnly": false, "…": "…" } } }
 }
 ```
 

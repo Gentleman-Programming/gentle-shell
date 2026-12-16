@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import pretty from "../extensions/pi-pretty.ts";
 import { setBundledInstallForTesting } from "../lib/gentle-shell-bundled.ts";
 
@@ -103,4 +108,50 @@ test("in a bundled install pi-pretty gets the agent home and Pi's tool factories
 	let kept: any;
 	await pretty({ on() {} }, { sdk }, async (_api: unknown, deps: unknown) => { kept = deps; }, bundledEnv);
 	assert.equal(kept.sdk, sdk);
+});
+
+// A fresh loader must not inherit the SDK imported by this test file.
+test("Windows Desktop RPC keeps pi-pretty without loading a second Pi SDK", { skip: process.platform !== "win32" }, (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "pretty-rpc-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const probe = String.raw`
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+const [sdk, extension] = process.argv.slice(1);
+process.argv = [process.execPath, fileURLToPath(new URL("./bundle/cli.js", sdk)), "--mode", "rpc"];
+const { DefaultResourceLoader, SettingsManager } = await import(new URL("./bundle/index.js", sdk));
+let duplicate = false;
+const observer = registerHooks({ load(url, context, next) {
+	if (url === sdk) duplicate = true;
+	return next(url, context);
+} });
+const loader = new DefaultResourceLoader({
+	cwd: process.cwd(), agentDir: process.env.PI_CODING_AGENT_DIR,
+	settingsManager: SettingsManager.inMemory({ packages: [] }),
+	noExtensions: true, additionalExtensionPaths: [extension],
+	noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+});
+await loader.reload();
+observer.deregister();
+const { extensions, errors } = loader.getExtensions();
+assert.deepEqual(errors, []);
+assert.equal(extensions.length, 1);
+const pretty = extensions[0];
+assert.deepEqual([...pretty.tools.keys()].sort(), ["bash", "find", "grep", "ls", "read"]);
+assert.deepEqual([...pretty.commands.keys()].sort(), ["fff-health", "fff-rescan"]);
+assert.deepEqual([...pretty.flags.keys()].sort(), ["pretty-fff-home-scan", "pretty-fff-root-scan"]);
+const path = join(process.cwd(), "sample.txt");
+writeFileSync(path, "example");
+const result = await pretty.tools.get("read").definition.execute("check", { path });
+assert.deepEqual(result.content, [{ type: "text", text: "example" }]);
+assert.equal(duplicate, false, "pi-pretty loaded the unbundled SDK again");
+`;
+	execFileSync(process.execPath, ["--input-type=module", "--eval", probe,
+		import.meta.resolve("@earendil-works/pi-coding-agent"), fileURLToPath(new URL("../extensions/pi-pretty.ts", import.meta.url))], {
+		cwd, env: { HOME: cwd, USERPROFILE: cwd, TEMP: cwd, TMP: cwd, PI_CODING_AGENT_DIR: join(cwd, "agent"),
+			PI_OFFLINE: "1", GENTLE_SHELL_INTERACTIVE_HOST: "1", GENTLE_PI_QUIET_TOOLS: "0", PRETTY_ENABLE_TOOLS: "ls" },
+	});
 });

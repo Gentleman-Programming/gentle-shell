@@ -13,10 +13,11 @@ export interface NanProviderOptions {
 	fetchImpl?: typeof fetch;
 	timeoutMs?: number;
 	/**
-	 * Notified after a refresh changes the plan-derived provider name. Pi's provider-composer
-	 * reads `base.name` once when a models.json overlay composes this provider, freezing the
-	 * plan label in the composed provider, and Pi never recomposes after discovery. A host that
-	 * composed this provider (for example by re-registering it) must react to see the live plan.
+	 * Best-effort notification after a refresh settles and changes the plan-derived provider
+	 * name. Pi's provider-composer snapshots `base.name` into a string when a models.json overlay
+	 * composes this provider, so a host that owns the composed provider must update its label
+	 * without restarting discovery. Notification runs detached from the refresh promise and a
+	 * throwing callback never changes the refresh outcome or masks a refresh error.
 	 */
 	onPlanNameChange?: () => void;
 }
@@ -300,6 +301,21 @@ function cloneCatalog(models: readonly NanChatModelConfig[]): NanChatModelConfig
 	return models.map(cloneModel);
 }
 
+/** Runs a host notification after the refresh promise settles without affecting its outcome. */
+function notifyBestEffort(callback: () => void): void {
+	try {
+		queueMicrotask(() => {
+			try {
+				callback();
+			} catch {
+				// Best-effort: a throwing host callback never changes discovery.
+			}
+		});
+	} catch {
+		// Best-effort scheduling can never change the refresh result.
+	}
+}
+
 /**
  * Returns true when importing Pi's per-API subpath fails because the subpath is missing or
  * unexported. Under Pi 1.8.0 extension loader aliasing, the stable subpath fails as CommonJS
@@ -438,9 +454,9 @@ function createCatalogConfig(options: NanProviderOptions = {}): {
 					if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); discoveredIds = [...ids]; verified = true; }
 				} });
 			} finally {
-				// Without an overlay Pi serves this provider directly and reads `name` per call;
-				// with one, only recomposition re-reads the live name, so notify the host either way.
-				if (plan() !== planBefore) options.onPlanNameChange?.();
+				// Detach from the refresh promise so the host is never re-entered and a throwing
+				// callback cannot reject a successful refresh or replace the original error.
+				if (plan() !== planBefore && options.onPlanNameChange) notifyBestEffort(options.onPlanNameChange);
 			}
 		},
 	};

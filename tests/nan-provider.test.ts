@@ -7,7 +7,7 @@ import type { RefreshModelsContext } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Provider } from "@earendil-works/pi-ai";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import nanProviderExtension from "../extensions/nan-provider.ts";
 import { createNanProviderConfig as createNativeProvider, isNanAdaptiveReasoningModel, nanPlanFromUsageCredits, NAN_ADAPTIVE_REASONING_MODEL_IDS, NAN_PROVIDER_BASE_URL, NAN_PROVIDER_ID, shouldFallbackToCompatCompletionsApi } from "../lib/nan-provider.ts";
 
@@ -60,6 +60,12 @@ function refreshContext(credential?: RefreshModelsContext["credential"]): Refres
 	};
 }
 
+// A host notification must run after the refresh promise settles; flush one turn so
+// assertions observe both the callback and any swallowed callback failure.
+function flushNotification(): Promise<void> {
+	return new Promise<void>((resolve) => queueMicrotask(resolve));
+}
+
 test("native login rejects an explicitly submitted empty key", async () => {
 	const provider = createNativeProvider();
 	await assert.rejects(async () => provider.auth.apiKey!.login!({
@@ -73,6 +79,7 @@ test("extension registers NaN with Pi's OpenAI-compatible and native API-key con
 	let registeredConfig: Provider | undefined;
 	nanProviderExtension({
 		registerProvider(provider: Provider) { registeredConfig = provider; },
+		on() { return () => {}; },
 	} as never);
 	assert.equal(registeredConfig?.id, NAN_PROVIDER_ID);
 	assert.equal(registeredConfig?.name, "NaN · Unknown plan");
@@ -714,6 +721,68 @@ test("the Gentle pair plus an unknown id is not the Gentle plan, while the exact
 	assert.equal(exact.name, "NaN · Gentle plan");
 });
 
+test("onPlanNameChange stays silent when a refresh does not change the plan", async () => {
+	let notifications = 0;
+	const provider = createNativeProvider({
+		fetchImpl: async (input) => String(input).endsWith("/usage")
+			? jsonResponse({ error: "denied" }, 401)
+			: jsonResponse({ data: [{ id: "deepseek-v4-flash" }, { id: "glm5.3-flash" }] }),
+		onPlanNameChange: () => { notifications++; },
+	});
+	const context = refreshContext({ type: "api_key", key: "same-key" });
+	const aborted = new AbortController();
+	aborted.abort();
+	await provider.refreshModels!({ ...context, signal: aborted.signal });
+	await flushNotification();
+	assert.equal(notifications, 0, "aborted initial discovery changes nothing");
+	await provider.refreshModels!(context);
+	await flushNotification();
+	assert.equal(notifications, 1, "proven plan notifies once");
+	await provider.refreshModels!(context);
+	await flushNotification();
+	assert.equal(notifications, 1, "same-key repeat must stay silent");
+	await provider.refreshModels!({ ...context, allowNetwork: false });
+	await flushNotification();
+	assert.equal(notifications, 1, "offline same-key refresh must stay silent");
+	await provider.refreshModels!({ ...context, signal: aborted.signal });
+	await flushNotification();
+	assert.equal(notifications, 1, "aborted same-key refresh must stay silent");
+});
+
+test("a throwing plan-name notification never changes the refresh outcome", async () => {
+	let notifications = 0;
+	const provider = createNativeProvider({
+		fetchImpl: gentleDiscoveryFetch,
+		onPlanNameChange: () => {
+			notifications++;
+			throw new Error("notification failed");
+		},
+	});
+	await assert.doesNotReject(provider.refreshModels!(refreshContext({ type: "api_key", key: "notify-key" })));
+	await flushNotification();
+	assert.equal(notifications, 1);
+	assert.equal(provider.name, "NaN · Gentle plan");
+
+	let failedNotifications = 0;
+	const failing = createNativeProvider({
+		fetchImpl: gentleDiscoveryFetch,
+		onPlanNameChange: () => {
+			failedNotifications++;
+			throw new Error("notification failed");
+		},
+	});
+	const errorContext: RefreshModelsContext = {
+		...refreshContext({ type: "api_key", key: "publish-key" }),
+		async publish(publication) {
+			publication.update?.();
+			throw new Error("publish failed");
+		},
+	};
+	await assert.rejects(failing.refreshModels!(errorContext), /publish failed/);
+	await flushNotification();
+	assert.equal(failedNotifications, 1);
+});
+
 // --- Real Pi composition (provider-composer + ModelRuntime) -------------------------------------
 //
 // Pi composes this provider whenever models.json defines a nan entry. The composer snapshots
@@ -728,6 +797,11 @@ interface ComposedRuntime {
 	composed: () => Provider | undefined;
 }
 
+interface ComposedOptions {
+	/** Runtime API key to store before the test flow; null keeps auth environment-only. */
+	runtimeApiKey?: string | null;
+}
+
 /**
  * Registers the extension into a real ModelRuntime whose models.json lives in a temp dir, with
  * `fetchImpl` installed as the process fetch for the whole flow: the extension's provider
@@ -738,6 +812,7 @@ async function withComposedNanProvider(
 	modelsJson: unknown,
 	fetchImpl: typeof fetch,
 	run: (composed: ComposedRuntime) => Promise<void>,
+	options: ComposedOptions = {},
 ): Promise<void> {
 	const dir = await mkdtemp(join(tmpdir(), "nan-composer-"));
 	const originalFetch = globalThis.fetch;
@@ -751,14 +826,29 @@ async function withComposedNanProvider(
 			refreshOnCreate: false,
 		});
 		const registrations: Provider[] = [];
+		const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
 		nanProviderExtension({
 			registerProvider(provider: Provider) {
 				registrations.push(provider);
 				runtime.registerNativeProvider(provider);
 			},
+			on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
+				const list = handlers.get(event) ?? [];
+				list.push(handler);
+				handlers.set(event, list);
+				return () => {};
+			},
 		} as never);
+		const modelRegistry = new ModelRegistry(runtime);
+		for (const handler of handlers.get("session_start") ?? []) {
+			await handler({ type: "session_start", reason: "startup" }, { modelRegistry });
+		}
 		// A runtime key synchronizes offline (no fetch), so the key is set before network refreshes.
-		await runtime.setRuntimeApiKey(NAN_PROVIDER_ID, "test-key");
+		if (options.runtimeApiKey === null) {
+			await runtime.refresh({ allowNetwork: false, providers: [NAN_PROVIDER_ID] });
+		} else {
+			await runtime.setRuntimeApiKey(NAN_PROVIDER_ID, options.runtimeApiKey ?? "test-key");
+		}
 		await run({ runtime, registrations, composed: () => runtime.getProvider(NAN_PROVIDER_ID) });
 	} finally {
 		globalThis.fetch = originalFetch;
@@ -780,9 +870,9 @@ const OVERRIDE_ONLY_MODELS_JSON = {
 	providers: { [NAN_PROVIDER_ID]: { modelOverrides: { "glm5.3-flash": { contextWindow: 500_000 } } } },
 };
 
-// The override composes the provider, the composer freezes "NaN · Unknown plan" at the
-// pre-discovery recompose, and only recomposition after discovery can show the plan. The
-// override itself must keep applying to the discovered models.
+// The override composes the provider, the composer snapshots "NaN · Unknown plan" at the
+// pre-discovery recompose, so the plan update must reach the composed provider in place.
+// The override itself must keep applying to the discovered models.
 test("a models.json override keeps the discovered plan live on the composed provider", async () => {
 	await withComposedNanProvider(OVERRIDE_ONLY_MODELS_JSON, gentleDiscoveryFetch, async ({ runtime, registrations, composed }) => {
 		await runtime.refresh({ allowNetwork: true, providers: [NAN_PROVIDER_ID] });
@@ -791,9 +881,38 @@ test("a models.json override keeps the discovered plan live on the composed prov
 		assert.equal(provider.name, "NaN · Gentle plan");
 		assert.deepEqual(provider.getModels().map((model) => model.id), ["deepseek-v4-flash", "glm5.3-flash"]);
 		assert.equal(provider.getModels().find((model) => model.id === "glm5.3-flash")?.contextWindow, 500_000);
-		// The plan change must have made the extension re-register the provider.
-		assert.ok(registrations.length >= 2, `registrations: ${registrations.length}`);
+		// Updating the composed metadata must not re-register or restart discovery.
+		assert.equal(registrations.length, 1, `registrations: ${registrations.length}`);
 	});
+});
+
+// Authenticating through NAN_API_KEY leaves no stored credential. The composed provider must
+// still show the proven plan and keep the discovered catalog after the refresh settles.
+test("a NAN_API_KEY discovery updates the composed plan without discarding models", async () => {
+	const previousKey = process.env.NAN_API_KEY;
+	process.env.NAN_API_KEY = "env-secret-key";
+	let modelRequests = 0;
+	const fetchImpl: typeof fetch = async (input, init) => {
+		assert.equal(new Headers(init?.headers).get("authorization"), "Bearer env-secret-key");
+		if (String(input).endsWith("/usage")) return jsonResponse({ error: "denied" }, 401);
+		modelRequests++;
+		return jsonResponse({ data: [{ id: "deepseek-v4-flash" }, { id: "glm5.3-flash" }] });
+	};
+	try {
+		await withComposedNanProvider(OVERRIDE_ONLY_MODELS_JSON, fetchImpl, async ({ runtime, registrations, composed }) => {
+			await runtime.refresh({ allowNetwork: true, providers: [NAN_PROVIDER_ID] });
+			const provider = composed();
+			assert.ok(provider);
+			assert.equal(provider.name, "NaN · Gentle plan");
+			assert.deepEqual(provider.getModels().map((model) => model.id), ["deepseek-v4-flash", "glm5.3-flash"]);
+			assert.equal(provider.getModels().find((model) => model.id === "glm5.3-flash")?.contextWindow, 500_000);
+			assert.equal(registrations.length, 1, `registrations: ${registrations.length}`);
+			assert.equal(modelRequests, 1, `model requests: ${modelRequests}`);
+		}, { runtimeApiKey: null });
+	} finally {
+		if (previousKey === undefined) delete process.env.NAN_API_KEY;
+		else process.env.NAN_API_KEY = previousKey;
+	}
 });
 
 // The user's explicit models.json name keeps precedence over the discovered plan.
@@ -818,7 +937,7 @@ test("without a models.json entry the provider name stays live without re-regist
 		assert.ok(provider);
 		assert.equal(provider.name, "NaN · Gentle plan");
 		assert.deepEqual(provider.getModels().map((model) => model.id), ["deepseek-v4-flash", "glm5.3-flash"]);
-		assert.ok(registrations.length >= 2, `registrations: ${registrations.length}`);
+		assert.equal(registrations.length, 1, `registrations: ${registrations.length}`);
 	});
 });
 

@@ -119,7 +119,8 @@ function probeGitCommonDirectoryV1(cwd: string): GitCommonDirectoryProbe {
 	} catch (error) {
 		const stderr = (error as { stderr?: unknown }).stderr;
 		const text = typeof stderr === "string" ? stderr : Buffer.isBuffer(stderr) ? stderr.toString("utf8") : "";
-		return /not a git repository/i.test(text) ? { status: "not-a-repository" } : { status: "failed" };
+		// Anchored to Git's discovery diagnostic line, never a pathname inside another error such as dubious ownership.
+		return /^fatal: not a git repository \(or any /m.test(text) ? { status: "not-a-repository" } : { status: "failed" };
 	}
 }
 
@@ -129,16 +130,27 @@ const CLONE_CONSENT_STORE_FILES = ["policy.json", "asked.json"] as const;
 /** A present-but-unresolvable clone authority fails closed on the clone instead of falling to a looser global. */
 const CLONE_CONSENT_FAIL_CLOSED: ReviewConsentPolicyResolution = { preset: "manual", levels: SAFE_LEVELS, source: "clone", malformed: true };
 
+/** `failed` is distinct from a confirmed non-repository so a hardlink guard can fail closed when the probe cannot rule out a store. */
+export type CloneConsentFileDiscoveryV1 =
+	| { status: "found"; paths: string[] }
+	| { status: "not-a-repository" }
+	| { status: "failed" };
+
 /**
  * Best-effort absolute paths of the clone-local review consent files: the
  * shared inodes a hardlink outside the store could alias without its
- * pathname naming the store. Empty when `cwd` is not inside a usable Git
- * clone. Identity-independent: a corrupt pinned identity must not blind the
- * model-tool alias guard.
+ * pathname naming the store. Identity-independent: a corrupt pinned identity
+ * must not blind the model-tool alias guard. Returns a distinct failure state
+ * so callers can fail closed on hardlinked aliases instead of treating a
+ * failed probe as having no clone store.
  */
-export function cloneConsentFilePathsV1(cwd: string): string[] {
+export function cloneConsentFilePathsV1(cwd: string): CloneConsentFileDiscoveryV1 {
 	const probe = probeGitCommonDirectoryV1(cwd);
-	return probe.status !== "found" ? [] : CLONE_CONSENT_STORE_FILES.map((file) => join(probe.commonDirectory, "gentle-pi", "review-consent", file));
+	if (probe.status !== "found") return { status: probe.status };
+	return {
+		status: "found",
+		paths: CLONE_CONSENT_STORE_FILES.map((file) => join(probe.commonDirectory, "gentle-pi", "review-consent", file)),
+	};
 }
 
 /**

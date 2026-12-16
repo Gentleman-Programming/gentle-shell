@@ -372,6 +372,58 @@ test("A store alias in a nested repository initialized after the first guarded w
  assert.equal((await f.execute("write",{path:join(cwd,"plain.txt"),content:"{}"})).executions,1);
 });
 
+test("Worktree hardlinks to the clone consent store are blocked when the clone probe fails", async t=>{
+ const f=fixture(t);f.input("Tidy the repository.");
+ execFileSync("git",["init","-q"],{cwd:f.cwd});
+ const store=join(f.cwd,".git","gentle-pi","review-consent");mkdirSync(store,{recursive:true});
+ writeFileSync(join(store,"policy.json"),`{"schema":"gentle-pi.review-consent-policy/v1","preset":"manual"}\n`,{mode:0o600});
+ writeFileSync(join(store,"asked.json"),`{"schema":"gentle-pi.review-consent-asked/v1"}\n`,{mode:0o600});
+ const aliases=["policy.json","asked.json"].map(storeFile=>{const path=join(f.cwd,`worktree-${storeFile}-alias.txt`);linkSync(join(store,storeFile),path);return path;});
+ const plain=join(f.cwd,"plain.txt");writeFileSync(plain,"plain\n");
+ const previous=process.env.GIT_DIR;
+ process.env.GIT_DIR=join(f.cwd,".git");
+ t.after(()=>{if(previous===undefined)delete process.env.GIT_DIR;else process.env.GIT_DIR=previous;});
+ for(const mode of ["normal","auto","yolo"]) {
+  f.setMode(mode);
+  for(const path of aliases) {
+   for(const toolName of ["write","edit"]) {
+    const input={path,content:"{}"};
+    assert.equal(f.runtime.guard({toolName,input},f.ctx)?.block,true,`${mode}: ${path} hardlink is denied when discovery fails`);
+    assert.equal((await f.execute(toolName,input)).executions,0,`${mode}: ${toolName} ${path}`);
+   }
+  }
+  for(const toolName of ["write","edit"]) {
+   const input={path:plain,content:"plain again\n"};
+   assert.equal(f.runtime.guard({toolName,input},f.ctx),undefined,`${mode}: ordinary file keeps ordinary behavior`);
+   assert.equal((await f.execute(toolName,input)).executions,1,`${mode}: ${toolName} ${plain}`);
+  }
+ }
+});
+
+test("A store directory symlink to an outside directory cannot alias single-link consent files", async t=>{
+ const f=fixture(t);f.input("Tidy the repository.");
+ execFileSync("git",["init","-q"],{cwd:f.cwd});
+ const outside=mkdtempSync(join(tmpdir(),"auto-consent-outside-"));
+ t.after(()=>rmSync(outside,{recursive:true,force:true}));
+ writeFileSync(join(outside,"policy.json"),`{"schema":"gentle-pi.review-consent-policy/v1","preset":"manual"}\n`,{mode:0o600});
+ writeFileSync(join(outside,"asked.json"),`{"schema":"gentle-pi.review-consent-asked/v1"}\n`,{mode:0o600});
+ const store=join(f.cwd,".git","gentle-pi","review-consent");
+ mkdirSync(join(f.cwd,".git","gentle-pi"),{recursive:true});
+ symlinkSync(outside,store);
+ for(const mode of ["normal","auto","yolo"]) {
+  f.setMode(mode);
+  for(const file of ["policy.json","asked.json"]) {
+   const path=join(store,file);
+   for(const toolName of ["write","edit"]) {
+    const input={path,content:"{}"};
+    assert.equal(f.runtime.guard({toolName,input},f.ctx)?.block,true,`${mode}: ${path} canonicalizes outside the store path`);
+    assert.equal((await f.execute(toolName,input)).executions,0,`${mode}: ${toolName} ${path}`);
+   }
+  }
+ }
+ assert.equal(f.requests.length,0,"single-link store aliases never reach the classifier");
+});
+
 test("Permission authority, aliases and parent directories remain protected in every mode", async t=>{
  const f=fixture(t);f.input("Update companion tools without changing permissions.");
  const home=join(f.cwd,"config");mkdirSync(home);

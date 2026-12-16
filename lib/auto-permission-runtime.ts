@@ -439,11 +439,16 @@ export class AutoPermissionRuntime {
      resolve(projectHome,"runtime-guardrails.json")].some(path=>within(canonical(path),target)))return true;
     // A path outside the store can alias a clone consent file without its pathname naming the store (hardlink or a
     // store whose common directory lies elsewhere): match the inode for any existing regular file. Discovery runs on
-    // demand and is never cached, so a later git init in this cwd still resolves its own store. Best effort: an
-    // unprobed or uninspectable clone keeps the ordinary path rules below.
+    // demand and is never cached, so a later git init in this cwd still resolves its own store. When discovery failed
+    // (for example an inherited GIT_DIR) a hardlinked target cannot be ruled out as a store alias and is denied; an
+    // ordinary single-link file outside the store keeps the ordinary path rules below.
     try {
      const stat=lstatSync(target,{throwIfNoEntry:false});
-     if(stat?.isFile() && cloneConsentFilePathsV1(ctx.cwd).some(path=>{const store=lstatSync(path,{throwIfNoEntry:false});return store!==undefined && store.dev===stat.dev && store.ino===stat.ino;}))return true;
+     if(stat?.isFile()) {
+      const discovery=cloneConsentFilePathsV1(ctx.cwd);
+      if(discovery.status==="found" && discovery.paths.some(path=>{const store=lstatSync(path,{throwIfNoEntry:false});return store!==undefined && store.dev===stat.dev && store.ino===stat.ino;}))return true;
+      if(discovery.status==="failed" && stat.nlink>1)return true;
+     }
     } catch { /* The path rules below still decide. */ }
     if(!within(target,home))return false;
     // A shared inode can alias policy without changing the canonical path.

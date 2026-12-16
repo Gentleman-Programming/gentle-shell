@@ -202,6 +202,21 @@ test("an inherited GIT_DIR fails the clone probe closed to asking instead of fal
 	assert.equal(reviewConsentActionForRisk(resolution, "medium"), "ask");
 });
 
+test("a failing probe whose pathname contains 'not a git repository' fails closed instead of falling to global", (t) => {
+	const { options } = fixture(t);
+	const parent = mkdtempSync(join(tmpdir(), "gentle-pi-review-consent-pathname-"));
+	t.after(() => rmSync(parent, { recursive: true, force: true }));
+	const clone = join(parent, "not a git repository repo");
+	mkdirSync(clone);
+	writeFileSync(join(clone, ".git"), "gitdir: /nonexistent/not a git repository/missing\n");
+	writeReviewConsentPolicy("global", clone, "unattended", options);
+	const resolution = resolveReviewConsentPolicy(clone, options);
+	assert.equal(resolution.source, "clone");
+	assert.equal(resolution.malformed, true);
+	assert.equal(reviewConsentActionForRisk(resolution, "high"), "ask");
+	assert.equal(reviewConsentActionForRisk(resolution, "medium"), "ask");
+});
+
 test("a symlinked or group/world-writable policy file is never honored", (t) => {
 	if (process.platform === "win32") return;
 	const { root, options, configHome } = fixture(t);

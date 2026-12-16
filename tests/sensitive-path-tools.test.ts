@@ -673,6 +673,24 @@ test("a shell-expanded env template word does not take the template exemption (g
 	}
 });
 
+// A globbed word is not a literal template path either: bash expands
+// `[s]ecrets/.env.example` to `secrets/.env.example`, so the literal word skips
+// the `secrets/` pattern and must not take the template exemption either.
+// Plain fixed template paths remain allowed.
+test("a globbed env template word does not take the template exemption (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const [command, path] of [
+		["cat [s]ecrets/.env.example", "[s]ecrets/.env.example"],
+		["cat se*rets/.env.example", "se*rets/.env.example"],
+		["cat secret?/.env.example", "secret?/.env.example"],
+	] as const) {
+		assert.deepEqual(await call("bash", { command }), { block: true, reason: reason(path) }, command);
+	}
+	for (const command of ["cat .env.example", "cat .env.production.example", "git add .env.example"]) {
+		assert.equal(await call("bash", { command }), undefined, command);
+	}
+});
+
 test("real and ambiguous env files stay blocked in bash (gentle-shell#838)", async () => {
 	const call = toolCall();
 	for (const [command, path] of [

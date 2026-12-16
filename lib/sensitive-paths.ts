@@ -16,14 +16,16 @@ const ENV_PATH_PATTERN = /(^|\/)\.env(?:$|[./_-])/;
 // this exception follows, and real or ambiguous names (`.env`, `.env.local`,
 // `.env.testing`) stay denied.
 const ENV_TEMPLATE_PATTERN = /(^|\/)\.env(?:[._-][^/._-]+)*[._-](?:example|sample|template|dist)$/;
-// A template path is exempt only when it is a literal path: shell expansion or
+// A template path is exempt only when it is a literal path: shell expansion,
 // control characters (the guard's SHELL_SCRIPT_SYNTAX set minus whitespace,
-// which may be quoted prose such as `add ./.env.example`) mean the shell
-// expands or interprets the word, so the exemption must not skip the guard's
-// script check. Without this, `.env.$X.example` matches ENV_TEMPLATE_PATTERN
-// and the guard's non-sensitive `continue` skips the script deny
-// (gentle-shell#838).
-const ENV_TEMPLATE_SHELL_SYNTAX = /[;|&<>(){}$`'"\\]/;
+// which may be quoted prose such as `add ./.env.example`), or glob syntax
+// (`*`, `?`, `[...]`) mean the shell expands or interprets the word, so the
+// exemption must not skip the guard's script check. Without this,
+// `.env.$X.example` matches ENV_TEMPLATE_PATTERN and the guard's non-sensitive
+// `continue` skips the script deny; `[s]ecrets/.env.example` also takes the
+// template exemption while bash expands it to a `secrets/` path, skipping the
+// reader deny (gentle-shell#838).
+const ENV_TEMPLATE_SHELL_SYNTAX = /[;|&<>(){}$`'"\\*?\[\]]/;
 // The last path component is an env file name: `.env`, `.env.local`, not `.env/id_rsa`.
 const ENV_FILE_NAME = /(^|\/)\.env(?:[._-][^/]*)?$/;
 

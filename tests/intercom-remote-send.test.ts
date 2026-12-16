@@ -212,6 +212,24 @@ test("an oversized message is refused locally, so the peer never receives it", a
 	assert.deepEqual(inbox.drainLocal(), []);
 });
 
+test("a destination outside 1-128 characters is refused locally before any connection, and 128 still reaches the bridge", async () => {
+	const { bridge, inbox, token } = await fixture();
+	const hop = await countingHop(bridge.port);
+	cleanups.push(() => hop.close());
+	const peer = linkedPeer(bridge, token(["intercom"]), { port: hop.port });
+
+	// The bridge answers an invalid destination with 400, which maps to `invalid-message`: the local refusal is the same status.
+	for (const to of ["", "a".repeat(129)]) {
+		assert.deepEqual(await sendRemoteIntercomMessage({ peer, to, text: "hello" }), { status: "invalid-message" }, `to of ${to.length} characters`);
+	}
+	assert.equal(hop.connections(), 0, "no connection is attempted for an invalid destination");
+	assert.deepEqual(inbox.drainLocal(), []);
+
+	// 128 characters passes the local check and reaches the bridge, which reports the unknown activation.
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: "a".repeat(128), text: "hello" }), { status: "inactive" });
+	assert.equal(hop.connections(), 1);
+});
+
 /** A TCP server that accepts connections and then stays silent: the worst a peer can do without closing. */
 async function silentServer(tls: false): Promise<{ port: number; close: () => void }>;
 async function silentServer(tls: true, cert: { certPem: string; keyPem: string }): Promise<{ port: number; close: () => void }>;

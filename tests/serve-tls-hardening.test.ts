@@ -1,13 +1,14 @@
 // Fixes on top of the code vendored from #3529, from the #3763 review: a pinned
 // socket keeps an error listener after the handshake, and a listener caps the
-// connections still waiting for their first byte.
+// connections still waiting for their first byte. From the #3766 review: a
+// server certificate without raw DER is refused, not a throw in the handler.
 import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createServer as createTlsServer } from "node:tls";
+import { createServer as createTlsServer, TLSSocket } from "node:tls";
 import { connectPinned, createServeListener, loadOrCreateServeTls, peekFingerprint, SNIFF_LIMIT } from "../lib/serve-tls.ts";
 
 const roots: string[] = [];
@@ -32,6 +33,22 @@ test("a pinned or peeked socket survives an error after the handshake instead of
 	assert.doesNotThrow(() => peeked.emit("error", new Error("late reset")));
 	assert.equal(pinned.destroyed, true);
 	assert.equal(peeked.destroyed, true);
+});
+
+test("a server certificate without raw DER is refused with no_certificate and the socket closed, never a throw in the handshake handler", async (t) => {
+	const tls = identity();
+	const closed: Promise<void>[] = [];
+	const server = createTlsServer({ key: tls.keyPem, cert: tls.certPem }, () => {});
+	server.on("connection", (s: Socket) => closed.push(new Promise((r) => s.once("close", () => r()))));
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	t.after(() => server.close());
+	const { port } = server.address() as AddressInfo;
+	// Node returns `{}` from getPeerCertificate when the peer sent no certificate.
+	t.mock.method(TLSSocket.prototype, "getPeerCertificate", () => ({}));
+	await assert.rejects(connectPinned({ host: "127.0.0.1", port }, tls.fingerprint), { code: "no_certificate", message: "the server presented no certificate" });
+	await assert.rejects(peekFingerprint({ host: "127.0.0.1", port }), { code: "no_certificate", message: "the server presented no certificate" });
+	assert.equal(closed.length, 2, "both handshakes reached the server");
+	await Promise.all(closed);
 });
 
 test("connections still waiting for their first byte are capped; the next one is closed at once", async (t) => {

@@ -345,6 +345,8 @@ export function isLocalPeer(socket                                              
 /** The first byte of a TLS ClientHello record. */
 const TLS_HANDSHAKE = 0x16;
 const SNIFF_TIMEOUT_MS = 20_000;
+/** Connections still waiting for their first byte; one more is closed at once. */
+export const SNIFF_LIMIT = 64;
 const TLS_REQUIRED = JSON.stringify({ error: { code: "tls_required", message: "This server speaks HTTPS on the network: connect with https:// and pin its certificate fingerprint" } });
 
 
@@ -371,6 +373,7 @@ export function createServeListener(options                                     
 	const secure = tlsOptions ? createHttpsServer(tlsOptions) : undefined;
 	if (secure) options.setup(secure, "tls");
 	let relayed                         ;
+	let sniffing = 0;
 	const track = (socket        ) => {
 		sockets.add(socket);
 		socket.once("close", () => sockets.delete(socket));
@@ -380,10 +383,16 @@ export function createServeListener(options                                     
 		track(socket);
 		socket.on("error", () => socket.destroy());
 		if (!secure) return void plain.emit("connection", socket);
+		if (sniffing >= SNIFF_LIMIT) return void socket.destroy();
+		sniffing++;
+		let waiting = true;
+		const sniffed = () => { if (waiting) { waiting = false; sniffing--; } };
+		socket.once("close", sniffed);
 		const local = isLocalPeer(socket);
 		const timer = setTimeout(() => socket.destroy(), SNIFF_TIMEOUT_MS);
 		socket.once("data", (chunk        ) => {
 			clearTimeout(timer);
+			sniffed();
 			socket.pause();
 			socket.unshift(chunk);
 			if (chunk[0] === TLS_HANDSHAKE) secure.emit("connection", socket);
@@ -433,6 +442,7 @@ export function connectPinned(target                                            
 			return reject(Object.assign(new Error(`certificate fingerprint ${seen} is not the pinned ${fingerprint}`), { code: "fingerprint_mismatch", seen }));
 		}
 		socket.off("error", reject);
+		socket.on("error", () => socket.destroy());
 		resolve(socket);
 	});
 	return promise;
@@ -445,6 +455,7 @@ export function peekFingerprint(target                                          
 	socket.once("error", reject);
 	socket.once("secureConnect", () => {
 		socket.off("error", reject);
+		socket.on("error", () => socket.destroy());
 		resolve({ socket, fingerprint: certificateFingerprint(socket.getPeerCertificate(false).raw) });
 	});
 	return promise;

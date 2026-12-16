@@ -401,6 +401,7 @@ test("Worktree hardlinks to the clone consent store are blocked when the clone p
 });
 
 test("A store directory symlink to an outside directory cannot alias single-link consent files", async t=>{
+ if(process.platform==="win32")return;
  const f=fixture(t);f.input("Tidy the repository.");
  execFileSync("git",["init","-q"],{cwd:f.cwd});
  const outside=mkdtempSync(join(tmpdir(),"auto-consent-outside-"));

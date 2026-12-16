@@ -277,13 +277,14 @@ export class DesktopVoiceBridge {
 			voiceHome: this.options.voiceHome,
 			env: this.options.env,
 			maxRecordingMs: minutes * 60_000,
+			stopOnSilence: true,
 			onPartial: (text) => {
 				this.pendingPartial = text;
 				this.queueStatus();
 			},
 			onStateChange: (state) => {
 				this.queueStatus();
-				// The recording limit ends capture by itself: collect the outcome
+				// Silence or the recording limit can end capture: collect the outcome
 				// exactly like a stop, so the transcript still crosses once.
 				if (state === "finished" && this.session === session && !this.stopping) this.collect(session);
 			},

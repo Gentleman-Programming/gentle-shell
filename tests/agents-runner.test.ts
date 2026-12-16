@@ -2818,8 +2818,9 @@ test("a subagent that runs out of quota switches its child to the next model in 
 });
 
 test("an inherited-model child settled in the same chunk as its get_state reply still attempts the configured fallback", async () => {
-	const h = harness({ state: { model: { provider: "fb-inherited", id: "primary" } }, hold: (command) => command.type === "get_state" });
-	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "fb-next/second" }] }));
+	const fallbacks: Array<{ from: string; to: string; category: string }> = [];
+	const h = harness({ state: { model: { provider: "fb-inherited", id: "primary" } }, hold: (command) => command.type === "get_state", onFallback: (_task, change) => { fallbacks.push({ from: change.from, to: change.to, category: change.category }); } });
+	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "fb-inherited/primary" }, { model: "fb-next/second" }] }));
 	await tick();
 	assert.equal(h.store.get(task.id)?.model, "default", "the held get_state reply has not been applied yet");
 	const child = h.children[0]!;
@@ -2833,8 +2834,40 @@ test("an inherited-model child settled in the same chunk as its get_state reply 
 	(child.child.stdout as PassThrough).write(chunk);
 	for (let i = 0; i < 6; i++) await tick();
 	assert.notEqual(h.store.get(task.id)?.status, TASK_STATUS.FAILED, "the task is still alive for the fallback");
-	assert.deepEqual(child.written.filter((command) => command.type === "set_model").map((command) => [command.provider, command.modelId]), [["fb-next", "second"]], "the eligible quota failure attempts the next configured model");
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model").map((command) => [command.provider, command.modelId]), [["fb-next", "second"]], "the eligible quota failure attempts the next configured model instead of reselecting the inherited primary");
+	assert.deepEqual(fallbacks, [{ from: "fb-inherited/primary", to: "fb-next/second", category: "quota" }]);
 	assert.equal(h.store.get(task.id)?.model, "fb-next/second");
+	const cooled = harness({ state: {} });
+	const cooledTask = cooled.runner.run(request({ model: { provider: "fb-inherited", id: "primary" }, fallbacks: [{ model: "fb-next/second" }] }));
+	await tick();
+	const cooledArgs = cooled.spawnOptions[0]!.args;
+	assert.equal(cooledArgs[cooledArgs.indexOf("--model") + 1], "fb-next/second:high", "the exhausted inherited primary is cooling down for later launches");
+	cooled.runner.cancel(cooledTask.id);
+	await tick();
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done on the fallback" }], stopReason: "stop" }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "done on the fallback");
+});
+
+test("an inherited-model child whose get_state reports no model still walks the chain through the unresolved sentinel", async () => {
+	const h = harness({ state: { model: null }, hold: (command) => command.type === "get_state" });
+	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "fb-nomodel/first" }, { model: "fb-nomodel/second" }] }));
+	await tick();
+	const child = h.children[0]!;
+	const getState = child.written.find((command) => command.type === "get_state");
+	assert.ok(getState, "get_state was sent at launch");
+	const chunk = [
+		{ type: "response", id: getState.id, command: "get_state", success: true, data: { sessionFile: "/sessions/child.jsonl", model: null } },
+		{ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "402 insufficient_balance: credits exhausted" }] },
+		{ type: "agent_settled" },
+	].map((value) => JSON.stringify(value)).join("\n") + "\n";
+	(child.child.stdout as PassThrough).write(chunk);
+	for (let i = 0; i < 6; i++) await tick();
+	assert.notEqual(h.store.get(task.id)?.status, TASK_STATUS.FAILED, "the task is still alive for the fallback");
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model").map((command) => [command.provider, command.modelId]), [["fb-nomodel", "first"]], "with no reported model, the sentinel picks the first chain step");
+	assert.equal(h.store.get(task.id)?.model, "fb-nomodel/first");
 	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done on the fallback" }], stopReason: "stop" }] });
 	child.emit({ type: "agent_settled" });
 	const done = await h.runner.waitFor(task.id);

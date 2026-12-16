@@ -50,6 +50,9 @@ import { DesktopBackgroundSubagentsBridge } from "../lib/desktop-background-suba
 import { DESKTOP_PROFILE_BINDING_EVENTS, DESKTOP_PROFILE_BINDING_METHODS, DesktopProfileBindingBridge } from "../lib/desktop-rpc-profile-binding.ts";
 import { DESKTOP_AUTH_EVENTS, DESKTOP_AUTH_METHODS } from "../lib/desktop-rpc-auth.ts";
 import { DesktopAuthBridge } from "../lib/desktop-auth-service.ts";
+import { DESKTOP_VAULT_EVENTS, DESKTOP_VAULT_METHODS, DesktopVaultBridge } from "../lib/desktop-rpc-vault.ts";
+import { createDesktopActivityTimeline } from "../lib/desktop-feed-actions.ts";
+import { desktopSessionBusy } from "../lib/desktop-activity.ts";
 import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import type { DesktopChangeTimers, DesktopDirectoryWatch } from "../lib/desktop-rpc-config-watch.ts";
 
@@ -144,6 +147,29 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	const profileBinding = new DesktopProfileBindingBridge(pi);
 	const backgroundSubagents = new DesktopBackgroundSubagentsBridge(pi);
 	const agentDefinitions = new DesktopAgentDefinitionsBridge(options.agentDefinitionsLocation === undefined ? {} : { location: options.agentDefinitionsLocation });
+	// The vault's two escalating calls are refused while the session is busy, on
+	// the activity timeline and 2 s quiet window the desktop feed uses for
+	// escalations (lib/desktop-feed-actions.ts): busy is the agent working, or a
+	// background job or a subagent of this session running (lib/desktop-activity.ts).
+	let activity = createDesktopActivityTimeline();
+	const work: { working: boolean; ctx: ExtensionContext | undefined; jobs: { status: string }[] | undefined; agents: { status: string }[] | undefined } = { working: false, ctx: undefined, jobs: undefined, agents: undefined };
+	const listOf = (value: unknown) => (Array.isArray(value) ? (value as { status: string }[]) : undefined);
+	const markActivity = () => {
+		try { activity.set(desktopSessionBusy(work)); } catch { /* never break the channel */ }
+	};
+	const vaultBusy = async (): Promise<boolean> => {
+		// Read the owners now first: an activity no event announced still counts.
+		const [listedJobs, listedSubagents] = await Promise.all([
+			jobs.handle("list_jobs", {}).catch(() => undefined),
+			agents.handle("list_subagents", {}).catch(() => undefined),
+		]);
+		// Without an answer the last known state stands.
+		if (listedJobs?.ok) work.jobs = listOf(listedJobs.data.jobs);
+		if (listedSubagents?.ok) work.agents = listOf(listedSubagents.data.agents);
+		markActivity();
+		return activity.busyAt(Date.now());
+	};
+	const vault = new DesktopVaultBridge(vaultBusy);
 	const domain: DesktopRpcDomain = (method, params) => {
 		// Captured before any await: a background-subagents write dispatched before a
 		// session reset must not run under the replacement session.
@@ -162,6 +188,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		return (async () => {
 			const permissionOutcome = await permissions.handle(method, params);
 			if (permissionOutcome !== undefined) return permissionOutcome;
+			const vaultOutcome = await vault.handle(method, params);
+			if (vaultOutcome !== undefined) return vaultOutcome;
 			const usageOutcome = await usage.handle(method, params);
 			if (usageOutcome !== undefined) return usageOutcome;
 			const designOutcome = await design.handle(method, params);
@@ -195,10 +223,10 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	};
 	const events = [...DESKTOP_CONFIG_EVENTS, DESKTOP_PERMISSION_EVENT, ...DESKTOP_USAGE_EVENTS, ...DESKTOP_DESIGN_EVENTS, ...DESKTOP_JOBS_EVENTS, ...DESKTOP_VOICE_EVENTS, ...DESKTOP_PROFILES_EVENTS, ...DESKTOP_AGENTS_EVENTS, ...DESKTOP_SESSIONS_EVENTS, ...DESKTOP_CHANGES_EVENTS, ...DESKTOP_REVIEW_EVENTS, ...DESKTOP_STATS_EVENTS, ...DESKTOP_UPDATES_EVENTS, ...DESKTOP_AGENT_DEFINITIONS_EVENTS, ...DESKTOP_STATUS_EVENTS, ...DESKTOP_BACKGROUND_SUBAGENTS_EVENTS, ...DESKTOP_PROFILE_BINDING_EVENTS, ...DESKTOP_AUTH_EVENTS];
 	const router = new DesktopRpcRouter(
-		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_VOICE_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS, ...DESKTOP_TELEMETRY_METHODS],
+		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_VOICE_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS, ...DESKTOP_TELEMETRY_METHODS, ...DESKTOP_VAULT_METHODS],
 		// `session_snapshot` is advertised only while the feed owner seam is wired.
 		// `telemetry_changed` likewise: only while its state-directory watcher is open.
-		() => [...events, ...(telemetry.wired ? DESKTOP_TELEMETRY_EVENTS : []), ...(sessions.wired ? DESKTOP_SESSION_EVENTS : [])],
+		() => [...events, ...(telemetry.wired ? DESKTOP_TELEMETRY_EVENTS : []), ...DESKTOP_VAULT_EVENTS, ...(sessions.wired ? DESKTOP_SESSION_EVENTS : [])],
 		() => config.snapshotState(),
 		domain,
 		(params) => sessions.snapshot(params),
@@ -230,10 +258,18 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		profileBinding.reset();
 		auth.reset();
 		telemetry.reset();
+		vault.reset();
+		activity = createDesktopActivityTimeline();
+		work.working = false;
+		work.ctx = undefined;
+		work.jobs = undefined;
+		work.agents = undefined;
 		router.stop();
 		activePublish = undefined;
 		retiredPublish = undefined;
 		if (!isInteractiveRpcHost(ctx.mode)) return;
+		work.ctx = ctx;
+		markActivity();
 		design.attach(ctx);
 		jobs.attach(ctx);
 		voice.attach(ctx);
@@ -253,12 +289,20 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		// Agent-driven background-job registry changes become ordered `jobs_update`
 		// events; subscribe eagerly so a job started or stopped before any Desktop
 		// request still reaches the app.
-		jobs.wire((event, data) => router.emit(event, data));
+		jobs.wire((event, data) => {
+			work.jobs = listOf(data.jobs);
+			markActivity();
+			router.emit(event, data);
+		});
 		void jobs.start();
 		// Agent-driven TaskStore transitions become ordered `agents_update` events;
 		// subscribe eagerly so a subagent started or settled before any Desktop
 		// request still reaches the app.
-		agents.wire((event, data) => router.emit(event, data));
+		agents.wire((event, data) => {
+			work.agents = listOf(data.agents);
+			markActivity();
+			router.emit(event, data);
+		});
 		void agents.start();
 		// Feed-published session state becomes ordered `session_snapshot` events
 		// carrying only the changed sections, on the feed's own tiers.
@@ -283,6 +327,22 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		// Desktop's own `set_telemetry` is not echoed. Unwired when the directory
 		// cannot be watched, and then not advertised.
 		telemetry.wire((event, data) => router.emit(event, data));
+		// The Engram vault (lib/desktop-rpc-vault.ts): changes from the terminal
+		// panel or a broker exit become `vault_state_changed` events. Without the
+		// vault extension (a subagent process) every vault method answers
+		// `vault_unavailable`.
+		vault.attach(ctx);
+		vault.wire((event, data) => router.emit(event, data));
+	});
+
+	pi.on("agent_start", () => {
+		work.working = true;
+		markActivity();
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		try { if (ctx.isIdle?.() !== false) work.working = false; } catch { work.working = false; }
+		markActivity();
 	});
 
 	pi.on("session_shutdown", () => {
@@ -315,6 +375,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		profileBinding.reset();
 		auth.reset();
 		telemetry.reset();
+		vault.reset();
+		work.ctx = undefined;
 		router.stop();
 	});
 
@@ -350,6 +412,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			backgroundSubagents.attach(ctx);
 			profileBinding.attach(ctx);
 			auth.attach(ctx);
+			vault.attach(ctx);
+			work.ctx = ctx;
 			dispatchingRequestId = desktopRequestId(args);
 			let pending: void | Promise<void>;
 			try {

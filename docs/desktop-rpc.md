@@ -71,6 +71,8 @@ Returns the currently implemented contract; clients must not infer support from 
 
 The permission methods, the bounded config read and write, the subscription-usage read and refresh, the design-canvas read, the background-jobs list, cancel, and output read, the profile apply, the subagents list, cancel, and thread read, the review-mode read and change, the cross-session usage-stats read, the update-status read, and the `config_changed`, `permission_mode_changed`, `rate_limit`, `design_canvas`, `jobs_update`, `profile_applied`, `agents_update`, and `review_mode_changed` events are advertised because this extension wires them. `set_config` and `config_changed` are advertised only because the config bridge actually implements that writer — advertising is not a forward-looking wish list. The design slice advertises exactly its one read method and its one transition event, not the canvas `open`/`stop` actions, which stay the `gentle_design` tool's job. The jobs slice advertises exactly its list, cancel, and output-read methods and its one registry-change event, not the `bash_background`/`monitor` start tools, which stay agent tools. The profiles slice advertises exactly its one apply method and its one applied event; profile edits stay `set_config`. The subagents slice advertises exactly its list, cancel, and thread-read methods and its one transition event, not the agent dispatch tools, which stay agent tools. `session_snapshot` is the one entry that depends on the session: it is listed only while the feed owner seam (`extensions/gentle-desktop-feed.ts`) is wired for this session, and absent otherwise; the `get_snapshot` method itself is always listed. The review slice advertises exactly its read and change methods and its one change event; review start, skip, and consent stay terminal-only. The stats slice advertises exactly its one read method and no event: usage stats are an explicit read. The updates slice advertises exactly its one read method and no event; running an update stays the launcher's job. The agent-definitions slice advertises exactly its one read method and no event; editing definitions stays a file edit. The package-status slice advertises exactly its one read method and no event; `/gentle:doctor` stays terminal-only. The background-subagents slice advertises exactly its read and change methods and no event; every answer carries the state. The telemetry slice advertises its read and write methods, and `telemetry_changed` only while its state-directory watcher is open (like `session_snapshot`); see [Telemetry limits](#telemetry-limits). Method availability is not a claim that every dependency is loaded — see [Permission limits](#permission-limits), [Configuration limits](#configuration-limits), [Usage limits](#usage-limits), [Design limits](#design-limits), [Jobs limits](#jobs-limits), [Profiles limits](#profiles-limits), [Subagents limits](#subagents-limits), [Review limits](#review-limits), [Stats limits](#stats-limits), [Updates limits](#updates-limits), [Agent definitions limits](#agent-definitions-limits), [Status limits](#status-limits), [Background subagents limits](#background-subagents-limits), and [Telemetry limits](#telemetry-limits).
 
+The four Engram vault methods (`get_vault_state`, `unlock_vault`, `set_vault_grant`, `lock_vault`) and the events `vault_state_changed` and `vault_passphrase_requested` are always listed; where the vault extension (`extensions/gentle-vault.ts`) does not run, as in a subagent process, each vault method answers `vault_unavailable`; see [Vault limits](#vault-limits).
+
 ### `get_snapshot`
 
 Returns the current event sequence and a bounded state projection:
@@ -1651,6 +1653,120 @@ Any other key or type is `invalid_request`, and gentle-ai is not run.
 
 Errors (both methods): `invalid_request`, `telemetry_binary_missing`, `telemetry_timeout`, `telemetry_command_failed`, `telemetry_output_invalid`, `telemetry_policy_unsupported`.
 
+### Engram vault
+
+The standalone desktop app's panel for the Engram vault: the same switches as `/gentle:vault` in the terminal, for the current session. Every method delegates to the terminal panel's own functions (`lib/vault-panel.ts`, `lib/vault-state.ts`): the same state reader, the same broker start, the same grant and revoke, the same lock. See [Vault limits](#vault-limits) for who can reach them.
+
+Every success's `data`, and the `vault_state_changed` payload, is the vault state:
+
+```json
+{
+  "exists": true,
+  "unlocked": true,
+  "entries": [
+    { "name": "prod", "kind": "ssh-target", "destination": "deploy@example.org:2222", "on": true, "changed": false },
+    { "name": "api", "kind": "http-credential", "destination": "api.example.org", "on": false, "changed": false }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `exists` | A vault file is present, decided as the tool guard decides it: `vault.json` in `<ENGRAM_DATA_DIR>/vault` (when not blank) or `<home>/.engram/vault`, or the unlocked broker's directory. |
+| `unlocked` | The broker runs. |
+| `entries` | Empty while locked. Otherwise every vault entry in the broker's order; an entry whose `name` or `kind` is not a string is left out. `kind` is display text (control characters shown as U+FFFD); `name` is the key, unchanged. |
+| `entries[].destination` | The text the terminal panel shows: `user@host:port` for `ssh-target`, the allowed hosts for `http-credential`, the allowed origin for `web-login`; control characters are shown as U+FFFD. |
+| `entries[].on` | Switched on for this session: granted and not changed since. Only these are usable by the agent's vault tools. |
+| `entries[].changed` | Granted, but the entry's destination changed since; shown OFF (`on: false`) until switched on again. |
+
+No secret, token, broker session name or vault directory path is ever in `data`, an event or an error.
+
+#### `get_vault_state`
+
+Params must be an empty object. Never emits an event.
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "requestId": "desktop-120", "method": "get_vault_state", "params": {} }
+```
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "kind": "response", "requestId": "desktop-120", "ok": true, "data": { "exists": true, "unlocked": false, "entries": [] } }
+```
+
+#### `unlock_vault`
+
+Params must be an empty object; a `passphrase` key, like any other, is `invalid_request` and nothing is asked. The passphrase never travels as a parameter: the request itself is a prompt line, and a client or a log may keep those.
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "requestId": "desktop-121", "method": "unlock_vault", "params": {} }
+```
+
+Once the checks pass, the session creates a fresh random nonce (16 bytes, 32 lowercase hex characters) and publishes it to the app on this channel, as the event [`vault_passphrase_requested`](#vault_passphrase_requested):
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "kind": "event", "seq": 4, "event": "vault_passphrase_requested", "data": { "nonce": "9f2c4e1a0b7d83e65a1c2f0d4b9e7a31" } }
+```
+
+Then it asks for the passphrase through Pi's own UI input request (`ctx.ui.input(title, placeholder)`, which Pi's RPC mode forwards as an `extension_ui_request` line on stdout). The title is `gentle-shell.vault-passphrase/v1:<nonce>`, with the nonce just published:
+
+```json
+{ "type": "extension_ui_request", "id": "5b0c...", "method": "input", "title": "gentle-shell.vault-passphrase/v1:9f2c4e1a0b7d83e65a1c2f0d4b9e7a31", "placeholder": "Engram vault passphrase" }
+```
+
+Pi's input request has no masking field, so the title is the marker. A fixed marker alone could be forged: any extension, and the model through a tool, can open an input with any title (`ask_user_choice` and `ask_user_question` copy the model's question into the title; both refuse text containing `gentle-shell.vault-passphrase`, but that is depth, not the guarantee). The nonce is the guarantee: it travels only on this channel (desktop RPC widget records go to Pi's stdout as `extension_ui_request` `setWidget` lines; they are never a message, a session entry, model context or a `pi.events` event), so the model never sees one. Each request gets a new nonce, never reused, forgotten when the input returns.
+
+**The app's rule:** show the masked field only for an input request whose title is `gentle-shell.vault-passphrase/v1:<nonce>` with a nonce from a `vault_passphrase_requested` event received on this session's channel, and at most once per nonce. Answer any other input request whose title starts with `gentle-shell.vault-passphrase` with `cancelled: true`, never showing it.
+
+The app answers on Pi's reply channel, its stdin, with the request's `id`:
+
+```json
+{ "type": "extension_ui_response", "id": "5b0c...", "value": "<passphrase>" }
+```
+
+or, when the user dismisses the field, `{ "type": "extension_ui_response", "id": "5b0c...", "cancelled": true }`. What the app must do for an input request it shows under the rule above:
+
+- show a masked field (never the typed characters) with its own label; the placeholder is only a hint;
+- never echo the value anywhere: not in its UI, a log, a crash report or a notification;
+- never store it, cache it, or reuse it for a later request; clear it once the reply is written;
+- send it only as that `extension_ui_response`, never as a parameter or a prompt.
+
+Pi resolves the pending request with the reply and does nothing else with that line: it is not answered, logged or written to the session (`modes/rpc/rpc-mode.js`, `handleInputLine`). The session passes the value to the broker client, which writes it once to the broker's stdin and keeps it in no field; it is in no response, event, widget, notification or session entry.
+
+Then the broker starts exactly as `/gentle:vault` starts it, and the answer is the unlocked state with every entry `on: false` (a new broker has no grant), followed by `vault_state_changed`.
+
+Errors, in the order they are checked: `vault_unavailable` (no vault extension in this process), `invalid_request`, `vault_already_unlocked` (nothing changes, nothing is asked), `vault_missing` (no vault file; nothing is asked), `vault_busy_refused` (see [Vault limits](#vault-limits); nothing is asked), then after the input `vault_cancelled` (empty or dismissed), `vault_busy_refused` (busy is checked again once the input returns; the typed passphrase is dropped), `vault_wrong_passphrase`, `vault_unavailable` (engram not found, or the broker failed; the message never includes the passphrase or the broker's output).
+
+#### `set_vault_grant`
+
+Switches one entry on or off for the current session, with the terminal panel's grant (which creates this session's broker session on first need) and revoke.
+
+| Param | Required | Type | Meaning |
+| --- | --- | --- | --- |
+| `entry` | yes | string | An entry `name` from the state. |
+| `on` | yes | boolean | `true` grants, `false` revokes. |
+
+Any other key or type is `invalid_request`. An entry marked `changed` is switched on again with `on: true`, as in the terminal panel. The answer is the new state; `vault_state_changed` follows when the state changed.
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "requestId": "desktop-122", "method": "set_vault_grant", "params": { "entry": "prod", "on": true } }
+```
+
+Errors: `invalid_request`, `vault_busy_refused` (only `on: true`; checked on arrival and again right before the grant), `vault_locked`, `vault_entry_unknown`, `vault_unavailable`.
+
+#### `lock_vault`
+
+Params must be an empty object. Stops the broker as "Lock vault" does in the terminal panel: every switch of every session turns off. Locking a locked vault succeeds with the locked state and no event.
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "requestId": "desktop-123", "method": "lock_vault", "params": {} }
+```
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "kind": "response", "requestId": "desktop-123", "ok": true, "data": { "exists": true, "unlocked": false, "entries": [] } }
+```
+
+Errors: `invalid_request`, `vault_unavailable`.
+
 ## Responses
 
 Success:
@@ -2033,6 +2149,21 @@ Emitted when the telemetry policy changes outside this channel: `gentle-ai telem
 - The watcher is torn down at session shutdown, reload, or switch, with its pending window. A change to an environment lock (`DO_NOT_TRACK`, `GENTLE_AI_TELEMETRY`, `CI`) is not a file change and is seen on the next read.
 - If the directory cannot be watched, the event is not advertised in `capabilities`.
 
+### `vault_state_changed`
+
+Emitted after every change of the vault through either door: these methods, and the terminal panel (unlock, a switch, Lock vault), and when the broker exits or its channel breaks (the vault locks itself). `data` is the vault state of [Engram vault](#engram-vault) for this session.
+
+```json
+{ "schema": "gentle-shell.desktop-rpc/v1", "kind": "event", "seq": 7, "event": "vault_state_changed", "data": { "exists": true, "unlocked": false, "entries": [] } }
+```
+
+- A change made by a vault method is answered first, then its event; it is never sent twice.
+- An outside change emits the state only when it differs from the last one this channel reported, read after the change; treat it as "re-render from this payload".
+
+### `vault_passphrase_requested`
+
+Published by `unlock_vault` right before its passphrase input request, with `data` exactly `{ "nonce": "<32 lowercase hex>" }`. The input request that follows has the title `gentle-shell.vault-passphrase/v1:<nonce>`; see [`unlock_vault`](#unlock_vault) for the app's rule. A refused `unlock_vault` publishes none.
+
 ## Configuration limits
 
 - **One reader and one writer per store.** Each `get_config` answer and each `set_config` write comes from the module that already owns that file (`agent-profiles.ts`, `model-routing-authority.ts`, `model-fallback-store.ts`, `agents-config.ts`, `agent-profile-pin.ts`, `agent-assets.ts`, `persona-config.ts`, `banner-config.ts`, `notification-policy.ts`, Pi's `SettingsManager` through `pi-settings.ts`, `claude-bridge-config.ts`). The one exception is `mcp-config.ts`: Pi does not export its `mcp.json` loader, so this module is a parallel reader that re-implements Pi's resolution and per-entry validation (layering, trust gate, overrides, field and OAuth checks, and the transport Pi connects with). `tests/desktop-rpc-config-mcp-fidelity.test.ts` runs Pi's real `loadMcpConfig` and transport factory on the same fixtures and fails when the two disagree, so a Pi update that changes the rules is caught by the suite. For every other store there is no second store, no cached copy, no parallel parser, no shadow precedence, and no re-implemented invariant: the merge rules are the owner's own (`readSavedModelConfig`, `parseAgentsConfig`, `evaluateProfilePin`) and the writes are the owner's validated atomic writers (`writeProfilesFileSync`, `writeFallbacksFile`, `writeProfilePinSync`).
@@ -2216,6 +2347,13 @@ Emitted when the telemetry policy changes outside this channel: `gentle-ai telem
 - **In-flight requests across a session reset.** A `get_telemetry` or `set_telemetry` still in flight when the session resets (session switch or reload) is answered to its caller, but its result does not become the new session's baseline. If the new session read the state before an in-flight write landed, one `telemetry_changed` carrying the real state follows the write.
 - **Event only when wired.** `telemetry_changed` is advertised only while its state-directory watcher is open. A watcher that closes itself on a runtime error (Windows can report a deleted `~/.gentle-ai` this way) is re-armed on the directory, or its nearest existing ancestor, up to 3 consecutive times with no event between; a re-arm that cannot open leaves the event unwired. A change to an environment variable is not a file change and is seen on the next read.
 
+## Vault limits
+
+- **The standalone app only, over this channel only.** The four methods exist only on the interactive RPC channel (`--mode rpc` with `GENTLE_SHELL_INTERACTIVE_HOST=1`), as every other method, and work only in a process where the vault extension runs; in a subagent process (`GENTLE_PI_AGENTS_CHILD=1`) each answers `vault_unavailable` and starts nothing. The Herdr desktop and its file feed get nothing: any process of the same user, the agent included, can write that inbox ([Escalations](desktop-feed.md)), so a grant must never be reachable there. `lib/desktop-feed-actions.ts` has no vault action, and an inbox file naming one is refused as an unknown kind.
+- **Never agent-callable.** No tool and nothing on `pi.events` changes a switch. Only a `/gentle:desktop` line that reaches the command handler does, and the paths to it were checked: the app's RPC `prompt` command (the intended one); RPC `steer` and `follow_up` refuse extension commands; `pi.sendUserMessage` runs a command only with `expandPromptTemplates: true`, which in this package is passed for a skill (`/gentle:design`), for a command the user picked in the palette or bound to a key, and by the feed's `send_prompt`, which refuses any line whose command is an extension command; a subagent's prompts reach its own process, where the channel is closed.
+- **Refused while busy.** `unlock_vault` and `set_vault_grant` with `on: true` answer `vault_busy_refused` while the agent works, a background job or a subagent of the session runs, or within 2 s after, on the activity timeline and with the busy check (`lib/desktop-activity.ts`) the desktop feed uses for escalations. Reading, switching off and locking are always accepted. This is defense in depth in case a path above was missed.
+- **The passphrase is asked, never sent.** See [`unlock_vault`](#unlock_vault): the app shows its masked field only for an input whose title carries a nonce from `vault_passphrase_requested`, so a dialog a tool opens with the marker in its title is never one. As with [permissions](#trust-boundary), whoever can write this process's RPC stdin is trusted: never let text the app did not create (task text, files, agent output) become a prompt line.
+
 ## Provider sign-in outside the channel
 
 A host that signs in with its own Pi `ModelRuntime` (the desktop app's sign-in helper) loads no extensions, so it does not see the providers gentle-pi registers, such as NaN. The package publishes them as `runtime/provider-configs.mjs`:
@@ -2254,6 +2392,7 @@ node --experimental-strip-types --test \
   tests/desktop-rpc-status.test.ts \
   tests/desktop-rpc-background-subagents.test.ts \
   tests/desktop-rpc-auth.test.ts \
+  tests/desktop-rpc-vault.test.ts \
   tests/maintainer/desktop-rpc.maintest.ts
 ```
 

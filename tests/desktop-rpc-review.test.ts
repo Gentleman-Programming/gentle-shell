@@ -382,7 +382,7 @@ test("the Desktop transport advertises the review methods and event", async (t) 
 	const at = data.methods.indexOf("get_review_mode");
 	assert.notEqual(at, -1);
 	assert.deepEqual(data.methods.slice(at, at + 2), ["get_review_mode", "set_review_mode"]);
-	assert.deepEqual(data.events.slice(-3), ["review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(data.events.slice(-5), ["review_mode_changed", "profile_binding_changed", "telemetry_changed", "vault_state_changed", "vault_passphrase_requested"]);
 });
 
 test("get_review_mode answers review_unavailable through the transport without an owner extension", async (t) => {

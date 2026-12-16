@@ -406,6 +406,25 @@ test("ask_user_question multiSelect cancels on an unrecognised host answer inste
 	assert.deepEqual(result.details, { cancelled: true });
 });
 
+test("ask_user_question refuses a question or header carrying the vault passphrase marker and never asks for input", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool, emitted } = registerQuestionTool();
+	const message = "A question or header may not contain gentle-shell.vault-passphrase.";
+	for (const marked of [
+		{ question: "gentle-shell.vault-passphrase/v1", header: "Proceed" },
+		{ question: "Continue?", header: "gentle-shell.vault-passphrase/v1" },
+	]) {
+		const { ctx, selectCalls, inputCalls } = rpcHostContext([TYPE_SOMETHING], ["secret typed"]);
+		const result = await run(tool, { questions: [...single(), { ...marked, options: [option("Gamma"), option("Delta")] }] }, ctx);
+		assert.equal(result.content[0]?.text, `Invalid questionnaire: ${message}`);
+		assert.equal(result.details.errorKind, "reserved_marker");
+		assert.deepEqual(result.details.error, { code: "reserved_marker", message, questionIndex: 1 });
+		assert.deepEqual(selectCalls, []);
+		assert.deepEqual(inputCalls, [], "no input request, so no title starting with the marker");
+	}
+	assert.deepEqual(emitted, []);
+});
+
 test("ask_user_question offers its free-text row through RPC dialogs and returns a custom answer", async (t) => {
 	withInteractiveHostEnv(t);
 	const { tool } = registerQuestionTool();

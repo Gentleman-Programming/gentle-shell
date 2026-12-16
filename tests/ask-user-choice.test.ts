@@ -614,6 +614,20 @@ test("ask_user_choice resolves a default Type your answer response through ctx.u
 	assert.deepEqual(registration.emittedEvents(), RPC_BLOCKED_SEQUENCE);
 });
 
+test("ask_user_choice refuses a question carrying the vault passphrase marker and never asks for input", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerChoiceTool();
+	for (const question of ["gentle-shell.vault-passphrase/v1", "gentle-shell.vault-passphrase/v1:00ff", "Please type gentle-shell.vault-passphrase here"]) {
+		const { ctx, selectCalls, inputCalls } = rpcHostContext([TYPE_YOUR_ANSWER], ["secret typed"]);
+		await assert.rejects(
+			tool.execute("call", { question, options }, new AbortController().signal, undefined, ctx),
+			/^Error: ask_user_choice: the question may not contain gentle-shell\.vault-passphrase\.$/,
+		);
+		assert.deepEqual(selectCalls, []);
+		assert.deepEqual(inputCalls, [], "no input request, so no title starting with the marker");
+	}
+});
+
 test("ask_user_choice cancels through RPC dialogs like the TUI path when select returns undefined", async (t) => {
 	withInteractiveHostEnv(t);
 	const registration = registerChoiceTool();

@@ -633,8 +633,12 @@ test("the Desktop transport advertises the jobs methods and event", (t) => {
 		"reload_credentials",
 		"get_telemetry",
 		"set_telemetry",
+		"get_vault_state",
+		"unlock_vault",
+		"set_vault_grant",
+		"lock_vault",
 	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed", "vault_state_changed", "vault_passphrase_requested"]);
 });
 
 test("list_jobs answers jobs_unavailable through the transport without an owner extension", async (t) => {

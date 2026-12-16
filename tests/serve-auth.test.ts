@@ -109,6 +109,6 @@ test("helpers: code normalization, constant-time compare, scope parsing", () => 
 	assert.equal(sameSecret("abc", "abcd"), false);
 	assert.equal(sameSecret("", ""), false);
 	assert.deepEqual(parseScopes(["sessions:read,admin", "admin"]), { scopes: ["sessions:read", "admin"] });
-	assert.deepEqual(parseScopes(["root"]), { error: 'unknown scope "root" (expected sessions:read, sessions:operate, terminal, admin)' });
+	assert.deepEqual(parseScopes(["root"]), { error: 'unknown scope "root" (expected sessions:read, sessions:operate, terminal, admin, intercom)' });
 	assert.deepEqual(parseScopes([","]), { error: "--scope needs at least one scope" });
 });

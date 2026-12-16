@@ -250,6 +250,27 @@ function privateWindowsDacl(path: string, kind: WindowsObjectKind, protectedDacl
 	assertPrivateWindowsDacl(path, kind, protectedDacl, windowsIdentity);
 }
 
+function isStructurallyValidWindowsDacl(dacl: string): boolean {
+	if (!dacl.startsWith("D:")) return false;
+	let index = 2;
+	// SDDL emits DACL control flags in canonical order: P, AR, AI.
+	for (const flag of ["P", "AR", "AI"]) {
+		if (dacl.startsWith(flag, index)) index += flag.length;
+	}
+	while (index < dacl.length) {
+		if (dacl[index] !== "(") return false;
+		let depth = 0;
+		do {
+			const character = dacl[index++];
+			if (character === "(") depth++;
+			else if (character === ")") depth--;
+			if (depth < 0) return false;
+		} while (index < dacl.length && depth > 0);
+		if (depth !== 0) return false;
+	}
+	return true;
+}
+
 function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false): WindowsAclIdentity | undefined {
 	const boundary = [commonDir, join(commonDir, "gentle-ai"), join(commonDir, "gentle-ai", "candidate-views")];
 	if (testingWindowsAclAuthority !== undefined) {
@@ -270,14 +291,12 @@ function privateWindowsCandidateOwnerBoundary(commonDir: string, enforce = false
 	// fresh post-write validation inside enforcePrivateWindowsDacl) — including an "ace-shape"
 	// validation failure (an ACE that is not six fields), which is well-formed SDDL enforcement
 	// exists to repair. Only a structurally malformed DACL observation — a string that cannot parse
-	// as an SDDL DACL of parenthesized ACEs at all (the regex below; it accepts the D: control
-	// letters Windows emits, e.g. "PAI"), or a non-validation error — fails here, before any
-	// boundary is rewritten.
+	// as an SDDL DACL of canonical control flags (P, AR, AI) followed by balanced parenthesized ACE
+	// groups at any depth (e.g. nested conditional ACEs), or a non-validation error — fails here,
+	// before any boundary is rewritten.
 	const repairs: string[] = [];
 	for (const entry of snapshot.entries) {
-		// An ACE group admits one level of nested parentheses (a conditional ACE's single
-		// parenthesized condition); deeper nesting stays a structural failure here.
-		if (!/^D:(?:PAI|P|AI)?(?:\((?:[^()]|\([^()]*\))*\))*$/.test(entry.dacl)) throw new WindowsDaclValidationError("ace-shape");
+		if (!isStructurallyValidWindowsDacl(entry.dacl)) throw new WindowsDaclValidationError("ace-shape");
 		try { validatePrivateWindowsDacl(entry.dacl, identity.user, true, identity.localAdministrator); } catch (error) {
 			if (!(error instanceof WindowsDaclValidationError)) throw error;
 			repairs.push(boundary[entry.index]!);

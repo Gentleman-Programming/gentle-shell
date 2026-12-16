@@ -436,6 +436,24 @@ async function assertExactGentleAiVersion(execute, binaryPath, environment, cwd)
 	if (!new RegExp(`^gentle-ai ${escapeRegExp(INSTALLER_VERSION)}\\r?\\n?$`).test(commandOutput(result))) throw new GentleAiInstallerError(GENTLE_AI_VERSION_MISMATCH_CODE, `Gentle AI source build reported ${JSON.stringify(commandOutput(result).trim())}; expected gentle-ai ${INSTALLER_VERSION}.`);
 }
 
+// A version probe must never run a binary that lives inside a directory the
+// installer still has to rename. Windows keeps the image of a just-executed
+// executable mapped for a few seconds, and a process whose working directory is
+// that directory holds it too: either one makes the rename fail with EPERM and
+// leaves the package-local runtime unpublished. The probe therefore runs a
+// byte-identical copy from a private directory outside the published tree, so
+// the published bytes are never executed in place.
+async function assertExactGentleAiVersionFromCopy(execute, binaryPath, environment) {
+	const probeDirectory = await mkdtemp(join(environment.TEMP, "gai-probe-"));
+	try {
+		const probePath = join(probeDirectory, "gentle-ai.exe");
+		await copyFile(binaryPath, probePath);
+		await assertExactGentleAiVersion(execute, probePath, environment, probeDirectory);
+	} finally {
+		await safeRemoveDirectory(probeDirectory);
+	}
+}
+
 function sameFile(before, after) { return before.dev === after.dev && before.ino === after.ino && before.size === after.size && before.mtimeMs === after.mtimeMs; }
 
 async function safeRemoveDirectory(path) {
@@ -465,7 +483,7 @@ async function existingWindowsSourceBundleMatches(directory, execute, goPath, en
 		const beforeBinary = await lstat(binaryPath), beforeManifest = await lstat(manifestPath);
 		const metadata = await verifyGoBuildMetadata(execute, goPath, binaryPath, environment, directory, architecture);
 		if ((await sha256File(binaryPath)) !== parsed.binarySha256 || !isCanonicalManifest(contents, parsed, windowsSourceManifest(metadata, parsed.binarySha256, architecture))) return false;
-		await assertExactGentleAiVersion(execute, binaryPath, environment, directory);
+		await assertExactGentleAiVersionFromCopy(execute, binaryPath, environment);
 		return sameFile(beforeBinary, await lstat(binaryPath)) && sameFile(beforeManifest, await lstat(manifestPath));
 	} catch { return false; }
 }
@@ -628,7 +646,12 @@ async function cleanupStaleStagingBundles(runtimeRoot) {
 // real-time scanner still holding the staging directory. Retry only those lock
 // codes, and only on the effective win32 platform, so a permanent failure still
 // surfaces as the original error instead of a successful install.
-const WINDOWS_PUBLICATION_RETRY_DELAYS_MS = [200, 400, 800, 1600];
+// The budget has to outlast the lock: Windows keeps the image of a just-executed
+// executable mapped for a few seconds, so a three-second budget lands short of
+// the window and fails the publication on every attempt. It matches the Windows
+// installer's own stock provider budget, so both copies of this script behave
+// the same.
+const WINDOWS_PUBLICATION_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000, 16000, 30000];
 
 function isRetryableWindowsPublicationLock(error) {
 	return Boolean(error && typeof error === "object" && ["EPERM", "EBUSY", "EACCES"].includes(error.code));
@@ -707,7 +730,7 @@ async function installWindowsGentleAiFromGoSumdb(options, packageRoot, architect
 			if (!details.isFile() || details.isSymbolicLink()) throw new GentleAiInstallerError(GENTLE_AI_GO_INSTALL_FAILED_CODE, "Gentle AI Go installation produced a non-regular gentle-ai.exe.");
 			await copyFile(builtBinary, binaryPath);
 			const metadata = await verifyGoBuildMetadata(execute, goPath, binaryPath, environment, buildDirectory, architecture);
-			await assertExactGentleAiVersion(execute, binaryPath, environment, buildDirectory);
+			await assertExactGentleAiVersionFromCopy(execute, binaryPath, environment);
 			const binarySha256 = await sha256File(binaryPath);
 			await writeFile(join(stagingDirectory, "integrity.json"), canonicalManifest(windowsSourceManifest(metadata, binarySha256, architecture)), { mode: 0o600 });
 			await safeRemoveDirectory(buildDirectory);

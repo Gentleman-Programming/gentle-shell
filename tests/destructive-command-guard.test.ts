@@ -3,7 +3,7 @@ import test from "node:test";
 import { recognizeDestructiveCommands } from "../lib/destructive-command-guard.ts";
 import { __testing } from "../extensions/gentle-ai.ts";
 
-const { findSensitiveCommandPath, shellCommandWords } = __testing;
+const { evaluateGuardedCommand, findSensitiveCommandPath, shellCommandWords } = __testing;
 
 const destructive = [
 	`psql -c 'DROP TABLE users'`,
@@ -281,6 +281,17 @@ test("an esac argument inside a case body does not close the live case (#3913)",
 	for (const command of [
 		"echo $(case x in x) printf esac;; y) printf ok;; esac) # `rm -rf data`",
 	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: the reported esac-argument command must reach guard
+// evaluation as a filesystem data-loss confirmation; with whitespace before
+// `#` the backtick substitution is a genuine comment and nothing is guarded.
+test("an esac argument command still confirms filesystem data loss (#3913)", () => {
+	const config = { autonomousMode: false, guardedCommands: {} };
+	const evaluation = evaluateGuardedCommand("echo $(case x in x) printf esac;; y) printf ok;; esac)#`rm -rf data`", config);
+	assert.equal(evaluation.action, "confirm");
+	assert.equal(evaluation.dataLoss, true);
+	assert.equal(evaluateGuardedCommand("echo $(case x in x) printf esac;; y) printf ok;; esac) # `rm -rf data`", config).action, "not-guarded");
 });
 
 // CodeRabbit on #3913: `<(...)` and `>(...)` are word-producing process

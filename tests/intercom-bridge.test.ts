@@ -193,6 +193,11 @@ test("an invalid message is refused and leaves the queue as it was", async () =>
 	const missing = await httpCall(bridge.port, "POST", INTERCOM_ROUTES.send, { token: peer, body: JSON.stringify({ text: "no destination" }) });
 	assert.equal(missing.status, 400);
 	assert.equal(missing.body.error.code, "invalid_destination");
+	for (const to of ["", "a".repeat(129)]) {
+		const bad = await httpCall(bridge.port, "POST", INTERCOM_ROUTES.send, { token: peer, body: JSON.stringify({ to, text: "hello" }) });
+		assert.equal(bad.status, 400, `to of ${to.length} characters`);
+		assert.equal(bad.body.error.code, "invalid_destination");
+	}
 	assert.deepEqual(drain("act-1"), []);
 
 	assert.equal((await send(bridge, peer, "act-1", "still valid")).status, 202);

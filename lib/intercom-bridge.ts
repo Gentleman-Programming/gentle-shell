@@ -21,6 +21,11 @@ export const INTERCOM_LIMITS = {
 	activationIdChars: 128,
 };
 
+/** The destination rule both ends apply: a non-empty activation id of at most `activationIdChars` characters. */
+export function isIntercomActivationId(to: unknown): to is string {
+	return typeof to === "string" && to.length > 0 && to.length <= INTERCOM_LIMITS.activationIdChars;
+}
+
 const DEFAULT_HOST = "127.0.0.1";
 
 /** One activation that opted in: what a peer may see, with no endpoint or reachability detail. */
@@ -87,7 +92,7 @@ async function answer(req: IncomingMessage, res: ServerResponse, options: Interc
 	if (path === INTERCOM_ROUTES.send) {
 		requireMethod(req, "POST");
 		const body = await readJsonBody(req, INTERCOM_LIMITS.bodyBytes);
-		if (typeof body.to !== "string" || body.to.length === 0 || body.to.length > INTERCOM_LIMITS.activationIdChars) {
+		if (!isIntercomActivationId(body.to)) {
 			throw new HttpError(400, "invalid_destination", "to must be an activation id");
 		}
 		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text)];

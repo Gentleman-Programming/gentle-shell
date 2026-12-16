@@ -34,6 +34,7 @@ function Read-Executable($path) {
         if ($info.FileVersion) { $row.fileVersion = $info.FileVersion }
         if ($info.ProductVersion) { $row.productVersion = $info.ProductVersion }
     } catch { Add-Failure $path 'File read failed' }
+    # Signatures are only checked on Windows; elsewhere 'Unavailable' is expected, not an error.
     if (!$IsWindows) { return }
     try {
         $sig = Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $path
@@ -45,6 +46,7 @@ function Read-Executable($path) {
         }
     } catch [System.Management.Automation.CommandNotFoundException] {
         $row.signature = 'Unavailable'
+        Add-Failure $path 'Signature check unavailable'
     } catch {
         $row.signature = 'Error'
         Add-Failure $path 'Signature check failed'
@@ -68,7 +70,11 @@ function Get-LocalAttributes($path) {
     return $attrs
 }
 
+$reasons = 'Local path required','Fixed disk required','Link excluded','Unsupported file','Expected a file'
+
 # Only internal layout segments may expand; user paths are always literal.
+# Only explicit paths (user input or files found in a directory) report rejections;
+# default locations that cannot be used are skipped silently.
 function Visit-Path([string]$path, [string[]]$layout, [switch]$explicit, [switch]$fileOnly) {
     try {
         if (![IO.Path]::IsPathFullyQualified($path) -or $path -match '^[\\/]{2}') { throw 'Local path required' }
@@ -97,7 +103,14 @@ function Visit-Path([string]$path, [string[]]$layout, [switch]$explicit, [switch
         }
     } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
         if ($explicit) { Add-Failure $path 'Missing path' }
-    } catch { Add-Failure $path 'Unsupported or inaccessible path' }
+    } catch {
+        if (!$explicit) { return }
+        $reason = if ($_.Exception.Message -in $reasons) { $_.Exception.Message }
+            elseif ($_.Exception -is [UnauthorizedAccessException] -or
+                $_.Exception.InnerException -is [UnauthorizedAccessException]) { 'Access denied' }
+            else { 'Unsupported or inaccessible path' }
+        Add-Failure $path $reason
+    }
 }
 
 function Visit-Bundle($base, $prefix) {

@@ -254,6 +254,38 @@ test("a # after a closing command substitution is literal, after a nested subshe
 	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
 });
 
+// CodeRabbit on #3913: a `)` terminating a `case` pattern inside a command
+// substitution is not the substitution closer, so a `#` immediately after the
+// real closer stays literal and the backtick substitution remains visible.
+test("a case-pattern terminator inside a command substitution does not close it (#3913)", () => {
+	for (const command of [
+		"echo $(case x in x) printf ok;; esac)#`rm -rf data`",
+		"echo $(case x in (x) printf ok;; esac)#`rm -rf data`",
+		"echo $(case x in x) # don't\n printf ok;; esac)#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo $(case x in x) printf ok;; esac) # `rm -rf data`",
+		"echo $(case x in (x) printf ok;; esac) # `rm -rf data`",
+		"echo $( (printf ok)# `rm -rf data`\n)",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
+// CodeRabbit on #3913: `<(...)` and `>(...)` are word-producing process
+// substitutions, so a `#` immediately after their matching closer is literal
+// and the backtick substitution remains visible; `#` after whitespace or an
+// ordinary subshell operator still opens a comment.
+test("a # after a closing process substitution is literal, after whitespace is a comment (#3913)", () => {
+	for (const command of [
+		"echo <(printf ok)#`rm -rf data`",
+		"echo >(cat)#`rm -rf data`",
+	]) assert.ok(recognizeDestructiveCommands(command).some((match) => match.kind === "filesystem"), command);
+	for (const command of [
+		"echo <(printf ok) # `rm -rf data`",
+		"echo >(cat) # `rm -rf data`",
+		"echo $( (printf ok)# `rm -rf data`\n)",
+	]) assert.deepEqual(recognizeDestructiveCommands(command), [], command);
+});
+
 // Only a direct, unwrapped, unquoted `rm` exposes its literal targets; the
 // YOLO temp-scratch waiver has nothing to inspect anywhere else.
 test("exposes literal removal targets only for a direct top-level rm that runs before every other segment", () => {

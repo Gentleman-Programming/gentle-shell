@@ -268,62 +268,93 @@ function removalTargets(args: readonly Token[]): string[] | undefined {
  * subshell `)` keeps the operator behavior). Inside an unquoted `${...}` expansion word `#` and
  * `}` are literal except in a nested `$(...)` command substitution, where
  * comments are real again and its matching `)` ends the substitution without
- * closing the enclosing expansion (#3913).
+ * closing the enclosing expansion (#3913). A `)` that terminates a `case`
+ * pattern inside a command substitution is tracked as pattern syntax rather
+ * than a substitution closer, and `<(...)`/`>(...)` process substitutions
+ * also close as word-producing constructs rather than operators (#3913).
  */
 function backtickBodies(command: string): Array<{ body: string; index: number; end: number }> {
 	const bodies: Array<{ body: string; index: number; end: number }> = [];
 	const text = blankHeredocs(command);
-	type Context = { kind: "shell" | "expansion"; parens: number };
-	const contexts: Context[] = [{ kind: "shell", parens: 0 }];
+	type CaseStage = "awaitIn" | "pattern" | "body";
+	type Context = { kind: "shell" | "expansion"; parens: number; cases: CaseStage[]; commandPosition: boolean };
+	const shellContext = (): Context => ({ kind: "shell", parens: 0, cases: [], commandPosition: true });
+	const contexts: Context[] = [shellContext()];
 	const current = () => contexts[contexts.length - 1];
+	const wordBoundary = (end: number) => end >= text.length || /[\s;&|()<>]/.test(text[end]);
 	let quote: "'" | '"' | undefined;
 	let inComment = false;
 	let wordStart = true;
 	for (let index = 0; index < text.length; index++) {
 		const char = text[index];
 		if (inComment) {
-			if (char === "\n") { inComment = false; wordStart = true; }
+			if (char === "\n") {
+				inComment = false;
+				wordStart = true;
+				if (current().kind === "shell") current().commandPosition = true;
+			}
 		} else if (quote === "'") {
 			if (char === "'") quote = undefined;
 		} else if (char === "\\") {
 			index++;
 			wordStart = false;
+			if (quote === undefined && current().kind === "shell") current().commandPosition = false;
 		} else if (char === "#" && quote === undefined && wordStart && current().kind === "shell") {
 			inComment = true;
 		} else if (char === "'" && quote === undefined) {
 			quote = "'";
 			wordStart = false;
+			current().commandPosition = false;
 		} else if (char === '"') {
+			if (quote === undefined && current().kind === "shell") current().commandPosition = false;
 			quote = quote === '"' ? undefined : '"';
 			wordStart = false;
 		} else if (char === "$" && quote === undefined) {
 			// `${` opens a parameter expansion; `$(` opens a command substitution
 			// where comments are real again; `$$` is the PID, so a following `{` is literal.
 			let opensCommandSubstitution = false;
+			if (current().kind === "shell") current().commandPosition = false;
 			if (text[index + 1] === "{") {
-				contexts.push({ kind: "expansion", parens: 0 });
+				contexts.push({ kind: "expansion", parens: 0, cases: [], commandPosition: false });
 				index++;
 			} else if (text[index + 1] === "(") {
-				contexts.push({ kind: "shell", parens: 0 });
+				contexts.push(shellContext());
 				index++;
 				opensCommandSubstitution = true;
 			} else if (text[index + 1] === "$") {
 				index++;
 			}
 			wordStart = opensCommandSubstitution;
+		} else if ((char === "<" || char === ">") && text[index + 1] === "(" && quote === undefined) {
+			// `<(...)` and `>(...)` run a nested command list like a substitution,
+			// but their closing `)` ends part of a word.
+			if (current().kind === "shell") current().commandPosition = false;
+			contexts.push(shellContext());
+			index++;
+			wordStart = true;
 		} else if (char === "}" && quote === undefined && current().kind === "expansion") {
 			contexts.pop();
 			wordStart = false;
+		} else if (char === "(" && quote === undefined && current().kind === "shell" && contexts.length > 1 && current().cases.at(-1) === "pattern") {
+			// An optional `(` opening a case pattern is pattern syntax, not a subshell.
+			wordStart = true;
 		} else if (char === "(" && quote === undefined && current().kind === "shell" && contexts.length > 1) {
 			current().parens++;
 			wordStart = true;
+			current().commandPosition = true;
 		} else if (char === ")" && quote === undefined && current().kind === "shell" && contexts.length > 1) {
-			if (current().parens > 0) {
+			if (current().cases.at(-1) === "pattern") {
+				current().cases[current().cases.length - 1] = "body";
+				wordStart = true;
+				current().commandPosition = true;
+			} else if (current().parens > 0) {
 				current().parens--;
 				wordStart = true;
+				current().commandPosition = true;
 			} else {
 				contexts.pop();
 				wordStart = false;
+				if (current().kind === "shell") current().commandPosition = false;
 			}
 		} else if (char === "`") {
 			let end = index + 1;
@@ -332,9 +363,35 @@ function backtickBodies(command: string): Array<{ body: string; index: number; e
 			bodies.push({ body: text.slice(index + 1, end).replace(/\\([\\$`])/g, "$1"), index, end: end + 1 });
 			index = end;
 			wordStart = false;
+			if (quote === undefined && current().kind === "shell") current().commandPosition = false;
 		} else if (/[ \t\n;&|()<>]/.test(char)) {
+			if (char === ";" && current().kind === "shell" && (text[index + 1] === ";" || text[index + 1] === "&") && current().cases.at(-1) === "body") {
+				current().cases[current().cases.length - 1] = "pattern";
+			}
+			if (char === "\n" || char === ";" || char === "&" || char === "|" || char === "(" || char === ")") {
+				if (current().kind === "shell") current().commandPosition = true;
+			}
 			wordStart = true;
 		} else {
+			if (quote === undefined && wordStart && current().kind === "shell") {
+				const inSubstitution = contexts.length > 1;
+				if (inSubstitution && text.startsWith("case", index) && wordBoundary(index + 4) && current().commandPosition) {
+					current().cases.push("awaitIn");
+					current().commandPosition = false;
+				} else if (inSubstitution && text.startsWith("esac", index) && wordBoundary(index + 4) && (current().cases.at(-1) === "pattern" || current().cases.at(-1) === "body")) {
+					current().cases.pop();
+					current().commandPosition = false;
+				} else if (inSubstitution && text.startsWith("in", index) && wordBoundary(index + 2) && current().cases.at(-1) === "awaitIn") {
+					current().cases[current().cases.length - 1] = "pattern";
+					current().commandPosition = false;
+				} else if (["then", "else", "elif", "do", "if", "while", "until"].some((word) => text.startsWith(word, index) && wordBoundary(index + word.length))) {
+					if (inSubstitution) current().commandPosition = true;
+				} else if ((char === "!" || char === "{") && wordBoundary(index + 1)) {
+					if (inSubstitution) current().commandPosition = true;
+				} else {
+					current().commandPosition = false;
+				}
+			}
 			wordStart = false;
 		}
 	}

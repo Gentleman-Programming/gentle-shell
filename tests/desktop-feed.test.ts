@@ -418,6 +418,35 @@ test("S8: the extension counts the lines of a session's untracked files", async 
 	assert.deepEqual(h.read().changes!.summary, { files: 2, added: 4, deleted: 0 });
 });
 
+test("GPUI-owned RPC keeps Herdr's file feed live and never publishes a failed status as clean", async (t) => {
+	let failed = false;
+	let statuses = 0;
+	const h = feedHarness(t, {
+		rootExists: () => true,
+		git: () => async (args) => {
+			if (args[0] === "status") {
+				statuses++;
+				return failed ? { code: 128, stdout: "" } : { code: 0, stdout: " M file.ts\0" };
+			}
+			return { code: 0, stdout: args[0] === "symbolic-ref" ? "main\n" : "" };
+		},
+	}, { ...GENTLE_ENV, [INTERACTIVE_HOST_ENV]: "1", GENTLE_SHELL_GPUI_GIT_OWNER: "1" });
+	const ctx = fakeCtx({ mode: "rpc", cwd: h.agentDir });
+	ctx.entries.push({ type: "custom", customType: SESSION_WORKTREE_ENTRY, data: { sessionId: "sess-1", root: h.agentDir } });
+	t.after(() => h.fire("session_shutdown", {}, ctx));
+	await h.start(ctx);
+	assert.equal(statuses, 1);
+	assert.equal(h.read().changes?.files[0].path, "file.ts");
+	assert.equal(h.read().project.dirty, 1);
+	failed = true;
+	h.fire("agent_settled", {}, ctx);
+	await settle();
+	h.clock.run();
+	assert.equal(statuses, 2);
+	assert.equal(h.read().changes, null);
+	assert.equal(h.read().project.dirty, null);
+});
+
 // ---- Store and debounce ----
 
 test("S2: the store replaces the file atomically with a private file and leaves no temp file", (t) => {

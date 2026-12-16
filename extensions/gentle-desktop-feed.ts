@@ -354,7 +354,12 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			});
 			void session.changes.tracker.refresh().then(() => {
 				if (!current(session)) return;
-				session.changes.scanned = true;
+				// File readers (including Herdr outside this terminal) still need this
+				// inventory under GPUI. Keep known changes, but never infer clean
+				// from an empty inventory when a root wasn't actually read.
+				const { tracker } = session.changes;
+				session.changes.scanned = tracker.worktrees.length > 0 ||
+					(tracker.scannedRootCount > 0 && tracker.failedRoots.length === 0 && tracker.unbornRoots.length === 0);
 				schedule();
 			}, () => undefined);
 		};

@@ -7,7 +7,7 @@
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { Socket } from "node:net";
-import { INTERCOM_LIMITS, INTERCOM_ROUTES } from "./intercom-bridge.ts";
+import { INTERCOM_LIMITS, INTERCOM_ROUTES, isIntercomActivationId } from "./intercom-bridge.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
 import { connectPinned } from "./serve-tls.ts";
 
@@ -110,13 +110,15 @@ function postSend(peer: IntercomPeer, body: string, socket: Socket | undefined, 
 
 /**
  * Delivers `text` to the activation `to` on `peer` and maps the bridge's answer to
- * its own status. The local pre-checks run before any connection: an oversized body
- * and a peer with no pinned fingerprint off this machine are refused here, so the
- * peer never receives a request for them.
+ * its own status. The local pre-checks run before any connection: a destination the
+ * bridge would refuse, an oversized body and a peer with no pinned fingerprint off
+ * this machine are refused here, so the peer never receives a request for them.
  */
 export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput): Promise<RemoteIntercomSendResult> {
 	const { peer, to, text } = input;
 	const timeoutMs = input.timeoutMs ?? INTERCOM_SEND_TIMEOUT_MS;
+	// The bridge's own rule; it answers 400 for a bad destination, which maps to `invalid-message` below.
+	if (!isIntercomActivationId(to)) return { status: "invalid-message" };
 	// `to` and `text` travel as JSON: this is exactly what the bridge's body bound measures.
 	const body = JSON.stringify({ to, text });
 	if (Buffer.byteLength(body, "utf8") > INTERCOM_LIMITS.bodyBytes) return { status: "too-large" };

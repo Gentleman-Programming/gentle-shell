@@ -2758,13 +2758,88 @@ function shellCommandSegments(command: string): string[][] {
 	return segments;
 }
 
+// gentle-shell#3962: `git check-ignore` reports only whether a pathspec is
+// ignored; it never reads the pathspec's contents. A sensitive operand of
+// that one subcommand is therefore skipped when it is provably absent: there
+// is nothing to expose. An existing operand, an operand the guard cannot
+// resolve (a variable or glob remains, or a `cd` segment came first, which
+// this lexical guard cannot follow), and every other command keep the deny
+// exactly as before. Only flag-only git globals are followed before the
+// subcommand; anything unrecognised before it forfeits the exemption.
+const GIT_FLAG_ONLY_GLOBALS = new Set(["--no-pager", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks"]);
+const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdToken?: string };
+
+function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | undefined {
+	let index = 0;
+	while (index < words.length && ENVIRONMENT_ASSIGNMENT.test(words[index] as string)) index += 1;
+	if (commandName(words[index] ?? "") === "sudo") index += 1;
+	if (commandName(words[index] ?? "") !== "git") return undefined;
+	index += 1;
+	let cwdToken: string | undefined;
+	let subcommand = -1;
+	while (index < words.length) {
+		const word = words[index] as string;
+		if (word === "check-ignore") { subcommand = index; break; }
+		if (word === "-C" || word === "-c") {
+			if (words[index + 1] === undefined) return undefined;
+			if (word === "-C") cwdToken = words[index + 1];
+			index += 2;
+			continue;
+		}
+		if (word.startsWith("-C") && word.length > 2) { cwdToken = word.slice(2).replace(/^=/, ""); index += 1; continue; }
+		if (word === "--git-dir" || word === "--work-tree" || word === "--namespace" || word === "--super-prefix") return undefined;
+		if (word.startsWith("--") && word.includes("=")) {
+			if (/^--(git-dir|work-tree|namespace|super-prefix)=/.test(word)) return undefined;
+			index += 1;
+			continue;
+		}
+		if (GIT_FLAG_ONLY_GLOBALS.has(word)) { index += 1; continue; }
+		return undefined;
+	}
+	if (subcommand < 0) return undefined;
+	const operands = new Set<number>();
+	let afterSeparator = false;
+	for (let position = subcommand + 1; position < words.length; position += 1) {
+		const word = words[position] as string;
+		if (!afterSeparator && word === "--") { afterSeparator = true; continue; }
+		if (!afterSeparator && word.startsWith("-")) continue;
+		operands.add(position);
+	}
+	return cwdToken === undefined ? { operands } : { operands, cwdToken };
+}
+
+function hasUnresolvablePathSyntax(path: string): boolean {
+	const rest = path.replace(/^(?:~|\$HOME|\$\{HOME\})(?=[/\\]|$)/, "");
+	return ["$", "`", "*", "?", "[", "{", "}"].some((character) => rest.includes(character));
+}
+
+// True only when the path resolves (against `cwd`, with `~`/`$HOME` expanded
+// by normalizeAbsolutePolicyPath) and does not exist there. Anything the
+// guard cannot resolve returns false, so the deny stands.
+function sensitivePathProvablyMissing(path: string, cwd?: string): boolean {
+	if (hasUnresolvablePathSyntax(path)) return false;
+	const resolved = normalizeAbsolutePolicyPath(path, cwd);
+	return resolved !== undefined && !existsSync(resolved);
+}
+
 function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): string | undefined {
 	const segments = shellCommandSegments(command);
 	const names = commandLineNames(command);
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	const sourced = names.some((name) => name === "." || name === "source");
 	const namesSshWriter = names.some((name) => SSH_WRITER_COMMANDS.has(name));
+	let directoryChanged = false;
 	for (const words of segments) {
+		const checkIgnore = directoryChanged ? undefined : checkIgnoreSegment(words);
+		let checkIgnoreBase = cwd;
+		let checkIgnoreResolvable = true;
+		if (checkIgnore?.cwdToken !== undefined) {
+			const resolvedBase = hasUnresolvablePathSyntax(checkIgnore.cwdToken) ? undefined : normalizeAbsolutePolicyPath(checkIgnore.cwdToken, cwd);
+			checkIgnoreResolvable = resolvedBase !== undefined;
+			checkIgnoreBase = resolvedBase;
+		}
 		const isSshSegment = commandName(words[0] as string) === "ssh";
 		for (const [index, word] of words.entries()) {
 			if (isDesktopCommandWord(word, env, cwd)) return word;
@@ -2781,8 +2856,11 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			// rule only; the reader and every other rule still apply to it.
 			const isSshIdentity = isSshSegment && words[index - 1] === "-i";
 			const isSshWrite = namesSshWriter && SSH_DIRECTORY_PATTERN.test(normalized) && !isSshIdentity;
+			if (checkIgnore?.operands.has(index) && checkIgnoreResolvable && !isScript && sensitivePathProvablyMissing(path, checkIgnoreBase)) continue;
 			if (inCommandPosition || exposed || isScript || sourcesNonEnvFile || isSshWrite) return path;
 		}
+		const firstWord = words.find((word) => !ENVIRONMENT_ASSIGNMENT.test(word)) ?? "";
+		if (["cd", "pushd", "popd"].includes(commandName(firstWord))) directoryChanged = true;
 	}
 	return undefined;
 }

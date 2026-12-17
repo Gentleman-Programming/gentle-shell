@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import type { JobRecord } from "../lib/background-jobs.ts";
 import { projectDesktopJob } from "../lib/desktop-rpc-jobs.ts";
 import { DesktopPermissionBridge } from "../lib/desktop-rpc-permissions.ts";
@@ -116,4 +121,80 @@ test("an owner discovered after a reset is disposed and never cached for the nex
 	assert.equal(next.ok, true);
 	assert.equal(next.data.mode, "normal", "the next session reads its own owner, not the late one");
 	assert.equal(calls, 2);
+});
+
+// gentle-shell#3962: a path-only metadata check (`git check-ignore`) on a
+// sensitive path that does not exist exposes nothing, so it is not blocked.
+// An existing sensitive path stays blocked exactly as before, and every
+// other operation (readers, mutating commands, the path tools) is unchanged.
+type SafetyHandler = (event: { toolName: string; input: unknown; toolCallId: string }, ctx: ExtensionContext) => unknown;
+
+function safetyToolCall(cwd: string) {
+	const handlers: SafetyHandler[] = [];
+	const pi = {
+		on: (name: string, handler: SafetyHandler) => { if (name === "tool_call") handlers.push(handler); },
+		events: { on() {}, emit() {} },
+		registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
+	} as unknown as ExtensionAPI;
+	const home = mkdtempSync(join(tmpdir(), "gentle-3962-home-"));
+	createGentleAiExtension({ processEnv: { GENTLE_PI_AGENTS_CHILD: "0", GENTLE_PI_CONFIG_HOME: home }, nativeReviewCli: null })(pi);
+	const ctx = { cwd, hasUI: false, sessionManager: { getSessionId: () => "session-3962", getBranch: () => [], getEntries: () => [] }, ui: { confirm: async () => false, select: async () => undefined } } as unknown as ExtensionContext;
+	return async (toolName: string, input: unknown) => {
+		for (const handler of handlers) {
+			const result = await handler({ toolName, input, toolCallId: "probe-3962" }, ctx);
+			if (result !== undefined) return result as { block?: boolean; reason?: string };
+		}
+		return undefined;
+	};
+}
+
+const sensitiveReason = (path: string) => `Gentle AI safety policy blocked access to sensitive path: ${path}. Ask the user for an explicit safer plan.`;
+
+test("git check-ignore on a missing sensitive path is allowed (gentle-shell#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		const call = safetyToolCall(project);
+		for (const command of [
+			"git check-ignore -v --no-index .env.local",
+			"git check-ignore -v --no-index ./.env.production",
+			"git check-ignore .env secrets/missing-token.txt",
+			"git check-ignore -v --no-index -- .env.missing",
+			"git check-ignore src/index.ts",
+		]) assert.equal(await call("bash", { command }), undefined, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("git check-ignore on an existing sensitive path stays blocked (gentle-shell#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index .env.missing .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("only the check-ignore exemption changes: readers, mutating commands and path tools keep denying missing sensitive paths (gentle-shell#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		const call = safetyToolCall(project);
+		for (const [command, path] of [["cat .env.missing", ".env.missing"], ["rm .env.missing", ".env.missing"], ["git add .env.missing", ".env.missing"], ["mv .env.missing /tmp/x", ".env.missing"]] as const) {
+			assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		}
+		assert.deepEqual(await call("read", { path: ".env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
+		assert.equal(await call("bash", { command: "cat src/index.ts" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("the check-ignore exemption is fail-closed for chained, cd-prefixed and unresolvable operands (gentle-shell#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index .env.missing && cat .env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
+		assert.equal((await call("bash", { command: "cd sub && git check-ignore .env.local" }))?.block, true);
+		assert.deepEqual(await call("bash", { command: "git check-ignore $PWD/.env.local" }), { block: true, reason: sensitiveReason("$PWD/.env.local") });
+	} finally { rmSync(project, { recursive: true, force: true }); }
 });

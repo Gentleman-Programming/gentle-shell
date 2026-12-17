@@ -4192,7 +4192,12 @@ export function applyModelConfig(
 			continue;
 		}
 		if (agent.source === "builtin") {
-			if (updateSubagentModelProfile(cwd, agent.source, agent.name, entry)) updated += 1;
+			let changed = updateSubagentModelProfile(cwd, agent.source, agent.name, entry);
+			// A clear must remove the row from each store where it exists: a
+			// phase row materialized under this name in the other store would
+			// otherwise survive a replacement that omits it.
+			if (isClearRoutingEntry(entry) && updateSubagentModelProfile(cwd, "project", agent.name, undefined)) changed = true;
+			if (changed) updated += 1;
 			else skipped += 1;
 			continue;
 		}
@@ -4212,6 +4217,9 @@ export function applyModelConfig(
 		}
 		if (updateSubagentModelProfile(cwd, agent.source, agent.name, entry)) updated += 1;
 		else skipped += 1;
+		// A clear must remove the row from each store where it exists, not
+		// only this agent's source store (see the builtin branch above).
+		if (isClearRoutingEntry(entry) && updateSubagentModelProfile(cwd, agent.source === "project" ? "user" : "project", agent.name, undefined)) updated += 1;
 	}
 	for (const [name, entry] of Object.entries(config)) {
 		if (isProviderReviewRole(name)) continue;
@@ -4219,9 +4227,13 @@ export function applyModelConfig(
 		// settings.json and must never reach subagents.json.
 		if (isProfileOrchestratorKey(name)) continue;
 		// Keys no discovered agent claims (phase rows) still persist; a clear
-		// entry removes its profile through the same helper.
+		// entry removes its profile through the same helper, from each store
+		// where a row for the key exists (a replacement enumerates omitted
+		// keys per store, but the config cannot carry the location).
 		if (!seenAgents.has(name)) {
-			if (updateSubagentModelProfile(cwd, "user", name, entry)) updated += 1;
+			let changed = updateSubagentModelProfile(cwd, "user", name, entry);
+			if (isClearRoutingEntry(entry) && updateSubagentModelProfile(cwd, "project", name, undefined)) changed = true;
+			if (changed) updated += 1;
 			else skipped += 1;
 		}
 	}
@@ -4244,8 +4256,12 @@ export async function applyModelConfigAsync(
 			continue;
 		}
 		if (agent.source === "builtin") {
-			if (await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry))
-				updated += 1;
+			let changed = await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry);
+			// A clear must remove the row from each store where it exists: a
+			// phase row materialized under this name in the other store would
+			// otherwise survive a replacement that omits it.
+			if (isClearRoutingEntry(entry) && await updateSubagentModelProfileAsync(cwd, "project", agent.name, undefined)) changed = true;
+			if (changed) updated += 1;
 			else skipped += 1;
 			continue;
 		}
@@ -4266,15 +4282,21 @@ export async function applyModelConfigAsync(
 		if (await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry))
 			updated += 1;
 		else skipped += 1;
+		// A clear must remove the row from each store where it exists, not
+		// only this agent's source store (see the builtin branch above).
+		if (isClearRoutingEntry(entry) && await updateSubagentModelProfileAsync(cwd, agent.source === "project" ? "user" : "project", agent.name, undefined)) updated += 1;
 	}
 	for (const [name, entry] of Object.entries(config)) {
 		if (isProviderReviewRole(name)) continue;
 		if (isProfileOrchestratorKey(name)) continue;
 		// Keys no discovered agent claims (phase rows) still persist; a clear
-		// entry removes its profile through the same helper.
+		// entry removes its profile through the same helper, from each store
+		// where a row for the key exists (a replacement enumerates omitted
+		// keys per store, but the config cannot carry the location).
 		if (!seenAgents.has(name)) {
-			if (await updateSubagentModelProfileAsync(cwd, "user", name, entry))
-				updated += 1;
+			let changed = await updateSubagentModelProfileAsync(cwd, "user", name, entry);
+			if (isClearRoutingEntry(entry) && await updateSubagentModelProfileAsync(cwd, "project", name, undefined)) changed = true;
+			if (changed) updated += 1;
 			else skipped += 1;
 		}
 	}

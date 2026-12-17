@@ -3148,6 +3148,53 @@ test("a failed apply's rollback clears phase rows the previous profile omits", a
 	assert.equal(store.active, "old");
 });
 
+// CodeRabbit on PR #3967 (store-location follow-up): omitted-route cleanup
+// must carry the store location. A phase row materialized only in the
+// project store is cleared from that store by a replacement that omits it,
+// not merely from the user store.
+test("replacement clears a phase row that exists only in the project store", async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	const projectSubagentsPath = join(fixture.root, ".pi", "subagents.json");
+	writeFileSync(projectSubagentsPath, `${JSON.stringify({ max_concurrency: 4, model_profiles: { authorizing: { model: "openai/phase", effort: "high" }, "review-refuter": { model: "openai/kept" } } }, null, 2)}\n`);
+	writeStore({ team: { worker: { model: "openai/alpha" } } });
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+
+	const projectStore = JSON.parse(readFileSync(projectSubagentsPath, "utf8"));
+	assert.equal(projectStore.max_concurrency, 4, "unrelated store keys survive");
+	assert.equal("authorizing" in (projectStore.model_profiles ?? {}), false, "the project-store phase row is cleared where it exists");
+	assert.deepEqual(projectStore.model_profiles?.["review-refuter"], { model: "openai/kept" }, "provider-review exclusions still survive replacement cleanup");
+	assert.deepEqual(JSON.parse(readFileSync(fixture.globalPath, "utf8")), { worker: { model: "openai/alpha" } });
+});
+
+// Store-location follow-up, reverse direction: a phase row applied to the
+// user store, later claimed by a project agent of the same name. A profile
+// that omits the name must clear the user-store row too, not only the
+// project agent's own store and frontmatter.
+test("replacement clears a user-store phase row later claimed by a project agent", async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({
+		team: { worker: { model: "openai/alpha" }, authorizing: { model: "openai/phase", thinking: "high" } },
+		other: { worker: { model: "openai/beta" } },
+	});
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	applyOnce(fixture, "team");
+	await fixture.run("gentle:profiles");
+	assert.deepEqual(JSON.parse(readFileSync(userSubagentsPath, "utf8")).model_profiles?.authorizing, { model: "openai/phase", effort: "high" }, "the first apply materializes the phase row in the user store");
+
+	const phaseAgentPath = join(fixture.root, ".pi", "agents", "authorizing.md");
+	writeMarkdown(phaseAgentPath, "---\nname: authorizing\ndescription: Phase agent\n---\nbody\n");
+	applyOnce(fixture, "other");
+	await fixture.run("gentle:profiles");
+
+	const userStore = JSON.parse(readFileSync(userSubagentsPath, "utf8"));
+	assert.equal("authorizing" in (userStore.model_profiles ?? {}), false, "the user-store row is cleared where it exists");
+	assert.doesNotMatch(readFileSync(phaseAgentPath, "utf8"), /^model:/m, "the project agent's frontmatter route is dropped per existing semantics");
+	assert.deepEqual(JSON.parse(readFileSync(fixture.globalPath, "utf8")), { worker: { model: "openai/beta" } });
+});
+
 test("a failed apply restores the previous profile's routing with the same replacement semantics", async (t) => {
 	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
 	// An unreadable settings.json makes the orchestrator write fail after the

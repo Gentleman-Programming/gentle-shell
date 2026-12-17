@@ -77,6 +77,17 @@ A single normalization helper used by both capture parsers: if the argument is a
 - The full unit suite is NOT green and this report does not claim otherwise: the baseline run reported 12631 tests, 12398 pass, 124 fail, while the candidate reported 12635 tests, 12402 pass, 124 fail. Both runs contain the same 124 pre-existing failures, with zero new and zero removed failing test names. The four new wrapper tests account for the four additional passes. Provider-contract and runtime-harness checks pass in both runs.
 - Typecheck was not executed: no TypeScript compiler was available in the environment used.
 
+## Existing issue and PR lookup (open + closed)
+
+A completed open+closed lookup found no equivalent open issue and no open or merged PR for this exact public-wrapper normalization defect:
+
+- **#3830 (open)** covers correction-plan and targeted-validation slots, not the ordinary public STATUS wrapper entries reproduced here.
+- **#3677 and #1154 (closed)** cover retained-route, transcription and re-encoding families. #3677 was fixed by #3734 with mismatch digests; it does not accept or normalize the public wrapper object.
+- **#2108 (closed, unmerged)** addressed array ordering, not the extra wrapper layer, and was withdrawn.
+- **#693 and #694 (closed, not planned)** proposed file/group handles instead of full binding echoes. They do not fix the wrapper mismatch, although their closing notes explicitly invite a concrete bug report.
+
+Conclusion: file this as a new, narrowly-scoped bug rather than a duplicate comment. Related issues may be linked for context without claiming shared causality.
+
 ## Out of scope (caller mistakes, not part of this defect)
 
 - Malformed JSON arguments — `{`, `{}` — passed as collectBinding input are caller errors and fail closed both before and after the fix.

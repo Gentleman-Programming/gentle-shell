@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
+import { allowedEditSurfaces, inheritAllowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, withNormalizedAllowedEditSurfaces, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
 import { normalizeSurfaceEntry, surfacesOverlap } from "../lib/writer-surfaces.ts";
 
 // cost-speed P9b: a rejected `## Allowed edit surfaces` section names the invalid entry (quoted, bounded,
@@ -182,6 +182,45 @@ test("a literal trailing-colon path overlaps the colon-less path (#3969 architec
 	assert.deepEqual(admitted, ["src/a.ts:"]);
 	assert.equal(normalizeSurfaceEntry(admitted![0]), "src/a.ts");
 	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true);
+});
+
+// #3969 rollback: the persisted prompt carries the admitted surfaces backticked, a form the
+// pre-#3921 parser already accepts, so continuation inheritance survives rollback. The fixture
+// below reproduces that parser's one relevant rule: whitespace in an unquoted entry rejects.
+function preAnnotationSurfaces(prompt: string): string[] | undefined {
+	const section = prompt.split(H)[1];
+	if (section === undefined) return undefined;
+	const paths: string[] = [];
+	for (const raw of section.split("\n")) {
+		if (/^ {0,3}#{1,6} /.test(raw)) break;
+		const line = raw.replace(/^ {0,3}/, "").replace(/^(?:[-*+]|\d+[.)]) +/, "").replace(/ +$/, "");
+		if (!line) continue;
+		const quoted = line.match(/^`([^`]+)`$/);
+		const path = quoted?.[1] ?? line;
+		if (!quoted && /\p{White_Space}/u.test(path)) return undefined;
+		paths.push(path);
+	}
+	return paths.sort();
+}
+
+test("normalized prompt rewrites annotated entries to backticked admitted paths and survives the old parser (#3969 rollback)", () => {
+	const prompt = `Task.\n\n${H}- src/app.ts (the entry point)\n- design/page.html (generated only)\n\n## Return\nReport`;
+	const surfaces = allowedEditSurfaces(prompt);
+	assert.deepEqual(surfaces, ["design/page.html", "src/app.ts"]);
+	assert.equal(preAnnotationSurfaces(prompt), undefined, "old parser rejects the annotated original");
+	const persisted = withNormalizedAllowedEditSurfaces(prompt, surfaces!);
+	assert.match(persisted, /`src\/app\.ts`/);
+	assert.ok(persisted.endsWith("## Return\nReport"), "text after the section is preserved");
+	assert.deepEqual(preAnnotationSurfaces(persisted), surfaces, "old parser reads the persisted form");
+	const inherited = inheritAllowedEditSurfaces("gentle-ai-worker", "Continue.", undefined, persisted);
+	assert.deepEqual(allowedEditSurfaces(inherited), surfaces);
+});
+
+test("legacy saved prompt without the persisted form falls back to re-parsing (#3969 rollback)", () => {
+	const legacy = `Task.\n\n${H}- src/app.ts\n- design/page.html\n\n## Return\nReport`;
+	const inherited = inheritAllowedEditSurfaces("gentle-ai-worker", "Continue.", undefined, legacy);
+	assert.deepEqual(allowedEditSurfaces(inherited), ["design/page.html", "src/app.ts"]);
+	assert.equal(withNormalizedAllowedEditSurfaces("no section here", ["src/a.ts"]), "no section here");
 });
 
 // Verifier blocker 3: the fix a message suggests, applied literally to the offending entry, yields the path the

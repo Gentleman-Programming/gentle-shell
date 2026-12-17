@@ -338,6 +338,28 @@ export function inheritAllowedEditSurfaces(agent: string, followUp: string, cont
 	return `${followUp}\n\n## Allowed edit surfaces\n${inherited.map(path => `\`${path}\``).join("\n")}\n`;
 }
 
+// The persisted form of an admitted section (#3969 architecture review, finding 2): every
+// `## Allowed edit surfaces` section rewritten to the admitted paths, backticked — the same
+// shape inheritAllowedEditSurfaces emits. A designated task record saves this prompt, so a
+// sectionless continuation after rollback to a pre-#3921 parser still re-parses successfully:
+// backticked clean paths are the one spelling every parser version accepts. Text outside the
+// sections is preserved verbatim; a value with no section is returned unchanged.
+export function withNormalizedAllowedEditSurfaces(value: string, surfaces: readonly string[]): string {
+	if (!surfaces.length || !ALLOWED_EDIT_SURFACES_HEADING_LINE.test(value)) return value;
+	const lines = value.split("\n");
+	const out: string[] = [];
+	let index = 0;
+	while (index < lines.length) {
+		const line = lines[index++];
+		out.push(line);
+		if (!ALLOWED_EDIT_SURFACES_HEADING_LINE.test(line.replace(/\r$/, ""))) continue;
+		while (index < lines.length && !MARKDOWN_HEADING_LINE.test(lines[index])) index++;
+		out.push(...surfaces.map(path => `\`${path}\``));
+	}
+	const joined = out.join("\n");
+	return value.endsWith("\n") && !joined.endsWith("\n") ? `${joined}\n` : joined;
+}
+
 // Every agent admitted through the `## Allowed edit surfaces` guard, including
 // Judgment Day fix agents; only these claim surfaces at runtime admission.
 export function isBoundedWriter(name: string): boolean {

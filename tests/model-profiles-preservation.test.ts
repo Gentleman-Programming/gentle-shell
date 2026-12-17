@@ -224,6 +224,55 @@ test("apply preserves tier in stored model_profiles and reads it back, both vari
 	}
 });
 
+// CodeRabbit on PR #3967 (counterpart-failure follow-up): a clear's
+// counterpart-store sweep must not abort cleanup in valid stores. A corrupt
+// project store is left byte-identical and reported after the user-store
+// rows are cleared, instead of throwing mid-sweep and stranding them.
+test("a corrupt counterpart store does not stop cleanup in the valid store, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			const seeded = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			seeded.model_profiles.authorizing = { model: "openai/phase", effort: "high" };
+			writeFileSync(fixture.subagentsPath, JSON.stringify(seeded));
+			const projectStorePath = join(fixture.root, ".pi", "subagents.json");
+			mkdirSync(join(fixture.root, ".pi"), { recursive: true });
+			const corruptProject = "{ not json\n";
+			writeFileSync(projectStorePath, corruptProject);
+			const config = { worker: {}, authorizing: {} };
+			if (name === "sync") assert.throws(() => apply(fixture.root, config), /subagents\.json/);
+			else await assert.rejects(apply(fixture.root, config), /subagents\.json/);
+			const stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			assert.deepEqual(stored.model_profiles, { "my-custom-agent": { model: "anthropic/opus" } }, "reachable cleanup in the valid store completed despite the corrupt counterpart");
+			assert.equal(readFileSync(projectStorePath, "utf8"), corruptProject, "the invalid project store is unchanged");
+		});
+	}
+});
+
+// CodeRabbit on PR #3967 (startup scope follow-up): with no profile target,
+// startup merges the legacy project routing file. A non-clear key no agent
+// in this checkout claims must not be published to the shared user store at
+// startup; global-scope phase rows still materialize, and legacy entries
+// for discovered agents still apply.
+test("startup sweep does not publish legacy-project-only phase rows to the shared store", async (t) => {
+	const fixture = preservedProfilesFixture(t);
+	const legacyPath = join(fixture.root, ".pi", "gentle-ai", "models.json");
+	mkdirSync(join(fixture.root, ".pi", "gentle-ai"), { recursive: true });
+	writeFileSync(legacyPath, JSON.stringify({ authorizing: { model: "openai/legacy-phase" }, worker: { model: "openai/legacy-worker" } }));
+	const first = await applySavedModelConfig(fixture.context);
+	assert.equal(first.invalidPath, undefined);
+	let stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+	assert.equal("authorizing" in stored.model_profiles, false, "legacy-project-only phase row stays scoped to this checkout");
+	assert.equal(stored.model_profiles?.worker?.model, "openai/legacy-worker", "a legacy entry for a discovered agent still materializes");
+
+	writeFileSync(fixture.globalModelsPath, JSON.stringify({ implementing: { model: "openai/global-phase" } }));
+	const second = await applySavedModelConfig(fixture.context);
+	assert.equal(second.invalidPath, undefined);
+	stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+	assert.deepEqual(stored.model_profiles?.implementing, { model: "openai/global-phase" }, "a global-scope phase row still materializes at startup");
+	assert.equal("authorizing" in stored.model_profiles, false, "the legacy-only row is still not published");
+});
+
 test("explicit clears and equal-value writes retain sync and async behavior", async (t) => {
 	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
 		await t.test(name, async (t) => {

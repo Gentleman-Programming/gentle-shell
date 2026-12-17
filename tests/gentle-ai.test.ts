@@ -3195,6 +3195,34 @@ test("replacement clears a user-store phase row later claimed by a project agent
 	assert.deepEqual(JSON.parse(readFileSync(fixture.globalPath, "utf8")), { worker: { model: "openai/beta" } });
 });
 
+// CodeRabbit on PR #3967 (rollback snapshot follow-up): replacement cleanup
+// now removes omitted rows that exist only in a runtime store. If a later
+// step fails, rollback must restore those rows (value and store location),
+// not only replay a previous snapshot that never contained them.
+test("a failed apply restores omitted runtime-store rows the rollback snapshot never contained", async (t) => {
+	const { fixture, storePath, settingsPath, writeStore } = profilesStoreFixture(t);
+	writeFileSync(settingsPath, "{ not json\n");
+	const projectSubagentsPath = join(fixture.root, ".pi", "subagents.json");
+	writeFileSync(projectSubagentsPath, `${JSON.stringify({ max_concurrency: 4, model_profiles: { authorizing: { model: "openai/phase", effort: "high" } } }, null, 2)}\n`);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({ worker: { model: "openai/beta" } }, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/alpha" } },
+		old: { worker: { model: "openai/beta" } },
+	}, "old");
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+
+	const warning = fixture.notifications.find((entry) => /could not apply profile "team"/.test(entry.message));
+	assert.ok(warning, "the failed apply is reported");
+	assert.deepEqual(JSON.parse(readFileSync(fixture.globalPath, "utf8")), { worker: { model: "openai/beta" } }, "models.json is restored to the previous profile");
+	const projectStore = JSON.parse(readFileSync(projectSubagentsPath, "utf8"));
+	assert.equal(projectStore.max_concurrency, 4, "unrelated store keys survive");
+	assert.deepEqual(projectStore.model_profiles?.authorizing, { model: "openai/phase", effort: "high" }, "the omitted project-store row is restored where it lived");
+	const store = JSON.parse(readFileSync(join(fixture.configHome, "profiles.json"), "utf8"));
+	assert.equal(store.active, "old");
+});
+
 test("a failed apply restores the previous profile's routing with the same replacement semantics", async (t) => {
 	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
 	// An unreadable settings.json makes the orchestrator write fail after the

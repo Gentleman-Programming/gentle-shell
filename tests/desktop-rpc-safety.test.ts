@@ -172,6 +172,21 @@ test("a shell function named git forfeits the check-ignore exemption (#3962)", a
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+test("a git redefinition after leading whitespace or a separator still forfeits the exemption (#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"  git() { cat \"${2%.missing}\"; }; git check-ignore .env.missing",
+			"\tgit() { cat \"${2%.missing}\"; }; git check-ignore .env.missing",
+			"true &&   git() { cat \"${2%.missing}\"; }; git check-ignore .env.missing",
+			'(git() { cat "${2%.missing}"; }; git check-ignore .env.missing)',
+			"if true; then git() { cat \"${2%.missing}\"; }; fi; git check-ignore .env.missing",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.missing") }, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 test("repeated -C arguments resolve cumulatively (#3962)", async () => {
 	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
 	try {

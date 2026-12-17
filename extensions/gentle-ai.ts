@@ -2782,8 +2782,10 @@ const GIT_FLAG_ONLY_GLOBALS = new Set(["--no-pager", "--paginate", "-p", "--no-r
 const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // A shell function or alias named `git` defined on the same command line
 // means a later `git check-ignore` word may not run Git at all, so the
-// exemption is forfeited for the whole line (fail-closed).
-const GIT_REDEFINITION = /(?:^|[;&|\n]\s*)(?:function\s+)?git\s*\(\s*\)|(?:^|[;&|\n]\s*)function\s+git\b|(?:^|[;&|\n]\s*)alias\s+git=/;
+// exemption is forfeited for the whole line (fail-closed). The prefix
+// allows leading whitespace and the separators/keywords that can precede
+// a definition at the start of a command or segment.
+const GIT_REDEFINITION = /(?:^|[;&|\n({])\s*(?:(?:then|do|else|elif)\s+)?(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git=)/;
 
 type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[] };
 

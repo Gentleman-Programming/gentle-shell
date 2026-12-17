@@ -1,4 +1,4 @@
-import { isEnvFilePath, isExemptEnvTemplatePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
+import { isEnvFilePath, isEnvTemplateExemptionSafeForTarget, isExemptEnvTemplatePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
 import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbacksFile, setChain, writeFallbacksFile, type FallbackStep } from "../lib/model-fallback-store.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.ts";
@@ -66,7 +66,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { PROVIDER_REVIEW_ROLES, builtinAgentDirectories, discoverAgents, loadAgentsConfig, unmatchedProfileKeys } from "../lib/agents-config.ts";
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
 	ExtensionAPI,
@@ -2546,10 +2546,38 @@ function isSensitivePath(value: string, env: NodeJS.ProcessEnv = process.env, cw
 // literal template leaf is meant to be shared. isSensitivePath above stays
 // strict for the native-review request-context intake, a different audience
 // that must not inherit the exception (gentle-shell#3917).
+//
+// The exemption is never granted by name alone (CR thread 4962863331):
+// `.env.example` may be a symlink to `.env`, and a new template file may sit
+// under a symlinked parent. resolvePolicyTarget normalizes the longest
+// existing prefix through realpath (the leaf itself when it exists, the
+// existing parents when creating a new file) and rejoins the not-yet-existing
+// remainder; an unresolvable dangling link fails closed. The pure decision
+// is isEnvTemplateExemptionSafeForTarget in the shared list.
+function resolvePolicyTarget(value: string, cwd?: string): string | undefined {
+	const expanded = value.replace(/^~(?=[/\\]|$)/, homedir());
+	let prefix = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd ?? process.cwd(), expanded);
+	const remainder: string[] = [];
+	for (;;) {
+		try { lstatSync(prefix); break; }
+		catch {
+			const parent = dirname(prefix);
+			if (parent === prefix) return undefined;
+			remainder.unshift(basename(prefix));
+			prefix = parent;
+		}
+	}
+	try {
+		const realPrefix = realpathSync(prefix);
+		return normalizePolicyPath(remainder.length > 0 ? join(realPrefix, ...remainder) : realPrefix);
+	} catch { return undefined; }
+}
+
 function isAgentToolSensitivePath(value: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): boolean {
 	if (isDesktopActionPath(value, env, cwd)) return true;
 	const normalized = normalizePolicyPath(value);
-	return matchesSensitivePathPattern(normalized) && !isExemptEnvTemplatePath(normalized);
+	return matchesSensitivePathPattern(normalized) &&
+		!isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(value, cwd));
 }
 
 // A shell word can carry a path after `=`: `--target-directory=$HOME/...` or
@@ -2769,6 +2797,30 @@ function shellCommandSegments(command: string): string[][] {
 	return segments;
 }
 
+// The bash template exemption covers literal path arguments and recognized
+// prose arguments only (CR thread 4962863349): a whole shell program string
+// such as `cat .env ./.env.example` also ends in a template path, but its
+// spaces are program syntax, so the script deny must still fire. Recognized
+// prose (`git commit -m "add ./.env.example"`) is a template-final word whose
+// preceding tokens are plain words — no exposing command and no sensitive
+// path among them. Either form still needs a safe resolved target
+// (CR thread 4962863331); `word !== path` means backticks were dropped, so
+// the spelling is shell syntax, never exempt.
+function isExemptBashTemplateWord(word: string, path: string, cwd?: string): boolean {
+	if (word !== path) return false;
+	const normalized = normalizePolicyPath(path);
+	if (!isExemptEnvTemplatePath(normalized)) return false;
+	const rawTokens = word.split(/\s+/).filter(Boolean);
+	if (rawTokens.length <= 1) {
+		return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(word, cwd));
+	}
+	const tokens = normalized.split(/\s+/).filter(Boolean);
+	const last = tokens.at(-1) as string;
+	if (!isExemptEnvTemplatePath(last)) return false;
+	if (tokens.slice(0, -1).some((token) => EXPOSING_COMMANDS.has(commandName(token)) || matchesSensitivePathPattern(token))) return false;
+	return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(rawTokens.at(-1) as string, cwd));
+}
+
 function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): string | undefined {
 	const segments = shellCommandSegments(command);
 	const names = commandLineNames(command);
@@ -2789,12 +2841,10 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			// raw word too so shell syntax still reaches the script deny below.
 			if (!matchesSensitivePathPattern(normalized) &&
 				!matchesSensitivePathPattern(normalizePolicyPath(word))) continue;
-			// A literal template word takes the agent-tool exemption, but only in
-			// its literal spelling: a backticked word (word !== path) is shell
-			// syntax, and the predicate itself rejects control/non-space
-			// whitespace, so a quoted multiline script argument ending in a
-			// template path still reaches the script deny below.
-			if (word === path && isExemptEnvTemplatePath(normalized)) continue;
+			// A literal template word (or recognized prose ending in one) takes
+			// the agent-tool exemption with a safe resolved target; program
+			// strings and backticked spellings still reach the script deny below.
+			if (isExemptBashTemplateWord(word, path, cwd)) continue;
 			const inCommandPosition = index === 0;
 			const isScript = SHELL_SCRIPT_SYNTAX.test(word.replace(LEADING_VARIABLE_REFERENCE, ""));
 			const sourcesNonEnvFile = sourced && !isEnvFilePath(normalized);

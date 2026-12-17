@@ -74,6 +74,19 @@ export function isExemptEnvTemplatePath(normalized: string): boolean {
 }
 
 /**
+ * Pure target seam for the template exemption (CR thread 4962863331): the
+ * lexical template name is not enough — `.env.example` may be a symlink to
+ * `.env`. The exemption survives only when the caller-resolved target is
+ * itself not sensitive, or is an exempt template. An unresolved target
+ * (`undefined`) fails closed. Both inputs are normalized the way
+ * matchesSensitivePathPattern takes them.
+ */
+export function isEnvTemplateExemptionSafeForTarget(normalized: string, resolvedNormalized: string | undefined): boolean {
+	if (resolvedNormalized === undefined || !isExemptEnvTemplatePath(normalized)) return false;
+	return !matchesSensitivePathPattern(resolvedNormalized) || isExemptEnvTemplatePath(resolvedNormalized);
+}
+
+/**
  * A path whose last component is an env file name and that no other pattern
  * denies: `.env.local`, not `.env.pem`, `~/.ssh/.env` or `.env/id_rsa`. Same input as matchesSensitivePathPattern.
  * The exclusion skips the env entry by identity: it must stay the one list entry named ENV_PATH_PATTERN.

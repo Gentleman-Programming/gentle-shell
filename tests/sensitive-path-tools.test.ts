@@ -843,6 +843,66 @@ test("verifier staging withholds a tracked template-named symlink (CR F5)", (t) 
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// CodeRabbit #3917 round 2 (threads 4962863331, 4962863349): the template
+// exemption must not be granted by name alone to an alias whose resolved
+// target is a live env file, and must not exempt a whole shell program
+// string merely because it ends in a template path.
+test("a shell program string ending in a template path does not bypass the script deny (CR thread 4962863349)", async () => {
+	const call = toolCall();
+	for (const command of [
+		'bash -c "cat .env ./.env.example"',
+		'bash -c "cat ./.env.example"',
+		'echo "x .env ./.env.example"',
+	]) {
+		const result = await call("bash", { command });
+		assert.equal(result?.block, true, command);
+	}
+	// Recognized prose and literal path arguments keep the exemption.
+	assert.equal(await call("bash", { command: 'git commit -m "add ./.env.example"' }), undefined);
+	assert.equal(await call("bash", { command: "cat .env.example" }), undefined);
+});
+
+test("the template exemption target check rejects resolved live env targets (CR thread 4962863331, pure seam)", async () => {
+	const { isEnvTemplateExemptionSafeForTarget } = await import("../lib/sensitive-paths.ts");
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.env"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.env.local"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/secrets/.env.example"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.ssh/.env.example"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", undefined), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.env.sample"), true);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/readme.txt"), true);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.env.example"), true);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.local", "/repo/readme.txt"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env/.env.example", "/repo/readme.txt"), false);
+});
+
+test("ordinary real template files keep the exemption; template aliases to live env files lose it (CR thread 4962863331)", async (t) => {
+	const call = toolCall();
+	const root = mkdtempSync(join(tmpdir(), "gentle-3917-alias-"));
+	try {
+		writeFileSync(join(root, ".env"), "DUMMY=1\n");
+		writeFileSync(join(root, ".env.example"), "KEY=\n");
+		assert.equal(await call("read", { path: join(root, ".env.example") }), undefined, "ordinary template file");
+		assert.equal(await call("bash", { command: `cat ${join(root, ".env.example").replace(/\\/g, "/")}` }), undefined, "bash ordinary template");
+		const aliasDir = join(root, "alias");
+		mkdirSync(aliasDir);
+		const secretsDir = join(root, "secrets");
+		mkdirSync(secretsDir);
+		const ordinaryDir = join(root, "ordinary");
+		mkdirSync(ordinaryDir);
+		try {
+			symlinkSync(join(root, ".env"), join(aliasDir, ".env.example"), process.platform === "win32" ? "file" : undefined);
+			symlinkSync(secretsDir, join(root, "linkdir"), process.platform === "win32" ? "junction" : undefined);
+			symlinkSync(ordinaryDir, join(root, "plainlink"), process.platform === "win32" ? "junction" : undefined);
+		} catch { t.skip("symlink creation unavailable on this host"); return; }
+		const aliasPath = join(aliasDir, ".env.example");
+		assert.equal((await call("read", { path: aliasPath }))?.block, true, "read alias to .env");
+		assert.equal((await call("bash", { command: `cat ${aliasPath.replace(/\\/g, "/")}` }))?.block, true, "bash alias to .env");
+		assert.equal((await call("write", { path: join(root, "linkdir", ".env.example"), content: "x" }))?.block, true, "new template under symlinked secrets parent");
+		assert.equal(await call("write", { path: join(root, "plainlink", ".env.example"), content: "x" }), undefined, "new template under symlinked ordinary parent");
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("auth.json matching is exact for the shared list and the guard's read tool (gentle-shell#3401)", async () => {
 	const { isSensitiveRepositoryPath } = await import("../lib/sensitive-paths.ts"), call = toolCall();
 	for (const path of ["config/auth.json", "AUTH.JSON", "auth.json"]) {

@@ -2780,27 +2780,38 @@ function shellCommandSegments(command: string): string[][] {
 // subcommand; anything unrecognised before it forfeits the exemption.
 const GIT_FLAG_ONLY_GLOBALS = new Set(["--no-pager", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks"]);
 const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+// A shell function or alias named `git` defined on the same command line
+// means a later `git check-ignore` word may not run Git at all, so the
+// exemption is forfeited for the whole line (fail-closed).
+const GIT_REDEFINITION = /(?:^|[;&|\n]\s*)(?:function\s+)?git\s*\(\s*\)|(?:^|[;&|\n]\s*)function\s+git\b|(?:^|[;&|\n]\s*)alias\s+git=/;
 
-type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdToken?: string };
+type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[] };
 
 function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | undefined {
 	let index = 0;
-	while (index < words.length && ENVIRONMENT_ASSIGNMENT.test(words[index] as string)) index += 1;
+	while (index < words.length && ENVIRONMENT_ASSIGNMENT.test(words[index] as string)) {
+		// GIT_WORK_TREE/GIT_DIR change which tree the pathspecs resolve
+		// against; discarding them would check the wrong base, so forfeit.
+		const assignment = words[index] as string;
+		const name = assignment.slice(0, assignment.indexOf("="));
+		if (name === "GIT_WORK_TREE" || name === "GIT_DIR") return undefined;
+		index += 1;
+	}
 	if (commandName(words[index] ?? "") === "sudo") index += 1;
 	if (commandName(words[index] ?? "") !== "git") return undefined;
 	index += 1;
-	let cwdToken: string | undefined;
+	const cwdTokens: string[] = [];
 	let subcommand = -1;
 	while (index < words.length) {
 		const word = words[index] as string;
 		if (word === "check-ignore") { subcommand = index; break; }
 		if (word === "-C" || word === "-c") {
 			if (words[index + 1] === undefined) return undefined;
-			if (word === "-C") cwdToken = words[index + 1];
+			if (word === "-C") cwdTokens.push(words[index + 1] as string);
 			index += 2;
 			continue;
 		}
-		if (word.startsWith("-C") && word.length > 2) { cwdToken = word.slice(2).replace(/^=/, ""); index += 1; continue; }
+		if (word.startsWith("-C") && word.length > 2) { cwdTokens.push(word.slice(2).replace(/^=/, "")); index += 1; continue; }
 		if (word === "--git-dir" || word === "--work-tree" || word === "--namespace" || word === "--super-prefix") return undefined;
 		if (word.startsWith("--") && word.includes("=")) {
 			if (/^--(git-dir|work-tree|namespace|super-prefix)=/.test(word)) return undefined;
@@ -2819,22 +2830,37 @@ function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | unde
 		if (!afterSeparator && word.startsWith("-")) continue;
 		operands.add(position);
 	}
-	return cwdToken === undefined ? { operands } : { operands, cwdToken };
+	return cwdTokens.length === 0 ? { operands } : { operands, cwdTokens };
 }
 
 function hasUnresolvablePathSyntax(path: string): boolean {
-	const rest = path.replace(/^(?:~|\$HOME|\$\{HOME\})(?=[/\\]|$)/, "");
-	return ["$", "`", "*", "?", "[", "{", "}"].some((character) => rest.includes(character));
+	// A leading `~`/`$HOME`/`${HOME}` cannot be resolved safely here: the
+	// tokenizer has already dropped quote provenance, so a quoted literal
+	// `'~'` would be expanded even though the shell passes it literally.
+	// Fail closed for every leading expansion form.
+	if (/^(?:~|\$HOME|\$\{HOME\})(?=[/\\]|$)/.test(path)) return true;
+	return ["$", "`", "*", "?", "[", "{", "}"].some((character) => path.includes(character));
 }
 
-// True only when the path resolves (against `cwd`, with `~`/`$HOME` expanded
-// by resolveCasePreservedPolicyPath, case intact for the filesystem) and
-// does not exist there. Anything the
-// guard cannot resolve returns false, so the deny stands.
+// True only when the path resolves (against `cwd`, case intact for the
+// filesystem via resolveCasePreservedPolicyPath) and stat confirms it is
+// absent (ENOENT/ENOTDIR only). Permission and other I/O errors, and
+// anything the guard cannot resolve, return false, so the deny stands.
+export function isConfirmedMissingFsError(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const code = (error as { code?: unknown }).code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
 function sensitivePathProvablyMissing(path: string, cwd?: string): boolean {
 	if (hasUnresolvablePathSyntax(path)) return false;
 	const resolved = resolveCasePreservedPolicyPath(path, { ...currentPolicyPathHost(), cwd });
-	return resolved !== undefined && !existsSync(resolved);
+	if (resolved === undefined) return false;
+	try {
+		statSync(resolved);
+		return false;
+	} catch (error) {
+		return isConfirmedMissingFsError(error);
+	}
 }
 
 function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): string | undefined {
@@ -2843,15 +2869,22 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	const sourced = names.some((name) => name === "." || name === "source");
 	const namesSshWriter = names.some((name) => SSH_WRITER_COMMANDS.has(name));
+	const gitRedefined = GIT_REDEFINITION.test(command);
 	let directoryChanged = false;
 	for (const words of segments) {
-		const checkIgnore = directoryChanged ? undefined : checkIgnoreSegment(words);
+		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);
 		let checkIgnoreBase = cwd;
 		let checkIgnoreResolvable = true;
-		if (checkIgnore?.cwdToken !== undefined) {
-			const resolvedBase = hasUnresolvablePathSyntax(checkIgnore.cwdToken) ? undefined : resolveCasePreservedPolicyPath(checkIgnore.cwdToken, { ...currentPolicyPathHost(), cwd });
-			checkIgnoreResolvable = resolvedBase !== undefined;
-			checkIgnoreBase = resolvedBase;
+		if (checkIgnore?.cwdTokens !== undefined) {
+			// Repeated `-C` is cumulative in Git: each token resolves against
+			// the base the preceding ones produced.
+			let base: string | undefined = cwd;
+			for (const cwdToken of checkIgnore.cwdTokens) {
+				if (hasUnresolvablePathSyntax(cwdToken)) { checkIgnoreResolvable = false; break; }
+				base = resolveCasePreservedPolicyPath(cwdToken, { ...currentPolicyPathHost(), cwd: base });
+				if (base === undefined) { checkIgnoreResolvable = false; break; }
+			}
+			checkIgnoreBase = base;
 		}
 		const isSshSegment = commandName(words[0] as string) === "ssh";
 		for (const [index, word] of words.entries()) {
@@ -2872,8 +2905,10 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			if (checkIgnore?.operands.has(index) && checkIgnoreResolvable && !isScript && sensitivePathProvablyMissing(path, checkIgnoreBase)) continue;
 			if (inCommandPosition || exposed || isScript || sourcesNonEnvFile || isSshWrite) return path;
 		}
-		const firstWord = words.find((word) => !ENVIRONMENT_ASSIGNMENT.test(word)) ?? "";
-		if (["cd", "pushd", "popd"].includes(commandName(firstWord))) directoryChanged = true;
+		let firstIndex = 0;
+		while (firstIndex < words.length && ENVIRONMENT_ASSIGNMENT.test(words[firstIndex] as string)) firstIndex += 1;
+		while (["command", "builtin"].includes(commandName(words[firstIndex] ?? ""))) firstIndex += 1;
+		if (["cd", "pushd", "popd"].includes(commandName(words[firstIndex] ?? ""))) directoryChanged = true;
 	}
 	return undefined;
 }

@@ -146,6 +146,78 @@ test("the check-ignore existence resolver preserves case (gentle-shell#3962)", a
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+// CodeRabbit round on PR #3970 (gentle-shell#3962): the exemption must not
+// resolve operands against a base the command line actually changed, nor
+// trust a `git` the shell may have redefined.
+test("GIT_WORK_TREE/GIT_DIR assignments forfeit the check-ignore exemption (#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "GIT_WORK_TREE=sub git check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.deepEqual(await call("bash", { command: "GIT_DIR=sub git check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.equal(await call("bash", { command: "FOO=bar git check-ignore .env.missing" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("a shell function named git forfeits the check-ignore exemption (#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git() { cat \"${2%.missing}\"; }; git check-ignore .env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
+		assert.deepEqual(await call("bash", { command: "function git { cat \"$2\"; }; git check-ignore .env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
+		assert.equal(await call("bash", { command: "git check-ignore .env.missing" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("repeated -C arguments resolve cumulatively (#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "first", "second"), { recursive: true });
+		mkdirSync(join(project, "second"));
+		writeFileSync(join(project, "first", "second", ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git -C first -C second check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.deepEqual(await call("bash", { command: "git -Cfirst -C second check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.equal(await call("bash", { command: "git -C first -C second check-ignore .env.missing" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("leading tilde and $HOME operands fail closed for the exemption (#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "~"));
+		writeFileSync(join(project, "~", ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git check-ignore '~/.env.local'" }), { block: true, reason: sensitiveReason("~/.env.local") });
+		assert.deepEqual(await call("bash", { command: "git check-ignore ~/.env.local" }), { block: true, reason: sensitiveReason("~/.env.local") });
+		assert.deepEqual(await call("bash", { command: "git check-ignore '$HOME/.env.local'" }), { block: true, reason: sensitiveReason("$HOME/.env.local") });
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("only confirmed filesystem absence counts as missing (#3962)", async () => {
+	const mod = await import("../extensions/gentle-ai.ts") as { isConfirmedMissingFsError?: unknown };
+	assert.equal(typeof mod.isConfirmedMissingFsError, "function");
+	const isConfirmedMissingFsError = mod.isConfirmedMissingFsError as (error: unknown) => boolean;
+	for (const code of ["ENOENT", "ENOTDIR"]) assert.equal(isConfirmedMissingFsError({ code }), true, code);
+	for (const code of ["EACCES", "EPERM", "ELOOP", "EIO"]) assert.equal(isConfirmedMissingFsError({ code }), false, code);
+	for (const error of [{}, { code: 2 }, null, undefined, new Error("boom")]) assert.equal(isConfirmedMissingFsError(error), false);
+});
+
+test("command/builtin-wrapped directory changes forfeit the exemption (#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of ["command cd sub && git check-ignore .env.local", "builtin cd sub && git check-ignore .env.local", "command pushd sub && git check-ignore .env.local"]) {
+			assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		}
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 // gentle-shell#3962: a path-only metadata check (`git check-ignore`) on a
 // sensitive path that does not exist exposes nothing, so it is not blocked.
 // An existing sensitive path stays blocked exactly as before, and every

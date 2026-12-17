@@ -36,10 +36,21 @@ function codexSnapshot(fetchedAt = NOW, plan = "pro"): ProviderUsage {
 	);
 }
 
+// GET /v1/usage report: `credits` is the billing-period balance and
+// `totals.by_model` covers the requested dates only.
 function nanSnapshot(fetchedAt = NOW): ProviderUsage {
 	return parseNanQuota({
-		periodEnd: "2026-10-01T00:00:00.000Z",
-		models: [{ model: "glm5.3", cap: 3_000_000_000, fullCap: 3_000_000_000, tokensUsed: 820_000_000 }],
+		object: "usage.report",
+		start_date: "2026-09-01",
+		end_date: "2026-09-05",
+		totals: { by_model: [{ model: "glm5.3", credits: 500 }] },
+		credits: {
+			period_start: "2026-08-21T00:00:00.000Z",
+			period_end: "2026-10-01T00:00:00.000Z",
+			allowance: 3_000,
+			used: 820,
+			remaining: 2_180,
+		},
 	}, fetchedAt);
 }
 
@@ -151,7 +162,10 @@ test("projectUsageEntry keeps only safe fields and the plan only when already pu
 	);
 
 	const nan = projectUsageEntry("nan", "ok", nanSnapshot());
-	assert.equal(nan.limits?.[0].windows[0].used, 820_000_000, "NaN's raw allowance numbers are safe and kept");
+	assert.equal(nan.limits?.[0].name, "credits", "the shared balance is the first limit");
+	assert.equal(nan.limits?.[0].windows[0].used, 820, "NaN's raw allowance numbers are safe and kept");
+	assert.equal(nan.limits?.[0].windows[0].budget, 3_000, "the credits window carries the allowance");
+	assert.equal("scope" in (nan.limits?.[0] ?? {}), false, "the internal scope marker never crosses the wire for NaN either");
 	assert.equal(JSON.stringify(codex).includes("example.com"), false);
 });
 

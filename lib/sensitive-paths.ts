@@ -69,7 +69,12 @@ export function matchesSensitivePathPattern(normalized: string): boolean {
  */
 export function isExemptEnvTemplatePath(normalized: string): boolean {
 	if (ENV_TEMPLATE_SHELL_SYNTAX.test(normalized) || !ENV_TEMPLATE_PATTERN.test(normalized)) return false;
-	if (normalized.split("/").slice(0, -1).some((segment) => ENV_ANCESTOR_SEGMENT.test(segment))) return false;
+	const segments = normalized.split("/");
+	// A `..` segment is never exempted (CR thread 4966335242, CWE-61): the
+	// lexical collapse can land on a harmless sibling while the filesystem,
+	// following a symlinked component first, reaches a sensitive directory.
+	if (segments.includes("..")) return false;
+	if (segments.slice(0, -1).some((segment) => ENV_ANCESTOR_SEGMENT.test(segment))) return false;
 	return !SENSITIVE_PATH_PATTERNS.some((pattern) => pattern !== ENV_PATH_PATTERN && pattern.test(normalized));
 }
 

@@ -2556,6 +2556,12 @@ function isSensitivePath(value: string, env: NodeJS.ProcessEnv = process.env, cw
 // is isEnvTemplateExemptionSafeForTarget in the shared list.
 function resolvePolicyTarget(value: string, cwd?: string): string | undefined {
 	const expanded = value.replace(/^~(?=[/\\]|$)/, homedir());
+	// Fail closed on any parent segment (CR thread 4966335242, CWE-61):
+	// resolve() below would collapse `..` lexically before symlinks are
+	// followed, so ordinary/link/../.env.example (link -> ../secrets/subdir)
+	// would look like the harmless ordinary/.env.example while the
+	// filesystem reaches secrets/.env.example.
+	if (expanded.split(/[/\\]/).includes("..")) return undefined;
 	let prefix = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd ?? process.cwd(), expanded);
 	const remainder: string[] = [];
 	for (;;) {
@@ -2806,11 +2812,22 @@ function shellCommandSegments(command: string): string[][] {
 // path among them. Either form still needs a safe resolved target
 // (CR thread 4962863331); `word !== path` means backticks were dropped, so
 // the spelling is shell syntax, never exempt.
-function isExemptBashTemplateWord(word: string, path: string, cwd?: string): boolean {
+function isExemptBashTemplateWord(word: string, path: string, cwd?: string, directoryMayHaveChanged = false): boolean {
 	if (word !== path) return false;
 	const normalized = normalizePolicyPath(path);
 	if (!isExemptEnvTemplatePath(normalized)) return false;
 	const rawTokens = word.split(/\s+/).filter(Boolean);
+	// Option-prefixed words (`--from-file=./.env.example`, CR thread
+	// 4966335258, CWE-706) never take the exemption: programs read the value
+	// after `=`, while the resolver would treat the whole word as one literal
+	// filename and check a target nobody reads.
+	if ((rawTokens.at(-1) as string).includes("=")) return false;
+	// A relative template word after an earlier cd/pushd/popd segment
+	// resolves against a different directory than the guard's cwd
+	// (CR thread 4966335303, CWE-863): withhold the exemption rather than
+	// track each shell's directory semantics. Absolute paths are unaffected.
+	const targetToken = rawTokens.at(-1) as string;
+	if (directoryMayHaveChanged && !targetToken.startsWith("~") && !isAbsolute(targetToken)) return false;
 	if (rawTokens.length <= 1) {
 		return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(word, cwd));
 	}
@@ -2818,7 +2835,23 @@ function isExemptBashTemplateWord(word: string, path: string, cwd?: string): boo
 	const last = tokens.at(-1) as string;
 	if (!isExemptEnvTemplatePath(last)) return false;
 	if (tokens.slice(0, -1).some((token) => EXPOSING_COMMANDS.has(commandName(token)) || matchesSensitivePathPattern(token))) return false;
-	return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(rawTokens.at(-1) as string, cwd));
+	return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(targetToken, cwd));
+}
+
+// A segment whose effective command changes directory (cd/pushd/popd, after
+// assignments and wrappers such as `builtin`/`eval`) makes later relative
+// template resolutions unreliable (CR thread 4966335303): fail closed by
+// withholding relative exemptions for the rest of the line.
+const DIRECTORY_CHANGING_COMMANDS = new Set(["cd", "pushd", "popd"]);
+const COMMAND_WRAPPER_WORDS = new Set(["sudo", "command", "builtin", "exec", "env", "time", "nohup", "eval"]);
+function segmentMayChangeDirectory(words: string[]): boolean {
+	for (const word of words) {
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue;
+		const name = commandName(word);
+		if (COMMAND_WRAPPER_WORDS.has(name)) continue;
+		return DIRECTORY_CHANGING_COMMANDS.has(name);
+	}
+	return false;
 }
 
 function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): string | undefined {
@@ -2827,6 +2860,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	const sourced = names.some((name) => name === "." || name === "source");
 	const namesSshWriter = names.some((name) => SSH_WRITER_COMMANDS.has(name));
+	let directoryMayHaveChanged = false;
 	for (const words of segments) {
 		const isSshSegment = commandName(words[0] as string) === "ssh";
 		for (const [index, word] of words.entries()) {
@@ -2844,7 +2878,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			// A literal template word (or recognized prose ending in one) takes
 			// the agent-tool exemption with a safe resolved target; program
 			// strings and backticked spellings still reach the script deny below.
-			if (isExemptBashTemplateWord(word, path, cwd)) continue;
+			if (isExemptBashTemplateWord(word, path, cwd, directoryMayHaveChanged)) continue;
 			const inCommandPosition = index === 0;
 			const isScript = SHELL_SCRIPT_SYNTAX.test(word.replace(LEADING_VARIABLE_REFERENCE, ""));
 			const sourcesNonEnvFile = sourced && !isEnvFilePath(normalized);
@@ -2854,6 +2888,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			const isSshWrite = namesSshWriter && SSH_DIRECTORY_PATTERN.test(normalized) && !isSshIdentity;
 			if (inCommandPosition || exposed || isScript || sourcesNonEnvFile || isSshWrite) return path;
 		}
+		if (segmentMayChangeDirectory(words)) directoryMayHaveChanged = true;
 	}
 	return undefined;
 }

@@ -903,6 +903,57 @@ test("ordinary real template files keep the exemption; template aliases to live 
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// CodeRabbit #3917 round 3 (threads 4966335242, 4966335258, 4966335303):
+// symlink traversal through `..`, option-prefixed (`--from-file=`) template
+// words, and `cd` before a relative template read must not take the
+// exemption.
+test("a template path with a parent segment never takes the exemption (CR thread 4966335242, pure seam)", async () => {
+	const { isEnvTemplateExemptionSafeForTarget, isExemptEnvTemplatePath } = await import("../lib/sensitive-paths.ts");
+	assert.equal(isExemptEnvTemplatePath("ordinary/link/../.env.example"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget("ordinary/link/../.env.example", "/repo/ordinary/.env.example"), false);
+	assert.equal(isExemptEnvTemplatePath("ordinary/.env.example"), true);
+});
+
+test("symlinked parent plus `..`, option-prefixed words, and preceding `cd` do not take the template exemption (CR threads 4966335242/4966335258/4966335303)", async (t) => {
+	const call = toolCall();
+	const root = mkdtempSync(join(tmpdir(), "gentle-3917-r3-"));
+	try {
+		writeFileSync(join(root, ".env"), "DUMMY=1\n");
+		const ordinaryDir = join(root, "ordinary");
+		mkdirSync(join(root, "secrets", "subdir"), { recursive: true });
+		writeFileSync(join(root, "secrets", ".env.example"), "KEY=\n");
+		mkdirSync(ordinaryDir);
+		const aliasDir = join(root, "alias");
+		mkdirSync(aliasDir);
+		const winDir = process.platform === "win32" ? "junction" : undefined;
+		try {
+			symlinkSync(join(root, "secrets", "subdir"), join(ordinaryDir, "link"), winDir);
+			symlinkSync(join(root, ".env"), join(aliasDir, ".env.example"), process.platform === "win32" ? "file" : undefined);
+		} catch { t.skip("symlink creation unavailable on this host"); return; }
+		const slash = (p: string) => p.replace(/\\/g, "/");
+		// CWE-61: ordinary/link -> ../secrets/subdir, so link/../.env.example
+		// reaches secrets/.env.example although the lexical collapse lands in
+		// the harmless ordinary/ directory. Both callers must deny.
+		// Raw concatenation, not path.join: join would collapse `..` lexically
+		// before the guard ever sees it, hiding the symlink traversal.
+		const traversal = `${ordinaryDir}${process.platform === "win32" ? "\\" : "/"}link${process.platform === "win32" ? "\\" : "/"}..${process.platform === "win32" ? "\\" : "/"}.env.example`;
+		assert.equal((await call("read", { path: traversal }))?.block, true, "read symlink-plus-.. template");
+		assert.equal((await call("bash", { command: `cat ${slash(traversal)}` }))?.block, true, "bash symlink-plus-.. template");
+		assert.equal((await call("bash", { command: `cat ${slash(join(aliasDir, ".env.example"))}` }))?.block, true, "bash direct alias still blocked");
+		// CWE-706: the resolver must not treat the whole --from-file=<path>
+		// word as a literal filename while a program reads the value after `=`.
+		const alias = slash(join(aliasDir, ".env.example"));
+		assert.equal((await call("bash", { command: `diff --from-file=${alias} /dev/null` }))?.block, true, "diff --from-file alias");
+		assert.equal((await call("bash", { command: `diff --to-file=${alias} /dev/null` }))?.block, true, "diff --to-file alias");
+		// CWE-863: a preceding cd changes the effective directory; the
+		// relative template word must not resolve against the original cwd.
+		assert.equal((await call("bash", { command: `cd ${slash(aliasDir)} && cat .env.example` }))?.block, true, "cd then relative template alias");
+		assert.equal((await call("bash", { command: `pushd ${slash(aliasDir)} && cat .env.example` }))?.block, true, "pushd then relative template alias");
+		// The plain literal read in the original directory keeps its exemption.
+		assert.equal(await call("bash", { command: `cat ${slash(join(root, ".env.example"))}` }), undefined, "plain template read path (nonexistent leaf under safe parents)");
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("auth.json matching is exact for the shared list and the guard's read tool (gentle-shell#3401)", async () => {
 	const { isSensitiveRepositoryPath } = await import("../lib/sensitive-paths.ts"), call = toolCall();
 	for (const path of ["config/auth.json", "AUTH.JSON", "auth.json"]) {

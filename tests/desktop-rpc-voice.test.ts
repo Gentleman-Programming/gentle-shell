@@ -63,8 +63,7 @@ class FakeSession {
 		this.options.onStateChange?.("finished");
 	}
 
-	/** The recording limit ended capture and the worker finished by itself. */
-	finishByLimit(): void {
+	finishAutomatically(): void {
 		this.state = "transcribing";
 		this.options.onStateChange?.("transcribing");
 		this.state = "finished";
@@ -293,12 +292,24 @@ test("voice_stop answers immediately and delivers the transcript exactly once", 
 	assert.equal(errorCode(await call(fixture, "voice_stop")), "not_recording");
 });
 
+test("Desktop opts into silence detection and delivers the transcript once without a stop call", async () => {
+	const fixture = makeFixture({ installed: true });
+	await call(fixture, "voice_start");
+	await settle();
+	const session = fixture.sessions[0]!;
+	assert.equal(session.options.stopOnSilence, true);
+	session.finishAutomatically();
+	await settle();
+	assert.deepEqual(updates(fixture).flatMap((update) => update.transcript ?? []), [{ text: "hola mundo", truncated: false }]);
+	assert.equal((await statusOf(fixture)).recording, false);
+});
+
 test("the recording limit delivers its transcript without a stop call", async () => {
 	const fixture = makeFixture({ installed: true });
 	await call(fixture, "voice_start");
 	await settle();
 	fixture.sessions[0]!.stopResult = Promise.resolve({ text: "dictado largo", truncated: true });
-	fixture.sessions[0]!.finishByLimit();
+	fixture.sessions[0]!.finishAutomatically();
 	await settle();
 	const withTranscript = updates(fixture).filter((update) => update.transcript !== undefined);
 	assert.equal(withTranscript.length, 1);

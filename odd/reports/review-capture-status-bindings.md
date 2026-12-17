@@ -4,6 +4,8 @@ Status: published as Gentleman-Programming/gentle-shell#3977 (OPEN). The target-
 
 Issue: https://github.com/Gentleman-Programming/gentle-shell/issues/3977
 
+Pull request: https://github.com/Gentleman-Programming/gentle-shell/pull/3978 (OPEN, base `main`, head `asael-ruvalcaba:fix/review-capture-status-bindings`). PR read-back confirmed title/body and no labels. No checks were reported at creation time; merge readiness is not claimed.
+
 ## Build and client context
 
 - Defect first observed with an installed gentle-pi 5.3.0 client.

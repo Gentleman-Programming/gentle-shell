@@ -305,7 +305,8 @@ export class DesktopVoiceBridge {
 				this.queueStatus();
 			},
 			(error) => {
-				if (this.session === session) this.session = undefined;
+				if (this.session !== session) return;
+				this.session = undefined;
 				this.lastError = startErrorCode(error);
 				this.queueStatus();
 			},

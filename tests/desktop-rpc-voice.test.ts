@@ -362,6 +362,30 @@ test("no-speech and decode failures travel as their codes", async () => {
 
 // ---- voice_cancel ----
 
+test("a cancelled startup cannot report an error on the next recording", async () => {
+	const first = deferred<void>();
+	const second = deferred<void>();
+	const options = { installed: true, startGate: first.promise };
+	const fixture = makeFixture(options);
+	assert.deepEqual(okData(await call(fixture, "voice_start")), { ok: true });
+	assert.deepEqual(okData(await call(fixture, "voice_cancel")), { ok: true });
+	await settle();
+	fixture.emitted.length = 0;
+
+	options.startGate = second.promise;
+	assert.deepEqual(okData(await call(fixture, "voice_start")), { ok: true });
+	first.reject(new VoiceSessionError("cancelled"));
+	await settle();
+	second.resolve();
+	await settle();
+
+	const status = await statusOf(fixture);
+	assert.equal(status.recording, true);
+	assert.equal(status.error, null);
+	assert.ok(updates(fixture).some((update) => update.recording));
+	assert.ok(updates(fixture).every((update) => update.error === null));
+});
+
 test("voice_cancel discards the recording and is a no-op without one", async () => {
 	const fixture = makeFixture({ installed: true });
 	assert.deepEqual(okData(await call(fixture, "voice_cancel")), { ok: true });

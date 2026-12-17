@@ -41,12 +41,11 @@ export function annotatedSurfacePath(entry: string): AnnotatedSurfacePath | unde
 // filesystems make `A.ts` and `a.ts` one file). Undefined means unscopable.
 export function normalizeSurfaceEntry(entry: string): string | undefined {
 	let value = entry.trim().replace(/^(?:[-*+]|\d+[.)]) +/, "");
-	const annotated = annotatedSurfacePath(value);
-	if (annotated) value = annotated.path;
-	else {
-		const quoted = value.match(/^`([^`]*)`$/);
-		if (quoted) value = quoted[1];
-	}
+	// Annotation stripping is admission's job (annotatedSurfacePath): surfaces reaching the
+	// overlap check are already clean paths, and a clean path may itself contain ` - ` etc.
+	// (`` `docs/foo - bar.md` ``) — stripping here would truncate it and miss conflicts (#3969 review).
+	const quoted = value.match(/^`([^`]*)`$/);
+	if (quoted) value = quoted[1];
 	// Backslashes are kept: an escape and a separator are indistinguishable, so
 	// the overlap check treats such an entry as uninterpretable.
 	value = value.normalize("NFC");

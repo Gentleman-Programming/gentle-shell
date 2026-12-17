@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { allowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
+import { normalizeSurfaceEntry, surfacesOverlap } from "../lib/writer-surfaces.ts";
 
 // cost-speed P9b: a rejected `## Allowed edit surfaces` section names the invalid entry (quoted, bounded,
 // control characters escaped), its position, why it is invalid and the fix, then one short rule sentence.
@@ -31,6 +32,7 @@ test("the rule sentence is the exported constant, sent once, after the specific 
 for (const [label, section, expected] of [
 	["prose after a blank line", "src/a.ts\n\nRequirements: one parent transaction.", entry("Requirements: one parent transaction.", "non-empty line 2", "looks like prose; move it below another Markdown heading")],
 	["list-marked prose", "- src/a.ts\n- Then run the focused test file.", entry("- Then run the focused test file.", "non-empty line 2", "looks like prose; move it below another Markdown heading")],
+	["annotated comma list", "src/a.ts,src/b.ts (note)", entry("src/a.ts,src/b.ts (note)", "non-empty line 1", "lists several paths; put one path per line")],
 	["path with spaces, no backticks", "- docs/with space.md", entry("- docs/with space.md", "non-empty line 1", "has spaces outside backticks; if it is one path, wrap the whole entry in backticks, otherwise move it below another Markdown heading")],
 	["prose that is never a path", "- ~ notes for later", entry("- ~ notes for later", "non-empty line 1", "is not a path; move it below another Markdown heading")],
 	["absolute path", "- /etc/passwd", entry("- /etc/passwd", "non-empty line 1", "is absolute or home-relative; use a repository-relative path")],
@@ -139,17 +141,28 @@ test("annotated entries admit their path and drop the annotation (#3921)", () =>
 		["src/a.ts : the parser", ["src/a.ts"]],
 		["`docs/with space.md` (generated)", ["docs/with space.md"]],
 		["src/**/*.test.ts (tests)", ["src/**/*.test.ts"]],
+		["src/{a,b}.ts (note)", ["src/{a,b}.ts"]], // comma inside a brace glob is not a list
+		["`docs/a,b.md` (note)", ["docs/a,b.md"]], // comma inside a backticked filename is not a list
 		["- src/a.ts\n- docs/guide.md (the guide)", ["docs/guide.md", "src/a.ts"]],
 	] as const) {
 		const task = `Task.\n${H}${section}\n## Return\nReport`;
 		assert.deepEqual(allowedEditSurfaces(task), [...paths], section);
 		assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-worker", task }), undefined, section);
 	}
-	for (const section of ["Goal: do the thing", "/abs/path.ts (note)", "../x.ts (note)", "**/*.ts (note)"]) {
+	for (const section of ["Goal: do the thing", "/abs/path.ts (note)", "../x.ts (note)", "**/*.ts (note)", "src/a.ts,src/b.ts (note)"]) {
 		const task = `${H}${section}`;
 		assert.equal(allowedEditSurfaces(task), undefined, section);
 		assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-worker", task })?.block, true, section);
 	}
+});
+
+// #3921 review: annotation stripping belongs at admission only. An admitted path that itself
+// contains ` - ` must survive normalizeSurfaceEntry unchanged, or overlap checks miss conflicts.
+test("an admitted backticked path containing ` - ` still overlaps a matching glob (#3921 review)", () => {
+	const admitted = allowedEditSurfaces(`${H}\`docs/foo - bar.md\``);
+	assert.deepEqual(admitted, ["docs/foo - bar.md"]);
+	assert.equal(normalizeSurfaceEntry("docs/foo - bar.md"), "docs/foo - bar.md");
+	assert.equal(surfacesOverlap(admitted![0], "docs/*bar.md"), true);
 });
 
 // Verifier blocker 3: the fix a message suggests, applied literally to the offending entry, yields the path the

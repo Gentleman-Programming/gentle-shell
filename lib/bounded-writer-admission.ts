@@ -37,6 +37,18 @@ const ELLIPSIS = "…";
 // forms and the still-rejected explanations cannot drift apart.
 const isPathLikeSurfaceToken = (word: string) => isTaskScopedRepositoryRelativePath(word, false) && (word.includes("/") || /\.[\w-]{1,10}$/.test(word));
 
+// A comma at brace depth zero separates paths (`src/a.ts,src/b.ts`); commas inside a brace glob
+// (`src/{a,b}.ts`) or a backticked filename do not (#3969 review).
+function hasTopLevelComma(value: string): boolean {
+	let depth = 0;
+	for (const char of value) {
+		if (char === "{") depth++;
+		else if (char === "}") depth = Math.max(0, depth - 1);
+		else if (char === "," && depth === 0) return true;
+	}
+	return false;
+}
+
 function surfaceEntry(source: string): { path: string; valid: boolean } {
 	const line = source.replace(/^ {0,3}/, "");
 	const unlisted = line.replace(MARKDOWN_LIST_MARKER, "");
@@ -46,7 +58,7 @@ function surfaceEntry(source: string): { path: string; valid: boolean } {
 	// absolute/`..`/root-glob first tokens and control characters still reject below.
 	if (!quoted && !MARKER_ONLY.test(line) && !INVISIBLE.test(source)) {
 		const annotated = annotatedSurfacePath(unlisted);
-		if (annotated && !annotated.path.includes("`") && (annotated.quoted ? isTaskScopedRepositoryRelativePath(annotated.path, true) : isPathLikeSurfaceToken(annotated.path)))
+		if (annotated && !annotated.path.includes("`") && (annotated.quoted ? isTaskScopedRepositoryRelativePath(annotated.path, true) : isPathLikeSurfaceToken(annotated.path) && !hasTopLevelComma(annotated.path)))
 			return { path: annotated.path, valid: true };
 	}
 	const path = quoted?.[1] ?? unlisted;
@@ -83,7 +95,11 @@ function surfaceEntryProblem(source: string): string {
 		if (!isTaskScopedRepositoryRelativePath(unlisted, true)) return "is not a path; move it below another Markdown heading";
 		const words = unlisted.split(/\p{White_Space}+/u);
 		const first = words[0], rest = unlisted.slice(first.length);
-		const parts = commaParts(unlisted);
+		// An annotated comma list (`src/a.ts,src/b.ts (note)`) is judged on its stripped path token,
+		// so it gets the same several-paths reason as the spaced form below (#3969 review).
+		const annotated = annotatedSurfacePath(unlisted);
+		const commaTarget = annotated && !annotated.quoted ? annotated.path : unlisted;
+		const parts = commaParts(commaTarget);
 		if (parts.length > 1 && parts.every(part => isTaskScopedRepositoryRelativePath(part, false))) return "lists several paths; put one path per line";
 		if (isPathLikeSurfaceToken(first.replace(/:$/, "")) && (first.endsWith(":") || /^\p{White_Space}+(?:#|\/\/|\(|—|–|-|:)/u.test(rest))) return "has text after the path; move that text below another Markdown heading";
 		if (words.length === 2 && first.endsWith(":") && isPathLikeSurfaceToken(words[1])) return "has a label before the path; keep only the path";

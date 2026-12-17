@@ -7,9 +7,9 @@ import type { ThinkingLevel } from "./model-routing-authority.ts";
 // category alone decides: limits and unusable credentials move on, transient
 // provider trouble moves on (Pi already retried), and request problems never
 // do, since another model would fail the same way. An unclassified terminal
-// error (UNAVAILABLE, the classifier's catch-all) also moves on, transiently:
-// Pi already retried this model, and only invalid_request/context_length are
-// known to fail identically on another model (#3695).
+// error (UNAVAILABLE, the classifier's catch-all) never moves on either:
+// unknown errors stay put, and must not record a cooldown that reroutes
+// independent later work. Only a classified eligible cause may move or cool.
 
 const FALL_BACK = new Set<TerminalErrorCategory>([
 	TERMINAL_ERROR_CATEGORY.QUOTA,
@@ -18,7 +18,6 @@ const FALL_BACK = new Set<TerminalErrorCategory>([
 	TERMINAL_ERROR_CATEGORY.PROVIDER_UNAVAILABLE,
 	TERMINAL_ERROR_CATEGORY.TIMEOUT,
 	TERMINAL_ERROR_CATEGORY.NETWORK,
-	TERMINAL_ERROR_CATEGORY.UNAVAILABLE,
 ]);
 const EXHAUSTED = new Set<TerminalErrorCategory>([TERMINAL_ERROR_CATEGORY.QUOTA, TERMINAL_ERROR_CATEGORY.AUTH]);
 

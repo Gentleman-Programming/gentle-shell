@@ -4,8 +4,8 @@ import { TERMINAL_ERROR_CATEGORY as C, assistantErrorCategory } from "../lib/age
 import { COOLDOWN_MS, ModelCooldown, pickModel, sharedCooldown, shouldFallBack, syncUsageCooldown } from "../lib/model-fallback-policy.ts";
 
 test("only quota, auth and spent transient errors move a run to its next model", () => {
-	for (const category of [C.QUOTA, C.AUTH, C.RATE_LIMIT, C.PROVIDER_UNAVAILABLE, C.TIMEOUT, C.NETWORK, C.UNAVAILABLE]) assert.equal(shouldFallBack(category), true, category);
-	for (const category of [C.CONTEXT_LENGTH, C.INVALID_REQUEST, undefined]) assert.equal(shouldFallBack(category), false, String(category));
+	for (const category of [C.QUOTA, C.AUTH, C.RATE_LIMIT, C.PROVIDER_UNAVAILABLE, C.TIMEOUT, C.NETWORK]) assert.equal(shouldFallBack(category), true, category);
+	for (const category of [C.CONTEXT_LENGTH, C.INVALID_REQUEST, C.UNAVAILABLE, undefined]) assert.equal(shouldFallBack(category), false, String(category));
 });
 
 test("#3132 NaN 402 insufficient_balance is quota and falls back with the exhausted cooldown", () => {
@@ -36,15 +36,15 @@ test("#3868 antigravity login missing or expired is auth and falls back with the
 	assert.equal(cooldown.available("antigravity/model", 1_000 + COOLDOWN_MS.exhausted), true);
 });
 
-test("#3695 an unclassified terminal error advances the chain; definitively non-retryable categories still do not", () => {
+test("#3695 an unclassified terminal error never advances the chain nor records a cooldown; definitively non-retryable categories still do not", () => {
 	const category = assistantErrorCategory({ stopReason: "error", errorMessage: "Provider finish_reason: content_filter" });
 	assert.equal(category, C.UNAVAILABLE);
-	assert.equal(shouldFallBack(category), true);
+	assert.equal(shouldFallBack(category), false, "unknown errors never move on (#3916)");
 	assert.equal(assistantErrorCategory({ stopReason: "error", errorMessage: "" }), C.UNAVAILABLE);
 	const cooldown = new ModelCooldown();
 	cooldown.mark("acme/model", category!, 1_000);
-	assert.equal(cooldown.available("acme/model", 1_000 + COOLDOWN_MS.transient - 1), false);
-	assert.equal(cooldown.available("acme/model", 1_000 + COOLDOWN_MS.transient), true, "unknown cause cools transiently, not as exhausted quota/auth");
+	assert.equal(cooldown.available("acme/model", 1_001), true, "unknown cause records no shared cooldown");
+	assert.deepEqual(pickModel("acme/model", [{ model: "openai/gpt" }], { cooldown, now: 1_001 }), { model: "acme/model", fallback: false }, "later independent work starts on its explicit primary");
 	for (const [message, expected] of [
 		["400 prompt is too long: maximum context length exceeded", C.CONTEXT_LENGTH],
 		["400 invalid request: bad schema", C.INVALID_REQUEST],

@@ -13,7 +13,8 @@ const SPECIAL = /[*?{}]/;
 const MAX_LISTED_PAIRS = 5;
 
 // Annotation trailers a parent model appends to a surface entry (#3921): whitespace plus one of
-// `(`, `—`, `–`, `-`, `#`, `//` or `:`, or an attached `:` on the path token. Purely syntactic:
+// `(`, `—`, `–`, `-`, `#`, `//` or `:`, an attached `:` on the path token, or a bare trailing
+// `:` with nothing after it. Purely syntactic:
 // callers still decide whether the extracted path is a valid repository-relative surface.
 const ANNOTATION_MARKER = /^\p{White_Space}+(?:#|\/\/|\(|\u2014|\u2013|-|:)/u;
 
@@ -29,11 +30,14 @@ export function annotatedSurfacePath(entry: string): AnnotatedSurfacePath | unde
 		if (ANNOTATION_MARKER.test(rest)) return { path, quoted: true };
 		return undefined;
 	}
-	const bare = value.match(/^([^\p{White_Space}]+)(\p{White_Space}[\s\S]*)$/u);
+	// The trailer is optional so a bare `path:` (nothing after the colon) strips the colon too;
+	// otherwise admission fell through and kept it, giving the path a disjoint overlap key (#3969 review).
+	const bare = value.match(/^([^\p{White_Space}]+)(?:\p{White_Space}[\s\S]*)?$/u);
 	if (!bare) return undefined;
-	const [, first, rest] = bare;
+	const first = bare[1];
 	if (first.endsWith(":")) return { path: first.slice(0, -1), quoted: false };
-	if (ANNOTATION_MARKER.test(rest)) return { path: first, quoted: false };
+	const rest = value.slice(first.length);
+	if (rest && ANNOTATION_MARKER.test(rest)) return { path: first, quoted: false };
 	return undefined;
 }
 

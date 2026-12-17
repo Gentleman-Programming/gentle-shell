@@ -113,6 +113,7 @@ test("accepted inputs stay accepted", () => {
 		["src/a.ts  # the model", ["src/a.ts"]],
 		["src/a.ts: the parser", ["src/a.ts"]],
 		["- src/app.ts (the entry point)", ["src/app.ts"]],
+		["src/a.ts:", ["src/a.ts"]], // bare trailing colon, nothing after it (#3969 review)
 	] as const) {
 		const task = `Task.\n${H}${section}\n## Return\nReport`;
 		assert.deepEqual(allowedEditSurfaces(task), [...paths], section);
@@ -163,6 +164,15 @@ test("an admitted backticked path containing ` - ` still overlaps a matching glo
 	assert.deepEqual(admitted, ["docs/foo - bar.md"]);
 	assert.equal(normalizeSurfaceEntry("docs/foo - bar.md"), "docs/foo - bar.md");
 	assert.equal(surfacesOverlap(admitted![0], "docs/*bar.md"), true);
+});
+
+// #3969 review: a bare trailing colon admits the colon-less path, so its overlap key equals
+// the colon-less form instead of staying disjoint from it.
+test("a bare trailing colon admits the colon-less path and overlaps it (#3969 review)", () => {
+	const admitted = allowedEditSurfaces(`${H}src/a.ts:`);
+	assert.deepEqual(admitted, ["src/a.ts"]);
+	assert.equal(normalizeSurfaceEntry(admitted![0]), "src/a.ts");
+	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true);
 });
 
 // Verifier blocker 3: the fix a message suggests, applied literally to the offending entry, yields the path the

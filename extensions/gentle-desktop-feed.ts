@@ -40,7 +40,7 @@ import { DESKTOP_SESSION_SERVICE_CHANNEL, DESKTOP_SESSION_SERVICE_SCHEMA, type D
 import { oddPhaseRegistry } from "../lib/odd-phase.ts";
 import { PROFILE_TIER_EVENT } from "../lib/openai-fast-tier.ts";
 import { REVIEW_SIDEBAR_EVENT, isReviewSidebarSnapshot, type ReviewSidebarSnapshot } from "../lib/review-sidebar-state.ts";
-import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
+import { gpuiOwnsGit, isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import { sessionChangeRoots } from "../lib/session-changes.ts";
 import { foreignRootBranch, WorktreeChangesTracker, type GitRunner } from "../lib/shell-changes.ts";
 import type { SessionStats } from "../lib/shell-stats.ts";
@@ -346,6 +346,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		const refreshChanges = (session: Live) => {
 			session.changes.requested = true;
 			const { ctx } = session;
+			if (gpuiOwnsGit(ctx.mode, env) && env.HERDR_ENV !== "1") return;
 			const cwd = ctx.cwd;
 			void foreignRootBranch(gitFor(cwd)).then((branch) => branch ?? null, () => undefined).then((branch) => {
 				if (!current(session) || branch === session.branch) return;
@@ -354,7 +355,11 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			});
 			void session.changes.tracker.refresh().then(() => {
 				if (!current(session)) return;
-				session.changes.scanned = true;
+				// Keep known changes, but never infer clean from an empty inventory
+				// when a root wasn't actually read.
+				const { tracker } = session.changes;
+				session.changes.scanned = tracker.worktrees.length > 0 ||
+					(tracker.scannedRootCount > 0 && tracker.failedRoots.length === 0 && tracker.unbornRoots.length === 0);
 				schedule();
 			}, () => undefined);
 		};

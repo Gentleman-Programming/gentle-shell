@@ -291,6 +291,7 @@ export class DesktopVoiceBridge {
 			voiceHome: this.options.voiceHome,
 			env: this.options.env,
 			maxRecordingMs: minutes * 60_000,
+			stopOnSilence: true,
 			onPartial: (text) => {
 				if (this.session !== session || this.stopping) return;
 				this.pendingPartial = text;
@@ -300,7 +301,7 @@ export class DesktopVoiceBridge {
 				if (this.session !== session) return;
 				this.queueStatus();
 				// A failed start also finishes, but its rejection owns the error.
-				// Collect only takes that reached capture (including the limit).
+				// Collect only takes that reached capture (silence or recording limit).
 				if (state === "finished" && previousState !== "starting" && !this.stopping) this.collect(session);
 				previousState = state;
 			},

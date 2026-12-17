@@ -418,6 +418,89 @@ test("S8: the extension counts the lines of a session's untracked files", async 
 	assert.deepEqual(h.read().changes!.summary, { files: 2, added: 4, deleted: 0 });
 });
 
+for (const { mode, owner, scans } of [
+	{ mode: "rpc", owner: "1", scans: false },
+	{ mode: "rpc", owner: undefined, scans: true },
+	{ mode: "tui", owner: "1", scans: true },
+]) {
+	test(`GPUI Git ownership without Herdr: ${mode}, owner=${owner} ${scans ? "scans" : "skips Git"} on startup and settled turns`, async (t) => {
+		const calls: string[][] = [];
+		const h = feedHarness(t, {
+			rootExists: () => true,
+			git: () => async (args) => {
+				calls.push(args);
+				return { code: 0, stdout: args[0] === "symbolic-ref" ? "main\n" : args[0] === "status" ? " M file.ts\0" : "" };
+			},
+		}, { PI_PROGRAM_STATUS_APP: "gentle-shell", [INTERACTIVE_HOST_ENV]: "1", GENTLE_SHELL_GPUI_GIT_OWNER: owner });
+		const ctx = fakeCtx({ mode, cwd: h.agentDir });
+		ctx.entries.push({ type: "custom", customType: SESSION_WORKTREE_ENTRY, data: { sessionId: "sess-1", root: h.agentDir } });
+		t.after(() => h.fire("session_shutdown", {}, ctx));
+		await h.start(ctx);
+		const batches = [calls.splice(0)];
+		const snapshots = [h.read()];
+		for (const title of ["Build", "Ship"]) {
+			const gentleTodo = { tasks: [{ id: 1, title, status: "in_progress" }], nextId: 2, updatedTurn: batches.length };
+			h.fire("tool_execution_end", { toolName: "todo", result: { details: { gentleTodo } } }, ctx);
+			h.fire("agent_settled", {}, ctx);
+			await settle();
+			h.clock.run();
+			batches.push(calls.splice(0));
+			snapshots.push(h.read());
+		}
+		if (!scans) assert.deepEqual(batches, [[], [], []]);
+		assert.deepEqual(snapshots.map((s) => s.todo.current), [null, "Build", "Ship"]);
+		for (const [i, snapshot] of snapshots.entries()) {
+			assert.equal(snapshot.identity.sessionId, "sess-1");
+			assert.equal(snapshot.identity.pid, process.pid);
+			assert.ok(snapshot.commands.items.some((item) => item.name === "resume"));
+			assert.deepEqual(snapshot.context, { percent: 0.5, tokens: 1000, window: 200_000 });
+			assert.equal(snapshot.project.branch, scans ? "main" : null);
+			assert.equal(snapshot.project.dirty, scans ? 1 : null);
+			if (scans) {
+				assert.ok(batches[i].some(([cmd]) => cmd === "status"));
+				assert.equal(snapshot.changes?.files[0].path, "file.ts");
+			} else assert.equal(snapshot.changes, null);
+		}
+	});
+}
+
+test("GPUI-owned RPC keeps Herdr's file feed live and never publishes a failed status as clean", async (t) => {
+	let status = { code: 0, stdout: " M file.ts\0" };
+	let statuses = 0;
+	const h = feedHarness(t, {
+		rootExists: () => true,
+		git: () => async (args) => {
+			if (args[0] === "status") {
+				statuses++;
+				return status;
+			}
+			return { code: 0, stdout: args[0] === "symbolic-ref" ? "main\n" : "" };
+		},
+	}, { ...GENTLE_ENV, [INTERACTIVE_HOST_ENV]: "1", GENTLE_SHELL_GPUI_GIT_OWNER: "1" });
+	const ctx = fakeCtx({ mode: "rpc", cwd: h.agentDir });
+	ctx.entries.push({ type: "custom", customType: SESSION_WORKTREE_ENTRY, data: { sessionId: "sess-1", root: h.agentDir } });
+	t.after(() => h.fire("session_shutdown", {}, ctx));
+	await h.start(ctx);
+	assert.equal(statuses, 1);
+	assert.equal(h.read().changes?.files[0].path, "file.ts");
+	assert.equal(h.read().project.dirty, 1);
+	status = { code: 128, stdout: "" };
+	h.fire("agent_settled", {}, ctx);
+	await settle();
+	h.clock.run();
+	assert.equal(statuses, 2);
+	assert.equal(h.read().changes, null);
+	assert.equal(h.read().project.dirty, null);
+
+	status = { code: 0, stdout: "" };
+	h.fire("agent_settled", {}, ctx);
+	await settle();
+	h.clock.run();
+	assert.equal(statuses, 3);
+	assert.deepEqual(h.read().changes?.files, []);
+	assert.equal(h.read().project.dirty, 0);
+});
+
 // ---- Store and debounce ----
 
 test("S2: the store replaces the file atomically with a private file and leaves no temp file", (t) => {

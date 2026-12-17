@@ -7,6 +7,18 @@ the same information without attaching to the session. The packaged
 interactive top-level Gentle Shell sessions (the TUI or an interactive RPC host).
 Subagent children, plain Pi, and print/JSON runs publish nothing.
 
+In interactive RPC only, the native GPUI launcher can set
+`GENTLE_SHELL_GPUI_GIT_OWNER=1` alongside `GENTLE_SHELL_INTERACTIVE_HOST=1`.
+This suppresses the shell widget's background Git scans, not explicit Changes
+or diff reads. Neither signal is passed to subagents.
+
+When GPUI owns Git, the desktop feed also skips Git on its first flush and
+after settled turns unless `HERDR_ENV=1`. The feed still publishes the rest of
+the snapshot, but external readers (including Herdr watching from elsewhere)
+see `null` for `project.branch`, `project.dirty` and `changes` when scans are
+skipped. That means unknown, not a clean worktree. TUI sessions and interactive
+RPC sessions without GPUI ownership still scan as usual.
+
 ## Location
 
 ```
@@ -79,7 +91,7 @@ gone or that were not updated for a day. The folder is created `0700` and files
 | `permission` | `mode` (`normal`, `auto`, `yolo`, `super-yolo`), `defaultMode`, `yolo`, `detail` |
 | `statuses`, `integrations` | always `null` (pi exposes extension statuses only to the footer owner) |
 | `todo` | `items[]` (`id`, `title`, `state`, `note`), `progress` (`done`, `total`, `open`), `current`, `truncated` |
-| `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan. An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
+| `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan or when no changes are known and the inventory is incomplete (`project.dirty` is then also `null`). An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
 | `agents` | `items[]` (`id`, `name`, `role` = `null`, `state`, `step`, `model`, `thinking`, `spend`), `active`, `spend` |
 | `jobs` | `running[]` and `recent[]` (finished tail) with `startedAt`, `endedAt`, `exitCode`, `elapsedMs` at write time |
 | `review` | `state`, `label`, `scope` |

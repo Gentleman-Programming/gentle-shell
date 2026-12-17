@@ -237,6 +237,10 @@ jobs:
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/review-repository.test.ts
 
+      - name: Run Windows inventory tests
+        shell: pwsh
+        run: pnpm exec node --experimental-strip-types --test tests/windows-inventory.test.ts
+
       - name: Run Windows candidate view regression
         shell: pwsh
         env:

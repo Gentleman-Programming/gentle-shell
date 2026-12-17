@@ -92,7 +92,7 @@ function normalize(value: unknown): unknown {
 
 interface Launch { relayRequest: unknown; preparedRequest?: unknown; reviewerRequest?: unknown; reviewerDeps?: unknown }
 
-async function drive(path: "direct" | "run", scenario: NonNullable<CoordinatorRuntimeOptions["scenario"]>, hasUI: boolean) {
+async function drive(path: "direct" | "run", scenario: NonNullable<CoordinatorRuntimeOptions["scenario"]>, hasUI: boolean, forward: "inner" | "public" = "inner") {
 	const launches: Launch[] = [];
 	const events: string[] = [];
 	const relayPrepare = async (request: ReviewHostRelayRequest) => {
@@ -131,11 +131,16 @@ async function drive(path: "direct" | "run", scenario: NonNullable<CoordinatorRu
 			for (let count = 0; count < 4; count++) {
 				const transition = status.result.next_transition;
 				if (transition.kind === "execute" && transition.execute.operation === "review.acknowledge-approved") break;
-				const bindings = status.collectBindings.map((entry: { collectBinding: string }) => entry.collectBinding);
+				// odd/tasks/review-capture-status-bindings.md T1 (S2): STATUS's public entries are
+				// {collectBinding: "<canonical JSON>"} wrapper objects. "inner" forwards the
+				// unwrapped strings the tools already accept; "public" forwards the exact
+				// entries STATUS emits, unchanged.
+				const bindings = forward === "public" ? status.collectBindings : status.collectBindings.map((entry: { collectBinding: string }) => entry.collectBinding);
 				const [tool, parameters] = bindings.length === 1
 					? ["gentle_review_capture", { lineageId, collectBinding: bindings[0] }]
 					: ["gentle_review_capture_group", { lineageId, collectBindings: bindings }];
-				assert.equal((await call(tool, parameters)).outcome, "reviewer-model-run-forecast");
+				const forecast = await call(tool, parameters);
+				assert.equal(forecast.outcome, "reviewer-model-run-forecast", `forwarding the exact STATUS collectBinding entries must reach the capture forecast: ${JSON.stringify(forecast)}`);
 				await call(tool, { ...parameters, reviewerRunAcknowledged: true });
 				status = await call("gentle_review", { operation: "status", lineageId });
 			}
@@ -203,5 +208,20 @@ for (const scenario of ["single", "group", "refuter"] as const) {
 		t.diagnostic(`reviewer deps fields: ${fieldsOf(direct.launches.map((launch) => launch.reviewerDeps)).join(", ")}`);
 		t.diagnostic(`provider operations: ${direct.providerOperations.map(({ operation, request }) => `${operation}(${Object.keys(request as object).join(",")})`).join(" > ")}`);
 		t.diagnostic(`events: ${direct.events.join(" ")}`);
+	});
+}
+
+// odd/tasks/review-capture-status-bindings.md T1 (S2, S3): the exact public STATUS
+// wrapper entries — the {collectBinding: "<canonical JSON>"} objects STATUS emits —
+// must drive the single and group capture tools exactly like their inner strings.
+// The "single" scenario forwards one wrapper entry to gentle_review_capture; the
+// "group" scenario forwards the wrapper array to gentle_review_capture_group; the
+// "refuter" scenario does both in one review.
+for (const scenario of ["single", "group", "refuter"] as const) {
+	test(`T1: ${scenario}: the exact public STATUS collectBinding wrapper entries drive the capture tools`, async () => {
+		const inner = await drive("direct", scenario, true);
+		const wrapper = await drive("direct", scenario, true, "public");
+		assert.deepEqual(wrapper.steps, inner.steps, "the public wrapper path follows the same facade steps as the inner-string path");
+		assert.deepEqual(wrapper.launches, inner.launches, "forwarding the exact public wrapper entries must be indistinguishable from forwarding their inner strings");
 	});
 }

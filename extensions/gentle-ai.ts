@@ -8365,6 +8365,16 @@ function parseReviewControllerParameters(value: unknown): ReviewControllerParame
 	return parameters;
 }
 
+// odd/tasks/review-capture-status-bindings.md T2 (S2): STATUS publishes each
+// collect entry as the exact one-key public wrapper {collectBinding: "<canonical
+// JSON>"}. Unwrap only that envelope to the inner string so both capture parsers
+// compare provider-owned canonical bytes; every other shape (inner strings,
+// raw collect objects, malformed or multi-key values) keeps its existing path.
+function serializeReviewCollectBindingArgument(value: unknown): string {
+	if (isRecord(value) && Object.keys(value).length === 1 && typeof value.collectBinding === "string") return value.collectBinding;
+	return serializeReviewJsonArgument(value);
+}
+
 function parseReviewCaptureParameters(value: unknown): ReviewCaptureParameters {
 	if (!isRecord(value)) throw new Error("Review capture parameters must be an object");
 	const allowed = new Set(["lineageId", "collectBinding", "reviewerRunAcknowledged", "correctionLines", "workspaceRoot"]);
@@ -8372,7 +8382,7 @@ function parseReviewCaptureParameters(value: unknown): ReviewCaptureParameters {
 	if (unexpected !== undefined) throw new Error(`Review capture does not accept ${unexpected}`);
 	if (!isCanonicalProcessString(value.lineageId)) throw new Error("Review capture requires an exact non-empty lineageId");
 	const { reviewerRunAcknowledged, correctionLines, workspaceRoot } = value;
-	const collectBinding = serializeReviewJsonArgument(value.collectBinding);
+	const collectBinding = serializeReviewCollectBindingArgument(value.collectBinding);
 	if (collectBinding.length === 0) throw new Error("Review capture requires a non-empty collectBinding");
 	if (value.reviewerRunAcknowledged !== undefined && typeof value.reviewerRunAcknowledged !== "boolean") throw new Error("Review capture reviewerRunAcknowledged must be boolean");
 	if (value.correctionLines !== undefined && (typeof value.correctionLines !== "number" || !Number.isSafeInteger(value.correctionLines) || value.correctionLines < 1)) throw new Error("Review capture correctionLines must be a positive integer");
@@ -8394,7 +8404,7 @@ function parseReviewCaptureGroupParameters(value: unknown): ReviewCaptureGroupPa
 	if (!isCanonicalProcessString(value.lineageId)) throw new Error("Review capture group requires an exact non-empty lineageId");
 	if (!Array.isArray(value.collectBindings) || value.collectBindings.length === 0) throw new Error("Review capture group requires one or more collectBindings");
 	const { reviewerRunAcknowledged, workspaceRoot } = value;
-	const collectBindings = value.collectBindings.map(serializeReviewJsonArgument);
+	const collectBindings = value.collectBindings.map(serializeReviewCollectBindingArgument);
 	if (collectBindings.some((binding) => binding.length === 0)) throw new Error("Review capture group requires non-empty collectBindings");
 	if (value.reviewerRunAcknowledged !== undefined && typeof value.reviewerRunAcknowledged !== "boolean") throw new Error("Review capture group reviewerRunAcknowledged must be boolean");
 	if (value.workspaceRoot !== undefined && typeof value.workspaceRoot !== "string") throw new Error("Review capture group workspaceRoot must be a string");

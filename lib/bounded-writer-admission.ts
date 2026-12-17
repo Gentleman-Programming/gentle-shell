@@ -5,7 +5,7 @@ import type { OrchestratorMode } from "./agent-profiles.ts";
 import { contextBackstopReached, type MeasuredContext } from "./context-backstop.ts";
 import { resolveSessionWorktree, type WorktreeResolver } from "./session-worktree-registry.ts";
 import type { MessageToolCall } from "./writer-batch-admission.ts";
-import { overlappingSurfaces } from "./writer-surfaces.ts";
+import { annotatedSurfacePath, overlappingSurfaces } from "./writer-surfaces.ts";
 
 const WRITER_NAMES = ["gentle-ai-worker", "worker", "jd-fix-agent"];
 // The rule sentence closes every rejection, after the specific problem (cost-speed P9b).
@@ -32,10 +32,23 @@ const MARKER_ONLY = /^(?:[-*+]|\d+[.)])$/;
 const SHOWN_ENTRY_BYTES = 80;
 const ELLIPSIS = "…";
 
+// The detector #3921 admits: a first token that reads as a path (a slash or a file extension),
+// followed by a documented annotation marker. Shared with surfaceEntryProblem so the admitted
+// forms and the still-rejected explanations cannot drift apart.
+const isPathLikeSurfaceToken = (word: string) => isTaskScopedRepositoryRelativePath(word, false) && (word.includes("/") || /\.[\w-]{1,10}$/.test(word));
+
 function surfaceEntry(source: string): { path: string; valid: boolean } {
 	const line = source.replace(/^ {0,3}/, "");
 	const unlisted = line.replace(MARKDOWN_LIST_MARKER, "");
 	const quoted = unlisted.match(/^`([^`]+)`$/);
+	// #3921: `- src/app.ts (the entry point)` admits `src/app.ts` and drops the annotation.
+	// Only the documented marker forms strip (annotatedSurfacePath); prose, a bare second word,
+	// absolute/`..`/root-glob first tokens and control characters still reject below.
+	if (!quoted && !MARKER_ONLY.test(line) && !INVISIBLE.test(source)) {
+		const annotated = annotatedSurfacePath(unlisted);
+		if (annotated && !annotated.path.includes("`") && (annotated.quoted ? isTaskScopedRepositoryRelativePath(annotated.path, true) : isPathLikeSurfaceToken(annotated.path)))
+			return { path: annotated.path, valid: true };
+	}
 	const path = quoted?.[1] ?? unlisted;
 	return { path, valid: !(MARKER_ONLY.test(line) || (unlisted.includes("`") && !quoted) || INVISIBLE.test(source) || !isTaskScopedRepositoryRelativePath(path, !!quoted)) };
 }
@@ -70,11 +83,10 @@ function surfaceEntryProblem(source: string): string {
 		if (!isTaskScopedRepositoryRelativePath(unlisted, true)) return "is not a path; move it below another Markdown heading";
 		const words = unlisted.split(/\p{White_Space}+/u);
 		const first = words[0], rest = unlisted.slice(first.length);
-		const pathLike = (word: string) => isTaskScopedRepositoryRelativePath(word, false) && (word.includes("/") || /\.[\w-]{1,10}$/.test(word));
 		const parts = commaParts(unlisted);
 		if (parts.length > 1 && parts.every(part => isTaskScopedRepositoryRelativePath(part, false))) return "lists several paths; put one path per line";
-		if (pathLike(first.replace(/:$/, "")) && (first.endsWith(":") || /^\p{White_Space}+(?:#|\/\/|\(|—|–|-|:)/u.test(rest))) return "has text after the path; move that text below another Markdown heading";
-		if (words.length === 2 && first.endsWith(":") && pathLike(words[1])) return "has a label before the path; keep only the path";
+		if (isPathLikeSurfaceToken(first.replace(/:$/, "")) && (first.endsWith(":") || /^\p{White_Space}+(?:#|\/\/|\(|—|–|-|:)/u.test(rest))) return "has text after the path; move that text below another Markdown heading";
+		if (words.length === 2 && first.endsWith(":") && isPathLikeSurfaceToken(words[1])) return "has a label before the path; keep only the path";
 		if (!first.endsWith(":") && !/[.:;,!?]$/.test(unlisted) && /\.[\w-]{1,10}$|\/$|\*$/.test(words.at(-1)!)) return "has spaces outside backticks; if it is one path, wrap the whole entry in backticks, otherwise move it below another Markdown heading";
 		return "looks like prose; move it below another Markdown heading";
 	}

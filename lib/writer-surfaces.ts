@@ -12,12 +12,41 @@ import { resolveSessionWorktree, type WorktreeResolver } from "./session-worktre
 const SPECIAL = /[*?{}]/;
 const MAX_LISTED_PAIRS = 5;
 
+// Annotation trailers a parent model appends to a surface entry (#3921): whitespace plus one of
+// `(`, `—`, `–`, `-`, `#`, `//` or `:`, or an attached `:` on the path token. Purely syntactic:
+// callers still decide whether the extracted path is a valid repository-relative surface.
+const ANNOTATION_MARKER = /^\p{White_Space}+(?:#|\/\/|\(|\u2014|\u2013|-|:)/u;
+
+export interface AnnotatedSurfacePath { path: string; quoted: boolean }
+
+export function annotatedSurfacePath(entry: string): AnnotatedSurfacePath | undefined {
+	const value = entry.trim().replace(/^(?:[-*+]|\d+[.)]) +/, "");
+	const backticked = value.match(/^`([^`]*)`([\s\S]*)$/);
+	if (backticked) {
+		const [, path, rest] = backticked;
+		if (!path) return undefined;
+		if (rest.startsWith(":") && (rest.length === 1 || /^\p{White_Space}/u.test(rest[1]))) return { path, quoted: true };
+		if (ANNOTATION_MARKER.test(rest)) return { path, quoted: true };
+		return undefined;
+	}
+	const bare = value.match(/^([^\p{White_Space}]+)(\p{White_Space}[\s\S]*)$/u);
+	if (!bare) return undefined;
+	const [, first, rest] = bare;
+	if (first.endsWith(":")) return { path: first.slice(0, -1), quoted: false };
+	if (ANNOTATION_MARKER.test(rest)) return { path: first, quoted: false };
+	return undefined;
+}
+
 // Repository-relative, slash-separated and lowercased (case-insensitive
 // filesystems make `A.ts` and `a.ts` one file). Undefined means unscopable.
 export function normalizeSurfaceEntry(entry: string): string | undefined {
 	let value = entry.trim().replace(/^(?:[-*+]|\d+[.)]) +/, "");
-	const quoted = value.match(/^`([^`]*)`$/);
-	if (quoted) value = quoted[1];
+	const annotated = annotatedSurfacePath(value);
+	if (annotated) value = annotated.path;
+	else {
+		const quoted = value.match(/^`([^`]*)`$/);
+		if (quoted) value = quoted[1];
+	}
 	// Backslashes are kept: an escape and a separator are indistinguishable, so
 	// the overlap check treats such an entry as uninterpretable.
 	value = value.normalize("NFC");

@@ -31,7 +31,6 @@ test("the rule sentence is the exported constant, sent once, after the specific 
 for (const [label, section, expected] of [
 	["prose after a blank line", "src/a.ts\n\nRequirements: one parent transaction.", entry("Requirements: one parent transaction.", "non-empty line 2", "looks like prose; move it below another Markdown heading")],
 	["list-marked prose", "- src/a.ts\n- Then run the focused test file.", entry("- Then run the focused test file.", "non-empty line 2", "looks like prose; move it below another Markdown heading")],
-	["trailing comment after a path", "src/a.ts  # the model", entry("src/a.ts  # the model", "non-empty line 1", "has text after the path; move that text below another Markdown heading")],
 	["path with spaces, no backticks", "- docs/with space.md", entry("- docs/with space.md", "non-empty line 1", "has spaces outside backticks; if it is one path, wrap the whole entry in backticks, otherwise move it below another Markdown heading")],
 	["prose that is never a path", "- ~ notes for later", entry("- ~ notes for later", "non-empty line 1", "is not a path; move it below another Markdown heading")],
 	["absolute path", "- /etc/passwd", entry("- /etc/passwd", "non-empty line 1", "is absolute or home-relative; use a repository-relative path")],
@@ -93,7 +92,7 @@ test("echo is bounded to 80 UTF-8 bytes and secret-looking values are masked", (
 	assert.match(token, /"- use \*\*\* here"/);
 });
 
-// Messages only: the accept/reject decision is the one the existing pins hold.
+// Messages only, except #3921: an annotated entry (path + a documented annotation marker) admits its path.
 test("accepted inputs stay accepted", () => {
 	for (const [section, paths] of [
 		["src/a.ts", ["src/a.ts"]],
@@ -105,6 +104,13 @@ test("accepted inputs stay accepted", () => {
 		["./src/a.ts", ["./src/a.ts"]],
 		["#Return", ["#Return"]],
 		["   src/a.ts   ", ["src/a.ts"]],
+		// #3921: annotated entries admit the path token and drop the annotation (bare and backticked).
+		["- `src/a.ts` \u2014 new file", ["src/a.ts"]],
+		["`src/a.ts` (new)", ["src/a.ts"]],
+		["src/a.ts (new file)", ["src/a.ts"]],
+		["src/a.ts  # the model", ["src/a.ts"]],
+		["src/a.ts: the parser", ["src/a.ts"]],
+		["- src/app.ts (the entry point)", ["src/app.ts"]],
 	] as const) {
 		const task = `Task.\n${H}${section}\n## Return\nReport`;
 		assert.deepEqual(allowedEditSurfaces(task), [...paths], section);
@@ -113,12 +119,37 @@ test("accepted inputs stay accepted", () => {
 });
 
 test("rejected inputs stay rejected", () => {
-	for (const section of ["", "Requirements: x.", "src/a.ts  # c", "/abs", ".", "..", "**/*.ts", "a b/c.md", "src/a\u0007.ts", "-", "`x", "    ## Return", "``"]) {
+	for (const section of ["", "Requirements: x.", "src/a.ts notes", "/abs", ".", "..", "**/*.ts", "a b/c.md", "src/a\u0007.ts", "-", "`x", "    ## Return", "``"]) {
 		const task = `${H}${section}`;
 		assert.equal(allowedEditSurfaces(task), undefined, JSON.stringify(section));
 		assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-worker", task })?.block, true, JSON.stringify(section));
 	}
 	assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-explore", task: "no heading" }), undefined, "non-writers are untouched");
+});
+
+// #3921: the remaining documented annotation forms admit their path; annotated malformed
+// first tokens (absolute, `..`, root glob) and prose still reject. The five forms pinned as
+// rejections before #3921 now sit in "accepted inputs stay accepted" above.
+test("annotated entries admit their path and drop the annotation (#3921)", () => {
+	for (const [section, paths] of [
+		["- design/site/02-page.html (generated only by running the build script)", ["design/site/02-page.html"]],
+		["src/a.ts \u2013 new file", ["src/a.ts"]],
+		["src/a.ts - new file", ["src/a.ts"]],
+		["src/a.ts // the model", ["src/a.ts"]],
+		["src/a.ts : the parser", ["src/a.ts"]],
+		["`docs/with space.md` (generated)", ["docs/with space.md"]],
+		["src/**/*.test.ts (tests)", ["src/**/*.test.ts"]],
+		["- src/a.ts\n- docs/guide.md (the guide)", ["docs/guide.md", "src/a.ts"]],
+	] as const) {
+		const task = `Task.\n${H}${section}\n## Return\nReport`;
+		assert.deepEqual(allowedEditSurfaces(task), [...paths], section);
+		assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-worker", task }), undefined, section);
+	}
+	for (const section of ["Goal: do the thing", "/abs/path.ts (note)", "../x.ts (note)", "**/*.ts (note)"]) {
+		const task = `${H}${section}`;
+		assert.equal(allowedEditSurfaces(task), undefined, section);
+		assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "gentle-ai-worker", task })?.block, true, section);
+	}
 });
 
 // Verifier blocker 3: the fix a message suggests, applied literally to the offending entry, yields the path the
@@ -138,11 +169,6 @@ function applyFix(entry: string, message: string, intent: "path" | "prose"): str
 }
 
 for (const [entry, why, intent, expected] of [
-	["- `src/a.ts` \u2014 new file", "has text outside its backticked path; move that text below another Markdown heading", "path", ["src/a.ts"]],
-	["`src/a.ts` (new)", "has text outside its backticked path; move that text below another Markdown heading", "path", ["src/a.ts"]],
-	["src/a.ts (new file)", "has text after the path; move that text below another Markdown heading", "path", ["src/a.ts"]],
-	["src/a.ts  # the model", "has text after the path; move that text below another Markdown heading", "path", ["src/a.ts"]],
-	["src/a.ts: the parser", "has text after the path; move that text below another Markdown heading", "path", ["src/a.ts"]],
 	["src/a.ts, src/b.ts", "lists several paths; put one path per line", "path", ["src/a.ts", "src/b.ts"]],
 	["Files: src/a.ts", "has a label before the path; keep only the path", "path", ["src/a.ts"]],
 	["docs/my file.md", "has spaces outside backticks; if it is one path, wrap the whole entry in backticks, otherwise move it below another Markdown heading", "path", ["docs/my file.md"]],

@@ -1155,8 +1155,8 @@ test("a declared npm home reports the installed version ahead of its pin and lea
 
 	const result = run({ ...f.env, PI_CODING_AGENT_DIR: piAgentDir }, ["--link"]);
 	assert.equal(result.status, 0, result.stderr);
-	assert.ok(result.stderr.includes(`gentle-shell: ${piAgentDir} loads gentle-pi ${installed}, but this launcher ships ${bundled}; the installed package is what pi loads (settings unchanged).\n`), result.stderr);
-	assert.doesNotMatch(result.stderr, /declares gentle-pi|taking over gentle-pi/);
+	assert.ok(result.stderr.includes(`gentle-shell: ${piAgentDir} has gentle-pi ${installed} installed before startup, but this launcher ships ${bundled} (settings unchanged).\n`), result.stderr);
+	assert.doesNotMatch(result.stderr, /declares gentle-pi|loads gentle-pi|what pi loads|taking over gentle-pi/);
 	assert.deepEqual(JSON.parse(result.stdout).args, []);
 	assert.equal(readFileSync(settingsPath, "utf8"), settingsText);
 });

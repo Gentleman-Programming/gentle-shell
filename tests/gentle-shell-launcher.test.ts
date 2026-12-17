@@ -2203,10 +2203,16 @@ test("declaredPackageSkewMessage names a differing pin, but stays silent for a m
 	}
 });
 
-test("declaredPackageSkewMessage prefers the installed version over the pin and stays silent on a take-over", () => {
+test("declaredPackageSkewMessage reports the installed snapshot for a pinned declaration, the loaded version when unpinned, and stays silent on a take-over", () => {
 	const base = { homeDir: "/pi/agent", bundledVersion: "5.0.0", declaration: { kind: "npm", version: "4.7.0" } as const };
+	// Exact pin: Pi installs the declared version before loading when the
+	// snapshot differs, so 4.6.0 is only what is installed before startup.
+	const pinnedSnapshot = declaredPackageSkewMessage({ ...base, installedVersion: "4.6.0" });
+	assert.equal(pinnedSnapshot, "gentle-shell: /pi/agent has gentle-pi 4.6.0 installed before startup, but this launcher ships 5.0.0 (settings unchanged).\n");
+	assert.doesNotMatch(pinnedSnapshot ?? "", /loads gentle-pi|what pi loads/);
+	// Unpinned: the installed version is what Pi loads, reported as before.
 	assert.equal(
-		declaredPackageSkewMessage({ ...base, installedVersion: "4.6.0" }),
+		declaredPackageSkewMessage({ homeDir: "/pi/agent", bundledVersion: "5.0.0", declaration: { kind: "npm" }, installedVersion: "4.6.0" }),
 		"gentle-shell: /pi/agent loads gentle-pi 4.6.0, but this launcher ships 5.0.0; the installed package is what pi loads (settings unchanged).\n",
 	);
 	assert.equal(declaredPackageSkewMessage({ ...base, installedVersion: "5.0.0" }), undefined);

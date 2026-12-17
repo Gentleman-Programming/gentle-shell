@@ -2528,9 +2528,11 @@ async function main() {
 			realDeclaredDir,
 			packageRootExplicit: home.mode === "link" && packageRootExplicit,
 		});
-		// Without a take-over Pi loads the home's own package. If it is
-		// installed, that version is what loads; the pin alone is only a
-		// fallback. A stale copy left by a failed upgrade is worth naming once.
+		// Without a take-over Pi uses the home's own package: with an exact
+		// pin it installs the declared version before loading when the
+		// snapshot differs, so the installed version is only what is present
+		// before startup; unpinned, the installed version is what loads. A
+		// stale snapshot left by a failed upgrade is worth naming once.
 		let installedVersion;
 		try {
 			const installedText = readJsonIfExists(join(home.dir, "npm", "node_modules", "gentle-pi", "package.json"));

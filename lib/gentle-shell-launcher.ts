@@ -1489,15 +1489,21 @@ export interface DeclaredPackageSkewInput {
 	takeOver?: boolean;
 }
 
-// One-line notice for a home whose own settings keep loading a gentle-pi
-// other than this launcher's. Only an npm declaration makes Pi load a package
-// from that home: without it (or with a path declaration) any installation
-// left on disk is not what Pi loads, and naming it would be a false claim.
+// One-line notice for a home whose own settings keep a gentle-pi other
+// than this launcher's in play. Only an npm declaration makes Pi use a
+// package from that home: without it (or with a path declaration) any
+// installation left on disk never loads, and naming it would be a false
+// claim. With an exact pin, Pi installs the declared version before
+// loading when the snapshot differs, so the installed version is only
+// the pre-startup snapshot; unpinned, the installed version is what loads.
 export function declaredPackageSkewMessage(input: DeclaredPackageSkewInput): string | undefined {
 	if (input.takeOver === true) return undefined;
 	if (input.declaration?.kind !== "npm") return undefined;
 	if (input.installedVersion !== undefined) {
 		if (input.installedVersion === input.bundledVersion) return undefined;
+		if (input.declaration.version !== undefined) {
+			return `gentle-shell: ${input.homeDir} has gentle-pi ${input.installedVersion} installed before startup, but this launcher ships ${input.bundledVersion} (settings unchanged).\n`;
+		}
 		return `gentle-shell: ${input.homeDir} loads gentle-pi ${input.installedVersion}, but this launcher ships ${input.bundledVersion}; the installed package is what pi loads (settings unchanged).\n`;
 	}
 	const declaredVersion = input.declaration.version;

@@ -1,20 +1,26 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { shellUntrackedLines } from "../extensions/gentle-shell.ts";
-import { DIFF_MAX_BYTES, WorktreeChangesTracker } from "../lib/shell-changes.ts";
+import { DIFF_MAX_BYTES, WorktreeChangesTracker, type ChangesModel } from "../lib/shell-changes.ts";
 
 function fixture(budget?: number) {
-	const files = new Map<string, { bytes: Buffer; size: number; mtimeMs: number; regular: boolean; readable: boolean }>();
-	function put(path: string, data: string | Buffer, overrides?: Partial<{ size: number; mtimeMs: number; regular: boolean; readable: boolean }>) {
+	type FixtureFile = { bytes: Buffer; size: number; mtimeMs: number; ctimeNs: bigint; ino: bigint; regular: boolean; readable: boolean };
+	const files = new Map<string, FixtureFile>();
+	function put(path: string, data: string | Buffer, overrides?: Partial<Omit<FixtureFile, "bytes">>) {
 		const bytes = Buffer.from(data);
-		files.set(path, { bytes, size: bytes.length, mtimeMs: 1, regular: true, readable: true, ...overrides });
+		files.set(path, { bytes, size: bytes.length, mtimeMs: 1, ctimeNs: 2_000_001n, ino: 1n, regular: true, readable: true, ...overrides });
 	}
 	const reads: Array<[path: string, limit: number]> = [];
 	const ranges: Array<[path: string, offset: number, length: number]> = [];
 	const io = {
 		lstat: async (path: string) => {
 			const file = files.get(path.slice("/repo/".length))!;
-			return { isFile: () => file.regular, size: file.size, mtimeMs: file.mtimeMs };
+			return { isFile: () => file.regular, size: file.size, mtimeMs: file.mtimeMs,
+				mtimeNs: BigInt(file.mtimeMs) * 1_000_000n, ctimeNs: file.ctimeNs, dev: 1n, ino: file.ino };
 		},
 		read: async (path: string, limit: number, offset = 0) => {
 			const name = path.slice("/repo/".length);
@@ -61,6 +67,29 @@ test("untracked binaries report zero while empty, CRLF, invalid UTF-8 and unterm
 	assert.deepEqual([...totals].sort(), [["binary", 4], ["bound", DIFF_MAX_BYTES], ["crlf", 6], ["failed", 2], ["invalid-utf8", 2], ["unterminated", 5]]);
 });
 
+test("a shared Git count distinguishes empty text from uncounted files, including cache hits", async () => {
+	const { put, reads, tracker } = fixture();
+	put("empty.txt", "");
+	put("text.txt", "a\nb\n");
+	put("binary.dat", Buffer.from([0, 1]));
+	put("missing.txt", "a\n", { readable: false });
+	put("oversize.txt", "", { size: DIFF_MAX_BYTES + 1 });
+	put("special.txt", "", { regular: false });
+	async function shared() {
+		const { promise, resolve } = Promise.withResolvers<ChangesModel | undefined>();
+		await tracker.refresh({ root: "/repo", maxBytes: DIFF_MAX_BYTES, resolve });
+		return promise;
+	}
+	const first = await shared();
+	assert.deepEqual(first?.gitCounts, { added: 5, deleted: 1, missing: 4 });
+	assert.equal(first?.files.length, 7, "unknown counts do not remove files or mark MAIN pending");
+	assert.equal(tracker.untrackedCountsPending, false);
+	reads.length = 0;
+	const warm = await shared();
+	assert.deepEqual(warm?.gitCounts, first?.gitCounts);
+	assert.deepEqual(reads, [["missing.txt", 2]], "cached binary and empty text retain distinct evidence without rereads");
+});
+
 test("a binary with NUL at byte 8000 needs only its header and never counts as pending", async () => {
 	const { put, tracker, ranges } = fixture();
 	const bytes = Buffer.alloc(300_000, 10);
@@ -104,7 +133,63 @@ test("only the bytes actually read from binary headers consume the budget", asyn
 	assert.deepEqual(ranges.sort(), Array.from({ length: 10 }, (_, index) => [`bin${index}`, 0, 8000]));
 });
 
-test("an entire live set is cached; only changed size or mtime reads again", async () => {
+test("a replacement with identical timestamps and size does not reuse another inode's count", async () => {
+	const { put, reads, tracker } = fixture();
+	put("a", "aaaa\n");
+	await tracker.start();
+	assert.deepEqual(listed(tracker), [["a", 1, 0], ["tracked.ts", 3, 1]]);
+	put("a", "a\na\n\n", { ino: 2n });
+	await tracker.refresh();
+	assert.deepEqual(listed(tracker), [["a", 3, 0], ["tracked.ts", 3, 1]]);
+	assert.deepEqual(reads, [["a", 5], ["a", 5]]);
+});
+
+test("unavailable change time allows a fresh count but never a cache hit", async () => {
+	const { put, reads, tracker } = fixture();
+	put("a", "aaaa\n", { ctimeNs: 0n });
+	await tracker.start();
+	assert.deepEqual(listed(tracker), [["a", 1, 0], ["tracked.ts", 3, 1]]);
+	put("a", "a\na\n\n", { ctimeNs: 0n });
+	await tracker.refresh();
+	assert.deepEqual(listed(tracker), [["a", 3, 0], ["tracked.ts", 3, 1]]);
+	assert.deepEqual(reads, [["a", 5], ["a", 5]]);
+	assert.equal(tracker.untrackedCountsPending, false);
+});
+
+test("the opened handle is checked before reading a same-mtime replacement", async t => {
+	const root = await fs.mkdtemp(join(tmpdir(), "gentle-untracked-handle-"));
+	t.after(() => fs.rm(root, { recursive: true, force: true }));
+	const path = join(root, "text"), replacement = join(root, "replacement");
+	await fs.writeFile(path, "aaaa\n");
+	await fs.writeFile(replacement, "a\na\n\n");
+	await Promise.all([fs.utimes(path, 1, 1), fs.utimes(replacement, 1, 1)]);
+	const tracker = new WorktreeChangesTracker(
+		async () => ({ stdout: `worktree ${root}\0\0`, code: 0 }),
+		() => async ([cmd]) => ({ stdout: cmd === "status" ? "?? text\0" : "", code: 0 }),
+		undefined, () => [root], undefined, shellUntrackedLines(),
+	);
+	const open = fs.open;
+	let reads = 0;
+	const mock = t.mock.method(fs, "open", async (...args: Parameters<typeof fs.open>) => {
+		if (args[0] !== path) return open(...args);
+		await fs.rename(replacement, path);
+		const handle = await open(...args);
+		const read = handle.read.bind(handle);
+		handle.read = ((...args: Parameters<typeof read>) => { reads++; return read(...args); }) as typeof read;
+		return handle;
+	});
+	syncBuiltinESMExports();
+	try {
+		await tracker.start();
+		assert.deepEqual(listed(tracker), [["text", 0, 0]]);
+		assert.equal(reads, 0);
+		assert.equal(tracker.untrackedCountsPending, false);
+	} finally { mock.mock.restore(); syncBuiltinESMExports(); }
+	await tracker.refresh();
+	assert.deepEqual(listed(tracker), [["text", 3, 0]], "the replacement is counted on the next scan");
+});
+
+test("an entire live set is cached; changed size or mtime reads again", async () => {
 	const { put, reads, tracker } = fixture();
 	for (let i = 0; i < 2400; i++) put(`f${i}`, "a\n");
 	await tracker.start();

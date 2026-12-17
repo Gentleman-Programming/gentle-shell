@@ -23,6 +23,7 @@ import {
 	changesModel,
 	snapshotChanges,
 	type ChangedFile,
+	type ChangesModel,
 	type GitResult,
 } from "../lib/shell-changes.ts";
 
@@ -387,6 +388,70 @@ test("worktree refresh shares one scan so polling faster than discovery cannot p
 	assert.equal(scans, 2, "overlapping poll must not extend an already slow scan");
 	await tracker.refresh();
 	assert.equal(scans, 3, "next refresh still rediscovers roots");
+});
+
+test("event capture shares only complete, compatible root-local models", async () => {
+	const limit = 1024 * 1024;
+	let mode = "good";
+	const makeTracker = (batch: boolean) => new WorktreeChangesTracker(async () => ({ code: 0, stdout: "worktree /selected\0\0worktree /other\0\0" }), root => async args => {
+		if (root === "/other") return { code: 0, stdout: args[0] === "status" ? " M other.ts\0" : "" };
+		if (args[0] === "rev-parse") return { code: mode === "unborn" ? 1 : 0, stdout: "" };
+		if (args[0] === "diff") {
+			if (mode === "rejected") throw new Error("diff rejected");
+			return { code: mode === "failed" ? 128 : 0, stdout: mode === "oversized" ? "é".repeat(limit / 2 + 1) : "2\t1\tselected.ts\n", truncated: mode === "partial" };
+		}
+		return { code: mode === "status-failed" ? 128 : 0, stdout: mode.startsWith("untracked") ? "?? new.ts\0" : " M selected.ts\0", timedOut: mode === "status-timeout" };
+	}, undefined, () => ["/selected", "/other"], undefined, batch ? {
+		beginScan: () => async inventories => {
+			if (!mode.startsWith("untracked")) return;
+			const file = inventories.find(tree => tree.root === "/selected")!.files[0];
+			if (mode === "untracked-deferred") file.countsUnavailable = "deferred";
+			else { file.added = 3; file.diffRevision = "12:123"; }
+		},
+		retainRoots: () => {},
+	} : undefined);
+	const batched = makeTracker(true);
+	const scan = async (root = "/selected", tracker = batched) => {
+		const outcome = Promise.withResolvers<ChangesModel | undefined>();
+		const model = await tracker.refresh({ root, maxBytes: limit, resolve: outcome.resolve });
+		const pending = Symbol();
+		const shared = await Promise.race([outcome.promise, Promise.resolve(pending)]);
+		assert.notEqual(shared, pending, "scan settles its event outcome");
+		return { model, shared: shared as ChangesModel | undefined };
+	};
+	const ready = await scan();
+	assert.deepEqual(ready.model.files.map(file => file.path), ["/other/other.ts", "/selected/selected.ts"]);
+	assert.deepEqual(ready.shared?.files.map(file => [file.path, file.added, file.deleted]), [["selected.ts", 2, 1]]);
+	assert.equal((await scan("/unregistered")).shared, undefined);
+	mode = "untracked-complete";
+	const { shared } = await scan();
+	assert.deepEqual(shared?.files, [{ path: "new.ts", status: "untracked", added: 3, deleted: 0, diffRevision: "12:123" }], "completed untracked counts and revision are shareable");
+	assert.equal(shared?.added, 3);
+	assert.equal((await scan("/selected", makeTracker(false))).shared, undefined, "no batch counter cannot certify untracked counts");
+	for (mode of ["unborn", "rejected", "failed", "oversized", "partial", "untracked-deferred", "status-failed", "status-timeout"]) {
+		assert.equal((await scan()).shared, undefined, mode);
+	}
+});
+
+test("a concurrent turn cannot borrow an older event capture or a removed root", async () => {
+	let roots = ["/selected"];
+	const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+	const tracker = new WorktreeChangesTracker(async () => ({ code: 0, stdout: "worktree /selected\0\0" }), () => async args => {
+		if (args[0] === "status") { entered.resolve(); await release.promise; }
+		return { code: 0, stdout: args[0] === "status" ? " M old.ts\0" : "" };
+	}, undefined, () => roots);
+	const first = Promise.withResolvers<ChangesModel | undefined>(), later = Promise.withResolvers<ChangesModel | undefined>();
+	const oldScan = tracker.refresh({ root: "/selected", maxBytes: 1024, resolve: first.resolve });
+	await entered.promise;
+	const newScan = tracker.refresh({ root: "/selected", maxBytes: 1024, resolve: later.resolve });
+	const pending = Symbol();
+	const overlapping = await Promise.race([later.promise, Promise.resolve(pending)]);
+	roots = [];
+	release.resolve();
+	await Promise.all([oldScan, newScan]);
+	assert.equal(overlapping, undefined, "fallback is not held behind the older scan");
+	assert.equal(await Promise.race([first.promise, Promise.resolve(pending)]), undefined, "removed root cannot share a capture");
+	assert.deepEqual(tracker.model.files, []);
 });
 
 test("registration during an in-flight status scan is included before refresh resolves", async () => {

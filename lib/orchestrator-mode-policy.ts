@@ -22,7 +22,7 @@
 // it rather than re-deriving it.
 
 import { profilesFilePath, readProfileWorkflow, readProfilesFileResult, DEFAULT_ORCHESTRATOR_MODE, type OrchestratorMode, type ProfileWorkflow } from "./agent-profiles.ts";
-import { resolveSessionProfile } from "./session-profile-freeze.ts";
+import { resolveSessionProfile, type SessionProfileReadMode } from "./session-profile-freeze.ts";
 
 export const ORCHESTRATOR_MODE_ENV = "GENTLE_PI_ORCHESTRATOR_MODE";
 /**
@@ -80,6 +80,7 @@ export function workflowFromProfile(configHome: string, profileName: string): Pr
 
 export function resolveOrchestratorMode(
 	options: ResolveOrchestratorModeOptions,
+	profileReadMode?: SessionProfileReadMode,
 ): OrchestratorModeResolution {
 	const env = options.env ?? process.env;
 	const envValue = env[ORCHESTRATOR_MODE_ENV];
@@ -92,7 +93,7 @@ export function resolveOrchestratorMode(
 				configHome: options.configHome,
 				sessionId: options.sessionId,
 				...(options.env === undefined ? {} : { env: options.env }),
-			}),
+			}, profileReadMode),
 		);
 	} catch {
 		// A profile layer that cannot answer leaves the session in today's mode;

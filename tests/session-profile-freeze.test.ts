@@ -163,6 +163,41 @@ test("a session freezes the inherited profile once: later pin and active changes
 	assert.deepEqual(sessionProfileModelProfiles(second), FRONTIER);
 });
 
+test("a read-only profile lookup uses live defaults without freezing either profile or orchestrator", () => {
+	const f = fixture();
+	let orchestratorReads = 0;
+	const opts = { ...options(f, "session-a"), readDefaultOrchestrator: () => {
+		orchestratorReads++;
+		return { model: "openai/gpt-5", tier: "fast" as const };
+	} };
+	assert.deepEqual(resolveSessionProfile(opts, "read-only"), { kind: "live", profile: undefined });
+	f.setActive("frontier");
+	assert.deepEqual(resolveSessionProfile(opts, "read-only"), { kind: "live", profile: { name: "frontier", origin: "global", modelProfiles: FRONTIER } });
+	assert.equal(orchestratorReads, 0);
+	f.setActive("local");
+	assert.deepEqual(resolveSessionProfile(opts), { kind: "inherited", profile: { name: "local", origin: "global", modelProfiles: LOCAL } });
+	assert.equal(orchestratorReads, 1);
+	assert.deepEqual(readFrozenDefaultOrchestrator("session-a"), { model: "openai/gpt-5", tier: "fast" });
+	f.setActive("frontier");
+	assert.deepEqual(resolveSessionProfile(opts, "read-only"), { kind: "inherited", profile: { name: "local", origin: "global", modelProfiles: LOCAL } });
+});
+
+test("a read-only profile lookup keeps recorded authority and an existing empty freeze ahead of live defaults", () => {
+	const f = fixture();
+	const opts = options(f, "session-a");
+	freezeSessionProfileAtStartup(opts);
+	f.setActive("frontier");
+	assert.deepEqual(resolveSessionProfile(opts, "read-only"), { kind: "inherited", profile: undefined });
+
+	bindSessionProfile("session-a", "local", LOCAL, { origin: "repo" });
+	assert.deepEqual(resolveSessionProfile(opts, "read-only"), { kind: "inherited", profile: { name: "local", origin: "repo", modelProfiles: LOCAL } });
+	bindSessionProfile("session-a", "team", TEAM);
+	assert.deepEqual(resolveSessionProfile(opts, "read-only"), { kind: "explicit", name: "team", modelProfiles: TEAM });
+
+	recordSessionProfileStartupNone("session-b");
+	assert.deepEqual(resolveSessionProfile(options(f, "session-b"), "read-only"), { kind: "inherited", profile: undefined });
+});
+
 test("editing the frozen profile in profiles.json does not change the frozen content", () => {
 	const f = fixture();
 	f.setActive("frontier");

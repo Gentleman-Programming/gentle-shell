@@ -8,6 +8,7 @@ const SAVE_DELAY_MS = 1_000;
 export interface CountedFile {
 	size: number;
 	mtimeMs: number;
+	identity: string;
 	added: number;
 }
 
@@ -22,6 +23,8 @@ function countedFile(value: unknown): value is CountedFile {
 	return record(value)
 		&& typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size >= 0
 		&& typeof value.mtimeMs === "number" && Number.isFinite(value.mtimeMs)
+		// Legacy v1 entries omitted this field and are cold misses.
+		&& typeof value.identity === "string" && /^\d+:[1-9]\d*:[1-9]\d*:-?\d*$/.test(value.identity)
 		&& typeof value.added === "number" && Number.isSafeInteger(value.added) && value.added >= 0 && value.added <= value.size;
 }
 
@@ -64,7 +67,7 @@ async function writeSnapshot(file: string, entries: Snapshot): Promise<void> {
 		if (mode & 0o077) await chmod(directory, mode & 0o700);
 	}
 	// Concurrent processes can independently publish complete snapshots. The
-	// last rename wins; each count is still revalidated by size and mtime.
+	// last rename wins; each count is still revalidated by size and file identity.
 	const temp = `${file}.${randomUUID()}.tmp`;
 	try {
 		await writeFile(temp, JSON.stringify({ version: VERSION, entries: Object.fromEntries(entries) }), { mode: 0o600, flag: "wx" });

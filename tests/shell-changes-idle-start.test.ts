@@ -43,7 +43,8 @@ function fixture(t: TestContext, deferredCounts = false, budget = 2, statusFails
 			return { code: 0, stdout: cmd === "worktree" ? "worktree /repo\0branch refs/heads/main\0\0" : cmd === "status" ? (deferredCounts ? "?? a\0?? b\0?? c\0" : " M hello.ts\0") : cmd === "diff" ? "2\t1\thello.ts\n" : "" };
 		},
 		...(deferredCounts ? { changesLineCache: () => shellUntrackedLines({
-			lstat: async () => ({ isFile: () => true, size: 2, mtimeMs: 1 }), read: async () => Buffer.from("x\n"),
+			lstat: async (path) => ({ isFile: () => true, size: 2, mtimeMs: 1, mtimeNs: 1_000_000n, ctimeNs: 1_000_000n, dev: 1n, ino: BigInt(path.charCodeAt(path.length - 1)) }),
+			read: async () => Buffer.from("x\n"),
 		}, budget) } : {}),
 		now: () => now,
 		scheduleChangesIdle: (tick: () => void, delay: number) => {

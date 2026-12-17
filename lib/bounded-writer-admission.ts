@@ -8,6 +8,7 @@ import type { MessageToolCall } from "./writer-batch-admission.ts";
 import { annotatedSurfacePath, overlappingSurfaces } from "./writer-surfaces.ts";
 
 const WRITER_NAMES = ["gentle-ai-worker", "worker", "jd-fix-agent"];
+const JD_FIX_AGENT = "jd-fix-agent";
 // The rule sentence closes every rejection, after the specific problem (cost-speed P9b).
 export const WRITER_EDIT_SURFACE_REJECTION =
 	"Fix only that section, then relaunch with the rest of the task unchanged, never shortened or re-summarized; derive the surfaces from the task (narrow repository-relative paths or globs, one per line, until the next Markdown heading) and do not ask the human to author paths or globs.";
@@ -49,7 +50,10 @@ function hasTopLevelComma(value: string): boolean {
 	return false;
 }
 
-function surfaceEntry(source: string): { path: string; valid: boolean } {
+// preserveBareTrailingColon (Judgment Day only, #3969 architecture review): a bare token
+// ending in `:` with nothing after it keeps its literal spelling, matching the merge-base
+// admission the JD dispatch checks and the worker's received batch both rely on.
+function surfaceEntry(source: string, preserveBareTrailingColon = false): { path: string; valid: boolean } {
 	const line = source.replace(/^ {0,3}/, "");
 	const unlisted = line.replace(MARKDOWN_LIST_MARKER, "");
 	const quoted = unlisted.match(/^`([^`]+)`$/);
@@ -58,7 +62,8 @@ function surfaceEntry(source: string): { path: string; valid: boolean } {
 	// absolute/`..`/root-glob first tokens and control characters still reject below.
 	if (!quoted && !MARKER_ONLY.test(line) && !INVISIBLE.test(source)) {
 		const annotated = annotatedSurfacePath(unlisted);
-		if (annotated && !annotated.path.includes("`") && (annotated.quoted ? isTaskScopedRepositoryRelativePath(annotated.path, true) : isPathLikeSurfaceToken(annotated.path) && !hasTopLevelComma(annotated.path)))
+		const bareTrailingColon = !!annotated && !annotated.quoted && !/\p{White_Space}/u.test(unlisted) && unlisted.endsWith(":");
+		if (annotated && !(preserveBareTrailingColon && bareTrailingColon) && !annotated.path.includes("`") && (annotated.quoted ? isTaskScopedRepositoryRelativePath(annotated.path, true) : isPathLikeSurfaceToken(annotated.path) && !hasTopLevelComma(annotated.path)))
 			return { path: annotated.path, valid: true };
 	}
 	const path = quoted?.[1] ?? unlisted;
@@ -188,7 +193,7 @@ function shownEntry(line: string): string {
 // Prose cannot close the section, and repeated sections must agree exactly.
 // A rejection carries the concrete problem so the caller repairs only the
 // section instead of re-summarizing the whole task (gentle-shell#1713).
-function parseAllowedEditSurfaces(values: readonly unknown[]): { paths: string[] } | { problem: string } {
+function parseAllowedEditSurfaces(values: readonly unknown[], preserveBareTrailingColon = false): { paths: string[] } | { problem: string } {
 	let expected: string[] | undefined;
 	let section = 0;
 	for (const value of values) {
@@ -199,7 +204,7 @@ function parseAllowedEditSurfaces(values: readonly unknown[]): { paths: string[]
 			const end = lines.findIndex(line => MARKDOWN_HEADING_LINE.test(line));
 			const entries = (end === -1 ? lines : lines.slice(0, end)).map(line => line.replace(/ +$/g, "")).filter(Boolean);
 			if (!entries.length) return { problem: "The `## Allowed edit surfaces` section has no entries; add one path per line before the next heading." };
-			const parsed = entries.map(surfaceEntry);
+			const parsed = entries.map(entry => surfaceEntry(entry, preserveBareTrailingColon));
 			const invalid = parsed.findIndex(entry => !entry.valid);
 			if (invalid !== -1) {
 				const more = parsed.slice(invalid + 1).filter(entry => !entry.valid).length;
@@ -230,11 +235,18 @@ export function allowedEditSurfaces(...values: unknown[]): string[] | undefined 
 	return "paths" in parsed ? parsed.paths : undefined;
 }
 
+// Agent-scoped surfaces: Judgment Day fix dispatch preserves literal parsing (see
+// surfaceEntry), every other writer uses the #3921 admission above.
+export function allowedEditSurfacesForAgent(agent: string, ...values: unknown[]): string[] | undefined {
+	const parsed = parseAllowedEditSurfaces(values, agent === JD_FIX_AGENT);
+	return "paths" in parsed ? parsed.paths : undefined;
+}
+
 export function rejectUnscopedBoundedWriterDispatch(input: unknown): { block: true; reason: string } | undefined {
 	if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
 	const record = input as Record<string, unknown>;
 	if (typeof record.agent !== "string" || !WRITER_NAMES.includes(record.agent)) return undefined;
-	const parsed = parseAllowedEditSurfaces([record.task, record.context]);
+	const parsed = parseAllowedEditSurfaces([record.task, record.context], record.agent === JD_FIX_AGENT);
 	if ("paths" in parsed) return undefined;
 	return { block: true, reason: `${parsed.problem} ${WRITER_EDIT_SURFACE_REJECTION}` };
 }

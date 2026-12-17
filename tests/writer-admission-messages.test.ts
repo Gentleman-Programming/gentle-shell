@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allowedEditSurfaces, inheritAllowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, withNormalizedAllowedEditSurfaces, withPersistedAllowedEditSurfaces, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
+import { allowedEditSurfaces, allowedEditSurfacesForAgent, inheritAllowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, withNormalizedAllowedEditSurfaces, withPersistedAllowedEditSurfaces, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
 import { normalizeSurfaceEntry, surfacesOverlap } from "../lib/writer-surfaces.ts";
 
 // cost-speed P9b: a rejected `## Allowed edit surfaces` section names the invalid entry (quoted, bounded,
@@ -185,6 +185,8 @@ test("a literal trailing-colon path overlaps its colon-less alias and matching g
 	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true, "colon-less alias");
 	assert.equal(surfacesOverlap(admitted![0], "src/a.ts?"), true, "glob matching the literal colon");
 	assert.equal(surfacesOverlap("docs/foo:", "docs/foo:/bar.md"), true, "literal directory scope");
+	assert.equal(surfacesOverlap("`src/:`", "src/a.ts"), true, "alias of src/: normalizes to src");
+	assert.equal(surfacesOverlap("src/.:", "src/a.ts"), true, "alias of src/.: normalizes to src");
 	assert.equal(surfacesOverlap(admitted![0], "src/b.ts"), false, "unrelated paths stay disjoint");
 });
 
@@ -242,6 +244,18 @@ test("context-only surfaces persist into the prompt and survive continuation (#3
 	const own = withPersistedAllowedEditSurfaces(prompt + `\n\n${H}src/app.ts (entry point)`, surfaces!);
 	assert.equal(own.split("## Allowed edit surfaces").length - 1, 1);
 	assert.deepEqual(preAnnotationSurfaces(own), ["src/app.ts"]);
+});
+
+// #3969 architecture review: Judgment Day dispatch keeps literal parsing — a bare trailing
+// colon in its canonical section reserves the literal path (the worker receives the original
+// batch), so a glob matching the literal still conflicts at the registry. Generic writers
+// keep the stripped bare-colon admission pinned above.
+test("Judgment Day admission preserves a bare trailing colon literally (#3969 architecture review)", () => {
+	const task = `${H}src/a.ts:`;
+	assert.deepEqual(allowedEditSurfacesForAgent("jd-fix-agent", task), ["src/a.ts:"]);
+	assert.deepEqual(allowedEditSurfacesForAgent("gentle-ai-worker", task), ["src/a.ts"]);
+	assert.equal(rejectUnscopedBoundedWriterDispatch({ agent: "jd-fix-agent", task }), undefined);
+	assert.equal(surfacesOverlap(allowedEditSurfacesForAgent("jd-fix-agent", task)![0], "src/a.ts?"), true, "registry claim vs glob matching the literal");
 });
 
 // Verifier blocker 3: the fix a message suggests, applied literally to the offending entry, yields the path the

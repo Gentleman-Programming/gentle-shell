@@ -81,7 +81,7 @@ import { CARD_TONE, cachedCard, cardAwaitingResult, cardBodyRows, cardBottom, ca
 import { openInExternalEditor } from "./gentle-shell.ts";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
 import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
-import { allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority, withNormalizedAllowedEditSurfaces, withPersistedAllowedEditSurfaces } from "../lib/bounded-writer-admission.ts";
+import { allowedEditSurfacesForAgent, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority, withNormalizedAllowedEditSurfaces, withPersistedAllowedEditSurfaces } from "../lib/bounded-writer-admission.ts";
 import { CHILD_METRICS_EVENT, CHILD_METRICS_REVOKED, childEvent, launchSelection, type LaunchSelection } from "../lib/runtime-metrics-children.ts";
 import { runtimeMetricsEnvAllows, type RuntimeMetricsPolicyDeps } from "../lib/runtime-metrics-policy.ts";
 import { NOTIFICATION_ATTENTION_EVENT, publishTaskStatusChanges } from "../lib/notification-events.ts";
@@ -2693,7 +2693,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const current = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted && authorityCurrent();
 		if (isGenericBoundedWriter(agent.name) && !current()) throw new Error(`Writer session Git authority changed before admission. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		let admittedModel: string | undefined;
-		const surfaces = allowedEditSurfaces(prompt, context);
+		// Agent-scoped admission: Judgment Day reservations keep the literal spelling its
+		// verified dispatch names; generic writers use the #3921 admission.
+		const surfaces = allowedEditSurfacesForAgent(agent.name, prompt, context);
 		// Persist an unambiguous scope (#3969 architecture review, finding 2): the prompt and
 		// context dispatched to the worker — and saved verbatim on the task record — carry the
 		// admitted surfaces backticked, a spelling every parser version re-reads, so a

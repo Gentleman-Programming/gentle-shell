@@ -135,7 +135,12 @@ function literalSurfacesOverlap(left: string, right: string): boolean {
 function surfaceOverlapVariants(entry: string): string[] | undefined {
 	const normalized = normalizeSurfaceEntry(entry);
 	if (normalized === undefined || uninterpretable(normalized)) return undefined;
-	return [...new Set([normalized, ...(normalized.endsWith(":") ? [normalized.slice(0, -1)] : [])])].filter(Boolean);
+	if (!normalized.endsWith(":")) return [normalized];
+	// The alias must itself be normalized: `src/:` aliasing to the raw slice `src/` or
+	// `src/.:` to `src/.` would never match a real segment (#3969 review). An alias that
+	// normalizes away (`:` alone) makes the entry unscopable, hence overlapping.
+	const alias = normalizeSurfaceEntry(normalized.slice(0, -1));
+	return alias === undefined ? undefined : [...new Set([normalized, alias])];
 }
 
 export function surfacesOverlap(a: string, b: string): boolean {

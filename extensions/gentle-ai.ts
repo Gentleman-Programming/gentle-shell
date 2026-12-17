@@ -4181,7 +4181,9 @@ export function applyModelConfig(
 		// The orchestrator is routing, not an agent: its model lives in Pi's global
 		// settings.json and must never reach subagents.json.
 		if (isProfileOrchestratorKey(name)) continue;
-		if (!seenAgents.has(name) && isClearRoutingEntry(entry)) {
+		// Keys no discovered agent claims (phase rows) still persist; a clear
+		// entry removes its profile through the same helper.
+		if (!seenAgents.has(name)) {
 			if (updateSubagentModelProfile(cwd, "user", name, entry)) updated += 1;
 			else skipped += 1;
 		}
@@ -4231,7 +4233,9 @@ export async function applyModelConfigAsync(
 	for (const [name, entry] of Object.entries(config)) {
 		if (isProviderReviewRole(name)) continue;
 		if (isProfileOrchestratorKey(name)) continue;
-		if (!seenAgents.has(name) && isClearRoutingEntry(entry)) {
+		// Keys no discovered agent claims (phase rows) still persist; a clear
+		// entry removes its profile through the same helper.
+		if (!seenAgents.has(name)) {
 			if (await updateSubagentModelProfileAsync(cwd, "user", name, entry))
 				updated += 1;
 			else skipped += 1;

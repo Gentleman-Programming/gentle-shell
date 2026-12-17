@@ -127,6 +127,39 @@ test("startup sweep still materializes saved non-clear routing", async (t) => {
 	assert.equal(stored.max_concurrency, 3);
 });
 
+// gentle-shell-gpui#1159 (TS twin): phase rows are routing keys with no
+// agent file. Applying a profile must persist them to model_profiles
+// instead of silently dropping every non-clear entry no agent claims,
+// while clear entries still remove their profile and the documented
+// orchestrator / provider-review-role exclusions stay excluded.
+test("apply persists phase rows for keys no agent claims, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			// Seed a materialized phase profile a clear entry must remove.
+			const seeded = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			seeded.model_profiles.checking = { model: "openai/old-check", effort: "low" };
+			writeFileSync(fixture.subagentsPath, JSON.stringify(seeded));
+			const result = await apply(fixture.root, {
+				authorizing: { model: "openai/phase", thinking: "high" },
+				implementing: { model: "openai/impl", thinking: "low" },
+				orchestrator: { model: "openai/orchestrator" },
+				"review-refuter": { model: "openai/refuter" },
+				"my-custom-agent": {},
+				checking: {},
+			});
+			const stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			assert.equal(stored.max_concurrency, 3, "unrelated user keys survive");
+			assert.deepEqual(stored.model_profiles, {
+				worker: { model: "openai/gpt-4o", effort: "high" },
+				authorizing: { model: "openai/phase", effort: "high" },
+				implementing: { model: "openai/impl", effort: "low" },
+			}, "phase rows persist; clears remove; orchestrator and provider-review roles stay excluded");
+			assert.equal(result.updated, 4, "two phase writes plus two clear removals");
+		});
+	}
+});
+
 test("explicit clears and equal-value writes retain sync and async behavior", async (t) => {
 	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
 		await t.test(name, async (t) => {

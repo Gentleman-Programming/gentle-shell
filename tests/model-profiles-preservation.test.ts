@@ -160,6 +160,41 @@ test("apply persists phase rows for keys no agent claims, both variants", async 
 	}
 });
 
+// CodeRabbit on PR #3967 (finding 1): with phase rows now reaching the
+// profile writers, a config naming only a phase row must not discard a
+// corrupt existing subagents.json. The writer fails and leaves the file
+// byte-identical; a merely missing file is still created.
+test("a corrupt existing subagents.json fails the apply without modifying it, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			const corrupt = "{\n  \"max_concurrency\": 3,\n  \"model_profiles\": { \"worker\": { \"model\": \"openai/gpt-4o\" } },\n}\n";
+			writeFileSync(fixture.subagentsPath, corrupt);
+			const config = { authorizing: { model: "openai/phase", thinking: "high" as const } };
+			if (name === "sync") {
+				assert.throws(() => apply(fixture.root, config), /subagents\.json/);
+			} else {
+				await assert.rejects(apply(fixture.root, config), /subagents\.json/);
+			}
+			assert.equal(readFileSync(fixture.subagentsPath, "utf8"), corrupt, "corrupt file bytes are unchanged");
+		});
+	}
+});
+
+test("a missing subagents.json is created by a phase-row apply, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			rmSync(fixture.subagentsPath);
+			const result = await apply(fixture.root, { authorizing: { model: "openai/phase", thinking: "high" } });
+			assert.equal(result.updated, 1);
+			assert.deepEqual(JSON.parse(readFileSync(fixture.subagentsPath, "utf8")), {
+				model_profiles: { authorizing: { model: "openai/phase", effort: "high" } },
+			});
+		});
+	}
+});
+
 test("explicit clears and equal-value writes retain sync and async behavior", async (t) => {
 	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
 		await t.test(name, async (t) => {

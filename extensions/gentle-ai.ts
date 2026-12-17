@@ -3731,6 +3731,10 @@ async function readGlobalEffectiveModelConfigFromAsync(
  * before. Padding the omitted agents with clear entries makes
  * `applyModelConfig` remove their model profiles and frontmatter routing, the
  * same way applying a profile with inherit entries clears an agent set.
+ * Keys no discovered agent claims (phase rows) can likewise be materialized
+ * in a `model_profiles` store, so omitted keys already present there are
+ * cleared too, or a replacement would leave the previous profile's rows
+ * live in `subagents.json` while `models.json` omits them.
  */
 async function withOmittedAgentsClearedAsync(
 	cwd: string,
@@ -3740,6 +3744,17 @@ async function withOmittedAgentsClearedAsync(
 	for (const agent of await listDiscoverableAgentsAsync(cwd)) {
 		if (isProviderReviewRole(agent.name) || agent.name in completed) continue;
 		completed[agent.name] = {};
+	}
+	const storePaths = new Set([
+		agentModelProfileConfigPath(cwd, "user"),
+		agentModelProfileConfigPath(cwd, "project"),
+	]);
+	for (const storePath of storePaths) {
+		const profiles = await readSubagentModelProfilesAsync(storePath);
+		for (const name of Object.keys(profiles)) {
+			if (isProviderReviewRole(name) || isProfileOrchestratorKey(name) || name in completed) continue;
+			completed[name] = {};
+		}
 	}
 	return completed;
 }
@@ -3953,12 +3968,22 @@ function updateSubagentModelProfileAtPath(
 ): boolean {
 	let config: Record<string, unknown> = {};
 	if (existsSync(path)) {
+		// An existing file that cannot be read or parsed must fail loudly
+		// instead of being replaced with a fresh config that discards it.
+		// A simply missing file still starts from an empty config below.
+		let parsed: unknown;
 		try {
-			const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-			if (isRecord(parsed)) config = { ...parsed };
-		} catch {
-			config = {};
+			parsed = JSON.parse(readFileSync(path, "utf8"));
+		} catch (error) {
+			throw new Error(
+				`Could not read or parse ${path}: ${error instanceof Error ? error.message : String(error)}`,
+				{ cause: error },
+			);
 		}
+		if (!isRecord(parsed)) {
+			throw new Error(`Could not read or parse ${path}: expected a JSON object`);
+		}
+		config = { ...parsed };
 	}
 	const modelProfiles = isRecord(config.model_profiles)
 		? { ...config.model_profiles }
@@ -3986,12 +4011,22 @@ async function updateSubagentModelProfileAtPathAsync(
 ): Promise<boolean> {
 	let config: Record<string, unknown> = {};
 	if (await pathExists(path)) {
+		// An existing file that cannot be read or parsed must fail loudly
+		// instead of being replaced with a fresh config that discards it.
+		// A simply missing file still starts from an empty config below.
+		let parsed: unknown;
 		try {
-			const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
-			if (isRecord(parsed)) config = { ...parsed };
-		} catch {
-			config = {};
+			parsed = JSON.parse(await readFile(path, "utf8"));
+		} catch (error) {
+			throw new Error(
+				`Could not read or parse ${path}: ${error instanceof Error ? error.message : String(error)}`,
+				{ cause: error },
+			);
 		}
+		if (!isRecord(parsed)) {
+			throw new Error(`Could not read or parse ${path}: expected a JSON object`);
+		}
+		config = { ...parsed };
 	}
 	const modelProfiles = isRecord(config.model_profiles)
 		? { ...config.model_profiles }

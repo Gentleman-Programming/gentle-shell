@@ -50,12 +50,6 @@ export function normalizeSurfaceEntry(entry: string): string | undefined {
 	// (`` `docs/foo - bar.md` ``) — stripping here would truncate it and miss conflicts (#3969 review).
 	const quoted = value.match(/^`([^`]*)`$/);
 	if (quoted) value = quoted[1];
-	// A trailing colon is ambiguous label syntax (admission strips the bare spelling), so
-	// canonicalize it away here too: a literal-colon path and its colon-less spelling must
-	// not pass as disjoint (#3969 architecture review). Conservative: on a filesystem where
-	// both spellings name distinct files, parallel writers are blocked unnecessarily, never
-	// allowed to collide.
-	if (value.endsWith(":")) value = value.slice(0, -1);
 	// Backslashes are kept: an escape and a separator are indistinguishable, so
 	// the overlap check treats such an entry as uninterpretable.
 	value = value.normalize("NFC");
@@ -122,10 +116,7 @@ function segmentsCompatible(a: string, b: string): boolean {
 // True when some path could be covered by both entries. Walking segment by
 // segment: a `**` can absorb the rest of the other entry, and an entry that
 // runs out first names a directory covering whatever the other continues with.
-export function surfacesOverlap(a: string, b: string): boolean {
-	const left = normalizeSurfaceEntry(a);
-	const right = normalizeSurfaceEntry(b);
-	if (left === undefined || right === undefined || uninterpretable(left) || uninterpretable(right)) return true;
+function literalSurfacesOverlap(left: string, right: string): boolean {
 	const as = left.split("/");
 	const bs = right.split("/");
 	for (let index = 0; index < Math.min(as.length, bs.length); index++) {
@@ -133,6 +124,25 @@ export function surfacesOverlap(a: string, b: string): boolean {
 		if (!segmentsCompatible(as[index], bs[index])) return false;
 	}
 	return true;
+}
+
+// A trailing colon is ambiguous: admission strips the bare spelling (`src/a.ts:` reserves
+// `src/a.ts`) while a backticked declaration reserves the literal `src/a.ts:`. Checking only
+// one spelling misses overlaps the other catches — a glob matching the literal colon, or the
+// colon-less alias itself — so overlap is tested against both spellings of each entry
+// (#3969 architecture review). Conservative: distinct POSIX files `a.ts`/`a.ts:` claimed in
+// parallel block rather than collide. Undefined means unscopable or uninterpretable.
+function surfaceOverlapVariants(entry: string): string[] | undefined {
+	const normalized = normalizeSurfaceEntry(entry);
+	if (normalized === undefined || uninterpretable(normalized)) return undefined;
+	return [...new Set([normalized, ...(normalized.endsWith(":") ? [normalized.slice(0, -1)] : [])])].filter(Boolean);
+}
+
+export function surfacesOverlap(a: string, b: string): boolean {
+	const lefts = surfaceOverlapVariants(a);
+	const rights = surfaceOverlapVariants(b);
+	if (!lefts || !rights) return true;
+	return lefts.some(left => rights.some(right => literalSurfacesOverlap(left, right)));
 }
 
 // An empty list scopes nothing, so it is treated as claiming the whole tree.

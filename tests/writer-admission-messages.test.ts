@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allowedEditSurfaces, inheritAllowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, withNormalizedAllowedEditSurfaces, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
+import { allowedEditSurfaces, inheritAllowedEditSurfaces, rejectUnscopedBoundedWriterDispatch, withNormalizedAllowedEditSurfaces, withPersistedAllowedEditSurfaces, WRITER_EDIT_SURFACE_REJECTION } from "../lib/bounded-writer-admission.ts";
 import { normalizeSurfaceEntry, surfacesOverlap } from "../lib/writer-surfaces.ts";
 
 // cost-speed P9b: a rejected `## Allowed edit surfaces` section names the invalid entry (quoted, bounded,
@@ -175,13 +175,17 @@ test("a bare trailing colon admits the colon-less path and overlaps it (#3969 re
 	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true);
 });
 
-// #3969 architecture review: a literal trailing-colon path (admitted backticked) must not pass
-// as disjoint from the colon-less path admission reserves for the bare spelling.
-test("a literal trailing-colon path overlaps the colon-less path (#3969 architecture review)", () => {
+// #3969 architecture review: a literal trailing-colon path (admitted backticked) must overlap
+// BOTH its colon-less alias (the bare spelling's reserved path) and globs matching the literal
+// spelling — checking only the stripped alias would miss the latter, and vice versa.
+test("a literal trailing-colon path overlaps its colon-less alias and matching globs (#3969 architecture review)", () => {
 	const admitted = allowedEditSurfaces(`${H}\`src/a.ts:\``);
 	assert.deepEqual(admitted, ["src/a.ts:"]);
-	assert.equal(normalizeSurfaceEntry(admitted![0]), "src/a.ts");
-	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true);
+	assert.equal(normalizeSurfaceEntry(admitted![0]), "src/a.ts:");
+	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true, "colon-less alias");
+	assert.equal(surfacesOverlap(admitted![0], "src/a.ts?"), true, "glob matching the literal colon");
+	assert.equal(surfacesOverlap("docs/foo:", "docs/foo:/bar.md"), true, "literal directory scope");
+	assert.equal(surfacesOverlap(admitted![0], "src/b.ts"), false, "unrelated paths stay disjoint");
 });
 
 // #3969 rollback: the persisted prompt carries the admitted surfaces backticked, a form the
@@ -221,6 +225,23 @@ test("legacy saved prompt without the persisted form falls back to re-parsing (#
 	const inherited = inheritAllowedEditSurfaces("gentle-ai-worker", "Continue.", undefined, legacy);
 	assert.deepEqual(allowedEditSurfaces(inherited), ["design/page.html", "src/app.ts"]);
 	assert.equal(withNormalizedAllowedEditSurfaces("no section here", ["src/a.ts"]), "no section here");
+});
+
+// #3969 review: scope supplied only through context must still persist — the task record
+// saves only the prompt, so the canonical section is appended there when the prompt has none.
+test("context-only surfaces persist into the prompt and survive continuation (#3969 review)", () => {
+	const prompt = "Implement the entry point.";
+	const context = `${H}- src/app.ts (entry point)`;
+	const surfaces = allowedEditSurfaces(prompt, context);
+	assert.deepEqual(surfaces, ["src/app.ts"]);
+	const persisted = withPersistedAllowedEditSurfaces(prompt, surfaces!);
+	assert.deepEqual(preAnnotationSurfaces(persisted), ["src/app.ts"], "old parser reads the appended section");
+	const inherited = inheritAllowedEditSurfaces("gentle-ai-worker", "Continue.", undefined, persisted);
+	assert.deepEqual(allowedEditSurfaces(inherited), ["src/app.ts"]);
+	// A prompt that already carries the section is normalized in place, never duplicated.
+	const own = withPersistedAllowedEditSurfaces(prompt + `\n\n${H}src/app.ts (entry point)`, surfaces!);
+	assert.equal(own.split("## Allowed edit surfaces").length - 1, 1);
+	assert.deepEqual(preAnnotationSurfaces(own), ["src/app.ts"]);
 });
 
 // Verifier blocker 3: the fix a message suggests, applied literally to the offending entry, yields the path the

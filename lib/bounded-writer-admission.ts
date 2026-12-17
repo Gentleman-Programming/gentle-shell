@@ -360,6 +360,17 @@ export function withNormalizedAllowedEditSurfaces(value: string, surfaces: reado
 	return value.endsWith("\n") && !joined.endsWith("\n") ? `${joined}\n` : joined;
 }
 
+// withNormalizedAllowedEditSurfaces for the prompt that gets saved on the task record:
+// when the admitted scope arrived only through context, the prompt carries no section to
+// rewrite and the record would save no scope at all — append the canonical backticked
+// section so continuation inheritance finds it there (#3969 review).
+export function withPersistedAllowedEditSurfaces(value: string, surfaces: readonly string[]): string {
+	const normalized = withNormalizedAllowedEditSurfaces(value, surfaces);
+	if (!surfaces.length || ALLOWED_EDIT_SURFACES_HEADING_LINE.test(normalized)) return normalized;
+	const separator = normalized.endsWith("\n") ? "\n" : "\n\n";
+	return `${normalized}${separator}## Allowed edit surfaces\n${surfaces.map(path => `\`${path}\``).join("\n")}\n`;
+}
+
 // Every agent admitted through the `## Allowed edit surfaces` guard, including
 // Judgment Day fix agents; only these claim surfaces at runtime admission.
 export function isBoundedWriter(name: string): boolean {

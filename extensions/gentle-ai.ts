@@ -3480,7 +3480,7 @@ function readFrontmatterRouting(content: string): AgentRoutingEntry | undefined 
 
 function routingEntryFromModelProfile(value: unknown): AgentRoutingEntry | undefined {
 	if (!isRecord(value)) return undefined;
-	const entry = normalizeRoutingEntry({ model: value.model, thinking: value.effort });
+	const entry = normalizeRoutingEntry({ model: value.model, thinking: value.effort, tier: value.tier });
 	return entry && !isClearRoutingEntry(entry) ? entry : undefined;
 }
 
@@ -3493,6 +3493,7 @@ function mergeMaterializedRouting(
 	return normalizeRoutingEntry({
 		model: profile.model ?? frontmatter.model,
 		thinking: profile.thinking ?? frontmatter.thinking,
+		tier: profile.tier ?? frontmatter.tier,
 	});
 }
 
@@ -3941,7 +3942,7 @@ function orderDiscoverableAgents(agents: AgentEntry[]): AgentEntry[] {
 }
 
 function isClearRoutingEntry(entry: AgentRoutingEntry): boolean {
-	return entry.model === undefined && entry.thinking === undefined;
+	return entry.model === undefined && entry.thinking === undefined && entry.tier === undefined;
 }
 
 function agentModelProfileConfigPath(cwd: string, source: AgentSource): string {
@@ -3957,6 +3958,7 @@ function modelProfileForRoutingEntry(
 	const profile: Record<string, string> = {};
 	if (entry.model) profile.model = entry.model;
 	if (entry.thinking) profile.effort = entry.thinking;
+	if (entry.tier) profile.tier = entry.tier;
 	return Object.keys(profile).length > 0 ? profile : undefined;
 }
 

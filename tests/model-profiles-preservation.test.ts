@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { applyModelConfig, applyModelConfigAsync, applySavedModelConfig } from "../extensions/gentle-ai.ts";
+import { __testing, applyModelConfig, applyModelConfigAsync, applySavedModelConfig } from "../extensions/gentle-ai.ts";
 
 // gentle-ai#4946: the activation sweep re-applies saved routing without user
 // consent. Persisted clear entries (an "inherit" saved from /gentle:profiles is
@@ -191,6 +191,35 @@ test("a missing subagents.json is created by a phase-row apply, both variants", 
 			assert.deepEqual(JSON.parse(readFileSync(fixture.subagentsPath, "utf8")), {
 				model_profiles: { authorizing: { model: "openai/phase", effort: "high" } },
 			});
+		});
+	}
+});
+
+// CodeRabbit on PR #3967 (tier follow-up): a routing entry may carry a
+// service tier, and the profile reader accepts it, so materializing an
+// entry must preserve tier in model_profiles for phase rows and agents
+// alike, and read it back — without inventing one for tier-less entries.
+test("apply preserves tier in stored model_profiles and reads it back, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			await apply(fixture.root, {
+				authorizing: { model: "openai/phase", thinking: "high", tier: "fast" },
+				checking: { tier: "standard" },
+				implementing: { model: "openai/impl" },
+				worker: { model: "openai/worker-model", tier: "fast" },
+			});
+			const stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			assert.deepEqual(stored.model_profiles, {
+				worker: { model: "openai/worker-model", tier: "fast" },
+				"my-custom-agent": { model: "anthropic/opus" },
+				authorizing: { model: "openai/phase", effort: "high", tier: "fast" },
+				checking: { tier: "standard" },
+				implementing: { model: "openai/impl" },
+			}, "tier is preserved for agents and phase rows; no tier key is invented");
+			const effective = __testing.readEffectiveModelConfig(fixture.root);
+			assert.equal(effective.worker?.tier, "fast", "the materialized tier reads back through the effective routing");
+			assert.equal(effective.worker?.model, "openai/worker-model");
 		});
 	}
 });

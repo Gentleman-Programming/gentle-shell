@@ -1,6 +1,8 @@
 # Defect report (draft) — review capture tools reject the exact public STATUS collectBinding wrapper entries
 
-Status: DRAFT, unpublished. This is a privacy-scrubbed report for the gentle-shell project only. No GitHub issue, comment, PR or release was created; publication requires a separate decision.
+Status: published as Gentleman-Programming/gentle-shell#3977 (OPEN). The target-host read-back confirmed the exact title and body. No labels, comments, PR or release were created; those remain separate decisions.
+
+Issue: https://github.com/Gentleman-Programming/gentle-shell/issues/3977
 
 ## Build and client context
 

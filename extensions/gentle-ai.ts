@@ -1,4 +1,4 @@
-import { isEnvFilePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
+import { isEnvFilePath, isExemptEnvTemplatePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
 import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbacksFile, setChain, writeFallbacksFile, type FallbackStep } from "../lib/model-fallback-store.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.ts";
@@ -2542,6 +2542,16 @@ function isSensitivePath(value: string, env: NodeJS.ProcessEnv = process.env, cw
 	return matchesSensitivePathPattern(normalized) || isDesktopActionPath(value, env, cwd);
 }
 
+// The agent file tools get the env-template exemption (gentle-shell#838): a
+// literal template leaf is meant to be shared. isSensitivePath above stays
+// strict for the native-review request-context intake, a different audience
+// that must not inherit the exception (gentle-shell#3917).
+function isAgentToolSensitivePath(value: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): boolean {
+	if (isDesktopActionPath(value, env, cwd)) return true;
+	const normalized = normalizePolicyPath(value);
+	return matchesSensitivePathPattern(normalized) && !isExemptEnvTemplatePath(normalized);
+}
+
 // A shell word can carry a path after `=`: `--target-directory=$HOME/...` or
 // `VAR=~/...` (quotes are already stripped by shellCommandWords). Only the
 // desktop guard reads these values; the pattern list keeps its word-level reach.
@@ -2621,8 +2631,9 @@ function hasWritableEngramTool(pi: ExtensionAPI): boolean {
 //     before it, so the inner read stays allowed.
 // Over-denial is accepted where it protects the deny: a word that matches is
 // denied even inside a heredoc body, and prose that spells a path after a `/`
-// such as `git commit -m "add ./.env"` is denied too (env templates such as
-// `.env.example` are exempted by the shared list, gentle-shell#838).
+// such as `git commit -m "add ./.env"` is denied too (a literal env template
+// word such as `.env.example` is exempted for the agent tools by
+// isExemptEnvTemplatePath, gentle-shell#838; the shared list stays strict).
 //
 // A program may load a secret file the agent never reads (odd/tasks/
 // sensitive-path-program-arguments.md S1): `docker compose --env-file .env`,
@@ -2778,6 +2789,12 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			// raw word too so shell syntax still reaches the script deny below.
 			if (!matchesSensitivePathPattern(normalized) &&
 				!matchesSensitivePathPattern(normalizePolicyPath(word))) continue;
+			// A literal template word takes the agent-tool exemption, but only in
+			// its literal spelling: a backticked word (word !== path) is shell
+			// syntax, and the predicate itself rejects control/non-space
+			// whitespace, so a quoted multiline script argument ending in a
+			// template path still reaches the script deny below.
+			if (word === path && isExemptEnvTemplatePath(normalized)) continue;
 			const inCommandPosition = index === 0;
 			const isScript = SHELL_SCRIPT_SYNTAX.test(word.replace(LEADING_VARIABLE_REFERENCE, ""));
 			const sourcesNonEnvFile = sourced && !isEnvFilePath(normalized);
@@ -2805,7 +2822,7 @@ function evaluateSensitivePathTool(
 	cwd?: string,
 ): ToolCallEventResult | undefined {
 	const sensitivePath = PATH_GUARDED_TOOL_NAMES.has(toolName)
-		? collectPathInputs(input).find((path) => isSensitivePath(path, env, cwd))
+		? collectPathInputs(input).find((path) => isAgentToolSensitivePath(path, env, cwd))
 		: undefined;
 	if (sensitivePath !== undefined) return sensitivePathBlock(sensitivePath);
 	if (!SHELL_COMMAND_TOOLS.has(toolName)) return undefined;

@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createGentleAiExtension, isDesktopActionPathOn } from "../extensions/gentle-ai.ts";
+import { __testing, createGentleAiExtension, isDesktopActionPathOn } from "../extensions/gentle-ai.ts";
 
 // gentle-shell#2349: the sensitive-path deny list must not depend on which
 // path-taking tool the model picks. grep, find, and ls take the same `path`
@@ -614,6 +614,8 @@ const blockedEnvPaths = [
 	".ssh/.env.example",
 	".env.example/id_rsa",
 	".env.pem",
+	".env/.env.example",
+	".env.local/.env.example",
 ] as const;
 
 test("env templates are allowed for read, write, edit, grep, and ls (gentle-shell#838)", async () => {
@@ -705,14 +707,140 @@ test("real and ambiguous env files stay blocked in bash (gentle-shell#838)", asy
 	}
 });
 
-test("the shared sensitive-path list treats env templates as non-sensitive (gentle-shell#838)", async () => {
-	const { isSensitiveRepositoryPath, matchesSensitivePathPattern } = await import("../lib/sensitive-paths.ts");
+test("the shared list stays strict for env templates; only the guard exemption admits them (gentle-shell#838, #3917)", async () => {
+	const { isExemptEnvTemplatePath, isSensitiveRepositoryPath, matchesSensitivePathPattern } = await import("../lib/sensitive-paths.ts");
 	for (const path of envTemplatePaths) {
-		assert.equal(isSensitiveRepositoryPath(path), false, path);
-		assert.equal(matchesSensitivePathPattern(path.toLowerCase().replace(/\\/g, "/")), false, path);
+		assert.equal(isSensitiveRepositoryPath(path), true, path);
+		assert.equal(matchesSensitivePathPattern(path.toLowerCase().replace(/\\/g, "/")), true, path);
+		assert.equal(isExemptEnvTemplatePath(path.toLowerCase().replace(/\\/g, "/")), true, path);
 	}
-	assert.equal(isSensitiveRepositoryPath(".ENV.EXAMPLE"), false, ".ENV.EXAMPLE");
-	for (const path of blockedEnvPaths) assert.equal(isSensitiveRepositoryPath(path), true, path);
+	assert.equal(isSensitiveRepositoryPath(".ENV.EXAMPLE"), true, ".ENV.EXAMPLE");
+	assert.equal(isExemptEnvTemplatePath(".env.example"), true);
+	assert.equal(isExemptEnvTemplatePath(".env/.env.example"), false);
+	assert.equal(isExemptEnvTemplatePath("secrets/.env.example"), false);
+	for (const path of blockedEnvPaths) {
+		assert.equal(isSensitiveRepositoryPath(path), true, path);
+		assert.equal(isExemptEnvTemplatePath(path.toLowerCase().replace(/\\/g, "/")), false, path);
+	}
+});
+
+// CodeRabbit Architecture findings on #3917: the template exemption is an
+// agent-tool spelling exception only. An env-directory ancestor, a multiline
+// quoted script word, the verifier preparer (tracked, unstaged, included,
+// mirrored, or symlinked templates), and the native-review request context
+// must not inherit it.
+test("a template leaf under an env directory stays blocked for tools and bash (CR F2)", async () => {
+	const call = toolCall();
+	for (const path of [".env/.env.example", ".env.local/.env.example"]) {
+		assert.deepEqual(await call("read", { path }), { block: true, reason: reason(path) }, `read ${path}`);
+		assert.deepEqual(await call("bash", { command: `cat ${path}` }), { block: true, reason: reason(path) }, `cat ${path}`);
+	}
+	const { isSensitiveRepositoryPath } = await import("../lib/sensitive-paths.ts");
+	for (const path of [".env/.env.example", ".env.local/.env.example"]) assert.equal(isSensitiveRepositoryPath(path), true, path);
+});
+
+test("a quoted multiline argument ending in a template path still reaches the bash script deny (CR F1)", async () => {
+	const call = toolCall();
+	for (const command of [
+		'bash -c "cat .env\n./.env.example"',
+		'echo "x .env\n./.env.example"',
+	]) {
+		const result = await call("bash", { command });
+		assert.equal(result?.block, true, command);
+	}
+	assert.equal(await call("bash", { command: 'git commit -m "add ./.env.example"' }), undefined);
+});
+
+test("native review request context rejects an env template before any native lookup (CR F6)", async () => {
+	let calls = 0;
+	const native = { targetStatus: async () => { calls += 1; throw new Error("must not read sensitive paths"); } } as unknown as Parameters<typeof __testing.executeReviewControllerOperation>[2];
+	const result = await __testing.executeReviewControllerOperation(
+		{ operation: "start", input: JSON.stringify({ mode: "ordinary", requestContextPath: ".env.example" }) },
+		process.cwd(), native,
+	);
+	assert.equal(result.reason, "request-context-sensitive-path");
+	assert.equal(result.mutation_performed, false);
+	assert.equal(calls, 0);
+});
+
+const prepareVerifier = (source: string, plan: unknown) => {
+	const scratch = mkdtempSync(join(tmpdir(), "gentle-3917-preparer-"));
+	const out = spawnSync(process.execPath, [fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url)), source, scratch, JSON.stringify(plan)], { encoding: "utf8" });
+	return { out, receipt: JSON.parse(out.stdout) };
+};
+const initSource = () => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-3917-src-"));
+	const source = join(root, "src");
+	mkdirSync(source, { recursive: true });
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: source, encoding: "utf8" });
+	git("init", "-q");
+	return { root, source, git };
+};
+
+test("the verifier preparer withholds tracked and unstaged env templates (CR F3)", () => {
+	const { root, source, git } = initSource();
+	try {
+		writeFileSync(join(source, ".env.example"), "KEY=tracked\n");
+		git("add", "-f", "--", ".env.example");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x");
+		writeFileSync(join(source, ".env.example"), "KEY=unstaged-secret\n");
+		const { receipt } = prepareVerifier(source, { include: [], checks: ["true"] });
+		assert.equal(receipt.status, "ready", JSON.stringify(receipt));
+		assert.ok(receipt.skippedSensitive.includes(".env.example"), JSON.stringify(receipt.skippedSensitive));
+		assert.equal(existsSync(join(receipt.work, ".env.example")), false);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the verifier preparer refuses an explicit env template include and skips one inside an included directory (CR F3)", () => {
+	const { root, source, git } = initSource();
+	try {
+		writeFileSync(join(source, ".env.example"), "KEY=x\n");
+		mkdirSync(join(source, "sub"));
+		writeFileSync(join(source, "sub", "ok.txt"), "ok\n");
+		writeFileSync(join(source, "sub", ".env.example"), "KEY=sub\n");
+		git("add", "-f", "--", ".env.example");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x");
+		const refused = prepareVerifier(source, { include: [".env.example"], checks: ["true"] });
+		assert.equal(refused.receipt.status, "setup-failed", refused.out.stdout);
+		assert.match(refused.receipt.reason, /include names sensitive paths/);
+		const { receipt } = prepareVerifier(source, { include: ["sub"], checks: ["true"] });
+		assert.equal(receipt.status, "ready", JSON.stringify(receipt));
+		assert.equal(existsSync(join(receipt.work, "sub", "ok.txt")), true);
+		assert.equal(existsSync(join(receipt.work, "sub", ".env.example")), false);
+		assert.ok(receipt.skippedSensitive.includes("sub/.env.example"), JSON.stringify(receipt.skippedSensitive));
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("dependency mirroring does not publish a template-named live directory (CR F4)", () => {
+	const { root, source, git } = initSource();
+	try {
+		writeFileSync(join(source, ".gitignore"), "node_modules/\n");
+		mkdirSync(join(source, "node_modules", ".env.example"), { recursive: true });
+		writeFileSync(join(source, "node_modules", ".env.example", "live.txt"), "DUMMY=1\n");
+		mkdirSync(join(source, "node_modules", "dep"), { recursive: true });
+		writeFileSync(join(source, "node_modules", "dep", "index.js"), "module.exports = 1;\n");
+		git("add", "-f", "--", ".gitignore");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x");
+		const { receipt } = prepareVerifier(source, { include: [], checks: ["true"] });
+		assert.equal(receipt.status, "ready", JSON.stringify(receipt));
+		assert.equal(existsSync(join(receipt.work, "node_modules", ".env.example")), false);
+		assert.ok(receipt.skippedSensitive.includes("node_modules/.env.example"), JSON.stringify(receipt.skippedSensitive));
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("verifier staging withholds a tracked template-named symlink (CR F5)", (t) => {
+	const { root, source, git } = initSource();
+	try {
+		writeFileSync(join(source, ".env"), "DUMMY=1\n");
+		try { symlinkSync(".env", join(source, ".env.example")); }
+		catch { t.skip("symlink creation unavailable on this host"); return; }
+		git("add", "-f", "--", ".env", ".env.example");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x");
+		const { receipt } = prepareVerifier(source, { include: [], checks: ["true"] });
+		assert.equal(receipt.status, "ready", JSON.stringify(receipt));
+		assert.equal(existsSync(join(receipt.work, ".env.example")), false);
+		assert.ok(receipt.skippedSensitive.includes(".env.example"), JSON.stringify(receipt.skippedSensitive));
+	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("auth.json matching is exact for the shared list and the guard's read tool (gentle-shell#3401)", async () => {

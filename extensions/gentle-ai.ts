@@ -4414,7 +4414,9 @@ const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number; requiresDifferenc
 	// terminals instead of displacing a hint the screen relies on.
 	{ text: "w mode", keep: 7.25 },
 	{ text: "s save", keep: 3 },
-	{ text: "r revert", keep: 0, requiresDifference: true },
+	// Revert only shows with unsaved edits; like `w mode` it yields before the
+	// navigation and editing hints the screen relies on.
+	{ text: "r revert", keep: 7.5, requiresDifference: true },
 	{ text: "u use", keep: 7 },
 	{ text: "d default", keep: 8 },
 	{ text: "n new", keep: 10 },

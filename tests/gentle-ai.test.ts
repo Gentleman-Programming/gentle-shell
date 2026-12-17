@@ -3273,7 +3273,8 @@ test("models screen saves the explicit orchestrator choice into the profile", as
 	writeSettings();
 	const settingsBefore = readFileSync(settingsPath, "utf8");
 	fixture.setLiveModel("openai", "alpha", "high");
-	writeStore({ team: { orchestrator: { model: "nan/glm5.3", thinking: "max" } } }, "team");
+	// Not the default: Save on the default also applies globally (#3484).
+	writeStore({ team: { orchestrator: { model: "nan/glm5.3", thinking: "max" } } }, undefined);
 	let visits = 0;
 	fixture.onInput((panel) => {
 		visits += 1;
@@ -3317,7 +3318,8 @@ test("models screen leave untouched removes a stale profile orchestrator and kee
 	writeSettings();
 	const settingsBefore = readFileSync(settingsPath, "utf8");
 	fixture.setLiveModel("openai", "alpha", "low");
-	writeStore({ team: { orchestrator: { model: "openai/beta", thinking: "high" } } }, "team");
+	// Not the default: Save on the default also applies globally (#3484).
+	writeStore({ team: { orchestrator: { model: "openai/beta", thinking: "high" } } }, undefined);
 	writeFileSync(fixture.globalPath, JSON.stringify({ orchestrator: { model: "openai/beta", thinking: "high" }, worker: { model: "openai/alpha" } }));
 	const globalBefore = readFileSync(fixture.globalPath, "utf8");
 	let visits = 0;
@@ -3348,7 +3350,8 @@ for (const [name, keys] of [["ctrl+s", ["\x13"]], ["esc twice", ["\x1b", "\x1b"]
 		const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
 		writeSettings();
 		fixture.setLiveModel("openai", "alpha", "high");
-		writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" } } }, "team");
+		// Not the default: Save on the default also applies globally (#3484).
+		writeStore({ team: { orchestrator: { model: "openai/alpha", thinking: "high" } } }, undefined);
 		const storeBefore = readFileSync(storePath, "utf8");
 		const settingsBefore = readFileSync(settingsPath, "utf8");
 		let visits = 0;
@@ -3434,7 +3437,7 @@ test("models screen custom model id: a valid id lands in the draft, an invalid o
 	}
 });
 
-test("models screen Save preserves an absent orchestrator and sibling profiles", async (t) => {
+test("models screen Save preserves an absent orchestrator and sibling profiles, and refreshes the default's global routing (#3484)", async (t) => {
 	const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
 	writeSettings();
 	const settingsBefore = readFileSync(settingsPath, "utf8");
@@ -3456,7 +3459,8 @@ test("models screen Save preserves an absent orchestrator and sibling profiles",
 		panel.handleInput("\x1b");
 	});
 	await fixture.run("gentle:profiles");
-	assert.equal(existsSync(fixture.globalPath), false, "Save never writes global routing");
+	// Saving the current default runs the Make default apply (#3484): new sessions read the edit.
+	assert.equal(JSON.parse(readFileSync(fixture.globalPath, "utf8")).worker?.model, "openai/alpha", "Save on the default refreshes global routing");
 	const store = JSON.parse(readFileSync(storePath, "utf8"));
 	assert.deepEqual(store.profiles.team, { worker: { model: "openai/alpha" } });
 	assert.deepEqual(fixture.liveSwitches, []);
@@ -5217,6 +5221,523 @@ test("rename, delete, duplicate, create and import keep another session's change
 		expect(store);
 	});
 });
+
+// gentle-shell#3484: Save on the current default reuses the Make default path,
+// so new sessions read the edited routing instead of a stale models.json copy.
+async function saveFromPanel(t: test.TestContext, options: {
+	active: string;
+	saved: string;
+	confirm?: boolean;
+	bindFirst?: string;
+	pin?: string;
+	brokenSettings?: boolean;
+	readOnlySettingsDir?: boolean;
+	/** Another session's default change, made once the screen is open (#3739). */
+	defaultElsewhere?: string;
+	/** Another session's write while the apply dialog is open: a new default, or an edit to the saved profile. */
+	duringConfirm?: { active?: string; team?: Record<string, unknown> };
+	/** A first Save whose apply dialog is declined, so the saved profile runs ahead of the installed routing. */
+	declinedSaveFirst?: boolean;
+	/** models.json as installed before the panel opens. */
+	installed?: Record<string, unknown>;
+}) {
+	const { fixture, storePath, settingsPath, writeStore, writeSettings, writePin, localPinPath } = profilesStoreFixture(t);
+	writeSettings();
+	if (options.brokenSettings) writeFileSync(settingsPath, "[]\n");
+	// A read-only settings directory makes the settings.json write throw; it is
+	// restored right after the panel so fixture cleanup can remove it.
+	if (options.readOnlySettingsDir) fs.chmodSync(dirname(settingsPath), 0o555);
+	writeStore({ team: { worker: { model: "openai/alpha" } }, other: { worker: { model: "openai/other" } } }, options.active);
+	if (options.pin !== undefined) writePin(localPinPath, options.pin);
+	const manager = profileActionManager(fixture.root);
+	const modelsPath = join(fixture.configHome, "models.json");
+	if (options.installed !== undefined) writeFileSync(modelsPath, `${JSON.stringify(options.installed, null, 2)}\n`);
+	const edited = { orchestrator: { model: "openai/beta", thinking: "high" as const }, worker: { model: "openai/edited" } };
+	const notifications: string[] = [];
+	const confirms: string[] = [];
+	const liveModels: unknown[] = [];
+	const screens: string[] = [];
+	const tui = { terminal: { rows: 40 }, requestRender() {} };
+	const theme = { fg: (_color: string, text: string) => text } as unknown as Theme;
+	const steps: unknown[] = [
+		...(options.bindFirst === undefined ? [] : [{ type: "use-session", name: options.bindFirst }, { type: "load", name: options.saved }]),
+		...(options.declinedSaveFirst ? [{ type: "save", name: options.saved, config: { worker: { model: "openai/declined" } } }] : []),
+		{ type: "save", name: options.saved, config: edited },
+	];
+	const ui = {
+		notify(message: string) { notifications.push(message); },
+		confirm: async (title: string) => {
+			confirms.push(title);
+			if (options.duringConfirm !== undefined) {
+				const current = readValidProfilesStore(storePath);
+				const profiles = { ...current.profiles, ...(options.duringConfirm.team === undefined ? {} : { team: options.duringConfirm.team }) };
+				writeStore(profiles as Record<string, unknown>, options.duringConfirm.active ?? current.active);
+			}
+			if (options.declinedSaveFirst && confirms.length === 1) return false;
+			return options.confirm ?? true;
+		},
+		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
+			screens.push(flatScreen(stripAnsi(factory(tui, theme, undefined, () => {}).render(400).join("\n"))));
+			if (screens.length === 1 && options.defaultElsewhere !== undefined) {
+				writeStore(readValidProfilesStore(storePath).profiles as Record<string, unknown>, options.defaultElsewhere);
+			}
+			return steps.shift() ?? { type: "close" };
+		},
+		input: async () => undefined,
+	};
+	const ctx = {
+		cwd: fixture.root,
+		hasUI: true,
+		ui,
+		sessionManager: manager,
+		modelRegistry: { find: (provider: string, id: string) => ({ provider, id }) },
+	} as unknown as ExtensionContext;
+	const live = {
+		setModel: async (model: unknown) => { liveModels.push(model); return true; },
+		setThinkingLevel() {},
+		getThinkingLevel(): ThinkingLevel { return "medium"; },
+	};
+	const modelsBefore = existsSync(modelsPath) ? readFileSync(modelsPath, "utf8") : undefined;
+	try {
+		await __testing.openProfilesPanelLoop(ctx, live, options.bindFirst ?? options.saved);
+	} finally {
+		if (options.readOnlySettingsDir) fs.chmodSync(dirname(settingsPath), 0o755);
+	}
+	const modelsAfter = existsSync(modelsPath) ? readFileSync(modelsPath, "utf8") : undefined;
+	return {
+		store: readValidProfilesStore(storePath),
+		modelsBefore,
+		models: modelsAfter === undefined ? undefined : JSON.parse(modelsAfter) as Record<string, { model?: string }>,
+		modelsAfter,
+		confirms,
+		notifications,
+		liveModels,
+		lastScreen: screens.at(-1) ?? "",
+		binding: readSessionProfileBinding(manager.getSessionId()),
+		pin: existsSync(localPinPath) ? JSON.parse(readFileSync(localPinPath, "utf8")).profile as string : undefined,
+	};
+}
+
+test("Save on the current default profile also updates the global routing new sessions read (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team" });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the profile is saved");
+	assert.equal(result.store.active, "team", "the default stays the same profile");
+	assert.equal(result.models?.worker?.model, "openai/edited", "models.json follows the saved default");
+	assert.equal(result.confirms.length, 1, "the same guarded apply as Make default confirms the diff");
+	assert.match(result.lastScreen, /Saved "team"\. New sessions use the updated default\./);
+});
+
+test("Save on a profile that is not the default leaves the global routing untouched (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "other", saved: "team" });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited");
+	assert.equal(result.store.active, "other");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
+	assert.deepEqual(result.confirms, [], "no apply dialog");
+	assert.match(result.lastScreen, /Saved "team"\./);
+	assert.doesNotMatch(result.lastScreen, /New sessions/);
+});
+
+test("declining the apply dialog after saving the default keeps the save and says the default was not updated (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", confirm: false });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
+	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("saving the default in a repository whose pin wins refreshes global routing without re-pinning or moving the live model (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", pin: "other" });
+	assert.equal(result.models?.worker?.model, "openai/edited", "new sessions elsewhere get the edited default");
+	assert.equal(result.pin, "other", "the pin is never rewritten by a Save");
+	assert.deepEqual(result.liveModels, [], "this repository runs its pinned profile, so the live orchestrator stays");
+});
+
+test("a failed apply after saving the default leaves missing global routing absent, and keeps the save (#3484, #3851)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", brokenSettings: true });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.modelsAfter, undefined, "rollback does not create models.json");
+	assert.ok(result.notifications.some((message) => /could not apply profile "team"\. Restored: routing/.test(message)));
+	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("a settings.json write that throws after saving the default rolls back instead of escaping the panel (#3484)", { skip: process.platform === "win32" || process.getuid?.() === 0 }, async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", readOnlySettingsDir: true });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.modelsAfter, undefined, "rollback does not create models.json");
+	assert.ok(result.notifications.some((message) => /could not write .*settings\.json/.test(message)), "the original write error is reported");
+	assert.ok(result.notifications.some((message) => /could not apply profile "team"\. Restored: routing/.test(message)));
+	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("Save applies globally when another session made the profile the default after this screen opened (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "other", saved: "team", defaultElsewhere: "team" });
+	assert.equal(result.store.active, "team", "the other session's default stands");
+	assert.equal(result.models?.worker?.model, "openai/edited", "the save refreshes the default it re-read");
+	assert.equal(result.confirms.length, 1);
+	assert.match(result.lastScreen, /Saved "team"\. New sessions use the updated default\./);
+});
+
+test("Save does not apply globally when another session moved the default away after this screen opened (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", defaultElsewhere: "other" });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save lands");
+	assert.equal(result.store.active, "other", "the other session's default is never taken back");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
+	assert.deepEqual(result.confirms, [], "no apply dialog");
+	assert.doesNotMatch(result.lastScreen, /New sessions/);
+});
+
+test("a failed apply after saving a default made elsewhere preserves absence of global routing (#3484, #3739, #3851)", async (t) => {
+	const result = await saveFromPanel(t, { active: "other", saved: "team", defaultElsewhere: "team", brokenSettings: true });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.modelsAfter, undefined, "rollback does not create models.json");
+	assert.match(result.lastScreen, /Saved "team"\. The global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("a failed apply after an earlier declined one restores the installed routing, not the declined save (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", installed: { worker: { model: "openai/alpha" } }, declinedSaveFirst: true, brokenSettings: true });
+	assert.equal(result.confirms.length, 2, "both saves asked to apply");
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the last save stands");
+	assert.equal(result.models?.worker?.model, "openai/alpha", "rollback reinstalls what was installed, never the declined routing");
+});
+
+test("a default moved by another session while the apply dialog is open is never taken back (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", duringConfirm: { active: "other" } });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/edited", "the save stands");
+	assert.equal(result.store.active, "other", "the other session's default stands");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written");
+	assert.match(result.lastScreen, /Saved "team"\. Another session changed the default or this profile meanwhile, so the global routing was not refreshed; Make default refreshes it\./);
+});
+
+test("a saved default edited by another session while the apply dialog is open is not applied with stale routing (#3484, #3739)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", duringConfirm: { team: { worker: { model: "openai/theirs" } } } });
+	assert.equal(result.store.profiles.team?.worker?.model, "openai/theirs", "the other session's edit stands");
+	assert.equal(result.store.active, "team");
+	assert.equal(result.modelsAfter, result.modelsBefore, "models.json is not written with the stale routing");
+	assert.match(result.lastScreen, /Another session changed the default or this profile meanwhile/);
+});
+
+test("saving the default keeps a session bound through Enter on its own profile and live model (#3484)", async (t) => {
+	const result = await saveFromPanel(t, { active: "team", saved: "team", bindFirst: "other" });
+	assert.equal(result.models?.worker?.model, "openai/edited", "new sessions still get the edited default");
+	assert.equal(result.binding?.name, "other", "the Enter binding is untouched");
+	assert.deepEqual(result.binding?.modelProfiles, { worker: { model: "openai/other" } });
+	assert.deepEqual(result.liveModels, [], "the bound session's live orchestrator is not switched");
+});
+
+for (const installed of ["missing", "empty", "during confirmation"] as const) {
+	test(`Save and switch preserves ${installed} models.json on a settings failure (#3851)`, async (t) => {
+		const { fixture, storePath, settingsPath, writeStore } = profilesStoreFixture(t);
+		writeStore({ team: staleTeamBefore, other: {} }, "team");
+		writeFileSync(settingsPath, "[]\n");
+		const otherRouting = '{"worker":{"model":"openai/theirs"}}\n';
+		if (installed === "empty") writeFileSync(fixture.globalPath, "{}\n");
+		fixture.onConfirm(async () => {
+			if (installed === "during confirmation") writeFileSync(fixture.globalPath, otherRouting);
+			return true;
+		});
+		fixture.onInput((panel) => {
+			if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+			chooseOrchestrator(panel);
+			chooseModel(panel, "beta");
+			chooseAgent(panel, "worker");
+			chooseModel(panel, "beta");
+			panel.handleInput(RIGHT_KEY);
+			panel.handleInput("s");
+		});
+		await fixture.run("gentle:profiles");
+
+		assert.deepEqual(fixture.confirmCalls.map(([title]) => title), ['Apply profile "team"?']);
+		const store = readValidProfilesStore(storePath);
+		assert.equal(store.active, "team");
+		assert.deepEqual(storedProfile(store.profiles.team), {
+			orchestrator: { model: "openai/beta" }, worker: { model: "openai/beta" },
+		});
+		assert.equal(readFileSync(settingsPath, "utf8"), "[]\n");
+		assert.deepEqual(fixture.liveSwitches, []);
+		assert.ok(fixture.notifications.some(({ message }) => /could not set the orchestrator from profile "team"/.test(message)));
+		const reopened = fixture.panels.at(-1)!;
+		assert.equal(selectedProfileTitle(reopened), "other");
+		assert.match(profilesPanelFooter(reopened), /Saved "team"\. The global routing was not refreshed/);
+		if (installed === "missing") assert.equal(existsSync(fixture.globalPath), false);
+		// Existing routing restores with 89576b437 semantics: content, not formatting.
+		else if (installed === "during confirmation") assert.deepEqual(JSON.parse(readFileSync(fixture.globalPath, "utf8")), JSON.parse(otherRouting));
+		else assert.equal(readFileSync(fixture.globalPath, "utf8"), "{}\n");
+		const agent = readFileSync(join(fixture.root, ".pi", "agents", "worker.md"), "utf8");
+		if (installed === "empty") assert.doesNotMatch(agent, /^model:/m);
+		else assert.match(agent, new RegExp(`^model: openai/${installed === "missing" ? "alpha" : "theirs"}$`, "m"));
+	});
+}
+
+test("Save and switch leaves missing models.json absent after a partial routing write (#3851)", async (t) => {
+	const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeStore({ team: staleTeamBefore, other: {} }, "team");
+	writeSettings();
+	const settingsBefore = readFileSync(settingsPath, "utf8");
+	const configFilesBefore = fs.readdirSync(fixture.configHome).sort();
+	fixture.onInput((panel) => {
+		if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+		chooseOrchestrator(panel);
+		chooseModel(panel, "beta");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s");
+	});
+	let injected = false;
+	const write = fs.promises.writeFile;
+	try {
+		t.mock.method(fs.promises, "writeFile", async (...args: Parameters<typeof write>) => {
+			const data = args[1];
+			if (typeof data !== "string" || !data.includes('"orchestrator":') || !data.includes('"worker":')) return write(...args);
+			await write(args[0], "{", args[2]);
+			injected = true;
+			throw Object.assign(new Error("ENOSPC: injected partial routing write"), { code: "ENOSPC" });
+		});
+		syncBuiltinESMExports();
+		await fixture.run("gentle:profiles");
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+
+	assert.equal(injected, true);
+	assert.deepEqual(fixture.confirmCalls.map(([title]) => title), ['Apply profile "team"?']);
+	const store = readValidProfilesStore(storePath);
+	assert.equal(store.active, "team");
+	assert.deepEqual(storedProfile(store.profiles.team), { orchestrator: { model: "openai/beta" }, worker: { model: "openai/beta" } });
+	assert.equal(existsSync(fixture.globalPath), false);
+	assert.equal(readFileSync(settingsPath, "utf8"), settingsBefore);
+	assert.deepEqual(fs.readdirSync(fixture.configHome).sort(), configFilesBefore, "no staging file remains");
+	assert.match(readFileSync(join(fixture.root, ".pi", "agents", "worker.md"), "utf8"), /^model: openai\/alpha$/m);
+	assert.deepEqual(fixture.liveSwitches, []);
+	assert.ok(fixture.notifications.some(({ message, severity }) => severity === "warning" && message.includes(fixture.globalPath) && /ENOSPC/.test(message)));
+	assert.ok(fixture.notifications.some(({ message }) => /could not apply profile "team"\. Restored: routing and settings\./.test(message)));
+	const reopened = fixture.panels.at(-1)!;
+	assert.equal(selectedProfileTitle(reopened), "other");
+	assert.match(profilesPanelFooter(reopened), /Saved "team"\. The global routing was not refreshed/);
+});
+
+test("Save and switch keeps a models.json another session created before the deferred write (#3851)", async (t) => {
+	const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeStore({ team: staleTeamBefore, other: {} }, "team");
+	writeSettings();
+	const settingsBefore = readFileSync(settingsPath, "utf8");
+	const theirs = '{"worker":{"model":"openai/theirs"}}\n';
+	fixture.onInput((panel) => {
+		if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+		chooseOrchestrator(panel);
+		chooseModel(panel, "beta");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s");
+	});
+	let injected = false;
+	const write = fs.promises.writeFile;
+	try {
+		t.mock.method(fs.promises, "writeFile", async (...args: Parameters<typeof write>) => {
+			const data = args[1];
+			if (!injected && typeof data === "string" && data.includes('"orchestrator":') && data.includes('"worker":')) {
+				writeFileSync(fixture.globalPath, theirs);
+				injected = true;
+			}
+			return write(...args);
+		});
+		syncBuiltinESMExports();
+		await fixture.run("gentle:profiles");
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+
+	assert.equal(injected, true);
+	assert.equal(readFileSync(fixture.globalPath, "utf8"), theirs);
+	assert.deepEqual(fs.readdirSync(fixture.configHome).filter((name) => name.endsWith(".tmp")), []);
+	assert.deepEqual(storedProfile(readValidProfilesStore(storePath).profiles.team), { orchestrator: { model: "openai/beta" }, worker: { model: "openai/beta" } });
+	assert.equal(readFileSync(settingsPath, "utf8"), settingsBefore);
+	assert.ok(fixture.notifications.some(({ message, severity }) => severity === "warning" && message.includes(fixture.globalPath) && /EEXIST/.test(message)));
+	assert.match(profilesPanelFooter(fixture.panels.at(-1)!), /Saved "team"\. The global routing was not refreshed/);
+});
+
+test("Save and switch refreshes an existing symlinked models.json through the link (#3851)", { skip: process.platform === "win32" }, async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeStore({ team: staleTeamBefore, other: {} }, "team");
+	writeSettings();
+	const target = join(fixture.root, "managed-models.json");
+	writeFileSync(target, '{"worker":{"model":"openai/alpha"}}\n');
+	symlinkSync(target, fixture.globalPath);
+	fixture.onInput((panel) => {
+		if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s");
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(fs.readlinkSync(fixture.globalPath), target);
+	assert.equal(JSON.parse(readFileSync(target, "utf8")).worker.model, "openai/beta");
+});
+
+// A dangling link (dotfile managers) keeps the 89576b437 path: write through it, do not defer.
+test("Save and switch writes through a dangling models.json symlink like the existing path (#3851)", { skip: process.platform === "win32" }, async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeStore({ team: staleTeamBefore, other: {} }, "team");
+	writeSettings();
+	const target = join(fixture.root, "managed-models.json");
+	symlinkSync(target, fixture.globalPath);
+	fixture.onInput((panel) => {
+		if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput(RIGHT_KEY);
+		panel.handleInput("s");
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(fs.readlinkSync(fixture.globalPath), target);
+	assert.equal(JSON.parse(readFileSync(target, "utf8")).worker.model, "openai/beta");
+	assert.ok(!fixture.notifications.some(({ severity }) => severity === "warning"));
+});
+
+for (const { action, keys, target, approve, duplicate } of [
+	{ action: "tab (Yes)", keys: [RIGHT_KEY], target: "other", approve: true },
+	{ action: "tab (No)", keys: [RIGHT_KEY], target: "other", approve: false },
+	{ action: "new empty", keys: SCREEN_KEYS.newEmpty, target: "new-profile", approve: true },
+	{ action: "new from live", keys: SCREEN_KEYS.newFromLive, target: "new-profile", approve: true },
+	{ action: "duplicate", keys: SCREEN_KEYS.duplicate, target: "new-profile", approve: true, duplicate: true },
+]) {
+	test(`Save and switch refreshes the saved default through the apply prompt before ${action} (#3851)`, async (t) => {
+		const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+		writeStore({ team: staleTeamBefore, other: {} }, "team");
+		writeSettings();
+		const settingsBefore = readFileSync(settingsPath, "utf8");
+		const routingBefore = '{"worker":{"model":"openai/alpha"}}\n';
+		writeFileSync(fixture.globalPath, routingBefore);
+		fixture.useSessionManager(profileActionManager(fixture.root));
+		if (target !== "other") fixture.answerInputs(target);
+		let saveKeyReturned = false;
+		fixture.onInput((panel) => {
+			if (fixture.panelVisits() > 1) return panel.handleInput("\x1b");
+			assert.equal(shownProfile(panel), "team");
+			chooseAgent(panel, "worker");
+			chooseModel(panel, "beta");
+			for (const key of keys) panel.handleInput(key);
+			assert.match(stripAnsi(renderComponent(panel)), /\[ Save and switch \]/);
+			panel.handleInput("s");
+			saveKeyReturned = true;
+			// On the old in-place path, close the switched panel too.
+			if (shownProfile(panel) === "other") panel.handleInput("\x1b");
+		});
+		fixture.onConfirm(async () => {
+			assert.equal(saveKeyReturned, true, "the async confirmation follows the panel key handler");
+			assert.deepEqual(fixture.inputPrompts, [], "creation or duplication has not started");
+			assert.equal(readValidProfilesStore(storePath).profiles.team?.worker?.model, "openai/beta", "the edit is already saved");
+			assert.equal(readFileSync(fixture.globalPath, "utf8"), routingBefore, "routing waits for approval");
+			return approve;
+		});
+		await fixture.run("gentle:profiles");
+
+		assert.deepEqual(fixture.confirmCalls.map(([title]) => title), ['Apply profile "team"?']);
+		assert.match(fixture.confirmCalls[0]![1], /worker: openai\/alpha → openai\/beta/);
+		const store = readValidProfilesStore(storePath);
+		assert.equal(store.active, "team");
+		assert.deepEqual(storedProfile(store.profiles.team), { worker: { model: "openai/beta" } });
+		if (duplicate) assert.deepEqual(store.profiles[target], store.profiles.team);
+		if (approve) assert.equal(JSON.parse(readFileSync(fixture.globalPath, "utf8")).worker.model, "openai/beta");
+		else assert.equal(readFileSync(fixture.globalPath, "utf8"), routingBefore);
+		assert.equal(readFileSync(settingsPath, "utf8"), settingsBefore);
+		assert.deepEqual(fixture.liveSwitches, []);
+		const reopened = fixture.panels.at(-1)!;
+		assert.equal(selectedProfileTitle(reopened), target);
+		const outcome = approve ? "New sessions use the updated default." : "The global routing was not refreshed; Make default refreshes it.";
+		assert.ok(profilesPanelFooter(reopened).startsWith(`Saved "team". ${outcome} `));
+	});
+}
+
+for (const stale of [false, true]) {
+	test(`Save and switch ${stale ? "refuses a stale edit on the same tab" : "keeps a non-default switch in place"} (#3851)`, async (t) => {
+		const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+		const active = stale ? "team" : "other";
+		writeStore({ team: staleTeamBefore, other: {} }, active);
+		let concurrentBytes: string | undefined;
+		fixture.onInput((panel) => {
+			assert.equal(fixture.panelVisits(), 1, "no panel reopen");
+			if (!stale) panel.handleInput("\x1b[D");
+			assert.equal(shownProfile(panel), "team");
+			chooseAgent(panel, "worker");
+			chooseModel(panel, "beta");
+			panel.handleInput(RIGHT_KEY);
+			if (stale) {
+				writeStore({ team: staleTeamAfter, other: {} }, active);
+				concurrentBytes = readFileSync(storePath, "utf8");
+			}
+			panel.handleInput("s");
+			assert.equal(shownProfile(panel), stale ? "team" : "other");
+			const screen = stripAnsi(renderComponent(panel));
+			assert.equal(profilesPanelFooter(screen), stale
+				? '"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'
+				: 'Saved "team". Showing "other".');
+			if (stale) {
+				assert.match(screen, /● 1 unsaved/);
+				panel.handleInput("\x1b");
+			}
+			panel.handleInput("\x1b");
+		});
+		await fixture.run("gentle:profiles");
+		assert.deepEqual(fixture.confirmCalls, []);
+		assert.equal(existsSync(fixture.globalPath), false);
+		if (stale) assert.equal(readFileSync(storePath, "utf8"), concurrentBytes);
+		else assert.equal(readValidProfilesStore(storePath).profiles.team?.worker?.model, "openai/beta");
+	});
+}
+
+for (const outcome of ["declined", "stale", "busy", "failed"] as const) {
+	test(`Save in a pinned repo gives global recovery guidance when refresh is ${outcome} (#3851)`, async (t) => {
+		const { fixture, storePath, settingsPath, writeStore, writeSettings, localPinPath, writePin } = profilesStoreFixture(t);
+		writeStore({ team: staleTeamBefore, other: {} }, "team");
+		writeSettings();
+		if (outcome === "failed") writeFileSync(settingsPath, "[]\n");
+		const settingsBefore = readFileSync(settingsPath, "utf8");
+		writePin(localPinPath, "other");
+		const pinBefore = readFileSync(localPinPath, "utf8");
+		const routingBefore = JSON.stringify(staleTeamBefore, null, 2) + "\n";
+		writeFileSync(fixture.globalPath, routingBefore);
+		fixture.onConfirm(async () => {
+			if (outcome === "stale") writeStore(readValidProfilesStore(storePath).profiles, "other");
+			return outcome !== "declined";
+		});
+		let narrow = "";
+		fixture.onInput((panel) => {
+			if (fixture.panelVisits() > 1) {
+				narrow = profilesPanelFooter(stripAnsi(panel.render(80).join("\n")));
+				return panel.handleInput("\x1b");
+			}
+			panel.handleInput("\x1b[D");
+			assert.equal(shownProfile(panel), "team");
+			chooseOrchestrator(panel);
+			chooseModel(panel, "beta");
+			panel.handleInput("s");
+		});
+		if (outcome === "busy") {
+			assert.equal(beginDesktopProfileApply(), true);
+			t.after(() => endDesktopProfileApply());
+		}
+		await fixture.run("gentle:profiles");
+
+		assert.deepEqual(fixture.confirmCalls.map(([title]) => title), outcome === "busy" ? [] : ['Apply profile "team"?']);
+		const store = readValidProfilesStore(storePath);
+		assert.equal(store.profiles.team?.orchestrator?.model, "openai/beta");
+		assert.equal(store.active, outcome === "stale" ? "other" : "team");
+		assert.equal(readFileSync(localPinPath, "utf8"), pinBefore);
+		assert.deepEqual(JSON.parse(readFileSync(fixture.globalPath, "utf8")), staleTeamBefore);
+		assert.equal(readFileSync(settingsPath, "utf8"), settingsBefore);
+		assert.deepEqual(fixture.liveSwitches, []);
+		if (outcome === "failed") assert.ok(fixture.notifications.some(({ message }) => /could not apply profile "team"\. Restored: routing/.test(message)));
+		if (outcome === "stale") assert.ok(fixture.notifications.some(({ message }) => /another session changed the default or "team".*nothing was applied/.test(message)));
+		assert.match(narrow, /unpinned repo/i);
+		if (outcome === "busy") assert.equal(beginDesktopProfileApply(), false, "the panel did not release Desktop's gate");
+		const footer = profilesPanelFooter(fixture.panels.at(-1)!);
+		assert.match(footer, /^Saved "team"\..*global routing was not refreshed\. In an unpinned repo, use Make default on the current default\.$/);
+	});
+}
 
 test("a workflow toggle persists without saving the routing draft it rides with (#3840)", async (t) => {
 	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);

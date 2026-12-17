@@ -175,6 +175,15 @@ test("a bare trailing colon admits the colon-less path and overlaps it (#3969 re
 	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true);
 });
 
+// #3969 architecture review: a literal trailing-colon path (admitted backticked) must not pass
+// as disjoint from the colon-less path admission reserves for the bare spelling.
+test("a literal trailing-colon path overlaps the colon-less path (#3969 architecture review)", () => {
+	const admitted = allowedEditSurfaces(`${H}\`src/a.ts:\``);
+	assert.deepEqual(admitted, ["src/a.ts:"]);
+	assert.equal(normalizeSurfaceEntry(admitted![0]), "src/a.ts");
+	assert.equal(surfacesOverlap(admitted![0], "src/a.ts"), true);
+});
+
 // Verifier blocker 3: the fix a message suggests, applied literally to the offending entry, yields the path the
 // author meant or an input that is still rejected; never a different accepted surface.
 function applyFix(entry: string, message: string, intent: "path" | "prose"): string | undefined {

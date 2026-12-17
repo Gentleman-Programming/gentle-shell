@@ -50,6 +50,12 @@ export function normalizeSurfaceEntry(entry: string): string | undefined {
 	// (`` `docs/foo - bar.md` ``) — stripping here would truncate it and miss conflicts (#3969 review).
 	const quoted = value.match(/^`([^`]*)`$/);
 	if (quoted) value = quoted[1];
+	// A trailing colon is ambiguous label syntax (admission strips the bare spelling), so
+	// canonicalize it away here too: a literal-colon path and its colon-less spelling must
+	// not pass as disjoint (#3969 architecture review). Conservative: on a filesystem where
+	// both spellings name distinct files, parallel writers are blocked unnecessarily, never
+	// allowed to collide.
+	if (value.endsWith(":")) value = value.slice(0, -1);
 	// Backslashes are kept: an escape and a separator are indistinguishable, so
 	// the overlap check treats such an entry as uninterpretable.
 	value = value.normalize("NFC");

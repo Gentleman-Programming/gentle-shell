@@ -290,6 +290,8 @@ export class DesktopVoiceBridge {
 			},
 		});
 		this.session = session;
+		// start() can publish "starting" before the microphone opens.
+		this.lastError = null;
 		const generation = this.generation;
 		// The serial Desktop RPC channel must not wait for the microphone: the
 		// start settles in the background and its state travels in events.
@@ -300,7 +302,6 @@ export class DesktopVoiceBridge {
 					void session.cancel().catch(() => {});
 					return;
 				}
-				this.lastError = null;
 				this.queueStatus();
 			},
 			(error) => {

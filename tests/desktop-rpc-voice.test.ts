@@ -42,6 +42,7 @@ class FakeSession {
 	async start(): Promise<void> {
 		this.starts += 1;
 		this.state = "starting";
+		this.options.onStateChange?.("starting");
 		await this.startResult;
 		this.state = "recording";
 		this.options.onStateChange?.("recording");
@@ -88,7 +89,7 @@ interface Fixture {
 	failInstall: { value: boolean };
 }
 
-function makeFixture(options: { installed?: boolean; platform?: string; arch?: string; maxRecordingMinutes?: number; failStartWith?: "no-input-device" | "capture" } = {}): Fixture {
+function makeFixture(options: { installed?: boolean; platform?: string; arch?: string; maxRecordingMinutes?: number; failStartWith?: "no-input-device" | "capture"; startGate?: Promise<void> } = {}): Fixture {
 	let installed = options.installed ?? false;
 	const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
 	const sessions: FakeSession[] = [];
@@ -101,6 +102,7 @@ function makeFixture(options: { installed?: boolean; platform?: string; arch?: s
 		voiceHome: "/voice",
 		createSession: (sessionOptions) => {
 			const session = new FakeSession(sessionOptions);
+			if (options.startGate) session.startResult = options.startGate;
 			if (options.failStartWith) session.startResult = Promise.reject(new VoiceSessionError(options.failStartWith));
 			sessions.push(session);
 			return session as unknown as VoiceSession;
@@ -315,6 +317,30 @@ test("the recording limit delivers its transcript without a stop call", async ()
 	assert.equal(withTranscript.length, 1);
 	assert.deepEqual(withTranscript[0]!.transcript, { text: "dictado largo", truncated: true });
 	assert.equal((await statusOf(fixture)).recording, false);
+});
+
+test("retrying after silence clears the previous error before the microphone opens", async () => {
+	const options = { installed: true, startGate: Promise.resolve() };
+	const fixture = makeFixture(options);
+	await call(fixture, "voice_start");
+	await settle();
+	fixture.sessions[0]!.stopResult = Promise.reject(new VoiceSessionError("no-speech"));
+	await call(fixture, "voice_stop");
+	await settle();
+	assert.equal((await statusOf(fixture)).error, "no_speech");
+
+	const gate = deferred<void>();
+	options.startGate = gate.promise;
+	fixture.emitted.length = 0;
+	assert.deepEqual(okData(await call(fixture, "voice_start")), { ok: true });
+	await settle();
+	assert.equal((await statusOf(fixture)).error, null);
+	assert.ok(updates(fixture).length > 0);
+	assert.ok(updates(fixture).every((update) => update.error === null));
+	gate.resolve();
+	await settle();
+	assert.equal((await statusOf(fixture)).recording, true);
+	assert.ok(updates(fixture).every((update) => update.error === null));
 });
 
 test("no-speech and decode failures travel as their codes", async () => {

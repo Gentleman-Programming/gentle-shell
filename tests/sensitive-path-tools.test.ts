@@ -954,6 +954,53 @@ test("symlinked parent plus `..`, option-prefixed words, and preceding `cd` do n
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// CodeRabbit #3917 round 4 (threads 4962863331, 4962863349, 4966335303):
+// a quoted template path containing a space must resolve as ONE full path,
+// a program-loading word (source/./eval) must not take the prose exemption,
+// and an eval/source segment must withhold later relative exemptions.
+test("a quoted program string that sources a template does not take the prose exemption (CR thread 4962863349)", async () => {
+	const call = toolCall();
+	for (const command of [
+		'bash -c "source ./.env.example"',
+		'bash -c ". ./.env.example"',
+		'bash -c "eval source ./.env.example"',
+	]) {
+		const result = await call("bash", { command });
+		assert.equal(result?.block, true, command);
+	}
+	assert.equal(await call("bash", { command: 'git commit -m "add ./.env.example"' }), undefined, "prose allowance preserved");
+	assert.equal(await call("bash", { command: ". ./.env.example" }), undefined, "separate-word literal source form preserved");
+});
+
+test("quoted spaced template paths resolve whole, and eval-cd withholds relative exemptions (CR threads 4962863331/4966335303)", async (t) => {
+	const call = toolCall();
+	const root = mkdtempSync(join(tmpdir(), "gentle-3917-r4-"));
+	try {
+		const spaced = join(root, "project dir");
+		mkdirSync(spaced);
+		writeFileSync(join(spaced, ".env"), "DUMMY=1\n");
+		mkdirSync(join(spaced, "real"));
+		writeFileSync(join(spaced, "real", ".env.example"), "KEY=\n");
+		const ordinaryDir = join(root, "ordinary");
+		mkdirSync(ordinaryDir);
+		writeFileSync(join(root, ".env"), "DUMMY=1\n");
+		try {
+			symlinkSync(join(spaced, ".env"), join(spaced, ".env.example"), process.platform === "win32" ? "file" : undefined);
+			symlinkSync(join(root, ".env"), join(ordinaryDir, ".env.example"), process.platform === "win32" ? "file" : undefined);
+		} catch { t.skip("symlink creation unavailable on this host"); return; }
+		const slash = (p: string) => p.replace(/\\/g, "/");
+		// The quoted spaced path is one shell word; resolving only its last
+		// space-separated segment (`dir/.env.example` under the cwd) must not
+		// grant the exemption for the symlink to the live env file.
+		assert.equal((await call("bash", { command: `cat "${slash(join(spaced, ".env.example"))}"` }))?.block, true, "bash quoted spaced alias to live env");
+		assert.equal((await call("read", { path: join(spaced, ".env.example") }))?.block, true, "read spaced alias to live env");
+		assert.equal(await call("bash", { command: `cat "${slash(join(spaced, "real", ".env.example"))}"` }), undefined, "bash quoted spaced ordinary template");
+		// eval 'cd ordinary' hides the directory change inside one quoted
+		// word; the later relative read must not resolve against the cwd.
+		assert.equal((await call("bash", { command: `eval 'cd ${slash(ordinaryDir)}' && cat .env.example` }))?.block, true, "eval-cd then relative template alias");
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("auth.json matching is exact for the shared list and the guard's read tool (gentle-shell#3401)", async () => {
 	const { isSensitiveRepositoryPath } = await import("../lib/sensitive-paths.ts"), call = toolCall();
 	for (const path of ["config/auth.json", "AUTH.JSON", "auth.json"]) {

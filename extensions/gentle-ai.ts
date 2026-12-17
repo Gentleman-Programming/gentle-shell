@@ -2803,15 +2803,20 @@ function shellCommandSegments(command: string): string[][] {
 	return segments;
 }
 
+// Commands that execute their argument as code (CR thread 4962863349):
+// sourcing or evaluating a template file runs its contents, so a quoted
+// program string starting with one must not take the prose exemption.
+const PROGRAM_LOADING_COMMANDS = new Set(["source", ".", "eval", "exec", "bash", "sh", "zsh", "dash", "ksh", "fish"]);
+
 // The bash template exemption covers literal path arguments and recognized
 // prose arguments only (CR thread 4962863349): a whole shell program string
 // such as `cat .env ./.env.example` also ends in a template path, but its
 // spaces are program syntax, so the script deny must still fire. Recognized
 // prose (`git commit -m "add ./.env.example"`) is a template-final word whose
-// preceding tokens are plain words — no exposing command and no sensitive
-// path among them. Either form still needs a safe resolved target
-// (CR thread 4962863331); `word !== path` means backticks were dropped, so
-// the spelling is shell syntax, never exempt.
+// preceding tokens are plain words — no exposing command, no sensitive
+// path, and no program-loading command among them. Either form still needs
+// a safe resolved target (CR thread 4962863331); `word !== path` means
+// backticks were dropped, so the spelling is shell syntax, never exempt.
 function isExemptBashTemplateWord(word: string, path: string, cwd?: string, directoryMayHaveChanged = false): boolean {
 	if (word !== path) return false;
 	const normalized = normalizePolicyPath(path);
@@ -2834,22 +2839,37 @@ function isExemptBashTemplateWord(word: string, path: string, cwd?: string, dire
 	const tokens = normalized.split(/\s+/).filter(Boolean);
 	const last = tokens.at(-1) as string;
 	if (!isExemptEnvTemplatePath(last)) return false;
-	if (tokens.slice(0, -1).some((token) => EXPOSING_COMMANDS.has(commandName(token)) || matchesSensitivePathPattern(token))) return false;
-	return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(targetToken, cwd));
+	if (tokens.slice(0, -1).some((token) => EXPOSING_COMMANDS.has(commandName(token)) || PROGRAM_LOADING_COMMANDS.has(commandName(token)) || matchesSensitivePathPattern(token))) return false;
+	// A quoted literal path may itself contain a space (`"project dir/.env.example"`
+	// is ONE shell word): the whole word must also resolve to a safe target,
+	// or only its final space-separated segment would be validated while a
+	// symlink at the real spaced path goes unchecked (CR thread 4962863331).
+	return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(word, cwd)) &&
+		isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(targetToken, cwd));
 }
 
-// A segment whose effective command changes directory (cd/pushd/popd, after
-// assignments and wrappers such as `builtin`/`eval`) makes later relative
-// template resolutions unreliable (CR thread 4966335303): fail closed by
+// A segment may change the shell's directory — directly (cd/pushd/popd as
+// the effective command, after assignments and wrappers such as `builtin`),
+// by loading code (source/./eval and other program-loading commands execute
+// arbitrary file or argument code), or through a quoted code argument whose
+// first word changes directory (`eval 'cd ordinary'`, CR thread 4966335303)
+// — makes later relative template resolutions unreliable: fail closed by
 // withholding relative exemptions for the rest of the line.
 const DIRECTORY_CHANGING_COMMANDS = new Set(["cd", "pushd", "popd"]);
-const COMMAND_WRAPPER_WORDS = new Set(["sudo", "command", "builtin", "exec", "env", "time", "nohup", "eval"]);
+const COMMAND_WRAPPER_WORDS = new Set(["sudo", "command", "builtin", "env", "time", "nohup"]);
 function segmentMayChangeDirectory(words: string[]): boolean {
+	let effectiveSeen = false;
 	for (const word of words) {
+		if (/[\s;|&]/.test(word)) {
+			const subtokens = word.split(/[\s;|&()<>]+/).filter(Boolean);
+			if (subtokens.some((token) => DIRECTORY_CHANGING_COMMANDS.has(commandName(token)) || PROGRAM_LOADING_COMMANDS.has(commandName(token)))) return true;
+		}
+		if (effectiveSeen) continue;
 		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue;
 		const name = commandName(word);
 		if (COMMAND_WRAPPER_WORDS.has(name)) continue;
-		return DIRECTORY_CHANGING_COMMANDS.has(name);
+		effectiveSeen = true;
+		if (DIRECTORY_CHANGING_COMMANDS.has(name) || PROGRAM_LOADING_COMMANDS.has(name)) return true;
 	}
 	return false;
 }

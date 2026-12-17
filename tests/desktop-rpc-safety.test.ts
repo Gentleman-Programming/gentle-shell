@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
+import { createGentleAiExtension, resolveCasePreservedPolicyPath } from "../extensions/gentle-ai.ts";
 import type { JobRecord } from "../lib/background-jobs.ts";
 import { projectDesktopJob } from "../lib/desktop-rpc-jobs.ts";
 import { DesktopPermissionBridge } from "../lib/desktop-rpc-permissions.ts";
@@ -121,6 +121,29 @@ test("an owner discovered after a reset is disposed and never cached for the nex
 	assert.equal(next.ok, true);
 	assert.equal(next.data.mode, "normal", "the next session reads its own owner, not the late one");
 	assert.equal(calls, 2);
+});
+
+// gentle-shell#3962 CI regression (Linux): the existence check must resolve
+// the operand with its case intact. The lowercased policy form of a path
+// under a mixed-case directory does not exist on a case-sensitive
+// filesystem, so an existing file was misjudged "provably missing" and
+// exempted. A Windows host cannot show that through the filesystem
+// (case-insensitive), so the resolver seam is pinned directly, plus a
+// mixed-case integration case that fails on Linux before the fix.
+test("the check-ignore existence resolver preserves case (gentle-shell#3962)", async () => {
+	const linuxHost = { platform: "linux" as const, home: "/home/SomeUser" };
+	assert.equal(resolveCasePreservedPolicyPath("Sub/.Env.Local", { ...linuxHost, cwd: "/tmp/GentleProject-AbC" }), "/tmp/GentleProject-AbC/Sub/.Env.Local");
+	assert.equal(resolveCasePreservedPolicyPath("~/.ssh/Id_RSA", linuxHost), "/home/SomeUser/.ssh/Id_RSA");
+	assert.equal(resolveCasePreservedPolicyPath("$HOME/.Env", linuxHost), "/home/SomeUser/.Env");
+	assert.equal(resolveCasePreservedPolicyPath("/Var/Tmp/.Env", linuxHost), "/Var/Tmp/.Env");
+	assert.equal(resolveCasePreservedPolicyPath("relative/.env", linuxHost), undefined);
+	const project = mkdtempSync(join(tmpdir(), "Gentle3962Project-"));
+	try {
+		mkdirSync(join(project, "SubDir"));
+		writeFileSync(join(project, "SubDir", ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index SubDir/.env.local" }), { block: true, reason: sensitiveReason("SubDir/.env.local") });
+	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
 // gentle-shell#3962: a path-only metadata check (`git check-ignore`) on a

@@ -2485,17 +2485,29 @@ function windowsDrivePath(path: string): string {
 	return device === null ? path : device[1].length === 2 ? `${device[1]}/` : device[1];
 }
 
-function normalizeAbsolutePolicyPath(value: string, cwd?: string, host: PolicyPathHost = currentPolicyPathHost()): string | undefined {
+// Case-preserved absolute resolution for filesystem existence checks
+// (gentle-shell#3962): `~`/`$HOME` expand and a relative path resolves
+// against `cwd`, exactly as normalizeAbsolutePolicyPath does, but the case
+// is kept. On a case-sensitive filesystem the lowercased policy spelling
+// of an existing path under a mixed-case directory does not exist, so
+// existence must never be probed through the lowercased form.
+export function resolveCasePreservedPolicyPath(value: string, options: PolicyPathHost & { cwd?: string }): string | undefined {
+	const host: PolicyPathHost = options;
+	const cwd = options.cwd;
 	let expanded = value.trim()
 		.replace(/^(?:~|\$HOME|\$\{HOME\})(?=[/\\]|$)/, host.home.replace(/\\/g, "/"))
 		.replace(/\\/g, "/");
 	if (expanded.length === 0) return undefined;
 	if (host.platform === "win32") expanded = windowsDrivePath(expanded);
 	if (!/^(?:\/|[a-zA-Z]:\/)/.test(expanded)) {
-		const base = cwd === undefined ? undefined : normalizeAbsolutePolicyPath(cwd, undefined, host);
-		return base === undefined ? undefined : posix.join(base, expanded).replace(/(.)\/+$/, "$1").toLowerCase();
+		const base = cwd === undefined ? undefined : resolveCasePreservedPolicyPath(cwd, host);
+		return base === undefined ? undefined : posix.join(base, expanded).replace(/(.)\/+$/, "$1");
 	}
-	return posix.normalize(expanded).replace(/(.)\/+$/, "$1").toLowerCase();
+	return posix.normalize(expanded).replace(/(.)\/+$/, "$1");
+}
+
+function normalizeAbsolutePolicyPath(value: string, cwd?: string, host: PolicyPathHost = currentPolicyPathHost()): string | undefined {
+	return resolveCasePreservedPolicyPath(value, { ...host, cwd })?.toLowerCase();
 }
 
 function desktopActionRootsFor(homes: readonly string[], host: PolicyPathHost): string[] {
@@ -2816,11 +2828,12 @@ function hasUnresolvablePathSyntax(path: string): boolean {
 }
 
 // True only when the path resolves (against `cwd`, with `~`/`$HOME` expanded
-// by normalizeAbsolutePolicyPath) and does not exist there. Anything the
+// by resolveCasePreservedPolicyPath, case intact for the filesystem) and
+// does not exist there. Anything the
 // guard cannot resolve returns false, so the deny stands.
 function sensitivePathProvablyMissing(path: string, cwd?: string): boolean {
 	if (hasUnresolvablePathSyntax(path)) return false;
-	const resolved = normalizeAbsolutePolicyPath(path, cwd);
+	const resolved = resolveCasePreservedPolicyPath(path, { ...currentPolicyPathHost(), cwd });
 	return resolved !== undefined && !existsSync(resolved);
 }
 
@@ -2836,7 +2849,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		let checkIgnoreBase = cwd;
 		let checkIgnoreResolvable = true;
 		if (checkIgnore?.cwdToken !== undefined) {
-			const resolvedBase = hasUnresolvablePathSyntax(checkIgnore.cwdToken) ? undefined : normalizeAbsolutePolicyPath(checkIgnore.cwdToken, cwd);
+			const resolvedBase = hasUnresolvablePathSyntax(checkIgnore.cwdToken) ? undefined : resolveCasePreservedPolicyPath(checkIgnore.cwdToken, { ...currentPolicyPathHost(), cwd });
 			checkIgnoreResolvable = resolvedBase !== undefined;
 			checkIgnoreBase = resolvedBase;
 		}

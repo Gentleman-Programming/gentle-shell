@@ -99,7 +99,16 @@ interface Fixture {
 	failInstall: { value: boolean };
 }
 
-function makeFixture(options: { installed?: boolean; platform?: string; arch?: string; maxRecordingMinutes?: number; failStartWith?: "no-input-device" | "capture"; startGate?: Promise<void> } = {}): Fixture {
+function makeFixture(options: {
+	installed?: boolean;
+	platform?: string;
+	arch?: string;
+	maxRecordingMinutes?: number;
+	failStartWith?: "no-input-device" | "capture";
+	startGate?: Promise<void>;
+	beforeRead?: () => Promise<void> | undefined;
+	modelCleanup?: Promise<void>;
+} = {}): Fixture {
 	let installed = options.installed ?? false;
 	const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
 	const sessions: FakeSession[] = [];
@@ -117,11 +126,14 @@ function makeFixture(options: { installed?: boolean; platform?: string; arch?: s
 			sessions.push(session);
 			return session as unknown as VoiceSession;
 		},
-		readStatus: async () => ({
-			voiceHome: "/voice",
-			model: { kind: "model", state: installed ? "installed" : "missing", path: "/voice/model" },
-			runtime: { kind: "runtime", state: installed ? "installed" : "missing", path: "/voice/runtime" },
-		}),
+		readStatus: async () => {
+			if (options.beforeRead) await options.beforeRead();
+			return {
+				voiceHome: "/voice",
+				model: { kind: "model", state: installed ? "installed" : "missing", path: "/voice/model" },
+				runtime: { kind: "runtime", state: installed ? "installed" : "missing", path: "/voice/runtime" },
+			};
+		},
 		installRuntime: async (installOptions) => {
 			installCalls.push("runtime");
 			if (failInstall.value) throw new Error("download failed");
@@ -133,6 +145,7 @@ function makeFixture(options: { installed?: boolean; platform?: string; arch?: s
 			installCalls.push("model");
 			installOptions.onProgress?.({ component: "model", phase: "download", item: "encoder", receivedBytes: 15, totalBytes: 10, overallReceivedBytes: 15, overallTotalBytes: 20 });
 			installed = true;
+			if (options.modelCleanup) await options.modelCleanup;
 			return installedResult("model");
 		},
 		maxRecordingMinutes: () => options.maxRecordingMinutes,
@@ -236,6 +249,47 @@ test("voice_install on an unsupported platform answers voice_unavailable", async
 });
 
 // ---- voice_start (async: the answer precedes the microphone) ----
+
+test("a delayed second start cannot replace a stopped take awaiting its transcript", async () => {
+	const preflight = deferred<void>();
+	let reads = 0;
+	const fixture = makeFixture({ installed: true, beforeRead: () => ++reads === 2 ? preflight.promise : undefined });
+	const first = call(fixture, "voice_start");
+	const second = call(fixture, "voice_start");
+	assert.deepEqual(okData(await first), { ok: true });
+	await settle();
+	const stop = deferred<VoiceTranscript>();
+	fixture.sessions[0]!.stopResult = stop.promise;
+	assert.deepEqual(okData(await call(fixture, "voice_stop")), { ok: true });
+	preflight.resolve();
+	const result = await second;
+	stop.resolve({ text: "keep this take", truncated: false });
+	await settle();
+	assert.equal(errorCode(result), "already_recording");
+	assert.equal(fixture.sessions.length, 1);
+	assert.deepEqual(updates(fixture).flatMap((update) => update.transcript ? [update.transcript.text] : []), ["keep this take"]);
+});
+
+test("late install cleanup failure cannot overwrite a working recording", async () => {
+	const cleanup = deferred<void>();
+	const mic = deferred<void>();
+	const fixture = makeFixture({ modelCleanup: cleanup.promise, startGate: mic.promise });
+	assert.deepEqual(okData(await call(fixture, "voice_install")), { started: true });
+	fixture.installGate.resolve();
+	await settle();
+	assert.equal((await statusOf(fixture)).installed, true);
+	assert.deepEqual(okData(await call(fixture, "voice_start")), { ok: true });
+	cleanup.reject(new Error("staging cleanup failed"));
+	await settle();
+	mic.resolve();
+	await settle();
+	const status = await statusOf(fixture);
+	assert.equal(status.installing, false);
+	assert.equal(status.recording, true);
+	assert.equal(status.error, null);
+	assert.ok(updates(fixture).some((update) => update.recording && !update.installing));
+	assert.ok(updates(fixture).every((update) => update.error === null));
+});
 
 test("voice_start without an install answers not_installed", async () => {
 	const fixture = makeFixture();

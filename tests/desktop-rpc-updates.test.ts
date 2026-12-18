@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -16,8 +17,10 @@ import {
 	type ShellChannel,
 } from "../lib/desktop-rpc-updates.ts";
 import { DesktopUpdatesBridge, resetUpdateStatusCacheForTesting, type UpdateSourcesFactory } from "../lib/desktop-updates-service.ts";
+import { setBundledInstallForTesting } from "../lib/gentle-shell-bundled.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { defaultUpdateSources, packageKey, type ConfiguredPackageFacts, type UpdateSources } from "../lib/update-status.ts";
+import { ownerManager, type MainChannelError } from "../scripts/main-channel.mjs";
 
 // get_update_status: a read over Gentle Shell's own channel/version resolution
 // and Pi's own package update check. The transport tests inject fake sources
@@ -451,6 +454,27 @@ test("a session shutdown leaves the transport answering nothing", async (t) => {
 
 // ---- The real sources ----
 
+/** The npm/pnpm adapters `gentle-shell upgrade` takes, answering `npm root -g` with `npmRoot` and recording every spawn; nothing real runs. */
+function managerAdapters(npmRoot: string, spawns: string[] = []) {
+	return {
+		fs: fsPromises,
+		which: async (name: string) => (name === "npm" || name === "pnpm" ? `/usr/bin/${name}` : null),
+		run: async (command: string, argv: string[]) => {
+			spawns.push(`${command} ${argv.join(" ")}`);
+			return argv.join(" ") === "root -g" ? { code: 0, signal: null, timedOut: false, stdout: `${npmRoot}\n` } : { code: 1, signal: null, timedOut: false, stdout: "" };
+		},
+	};
+}
+
+/** A gentle-pi 4.8.0 that npm owns (`<npm root -g>/gentle-pi`) under `root`, with the adapters that find it. */
+function npmInstall(root: string) {
+	const npmRoot = join(root, "npm-global", "lib", "node_modules");
+	const packageRoot = join(npmRoot, "gentle-pi");
+	mkdirSync(packageRoot, { recursive: true });
+	writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "gentle-pi", version: "4.8.0" }));
+	return { packageRoot, packageManagers: managerAdapters(npmRoot) };
+}
+
 function realFixture(t: test.TestContext) {
 	const root = mkdtempSync(join(tmpdir(), "desktop-rpc-updates-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -485,7 +509,7 @@ test("real sources: Pi's listing, the launcher's release record, the channel rec
 		return new Response(JSON.stringify({ version: "4.9.1" }), { status: 200 });
 	}) as typeof globalThis.fetch;
 	const env = { GENTLE_PI_CONFIG_HOME: fixture.configHome, GENTLE_SHELL_CONFIG: fixture.launcherConfig };
-	const sources = defaultUpdateSources({ cwd: fixture.project, env, home: fixture.root, fetch });
+	const sources = defaultUpdateSources({ cwd: fixture.project, env, home: fixture.root, fetch, ...npmInstall(fixture.root) });
 
 	assert.equal(sources.offline, false);
 	assert.equal(sources.piVersion(), VERSION);
@@ -511,7 +535,7 @@ test("real sources: Pi's listing, the launcher's release record, the channel rec
 
 test("real sources: PI_OFFLINE makes Pi's own package check report nothing, so the answer stays unknown", async (t) => {
 	const fixture = realFixture(t);
-	const sources = defaultUpdateSources({ cwd: fixture.project, env: { PI_OFFLINE: "1", GENTLE_SHELL_CONFIG: fixture.launcherConfig, GENTLE_PI_CONFIG_HOME: fixture.configHome }, home: fixture.root, fetch: (() => { throw new Error("no network"); }) as typeof globalThis.fetch });
+	const sources = defaultUpdateSources({ cwd: fixture.project, env: { PI_OFFLINE: "1", GENTLE_SHELL_CONFIG: fixture.launcherConfig, GENTLE_PI_CONFIG_HOME: fixture.configHome }, home: fixture.root, fetch: (() => { throw new Error("no network"); }) as typeof globalThis.fetch, ...npmInstall(fixture.root) });
 	assert.equal(sources.offline, true);
 	const bridge = new DesktopUpdatesBridge({ sources: () => sources });
 	resetUpdateStatusCacheForTesting();
@@ -524,4 +548,95 @@ test("real sources: PI_OFFLINE makes Pi's own package check report nothing, so t
 	assert.equal(data.refreshed, false);
 	assert.deepEqual(data.packages.items.map((item: any) => [item.name, item.state]), [["alpha", "unknown"], ["pinned", "skipped"], ["local-ext", "skipped"]]);
 	assert.doesNotMatch(JSON.stringify(data), new RegExp(fixture.root.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&").replace(/\\\\/g, "[\\\\/]+")));
+});
+
+// ---- Who owns the installation (#3863) ----
+// `gentle-shell upgrade` moves only a gentle-pi that pnpm or npm owns
+// (`ownerManager`); the status must never offer it for any other install.
+
+/** `managed`: gentle-pi installed as Pi's `npm:gentle-pi` package (the Gentle AI managed stack). */
+type OwnerKind = "pnpm" | "npm" | "linked" | "managed";
+
+/** A gentle-pi 4.8.0 where `kind` puts it, the launcher's record naming 4.9.0, and the npm/pnpm adapters `upgrade` takes, counting every spawn. */
+function ownerFixture(t: test.TestContext, kind: OwnerKind) {
+	const fixture = realFixture(t);
+	const pnpmHome = join(fixture.root, "pnpm-home");
+	const npmRoot = join(fixture.root, "npm-global", "lib", "node_modules");
+	const packageRoot = kind === "pnpm" ? join(pnpmHome, "global", "5", "node_modules", "gentle-pi")
+		: kind === "npm" ? join(npmRoot, "gentle-pi")
+		: kind === "managed" ? join(fixture.root, "agent", "npm", "node_modules", "gentle-pi") : join(fixture.root, "src", "gentle-shell");
+	for (const dir of [pnpmHome, npmRoot, packageRoot]) mkdirSync(dir, { recursive: true });
+	if (kind === "managed") writeFileSync(join(fixture.root, "agent", "settings.json"), JSON.stringify({ packages: ["npm:gentle-pi"] }));
+	writeFileSync(join(packageRoot, "package.json"), JSON.stringify({ name: "gentle-pi", version: "4.8.0" }));
+	const spawns: string[] = [];
+	const adapters = managerAdapters(npmRoot, spawns);
+	const env = { GENTLE_PI_CONFIG_HOME: fixture.configHome, GENTLE_SHELL_CONFIG: fixture.launcherConfig, PNPM_HOME: pnpmHome };
+	const fetch = (async () => new Response(JSON.stringify({ version: "4.9.0" }), { status: 200 })) as typeof globalThis.fetch;
+	const sources = () => defaultUpdateSources({ cwd: fixture.project, env, home: fixture.root, packageRoot, fetch, packageManagers: adapters });
+	resetUpdateStatusCacheForTesting();
+	t.after(resetUpdateStatusCacheForTesting);
+	const bridge = new DesktopUpdatesBridge({ sources });
+	bridge.attach({ cwd: fixture.project } as unknown as ExtensionContext);
+	return {
+		...fixture,
+		packageRoot,
+		spawns,
+		async shell(refresh = false) {
+			const outcome = await bridge.handle("get_update_status", { refresh });
+			assert.equal(outcome?.ok, true);
+			return (outcome as { data: any }).data.gentleShell;
+		},
+		owner: () => ownerManager({ ctx: { env, home: fixture.root }, platform: process.platform, packageRoot, adapters }),
+	};
+}
+
+test("real sources: a linked source checkout that upgrade refuses is reported unknown with no command (#3863)", async (t) => {
+	const linked = ownerFixture(t, "linked");
+	await assert.rejects(linked.owner(), (error: MainChannelError) => error.code === "upgrade-owner-unknown", "gentle-shell upgrade refuses this install");
+	const refused = { current: "4.8.0", latest: null, channel: "unknown", state: "unknown", command: null, checkedAt: null };
+	assert.deepEqual(await linked.shell(), refused);
+	assert.deepEqual(await linked.shell(true), refused, "a refresh never offers it either");
+
+	const main = ownerFixture(t, "linked");
+	writeFileSync(join(main.configHome, "channel.json"), JSON.stringify({ schema: "gentle-shell.channel/v1", channel: "main", shellCommit: SHA, gentleAiCommit: SHA }));
+	const onMain = await main.shell();
+	assert.deepEqual([onMain.channel, onMain.command], ["unknown", null], "upgrade --channel main refuses it the same way");
+});
+
+test("real sources: a pnpm or npm global install keeps the release channel and its upgrade command", async (t) => {
+	for (const kind of ["pnpm", "npm"] as const) {
+		const owned = ownerFixture(t, kind);
+		assert.equal((await owned.owner()).name, kind, "gentle-shell upgrade accepts this install");
+		assert.deepEqual(await owned.shell(), { current: "4.8.0", latest: "4.9.0", channel: "release", state: "update_available", command: "gentle-shell upgrade", checkedAt: "2026-11-16T08:00:00.000Z" }, kind);
+	}
+});
+
+test("real sources: bundled and gentle-ai-managed installs and a malformed channel record are unchanged, and never probe the owner", async (t) => {
+	const bundled = ownerFixture(t, "linked");
+	setBundledInstallForTesting({ root: bundled.root });
+	t.after(() => setBundledInstallForTesting(undefined));
+	const bundledSources = defaultUpdateSources({ cwd: bundled.project, env: { GENTLE_SHELL_PREFIX: bundled.root, GENTLE_PI_CONFIG_HOME: bundled.configHome }, home: bundled.root, packageRoot: bundled.packageRoot,
+		packageManagers: managerAdapters(join(bundled.root, "npm-global", "lib", "node_modules"), bundled.spawns) });
+	assert.equal(await bundledSources.shellChannel(), "bundled");
+	setBundledInstallForTesting(undefined);
+	assert.deepEqual(bundled.spawns, []);
+
+	const managed = ownerFixture(t, "managed");
+	const shell = await managed.shell();
+	assert.deepEqual([shell.channel, shell.command], ["gentle-ai-managed", "gentle-shell update --extensions"]);
+	assert.deepEqual(managed.spawns, []);
+
+	const malformed = ownerFixture(t, "npm");
+	writeFileSync(join(malformed.configHome, "channel.json"), "not json");
+	const unreadable = await malformed.shell();
+	assert.deepEqual([unreadable.channel, unreadable.command], ["unknown", null]);
+	assert.deepEqual(malformed.spawns, [], "an unreadable record is unknown before any owner probe");
+});
+
+test("real sources: status reads probe the owner (npm root -g) at most once per installation in this process", async (t) => {
+	const owned = ownerFixture(t, "npm");
+	await owned.shell();
+	await owned.shell();
+	await owned.shell(true);
+	assert.deepEqual(owned.spawns, ["/usr/bin/npm root -g"]);
 });

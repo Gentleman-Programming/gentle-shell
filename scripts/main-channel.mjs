@@ -358,12 +358,33 @@ async function npmGlobalRoot(npm, run, fs) {
 
 const OWNER_ADVICE = Object.freeze({ upgrade: "update it the way you installed it", uninstall: "remove it the way you installed it" });
 
+/** The npm and pnpm adapters `gentle-shell upgrade`, `self-uninstall` and `update`
+ * run them with: { fs, which, run, invocation? }. */
+export async function packageManagerAdapters() {
+	const { hostAdapters } = await import("./installer-probes.mjs");
+	const { upgradeInvocation } = await import("./installer-runner.mjs");
+	const { findOnPath } = await import("../runtime/gentle-shell-launcher.mjs");
+	const { run, fs: probeFs } = hostAdapters();
+	// Windows: npm and pnpm are .cmd shims; run what they run, never through cmd.exe.
+	const invocation = upgradeInvocation({ platform: process.platform, env: process.env, run, fs: probeFs });
+	return {
+		fs: await import("node:fs/promises"),
+		which: async (name) => findOnPath(name) ?? null,
+		...(invocation ? { invocation } : {}),
+		// stderrTail: a caller that asks for it, such as a failed `update` install, gets the bounded stderr.
+		run: (command, argv, options = {}) => run(command, argv, { env: options.env ?? process.env, cwd: options.cwd, deadlineMs: options.deadlineMs ?? 20 * 60_000,
+			...(options.stderrTail === undefined ? {} : { stderrTail: options.stderrTail }) }),
+	};
+}
+
 /**
- * The package manager that owns this installation, as { name, command, prefix },
- * or a typed refusal whose code names the `command` that asked (`upgrade` or
- * `uninstall`). adapters: { fs, run, which, invocation? }, as runUpgrade takes them.
+ * Who owns this installation, as { name, root, npm }: the decision ownerManager
+ * makes before `gentle-shell upgrade` moves anything. name is "pnpm", "npm", or
+ * null for an install upgrade refuses with `upgrade-owner-unknown` (a linked
+ * source checkout, for example); root is its real path, npm the npm invocation.
+ * It runs the user's `npm root -g`, never an install.
  */
-export async function ownerManager({ ctx, platform, packageRoot, adapters, command: purpose = "upgrade" }) {
+export async function installationOwner({ ctx, platform, packageRoot, adapters }) {
 	const { fs, run } = adapters;
 	const bin = pnpmGlobalBin({ platform, env: { HOME: ctx.home, ...ctx.env } });
 	const npm = await invocationOf("npm", adapters, platform);
@@ -372,7 +393,16 @@ export async function ownerManager({ ctx, platform, packageRoot, adapters, comma
 		fs.realpath(packageRoot).catch(() => null),
 		npmGlobalRoot(npm, run, fs),
 	]);
-	const name = installOwner({ packageRoot: root, pnpmHome, npmRoot, platform });
+	return { name: installOwner({ packageRoot: root, pnpmHome, npmRoot, platform }), root, npm };
+}
+
+/**
+ * The package manager that owns this installation, as { name, command, prefix },
+ * or a typed refusal whose code names the `command` that asked (`upgrade` or
+ * `uninstall`). adapters: { fs, run, which, invocation? }, as runUpgrade takes them.
+ */
+export async function ownerManager({ ctx, platform, packageRoot, adapters, command: purpose = "upgrade" }) {
+	const { name, root, npm } = await installationOwner({ ctx, platform, packageRoot, adapters });
 	if (!name) {
 		throw new MainChannelError(`${purpose}-owner-unknown`, `neither pnpm nor npm owns ${root ?? packageRoot} (a linked source checkout, for example); ${OWNER_ADVICE[purpose]}`);
 	}

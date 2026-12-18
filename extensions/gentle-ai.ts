@@ -4453,15 +4453,7 @@ type RoutingTableResult = RoutingTableAction & {
 type RoutingTableButton = "use" | "default" | "save" | "switch-save" | "switch-discard" | "switch-stay";
 
 /** Switch tabs in place without flicker or waiting on the model catalog again. */
-type RoutingProfileSwitcher = (name: string, draft: ProfileDraftValues) => {
-	file: AgentProfilesFile;
-	draft?: SessionProfileDraft;
-	sessionBoundName?: string;
-	sessionBoundSnapshot?: boolean;
-	pinWinner?: string;
-	notices: string[];
-	feedback: string;
-};
+type RoutingProfileSwitcher = (name: string, draft: ProfileDraftValues) => RoutingTablePanelRequest;
 
 type RoutingTableMouseAction =
 	| { kind: "tab"; name: string }
@@ -4813,23 +4805,23 @@ class RoutingTablePanel implements OverlayComponent {
 	/** Replaces the shown profile on this same screen, as a fresh open on that tab would. */
 	private showProfile(name: string, next: ReturnType<RoutingProfileSwitcher>): void {
 		this.closeOverlay();
-		this.loadProfile(next.file, name, next.draft);
+		this.loadProfile(next.file, name, next.config, next.retainedDraft);
 		this.sessionBoundName = next.sessionBoundName;
 		this.sessionBoundSnapshot = next.sessionBoundSnapshot === true;
 		this.pinWinner = next.pinWinner;
-		this.notices = next.notices;
+		this.notices = next.notices ?? [];
 		this.target = PROFILE_ORCHESTRATOR_KEY;
 		this.cursor = 0;
 		this.hovered = undefined;
 		this.feedback = next.feedback;
 	}
 
-	private loadProfile(file: AgentProfilesFile, name: string, draft?: SessionProfileDraft): void {
+	private loadProfile(file: AgentProfilesFile, name: string, config: AgentModelConfig, draft?: SessionProfileDraft): void {
 		this.file = file;
 		this.profileName = name;
 		this.recreateProfile = draft !== undefined && draft.baseline.revision === undefined;
 		this.stored = draft?.baseline.config ?? cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {});
-		this.draft = cloneModelConfig(draft?.config ?? this.stored);
+		this.draft = cloneModelConfig(draft?.config ?? config);
 		const workflow = draft?.baseline.workflow ?? readProfileWorkflow(file, name);
 		this.committedMode = workflow.orchestratorMode;
 		this.modeDraft = draft?.orchestratorMode ?? this.committedMode;
@@ -6017,8 +6009,8 @@ function routingScreenNotices(
 	if (sessionBoundName !== undefined && !hasOwnProfile(file.profiles, sessionBoundName)) {
 		notices.push(`This session launches with "${sessionBoundName}", which is no longer in profiles.json; its launches keep that routing.`);
 	}
-	// The table shows the saved profile; the session's launches keep the routing
-	// they took at the freeze or the binding. Both sides compare role routes only.
+	// For plain bindings the table starts from saved routing; for snapshots it
+	// starts from the copy. The drift comparison uses role routes only.
 	const roleRoutes = (config: unknown) => JSON.stringify(Object.entries(normalizeModelConfig(config) ?? {})
 		.filter(([key]) => !isProfileOrchestratorKey(key)).sort(([a], [b]) => a.localeCompare(b)));
 	if (shownName === sessionBoundName && launchRouting !== undefined && hasOwnProfile(file.profiles, shownName)
@@ -7372,13 +7364,20 @@ async function openProfilesPanelLoop(
 	let authorityAvailable = true;
 	// #3739 S4: a carried draft keeps the saved revision and values it was edited against.
 	const baselineOf = (name: string) => drafts.get(name)?.baseline ?? profileBaseline(file, name);
+	const draftDiffers = ({ config, orchestratorMode, controlledEngineering }: ProfileDraftValues, baseline: ProfileBaseline, routing = baseline.config) =>
+		profileDefinitionDigest(config) !== profileDefinitionDigest(routing)
+		|| (orchestratorMode !== undefined && orchestratorMode !== baseline.workflow.orchestratorMode)
+		|| (controlledEngineering !== undefined && controlledEngineering !== (baseline.workflow.controlledEngineering === true));
 	const keepDraft = (name: string, values: ProfileDraftValues, baseline = baselineOf(name), recreate = baseline.revision === undefined && drafts.has(name)) => {
-		const { config, orchestratorMode, controlledEngineering } = values;
-		if (recreate || profileDefinitionDigest(config) !== profileDefinitionDigest(baseline.config)
-			|| (orchestratorMode !== undefined && orchestratorMode !== baseline.workflow.orchestratorMode)
-			|| (controlledEngineering !== undefined && controlledEngineering !== (baseline.workflow.controlledEngineering === true))) {
+		if (recreate || draftDiffers(values, baseline)) {
+			const { config, orchestratorMode, controlledEngineering } = values;
 			drafts.set(name, { config, orchestratorMode, controlledEngineering, baseline });
 		} else drafts.delete(name);
+	};
+	let shownSnapshot: AgentModelConfig | undefined;
+	const keepShownDraft = (name: string, values: ProfileDraftValues, baseline = baselineOf(name)) => {
+		// Merely viewing the session's copy doesn't make it a retained draft.
+		if (shownSnapshot === undefined || drafts.has(name) || draftDiffers(values, baseline, shownSnapshot)) keepDraft(name, values, baseline);
 	};
 	// A draft of a deleted profile still has a tab, but is not in the saved store.
 	const fileForTabs = (): AgentProfilesFile => {
@@ -7438,19 +7437,25 @@ async function openProfilesPanelLoop(
 		if (!writeDraft(name, values)) return undefined;
 		return { refreshDefault: file.active === name ? before : undefined };
 	};
-	const switchProfile: RoutingProfileSwitcher = (name, draft) => {
-		keepDraft(selectedName!, draft);
-		selectedName = name;
+	const tabView = (name: string, tabs: AgentProfilesFile, feedback?: string): RoutingTablePanelRequest => {
 		const launch = sessionLaunchProfile(ctx, authorityAvailable);
+		shownSnapshot = launch?.snapshot === true && launch.name === name ? launch.modelProfiles : undefined;
 		return {
-			file: fileForTabs(),
-			draft: drafts.get(name),
+			name,
+			config: shownSnapshot ?? baselineOf(name).config,
+			file: tabs,
+			retainedDraft: drafts.get(name),
 			sessionBoundName: launch?.name,
 			sessionBoundSnapshot: launch?.snapshot === true,
 			pinWinner: pinWinner(),
 			notices: routingScreenNotices(ctx, file, name, launch?.name, launch?.modelProfiles, authorityAvailable, launch?.snapshot === true),
-			feedback: `Showing "${name}".`,
+			feedback,
 		};
+	};
+	const switchProfile: RoutingProfileSwitcher = (name, draft) => {
+		keepShownDraft(selectedName!, draft);
+		selectedName = name;
+		return tabView(name, fileForTabs(), `Showing "${name}".`);
 	};
 	// Pi's runner invalidates this command ctx in a microtask when a reload or
 	// session replacement lands, possibly while a panel or input step is still in
@@ -7519,25 +7524,13 @@ async function openProfilesPanelLoop(
 			const shown = selectedName;
 			authorityAvailable = openingAuthority ?? sessionProfileAuthorityAvailable(ctx);
 			openingAuthority = undefined;
-			const launch = sessionLaunchProfile(ctx, authorityAvailable);
-			const result = await step(() => showRoutingTablePanel(ctx, {
-				name: shown,
-				config: baselineOf(shown).config,
-				file: tabs,
-				retainedDraft: drafts.get(shown),
-				sessionBoundName: launch?.name,
-				sessionBoundSnapshot: launch?.snapshot === true,
-				pinWinner: pinWinner(),
-				feedback,
-				notices: routingScreenNotices(ctx, file, shown, launch?.name, launch?.modelProfiles, authorityAvailable, launch?.snapshot === true),
-				switchProfile,
-			}));
+			const result = await step(() => showRoutingTablePanel(ctx, { ...tabView(shown, tabs, feedback), switchProfile }));
 			feedback = undefined;
 			const previous = selectedName;
 			// Undoing the last edit clears the draft, not the displayed revision for this action.
 			const displayed = baselineOf(previous);
 			if (result.editorDraft === null) drafts.delete(previous);
-			else if (result.editorDraft) keepDraft(previous, result.editorDraft);
+			else if (result.editorDraft) keepShownDraft(previous, result.editorDraft);
 			// Save, and Save and switch before create or duplicate, refresh a saved default (#3851).
 			const saving = result.type === "save";
 			const values = saving ? result : result.saveFirst && {
@@ -7603,7 +7596,7 @@ async function openProfilesPanelLoop(
 						const controlledChanged = result.controlledEngineering !== undefined && result.controlledEngineering !== (base.workflow.controlledEngineering === true);
 						if (modeChanged || controlledChanged) {
 							if (!writeDraft(previous, values, base.config)) continue;
-						} else keepDraft(previous, values);
+						} else keepShownDraft(previous, values);
 						const report: ProfilesPanelReport = { workflowSaved: modeChanged || controlledChanged };
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "use-session", name: previous, config }, report));
 						feedback = `${modeChanged ? `"${previous}" now keeps its orchestrator in ${result.orchestratorMode} mode. ` : ""}${controlledChanged ? `"${previous}" now has Controlled Engineering ${result.controlledEngineering ? "on" : "off"}. ` : ""}${report.status ?? ""}`.trim() || undefined;
@@ -7653,7 +7646,8 @@ async function openProfilesPanelLoop(
 							continue;
 						}
 						// Only a successful routing save consumes that part of the draft.
-						keepDraft(previous, values, saved ? profileBaseline(file, previous) : displayed);
+						if (saved) keepDraft(previous, values, profileBaseline(file, previous));
+						else keepShownDraft(previous, values, displayed);
 						const prefix = saved ? `Saved "${previous}". ` : "";
 						feedback = file.active === previous
 							? `${prefix}"${previous}" is the default for new sessions.`

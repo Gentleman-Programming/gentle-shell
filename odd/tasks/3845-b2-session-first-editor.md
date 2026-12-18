@@ -33,8 +33,8 @@ Quoted from #3845.
 ## Tasks
 
 - T1 [done] (S4, S5): drafts per process, keyed in the `Symbol.for` registry; closing the screen keeps them; resume starts clean. Route: worker. Commit: 4f0c83f0b.
-- T2 [in progress] (S1, S2, S3, S8): the `◉` tab of a snapshot session shows the session's copy. Route: same unit as T1 if the code overlaps, else separate. Commit: —
-- T3 (S7): `r` reverts the current tab to the saved definition; footer hint. Commit: —
+- T2 [done] (S1, S2, S3, S8): the `◉` tab of a snapshot session shows the session's copy. Route: worker. Commits: 3469b6d23, 4bb61868c.
+- T3 [in progress] (S7): `r` reverts the current tab to the saved definition; footer hint. Commit: —
 - T4 (S6, D1): Make default with unsaved edits asks between the three choices. Commit: —
 - T5 (S8): docs. Goes with the task that changes each behavior. Commit: —
 - T6 (S9): real Pi test with two or more live tmux sessions (snapshot tab after resume, drafts across close/reopen, `r`, the three Make default choices, regression of #3852 scenarios). Route: gentle-ai-verify or parent-run. Commit: —
@@ -46,3 +46,4 @@ Quoted from #3845.
 - L3 (Juan): "1. mangengamos las dos\n2. ok\n3. ok\n4. pasame mensaje y se lo mando"
 - L4 (Juan): "listo ahora sigamos conk el 1064". Fast-forwarded to ebf0a6846. Review T1, T2, T3 and T4 separately with tests and T5 docs, aiming at 400 lines each. T6 spans all slices.
 - L5: T1 boundary 4f0c83f0b (783 changed lines). Panel lifecycle and stale-write guards must land together to avoid losing drafts. Includes the public regression tests and docs. Independent RED on ebf0a6846, GREEN on T1; 311/311, typecheck clean, review-3d3ac0fbb1f6738f approved. T2 starts separately.
+- L6: T2 boundary 3469b6d23 + 4bb61868c. Independent decline regression RED then GREEN, 314/314 and typecheck clean. Reviews review-92c305aa40979414 and review-4eada935630cd8e5 approved. T6: verify first edit after resume and Use on untouched resumed snapshot.

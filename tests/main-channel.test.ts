@@ -52,6 +52,8 @@ function gentleAiBuildRun(world: {
 		if (argv[0] === "install") {
 			mkdirSync(options.env!.GOBIN, { recursive: true });
 			writeFileSync(join(options.env!.GOBIN, "gentle-ai"), "#!/bin/sh\n", { mode: 0o755 });
+			// The win32 build path copies gentle-ai.exe; the extra file is inert elsewhere.
+			writeFileSync(join(options.env!.GOBIN, "gentle-ai.exe"), "#!/bin/sh\n", { mode: 0o755 });
 			return { code: 0, stdout: "" };
 		}
 		if (argv[0] === "list") {
@@ -351,6 +353,59 @@ test("go list and go version -m run with the same sealed environment and cwd as 
 		for (const call of goCalls) {
 			assert.equal(call.options.cwd, join(s.home, ".pi", "gentle-ai", "main", ".build"), call.argv.join(" "));
 			for (const [key, value] of Object.entries(sealed)) assert.equal(call.options.env![key], value, `${key} for ${call.argv.join(" ")}`);
+		}
+	} finally { s.cleanup(); }
+});
+
+// #3645: exactly the six proxy names cross the seal, on every Go invocation
+// (install, list, version -m share the one environment), and nothing else.
+test("Gentle AI main build passes only the six proxy variables from the parent env to Go", async () => {
+	const s = sandbox();
+	try {
+		const goPath = join(s.root, "go", "bin", "go");
+		const { calls, run } = gentleAiBuildRun({ commit: AI_SHA, listVersion: PSEUDO });
+		const ctx = { env: {
+			HTTPS_PROXY: "http://proxy-upper.example:3128",
+			HTTP_PROXY: "http://proxy-upper-http.example:3128",
+			NO_PROXY: "localhost,proxy.golang.org",
+			https_proxy: "http://proxy-lower.example:3128",
+			http_proxy: "http://proxy-lower-http.example:3128",
+			no_proxy: "localhost,example.com",
+			UNRELATED_SECRET: "must-not-reach-go",
+		}, home: s.home };
+		// win32 on a Windows host so dev-binary registration skips the POSIX-exec check the mock cannot set there.
+		const platform = process.platform === "win32" ? "win32" : "darwin";
+		await buildMainGentleAi({ commit: AI_SHA, ctx, platform, goPath, run, fs: fsPromises });
+		const goCalls = calls.filter((call) => call.command === goPath);
+		assert.deepEqual(goCalls.map((call) => call.argv[0]), ["install", "list", "version"]);
+		for (const call of goCalls) {
+			assert.equal(call.options.env!.HTTPS_PROXY, "http://proxy-upper.example:3128", call.argv.join(" "));
+			assert.equal(call.options.env!.HTTP_PROXY, "http://proxy-upper-http.example:3128", call.argv.join(" "));
+			assert.equal(call.options.env!.NO_PROXY, "localhost,proxy.golang.org", call.argv.join(" "));
+			assert.equal(call.options.env!.https_proxy, "http://proxy-lower.example:3128", call.argv.join(" "));
+			assert.equal(call.options.env!.http_proxy, "http://proxy-lower-http.example:3128", call.argv.join(" "));
+			assert.equal(call.options.env!.no_proxy, "localhost,example.com", call.argv.join(" "));
+			assert.equal(call.options.env!.UNRELATED_SECRET, undefined, call.argv.join(" "));
+			assert.equal(call.options.env!.GOPROXY, "https://proxy.golang.org", call.argv.join(" "));
+			assert.equal(call.options.env!.GOSUMDB, "sum.golang.org", call.argv.join(" "));
+		}
+	} finally { s.cleanup(); }
+});
+
+test("Gentle AI main build leaves proxy variables absent when the parent env has none", async () => {
+	const s = sandbox();
+	try {
+		const goPath = join(s.root, "go", "bin", "go");
+		const { calls, run } = gentleAiBuildRun({ commit: AI_SHA, listVersion: PSEUDO });
+		const platform = process.platform === "win32" ? "win32" : "darwin";
+		await buildMainGentleAi({ commit: AI_SHA, ctx: s.ctx, platform, goPath, run, fs: fsPromises });
+		const goCalls = calls.filter((call) => call.command === goPath);
+		assert.ok(goCalls.length > 0);
+		for (const call of goCalls) {
+			for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"]) {
+				assert.equal(call.options.env![name], undefined, `${name} stays absent for ${call.argv.join(" ")}`);
+			}
+			assert.equal(call.options.env!.GOPROXY, "https://proxy.golang.org", call.argv.join(" "));
 		}
 	} finally { s.cleanup(); }
 });

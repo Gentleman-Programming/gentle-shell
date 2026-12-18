@@ -313,6 +313,34 @@ for (const scenario of ["background", "task", "append-failure", "overflow", "byt
 	});
 }
 
+for (const [name, work, hint] of [
+	["local repository", { area: "Auth", refs: [{ kind: "task", repository: "local", id: "odd/tasks/x.md" }] }, /refs\[\]\.repository must be an explicit public host\/owner\/repo/],
+	["topic without area", { topic: "Only" }, /expected \{area/],
+	["non-object", "nope", /expected \{area/],
+] as const) {
+	test(`subagent_run degrades an invalid work descriptor instead of aborting: ${name}`, async t => {
+		const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+		gentleAgents(h.pi, {}, runtime.deps);
+		await h.fire("session_start", ctx);
+		const before = h.entries.length;
+		const run = t.mock.method(AgentRunner.prototype, "run", (request: TaskRequest) => ({ id: "allocated", agent: "explore", label: "Map", mode: request.mode,
+			status: TASK_STATUS.COMPLETED, cwd, prompt: request.prompt, parentSessionId: request.parentSessionId,
+			createdAt: 1, startedAt: 1, endedAt: 2, model: "fixture", thinking: undefined, sessionPath: null, error: null, result: "Done", lastStep: "Done",
+			lastActivityAt: 2, turns: 1, toolCalls: 0, tokens: 0, cost: 0 }));
+		t.mock.method(AgentRunner.prototype, "waitForQuery", async () => undefined);
+		const result = await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "Map", mode: "background", work }, undefined, undefined, ctx);
+		assert.equal(run.mock.callCount(), 1);
+		assert.equal((result.details.gentleAgents as { taskId: string }).taskId, "allocated");
+		const warning = result.content.at(-1)!.text;
+		assert.match(warning, /work classification dropped/);
+		assert.match(warning, hint);
+		assert.doesNotMatch(warning, /odd\/tasks\/x\.md/);
+		assert.equal(result.details.workPublication, undefined);
+		assert.equal(result.details.workDropped, true);
+		assert.equal(h.entries.length, before, "nothing is recorded");
+	});
+}
+
 // path-consent-reads-and-children S2: a launch from a session settled in Super Yolo tells the
 // child so; the launcher never forwards a value from its own environment.
 for (const [mode, inherited] of [["super-yolo", undefined], ["normal", undefined], ["yolo", undefined], ["normal", "1"]] as const) {
@@ -378,14 +406,14 @@ test("orchestrator_session_id accepts a JSON-string state with actionable errors
 	await assert.rejects(tool.execute("bad-shape", { state: JSON.stringify({ objective: "x", area: "flat" }) }, undefined, undefined, ctx), /work/);
 });
 
-test("invalid run work rejects before foreign consent or allocation", async t => {
+test("invalid run work does not bypass foreign-root validation, consent or allocation", async t => {
 	const h = fakePi(), runtime = deps(), { ctx, dialogs } = fakeContext();
 	gentleAgents(h.pi, {}, runtime.deps);
 	await h.fire("session_start", ctx);
 	const run = t.mock.method(AgentRunner.prototype, "run", () => { throw new Error("allocation reached"); });
 	for (const work of [{}, { tasks: { guessed: { area: "Auth" } } }, { area: "bad\n" }]) {
 		await assert.rejects(h.tools.get("subagent_run")!.execute("invalid", { agent: "explore", task: "Map",
-			repository_root: "/foreign", work }, undefined, undefined, ctx), /invalid-published-state/);
+			repository_root: "/foreign", work }, undefined, undefined, ctx), /repository_root must select a canonical independent Git repository/);
 	}
 	assert.equal(run.mock.callCount(), 0);
 	assert.deepEqual(dialogs, []);

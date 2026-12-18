@@ -330,6 +330,11 @@ replace the bounded snapshot with the actual ID. The timestamp applies to the wh
 publication, not individual annotation freshness. Foreground waiting and cancellation
 are unchanged; caller replacement prevents a stale `recorded` result.
 
+An invalid `work` descriptor never aborts a delegation: the task runs without
+recording the classification, and the result carries a warning that the work
+classification was dropped, naming the rejected part when cheap (for example
+`refs[].repository` must be an explicit public host/owner/repo spelling).
+
 ### Consult a published snapshot
 
 Call `orchestrator_consult` with required stable `recipient_session_id`, optional

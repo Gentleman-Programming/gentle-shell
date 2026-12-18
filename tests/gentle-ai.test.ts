@@ -7348,6 +7348,99 @@ for (const source of ["changed", "legacy"] as const) {
 	});
 }
 
+// Review R3-001/R3-002 (#3929): real edits on the stale ◉ tab survive every way of not saving them over the source.
+// The cursor may sit on the worker row (`▸ worker`), which screenWorkerRow does not match.
+const editedCopyRow = /worker\s+openai\/beta\s+high/;
+function showTab(panel: ScreenPanel, name: string): void {
+	const tabs = tabNames(panel);
+	for (let step = 0; step < tabs.length && shownProfile(panel) !== name; step++) {
+		panel.handleInput(tabs.indexOf(name) < tabs.indexOf(shownProfile(panel)) ? "\x1b[D" : RIGHT_KEY);
+	}
+	assert.equal(shownProfile(panel), name);
+}
+function editSnapshotTab(panel: ScreenPanel): void {
+	showTab(panel, "team");
+	chooseAgent(panel, "worker");
+	chooseEffort(panel, "high");
+}
+function assertDraftOnTeam(frame: string): void {
+	assert.equal(selectedProfileTitle(frame), "team");
+	assert.match(frame, /● 2 unsaved/);
+	assert.match(frame, editedCopyRow);
+}
+
+for (const source of ["changed", "deleted"] as const) {
+	test(`a reopened draft on a ${source} snapshot source still asks before Save, and Cancel keeps it (#3929 R3-001)`, async (t) => {
+		const s = staleSnapshotSession(t, source);
+		const before = s.bytes();
+		s.fixture.onInput((panel) => {
+			editSnapshotTab(panel);
+			panel.handleInput("\x1b");
+		});
+		await s.fixture.run("gentle:profiles");
+		assert.deepEqual(s.bytes(), before);
+		s.fixture.answerSelect("Cancel");
+		const frames: string[] = [];
+		s.fixture.onInput((panel) => {
+			if (frames.length === 0) showTab(panel, "team");
+			frames.push(stripAnsi(renderComponent(panel)));
+			panel.handleInput(frames.length === 1 ? "s" : "\x1b");
+		});
+		await s.fixture.run("gentle:profiles");
+		assertDraftOnTeam(frames[0]!);
+		const write = source === "deleted" ? recreateTeam : overwriteTeam;
+		const title = source === "deleted"
+			? '"team" is no longer in profiles.json. Saving creates it again: worker: not set → openai/beta · high.'
+			: '"team" changed in profiles.json after this session\'s snapshot. Saving replaces it: worker: openai/gamma → openai/beta · high.';
+		assert.deepEqual(s.fixture.selectCalls, [[title, [write, saveAsChoice, "Cancel"]]]);
+		assert.deepEqual(s.bytes(), before);
+		assertDraftOnTeam(frames[1]!);
+		assert.equal(profilesPanelFooter(frames[1]!), '"team" was not saved.');
+	});
+}
+
+for (const path of ["Cancel", saveAsChoice, "Make default, then Cancel"] as const) {
+	test(`real edits on a stale snapshot tab stay on it after ${path} (#3929 R3-002)`, async (t) => {
+		const s = staleSnapshotSession(t, "changed", path !== "Make default, then Cancel");
+		const before = s.bytes();
+		const teamBefore = JSON.stringify(JSON.parse(before[0]!).profiles.team);
+		if (path === "Make default, then Cancel") s.fixture.answerSelect(saveAndDefault);
+		s.fixture.answerSelect(path === saveAsChoice ? saveAsChoice : "Cancel");
+		if (path === saveAsChoice) s.fixture.answerInputs("fresh");
+		const frames: string[] = [];
+		s.fixture.onInput((panel) => {
+			if (frames.length === 0) {
+				editSnapshotTab(panel);
+				frames.push(stripAnsi(renderComponent(panel)));
+				panel.handleInput(path === "Make default, then Cancel" ? "d" : "s");
+				return;
+			}
+			if (path === saveAsChoice) {
+				frames.push(stripAnsi(renderComponent(panel)));
+				showTab(panel, "team");
+			}
+			frames.push(stripAnsi(renderComponent(panel)));
+			panel.handleInput("\x1b");
+		});
+		await s.fixture.run("gentle:profiles");
+		assertDraftOnTeam(frames[0]!);
+		assertDraftOnTeam(frames.at(-1)!);
+		assert.equal(s.fixture.selectCalls.at(-1)![0], '"team" changed in profiles.json after this session\'s snapshot. Saving replaces it: worker: openai/gamma → openai/beta · high.');
+		assert.deepEqual(s.fixture.confirmCalls, [], "no global apply was confirmed");
+		if (path === saveAsChoice) {
+			assert.equal(profilesPanelFooter(frames[1]!), 'Saved as "fresh". "team" was not changed.');
+			const store = JSON.parse(s.bytes()[0]!);
+			assert.deepEqual(store.profiles.fresh, { worker: { model: "openai/beta", thinking: "high" } });
+			assert.equal(JSON.stringify(store.profiles.team), teamBefore, "the original definition is unchanged");
+			assert.deepEqual(s.bytes().slice(1), before.slice(1));
+		} else {
+			assert.deepEqual(s.bytes(), before);
+			assert.equal(profilesPanelFooter(frames.at(-1)!), path === "Cancel" ? '"team" was not saved.' : '"team" was not made the default.');
+		}
+		assert.deepEqual(s.binding()?.modelProfiles, s.copy);
+	});
+}
+
 test("Save as refuses the name of a tab that is not a saved profile (#3929)", async (t) => {
 	const s = staleSnapshotSession(t, "deleted");
 	const before = s.bytes();

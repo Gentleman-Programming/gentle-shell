@@ -34,7 +34,7 @@ import { boundedFindingClaims, parseReviewCoordinatorInput, runReviewCoordinator
 import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
-import { resolveSessionWorktree, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
+import { resolveSessionWorktree, SESSION_GIT_DRIFT_RECOVERY, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
 import { canonicalizeTarget, clearPathGrants, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
@@ -62,6 +62,7 @@ import {
 	mkdir,
 	readFile,
 	readdir,
+	rm,
 	writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -342,7 +343,7 @@ import { RDD_MODE_CONTROL_CHANNEL, type RddModeControl } from "../lib/rdd-mode-c
 import { AutoPermissionRuntime, updateAutoPrompt, type AutoRuntimeClassifier } from "../lib/auto-permission-runtime.ts";
 import { AutoPermissionClassifier } from "../lib/auto-permission-classifier.ts";
 import { acquireChildStandingReviewPermissionClient, type ChildStandingReviewPermissionClient } from "../lib/review-session-standing-permission-ipc.ts";
-import { isPiConsentV3, presentReviewConsentUi } from "../lib/review-consent-ui.ts";
+import { DESKTOP_REVIEW_SESSION_PERMISSION_LABEL, isPiConsentV3, presentReviewConsentUi } from "../lib/review-consent-ui.ts";
 import {
 	captureReviewSessionIdentity,
 	grantReviewSessionPermission,
@@ -3378,11 +3379,20 @@ function writeModelConfig(cwd: string, config: AgentModelConfig): void {
 	writeFileSync(path, `${JSON.stringify(cleaned, null, 2)}\n`);
 }
 
-async function writeModelConfigAsync(cwd: string, config: AgentModelConfig): Promise<void> {
+async function writeModelConfigAsync(cwd: string, config: AgentModelConfig, createOnly = false): Promise<void> {
 	const path = modelConfigPath(cwd);
 	await mkdir(dirname(path), { recursive: true });
 	const cleaned = normalizeModelConfig(config) ?? {};
-	await writeFile(path, `${JSON.stringify(cleaned, null, 2)}\n`);
+	const bytes = `${JSON.stringify(cleaned, null, 2)}\n`;
+	if (!createOnly) return writeFile(path, bytes);
+	// Create only if absent (#3851). Any failure other than EEXIST means `wx`
+	// created the file, so it is ours to remove; EEXIST is another writer's file.
+	try {
+		await writeFile(path, bytes, { flag: "wx" });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "EEXIST") await rm(path, { force: true });
+		throw error;
+	}
 }
 
 function parseModelExport(value: unknown): AgentModelConfig | undefined {
@@ -3636,6 +3646,16 @@ function readGlobalEffectiveModelConfig(cwd: string): AgentModelConfig {
 		if (entry) effective[agent.name] = entry;
 	}
 	return effective;
+}
+
+/** Whether this session runs a profile it bound through Enter (Use in this session). */
+function sessionBoundThroughEnter(ctx: ExtensionContext, authorityAvailable: boolean): boolean {
+	if (!authorityAvailable) return true;
+	return resolveSessionProfile({
+		sessionId: ctx.sessionManager?.getSessionId?.(),
+		cwd: ctx.sessionManager?.getCwd?.() ?? ctx.cwd,
+		configHome: gentleAiConfigHome(),
+	}).kind === "explicit";
 }
 
 /**
@@ -4405,7 +4425,7 @@ const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number }> = [
 const ROUTING_MODEL_CARD_CHROME_ROWS = 11;
 
 type RoutingTableAction =
-	| { type: "load"; name: string }
+	| { type: "load"; name: string; refreshDefault?: AgentModelConfig }
 	| { type: "custom"; target: string; config: AgentModelConfig }
 	| { type: "use-session"; name: string; config?: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
 	| { type: "apply-global"; name: string; config: AgentModelConfig }
@@ -4446,9 +4466,12 @@ type RoutingTableButton = "use" | "default" | "save" | "switch-save" | "switch-d
  * means the save failed and the shown profile stays, edits intact; `refreshed`
  * is a save refused because another session changed the profile: the screen
  * shows its saved values with this screen's own edits on top (#3739 S4).
+ * `refreshDefault` carries the pre-save routing when the save already landed
+ * but its guarded refresh needs the async loop before showing the target tab.
  */
 type RoutingProfileSwitch =
 	| { file: AgentProfilesFile; sessionBoundName?: string; sessionBoundSnapshot?: boolean; pinWinner?: string; notices: string[]; feedback: string }
+	| { refreshDefault: AgentModelConfig }
 	| {
 		error: string;
 		refreshed?: { file: AgentProfilesFile; draft: AgentModelConfig; modeDraft?: OrchestratorMode; controlledEngineeringDraft?: boolean };
@@ -4799,16 +4822,20 @@ class RoutingTablePanel implements OverlayComponent {
 	private finish(result: RoutingTableResult): void {
 		if (this.completed) return;
 		if (result.type === "load" && this.switchProfile) {
-			this.showProfile(result.name, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering);
-			return;
+			const next = this.switchProfile(result.name, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering);
+			if (!("refreshDefault" in next)) {
+				this.showProfile(result.name, next);
+				return;
+			}
+			// The draft is already saved; only the guarded refresh and tab load remain.
+			result = { type: "load", name: result.name, refreshDefault: next.refreshDefault };
 		}
 		this.completed = true;
 		this.done(result);
 	}
 
 	/** Replaces the shown profile on this same screen, as a fresh open on that tab would. */
-	private showProfile(name: string, saveFirst?: AgentModelConfig, saveFirstMode?: OrchestratorMode, saveFirstControlledEngineering?: boolean): void {
-		const next = this.switchProfile!(name, saveFirst, saveFirstMode, saveFirstControlledEngineering);
+	private showProfile(name: string, next: Exclude<RoutingProfileSwitch, { refreshDefault: AgentModelConfig }>): void {
 		this.closeOverlay();
 		if ("error" in next) {
 			if (next.refreshed) {
@@ -6256,6 +6283,8 @@ interface ProfilesPanelReport {
 	 */
 	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
 	selectedName?: string;
+	/** Set by apply-global only when the global apply completed; a declined, refused, or rolled-back apply leaves it unset. */
+	applied?: boolean;
 }
 
 /** A profile's saved state for conflict checks: routing digest plus workflow entry; undefined when absent (#3739). */
@@ -6561,6 +6590,12 @@ async function runProfilesPanelAction(
 	file: AgentProfilesFile,
 	result: ProfileStoreAction,
 	report: ProfilesPanelReport = {},
+	// gentle-shell#3484: Save on the current default reuses this apply so new
+	// sessions read the edited routing. It never re-pins this repository and,
+	// when this session is bound through Enter, never moves its live orchestrator.
+	// `previousConfig` is the default's routing before the save: a failed apply
+	// restores that, never the edit the store already holds.
+	savedDefault: { keepLiveSession: boolean; previousConfig: AgentModelConfig | undefined } | undefined = undefined,
 ): Promise<AgentProfilesFile> {
 	switch (result.type) {
 		case "use-session": {
@@ -6644,13 +6679,13 @@ async function runProfilesPanelAction(
 			if (!hasOwnProfile(file.profiles, result.name)) return file;
 			const manager = ctx.sessionManager;
 			const sessionId = manager?.getSessionId?.();
-			const current = () => isCommandContextActive(ctx) && ctx.sessionManager === manager && manager?.getSessionId?.() === sessionId;
+			const current = () => savedDefault?.keepLiveSession !== true && isCommandContextActive(ctx) && ctx.sessionManager === manager && manager?.getSessionId?.() === sessionId;
 			// A pinned repository resolves its subagent routing from the profile at launch,
 			// so a global apply would move global state this repository never reads. When a
 			// pin wins, applying is repo-scoped: re-pin this clone and write no global
 			// routing, no materialized stores, and no orchestrator. The committed
 			// declaration is never rewritten behind a commit.
-			const pinResolution = resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() });
+			const pinResolution = savedDefault === undefined ? resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) : undefined;
 			if (pinResolution) {
 				const localPath = pinResolution.status.localPath;
 				let pinNote: string;
@@ -6828,8 +6863,15 @@ async function runProfilesPanelAction(
 				return file;
 			}
 			const previousActive = beforeClaim.active;
-			const previousActiveConfig =
-				previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
+			// Read the installed routing after confirmation, before any routing writes.
+			// A valid empty config owns the rollback just like a populated one (#3851).
+			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
+			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
+			// A dangling symlink still exists as a path, so it keeps the write-through path.
+			const deferRouting = installed?.status === "missing" && lstatSync(modelConfigPath(ctx.cwd), { throwIfNoEntry: false }) === undefined;
+			const previousActiveConfig = savedDefault !== undefined
+				? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
+				: previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
 					? normalizeModelConfig(beforeClaim.profiles[previousActive]) ?? {}
 					: undefined;
 			// Set only when the orchestrator write succeeded, so the revert knows it has
@@ -6841,7 +6883,7 @@ async function runProfilesPanelAction(
 				let restored = previousActiveConfig === undefined ? "" : "routing";
 				if (routingWritten && previousActiveConfig !== undefined) {
 					try {
-						await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
+						if (!deferRouting) await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
 						// Materialize the previous profile again with the same
 						// replacement semantics, so the failed profile's routes do not
 						// linger in subagents.json or the agent frontmatter.
@@ -6891,18 +6933,20 @@ async function runProfilesPanelAction(
 				);
 				return restoredFile;
 			};
-			try {
-				await writeModelConfigAsync(ctx.cwd, normalized);
-			} catch (error) {
-				ctx.ui.notify(
-					`el Gentleman could not write ${sanitizeTerminalText(modelConfigPath(ctx.cwd))}: ${profilesErrorMessage(error)}`,
-					"warning",
-				);
-				return revertClaim(false);
-			}
-			// models.json holds the profile as written; the padding with clear
-			// entries only drives materialization, so agents the profile omits
-			// return to inherit instead of keeping a previously materialized route.
+			const publishRouting = async () => {
+				try {
+					await writeModelConfigAsync(ctx.cwd, normalized, deferRouting);
+					return true;
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not write ${sanitizeTerminalText(modelConfigPath(ctx.cwd))}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return false;
+				}
+			};
+			if (!deferRouting && !await publishRouting()) return revertClaim(false);
+			// Clear entries only drive materialization, not what goes into models.json.
 			let applyResult: { updated: number; skipped: number };
 			try {
 				applyResult = await applyModelConfigAsync(
@@ -6919,7 +6963,18 @@ async function runProfilesPanelAction(
 			let orchestratorNote = "";
 			if (orchestratorEntry !== undefined) {
 				const settingsPath = orchestratorSettingsPath();
-				const written = applyOrchestratorSettings(settingsPath, orchestratorEntry);
+				// A failed write throws instead of reporting "invalid"; it must still roll
+				// back the routing already written, never escape the panel loop.
+				let written: ReturnType<typeof applyOrchestratorSettings>;
+				try {
+					written = applyOrchestratorSettings(settingsPath, orchestratorEntry);
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not write ${sanitizeTerminalText(settingsPath)}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return revertClaim(true);
+				}
 				if (written.status === "invalid") {
 					ctx.ui.notify(
 						`el Gentleman could not set the orchestrator from profile "${result.name}": ${sanitizeTerminalText(written.reason)}. ${sanitizeTerminalText(settingsPath)} was left unchanged.`,
@@ -6932,19 +6987,16 @@ async function runProfilesPanelAction(
 					orchestratorRollback = () => restoreOrchestratorSettings(settingsPath, previous);
 					orchestratorNote = `\nOrchestrator set to ${formatOrchestratorSelection(orchestratorEntry)} in ${sanitizeTerminalText(settingsPath)}.`;
 				}
-				// settings.json only governs future sessions. The session the user is
-				// sitting in keeps its model until told otherwise, which made a profile
-				// look applied while the orchestrator kept answering with the old one.
-				if (current()) {
-					if (orchestratorEntry.model) orchestratorNote += await switchLiveOrchestrator(ctx, live, orchestratorEntry, current, () => setFrozenDefaultOrchestrator(sessionId, orchestratorEntry));
-					else {
-						setFrozenDefaultOrchestrator(sessionId, undefined);
-						live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
-					}
+			}
+			// A deferred models.json publishes last, so rollback never creates or deletes it.
+			if (deferRouting && !await publishRouting()) return revertClaim(true);
+			// settings.json only governs future sessions; switch the live model separately.
+			if (current()) {
+				if (orchestratorEntry?.model) orchestratorNote += await switchLiveOrchestrator(ctx, live, orchestratorEntry, current, () => setFrozenDefaultOrchestrator(sessionId, orchestratorEntry));
+				else {
+					setFrozenDefaultOrchestrator(sessionId, undefined);
+					live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 				}
-			} else if (current()) {
-				setFrozenDefaultOrchestrator(sessionId, undefined);
-				live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 			}
 			// A pin that does not resolve changes nothing at launch, so the global apply
 			// above is what governs this repository. Saying so keeps a broken pin from
@@ -6961,6 +7013,7 @@ async function runProfilesPanelAction(
 				].join("\n") + orchestratorNote + pinNote,
 				"info",
 			);
+			report.applied = true;
 			return claimed;
 		}
 		case "create": {
@@ -7422,11 +7475,19 @@ async function openProfilesPanelLoop(
 			return false;
 		}
 	};
+	const savePanelDraft = (name: string, config: AgentModelConfig, mode?: OrchestratorMode, controlled?: boolean) => {
+		// A refused write cannot use this baseline for rollback: it must match the
+		// store right before the save. The default comes from the store just written.
+		const before = cloneModelConfig(baselineOf(name).config);
+		if (!writeDraft(name, config, mode, controlled)) return undefined;
+		return { refreshDefault: file.active === name ? before : undefined };
+	};
 	const switchProfile: RoutingProfileSwitcher = (name, saveFirst, saveFirstMode, saveFirstControlledEngineering) => {
 		const previous = selectedName!;
 		// The open screen already took this visit's carried drafts; a refusal below sets fresh ones.
 		draftOverride = undefined;
-		if (saveFirst && !writeDraft(previous, saveFirst, saveFirstMode, saveFirstControlledEngineering)) {
+		const save = saveFirst && savePanelDraft(previous, saveFirst, saveFirstMode, saveFirstControlledEngineering);
+		if (saveFirst && !save) {
 			const error = feedback ?? `"${previous}" was not saved.`;
 			// A changed profile stays on screen rebased, as a reopen would show it (#3739 S4).
 			const refreshed = draftOverride !== undefined && hasOwnProfile(file.profiles, previous)
@@ -7438,6 +7499,7 @@ async function openProfilesPanelLoop(
 			controlledDraftOverride = undefined;
 			return refreshed ? { error, refreshed } : { error };
 		}
+		if (save?.refreshDefault !== undefined) return { refreshDefault: save.refreshDefault };
 		selectedName = name;
 		// The screen now shows this profile as the store holds it.
 		rememberBaseline(name);
@@ -7471,6 +7533,40 @@ async function openProfilesPanelLoop(
 		if (!isCommandContextActive(ctx)) throw stale;
 		return value;
 	};
+	// models.json follows the saved default through the same guarded apply as
+	// Make default (#3484), but refreshing it never re-pins or moves a pinned
+	// or explicitly bound session's live orchestrator.
+	async function refreshSavedDefault(name: string, preSaveRouting: AgentModelConfig): Promise<string> {
+		const saved = `Saved "${name}".`;
+		const hasWinningPin = () => resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
+		const notRefreshed = () => hasWinningPin()
+			? "global routing was not refreshed. In an unpinned repo, use Make default on the current default."
+			: "global routing was not refreshed; Make default refreshes it.";
+		if (!beginDesktopProfileApply()) {
+			return `${saved} Gentle Desktop is applying a profile right now, so the ${notRefreshed()}`;
+		}
+		try {
+			const savedRevision = profileRevision(file, name);
+			let changedMeanwhile = false;
+			const applyReport: ProfilesPanelReport = {
+				// Check the revision after confirmation: never take back a concurrent default or edit.
+				saveDraft: (current) => {
+					if (current.active === name && profileRevision(current, name) === savedRevision) return current;
+					changedMeanwhile = true;
+					throw new Error(`another session changed the default or "${name}" while the apply dialog was open; nothing was applied.`);
+				},
+			};
+			const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable) || hasWinningPin();
+			const config = cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {});
+			file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name, config }, applyReport, { keepLiveSession, previousConfig: preSaveRouting }));
+			if (applyReport.applied === true) return `${saved} New sessions use the updated default.`;
+			return changedMeanwhile
+				? `${saved} Another session changed the default or this profile meanwhile, so the ${notRefreshed()}`
+				: `${saved} The ${notRefreshed()}`;
+		} finally {
+			endDesktopProfileApply();
+		}
+	}
 	try {
 		await runProfilesPanelSteps();
 	} catch (error) {
@@ -7514,11 +7610,26 @@ async function openProfilesPanelLoop(
 			modeDraftOverride = undefined;
 			controlledDraftOverride = undefined;
 			const previous = selectedName;
-			if (result.saveFirst && !writeDraft(previous, result.saveFirst, result.saveFirstMode, result.saveFirstControlledEngineering)) {
-				draftOverride ??= result.saveFirst;
+			const saving = result.type === "save";
+			const draft = saving ? result.config : result.saveFirst;
+			let refreshDefault = result.type === "load" ? result.refreshDefault : undefined;
+			if (draft) {
+				const save = savePanelDraft(previous, draft,
+					saving ? result.orchestratorMode : result.saveFirstMode,
+					saving ? result.controlledEngineering : result.saveFirstControlledEngineering);
+				if (!save) {
+					draftOverride ??= draft;
+					continue;
+				}
+				refreshDefault = save.refreshDefault;
+			}
+			const saveStatus = refreshDefault !== undefined ? await refreshSavedDefault(previous, refreshDefault)
+				: draft ? `Saved "${previous}".` : "";
+			if (saving) {
+				feedback = saveStatus;
 				continue;
 			}
-			const savedNote = result.saveFirst ? `Saved "${previous}". ` : "";
+			const savedNote = saveStatus ? `${saveStatus} ` : "";
 			switch (result.type) {
 				case "close":
 					return;
@@ -7548,10 +7659,6 @@ async function openProfilesPanelLoop(
 					feedback = `${label}: model ${model}. Save keeps it in "${previous}".`;
 					continue;
 				}
-				case "save":
-					if (writeDraft(previous, result.config, result.orchestratorMode, result.controlledEngineering)) feedback = `Saved "${previous}".`;
-					else draftOverride ??= result.config;
-					continue;
 				case "use-session": {
 					// A Desktop apply_profile rewrites the same store and routing from its own
 					// snapshot; this action, including its save, waits until it answers.
@@ -11348,7 +11455,7 @@ async function executeReviewControllerOperationImpl(
 	const assertPreparationAuthority = () => {
 		if (allowsPreparation && signal?.aborted) throw reviewCancellation("Review controller operation was cancelled");
 		if (preparationCurrent && !preparationCurrent()) {
-			throw new Error("Session Git authority or lifecycle changed; cannot prepare its review repository.");
+			throw new Error(`Session Git authority or lifecycle changed; cannot prepare its review repository. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		}
 	};
 	assertPreparationAuthority();
@@ -14036,7 +14143,7 @@ function createGentleAiExtensionForTesting(
 	});
 
 	pi.registerCommand("gentle:review-session-permission", {
-		description: "Show or revoke the process-memory review permission for this exact Pi session and Git repository (status|revoke).",
+		description: "Configure RDD prompts in Desktop for this session and repository, or check or revoke permission (status|revoke).",
 		handler: async (args, ctx) => {
 			const subAction = args.trim().length === 0 ? "status" : args.trim();
 			if (subAction !== "status" && subAction !== "revoke") {
@@ -14050,8 +14157,36 @@ function createGentleAiExtensionForTesting(
 			}
 			const identity = await refreshReviewSessionPermissionStatus(ctx);
 			if (identity === undefined) {
-				ctx.ui.notify("Review session permission is unavailable: it requires the interactive Pi TUI, a non-child session, a nonempty session ID, and a canonical Git worktree.", "info");
+				ctx.ui.notify("Review session permission requires an interactive Desktop or TUI parent session with a session ID and a Git worktree.", "info");
 				return;
+			}
+			if (ctx.mode === "rpc" && args.trim() === "") {
+				const epoch = reviewSessionPermissionEpoch(identity);
+				if (epoch === undefined) {
+					ctx.ui.notify("The review session permission registry is unavailable.", "warning");
+					return;
+				}
+				const ask = "Ask every time";
+				const allow = DESKTOP_REVIEW_SESSION_PERMISSION_LABEL;
+				const choice = await ctx.ui.select([
+					"RDD review permission — " + identity.worktreeRoot,
+					"Current: " + (hasReviewSessionPermission(identity) ? allow : ask),
+					"Allow eligible reviews without asking in this session, including sibling worktrees of this clone. Does not authorize delivery.",
+				].join("\n"), [ask, allow]);
+				if (choice !== ask && choice !== allow) return;
+				const current = await capturePermissionIdentity(ctx);
+				const live = reviewSessionManagerAndId(ctx);
+				if (!current || !sameReviewSessionIdentity(identity, current) || live?.manager !== current.sessionManager ||
+					live.sessionId !== current.sessionId || reviewSessionPermissionEpoch(current) !== epoch) {
+					ctx.ui.notify("Review permission changed or this session or repository is no longer current. Reopen the picker.", "warning");
+					return;
+				}
+				if (choice === ask) revokeReviewSessionPermission(current);
+				else if (!grantReviewSessionPermission(current, epoch)) {
+					ctx.ui.notify("Could not store review permission for this session.", "warning");
+					return;
+				}
+				setReviewSessionPermissionStatus(ctx, hasReviewSessionPermission(current));
 			}
 			ctx.ui.notify(hasReviewSessionPermission(identity)
 				? "Reviews are allowed for this Pi session and Git repository. Use /gentle:review-session-permission revoke to ask again."

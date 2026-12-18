@@ -272,6 +272,7 @@ export class DesktopVoiceBridge {
 		if (this.session && this.session.state !== "finished") return { ok: false, error: VOICE_ERRORS.already_recording };
 		if (!(await this.status()).installed) return { ok: false, error: VOICE_ERRORS.not_installed };
 		const minutes = (this.options.maxRecordingMinutes ?? readVoiceMaxRecordingMinutes)({ env: this.options.env }) ?? DEFAULT_MAX_RECORDING_MINUTES;
+		let reachedRecording = false;
 		const session = (this.options.createSession ?? createVoiceSession)({
 			target,
 			voiceHome: this.options.voiceHome,
@@ -279,17 +280,20 @@ export class DesktopVoiceBridge {
 			maxRecordingMs: minutes * 60_000,
 			stopOnSilence: true,
 			onPartial: (text) => {
+				if (this.session !== session) return;
 				this.pendingPartial = text;
 				this.queueStatus();
 			},
 			onStateChange: (state) => {
+				if (this.session !== session) return;
+				if (state === "recording") reachedRecording = true;
 				this.queueStatus();
-				// Silence or the recording limit can end capture: collect the outcome
-				// exactly like a stop, so the transcript still crosses once.
-				if (state === "finished" && this.session === session && !this.stopping) this.collect(session);
+				// A failed startup also emits "finished". Let start() map its error.
+				if (state === "finished" && reachedRecording && !this.stopping) this.collect(session);
 			},
 		});
 		this.session = session;
+		this.stopping = false;
 		// start() can publish "starting" before the microphone opens.
 		this.lastError = null;
 		const generation = this.generation;
@@ -328,7 +332,8 @@ export class DesktopVoiceBridge {
 		this.stopping = true;
 		void session.stop().then(
 			(transcript) => {
-				if (this.session === session) this.session = undefined;
+				if (this.session !== session) return;
+				this.session = undefined;
 				this.stopping = false;
 				this.lastError = null;
 				this.pendingPartial = undefined;
@@ -336,7 +341,8 @@ export class DesktopVoiceBridge {
 				this.queueStatus();
 			},
 			(error) => {
-				if (this.session === session) this.session = undefined;
+				if (this.session !== session) return;
+				this.session = undefined;
 				this.stopping = false;
 				this.pendingPartial = undefined;
 				this.lastError = stopErrorCode(error);
@@ -348,10 +354,11 @@ export class DesktopVoiceBridge {
 	private async cancel(): Promise<DesktopRpcOutcome> {
 		const session = this.session;
 		this.session = undefined;
+		this.stopping = false;
 		this.pendingTranscript = undefined;
 		this.pendingPartial = undefined;
-		if (session) await session.cancel().catch(() => {});
 		this.lastError = null;
+		if (session) await session.cancel().catch(() => {});
 		this.queueStatus();
 		return { ok: true, data: { ok: true } };
 	}

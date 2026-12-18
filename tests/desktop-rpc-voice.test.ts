@@ -43,13 +43,23 @@ class FakeSession {
 		this.starts += 1;
 		this.state = "starting";
 		this.options.onStateChange?.("starting");
-		await this.startResult;
+		try {
+			await this.startResult;
+		} catch (error) {
+			this.state = "finished";
+			this.options.onStateChange?.("finished");
+			throw error;
+		}
 		this.state = "recording";
 		this.options.onStateChange?.("recording");
 	}
 
 	async stop(): Promise<VoiceTranscript> {
 		this.stops += 1;
+		if (this.state === "finished") {
+			await this.startResult;
+			return this.stopResult;
+		}
 		this.state = "transcribing";
 		this.options.onStateChange?.("transcribing");
 		const transcript = await this.stopResult;
@@ -257,6 +267,16 @@ test("voice_start defaults the recording cap to two minutes", async () => {
 	assert.equal(fixture.sessions[0]!.options.maxRecordingMs, 120_000);
 });
 
+test("finished before startup rejects preserves the installation error", async () => {
+	const gate = deferred<void>();
+	const fixture = makeFixture({ installed: true, startGate: gate.promise });
+	assert.deepEqual(okData(await call(fixture, "voice_start")), { ok: true });
+	gate.reject(new VoiceSessionError("not-installed"));
+	await settle();
+	assert.equal((await statusOf(fixture)).error, "not_installed");
+	assert.deepEqual(updates(fixture).map((update) => update.error).filter(Boolean), ["not_installed"]);
+});
+
 test("a microphone failure travels as capture_failed in the status and events", async () => {
 	const fixture = makeFixture({ installed: true, failStartWith: "no-input-device" });
 	// The synchronous answer accepts the request; the failure settles later.
@@ -361,6 +381,33 @@ test("no-speech and decode failures travel as their codes", async () => {
 });
 
 // ---- voice_cancel ----
+
+test("a pending stop from a reset host cannot fail the replacement recording", async () => {
+	const options = { installed: true, startGate: Promise.resolve() };
+	const fixture = makeFixture(options);
+	const stop = deferred<VoiceTranscript>();
+	await call(fixture, "voice_start");
+	await settle();
+	fixture.sessions[0]!.stopResult = stop.promise;
+	assert.deepEqual(okData(await call(fixture, "voice_stop")), { ok: true });
+	fixture.bridge.reset();
+	fixture.bridge.attach({} as ExtensionContext);
+	fixture.emitted.length = 0;
+	fixture.bridge.wire((event, data) => fixture.emitted.push({ event, data }));
+
+	const next = deferred<void>();
+	options.startGate = next.promise;
+	assert.deepEqual(okData(await call(fixture, "voice_start")), { ok: true });
+	stop.reject(new VoiceSessionError("cancelled"));
+	await settle();
+	next.resolve();
+	await settle();
+	const status = await statusOf(fixture);
+	assert.equal(status.recording, true);
+	assert.equal(status.error, null);
+	assert.ok(updates(fixture).some((update) => update.recording));
+	assert.ok(updates(fixture).every((update) => update.error === null));
+});
 
 test("a cancelled startup cannot report an error on the next recording", async () => {
 	const first = deferred<void>();

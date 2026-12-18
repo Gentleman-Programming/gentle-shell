@@ -29,11 +29,12 @@ export interface IntercomSession {
 	waiting(): Promise<{ count: number; lost?: true }>;
 	/**
 	 * Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. One read runs at a time.
+	 * A read whose `signal` aborted by the time the batch is drained acks nothing and has no `text`: the next read returns that batch.
 	 * A daemon whose sender check failed, or a drain that timed out on an open connection, keeps the messages queued: the
 	 * opt-in stands and `text` says to try later. Any other refusal, a lost connection, or the INTERCOM_UNANSWERED_LIMIT-th
 	 * call in a row left unanswered, ends it like a loss.
 	 */
-	read(): Promise<{ text?: string; lost?: true }>;
+	read(signal?: AbortSignal): Promise<{ text?: string; lost?: true }>;
 	/** Ends the opt-in, also one still starting; the daemon drops the registration and its unread messages. */
 	close(): Promise<void>;
 }
@@ -132,13 +133,14 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 			if (answer === "lost") return { count: 0, lost: true };
 			return { count: answer !== "timeout" && answer?.ok ? answer.count : 0 };
 		},
-		read: () => reads(async () => {
+		read: (signal) => reads(async () => {
 			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT), (error) => error === INTERCOM_SENDER_CHECK_FAILED);
 			if (answer === "lost") return { lost: true };
 			if (answer === "timeout") return { text: ANSWER_LATER };
 			if (answer?.ok === false) return { text: CHECK_LATER };
 			const text = answer?.ok ? formatIntercomRead(answer.messages, answer.remaining) : undefined;
-			if (text === undefined) return {};
+			// An aborted tool call never hands the batch to the model, so it stays held for the next read.
+			if (text === undefined || signal?.aborted) return {};
 			// The daemon holds the batch until this ack, so a read that fails before here gets it again.
 			// Only a lost connection ends the opt-in; a refused or timed-out ack changes nothing: the batch shows, and an ack
 			// that never reached the daemon shows it once more on the next read rather than losing it.

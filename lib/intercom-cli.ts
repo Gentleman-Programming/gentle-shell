@@ -11,6 +11,7 @@ import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { isatty, type ReadStream } from "node:tty";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.ts";
+import { INTERCOM_NAME_CHARS } from "./intercom-bridge.ts";
 import { INTERCOM_WHILE_SESSIONS_GRACE_MS, intercomDevicesFile, intercomTlsDir, startIntercomDaemon } from "./intercom-daemon.ts";
 import { IntercomPeersError, readIntercomPeers, writeIntercomPeers, type IntercomPeersConfig } from "./intercom-peers.ts";
 import { ServeAuth, type ServeScope } from "./serve-auth.ts";
@@ -18,7 +19,7 @@ import { loadOrCreateServeTls } from "./serve-tls.ts";
 
 // The credential grants only list and send, never DEFAULT_PAIR_SCOPES.
 const INTERCOM_SCOPES: readonly ServeScope[] = ["intercom"];
-const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const NAME = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${INTERCOM_NAME_CHARS - 1}}$`);
 const USAGE = "expected serve, pair, link, unlink, peers, devices or revoke";
 
 export interface IntercomCliIo {
@@ -151,7 +152,7 @@ export function checkedAddress(address: string, option: string, lowestPort: numb
 
 /** This machine's name as a peer names it by default: its host name up to the first dot, as a credential name allows. */
 export function intercomMachineName(): string {
-	return hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || "peer";
+	return hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, INTERCOM_NAME_CHARS) || "peer";
 }
 
 export const showAddress = (host: string, port: number) => `${host.includes(":") ? `[${host}]` : host}:${port}`;

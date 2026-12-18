@@ -17,11 +17,14 @@ assert.ok(!("error" in worker));
 const verification = read("assets/orchestrator-verification.md");
 const quota = read("assets/orchestrator-quota-recovery.md");
 const fullDelegation = read("assets/orchestrator-full-delegation.md");
+// #3671: explicitly budget the worker's parent-notification contract (+915 B).
+// Keep the previous ceilings intact for all other instruction growth.
+const workerNotificationAllowance = 915;
 const modes = [
 	// gentle-shell#3698: the verify-handoff preflight adds 123 B to orchestrator-verification.md (organic 26,906 -> 26,997 B; full-delegation 30,400 -> 30,473 B).
 	// #3526/#3400/#3027 (verifier-shared-preparation S13-S15) add 691 B to orchestrator-verification.md (organic 26,997 -> 27,688 B; full-delegation 30,473 -> 31,164 B).
-	{ name: "organic", cap: 27_839, route: /fix inline if small and understood, or relaunch with changed scope, hypothesis or handoff plus new evidence/ },
-	{ name: "full-delegation", cap: 31_315, route: /never edit: launch a new bounded writer with the diagnosis, new evidence and changed scope or hypothesis/ },
+	{ name: "organic", cap: 27_839 + workerNotificationAllowance, route: /fix inline if small and understood, or relaunch with changed scope, hypothesis or handoff plus new evidence/ },
+	{ name: "full-delegation", cap: 31_315 + workerNotificationAllowance, route: /never edit: launch a new bounded writer with the diagnosis, new evidence and changed scope or hypothesis/ },
 ] as const;
 
 // Probe what the parent receives, not a model's adherence to the instructions.

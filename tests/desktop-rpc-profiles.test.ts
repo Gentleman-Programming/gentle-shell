@@ -487,6 +487,23 @@ test("S4: save_profile on the current default saves, then offers the routing ref
 	assert.match(h.files().models ?? "", /openai\/beta/, "approval refreshes the global routing");
 });
 
+test("S4: the save_profile refresh token is the apply_profile default token of the saved version", async (t) => {
+	const h = ownerHarness(t);
+	h.writeStore({ team: team.config }, "team");
+	writeFileSync(h.modelsPath, "{}\n");
+	const declined = await h.call("save_profile", { profile: "team", draft: edited, base: team });
+	assert.equal(declined.data.status, "saved");
+	const applied = await h.call("apply_profile", { profile: "team", mode: "default" });
+	assert.equal(applied.data.status, "confirmation_required");
+	assert.equal(applied.data.confirmation.title, declined.data.confirmation.title);
+	assert.equal(applied.data.confirmation.message, declined.data.confirmation.message);
+	assert.equal(applied.data.confirmation.token, declined.data.confirmation.token, "both dialogs approve the same global apply");
+	assert.equal(h.files().models, "{}\n", "asking writes nothing");
+	const approved = await h.call("save_profile", { profile: "team", draft: edited, base: edited, confirmation: applied.data.confirmation.token });
+	assert.equal(approved.data.notes.at(-1).text, "Saved \"team\". New sessions use the updated default.");
+	assert.match(h.files().models ?? "", /openai\/beta/, "the apply_profile token approves the refresh");
+});
+
 test("S5: the Desktop transport advertises save_profile once", async (t) => {
 	assert.deepEqual([...DESKTOP_PROFILES_METHODS], ["apply_profile", "save_profile"]);
 	const previous = process.env[INTERACTIVE_HOST_ENV];

@@ -4,6 +4,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext, InputEvent, ToolCallEvent, ToolCallEventResult, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { canonicalizeTarget } from "./path-consent-fence.ts";
+import { cloneConsentFilePathsV1 } from "./review-consent-policy.ts";
 import { AutoPermissionMemory } from "./auto-permission-memory.ts";
 import { projectToolContext } from "./auto-permission-tool-context.ts";
 import { subscribeHumanAnswers, type HumanAnswerReceipt } from "./auto-permission-answers.ts";
@@ -431,9 +432,24 @@ export class AutoPermissionRuntime {
   if ((event.toolName==="write" || event.toolName==="edit") && typeof args.path==="string") {
    try {
     const target=canonicalizeTarget(args.path,ctx.cwd,event.toolName),home=canonical(this.configHome);
+    // The clone-local review consent policy and latch live under .git and decide who answers review consent: human-owned.
+    if(/[\\/]gentle-pi[\\/]review-consent(?:[\\/]|$)/.test(target))return true;
     // Keep policy aliases and containing directories protected, including project restrictions.
     if([resolve(this.configHome,"permission-mode.json"),resolve(this.configHome,"runtime-guardrails.json"),
      resolve(projectHome,"runtime-guardrails.json")].some(path=>within(canonical(path),target)))return true;
+    // A path outside the store can alias a clone consent file without its pathname naming the store (hardlink or a
+    // store whose common directory lies elsewhere): match the inode for any existing regular file. Discovery runs on
+    // demand and is never cached, so a later git init in this cwd still resolves its own store. When discovery failed
+    // (for example an inherited GIT_DIR) a hardlinked target cannot be ruled out as a store alias and is denied; an
+    // ordinary single-link file outside the store keeps the ordinary path rules below.
+    try {
+     const stat=lstatSync(target,{throwIfNoEntry:false});
+     if(stat?.isFile()) {
+      const discovery=cloneConsentFilePathsV1(ctx.cwd);
+      if(discovery.status==="found" && discovery.paths.some(path=>{const store=lstatSync(path,{throwIfNoEntry:false});return store!==undefined && store.dev===stat.dev && store.ino===stat.ino;}))return true;
+      if(discovery.status==="failed" && stat.nlink>1)return true;
+     }
+    } catch { /* The path rules below still decide. */ }
     if(!within(target,home))return false;
     // A shared inode can alias policy without changing the canonical path.
     if((lstatSync(target,{throwIfNoEntry:false})?.nlink ?? 0)>1)return true;
@@ -446,7 +462,7 @@ export class AutoPermissionRuntime {
   }
   if (["bash","bash_background","monitor"].includes(event.toolName) && typeof args.command==="string") {
    // Best-effort shell recognition supplements classification, not OS containment.
-   return args.command.includes(this.configHome) || /(?:permission-mode|runtime-guardrails)\.json/.test(args.command);
+   return args.command.includes(this.configHome) || /(?:permission-mode|runtime-guardrails|review-consent-policy)\.json|gentle-pi[\\/]review-consent/.test(args.command);
   }
   return false;
  }

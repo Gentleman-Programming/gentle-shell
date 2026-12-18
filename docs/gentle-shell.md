@@ -343,6 +343,8 @@ Gentle Shell ships its own interactive tools instead of depending on third-party
 
 - **`ask_user_question`** — one to four structured questions in a single questionnaire, each with two to four options, multi-select, per-option descriptions and previews — rendered as real TUI dialogs, usable in the live session.
 - **`ask_user_choice`** — one exactly representable single-select question that offers "Type your answer" by default; provider consent, maintenance authorizations and exact-token decisions pass `allowCustomResponse: false`.
+
+  Both ask tools defer their dock while a capturing fullscreen overlay menu (profiles, agents, jobs, stats, palette, changes, usage, customization, history picker, voice menu) owns keyboard input: a question docked beneath an open menu is invisible, and the first Escape would silently cancel it while the menu keeps focus (gentle-shell#2995). The question mounts as soon as the menu closes; aborting the agent while it waits cancels the ask without mounting it. Non-capturing overlays, such as the guide popover in agent mode, never steal focus and do not defer asks.
 - **`todo`** — plan tracking with the Gentle Todo card (see Gentle Todo below).
 - **`bash_background`**, **`monitor`**, **`job_stop`**, **`job_list`** — background shell jobs that notify the agent when they exit, or on every output line (see Background jobs below).
 - **`gentle_review` / capture tools** — the native review surface for receipt-driven development. While RDD is not off, **`gentle_review_run`** runs an ordinary native review in one call ([ordinary review in one call](review-coordinator.md)).

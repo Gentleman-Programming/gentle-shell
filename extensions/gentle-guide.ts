@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { appendSystemPromptOnce } from "../lib/append-system-prompt.ts";
 import { codemodeReaches, GUIDE_TOOL_ROUTE, hideBehindCodemode } from "../lib/hidden-tools.ts";
 import { guidePlacement, GuidePopover, guideStepText, guideSteps, GuideTour, type GuideMode, type GuideResult } from "../lib/gentle-guide.ts";
+import { showGatedOverlay } from "../lib/overlay-input-gate.ts";
 import { sidebarState } from "../lib/shell-sidebar.ts";
 
 // /gentle:guide: a guided tour of Gentle Shell. With a model, the agent
@@ -70,7 +71,7 @@ export default function gentleGuide(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		active?.close("ended");
 		const session: Session = { tour, mode, ctx, close: () => {}, placement: "", settled: Promise.resolve(undefined) };
 		active = session;
-		const settled = ctx.ui.custom<GuideResult | undefined>((tui, theme, _keybindings, done) => {
+		const settled = showGatedOverlay<GuideResult | undefined>(ctx.ui, (tui, theme, _keybindings, done) => {
 			session.tui = tui;
 			let closed = false;
 			session.close = (result) => { if (!closed) { closed = true; done(result); } };

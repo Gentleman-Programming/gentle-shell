@@ -3,6 +3,7 @@ import test from "node:test";
 import { Container, stripTerminalSequences, Text, TuiAltScreen, visibleWidth, type Component, type Terminal } from "@earendil-works/pi-tui";
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import askUserQuestion, { askMultiSelect } from "../extensions/ask-user-question.ts";
+import { beginOverlayInput, overlayInputActive } from "../lib/overlay-input-gate.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 
 /** Plain theme fake: identity styling keeps rendered assertions readable. */
@@ -519,6 +520,90 @@ test("ask_user_question mounts through ctx.ui.custom without an overlay option",
 	await run(tool, { questions: single() }, ctx);
 
 	assert.deepEqual(Object.keys(customOptions ?? {}), ["blocked"], "a dock swap passes no overlay option, only the blocked report");
+});
+
+test("ask_user_question mounts in the same tick when no overlay owns input", async () => {
+	const { tool } = registerQuestionTool();
+	let mounted = false;
+	const ctx = {
+		mode: "tui",
+		ui: {
+			custom: (factory: CustomFactory) => {
+				mounted = true;
+				let result: unknown;
+				const component = factory({ requestRender() {} }, theme, {}, (value) => {
+					result = value;
+				});
+				component.handleInput?.("\r");
+				return result;
+			},
+		},
+	};
+	const pending = run(tool, { questions: single() }, ctx);
+	assert.equal(mounted, true, "the idle path keeps the previous same-tick mount");
+	await pending;
+});
+
+test("ask_user_question defers its dock while a capturing overlay owns input", async () => {
+	const { tool, emitted } = registerQuestionTool();
+	const release = beginOverlayInput();
+	try {
+		let mounted = false;
+		const ctx = {
+			mode: "tui",
+			ui: {
+				custom: async (...args: unknown[]) => {
+					mounted = true;
+					const factory = args[0] as CustomFactory;
+					let result: unknown;
+					const component = factory({ requestRender() {} }, theme, {}, (value) => {
+						result = value;
+					});
+					component.handleInput?.("\r");
+					return result;
+				},
+			},
+		};
+		const pending = run(tool, { questions: single() }, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false, "the dock must not mount invisibly beneath an open overlay");
+		assert.equal(overlayInputActive(), true);
+		assert.deepEqual(emitted, [
+			{ channel: "gentle-pi:ask-user-question:blocked", data: { active: true } },
+		], "the pending question is reported while it waits for the overlay");
+		release();
+		const result = await pending;
+		assert.equal(mounted, true, "the dock mounts once the overlay closes");
+		assert.deepEqual(result.details.answers, [
+			{ questionIndex: 0, question: "Proceed?", kind: "option", answer: "Alpha" },
+		]);
+		assert.deepEqual(emitted.at(-1), { channel: "gentle-pi:ask-user-question:blocked", data: { active: false } });
+		assert.equal(overlayInputActive(), false);
+	} finally {
+		release();
+	}
+});
+
+test("ask_user_question aborts while deferred without ever mounting", async () => {
+	const { tool, emitted } = registerQuestionTool();
+	const release = beginOverlayInput();
+	try {
+		let mounted = false;
+		const controller = new AbortController();
+		const ctx = {
+			mode: "tui",
+			ui: { custom: async () => { mounted = true; return undefined; } },
+		};
+		const pending = tool.execute("call", { questions: single() }, controller.signal, undefined, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false);
+		controller.abort();
+		await assert.rejects(pending);
+		assert.equal(mounted, false, "an aborted question must not dock after the overlay closes");
+		assert.deepEqual(emitted.at(-1), { channel: "gentle-pi:ask-user-question:blocked", data: { active: false } });
+	} finally {
+		release();
+	}
 });
 
 for (const multiSelect of [false, true]) {

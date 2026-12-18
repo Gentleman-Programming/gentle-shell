@@ -1,7 +1,7 @@
 import { Container, ScrollView, VStack, truncateToWidth, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { setSidebarHover, sidebarState, type SidebarRail } from "./shell-sidebar.ts";
 import type { ShellBarTheme } from "./shell-bar.ts";
-import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, type CardStyle } from "./shell-card.ts";
+import { CARD_STYLE, CARD_TONE, cardBottom, cardLine, cardStyle, cardTop, floatRows, paintSurfaceRow, panelInnerWidth, surfaceOpener, type CardStyle } from "./shell-card.ts";
 import { chromeSurface, PANEL_ROW_INDENT, panelSurfaceOpener, sectionGap } from "./shell-panel.ts";
 import { renderSidebarBanner } from "./shell-sidebar-banner.ts";
 import type { Density, HeaderPlacement, StatusPlacement } from "./visual-customization-policy.ts";
@@ -68,6 +68,10 @@ function headerParts(line: string): { glyph?: string; title: string; count?: str
 }
 type SidebarPresentation = { scrollTop: number; output: LayoutNode };
 type PreparedRail = {
+	activeRail: SidebarRail | undefined;
+	destinations: SidebarDestination[];
+	destination: string;
+	viewportOverhead: number;
 	revision: number;
 	width: number;
 	mode: string | undefined;
@@ -154,8 +158,17 @@ export function narrowStatusOwner(input: StatusOwnerInput): StatusOwner | undefi
 	return input.headerPlacement !== "below-input" || input.statusPlacement === "hidden" ? STATUS_OWNER.HEADER : STATUS_OWNER.BOTTOM;
 }
 
-/** Installs the fullscreen rail: wraps the host layout root with the [rail, transcript] hstack and returns a disposer restoring the original layout. */
-export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => StatusPlacement = () => "auto", headerPlacement: () => HeaderPlacement = () => "split", density: () => Density = () => "comfortable"): () => void {
+export type SidebarDestination = { id: string; label: string; rail?: SidebarRail };
+export type SidebarNavigationProvider = () => readonly SidebarDestination[] | undefined;
+// The active non-MAIN destination paints as one section under this key.
+const DESTINATION = "$destination";
+
+/**
+ * Installs the fullscreen rail: wraps the host layout root with the [rail, transcript] hstack and returns a disposer restoring the original layout.
+ * An optional navigation provider lists the destinations: none is the plain MAIN rail, one paints alone, and a navigation row appears from two; `onDestination` reports each change of the
+ * visible one (undefined when no rail shows, which is also the starting state, so it is not reported) and `onViewport` the rows its rail can paint. A destination repaints through its own `digest()` plus `requestRender`.
+ */
+export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => StatusPlacement = () => "auto", headerPlacement: () => HeaderPlacement = () => "split", density: () => Density = () => "comfortable", navigationProvider: SidebarNavigationProvider = () => undefined, onDestination: (id: string | undefined) => void = () => {}, onViewport: (id: string, height: number) => void = () => {}): () => void {
 	if (!tui.terminal) return () => {};
 	const host = tui as Host;
 	const state = sidebarState(tui);
@@ -169,6 +182,29 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	let headerLines: string[] = [];
 	let statusLines: string[] = [];
 	let prepared: PreparedRail | undefined;
+	let selected = "main";
+	let reported: string | undefined;
+	let viewport = "";
+	// A throwing consumer callback must never take the layout pass down.
+	const report = (id: string | undefined) => {
+		if (id === reported) return;
+		reported = id;
+		try { onDestination(id); } catch { /* Consumer failure stays the consumer's. */ }
+	};
+	// No destination is the plain MAIN rail; one paints alone, without a navigation row.
+	const destinations = (): SidebarDestination[] => {
+		try {
+			const seen = new Set<string>();
+			// Copies, so a provider mutating its own objects is seen as a change by sameDestinations.
+			const value = (navigationProvider() ?? []).filter(item => typeof item?.id === "string" && item.id && typeof item.label === "string" && item.label && (item.id === "main" || typeof item.rail?.render === "function") && !seen.has(item.id) && !!seen.add(item.id)).map(({ id, label, rail }) => ({ id, label, rail }));
+			// Labels that cannot fit the rail leave no navigation, so MAIN is all there is.
+			if (value.length === 1 && value[0]!.id === "main") return [];
+			return value.length < 2 || tabGeometry(value, RAIL_WIDTH).length > 0 ? value : [];
+		} catch { return []; }
+	};
+	const sameDestinations = (a: readonly SidebarDestination[], b: readonly SidebarDestination[]) => a.length === b.length && a.every((item, i) => item.id === b[i]?.id && item.label === b[i]?.label && item.rail === b[i]?.rail);
+	const destination = (items: readonly SidebarDestination[]) => items.some(item => item.id === selected) ? selected : items.some(item => item.id === "main") ? "main" : items[0]?.id ?? "main";
+	const stale = (current: PreparedRail) => { const items = destinations(); return !sameDestinations(current.destinations, items) || current.destination !== destination(items); };
 	// One rendered-lines cache per rail section key, independent of the
 	// whole-rail `prepared` memo below: a section with its own digest is
 	// revalidated by that digest alone, so a sibling's ticking digest (the
@@ -194,6 +230,14 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	// not content, so they never add scroll range or hit targets.
 	const rail: Component = {
 		render: () => {
+			const current = prepared;
+			if (current?.activeRail) {
+				const height = Math.max(1, scroll.viewportHeight - current.viewportOverhead);
+				if (viewport !== `${current.destination}:${height}`) {
+					viewport = `${current.destination}:${height}`;
+					try { onViewport(current.destination, height); } catch { /* Consumer failure stays the consumer's. */ }
+				}
+			}
 			const room = scroll.viewportHeight - railLines.length;
 			return fillRow && room > 0 ? [...railLines, ...Array.from({ length: room }, () => fillRow)] : railLines;
 		},
@@ -241,18 +285,65 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		scrollbarTrackStyle: (text) => theme.fg("border", text),
 		scrollbarThumbStyle: (text) => theme.fg("accent", text),
 	});
+	// Equal segments with centered labels; a label too long for its share reserves its own width first.
+	const tabGeometry = (items: readonly SidebarDestination[], width: number) => {
+		const labelWidths = items.map(item => visibleWidth(item.label));
+		const minimum = labelWidths.reduce((sum, labelWidth) => sum + labelWidth + 2, 0);
+		if (width < minimum) return [];
+		const equal = labelWidths.every(labelWidth => labelWidth + 2 <= Math.floor(width / items.length));
+		const available = equal ? width : width - minimum;
+		let start = 0;
+		return items.map((item, i) => {
+			const share = Math.floor((i + 1) * available / items.length) - Math.floor(i * available / items.length);
+			const end = start + share + (equal ? 0 : labelWidths[i]! + 2);
+			const tab = { ...item, start, end, labelWidth: labelWidths[i]! };
+			start = end;
+			return tab;
+		});
+	};
+	const navigation: Component = {
+		render(width) {
+			if (!prepared || prepared.destinations.length < 2) return [];
+			const tabs = tabGeometry(prepared.destinations, width);
+			if (tabs.length === 0) return [];
+			const surface = surfaceOpener(theme, "toolSuccessBg") || surfaceOpener(theme, "userMessageBg") || surfaceOpener(theme, "selectedBg");
+			const labels = tabs.map(tab => {
+				const padding = tab.end - tab.start - tab.labelWidth;
+				const left = Math.floor(padding / 2);
+				const text = " ".repeat(left) + tab.label + " ".repeat(padding - left);
+				if (tab.id !== prepared!.destination) return theme.fg("userMessageText", text);
+				const label = theme.fg("accent", theme.bold(text));
+				return surface ? `\x1b[7m${label}\x1b[27m` : label;
+			}).join("");
+			// One unpainted spacer row separates the tabs from the cards.
+			return [paintSurfaceRow(labels, surface), ""];
+		},
+		invalidate() {},
+		handleMouse(event) {
+			const current = prepared;
+			if (event.type !== "click" || event.button !== "left" || event.y !== 0 || !current || current.destinations.length < 2 || stale(current) || stopped || failed || !state.active || !state.ownsHost?.() || current.width !== tui.terminal.columns || current.root !== host.layoutRoot || current.revision !== cache.revision) return undefined;
+			const hit = tabGeometry(current.destinations, event.width).find(tab => event.x >= tab.start && event.x < tab.end);
+			if (!hit) return undefined;
+			if (selected !== hit.id) { selected = hit.id; report(selected); setSidebarHover(tui); scroll.scrollTo(0); tui.requestRender(); }
+			return { handled: true, render: true };
+		},
+	};
+	const tabbedRail = new VStack([{ component: navigation }, { component: scroll, basis: 0, grow: 1, shrink: 1, minSize: 1 }]);
 	const nativeMouse = scroll.handleMouse.bind(scroll);
+	// Whether the prepared layout is still the one on screen; every part-bound mouse event checks it.
+	const layoutValid = (current: PreparedRail, event: TuiMouseEvent) => !stale(current) && !stopped && !failed && current.active && current.revision === cache.revision &&
+		host.mode === "fullscreen" && tui.terminal.columns === current.width && host.layoutRoot === current.root && scroll.getContentWidth(event.width) === current.contentWidth;
+	let delivered = false;
 	const dispatchPartMouse = (event: TuiMouseEvent) => {
 		const current = prepared;
-		if (!current || stopped || failed || !current.active || current.revision !== cache.revision ||
-			host.mode !== "fullscreen" || tui.terminal.columns !== current.width || host.layoutRoot !== current.root ||
-			scroll.getContentWidth(event.width) !== current.contentWidth || event.x < 0 ||
+		if (!current || !layoutValid(current, event) || event.x < 0 ||
 			event.x >= current.contentWidth || event.y < 0 || event.y >= event.height) return undefined;
 		const contentY = scroll.scrollTop + event.y;
 		const hit = current.hits.find((candidate) => contentY >= candidate.startY && contentY < candidate.startY + candidate.height);
-		if (!hit || state.parts.get(hit.key) !== hit.component) return undefined;
+		if (!hit || (hit.key === DESTINATION ? current.activeRail : state.parts.get(hit.key)) !== hit.component) return undefined;
 		if (!hit.wholeRow && (event.x < hit.x || event.x >= hit.x + hit.width)) return undefined;
 		// The part sees the event in the frame it rendered: its own width and all its rows.
+		delivered = true;
 		return hit.component.handleMouse?.({
 			...event,
 			x: Math.max(0, Math.min(hit.frameWidth - 1, event.x - hit.x)),
@@ -263,6 +354,17 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	};
 	scroll.handleMouse = (event) => {
 		if (event.type === "wheel") {
+			const current = prepared;
+			// A stale destination map or rail never scrolls the new one.
+			if (current && stale(current)) return { handled: true, render: false };
+			// A destination owns its whole viewport, chrome included: a valid wheel reaches it exactly once
+			// and is consumed even when it declines; a stale one is consumed without reaching it.
+			if (current?.activeRail) {
+				if (!layoutValid(current, event)) return { handled: true, render: false };
+				delivered = false;
+				const result = dispatchPartMouse(event) ?? (delivered ? undefined : current.activeRail.handleMouse?.({ ...event, x: 0, y: 0 }));
+				return { ...result, handled: true };
+			}
 			// A bounded section (Todo) owns its inner viewport. Only wheel
 			// events it declines should move the surrounding rail.
 			const sectionResult = dispatchPartMouse(event);
@@ -283,6 +385,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	const prepare = (width: number, root: LayoutRoot): boolean => {
 		state.active = false;
 		if (stopped || failed || host.mode !== "fullscreen") {
+			report(undefined);
 			prepared = undefined;
 			headerLines = [];
 			statusLines = [];
@@ -290,6 +393,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 		}
 		const railEligible = width >= SIDEBAR_BREAKPOINT && placement() !== "bottom" && placement() !== "hidden";
 		if (!railEligible) {
+			report(undefined);
 			prepared = undefined;
 			statusLines = [];
 			try {
@@ -308,13 +412,19 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			return false;
 		}
 		const style = cardStyle();
-		const parts = [...state.parts.entries()];
+		const items = destinations();
+		const activeDestination = destination(items);
+		if (selected !== activeDestination) { selected = activeDestination; scroll.scrollTo(0); }
+		const activeRail = activeDestination === "main" ? undefined : items.find(item => item.id === activeDestination)?.rail;
+		// A hidden destination or an inactive MAIN section is neither digested nor rendered.
+		const parts = [...state.parts.entries()].filter(([key]) => !activeRail || key === "header" || key === "statusbar");
+		if (activeRail) parts.push([DESTINATION, activeRail]);
 		// Digest closures read live session state, so they must be evaluated once
 		// per frame and stored for the next comparison (issue #1681): the sections
 		// loop below reuses this pass instead of calling each digest a second time.
 		const digests = parts.map(([, rail]) => railDigest(rail));
 		const signature = themeSignature(theme);
-		const unchanged = prepared?.revision === cache.revision &&
+		const unchanged = prepared !== undefined && prepared.activeRail === activeRail && sameDestinations(prepared.destinations, items) && prepared.destination === activeDestination && prepared.revision === cache.revision &&
 			prepared.width === width && prepared.mode === host.mode && prepared.headerPlacement === headerPlacement() && prepared.density === density() && prepared.surface === chromeSurface() && prepared.cardStyle === style && prepared.root === root && prepared.theme === theme && prepared.themeSignature === signature &&
 			prepared.parts.length === parts.length && prepared.parts.every(([key, part], index) => parts[index]?.[0] === key && parts[index]?.[1] === part) &&
 			prepared.digests.length === digests.length && prepared.digests.every((digest, index) => digest === digests[index]);
@@ -323,6 +433,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			statusLines = prepared.statusLines;
 			fillRow = prepared.fillRow;
 			state.active = prepared.active;
+			report(prepared.active ? activeDestination : undefined);
 			return prepared.active;
 		}
 		try {
@@ -341,8 +452,8 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			// A carded section renders one indent wider; its body rows drop that indent inside the card.
 			const renderWidth = carded ? panelInnerWidth(theme, contentWidth) + PANEL_ROW_INDENT : contentWidth - RAIL_PADDING * 2;
 			// Live work first, then the session Status sections (design/shell-rework/02-proposal.html).
-			const sections = ["todo", "jobs", "agents", "footer"].filter((key) => key !== "todo" || state.visibility?.todo !== false).map((key) => {
-				const component = state.parts.get(key);
+			const sections = (activeRail ? [DESTINATION] : ["todo", "jobs", "agents", "footer"]).filter((key) => key !== "todo" || state.visibility?.todo !== false).map((key) => {
+				const component = key === DESTINATION ? activeRail : state.parts.get(key);
 				if (!component) {
 					sectionCache.delete(key);
 					return { key, component, lines: [] as string[] };
@@ -363,12 +474,12 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 			}).filter((section) => section.component !== undefined && section.lines.length > 0) as Array<{ key: string; component: Component; lines: string[] }>;
 			// The header carries the brand once it is active; the banner is the
 			// rail's fallback identity when no header is wired up.
-			const branding = headerActive ? [] : renderSidebarBanner(theme, contentWidth - RAIL_PADDING * 2);
+			const branding = headerActive || items.length > 0 ? [] : renderSidebarBanner(theme, contentWidth - RAIL_PADDING * 2);
 			const hits: RailHit[] = [];
 			railLines = [];
 			fillRow = "";
 			const surface = panelSurfaceOpener(theme);
-			if (sections.length && headerActive && headerPlacement() !== "below-input") {
+			if (sections.length && headerActive && headerPlacement() !== "below-input" && items.length === 0) {
 				// Tinted spacing continues the rail background; transparent spacing
 				// leaves a clear row above the first card. Count it before recording hits.
 				railLines.push(paintSurfaceRow(" ".repeat(contentWidth), surface));
@@ -415,22 +526,26 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 				hits.push({ key: section.key, component: section.component, startY, height: section.lines.length, width: renderWidth, x: RAIL_PADDING, row: 0, frameWidth: renderWidth, frameHeight: section.lines.length });
 			}
 			// Height is owned by the native ScrollView, never by the transcript.
-			const active = railLines.length > 0 && railLines.every((line) => visibleWidth(line) <= contentWidth);
+			// With navigation the rail stays active even when the selected destination paints nothing (loading), so the tabs remain clickable.
+			const active = (railLines.length > 0 || items.length > 0) && railLines.every((line) => visibleWidth(line) <= contentWidth);
 			headerLines = headerActive && headerPlacement() !== "below-input" ? preparedHeaderLines : [];
 			const statusPart = state.parts.get("statusbar");
 			const preparedStatusLines = active && statusPart ? [...(statusPart.render(Math.max(0, width)) ?? [])] : [];
 			statusLines = preparedStatusLines.some((line) => line.trim() !== "") ? preparedStatusLines : [];
-			prepared = { revision: cache.revision, width, mode: host.mode, headerPlacement: headerPlacement(), density: density(), surface: chromeSurface(), cardStyle: style, root, theme, themeSignature: signature, parts, digests, contentWidth, active, lines: railLines, hits, headerLines, statusLines, fillRow, headerActive: headerLines.length > 0 };
+			const viewportOverhead = activeRail ? Math.max(0, railLines.length - (sections.find(section => section.key === DESTINATION)?.lines.length ?? 0)) : 0;
+			prepared = { activeRail, destinations: items, destination: activeDestination, viewportOverhead, revision: cache.revision, width, mode: host.mode, headerPlacement: headerPlacement(), density: density(), surface: chromeSurface(), cardStyle: style, root, theme, themeSignature: signature, parts, digests, contentWidth, active, lines: railLines, hits, headerLines, statusLines, fillRow, headerActive: headerLines.length > 0 };
 			state.active = active;
+			report(active ? activeDestination : undefined);
 			return active;
 		} catch {
 			failed = true;
+			report(undefined);
 			return false;
 		}
 	};
 	const attach = () => {
 		if (stopped || failed) return;
-		if (host.mode !== "fullscreen") { state.active = false; return; }
+		if (host.mode !== "fullscreen") { state.active = false; report(undefined); return; }
 		try {
 			const root = host.layoutRoot;
 			if (!root || typeof root[NODE] !== "function") { state.active = false; return; }
@@ -489,7 +604,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 				invalidate() {},
 				[NODE]: () => ({ type: "hstack", gap: GAP, align: "stretch", entries: [
 					{ component: left, basis: 0, grow: 1, shrink: 1, minSize: 1 },
-					{ component: scroll, basis: RAIL_WIDTH, grow: 0, shrink: 0, minSize: RAIL_WIDTH },
+					{ component: (prepared?.destinations.length ?? 0) >= 2 ? tabbedRail : scroll, basis: RAIL_WIDTH, grow: 0, shrink: 0, minSize: RAIL_WIDTH },
 				] }),
 			};
 			const replacement = () => {
@@ -541,6 +656,7 @@ export function installSidebar(tui: TUI, theme: ShellBarTheme, placement: () => 
 	timer.unref();
 	return () => {
 		stopped = true;
+		report(undefined);
 		setSidebarHover(tui);
 		state.active = false;
 		clearInterval(timer);

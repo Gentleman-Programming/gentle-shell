@@ -10,11 +10,13 @@ import {
 	answerKeys,
 	createDesktopActionInbox,
 	createDesktopActivityTimeline,
+	DESKTOP_ACTION_LIMITS,
 	DESKTOP_ACTION_SCHEMA,
 	desktopActionInboxDir,
 	desktopActionOutboxDir,
 	questionShape,
 	sweepDesktopActionOrphans,
+	watchDesktopActionInbox,
 	type DesktopActionOwners,
 } from "../lib/desktop-feed-actions.ts";
 import type { DesktopFeedSnapshot, DesktopFeedTimers } from "../lib/desktop-feed.ts";
@@ -585,4 +587,207 @@ test("S5: an ordinary question in a later turn stays clickable", async (t) => {
 	assert.equal(h.snapshot().pendingQuestion!.terminalOnly, false);
 	const answer = await h.act("answer_question", { toolCallId: "ask-2", option: 1 });
 	assert.deepEqual(answer.data, { toolCallId: "ask-2", keys: ["up", "up", "down", "enter"] });
+});
+
+// ---- Action inbox watch fallback (#3879) ----
+
+test("S2 (#3879): action inbox reads actions via fallback poll when fs.watch delivers no events", async (t) => {
+	const agentDir = mkdtempSync(join(tmpdir(), "desktop-watch-silent-"));
+	t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+	const calls: string[] = [];
+	const owners: DesktopActionOwners = {
+		setPermissionMode: async (mode) => ({ ok: true, data: { mode } }),
+		cancelJob: async (id) => { calls.push(`job:${id}`); return { ok: true, data: { id } }; },
+		cancelSubagent: async (id) => ({ ok: true, data: { id } }),
+		question: () => undefined,
+		working: () => false,
+		abortTurn: () => {},
+		permissionMode: () => "normal",
+		busyAt: () => false,
+	};
+	let watcherClosed = 0;
+	let pollStopped = 0;
+	let pollMs: number | undefined;
+	let tick: (() => void) | undefined;
+	let watcherListener: (() => void) | undefined;
+	const inbox = createDesktopActionInbox({
+		agentDir,
+		sessionId: "sess-1",
+		owners,
+		now: () => NOW,
+		timers: fakeTimers().timers,
+		watch: (dir, onChange) => watchDesktopActionInbox(dir, onChange, {
+			watch: (_d, _opts, listener) => {
+				watcherListener = listener;
+				return {
+					on() { return this as never; },
+					close() { watcherClosed += 1; },
+				};
+			},
+			interval: (fn, ms) => {
+				tick = fn;
+				pollMs = ms;
+				return () => { pollStopped += 1; };
+			},
+		}),
+	});
+	t.after(() => inbox.close());
+	assert.equal(inbox.start(), true);
+	assert.equal(pollMs, DESKTOP_ACTION_LIMITS.pollMs);
+	assert.ok(pollMs !== undefined && pollMs > 0 && pollMs <= 2_000, `poll interval ${pollMs} ms must stay well below Herdr's 6 s wait`);
+	assert.ok(tick, "fallback poll interval is armed on start");
+
+	// Drop an action while fs.watch stays completely silent.
+	writeFileSync(join(inbox.inbox, "p1.json"), actionText("p1", "cancel_job", { id: "j1" }));
+	await settle();
+	assert.deepEqual(calls, [], "silent watcher delivered nothing yet");
+
+	tick!();
+	await settle();
+	assert.deepEqual(calls, ["job:j1"], "fallback poll picks up the action");
+	assert.deepEqual(readdirSync(inbox.inbox).filter((name) => name.endsWith(".json")), []);
+	assert.equal(JSON.parse(readFileSync(join(inbox.outbox, "p1.json"), "utf8")).ok, true);
+
+	// A normal fs.watch delivery still runs immediately and a follow-up poll tick does not rerun it.
+	writeFileSync(join(inbox.inbox, "p2.json"), actionText("p2", "cancel_job", { id: "j2" }));
+	watcherListener?.();
+	await settle();
+	assert.deepEqual(calls, ["job:j1", "job:j2"]);
+	tick!();
+	await settle();
+	assert.deepEqual(calls, ["job:j1", "job:j2"]);
+
+	// Closing stops both watcher and fallback poll, and ignores late callbacks.
+	inbox.close();
+	inbox.close();
+	assert.equal(watcherClosed, 1);
+	assert.equal(pollStopped, 1);
+	watcherListener?.();
+	tick!();
+	await settle();
+	assert.deepEqual(calls, ["job:j1", "job:j2"]);
+});
+
+test("S2 (#3879): fallback poll keeps reading actions when fs.watch throws or emits error", async (t) => {
+	// 1) Synchronous throw from fs.watch (e.g. ENOSPC / unsupported filesystem).
+	{
+		const agentDir = mkdtempSync(join(tmpdir(), "desktop-watch-throw-"));
+		t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+		const calls: string[] = [];
+		let tick: (() => void) | undefined;
+		let pollStopped = 0;
+		const inbox = createDesktopActionInbox({
+			agentDir,
+			sessionId: "sess-1",
+			owners: {
+				setPermissionMode: async (mode) => ({ ok: true, data: { mode } }),
+				cancelJob: async (id) => { calls.push(`job:${id}`); return { ok: true, data: { id } }; },
+				cancelSubagent: async (id) => ({ ok: true, data: { id } }),
+				question: () => undefined,
+				working: () => false,
+				abortTurn: () => {},
+				permissionMode: () => "normal",
+				busyAt: () => false,
+			},
+			now: () => NOW,
+			timers: fakeTimers().timers,
+			watch: (dir, onChange) => watchDesktopActionInbox(dir, onChange, {
+				watch: () => { throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); },
+				interval: (fn) => { tick = fn; return () => { pollStopped += 1; }; },
+			}),
+		});
+		t.after(() => inbox.close());
+		assert.equal(inbox.start(), true);
+		writeFileSync(join(inbox.inbox, "t1.json"), actionText("t1", "cancel_job", { id: "j1" }));
+		tick?.();
+		await settle();
+		assert.deepEqual(calls, ["job:j1"]);
+		assert.equal(JSON.parse(readFileSync(join(inbox.outbox, "t1.json"), "utf8")).ok, true);
+		inbox.close();
+		assert.equal(pollStopped, 1);
+	}
+
+	// 2) Runtime error event from fs.watch closes the watcher while fallback poll continues.
+	{
+		const agentDir = mkdtempSync(join(tmpdir(), "desktop-watch-error-"));
+		t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+		const calls: string[] = [];
+		let tick: (() => void) | undefined;
+		let errorHandler: ((err: Error) => void) | undefined;
+		let watcherClosed = 0;
+		let pollStopped = 0;
+		const inbox = createDesktopActionInbox({
+			agentDir,
+			sessionId: "sess-1",
+			owners: {
+				setPermissionMode: async (mode) => ({ ok: true, data: { mode } }),
+				cancelJob: async (id) => { calls.push(`job:${id}`); return { ok: true, data: { id } }; },
+				cancelSubagent: async (id) => ({ ok: true, data: { id } }),
+				question: () => undefined,
+				working: () => false,
+				abortTurn: () => {},
+				permissionMode: () => "normal",
+				busyAt: () => false,
+			},
+			now: () => NOW,
+			timers: fakeTimers().timers,
+			watch: (dir, onChange) => watchDesktopActionInbox(dir, onChange, {
+				watch: () => ({
+					on(event: string, listener: (...args: any[]) => void) {
+						if (event === "error") errorHandler = listener;
+						return this as never;
+					},
+					close() { watcherClosed += 1; },
+				}),
+				interval: (fn) => { tick = fn; return () => { pollStopped += 1; }; },
+			}),
+		});
+		t.after(() => inbox.close());
+		assert.equal(inbox.start(), true);
+		errorHandler?.(new Error("EIO"));
+		assert.equal(watcherClosed, 1, "failing watcher is closed on error");
+		writeFileSync(join(inbox.inbox, "e1.json"), actionText("e1", "cancel_job", { id: "j2" }));
+		tick?.();
+		await settle();
+		assert.deepEqual(calls, ["job:j2"]);
+		assert.equal(JSON.parse(readFileSync(join(inbox.outbox, "e1.json"), "utf8")).ok, true);
+		inbox.close();
+		assert.equal(watcherClosed, 1, "already-closed watcher is not closed twice");
+		assert.equal(pollStopped, 1);
+	}
+});
+
+test("S2 (#3879): default real interval delivers an action within bounded time when fs.watch is silent", async (t) => {
+	const agentDir = mkdtempSync(join(tmpdir(), "desktop-watch-real-"));
+	t.after(() => rmSync(agentDir, { recursive: true, force: true }));
+	const calls: string[] = [];
+	let watchCalls = 0;
+	const inbox = createDesktopActionInbox({
+		agentDir,
+		sessionId: "sess-1",
+		owners: {
+			setPermissionMode: async (mode) => ({ ok: true, data: { mode } }),
+			cancelJob: async (id) => { calls.push(`job:${id}`); return { ok: true, data: { id } }; },
+			cancelSubagent: async (id) => ({ ok: true, data: { id } }),
+			question: () => undefined,
+			working: () => false,
+			abortTurn: () => {},
+			permissionMode: () => "normal",
+			busyAt: () => false,
+		},
+		now: () => NOW,
+		timers: fakeTimers().timers,
+		watch: (dir, onChange) => watchDesktopActionInbox(dir, onChange, {
+			pollMs: 25,
+			watch: () => { watchCalls += 1; return { on() { return this as never; }, close() {} }; },
+		}),
+	});
+	t.after(() => inbox.close());
+	assert.equal(inbox.start(), true);
+	assert.equal(watchCalls, 1);
+	writeFileSync(join(inbox.inbox, "r1.json"), actionText("r1", "cancel_job", { id: "j9" }));
+	await settle();
+	assert.deepEqual(calls, ["job:j9"]);
+	assert.equal(JSON.parse(readFileSync(join(inbox.outbox, "r1.json"), "utf8")).ok, true);
+	assert.deepEqual(readdirSync(inbox.inbox).filter((name) => name.endsWith(".json")), []);
 });

@@ -262,3 +262,16 @@ test("child confirm-class guardrail commands ask the parent instead of running o
 	assert.equal(result?.block, true, "the declined confirmation blocks the command");
 	assert.doesNotMatch(result?.reason ?? "", /requires interactive confirmation/);
 });
+
+test("parent review preparation names /reload after git init replaces the session repository", async (t) => {
+	const { cwd: project } = isolate(t);
+	const cwd = join(project, "nested");
+	mkdirSync(cwd, { recursive: true });
+	execFileSync("git", ["init", "--quiet", project]);
+	const h = harness(false, cwd);
+	await h.handlers.get("session_start")!({ reason: "startup" }, h.ctx);
+	const startup = [...h.nativeAccesses];
+	execFileSync("git", ["init", "--quiet", cwd]);
+	await assert.rejects(h.tools.get("gentle_review")!.execute("drifted", { operation: "inspect" }, undefined, undefined, h.ctx as never), /\/reload/);
+	assert.deepEqual(h.nativeAccesses, startup, "the replaced repository still fails closed before negotiation");
+});

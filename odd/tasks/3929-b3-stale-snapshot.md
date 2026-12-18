@@ -15,10 +15,11 @@ First of two B3 PRs (#3929, Track B of #2716). This PR: check 1 (snapshot source
 
 ## Tasks
 
-- T1 S1-S6, S8 route: one writer (gentle-ai-worker), test-first; risk item 1 (rewrites stored profile data) -> independent verify + native review. commit: TBD
-- T2 S7 route: gentle-ai-verify live two-process acceptance. commit: none
+- T1 [done] S1-S6, S8 route: one writer (gentle-ai-worker), test-first; risk item 1 (rewrites stored profile data) -> independent verify + native review. commit: 48e1617ca
+- T2 [done] S7 route: gentle-ai-verify live two-process acceptance. commit: none
 
 ## Log
 
 - L1 Juan (2026-12-18): "si dale" to adjusting #3929 (no Load, Compare reuses the B2 draft diff, two PRs), then "aprobado". Issue body is the source of the quoted specs.
 - L2 Worker T1 decisions (parent accepted 1-5): legacy records without a digest ask with "cannot tell" wording; check 2 runs first; Save as… switches to the new tab and leaves the original draft; Save as… from Save and switch / Make default only saves; a deleted source keeps its snapshot tab; key `S` (shift+s), hint keep 7.75. Parent changed 6: no question when the saved source already equals the snapshot copy (nothing to lose), so Overwrite does not re-ask on every save.
+- L3 Verify T2 (48e1617ca): PASS, S1-S8 met; live two-process A/B/C pass (evidence /tmp/b3live.zFII9s/ev). Advisories: saved-only Make default moves a snapshot-bound live session's model (pre-existing B2 path, says so in its dialog); global diff after a concurrent change shows the on-screen version (write refused correctly). Full suite 12750/0, types 0.

@@ -150,6 +150,36 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.deepEqual(parse(body).messages, [{ from: "work box", fromId: "dev_a", text }], "the escapes decode to the exact text");
 	});
 
+	test("the sender's device id is cleaned like its name", async (t) => {
+		const path = socketIn(t);
+		const daemon = await startIntercomLocalIpc(path);
+		t.after(() => daemon.close());
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		await intercom.command("on Backend");
+		const activationId = daemon.registrations()[0]!.activationId;
+		assert.equal(daemon.admit(activationId, "hello", { deviceId: "dev_a\u202e\u0007", name: "peer" }), "admitted");
+		assert.deepEqual(parse((await intercom.read()).text).messages, [{ from: "peer", fromId: "dev_a", text: "hello" }]);
+	});
+
+	test("a read aborted before its result is handed back acks nothing: the next read returns the same batch", async (t) => {
+		const path = socketIn(t);
+		const daemon = await startIntercomLocalIpc(path);
+		t.after(() => daemon.close());
+		const intercom = createIntercomSession(async () => path);
+		t.after(() => intercom.close());
+		await intercom.command("on Backend");
+		const activationId = daemon.registrations()[0]!.activationId;
+		assert.equal(daemon.admit(activationId, "hello", { deviceId: "dev_a", name: "peer" }), "admitted");
+		const aborted = new AbortController();
+		aborted.abort();
+		assert.deepEqual(await intercom.read(aborted.signal), {});
+		assert.equal(intercom.isOn(), true);
+		assert.deepEqual(await intercom.waiting(), { count: 1 }, "the batch stays queued");
+		assert.deepEqual(parse((await intercom.read()).text).messages, [{ from: "peer", fromId: "dev_a", text: "hello" }]);
+		assert.deepEqual(await intercom.read(), {}, "read once, not twice");
+	});
+
 	/** A daemon that registers, drains one "hello" once (or refuses drains too with `refuseDrain`), and refuses every other op with `refusal`. */
 	async function refusingDaemon(t: TestContext, refusal: string, refuseDrain = false): Promise<string> {
 		const path = socketIn(t);

@@ -77,6 +77,22 @@ export function projectActivity(input: readonly ActivityInput[]): Activity {
 	return activity;
 }
 
+// JSON is at least as long as its string contents and UTF-8 bytes are at least
+// UTF-16 units, so retained characters over the limit prove the payload oversized.
+// Such a snapshot is held as statuses only: its threads are never serialized.
+const TOO_LARGE = "\u0000activity-too-large:";
+function serializeActivity(activity: Activity) {
+	let chars = 0;
+	scan: for (const { summary, thread } of activity.tasks) {
+		for (const k of summaryTextKeys) chars += (summary as unknown as ObjectValue)[k].length;
+		for (const item of thread.items) {
+			if (chars > ACTIVITY_LIMIT) break scan;
+			chars += item.kind === "tool" ? item.callId.length + item.name.length + item.output.length : item.text.length;
+		}
+	}
+	return chars > ACTIVITY_LIMIT ? TOO_LARGE + JSON.stringify(activity.tasks.map(({ summary }) => summary.status)) : JSON.stringify(activity);
+}
+
 function validActivity(value: unknown): value is Activity {
 	return object(value) && keys(value, ["tasks"]) && Array.isArray(value.tasks) && value.tasks.every((row: unknown) => {
 		if (!object(row) || !keys(row, ["summary", "thread"])) return false;
@@ -326,7 +342,7 @@ export class PresencePublisher {
 		const publisher = new PresencePublisher(options);
 		try {
 			publisher.validRoots.add(rootFor(options.profile, true));
-			publisher.pending = JSON.stringify(projectActivity(options.activity));
+			publisher.pending = serializeActivity(projectActivity(options.activity));
 			publisher.flush();
 			publisher.heartbeat = setInterval(() => publisher.pulse(), 5000);
 			publisher.heartbeat.unref();
@@ -377,11 +393,12 @@ export class PresencePublisher {
 		this.discovery = discovery;
 		this.writeDiscovery();
 	}
-	/** Eagerly projects/serializes each supplied snapshot to detach caller-owned data.
+	/** Eagerly projects/serializes each supplied snapshot to detach caller-owned data;
+	 * a snapshot whose retained text alone exceeds ACTIVITY_LIMIT keeps only statuses.
 	 * Only disk publication is coalesced; callers should avoid unrelated invalidations. */
 	update(input: readonly ActivityInput[]) {
 		if (this.disposed) throw new Error("disposed");
-		const next = JSON.stringify(projectActivity(input));
+		const next = serializeActivity(projectActivity(input));
 		if (next === this.pending) return;
 		this.pending = next;
 		if (!this.timer && next !== this.published) {
@@ -480,13 +497,14 @@ export class PresencePublisher {
 	private flush() {
 		if (this.pending === this.published) return;
 		if (!this.validRoots.has(this.rootPath("activity"))) return;
-		const activity: Activity = JSON.parse(this.pending);
+		const tooLarge = this.pending.startsWith(TOO_LARGE);
+		const activity: Activity | undefined = tooLarge ? undefined : JSON.parse(this.pending);
 		const generation = (this.header?.generation ?? 0) + 1;
-		const bytes = JSON.stringify({ schema: 1, ...this.target, generation, activity });
-		const oversized = Buffer.byteLength(bytes) > ACTIVITY_LIMIT;
+		const bytes = activity ? JSON.stringify({ schema: 1, ...this.target, generation, activity }) : "";
+		const oversized = tooLarge || Buffer.byteLength(bytes) > ACTIVITY_LIMIT;
 		const counts = { running: 0, queued: 0, waiting: 0, finished: 0 };
-		for (const { summary } of activity.tasks) {
-			const status = summary.status;
+		const statuses: string[] = activity ? activity.tasks.map(({ summary }) => summary.status) : JSON.parse(this.pending.slice(TOO_LARGE.length));
+		for (const status of statuses) {
 			if (status === "running" || status === "queued" || status === "waiting") counts[status]++;
 			else counts.finished++;
 		}

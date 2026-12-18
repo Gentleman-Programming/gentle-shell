@@ -287,6 +287,65 @@ test("full under-limit payload is admitted; oversize is explicit and never trunc
 	assert.equal(readActivity(profile, header(profile)).activity?.tasks[0].thread.items[0].text, "recovered");
 });
 
+function largestStringify(t: test.TestContext) {
+	const stringify = JSON.stringify;
+	const seen = { max: 0 };
+	t.mock.method(JSON, "stringify", (...args: Parameters<typeof JSON.stringify>) => {
+		const out = stringify(...args);
+		seen.max = Math.max(seen.max, out?.length ?? 0);
+		return out;
+	});
+	return seen;
+}
+
+function toolOutput(output: string) {
+	const input = rows();
+	(input[0].thread.items[3] as { output: string }).output = output;
+	return input;
+}
+
+test("oversized activity is rejected before serializing its threads", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	const profile = fixture(t);
+	const pub = publisher(t, profile);
+	const first = header(profile);
+	const seen = largestStringify(t);
+	pub.update(rows("x".repeat(ACTIVITY_LIMIT + 1)));
+	t.mock.timers.tick(400);
+	assert.ok(seen.max <= ACTIVITY_LIMIT, `stringify produced ${seen.max} chars`);
+	const h = header(profile);
+	assert.equal(h.unavailable, "activity-too-large");
+	assert.equal(h.digest, null);
+	assert.equal(h.generation, first.generation + 1);
+	assert.equal(h.counts.running, 1);
+	assert.equal(readActivity(profile, h).unavailable, "activity-too-large");
+	pub.update(toolOutput("y".repeat(ACTIVITY_LIMIT + 1)));
+	t.mock.timers.tick(400);
+	assert.ok(seen.max <= ACTIVITY_LIMIT, `stringify produced ${seen.max} chars`);
+	assert.equal(header(profile).unavailable, "activity-too-large");
+	pub.update(rows("recovered"));
+	t.mock.timers.tick(400);
+	assert.equal(readActivity(profile, header(profile)).activity?.tasks[0].thread.items[0].text, "recovered");
+});
+
+test("oversized initial activity is rejected before serializing its threads", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	const profile = fixture(t);
+	const seen = largestStringify(t);
+	const pub = publisher(t, profile, toolOutput("y".repeat(ACTIVITY_LIMIT + 1)));
+	assert.ok(seen.max <= ACTIVITY_LIMIT, `stringify produced ${seen.max} chars`);
+	const h = header(profile);
+	assert.equal(h.unavailable, "activity-too-large");
+	assert.equal(h.digest, null);
+	assert.equal(h.generation, 1);
+	assert.equal(h.counts.running, 1);
+	assert.equal(readActivity(profile, h).unavailable, "activity-too-large");
+	assert.equal(fs.existsSync(paths(profile, h).activity), false);
+	pub.update(rows("recovered"));
+	t.mock.timers.tick(400);
+	assert.equal(readActivity(profile, header(profile)).activity?.tasks[0].thread.items[0].text, "recovered");
+});
+
 test("reader rejects malformed, oversized, wrong digest/schema and unsafe exact targets", (t) => {
 	const profile = fixture(t);
 	publisher(t, profile);

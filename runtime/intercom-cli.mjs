@@ -12,6 +12,7 @@ import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { isatty,                 } from "node:tty";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.mjs";
+import { INTERCOM_NAME_CHARS } from "./intercom-bridge.mjs";
 import { intercomDevicesFile, intercomTlsDir, startIntercomDaemon } from "./intercom-daemon.mjs";
 import { IntercomPeersError, readIntercomPeers, writeIntercomPeers,                          } from "./intercom-peers.mjs";
 import { ServeAuth,                 } from "./serve-auth.mjs";
@@ -19,7 +20,7 @@ import { loadOrCreateServeTls } from "./serve-tls.mjs";
 
 // The credential grants only list and send, never DEFAULT_PAIR_SCOPES.
 const INTERCOM_SCOPES                        = ["intercom"];
-const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const NAME = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${INTERCOM_NAME_CHARS - 1}}$`);
 const USAGE = "expected serve, pair, link, unlink, peers, devices or revoke";
 
 
@@ -173,7 +174,7 @@ function pair(args          , io               )       {
 	const holder = parsed.options.get("--for") ?? `peer-${randomBytes(3).toString("hex")}`;
 	if (!NAME.test(holder)) throw new UsageError("--for must be 1-32 letters, digits, dots, dashes, or underscores");
 	// --name is this machine's name in the printed link line.
-	const name = parsed.options.get("--name") ?? (hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || "peer");
+	const name = parsed.options.get("--name") ?? (hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, INTERCOM_NAME_CHARS) || "peer");
 	if (!NAME.test(name)) throw new UsageError("--name must be 1-32 letters, digits, dots, dashes, or underscores");
 	const auth = issued(io);
 	// One live credential per holder name, so `revoke <name>` stays unambiguous.

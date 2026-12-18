@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname } from "node:path";
-import { INTERCOM_LIMITS, type IntercomAdmission, type IntercomSender } from "./intercom-bridge.ts";
+import { INTERCOM_LIMITS, INTERCOM_NAME_CHARS, type IntercomAdmission, type IntercomSender } from "./intercom-bridge.ts";
 import { createPassiveIntercomInbox } from "./passive-intercom-inbox.ts";
 
 /**
@@ -33,11 +33,11 @@ const UNSAFE_EVERYWHERE = new RegExp(INTERCOM_UNSAFE_TEXT.source, "gu");
 export const INTERCOM_READ_BUDGET_BYTES = 16 * 1024 - 512;
 
 /**
- * The longest sender a read line names: a `gentle-shell intercom pair --for` credential name (1-32 letters, digits, dots,
- * dashes or underscores, none escaped) and a ServeAuth device id (`dev_` and 16 hex). A sender checks its message's read
- * line against it before consent, since it cannot know which name the receiving machine gave its credential.
+ * The longest sender a read line names: a `gentle-shell intercom pair --for` credential name (1 to INTERCOM_NAME_CHARS
+ * letters, digits, dots, dashes or underscores, none escaped) and a ServeAuth device id (`dev_` and 16 hex). A sender checks
+ * its message's read line against it before consent, since it cannot know which name the receiving machine gave its credential.
  */
-export const INTERCOM_LONGEST_SENDER: IntercomSender = { name: "n".repeat(32), deviceId: `dev_${"0".repeat(16)}` };
+export const INTERCOM_LONGEST_SENDER: IntercomSender = { name: "n".repeat(INTERCOM_NAME_CHARS), deviceId: `dev_${"0".repeat(16)}` };
 
 /** A drain's refusal when a sender check threw: nothing moved, so a later drain can return the same messages. */
 export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messages stay queued";

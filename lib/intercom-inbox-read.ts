@@ -47,13 +47,13 @@ export function intercomNotice(count: number): string {
  * The text `intercom_read` returns for drained daemon messages: the label, then one JSON line
  * `{from, fromId, text}` per message between delimiters carrying a random per-batch tag, so a message
  * cannot end the batch early, then how many `remaining` messages still wait. Each sender is the
- * bridge-authenticated device name with control and bidi characters removed, and its device id;
+ * bridge-authenticated device name and device id, both with control and bidi characters removed;
  * invisible and separator characters are written as `\uXXXX` escapes (`intercomReadLine`).
  */
 export function formatIntercomRead(messages: readonly IntercomLocalMessage[], remaining = 0): string | undefined {
 	if (messages.length === 0) return undefined;
 	const tag = randomBytes(4).toString("hex");
-	const lines = messages.map((message) => intercomReadLine({ ...message, from: sanitizeDisplayLabel(message.from) }));
+	const lines = messages.map((message) => intercomReadLine({ ...message, from: sanitizeDisplayLabel(message.from), fromId: sanitizeDisplayLabel(message.fromId) }));
 	const more = remaining > 0 ? `\n… ${remaining} more intercom messages are waiting; call intercom_read again to read them.` : "";
 	return `${INTERCOM_INBOX_LABEL}\n<<intercom-${tag}>>>\n${lines.join("\n")}\n<<end-intercom-${tag}>>>${more}`;
 }

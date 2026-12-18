@@ -282,14 +282,17 @@ async function runLoop(
 	fixture: PanelHomeFixture,
 	scripted: Array<unknown | { drive: string[] }>,
 	options: { answers?: string[] } = {},
-): Promise<{ screens: string[]; notifications: string[]; actions: unknown[] }> {
+): Promise<{ screens: string[]; notifications: string[]; actions: unknown[]; confirmTitles: string[] }> {
 	const screens: string[] = [];
 	const notifications: string[] = [];
 	const actions: unknown[] = [];
+	const confirmTitles: string[] = [];
 	const answers = options.answers ?? [];
 	let answerIndex = 0;
 	const manager = actionManager(fixture.root);
 	const ui = {
+		// Saving the default offers the Make default apply (#3484); decline it to check the save alone.
+		confirm: async (title: string) => { confirmTitles.push(title); return false; },
 		notify(message: string) { notifications.push(message); },
 		input: async () => answers[answerIndex++],
 		custom: async (factory: (tui: unknown, theme: unknown, keybindings: unknown, done: (result: unknown) => void) => { render(width: number): string[]; handleInput(data: string): void }) => {
@@ -318,7 +321,7 @@ async function runLoop(
 		modelRegistry: { getAvailable: async () => [], find: () => ({ provider: "openai", id: "gpt-6.1-sol" }) },
 	} as unknown as ExtensionContext;
 	await __testing.openProfilesPanelLoop(ctx, LIVE, "team");
-	return { screens, notifications, actions };
+	return { screens, notifications, actions, confirmTitles };
 }
 
 test("save lands the mode and the routing in one write", async (t) => {
@@ -390,8 +393,12 @@ test("switch-save carries the mode draft: arrowing to another tab and saving kee
 		{ active: "team" },
 	);
 	// w drafts the mode, → opens the switch prompt, s saves the left profile
-	// (mode and routing in one write), esc closes the freshly shown profile.
-	const { actions, screens } = await runLoop(fixture, [{ drive: ["w", "\x1b[C", "s", "\x1b"] }]);
+	// (mode and routing in one write). After declining the refresh, esc closes the new tab.
+	const { actions, screens, confirmTitles } = await runLoop(fixture, [
+		{ drive: ["w", "\x1b[C", "s"] },
+		{ drive: ["\x1b"] },
+	]);
+	assert.deepEqual(confirmTitles, ["Apply orchestrator-only profile?"]);
 	const saved = readProfilesFileResult(fixture.storePath);
 	const file = saved.status === "valid" ? saved.file : undefined;
 	assert.deepEqual(file?.workflow?.["team"], { orchestratorMode: "full-delegation" }, "the switch write keeps the drafted mode");

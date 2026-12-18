@@ -711,7 +711,7 @@ function subagentCard(v, p, call, key) {
 
 // The options a pending question offers: its own, then "Something else…" when it takes a
 // typed answer. "(Recommended)" in a label becomes the badge. A question the session marks
-// `terminalOnly` (consent, a relayed provider decision, several questions) offers none here.
+// `terminalOnly` (several questions, a multi-select list, an editor) offers none here.
 export function askOptions(pq) {
   if (pq?.terminalOnly) return [];
   return choiceRows(pq);
@@ -724,6 +724,8 @@ function choiceRows(pq) {
     return { label: raw.replace(/\s*\(recommended\)\s*$/i, ""), about: o.description ?? null, rec, custom: false };
   });
   if (opts.length && pq.custom) opts.push({ label: "Something else…", about: "Type your own answer in the composer.", rec: false, custom: true });
+  // An input dialog has no options: its answer is typed.
+  else if (!opts.length && pq?.custom && pq.toolCallId?.startsWith("dialog-")) opts.push({ label: "Type your answer…", about: "Type it in the composer.", rec: false, custom: true });
   return opts;
 }
 

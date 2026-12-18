@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { createCandidateOwner, prepareCandidateOwnerParent, WindowsOwnerValidationError } from "../lib/review-candidate-view-owner.ts";
+import { createCandidateOwner, prepareCandidateOwnerParent, WindowsDaclValidationError, WindowsOwnerValidationError } from "../lib/review-candidate-view-owner.ts";
 
 function fixture(t: test.TestContext) {
 	fs.mkdirSync(resolve("tmp"), { recursive: true });
@@ -21,6 +21,13 @@ function fixture(t: test.TestContext) {
 	let foreignPath: string | undefined;
 	// When set, a boundary directory reads back a non-private (unprotected) DACL until it is enforced.
 	let nonPrivateUntilEnforced = false;
+	// When set, the ACL setter fails with this errno code (#3580 ETIMEDOUT fixture).
+	let setterFailureCode = "";
+	// When set, this boundary directory reads back a structurally malformed DACL.
+	let malformedDaclPath: string | undefined;
+	let malformedDaclValue = "D:P(A;OICI;FA;;;SY";
+	let daclOverridePath: string | undefined;
+	let daclOverrideValue: string | ((enforced: boolean) => string) | undefined;
 	const probes = { user: 0, whoami: 0, administrator: 0, owner: [] as string[], dacl: [] as string[], enforce: [] as string[], sddl: [] as string[] };
 	const native = fs.realpathSync.native;
 	t.mock.method(fs.realpathSync, "native", (path: string) =>
@@ -46,12 +53,15 @@ function fixture(t: test.TestContext) {
 					const flags = directory ? "OICI" : "ID";
 					const protection = directory && !(nonPrivateUntilEnforced && !probes.enforce.includes(request.path)) ? "P" : "";
 					return { index, owner: (replacedMarker && request.path.endsWith(".owner.json")) || request.path === foreignPath ? "S-1-5-21-9-8-7-1002" : user,
-						dacl: `D:${protection}(A;${flags};FA;;;${user})(A;${flags};FA;;;SY)(A;${flags};FA;;;BA)` };
+						// Unparseable as an SDDL DACL (unclosed first ACE): structural, unlike a
+						// well-formed DACL failing validation (e.g. ace-shape), which is repaired.
+						dacl: request.path === malformedDaclPath ? malformedDaclValue : request.path === daclOverridePath && daclOverrideValue !== undefined ? (typeof daclOverrideValue === "function" ? daclOverrideValue(probes.enforce.includes(request.path)) : daclOverrideValue) : `D:${protection}(A;${flags};FA;;;${user})(A;${flags};FA;;;SY)(A;${flags};FA;;;BA)` };
 				}) });
 			}
 			if (script.includes("SetAccessControl")) {
 				probes.enforce.push(options.env.GENTLE_PI_CANDIDATE_ACL_PATH);
 				probes.sddl.push(options.env.GENTLE_PI_CANDIDATE_ACL_SDDL);
+				if (setterFailureCode !== "") throw Object.assign(new Error(`fixture setter ${setterFailureCode}`), { code: setterFailureCode });
 				return "";
 			}
 			const path = options.env.GENTLE_PI_CANDIDATE_OWNER_PATH;
@@ -72,6 +82,9 @@ function fixture(t: test.TestContext) {
 		disagreeWhoami: () => { whoamiUser = "S-1-5-21-7-7-7-1003"; },
 		foreignOwner: (path: string) => { foreignPath = path; },
 		nonPrivateBoundary: () => { nonPrivateUntilEnforced = true; },
+		failSetter: (code = "ETIMEDOUT") => { setterFailureCode = code; },
+		malformedDacl: (path: string, dacl = "D:P(A;OICI;FA;;;SY") => { malformedDaclPath = path; malformedDaclValue = dacl; },
+		overrideDacl: (path: string, value: string | ((enforced: boolean) => string)) => { daclOverridePath = path; daclOverrideValue = value; },
 		replaceMarker: () => { replacedMarker = true; } };
 }
 
@@ -130,6 +143,104 @@ test("Windows preparation keeps an already-private boundary without rewriting an
 	assert.deepEqual(f.probes.owner, f.boundary);
 	assert.deepEqual(f.probes.dacl, f.boundary);
 	assert.deepEqual(f.probes.enforce, []);
+});
+
+// #3580 (2026-11-26): a setter timeout must not fail preparation when the fresh probe already
+// reported trusted owners and exact protected DACLs for every boundary directory.
+test("Windows preparation succeeds without invoking a timing-out setter when every DACL is already valid", (t) => {
+	const f = fixture(t);
+	f.failSetter("ETIMEDOUT");
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [], "setter never runs for already-valid DACLs");
+	assert.equal(f.probes.user, 1, "one fresh identity batch and no post-write read-back");
+});
+
+// #3580 preserve case: a structurally malformed DACL observation fails before any write, even
+// when an earlier boundary genuinely needs repair (setter untouched for every boundary).
+test("Windows preparation rejects a malformed DACL observation before rewriting any DACL", (t) => {
+	const f = fixture(t);
+	f.nonPrivateBoundary();
+	f.malformedDacl(f.boundary[1]!);
+	assert.throws(() => prepareCandidateOwnerParent(f.commonDir, "win32"), WindowsDaclValidationError);
+	assert.deepEqual(f.probes.enforce, [], "no boundary is rewritten when a fresh observation is malformed");
+});
+
+const EXACT_ACES = "(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+// A well-formed conditional ACE carries one parenthesized condition inside its ACE group; the
+// structural gate must admit it so validation (not the pre-write gate) classifies it repairable.
+test("Windows preparation repairs a conditional-ACE DACL instead of rejecting it before any write", (t) => {
+	const f = fixture(t);
+	f.overrideDacl(f.boundary[1]!, (enforced) => enforced ? `D:P${EXACT_ACES}` : "D:P(XA;OICI;FA;;;WD;(@User.Project == 1))");
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [f.boundary[1]!], "conditional ACE reaches the setter");
+	assert.deepEqual(f.probes.dacl, [...f.boundary, f.boundary[1]!], "post-write validation re-reads the repaired boundary");
+});
+
+// D:PAI is the protected form Windows emits (P + auto-inherited); with exact ACEs it is already
+// valid, so the setter must not run.
+test("Windows preparation keeps an exact D:PAI boundary without rewriting any DACL", (t) => {
+	const f = fixture(t);
+	f.overrideDacl(f.boundary[1]!, `D:PAI${EXACT_ACES}`);
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [], "setter never runs for an exact D:PAI DACL");
+	assert.equal(f.probes.user, 1, "one identity batch, no read-back after a rewrite");
+});
+
+// SDDL emits control flags in the canonical order P, AR, AI. An exact D:PARAI boundary is
+// already private and must be kept without a setter; an unprotected D:ARAI boundary repairs.
+test("Windows preparation keeps an exact D:PARAI boundary without rewriting any DACL", (t) => {
+	const f = fixture(t);
+	f.overrideDacl(f.boundary[1]!, `D:PARAI${EXACT_ACES}`);
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [], "setter never runs for an exact D:PARAI DACL");
+	assert.equal(f.probes.user, 1, "one identity batch, no read-back after a rewrite");
+});
+
+test("Windows preparation repairs an exact-ACE D:ARAI boundary instead of rejecting it before any write", (t) => {
+	const f = fixture(t);
+	f.overrideDacl(f.boundary[1]!, (enforced) => enforced ? `D:P${EXACT_ACES}` : `D:ARAI${EXACT_ACES}`);
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [f.boundary[1]!], "unprotected D:ARAI reaches the setter");
+	assert.deepEqual(f.probes.dacl, [...f.boundary, f.boundary[1]!], "post-write validation re-reads the repaired boundary");
+});
+
+// D:AI carries exact ACEs but no protection (P): it is well-formed, so the gate admits it, and
+// validation classifies it repairable (protection) rather than rejecting it before any write.
+test("Windows preparation repairs an exact-ACE D:AI boundary instead of rejecting it before any write", (t) => {
+	const f = fixture(t);
+	f.overrideDacl(f.boundary[1]!, (enforced) => enforced ? `D:P${EXACT_ACES}` : `D:AI${EXACT_ACES}`);
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [f.boundary[1]!], "unprotected D:AI reaches the setter");
+	assert.deepEqual(f.probes.dacl, [...f.boundary, f.boundary[1]!], "post-write validation re-reads the repaired boundary");
+});
+
+// Conditional expressions can nest more than one level; the structural gate must admit balanced
+// groups of any depth so validation still classifies the ACE as repairable.
+test("Windows preparation repairs a deeply nested conditional-ACE DACL instead of rejecting it before any write", (t) => {
+	const f = fixture(t);
+	f.overrideDacl(f.boundary[1]!, (enforced) => enforced ? `D:P${EXACT_ACES}` : `D:P(XA;OICI;FA;;;WD;(@User.Title=="PM" && (@User.Division=="Finance" || @User.Project == 1)))`);
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [f.boundary[1]!], "nested conditional ACE reaches the setter");
+	assert.deepEqual(f.probes.dacl, [...f.boundary, f.boundary[1]!], "post-write validation re-reads the repaired boundary");
+});
+
+test("Windows preparation rejects an unbalanced nested conditional ACE before rewriting any DACL", (t) => {
+	const f = fixture(t);
+	f.nonPrivateBoundary();
+	f.malformedDacl(f.boundary[1]!, "D:P(XA;OICI;FA;;;WD;(@User.Project == 1)");
+	assert.throws(() => prepareCandidateOwnerParent(f.commonDir, "win32"), WindowsDaclValidationError);
+	assert.deepEqual(f.probes.enforce, [], "no boundary is rewritten when a nested ACE group is unbalanced");
+});
+
+// A closed five-field ACE is well-formed SDDL that fails validation (ace-shape); unlike the
+// unclosed malformed observation above it must be repaired, not rejected pre-write.
+test("Windows preparation repairs a closed five-field ACE instead of rejecting it before any write", (t) => {
+	const f = fixture(t);
+	f.overrideDacl(f.boundary[1]!, (enforced) => enforced ? `D:P${EXACT_ACES}` : "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;SY)(A;OICI;FA;;;BA)");
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [f.boundary[1]!], "closed five-field ACE reaches the setter");
+	assert.deepEqual(f.probes.dacl, [...f.boundary, f.boundary[1]!], "post-write validation re-reads the repaired boundary");
 });
 
 for (const index of [0, 1, 2]) test(`Windows preparation rejects a foreign owner at boundary ${index} before rewriting any DACL`, (t) => {

@@ -51,6 +51,17 @@ session directly — the TUI command and its push-to-talk are not involved.
 | `voice_stop` | Answers `{ ok: true }` immediately (ends recording); the transcript arrives later in a `voice_update` event as `transcript: { text, truncated }`, or the failure as `error: "no_speech" | "decode_failed"`. Refuses `not_recording`. |
 | `voice_cancel` | Discards the recording without transcribing; a no-op when nothing records. |
 
+**Desktop dictation stops after 10 consecutive seconds of quiet**, even if you
+haven't started speaking. Speaking again before then restarts the countdown.
+The app finishes dictation just like `voice_stop`: the text goes into your draft
+without being sent, and a blank transcript reports `no_speech`. Only reaching the
+recording limit marks the transcript as truncated, even if both stops coincide.
+Terminal dictation is unchanged.
+
+The worker measures the microphone level locally in 20 ms windows, not the time
+between partial transcripts. Loud background noise can restart the countdown,
+and very quiet speech can count as silence.
+
 No voice method blocks the serial Desktop RPC channel on capture or decode.
 While recording, the worker re-decodes the accumulated audio every few seconds
 and each text so far travels as a one-shot `partial` in `voice_update` (the

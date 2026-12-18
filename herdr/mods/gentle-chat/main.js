@@ -508,7 +508,8 @@ export default class GentleChat extends View {
     const address = this.address;
     if (!text || !this.key || this.sending) return;
     if (!address && !this.snap) { this.error = "This session publishes no snapshot; it takes no messages from here."; cx.notify(); return; }
-    const pq = this.snap?.pendingQuestion;
+    const snap = this.snap;
+    const pq = snap?.pendingQuestion;
     // "Something else…" was picked: this text is the answer to that question.
     const typedAnswer = this.answered?.custom && pq && this.answered.key === questionKey(pq) ? pq : null;
     // A slash command goes to the TUI as typed; one whose result is a TUI screen (or one this
@@ -532,7 +533,7 @@ export default class GentleChat extends View {
     cx.spawn(async (cx) => {
       try {
         if (typedAnswer) {
-          await this.pressAnswer(cx, address, typedAnswer, { text });
+          await this.pressAnswer(cx, address, typedAnswer, { text }, snap);
           this.sending = false;
           cx.notify();
           return;
@@ -559,7 +560,8 @@ export default class GentleChat extends View {
 
   // Picks option `i` of the open question (a click, or keys 1–N).
   answer(i, cx) {
-    const pq = this.snap?.pendingQuestion;
+    const snap = this.snap;
+    const pq = snap?.pendingQuestion;
     const address = this.address;
     if (!pq || !this.key || this.answered) return;
     const o = askOptions(pq)[i];
@@ -568,24 +570,27 @@ export default class GentleChat extends View {
     this.error = null;
     cx.notify();
     if (o.custom) { this.input.focus(); return; }
-    cx.spawn(async (cx) => { await this.pressAnswer(cx, address, pq, { option: i }); });
+    cx.spawn(async (cx) => { await this.pressAnswer(cx, address, pq, { option: i }, snap); });
   }
 
   // Answers the open question like the person would in the terminal: the session first checks
   // that it is still the open one (by its toolCallId) and names the keys its real list takes
   // (the lists ignore digits); then those keys, and a typed answer, go to the terminal.
-  async pressAnswer(cx, address, pq, answer) {
+  // `snap`: the session's snapshot when the answer was picked, so a view that switched
+  // sessions meanwhile still answers the session that asked.
+  async pressAnswer(cx, address, pq, answer, snap = this.snap) {
     try {
       if (!pq.toolCallId) throw new Error(address ? "Answer it in the Terminal view." : "Answer it in that session's terminal.");
-      if (!address) {
-        // Outside Herdr app: the question's own list takes the answer (T11, answer_question via the
-        // session); the session checks it is still the open one, as for the keys.
-        const r = await sendAction(cx, this.snap, "answer_question", { toolCallId: pq.toolCallId, ...answer, via: "session" });
+      // Outside Herdr app, and for an extension dialog anywhere (it takes no keys): the question's
+      // own list takes the answer (T11, answer_question via the session); the session checks it is
+      // still the open one, as for the keys.
+      if (!address || pq.toolCallId.startsWith("dialog-")) {
+        const r = await sendAction(cx, snap, "answer_question", { toolCallId: pq.toolCallId, ...answer, via: "session" });
         if (!r.ok) throw new Error(r.error?.code === "invalid_action" ? "Answer it in that session's terminal: it started before desktop answers." : errorText(r));
         cx.notify();
         return;
       }
-      const r = await sendAction(cx, this.snap, "answer_question", { toolCallId: pq.toolCallId, ...answer });
+      const r = await sendAction(cx, snap, "answer_question", { toolCallId: pq.toolCallId, ...answer });
       if (!r.ok) {
         if (r.error?.code === "answer_in_terminal") this.later(cx, () => this.toTerminal());
         throw new Error(errorText(r));
@@ -594,7 +599,7 @@ export default class GentleChat extends View {
       // The question may have closed or changed since the session answered: read it again and
       // press nothing unless it is still the same one.
       const still = async () => {
-        const fresh = await readSnapshot(this.snap);
+        const fresh = await readSnapshot(snap);
         if (questionKey(fresh?.pendingQuestion) !== questionKey(pq)) throw new Error("The question changed before the answer was sent; nothing was pressed.");
       };
       await still();

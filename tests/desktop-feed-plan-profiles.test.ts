@@ -119,6 +119,8 @@ function fakeCtx(cwd: string, overrides: Record<string, unknown> = {}) {
 function usageOwner(bus: ReturnType<typeof fakeBus>) {
 	const state = {
 		entries: [] as DesktopUsageOwnerEntry[],
+		/** The owner's store by provider: a scope that stops targeting a provider keeps its snapshot here (S18). */
+		snapshots: new Map<string, ProviderUsage>(),
 		afterRefresh: undefined as DesktopUsageOwnerEntry[] | undefined,
 		refreshes: [] as Array<string | null>,
 		reads: 0,
@@ -127,7 +129,14 @@ function usageOwner(bus: ReturnType<typeof fakeBus>) {
 	bus.on(DESKTOP_USAGE_SERVICE_CHANNEL, (payload) => {
 		const read = (provider?: string) => {
 			state.reads += 1;
-			return { providers: state.entries.filter((entry) => provider === undefined || entry.provider === provider) };
+			return {
+				providers: state.entries
+					.filter((entry) => provider === undefined || entry.provider === provider)
+					.map((entry) => {
+						const snapshot = state.snapshots.get(entry.provider);
+						return snapshot === undefined ? entry : { ...entry, snapshot };
+					}),
+			};
 		};
 		(payload as { respond(service: unknown): void }).respond({
 			schema: DESKTOP_USAGE_SERVICE_SCHEMA,
@@ -230,6 +239,14 @@ function input(overrides: Partial<DesktopFeedInput> = {}): DesktopFeedInput {
 		...overrides,
 	};
 }
+
+/** A provider's recorded snapshot, as the owner keeps it after a fetch: one window. */
+const recorded = (provider: string, usedPercent: number): ProviderUsage => ({
+	provider,
+	plan: undefined,
+	fetchedAt: FETCHED,
+	limits: [{ name: "all", limitReached: false, windows: [{ label: "5h", usedPercent, windowSeconds: 18_000, resetAt: null }] }],
+});
 
 const codexWire = {
 	provider: "openai-codex", status: "ok", plan: "pro", fetchedAt: FETCHED, note: null,
@@ -375,6 +392,75 @@ test("S12: a header-carried snapshot (Claude's 5h and 7d) reaches the feed for t
 	assert.equal(usage.status, "ok");
 	assert.deepEqual(usage.limits[0]!.windows.map((w) => w.label), ["5h", "week"]);
 	assert.deepEqual(usage.providers.map((entry) => entry.provider), ["claude-bridge"]);
+});
+
+test("a late refresh keeps a removed provider's snapshot in the owner, not the panel", async (t) => {
+	const h = harness(t);
+	const owner = usageOwner(h.bus);
+	const percents = (provider: string) => (h.snapshot().usage?.providers ?? []).find((entry) => entry.provider === provider)?.limits.flatMap((limit) => limit.windows.map((window) => window.usedPercent)) ?? [];
+	// The panel's scope: the session's own provider and an external source a routed profile targets.
+	owner.entries = [{ provider: "openai-codex", supported: true, refreshable: true, failed: false }, { provider: "acme-cloud", supported: true, refreshable: true, failed: false }];
+	owner.snapshots.set("openai-codex", CODEX);
+	owner.snapshots.set("acme-cloud", recorded("acme-cloud", 12));
+	await h.start();
+	assert.deepEqual(h.snapshot().usage!.providers.map((entry) => entry.provider), ["openai-codex", "acme-cloud"]);
+	assert.deepEqual(percents("acme-cloud"), [12]);
+	// The routing changes: the settle read (followed by its two follow-up reads) no
+	// longer lists acme, whose snapshot stays in the owner's store and whose
+	// automatic refresh records 73% once it settles.
+	owner.entries = [{ provider: "openai-codex", supported: true, refreshable: true, failed: false }];
+	owner.snapshots.set("acme-cloud", recorded("acme-cloud", 73));
+	h.fire("agent_settled", {}, h.ctx);
+	await h.tick(3);
+	assert.deepEqual(h.snapshot().usage!.providers.map((entry) => entry.provider), ["openai-codex"], "the scoped read drops the provider that left the scope");
+	assert.deepEqual(h.clock.delays(), [], "no read is left pending");
+	// The late recording for the provider that left the scope is announced.
+	for (const fn of owner.observers) fn({ provider: "acme-cloud", usage: recorded("acme-cloud", 73), source: "refresh" });
+	await h.tick(2);
+	assert.deepEqual(h.snapshot().usage!.providers.map((entry) => entry.provider), ["openai-codex"], "an out-of-scope provider is never re-added");
+	assert.deepEqual(owner.refreshes, [], "the feed still fetches nothing itself");
+	// Retained by the owner: once the scope targets acme again, the panel shows what it recorded.
+	owner.entries = [{ provider: "openai-codex", supported: true, refreshable: true, failed: false }, { provider: "acme-cloud", supported: true, refreshable: true, failed: false }];
+	h.fire("agent_settled", {}, h.ctx);
+	await h.tick(3);
+	assert.deepEqual(h.snapshot().usage!.providers.map((entry) => entry.provider), ["openai-codex", "acme-cloud"], "the provider that came back is listed again");
+	assert.deepEqual(percents("acme-cloud"), [73], "the owner kept the snapshot the feed refused to re-add");
+});
+
+test("a recording for a provider still in the panel's scope keeps updating it", async (t) => {
+	const h = harness(t);
+	const owner = usageOwner(h.bus);
+	const percents = (provider: string) => (h.snapshot().usage?.providers ?? []).find((entry) => entry.provider === provider)?.limits.flatMap((limit) => limit.windows.map((window) => window.usedPercent)) ?? [];
+	owner.entries = [{ provider: "openai-codex", supported: true, refreshable: true, failed: false }, { provider: "acme-cloud", supported: true, refreshable: true, failed: false }];
+	owner.snapshots.set("openai-codex", CODEX);
+	owner.snapshots.set("acme-cloud", recorded("acme-cloud", 12));
+	await h.start();
+	// A response-carried snapshot for a provider the scope still targets.
+	owner.snapshots.set("openai-codex", recorded("openai-codex", 41));
+	for (const fn of owner.observers) fn({ provider: "openai-codex", usage: recorded("openai-codex", 41), source: "response" });
+	await h.tick(2);
+	assert.deepEqual(percents("openai-codex"), [41]);
+	assert.deepEqual(h.snapshot().usage!.providers.map((entry) => entry.provider), ["openai-codex", "acme-cloud"], "the rest of the scope stays");
+});
+
+test("a recording announced just before the session detaches never publishes", async (t) => {
+	const h = harness(t);
+	const owner = usageOwner(h.bus);
+	owner.entries = [{ provider: "acme-cloud", supported: true, refreshable: true, failed: false }];
+	owner.snapshots.set("acme-cloud", recorded("acme-cloud", 12));
+	await h.start();
+	const file = desktopFeedFile(h.agentDir, "sess-1");
+	// The owner already holds a different value than the panel, so a read that
+	// answered after the detach would publish a real change if the guard failed.
+	owner.snapshots.set("acme-cloud", recorded("acme-cloud", 73));
+	// The recording's reconcile read is in flight when the session ends.
+	for (const fn of owner.observers) fn({ provider: "acme-cloud", usage: recorded("acme-cloud", 73), source: "refresh" });
+	h.fire("session_shutdown", { reason: "quit" }, h.ctx);
+	assert.equal(existsSync(file), false);
+	await h.tick(2);
+	assert.equal(existsSync(file), false, "a read that answers after the detach publishes nothing");
+	assert.deepEqual(h.clock.delays(), []);
+	assert.deepEqual(owner.refreshes, [], "the detached session never fetches");
 });
 
 test("S12: refresh_usage runs the owner's refresh once, as the TUI panel's r does, and the snapshot follows", async (t) => {

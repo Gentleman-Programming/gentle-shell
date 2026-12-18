@@ -652,6 +652,30 @@ test("parseAnthropicHeaders turns the unified utilization fractions into 5h and 
 	assert.equal(parseAnthropicHeaders({ "anthropic-ratelimit-requests-remaining": "99" }, NOW), undefined);
 });
 
+test("parseAnthropicHeaders keeps a rejection scoped to one model off the plan-wide limit", () => {
+	// pi-claude-bridge reports "You've reached your Fable limit" as status rejected with the
+	// seven_day_overage_included claim while the plan's own windows still have room. Marking the whole
+	// plan spent would cool down every other Claude model (Opus, Sonnet) for days.
+	const headers = {
+		"anthropic-ratelimit-unified-status": "rejected",
+		"anthropic-ratelimit-unified-5h-utilization": "0.12",
+		"anthropic-ratelimit-unified-5h-reset": "1788620161",
+		"anthropic-ratelimit-unified-7d-utilization": "0.59",
+		"anthropic-ratelimit-unified-7d-reset": "1789206961",
+		"anthropic-ratelimit-unified-representative-claim": "seven_day_overage_included",
+	};
+	assert.equal(parseAnthropicHeaders(headers, NOW)?.limits[0].limitReached, false);
+	for (const claim of ["seven_day_opus", "seven_day_sonnet"]) {
+		assert.equal(parseAnthropicHeaders({ ...headers, "anthropic-ratelimit-unified-representative-claim": claim }, NOW)?.limits[0].limitReached, false, claim);
+	}
+	// The plan's own windows, an unnamed rejection and overage still spend the plan.
+	for (const claim of ["five_hour", "seven_day", "overage", undefined]) {
+		const { ["anthropic-ratelimit-unified-representative-claim"]: _drop, ...rest } = headers;
+		const h = claim === undefined ? rest : { ...rest, "anthropic-ratelimit-unified-representative-claim": claim };
+		assert.equal(parseAnthropicHeaders(h, NOW)?.limits[0].limitReached, true, String(claim));
+	}
+});
+
 test("parseUsageHeaders picks whichever provider the headers belong to", () => {
 	assert.equal(parseUsageHeaders({ "x-codex-primary-used-percent": "10", "x-codex-primary-window-minutes": "300" }, NOW)?.provider, "openai-codex");
 	assert.equal(parseUsageHeaders({ "anthropic-ratelimit-unified-5h-utilization": "0.1" }, NOW)?.provider, "anthropic");

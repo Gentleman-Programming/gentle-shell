@@ -3,6 +3,7 @@ import test from "node:test";
 import { validateToolArguments, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import { getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import askUserChoice from "../extensions/ask-user-choice.ts";
+import { askAnswerHandle } from "../lib/desktop-feed-answers.ts";
 
 interface ChoiceResult {
 	content: Array<{ type: string; text: string }>;
@@ -596,6 +597,86 @@ test("ask_user_choice resolves a selection through RPC dialogs on an interactive
 	assert.deepEqual(result.details.selection, { value: options[1]!.value, label: options[1]!.label, index: 2 });
 	assert.equal(result.content[0]?.text, `User selected: 2. ${options[1]!.label} (value: ${options[1]!.value})`);
 	assert.deepEqual(registration.emittedEvents(), RPC_BLOCKED_SEQUENCE);
+});
+
+test("ask_user_choice publishes a desktop answer handle on an interactive RPC host and a session answer wins the race", async (t) => {
+	withInteractiveHostEnv(t);
+	const registration = registerChoiceTool();
+	const { tool } = registration;
+	let releaseSelect!: (value: string | undefined) => void;
+	const selectPromise = new Promise<string | undefined>((resolve) => { releaseSelect = resolve; });
+	const ctx = { mode: "rpc", hasUI: true, ui: { select: async () => selectPromise, input: async () => undefined } };
+	const pending = tool.execute("call-rpc-session", { question: "Proceed?", options, allowCustomResponse: true }, new AbortController().signal, undefined, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	const handle = askAnswerHandle("call-rpc-session");
+	assert.ok(handle, "the RPC branch must publish the desktop answer handle");
+	assert.equal(handle.answer({ option: 1 }), true);
+	const result = await pending;
+	assert.deepEqual(result.details.selection, { value: options[1]!.value, label: options[1]!.label, index: 2 });
+	assert.equal(result.content[0]?.text, `User selected: 2. ${options[1]!.label} (value: ${options[1]!.value})`);
+	assert.deepEqual(registration.emittedEvents(), RPC_BLOCKED_SEQUENCE);
+	// The losing dialog resolves late and must not change the answer or leak the handle.
+	releaseSelect(options[0]!.label);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(handle.answer({ option: 0 }), false, "a second answer after the race is refused");
+	assert.equal(askAnswerHandle("call-rpc-session"), undefined, "the handle is gone once finished");
+});
+
+test("ask_user_choice answers a session text pick through the handle on an interactive RPC host", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerChoiceTool();
+	let releaseSelect!: (value: string | undefined) => void;
+	const selectPromise = new Promise<string | undefined>((resolve) => { releaseSelect = resolve; });
+	const ctx = { mode: "rpc", hasUI: true, ui: { select: async () => selectPromise, input: async () => undefined } };
+	const pending = tool.execute("call-rpc-text", { question: "Explain?", options, allowCustomResponse: true }, new AbortController().signal, undefined, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	const handle = askAnswerHandle("call-rpc-text");
+	assert.ok(handle, "the RPC branch must publish the desktop answer handle");
+	assert.equal(handle.answer({ text: "from the desktop" }), true);
+	const result = await pending;
+	assert.deepEqual(result.details, { question: "Explain?", options, customResponse: "from the desktop" });
+	releaseSelect(undefined);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(askAnswerHandle("call-rpc-text"), undefined);
+});
+
+test("ask_user_choice never opens the custom input when a session answer already won while select was pending", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerChoiceTool();
+	let releaseSelect!: (value: string | undefined) => void;
+	const selectPromise = new Promise<string | undefined>((resolve) => { releaseSelect = resolve; });
+	let inputCalls = 0;
+	const ctx = { mode: "rpc", hasUI: true, ui: { select: async () => selectPromise, input: async () => { inputCalls++; return "late free text"; } } };
+	const pending = tool.execute("call-rpc-late-custom", { question: "Proceed?", options, allowCustomResponse: true }, new AbortController().signal, undefined, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	const handle = askAnswerHandle("call-rpc-late-custom");
+	assert.ok(handle, "the RPC branch must publish the desktop answer handle");
+	assert.equal(handle.answer({ option: 1 }), true);
+	const result = await pending;
+	assert.deepEqual(result.details.selection, { value: options[1]!.value, label: options[1]!.label, index: 2 });
+	// The losing dialog resolves late to the custom label: it must not open a spurious input.
+	releaseSelect(TYPE_YOUR_ANSWER);
+	await new Promise((resolve) => setImmediate(resolve));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(inputCalls, 0, "no ctx.ui.input after the session answer finished the race");
+	assert.equal(askAnswerHandle("call-rpc-late-custom"), undefined, "the handle is gone once finished");
+});
+
+test("ask_user_choice lets the RPC dialog win and refuses a late session answer", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerChoiceTool();
+	let releaseSelect!: (value: string | undefined) => void;
+	const selectPromise = new Promise<string | undefined>((resolve) => { releaseSelect = resolve; });
+	const ctx = { mode: "rpc", hasUI: true, ui: { select: async () => selectPromise, input: async () => undefined } };
+	const pending = tool.execute("call-rpc-dialog", { question: "Proceed?", options }, new AbortController().signal, undefined, ctx);
+	await new Promise((resolve) => setImmediate(resolve));
+	const handle = askAnswerHandle("call-rpc-dialog");
+	assert.ok(handle, "the RPC branch must publish the desktop answer handle");
+	releaseSelect(options[0]!.label);
+	const result = await pending;
+	assert.deepEqual(result.details.selection, { value: options[0]!.value, label: options[0]!.label, index: 1 });
+	assert.equal(handle.answer({ option: 1 }), false, "the losing session path is refused");
+	assert.equal(askAnswerHandle("call-rpc-dialog"), undefined, "no handle leaks after the dialog wins");
 });
 
 test("ask_user_choice resolves a default Type your answer response through ctx.ui.input on an interactive host", async (t) => {

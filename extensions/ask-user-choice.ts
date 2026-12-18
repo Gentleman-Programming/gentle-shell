@@ -210,11 +210,15 @@ function choiceToolResult(params: ChoiceParams, selection: ChoiceResult | undefi
 async function askThroughDialogs(
 	ctx: Pick<ExtensionContext, "ui">,
 	params: ChoiceParams,
+	isFinished: () => boolean = () => false,
 ): Promise<ChoiceResult | undefined> {
 	const labels = params.options.map((choiceOption) => choiceOption.label);
 	const offerCustom = allowsCustomResponse(params) && !labels.includes(CUSTOM_RESPONSE_LABEL);
 	const dialogOptions = offerCustom ? [...labels, CUSTOM_RESPONSE_LABEL] : labels;
 	const picked = await ctx.ui.select(params.question, dialogOptions);
+	// Guard (choice, after select): a session answer may have won the race
+	// while this select was pending; never open the losing branch's input.
+	if (isFinished()) return undefined;
 	if (picked === undefined) return undefined;
 	if (offerCustom && picked === CUSTOM_RESPONSE_LABEL) {
 		const customResponse = await ctx.ui.input(params.question, CUSTOM_RESPONSE_PLACEHOLDER);
@@ -260,11 +264,24 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 					throw new Error("ask_user_choice is unavailable outside the interactive TUI");
 				}
 				let rpcSelection: ChoiceResult | undefined;
+				// Gentle Shell Desktop answers a session outside Herdr app through this handle too:
+				// first answer wins, the losing dialog (or session pick) is discarded by the race
+				// and `finished` refuses any later pick, so no handle leaks past this call.
+				let finished = false;
+				let resolveSessionAnswer!: (result: ChoiceResult) => void;
+				const sessionAnswer = new Promise<ChoiceResult>((resolve) => { resolveSessionAnswer = resolve; });
+				const finish = (result: ChoiceResult) => {
+					if (finished) return;
+					finished = true;
+					resolveSessionAnswer(result);
+				};
+				publishChoiceAnswerHandle(_toolCallId, params, finish, () => finished);
 				try {
 					pi.events.emit(ASK_USER_CHOICE_BLOCKED_EVENT, { active: true });
-					rpcSelection = await askThroughDialogs(ctx, params);
+					rpcSelection = await Promise.race([askThroughDialogs(ctx, params, () => finished), sessionAnswer]);
 				}
 				finally {
+					finished = true;
 					pi.events.emit(ASK_USER_CHOICE_BLOCKED_EVENT, { active: false });
 				}
 				captureAnswer(rpcSelection);

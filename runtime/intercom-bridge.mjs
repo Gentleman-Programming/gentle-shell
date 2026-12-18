@@ -63,6 +63,9 @@ const DECISION_ANSWERS = {
 	too_many_devices: { status: 409, code: "too_many_devices", message: "This machine holds too many credentials" },
 }                                                                                                      ;
 
+/** The longest device or machine name: a `pair --for` credential, a `pair --name` and a linked peer's name. */
+export const INTERCOM_NAME_CHARS = 32;
+
 /** The destination rule both ends apply: a non-empty activation id of at most `activationIdChars` characters. */
 export function isIntercomActivationId(to         )               {
 	return typeof to === "string" && to.length > 0 && to.length <= INTERCOM_LIMITS.activationIdChars;

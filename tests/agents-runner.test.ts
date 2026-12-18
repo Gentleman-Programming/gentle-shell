@@ -1683,10 +1683,13 @@ for (const [platform, detached] of [["win32", false], ["linux", true]] as const)
 
 test("AgentRunner strips the interactive-host signal from every spawned child env", async () => {
 	const { runner, spawnOptions } = harness();
-	runner.run(request({ env: { PATH: "/fixture", [INTERACTIVE_HOST_ENV]: "1" } }));
+	const mixed = { Gentle_Shell_Gpui_Git_Owner: "1", Gentle_Shell_Interactive_Host: "1" };
+	runner.run(request({ env: { PATH: "/fixture", [INTERACTIVE_HOST_ENV]: "1", GENTLE_SHELL_GPUI_GIT_OWNER: "1", ...mixed } }));
 	await tick();
 
 	assert.equal(spawnOptions[0]?.env[INTERACTIVE_HOST_ENV], undefined, "subagent children never see the interactive-host signal");
+	assert.equal(spawnOptions[0]?.env.GENTLE_SHELL_GPUI_GIT_OWNER, undefined);
+	for (const key of Object.keys(mixed)) assert.equal(spawnOptions[0]?.env[key], process.platform === "win32" ? undefined : "1");
 	assert.equal(spawnOptions[0]?.env.PATH, "/fixture", "unrelated inherited env is preserved");
 });
 

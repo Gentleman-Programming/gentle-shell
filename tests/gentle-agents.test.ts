@@ -3686,6 +3686,42 @@ for (const drift of ["loss", "common-dir", "root"] as const) {
 	});
 }
 
+test("writer admission names /reload after git init replaces the session repository, and reload recovers it", async () => {
+	const fixture = realpathSync(mkdtempSync(join(root, "reload-writer-")));
+	const project = join(fixture, "project");
+	const cwd = join(project, "nested");
+	const home = join(fixture, "home");
+	mkdirSync(cwd, { recursive: true });
+	const definitions = join(home, ".pi", "agent", "agents");
+	mkdirSync(definitions, { recursive: true });
+	writeFileSync(join(definitions, "worker.md"), "---\ndescription: fixture\nmodel: offline/good\n---\nFixture");
+	execFileSync("git", ["init", "--quiet", project]);
+	const h = fakePi();
+	const runtime = deps();
+	Object.assign(runtime.deps, { home, resolveWorktree: resolveSessionWorktree });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx } = fakeContext();
+	Object.assign(ctx, { cwd, modelRegistry: { find: () => ({ provider: "offline", id: "good" }) } });
+	ctx.sessionManager.getCwd = () => cwd;
+	const task = { agent: "worker", task: "Implement\n## Allowed edit surfaces\nsrc/app.ts", mode: "background" };
+	// gentle-ai binds review preparation on each session_start; stand in for it.
+	const bind = () => bindSessionRepositoryPreparation(ctx.sessionManager, cwd, async () => true, () => true);
+	await h.fire("session_start", ctx);
+	let unbind = bind();
+	try {
+		execFileSync("git", ["init", "--quiet", cwd]);
+		await assert.rejects(h.tools.get("subagent_run")!.execute("drifted", task, undefined, undefined, ctx), /\/reload/);
+		assert.equal(runtime.children.length, 0, "the replaced repository still fails closed");
+		unbind();
+		await h.fire("session_shutdown", ctx, { reason: "reload" });
+		await h.fire("session_start", ctx, { reason: "reload" });
+		unbind = bind();
+		await h.tools.get("subagent_run")!.execute("reloaded", task, undefined, undefined, ctx);
+		await tick();
+		assert.equal(runtime.children.length, 1, "reload rebinds the session to the repository git init created");
+	} finally { unbind(); await h.fire("session_shutdown", ctx); }
+});
+
 for (const scenario of ["implicit-worker", "explicit-worker", "implicit-gentle-ai-worker", "explicit-gentle-ai-worker", "scope", "task", "mode", "model", "profile-model", "profile-valid", "foreign", "nested", "repository", "print", "cancelled", "missing", "off", "shutdown", "replacement", "changed-id", "during-cancel", "docs", "read-only", "review", "jd"] as const) {
 	test(`bounded writer executor admission before bootstrap: ${scenario}`, async t => {
 		const fixture = realpathSync(mkdtempSync(join(root, "writer-admission-")));

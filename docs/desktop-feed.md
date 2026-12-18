@@ -7,6 +7,18 @@ the same information without attaching to the session. The packaged
 interactive top-level Gentle Shell sessions (the TUI or an interactive RPC host).
 Subagent children, plain Pi, and print/JSON runs publish nothing.
 
+In interactive RPC only, the native GPUI launcher can set
+`GENTLE_SHELL_GPUI_GIT_OWNER=1` alongside `GENTLE_SHELL_INTERACTIVE_HOST=1`.
+This suppresses the shell widget's background Git scans, not explicit Changes
+or diff reads. Neither signal is passed to subagents.
+
+When GPUI owns Git, the desktop feed also skips Git on its first flush and
+after settled turns unless `HERDR_ENV=1`. The feed still publishes the rest of
+the snapshot, but external readers (including Herdr watching from elsewhere)
+see `null` for `project.branch`, `project.dirty` and `changes` when scans are
+skipped. That means unknown, not a clean worktree. TUI sessions and interactive
+RPC sessions without GPUI ownership still scan as usual.
+
 ## Location
 
 ```
@@ -79,7 +91,7 @@ gone or that were not updated for a day. The folder is created `0700` and files
 | `permission` | `mode` (`normal`, `auto`, `yolo`, `super-yolo`), `defaultMode`, `yolo`, `detail` |
 | `statuses`, `integrations` | always `null` (pi exposes extension statuses only to the footer owner) |
 | `todo` | `items[]` (`id`, `title`, `state`, `note`), `progress` (`done`, `total`, `open`), `current`, `truncated` |
-| `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan. An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
+| `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan or when no changes are known and the inventory is incomplete (`project.dirty` is then also `null`). An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
 | `agents` | `items[]` (`id`, `name`, `role` = `null`, `state`, `step`, `model`, `thinking`, `spend`), `active`, `spend` |
 | `jobs` | `running[]` and `recent[]` (finished tail) with `startedAt`, `endedAt`, `exitCode`, `elapsedMs` at write time |
 | `review` | `state`, `label`, `scope` |
@@ -90,15 +102,37 @@ gone or that were not updated for a day. The folder is created `0700` and files
 
 `pendingQuestion.kind` is `choice` (`ask_user_choice`), `questionnaire`
 (`ask_user_question`), `prompt` (an extension dialog: `promptKind` is `select`,
-`confirm`, `input` or `editor`) or `consent` (a blocker without content, such as
-review consent; `question` is its label). Ask tool questions carry `tool` and
+`confirm`, `input` or `editor`) or `consent` (review consent, or a blocker without
+content; `question` is its title or label). Ask tool questions carry `tool` and
 `toolCallId`, the flattened first `question`, `header`, `options`
 (`label`, `description`), `multi`, `custom`, and every question in `questions`.
 Opaque answer tokens (`ask_user_choice` option values) are never written.
-`terminalOnly` is `true` when the desktop must not pick an answer: prompts,
-consent, several questions or a multi-select question, and a provider consent or
-maintenance authorization the agent relays through an ask tool (below). The
-desktop then shows the options for reading only, with "Answer in Terminal".
+
+Every `confirm`, `select` and `input` an extension opens, and the TUI's review
+consent, is published while it is open with `toolCallId` `dialog-<n>` (its id for
+`answer_question`), its title as `question`, a confirm's message as `header`, its
+choices as `options` (a confirm: `Yes`, `No`; review consent: its three actions)
+and `custom: true` for an input; the newest open dialog is the one shown. The
+feed wraps the `ctx.ui` object every extension shares once per session
+(lib/desktop-feed-dialogs.ts): whichever side answers first, the terminal or the
+desktop, wins, and a desktop answer dismisses the terminal dialog through its
+signal. An `editor` and other custom components have no such id, and neither has a dialog
+the feed cannot publish whole (more than 10 options, an option over 500 characters, or a title
+or message over 2000): it stays in the terminal, so a client never confirms what it cannot show.
+
+`terminalOnly` is `true` when the desktop must not pick an answer: several
+questions or a multi-select question, an `editor`, and a blocker without content.
+The desktop then shows the options for reading only, with "Answer in Terminal".
+A review consent the agent relays through an ask tool is answered like any
+question.
+
+The inbox trusts any process of the owner's user, the agent's own tools included
+(the path guard in extensions/gentle-ai.ts is best effort), so a misbehaving
+agent that gets past it could answer its own dialog or consent; the owner chose
+that trust to answer every session from anywhere. Actions run one at a time, so
+the session's own confirmation of a permission escalation is never answered
+through the inbox: the answer waits behind the escalation, which is refused when
+its confirmation times out.
 
 `usage` follows the panel's own fetches; the feed never asks a provider itself.
 gentle-shell fetches when the session starts (forced) and after each turn (at most
@@ -208,7 +242,7 @@ whole `<agentDir>/desktop/` folder like any other sensitive path. An action file
 | `send_prompt` | `{ text }` (1-4000 characters, not blank; new lines and tabs, no other control character; a CRLF line end counts as one new line) | pi's `sendUserMessage`, as if typed in the session's editor and submitted: a prompt while the agent is idle, a steer while it works (the TUI's Enter); trimmed like the editor. Refused with `question_open` while a question, an extension prompt or a consent is open. A prompt template or a skill (`/review …`, `/skill:…`) expands as in the editor; a pi built-in command, an extension command (`/gentle:mode`, …) or a `!` shell line is refused with `terminal_command` (they are TUI code with their own authority); a `/word` no command owns is plain text. Answers `{ queued }`. While pi runs a manual compaction (`/compact`) or a `/tree` navigation it refuses prompts, so the session holds the text, as the TUI editor queues it, and submits it once pi takes prompts again; it answers `{ queued: true, after: "compaction" }` (`{ queued: true }` when pi is busy with no agent run the session heard of yet). One prompt is held at a time: another one is refused with `session_compacting`; a held prompt the session ends before submitting is dropped with an error in that session's UI |
 | `refresh_usage` | `{}` or `{ provider }` (1-128 characters) | the usage owner's forced refresh, as desktop RPC `refresh_subscription_usage` and the TUI usage panel's `r`; answers `{ providers: [{ provider, status, refresh? }] }` (`refresh`: `unsupported` for a provider whose windows only come with responses, `out_of_scope` for a provider the session does not target); the snapshot's `usage` follows |
 | `apply_profile` | `{ name }` or `{ name, confirmation }` (each 1-128 characters) | `/gentle:profiles`' own "Use in this session", as desktop RPC `apply_profile` with mode `session` (never the global default, never another mode): the owner checks the name and binds the profile to this session. Answers `{ profile, mode, status, notes }` (`applied` or `not_applied`, with the screen's notices), or `status: "confirmation_required"` with `confirmation` `{ title, message, token }`: the desktop shows that dialog and, on Confirm, sends the same action with `confirmation: token` (the owner accepts it only while its dialog would still say the same). Owner refusals keep their codes: `unknown_profile`, `profile_apply_busy`, `profiles_unavailable`. Like `/gentle:profiles`, it also runs while the session works |
-| `answer_question` with `via: "session"` | `{ toolCallId, option, via }` or `{ toolCallId, text, via }` | the same checks as the key path (still the open question, answerable from the desktop, an existing option or the list's free-text row), then the ask tool's own list takes the answer, exactly as a click or Enter in it would; answers `{ toolCallId, answered: true }`, or `answer_in_terminal` ("Answer this question in that session's terminal.") when the list has no handle (a Gentle Shell older than this one) |
+| `answer_question` with `via: "session"` | `{ toolCallId, option, via }` or `{ toolCallId, text, via }` | the same checks as the key path (still the open question, answerable from the desktop, an existing option or the list's free-text row), then the ask tool's own list takes the answer, exactly as a click or Enter in it would; answers `{ toolCallId, answered: true }`, or `answer_in_terminal` ("Answer this question in that session's terminal.") when the list has no handle (a Gentle Shell older than this one). A `dialog-<n>` id answers that open dialog instead: `option` picks one of its `options` (a confirm's `Yes` is 0), `text` answers an input; `invalid_action` when the dialog cannot take it, `question_mismatch` once it is closed. A dialog is answered only this way, never by keys |
 
 The session refuses, removes and answers (code in `error.code`) a file that is a
 link, not a private regular file (`unsafe_file`), over 16 KiB (`too_large`), older

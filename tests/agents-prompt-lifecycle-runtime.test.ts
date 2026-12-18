@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type AssistantMessage, type FauxResponseFactory } from "@earendil-works/pi-ai";
@@ -661,6 +662,60 @@ test("intercom_read reads nothing in a run the user did not start; the next user
 	await host.session.prompt("anything new?");
 	assert.deepEqual(notices(), [NOTICE_ONE], "the message was still queued");
 	assert.deepEqual(readMessages(lastRead()), { messages: fromPeer(peerId, ["remote-5a10"]), after: "" });
+});
+
+test("a steer typed during a run does not make a later run the user did not start a user turn", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, listed, send, lastRead, readTool, peerId } = await linkedHost(t);
+	await host.session.prompt("/gentle:intercom on Backend");
+	const [activation] = await listed();
+	assert.equal(await send(activation!.activationId, "remote-8c42"), "admitted");
+	const held = host.hold("turn");
+	const run = host.session.prompt("a user turn that reads nothing");
+	await held.reached;
+	// An extension prompt whose input ran before the steer, then starts its own run after this one ends.
+	const parked = host.holdInput();
+	const nudge = host.session.prompt("an extension nudge", { source: "extension" });
+	await parked.reached;
+	await host.session.prompt("a steer typed while the run streams", { streamingBehavior: "steer" });
+	held.release();
+	await run;
+	readTool();
+	parked.release();
+	await nudge;
+	assert.equal(lastRead(), "intercom_read only runs during a turn you started.");
+	readTool();
+	await host.session.prompt("anything new?");
+	assert.deepEqual(readMessages(lastRead()), { messages: fromPeer(peerId, ["remote-8c42"]), after: "" }, "the message was still queued");
+});
+
+test("a read the opt-in ended during says the intercom went off, not that nothing waits", { timeout: BOUND_MS * 4 }, async (t) => {
+	const host = await createHost(t);
+	const path = await intercomDaemonSocket(host.agentDir);
+	t.after(() => rmSync(dirname(path), { recursive: true, force: true }));
+	// A daemon that registers, counts one message, and never answers the drain.
+	let drainReached!: () => void;
+	const drained = new Promise<void>((resolve) => { drainReached = resolve; });
+	const sockets = new Set<Socket>();
+	const server = createServer((socket) => {
+		sockets.add(socket);
+		socket.setEncoding("utf8").on("data", (chunk: string) => {
+			for (const line of chunk.split("\n").filter(Boolean)) {
+				const { op } = JSON.parse(line) as { op: string };
+				if (op === "drain") drainReached();
+				else socket.write(`${JSON.stringify(op === "count" ? { ok: true, count: 1 } : { ok: true })}\n`);
+			}
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(path, resolve));
+	t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+	const lastRead = () => host.session.sessionManager.getEntries().flatMap((entry) => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "intercom_read" ? [textOf(entry.message.content)] : []).at(-1);
+	await host.session.prompt("/gentle:intercom on Backend");
+	host.reply(fauxAssistantMessage(fauxToolCall("intercom_read", {}), { stopReason: "toolUse" }));
+	const turn = host.session.prompt("read my messages");
+	await drained;
+	await host.session.prompt("/gentle:intercom off");
+	await turn;
+	assert.equal(lastRead(), "Intercom went off for this session; no intercom messages were read.");
 });
 
 test("intercom_read on a daemon that went away during the turn: one notification, the tool goes, the result says so", { timeout: BOUND_MS * 4 }, async (t) => {

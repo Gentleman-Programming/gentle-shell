@@ -471,6 +471,8 @@ function routingConsumerFixture(t: test.TestContext, agents = ["worker"]) {
 	];
 	let onConfirm: (title: string, message: string) => Promise<boolean> = async () => true;
 	const confirmCalls: Array<[string, string]> = [];
+	const selectCalls: Array<[string, string[]]> = [];
+	const selectAnswers: string[] = [];
 	const ctx = {
 		cwd: root,
 		hasUI: true,
@@ -485,6 +487,12 @@ function routingConsumerFixture(t: test.TestContext, agents = ["worker"]) {
 			confirm: async (title: string, message: string) => {
 				confirmCalls.push([title, message]);
 				return onConfirm(title, message);
+			},
+			select: async (title: string, options: string[]) => {
+				selectCalls.push([title, options]);
+				const answer = selectAnswers.shift();
+				assert.ok(answer && options.includes(answer), `unexpected select prompt: ${title}`);
+				return answer;
 			},
 			notify(message: string, severity: string) { notifications.push({ message, severity }); },
 			input: async (title: string, placeholder?: string) => {
@@ -520,8 +528,9 @@ function routingConsumerFixture(t: test.TestContext, agents = ["worker"]) {
 		// swaps in a real session manager it can append to and corroborate.
 		useSessionManager(manager: unknown) { (ctx as { sessionManager: unknown }).sessionManager = manager; },
 		rejectThinkingLevel() { thinkingRejects = true; },
-		confirmCalls,
+		confirmCalls, selectCalls,
 		onConfirm(handler: (title: string, message: string) => Promise<boolean>) { onConfirm = handler; },
+		answerSelect(answer: string) { selectAnswers.push(answer); },
 		onPanel(action: typeof onPanel) { onPanel = action; },
 		onInput(action: (panel: RoutingConsumerPanel) => void) { onInput = action; },
 		answerInputs(...answers: Array<string | undefined>) { inputAnswers.push(...answers); },
@@ -2631,6 +2640,7 @@ test("applying a populated profile whose routes already match skips the confirma
 	applyOnce(fixture);
 	await fixture.run("gentle:profiles");
 
+	assert.deepEqual(fixture.selectCalls, [], "a clean profile does not ask which version to use");
 	assert.equal(fixture.confirmCalls.length, 0, "a no-op populated apply must not ask for confirmation");
 	assert.ok(
 		fixture.notifications.some((entry) => entry.severity === "info" && /already matches the current global routing/.test(entry.message)),
@@ -4690,28 +4700,180 @@ test("the panel Enter path with the saved routes in another key order keeps no d
 	assert.deepEqual(Object.keys(reopened?.config ?? {}), ["worker", "reviewer"], "the next visit shows the saved profile, not a carried draft");
 });
 
-test("the panel Make default still saves unsaved routing edits first (#3840)", async (t) => {
-	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
+const defaultChoices = ["Save and make default", "Make the saved version default", "Cancel"] as const;
+const [saveAndDefault, savedVersionDefault, cancelDefault] = defaultChoices;
+
+for (const [choice, edits] of [
+	[saveAndDefault, "routing"],
+	[saveAndDefault, "workflow"],
+	[savedVersionDefault, "routing"],
+	[cancelDefault, "routing"],
+	[undefined, undefined],
+] as const) {
+	test(`Make default (#3845): ${choice ?? "no choice"}, ${edits ?? "no"} edits`, async (t) => {
+		const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+		const team = { worker: { model: "openai/alpha" } };
+		const edited = { worker: { model: "openai/beta" } };
+		const old = { worker: { model: "openai/gamma" } };
+		const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+		writeStore({ team, old }, "old");
+		writeSettings();
+		writeFileSync(fixture.globalPath, json(old));
+		const manager = profileActionManager(fixture.root);
+		fixture.useSessionManager(manager);
+		const paths = [storePath, fixture.globalPath, settingsPath, manager.getSessionFile()!];
+		const bytes = () => paths.map((path) => readFileSync(path, "utf8"));
+		const before = bytes();
+		if (choice) fixture.answerSelect(choice);
+		const expectedRouting = choice === saveAndDefault && edits === "routing" ? edited : team;
+		fixture.onConfirm(async (title, message) => {
+			assert.deepEqual(fixture.selectCalls, choice ? [['Make default for "team"?', defaultChoices]] : []);
+			assert.deepEqual(bytes(), before, "selecting a version does not write before confirmation");
+			assert.equal(title, 'Apply profile "team"?');
+			assert.ok(message.includes(`openai/gamma → ${expectedRouting.worker.model}`), message);
+			return true;
+		});
+		let acted = false;
+		fixture.onInput((panel) => {
+			if (acted) return panel.handleInput("\x1b");
+			acted = true;
+			if (shownProfile(panel) !== "team") panel.handleInput("\x1b[D");
+			assert.equal(shownProfile(panel), "team");
+			if (edits === "routing") {
+				chooseAgent(panel, "worker");
+				chooseModel(panel, "beta");
+			} else if (edits === "workflow") {
+				panel.handleInput("w");
+				panel.handleInput("c");
+			}
+			panel.handleInput("d");
+		});
+		await fixture.run("gentle:profiles");
+		assert.deepEqual(fixture.selectCalls, choice ? [['Make default for "team"?', defaultChoices]] : []);
+		const footer = profilesPanelFooter(fixture.panels.at(-1)!);
+		if (choice === cancelDefault) {
+			assert.deepEqual(fixture.confirmCalls, []);
+			assert.deepEqual(bytes(), before, "Cancel keeps both shared files, settings and the session record byte-identical");
+			assert.equal(footer, '"team" was not made the default.');
+		} else {
+			assert.equal(fixture.confirmCalls.length, 1);
+			const expectedWorkflow = edits === "workflow" ? { workflow: { team: { orchestratorMode: "full-delegation", controlledEngineering: true } } } : {};
+			assert.deepEqual(bytes(), [json({ kind: PROFILES_KIND, version: PROFILES_VERSION, profiles: { team: expectedRouting, old }, active: "team", ...expectedWorkflow }), json(expectedRouting), before[2], before[3]]);
+			assert.equal(footer, (choice === saveAndDefault ? 'Saved "team". ' : '') + '"team" is the default for new sessions.');
+		}
+		const retainsDraft = choice === savedVersionDefault || choice === cancelDefault;
+		let reopened = "";
+		fixture.onInput((panel) => {
+			if (shownProfile(panel) !== "team") panel.handleInput("\x1b[D");
+			reopened = stripAnsi(renderComponent(panel));
+			panel.handleInput("\x1b");
+		});
+		await fixture.run("gentle:profiles");
+		if (retainsDraft) assert.match(reopened, /● 1 unsaved/);
+		else assert.doesNotMatch(reopened, /unsaved/);
+		assert.ok(screenWorkerRow(reopened).includes((retainsDraft ? edited : expectedRouting).worker.model));
+	});
+}
+
+for (const [edit, approved] of [["workflow", false], ["workflow", true], ["routing", true]] as const) {
+	test(`Make default confirms ${edit} saves when global routing already matches (#3845): ${approved ? "Yes" : "No"}`, async (t) => {
+		const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+		const saved = { worker: { model: "openai/alpha" } };
+		const global = edit === "workflow" ? saved : { worker: { model: "openai/beta" } };
+		const json = (value: unknown) => JSON.stringify(value, null, 2) + "\n";
+		writeStore({ team: saved }, "team");
+		writeSettings();
+		writeFileSync(fixture.globalPath, json(global));
+		// Seed matching materialized routing so there is no routing effect to approve.
+		const workerPath = join(fixture.root, ".pi", "agents", "worker.md");
+		const subagentsPath = join(fixture.root, ".pi", "subagents.json");
+		writeMarkdown(workerPath, `---\nname: worker\ndescription: Worker\nmodel: ${global.worker.model}\n---\nbody\n`);
+		writeFileSync(subagentsPath, json({ model_profiles: { worker: global.worker } }));
+		const manager = profileActionManager(fixture.root);
+		fixture.useSessionManager(manager);
+		const paths = [storePath, fixture.globalPath, settingsPath, manager.getSessionFile()!, workerPath, subagentsPath, join(fixture.agentHome, "subagents.json")];
+		const bytes = () => paths.map((path) => existsSync(path) ? readFileSync(path, "utf8") : undefined);
+		const before = bytes();
+		fixture.answerSelect(saveAndDefault);
+		fixture.onConfirm(async (title, message) => {
+			assert.deepEqual(fixture.selectCalls, [['Make default for "team"?', defaultChoices]]);
+			assert.deepEqual(bytes(), before, "the first question alone must not save anything");
+			assert.equal(title, 'Apply profile "team"?');
+			assert.match(message, /already matches the current global routing/);
+			assert.match(message, /profiles\.json/);
+			if (edit === "workflow") {
+				assert.match(message, /Orchestrator mode: organic → full-delegation/);
+				assert.match(message, /Controlled Engineering: off → on/);
+			} else assert.match(message, /worker: openai\/alpha → openai\/beta/);
+			return approved;
+		});
+		let acted = false;
+		fixture.onInput((panel) => {
+			if (acted) return panel.handleInput("\x1b");
+			acted = true;
+			if (edit === "workflow") {
+				panel.handleInput("w");
+				panel.handleInput("c");
+			} else {
+				chooseAgent(panel, "worker");
+				chooseModel(panel, "beta");
+			}
+			panel.handleInput("d");
+		});
+		await fixture.run("gentle:profiles");
+		assert.equal(fixture.confirmCalls.length, 1, "saving a dirty profile must still confirm when routing matches");
+		assert.deepEqual(fixture.liveSwitches, []);
+		const footer = profilesPanelFooter(fixture.panels.at(-1)!);
+		if (approved) {
+			const workflow = edit === "workflow" ? { workflow: { team: { orchestratorMode: "full-delegation", controlledEngineering: true } } } : {};
+			assert.equal(readFileSync(storePath, "utf8"), json({ kind: PROFILES_KIND, version: PROFILES_VERSION, profiles: { team: global }, active: "team", ...workflow }));
+			assert.deepEqual(bytes().slice(1, 4), before.slice(1, 4), "global routing, settings and the session record stay byte-identical");
+			assert.equal(footer, 'Saved "team". "team" is the default for new sessions.');
+		} else {
+			assert.deepEqual(bytes(), before, "No leaves every file byte-identical");
+			assert.doesNotMatch(footer, /Saved/);
+		}
+		const reopened = await openedScreen(fixture);
+		if (approved) assert.doesNotMatch(reopened, /unsaved/);
+		else assert.match(reopened, /● 2 unsaved/, "both workflow edits are still drafts after reopening");
+	});
+}
+
+test("Make default refuses the saved version when its revision changes at confirmation (#3845, #3852)", async (t) => {
+	const { fixture, storePath, settingsPath, writeStore, writeSettings } = profilesStoreFixture(t);
+	const team = { worker: { model: "openai/alpha" } };
+	const old = { worker: { model: "openai/gamma" } };
+	writeStore({ team, old }, "old");
 	writeSettings();
-	writeStore({ team: { worker: { model: "openai/alpha" } }, old: {} }, "old");
-	const manager = profileActionManager(fixture.root);
-	const edited = { worker: { model: "openai/edited" } };
-	let screens = 0;
-	const ui = {
-		notify() {},
-		confirm: async () => true,
-		custom: async () => {
-			screens += 1;
-			return screens === 1 ? { type: "apply-global", name: "team", config: edited } : { type: "close" };
-		},
-		input: async () => undefined,
-	};
-	const ctx = { cwd: fixture.root, hasUI: true, ui, sessionManager: manager } as unknown as ExtensionContext;
-	const live = { setModel: async () => true, setThinkingLevel() {}, getThinkingLevel(): ThinkingLevel { return "medium"; } };
-	await __testing.openProfilesPanelLoop(ctx, live, "team");
-	const store = readValidProfilesStore(storePath);
-	assert.equal(store.profiles.team?.worker?.model, "openai/edited", "Make default saves what you see");
-	assert.equal(store.active, "team");
+	writeFileSync(fixture.globalPath, '{"worker":{"model":"openai/gamma"}}\n');
+	const bytes = () => [storePath, fixture.globalPath, settingsPath].map((path) => readFileSync(path, "utf8"));
+	const before = bytes();
+	let otherWrite: string | undefined;
+	fixture.answerSelect(savedVersionDefault);
+	fixture.onConfirm(async (_title, message) => {
+		assert.deepEqual(fixture.selectCalls, [['Make default for "team"?', defaultChoices]]);
+		assert.match(message, /openai\/gamma → openai\/alpha/);
+		assert.deepEqual(bytes(), before);
+		writeStore({ team: { worker: { model: "openai/alpha", thinking: "high" } }, old }, "old");
+		otherWrite = readFileSync(storePath, "utf8");
+		return true;
+	});
+	let acted = false;
+	fixture.onInput((panel) => {
+		if (acted) return panel.handleInput("\x1b");
+		acted = true;
+		if (shownProfile(panel) !== "team") panel.handleInput("\x1b[D");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput("d");
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(fixture.confirmCalls.length, 1);
+	assert.deepEqual(bytes(), [otherWrite, before[1], before[2]]);
+	const reopened = fixture.panels.at(-1)!;
+	assert.equal(profilesPanelFooter(reopened), '"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.');
+	assert.match(reopened, /● 1 unsaved/);
+	assert.match(screenWorkerRow(reopened), /openai\/beta\s+high/);
 });
 
 // #3739: a profiles screen keeps the store it loaded at open. Every write must
@@ -4728,6 +4890,7 @@ async function staleProfilesScreen(
 		other: (writeStore: (profiles: Record<string, unknown>, active?: string) => void, storePath: string) => void;
 		actions: unknown[];
 		confirm?: boolean;
+		defaultChoice?: typeof saveAndDefault;
 		input?: string;
 		/** Corre después de abrir la pantalla y antes de la acción: simula otra sesión o una falla. */
 		beforeAction?: (fixture: { agentHome: string }) => void;
@@ -4746,6 +4909,10 @@ async function staleProfilesScreen(
 	const ui = {
 		notify() {},
 		confirm: async () => { confirms += 1; return options.confirm ?? true; },
+		select: async (_title: string, choices: string[]) => {
+			assert.ok(options.defaultChoice && choices.includes(options.defaultChoice), "unexpected Make default choice");
+			return options.defaultChoice;
+		},
 		custom: async (factory: (tui: unknown, theme: Theme, keybindings: unknown, done: (result: unknown) => void) => RoutingConsumerPanel) => {
 			if (screens.length === 0) {
 				options.other(writeStore, storePath);
@@ -4810,6 +4977,7 @@ test("Make default answered Yes keeps another session's change to another profil
 			shown: "fast",
 			other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }, "team"),
 			actions: [{ type: "apply-global", name: "fast", config }],
+			defaultChoice: config.worker.model === "openai/gamma" ? saveAndDefault : undefined,
 			confirm: true,
 		});
 		const store = readValidProfilesStore(storePath);
@@ -4827,6 +4995,7 @@ test("Make default answered No leaves profiles.json byte-identical, even with un
 		shown: "fast",
 		other: (writeStore) => writeStore({ team: staleTeamAfter, fast: { worker: { model: "openai/beta" } } }, "team"),
 		actions: [{ type: "apply-global", name: "fast", config: { worker: { model: "openai/gamma" } } }],
+		defaultChoice: saveAndDefault,
 		confirm: false,
 	});
 	assert.equal(confirms, 1, "the confirmation was asked");
@@ -4857,6 +5026,7 @@ test("Make default refuses to save a profile another session changed, writing no
 		shown: "team",
 		other: (writeStore) => writeStore({ team: staleTeamAfter, old: {} }, "old"),
 		actions: [{ type: "apply-global", name: "team", config: edited }],
+		defaultChoice: saveAndDefault,
 		confirm: true,
 	});
 	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the save nor the claim was written");
@@ -4987,6 +5157,7 @@ test("declining Make default keeps a carried draft even if another session alrea
 	await fixture.run("gentle:profiles");
 	writeStore({ team: { worker: { model: "openai/beta" } } }, "team");
 	const before = readFileSync(storePath, "utf8");
+	fixture.answerSelect(saveAndDefault);
 	fixture.onConfirm(async () => false);
 	let visits = 0;
 	fixture.onInput((panel) => {
@@ -5139,6 +5310,7 @@ test("Make default refuses a profile another session deleted, writing nothing (#
 		shown: "team",
 		other: (writeStore) => writeStore({ old: {} }, "old"),
 		actions: [{ type: "apply-global", name: "team", config: edited }],
+		defaultChoice: saveAndDefault,
 		confirm: true,
 	});
 	assert.equal(readFileSync(storePath, "utf8"), afterOther, "neither the save nor the claim was written");
@@ -5194,6 +5366,7 @@ test("a failed Make default with no previous default clears the claim it made (#
 		beforeAction: ({ agentHome }) => writeFileSync(join(agentHome, "settings.json"), "{ not json\n"),
 		other: (writeStore) => writeStore({ team: { worker: { model: "openai/alpha" } }, old: {} }),
 		actions: [{ type: "apply-global", name: "team", config: { worker: { model: "openai/alpha" }, orchestrator: { model: "openai/alpha", thinking: "high" } } }],
+		defaultChoice: saveAndDefault,
 		confirm: true,
 	});
 	assert.equal(readValidProfilesStore(storePath).active, undefined, "a profile whose apply failed is not left as the default");
@@ -6943,6 +7116,7 @@ test("declining Make default does not leave a draft on the former snapshot tab (
 	const sharedBytes = () => [readFileSync(storePath, "utf8"), readFileSync(fixture.globalPath, "utf8")];
 	const sharedBefore = sharedBytes();
 	const recordBefore = readFileSync(sessionPath, "utf8");
+	fixture.answerSelect(saveAndDefault);
 	fixture.onConfirm(async () => false);
 	applyOnce(fixture, "team");
 	await fixture.run("gentle:profiles");
@@ -6981,6 +7155,7 @@ test("Make default from the snapshot tab still refuses a stale saved revision (#
 	writeFileSync(fixture.globalPath, globalBefore);
 	bindSessionProfile(fixture.sessionId, "team", copy, { snapshot: true });
 	let otherWrite: string | undefined;
+	fixture.answerSelect(saveAndDefault);
 	fixture.onConfirm(async () => {
 		writeStore({ team: { worker: { model: "openai/alpha", thinking: "high" } }, other: {} }, "other");
 		otherWrite = readFileSync(storePath, "utf8");
@@ -6988,7 +7163,7 @@ test("Make default from the snapshot tab still refuses a stale saved revision (#
 	});
 	applyOnce(fixture, "team");
 	await fixture.run("gentle:profiles");
-	assert.equal(fixture.confirmCalls.length, 1, "only the existing guarded confirmation is shown");
+	assert.equal(fixture.confirmCalls.length, 1, "the existing guarded confirmation still follows the choice");
 	assert.match(fixture.confirmCalls[0]![1], /openai\/beta/);
 	assert.equal(readFileSync(storePath, "utf8"), otherWrite);
 	assert.equal(readFileSync(fixture.globalPath, "utf8"), globalBefore);

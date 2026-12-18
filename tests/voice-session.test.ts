@@ -402,6 +402,21 @@ test("a transcript split inside UTF-8 characters at any byte is decoded exactly"
 	}
 });
 
+test("a session forwards the silence opt-in and retains the autonomous transcript", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const run = scripted(fixture, { stopOnSilence: true });
+	const started = run.session.start();
+	await run.until(() => run.workers.length === 1);
+	run.worker().say({ type: "recording" });
+	await started;
+	run.worker().say({ type: "transcribing" });
+	run.worker().say({ type: "result", text: "finished", truncated: false });
+	run.worker().exit();
+	await run.until(() => run.session.state === "finished");
+	assert.deepEqual(await run.session.stop(), { text: "finished", truncated: false });
+	assert.equal(run.worker().received[0]!.stopOnSilence, true);
+});
+
 test("a transcript produced by the recording limit is returned by a later stop", async (t) => {
 	const fixture = await installFixture(t, "linux-x64");
 	const run = scripted(fixture, { maxRecordingMs: 1000 });
@@ -443,6 +458,7 @@ test("onPartial forwards live partials and the start request enables them", asyn
 	await run.until(() => run.workers.length === 1);
 	run.worker().say({ type: "recording" });
 	await starting;
+	assert.equal(run.worker().received[0]!.stopOnSilence, undefined);
 	assert.equal(run.worker().received[0]!.partials, true);
 	run.worker().say({ type: "partial", text: "hola" });
 	run.worker().say({ type: "partial", text: "hola mundo" });

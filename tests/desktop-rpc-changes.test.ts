@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
-import shell, { shellGitRunner, shellUntrackedLines, type ShellDeps } from "../extensions/gentle-shell.ts";
+import shell, { backgroundChangeRefreshesSettled, shellGitRunner, shellUntrackedLines, type ShellDeps } from "../extensions/gentle-shell.ts";
 import { loadFileDiff } from "../lib/change-diff.ts";
 import {
 	CHANGE_NOT_FOUND,
@@ -192,7 +192,7 @@ function tempRepo(t: test.TestContext) {
 type RunnerFor = (cwd: string, maxBuffer?: number) => GitRunner;
 const realGit: RunnerFor = (cwd, maxBuffer) => shellGitRunner(cwd, process.env, undefined, maxBuffer);
 
-function app(t: test.TestContext, root: string, options: Pick<Partial<ShellDeps>, "changesLineCache" | "changesCacheDirectory"> & { gitRunner?: RunnerFor; withOwner?: boolean } = {}) {
+function app(t: test.TestContext, root: string, options: Pick<Partial<ShellDeps>, "changesLineCache" | "changesCacheDirectory"> & { gitRunner?: RunnerFor; withOwner?: boolean; env?: NodeJS.ProcessEnv } = {}) {
 	const previous = process.env[INTERACTIVE_HOST_ENV];
 	process.env[INTERACTIVE_HOST_ENV] = "1";
 	t.after(() => {
@@ -216,7 +216,7 @@ function app(t: test.TestContext, root: string, options: Pick<Partial<ShellDeps>
 	let gitCalls = 0;
 	if (options.withOwner !== false) {
 		const runner = options.gitRunner ?? realGit;
-		shell(pi, { GENTLE_PI_SHELL_CHANGES_POLL_MS: "60000", GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
+		shell(pi, { ...options.env, GENTLE_PI_SHELL_CHANGES_POLL_MS: "60000", GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, {
 			resolveWorktree: () => ({ root, commonDir: join(root, ".git") }),
 			devBinary: () => undefined,
 			...(options.changesLineCache ? { changesLineCache: options.changesLineCache } : {}),
@@ -247,6 +247,38 @@ function app(t: test.TestContext, root: string, options: Pick<Partial<ShellDeps>
 			return published[0] as { ok: boolean; data?: any; error?: { code: string; message: string } };
 		},
 	};
+}
+
+test("GPUI-owned RPC skips background Changes but explicit reads see external edits", async (t) => {
+	const repo = tempRepo(t);
+	const a = app(t, repo.root, { env: { [INTERACTIVE_HOST_ENV]: "1", GENTLE_SHELL_GPUI_GIT_OWNER: "1" } });
+	await a.fire("session_start");
+	t.after(() => a.fire("session_shutdown"));
+	await a.fire("agent_end");
+	await backgroundChangeRefreshesSettled();
+	assert.equal(a.gitCalls(), 0);
+	assert.deepEqual((await a.call("get_changes")).data.files, []);
+	writeFileSync(join(repo.root, "file.ts"), "external\n");
+	const listed = await a.call("get_changes");
+	const root = listed.data.roots[0].id;
+	assert.notEqual(root, repo.root);
+	assert.deepEqual(listed.data.files, [{ root, path: "file.ts", status: "modified", added: 1, deleted: 1 }]);
+	writeFileSync(join(repo.root, "file.ts"), "newer\n");
+	const diff = await a.call("get_change_diff", { root, path: "file.ts" });
+	assert.match(diff.data.diff, /\+newer\n/);
+});
+
+for (const [mode, host, owner] of [["rpc", "1", undefined], ["rpc", "1", "true"], ["rpc", undefined, "1"], ["tui", "1", "1"]]) {
+	test(`background Changes remain active for ${mode} host=${host} owner=${owner}`, async (t) => {
+		const repo = tempRepo(t);
+		const a = app(t, repo.root, { env: { [INTERACTIVE_HOST_ENV]: host, GENTLE_SHELL_GPUI_GIT_OWNER: owner } });
+		a.ctx.mode = mode;
+		await a.fire("session_start");
+		t.after(() => a.fire("session_shutdown"));
+		await a.fire("agent_end");
+		await backgroundChangeRefreshesSettled();
+		assert.ok(a.gitCalls() > 0);
+	});
 }
 
 const pathVariants = (root: string) => [root, root.replace(/\\/g, "/"), root.replace(/\\/g, "\\\\")];

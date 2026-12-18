@@ -43,6 +43,8 @@ const MAX_TEXT = 16 * 1024;
 const TARGET_RATE = 16000;
 // Less than a tenth of a second of audio is treated as no audio at all.
 const MIN_SECONDS = 0.1;
+const DESKTOP_SILENCE_SECONDS = 10;
+const QUIET_RMS = 0.005; // About -46 dBFS on normalized mono audio.
 // Live partial cadence: a new partial only after this much new audio, and
 // never while a previous decode is still running.
 const PARTIAL_INTERVAL_MS = 1500;
@@ -79,9 +81,10 @@ const isInteger = (value, min, max) => Number.isSafeInteger(value) && value >= m
 
 function parseStart(message) {
 	const baseKeys = ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"];
-	const withPartials = hasExactKeys(message, [...baseKeys, "partials"]);
-	if (!hasExactKeys(message, baseKeys) && !withPartials) fail("invalid-request");
-	if (withPartials && typeof message.partials !== "boolean") fail("invalid-request");
+	for (const key of ["partials", "stopOnSilence"]) {
+		if (typeof message?.[key] === "boolean") baseKeys.push(key);
+	}
+	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
 	if (message.schema !== SCHEMA || message.type !== "start" || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
 	const { runtime, model } = message;
@@ -175,10 +178,32 @@ function chooseInputConfig(convenience, deviceId) {
 	return { sampleRate: defaults.sampleRate, channels: defaults.channels, sampleFormat };
 }
 
-// Collects interleaved device frames as mono samples at the device rate, up to
-// a fixed number of samples. Returns false once the limit is reached.
+// Measure energy in 20 ms windows across device callbacks. Count captured
+// samples, not wall time: a slow partial decode is not a pause in speech.
+class DesktopSilence {
+	constructor(sampleRate) {
+		this.limit = sampleRate * DESKTOP_SILENCE_SECONDS;
+		this.windowSize = Math.round(sampleRate / 50);
+		this.quiet = 0;
+		this.count = 0;
+		this.energy = 0;
+	}
+
+	push(sample) {
+		this.energy += sample * sample;
+		this.count++;
+		if (this.count < this.windowSize && this.quiet + this.count < this.limit) return false;
+		this.quiet = this.energy < this.count * QUIET_RMS ** 2 ? this.quiet + this.count : 0;
+		this.count = 0;
+		this.energy = 0;
+		return this.quiet >= this.limit;
+	}
+}
+
+// Collects interleaved device frames as mono samples at the device rate.
 class MonoRecorder {
-	constructor(config, maxSamples) {
+	constructor(config, maxSamples, stopOnSilence) {
+		if (stopOnSilence) this.silence = new DesktopSilence(config.sampleRate);
 		this.config = config;
 		this.format = SAMPLE_FORMATS[config.sampleFormat];
 		this.maxSamples = maxSamples;
@@ -196,10 +221,15 @@ class MonoRecorder {
 			for (let channel = 0; channel < channels; channel++) sum += (Number(data[frame * channels + channel]) - offset) / scale;
 			const value = sum / channels;
 			mono[frame] = Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+			if (this.silence?.push(mono[frame])) {
+				this.chunks.push(mono.subarray(0, frame + 1));
+				this.length += frame + 1;
+				return this.length === this.maxSamples ? "limit" : "silence";
+			}
 		}
 		this.chunks.push(mono);
 		this.length += frames;
-		return this.length < this.maxSamples;
+		return this.length === this.maxSamples ? "limit" : undefined;
 	}
 
 	samples() {
@@ -388,7 +418,8 @@ class WorkerSession {
 		} catch (error) {
 			throw error instanceof WorkerFailure ? error : new WorkerFailure("unsupported-input");
 		}
-		this.recorder = new MonoRecorder(config, Math.ceil((config.sampleRate * maxRecordingMs) / 1000));
+		const maxSamples = Math.ceil((config.sampleRate * maxRecordingMs) / 1000);
+		this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence);
 		try {
 			// The native layer holds the stream weakly; this session keeps it alive.
 			this.stream = await convenience.createInputStream({
@@ -455,8 +486,9 @@ class WorkerSession {
 
 	onData(data) {
 		if (this.state !== "recording" || !ArrayBuffer.isView(data)) return;
-		if (!this.recorder.append(data)) {
-			this.truncated = true;
+		const reason = this.recorder.append(data);
+		if (reason) {
+			this.truncated = reason === "limit";
 			void this.transcribe().catch((error) => this.fail(error));
 		}
 	}

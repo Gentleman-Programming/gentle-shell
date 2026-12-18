@@ -6,6 +6,10 @@ import { isInteractiveRpcHost } from "./rpc-host.ts";
 
 export const SESSION_WORKTREE_ENTRY = "gentle-pi.session-worktree/v1";
 export const SESSION_WORKTREE_CHANGED = "gentle-pi:session-worktree-changed";
+// A session pins its Git clone at startup and never adopts a replacement in
+// place (git init in a subdirectory, a moved .git). Reloading rebuilds that
+// authority from the current cwd, so guards that fail closed on drift say so.
+export const SESSION_GIT_DRIFT_RECOVERY = "If this session's Git repository was replaced (for example by git init in a subdirectory), run /reload to rebind the session to the current repository (it stops running subagents), or start a new session there.";
 export interface WorktreeIdentity { root: string; commonDir: string }
 export type WorktreeResolver = (path: string, cwd: string) => WorktreeIdentity | undefined;
 interface SessionReader {
@@ -175,7 +179,7 @@ export class SessionWorktreeRegistry {
 		// Never adopt a requested target, or replace an already established clone.
 		const current = this.resolver(this.cwd, this.cwd);
 		if (this.identity && (!current || current.root !== this.identity.root || current.commonDir !== this.identity.commonDir)) {
-			throw new Error("Session Git identity changed; cannot register a worktree.");
+			throw new Error(`Session Git identity changed; cannot register a worktree. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		}
 		if (!this.identity && current) this.identity = { ...current };
 		return this.identity;

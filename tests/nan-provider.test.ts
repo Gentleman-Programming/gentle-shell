@@ -242,12 +242,16 @@ test("DeepSeek compat is isolated across snapshots, providers, and live refreshe
 	}
 });
 
+const providerComplete: typeof completeSimple = (model, context, options) =>
+	createNativeProvider().streamSimple(model as never, context as never, options as never).result() as never;
+
 const ALL_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type Effort = (typeof ALL_EFFORTS)[number];
 
 async function chatPayload(model: ReturnType<ReturnType<typeof createNativeProvider>["getModels"]>[number], reasoning?: Effort) {
 	let body: Record<string, unknown> | undefined;
-	const result = await completeSimple(model, { messages: [{ role: "user", content: "offline probe", timestamp: 0 }] }, {
+	// The provider's own stream, as the host calls it, so provider payload handling is covered.
+	const result = await providerComplete(model, { messages: [{ role: "user", content: "offline probe", timestamp: 0 }] }, {
 		// Pi's simple stream represents the model's off level by omitting reasoning.
 		apiKey: "synthetic-key", reasoning: reasoning === "off" ? undefined : reasoning,
 		fetch: async (input, init) => {
@@ -290,11 +294,98 @@ for (const id of DOCUMENTED_CHAT_IDS) {
 			// safety reserve and this probe's 4 estimated tokens. Only Kimi K3.1 Pro
 			// (Max answer 1M == context window) hits that clamp: 1,000,000 - 4,100.
 			const expectedCap = model.maxTokens >= model.contextWindow ? 995_900 : model.maxTokens;
+			if (glm54) {
+				// NaN rejects GLM 5.4 requests carrying either output limit field with HTTP 400 (#3925).
+				assert.equal(Object.hasOwn(body, "max_completion_tokens"), false, `${id} ${effort} output cap`);
+				assert.equal(Object.hasOwn(body, "max_tokens"), false, `${id} ${effort} alternate cap`);
+				assert.equal(model.maxTokens, 131_072, `${id} keeps its catalog budget`);
+				continue;
+			}
 			assert.equal(body[capField], expectedCap, `${id} ${effort} output cap`);
 			assert.equal(Object.hasOwn(body, otherField), false, `${id} ${effort} alternate cap`);
 		}
 	});
 }
+
+test("glm5.4 hands a caller payload hook the uncapped body and keeps the rest of the request", async () => {
+	const model = createNativeProvider().getModels().find((candidate) => candidate.id === "glm5.4");
+	assert.ok(model);
+	let seen: Record<string, unknown> | undefined;
+	let sent: Record<string, unknown> | undefined;
+	const result = await providerComplete(model, {
+		messages: [
+			{ role: "system", content: "system probe", timestamp: 0, toolsAdded: [{
+				name: "read", description: "read a file", parameters: { type: "object", properties: {} },
+			}] } as never,
+			{ role: "user", content: "hola", timestamp: 0 },
+		],
+	}, {
+		apiKey: "synthetic-key", reasoning: "high",
+		onPayload: async (payload) => { seen = payload as Record<string, unknown>; return undefined; },
+		fetch: async (_input, init) => {
+			sent = JSON.parse(String(init?.body));
+			return new Response('data: {"id":"offline","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+				headers: { "content-type": "text/event-stream" },
+			});
+		},
+	});
+	assert.equal(result.stopReason, "stop");
+	assert.ok(seen && sent);
+	assert.deepEqual(sent, JSON.parse(JSON.stringify(seen)));
+	for (const body of [seen, sent]) {
+		assert.equal(Object.hasOwn(body, "max_completion_tokens"), false);
+		assert.equal(Object.hasOwn(body, "max_tokens"), false);
+		assert.equal(body.reasoning_effort, "high");
+		assert.equal((body.tools as unknown[]).length, 1);
+		assert.equal((body.messages as unknown[]).length, 2);
+	}
+});
+
+test("glm5.4 forwards a caller hook's replacement body without the output limit", async () => {
+	const model = createNativeProvider().getModels().find((candidate) => candidate.id === "glm5.4");
+	assert.ok(model);
+	let sent: Record<string, unknown> | undefined;
+	const result = await providerComplete(model, { messages: [{ role: "user", content: "hola", timestamp: 0 }] }, {
+		apiKey: "synthetic-key", reasoning: "low",
+		onPayload: async (payload) => ({ ...(payload as Record<string, unknown>), marker: 1 }),
+		fetch: async (_input, init) => {
+			sent = JSON.parse(String(init?.body));
+			return new Response('data: {"id":"offline","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+				headers: { "content-type": "text/event-stream" },
+			});
+		},
+	});
+	assert.equal(result.stopReason, "stop");
+	assert.ok(sent);
+	assert.equal(sent.marker, 1);
+	assert.equal(sent.reasoning_effort, "low");
+	assert.equal(Object.hasOwn(sent, "max_completion_tokens"), false);
+	assert.equal(Object.hasOwn(sent, "max_tokens"), false);
+});
+
+test("the raw stream path omits only GLM 5.4's output limit", async () => {
+	const expected: Record<string, [string | undefined, number | undefined]> = {
+		"glm5.4": [undefined, undefined], "glm5.3": ["max_completion_tokens", 1000], "deepseek-v4-flash": ["max_tokens", 1000],
+	};
+	for (const [id, [field, value]] of Object.entries(expected)) {
+		const provider = createNativeProvider();
+		const model = provider.getModels().find((candidate) => candidate.id === id)!;
+		let sent: Record<string, unknown> | undefined;
+		await provider.stream(model as never, { messages: [{ role: "user", content: "hola", timestamp: 0 }] } as never, {
+			apiKey: "synthetic-key", maxTokens: 1000,
+			fetch: async (_input: unknown, init?: RequestInit) => {
+				sent = JSON.parse(String(init?.body));
+				return new Response('data: {"id":"offline","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+					headers: { "content-type": "text/event-stream" },
+				});
+			},
+		} as never).result();
+		assert.ok(sent, id);
+		for (const name of ["max_completion_tokens", "max_tokens"]) {
+			assert.equal(sent[name], name === field ? value : undefined, `${id} ${name}`);
+		}
+	}
+});
 
 test("Hy4 forwards explicit effort; Pi's off mapping does not invent its server default", async () => {
 	const model = createNativeProvider().getModels().find((candidate) => candidate.id === "hy4");

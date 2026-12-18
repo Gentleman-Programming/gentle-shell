@@ -120,6 +120,7 @@ export interface VoiceSessionOptions {
 	voiceHome?: string;
 	env?: NodeJS.ProcessEnv;
 	maxRecordingMs?: number;
+	stopOnSilence?: boolean;
 	startTimeoutMs?: number;
 	transcribeTimeoutMs?: number;
 	exitGraceMs?: number;
@@ -323,6 +324,7 @@ export class VoiceSession {
 			type: "start",
 			target,
 			partials: this.options.onPartial !== undefined,
+			...(this.options.stopOnSilence ? { stopOnSilence: true } : {}),
 			maxRecordingMs: this.options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs,
 			numThreads: VOICE_SESSION_DEFAULTS.numThreads,
 			runtime: { root, files: runtime.packages.flatMap((pkg) => pkg.requiredFiles.map((file) => `node_modules/${pkg.name}/${file}`)) },

@@ -141,12 +141,12 @@ test("S10: answer_question via session answers the open question through its too
 	assert.equal(o.calls.answered.length, 2);
 });
 
-test("S10: without the tool's handle, or for a terminal-only question, the answer stays in that terminal", async () => {
+test("S10: without the tool's handle the answer stays in that terminal; a relayed consent is answered (remote-dialog-answers S3)", async () => {
 	const none = owners({}, { handle: false });
 	assert.deepEqual(await run(none.owners, "answer_question", { toolCallId: "call-1", option: 0, via: "session" }), { ok: false, error: { code: "answer_in_terminal", message: "Answer this question in that session's terminal." } });
 	const relayed = owners({ question: () => questionShape("ask_user_choice", "call-1", { question: "Consent?", options: [{ label: "Yes", value: "granted" }, { label: "No", value: "declined" }] }) }, { handle: true });
-	assert.deepEqual(await run(relayed.owners, "answer_question", { toolCallId: "call-1", option: 0, via: "session" }), { ok: false, error: { code: "answer_in_terminal", message: "Answer this question in the Terminal view" } });
-	assert.deepEqual(relayed.calls.answered, [], "a relayed consent is never answered from the desktop");
+	assert.deepEqual(await run(relayed.owners, "answer_question", { toolCallId: "call-1", option: 0, via: "session" }), { ok: true, data: { toolCallId: "call-1", answered: true } });
+	assert.equal(relayed.calls.answered.length, 1, "the relayed consent took the answer");
 });
 
 // ---- The ask tools' answer handle ----
@@ -201,25 +201,20 @@ test("S10: ask_user_question publishes a handle only a single single-select ques
 	assert.deepEqual(m, []);
 });
 
-test("S10: the answer handles never answer with a consent token (granted/declined)", () => {
+test("remote-dialog-answers S3: the answer handles answer a consent token (granted/declined) like any option", () => {
 	const finished: unknown[] = [];
-	const consent = { question: "Allow?", options: [{ label: "Yes", description: "", value: "granted" }, { label: "No", description: "", value: " Declined " }, { label: "Later", description: "", value: "later" }], allowCustomResponse: true };
-	publishChoiceAnswerHandle("lib-tok-1", consent, (result) => finished.push(result), () => false);
-	const choice = askAnswerHandle("lib-tok-1")!;
-	assert.equal(choice.answer({ option: 0 }), false);
-	assert.equal(choice.answer({ option: 1 }), false);
-	assert.equal(choice.answer({ text: " GRANTED " }), false);
-	assert.equal(choice.answer({ text: "declined" }), false);
-	const questions = [{ question: "Allow?", options: [{ label: "granted", description: "" }, { label: "Declined", description: "" }, { label: "ok", description: "" }] }];
-	publishQuestionnaireAnswerHandle("lib-tok-2", questions, (result) => finished.push(result), () => false);
-	const questionnaire = askAnswerHandle("lib-tok-2")!;
-	assert.equal(questionnaire.answer({ option: 0 }), false);
-	assert.equal(questionnaire.answer({ option: 1 }), false);
-	assert.equal(questionnaire.answer({ text: "granted" }), false);
-	assert.deepEqual(finished, []);
-	assert.equal(choice.answer({ option: 2 }), true, "other options still answer");
-	assert.equal(questionnaire.answer({ option: 2 }), true);
-	assert.equal(finished.length, 2);
+	const consent = { question: "Allow?", options: [{ label: "Yes", description: "", value: "granted" }, { label: "No", description: "", value: " Declined " }], allowCustomResponse: true };
+	let choiceDone = false;
+	publishChoiceAnswerHandle("lib-tok-1", consent, (result) => { finished.push(result); choiceDone = true; }, () => choiceDone);
+	assert.equal(askAnswerHandle("lib-tok-1")!.answer({ option: 0 }), true);
+	const questions = [{ question: "Allow?", options: [{ label: "granted", description: "" }, { label: "Declined", description: "" }] }];
+	let questionnaireDone = false;
+	publishQuestionnaireAnswerHandle("lib-tok-2", questions, (result) => { finished.push(result); questionnaireDone = true; }, () => questionnaireDone);
+	assert.equal(askAnswerHandle("lib-tok-2")!.answer({ text: "granted" }), true);
+	assert.deepEqual(finished, [
+		{ value: "granted", label: "Yes", index: 1 },
+		{ cancelled: false, answers: [{ questionIndex: 0, question: "Allow?", kind: "custom", answer: "granted" }] },
+	]);
 });
 
 test("S10: send_prompt takes CRLF line ends as LF; a lone CR stays invalid", async () => {

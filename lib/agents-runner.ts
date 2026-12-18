@@ -203,6 +203,8 @@ interface ProcessLike {
 
 interface Pending {
 	resolve(value: Record<string, unknown>): void;
+	/** The command that produced this reply, so a startup reply is applied synchronously. */
+	command?: string;
 }
 
 interface PendingQuery {
@@ -1059,15 +1061,11 @@ export class AgentRunner {
 			live.stderrTail = tail.length > STDERR_TAIL_MAX ? tail.slice(-STDERR_TAIL_MAX) : tail;
 		});
 		void this.send(id, { type: "get_state" }).then((response) => {
-			const data = response.data as { sessionFile?: unknown; model?: { provider?: unknown; id?: unknown } | null; thinkingLevel?: unknown } | undefined;
+			const data = response.data as { sessionFile?: unknown; thinkingLevel?: unknown } | undefined;
 			if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return;
 			const resolved: Partial<TaskRecord> = {};
 			if (this.canAdvanceLastStep(id, ["starting"])) resolved.lastStep = "pi ready";
 			if (typeof data.sessionFile === "string" && data.sessionFile) resolved.sessionPath = data.sessionFile;
-			if (data.model === null) resolved.model = "default";
-			else if (typeof data.model?.provider === "string" && data.model.provider && typeof data.model.id === "string" && data.model.id) {
-				resolved.model = formatModelRef({ provider: data.model.provider, id: data.model.id });
-			}
 			if (typeof data.thinkingLevel === "string" && ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(data.thinkingLevel)) resolved.thinking = data.thinkingLevel;
 			this.store.update(id, resolved);
 		});
@@ -1078,6 +1076,20 @@ export class AgentRunner {
 			}
 			if (!live.terminal && this.live.get(id) === live && this.canAdvanceLastStep(id, ["starting", "pi ready"])) this.store.update(id, { lastStep: "prompt accepted" });
 		});
+	}
+
+	// The received startup model lands as its reply arrives, before a later event in
+	// the same stdout chunk (such as the terminal error that selects a fallback) can
+	// read the record; the rest of the launch reply still applies in its microtask.
+	private applyStartupModel(id: string, live: LiveTask, response: Record<string, unknown>): void {
+		const data = response.data as { model?: { provider?: unknown; id?: unknown } | null } | undefined;
+		if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return;
+		let model: string | undefined;
+		if (data.model === null) model = "default";
+		else if (typeof data.model?.provider === "string" && data.model.provider && typeof data.model.id === "string" && data.model.id) {
+			model = formatModelRef({ provider: data.model.provider, id: data.model.id });
+		}
+		if (model !== undefined) this.store.update(id, { model });
 	}
 
 	// A late get_state/prompt reply must never overwrite a stage that a child
@@ -1166,7 +1178,13 @@ export class AgentRunner {
 		// The next selectable step: one with a provider, untried and not cooling down.
 		const next = () => {
 			for (;;) {
-				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried });
+				// An unresolved current (an inherited "default" whose get_state reply is still
+				// in flight in the same chunk, or arrived with no model) must not reach
+				// pickModel as "inherit and usable": with an empty tried set that returns a
+				// non-fallback pick and settlement would fail the task without trying the
+				// chain. The sentinel marks the unknown current as already tried, so
+				// pickModel walks the chain for its first untried, available step.
+				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried: current === undefined ? new Set([...tried, ""]) : tried });
 				if (!pick?.fallback || !pick.model) return undefined;
 				tried.add(pick.model);
 				if (parseModelRef(pick.model)?.provider) return pick;
@@ -1213,7 +1231,7 @@ export class AgentRunner {
 		live.nextId += 1;
 		const requestId = `r${live.nextId}`;
 		return new Promise((resolve) => {
-			live.pending.set(requestId, { resolve });
+			live.pending.set(requestId, { resolve, command: typeof command.type === "string" ? command.type : undefined });
 			this.write(live, { id: requestId, ...command });
 		});
 	}
@@ -1379,6 +1397,7 @@ export class AgentRunner {
 			const pending = typeof raw.id === "string" ? live.pending.get(raw.id) : undefined;
 			if (pending) {
 				live.pending.delete(raw.id as string);
+				if (pending.command === "get_state") this.applyStartupModel(id, live, raw);
 				pending.resolve(raw);
 			}
 			return;

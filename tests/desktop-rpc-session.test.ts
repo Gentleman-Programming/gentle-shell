@@ -300,7 +300,9 @@ test("S1/S2/S4/S5: get_snapshot with sections reads the live feed projection; re
 	assert.equal(data.sequence, legacy.data.sequence);
 	assert.deepEqual(data.state.config, legacy.data.state.config, "state.config is unchanged");
 	assert.deepEqual(Object.keys(data.state.session), ["project", "todo", "changes", "activity"]);
-	assert.deepEqual(data.state.session.project, { name: "gentle-shell", branch: null, dirty: 0 });
+	// The harness returns Git exit 128, so this inventory is unknown, not clean.
+	assert.deepEqual(data.state.session.project, { name: "gentle-shell", branch: null, dirty: null });
+	assert.equal(data.state.session.changes, null);
 	assert.deepEqual(data.state.session.todo, { items: [], progress: { done: 0, total: 0, open: 0 }, current: null, truncated: false });
 	assert.equal(data.state.session.activity.state, "idle");
 	const wire = JSON.stringify(data.state.session);

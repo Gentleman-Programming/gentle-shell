@@ -13,7 +13,6 @@ import {
 	DESKTOP_ACTION_SCHEMA,
 	desktopActionInboxDir,
 	desktopActionOutboxDir,
-	providerDecisionIn,
 	questionShape,
 	sweepDesktopActionOrphans,
 	type DesktopActionOwners,
@@ -477,7 +476,7 @@ test("S2: an escalation without an interactive confirm is refused; one awaiting 
 	assert.deepEqual(asks, ["normal>auto"]);
 });
 
-// ---- B2: relayed provider consent is answered in the terminal ----
+// ---- B2 (remote-dialog-answers S3): a relayed provider consent is answered from the desktop too ----
 
 const consentEnvelope = JSON.parse(readFileSync(join(process.cwd(), "tests", "fixtures", "devbinary", "consent-v3.captured.json"), "utf8")) as {
 	headline: string;
@@ -487,9 +486,7 @@ const relayedArgs = (value: (choice: { answer: string; invocation: string }) => 
 	question: consentEnvelope.headline,
 	options: consentEnvelope.choices.map((choice) => ({ label: choice.label, description: choice.effect, value: value(choice) })),
 });
-const TERMINAL = { code: "answer_in_terminal", message: "Answer this question in the Terminal view" };
-
-test("S5: a provider consent relayed through ask_user_choice is answered only in the terminal", async (t) => {
+test("S3: a provider consent relayed through ask_user_choice is answerable from the desktop", async (t) => {
 	const h = sessionHarness(t);
 	await h.start();
 	h.fire("agent_start", {});
@@ -500,20 +497,16 @@ test("S5: a provider consent relayed through ask_user_choice is answered only in
 	h.fire("tool_execution_start", { toolCallId: "ask-1", toolName: "ask_user_choice", args: relayedArgs((_choice) => "opaque-token") });
 	await h.flush();
 	const pending = h.snapshot().pendingQuestion!;
-	assert.equal(pending.terminalOnly, true);
+	assert.equal(pending.terminalOnly, false);
 	const answer = await h.act("answer_question", { toolCallId: "ask-1", option: 0 });
-	assert.deepEqual(answer.error, TERMINAL);
-	assert.equal(answer.ok, false);
+	assert.deepEqual(answer.data, { toolCallId: "ask-1", keys: ["up", "up", "enter"] });
 });
 
-test("S5: relayed consent and maintenance authorization are recognised from the ask call and from tool results", () => {
+test("S3: a consent relayed by its own tokens or invocations takes the desktop's answer like any question", () => {
 	for (const args of [relayedArgs((choice) => choice.answer), relayedArgs((choice) => choice.invocation)]) {
 		const shape = questionShape("ask_user_choice", "c", args)!;
-		assert.deepEqual(answerKeys(shape, { option: 0 }), { error: TERMINAL });
+		assert.deepEqual(answerKeys(shape, { option: 1 }), { keys: ["up", "up", "down", "enter"] });
 	}
-	assert.equal(providerDecisionIn({ content: [{ type: "text", text: JSON.stringify(consentEnvelope) }] }), true);
-	assert.equal(providerDecisionIn({ details: { authorization_schema: "gentle-ai.review-repair-authorization/v1", required_inputs: ["actor", "reason", "maintainer_authorization"] } }), true);
-	assert.equal(providerDecisionIn({ content: [{ type: "text", text: "Tests passed: 12" }] }), false);
 	// An ordinary question keeps its clickable answer.
 	const ordinary = questionShape("ask_user_choice", "c", { question: "Which name?", options: [{ label: "A", description: "a", value: "a" }, { label: "B", description: "b", value: "b" }] })!;
 	assert.deepEqual(answerKeys(ordinary, { option: 1 }), { keys: ["up", "up", "down", "enter"] });
@@ -547,7 +540,7 @@ test("S2: queued and waiting subagents count as busy for an escalation", async (
 	assert.equal(h.snapshot().permission!.mode, "normal");
 });
 
-test("S5: a provider consent relayed in the next agent run through ask_user_question is terminal-only", async (t) => {
+test("S3: a provider consent relayed in the next agent run through ask_user_question is answerable from the desktop", async (t) => {
 	const h = sessionHarness(t);
 	await h.start();
 	h.fire("agent_start", {});
@@ -558,10 +551,10 @@ test("S5: a provider consent relayed in the next agent run through ask_user_ques
 	h.fire("agent_start", {});
 	h.fire("tool_execution_start", { toolCallId: "ask-3", toolName: "ask_user_question", args: { questions: [{ question: "Proceed?", header: "Review", options: [{ label: "Yes", description: "go" }, { label: "No", description: "stop" }] }] } });
 	await h.flush();
-	assert.equal(h.snapshot().pendingQuestion!.terminalOnly, true);
+	assert.equal(h.snapshot().pendingQuestion!.terminalOnly, false);
 	const answer = await h.act("answer_question", { toolCallId: "ask-3", option: 0 });
-	assert.equal(answer.ok, false);
-	assert.deepEqual(answer.error, TERMINAL);
+	assert.equal(answer.ok, true);
+	assert.deepEqual(answer.data, { toolCallId: "ask-3", keys: ["up", "up", "up", "enter"] });
 });
 
 test("S2: a spoofed createdAt and a set-back mtime cannot date an escalation before the busy span", async (t) => {

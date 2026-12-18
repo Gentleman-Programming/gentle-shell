@@ -50,7 +50,7 @@ import { stripAnsi } from "../lib/terminal-theme.ts";
 import { oddPhaseRegistry } from "../lib/odd-phase.ts";
 import { CLAUDE_BRIDGE_PROVIDER, priceBridgeMessage } from "../lib/bridge-cost.ts";
 import { inferOddPhase } from "../lib/odd-phase-inference.ts";
-import { isInteractiveMode } from "../lib/rpc-host.ts";
+import { gpuiOwnsGit, isInteractiveMode } from "../lib/rpc-host.ts";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "../lib/agent-home.ts";
 import { resolveAnimationPolicy, writeAnimationPolicy, type AnimationPolicy } from "../lib/animation-policy.ts";
 import { resolveVimPolicy, writeVimPolicy, type VimPolicy } from "../lib/vim-policy.ts";
@@ -2604,6 +2604,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		return model;
 	};
 	const refreshChanges = async (ctx: ExtensionContext, fromIdle = false) => {
+		// Only background callers come here. Panel and RPC reads refresh the tracker directly.
+		if (!changesIdle) return;
 		const tracker = changes;
 		if (!tracker || !ctx.hasUI || registry?.sessionId !== ctx.sessionManager.getSessionId()) return;
 		const model = await refreshChangesTracker(tracker, fromIdle);
@@ -2748,7 +2750,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		changesGit = git;
 		changes = changesTracker(ctx, git.run);
 		const tracker = changes;
-		const idle = changesIdle = createIdleChanges({
+		const idle = changesIdle = gpuiOwnsGit(ctx.mode, env) ? undefined : createIdleChanges({
 			isIdle: () => ctx.isIdle(),
 			refresh: () => trackChangeRefresh(refreshChanges(ctx, true)),
 			// Observe only: returning undefined neither consumes nor rewrites the input.
@@ -3080,7 +3082,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			return { ...part,
 				render(width: number) {
 					if (disposed) return [];
-					idle.firstPaint();
+					idle?.firstPaint();
 					// Running-only: a finished tail must never paint a ⧗ 0 jobs row.
 					const compactRunningJobs = runningJobs?.filter((job) => job.status === undefined);
 					if (visualSettings.statusPlacement === "hidden" && (tui as TUI & { mode?: string }).mode !== "fullscreen" && compactRunningJobs?.length) {
@@ -3141,7 +3143,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		if (changes !== tracker) return;
 		shown = "";
 		applyChanges(ctx, tracker.model);
-		idle.started();
+		idle?.started();
 	});
 	// Chips still in the submitted draft travel as real image attachments, so
 	// the model sees the image without calling `read` on a temp-file path.

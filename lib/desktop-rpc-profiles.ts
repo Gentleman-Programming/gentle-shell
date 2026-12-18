@@ -71,7 +71,8 @@ export type DesktopProfileApplyResult =
 export type DesktopProfileSaveResult =
 	/** `refresh` is the routing-refresh confirmation a save of the current default offers. */
 	| { status: "saved"; notes: DesktopProfileNote[]; refresh?: { title: string; message: string; confirmation: string } }
-	| { status: "stale" | "not_saved"; notes: DesktopProfileNote[] };
+	| { status: "stale" | "not_saved"; notes: DesktopProfileNote[] }
+	| { status: "busy" };
 
 export interface DesktopProfilesService {
 	readonly schema: typeof DESKTOP_PROFILES_SERVICE_SCHEMA;
@@ -273,6 +274,8 @@ export class DesktopProfilesBridge {
 			case "stale":
 			case "not_saved":
 				return { ok: true, data: { ...subject, status: result.status, notes: result.notes } };
+			case "busy":
+				return { ok: false, error: BUSY };
 			default:
 				return { ok: false, error: UNAVAILABLE };
 		}

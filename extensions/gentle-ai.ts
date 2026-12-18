@@ -177,6 +177,7 @@ import {
 	beginDesktopProfileApply,
 	desktopConfirmationToken,
 	endDesktopProfileApply,
+	isDesktopProfileApplyRunning,
 	type DesktopProfileApplyRequest,
 	type DesktopProfileApplyResult,
 	type DesktopProfileDefinition,
@@ -7600,12 +7601,16 @@ async function applyDesktopDraft(
  * the save is kept; resending with the token runs the refresh.
  */
 async function saveDesktopProfile(context: ExtensionContext, live: LiveSession, request: DesktopProfileSaveRequest): Promise<DesktopProfileSaveResult> {
+	// A running apply rewrites the store from its snapshot: Desktop profile writes wait, as `set_config` does.
+	if (isDesktopProfileApplyRunning()) return { status: "busy" };
 	const values = desktopDraftValues(request.draft);
 	const ui = desktopProfileUi(context, request.confirmation, (title, message) => desktopConfirmationToken("default", request.profile, title, message, values.config));
 	const { scoped, notes } = ui;
 	const store = await loadProfilesStore(scoped);
 	if (!store) return { status: "not_saved", notes };
 	const name = request.profile;
+	// Seeding a missing store can await; an apply that started meanwhile still wins.
+	if (isDesktopProfileApplyRunning()) return { status: "busy" };
 	let saved: ReturnType<typeof saveProfileDraft>;
 	try {
 		saved = saveProfileDraft(store.path, name, values, desktopDraftBaseline(name, request.base));

@@ -14,7 +14,9 @@ import {
 	DESKTOP_PROFILES_SERVICE_CHANNEL,
 	DESKTOP_PROFILES_SERVICE_SCHEMA,
 	DesktopProfilesBridge,
+	beginDesktopProfileApply,
 	desktopConfirmationToken,
+	endDesktopProfileApply,
 	discoverDesktopProfilesService,
 	type DesktopProfileApplyRequest,
 	type DesktopProfileApplyResult,
@@ -509,4 +511,81 @@ test("S5: the Desktop transport advertises save_profile once", async (t) => {
 	const data = JSON.parse(widgets.at(-1)!).data;
 	assert.equal(data.methods.filter((name: string) => name === "save_profile").length, 1);
 	assert.equal(data.methods.filter((name: string) => name === "apply_profile").length, 1);
+});
+
+// ---- gentle-shell#3983 verifier follow-ups ----
+
+test("S4: save_profile answers profile_apply_busy and writes nothing while a profile apply runs", async (t) => {
+	const h = ownerHarness(t);
+	h.writeStore({ team: team.config }, "team");
+	writeFileSync(h.modelsPath, "{}\n");
+	const before = h.files();
+	assert.equal(beginDesktopProfileApply(), true);
+	t.after(() => endDesktopProfileApply());
+	assert.deepEqual(await h.call("save_profile", { profile: "team", draft: edited, base: team }), {
+		ok: false,
+		error: { code: "profile_apply_busy", message: "Another profile apply is in progress" },
+	});
+	assert.deepEqual(h.files(), before, "nothing is written while the gate is held");
+	endDesktopProfileApply();
+	assert.equal((await h.call("save_profile", { profile: "team", draft: edited, base: team })).data.status, "saved", "the gate reopens");
+});
+
+test("S2: a routing-only session draft binds its snapshot without a base check, like terminal Use", async (t) => {
+	const h = ownerHarness(t);
+	h.writeStore({ team: team.config, old: {} }, "old");
+	writeFileSync(h.modelsPath, "{}\n");
+	const before = h.files();
+	const bound = await h.call("apply_profile", { profile: "team", mode: "session", draft: edited, base: { config: { worker: { model: "openai/gamma" } } } });
+	assert.equal(bound.data.status, "applied");
+	assert.equal(h.binding()?.snapshot, true);
+	assert.deepEqual(h.binding()?.modelProfiles, edited.config);
+	assert.deepEqual(h.files(), before);
+});
+
+test("S3: a Save and make default token does not approve another choice, base, or a request without a draft", async (t) => {
+	const h = ownerHarness(t);
+	h.writeStore({ team: team.config, old: {} }, "old");
+	writeFileSync(h.modelsPath, "{}\n");
+	const before = h.files();
+	const asked = await h.call("apply_profile", { profile: "team", mode: "default", draft: edited, base: team, save: "draft" });
+	const confirmation = asked.data.confirmation.token;
+	for (const params of [
+		{ profile: "team", mode: "default", draft: edited, base: team, save: "saved", confirmation },
+		{ profile: "team", mode: "default", draft: edited, base: { ...team, controlledEngineering: false }, save: "draft", confirmation },
+		{ profile: "team", mode: "default", confirmation },
+	]) {
+		const reused = await h.call("apply_profile", params);
+		assert.equal(reused.data.status, "confirmation_required", JSON.stringify(params));
+		assert.deepEqual(h.files(), before, JSON.stringify(params));
+	}
+});
+
+test("S4: save_profile refuses a base that does not describe the stored profile and an invalid name", async (t) => {
+	const h = ownerHarness(t);
+	h.writeStore({ team: team.config }, "team");
+	writeFileSync(h.modelsPath, "{}\n");
+	const before = h.files();
+	const existing = await h.call("save_profile", { profile: "team", draft: edited, base: null });
+	assert.equal(existing.data.status, "stale", "base null on an existing profile");
+	const deleted = await h.call("save_profile", { profile: "ghost", draft: edited, base: team });
+	assert.equal(deleted.data.status, "stale", "a base for a profile deleted elsewhere");
+	assert.match(deleted.data.notes.at(-1).text, /"ghost" was deleted in another session/);
+	const invalid = await h.call("save_profile", { profile: "__proto__", draft: edited, base: null });
+	assert.equal(invalid.data.status, "not_saved");
+	assert.match(invalid.data.notes.at(-1).text, /^"__proto__" was not saved: /);
+	assert.deepEqual(h.files(), before, "nothing is written");
+});
+
+test("S4: an omitted draft option keeps the stored one; an omitted base option means the default", async (t) => {
+	const h = ownerHarness(t);
+	h.writeStore({ team: team.config }, undefined, { team: { orchestratorMode: "full-delegation" } });
+	const before = h.files();
+	const stale = await h.call("save_profile", { profile: "team", draft: edited, base: team });
+	assert.equal(stale.data.status, "stale", "a base without the stored full-delegation is another revision");
+	assert.deepEqual(h.files(), before);
+	const saved = await h.call("save_profile", { profile: "team", draft: edited, base: { ...team, orchestratorMode: "full-delegation" } });
+	assert.equal(saved.data.status, "saved");
+	assert.deepEqual(h.store().profiles.team, edited.config);
+	assert.equal(h.store().workflow?.team?.orchestratorMode, "full-delegation", "the draft left the mode unchanged");
 });

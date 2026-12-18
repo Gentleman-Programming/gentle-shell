@@ -13,7 +13,7 @@ Expose the terminal's existing B2 profile behavior over Desktop RPC so gentle-sh
 
 ## Tasks
 
-- T1 S1-S6 route: one writer (gentle-ai-worker), test-first; risk item 3 (consumed RPC contract) -> independent verify + native review. commit: TBD
+- T1 [done] S1-S6 route: one writer (gentle-ai-worker), test-first; risk item 3 -> independent verify + native review. commits: c22826e38, 0358506cf
 
 ## Log
 
@@ -21,3 +21,4 @@ Expose the terminal's existing B2 profile behavior over Desktop RPC so gentle-sh
 - L2 Evidence: `applyDesktopProfile` (extensions/gentle-ai.ts:7328) passes only the saved config to `runProfilesPanelAction`; B2 draft paths (`saveDraft`, `checkSavedProfile`, `savedDefault`, `refreshSavedDefault`) live in `openProfilesPanelLoop` and are unreachable over RPC. `set_config` profiles is a whole-file revision guard.
 - L3 Design decisions (parent, worker q1): draft carries `base` (the saved definition edited against) instead of an opaque revision, so the Shell derives the terminal's profileRevision and no new read surface is needed; session Use with a workflow toggle (orchestrator mode / Controlled Engineering) persists it revision-checked like terminal Use, routing-only drafts write nothing; save_profile saves first, then returns the refresh confirmation (approve = resend with token, decline = nothing), matching the terminal's #3851 order.
 - L4 Independent verify (c22826e38): S1 S2 S4 S5 met; terminal unchanged (423/423). Defect: save_profile writes while the Desktop apply gate is held. Docs over-claim stale for routing-only session drafts and misstate omitted draft options. Worker risks (a) rollback after approved resend, (b) shared refresh token: acceptable, document; (c) no profile_applied event: acceptable. Fix round requested.
+- L5 Native review approved: review-af5279f51fefc519 (advisory R3-001 refuted: normalizeModelConfig returns an object for every plain object, and parseDefinition checks isPlainObject first). Full suite 12738/0, types 0; maintainer desktop-rpc suite fails 10/13 identically on main (offline Pi without a model), so the save_profile entry there is unverified locally.

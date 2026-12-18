@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { INTERCOM_NAME_CHARS } from "./intercom-bridge.ts";
 import { checkedAddress, intercomMachineName, showAddress } from "./intercom-cli.ts";
 import type { IntercomPairingStatus } from "./intercom-daemon.ts";
 import { connectIntercomLocal, type IntercomLocalClient } from "./intercom-local-ipc.ts";
@@ -37,7 +38,7 @@ const POLL_MS = 500;
 /** How long B waits for a daemon it started to answer on the local socket. */
 const READY_MS = 10_000;
 /** A name the other machine chose is shown only when it is a plain credential name. */
-const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const PLAIN_NAME = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${INTERCOM_NAME_CHARS - 1}}$`);
 
 const outcome = (status: IntercomPairOutcome["status"], text: string): IntercomPairOutcome => ({ status, text });
 const CANCELLED = outcome("cancelled", "Pairing cancelled; nothing was saved.");
@@ -188,7 +189,7 @@ class MaskedCodeInput implements Component {
 			// A paste arrives in one chunk, between bracketed-paste markers.
 			const typed = data.replace(/\x1b\[20[01]~/g, "");
 			if (!/^[\x20-\x7e]+$/.test(typed)) return;
-			this.value = (this.value + typed).slice(0, 32);
+			this.value = (this.value + typed).slice(0, INTERCOM_NAME_CHARS);
 		}
 		this.requestRender();
 	}
@@ -197,8 +198,8 @@ class MaskedCodeInput implements Component {
 
 /** The name A stores B under when its owner keeps the suggestion. */
 function suggestedName(host: string): string {
-	if (isIP(host)) return `peer-${host.replace(/[^A-Za-z0-9]+/g, "-")}`.slice(0, 32).replace(/-+$/, "");
-	return host.split(".")[0]!.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32) || "peer";
+	if (isIP(host)) return `peer-${host.replace(/[^A-Za-z0-9]+/g, "-")}`.slice(0, INTERCOM_NAME_CHARS).replace(/-+$/, "");
+	return host.split(".")[0]!.replace(/[^A-Za-z0-9._-]/g, "").slice(0, INTERCOM_NAME_CHARS) || "peer";
 }
 
 /** A: takes B's code in a hidden field, shows the words, and stores B once both owners confirmed. */

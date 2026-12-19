@@ -12,6 +12,14 @@ export const NAN_MODELS_TIMEOUT_MS = 3_000;
 export interface NanProviderOptions {
 	fetchImpl?: typeof fetch;
 	timeoutMs?: number;
+	/**
+	 * Best-effort notification after a refresh settles and changes the plan-derived provider
+	 * name. Pi's provider-composer snapshots `base.name` into a string when a models.json overlay
+	 * composes this provider, so a host that owns the composed provider must update its label
+	 * without restarting discovery. Notification runs detached from the refresh promise and a
+	 * throwing callback never changes the refresh outcome or masks a refresh error.
+	 */
+	onPlanNameChange?: () => void;
 }
 
 type NanChatModelConfig = Extract<ProviderModelConfig, { type?: "chat" }>;
@@ -215,8 +223,98 @@ async function fetchLiveModelIds(options: {
 	}
 }
 
+/** Marker appended to a model name when the catalog was not confirmed for the active key. */
+export const NAN_UNVERIFIED_SUFFIX = " (unverified)";
+
+/** Reads '/v1/usage' for plan naming. Returns the credits object, null (not billed in credits), or undefined when unusable. */
+async function fetchUsageCredits(options: {
+	apiKey?: string;
+	signal: AbortSignal;
+	fetchImpl: typeof fetch;
+	timeoutMs: number;
+}): Promise<Record<string, unknown> | null | undefined> {
+	const { apiKey, signal, fetchImpl, timeoutMs } = options;
+	if (signal.aborted) return undefined;
+
+	const controller = new AbortController();
+	const abort = () => controller.abort(signal.reason);
+	if (signal.aborted) abort();
+	else signal.addEventListener("abort", abort, { once: true });
+	const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+	try {
+		const headers: Record<string, string> = { Accept: "application/json" };
+		if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+		const response = await fetchImpl(`${NAN_PROVIDER_BASE_URL}/usage`, {
+			method: "GET",
+			headers,
+			signal: controller.signal,
+			redirect: "error",
+			cache: "no-store",
+		});
+		if (!response.ok) return undefined;
+
+		const payload: unknown = await response.json();
+		if (!isRecord(payload) || !("credits" in payload)) return undefined;
+		if (payload.credits === null) return null;
+		return isRecord(payload.credits) ? payload.credits : undefined;
+	} catch {
+		// Never log request or response data: it may contain credentials.
+		return undefined;
+	} finally {
+		clearTimeout(timeout);
+		signal.removeEventListener("abort", abort);
+	}
+}
+
+/**
+ * Names the credit-billed plans from the documented allowance constants
+ * (nan.builders openapi.json / getting-started: Inference 14,000, Premium 40,000;
+ * Community and pack-only accounts both show a zero allowance, so zero stays unnamed). `null` credits means quota-per-model
+ * billing, which is the Gentle plan's mode. Other values stay unnamed; the number couples
+ * to NaN's published constants and changing them degrades to "Unknown plan" again.
+ */
+export function nanPlanFromUsageCredits(credits: Record<string, unknown> | null): string | undefined {
+	if (credits === null) return "Gentle plan";
+	if (typeof credits.allowance !== "number") return undefined;
+	if (credits.allowance === 14_000) return "Inference";
+	if (credits.allowance === 40_000) return "Premium";
+	return undefined;
+}
+
+/** Shown while the plan cannot be proven; NaN publishes no plan field. */
+export const NAN_UNKNOWN_PLAN = "Unknown plan";
+
+// The Gentle plan (cloud.nan.builders/gentle, EUR 20/month) includes exactly these two models.
+const GENTLE_PLAN_MODEL_IDS: ReadonlySet<string> = new Set(["deepseek-v4-flash", "glm5.3-flash"]);
+
+/**
+ * Names the plan only when the entitled id set proves it. NaN publishes no plan field, so
+ * any other set yields undefined and the provider stays plain "NaN" rather than guessing.
+ */
+export function nanPlanLabel(entitledIds: readonly string[]): string | undefined {
+	const ids = new Set(entitledIds);
+	if (ids.size === GENTLE_PLAN_MODEL_IDS.size && [...GENTLE_PLAN_MODEL_IDS].every((id) => ids.has(id))) return "Gentle plan";
+	return undefined;
+}
+
 function cloneCatalog(models: readonly NanChatModelConfig[]): NanChatModelConfig[] {
 	return models.map(cloneModel);
+}
+
+/** Runs a host notification after the refresh promise settles without affecting its outcome. */
+function notifyBestEffort(callback: () => void): void {
+	try {
+		queueMicrotask(() => {
+			try {
+				callback();
+			} catch {
+				// Best-effort: a throwing host callback never changes discovery.
+			}
+		});
+	} catch {
+		// Best-effort scheduling can never change the refresh result.
+	}
 }
 
 /**
@@ -252,7 +350,10 @@ export function createNanProviderConfig(options: NanProviderOptions = {}): Provi
 	const api = piAi.lazyApi(loadCompletionsApi);
 	return {
 		id: NAN_PROVIDER_ID,
-		name: "NaN",
+		// Read per call by Pi: reflects the plan once live discovery proves it.
+		get name() {
+			return `NaN · ${config.plan() ?? NAN_UNKNOWN_PLAN}`;
+		},
 		baseUrl: NAN_PROVIDER_BASE_URL,
 		auth: { apiKey: {
 			name: "NaN API key",
@@ -275,7 +376,7 @@ export function createNanProviderConfig(options: NanProviderOptions = {}): Provi
 			},
 		} },
 		getModels: () => config.getModels().map((model) => ({
-			...cloneModel(model), provider: NAN_PROVIDER_ID,
+			...cloneModel(model), name: config.verified() ? model.name : `${model.name}${NAN_UNVERIFIED_SUFFIX}`, provider: NAN_PROVIDER_ID,
 			baseUrl: NAN_PROVIDER_BASE_URL, api: "openai-completions" as const,
 		})),
 		refreshModels: (context) => config.refreshModels(context),
@@ -306,42 +407,78 @@ function withoutRejectedOutputLimit<T extends { onPayload?: (payload: unknown, m
 
 function createCatalogConfig(options: NanProviderOptions = {}): {
 	getModels(): NanChatModelConfig[];
+	/** True only while the catalog came from a live discovery for the current key. */
+	verified(): boolean;
+	/** The plan proven by the verified ids or the usage constants; undefined when neither proves one. */
+	plan(): string | undefined;
 	refreshModels(context: RefreshModelsContext): Promise<void>;
 } {
 	let catalog = cloneCatalog(OFFLINE_MODELS);
 	let catalogKey: string | undefined;
+	let verified = false;
+	// Full discovered ids: knownChatModels drops unknown ones, which would fake an exact Gentle pair.
+	let discoveredIds: readonly string[] = [];
+	let planFromUsage: string | undefined;
 	let credentialRevision = 0;
 	const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+	const plan = (): string | undefined => (verified ? nanPlanLabel(discoveredIds) : undefined) ?? planFromUsage;
 
 	return {
 		// One source of truth lets Pi snapshot the new catalog inside publish.update.
 		getModels: () => cloneCatalog(catalog),
+		verified: () => verified,
+		// Verified Gentle ids win; otherwise the documented /v1/usage constants name the plan.
+		plan,
 		refreshModels: async (context: RefreshModelsContext) => {
-			const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
-			if (apiKey !== catalogKey) {
-				// A live catalog is authoritative only for the credential that discovered it.
-				catalogKey = apiKey;
-				credentialRevision++;
-				catalog = cloneCatalog(OFFLINE_MODELS);
-			}
-			const revision = credentialRevision;
-			if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
-				return;
-			}
+			// Captured before the reset below: a credential change re-derives the name from an
+			// empty state, and a composed provider still carries the previous key's plan.
+			const planBefore = plan();
+			try {
+				const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
+				if (apiKey !== catalogKey) {
+					// A live catalog is authoritative only for the credential that discovered it.
+					catalogKey = apiKey;
+					credentialRevision++;
+					catalog = cloneCatalog(OFFLINE_MODELS);
+					verified = false;
+					discoveredIds = [];
+					planFromUsage = undefined;
+				}
+				const revision = credentialRevision;
+				if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
+					return;
+				}
 
-			const ids = await fetchLiveModelIds({
-				apiKey,
-				signal: context.signal,
-				fetchImpl,
-				timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
-			});
-			if (revision !== credentialRevision || ids === undefined || context.signal.aborted) {
-				return;
-			}
+				const [ids, credits] = await Promise.all([
+					fetchLiveModelIds({
+						apiKey,
+						signal: context.signal,
+						fetchImpl,
+						timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
+					}),
+					fetchUsageCredits({
+						apiKey,
+						signal: context.signal,
+						fetchImpl,
+						timeoutMs: options.timeoutMs ?? NAN_MODELS_TIMEOUT_MS,
+					}),
+				]);
+				if (revision !== credentialRevision || context.signal.aborted) {
+					return;
+				}
+				if (credits !== undefined) planFromUsage = nanPlanFromUsageCredits(credits);
+				if (ids === undefined) {
+					return;
+				}
 
-			await context.publish({ update: () => {
-				if (revision === credentialRevision && !context.signal.aborted) catalog = knownChatModels(ids);
-			} });
+				await context.publish({ update: () => {
+					if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); discoveredIds = [...ids]; verified = true; }
+				} });
+			} finally {
+				// Detach from the refresh promise so the host is never re-entered and a throwing
+				// callback cannot reject a successful refresh or replace the original error.
+				if (plan() !== planBefore && options.onPlanNameChange) notifyBestEffort(options.onPlanNameChange);
+			}
 		},
 	};
 }

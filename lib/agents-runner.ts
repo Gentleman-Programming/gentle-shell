@@ -1064,9 +1064,14 @@ export class AgentRunner {
 		void this.send(id, { type: "get_state" }).then((response) => {
 			const data = response.data as { sessionFile?: unknown; model?: { provider?: unknown; id?: unknown } | null; thinkingLevel?: unknown } | undefined;
 			if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return;
+			const switching = !!live.triedModels?.size;
 			const resolved: Partial<TaskRecord> = {};
 			if (this.canAdvanceLastStep(id, ["starting"])) resolved.lastStep = "pi ready";
 			if (typeof data.sessionFile === "string" && data.sessionFile) resolved.sessionPath = data.sessionFile;
+			if (switching) {
+				if (resolved.sessionPath) this.store.update(id, { sessionPath: resolved.sessionPath });
+				return;
+			}
 			if (data.model === null) resolved.model = "default";
 			else if (typeof data.model?.provider === "string" && data.model.provider && typeof data.model.id === "string" && data.model.id) {
 				resolved.model = formatModelRef({ provider: data.model.provider, id: data.model.id });
@@ -1076,7 +1081,7 @@ export class AgentRunner {
 		});
 		void this.send(id, { type: "prompt", message: promptText(request) }).then((response) => {
 			if (response.success === false) {
-				this.requestStop(id, TASK_STATUS.FAILED, String(response.error ?? "prompt rejected"));
+				this.rejectInitialPrompt(id, request, live, response.error);
 				return;
 			}
 			if (!live.terminal && this.live.get(id) === live && this.canAdvanceLastStep(id, ["starting", "pi ready"])) this.store.update(id, { lastStep: "prompt accepted" });
@@ -1153,7 +1158,7 @@ export class AgentRunner {
 	 * when the error would repeat on any model or nothing is left: the caller
 	 * then fails the task as before.
 	 */
-	private fallBack(id: string, request: TaskRequest, live: LiveTask): boolean {
+	private fallBack(id: string, request: TaskRequest, live: LiveTask, initial = false): boolean {
 		const chain = request.fallbacks ?? [];
 		const category = live.errorCategory;
 		if (!chain.length || live.terminal || !shouldFallBack(category)) return false;
@@ -1204,10 +1209,26 @@ export class AgentRunner {
 			const updated = this.store.get(id);
 			try { if (updated) this.hooks.onFallback?.(updated, { from: current ?? "default", to, category: category! }); }
 			catch { /* A notice failure must not stop the switch. */ }
-			const resumed = await this.send(id, { type: "prompt", message: fallbackContinuePrompt(current, to, category!) });
+			const message = initial ? promptText(request) : fallbackContinuePrompt(current, to, category!);
+			const resumed = await this.send(id, { type: "prompt", message });
+			if (initial && resumed.success === false) return this.rejectInitialPrompt(id, request, live, resumed.error);
 			if (resumed.success === false) fail(`could not continue on ${to}: ${String(resumed.error ?? "prompt rejected")}`);
 		})().catch((error) => fail(`could not continue: ${error instanceof Error ? error.message : String(error)}`));
 		return true;
+	}
+
+	// Pi rejects missing credentials during prompt preflight, before it records
+	// the task. A continuation would leave the next model without instructions.
+	private rejectInitialPrompt(id: string, request: TaskRequest, live: LiveTask, error: unknown): void {
+		if (live.terminal || this.live.get(id) !== live) return;
+		let reason = String(error ?? "prompt rejected");
+		if (!live.sawRunEvent && /^No API key found for /i.test(reason)) {
+			live.errorCategory = "auth";
+			if (this.fallBack(id, request, live, true)) return;
+			const model = this.store.get(id)?.model ?? "default";
+			reason = `No API key found for ${model}. Check provider login and model_profiles in .pi/subagents.json or your profile's subagents.json. No configured fallback is available.`;
+		}
+		this.requestStop(id, TASK_STATUS.FAILED, reason);
 	}
 
 	private send(id: string, command: Record<string, unknown>): Promise<Record<string, unknown>> {

@@ -3212,3 +3212,34 @@ test("S18: runner exposes the packaged probe runner only to the verifier", async
 		await tick();
 	}
 });
+
+test("missing credentials before the first turn retry the original prompt only on configured models", async () => {
+	const h = harness({ state: {}, hold: command => command.type === "prompt" });
+	const task = h.runner.run(request({ model: { provider: "missing-a", id: "one" }, fallbacks: [{ model: "missing-b/two" }, { model: "available/three" }] }));
+	await tick();
+	const child = h.children[0];
+	const prompts = () => child.written.filter(command => command.type === "prompt");
+	for (const provider of ["missing-a", "missing-b"]) {
+		child.emit({ type: "response", command: "prompt", id: prompts().at(-1)!.id, success: false, error: `No API key found for ${provider}.\n\nLog in.` });
+		await tick(); await tick(); await tick();
+	}
+	assert.deepEqual(child.written.filter(c => c.type === "set_model").map(c => c.provider), ["missing-b", "available"]);
+	assert.deepEqual(prompts().map(p => p.message), Array(3).fill(prompts()[0].message));
+	assert.equal(h.store.get(task.id)?.model, "available/three");
+	child.emit({ type: "response", command: "prompt", id: prompts().at(-1)!.id, success: true });
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }] });
+	child.emit({ type: "agent_settled" });
+	assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.COMPLETED);
+});
+
+test("missing credentials without a fallback identify the pin and do not switch models", async () => {
+	const h = harness({ state: {}, hold: command => command.type === "prompt" });
+	const task = h.runner.run(request({ model: { provider: "missing-c", id: "one" } }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "response", command: "prompt", id: child.written.find(c => c.type === "prompt")!.id, success: false, error: "No API key found for missing-c.\n\nLog in." });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.match(done.error ?? "", /missing-c\/one.*subagents\.json/);
+	assert.equal(child.written.some(c => c.type === "set_model"), false);
+});

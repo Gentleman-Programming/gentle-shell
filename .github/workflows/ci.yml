@@ -53,6 +53,7 @@ jobs:
           node --experimental-strip-types --test
           tests/orchestrator-presence.test.ts tests/agents-runner.test.ts
           tests/gentle-agents.test.ts tests/background-subagents-default-mode.test.ts
+          tests/agents-runtime-stress.test.ts tests/agents-runner-drain.test.ts
 
   verify:
     runs-on: ubuntu-latest

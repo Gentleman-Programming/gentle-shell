@@ -3762,6 +3762,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				return text("This session is no longer reachable from linked machines; no intercom messages were read.");
 			}
 			// An `off` or a session change during the read ended the opt-in: that, not an empty queue, is why nothing came back.
+			if (read.text === undefined && signal?.aborted) return text("Intercom read cancelled; the messages stay queued for the next read.");
 			if (read.text === undefined) return text(intercom.isOn() ? "No intercom messages are waiting." : "Intercom went off for this session; no intercom messages were read.");
 			// Only a read that carries messages is cautioned, not a "try later" answer.
 			const mode = read.text.startsWith(INTERCOM_INBOX_LABEL) ? await promptsOffMode(ctx) : undefined;

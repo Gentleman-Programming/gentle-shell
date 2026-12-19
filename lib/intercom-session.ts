@@ -113,6 +113,8 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 		if (answer === "timeout") {
 			if (current !== asked || ++asked.unanswered < INTERCOM_UNANSWERED_LIMIT) return answer;
 		} else if (answer !== undefined) {
+			// An answer that arrives after `off` or a session change belongs to an opt-in that ended: nothing of it reaches the model.
+			if (current !== asked) return undefined;
 			asked.unanswered = 0;
 			if (answer.ok || refusalKeeps?.(answer.error ?? "") === true) return answer;
 		}

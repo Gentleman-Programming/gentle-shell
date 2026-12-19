@@ -1383,6 +1383,35 @@ test("AgentRunner stops an oversized unterminated RPC line before LF and waits f
 	assert.doesNotMatch(done.error ?? "", /private payload/);
 });
 
+test("JsonLines ignores malformed input but propagates handler errors without dispatching the next line", () => {
+	const values: unknown[] = [];
+	const lines = new JsonLines(value => {
+		values.push(value);
+		throw new SyntaxError("handler error");
+	});
+	assert.throws(() => lines.push("invalid\n1\n2\n"), /handler error/);
+	assert.deepEqual(values, [1]);
+});
+
+test("a failed RPC handler stops the child once and reports no private payload", async (t) => {
+	const h = harness({ exitOnKill: false });
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const apply = t.mock.method(h.store, "apply", () => { throw new Error("private payload"); });
+	const event = { type: "tool_execution_start", toolCallId: "broken", toolName: "read", args: {} };
+	child.emit(event);
+	child.emit(event);
+	assert.equal(apply.mock.callCount(), 1);
+	apply.mock.restore();
+	assert.deepEqual(child.killed, ["SIGTERM"]);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+	child.exit(null, "SIGTERM");
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.equal(done.error, "RPC event processing failed");
+});
+
 test("JsonLines splits on LF only, tolerates CRLF, and skips lines that are not JSON", () => {
 	const seen: unknown[] = [];
 	const lines = new JsonLines((value) => seen.push(value));

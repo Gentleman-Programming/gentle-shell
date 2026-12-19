@@ -6912,6 +6912,10 @@ async function runProfilesPanelAction(
 				}
 			}
 			const draftSave = report.draftSaveNotice ?? "";
+			// A refresh that keeps a bound or pinned session's live model never claims a switch.
+			const liveSessionEffect = savedDefault?.keepLiveSession === true
+				? "; this session keeps its current model"
+				: ", and attempt to switch this session to that orchestrator model";
 			if (!hasAgentRoutes) {
 				// A genuinely empty profile and an orchestrator-only profile both wipe
 				// every materialized agent route, but they read very differently to the
@@ -6920,7 +6924,7 @@ async function runProfilesPanelAction(
 				const [confirmTitle, confirmMessage] = orchestratorEntry !== undefined
 					? [
 						"Apply orchestrator-only profile?",
-						`Profile "${result.name}" has an orchestrator entry but no agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with the orchestrator entry alone, clear every materialized agent route so every agent returns to inherit its default model, set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model.${draftSave} Continue?`,
+						`Profile "${result.name}" has an orchestrator entry but no agent routing entries. Applying it will replace global routing in ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} with the orchestrator entry alone, clear every materialized agent route so every agent returns to inherit its default model, set the configured orchestrator entry in settings.json${liveSessionEffect}.${draftSave} Continue?`,
 					]
 					: [
 						"Apply empty profile?",
@@ -6941,7 +6945,7 @@ async function runProfilesPanelAction(
 				// dialog uses. An unconditional "will switch" is never claimed: the
 				// registry/auth can refuse the live move.
 				const orchestratorEffects = orchestratorEntry !== undefined
-					? ", set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model"
+					? `, set the configured orchestrator entry in settings.json${liveSessionEffect}`
 					: "";
 				// Skip confirmation for a matching clean apply (#1683), not for a draft
 				// save: even if global routing and the orchestrator match, saving changes
@@ -7953,8 +7957,10 @@ async function openProfilesPanelLoop(
 						const hasEdits = draft !== undefined || profileDraftDiffers(values, displayed.config, displayed.workflow);
 						const saveChoice = "Save and make default";
 						const savedChoice = "Make the saved version default";
+						// A winning pin makes the apply repo-scoped, so either version only re-pins this clone.
+						const pinNote = resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) === undefined ? "" : " This repo pins its profile, so the choice applies only to this repository's pin.";
 						const choice = hasEdits
-							? await step(() => ctx.ui.select(`Make default for "${previous}"?`, [saveChoice, savedChoice, "Cancel"]))
+							? await step(() => ctx.ui.select(`Make default for "${previous}"?${pinNote}`, [saveChoice, savedChoice, "Cancel"]))
 							: saveChoice;
 						if (choice !== saveChoice && choice !== savedChoice) {
 							feedback = `"${previous}" was not made the default.`;

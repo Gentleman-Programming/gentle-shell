@@ -655,11 +655,14 @@ export class JsonLines {
 			start = lf + 1;
 			if (line.endsWith("\r")) line = line.slice(0, -1);
 			if (!line) continue;
+			let value: unknown;
 			try {
-				this.onValue(JSON.parse(line));
-			} catch {
-				// not JSON: ignore
+				value = JSON.parse(line);
+			} catch (error) {
+				if (error instanceof SyntaxError) continue;
+				throw error;
 			}
+			this.onValue(value);
 		}
 	}
 
@@ -1114,10 +1117,12 @@ export class AgentRunner {
 		}
 		const lines = new JsonLines((value) => this.receive(id, request, value));
 		child.stdout.on("data", (chunk: Buffer) => {
+			if (live.terminal || this.live.get(id) !== live) return;
 			try {
 				lines.push(chunk);
 			} catch (error) {
-				this.requestStop(id, TASK_STATUS.FAILED, error instanceof RpcLineTooLongError ? error.message : "RPC framing failed");
+				// Handler errors can contain provider data. Report only the failure stage.
+				this.requestStop(id, TASK_STATUS.FAILED, error instanceof RpcLineTooLongError ? error.message : "RPC event processing failed");
 			}
 		});
 		child.stderr?.setEncoding("utf8");

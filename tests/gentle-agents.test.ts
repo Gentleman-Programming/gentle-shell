@@ -3068,6 +3068,49 @@ test("native spawn interception restores CommonJS and ESM exports after rejected
 	}
 });
 
+test("delegation mode description distinguishes live parents from single-shot parents", () => {
+	const h = fakePi();
+	gentleAgents(h.pi, {}, deps().deps);
+	const description = JSON.stringify(h.tools.get("subagent_run")!.parameters.properties.mode);
+	assert.match(description, /policy.*interactive.*RPC/i);
+	assert.match(description, /print.*JSON.*configured default/i);
+});
+
+test("delegation target in prose requires an explicit external selector before launch", async () => {
+	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "dispatch-")));
+	const parent = join(fixture, "My Project"), linked = join(fixture, "linked tree"), foreign = join(fixture, "foreign");
+	const h = fakePi(), runtime = deps();
+	const { ctx, dialogs } = fakeContext();
+	try {
+		const nested = join(parent, "nested");
+		for (const path of [parent, foreign, nested]) execFileSync("git", ["init", "--quiet", "--template=", path]);
+		execFileSync("git", ["-C", parent, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "--allow-empty", "-qm", "fixture"]);
+		execFileSync("git", ["-C", parent, "worktree", "add", "-q", "--detach", linked]);
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		ctx.sessionManager.getCwd = () => parent;
+		await h.fire("session_start", ctx);
+		const run = h.tools.get("subagent_run")!;
+		const dispatch = (task: string, extra = {}) => run.execute("target", { agent: "explore", task, mode: "background", ...extra }, undefined, undefined, ctx);
+		await assert.rejects(dispatch(`Work in "${linked.replaceAll("\\", "/")}". Map files.`), /workspace_root/);
+		await assert.rejects(dispatch(`Repository: ${foreign}\nMap files.`, { repository_root: "" }), /repository_root/);
+		await assert.rejects(dispatch("Map files.", { context: `cwd: ${foreign}` }), /repository_root/);
+		await assert.rejects(dispatch(`Work in the repository at "${nested}".`), /repository_root/);
+		assert.equal(runtime.children.length, 0);
+		assert.equal(dialogs.some(dialog => dialog.startsWith("confirm:")), false);
+		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
+		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
+		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
+		const local = await dispatch(`Work in "${parent}". Compare documentation with "${foreign}".`);
+		assert.equal((local.details.gentleAgents as { cwd: string }).cwd, parent);
+		const selected = await dispatch(`Work in "${linked}".`, { workspace_root: linked });
+		assert.equal((selected.details.gentleAgents as { cwd: string }).cwd, linked);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		rmSync(fixture, TEST_DIR_REMOVAL);
+	}
+});
+
 test("foreign clone tool requires consent before queueing and never enters parent Changes", async (t) => {
 	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "foreign-target-")));
 	const parent = join(fixture, "parent"), foreign = join(fixture, "foreign");

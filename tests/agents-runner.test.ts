@@ -99,6 +99,68 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+function poll(child: FakeChild, index: number, path: string, text = "pending"): void {
+	const toolCallId = `poll-${index}`;
+	child.emit({ type: "tool_execution_start", toolCallId, toolName: "read", args: { path } });
+	child.emit({ type: "tool_execution_end", toolCallId, isError: false, result: { content: [{ type: "text", text }] } });
+}
+
+test("large foreground tool arguments still identify the target in status", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "write", toolName: "write",
+		args: { path: "data.csv", content: "city, country\n".repeat(18000) } });
+	assert.match(h.runner.runningTool(task.id)?.command ?? "", /data\.csv/);
+	h.runner.cancel(task.id);
+	await tick();
+});
+
+for (const period of [1, 2, 3, 4]) {
+	test(`background tool loop of period ${period} stops once and releases the queue after exit`, async () => {
+		const h = harness({ maxConcurrency: 1, exitOnKill: false });
+		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+		const queued = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		for (let i = 0; i < 8 * period; i++) {
+			assert.deepEqual(child.killed, []);
+			poll(child, i, `secret-${i % period}`, period === 1 ? "pending".repeat(10000) : "pending");
+			child.emit({ type: "auto_compaction_end" });
+		}
+		assert.deepEqual(child.killed, ["SIGTERM"]);
+		assert.equal(h.children.length, 1);
+		h.advance(300);
+		assert.deepEqual(child.killed, ["SIGTERM", "SIGKILL"]);
+		child.exit(null, "SIGKILL");
+		await tick();
+		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
+		const error = h.store.get(task.id)?.error ?? "";
+		assert.match(error, /tool.*loop/i);
+		assert.doesNotMatch(error, /secret/);
+		assert.deepEqual(h.finishes, [task.id]);
+		assert.equal(h.store.get(queued.id)?.status, TASK_STATUS.RUNNING);
+		h.children[1].exit(0);
+		await tick();
+	});
+}
+
+test("changing background polls and repeated foreground calls do not trigger the loop guard", async () => {
+	const h = harness();
+	const background = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	const foreground = h.runner.run(request());
+	await tick();
+	for (let i = 0; i < 64; i++) {
+		poll(h.children[0], i, "status", "pending".repeat(10000) + i);
+		poll(h.children[1], i, "status");
+	}
+	await tick();
+	for (const task of [background, foreground]) assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+	for (const child of h.children) assert.deepEqual(child.killed, []);
+	for (const child of h.children) child.exit(0);
+	await tick();
+});
+
 test("S2: only a verifier with allocated scratch redirects Playwright MCP output", async () => {
 	for (const [name, tmp] of [["gentle-ai-verify", tmpdir()], ["explore", tmpdir()], ["gentle-ai-verify", import.meta.filename]]) {
 		const h = harness();

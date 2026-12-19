@@ -38,12 +38,17 @@ jobs:
         run: pnpm install --frozen-lockfile
         env:
           GENTLE_PI_SKIP_GENTLE_AI_INSTALL: "1"
+      # Avoid 8.3 aliases without crossing drives: tilde fixtures must be
+      # expressible relative to the user profile, unlike D:\a\_temp.
+      - name: Use a canonical Windows temp path on the profile drive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tempPath = node -p "require('node:fs').realpathSync.native(process.env.LOCALAPPDATA + '/Temp')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "TEMP=$tempPath" >> $env:GITHUB_ENV
+          "TMP=$tempPath" >> $env:GITHUB_ENV
       - name: Run agent runtime regressions
-        # Windows' default TEMP may use an 8.3 alias. Use the runner's
-        # workspace-independent temp directory so Git and Node agree on roots.
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
         run: >-
           node --experimental-strip-types --test
           tests/orchestrator-presence.test.ts tests/agents-runner.test.ts

@@ -177,9 +177,13 @@ import {
 	beginDesktopProfileApply,
 	desktopConfirmationToken,
 	endDesktopProfileApply,
+	isDesktopProfileApplyRunning,
 	type DesktopProfileApplyRequest,
 	type DesktopProfileApplyResult,
+	type DesktopProfileDefinition,
 	type DesktopProfileNote,
+	type DesktopProfileSaveRequest,
+	type DesktopProfileSaveResult,
 	type DesktopProfilesService,
 } from "../lib/desktop-rpc-profiles.ts";
 import {
@@ -6351,6 +6355,149 @@ class ProfileChangedElsewhereError extends Error {
 	}
 }
 
+function checkProfileRevision(current: AgentProfilesFile, name: string, baseline: ProfileBaseline, edited: boolean): void {
+	if (profileRevision(current, name) !== baseline.revision) throw new ProfileChangedElsewhereError(name, current, edited);
+}
+
+/**
+ * The screen's save of one profile, applied to the store read right before the write.
+ * `edited` is false when the screen shows the stored routing as it was: the refusal then has no edits to keep.
+ */
+function profileSaveMutation(name: string, baseline: ProfileBaseline, { config, orchestratorMode, controlledEngineering }: ProfileDraftValues, edited = true) {
+	return (current: AgentProfilesFile): AgentProfilesFile => {
+		checkProfileRevision(current, name, baseline, edited);
+		let next = hasOwnProfile(current.profiles, name)
+			? updateProfile(current, name, cloneModelConfig(config))
+			: createProfile(current, name, cloneModelConfig(config));
+		// The mode and the option land in the same write as the routing: they never drift apart.
+		if (orchestratorMode !== undefined && hasOwnProfile(next.profiles, name)) {
+			next = setProfileOrchestratorMode(next, name, orchestratorMode);
+		}
+		if (controlledEngineering !== undefined && hasOwnProfile(next.profiles, name)) {
+			next = setProfileControlledEngineering(next, name, controlledEngineering);
+		}
+		return next;
+	};
+}
+
+/** Saves one profile (#3739); for the current default it also returns the routing to refresh from (#3851). */
+function saveProfileDraft(path: string, name: string, values: ProfileDraftValues, baseline: ProfileBaseline): { file: AgentProfilesFile; refreshDefault?: AgentModelConfig } {
+	// A refused write cannot use this baseline for rollback: it must match the
+	// store right before the save. The default comes from the store just written.
+	const before = cloneModelConfig(baseline.config);
+	const file = updateProfilesFile(path, profileSaveMutation(name, baseline, values));
+	return { file, refreshDefault: file.active === name ? before : undefined };
+}
+
+function profileNotSavedMessage(name: string, error: unknown): string {
+	return `"${name}" was not saved: ${profilesErrorMessage(error)}`;
+}
+
+/** The workflow options a draft changes; Use in this session persists them before it binds. */
+function profileWorkflowEdits({ orchestratorMode, controlledEngineering }: ProfileDraftValues, workflow: ProfileBaseline["workflow"]) {
+	return {
+		modeChanged: orchestratorMode !== undefined && orchestratorMode !== workflow.orchestratorMode,
+		controlledChanged: controlledEngineering !== undefined && controlledEngineering !== (workflow.controlledEngineering === true),
+	};
+}
+
+/** What Save and make default writes to the profile, for its confirmation (#3739 S3). */
+function profileDraftSaveNotice(displayed: ProfileBaseline, values: ProfileDraftValues): string {
+	const changes = profileDraftChanges(displayed, values);
+	return ` This will save the draft to profiles.json${changes.length > 0 ? `: ${changes.join("; ")}` : ""}.`;
+}
+
+type PanelStep = <T>(action: () => Promise<T>) => Promise<T>;
+const runDirectly: PanelStep = (action) => action();
+
+/**
+ * Make default (#3739 S3): the guarded global apply of the saved version, or of
+ * the draft saved in the same write. The guard runs on the store read for the
+ * claim, after any diff confirmation; `refused` is the conflict when another
+ * session changed the profile since `displayed`, and `saved` says the draft is
+ * now the stored definition.
+ */
+async function makeProfileDefault(
+	ctx: ExtensionContext,
+	live: LiveSession,
+	path: string,
+	file: AgentProfilesFile,
+	name: string,
+	values: ProfileDraftValues,
+	displayed: ProfileBaseline,
+	{ savedOnly, hasEdits, rebaseEdits }: { savedOnly: boolean; hasEdits: boolean; rebaseEdits: boolean },
+	run: PanelStep = runDirectly,
+): Promise<{ file: AgentProfilesFile; refused?: ProfileChangedElsewhereError; saved: boolean }> {
+	let refused: ProfileChangedElsewhereError | undefined;
+	const captureConflict = <T>(action: (current: AgentProfilesFile) => T) => (current: AgentProfilesFile): T => {
+		try {
+			return action(current);
+		} catch (error) {
+			if (error instanceof ProfileChangedElsewhereError) refused = error;
+			throw error;
+		}
+	};
+	// Saving rides in the same write; saved-only claims without editing the definition.
+	const report: ProfilesPanelReport = savedOnly
+		? { checkSavedProfile: captureConflict((current) => checkProfileRevision(current, name, displayed, rebaseEdits)) }
+		: { saveDraft: captureConflict(profileSaveMutation(name, displayed, values, rebaseEdits)), draftSaveNotice: hasEdits ? profileDraftSaveNotice(displayed, values) : undefined };
+	const config = savedOnly ? displayed.config : values.config;
+	const next = await run(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name, config }, report));
+	// A declined apply returns the same file, even if another session saved matching values.
+	const saved = !savedOnly && hasEdits && next !== file && hasOwnProfile(next.profiles, name)
+		&& !profileDraftDiffers(values, next.profiles[name], readProfileWorkflow(next, name));
+	return { file: next, refused, saved };
+}
+
+/**
+ * models.json follows the saved default through the same guarded apply as
+ * Make default (#3484), but refreshing it never re-pins or moves a pinned
+ * or explicitly bound session's live orchestrator.
+ */
+async function refreshSavedDefault(
+	ctx: ExtensionContext,
+	live: LiveSession,
+	path: string,
+	file: AgentProfilesFile,
+	name: string,
+	preSaveRouting: AgentModelConfig,
+	authorityAvailable: boolean,
+	run: PanelStep = runDirectly,
+): Promise<{ status: string; file: AgentProfilesFile }> {
+	const saved = `Saved "${name}".`;
+	const hasWinningPin = () => resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
+	const notRefreshed = () => hasWinningPin()
+		? "global routing was not refreshed. In an unpinned repo, use Make default on the current default."
+		: "global routing was not refreshed; Make default refreshes it.";
+	if (!beginDesktopProfileApply()) {
+		return { status: `${saved} Gentle Desktop is applying a profile right now, so the ${notRefreshed()}`, file };
+	}
+	try {
+		const savedRevision = profileRevision(file, name);
+		let changedMeanwhile = false;
+		const applyReport: ProfilesPanelReport = {
+			// Check the revision after confirmation: never take back a concurrent default or edit.
+			saveDraft: (current) => {
+				if (current.active === name && profileRevision(current, name) === savedRevision) return current;
+				changedMeanwhile = true;
+				throw new Error(`another session changed the default or "${name}" while the apply dialog was open; nothing was applied.`);
+			},
+		};
+		const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable) || hasWinningPin();
+		const config = cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {});
+		const next = await run(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name, config }, applyReport, { keepLiveSession, previousConfig: preSaveRouting }));
+		if (applyReport.applied === true) return { status: `${saved} New sessions use the updated default.`, file: next };
+		return {
+			status: changedMeanwhile
+				? `${saved} Another session changed the default or this profile meanwhile, so the ${notRefreshed()}`
+				: `${saved} The ${notRefreshed()}`,
+			file: next,
+		};
+	} finally {
+		endDesktopProfileApply();
+	}
+}
+
 function hasOwnProfile(profiles: Record<string, unknown>, name: string): boolean {
 	return Object.prototype.hasOwnProperty.call(profiles, name);
 }
@@ -7362,48 +7509,140 @@ async function loadProfilesStore(ctx: ExtensionContext): Promise<{ path: string;
 async function applyDesktopProfile(context: ExtensionContext, live: LiveSession, request: DesktopProfileApplyRequest): Promise<DesktopProfileApplyResult> {
 	if (!beginDesktopProfileApply()) return { status: "busy" };
 	try {
-		const notes: DesktopProfileNote[] = [];
-		let pending: { title: string; message: string; confirmation: string } | undefined;
-		// Some dialogs list no routes, so the token also binds the profile content applied.
-		let config: AgentModelConfig = {};
-		const adapter = {
-			notify(message: string, type?: "info" | "warning" | "error") {
-				notes.push({ level: type ?? "info", text: message });
-			},
-			async confirm(title: string, message: string) {
-				const token = desktopConfirmationToken(request.mode, request.profile, title, message, config);
-				const offered = Buffer.from(request.confirmation ?? "");
-				const expected = Buffer.from(token);
-				if (offered.length === expected.length && timingSafeEqual(offered, expected)) return true;
-				pending ??= { title, message, confirmation: token };
-				return false;
-			},
-			// The actions Desktop runs never prompt for text or choices; never open a dialog.
-			select: async () => undefined,
-			input: async () => undefined,
-		};
-		// Pi command contexts are lazy getters with stale checks; inherit them instead of copying.
-		const scoped = Object.create(context, { ui: { value: adapter, enumerable: true } }) as ExtensionContext;
+		// Some dialogs list no routes, so the token also binds the profile content applied, and a draft with its choice.
+		let content: unknown = {};
+		const ui = desktopProfileUi(context, request.confirmation, (title, message) => desktopConfirmationToken(request.mode, request.profile, title, message, content));
+		const { scoped, notes } = ui;
 		const store = await loadProfilesStore(scoped);
 		if (!store) return { status: "not_applied", notes };
 		const name = request.profile;
 		if (!hasOwnProfile(store.file.profiles, name)) return { status: "unknown_profile" };
-		config = normalizeModelConfig(store.file.profiles[name]) ?? {};
+		const config = normalizeModelConfig(store.file.profiles[name]) ?? {};
+		content = request.draft === undefined ? config : { config, draft: request.draft, base: request.base, save: request.save };
 		// A first-run seeding notice precedes the action; only the action's own notices decide its status.
 		const actionStart = notes.length;
-		await runProfilesPanelAction(
-			scoped,
-			live,
-			store.path,
-			store.file,
-			request.mode === "default" ? { type: "apply-global", name, config: cloneModelConfig(config) } : { type: "use-session", name, config },
-		);
+		if (request.draft === undefined) {
+			await runProfilesPanelAction(
+				scoped,
+				live,
+				store.path,
+				store.file,
+				request.mode === "default" ? { type: "apply-global", name, config: cloneModelConfig(config) } : { type: "use-session", name, config },
+			);
+		} else if (await applyDesktopDraft(scoped, live, store, name, request, request.draft)) return { status: "stale", notes };
+		const pending = ui.pending();
 		if (pending) return { status: "confirmation_required", ...pending };
 		// Every success path ends with an info notice; every failure ends with a warning or says nothing.
 		return { status: notes.slice(actionStart).at(-1)?.level === "info" ? "applied" : "not_applied", notes };
 	} finally {
 		endDesktopProfileApply();
 	}
+}
+
+/**
+ * The screen's UI for a Desktop action, replaced by a recording adapter: notices
+ * become notes, and a confirmation passes only when the request carries the
+ * token for the exact title and message the screen asks (see `token`).
+ */
+function desktopProfileUi(context: ExtensionContext, confirmation: string | undefined, token: (title: string, message: string) => string) {
+	const notes: DesktopProfileNote[] = [];
+	let pending: { title: string; message: string; confirmation: string } | undefined;
+	const adapter = {
+		notify(message: string, type?: "info" | "warning" | "error") {
+			notes.push({ level: type ?? "info", text: message });
+		},
+		async confirm(title: string, message: string) {
+			const expectedToken = token(title, message);
+			const offered = Buffer.from(confirmation ?? "");
+			const expected = Buffer.from(expectedToken);
+			if (offered.length === expected.length && timingSafeEqual(offered, expected)) return true;
+			pending ??= { title, message, confirmation: expectedToken };
+			return false;
+		},
+		// The actions Desktop runs never prompt for text or choices; never open a dialog.
+		select: async () => undefined,
+		input: async () => undefined,
+	};
+	// Pi command contexts are lazy getters with stale checks; inherit them instead of copying.
+	const scoped = Object.create(context, { ui: { value: adapter, enumerable: true } }) as ExtensionContext;
+	return { scoped, notes, pending: () => pending };
+}
+
+function desktopDraftValues(draft: DesktopProfileDefinition): ProfileDraftValues {
+	return { config: normalizeModelConfig(draft.config) ?? {}, orchestratorMode: draft.orchestratorMode, controlledEngineering: draft.controlledEngineering };
+}
+
+/** The screen's baseline for a Desktop draft: `base` read as the saved definition it was edited against (gentle-shell#3983). */
+function desktopDraftBaseline(name: string, base: DesktopProfileDefinition | null): ProfileBaseline {
+	if (base === null) return profileBaseline(emptyProfilesFile(), name);
+	let file: AgentProfilesFile = { ...emptyProfilesFile(), profiles: { [name]: normalizeModelConfig(base.config) ?? {} } };
+	if (base.orchestratorMode !== undefined) file = setProfileOrchestratorMode(file, name, base.orchestratorMode);
+	if (base.controlledEngineering !== undefined) file = setProfileControlledEngineering(file, name, base.controlledEngineering);
+	return profileBaseline(file, name);
+}
+
+/** A Desktop draft through the screen's own Use in this session or Make default; answers the conflict when it is stale. */
+async function applyDesktopDraft(
+	ctx: ExtensionContext,
+	live: LiveSession,
+	store: { path: string; file: AgentProfilesFile },
+	name: string,
+	request: DesktopProfileApplyRequest,
+	draft: DesktopProfileDefinition,
+): Promise<ProfileChangedElsewhereError | undefined> {
+	const values = desktopDraftValues(draft);
+	const displayed = desktopDraftBaseline(name, request.base ?? null);
+	const hasEdits = profileDraftDiffers(values, displayed.config, displayed.workflow);
+	if (request.mode === "default") {
+		return (await makeProfileDefault(ctx, live, store.path, store.file, name, values, displayed, { savedOnly: request.save === "saved", hasEdits, rebaseEdits: hasEdits })).refused;
+	}
+	// A toggled workflow persists before the bind, with the saved routing, never the draft.
+	const { modeChanged, controlledChanged } = profileWorkflowEdits(values, displayed.workflow);
+	let file = store.file;
+	if (modeChanged || controlledChanged) {
+		try {
+			file = saveProfileDraft(store.path, name, { ...values, config: displayed.config }, displayed).file;
+		} catch (error) {
+			const stale = error instanceof ProfileChangedElsewhereError;
+			ctx.ui.notify(stale ? error.message : profileNotSavedMessage(name, error), "warning");
+			return stale ? error : undefined;
+		}
+	}
+	await runProfilesPanelAction(ctx, live, store.path, file, { type: "use-session", name, config: values.config }, { workflowSaved: modeChanged || controlledChanged });
+	return undefined;
+}
+
+/**
+ * Desktop `save_profile`: the screen's Save of one profile (#3739, #3852) and,
+ * for the current default, its routing refresh (#3851). The save comes first,
+ * as on the screen, so a refresh the request has no token for is declined and
+ * the save is kept; resending with the token runs the refresh.
+ */
+async function saveDesktopProfile(context: ExtensionContext, live: LiveSession, request: DesktopProfileSaveRequest): Promise<DesktopProfileSaveResult> {
+	// A running apply rewrites the store from its snapshot: Desktop profile writes wait, as `set_config` does.
+	if (isDesktopProfileApplyRunning()) return { status: "busy" };
+	const values = desktopDraftValues(request.draft);
+	const ui = desktopProfileUi(context, request.confirmation, (title, message) => desktopConfirmationToken("default", request.profile, title, message, values.config));
+	const { scoped, notes } = ui;
+	const store = await loadProfilesStore(scoped);
+	if (!store) return { status: "not_saved", notes };
+	const name = request.profile;
+	// Seeding a missing store can await; an apply that started meanwhile still wins.
+	if (isDesktopProfileApplyRunning()) return { status: "busy" };
+	let saved: ReturnType<typeof saveProfileDraft>;
+	try {
+		saved = saveProfileDraft(store.path, name, values, desktopDraftBaseline(name, request.base));
+	} catch (error) {
+		const stale = error instanceof ProfileChangedElsewhereError;
+		notes.push({ level: "warning", text: stale ? error.message : profileNotSavedMessage(name, error) });
+		return { status: stale ? "stale" : "not_saved", notes };
+	}
+	const status = saved.refreshDefault === undefined
+		? `Saved "${name}".`
+		: (await refreshSavedDefault(scoped, live, store.path, saved.file, name, saved.refreshDefault, sessionProfileAuthorityAvailable(context))).status;
+	notes.push({ level: "info", text: status });
+	const refresh = ui.pending();
+	return { status: "saved", notes, ...(refresh ? { refresh } : {}) };
 }
 
 /**
@@ -7470,48 +7709,22 @@ async function openProfilesPanelLoop(
 			controlledEngineering: values.controlledEngineering === (base.workflow.controlledEngineering === true) ? undefined : values.controlledEngineering,
 		}, saved, saved.revision === undefined);
 	};
-	const checkRevision = (current: AgentProfilesFile, name: string, baseline: ProfileBaseline, edited: boolean) => {
-		if (profileRevision(current, name) !== baseline.revision) throw new ProfileChangedElsewhereError(name, current, edited);
-	};
-	// This screen's save of one profile, applied to the store read right before the write.
-	// `edited` is false when the screen shows the stored routing as it was: the refusal then has no edits to keep.
-	const saveMutation = (name: string, config: AgentModelConfig, orchestratorMode?: OrchestratorMode, controlledEngineering?: boolean, edited = true, baseline = baselineOf(name)) =>
-		(current: AgentProfilesFile): AgentProfilesFile => {
-			checkRevision(current, name, baseline, edited);
-			let next = hasOwnProfile(current.profiles, name)
-				? updateProfile(current, name, cloneModelConfig(config))
-				: createProfile(current, name, cloneModelConfig(config));
-			// The mode and the option land in the same write as the routing: they never drift apart.
-			if (orchestratorMode !== undefined && hasOwnProfile(next.profiles, name)) {
-				next = setProfileOrchestratorMode(next, name, orchestratorMode);
-			}
-			if (controlledEngineering !== undefined && hasOwnProfile(next.profiles, name)) {
-				next = setProfileControlledEngineering(next, name, controlledEngineering);
-			}
-			return next;
-		};
+	// This screen's save of one profile; undefined when it was refused.
 	// `config` may be the saved routing on a workflow-only write from Use in this session.
-	const writeDraft = (name: string, values: ProfileDraftValues, config = values.config): boolean => {
-		const { orchestratorMode, controlledEngineering } = values;
+	const writeDraft = (name: string, values: ProfileDraftValues, config = values.config) => {
 		try {
-			file = updateProfilesFile(path, saveMutation(name, config, orchestratorMode, controlledEngineering));
+			const saved = saveProfileDraft(path, name, { ...values, config }, baselineOf(name));
+			file = saved.file;
 			keepDraft(name, values, profileBaseline(file, name));
-			return true;
+			return saved;
 		} catch (error) {
 			if (error instanceof ProfileChangedElsewhereError) refreshAfterConflict(error, values);
 			else {
 				keepDraft(name, values);
-				feedback = `"${name}" was not saved: ${profilesErrorMessage(error)}`;
+				feedback = profileNotSavedMessage(name, error);
 			}
-			return false;
+			return undefined;
 		}
-	};
-	const savePanelDraft = (name: string, values: ProfileDraftValues) => {
-		// A refused write cannot use this baseline for rollback: it must match the
-		// store right before the save. The default comes from the store just written.
-		const before = cloneModelConfig(baselineOf(name).config);
-		if (!writeDraft(name, values)) return undefined;
-		return { refreshDefault: file.active === name ? before : undefined };
 	};
 	const tabView = (name: string, tabs: AgentProfilesFile, feedback?: string, showSaved = false): RoutingTablePanelRequest => {
 		const launch = sessionLaunchProfile(ctx, authorityAvailable);
@@ -7614,40 +7827,6 @@ async function openProfilesPanelLoop(
 			feedback = `Not saved as "${name}": ${profilesErrorMessage(error)}`;
 		}
 	};
-	// models.json follows the saved default through the same guarded apply as
-	// Make default (#3484), but refreshing it never re-pins or moves a pinned
-	// or explicitly bound session's live orchestrator.
-	async function refreshSavedDefault(name: string, preSaveRouting: AgentModelConfig): Promise<string> {
-		const saved = `Saved "${name}".`;
-		const hasWinningPin = () => resolveProfilePin({ cwd: ctx.cwd, configHome: gentleAiConfigHome() }) !== undefined;
-		const notRefreshed = () => hasWinningPin()
-			? "global routing was not refreshed. In an unpinned repo, use Make default on the current default."
-			: "global routing was not refreshed; Make default refreshes it.";
-		if (!beginDesktopProfileApply()) {
-			return `${saved} Gentle Desktop is applying a profile right now, so the ${notRefreshed()}`;
-		}
-		try {
-			const savedRevision = profileRevision(file, name);
-			let changedMeanwhile = false;
-			const applyReport: ProfilesPanelReport = {
-				// Check the revision after confirmation: never take back a concurrent default or edit.
-				saveDraft: (current) => {
-					if (current.active === name && profileRevision(current, name) === savedRevision) return current;
-					changedMeanwhile = true;
-					throw new Error(`another session changed the default or "${name}" while the apply dialog was open; nothing was applied.`);
-				},
-			};
-			const keepLiveSession = sessionBoundThroughEnter(ctx, authorityAvailable) || hasWinningPin();
-			const config = cloneModelConfig(normalizeModelConfig(file.profiles[name]) ?? {});
-			file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "apply-global", name, config }, applyReport, { keepLiveSession, previousConfig: preSaveRouting }));
-			if (applyReport.applied === true) return `${saved} New sessions use the updated default.`;
-			return changedMeanwhile
-				? `${saved} Another session changed the default or this profile meanwhile, so the ${notRefreshed()}`
-				: `${saved} The ${notRefreshed()}`;
-		} finally {
-			endDesktopProfileApply();
-		}
-	}
 	try {
 		await runProfilesPanelSteps();
 	} catch (error) {
@@ -7677,18 +7856,21 @@ async function openProfilesPanelLoop(
 			const values = saving ? result : result.saveFirst && {
 				config: result.saveFirst, orchestratorMode: result.saveFirstMode, controlledEngineering: result.saveFirstControlledEngineering,
 			};
-			let refreshDefault: AgentModelConfig | undefined;
+			let saveStatus = "";
 			if (values) {
 				const source = await confirmSnapshotSource(previous, values, baselineOf(previous));
 				if (source === "save-as") await saveAs(previous, values);
 				if (source === "cancel") feedback = `"${previous}" was not saved.`;
 				if (source !== "save") continue;
-				const save = savePanelDraft(previous, values);
+				const save = writeDraft(previous, values);
 				if (!save) continue;
-				refreshDefault = save.refreshDefault;
+				saveStatus = `Saved "${previous}".`;
+				if (save.refreshDefault !== undefined) {
+					const refreshed = await refreshSavedDefault(ctx, live, path, file, previous, save.refreshDefault, authorityAvailable, step);
+					file = refreshed.file;
+					saveStatus = refreshed.status;
+				}
 			}
-			const saveStatus = refreshDefault !== undefined ? await refreshSavedDefault(previous, refreshDefault)
-				: values ? `Saved "${previous}".` : "";
 			if (saving) {
 				feedback = saveStatus;
 				continue;
@@ -7740,8 +7922,7 @@ async function openProfilesPanelLoop(
 						const config = result.config ?? base.config;
 						const values = { config, orchestratorMode: result.orchestratorMode, controlledEngineering: result.controlledEngineering };
 						// A toggled mode persists before the bind, with the saved routing, never the draft.
-						const modeChanged = result.orchestratorMode !== undefined && result.orchestratorMode !== base.workflow.orchestratorMode;
-						const controlledChanged = result.controlledEngineering !== undefined && result.controlledEngineering !== (base.workflow.controlledEngineering === true);
+						const { modeChanged, controlledChanged } = profileWorkflowEdits(values, base.workflow);
 						if (modeChanged || controlledChanged) {
 							if (!writeDraft(previous, values, base.config)) continue;
 						} else keepShownDraft(previous, values);
@@ -7788,29 +7969,9 @@ async function openProfilesPanelLoop(
 						}
 						// An untouched snapshot is not a draft. Only rebase it when the user tried to save it.
 						const rebaseEdits = savedOnly ? draft !== undefined : hasEdits;
-						const mutate = saveMutation(previous, values.config, values.orchestratorMode, values.controlledEngineering, rebaseEdits, displayed);
-						let refused: ProfileChangedElsewhereError | undefined;
-						const captureConflict = <T>(action: (current: AgentProfilesFile) => T) => (current: AgentProfilesFile): T => {
-							try {
-								return action(current);
-							} catch (error) {
-								if (error instanceof ProfileChangedElsewhereError) refused = error;
-								throw error;
-							}
-						};
-						let draftSaveNotice: string | undefined;
-						if (!savedOnly && hasEdits) {
-							const changes = profileDraftChanges(displayed, values);
-							draftSaveNotice = ` This will save the draft to profiles.json${changes.length > 0 ? `: ${changes.join("; ")}` : ""}.`;
-						}
-						// The guard runs on the store read for the claim, after any diff confirmation.
-						// Saving rides in the same write; saved-only claims without editing the definition.
-						const report: ProfilesPanelReport = savedOnly
-							? { checkSavedProfile: captureConflict((current) => checkRevision(current, previous, displayed, rebaseEdits)) }
-							: { saveDraft: captureConflict(mutate), draftSaveNotice };
-						const beforeApply = file;
-						const config = savedOnly ? displayed.config : values.config;
-						file = await step(() => runProfilesPanelAction(ctx, live, path, beforeApply, { type: "apply-global", name: previous, config }, report));
+						const made = await makeProfileDefault(ctx, live, path, file, previous, values, displayed, { savedOnly, hasEdits, rebaseEdits }, step);
+						file = made.file;
+						const { refused, saved } = made;
 						if (refused) {
 							if (rebaseEdits) refreshAfterConflict(refused, values, displayed);
 							else {
@@ -7819,9 +7980,6 @@ async function openProfilesPanelLoop(
 							}
 							continue;
 						}
-						// A declined apply returns the same file, even if another session saved matching values.
-						const saved = !savedOnly && hasEdits && file !== beforeApply && hasOwnProfile(file.profiles, previous)
-							&& !profileDraftDiffers(values, file.profiles[previous], readProfileWorkflow(file, previous));
 						if (saved) keepDraft(previous, values, profileBaseline(file, previous));
 						else keepShownDraft(previous, values, displayed);
 						const prefix = saved ? `Saved "${previous}". ` : "";
@@ -14125,6 +14283,7 @@ function createGentleAiExtensionForTesting(
 				schema: DESKTOP_PROFILES_SERVICE_SCHEMA,
 				apply: (applyRequest) => (disposed ? Promise.resolve({ status: "not_applied", notes: [] }) : applyDesktopProfile(ctx, pi, applyRequest)),
 				clear: () => (disposed ? Promise.resolve({ status: "not_cleared" as const }) : clearDesktopSessionProfile(ctx)),
+				save: (saveRequest) => (disposed ? Promise.resolve({ status: "not_saved", notes: [] }) : saveDesktopProfile(ctx, pi, saveRequest)),
 				dispose: () => {
 					disposed = true;
 				},

@@ -4881,6 +4881,75 @@ test("Make default refuses the saved version when its revision changes at confir
 	assert.match(screenWorkerRow(reopened), /openai\/beta\s+high/);
 });
 
+// B2 follow-ups S1/S3: Make default with edits where the clone pin wins stays repo-scoped.
+const pinnedDefaultTitle = 'Make default for "team"? This repo pins its profile, so the choice applies only to this repository\'s pin.';
+function pinnedMakeDefault(t: test.TestContext, choice: string, stale = false) {
+	const { fixture, storePath, settingsPath, localPinPath, writeStore, writeSettings, writePin } = profilesStoreFixture(t);
+	const team = { worker: { model: "openai/alpha" } };
+	const other = { worker: { model: "openai/gamma" } };
+	writeStore({ team, other }, "other");
+	writeSettings();
+	writeFileSync(fixture.globalPath, '{"worker":{"model":"openai/gamma"}}\n');
+	writePin(localPinPath, "other");
+	const manager = profileActionManager(fixture.root);
+	fixture.useSessionManager(manager);
+	const paths = [storePath, fixture.globalPath, settingsPath, localPinPath, manager.getSessionFile()!];
+	const bytes = () => paths.map((path) => readFileSync(path, "utf8"));
+	const before = bytes();
+	let otherWrite: string | undefined;
+	if (stale) fixture.beforeDialog(() => {
+		writeStore({ team: { worker: { model: "openai/alpha", thinking: "high" } }, other }, "other");
+		otherWrite = readFileSync(storePath, "utf8");
+	});
+	fixture.answerSelect(choice);
+	let acted = false;
+	fixture.onInput((panel) => {
+		if (acted) return panel.handleInput("\x1b");
+		acted = true;
+		showTab(panel, "team");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+		panel.handleInput("d");
+	});
+	const pin = (profile: string) => `${JSON.stringify({ kind: PROFILE_PIN_KIND, version: PROFILE_PIN_VERSION, profile }, null, 2)}\n`;
+	return { fixture, team, other, bytes, before, pin, otherWrite: () => otherWrite };
+}
+
+for (const choice of [saveAndDefault, savedVersionDefault] as const) {
+	test(`Make default with edits in a pinned repo stays repo-scoped: ${choice} (B2 R3-pin-saved-only)`, async (t) => {
+		const s = pinnedMakeDefault(t, choice);
+		await s.fixture.run("gentle:profiles");
+		assert.deepEqual(s.fixture.selectCalls.map(([, options]) => options), [defaultChoices]);
+		assert.deepEqual(s.fixture.confirmCalls, [], "a repo-pinned apply has no global confirmation");
+		const store = choice === saveAndDefault
+			? `${JSON.stringify({ kind: PROFILES_KIND, version: PROFILES_VERSION, profiles: { team: { worker: { model: "openai/beta" } }, other: s.other }, active: "other" }, null, 2)}\n`
+			: s.before[0];
+		assert.deepEqual(s.bytes(), [store, s.before[1], s.before[2], s.pin("team"), s.before[4]], "only the pin (and a saved draft) change: no global routing, settings or active marker");
+		assert.deepEqual(s.fixture.liveSwitches, []);
+		const reopened = s.fixture.panels.at(-1)!;
+		assert.equal(profilesPanelFooter(reopened), `${choice === saveAndDefault ? 'Saved "team". ' : ""}This repo pins its profile, so "team" now applies to this repo only.`);
+		if (choice === savedVersionDefault) assert.match(reopened, /● 1 unsaved/, "the saved version leaves the draft");
+	});
+
+	test(`Make default with edits in a pinned repo refuses a stale revision and writes nothing: ${choice} (B2 R3-pin-saved-only)`, async (t) => {
+		const s = pinnedMakeDefault(t, choice, true);
+		await s.fixture.run("gentle:profiles");
+		assert.deepEqual(s.fixture.confirmCalls, []);
+		assert.deepEqual(s.bytes(), [s.otherWrite(), ...s.before.slice(1)], "the other session's change stands; pin, routing, settings and the session record keep their bytes");
+		const reopened = s.fixture.panels.at(-1)!;
+		assert.equal(profilesPanelFooter(reopened), '"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.');
+		assert.match(reopened, /● 1 unsaved/);
+	});
+}
+
+test("in a pinned repo the Make default version question says it applies only to the pin, and Cancel writes nothing (B2 S3)", async (t) => {
+	const s = pinnedMakeDefault(t, cancelDefault);
+	await s.fixture.run("gentle:profiles");
+	assert.deepEqual(s.fixture.selectCalls, [[pinnedDefaultTitle, defaultChoices]]);
+	assert.deepEqual(s.bytes(), s.before);
+	assert.equal(profilesPanelFooter(s.fixture.panels.at(-1)!), '"team" was not made the default.');
+});
+
 // #3739: a profiles screen keeps the store it loaded at open. Every write must
 // re-read the store and apply only this screen's change, so another session's
 // saved change survives. `other` runs once the screen is open, standing in for
@@ -5502,6 +5571,7 @@ async function saveFromPanel(t: test.TestContext, options: {
 	const edited = { orchestrator: { model: "openai/beta", thinking: "high" as const }, worker: { model: "openai/edited" } };
 	const notifications: string[] = [];
 	const confirms: string[] = [];
+	const confirmMessages: string[] = [];
 	const liveModels: unknown[] = [];
 	const screens: string[] = [];
 	const tui = { terminal: { rows: 40 }, requestRender() {} };
@@ -5513,8 +5583,9 @@ async function saveFromPanel(t: test.TestContext, options: {
 	];
 	const ui = {
 		notify(message: string) { notifications.push(message); },
-		confirm: async (title: string) => {
+		confirm: async (title: string, message: string) => {
 			confirms.push(title);
+			confirmMessages.push(message);
 			if (options.duringConfirm !== undefined) {
 				const current = readValidProfilesStore(storePath);
 				const profiles = { ...current.profiles, ...(options.duringConfirm.team === undefined ? {} : { team: options.duringConfirm.team }) };
@@ -5557,6 +5628,8 @@ async function saveFromPanel(t: test.TestContext, options: {
 		models: modelsAfter === undefined ? undefined : JSON.parse(modelsAfter) as Record<string, { model?: string }>,
 		modelsAfter,
 		confirms,
+		confirmMessages,
+		settings: readFileSync(settingsPath, "utf8"),
 		notifications,
 		liveModels,
 		lastScreen: screens.at(-1) ?? "",
@@ -5669,6 +5742,26 @@ test("saving the default keeps a session bound through Enter on its own profile 
 	assert.deepEqual(result.binding?.modelProfiles, { worker: { model: "openai/other" } });
 	assert.deepEqual(result.liveModels, [], "the bound session's live orchestrator is not switched");
 });
+
+// B2 follow-up S2: the refresh dialog never promises a live switch the apply skips.
+for (const session of ["unbound", "bound", "pinned"] as const) {
+	test(`the dialog after saving the default says what happens to a ${session} session's model (B2 S2)`, async (t) => {
+		const result = await saveFromPanel(t, { active: "team", saved: "team", ...(session === "bound" ? { bindFirst: "other" } : session === "pinned" ? { pin: "other" } : {}) });
+		const keeps = session !== "unbound";
+		assert.equal(result.confirmMessages.length, 1);
+		const message = result.confirmMessages[0]!;
+		assert.ok(message.includes(keeps
+			? "set the configured orchestrator entry in settings.json; this session keeps its current model. Continue?"
+			: "set the configured orchestrator entry in settings.json, and attempt to switch this session to that orchestrator model. Continue?"), message);
+		if (keeps) assert.doesNotMatch(message, /attempt to switch this session/);
+		assert.deepEqual(result.liveModels, keeps ? [] : [{ provider: "openai", id: "beta" }], "the wording matches what the apply does to the live model");
+		assert.equal(result.models?.worker?.model, "openai/edited", "behavior unchanged: global routing is refreshed");
+		assert.match(result.settings, /"defaultModel": "beta"/, "behavior unchanged: settings.json gets the orchestrator");
+		assert.equal(result.pin, session === "pinned" ? "other" : undefined, "the pin is never rewritten");
+		assert.deepEqual(result.binding?.name, session === "bound" ? "other" : undefined, "the session record keeps its binding");
+		assert.match(result.lastScreen, /Saved "team"\. New sessions use the updated default\./);
+	});
+}
 
 for (const installed of ["missing", "empty", "during confirmation"] as const) {
 	test(`Save and switch preserves ${installed} models.json on a settings failure (#3851)`, async (t) => {
@@ -7482,6 +7575,58 @@ for (const source of ["changed", "deleted"] as const) {
 		assert.equal(profilesPanelFooter(fixture.panels.at(-1)!), '"team" was not saved.');
 	});
 }
+
+// B3 review R3-bind-tag-guard-untested: the same flow on a legacy binding without a source digest.
+// Use cannot rebind here (no session attachment), so the draft takes the legacy record's tag.
+test("a draft kept before Use on a legacy snapshot binding asks with the cannot-tell wording, and Cancel writes nothing (#3929)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	const team = { worker: { model: "openai/alpha" } };
+	const copy = { worker: { model: "openai/beta" } };
+	const other = { worker: { model: "openai/gamma" } };
+	writeStore({ team, other }, "other");
+	bindSessionProfile(fixture.sessionId, "team", copy, { snapshot: true });
+	let used = false;
+	fixture.onInput((panel) => {
+		if (used) return panel.handleInput("\x1b");
+		used = true;
+		assert.equal(shownProfile(panel), "team");
+		// Show the saved definition, so the draft is not edited from the snapshot.
+		panel.handleInput("r");
+		assert.match(screenWorkerRow(stripAnsi(renderComponent(panel))), /openai\/alpha/);
+		chooseAgent(panel, "worker");
+		chooseEffort(panel, "high");
+		panel.handleInput("u");
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(profilesPanelFooter(fixture.panels.at(-1)!), '"team" was not bound: this session\'s attachment is unavailable.');
+	const legacy = readSessionProfileBinding(fixture.sessionId);
+	assert.equal(legacy?.snapshot, true);
+	assert.equal(legacy?.sourceDigest, undefined, "the binding is still the legacy record");
+	writeStore({ team: { worker: { model: "openai/delta" } }, other }, "other");
+	const stale = readFileSync(storePath, "utf8");
+	fixture.answerSelect("Cancel");
+	let saves = 0;
+	fixture.onInput((panel) => {
+		if (saves < 2 && fixture.selectCalls.length === 0) {
+			saves += 1;
+			showTab(panel, "team");
+			panel.handleInput("s");
+			return;
+		}
+		panel.handleInput("\x1b");
+	});
+	await fixture.run("gentle:profiles");
+	assert.equal(saves, 2, "check 2 refuses the first save of the old baseline");
+	assert.deepEqual(fixture.selectCalls, [[
+		'This session\'s snapshot of "team" does not record which saved version it came from, so it cannot tell whether "team" changed since. Saving replaces it: worker: openai/delta → openai/delta · high.',
+		[overwriteTeam, saveAsChoice, "Cancel"],
+	]]);
+	assert.doesNotMatch(fixture.selectCalls[0]![0], /unchanged|verified/i, "an unknown revision is never called verified");
+	assert.equal(readFileSync(storePath, "utf8"), stale, "Cancel leaves profiles.json byte-identical");
+	assert.equal(existsSync(fixture.globalPath), false, "no global routing is written");
+	assert.deepEqual(readSessionProfileBinding(fixture.sessionId), legacy, "the session binding is unchanged");
+	assert.equal(profilesPanelFooter(fixture.panels.at(-1)!), '"team" was not saved.');
+});
 
 test("Save as refuses the name of a tab that is not a saved profile (#3929)", async (t) => {
 	const s = staleSnapshotSession(t, "deleted");

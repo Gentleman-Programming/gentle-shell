@@ -126,7 +126,8 @@ export async function startIntercomLink(input: IntercomLinkInput): Promise<Inter
 	if (typeof code !== "string" || code.length === 0 || code.length > 32) return { status: "invalid", message: "the pairing code must be 1-32 characters" };
 
 	const fingerprint = await presentedFingerprint(host, port);
-	if (fingerprint === undefined) return { status: "unreachable", message: `${name} could not be reached` };
+	// A blocked port looks the same as a machine that is off: name both places that can block it.
+	if (fingerprint === undefined) return { status: "unreachable", message: `${name} could not be reached; check that it is serving intercom and that its firewall and, on Tailscale, the tailnet ACL allow TCP port ${port}` };
 	// Every request below runs over TLS pinned to the certificate seen here.
 	const peer: IntercomPeer = { name, host, port, tlsFingerprint: fingerprint, token: "" };
 	const post = (path: string, body: unknown, request: Partial<PeerRequest> = {}, token = "") => requestPeer({ ...peer, token }, {

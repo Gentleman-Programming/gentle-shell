@@ -3,7 +3,7 @@
 Two Gentle Shell machines on the same network can talk to each other's sessions
 without a relay, a shared account, or a service in the middle. You link them
 once, explicitly, by pairing a credential on one machine and pointing it at an
-address you typed yourself. After that, each machine can list the other's
+address you typed yourself or picked from your own tailnet's devices. After that, each machine can list the other's
 opted-in sessions and send messages into them.
 
 This guide covers the peer link: what it allows, how to set it up, which
@@ -48,8 +48,11 @@ commands.
 
 1. On **B**, the machine to link to, run `/gentle:intercom pair`. If no intercom
    daemon serves on B, it asks for the address to serve on, as `host:port`, and
-   starts `gentle-shell intercom serve --bind <host:port> --while-sessions`.
-   On Tailscale, pressing Enter keeps B's tailnet address and port 8443 (see
+   starts `gentle-shell intercom serve --bind <host:port> --while-sessions`
+   in the session's own home.
+   On Tailscale, the prompt shows B's tailnet address and port 8443, for
+   example `(Enter for 100.64.0.1:8443, this machine's Tailscale address)`, and
+   pressing Enter keeps it (see
    [Finding the other machine](#finding-the-other-machine)).
    That daemon stops by itself once no session has been connected to it for five
    minutes. B then shows a single-use code, valid for 10 minutes, and the
@@ -57,7 +60,8 @@ commands.
 2. On **A**, run `/gentle:intercom link <host:port>` with B's address. On
    Tailscale, `/gentle:intercom link` alone lists the devices of your tailnet to
    pick B from, and asks only for B's port (Enter keeps 8443). A asks
-   which name to store B under, then takes the code in a hidden field. Each
+   which name to store B under (Enter keeps the name the prompt suggests), then
+   takes the code in a hidden field. Each
    character shows as a dot.
 3. A checks that B holds this code for the certificate it presented. A wrong
    code, or another machine in between, stops here as *unverified*, before the
@@ -97,6 +101,48 @@ screens.
 
 On a plain LAN there is no list of machines, and no UDP discovery (see
 [Limitations](#limitations)). Type B's address, as shown on its pairing screen.
+
+### Open the serve port between the two machines
+
+A reaches B over TCP on B's serve port (8443 by default on Tailscale). Both the
+tailnet policy and the host firewall must allow that port between the two
+devices, in both directions if both machines serve (each linked to the other):
+
+- **The Tailscale ACL (tailnet policy).** If it does not already allow all
+  traffic between the two devices, add a grant for the port, where `host:a` and
+  `host:b` stand for the two devices:
+
+  ```json
+  { "src": ["host:a","host:b"], "dst": ["host:a","host:b"], "ip": ["tcp:8443"] }
+  ```
+
+- **The host firewall** on each machine that serves, for example ufw on Linux:
+
+  ```sh
+  ufw allow in on tailscale0 to any port 8443 proto tcp
+  ```
+
+A working `tailscale ping` does not prove the port is open: it checks the
+tunnel, not whether the policy and the firewall admit TCP to the serve port.
+When the port is blocked, or B is not serving, A stops with `Pairing failed:
+<name> could not be reached; check that it is serving intercom and that its
+firewall and, on Tailscale, the tailnet ACL allow TCP port <port>.`, and the
+desktop app gets `intercom_link_unreachable` with the same text. On a plain LAN
+only the host firewall applies (see
+[step 1 of the manual steps](#1-decide-the-address-b-will-listen-on)).
+
+### Pair from the desktop app
+
+The desktop app runs the same pairing through
+[Desktop RPC](desktop-rpc.md#intercom-pairing), with its own screens instead of
+the dialogs: `intercom_pair_start`, `intercom_pair_status` and
+`intercom_pair_decide` on B, and `intercom_link_start` and
+`intercom_link_decide` on A. `intercom_status` lists the linked peers and, on
+Tailscale, your tailnet's devices. The pairing core, the daemon started on B,
+the 10-minute single-use code, the pair proof and the three words are the same
+as above. The code and the words reach only the desktop app's screen, never the
+model or the session. A session has at most one pairing and one link in
+progress, and both end when the session ends.
 
 ## Linking two machines
 
@@ -142,6 +188,9 @@ foreground until Ctrl+C or SIGTERM, then closes the listener and frees the
 port. Write an IPv6 address as `[fe80::1]:8443`. One daemon runs per machine
 and home: a second `serve` on the same home exits 1 with "already listening",
 and a port in use also exits 1; a missing or malformed `--bind` exits 2.
+Every `gentle-shell intercom` command uses the home `gentle-shell` resolves;
+a home selector before it picks another one, for example
+`gentle-shell --home <dir> intercom devices`.
 
 The daemon is a listener built on the vendored `serve` TLS and HTTP helpers. It
 exposes a GET route that lists the sessions that opted in plus a POST route that
@@ -232,7 +281,10 @@ and a send fails as `unreachable`. Because `link` does not dial B, a mistyped
 fingerprint shows up only at the first list or send. A changed address on B does
 not replace its certificate, because peers pin the fingerprint, not the names.
 The vendored TLS helpers also contain a fingerprint probe (`peekFingerprint`)
-and a scrypt/HMAC pairing proof; the intercom commands use neither.
+and a scrypt/HMAC pairing proof; the `pair` and `link` commands use neither.
+Pairing from a session or the desktop app uses both: A reads the certificate B
+presents and checks B's pair proof for the code against it, so nobody types or
+carries a fingerprint there.
 
 ### 6. Opt a session on B in
 
@@ -386,8 +438,13 @@ scope is refused, not narrowed.
 - On Windows the `0600`/`0700` modes are not enforced by POSIX permissions; the file is protected by the user profile's ACL.
 - On the listening side, `gentle-shell intercom devices [--json]` lists the
   credentials this machine issued (id, name, scopes, created, last used), never
-  a token or its hash. The daemon only reads the devices file and never writes
-  it, so intercom traffic does not update "last used".
+  a token or its hash. "Last used" is not a usage record for intercom
+  credentials: the intercom daemon notes a credential's last use in memory only
+  and never writes the devices file because of traffic, so after lists and sends
+  `devices` still shows `last used never`. The daemon writes the devices file
+  only when both owners confirm a pairing; that write also carries the last uses
+  the daemon noted since it last read the file, so a time can appear then, and
+  it stays as written until the next such write.
   `gentle-shell intercom revoke <id|name> [--json]` revokes exactly one: by id, or by name when only one credential has it (an ambiguous
   name exits 2 and lists the ids; an unknown one exits 1).
 - Revocation takes effect at once: the device record is deleted from the
@@ -481,9 +538,11 @@ worse than not sending.
   the subnet without authentication and reveals hostname, port, and TLS
   fingerprint; rate limits reduce how often it answers, not what it exposes.
   Intercom mode therefore has no UDP listener at all, and the peer address is
-  something you type, or pick from your own tailnet's devices. Identity is verified out-of-band instead of trusted from
-  discovery, and discovery would not have removed the reachable TCP identity
-  surface anyway.
+  something you type, or pick from your own tailnet's devices. Identity is
+  checked with the code and the three words read off both screens (or, with the
+  `pair` and `link` commands, the fingerprint carried by hand) instead of
+  trusted from discovery, and discovery would not have removed the reachable
+  TCP identity surface anyway.
 - **No relay and no store-and-forward.** A message is delivered to a live
   activation or rejected. If B is off, the send fails; nothing is held for later.
   The inbox is in memory for the life of the activation, so queued messages do
@@ -501,7 +560,9 @@ worse than not sending.
   1.8.0, with agent-gentle as an unlinked client) passed all checks on commit
   `5e22d581e` on 2026-12-10, including quoted remote aliases, alias charset
   refusals, the try-later read against a frozen daemon, and confirmation for
-  credential commands. An earlier run on `2088f8266` also passed; see
+  credential commands. An earlier run on `2088f8266` also passed. Pairing from
+  sessions passed a real run between two machines on one tailnet on
+  `c2875b315` on 2026-12-12; see
   [LAN intercom: security boundary](lan-intercom-security.md).
 
 ## Provenance and credit
@@ -509,8 +570,9 @@ worse than not sending.
 The bridge does not depend on the draft `serve` pull request. The auth, TLS, and
 HTTP helpers it uses were vendored into this repository so the bridge is
 self-contained: `lib/serve-auth.ts` (device pairing, scoped tokens), `lib/serve-tls.ts`
-(self-signed identity, fingerprint pinning, pairing proof, of which the intercom
-uses the identity and the pinning), and `lib/serve-http.ts`
+(self-signed identity, fingerprint pinning, fingerprint probe, pairing proof, of
+which the intercom uses the identity and the pinning, plus the probe and the
+proof when pairing from a session or the desktop app), and `lib/serve-http.ts`
 (bodies, JSON responses, SSE, scope checks). Original code and authorship are
 **Ismael Osuna**'s; the vendoring commit keeps that authorship
 (`d28e93358`), and the pairing/TLS/HTTP behavior described above is his design.

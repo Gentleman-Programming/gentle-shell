@@ -21,6 +21,8 @@ export interface IntercomSession {
 	/** Runs `/gentle:intercom <args>`; overlapping calls run one after another. */
 	command(args: string): Promise<IntercomCommandResult>;
 	isOn(): boolean;
+	/** The alias this session is on as; undefined while off. */
+	alias(): string | undefined;
 	/**
 	 * How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in.
 	 * An older daemon that does not know `count`, or a count that timed out on an open connection, answers 0 and keeps the
@@ -125,6 +127,7 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 	return {
 		close,
 		isOn: () => current !== undefined,
+		alias: () => current?.alias,
 		command(args) {
 			const started = generation;
 			return commands(() => run(args, started));

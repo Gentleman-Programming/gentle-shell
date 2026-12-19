@@ -36,6 +36,7 @@ import { isAbsolute, join } from "node:path";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { reviewerStreamLimits, publishReviewerProgress } from "./reviewer-stream.ts";
 import { gentleAiIsolationEnv, resolveGentleAiBinary } from "./gentle-ai-binary.ts";
+import { NATIVE_REVIEW_DEFAULT_MAX_BUFFER_BYTES } from "./native-review-cli.ts";
 import {
 	INPROCESS_REVIEWER_FAILURE,
 	resolveInProcessReviewerModel,
@@ -473,6 +474,7 @@ export function reviewHostRelayPiTimeoutMessage(elapsedMs: number, timeoutMs: nu
 interface ProcessCapture {
 	stdout: Buffer;
 	stderr: Buffer;
+	overflow: "stdout" | "stderr" | undefined;
 	exitCode: number | null;
 	timedOut: boolean;
 	elapsedMs: number;
@@ -494,8 +496,7 @@ function collectGentleAiProcess(
 			windowsHide: true,
 			...(options.signal === undefined ? {} : { signal: options.signal }),
 		});
-		const stdout: Buffer[] = [];
-		const stderr: Buffer[] = [];
+		let overflow: ProcessCapture["overflow"];
 		let timedOut = false;
 		let settled = false;
 		const timer = options.timeoutMs > 0
@@ -505,10 +506,35 @@ function collectGentleAiProcess(
 			}, options.timeoutMs)
 			: undefined;
 		timer?.unref();
-		child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-		child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+		// Use fixed pages so many tiny writes cannot retain millions of
+		// chunk objects. Never interpret a partial prompt or admission
+		// response, including typed refusals on stderr.
+		function capture(stream: "stdout" | "stderr") {
+			const pages: Buffer[] = [];
+			const pageSize = 64 * 1024;
+			let used = 0;
+			child[stream].on("data", (chunk: Buffer) => {
+				if (overflow) return;
+				if (used + chunk.length > NATIVE_REVIEW_DEFAULT_MAX_BUFFER_BYTES) {
+					overflow = stream;
+					child.kill("SIGKILL");
+					return;
+				}
+				let offset = 0;
+				while (offset < chunk.length) {
+					const position = used % pageSize;
+					if (position === 0) pages.push(Buffer.alloc(pageSize));
+					const copied = chunk.copy(pages.at(-1)!, position, offset);
+					offset += copied;
+					used += copied;
+				}
+			});
+			return () => overflow ? Buffer.alloc(0) : Buffer.concat(pages, used);
+		}
+		const stdout = capture("stdout");
+		const stderr = capture("stderr");
 		child.on("error", (error) => {
-			if (settled) return;
+			if (settled || overflow) return;
 			settled = true;
 			if (timer !== undefined) clearTimeout(timer);
 			reject(error);
@@ -517,7 +543,7 @@ function collectGentleAiProcess(
 			if (settled) return;
 			settled = true;
 			if (timer !== undefined) clearTimeout(timer);
-			resolve({ stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), exitCode: code, timedOut, elapsedMs: Date.now() - startedAt });
+			resolve({ stdout: stdout(), stderr: stderr(), overflow, exitCode: code, timedOut, elapsedMs: Date.now() - startedAt });
 		});
 		if (options.stdin === undefined) {
 			child.stdin.end();
@@ -699,6 +725,11 @@ export async function prepareReviewHostRelaySlot(
 	} catch (error) {
 		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.MATERIALIZE_FAILED, "materialize", `gentle-ai prompt materialization could not start: ${error instanceof Error ? error.message : String(error)}`);
 	}
+	if (materialized.overflow) {
+		throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.MATERIALIZE_FAILED, "materialize",
+			`gentle-ai prompt materialization ${materialized.overflow} exceeded the ${NATIVE_REVIEW_DEFAULT_MAX_BUFFER_BYTES} byte limit`,
+			{ exitCode: materialized.exitCode, elapsedMs: materialized.elapsedMs });
+	}
 	if (materialized.exitCode !== 0 || materialized.timedOut) {
 		const stderr = materialized.stderr.toString("utf8");
 		const refusal = classifyReviewHostRelayRefusal(stderr);
@@ -841,6 +872,11 @@ export async function submitReviewHostRelayPreparedResult(prepared: ReviewHostRe
 			}), (result) => result.exitCode === 0 && !result.timedOut && result.stdout.length > 0);
 		} catch (error) {
 			throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.SUBMISSION_REFUSED, "submit", `gentle-ai capture submission could not start: ${error instanceof Error ? error.message : String(error)}`, reviewerFacts);
+		}
+		if (submission.overflow) {
+			throw new ReviewHostRelayError(REVIEW_HOST_RELAY_FAILURE.SUBMISSION_REFUSED, "submit",
+				`gentle-ai capture submission ${submission.overflow} exceeded the ${NATIVE_REVIEW_DEFAULT_MAX_BUFFER_BYTES} byte limit`,
+				{ exitCode: submission.exitCode, elapsedMs: submission.elapsedMs, mutationOutcome: "unknown", ...reviewerFacts });
 		}
 		if (submission.exitCode !== 0 || submission.timedOut || submission.stdout.length === 0) {
 			const stderr = submission.stderr.toString("utf8");

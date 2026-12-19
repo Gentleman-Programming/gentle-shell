@@ -39,6 +39,11 @@ jobs:
         env:
           GENTLE_PI_SKIP_GENTLE_AI_INSTALL: "1"
       - name: Run agent runtime regressions
+        # Windows' default TEMP may use an 8.3 alias. Use the runner's
+        # workspace-independent temp directory so Git and Node agree on roots.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: >-
           node --experimental-strip-types --test
           tests/orchestrator-presence.test.ts tests/agents-runner.test.ts

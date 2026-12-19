@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { isIPv6 } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
+import { INTERCOM_NAME_CHARS } from "./intercom-bridge.ts";
 
 export interface IntercomPeer {
 	name: string;
@@ -50,7 +51,7 @@ export class IntercomPeersError extends Error {
 
 // A machine alias is a short, human-typed label, so only a simple charset is accepted:
 // no spaces, separators, or lookalike whitespace that would make `machine / alias` ambiguous.
-const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
+const NAME = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${INTERCOM_NAME_CHARS - 1}}$`);
 // pi's session ID charset, as the transport and resume handoff already use.
 const SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const TLS_FINGERPRINT = /^[A-Za-z0-9_-]{43}$/;

@@ -2022,6 +2022,7 @@ const GUARDED_COMMAND_KEY = {
 	GIT_BRANCH_DELETE_FORCE: "gitBranchDeleteForce",
 	NPM_PUBLISH: "npmPublish",
 	PI_REMOVE: "piRemove",
+	INTERCOM_CREDENTIAL: "intercomCredential",
 } as const;
 
 type GuardedCommandKey = (typeof GUARDED_COMMAND_KEY)[keyof typeof GUARDED_COMMAND_KEY];
@@ -2046,6 +2047,8 @@ const GUARDED_KEY_PATTERNS: Record<GuardedCommandKey, RegExp> = {
 	gitBranchDeleteForce: /\bgit\s+(branch)\s+(?:-[a-zA-Z]*D[a-zA-Z]*|-[a-zA-Z]*d[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*d[a-zA-Z]*|--delete\b[^\r\n;&|]*--force\b|--force\b[^\r\n;&|]*--delete\b)/,
 	npmPublish: /\bnpm\s+(publish)\b/,
 	piRemove: /\bpi\s+(remove)\b/,
+	// #3664: issuing, storing or revoking LAN credentials and opening a listener.
+	intercomCredential: /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?(pair|link|unlink|revoke|serve)\b/,
 };
 
 const AUTONOMOUS_DEFAULT_ACTIONS: Record<GuardedCommandKey, GuardAction> = {
@@ -2054,6 +2057,7 @@ const AUTONOMOUS_DEFAULT_ACTIONS: Record<GuardedCommandKey, GuardAction> = {
 	gitBranchDeleteForce: "confirm",
 	npmPublish: "block",
 	piRemove: "confirm",
+	intercomCredential: "confirm",
 };
 
 const GUARDED_COMMAND_LABELS: Record<GuardedCommandKey, string> = {
@@ -2062,6 +2066,7 @@ const GUARDED_COMMAND_LABELS: Record<GuardedCommandKey, string> = {
 	gitBranchDeleteForce: "forced git branch deletion",
 	npmPublish: "npm publish",
 	piRemove: "pi remove",
+	intercomCredential: "gentle-shell intercom pair/link/unlink/revoke/serve",
 };
 
 // A guarded push grant is the operation plus its option variant; operands stay

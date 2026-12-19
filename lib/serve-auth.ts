@@ -131,6 +131,12 @@ export type RedeemResult =
 	| { device: PublicDevice; token: string }
 	| { error: "invalid_code" | "rate_limited" | "too_many_devices" };
 
+interface PendingDevice {
+	device: DeviceRecord;
+	/** The expiry of the code that made it. */
+	expiresAt: number;
+}
+
 export interface ServeAuthOptions {
 	devicesFile: string;
 	adminToken: string;
@@ -147,6 +153,8 @@ export class ServeAuth {
 	/** Keyed by the code's hash, so a lookup never compares the code itself. */
 	private readonly codes = new Map<string, PairingCode>();
 	private readonly tickets = new Map<string, Ticket>();
+	/** Redeemed with `pending`, keyed by device id: held in memory only, never authenticating, until activated. */
+	private readonly pending = new Map<string, PendingDevice>();
 	private readonly persistedUse = new Map<string, number>();
 	private readonly revokeListeners: Array<(deviceId: string) => void> = [];
 	private failures: number[] = [];
@@ -189,6 +197,11 @@ export class ServeAuth {
 		writeDevicesFile(this.devicesFile, this.devices);
 	}
 
+	/** Reads the devices file again, keeping live codes, tickets, pending devices and the failure count. */
+	reloadDevices(): void {
+		this.devices = readDevicesFile(this.devicesFile);
+	}
+
 	mintPairingCode(scopes: readonly ServeScope[] = DEFAULT_PAIR_SCOPES): { code: string; expiresAt: number; scopes: ServeScope[] } {
 		this.prune();
 		const code = newPairingCode();
@@ -204,8 +217,17 @@ export class ServeAuth {
 		return [...this.codes.values()].map((entry) => entry.code);
 	}
 
-	/** Single use: the code is gone after the first attempt that names it, success or not. */
-	redeem(code: unknown, name: unknown): RedeemResult {
+	/** Ends a live code before its expiry; false when it was not live. */
+	dropPairingCode(code: string): boolean {
+		return this.codes.delete(hashSecret(normalizePairingCode(code)).toString("hex"));
+	}
+
+	/**
+	 * Single use: the code is gone after the first attempt that names it, success or not.
+	 * With `pending`, the device is held in memory and its token authenticates nothing
+	 * until `activatePending`; it lapses with the code's expiry.
+	 */
+	redeem(code: unknown, name: unknown, options: { pending?: boolean } = {}): RedeemResult {
 		this.prune();
 		const now = this.now();
 		this.failures = this.failures.filter((t) => now - t < this.limits.pairFailureWindowMs);
@@ -228,9 +250,30 @@ export class ServeAuth {
 			tokenHash: hashSecret(token).toString("hex"),
 			createdAt: new Date(now).toISOString(),
 		};
+		if (options.pending) {
+			this.pending.set(device.id, { device, expiresAt: entry.expiresAt });
+			return { device: publicDevice(device), token };
+		}
 		this.devices.push(device);
 		this.save();
 		return { device: publicDevice(device), token };
+	}
+
+	/** Issues a pending device: its token authenticates from now on. */
+	activatePending(deviceId: string): "activated" | "missing" | "too_many_devices" {
+		this.prune();
+		const entry = this.pending.get(deviceId);
+		if (!entry) return "missing";
+		this.pending.delete(deviceId);
+		if (this.devices.length >= this.limits.maxDevices) return "too_many_devices";
+		this.devices.push(entry.device);
+		this.save();
+		return "activated";
+	}
+
+	/** Forgets a pending device; its token never authenticates. */
+	discardPending(deviceId: string): boolean {
+		return this.pending.delete(deviceId);
 	}
 
 	listDevices(): PublicDevice[] {
@@ -272,6 +315,7 @@ export class ServeAuth {
 		const now = this.now();
 		for (const [key, entry] of this.codes) if (entry.expiresAt <= now) this.codes.delete(key);
 		for (const [key, entry] of this.tickets) if (entry.expiresAt <= now) this.tickets.delete(key);
+		for (const [key, entry] of this.pending) if (entry.expiresAt <= now) this.pending.delete(key);
 	}
 }
 

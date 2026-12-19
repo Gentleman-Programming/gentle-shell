@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { validRecordedScope, type RecordedScope } from "./orchestrator-scope.ts";
 import { projectCatalog } from "./orchestrator-catalog.ts";
 import { decodePublishedState, type PublishedState } from "./orchestrator-state.ts";
@@ -293,6 +293,66 @@ export function readDiscovery(profile: string, h: Header): DiscoveryMetadata | u
 	} catch { return undefined; }
 }
 
+type Snapshot = { counts: Header["counts"]; activity?: Activity };
+
+// Additional bytes beyond one per UTF-16 code unit, excluding surrounding quotes.
+function escapeOverhead(text: string, budget: number) {
+	let extra = 0;
+	for (let i = 0; i < text.length && extra <= budget; i++) {
+		const c = text.charCodeAt(i);
+		if (c === 34 || c === 92) extra++;
+		else if (c < 32) extra += c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 1 : 5;
+		else if (c < 128) continue;
+		else if (c < 0x800) extra++;
+		else if (c >= 0xd800 && c <= 0xdfff) {
+			const next = text.charCodeAt(i + 1);
+			if (c <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+				extra += 2; // Four UTF-8 bytes for two code units.
+				i++;
+			} else extra += 5; // Lone surrogate: \uXXXX.
+		} else extra += 2;
+	}
+	return extra;
+}
+
+// Only validated activity envelopes reach this counter: plain objects with
+// ASCII identifier keys, dense arrays and JSON scalar values. During a burst
+// use UTF-16 length as a cheap lower bound; scan retained text once at flush.
+function fitsActivity(value: unknown, exact: boolean) {
+	let remaining = ACTIVITY_LIMIT;
+	function consume(part: unknown): boolean {
+		if (typeof part === "string") {
+			remaining -= part.length + 2;
+			if (exact && remaining >= 0) remaining -= escapeOverhead(part, remaining);
+		} else if (part === null || typeof part !== "object") {
+			remaining -= String(part).length;
+		} else if (Array.isArray(part)) {
+			remaining -= 2 + Math.max(0, part.length - 1);
+			if (remaining < 0) return false;
+			for (const item of part) if (!consume(item)) return false;
+		} else {
+			const names = Object.keys(part);
+			remaining -= 2 + Math.max(0, names.length - 1);
+			for (const key of names) {
+				remaining -= key.length + 3;
+				if (!consume((part as ObjectValue)[key])) return false;
+			}
+		}
+		return remaining >= 0;
+	}
+	return consume(value);
+}
+
+function snapshot(input: readonly ActivityInput[]): Snapshot {
+	const activity = projectActivity(input);
+	const counts = { running: 0, queued: 0, waiting: 0, finished: 0 };
+	for (const { summary: { status } } of activity.tasks) {
+		if (status === "running" || status === "queued" || status === "waiting") counts[status]++;
+		else counts.finished++;
+	}
+	return fitsActivity(activity, false) ? { counts, activity } : { counts };
+}
+
 export class PresencePublisher {
 	readonly target: Readonly<Target>;
 	private readonly profile: string;
@@ -302,8 +362,8 @@ export class PresencePublisher {
 	private discovery?: DiscoveryMetadata;
 	private catalog?: ReturnType<typeof projectCatalog>;
 	private catalogTokens: string[] = [];
-	private published = "";
-	private pending = "";
+	private published?: Snapshot;
+	private pending?: Snapshot;
 	private timer?: ReturnType<typeof setTimeout>;
 	private heartbeat?: ReturnType<typeof setInterval>;
 	private disposed = false;
@@ -326,7 +386,7 @@ export class PresencePublisher {
 		const publisher = new PresencePublisher(options);
 		try {
 			publisher.validRoots.add(rootFor(options.profile, true));
-			publisher.pending = JSON.stringify(projectActivity(options.activity));
+			publisher.pending = snapshot(options.activity);
 			publisher.flush();
 			publisher.heartbeat = setInterval(() => publisher.pulse(), 5000);
 			publisher.heartbeat.unref();
@@ -377,14 +437,11 @@ export class PresencePublisher {
 		this.discovery = discovery;
 		this.writeDiscovery();
 	}
-	/** Eagerly projects/serializes each supplied snapshot to detach caller-owned data.
-	 * Only disk publication is coalesced; callers should avoid unrelated invalidations. */
+	/** Detach caller-owned data now, but serialize only the latest update. */
 	update(input: readonly ActivityInput[]) {
 		if (this.disposed) throw new Error("disposed");
-		const next = JSON.stringify(projectActivity(input));
-		if (next === this.pending) return;
-		this.pending = next;
-		if (!this.timer && next !== this.published) {
+		this.pending = snapshot(input);
+		if (!this.timer) {
 			this.timer = setTimeout(() => {
 				this.timer = undefined;
 				this.guarded(() => this.flush());
@@ -478,23 +535,21 @@ export class PresencePublisher {
 		this.writeDiscovery();
 	}
 	private flush() {
-		if (this.pending === this.published) return;
-		if (!this.validRoots.has(this.rootPath("activity"))) return;
-		const activity: Activity = JSON.parse(this.pending);
+		if (!this.pending || !this.validRoots.has(this.rootPath("activity"))) return;
+		const pending = this.pending;
+		this.pending = undefined;
+		if (isDeepStrictEqual(pending, this.published)) return;
+		const { activity, counts } = pending;
 		const generation = (this.header?.generation ?? 0) + 1;
-		const bytes = JSON.stringify({ schema: 1, ...this.target, generation, activity });
-		const oversized = Buffer.byteLength(bytes) > ACTIVITY_LIMIT;
-		const counts = { running: 0, queued: 0, waiting: 0, finished: 0 };
-		for (const { summary } of activity.tasks) {
-			const status = summary.status;
-			if (status === "running" || status === "queued" || status === "waiting") counts[status]++;
-			else counts.finished++;
-		}
+		const envelope = { schema: 1, ...this.target, generation, activity };
+		const oversized = !activity || !fitsActivity(envelope, true);
+		if (oversized && this.header?.unavailable && isDeepStrictEqual(counts, this.header.counts)) return;
+		const bytes = oversized ? "" : JSON.stringify(envelope);
 		if (!oversized) this.write("activity", bytes);
 		this.header = { schema: 1, ...this.target, label: this.displayLabel, heartbeat: Date.now(), generation,
 			counts, digest: oversized ? null : digest(bytes), unavailable: oversized ? "activity-too-large" : null };
 		this.publishHeader();
-		this.published = this.pending;
+		this.published = oversized ? { counts } : pending;
 	}
 	/** Idempotent, non-recursive cleanup, limited to files this activation published.
 	 * Replaced or linked files are deliberately left for their owner to handle. */
@@ -503,7 +558,7 @@ export class PresencePublisher {
 		this.disposed = true;
 		clearTimeout(this.timer);
 		clearInterval(this.heartbeat);
-		this.pending = this.published = "";
+		this.pending = this.published = undefined;
 		for (const [path, identity] of this.owned) {
 			try {
 				rootFor(this.profile, false, dirname(path) === join(resolve(this.profile), "gentle-agents", "catalog"));

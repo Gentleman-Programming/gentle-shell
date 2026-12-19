@@ -1,6 +1,7 @@
 import { pickModel, sharedCooldown, shouldFallBack, type ModelCooldown } from "./model-fallback-policy.ts";
 import type { FallbackChain } from "./model-fallback-store.ts";
 import { fallbackContinuePrompt } from "./model-fallback-notice.ts";
+import { AgentToolCycles } from "./agent-tool-cycles.ts";
 import { isSessionChangeEvidence, type SessionChangeEvidence } from "./session-changes.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -276,6 +277,7 @@ interface LiveTask {
 	// live work, so the watchdog gives it the tool ceiling instead of the idle
 	// silence budget. Keyed by call id, in announcement order.
 	inFlightTools: Map<string, RunningTool>;
+	toolCycles?: AgentToolCycles;
 	argumentProgress: ToolArgumentProgress;
 	// Bounded ring buffer of the child's raw stderr output, capped to the last
 	// STDERR_TAIL_MAX characters. Only surfaced on the stall and pre-settle exit
@@ -590,29 +592,91 @@ export function piCommand(
 	return { command: "pi", args: [] };
 }
 
+// Allow multi-MiB tool results and agent_end snapshots, but bound each
+// child's unfinished frame. Count wire bytes before LF (including any CR).
+const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
+
+class RpcLineTooLongError extends RangeError {
+	constructor() {
+		super("RPC line exceeds " + MAX_RPC_LINE_BYTES + " bytes");
+		this.name = "RpcLineTooLongError";
+	}
+}
+
 // RPC framing is strict JSONL: LF only, optional CR. Lines that do not parse
 // are dropped (pi's own parse errors arrive as responses anyway).
 export class JsonLines {
-	private buffer = "";
+	private pending = Buffer.alloc(0);
+	private used = 0;
+	private failed = false;
+	private highSurrogate = "";
 	private readonly onValue: (value: unknown) => void;
 
 	constructor(onValue: (value: unknown) => void) {
 		this.onValue = onValue;
 	}
 
-	push(chunk: string): void {
-		this.buffer += chunk;
-		const lines = this.buffer.split("\n");
-		this.buffer = lines.pop() ?? "";
-		for (const raw of lines) {
-			const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-			if (line.length === 0) continue;
-			try {
-				this.onValue(JSON.parse(line));
-			} catch {
-				// not JSON: ignore
-			}
+	push(chunk: string | Buffer): void {
+		if (this.failed) return;
+		// String callers can split a surrogate pair; stdout supplies raw bytes.
+		if (typeof chunk === "string") {
+			const text = this.highSurrogate + chunk;
+			const last = text.charCodeAt(text.length - 1);
+			this.highSurrogate = last >= 0xd800 && last <= 0xdbff ? String.fromCharCode(last) : "";
+			chunk = Buffer.from(this.highSurrogate ? text.slice(0, -1) : text);
+		} else if (this.highSurrogate) {
+			this.highSurrogate = "";
+			this.consume(Buffer.from("\ufffd"));
 		}
+		this.consume(chunk);
+	}
+
+	private consume(chunk: Buffer): void {
+		for (let start = 0; start < chunk.length;) {
+			const lf = chunk.indexOf(10, start);
+			const end = lf < 0 ? chunk.length : lf;
+			const size = this.used + end - start;
+			if (size > MAX_RPC_LINE_BYTES) {
+				this.failed = true;
+				this.pending = Buffer.alloc(0);
+				throw new RpcLineTooLongError();
+			}
+
+			let line: string;
+			if (lf >= 0 && !this.used) {
+				line = chunk.toString("utf8", start, end);
+			} else {
+				this.append(chunk, start, end);
+				if (lf < 0) return;
+				line = this.pending.toString("utf8", 0, size);
+				this.used = 0;
+				if (this.pending.length > 64 * 1024) this.pending = Buffer.alloc(0);
+			}
+			start = lf + 1;
+			if (line.endsWith("\r")) line = line.slice(0, -1);
+			if (!line) continue;
+			let value: unknown;
+			try {
+				value = JSON.parse(line);
+			} catch (error) {
+				if (error instanceof SyntaxError) continue;
+				throw error;
+			}
+			this.onValue(value);
+		}
+	}
+
+	// Grow geometrically; never retain a view of a larger input chunk.
+	private append(chunk: Buffer, start: number, end: number): void {
+		const size = this.used + end - start;
+		if (size > this.pending.length) {
+			const capacity = Math.max(size, this.pending.length * 2, 4096);
+			const next = Buffer.allocUnsafe(Math.min(MAX_RPC_LINE_BYTES, capacity));
+			this.pending.copy(next, 0, 0, this.used);
+			this.pending = next;
+		}
+		chunk.copy(this.pending, this.used, start, end);
+		this.used = size;
 	}
 }
 
@@ -1005,6 +1069,7 @@ export class AgentRunner {
 		launch.announce?.();
 		const processGroup = detached && typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
 		const live: LiveTask = { child, sawRunEvent: false, verifier: request.agent.name === VERIFIER_AGENT, cancelVerdict: () => {}, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, scratchIdentity, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
+		if (request.mode === AGENT_MODE.BACKGROUND) live.toolCycles = new AgentToolCycles();
 		if (request.prepareResponseObservations) {
 			let ready = false;
 			live.observationPreparation = () => ready;
@@ -1051,8 +1116,15 @@ export class AgentRunner {
 			}, budget);
 		}
 		const lines = new JsonLines((value) => this.receive(id, request, value));
-		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => lines.push(chunk));
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (live.terminal || this.live.get(id) !== live) return;
+			try {
+				lines.push(chunk);
+			} catch (error) {
+				// Handler errors can contain provider data. Report only the failure stage.
+				this.requestStop(id, TASK_STATUS.FAILED, error instanceof RpcLineTooLongError ? error.message : "RPC event processing failed");
+			}
+		});
 		child.stderr?.setEncoding("utf8");
 		child.stderr?.on("data", (chunk: string) => {
 			const tail = live.stderrTail + chunk;
@@ -1061,9 +1133,14 @@ export class AgentRunner {
 		void this.send(id, { type: "get_state" }).then((response) => {
 			const data = response.data as { sessionFile?: unknown; model?: { provider?: unknown; id?: unknown } | null; thinkingLevel?: unknown } | undefined;
 			if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return;
+			const switching = !!live.triedModels?.size;
 			const resolved: Partial<TaskRecord> = {};
 			if (this.canAdvanceLastStep(id, ["starting"])) resolved.lastStep = "pi ready";
 			if (typeof data.sessionFile === "string" && data.sessionFile) resolved.sessionPath = data.sessionFile;
+			if (switching) {
+				if (resolved.sessionPath) this.store.update(id, { sessionPath: resolved.sessionPath });
+				return;
+			}
 			if (data.model === null) resolved.model = "default";
 			else if (typeof data.model?.provider === "string" && data.model.provider && typeof data.model.id === "string" && data.model.id) {
 				resolved.model = formatModelRef({ provider: data.model.provider, id: data.model.id });
@@ -1073,7 +1150,7 @@ export class AgentRunner {
 		});
 		void this.send(id, { type: "prompt", message: promptText(request) }).then((response) => {
 			if (response.success === false) {
-				this.requestStop(id, TASK_STATUS.FAILED, String(response.error ?? "prompt rejected"));
+				this.rejectInitialPrompt(id, request, live, response.error);
 				return;
 			}
 			if (!live.terminal && this.live.get(id) === live && this.canAdvanceLastStep(id, ["starting", "pi ready"])) this.store.update(id, { lastStep: "prompt accepted" });
@@ -1150,7 +1227,7 @@ export class AgentRunner {
 	 * when the error would repeat on any model or nothing is left: the caller
 	 * then fails the task as before.
 	 */
-	private fallBack(id: string, request: TaskRequest, live: LiveTask): boolean {
+	private fallBack(id: string, request: TaskRequest, live: LiveTask, initial = false): boolean {
 		const chain = request.fallbacks ?? [];
 		const category = live.errorCategory;
 		if (!chain.length || live.terminal || !shouldFallBack(category)) return false;
@@ -1201,10 +1278,26 @@ export class AgentRunner {
 			const updated = this.store.get(id);
 			try { if (updated) this.hooks.onFallback?.(updated, { from: current ?? "default", to, category: category! }); }
 			catch { /* A notice failure must not stop the switch. */ }
-			const resumed = await this.send(id, { type: "prompt", message: fallbackContinuePrompt(current, to, category!) });
+			const message = initial ? promptText(request) : fallbackContinuePrompt(current, to, category!);
+			const resumed = await this.send(id, { type: "prompt", message });
+			if (initial && resumed.success === false) return this.rejectInitialPrompt(id, request, live, resumed.error);
 			if (resumed.success === false) fail(`could not continue on ${to}: ${String(resumed.error ?? "prompt rejected")}`);
 		})().catch((error) => fail(`could not continue: ${error instanceof Error ? error.message : String(error)}`));
 		return true;
+	}
+
+	// Pi rejects missing credentials during prompt preflight, before it records
+	// the task. A continuation would leave the next model without instructions.
+	private rejectInitialPrompt(id: string, request: TaskRequest, live: LiveTask, error: unknown): void {
+		if (live.terminal || this.live.get(id) !== live) return;
+		let reason = String(error ?? "prompt rejected");
+		if (!live.sawRunEvent && /^No API key found for /i.test(reason)) {
+			live.errorCategory = "auth";
+			if (this.fallBack(id, request, live, true)) return;
+			const model = this.store.get(id)?.model ?? "default";
+			reason = `No API key found for ${model}. Check provider login and model_profiles in .pi/subagents.json or your profile's subagents.json. No configured fallback is available.`;
+		}
+		this.requestStop(id, TASK_STATUS.FAILED, reason);
 	}
 
 	private send(id: string, command: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1415,13 +1508,16 @@ export class AgentRunner {
 			}
 			if (event.type === TASK_EVENT.TOOL_START && event.callId) {
 				const shown = typeof event.args.command === "string" ? event.args.command : JSON.stringify(event.args);
-				live.inFlightTools.set(event.callId, { name: event.name, startedAt: this.deps.now(), command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "" });
+				const tool = { name: event.name, startedAt: this.deps.now(), command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "" };
+				live.inFlightTools.set(event.callId, tool);
+				live.toolCycles?.start(tool, event.name, event.args);
 				live.mutationStarts.delete(event.callId);
 				if ((event.name === "write" || event.name === "edit") && typeof event.args.path === "string" && event.args.path.trim()) {
 					live.mutationStarts.set(event.callId, { toolName: event.name, toolCallId: event.callId, path: event.args.path });
 				}
 			}
 			if (event.type === TASK_EVENT.TOOL_END) {
+				const period = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError);
 				live.inFlightTools.delete(event.callId);
 				const mutation = live.mutationStarts.get(event.callId);
 				live.mutationStarts.delete(event.callId);
@@ -1433,6 +1529,10 @@ export class AgentRunner {
 						void Promise.resolve(this.hooks.onSuccessfulMutation?.(task, observed)).catch(() => {});
 					}
 					catch { /* Bookkeeping failure must not rewrite a successful tool or stop the child. */ }
+				}
+				if (period) {
+					this.requestStop(id, TASK_STATUS.FAILED, `Stopped a repetitive tool-call loop (period ${period}): inputs and results did not change.`, true);
+					return;
 				}
 			}
 			if (event.type === TASK_EVENT.ASK) void this.answer(id, request, live, event.request, raw);

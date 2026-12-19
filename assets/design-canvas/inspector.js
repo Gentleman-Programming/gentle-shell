@@ -37,6 +37,7 @@
 	let generation = 0;
 	let hovered = null;
 	let selected = null;
+	let selectedCommentId = null;
 	// The element last reported with gd:inspect (null: none), whether the canvas wants those reports
 	// (Technical details on), and whether a re-measure after a scroll waits for the next frame.
 	let inspected = null;
@@ -124,6 +125,7 @@
 		if (!enabled) {
 			hovered = null;
 			selected = null;
+			selectedCommentId = null;
 		}
 		refresh();
 		reportInspect(false);
@@ -679,6 +681,7 @@
 		if (!element) return;
 		ensureBoxes();
 		selected = element;
+		selectedCommentId = typeof data.selector === "string" ? null : (typeof data.id === "string" ? data.id : null);
 		const locate = data.locate === true && typeof data.selector === "string";
 		// The place is read right after the scroll, so a page with smooth scrolling jumps there at once.
 		element.scrollIntoView(locate ? { block: "nearest", inline: "nearest", behavior: "instant" } : { block: "nearest", inline: "nearest" });
@@ -735,7 +738,9 @@
 			if (!enabled) return;
 			setHovered(elementAt(event.data));
 		} else if (event.data.type === "gd:clear") {
+			if (typeof event.data.id === "string" && selectedCommentId !== event.data.id) return;
 			selected = null;
+			selectedCommentId = null;
 			locating = null;
 			refresh();
 		}
@@ -744,6 +749,7 @@
 	function pick(element) {
 		if (!element) return;
 		selected = element;
+		selectedCommentId = null;
 		refresh();
 		const rect = element.getBoundingClientRect();
 		post({

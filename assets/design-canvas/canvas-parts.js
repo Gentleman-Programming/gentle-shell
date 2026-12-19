@@ -76,6 +76,7 @@ export function init(ctx) {
 	// which may carry other parts' updates, a fresh read follows.
 	let partLoads = 0;
 	let reading = 0;
+	let unreadableText = null;
 	// The parts a parts.json read listed or a Remove dropped ("<slug>/<id>"): the server already reported on them, so
 	// an Implement only this reply that lands later never lists them again, even when the list no longer has them.
 	const reported = new Set();
@@ -249,6 +250,7 @@ export function init(ctx) {
 
 	/** Drops the parts of the design shown before (canvas-boards.js showDesign). */
 	function clearParts() {
+		unreadableText = null;
 		setParts(state.slug, []);
 	}
 
@@ -268,9 +270,14 @@ export function init(ctx) {
 		}
 		if (load !== partLoads || slug !== state.slug) return;
 		// A failed read keeps the parts shown.
-		if (failure) return setStatus(T.unreadable(slug, failure.message), true);
+		if (failure) {
+			unreadableText = T.unreadable(slug, failure.message);
+			return setStatus(unreadableText, true);
+		}
 		const parts = data && Array.isArray(data.parts) ? data.parts.filter(isPart) : [];
 		for (const part of parts) reported.add(removeKey(slug, part));
+		if (unreadableText !== null && els.status.textContent === unreadableText) setStatus("", false);
+		unreadableText = null;
 		setParts(slug, parts);
 	}
 

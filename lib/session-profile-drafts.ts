@@ -15,6 +15,8 @@ export interface ProfileDraftValues {
 
 export interface SessionProfileDraft extends ProfileDraftValues {
 	baseline: ProfileBaseline;
+	/** Set when edited from this session's snapshot copy, with the record's source digest if it has one (#3929). */
+	snapshot?: { sourceDigest?: string };
 }
 
 // Shared by extension entrypoints and reloads, never part of the session record.

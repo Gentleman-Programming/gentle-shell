@@ -25,6 +25,7 @@ type PanelResult = {
 	config?: AgentModelConfig;
 	orchestratorMode?: "organic" | "full-delegation";
 	controlledEngineering?: boolean;
+	editorDraft?: { controlledEngineering?: boolean } | null;
 };
 
 function panelFile(workflow?: Record<string, unknown>): AgentProfilesFile {
@@ -61,8 +62,11 @@ test("c drafts Controlled Engineering, and save and use carry it like the orches
 	renderPanel(["c", "u"], panelFile({ orchestratorMode: "organic", controlledEngineering: true }), used);
 	assert.equal(used[0]?.type, "use-session");
 	assert.equal(used[0]?.controlledEngineering, false);
-	// Unsaved like a routing edit: the first esc warns.
-	assert.match(renderPanel(["c", "\x1b"], panelFile()).join("\n"), /Unsaved changes\. Press esc again/);
+	// Unsaved like a routing edit: the footer counts it, and esc closes carrying it as the retained draft (B2).
+	const closed: PanelResult[] = [];
+	assert.match(renderPanel(["c", "\x1b"], panelFile(), closed).join("\n"), /● 1 unsaved/);
+	assert.equal(closed[0]?.type, "close");
+	assert.equal(closed[0]?.editorDraft?.controlledEngineering, true);
 });
 
 test("the orchestrator row shows the option beside the mode, and the key help names it", () => {
@@ -172,11 +176,12 @@ test("use-session persists a changed option before binding and reports it", asyn
 
 test("the option draft survives a save-and-switch and the custom model round trip", async (t) => {
 	const switched = fixture(t);
-	await runLoop(switched.root, [{ drive: ["c", "\x1b[C", "s", "\x1b"] }]);
+	// B2: the tab switch keeps the draft without Save and switch; back on the tab, s saves it.
+	await runLoop(switched.root, [{ drive: ["c", "\x1b[C", "\x1b[D", "s"] }]);
 	assert.deepEqual(switched.stored()?.workflow?.["team"], { orchestratorMode: "organic", controlledEngineering: true });
 	const custom = fixture(t);
 	const { actions } = await runLoop(custom.root, [
-		{ type: "custom", target: "gentle-ai-worker", config: { orchestrator: { model: "openai/gpt-6.1-sol" } }, controlledEngineeringDraft: true },
+		{ type: "custom", target: "gentle-ai-worker", config: { orchestrator: { model: "openai/gpt-6.1-sol" } }, editorDraft: { config: { orchestrator: { model: "openai/gpt-6.1-sol" } }, controlledEngineering: true } },
 		{ drive: ["s"] },
 	], ["openai/beta"]);
 	assert.equal((actions.find((action) => (action as PanelResult).type === "save") as PanelResult | undefined)?.controlledEngineering, true);

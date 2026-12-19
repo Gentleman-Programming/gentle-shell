@@ -44,6 +44,7 @@ import { replay, type Transcript } from "./fixtures/session-profile-v1/replay.ts
 
 // The custom payload of one session-profile entry, as a public record holds it.
 const data = (entry: unknown) => (entry as { data?: unknown } | undefined)?.data;
+type ProfilesPanel = { handleInput(data: string): void; render(width: number): string[] };
 
 // Actual SDK factory loader, AgentSession and replacement runtime. Only resource,
 // auth and UI boundaries are fixture-owned. No prompts, provider streams or Git.
@@ -154,6 +155,7 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
   if (startup?.headless) console.error = boundConsoleError;
  });
  let selection: keyof typeof profiles | undefined;
+ let driveProfiles: ((panel: ProfilesPanel) => void) | undefined;
  let currentApi: ExtensionAPI | undefined;
  let cancel = false;
  const ui = {
@@ -178,7 +180,11 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
       resolve as never,
      ),
     ).then((panel) => {
-     if (selection === undefined) panel.handleInput?.("\x1b");
+     if (driveProfiles) {
+      assert.ok(panel.handleInput);
+      driveProfiles({ handleInput: panel.handleInput.bind(panel), render: (width) => [...panel.render(width)] });
+     }
+     else if (selection === undefined) panel.handleInput?.("\x1b");
      else {
       // Profiles are tabs in store order: left/right move one tab (a move may
       // reopen the screen), and u uses the shown profile in this session.
@@ -413,6 +419,15 @@ async function fixture(t: test.TestContext, memory = false, flushed = true, acti
   profiles,
   saveProfiles,
   enter,
+  async editProfiles(drive: NonNullable<typeof driveProfiles>) {
+   driveProfiles = drive;
+   try {
+    const runner = runtime.session.extensionRunner;
+    await runner.getCommand("gentle:profiles")!.handler("", runner.createCommandContext());
+   } finally {
+    driveProfiles = undefined;
+   }
+  },
   clear,
   binding,
   family,
@@ -623,6 +638,173 @@ test("U3 actual new/resume/tree/reload revoke stale public contexts without rest
  assert.equal(f.authCalls(), 0);
  assert.ok(f.events.includes("start:new"));
  assert.ok(f.events.includes("start:resume"));
+});
+
+test("profile drafts survive editor close and extension reload, but a resume starts clean", async (t) => {
+ const f = await fixture(t, false, true, "live");
+ const file = f.manager.getSessionFile()!;
+ const before = [readFileSync(file, "utf8"), ...f.protectedBytes()];
+ const frames: string[] = [];
+ await f.editProfiles((panel) => {
+  panel.handleInput("e");
+  panel.handleInput("\x1b[C");
+  panel.handleInput("\r");
+  panel.handleInput("w");
+  panel.handleInput("c");
+  frames.push(panel.render(120).join("\n"));
+  panel.handleInput("\x03");
+ });
+ assert.match(frames[0]!, /● 3 unsaved/);
+ await f.runtime.session.reload();
+ const readFrame = async () => f.editProfiles((panel) => {
+  frames.push(panel.render(120).join("\n"));
+  panel.handleInput("\x1b");
+ });
+ await readFrame();
+ assert.match(frames[1]!, /● 3 unsaved/);
+ assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], before);
+ await f.runtime.newSession();
+ await readFrame();
+ assert.doesNotMatch(frames[2]!, /unsaved/);
+ await f.runtime.switchSession(file);
+ await readFrame();
+ assert.doesNotMatch(frames[3]!, /unsaved/);
+ assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], before);
+});
+
+test("a resumed profile editor shows and saves the recorded copy, not a later draft (#3845)", async (t) => {
+ const f = await fixture(t, false, true, "live");
+ const file = f.manager.getSessionFile()!;
+ const sharedBefore = f.protectedBytes();
+ const editEffort = (panel: ProfilesPanel) => {
+  for (const key of ["e", "\x1b[D", "\r"]) panel.handleInput(key);
+ };
+ const frames: string[] = [];
+ const drive = async (key: string, edit = false) => {
+  let acted = false;
+  await f.editProfiles((panel) => {
+   if (edit && !acted) editEffort(panel);
+   frames.push(panel.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, ""));
+   panel.handleInput(acted ? "\x1b" : key);
+   acted = true;
+  });
+ };
+ const entriesBefore = f.family().length;
+ await drive("u", true);
+ const copy = { orchestrator: { model: "openai/gpt-5.2", thinking: "medium" } };
+ assert.equal(f.family().length, entriesBefore + 1);
+ const { sourceDigest, ...selection } = data(f.family().at(-1)) as Record<string, unknown>;
+ assert.match(String(sourceDigest), /^[0-9a-f]{64}$/);
+ assert.deepEqual(selection, { kind: "bind", origin: "user", name: "live", modelProfiles: copy, snapshot: true });
+ assert.deepEqual(f.protectedBytes(), sharedBefore, "Use does not publish the copy");
+ const recorded = readFileSync(file, "utf8");
+ const medium = /Orchestrator\s+openai\/gpt-5\.2\s+medium/;
+ assert.match(frames.at(-1)!, medium);
+ await drive("\x1b", true);
+ await drive("\x1b");
+ assert.match(frames.at(-1)!, /Orchestrator\s+openai\/gpt-5\.2\s+low/, "the process draft takes precedence");
+ assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], [recorded, ...sharedBefore]);
+
+ await f.runtime.newSession();
+ resetSessionProfileBindingsForTesting();
+ await f.runtime.switchSession(file);
+ await drive("\x1b");
+ const resumed = frames.at(-1)!;
+ assert.match(resumed, /live ◉/);
+ assert.match(resumed, medium, "resume uses the disk record rather than the saved high or drafted low effort");
+ assert.match(resumed, /Used in this session as an edited snapshot \(not saved\)\./);
+ assert.deepEqual([readFileSync(file, "utf8"), ...f.protectedBytes()], [recorded, ...sharedBefore]);
+
+ await drive("s");
+ const [saved, ...otherShared] = f.protectedBytes();
+ assert.deepEqual(JSON.parse(saved as string).profiles.live, copy);
+ // "live" is the default, so Save refreshes global routing after the fixture's Yes (#3851):
+ // models.json and settings.json appear; no subagent routes are materialized.
+ assert.deepEqual(sharedBefore.slice(1), [false, false, false]);
+ assert.deepEqual(otherShared, [true, true, false]);
+ assert.equal(readFileSync(file, "utf8"), recorded, "Save publishes without rewriting the binding");
+ const plain = frames.at(-1)!;
+ assert.match(plain, medium);
+ assert.match(plain, /Used in this session\./);
+ assert.doesNotMatch(plain, /edited snapshot|unsaved/);
+});
+
+test("r shows saved routing without changing a snapshot binding until Use (#3845)", async (t) => {
+ const f = await fixture(t, false, true, "live");
+ const file = f.manager.getSessionFile()!;
+ let edited = false;
+ await f.editProfiles((panel) => {
+  if (edited) return panel.handleInput("\x1b");
+  edited = true;
+  for (const key of ["e", "\x1b[D", "\r", "u"]) panel.handleInput(key);
+ });
+ const snapshot = f.binding();
+ assert.equal(snapshot?.snapshot, true);
+ assert.equal(f.runtime.session.thinkingLevel, "medium");
+ const before = [readFileSync(file, "utf8"), ...f.protectedBytes()];
+ const entries = f.family().length;
+ const authCalls = f.authCalls();
+ let initial = "", reverted = "", applied = false;
+ let afterRevert: unknown;
+ await f.editProfiles((panel) => {
+  if (applied) return panel.handleInput("\x1b");
+  const frame = () => panel.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+  initial = frame();
+  panel.handleInput("r");
+  reverted = frame();
+  afterRevert = {
+   bytes: [readFileSync(file, "utf8"), ...f.protectedBytes()],
+   binding: f.binding(), entries: f.family().length, authCalls: f.authCalls(),
+   thinking: f.runtime.session.thinkingLevel,
+  };
+  applied = true;
+  panel.handleInput("u");
+ });
+ assert.match(initial, /Orchestrator\s+openai\/gpt-5\.2\s+medium/);
+ assert.match(reverted, /Orchestrator\s+openai\/gpt-5\.2\s+high/);
+ assert.match(initial, /r revert/);
+ assert.match(reverted, /Used in this session as an edited snapshot \(not saved\)\./);
+ assert.doesNotMatch(reverted, /● \d+ unsaved|r revert/);
+ assert.deepEqual(afterRevert, { bytes: before, binding: snapshot, entries, authCalls, thinking: "medium" });
+ assert.equal(f.family().length, entries + 1);
+ assert.deepEqual(data(f.family().at(-1)), { kind: "bind", origin: "user", name: "live", modelProfiles: f.profiles.live });
+ assert.equal(f.binding()?.snapshot, undefined);
+ assert.equal(f.runtime.session.thinkingLevel, "high");
+ assert.deepEqual(f.protectedBytes(), before.slice(1));
+});
+
+test("r reads the saved profile changed while the SDK editor is open (#3845)", async (t) => {
+ const f = await fixture(t, false, true, "live");
+ const file = f.manager.getSessionFile()!;
+ const sessionBefore = readFileSync(file, "utf8");
+ const binding = f.binding();
+ const authCalls = f.authCalls();
+ let edited = "", reverted = "", applied = false;
+ let sharedAfterExternalSave: ReturnType<typeof f.protectedBytes>;
+ let afterRevert: unknown;
+ await f.editProfiles((panel) => {
+  if (applied) return panel.handleInput("\x1b");
+  const frame = () => panel.render(120).join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+  for (const key of ["e", "\x1b[D", "\r"]) panel.handleInput(key);
+  edited = frame();
+  f.profiles.live.orchestrator = { model: "openai/gpt-5.2", thinking: "low" };
+  f.saveProfiles();
+  sharedAfterExternalSave = f.protectedBytes();
+  panel.handleInput("r");
+  reverted = frame();
+  afterRevert = { binding: f.binding(), authCalls: f.authCalls(), session: readFileSync(file, "utf8"), shared: f.protectedBytes() };
+  applied = true;
+  panel.handleInput("u");
+ });
+ assert.match(edited, /Orchestrator\s+openai\/gpt-5\.2\s+medium/);
+ assert.match(edited, /r revert/);
+ assert.match(reverted, /Orchestrator\s+openai\/gpt-5\.2\s+low/);
+ assert.doesNotMatch(reverted, /unsaved|r revert/);
+ assert.deepEqual(afterRevert, { binding, authCalls, session: sessionBefore, shared: sharedAfterExternalSave });
+ assert.equal(f.runtime.session.thinkingLevel, "low");
+ assert.deepEqual(data(f.family().at(-1)), { kind: "bind", origin: "user", name: "live", modelProfiles: f.profiles.live });
+ assert.equal(f.binding()?.snapshot, undefined);
+ assert.deepEqual(f.protectedBytes(), sharedAfterExternalSave);
 });
 
 const droppedProfileNotice = /applied only to the previous session/;

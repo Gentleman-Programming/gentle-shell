@@ -3,7 +3,9 @@ import test from "node:test";
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { emptyThread, TASK_EVENT, TASK_STATUS, TaskStore, type TaskRecord } from "../lib/agents-protocol.ts";
 import { renderThreadItem } from "../lib/agents-thread-view.ts";
-import { AgentsView, taskHeader } from "../lib/agents-view.ts";
+import { AgentsView, taskHeader, type AgentsViewTheme } from "../lib/agents-view.ts";
+import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
+import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 
 // Gentle Agents overlay: list left, selected thread right, tail-following,
@@ -15,12 +17,12 @@ function task(id: string, overrides: Partial<TaskRecord> = {}): TaskRecord {
 	return { id, agent: "explore", mode: "task", prompt: "p", label: "p", cwd: "/r", parentSessionId: "s", status: TASK_STATUS.RUNNING, createdAt: 1000, startedAt: 1000, endedAt: null, model: "gpt-5.6-terra", thinking: undefined, sessionPath: "/sessions/x.jsonl", error: null, result: null, lastStep: "grep", lastActivityAt: 1000, turns: 0, toolCalls: 0, tokens: 34_000, cost: 0.27, ...overrides };
 }
 
-function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?: (task: TaskRecord) => boolean) {
+function harness(rows: number | (() => number) = 8, sessionId = "s", canCancel?: (task: TaskRecord) => boolean, theme: AgentsViewTheme = plainTheme) {
 	const store = new TaskStore();
 	const events: string[] = [];
 	let renders = 0;
 	const view = new AgentsView({
-		theme: plainTheme,
+		theme,
 		rows,
 		store,
 		sessionId,
@@ -187,6 +189,10 @@ test("fullscreen retains every semantic block and hides Stop for unowned active 
 	store.restore(task("a"), thread);
 	view.render(60);
 	view.handleInput("F");
+	// The overlay opens collapsed; both toggles reveal the retained blocks the
+	// wheel-through below asserts on.
+	view.handleInput("\x14");
+	view.handleInput("\x0f");
 	for (let i = 0; i < 12; i++) view.handleInput("\x1b[5~");
 	const seen = new Set<string>();
 	for (let i = 0; i < 50; i++) {
@@ -195,10 +201,64 @@ test("fullscreen retains every semantic block and hides Stop for unowned active 
 		for (const line of frame.slice(1, 6)) seen.add(line);
 		view.handleMouse(mouse(4, 2, 60, 8, "wheel", 1));
 	}
-	assert.match([...seen].join("\n"), /Thinking[\s\S]*reasoning retained[\s\S]*Text[\s\S]*answer retained[\s\S]*Tool[\s\S]*output 39[\s\S]*Note[\s\S]*final retained note/);
+	assert.match([...seen].join("\n"), /reasoning retained[\s\S]*answer retained[\s\S]*\$ bash[\s\S]*output 39[\s\S]*final retained note/);
 	view.handleInput("s");
 	assert.deepEqual(events, []);
 	assert.deepEqual(store.thread("a"), thread, "presentation does not mutate retention");
+	view.dispose();
+});
+
+test("AgentsView scrolling reaches every retained row of a long quiet-tool result, minimal cards included", (t) => {
+	// The main transcript hides a minimal card result behind ctrl+o, and so does
+	// the overlay since the ctrl+o toggle landed with branch 07: a collapsed
+	// minimal card names the key, and scrolling reaches every row once expanded.
+	const previous = cardContent();
+	t.after(() => setCardContent(previous));
+	setCardContent(CARD_CONTENT.MINIMAL);
+	const { store, view } = harness(8, "s", () => false);
+	const thread = { ...emptyThread(), items: [
+		{ kind: "text" as const, text: "answer retained" },
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "echo hi" }, output: Array.from({ length: 40 }, (_, index) => `output ${index}`).join("\n"), running: false, isError: false },
+		{ kind: "note" as const, text: "final retained note" },
+	] };
+	store.restore(task("a"), thread);
+	view.render(60);
+	view.handleInput("F");
+	assert.equal(view.render(60).map(stripAnsi).some((row) => row.includes("ctrl+o to expand")), true, "the collapsed minimal card names its expand key");
+	view.handleInput("\x0f");
+	const reached = new Set<number>();
+	const seen: string[] = [];
+	for (let page = 0; page < 20; page += 1) {
+		const frame = view.render(60).map(stripAnsi);
+		seen.push(...frame);
+		for (const line of frame) for (const match of line.matchAll(/output ([0-9]+)/g)) reached.add(Number(match[1]));
+		view.handleInput("\x1b[5~");
+	}
+	for (let index = 0; index < 40; index += 1) assert.equal(reached.has(index), true, `output ${index} is reachable by scrolling the thread`);
+	assert.equal(seen.some((row) => row.includes("answer retained")) && seen.some((row) => row.includes("final retained note")), true, "scrolling spans the whole thread, from the answer to the closing note");
+	assert.equal(seen.some((row) => row.includes("ctrl+o to collapse")), true, "the expanded thread names the collapse key");
+	view.dispose();
+});
+
+test("AgentsView drops cached thread rows when the card style changes", (t) => {
+	// A completed item keeps its object identity, so the view serves its rows
+	// from the render cache while those rows read cardStyle() at render time:
+	// a /gentle:customize change must reset that cache like a width change.
+	const previous = cardStyle();
+	t.after(() => setCardStyle(previous));
+	// The two styles only differ visibly behind a tone background, the way the
+	// overlay paints a float card.
+	const cardTheme: AgentsViewTheme = { fg: plainTheme.fg, bg: (_role: string, text: string) => `\x1b[48;5;22m${text}\x1b[49m` };
+	const { store, view } = harness(8, "s", () => false, cardTheme);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "echo hi" }, output: "output 0", running: false, isError: false },
+	] });
+	setCardStyle(CARD_STYLE.FLOAT);
+	const text = () => stripAnsi(view.render(60).join("\n"));
+	assert.equal(text().includes("▎"), true, "the float style opens the card with its own rule");
+	setCardStyle(CARD_STYLE.NEON);
+	assert.equal(text().includes("╭"), true, "a style change reaches the completed item on the next frame");
+	assert.equal(text().includes("▎"), false, "the float opener is gone once the outlined style applies");
 	view.dispose();
 });
 
@@ -229,19 +289,29 @@ test("presentation changes invalidate pointer geometry before another frame", ()
 });
 
 test("renderThreadItem renders labeled text, thinking, tool-output, and note blocks", () => {
-	assert.deepEqual(renderThreadItem({ kind: "text", text: "one two three four" }, plainTheme, 9), ["Text", "  one two", "  three", "  four"]);
-	assert.deepEqual(renderThreadItem({ kind: "thinking", text: "deep\nthoughts" }, plainTheme, 20), ["Thinking", "  deep", "  thoughts"]);
+	assert.deepEqual(renderThreadItem({ kind: "text", text: "one two three four" }, plainTheme, 9), [" one two ", " three   ", " four    "]);
+	assert.deepEqual(renderThreadItem({ kind: "thinking", text: "deep\nthoughts" }, plainTheme, 20), [" deep               ", " thoughts           "]);
 	const output = Array.from({ length: 10 }, (_, index) => `line ${index}`).join("\n");
-	const tool = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: { command: "ls  -la" }, output, running: true, isError: false }, plainTheme, 30);
-	assert.equal(tool[0], "Tool · bash · Running");
-	assert.equal(tool.length, 12, "head, output label, and every retained output line");
-	assert.equal(tool[1], "  Output");
-	assert.equal(tool[2], "    line 0");
-	assert.equal(tool[11], "    line 9");
+	const call = { kind: "tool" as const, callId: "c", name: "bash", args: { command: "ls  -la" }, output, running: true, isError: false };
+	const tool = renderThreadItem(call, plainTheme, 40).map(stripAnsi);
+	assert.match(tool[0], /╭─ \$ bash \$ ls  -la/, "the tool card headlines with its glyph, verb, and command, verbatim like the main transcript");
+	assert.match(tool[0], /ctrl\+o to expand/, "a collapsed card offers the expand hint on its head rule");
+	assert.equal(tool.length, 5, "head, three preview rows, and the closing rule");
+	assert.match(tool[1], /line 7/);
+	assert.match(tool[3], /line 9/);
+	assert.doesNotMatch(tool.join("\n"), /line 0/, "earlier output rows stay folded behind the preview");
+	// The ctrl+o toggle landed with branch 07: the folded rows stay one key away.
+	const expanded = renderThreadItem(call, plainTheme, 40, { showToolOutput: true }).map(stripAnsi);
+	assert.equal(expanded.length, 12, "head, all ten output rows, and the closing rule once expanded");
+	assert.match(expanded[1], /line 0/);
+	assert.match(expanded[10], /line 9/);
+	assert.match(expanded[0], /ctrl\+o to collapse/, "an expanded card offers the collapse hint on its head rule");
+	assert.equal(tool.at(-1)?.startsWith("╰"), true, "the tool closes with a bottom rule");
 	// A long output line wraps instead of being clipped, so nothing is hidden.
-	const wide = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: {}, output: "alpha beta gamma delta", running: false, isError: false }, plainTheme, 12);
-	assert.deepEqual(wide.slice(2), ["    alpha", "    beta", "    gamma", "    delta"]);
-	assert.deepEqual(renderThreadItem({ kind: "note", text: "error: boom" }, plainTheme, 30), ["Note", "  error: boom"]);
+	const wide = renderThreadItem({ kind: "tool", callId: "c", name: "bash", args: {}, output: "alpha beta gamma delta", running: false, isError: false }, plainTheme, 12).map(stripAnsi);
+	assert.ok(wide.some((row) => row.includes("delta")), "a long output line wraps, so its tail stays on screen");
+	assert.doesNotMatch(wide.join("\n"), /alpha/, "the collapsed card folds the wrapped line's head behind its preview");
+	assert.deepEqual(renderThreadItem({ kind: "note", text: "error: boom" }, plainTheme, 30), [" error: boom                  "]);
 	assert.equal(taskHeader(task("a"), 61_000), "explore · running · gpt-5.6-terra · 34k · $0.270 · 1m00s");
 });
 
@@ -261,12 +331,12 @@ test("AgentsView renders the frame with the task list and the selected thread's 
 	const plain = lines.map(stripAnsi);
 	assert.equal(plain.length, 8);
 	assert.match(plain[0], /^╭─ ❀ Agents · this session · 1 active · 1 finished ─+ \[F Fullscreen\] \[× Close\]╮$/);
-	assert.match(plain[1], /▸ └ ◐ Subagent explore.*explore · running · gpt-5\.6-terra · 34k · \$0\.270 · 1m00s/);
-	assert.match(plain[2], /line 3/, "the thread window follows the tail");
-	assert.match(plain[3], /line 4/);
+	assert.match(plain[1], /▸ └ ◐ Subagent explore.*explore · running · gpt-5\.6-terra · 34k · \$0\.270 · 1m…/);
+	assert.match(plain[2], /line 2/, "the thread window follows the tail");
+	assert.match(plain[3], /line 3/);
 	assert.match(plain.join("\n"), /Subagent worker/, "the session's own finished task now stays listed as history");
 	assert.doesNotMatch(plain.join("\n"), /orchestrator/i);
-	assert.match(plain[4], /line 5/);
+	assert.match(plain[4], /line 4/);
 	assert.match(plain[6], /\[ Follow \].*\[ Open session \].*\[Stop\]/);
 	assert.match(plain[7], /^╰─+╯$/);
 });
@@ -284,16 +354,17 @@ test("AgentsView keys move the selection, scroll, follow, cancel, open, and clos
 	view.handleInput("o");
 	assert.deepEqual(events, ["cancel:a", "open:a"]);
 	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `l${index}\n` }, 2000);
+	view.render(80);
 	view.handleInput("\x1b[5~");
-	assert.match(stripAnsi(view.render(80)[2]), /│ Text +│$/, "page up leaves follow mode and shows the top block label");
-	assert.match(stripAnsi(view.render(80)[3]), /│   l0 +│$/, "page up leaves follow mode and shows the top block body");
+	assert.match(stripAnsi(view.render(80)[2]), /  l4 +[│┃]│$/, "page up leaves follow mode one page above the tail");
+	assert.match(stripAnsi(view.render(80)[3]), /  l5 +[│┃]│$/, "page up leaves follow mode and shows the row below it");
 	view.handleInput("\x0a");
-	assert.match(stripAnsi(view.render(80)[2]), /│   l3 +│$/, "ctrl+j scrolls one page down across the labeled block");
+	assert.match(stripAnsi(view.render(80)[2]), /  l8 +[│┃]│$/, "ctrl+j scrolls one page down back to the tail");
 	view.handleInput("\x0b");
-	assert.match(stripAnsi(view.render(80)[2]), /│ Text +│$/, "ctrl+k scrolls one page up to the labeled block");
-	assert.match(stripAnsi(view.render(80)[3]), /│   l0 +│$/, "ctrl+k restores the top block body");
+	assert.match(stripAnsi(view.render(80)[2]), /  l4 +[│┃]│$/, "ctrl+k scrolls one page up to the row above the tail page");
+	assert.match(stripAnsi(view.render(80)[3]), /  l5 +[│┃]│$/, "ctrl+k restores the row below it");
 	view.handleInput("f");
-	assert.match(stripAnsi(view.render(80)[2]), /│   l9 +│$/, "f follows the tail again");
+	assert.match(stripAnsi(view.render(80)[2]), /  l8 +[│┃]│$/, "f follows the tail again");
 	view.handleInput("\x1b");
 	assert.deepEqual(events, ["cancel:a", "open:a", "close"]);
 });
@@ -304,21 +375,21 @@ test("AgentsView clamps thread scrolling at the bottom so the first upward key m
 		try {
 			store.add(task("a"));
 			for (let i = 0; i < 30; i++) store.apply("a", { type: TASK_EVENT.TEXT, text: `line ${i}\n` }, 2000);
-			const bottom = view.render(80).slice(1, 5);
+			const bottom = view.render(80).slice(1, 6);
 			assert.match(bottom.join("\n"), /line 29/);
 			view.handleInput(up);
-			const previousPage = view.render(80).slice(1, 5);
+			const previousPage = view.render(80).slice(1, 6);
 			assert.notDeepEqual(previousPage, bottom, "ordinary upward scrolling still moves one page");
 			view.handleInput(down);
-			assert.deepEqual(view.render(80).slice(1, 5), bottom, "ordinary downward scrolling returns to the bottom");
+			assert.deepEqual(view.render(80).slice(1, 6), bottom, "ordinary downward scrolling returns to the bottom");
 			for (let i = 0; i < 7; i++) {
 				view.handleInput(down);
-				assert.deepEqual(view.render(80).slice(1, 5), bottom, "extra downward presses leave the bottom visible");
+				assert.deepEqual(view.render(80).slice(1, 6), bottom, "extra downward presses leave the bottom visible");
 			}
 			view.handleInput(up);
-			assert.deepEqual(view.render(80).slice(1, 5), previousPage, "the first upward press moves immediately without consuming hidden offset");
+			assert.deepEqual(view.render(80).slice(1, 6), previousPage, "the first upward press moves immediately without consuming hidden offset");
 			view.handleInput("f");
-			assert.deepEqual(view.render(80).slice(1, 5), bottom, "follow still restores the tail");
+			assert.deepEqual(view.render(80).slice(1, 6), bottom, "follow still restores the tail");
 		} finally {
 			view.dispose();
 		}
@@ -414,7 +485,7 @@ test("AgentsView pointer regions hover and select task rows without activating, 
 	assert.deepEqual(events, [], "click selects the task only; it never opens or cancels");
 	view.render(80);
 	assert.equal(view.handleMouse(mouse(50, 2, 80, lines.length, "wheel", -1))?.handled, true, "thread wheel is handled by its viewport");
-	assert.match(stripAnsi(view.render(80)[2]), /thread 6/, "thread wheel moves only the selected thread");
+	assert.match(stripAnsi(view.render(80)[2]), /thread 5/, "thread wheel moves only the selected thread");
 	assert.equal(view.handleMouse(mouse(4, 2, 80, lines.length, "wheel", 1))?.handled, true, "list wheel is handled by its viewport");
 	assert.match(stripAnsi(view.render(80)[1]), / b /, "list wheel changes only the task-list viewport");
 	assert.equal(view.handleMouse(mouse(50, 2, 80, lines.length, "click")), undefined, "thread clicks are inert");
@@ -466,7 +537,7 @@ test("AgentsView narrow drilldown has explicit Back, independent wheel and Open,
 	assert.equal(view.handleMouse(mouse(backX, 0, 40, frame.length, "click"))?.handled, true, "Back is an explicit pointer control");
 	assert.match(view.render(40).map(stripAnsi).join("\n"), /Subagent b/, "Back restores the local List viewport");
 	view.handleInput("\t");
-	assert.match(view.render(40).map(stripAnsi).join("\n"), /thread 7/, "Tab enters Details only for a selected task");
+	assert.match(view.render(40).map(stripAnsi).join("\n"), /thread 5/, "Tab enters Details only for a selected task");
 	view.handleInput("\t");
 	assert.match(view.render(40).map(stripAnsi).join("\n"), /Subagent b/, "Tab returns to List");
 	view.handleInput("\t");
@@ -631,13 +702,13 @@ test("AgentsView footer buttons follow, open only a session-backed selection, an
 	assert.match(stripAnsi(lines.at(-2) ?? ""), /\[ Follow \].*\[ Open session \]/, "buttons render only after the full key-hint row fits");
 
 	view.handleInput("\x1b[5~");
-	assert.match(stripAnsi(view.render(width)[2]), /line 5/, "page up leaves follow mode before the button restores it");
+	assert.match(stripAnsi(view.render(width)[2]), /line 4/, "page up leaves follow mode before the button restores it");
 	assert.equal(view.handleMouse(mouse(followX, footerY, width, lines.length))?.render, true, "button hover requests a distinct frame");
 	assert.equal(view.handleMouse(mouse(followX, footerY, width, lines.length, "press")), undefined, "press is inert");
 	assert.equal(view.handleMouse({ ...mouse(followX, footerY, width, lines.length, "click"), button: "right" }), undefined, "right click is inert");
 	assert.equal(view.handleMouse({ ...mouse(followX, footerY, width, lines.length, "click"), button: "middle" }), undefined, "middle click is inert");
 	assert.equal(view.handleMouse(mouse(followX, footerY, width, lines.length, "click"))?.handled, true);
-	assert.match(stripAnsi(view.render(width)[2]), /line 9/, "Follow returns the selected thread to its tail");
+	assert.match(stripAnsi(view.render(width)[2]), /line 8/, "Follow returns the selected thread to its tail");
 	assert.equal(view.handleMouse(mouse(openX, footerY, width, lines.length, "click"))?.handled, true);
 	assert.deepEqual(events, ["open:a"], "Open delegates the selected task to the existing callback");
 	assert.equal(view.handleMouse(mouse(followX, footerY, width + 1, lines.length, "click")), undefined, "a pre-render resize makes the prior footer geometry inert");
@@ -715,14 +786,616 @@ test("AgentsView rejects cached-height pointer input before the live resize rend
 	});
 	store.add(task("a"));
 	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `l${index}\n` }, 2000);
-	view.handleInput("\x1b[5~");
+	view.handleInput("\x1b[1;5H");
 	const oldFrame = view.render(80);
-	assert.match(stripAnsi(oldFrame[3] ?? ""), /l0/, "manual scrolling establishes a stable pre-resize position");
+	assert.match(stripAnsi(oldFrame[3] ?? ""), /l1/, "manual scrolling establishes a stable pre-resize position");
 	rows = 6;
 	assert.equal(view.handleMouse(mouse(50, 2, 80, oldFrame.length, "wheel", 1)), undefined, "old-height wheel input is inert before the resize frame");
 	const resized = view.render(80);
-	assert.match(stripAnsi(resized[3] ?? ""), /l0/, "the stale wheel leaves manual thread scroll unchanged");
+	assert.match(stripAnsi(resized[3] ?? ""), /l1/, "the stale wheel leaves manual thread scroll unchanged");
 	assert.equal(view.handleMouse(mouse(50, 2, 80, resized.length, "wheel", 1))?.handled, true, "the new-height wheel reaches the rendered thread region");
-	assert.match(stripAnsi(view.render(80)[2] ?? ""), /l0/, "the live wheel scrolls past the semantic block label after the new frame");
+	assert.match(stripAnsi(view.render(80)[2] ?? ""), /l1/, "the live wheel scrolls past the top frameless row after the new frame");
+	view.dispose();
+});
+
+test("End followed by Up before rendering scrolls one row above the tail", () => {
+	const { store, view, renders } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `step ${index}\n` }, 2000);
+	view.handleInput("F");
+	view.render(80);
+	view.handleInput("\x1b[H");
+	const beforeEnd = renders();
+	view.handleInput("\x1b[F");
+	assert.equal(renders() - beforeEnd, 1);
+	view.handleInput("\x1b[A");
+	const actual = stripAnsi(view.render(80).join("\n"));
+	assert.match(actual, /step 10/);
+	assert.doesNotMatch(actual, /step 11/);
+	view.dispose();
+});
+
+test("Up after End moves one row above the tail the thread grew to since the last frame", () => {
+	// End re-arms follow at the tail the last frame painted. A TEXT event that
+	// lands before the next frame grows the tail, and Up starts from that tail,
+	// not from the offset End stored.
+	const ESC = String.fromCharCode(27);
+	const NL = String.fromCharCode(10);
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `step ${index}${NL}` }, 2000);
+	view.handleInput("F");
+	view.render(80);
+	view.handleInput(`${ESC}[F`);
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `late step${NL}` }, 2000);
+	view.handleInput(`${ESC}[A`);
+	const actual = stripAnsi(view.render(80).join(NL));
+	assert.match(actual, /step 11/, "Up lands one row above the tail the thread grew to");
+	assert.doesNotMatch(actual, /late step/, "the grown tail itself is left behind");
+	view.dispose();
+});
+
+test("ctrl+home jumps to the transcript top, ctrl+end returns to the tail and re-arms follow", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `step ${index}\n` }, 2000);
+	view.render(80);
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	view.handleInput("\x1b[1;5H");
+	assert.match(text(), /step 0/, "ctrl+home shows the transcript's first row");
+	assert.doesNotMatch(text(), /step 11/, "the tail row is gone, so follow is left");
+	view.handleInput("\x1b[1;5F");
+	assert.match(text(), /step 11/, "ctrl+end returns to the tail");
+	view.handleInput("\x1b[H");
+	assert.match(text(), /step 0/, "plain home shows the top as well");
+	view.handleInput("\x1b[1;5F");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: "late event\n" }, 2000);
+	assert.match(text(), /late event/, "a later TEXT event is visible after ctrl+end re-armed follow");
+	view.dispose();
+});
+
+test("Up and Down arrows scroll the fullscreen transcript but keep the task selection in the panes view", () => {
+	const { store, view } = harness(10);
+	store.add(task("a"));
+	store.add(task("b", { agent: "b", createdAt: 900, lastActivityAt: 900 }));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `answer ${index}\n` }, 2000);
+	view.render(80);
+	view.handleInput("\x1b[B");
+	assert.equal(view.selectedTask()?.id, "b", "Down still moves the task selection in the panes view");
+	view.handleInput("\x1b[A");
+	assert.equal(view.selectedTask()?.id, "a", "Up moves the selection back");
+	view.handleInput("F");
+	assert.match(stripAnsi(view.render(80).join("\n")), /answer 11/, "the fullscreen transcript tail-follows");
+	view.handleInput("\x1b[A");
+	view.handleInput("\x1b[A");
+	view.handleInput("\x1b[A");
+	const paged = stripAnsi(view.render(80).join("\n"));
+	assert.match(paged, /answer 3/, "Up arrows scroll the transcript");
+	assert.doesNotMatch(paged, /answer 9/, "three Ups scrolled past the rows above the tail");
+	view.handleInput("\x1b[B");
+	view.handleInput("\x1b[B");
+	view.handleInput("\x1b[B");
+	assert.match(stripAnsi(view.render(80).join("\n")), /answer 11/, "three Downs restore the tail");
+	view.dispose();
+});
+
+test("PgUp and PgDn page the transcript by one page from its tail", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `page ${index}\n` }, 2000);
+	view.render(80);
+	view.handleInput("\x1b[5~");
+	const paged = stripAnsi(view.render(80).join("\n"));
+	assert.match(paged, /page 7/, "PgUp leaves the tail body one page above");
+	assert.doesNotMatch(paged, /page 11/, "the tail body is gone while paged up");
+	view.handleInput("\x1b[6~");
+	assert.match(stripAnsi(view.render(80).join("\n")), /page 11/, "PgDn returns to the tail");
+	view.dispose();
+});
+
+test("a wheel-down at the transcript tail keeps follow on, so a later event stays in view", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `wheel ${index}\n` }, 2000);
+	const lines = view.render(80);
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	assert.match(text(), /wheel 11/, "the tail is visible before the wheel");
+	assert.equal(view.handleMouse(mouse(50, 2, 80, lines.length, "wheel", 1))?.handled, true, "the thread wheel is handled at the tail");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: "after wheel\n" }, 2000);
+	assert.match(text(), /after wheel/, "a wheel-down at the tail is a visual no-op that leaves follow armed");
+	view.dispose();
+});
+
+test("scrolling back down to the transcript tail re-arms follow without the Follow key", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `return ${index}\n` }, 2000);
+	view.render(80);
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	view.handleInput("\x1b[5~");
+	assert.doesNotMatch(text(), /return 11/, "page up leaves the tail");
+	view.handleInput("\x1b[6~");
+	assert.match(text(), /return 11/, "page down returns to the tail");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: "after return\n" }, 2000);
+	assert.match(text(), /after return/, "reaching the tail by scrolling re-arms follow");
+	view.dispose();
+});
+
+test("a wheel-up away from the transcript tail still leaves follow off", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `away ${index}\n` }, 2000);
+	const lines = view.render(80);
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	assert.equal(view.handleMouse(mouse(50, 2, 80, lines.length, "wheel", -1))?.handled, true, "the thread wheel is handled");
+	assert.match(text(), /away 10/, "the wheel moved one row above the tail");
+	assert.doesNotMatch(text(), /away 11/, "the tail row is left");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: "after away\n" }, 2000);
+	assert.doesNotMatch(text(), /after away/, "a position above the tail keeps follow off");
+	assert.match(text(), /away 10/, "the viewport stays where the wheel left it");
+	view.dispose();
+});
+
+test("AgentsView draws a scrollbar column beside the transcript with a thumb only when it overflows", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 20; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `part ${index}\n` }, 2000);
+	const lines = view.render(80).map(stripAnsi);
+	assert.equal(lines[1][78], " ", "the transcript header row keeps no scrollbar cell");
+	assert.equal(lines[2][77], " ", "one blank column separates the track from the transcript content");
+	assert.equal(lines[2][78], "│", "the track fills the transcript pane's last column");
+	assert.equal(lines[3][78], "│");
+	assert.equal(lines[4][78], "│");
+	assert.equal(lines[5][78], "┃", "at the tail the thumb rests on the last track row");
+	view.handleInput("\x1b[5~");
+	view.handleInput("\x1b[5~");
+	view.handleInput("\x1b[5~");
+	const paged = view.render(80).map(stripAnsi);
+	assert.equal(paged[5][78], "│", "paging up lifts the thumb off the last track row");
+	assert.equal(paged[4][78], "│", "the rows below the thumb become track again");
+	assert.equal(paged[3][78], "┃", "the thumb follows the scroll position up the track");
+	store.add(task("b", { agent: "b" }));
+	store.apply("b", { type: TASK_EVENT.TEXT, text: "short\n" }, 2000);
+	view.handleInput("j");
+	const fits = view.render(80).map(stripAnsi);
+	assert.equal(fits[3][78], "│", "a thread that fits shows the track");
+	assert.equal(fits[4][78], "│");
+	assert.equal(fits[5][78], "│");
+	assert.doesNotMatch(fits.join("\n"), /┃/, "no thumb is drawn when everything fits");
+	view.dispose();
+});
+
+test("AgentsView scrollbar press grabs the track, drag keeps moving under capture, and release ends it", () => {
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `drag ${index}\n` }, 2000);
+	view.render(80);
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	assert.match(text(), /drag 13/, "the tail body is visible before the press");
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
+	assert.match(text(), /drag 3/, "the press moved the transcript off its tail");
+	assert.doesNotMatch(text(), /drag 13/, "follow is off after the press");
+	assert.deepEqual(view.handleMouse(mouse(50, 5, 80, 8, "drag")), { handled: true, render: true }, "the captured drag keeps moving even away from the scrollbar column");
+	assert.match(text(), /drag 12/, "a drag to another y moves the transcript further");
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "release"))?.handled, true, "release ends the drag");
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "a drag after release is no longer handled");
+	view.dispose();
+});
+
+// Only the warning role paints, as a real zero-width SGR, so the pin test
+// below can see that a grabbed thumb never carries it.
+const ESC = String.fromCharCode(27);
+const WARNING_SGR = `${ESC}[33m`;
+const DRAGGING_THUMB = `${WARNING_SGR}┃`;
+const NL = String.fromCharCode(10);
+const thumbTheme = { fg: (color: string, text: string) => (color === "warning" ? `${WARNING_SGR}${text}` : text) };
+
+function thumbDragging(view: AgentsView): boolean {
+	return view.render(80).some((row) => row.includes(DRAGGING_THUMB));
+}
+
+test("AgentsView keeps the scrollbar thumb one colour while it is dragged", () => {
+	// The main context's thumb changes neither colour nor weight while it is
+	// active, so the overlay's grabbed thumb keeps the selected colour: the
+	// warning role never paints the scrollbar.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `hold ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
+	assert.equal(thumbDragging(view), false, "the grabbed thumb paints no warning colour: it keeps the selected colour");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release"))?.handled, true, "release ends the drag");
+	view.dispose();
+});
+
+test("AgentsView paints the scrollbar thumb with the main context's scrollbarThumb token", () => {
+	// The main context's scrollbar reads the theme's scrollbarThumb token, so
+	// the overlay's thumb reads the same one: it follows the active theme
+	// exactly as the main context does, instead of the accent colour.
+	const seen: string[] = [];
+	const tokenTheme = { fg: (color: string, text: string) => { seen.push(color); return text; } };
+	const { store, view } = harness(8, "s", undefined, tokenTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `tone ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.ok(seen.includes("scrollbarThumb"), "the thumb paints through the scrollbarThumb token");
+	view.dispose();
+});
+
+test("AgentsView counts scroll limits at the displayed transcript width, so Up and Down move one wrapped row from the tail", () => {
+	// At width 80 the fullscreen pane is 76 columns. The scrollbar takes two and
+	// Markdown's margin one more, so a 74-column line fits the pane's full width
+	// on one row but wraps at the 74 columns the transcript is displayed at.
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	const line = (id: string): string => `${Array.from({ length: 24 }, () => "ab").join(" ")} ${id}`;
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `${line(String(index).padStart(2, "0"))}${NL}` }, 2000);
+	const item = store.thread("a").items[0];
+	assert.ok(item, "the thread keeps the text");
+	assert.equal(renderThreadItem(item, plainTheme, 76).length, 12, "the premise: every line fits the pane's full width on one row");
+	assert.equal(renderThreadItem(item, plainTheme, 74).length, 24, "the premise: every line wraps at the displayed width");
+	view.render(80);
+	view.handleInput("F");
+	const transcript = () => view.render(80).slice(2, 6).map((row) => stripAnsi(row).replace(/[│┃] │$/, "  │"));
+	const tail = transcript();
+	assert.equal(tail.join(NL).includes("11"), true, "the tail shows the last line's wrapped row");
+	view.handleInput(`${ESC}[A`);
+	assert.deepEqual(transcript().slice(1), tail.slice(0, 3), "Up moves exactly one displayed row up from the tail");
+	view.handleInput(`${ESC}[B`);
+	assert.deepEqual(transcript(), tail, "Down returns to the tail");
+	view.dispose();
+});
+
+test("AgentsView drops cached thread rows when the card style or content preference changes", (t) => {
+	// A completed item keeps its object identity, so the view serves its rows
+	// from the render cache: a /gentle:customize change must still reach the
+	// next frame, exactly as renderThreadItem reads the style at render time.
+	const style = cardStyle();
+	const content = cardContent();
+	t.after(() => {
+		setCardStyle(style);
+		setCardContent(content);
+	});
+	const theme: AgentsViewTheme = { fg: (_color: string, text: string) => text, bg: (_role: string, text: string) => `${ESC}[48;5;22m${text}${ESC}[49m` };
+	const { store, view } = harness(8, "s", undefined, theme);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "call", name: "bash", args: { command: "echo hi" }, output: ["line 0", "line 1"].join(NL), running: false, isError: false },
+	] });
+	setCardStyle(CARD_STYLE.NEON);
+	setCardContent(CARD_CONTENT.DEFAULT);
+	const text = () => stripAnsi(view.render(80).join(NL));
+	assert.equal(text().includes("╭─ $ bash $ echo hi"), true, "the default content titles the card with its verb");
+	setCardContent(CARD_CONTENT.MINIMAL);
+	assert.equal(text().includes("$ bash $"), false, "a content change drops the cached rows that still carried the verb");
+	assert.equal(text().includes("╭─ $ echo hi"), true, "the minimal content reaches the completed item on the next frame");
+	// A minimal card hides its collapsed body, so the style shows through the
+	// card's head row: the ctrl+o toggle landed with branch 07.
+	setCardStyle(CARD_STYLE.FLOAT);
+	assert.equal(text().includes("▎ $ echo hi"), true, "a style change reaches the completed item on the next frame");
+	assert.equal(text().includes("╭─ $ echo hi"), false, "the outlined head row is gone once the float style applies");
+	view.dispose();
+});
+
+test("AgentsView scrollbar drag starts on press only, so a stationary click leaves no drag behind", () => {
+	// pi-tui dispatches a stationary press and release, then a synthesized click
+	// at the same cell. The press already moved the transcript, so the click
+	// must not arm the drag again once the release ended it.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `click ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release"))?.handled, true, "release ends the drag");
+	view.handleMouse(mouse(78, 3, 80, 8, "click"));
+	const frame = view.render(80);
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "no drag follows a completed click");
+	assert.deepEqual(view.render(80), frame, "and the transcript stays where the gesture left it");
+	view.dispose();
+});
+
+test("AgentsView scrollbar press on the thumb grabs it without moving the transcript, while a track press still jumps", () => {
+	// With 104 rows in the four-row viewport a position of 50 rounds to thumb
+	// index 2, and a position re-derived from that index reads 67: the press
+	// records the grab offset and leaves the frame alone; only a track press
+	// centres the thumb on the pointer. The drag then moves the thumb by the
+	// pointer's displacement from the press.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 104; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `line ${index}${NL}` }, 2000);
+	view.render(80);
+	view.handleInput("F");
+	for (let index = 0; index < 50; index += 1) view.handleInput(`${ESC}[A`);
+	const before = view.render(80).map(stripAnsi);
+	assert.match(before[2], /line 50/, "the premise: the viewport sits 50 rows above the tail");
+	assert.equal(before[4][77], "┃", "the premise: that position rounds the thumb to track index 2, the fullscreen pane's column 77");
+	assert.deepEqual(view.handleMouse(mouse(77, 4, 80, 8, "press")), { handled: true, capture: true, render: true }, "pressing the thumb grabs it and captures the drag");
+	assert.deepEqual(view.render(80).map(stripAnsi), before, "the frame stays where it was: the rounded thumb index never re-derives the position");
+	assert.deepEqual(view.handleMouse(mouse(50, 4, 80, 8, "drag")), { handled: true, render: true }, "horizontal movement keeps the capture");
+	assert.deepEqual(view.render(80).map(stripAnsi), before, "horizontal movement keeps the original viewport");
+	assert.deepEqual(view.handleMouse(mouse(50, 3, 80, 8, "drag")), { handled: true, render: true }, "the captured drag follows the pointer");
+	assert.match(stripAnsi(view.render(80)[2]), /line 17/, "one row up from the press moves from the press position by one track-row displacement");
+	assert.equal(view.handleMouse(mouse(50, 3, 80, 8, "release"))?.handled, true, "release ends the drag");
+	assert.deepEqual(view.handleMouse(mouse(77, 2, 80, 8, "press")), { handled: true, capture: true, render: true }, "a press on the track still jumps");
+	assert.match(stripAnsi(view.render(80)[2]), /line 0/, "the track press moves the viewport to the pointer");
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "release"))?.handled, true, "release ends the track press");
+	view.dispose();
+});
+
+test("AgentsView clamps the drag baseline of a thumb grab to the range a resize left on screen", () => {
+	// 104 rows sit at the tail with Follow off (a thumb press leaves Follow
+	// there) when the terminal grows from 8 to 58 rows: the frame now shows 54 of
+	// them, so it clamps to row 50, while the saved position stays at 100 for
+	// the day the terminal shrinks again. A thumb press made there takes the
+	// displayed position as its drag baseline, so one row up moves the
+	// viewport at once instead of being absorbed by the 50 rows the saved
+	// position sits beyond the range.
+	let rows = 8;
+	const { store, view } = harness(() => rows, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 104; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `line ${index}${NL}` }, 2000);
+	view.render(80);
+	view.handleInput("F");
+	view.render(80);
+	// Reaching the tail by scrolling re-arms Follow (the tail rule), so the saved
+	// position survives through a thumb press instead: the press leaves Follow
+	// off with the viewport still at the tail. Fullscreen draws the bar in
+	// column 77, with the thumb resting on the last track row.
+	assert.deepEqual(view.handleMouse(mouse(77, 5, 80, 8, "press")), { handled: true, capture: true, render: true }, "the thumb press grabs it and leaves Follow off");
+	assert.equal(view.handleMouse(mouse(77, 5, 80, 8, "release"))?.handled, true, "the release ends that press");
+	assert.match(stripAnsi(view.render(80)[2]), /line 100/, "the premise: the viewport is back at the tail with Follow off");
+	rows = 58;
+	const resized = view.render(80);
+	assert.match(stripAnsi(resized[2]), /line 50/, "the premise: the resized frame shows the position clamped to the range it displays");
+	const thumb = resized.findIndex((row) => stripAnsi(row)[77] === "┃");
+	assert.ok(thumb >= 0, "the premise: the resized frame draws its thumb");
+	assert.deepEqual(view.handleMouse(mouse(77, thumb, 80, 58, "press")), { handled: true, capture: true, render: true }, "the thumb press grabs it");
+	rows = 8;
+	assert.match(stripAnsi(view.render(80)[2]), /line 100/, "the press kept the saved position: the tail returns at the old size");
+	rows = 58;
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(77, thumb - 1, 80, 58, "drag")), { handled: true, render: true }, "a drag one row up");
+	assert.match(stripAnsi(view.render(80)[2]), /line 48/, "the drag moves the viewport from the displayed position: one track row up of the 26 the thumb travels");
+	view.dispose();
+});
+
+test("AgentsView thumb press leaves Follow, so output arriving before a same-row drag keeps the grabbed viewport", () => {
+	// 14 rows put the followed viewport at offset 10 with the thumb on the
+	// last track row. Output arriving after the press used to advance the
+	// followed viewport to offset 20, and a drag along the pressed row then
+	// restored offset 10 from the press baseline: a jump with no vertical
+	// pointer movement. The press leaves Follow instead, so the viewport
+	// stays where it was grabbed and that drag moves nothing.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `drag ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.match(stripAnsi(view.render(80)[5]), /drag 13/, "the premise: Follow shows the tail");
+	assert.equal(stripAnsi(view.render(80)[5])[78], "┃", "the premise: at offset 10 the thumb rests on the last track row");
+	assert.deepEqual(view.handleMouse(mouse(78, 5, 80, 8, "press")), { handled: true, capture: true, render: true }, "the thumb press grabs it");
+	for (let index = 14; index < 24; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `late ${index}${NL}` }, 2000);
+	const held = view.render(80).map(stripAnsi);
+	assert.match(held[2], /drag 10/, "output arriving under the grab leaves the viewport where it was grabbed: Follow is off");
+	assert.deepEqual(view.handleMouse(mouse(50, 5, 80, 8, "drag")), { handled: true, render: true }, "a drag along the pressed row");
+	assert.deepEqual(view.render(80).map(stripAnsi), held, "a drag with no vertical displacement keeps the grabbed viewport");
+	view.dispose();
+});
+
+test("AgentsView thumb drag that reaches an end of the track lands on the matching end of the transcript", () => {
+	// 104 rows in the four-row viewport put offset 50 on track index 2 of 4,
+	// and one track row is a third of the range: the displacement alone stops
+	// at 83 one row further down, short of the tail, with the pointer already
+	// on the last track row. Reaching an end of the track selects the scroll
+	// position of that end; between the ends the displacement still applies.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 104; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `line ${index}${NL}` }, 2000);
+	view.render(80);
+	view.handleInput("F");
+	for (let index = 0; index < 50; index += 1) view.handleInput(`${ESC}[A`);
+	assert.equal(stripAnsi(view.render(80)[4])[77], "┃", "the premise: offset 50 rests the thumb on track index 2");
+	assert.deepEqual(view.handleMouse(mouse(77, 4, 80, 8, "press")), { handled: true, capture: true, render: true }, "the thumb press grabs it");
+	assert.deepEqual(view.handleMouse(mouse(77, 5, 80, 8, "drag")), { handled: true, render: true }, "a drag to the last track row");
+	assert.match(stripAnsi(view.render(80)[2]), /line 100/, "the last track row reaches the tail");
+	assert.equal(stripAnsi(view.render(80)[5])[77], "┃", "the thumb rests under the pointer");
+	assert.deepEqual(view.handleMouse(mouse(77, 2, 80, 8, "drag")), { handled: true, render: true }, "a drag to the first track row");
+	assert.match(stripAnsi(view.render(80)[2]), /line 0/, "the first track row reaches the top");
+	assert.equal(stripAnsi(view.render(80)[2])[77], "┃", "the thumb rests under the pointer again");
+	assert.deepEqual(view.handleMouse(mouse(77, 4, 80, 8, "drag")), { handled: true, render: true }, "a drag back to the pressed row");
+	assert.match(stripAnsi(view.render(80)[2]), /line 50/, "between the ends the displacement from the press still applies");
+	view.dispose();
+});
+
+test("AgentsView ends a captured scrollbar drag on release even after a task update cleared the pointer layout", () => {
+	// A selected-task update drops the pointer geometry until the next frame; a
+	// release arriving in that window must still end the drag.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `late ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `late update${NL}` }, 2000);
+	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release"))?.handled, true, "the release ends the drag although the update dropped the pointer layout");
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "no drag survives the release once the next frame exists");
+	view.dispose();
+});
+
+test("AgentsView routes a captured scrollbar drag and its release ahead of the header controls", () => {
+	// A drag that wanders over the Close button keeps moving the thumb, and a
+	// release there ends the drag: the header's hit test owns ordinary clicks
+	// only, and a release is no click.
+	const { store, view, events } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `over ${index}${NL}` }, 2000);
+	const lines = view.render(80);
+	const top = stripAnsi(lines[0] ?? "");
+	const closeX = visibleWidth(top.slice(0, top.indexOf("[× Close]")));
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
+	const before = stripAnsi(view.render(80)[2] ?? "");
+	assert.match(before, /over 3/, "the press moved the transcript off its tail");
+	assert.deepEqual(view.handleMouse(mouse(closeX, 0, 80, 8, "drag")), { handled: true, render: true }, "the captured drag keeps moving over the Close button");
+	assert.match(stripAnsi(view.render(80)[2] ?? ""), /over 0/, "a drag up to the header scrolls the transcript to its top");
+	assert.deepEqual(view.handleMouse(mouse(closeX, 0, 80, 8, "release")), { handled: true, render: true }, "the release over the Close button ends the drag");
+	assert.deepEqual(events, [], "a release is no click: Close never fires");
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "no drag survives the release");
+	view.dispose();
+});
+
+test("ctrl+t reveals and re-hides thinking blocks, leaving one Thinking... row while hidden", () => {
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "thinking" as const, text: "secret reasoning" },
+		{ kind: "text" as const, text: "visible answer\n" },
+		{ kind: "note" as const, text: "kept note" },
+	] });
+	const initialLines = view.render(80).map(stripAnsi);
+	const initial = initialLines.join("\n");
+	assert.doesNotMatch(initial, /secret reasoning/, "the overlay opens with thinking hidden");
+	assert.equal((initial.match(/Thinking\.\.\./g) ?? []).length, 1, "hidden thinking keeps exactly one label row");
+	assert.match(initialLines[2] ?? "", /Thinking\.\./, "the label row sits at the transcript margin like every frameless row");
+	assert.match(initial, /visible answer/, "text items stay visible");
+	assert.match(initial, /kept note/, "note items stay visible");
+	assert.match(initial, /Subagent explore/, "the task list row is untouched");
+	view.handleInput("\x14");
+	const shown = stripAnsi(view.render(80).join("\n"));
+	assert.match(shown, /secret reasoning/, "ctrl+t reveals the thinking block");
+	assert.doesNotMatch(shown, /Thinking\.\./, "the label row is gone once the reasoning itself shows");
+	view.handleInput("\x14");
+	const hidden = stripAnsi(view.render(80).join("\n"));
+	assert.doesNotMatch(hidden, /secret reasoning/, "ctrl+t hides the thinking block again");
+	assert.match(hidden, /Thinking\.\./, "the single label row returns");
+	assert.equal(view.selectedTask()?.id, "a", "the toggle never changes the selection");
+	view.dispose();
+});
+
+test("ctrl+o expands the tool output body from its preview and collapses it back", () => {
+	const { store, view } = harness(16);
+	store.restore(task("a"), { ...emptyThread(), items: [
+		{ kind: "tool" as const, callId: "call", name: "bash", args: {}, output: Array.from({ length: 8 }, (_, index) => `secret stdout ${index}`).join("\n"), running: false, isError: false },
+	] });
+	const text = () => stripAnsi(view.render(80).join("\n"));
+	const initial = text();
+	assert.doesNotMatch(initial, /secret stdout 0/, "the overlay opens with the early output rows folded behind the preview");
+	assert.match(initial, /secret stdout 7/, "the preview keeps the output tail, so the body is never lost");
+	assert.match(initial, /ctrl\+o to expand/, "a collapsed tool card says how to restore its output");
+	assert.match(initial, /\$ bash/, "the tool card head stays visible");
+	view.handleInput("\x0f");
+	const expanded = text();
+	assert.match(expanded, /secret stdout 0/, "ctrl+o expands the full output under its tool card");
+	assert.match(expanded, /ctrl\+o to collapse/, "an expanded tool card says how to fold its output");
+	view.handleInput("\x0f");
+	const collapsed = text();
+	assert.doesNotMatch(collapsed, /secret stdout 0/, "the early output rows fold away again");
+	assert.match(collapsed, /secret stdout 7/, "the preview tail returns");
+	assert.match(collapsed, /ctrl\+o to expand/);
+	view.dispose();
+});
+
+test("AgentsView footer hints no longer advertise the ctrl+o tools toggle", () => {
+	const { store, view } = harness(8);
+	store.add(task("active"));
+		const footer = stripAnsi(view.render(220).find((line) => stripAnsi(line).includes("ctrl+t thinking")) ?? "");
+	assert.ok(footer.length > 0, "the footer with the thinking hint is rendered");
+	assert.equal(footer.includes("ctrl+o tools"), false, "the tool-output toggle leaves the footer hints");
+	assert.equal(footer.includes("ctrl+t thinking"), true, "the thinking hint stays");
+});
+
+test("AgentsView footer hints place ctrl+home top and ctrl+end bottom right after ctrl+t thinking", () => {
+	const { store, view } = harness(8);
+	store.add(task("active"));
+		const footer = stripAnsi(view.render(220).find((line) => stripAnsi(line).includes("ctrl+t thinking")) ?? "");
+	const thinking = footer.indexOf("ctrl+t thinking");
+	const top = footer.indexOf("ctrl+home top");
+	const bottom = footer.indexOf("ctrl+end bottom");
+	assert.ok(thinking >= 0, "the thinking hint is rendered");
+	assert.ok(top > thinking, "ctrl+home top follows the thinking hint");
+	assert.ok(bottom > top, "ctrl+end bottom follows ctrl+home top");
+});
+
+test("AgentsView ends a scrollbar grab once another transcript is selected, so the stale drag never moves it", () => {
+	// The grab belongs to the transcript it was pressed on. An update to that
+	// same transcript keeps the grab; selecting another task ends it, and no
+	// captured drag reaches the newly rendered thread.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	store.add(task("b", { agent: "b", createdAt: 900, lastActivityAt: 900 }));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `drag ${index}${NL}` }, 2000);
+	for (let index = 0; index < 14; index += 1) store.apply("b", { type: TASK_EVENT.TEXT, text: `other ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar and captures the drag");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `same ${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 2, 80, 8, "drag")), { handled: true, render: true }, "an update to the same transcript keeps the grab: the captured drag still moves it");
+	view.handleInput("j");
+	assert.equal(view.selectedTask()?.id, "b", "j selects the next task mid-drag");
+	assert.equal(view.handleMouse(mouse(50, 5, 80, 8, "drag")), undefined, "the stale captured drag does not reach the new transcript");
+	assert.match(stripAnsi(view.render(80).join(NL)), /other 13/, "the new transcript still shows its tail");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "release")), undefined, "no grab remains for the release to end");
+	view.dispose();
+});
+
+test("End establishes the tail before the next scroll input, so PageUp straight after End pages up from the tail", () => {
+	// ctrl+end re-arms Follow without a frame in between; the next scroll
+	// input starts from the tail that End resolved, not from the offset the
+	// last frame painted, and End alone still follows new output.
+	const { store, view } = harness(8);
+	store.add(task("a"));
+	for (let index = 0; index < 12; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `step ${index}${NL}` }, 2000);
+	const text = () => stripAnsi(view.render(80).join(NL));
+	view.handleInput(`${ESC}[1;5H`);
+	assert.match(text(), /step 0/, "the premise: ctrl+home leaves the viewport at the top");
+	view.handleInput(`${ESC}[1;5F`);
+	view.handleInput(`${ESC}[5~`);
+	const paged = text();
+	assert.match(paged, /step 7/, "PageUp straight after End shows the row one page above the tail");
+	assert.doesNotMatch(paged, /step 11/, "the tail row sits one page below the viewport");
+	assert.doesNotMatch(paged, /step 0/, "the viewport did not stay at the top");
+	view.handleInput(`${ESC}[1;5F`);
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `late event${NL}` }, 2000);
+	assert.match(text(), /late event/, "End by itself still follows new output");
+	view.dispose();
+});
+
+test("AgentsView ignores a scrollbar press while the transcript fits, and a release still ends a grab that outlived the overflow", () => {
+	// No thumb is drawn when everything fits, so a press on the track neither
+	// grabs the pointer nor leaves Follow: output that overflows later keeps
+	// arriving in view. A grab taken while the transcript overflowed still
+	// ends on release once everything fits.
+	const short = harness(8, "s", undefined, thumbTheme);
+	short.store.add(task("a"));
+	short.view.render(80);
+	assert.equal(short.view.handleMouse(mouse(78, 3, 80, 8, "press")), undefined, "a press on a track without a thumb is inert");
+	assert.equal(thumbDragging(short.view), false, "no grab was started");
+	for (let index = 0; index < 14; index += 1) short.store.apply("a", { type: TASK_EVENT.TEXT, text: `late ${index}${NL}` }, 2000);
+	assert.match(stripAnsi(short.view.render(80).join(NL)), /late 13/, "Follow stayed armed, so the output that now overflows shows its tail");
+	short.view.dispose();
+	let rows = 8;
+	const { store, view } = harness(() => rows, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `fits ${index}${NL}` }, 2000);
+	view.render(80);
+	assert.deepEqual(view.handleMouse(mouse(78, 3, 80, 8, "press")), { handled: true, capture: true, render: true }, "press grabs the scrollbar while the transcript overflows");
+	rows = 24;
+	const frame = view.render(80);
+	assert.equal(stripAnsi(frame.join(NL)).includes("█"), false, "no thumb is drawn once everything fits");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, frame.length, "release"))?.handled, true, "the release still ends the grab that outlived the overflow");
+	assert.equal(thumbDragging(view), false, "the next frame shows no active drag");
+	view.dispose();
+});
+
+test("AgentsView ignores a drag that enters the scrollbar column without a press on the bar", () => {
+	// A text-selection drag, or a right-button drag, can wander into the
+	// scrollbar column: with no press on the bar there is no grab, so the
+	// transcript keeps its frame and Follow stays armed.
+	const { store, view } = harness(8, "s", undefined, thumbTheme);
+	store.add(task("a"));
+	for (let index = 0; index < 14; index += 1) store.apply("a", { type: TASK_EVENT.TEXT, text: `drag ${index}${NL}` }, 2000);
+	const before = view.render(80);
+	assert.equal(thumbDragging(view), false, "the premise: nothing is being dragged");
+	assert.equal(view.handleMouse(mouse(78, 3, 80, 8, "drag")), undefined, "a left-button drag without a press on the bar is inert");
+	assert.equal(view.handleMouse({ ...mouse(78, 3, 80, 8, "drag"), button: "right" }), undefined, "a right-button drag is inert too");
+	assert.equal(thumbDragging(view), false, "no drag started");
+	assert.deepEqual(view.render(80), before, "the transcript keeps its frame");
+	store.apply("a", { type: TASK_EVENT.TEXT, text: `late event${NL}` }, 2000);
+	assert.match(stripAnsi(view.render(80).join(NL)), /late event/, "Follow stayed armed");
 	view.dispose();
 });

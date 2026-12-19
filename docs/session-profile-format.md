@@ -71,7 +71,11 @@ the saved profile exactly as before. The copy is the authority: launches,
 reviewers and resume route it whether or not the saved profile still exists or
 still matches. The snapshot is not a saved profile — it has no store entry,
 cannot be made default, and is not listed as a store profile. Saving it on
-purpose is B3 (gentle-shell#2716).
+purpose is B3 (gentle-shell#3929): before Save writes the copy over its source,
+the screen compares the saved definition's digest with `sourceDigest` and with
+the copy, and asks when it matches neither or is gone; a record without
+`sourceDigest` asks unless the saved definition is the copy, because it cannot
+show the source is unchanged. Saving never changes the record.
 
 The marker is v1-additive: a v1 reader decodes the record as an ordinary
 explicit choice and routes the same copy. Only the label differs — the current

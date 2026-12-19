@@ -6,6 +6,7 @@ import { renderThreadItem, type AgentsThreadTheme } from "./agents-thread-view.t
 import { formatElapsed } from "./agents-widget.ts";
 import { createNativePointerScope, type NativePointerRegion } from "./native-pointer-region.ts";
 import { formatCost, formatTokens } from "./shell-bar.ts";
+import { cardStyle } from "./shell-card.ts";
 import { PresenceCursor, readActivity, type Header, type Target } from "./orchestrator-presence.ts";
 
 // Gentle Agents overlay: tasks on the left, the selected task's thread on
@@ -185,6 +186,7 @@ export class AgentsView {
 	private readonly unsubscribeSummary: () => void;
 	private cache = new WeakMap<ThreadItem, string[]>();
 	private cacheWidth = -1;
+	private cacheStyle: ReturnType<typeof cardStyle> | undefined;
 	private peers: SessionGroup[] = [];
 	private remoteThreads = new Map<string, TaskThread>();
 	private presenceCursor?: PresenceCursor;
@@ -718,9 +720,13 @@ export class AgentsView {
 	}
 
 	private threadLines(thread: TaskThread, width: number): string[] {
-		if (this.cacheWidth !== width) {
+		// Rows read cardStyle() while they render, so a /gentle:customize change
+		// must drop the cache exactly as a width change does.
+		const style = cardStyle();
+		if (this.cacheWidth !== width || this.cacheStyle !== style) {
 			this.cache = new WeakMap();
 			this.cacheWidth = width;
+			this.cacheStyle = style;
 		}
 		const lines: string[] = [];
 		if (thread.dropped > 0) lines.push(this.deps.theme.fg(ROLE.META, `… ${thread.dropped} earlier items not kept`));

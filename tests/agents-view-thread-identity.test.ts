@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { getKeybindings } from "@earendil-works/pi-tui";
 import { TaskStore, type TaskThread } from "../lib/agents-protocol.ts";
 import { AgentsView } from "../lib/agents-view.ts";
 
@@ -62,6 +63,7 @@ function taskKey(session: FixtureSession, summaryId: string): string {
 function harness(profile: string): { view: AgentsView; remoteThreads(): Map<string, TaskThread> } {
 	const view = new AgentsView({
 		theme: { fg: (_color, text) => text },
+		keybindings: getKeybindings(),
 		rows: 10,
 		store: new TaskStore(),
 		sessionId: "local",

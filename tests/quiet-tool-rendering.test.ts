@@ -9,7 +9,8 @@ import { cardBody, cardHint, cardTitle, cardTone } from "./gentle-card-text.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
-import { formatToolCall } from "../lib/tool-call-title.ts";
+import { formatToolCall, type QuietToolName } from "../lib/tool-call-title.ts";
+import { renderThreadItem } from "../lib/agents-thread-view.ts";
 import piPretty from "../extensions/pi-pretty.ts";
 import productionQuietTools, {
 	createQuietToolRenderer,
@@ -1872,4 +1873,173 @@ test("a minimal bash title clips complete graphemes, so a two-column emoji glyph
 		assert.equal(summary, title, `${width} columns clip "${command}" before the glyph that overflows`);
 		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
 	}
+});
+
+test("a minimal bash title shows the empty-command placeholder for a blank command, without a fold count", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// A whitespace-only command has no first line: counting from it would fold
+	// the blank remainder and title the card with a bare ` … +1 line`.
+	const summary = formatToolCall("bash", { command: "   " }, passthroughTheme, { width: 40 });
+	assert.equal(summary, "...", "a blank command titles with the empty-command placeholder alone");
+	assert.ok(!summary.includes("+1 line"), "nothing folds behind a blank command");
+	assert.ok(visibleWidth(summary) <= 40, `"${summary}" measures ${visibleWidth(summary)}`);
+});
+
+test("a minimal bash title clips variation-selector and joined emoji as single glyphs, with an ASCII control", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// `❤️` is `❤` plus U+FE0F, `👨‍👩‍👧` joins three emoji with ZWJ, `👍🏽` carries a
+	// skin-tone modifier and `🇦🇷` pairs two regional indicators: several codepoints
+	// that render as one two-column glyph, so a scan that measures codepoints
+	// splits the cluster, drops its selector or overflows the row. The ASCII row
+	// is the control: one column per glyph, the same clip.
+	const cases = [
+		[10, "printf ❤️abcdef", "printf ❤️…"],
+		[11, "printf ❤️abcdef", "printf ❤️a…"],
+		[15, "printf ❤️abcdef", "printf ❤️abcdef"],
+		[10, "echo ❤️abcdefghij", "echo ❤️ab…"],
+		[10, "printf 👨‍👩‍👧abcdef", "printf 👨‍👩‍👧…"],
+		[11, "printf 👨‍👩‍👧abcdef", "printf 👨‍👩‍👧a…"],
+		[10, "printf 👍🏽abcdef", "printf 👍🏽…"],
+		[11, "printf 👍🏽abcdef", "printf 👍🏽a…"],
+		[10, "printf 🇦🇷abcdef", "printf 🇦🇷…"],
+		[11, "printf 🇦🇷abcdef", "printf 🇦🇷a…"],
+		[12, "printf abcdefghij", "printf abcd…"],
+	] as const;
+	for (const [width, command, title] of cases) {
+		const summary = formatToolCall("bash", { command }, passthroughTheme, { width });
+		assert.equal(summary, title, `${width} columns title "${command}" without splitting a glyph`);
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
+	}
+});
+
+test("a minimal bash title leaves out the folded-line count when the row cannot fit it beside the command", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// ` … +1 line` measures ten columns and ` … +3 lines` eleven. A row that
+	// cannot hold the count after at least one column of the command keeps
+	// the command alone, clipped as before, instead of overflowing with a
+	// count it cannot fit; where the count fits it stays complete and the
+	// command yields to it.
+	const NL = String.fromCharCode(10);
+	const cases = [
+		[8, ["a", "b"], "a"],
+		[10, ["a", "b"], "a"],
+		[11, ["a", "b"], "a … +1 line"],
+		[11, ["a", "b", "c", "d"], "a"],
+		[12, ["a", "b", "c", "d"], "a … +3 lines"],
+		[15, ["echo a", "b"], "echo… … +1 line"],
+	] as const;
+	for (const [width, lines, title] of cases) {
+		const summary = formatToolCall("bash", { command: lines.join(NL) }, passthroughTheme, { width });
+		assert.equal(summary, title, `${width} columns title ${lines.length} command lines within the row`);
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
+	}
+});
+
+test("a minimal bash title stays inside a row narrower than the empty-command placeholder", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// A blank command titles with the `...` placeholder, which a one- or two-column
+	// row cannot hold: it clips like any other title instead of overflowing.
+	for (const width of [1, 2, 3]) {
+		const summary = formatToolCall("bash", { command: "  " }, passthroughTheme, { width });
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
+	}
+	assert.equal(formatToolCall("bash", { command: "  " }, passthroughTheme, { width: 3 }), "...", "the placeholder stays whole where it fits");
+});
+
+test("the Agents overlay draws read, grep, edit and bash cards exactly like the main transcript, collapsed and expanded", (t) => {
+	// One formatter owns a quiet card's result body: the overlay's card for a
+	// call must read row for row like the main transcript's card for the same
+	// call, in both card styles, both Card content levels, and both states.
+	const previousStyle = cardStyle();
+	const previousContent = cardContent();
+	t.after(() => {
+		setCardStyle(previousStyle);
+		setCardContent(previousContent);
+	});
+	const NL = String.fromCharCode(10);
+	const numbered = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix} ${index}`).join(NL);
+	const cases: Array<[QuietToolName, Record<string, unknown>, string, boolean]> = [
+		["read", { path: "lib/a.ts" }, numbered("line", 8), false],
+		["read", { path: "lib/missing.ts" }, ["ENOENT: no such file", "", "while reading lib/missing.ts"].join(NL), true],
+		["grep", { pattern: "TODO", path: "lib" }, ["lib/a.ts:1: TODO one", "lib/b.ts:2: TODO two", "lib/c.ts:3: TODO three", "lib/d.ts:4: TODO four"].join(NL), false],
+		["grep", { pattern: "(", path: "lib" }, "regex parse error: unclosed group", true],
+		["edit", { path: "lib/a.ts" }, "Successfully replaced text in lib/a.ts.", false],
+		["edit", { path: "lib/a.ts" }, "Could not find the exact text in lib/a.ts.", true],
+		["bash", { command: "npm test" }, numbered("out", 8), false],
+		["bash", { command: ["cd lib && npm test", "npm run lint"].join(NL) }, numbered("out", 5), false],
+		["bash", { command: "npm test" }, numbered("err", 6), true],
+	];
+	// Every role paints its own zero-width SGR, so the rows compare byte for
+	// byte: the same words in the same roles, not only the same columns.
+	const roles = new Map<string, number>();
+	const roleTheme = {
+		bold: (value: string) => `\x1b[1m${value}\x1b[22m`,
+		fg: (color: string, value: string) => {
+			if (!roles.has(color)) roles.set(color, 16 + roles.size);
+			return `\x1b[38;5;${roles.get(color)}m${value}\x1b[39m`;
+		},
+	};
+	const floatTheme = { ...roleTheme, bg: floatToolTheme.bg };
+	const mismatches: string[] = [];
+	for (const [style, theme] of [[CARD_STYLE.NEON, roleTheme], [CARD_STYLE.FLOAT, floatTheme]] as const) {
+		setCardStyle(style);
+		for (const content of [CARD_CONTENT.DEFAULT, CARD_CONTENT.MINIMAL]) {
+			setCardContent(content);
+			for (const [name, args, output, isError] of cases) {
+				for (const expanded of [false, true]) {
+					// The one documented heading difference: a collapsed default-content
+					// bash card in the overlay keeps its heading to the first command line
+					// (agents-thread-view's "collapsed default multiline bash keeps one
+					// heading"), where the main card continues every line in its frame.
+					if (!expanded && content === CARD_CONTENT.DEFAULT && String(args.command ?? "").includes(NL)) continue;
+					for (const width of [80, 50]) {
+						const context = routineRenderContext({ args, isPartial: false, isError, expanded, executionStarted: true, state: {} });
+						const renderer = createQuietToolRenderer(name);
+						const call = renderer.renderCall!(args as any, theme as any, context as any);
+						const result = renderer.renderResult!(textResult(output) as any, { expanded, isPartial: false } as any, theme as any, context as any);
+						const main = [...call.render(width), ...result.render(width)].map((row) => row.trimEnd());
+						const overlay = renderThreadItem({ kind: "tool", callId: "c", name, args, output, running: false, isError }, theme, width, { showToolOutput: expanded }).map((row) => row.trimEnd());
+						const label = `${style} ${content} ${name}${isError ? " error" : ""}${args.command ? ` ${JSON.stringify(args.command)}` : ""} ${expanded ? "expanded" : "collapsed"} at ${width}`;
+						if (JSON.stringify(main) !== JSON.stringify(overlay)) mismatches.push(`${label}${NL}main:${NL}${main.map(stripAnsi).join(NL)}${NL}overlay:${NL}${overlay.map(stripAnsi).join(NL)}`);
+					}
+				}
+			}
+		}
+	}
+	assert.deepEqual(mismatches, [], mismatches.join(NL + NL));
+});
+
+test("a minimal blank bash command titles with no folded-line count, whatever its blank lines", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// No non-blank first line means nothing folds behind it: counting from a
+	// missing first line used to title the card with a phantom ` … +1 line`.
+	const NL = String.fromCharCode(10);
+	for (const command of ["   ", NL, `${NL}${NL}`, ` ${NL} ${NL} `, `${NL}\t${NL}`]) {
+		for (const width of [3, 12, 40]) {
+			const summary = formatToolCall("bash", { command }, passthroughTheme, { width });
+			assert.doesNotMatch(summary, /\+[0-9]+ lines?/, `${JSON.stringify(command)} at ${width} columns counts no folded line`);
+			assert.equal(summary, "...", `${JSON.stringify(command)} at ${width} columns titles with the empty-command placeholder`);
+		}
+	}
+});
+
+test("a minimal bash title with a folded-line count never exceeds its width, down to zero columns", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// ` … +10 lines` alone is twelve columns: below thirteen the count cannot
+	// sit beside a command column, so the command titles alone, clipped.
+	const NL = String.fromCharCode(10);
+	const command = ["x", ...Array.from({ length: 10 }, (_, index) => String(index + 1))].join(NL);
+	for (const width of [0, 1, 2, 3, 4, 8, 11, 12, 13, 14, 20]) {
+		const summary = formatToolCall("bash", { command }, passthroughTheme, { width });
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
+	}
+	assert.equal(formatToolCall("bash", { command }, passthroughTheme, { width: 13 }), "x … +10 lines", "the count returns once a command column fits beside it");
+	assert.equal(formatToolCall("bash", { command }, passthroughTheme, { width: 12 }), "x", "one column short, the command titles alone");
+	assert.equal(formatToolCall("bash", { command }, passthroughTheme, { width: 0 }), "", "zero columns title nothing");
+});
+
+test("grep and find paint their default path, and find its default pattern, in accent", () => {
+	assert.equal(formatToolCall("grep", { pattern: "TODO" }, statusTheme), "<toolTitle>grep</toolTitle> <accent>/TODO/</accent> in <accent>.</accent>");
+	assert.equal(formatToolCall("find", { pattern: "*.ts" }, statusTheme), "<toolTitle>find</toolTitle> <accent>*.ts</accent> in <accent>.</accent>");
+	assert.equal(formatToolCall("find", {}, statusTheme), "<toolTitle>find</toolTitle> <accent>*</accent> in <accent>.</accent>", "find without a pattern titles the default `*` in accent");
 });

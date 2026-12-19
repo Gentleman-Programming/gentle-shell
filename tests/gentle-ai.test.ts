@@ -7441,6 +7441,48 @@ for (const path of ["Cancel", saveAsChoice, "Make default, then Cancel"] as cons
 	});
 }
 
+// Live defect on #3989: an edit kept as a draft before `u` bound it as the snapshot,
+// then the source changed or was deleted elsewhere, all in one process (#3929).
+for (const source of ["changed", "deleted"] as const) {
+	test(`a draft kept before Use in this session still asks before Save once its source is ${source} (#3929)`, async (t) => {
+		const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+		const team = { worker: { model: "openai/alpha" } };
+		const other = { worker: { model: "openai/gamma" } };
+		writeStore({ team, other }, "other");
+		const manager = profileActionManager(fixture.root);
+		fixture.useSessionManager(manager);
+		let used = false;
+		fixture.onInput((panel) => {
+			if (used) return panel.handleInput("\x1b");
+			used = true;
+			editSnapshotTab(panel);
+			panel.handleInput("u");
+		});
+		await fixture.run("gentle:profiles");
+		assert.equal(readSessionProfileBinding(manager.getSessionId())?.snapshot, true, "the edit is bound as this session's snapshot");
+		writeStore(source === "deleted" ? { other } : { team: { worker: { model: "openai/beta" } }, other }, "other");
+		const stale = readFileSync(storePath, "utf8");
+		fixture.answerSelect("Cancel");
+		let saves = 0;
+		fixture.onInput((panel) => {
+			if (saves < 2 && fixture.selectCalls.length === 0) {
+				saves += 1;
+				showTab(panel, "team");
+				panel.handleInput("s");
+				return;
+			}
+			panel.handleInput("\x1b");
+		});
+		await fixture.run("gentle:profiles");
+		assert.equal(fixture.selectCalls.length, 1, "the save asks before replacing the other session's change");
+		assert.ok(fixture.selectCalls[0]![0].startsWith(source === "deleted"
+			? '"team" is no longer in profiles.json.'
+			: '"team" changed in profiles.json after this session\'s snapshot.'), fixture.selectCalls[0]![0]);
+		assert.equal(readFileSync(storePath, "utf8"), stale);
+		assert.equal(profilesPanelFooter(fixture.panels.at(-1)!), '"team" was not saved.');
+	});
+}
+
 test("Save as refuses the name of a tab that is not a saved profile (#3929)", async (t) => {
 	const s = staleSnapshotSession(t, "deleted");
 	const before = s.bytes();

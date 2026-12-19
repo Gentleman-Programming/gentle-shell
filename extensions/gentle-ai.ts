@@ -7747,6 +7747,12 @@ async function openProfilesPanelLoop(
 						} else keepShownDraft(previous, values);
 						const report: ProfilesPanelReport = { workflowSaved: modeChanged || controlledChanged };
 						file = await step(() => runProfilesPanelAction(ctx, live, path, file, { type: "use-session", name: previous, config }, report));
+						// #3929: a draft kept before this bind now comes from the session's snapshot.
+						const bound = sessionLaunchProfile(ctx, authorityAvailable);
+						const kept = drafts.get(previous);
+						if (kept && bound?.snapshot && bound.name === previous) {
+							drafts.set(previous, { ...kept, snapshot: bound.sourceDigest === undefined ? {} : { sourceDigest: bound.sourceDigest } });
+						}
 						feedback = `${modeChanged ? `"${previous}" now keeps its orchestrator in ${result.orchestratorMode} mode. ` : ""}${controlledChanged ? `"${previous}" now has Controlled Engineering ${result.controlledEngineering ? "on" : "off"}. ` : ""}${report.status ?? ""}`.trim() || undefined;
 						continue;
 					} finally {

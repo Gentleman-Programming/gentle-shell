@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { GENTLE_SHELL_CONFIG_HOME_ENV } from "./agent-home.ts";
 import { INTERCOM_NAME_CHARS } from "./intercom-bridge.ts";
 import { checkedAddress, intercomMachineName, showAddress } from "./intercom-cli.ts";
 import type { IntercomPairingStatus } from "./intercom-daemon.ts";
@@ -60,9 +61,14 @@ const LOST = outcome("failed", "The intercom daemon stopped answering; the pairi
 const wordsBlock = (words: string[]) => `\n\n    ${words.join(" · ")}\n\n`;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Starts this machine's daemon the way a session does (D1): detached, quiet, stopping once no session uses it. */
-export function spawnIntercomServe(address: string, env: NodeJS.ProcessEnv): ChildProcess {
-	const child = spawn(process.execPath, [LAUNCHER, "intercom", "serve", "--bind", address, "--while-sessions"], { detached: true, stdio: "ignore", env, windowsHide: true });
+/**
+ * Starts this machine's daemon the way a session does (D1): detached, quiet, stopping once no session uses it.
+ * It runs in the session's own home: only an isolated session has a config home marker, and `--isolated`
+ * gives that home its config home next to it; any other session's home is passed as `--home`.
+ */
+export function spawnIntercomServe(address: string, env: NodeJS.ProcessEnv, agentHome: string): ChildProcess {
+	const home = env[GENTLE_SHELL_CONFIG_HOME_ENV] ? ["--isolated"] : ["--home", agentHome];
+	const child = spawn(process.execPath, [LAUNCHER, ...home, "intercom", "serve", "--bind", address, "--while-sessions"], { detached: true, stdio: "ignore", env, windowsHide: true });
 	child.on("error", () => {});
 	child.unref();
 	return child;

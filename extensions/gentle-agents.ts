@@ -3799,7 +3799,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	// Pairing (#3664 W6 T2a): dialogs only. The code, the words and the credential stay in them; the outcome text names none.
 	const intercomTailnet: IntercomTailnetReader = () => (deps.intercomTailnet ?? readIntercomTailnet)();
-	const intercomServe = (at: string) => { if (deps.intercomServe) deps.intercomServe(at); else spawnIntercomServe(at, deps.env); };
+	const intercomServe = (at: string) => { if (deps.intercomServe) deps.intercomServe(at); else spawnIntercomServe(at, deps.env, agentHome); };
 	const intercomPairing = async (ctx: ExtensionContext, role: "pair" | "link", address?: string): Promise<IntercomPairOutcome> => {
 		if (role === "link") return runIntercomLinkFlow({ agentHome, ui: ctx.ui, address, tailnet: intercomTailnet });
 		const result = await runIntercomPairFlow({ socketPath: await intercomDaemonSocket(agentHome), ui: ctx.ui, serve: intercomServe, tailnet: intercomTailnet });

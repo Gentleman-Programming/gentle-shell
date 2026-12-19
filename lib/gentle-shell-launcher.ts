@@ -165,6 +165,12 @@ export function parseLauncherArgs(argv: string[]): ParsedLauncherArgs {
 			commandArgs = argv.slice(i + 1);
 			break;
 		}
+		// `intercom` too, so the serve a session spawns runs in that session's home.
+		if (arg === "intercom" && command === undefined && passthrough.length === 0) {
+			command = "intercom";
+			commandArgs = argv.slice(i + 1);
+			break;
+		}
 		if (passthrough.length === 0 && isPiSubcommand(arg)) {
 			piSubcommand = arg;
 		}
@@ -1557,6 +1563,7 @@ export function helpText(): string {
 		"                   its credential stays valid on the other machine until revoked there.",
 		"                   'devices' lists the credentials this machine issued (never tokens); 'revoke'",
 		"                   cancels one by id or name, at once, also for a running daemon.",
+		"                   Accepts a home selector (--link, --isolated, --home <dir>) before it.",
 		"                   --json prints one JSON line instead, for programs.",
 		"",
 		"Managing packages:",

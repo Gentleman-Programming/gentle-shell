@@ -48,7 +48,8 @@ commands.
 
 1. On **B**, the machine to link to, run `/gentle:intercom pair`. If no intercom
    daemon serves on B, it asks for the address to serve on, as `host:port`, and
-   starts `gentle-shell intercom serve --bind <host:port> --while-sessions`.
+   starts `gentle-shell intercom serve --bind <host:port> --while-sessions`
+   in the session's own home.
    On Tailscale, the prompt shows B's tailnet address and port 8443, for
    example `(Enter for 100.64.0.1:8443, this machine's Tailscale address)`, and
    pressing Enter keeps it (see
@@ -187,6 +188,9 @@ foreground until Ctrl+C or SIGTERM, then closes the listener and frees the
 port. Write an IPv6 address as `[fe80::1]:8443`. One daemon runs per machine
 and home: a second `serve` on the same home exits 1 with "already listening",
 and a port in use also exits 1; a missing or malformed `--bind` exits 2.
+Every `gentle-shell intercom` command uses the home `gentle-shell` resolves;
+a home selector before it picks another one, for example
+`gentle-shell --home <dir> intercom devices`.
 
 The daemon is a listener built on the vendored `serve` TLS and HTTP helpers. It
 exposes a GET route that lists the sessions that opted in plus a POST route that

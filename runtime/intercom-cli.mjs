@@ -13,7 +13,7 @@ import { hostname } from "node:os";
 import { isatty,                 } from "node:tty";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.mjs";
 import { INTERCOM_NAME_CHARS } from "./intercom-bridge.mjs";
-import { intercomDevicesFile, intercomTlsDir, startIntercomDaemon } from "./intercom-daemon.mjs";
+import { INTERCOM_WHILE_SESSIONS_GRACE_MS, intercomDevicesFile, intercomTlsDir, startIntercomDaemon } from "./intercom-daemon.mjs";
 import { IntercomPeersError, readIntercomPeers, writeIntercomPeers,                          } from "./intercom-peers.mjs";
 import { ServeAuth,                 } from "./serve-auth.mjs";
 import { loadOrCreateServeTls } from "./serve-tls.mjs";
@@ -142,8 +142,8 @@ function splitAddress(address        , label        )                           
 	return { host, port: Number(address.slice(colon + 1)) };
 }
 
-/** A --bind or --address value: a host name or IP address and a port from `lowestPort` to 65535. */
-function checkedAddress(address        , option        , lowestPort        )                                 {
+/** A --bind or --address value (`option` names it in the error): a host name or IP address and a port from `lowestPort` to 65535. */
+export function checkedAddress(address        , option        , lowestPort        )                                 {
 	const parsed = splitAddress(address, option);
 	if (parsed.port < lowestPort || parsed.port > 65535 || !(isIP(parsed.host) || /^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(parsed.host))) {
 		throw new UsageError(`${option} must be <host:port> with a host name or IP address and a port from ${lowestPort} to 65535`);
@@ -151,7 +151,12 @@ function checkedAddress(address        , option        , lowestPort        )    
 	return parsed;
 }
 
-const showAddress = (host        , port        ) => `${host.includes(":") ? `[${host}]` : host}:${port}`;
+/** This machine's name as a peer names it by default: its host name up to the first dot, as a credential name allows. */
+export function intercomMachineName()         {
+	return hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, INTERCOM_NAME_CHARS) || "peer";
+}
+
+export const showAddress = (host        , port        ) => `${host.includes(":") ? `[${host}]` : host}:${port}`;
 
 function readPeers(agentHome        )                      {
 	const read = readIntercomPeers(agentHome);
@@ -174,7 +179,7 @@ function pair(args          , io               )       {
 	const holder = parsed.options.get("--for") ?? `peer-${randomBytes(3).toString("hex")}`;
 	if (!NAME.test(holder)) throw new UsageError("--for must be 1-32 letters, digits, dots, dashes, or underscores");
 	// --name is this machine's name in the printed link line.
-	const name = parsed.options.get("--name") ?? (hostname().split(".")[0].replace(/[^A-Za-z0-9._-]/g, "").slice(0, INTERCOM_NAME_CHARS) || "peer");
+	const name = parsed.options.get("--name") ?? intercomMachineName();
 	if (!NAME.test(name)) throw new UsageError("--name must be 1-32 letters, digits, dots, dashes, or underscores");
 	const auth = issued(io);
 	// One live credential per holder name, so `revoke <name>` stays unambiguous.
@@ -294,20 +299,27 @@ function revoke(args          , io               )         {
 }
 
 function serveArgs(args          ) {
-	const parsed = parse(args, ["--bind"]);
+	const parsed = parse(args, ["--bind"], ["--while-sessions"]);
 	positionals(parsed, []);
 	const bind = parsed.options.get("--bind");
 	if (bind === undefined) throw new UsageError("--bind <host:port> is required");
-	return { ...checkedAddress(bind, "--bind", 0), json: parsed.json };
+	return { ...checkedAddress(bind, "--bind", 0), json: parsed.json, whileSessions: parsed.switches.has("--while-sessions") };
 }
 
-/** Runs the daemon on the given address, always over TLS, until SIGINT or SIGTERM. */
-async function serve({ host, port, json }                              , io               )                {
-	const daemon = await startIntercomDaemon({ agentHome: resolveGentlePiAgentHome(io.env), configHome: gentlePiConfigHome(io.env), host, port });
+/**
+ * Runs the daemon on the given address, always over TLS, until SIGINT or SIGTERM, or, with `--while-sessions`
+ * (how a session starts it), until no session has been connected for INTERCOM_WHILE_SESSIONS_GRACE_MS.
+ */
+async function serve({ host, port, json, whileSessions }                              , io               )                {
+	const daemon = await startIntercomDaemon({
+		agentHome: resolveGentlePiAgentHome(io.env), configHome: gentlePiConfigHome(io.env), host, port,
+		...(whileSessions ? { whileSessions: { graceMs: INTERCOM_WHILE_SESSIONS_GRACE_MS } } : {}),
+	});
 	const stopped = new Promise      ((resolve) => {
 		const stop = () => { process.off("SIGINT", stop); process.off("SIGTERM", stop); resolve(); };
 		process.on("SIGINT", stop);
 		process.on("SIGTERM", stop);
+		void daemon.idle?.then(stop);
 	});
 	io.stdout(json
 		? `${JSON.stringify({ host, port: daemon.port, fingerprint: daemon.fingerprint })}\n`

@@ -10,8 +10,9 @@ This guide covers the peer link: what it allows, how to set it up, which
 guarantees it gives, and what it does not do yet. It describes the LAN intercom
 (#3664) as implemented: the `gentle-shell intercom` commands `serve`, `pair`,
 `link`, `unlink`, `peers`, `devices`, and `revoke`; the `/gentle:intercom
-on|off|status` session command; the `intercom_read` tool; and the remote branch
-of the orchestrator list and send tools. For what was verified on hardware and
+on|off|status|pair|link` session command; the `intercom_read` and
+`intercom_pair` tools; and the remote branch of the orchestrator list and send
+tools. For what was verified on hardware and
 what was verified only by the automated suites, see
 [LAN intercom: security boundary](lan-intercom-security.md).
 
@@ -33,6 +34,37 @@ A message you send does not run anything on the other side. It waits in that
 session's passive inbox until the receiving session reads its inbox locally —
 see [Message lifecycle](#message-lifecycle-admitted-is-not-read-is-not-replied).
 The transport never becomes a remote control for the other machine.
+
+## Pair from a session
+
+The quickest way to link two machines is from their sessions, with no
+`gentle-shell intercom` command to remember. Ask the agent to pair the machines,
+or run the commands yourself. The agent's `intercom_pair` tool opens the same
+dialogs as the commands. It never sees the code, the words or the credential,
+and none of them is written to the session. The tool only learns the outcome:
+linked, rejected, expired, unverified, cancelled or failed. Without an
+interactive session (headless or RPC), the tool refuses and asks you to run the
+commands.
+
+1. On **B**, the machine to link to, run `/gentle:intercom pair`. If no intercom
+   daemon serves on B, it asks for the address to serve on, as `host:port`, and
+   starts `gentle-shell intercom serve --bind <host:port> --while-sessions`.
+   That daemon stops by itself once no session has been connected to it for five
+   minutes. B then shows a single-use code, valid for 10 minutes, and the
+   command to run on A.
+2. On **A**, run `/gentle:intercom link <host:port>` with B's address. A asks
+   which name to store B under, then takes the code in a hidden field. Each
+   character shows as a dot.
+3. A checks that B holds this code for the certificate it presented. A wrong
+   code, or another machine in between, stops here as *unverified*, before the
+   code is sent. If the check passes, both screens show the same three words.
+4. Compare the words and choose **Yes** on both machines. A stores the link only
+   after both owners confirmed. If either owner chooses **No**, or the code
+   expires, nothing is saved on either side.
+
+On B, run `/gentle:intercom on <alias>` so A can reach that session. To link the
+other direction, repeat with the roles swapped. The manual steps below still
+work unchanged, for scripts and for advanced setups.
 
 ## Linking two machines
 

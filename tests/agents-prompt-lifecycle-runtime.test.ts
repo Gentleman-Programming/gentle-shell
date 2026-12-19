@@ -694,17 +694,21 @@ test("a read the opt-in ended during says the intercom went off, not that nothin
 	const host = await createHost(t);
 	const path = await intercomDaemonSocket(host.agentDir);
 	t.after(() => rmSync(dirname(path), { recursive: true, force: true }));
-	// A daemon that registers, counts one message, and never answers the drain.
+	// A daemon that registers, counts one message, and answers the drain only once the session closes its connection:
+	// the batch arrives after `off`, as a slow daemon's would.
 	let drainReached!: () => void;
 	const drained = new Promise<void>((resolve) => { drainReached = resolve; });
 	const sockets = new Set<Socket>();
+	let heldDrain: Socket | undefined;
+	let heldId: unknown;
 	const server = createServer((socket) => {
 		sockets.add(socket);
+		socket.on("end", () => { if (heldDrain === socket) socket.end(`${JSON.stringify({ id: heldId, ok: true, batch: "b1", messages: [{ from: "peer", fromId: "dev_a", text: "late-7d1e" }], remaining: 0 })}\n`); });
 		socket.setEncoding("utf8").on("data", (chunk: string) => {
 			for (const line of chunk.split("\n").filter(Boolean)) {
-				const { op } = JSON.parse(line) as { op: string };
-				if (op === "drain") drainReached();
-				else socket.write(`${JSON.stringify(op === "count" ? { ok: true, count: 1 } : { ok: true })}\n`);
+				const { op, id } = JSON.parse(line) as { op: string; id?: unknown };
+				if (op === "drain") { heldDrain = socket; heldId = id; drainReached(); continue; }
+				socket.write(`${JSON.stringify(op === "count" ? { ok: true, count: 1 } : { ok: true })}\n`);
 			}
 		});
 	});
@@ -717,7 +721,7 @@ test("a read the opt-in ended during says the intercom went off, not that nothin
 	await drained;
 	await host.session.prompt("/gentle:intercom off");
 	await turn;
-	assert.equal(lastRead(), "Intercom went off for this session; no intercom messages were read.");
+	assert.equal(lastRead(), "Intercom went off for this session; no intercom messages were read.", "a batch that arrives after off never reaches the model");
 });
 
 test("intercom_read on a daemon that went away during the turn: one notification, the tool goes, the result says so", { timeout: BOUND_MS * 4 }, async (t) => {

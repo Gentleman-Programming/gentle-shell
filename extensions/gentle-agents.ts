@@ -13,6 +13,7 @@ import { SESSION_CHANGE_RELAY } from "../lib/session-changes.ts";
 import { publishForeignSessionChange } from "../lib/session-change-capture.ts";
 import { grantedChildPaths, PATH_CONSENT_PARENT_ASKS_ENV, recordRepositoryRootGrant } from "../lib/path-consent-fence.ts";
 import { discoverYoloUiAdapter, isSuperYoloSession, PARENT_SUPER_YOLO_ENV } from "../lib/yolo-session-policy.ts";
+import { requireDelegationSelector } from "../lib/delegation-target.ts";
 import { SESSION_GIT_DRIFT_RECOVERY, SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, SessionWorktreeRegistry, nativeRootSpelling, resolveSessionWorktree, type WorktreeResolver } from "../lib/session-worktree-registry.ts";
 import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
@@ -2706,6 +2707,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const originalManager = ctx.sessionManager;
 		const originalId = originalManager.getSessionId();
 		const originalCwd = originalManager.getCwd();
+		if (!resume && workspaceRoot === undefined && repositoryRoot === undefined) {
+			requireDelegationSelector(originalCwd, deps.resolveWorktree, prompt, context);
+		}
 		const current = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted && authorityCurrent();
 		if (isGenericBoundedWriter(agent.name) && !current()) throw new Error(`Writer session Git authority changed before admission. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		let admittedModel: string | undefined;
@@ -3538,7 +3542,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				work: workDescriptorSchema,
 				workspace_root: { type: "string", description: "Optional canonical main or linked Git worktree within the parent's clone only; exclusive with repository_root." },
 				repository_root: { type: "string", description: "Optional canonical independent Git repository; needs direct interactive session-scoped consent before queueing; exclusive with workspace_root." },
-				mode: { type: "string", enum: ["task", "background"], description: "task waits for the result (default); background returns a task id at once." },
+				mode: { type: "string", enum: ["task", "background"], description: "Default: agent mode, then policy on: interactive/RPC background; off or print/JSON: configured default. Print/JSON reject background." },
 			},
 		},
 		async (params, ctx, signal) => {

@@ -6,10 +6,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
+import { runIntercom } from "../lib/intercom-cli.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
-import { connectIntercomLocal, INTERCOM_ALIAS, type IntercomLocalClient, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_ALIAS, IntercomCallTimeout, type IntercomLocalClient, INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { createIntercomSession } from "../lib/intercom-session.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
 import { connectPinned } from "../lib/serve-tls.ts";
 
@@ -36,7 +38,7 @@ async function fixture(socketPath?: string, agentDir = "agent") {
 	const redeemed = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "peer");
 	assert.ok("token" in redeemed);
 	const peer: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: daemon.port, tlsFingerprint: daemon.fingerprint, token: redeemed.token };
-	return { daemon, agentHome, socket, peer, peerId: redeemed.device.id, devicesFile: intercomDaemonPaths(configHome).devicesFile, client: await connect(socket) };
+	return { daemon, agentHome, configHome, socket, peer, peerId: redeemed.device.id, devicesFile: intercomDaemonPaths(configHome).devicesFile, client: await connect(socket) };
 }
 
 async function connect(socket: string) {
@@ -112,6 +114,48 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.equal(await send(peer, "act-unregistered"), "inactive");
 	});
 
+	test("a capped drain returns the oldest messages within its limits and keeps the rest, in order, for the next drain", async () => {
+		const { socket, peer, peerId, client } = await fixture();
+		const from = (...texts: string[]) => texts.map((text) => ({ from: "peer", fromId: peerId, text }));
+		// Each read acks its batch, so the next drain moves on to the queue.
+		const read = async (limit?: { max: number; maxBytes: number }) => {
+			const drained = await client.drain("act-1", limit);
+			assert.ok(drained.ok && drained.batch);
+			assert.deepEqual(await client.ack("act-1", drained.batch), { ok: true });
+			const { batch: _batch, ...rest } = drained;
+			return rest;
+		};
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		for (const text of ["one", "two", "three", "four", "five"]) assert.equal(await send(peer, "act-1", text), "admitted");
+		assert.deepEqual(await read({ max: 2, maxBytes: 1024 }), { ok: true, messages: from("one", "two"), remaining: 3 });
+		// maxBytes counts each message as its read line {from, fromId, text}: one byte short of "three" and "four" together.
+		const line = (text: string) => Buffer.byteLength(JSON.stringify({ from: "peer", fromId: peerId, text }));
+		assert.deepEqual(await read({ max: 8, maxBytes: line("three") + line("four") - 1 }), { ok: true, messages: from("three"), remaining: 2 });
+		assert.deepEqual(await read({ max: 1, maxBytes: 1024 }), { ok: true, messages: from("four"), remaining: 1 });
+		assert.equal(await send(peer, "act-1", "six"), "admitted");
+		// A message larger than maxBytes still drains alone, so a drain always makes progress.
+		assert.deepEqual(await read({ max: 8, maxBytes: 1 }), { ok: true, messages: from("five"), remaining: 1 });
+		assert.deepEqual(await read(), { ok: true, messages: from("six") });
+		const bad = { ok: false, error: "max and maxBytes must be positive integers" };
+		assert.deepEqual(await raw(socket, '{"op":"drain","activationId":"act-1","max":0,"maxBytes":8}\n{"op":"drain","activationId":"act-1","max":2,"maxBytes":"8"}\n'), [bad, bad]);
+	});
+
+	test("count reports how many messages a drain would return, held batch included, without draining, only to the registering connection", async () => {
+		const { socket, peer, peerId, client } = await fixture();
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 0 });
+		for (const text of ["one", "two"]) assert.equal(await send(peer, "act-1", text), "admitted");
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
+		assert.deepEqual(await (await connect(socket)).count("act-1"), notMine);
+		const drained = await client.drain("act-1");
+		assert.ok(drained.ok && drained.batch);
+		assert.deepEqual(drained.messages, ["one", "two"].map((text) => ({ from: "peer", fromId: peerId, text })));
+		// Until its ack, the batch still waits: a read that failed gets it again.
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
+		assert.deepEqual(await client.ack("act-1", drained.batch), { ok: true });
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 0 });
+	});
+
 	test("a credential paired by another process while the daemon runs is accepted, and its revocation takes effect", async () => {
 		const { devicesFile, peer, client } = await fixture();
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
@@ -124,6 +168,29 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.equal(await send(later, "act-1", "after revoke"), "unauthorized");
 		// What it sent before the revocation is dropped too: the drain keeps only senders still paired.
 		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
+	});
+
+	test("`gentle-shell intercom revoke` while the daemon runs refuses the next send and drops what that credential queued from the session's next read", async () => {
+		const { agentHome, configHome, devicesFile, peer, peerId, socket } = await fixture();
+		const intercom = createIntercomSession(async () => socket);
+		cleanups.push(() => intercom.close());
+		assert.equal((await intercom.command("on Backend")).level, "info");
+		const [activation] = await list(peer);
+		const activationId = activation!.split("=")[0]!;
+		const cli = new ServeAuth({ devicesFile, adminToken: "cli-throwaway" });
+		const paired = cli.redeem(cli.mintPairingCode(["intercom"]).code, "laptop");
+		assert.ok("token" in paired);
+		const laptop = { ...peer, token: paired.token };
+		for (const [sender, text] of [[laptop, "queued before the revoke"], [peer, "from a credential still paired"]] as const) assert.equal(await send(sender, activationId, text), "admitted");
+		let stdout = "", stderr = "";
+		const code = await runIntercom({ argv: ["revoke", paired.device.id], env: { GENTLE_PI_CONFIG_HOME: configHome, GENTLE_PI_AGENT_HOME: agentHome }, stdin: () => "", stdout: (text) => { stdout += text; }, stderr: (text) => { stderr += text; } });
+		assert.deepEqual([code, stderr], [0, ""], stdout);
+		assert.equal(await send(laptop, activationId, "after the revoke"), "unauthorized");
+		assert.deepEqual(await intercom.waiting(), { count: 1 });
+		const read = (await intercom.read()).text!;
+		assert.ok(read.includes(JSON.stringify({ from: "peer", fromId: peerId, text: "from a credential still paired" })), read);
+		assert.ok(!read.includes("before the revoke") && !read.includes(paired.device.id), "nothing the revoked credential sent is read");
+		assert.deepEqual(await intercom.read(), {});
 	});
 
 	test("a drain drops the messages of a sender revoked since, also from a batch awaiting its ack", async () => {
@@ -140,6 +207,8 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(first.messages, [fromPeer("a"), { from: "laptop", fromId: paired.device.id, text: "b" }]);
 		for (const [sender, text] of [[laptop, "c"], [peer, "d"]] as const) assert.equal(await send(sender, "act-1", text), "admitted");
 		assert.equal(cli.revoke(paired.device.id), true);
+		// The count leaves out the revoked sender too: "a" held, "d" queued.
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
 		assert.deepEqual(await client.drain("act-1"), { ok: true, batch: first.batch, messages: [fromPeer("a")] });
 		assert.deepEqual(await client.ack("act-1", first.batch), { ok: true });
 		const second = await client.drain("act-1");
@@ -322,10 +391,10 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		const drainLine = '{"op":"drain","activationId":"act-1"}\n';
 		// A bad line is answered and the connection keeps serving; an oversized one ends it.
 		assert.deepEqual(await raw(socket, `not json\n${drainLine}`), [{ ok: false, error: "a request must be one JSON object per line" }, notMine]);
-		assert.deepEqual(await raw(socket, `{"op":"steer","activationId":"act-1"}\n${drainLine}`), [{ ok: false, error: "op must be register, drain, ack or unregister" }, notMine]);
+		assert.deepEqual(await raw(socket, `{"op":"steer","activationId":"act-1"}\n${drainLine}`), [{ ok: false, error: "op must be register, drain, count, ack or unregister" }, notMine]);
 		// A request id comes back on its answer, refusals included; a request without one is answered without one, as above.
-		assert.deepEqual(await raw(socket, `{"op":"drain","activationId":"act-1","id":7}\n{"op":"steer","activationId":"act-1","id":8}\n`),
-			[{ ...notMine, id: 7 }, { ok: false, error: "op must be register, drain, ack or unregister", id: 8 }]);
+		assert.deepEqual(await raw(socket, `{"op":"drain","activationId":"act-1","id":7}\n{"op":"steer","activationId":"act-1","id":8}\n{"op":"count","activationId":"act-1","id":9}\n`),
+			[{ ...notMine, id: 7 }, { ok: false, error: "op must be register, drain, count, ack or unregister", id: 8 }, { ...notMine, id: 9 }]);
 		for (const bad of ['"7"', "1.5", "null"]) {
 			assert.deepEqual(await raw(socket, `{"op":"drain","activationId":"act-1","id":${bad}}\n`), [{ ok: false, error: "id must be an integer" }], bad);
 		}
@@ -417,7 +486,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
 		const message = (text: string) => ({ from: "peer", fromId: "dev_1", text });
 		for (const text of ["one", "two"]) assert.equal(local.admit("act-1", text, { deviceId: "dev_1", name: "peer" }), "admitted");
-		await assert.rejects(client.drain("act-1"), { message: "The intercom daemon did not answer within 100 ms" });
+		await assert.rejects(client.drain("act-1"), (error: Error) => error instanceof IntercomCallTimeout && error.message === "The intercom daemon did not answer within 100 ms");
 		assert.deepEqual(local.registrations(), [{ activationId: "act-1", alias: "Backend" }]);
 		// The late drain answer arrives while this call waits, just before its own: it must not be taken for this one.
 		const next = client.register("act-2", "Frontend");
@@ -468,7 +537,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		const client = await connectIntercomLocal(path, { timeoutMs: 100 });
 		cleanups.push(() => client.close());
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
-		await assert.rejects(client.drain("act-1"), { message: "The intercom daemon did not answer within 100 ms" });
+		await assert.rejects(client.drain("act-1"), (error: Error) => !(error instanceof IntercomCallTimeout) && error.message === "The intercom daemon did not answer within 100 ms");
 		await dropped.promise;
 		await assert.rejects(client.drain("act-1"), { message: "The intercom daemon connection closed" });
 	});
@@ -521,5 +590,38 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		const server = createServer();
 		await new Promise<void>((resolve, reject) => server.once("error", reject).listen(daemon.port, "127.0.0.1", resolve));
 		await new Promise((resolve) => server.close(resolve));
+	});
+});
+
+test("the send path's read-size check, run before consent for a longest sender, refuses exactly what the daemon refuses from one (#3664)", async () => {
+	const { daemon, peer, client } = await fixture();
+	// pair --for allows 1-32 name characters; the credential's id is as long as ServeAuth makes it.
+	const redeemed = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "n".repeat(32));
+	assert.ok("token" in redeemed);
+	assert.equal(redeemed.device.id.length, INTERCOM_LONGEST_SENDER.deviceId.length, "the reserve matches the real device id length");
+	assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+	const readBytes = (text: string) => Buffer.byteLength(intercomReadLine({ from: INTERCOM_LONGEST_SENDER.name, fromId: INTERCOM_LONGEST_SENDER.deviceId, text }));
+	const spare = INTERCOM_READ_BUDGET_BYTES - readBytes("");
+	// DEL reads as \u007f (6 bytes); the ASCII tail lands the line exactly on the budget.
+	const atBudget = "\u007f".repeat(Math.floor(spare / 6)) + "a".repeat(spare % 6);
+	const controls = 810;
+	const texts = {
+		"4096 DEL": "\u007f".repeat(4096),
+		"C0 controls and soft hyphens near the body limit": "\u0001".repeat(controls) + "­".repeat((4096 - controls) >> 1),
+		"a read line exactly at the budget": atBudget,
+		"one byte past the budget": `${atBudget}a`,
+	};
+	const verdicts: Record<string, [boolean, string]> = {};
+	for (const [name, text] of Object.entries(texts)) {
+		// Every text passes the send path's 4096-byte and 8 KiB body checks, so the read-size check alone decides.
+		assert.ok(Buffer.byteLength(text) <= 4096 && Buffer.byteLength(JSON.stringify({ to: "act-1", text })) <= 8192, name);
+		const sent = await sendRemoteIntercomMessage({ peer: { ...peer, token: redeemed.token }, to: "act-1", text });
+		verdicts[name] = [readBytes(text) > INTERCOM_READ_BUDGET_BYTES, sent.status];
+	}
+	assert.deepEqual(verdicts, {
+		"4096 DEL": [true, "too-large"],
+		"C0 controls and soft hyphens near the body limit": [false, "admitted"],
+		"a read line exactly at the budget": [false, "admitted"],
+		"one byte past the budget": [true, "too-large"],
 	});
 });

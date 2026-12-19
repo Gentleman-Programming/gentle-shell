@@ -244,6 +244,28 @@ test("readTokenLine on a pipe reads up to the first newline without touching the
 	assert.equal(shown, "");
 });
 
+test("link --token - cancelled with Ctrl+C at the terminal prompt exits 1 with one token-free line and leaves the peers file unchanged", (t) => {
+	const { agentHome, env } = homes(t);
+	writeIntercomPeers(agentHome, { peers: [{ name: "tars", host: "tars.lan", port: 9443, token: TOKEN }], exposed: [] });
+	const before = readFileSync(intercomPeersPath(agentHome), "utf8");
+	const { input, raw } = fakeInput(true, ["gss_typed_so_far\x03"]);
+	let prompted = "";
+	let stdout = "";
+	let stderr = "";
+	const code = runIntercom({
+		argv: ["link", "workbox", "192.0.2.10:8443", "--token", "-", "--fingerprint", FP],
+		env,
+		// As the launcher wires it: the terminal prompt is read through readTokenLine.
+		stdin: () => readTokenLine((text) => { prompted += text; }, input),
+		stdout: (text) => { stdout += text; },
+		stderr: (text) => { stderr += text; },
+	});
+	assert.deepEqual({ code, stdout, stderr }, { code: 1, stdout: "", stderr: "gentle-shell intercom: --token - was cancelled\n" });
+	assert.ok(!stderr.includes("gss_typed_so_far") && !prompted.includes("gss_typed_so_far"), "nothing typed is shown");
+	assert.deepEqual(raw, [true, false], "the terminal is restored");
+	assert.equal(readFileSync(intercomPeersPath(agentHome), "utf8"), before);
+});
+
 test("link rejects bad input with exit 2 and one token-free line, leaving the peers file unchanged", (t) => {
 	const { agentHome, env } = homes(t);
 	writeIntercomPeers(agentHome, { peers: [{ name: "tars", host: "tars.lan", port: 9443, token: TOKEN }], exposed: [] });

@@ -1059,6 +1059,77 @@ test("ordinary native capture exposes a registered schema and STATUS binding cop
 	assert.equal(launches, 1);
 });
 
+// odd/tasks/review-capture-status-bindings.md T1 (S2, S3): STATUS's public
+// collectBindings entries are {collectBinding: "<canonical JSON>"} wrapper
+// objects. gentle_review_capture must accept the exact public entry — not only
+// its inner string — and capture exactly like the one-slot roundtrip above.
+test("single capture accepts the exact public STATUS collectBinding wrapper entry", async (t) => {
+	const sha = `sha256:${"a".repeat(64)}`;
+	const lineageId = "ordinary-capture";
+	const collectInput: ReviewCollectInputV3 = {
+		name: "reviewer_result",
+		schema: "https://gentle-ai.dev/schema/review/reviewer/v1",
+		captureOperation: "review.capture-result",
+		arguments: [
+			{ name: "lineage", value: lineageId, token: `--lineage=${lineageId}` },
+			{ name: "target", value: sha, token: `--target=${sha}` },
+			{ name: "agent", value: "pi", token: "--agent=pi" },
+			{ name: "materialize", value: "true", token: "--materialize=true" },
+		],
+		submission: {
+			operationToken: "capture-result",
+			argumentTokens: ["--lineage=ordinary-capture", `--target=${sha}`, "--agent=pi", "--materialize=true", "--input={{value}}"],
+			values: [{ slot: "reviewer_result", domain: "artifact_path_or_stdin", substitutionLocation: 4 }],
+		},
+	};
+	const currentStatus = {
+		contract: "gentle-ai.review-integration/v2",
+		applicability: "current_target",
+		authority: { version: "compact-v2", lineageId, state: "reviewing", generation: 1, revision: sha },
+		action: "stop",
+		replayability: "not_replayable",
+		targetIdentity: sha,
+		projection: {
+			schema: "gentle-ai.review-candidate-projection/v1",
+			kind: "current-changes",
+			projection: "workspace",
+			baseTree: "b".repeat(40),
+			initialReviewTree: "b".repeat(40),
+			currentCandidateTree: "b".repeat(40),
+			pathsDigest: sha,
+			paths: ["app.ts"],
+			intendedUntracked: [],
+			intendedUntrackedProof: sha,
+			initialSnapshotIdentity: sha,
+			currentSnapshotIdentity: sha,
+		},
+		candidates: [],
+		nextTransition: { kind: "collect", reasonCode: "capture_required", collect: { inputs: [collectInput] } },
+		raw: { schema: "gentle-ai.review-integration.status/v5" },
+	} as unknown as ReviewStatusV3;
+	const native = { targetStatus: async () => currentStatus } as unknown as NativeReviewCli;
+
+	const publicStatus = await __testing.executeReviewControllerOperation({ operation: "status" }, process.cwd(), native);
+	const bindings = publicStatus.collectBindings as readonly { collectBinding: unknown }[];
+	assert.equal(bindings.length, 1);
+	assert.equal(typeof bindings[0]?.collectBinding, "string");
+
+	let launches = 0;
+	t.after(() => __testing.setReviewHostRelayRunnerForTesting());
+	__testing.setReviewHostRelayRunnerForTesting(async () => {
+		launches += 1;
+		return { promptByteLength: 1, resultByteLength: 1, submission: "{}" };
+	});
+	const captured = await __testing.executeReviewCaptureOperation({
+		lineageId,
+		// The exact public STATUS wrapper entry, not its inner string.
+		collectBinding: bindings[0],
+		reviewerRunAcknowledged: true,
+	}, process.cwd(), native);
+	assert.equal(captured.status, "captured", `the exact public STATUS wrapper entry must capture like its inner string: ${JSON.stringify(captured)}`);
+	assert.equal(launches, 1);
+});
+
 test("ordinary START adopts the committed-range selectors the provider just offered", async (t) => {
 	const { cwd, baseCommit, baseTree, headTree: candidateTree } = reviewRepository(t);
 	const starts: Array<Record<string, unknown>> = [];

@@ -99,6 +99,68 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
+function poll(child: FakeChild, index: number, path: string, text = "pending"): void {
+	const toolCallId = `poll-${index}`;
+	child.emit({ type: "tool_execution_start", toolCallId, toolName: "read", args: { path } });
+	child.emit({ type: "tool_execution_end", toolCallId, isError: false, result: { content: [{ type: "text", text }] } });
+}
+
+test("large foreground tool arguments still identify the target in status", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "write", toolName: "write",
+		args: { path: "data.csv", content: "city, country\n".repeat(18000) } });
+	assert.match(h.runner.runningTool(task.id)?.command ?? "", /data\.csv/);
+	h.runner.cancel(task.id);
+	await tick();
+});
+
+for (const period of [1, 2, 3, 4]) {
+	test(`background tool loop of period ${period} stops once and releases the queue after exit`, async () => {
+		const h = harness({ maxConcurrency: 1, exitOnKill: false });
+		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+		const queued = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		for (let i = 0; i < 8 * period; i++) {
+			assert.deepEqual(child.killed, []);
+			poll(child, i, `secret-${i % period}`, period === 1 ? "pending".repeat(10000) : "pending");
+			child.emit({ type: "auto_compaction_end" });
+		}
+		assert.deepEqual(child.killed, ["SIGTERM"]);
+		assert.equal(h.children.length, 1);
+		h.advance(300);
+		assert.deepEqual(child.killed, ["SIGTERM", "SIGKILL"]);
+		child.exit(null, "SIGKILL");
+		await tick();
+		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
+		const error = h.store.get(task.id)?.error ?? "";
+		assert.match(error, /tool.*loop/i);
+		assert.doesNotMatch(error, /secret/);
+		assert.deepEqual(h.finishes, [task.id]);
+		assert.equal(h.store.get(queued.id)?.status, TASK_STATUS.RUNNING);
+		h.children[1].exit(0);
+		await tick();
+	});
+}
+
+test("changing background polls and repeated foreground calls do not trigger the loop guard", async () => {
+	const h = harness();
+	const background = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	const foreground = h.runner.run(request());
+	await tick();
+	for (let i = 0; i < 64; i++) {
+		poll(h.children[0], i, "status", "pending".repeat(10000) + i);
+		poll(h.children[1], i, "status");
+	}
+	await tick();
+	for (const task of [background, foreground]) assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+	for (const child of h.children) assert.deepEqual(child.killed, []);
+	for (const child of h.children) child.exit(0);
+	await tick();
+});
+
 test("S2: only a verifier with allocated scratch redirects Playwright MCP output", async () => {
 	for (const [name, tmp] of [["gentle-ai-verify", tmpdir()], ["explore", tmpdir()], ["gentle-ai-verify", import.meta.filename]]) {
 		const h = harness();
@@ -1277,6 +1339,77 @@ test("runner spawns fallback pi through Node on win32 after upgrade without shel
 	assert.equal(h.spawnOptions[1].args[0], newCli);
 	// Arguments with &, |, % and spaces are preserved verbatim in argv, never joined by a shell
 	assert.ok(h.spawnOptions[1].args.includes("audit & verify | status %VAR%"));
+});
+
+test("JsonLines decodes split UTF-8 only at LF, including the tail after a batch", () => {
+	const seen: unknown[] = [];
+	const lines = new JsonLines((value) => seen.push(value));
+	const bytes = Buffer.from('\n1\n2\n"🌍"\r\n');
+	lines.push(bytes.subarray(0, 7));
+	for (const byte of bytes.subarray(7)) lines.push(Buffer.from([byte]));
+	lines.push('"\ud83c');
+	lines.push('\udf0d"\n');
+	assert.deepEqual(seen, [1, 2, "🌍", "🌍"]);
+});
+
+test("JsonLines accepts 16 MiB but rejects one extra byte and never resumes after overflow", () => {
+	const seen: unknown[] = [];
+	const lines = new JsonLines((value) => seen.push(value));
+	const block = " ".repeat(64 * 1024);
+	for (let i = 0; i < 255; i++) lines.push(block);
+	lines.push(block.slice(5) + '"€"\n');
+	assert.deepEqual(seen, ["€"]);
+	assert.throws(() => lines.push(block.repeat(256) + "1\n2\n"), { name: "RpcLineTooLongError" });
+	lines.push("3\n");
+	assert.deepEqual(seen, ["€"]);
+});
+
+test("AgentRunner stops an oversized unterminated RPC line before LF and waits for exit", async () => {
+	const h = harness({ exitOnKill: false });
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const stdout = child.child.stdout as PassThrough;
+	const block = Buffer.alloc(64 * 1024, 32);
+	for (let i = 0; i < 256; i++) stdout.write(block);
+	assert.deepEqual(child.killed, []);
+	stdout.write("private payload");
+	assert.deepEqual(child.killed, ["SIGTERM"]);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+	child.exit(null, "SIGTERM");
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.match(done.error ?? "", /RPC line exceeds 16777216 bytes/);
+	assert.doesNotMatch(done.error ?? "", /private payload/);
+});
+
+test("JsonLines ignores malformed input but propagates handler errors without dispatching the next line", () => {
+	const values: unknown[] = [];
+	const lines = new JsonLines(value => {
+		values.push(value);
+		throw new SyntaxError("handler error");
+	});
+	assert.throws(() => lines.push("invalid\n1\n2\n"), /handler error/);
+	assert.deepEqual(values, [1]);
+});
+
+test("a failed RPC handler stops the child once and reports no private payload", async (t) => {
+	const h = harness({ exitOnKill: false });
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const apply = t.mock.method(h.store, "apply", () => { throw new Error("private payload"); });
+	const event = { type: "tool_execution_start", toolCallId: "broken", toolName: "read", args: {} };
+	child.emit(event);
+	child.emit(event);
+	assert.equal(apply.mock.callCount(), 1);
+	apply.mock.restore();
+	assert.deepEqual(child.killed, ["SIGTERM"]);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+	child.exit(null, "SIGTERM");
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.equal(done.error, "RPC event processing failed");
 });
 
 test("JsonLines splits on LF only, tolerates CRLF, and skips lines that are not JSON", () => {
@@ -3149,4 +3282,35 @@ test("S18: runner exposes the packaged probe runner only to the verifier", async
 		h.runner.cancel(task.id);
 		await tick();
 	}
+});
+
+test("missing credentials before the first turn retry the original prompt only on configured models", async () => {
+	const h = harness({ state: {}, hold: command => command.type === "prompt" });
+	const task = h.runner.run(request({ model: { provider: "missing-a", id: "one" }, fallbacks: [{ model: "missing-b/two" }, { model: "available/three" }] }));
+	await tick();
+	const child = h.children[0];
+	const prompts = () => child.written.filter(command => command.type === "prompt");
+	for (const provider of ["missing-a", "missing-b"]) {
+		child.emit({ type: "response", command: "prompt", id: prompts().at(-1)!.id, success: false, error: `No API key found for ${provider}.\n\nLog in.` });
+		await tick(); await tick(); await tick();
+	}
+	assert.deepEqual(child.written.filter(c => c.type === "set_model").map(c => c.provider), ["missing-b", "available"]);
+	assert.deepEqual(prompts().map(p => p.message), Array(3).fill(prompts()[0].message));
+	assert.equal(h.store.get(task.id)?.model, "available/three");
+	child.emit({ type: "response", command: "prompt", id: prompts().at(-1)!.id, success: true });
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }] });
+	child.emit({ type: "agent_settled" });
+	assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.COMPLETED);
+});
+
+test("missing credentials without a fallback identify the pin and do not switch models", async () => {
+	const h = harness({ state: {}, hold: command => command.type === "prompt" });
+	const task = h.runner.run(request({ model: { provider: "missing-c", id: "one" } }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "response", command: "prompt", id: child.written.find(c => c.type === "prompt")!.id, success: false, error: "No API key found for missing-c.\n\nLog in." });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.match(done.error ?? "", /missing-c\/one.*subagents\.json/);
+	assert.equal(child.written.some(c => c.type === "set_model"), false);
 });

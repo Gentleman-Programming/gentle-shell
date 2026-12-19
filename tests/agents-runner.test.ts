@@ -1341,6 +1341,48 @@ test("runner spawns fallback pi through Node on win32 after upgrade without shel
 	assert.ok(h.spawnOptions[1].args.includes("audit & verify | status %VAR%"));
 });
 
+test("JsonLines decodes split UTF-8 only at LF, including the tail after a batch", () => {
+	const seen: unknown[] = [];
+	const lines = new JsonLines((value) => seen.push(value));
+	const bytes = Buffer.from('\n1\n2\n"🌍"\r\n');
+	lines.push(bytes.subarray(0, 7));
+	for (const byte of bytes.subarray(7)) lines.push(Buffer.from([byte]));
+	lines.push('"\ud83c');
+	lines.push('\udf0d"\n');
+	assert.deepEqual(seen, [1, 2, "🌍", "🌍"]);
+});
+
+test("JsonLines accepts 16 MiB but rejects one extra byte and never resumes after overflow", () => {
+	const seen: unknown[] = [];
+	const lines = new JsonLines((value) => seen.push(value));
+	const block = " ".repeat(64 * 1024);
+	for (let i = 0; i < 255; i++) lines.push(block);
+	lines.push(block.slice(5) + '"€"\n');
+	assert.deepEqual(seen, ["€"]);
+	assert.throws(() => lines.push(block.repeat(256) + "1\n2\n"), { name: "RpcLineTooLongError" });
+	lines.push("3\n");
+	assert.deepEqual(seen, ["€"]);
+});
+
+test("AgentRunner stops an oversized unterminated RPC line before LF and waits for exit", async () => {
+	const h = harness({ exitOnKill: false });
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const stdout = child.child.stdout as PassThrough;
+	const block = Buffer.alloc(64 * 1024, 32);
+	for (let i = 0; i < 256; i++) stdout.write(block);
+	assert.deepEqual(child.killed, []);
+	stdout.write("private payload");
+	assert.deepEqual(child.killed, ["SIGTERM"]);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+	child.exit(null, "SIGTERM");
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.match(done.error ?? "", /RPC line exceeds 16777216 bytes/);
+	assert.doesNotMatch(done.error ?? "", /private payload/);
+});
+
 test("JsonLines splits on LF only, tolerates CRLF, and skips lines that are not JSON", () => {
 	const seen: unknown[] = [];
 	const lines = new JsonLines((value) => seen.push(value));

@@ -82,7 +82,7 @@ import { CARD_TONE, cachedCard, cardAwaitingResult, cardBodyRows, cardBottom, ca
 import { openInExternalEditor } from "./gentle-shell.ts";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
 import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
-import { allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
+import { allowedEditSurfacesForAgent, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority, withNormalizedAllowedEditSurfaces, withPersistedAllowedEditSurfaces } from "../lib/bounded-writer-admission.ts";
 import { CHILD_METRICS_EVENT, CHILD_METRICS_REVOKED, childEvent, launchSelection, type LaunchSelection } from "../lib/runtime-metrics-children.ts";
 import { runtimeMetricsEnvAllows, type RuntimeMetricsPolicyDeps } from "../lib/runtime-metrics-policy.ts";
 import { NOTIFICATION_ATTENTION_EVENT, publishTaskStatusChanges } from "../lib/notification-events.ts";
@@ -2697,7 +2697,20 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const current = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted && authorityCurrent();
 		if (isGenericBoundedWriter(agent.name) && !current()) throw new Error(`Writer session Git authority changed before admission. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		let admittedModel: string | undefined;
-		const surfaces = allowedEditSurfaces(prompt, context);
+		// Agent-scoped admission: Judgment Day reservations keep the literal spelling its
+		// verified dispatch names; generic writers use the #3921 admission.
+		const surfaces = allowedEditSurfacesForAgent(agent.name, prompt, context);
+		// Persist an unambiguous scope (#3969 architecture review, finding 2): the prompt and
+		// context dispatched to the worker — and saved verbatim on the task record — carry the
+		// admitted surfaces backticked, a spelling every parser version re-reads, so a
+		// sectionless continuation still inherits them after rollback. Generic writers only:
+		// Judgment Day fix batches keep their exact dispatch protocol.
+		if (surfaces?.length && isGenericBoundedWriter(agent.name)) {
+			// The record saves only the prompt: scope supplied solely through context is
+			// appended there in canonical form so continuation inheritance still finds it.
+			prompt = withPersistedAllowedEditSurfaces(prompt, surfaces);
+			if (context !== undefined) context = withNormalizedAllowedEditSurfaces(context, surfaces);
+		}
 		// gentle-shell#1064 slice 2: the session profile is resolved once per task
 		// request, before admission, so the admitted model and the launch routing
 		// resolve the same session layer and can never disagree about it (#1558: a

@@ -12,10 +12,42 @@ import { resolveSessionWorktree, type WorktreeResolver } from "./session-worktre
 const SPECIAL = /[*?{}]/;
 const MAX_LISTED_PAIRS = 5;
 
+// Annotation trailers a parent model appends to a surface entry (#3921): whitespace plus one of
+// `(`, `—`, `–`, `-`, `#`, `//` or `:`, an attached `:` on the path token, or a bare trailing
+// `:` with nothing after it. Purely syntactic:
+// callers still decide whether the extracted path is a valid repository-relative surface.
+const ANNOTATION_MARKER = /^\p{White_Space}+(?:#|\/\/|\(|\u2014|\u2013|-|:)/u;
+
+export interface AnnotatedSurfacePath { path: string; quoted: boolean }
+
+export function annotatedSurfacePath(entry: string): AnnotatedSurfacePath | undefined {
+	const value = entry.trim().replace(/^(?:[-*+]|\d+[.)]) +/, "");
+	const backticked = value.match(/^`([^`]*)`([\s\S]*)$/);
+	if (backticked) {
+		const [, path, rest] = backticked;
+		if (!path) return undefined;
+		if (rest.startsWith(":") && (rest.length === 1 || /^\p{White_Space}/u.test(rest[1]))) return { path, quoted: true };
+		if (ANNOTATION_MARKER.test(rest)) return { path, quoted: true };
+		return undefined;
+	}
+	// The trailer is optional so a bare `path:` (nothing after the colon) strips the colon too;
+	// otherwise admission fell through and kept it, giving the path a disjoint overlap key (#3969 review).
+	const bare = value.match(/^([^\p{White_Space}]+)(?:\p{White_Space}[\s\S]*)?$/u);
+	if (!bare) return undefined;
+	const first = bare[1];
+	if (first.endsWith(":")) return { path: first.slice(0, -1), quoted: false };
+	const rest = value.slice(first.length);
+	if (rest && ANNOTATION_MARKER.test(rest)) return { path: first, quoted: false };
+	return undefined;
+}
+
 // Repository-relative, slash-separated and lowercased (case-insensitive
 // filesystems make `A.ts` and `a.ts` one file). Undefined means unscopable.
 export function normalizeSurfaceEntry(entry: string): string | undefined {
 	let value = entry.trim().replace(/^(?:[-*+]|\d+[.)]) +/, "");
+	// Annotation stripping is admission's job (annotatedSurfacePath): surfaces reaching the
+	// overlap check are already clean paths, and a clean path may itself contain ` - ` etc.
+	// (`` `docs/foo - bar.md` ``) — stripping here would truncate it and miss conflicts (#3969 review).
 	const quoted = value.match(/^`([^`]*)`$/);
 	if (quoted) value = quoted[1];
 	// Backslashes are kept: an escape and a separator are indistinguishable, so
@@ -84,10 +116,7 @@ function segmentsCompatible(a: string, b: string): boolean {
 // True when some path could be covered by both entries. Walking segment by
 // segment: a `**` can absorb the rest of the other entry, and an entry that
 // runs out first names a directory covering whatever the other continues with.
-export function surfacesOverlap(a: string, b: string): boolean {
-	const left = normalizeSurfaceEntry(a);
-	const right = normalizeSurfaceEntry(b);
-	if (left === undefined || right === undefined || uninterpretable(left) || uninterpretable(right)) return true;
+function literalSurfacesOverlap(left: string, right: string): boolean {
 	const as = left.split("/");
 	const bs = right.split("/");
 	for (let index = 0; index < Math.min(as.length, bs.length); index++) {
@@ -95,6 +124,30 @@ export function surfacesOverlap(a: string, b: string): boolean {
 		if (!segmentsCompatible(as[index], bs[index])) return false;
 	}
 	return true;
+}
+
+// A trailing colon is ambiguous: admission strips the bare spelling (`src/a.ts:` reserves
+// `src/a.ts`) while a backticked declaration reserves the literal `src/a.ts:`. Checking only
+// one spelling misses overlaps the other catches — a glob matching the literal colon, or the
+// colon-less alias itself — so overlap is tested against both spellings of each entry
+// (#3969 architecture review). Conservative: distinct POSIX files `a.ts`/`a.ts:` claimed in
+// parallel block rather than collide. Undefined means unscopable or uninterpretable.
+function surfaceOverlapVariants(entry: string): string[] | undefined {
+	const normalized = normalizeSurfaceEntry(entry);
+	if (normalized === undefined || uninterpretable(normalized)) return undefined;
+	if (!normalized.endsWith(":")) return [normalized];
+	// The alias must itself be normalized: `src/:` aliasing to the raw slice `src/` or
+	// `src/.:` to `src/.` would never match a real segment (#3969 review). An alias that
+	// normalizes away (`:` alone) makes the entry unscopable, hence overlapping.
+	const alias = normalizeSurfaceEntry(normalized.slice(0, -1));
+	return alias === undefined ? undefined : [...new Set([normalized, alias])];
+}
+
+export function surfacesOverlap(a: string, b: string): boolean {
+	const lefts = surfaceOverlapVariants(a);
+	const rights = surfaceOverlapVariants(b);
+	if (!lefts || !rights) return true;
+	return lefts.some(left => rights.some(right => literalSurfacesOverlap(left, right)));
 }
 
 // An empty list scopes nothing, so it is treated as claiming the whole tree.

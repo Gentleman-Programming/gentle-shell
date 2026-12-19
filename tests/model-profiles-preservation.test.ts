@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { applyModelConfig, applyModelConfigAsync, applySavedModelConfig } from "../extensions/gentle-ai.ts";
+import { __testing, applyModelConfig, applyModelConfigAsync, applySavedModelConfig } from "../extensions/gentle-ai.ts";
 
 // gentle-ai#4946: the activation sweep re-applies saved routing without user
 // consent. Persisted clear entries (an "inherit" saved from /gentle:profiles is
@@ -125,6 +125,152 @@ test("startup sweep still materializes saved non-clear routing", async (t) => {
 		"materializing one agent leaves other user entries alone",
 	);
 	assert.equal(stored.max_concurrency, 3);
+});
+
+// gentle-shell-gpui#1159 (TS twin): phase rows are routing keys with no
+// agent file. Applying a profile must persist them to model_profiles
+// instead of silently dropping every non-clear entry no agent claims,
+// while clear entries still remove their profile and the documented
+// orchestrator / provider-review-role exclusions stay excluded.
+test("apply persists phase rows for keys no agent claims, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			// Seed a materialized phase profile a clear entry must remove.
+			const seeded = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			seeded.model_profiles.checking = { model: "openai/old-check", effort: "low" };
+			writeFileSync(fixture.subagentsPath, JSON.stringify(seeded));
+			const result = await apply(fixture.root, {
+				authorizing: { model: "openai/phase", thinking: "high" },
+				implementing: { model: "openai/impl", thinking: "low" },
+				orchestrator: { model: "openai/orchestrator" },
+				"review-refuter": { model: "openai/refuter" },
+				"my-custom-agent": {},
+				checking: {},
+			});
+			const stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			assert.equal(stored.max_concurrency, 3, "unrelated user keys survive");
+			assert.deepEqual(stored.model_profiles, {
+				worker: { model: "openai/gpt-4o", effort: "high" },
+				authorizing: { model: "openai/phase", effort: "high" },
+				implementing: { model: "openai/impl", effort: "low" },
+			}, "phase rows persist; clears remove; orchestrator and provider-review roles stay excluded");
+			assert.equal(result.updated, 4, "two phase writes plus two clear removals");
+		});
+	}
+});
+
+// CodeRabbit on PR #3967 (finding 1): with phase rows now reaching the
+// profile writers, a config naming only a phase row must not discard a
+// corrupt existing subagents.json. The writer fails and leaves the file
+// byte-identical; a merely missing file is still created.
+test("a corrupt existing subagents.json fails the apply without modifying it, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			const corrupt = "{\n  \"max_concurrency\": 3,\n  \"model_profiles\": { \"worker\": { \"model\": \"openai/gpt-4o\" } },\n}\n";
+			writeFileSync(fixture.subagentsPath, corrupt);
+			const config = { authorizing: { model: "openai/phase", thinking: "high" as const } };
+			if (name === "sync") {
+				assert.throws(() => apply(fixture.root, config), /subagents\.json/);
+			} else {
+				await assert.rejects(apply(fixture.root, config), /subagents\.json/);
+			}
+			assert.equal(readFileSync(fixture.subagentsPath, "utf8"), corrupt, "corrupt file bytes are unchanged");
+		});
+	}
+});
+
+test("a missing subagents.json is created by a phase-row apply, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			rmSync(fixture.subagentsPath);
+			const result = await apply(fixture.root, { authorizing: { model: "openai/phase", thinking: "high" } });
+			assert.equal(result.updated, 1);
+			assert.deepEqual(JSON.parse(readFileSync(fixture.subagentsPath, "utf8")), {
+				model_profiles: { authorizing: { model: "openai/phase", effort: "high" } },
+			});
+		});
+	}
+});
+
+// CodeRabbit on PR #3967 (tier follow-up): a routing entry may carry a
+// service tier, and the profile reader accepts it, so materializing an
+// entry must preserve tier in model_profiles for phase rows and agents
+// alike, and read it back — without inventing one for tier-less entries.
+test("apply preserves tier in stored model_profiles and reads it back, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			await apply(fixture.root, {
+				authorizing: { model: "openai/phase", thinking: "high", tier: "fast" },
+				checking: { tier: "standard" },
+				implementing: { model: "openai/impl" },
+				worker: { model: "openai/worker-model", tier: "fast" },
+			});
+			const stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			assert.deepEqual(stored.model_profiles, {
+				worker: { model: "openai/worker-model", tier: "fast" },
+				"my-custom-agent": { model: "anthropic/opus" },
+				authorizing: { model: "openai/phase", effort: "high", tier: "fast" },
+				checking: { tier: "standard" },
+				implementing: { model: "openai/impl" },
+			}, "tier is preserved for agents and phase rows; no tier key is invented");
+			const effective = __testing.readEffectiveModelConfig(fixture.root);
+			assert.equal(effective.worker?.tier, "fast", "the materialized tier reads back through the effective routing");
+			assert.equal(effective.worker?.model, "openai/worker-model");
+		});
+	}
+});
+
+// CodeRabbit on PR #3967 (counterpart-failure follow-up): a clear's
+// counterpart-store sweep must not abort cleanup in valid stores. A corrupt
+// project store is left byte-identical and reported after the user-store
+// rows are cleared, instead of throwing mid-sweep and stranding them.
+test("a corrupt counterpart store does not stop cleanup in the valid store, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			const fixture = preservedProfilesFixture(t);
+			const seeded = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			seeded.model_profiles.authorizing = { model: "openai/phase", effort: "high" };
+			writeFileSync(fixture.subagentsPath, JSON.stringify(seeded));
+			const projectStorePath = join(fixture.root, ".pi", "subagents.json");
+			mkdirSync(join(fixture.root, ".pi"), { recursive: true });
+			const corruptProject = "{ not json\n";
+			writeFileSync(projectStorePath, corruptProject);
+			const config = { worker: {}, authorizing: {} };
+			if (name === "sync") assert.throws(() => apply(fixture.root, config), /subagents\.json/);
+			else await assert.rejects(apply(fixture.root, config), /subagents\.json/);
+			const stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+			assert.deepEqual(stored.model_profiles, { "my-custom-agent": { model: "anthropic/opus" } }, "reachable cleanup in the valid store completed despite the corrupt counterpart");
+			assert.equal(readFileSync(projectStorePath, "utf8"), corruptProject, "the invalid project store is unchanged");
+		});
+	}
+});
+
+// CodeRabbit on PR #3967 (startup scope follow-up): with no profile target,
+// startup merges the legacy project routing file. A non-clear key no agent
+// in this checkout claims must not be published to the shared user store at
+// startup; global-scope phase rows still materialize, and legacy entries
+// for discovered agents still apply.
+test("startup sweep does not publish legacy-project-only phase rows to the shared store", async (t) => {
+	const fixture = preservedProfilesFixture(t);
+	const legacyPath = join(fixture.root, ".pi", "gentle-ai", "models.json");
+	mkdirSync(join(fixture.root, ".pi", "gentle-ai"), { recursive: true });
+	writeFileSync(legacyPath, JSON.stringify({ authorizing: { model: "openai/legacy-phase" }, worker: { model: "openai/legacy-worker" } }));
+	const first = await applySavedModelConfig(fixture.context);
+	assert.equal(first.invalidPath, undefined);
+	let stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+	assert.equal("authorizing" in stored.model_profiles, false, "legacy-project-only phase row stays scoped to this checkout");
+	assert.equal(stored.model_profiles?.worker?.model, "openai/legacy-worker", "a legacy entry for a discovered agent still materializes");
+
+	writeFileSync(fixture.globalModelsPath, JSON.stringify({ implementing: { model: "openai/global-phase" } }));
+	const second = await applySavedModelConfig(fixture.context);
+	assert.equal(second.invalidPath, undefined);
+	stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+	assert.deepEqual(stored.model_profiles?.implementing, { model: "openai/global-phase" }, "a global-scope phase row still materializes at startup");
+	assert.equal("authorizing" in stored.model_profiles, false, "the legacy-only row is still not published");
 });
 
 test("explicit clears and equal-value writes retain sync and async behavior", async (t) => {

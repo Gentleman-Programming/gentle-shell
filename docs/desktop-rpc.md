@@ -638,8 +638,8 @@ Each entry carries only the safe fields of the owner's recorded snapshot:
 
 - `ok` — a snapshot is recorded and fresh.
 - `stale` — a snapshot is recorded but older than the 5-minute refresh window (refreshable providers only).
-- `pending` — no snapshot yet, the provider is supported, and its latest refresh did not fail.
-- `failed` — no snapshot and the latest refresh settled empty.
+- `pending` — no snapshot yet, the provider is supported, and its latest refresh did not fail. A registered usage source that resolves a literal `undefined` ("nothing to show yet") with no snapshot is `pending`, not failed: that answer records no snapshot and clears any earlier failure for the provider.
+- `failed` — no snapshot and the latest refresh failed (threw or rejected, resolved a malformed usage, timed out, or a built-in fetcher answered empty).
 - `unavailable` — the provider is not supported (no built-in fetcher and no registered usage source).
 
 A header-only provider (Anthropic) is `pending` until its first response, and its snapshots never age into `stale` because they arrive with responses rather than through a fetch cycle. A retained snapshot keeps `ok`/`stale` even after a failed refresh; its `fetchedAt` is the age signal. No account id, URL, access token, key material, raw provider error, or auth-resolution detail ever crosses the wire.

@@ -6264,6 +6264,71 @@ test("a registered source's rejecting fetch never crashes the shell or poisons t
 	await opened;
 });
 
+// A registered source whose fetch resolves literal `undefined` says "nothing
+// to show yet" by contract (docs/gentle-shell.md usage-source bullet): that
+// is not a failure. The panel keeps the source's pendingNote instead of the
+// generic fetch-failed note, exactly as it does while the first fetch is in
+// flight. Only throws, malformed results and timeouts are failures.
+test("a registered source resolving undefined keeps its pending note, not fetch failed", async () => {
+	const { pi, handlers, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { now: () => 1_788_600_000_000 });
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		pendingNote: "usage arrives with the first response",
+		fetch: async () => undefined,
+	});
+	const { ctx, ui } = fakeContext({ token: "acme-token" });
+	(ctx as unknown as { model: { provider: string } }).model.provider = "acme-cloud";
+	await fire(handlers, "session_start", ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.doesNotMatch(renderFooter(ui), /acme-cloud/, "an undefined resolution records no snapshot");
+
+	const opened = commands.get("gentle:usage")!.handler("", ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const plain = ui.overlayView!.render(90).map(stripAnsi);
+	assert.match(plain[1], /✿ acme-cloud · usage arrives with the first response/, "nothing to show yet keeps the pending note");
+	assert.equal(plain.some((line) => line.includes("fetch failed")), false, "a literal undefined is never dressed up as a fetch failure");
+	ui.closeOverlay?.();
+	await opened;
+});
+
+// The nothing-yet answer also clears an earlier failure for the same
+// provider: a source that learns its usage from the first model response
+// starts with nothing, and a stale "fetch failed" from a previous source or
+// refresh must not keep wearing after it settles to nothing-yet.
+test("a registered source resolving undefined clears an earlier fetch failure for its provider", async () => {
+	const { pi, handlers, commands } = fakePi();
+	gentleShell(pi, { GENTLE_PI_SHELL_CHANGES_WATCH_MS: "off" }, { now: () => 1_788_600_000_000 });
+	const { ctx, ui } = fakeContext({ token: "acme-token" });
+	(ctx as unknown as { model: { provider: string } }).model.provider = "acme-cloud";
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		fetch: async () => { throw new Error("acme is down"); },
+	});
+	await fire(handlers, "session_start", ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+
+	// Replacing the source with one that has nothing yet forces one refresh
+	// (late registration), which settles to the pending state.
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		pendingNote: "usage arrives with the first response",
+		fetch: async () => undefined,
+	});
+	await new Promise((resolve) => setTimeout(resolve, 0));
+
+	const opened = commands.get("gentle:usage")!.handler("", ctx);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	const plain = ui.overlayView!.render(90).map(stripAnsi);
+	assert.match(plain[1], /✿ acme-cloud · usage arrives with the first response/, "the earlier failure is cleared by the nothing-yet settle");
+	assert.equal(plain.some((line) => line.includes("fetch failed")), false);
+	ui.closeOverlay?.();
+	await opened;
+});
+
 // A registered source's resolved value is foreign code's own object: it must
 // be validated like any other parsed payload (never trusted to name the
 // provider it actually is, never trusted to be well-formed), and a source

@@ -287,6 +287,36 @@ test("full under-limit payload is admitted; oversize is explicit and never trunc
 	assert.equal(readActivity(profile, header(profile)).activity?.tasks[0].thread.items[0].text, "recovered");
 });
 
+test("oversized initial tool output skips serialization and recovers on the next update", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	const profile = fixture(t);
+	const input = rows();
+	input[0].thread.items[3].output = "y".repeat(ACTIVITY_LIMIT + 1);
+	const stringify = JSON.stringify;
+	let serialized = 0;
+	const spy = t.mock.method(JSON, "stringify", (value: any) => {
+		if (value?.activity?.tasks || value?.tasks) serialized++;
+		return stringify(value);
+	});
+	const pub = publisher(t, profile, input);
+	spy.mock.restore();
+	assert.equal(serialized, 0);
+	const first = header(profile);
+	assert.equal(first.unavailable, "activity-too-large");
+	assert.equal(first.digest, null);
+	assert.equal(first.generation, 1);
+	assert.equal(first.counts.running, 1);
+	assert.equal(readActivity(profile, first).unavailable, "activity-too-large");
+	assert.equal(fs.existsSync(paths(profile, first).activity), false);
+
+	pub.update(rows("recovered"));
+	t.mock.timers.tick(400);
+	const next = header(profile);
+	assert.equal(next.generation, 2);
+	assert.equal(next.unavailable, null);
+	assert.equal(readActivity(profile, next).activity?.tasks[0].thread.items[0].text, "recovered");
+});
+
 test("the envelope limit includes escaped UTF-8 and oversized activity never reaches stringify", (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 	const profile = fixture(t);

@@ -398,6 +398,27 @@ test("classifyGuardedCommand: npm publish → confirm by default (no autonomous 
 	assert.equal(result, "confirm");
 });
 
+test("classifyGuardedCommand: intercom credential and listener commands need confirmation; read-only ones do not (#3664)", () => {
+	const config = { autonomousMode: false, guardedCommands: {} };
+	for (const command of [
+		"gentle-shell intercom pair --for laptop",
+		"gentle-shell intercom link tars 192.168.1.20:8764 --token - --fingerprint abc",
+		"gentle-shell intercom unlink tars",
+		"gentle-shell intercom revoke peer-1a2b3c",
+		"gentle-shell intercom serve --bind 192.168.1.20:8764",
+		"gentle-shell 'intercom' pair --json",
+		"gentle-shell \"intercom\" \"pair\"",
+		"node /x/bin/gentle-shell.mjs intercom pair",
+		"gentle-shell \\\n  intercom pair",
+		"gentle-shell intercom \\\n pair",
+		"npx gentle-shell@latest intercom pair",
+	]) assert.equal(classifyGuardedCommand(command, config), "confirm", command);
+	for (const command of ["gentle-shell intercom peers", "gentle-shell intercom devices --json", "gentle-shell 'intercom' devices", "npx gentle-shell@latest intercom devices"]) {
+		assert.equal(classifyGuardedCommand(command, config), "not-guarded", command);
+	}
+	assert.equal(classifyGuardedCommand("gentle-shell intercom pair --for laptop", { autonomousMode: true, guardedCommands: {} }), "confirm");
+});
+
 test("classifyGuardedCommand: unknown command → not-guarded", () => {
 	const result = classifyGuardedCommand("echo hello", {
 		autonomousMode: false,

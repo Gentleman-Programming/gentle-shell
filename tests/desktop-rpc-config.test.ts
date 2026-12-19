@@ -1342,6 +1342,7 @@ test("capabilities advertise the wired config read and write surface", async (t)
 		"voice_stop",
 		"voice_cancel",
 		"apply_profile",
+		"save_profile",
 		"list_subagents",
 		"cancel_subagent",
 		"get_subagent_thread",

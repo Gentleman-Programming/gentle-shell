@@ -612,6 +612,7 @@ test("the Desktop transport advertises the jobs methods and event", (t) => {
 		"voice_stop",
 		"voice_cancel",
 		"apply_profile",
+		"save_profile",
 		"list_subagents",
 		"cancel_subagent",
 		"get_subagent_thread",

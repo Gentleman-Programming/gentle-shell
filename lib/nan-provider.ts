@@ -19,7 +19,8 @@ type NanChatModelConfig = Extract<ProviderModelConfig, { type?: "chat" }>;
 // Pi requires numeric rates; NaN does not publish per-token prices. Zero is a placeholder, not a free-price claim.
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-// Maintained chat subset from https://nan.builders/docs/models.
+// Maintained chat subset from https://nan.builders/docs/models (hy4-flash, qwen4-max,
+// qwen4-35b-a3b and glm5.4 limits and inputs are documented there; glm5.3 is text-only).
 // Decimal bounds conservatively interpret the documented 1M/262K/131K/393K/64K labels.
 // Pi models text/image inputs only; documented audio/video inputs are not advertised.
 // Pi sends max_completion_tokens (DeepSeek Flash: max_tokens); NaN treats both as a total

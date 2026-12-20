@@ -383,12 +383,14 @@ test("orchestrator_session_id accepts a JSON-string state with actionable errors
 	await assert.rejects(tool.execute("bad-shape", { state: JSON.stringify({ objective: "x", area: "flat" }) }, undefined, undefined, ctx), /work/);
 });
 
-for (const [field, work] of [
-	["topic", { topic: "private-value" }],
-	["refs[].repository", { refs: [{ kind: "issue", repository: "private-value", id: "1" }] }],
-	["tags", { tags: ["private-value", "private-value"] }],
+for (const [field, work, constraint] of [
+	["topic", { topic: "private-value" }, "requires work.area"],
+	["refs[].id", { refs: [{ kind: "task", repository: "example.org/a/b", id: "é".repeat(129) }] }, "256 UTF-8 bytes"],
+	["refs[].repository", { refs: [{ kind: "issue", repository: "private-value", id: "1" }] }, "256 UTF-8 bytes"],
+	["tags", { tags: ["private-value", "private-value"] }, "distinct"],
+	["tags", { tags: ["private-value\n"] }, "control characters"],
 ] as const) {
-	test(`invalid advisory work: ${field} warns without blocking local delegation`, async t => {
+	test(`invalid advisory work: ${field} (${constraint}) warns without blocking local delegation`, async t => {
 		const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
 		gentleAgents(h.pi, {}, runtime.deps);
 		await h.fire("session_start", ctx);
@@ -402,6 +404,7 @@ for (const [field, work] of [
 		assert.equal(runtime.children.length, 1);
 		assert.equal(h.entries.length, before);
 		assert.ok(result.content.at(-1)!.text.includes("work." + field));
+		assert.ok(result.content.at(-1)!.text.includes(constraint));
 		assert.equal((result.details.workPublication as { status: string }).status, "ignored");
 		assert.doesNotMatch(JSON.stringify(result), /private-value/);
 		await tick();

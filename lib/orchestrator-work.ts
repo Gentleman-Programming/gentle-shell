@@ -46,7 +46,7 @@ function descriptor(value: unknown, allowEmpty = false): WorkDescriptor {
 	if (result.topic && !result.area) return invalid("work.topic requires work.area");
 	if (Object.hasOwn(value, "tags")) {
 		if (!Array.isArray(value.tags) || value.tags.length > 8 || !Array.from(value.tags).every(tag => text(tag, 64))
-			|| new Set(value.tags).size !== value.tags.length) return invalid("work.tags must contain at most eight distinct nonblank tags of up to 64 UTF-8 bytes each");
+			|| new Set(value.tags).size !== value.tags.length) return invalid("work.tags must contain at most eight distinct nonblank tags without control characters, up to 64 UTF-8 bytes each");
 		result.tags = [...value.tags];
 	}
 	if (Object.hasOwn(value, "refs")) {
@@ -57,9 +57,9 @@ function descriptor(value: unknown, allowEmpty = false): WorkDescriptor {
 			if (!object(ref) || Object.keys(ref).length !== 3 || !keys(ref, ["kind", "repository", "id"]))
 				return invalid("work.refs[] requires exactly kind, repository and id");
 			if (!["issue", "pr", "task"].includes(ref.kind as string)) return invalid("work.refs[].kind must be issue, pr or task");
-			if (!repository(ref.repository)) return invalid("work.refs[].repository must be an explicit public host/owner/repo, not a URL or local path");
+			if (!repository(ref.repository)) return invalid("work.refs[].repository must be an explicit public host/owner/repo of up to 256 UTF-8 bytes, not a URL or local path");
 			if (!text(ref.id, 256) || (ref.kind !== "task" && !/^[1-9][0-9]*$/.test(ref.id)))
-				return invalid("work.refs[].id must be nonblank text, a canonical positive decimal for issues and PRs");
+				return invalid("work.refs[].id must be nonblank text without control characters, up to 256 UTF-8 bytes; use a canonical positive decimal for issues and PRs");
 			const key = JSON.stringify([ref.kind, ref.repository, ref.id]);
 			if (seen.has(key)) return invalid("work.refs must not contain duplicate references");
 			seen.add(key);

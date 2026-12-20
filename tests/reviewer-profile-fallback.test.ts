@@ -148,6 +148,9 @@ test("provider quota and 429 fixtures still advance an explicit chain", async ()
 });
 
 for (const [name, failure] of Object.entries({
+	eof: { errorMessage: "429 Too many concurrent connections: unexpected EOF while reading response body" },
+	closed: { errorMessage: "429 Too many concurrent connections: peer closed without sending complete message body" },
+	disconnected: { errorMessage: "429 Too many concurrent connections: remote disconnected without response" },
 	countOnly: { errorMessage: "Too many concurrent connections" },
 	connection: { errorMessage: "429 Too many concurrent connections: connection reset" },
 	network: { errorMessage: "Quota exceeded: network failure" },

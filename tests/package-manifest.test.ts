@@ -1859,6 +1859,8 @@ test("normal and forced installation copy generic agents with complete role cont
 						assert.match(source, /exact test, build, lint, or spec example commands explicitly authorized by the parent/);
 						assert.match(source, /only outputs the parent explicitly identified as expected/);
 						assert.match(source, /unexpected mutation as a blocker/);
+						assert.match(source, /Do not claim full verification if a required browser check was omitted\./);
+						assert.match(source, /Never change permissions to complete a probe\./);
 						assert.match(source, /do not clean it up or fix it/);
 					}
 				}

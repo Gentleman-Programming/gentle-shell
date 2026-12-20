@@ -137,18 +137,20 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	/** Re-reads the mode, updates the published one, and returns this read's own value. */
 	const refreshPermission = async (): Promise<string | undefined> => {
 		const owner = sessionId;
+		const epoch = sessionEpoch;
 		if (!yolo?.readSnapshot || !owner) return undefined;
 		const mode = await readMode();
-		if (sessionId !== owner || !isExtensionContextActive(ctx)) return undefined;
+		if (sessionEpoch !== epoch || sessionId !== owner || !isExtensionContextActive(ctx)) return undefined;
 		if (mode !== permission) { permission = mode; schedule(); }
 		return mode;
 	};
 	const refreshReview = async (cwd: string) => {
 		const owner = sessionId;
+		const epoch = sessionEpoch;
 		if (!owner) return;
 		try {
 			const status = JSON.parse(await reviewCli(["review", "mode", "status", "--json"], cwd))?.status?.effective;
-			if (sessionId !== owner || !isExtensionContextActive(ctx)) return;
+			if (sessionEpoch !== epoch || sessionId !== owner || !isExtensionContextActive(ctx)) return;
 			const next = status === "on" || status === "off" ? status : undefined;
 			if (next !== review) { review = next; schedule(); }
 		} catch { /* gentle-ai missing: no switch */ }

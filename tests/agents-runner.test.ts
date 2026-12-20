@@ -1050,6 +1050,48 @@ test("childArguments passes --no-extensions alone for a takeover with no paths (
 	assert.deepEqual(childArguments(request({ noExtensions: true, extensionPaths: [] })), ["--mode", "rpc", "--session-dir", "/sessions", "--no-extensions", "--model", "openai-codex/gpt-5.6-terra:high", "--tools", "read,grep,subagent_parent_message", "--append-system-prompt", "You map things."]);
 });
 
+test("an exact MCP grant never expands into siblings or longer tool names", () => {
+	const exact = "mcp__code_graph__codegraph_explore";
+	const args = childArguments(request({
+		agent: { ...explorer, tools: ["read", exact, exact] },
+		mcpTools: [exact, exact + "__extra", "mcp__code_graph__write", "mcp__rea__unset_bookmark"],
+	}));
+	assert.equal(args[args.indexOf("--tools") + 1], "read,codemode,tool_search,mcp__code_graph__codegraph_explore,subagent_parent_message");
+	assert.ok(!args.includes("--exclude-tools"));
+});
+
+test("an empty MCP scope does not let discovery or CodeMode inherit every server", () => {
+	for (const tools of [["codemode"], ["tool_search", "mcp__missing"], ["codemode", "mcp__x__read"], ["mcp"]]) {
+		const args = childArguments(request({ agent: { ...explorer, tools }, mcpTools: [] }));
+		assert.ok(args[args.indexOf("--tools") + 1].includes(tools[0] === "tool_search" ? "tool_search" : "codemode"));
+		assert.equal(args[args.indexOf("--exclude-tools") + 1], "mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
+	}
+});
+
+test("an unresolved grant filters late MCP registration without revoking explicit resource tools", () => {
+	const args = childArguments(request({
+		agent: { ...explorer, tools: ["read", "read_mcp_resource", "mcp__missing"] },
+		mcpTools: ["mcp__unrelated__edit"],
+	}));
+	assert.equal(args[args.indexOf("--tools") + 1], "read,read_mcp_resource,subagent_parent_message");
+	assert.equal(args[args.indexOf("--exclude-tools") + 1], "mcp__*,list_mcp_resources,list_mcp_resource_templates");
+});
+
+test("unresolved MCP selectors yield one task note without passing patterns to Pi", async () => {
+	const h = harness();
+	const missing = ["mcp__missing", "mcp__x__read", "mcp__x__*", "mcp__x__"];
+	const task = h.runner.run(request({
+		agent: { ...explorer, tools: ["read", ...missing, "mcp__missing", "mcp__docs"] },
+		mcpTools: ["mcp__x__read__extra", "mcp__docs__find"],
+	}));
+	await tick();
+	const { args } = h.spawnOptions[0];
+	assert.equal(args[args.indexOf("--tools") + 1], "read,codemode,tool_search,mcp__docs__find,subagent_parent_message");
+	assert.deepEqual(h.store.thread(task.id).items.filter(item => item.kind === THREAD_ITEM.NOTE),
+		[{ kind: THREAD_ITEM.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + missing.join(", ") }]);
+	h.runner.cancel(task.id);
+});
+
 test("childArguments dynamically expands mcp sentinel into codemode, tool_search, and active mcp tools (#1686)", () => {
 	const activeMcpTools = [
 		"mcp__context7__resolve_library_id",

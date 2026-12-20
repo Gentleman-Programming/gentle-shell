@@ -6,7 +6,7 @@ import { runInProcessReviewer, type InProcessReviewerRequest } from "../lib/inpr
 import { sharedCooldown } from "../lib/model-fallback-policy.ts";
 
 const quota = { stopReason: "error" as const, errorMessage: "five_hour limit", content: [] };
-async function review(name: string, failure: Partial<AssistantMessage> = quota, partial = false, chain = true) {
+async function review(name: string, failure: Partial<AssistantMessage> = quota, partial = false, chain = true, now = Date.now()) {
 	const selection = `primary/${name}`;
 	const backup = `backup/${name}`;
 	const calls: string[] = [], signals: AbortSignal[] = [];
@@ -15,6 +15,7 @@ async function review(name: string, failure: Partial<AssistantMessage> = quota, 
 		...(chain ? { fallbacks: [{ model: selection }, { model: backup, thinking: "low" as const }] } : {}),
 	};
 	const outcome = await runInProcessReviewer(request, {
+		now: () => now,
 		registry: {
 			find: (provider, id) => ({ provider, id, reasoning: true }) as Model<Api>,
 			getApiKeyAndHeaders: async model => ({ ok: true, apiKey: model.provider }),
@@ -52,6 +53,49 @@ test("a quota refusal switches once with the same frozen prompt and deadline", a
 	assert.deepEqual((await review("lens")).calls, calls, "the next capture starts fresh");
 	sharedCooldown().markModelUntil("primary/cooled", Date.now() + 60_000);
 	assert.deepEqual((await review("cooled")).calls, ["backup/cooled"], "honor existing cooldowns");
+});
+
+test("another agent's timeout cannot reroute a reviewer or suppress all attempts", async () => {
+	const shared = sharedCooldown();
+	for (const provider of ["primary", "backup"]) shared.mark(provider + "/slow", "timeout", 1000);
+	const { calls } = await review("slow", quota, false, true, 1001);
+	assert.deepEqual(calls, ["primary/slow", "backup/slow"]);
+	assert.equal(shared.reason("primary/slow", 1001), "timeout");
+	assert.equal(shared.reason("backup/slow", 1001), "timeout");
+});
+
+test("confirmed limits survive transient errors, expire exactly and do not change single-shot runs", async () => {
+	const shared = sharedCooldown();
+	for (const reason of ["auth", "quota", "rate_limit"] as const) {
+		shared.mark("primary/" + reason, reason, 1000);
+		shared.mark("primary/" + reason, "timeout", 1100);
+		const { calls, outcome } = await review(reason, quota, false, true, 1200);
+		assert.deepEqual(calls, ["backup/" + reason]);
+		assert.deepEqual(outcome.evidence?.fallbackSkipped, [{ model: "primary/" + reason, reason, resetAt: reason === "rate_limit" ? 121000 : 1801000 }]);
+		assert.deepEqual((await review(reason, quota, false, false, 1200)).calls, ["primary/" + reason]);
+	}
+	shared.markModelUntil("backup/last", 5000);
+	const { outcome } = await review("last", quota, false, true, 1000);
+	assert.deepEqual(outcome.evidence?.fallbackSkipped, [{ model: "backup/last", reason: "quota", resetAt: 5000 }]);
+	assert.deepEqual((await review("rate_limit", quota, false, true, 121000)).calls, ["primary/rate_limit", "backup/rate_limit"]);
+});
+
+test("provider and model windows block even over a longer timeout, with actionable zero-call evidence", async () => {
+	const shared = sharedCooldown();
+	shared.mark("primary/window", "timeout", 1000);
+	shared.markProvider("primary", 3000);
+	shared.mark("backup/window", "network", 1000);
+	shared.markModelUntil("backup/window", 2000);
+	const { calls, outcome } = await review("window", quota, false, true, 1999);
+	assert.deepEqual(calls, []);
+	assert.equal(outcome.kind, "refused");
+	assert.deepEqual(outcome.evidence?.fallbackTried, []);
+	assert.deepEqual(outcome.evidence?.fallbackSkipped, [
+		{ model: "primary/window", reason: "quota", resetAt: 3000 },
+		{ model: "backup/window", reason: "quota", resetAt: 2000 },
+	]);
+	assert.deepEqual((await review("window", quota, false, true, 2000)).calls, ["backup/window"]);
+	assert.deepEqual((await review("window", quota, false, true, 3000)).calls, ["primary/window", "backup/window"]);
 });
 
 test("an exhausted chain names each attempted model without retrying the primary", async () => {

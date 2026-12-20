@@ -479,21 +479,34 @@ function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | 
 interface ReviewerChain {
 	deadline: ReturnType<typeof reviewerDeadline>;
 	tried: Set<string>;
+	skipped: Map<string, { model: string; reason: TerminalErrorCategory; resetAt: number }>;
 	retry?: TerminalErrorCategory;
 }
 
 /** Only the owner's explicit steps can replace the primary, under one deadline. */
 export async function runInProcessReviewer(request: InProcessReviewerRequest, deps: InProcessReviewerDeps): Promise<InProcessReviewerOutcome> {
 	if (!request.fallbacks?.length) return reviewerAttempt(request, deps);
-	const cooldown = sharedCooldown();
-	const chain: ReviewerChain = { deadline: reviewerDeadline(request), tried: new Set() };
+	const shared = sharedCooldown();
+	const chain: ReviewerChain = { deadline: reviewerDeadline(request), tried: new Set(), skipped: new Map() };
+	const cooldown = {
+		available(model: string, at: number) {
+			const limit = shared.activeLimit(model, at);
+			if (limit) chain.skipped.set(model, { model: model.slice(0, 512), ...limit });
+			else chain.skipped.delete(model);
+			return !limit;
+		},
+	};
 	const now = deps.now ?? Date.now;
 	let last: InProcessReviewerOutcome | undefined;
 	try {
 		for (;;) {
 			const pick = pickModel(request.selection, request.fallbacks, { cooldown, now: now(), tried: chain.tried });
-			if (!pick?.model) return last ?? refuse(INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
-				`All configured models for ${request.routingKey} are cooling down.`, { fallbackTried: [] });
+			if (!pick?.model) {
+				const fallbackSkipped = [...chain.skipped.values()];
+				if (last) return fallbackSkipped.length ? { ...last, evidence: { ...last.evidence, fallbackSkipped } } : last;
+				return refuse(INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
+					`All configured models for ${request.routingKey} are cooling down.`, { fallbackTried: [], fallbackSkipped });
+			}
 			chain.tried.add(pick.model);
 			chain.retry = undefined;
 			last = await reviewerAttempt(pick.fallback ? { ...request, selection: pick.model, thinking: pick.thinking } : request, deps, chain);
@@ -515,6 +528,7 @@ async function reviewerAttempt(request: InProcessReviewerRequest, deps: InProces
 	const snapshot = (): Record<string, unknown> => {
 		const evidence: Record<string, unknown> = { phase };
 		if (chain) evidence.fallbackTried = [...chain.tried];
+		if (chain?.skipped.size) evidence.fallbackSkipped = [...chain.skipped.values()];
 		/** Omit unavailable or invalid measurements rather than inventing a duration. */
 		const duration = (key: string, value: number | undefined) => {
 			if (typeof value === "number" && Number.isFinite(value) && value >= 0) evidence[key] = value;

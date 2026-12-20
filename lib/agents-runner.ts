@@ -615,8 +615,11 @@ function snapshotCandidate(raw: Record<string, unknown>, previous?: AgentEndEven
 			// Detach string slices from the potentially much larger source frame.
 			return structuredClone(end);
 		}
+		case "auto_retry_end":
+			// Pi announces retry success after the new assistant message_end.
+			return raw.success === true && previous?.outcome === "success" ? previous : undefined;
 		case "agent_start": case "turn_start": case "message_start": case "message_update":
-		case "auto_retry_start": case "auto_retry_end": case "agent_end": case "agent_settled":
+		case "auto_retry_start": case "agent_end": case "agent_settled":
 			return;
 		default:
 			return typeof raw.type === "string" ? previous : undefined;

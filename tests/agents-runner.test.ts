@@ -1406,7 +1406,8 @@ for (const split of [false, true]) {
 			stdout.write('],"willRetry":fal');
 			assert.equal(h.store.get(task.id)?.result, null);
 			assert.deepEqual(child.killed, []);
-			stdout.write("se}\r\n" + settlement);
+			stdout.write("se}\r");
+			stdout.write("\n" + settlement);
 		} else {
 			stdout.write(Buffer.concat([snapshot, Buffer.from("]}\n")]));
 			assert.equal(h.store.get(task.id)?.result, "final report");
@@ -1465,7 +1466,28 @@ test("a normal agent_end wins over the cached projection and consumes it", async
 	assert.match((await h.runner.waitFor(task.id)).error ?? "", /no usable assistant message_end/);
 });
 
-for (const boundary of ["missing", "turn_start", "agent_start", "message_start", "auto_retry_start", "recovered", "malformed", "truncated", "toolUse", "error", "aborted", "willRetry"]) {
+test("a successful Pi retry keeps its own message_end through auto_retry_end", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const failed = { ...report, stopReason: "error", errorMessage: "503 Service Unavailable", content: [] };
+	child.emit({ type: "message_end", message: failed });
+	child.emit({ type: "agent_end", messages: [failed], willRetry: true });
+	child.emit({ type: "auto_retry_start", attempt: 1 });
+	child.emit({ type: "agent_start" });
+	child.emit({ type: "message_end", message: report });
+	child.emit({ type: "auto_retry_end", success: true, attempt: 1 });
+	child.emit({ type: "turn_end", message: report, toolResults: [] });
+	const stdout = child.child.stdout as PassThrough;
+	stdout.write(oversizedSnapshot());
+	stdout.write('],"willRetry":false}\n' + settlement);
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED, done.error ?? "");
+	assert.equal(done.result, "final report");
+});
+
+for (const boundary of ["missing", "auto_retry_end", "turn_start", "agent_start", "message_start", "auto_retry_start", "recovered", "malformed", "truncated", "toolUse", "error", "aborted", "willRetry"]) {
 	test("oversized agent_end cannot reuse an earlier success: " + boundary, async () => {
 		const h = harness();
 		const task = h.runner.run(request());

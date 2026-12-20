@@ -156,11 +156,11 @@ import {
 	type ProfilePinSource,
 	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
-import { clearSessionProfileBinding, readSessionReviewerFallbacks, snapshotReviewerFallbacks, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
+import { type SessionProfileBinding, clearSessionProfileBinding, readSessionReviewerFallbacks, snapshotReviewerFallbacks, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
 import { clearSessionProfileDrafts, sessionProfileDrafts, type ProfileBaseline, type ProfileDraftValues, type SessionProfileDraft } from "../lib/session-profile-drafts.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
-import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
+import { createSessionProfileStartupBind, isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
 import type { SessionProfileAppendOutcome, SessionProfileAttachment } from "../lib/session-profile-append-controller.ts";
 import { freezeSessionProfileAtOwnStart, presentsEditedSnapshot, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveInheritedProfile, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
 import {
@@ -3612,12 +3612,17 @@ function profileReviewerFallbacks(owner: string): ReviewerFallbacks | undefined 
 	return store.status === "valid" ? store.file.profiles[owner] : undefined;
 }
 
-function freezeReviewerFallbacks(sessionId: string): void {
+// Only a live attachment that witnessed startup can restore its original
+// destinations. A replayed session ID or matching profile name is not enough.
+const startupReviewerFallbacks = new WeakMap<SessionProfileAttachment, { binding: SessionProfileBinding; chains: ReviewerFallbacks }>();
+
+function freezeReviewerFallbacks(sessionId: string, startupAttachment?: SessionProfileAttachment): void {
 	const binding = readSessionProfileBinding(sessionId);
 	if (!binding) return;
-	const chains = profileReviewerFallbacks(binding.name) ?? {};
-	snapshotReviewerFallbacks(sessionId, Object.fromEntries(Object.entries(chains).filter(([role]) =>
-		role.startsWith("review-") && binding.modelProfiles[role]?.model)));
+	const chains = Object.fromEntries(Object.entries(profileReviewerFallbacks(binding.name) ?? {}).filter(([role]) =>
+		role.startsWith("review-") && binding.modelProfiles[role]?.model));
+	snapshotReviewerFallbacks(sessionId, chains);
+	if (startupAttachment) startupReviewerFallbacks.set(startupAttachment, { binding, chains });
 }
 
 /**
@@ -8184,6 +8189,11 @@ async function handleProfilesClear(ctx: ExtensionContext): Promise<void> {
 				"warning",
 			);
 			return false;
+		}
+		const original = startupReviewerFallbacks.get(attachment);
+		if (original && typeof startup === "object" && owned() && isDeepStrictEqual(authority.binding, original.binding)
+			&& isDeepStrictEqual(readSessionProfileBinding(sessionId), original.binding)) {
+			snapshotReviewerFallbacks(sessionId, original.chains);
 		}
 		const what = prior.status === "bound" ? `session profile "${prior.binding.name}"` : prior.status === "cleared" ? "the recorded startup state" : "the unreadable session profile record";
 		const persistence = outcome.status === "persisted" ? "persisted in this session" : "not yet persisted; active only until detach or disk corroboration";
@@ -13722,9 +13732,12 @@ function createGentleAiExtensionForTesting(
 				appendSessionProfileStartupRecord(profileSession.attachment, startupProfile, ctx.sessionManager, permissionEnvironment);
 				if (startupProfile && startupProfile !== "none") {
 					const authority = readSessionProfileAuthority(ctx.sessionManager);
-					if (authority.available && authority.binding?.origin === startupProfile.origin &&
-						authority.binding.name === startupProfile.name && isDeepStrictEqual(authority.binding.modelProfiles, startupProfile.modelProfiles)) {
-						freezeReviewerFallbacks(profileSessionId);
+					// Compare the same normalized route shape the startup record stores
+					// (e.g. an omitted thinking level is not an own property).
+					const recorded = createSessionProfileStartupBind(startupProfile.origin, startupProfile.name, startupProfile.modelProfiles);
+					if (authority.available && authority.binding?.origin === recorded.origin &&
+						authority.binding.name === recorded.name && isDeepStrictEqual(authority.binding.modelProfiles, recorded.modelProfiles)) {
+						freezeReviewerFallbacks(profileSessionId, profileSession.attachment);
 					}
 				}
 			}

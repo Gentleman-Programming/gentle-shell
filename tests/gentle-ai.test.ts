@@ -6562,6 +6562,46 @@ test("a resume on a startup record with an orchestrator leaves the live orchestr
 	assert.ok(h.liveCalls.includes("model"), "Use in this session does switch it");
 });
 
+for (const thinking of [undefined, "high"] as const) {
+	test(`profiles clear restores only the live startup reviewer chain after disk edits (thinking: ${thinking ?? "omitted"})`, async (t) => {
+		const { emptyFallbacksFile, fallbacksFilePath, writeFallbacksFile } = await import("../lib/model-fallback-store.ts");
+		const role = "review-risk";
+		const profiles = { team: { [role]: { model: "openai/alpha" } }, fast: { [role]: { model: "openai/gamma" } } };
+		const h = profilesCommandHarness(t, profiles);
+		resetFrozenInheritedProfilesForTesting();
+		t.after(() => resetFrozenInheritedProfilesForTesting());
+		const save = (primary: string, backup: string) => {
+			writeFileSync(h.storePath, JSON.stringify({ kind: PROFILES_KIND, version: PROFILES_VERSION, active: "team",
+				profiles: { ...profiles, team: { [role]: { model: primary, thinking } } } }));
+			writeFallbacksFile(fallbacksFilePath(dirname(h.storePath)), { ...emptyFallbacksFile(), profiles: {
+				team: { [role]: [{ model: backup }] }, fast: { [role]: [{ model: "backup/fast" }] },
+			} });
+		};
+		save("openai/alpha", "backup/original");
+		const manager = SessionManager.create(h.ctx.cwd, join(h.ctx.cwd, "review-start-sessions"));
+		const ctx = { ...h.ctx, sessionManager: manager } as unknown as ExtensionCommandContext;
+		const check = (primary: string, backup?: string) => {
+			const routing = __testing.readReviewerRouting(ctx.cwd, manager.getSessionId());
+			assert.equal(routing.config[role]?.model, primary);
+			assert.deepEqual(routing.fallbacks?.[role], backup ? [{ model: backup }] : undefined);
+		};
+		await h.start({ type: "session_start", reason: "startup" }, ctx);
+		manager.appendMessage({ role: "user", content: "flush startup", timestamp: 1 });
+		check("openai/alpha", "backup/original");
+		await useInSession({ ...h, ctx }, "fast");
+		check("openai/gamma", "backup/fast");
+		save("openai/beta", "backup/replacement");
+		await h.run("clear", ctx);
+		check("openai/alpha", "backup/original");
+
+		// Reattaching the same session restores routing, not in-memory privileges.
+		await h.start({ type: "session_start", reason: "resume" }, ctx);
+		await useInSession({ ...h, ctx }, "fast");
+		await h.run("clear", ctx);
+		check("openai/alpha");
+	});
+}
+
 test("clear after a session's own start goes back to the defaults it started with", async (t) => {
 	const h = profilesCommandHarness(t, withFast);
 	resetFrozenInheritedProfilesForTesting();

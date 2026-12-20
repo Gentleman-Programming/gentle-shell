@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isExtensionContextActive } from "../lib/extension-ctx.ts";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "../lib/agent-home.ts";
 import { resolvePersonaMode, type PersonaMode } from "../lib/persona-config.ts";
 import { CLAUDE_BRIDGE_PROVIDER } from "../lib/bridge-cost.ts";
@@ -217,7 +218,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			if (!live || live.closed || !ctx) return false;
 			try { return ctx.sessionManager.getSessionId() === live.sessionId; } catch { return false; }
 		};
-		const current = (session: Live) => live === session && !session.closed;
+		const current = (session: Live) => live === session && !session.closed && isExtensionContextActive(session.ctx);
 
 		// S13: getEntryCount() is free; only a changed count reads the entries, and the
 		// fold walks just the new ones.
@@ -474,6 +475,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		};
 
 		const open = (ctx: ExtensionContext) => {
+			if (!isExtensionContextActive(ctx)) return;
 			const sessionId = ctx.sessionManager.getSessionId();
 			if (!sessionId) return;
 			const store = (options.store ?? createDesktopFeedStore)(agentDir, sessionId);
@@ -575,7 +577,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 					// The TUI's Esc Esc: in the TUI, ctx.abort() is pi's interrupt (queued
 					// messages go back to the editor), the same path the key takes.
 					working: () => { try { return current(session) && session.ctx.isIdle() === false; } catch { return false; } },
-					abortTurn: () => { session.ctx.abort(); },
+					abortTurn: () => { if (!current(session)) return; try { session.ctx.abort(); } catch { /* stale context */ } },
 					permissionMode: () => session.permission?.mode,
 					// Read the state now first: an activity no event announced still counts.
 					busyAt: (time) => { markActivity(session); return session.activity.busyAt(time); },
@@ -744,7 +746,9 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 		pi.on("agent_settled", (_event, ctx) => {
 			if (!owns(ctx)) return;
 			const session = live!;
-			if (ctx.isIdle?.() !== false) session.working = false;
+			let idle = true;
+			try { idle = ctx.isIdle?.() !== false; } catch { return; }
+			if (idle) session.working = false;
 			session.streaming = false;
 			markActivity(session);
 			refreshChanges(session);

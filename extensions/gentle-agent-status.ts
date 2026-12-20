@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isExtensionContextActive } from "../lib/extension-ctx.ts";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
 import { agentStatus, createAgentStatusStore, type AgentStatus } from "../lib/agent-status.ts";
 import { activeTodoTitle, herdrAgentLabel } from "../lib/herdr-activity.ts";
@@ -25,18 +26,23 @@ export function createAgentStatusExtension(options: Options = {}) {
 		const home = resolve(options.gentlePiConfigHome ?? gentlePiConfigHome(env));
 		const now = options.now ?? Date.now;
 		let owner: string | undefined;
-		let ctx: ExtensionContext;
+		let ctx: ExtensionContext | undefined;
 		let store: ReturnType<typeof createAgentStatusStore> | ReturnType<NonNullable<Options["store"]>> | undefined;
 		let working = false; let taskActive = false; let blocked = 0; let enabled = true;
 		let tasks: unknown = []; let last = ""; let refreshed = -Infinity;
 		let cancel: (() => void) | undefined; let stop: (() => void) | undefined;
 		let subscriptions: Array<() => void> = [];
-		const owns = (context: ExtensionContext) => owner !== undefined && context.sessionManager.getSessionId() === owner;
+		const owns = (context: ExtensionContext) => {
+			if (owner === undefined) return false;
+			try { return context.sessionManager.getSessionId() === owner; } catch { return false; }
+		};
 		const flush = () => {
 			cancel = undefined;
-			if (!owner || !store) return;
+			if (!owner || !store || !isExtensionContextActive(ctx)) return;
+			let cwd: string;
+			try { cwd = ctx.cwd; } catch { return; }
 			const title = enabled && taskActive ? activeTodoTitle(tasks) : null;
-			const input = { agent: herdrAgentLabel(env), session: owner, pid: process.pid, cwd: ctx.cwd,
+			const input = { agent: herdrAgentLabel(env), session: owner, pid: process.pid, cwd,
 				state: blocked > 0 ? "blocked" as const : working ? "working" as const : "idle" as const,
 				task: title ? { title } : null };
 			const key = JSON.stringify(input); const time = now();
@@ -53,13 +59,13 @@ export function createAgentStatusExtension(options: Options = {}) {
 			cancel?.(); cancel = undefined; stop?.(); stop = undefined;
 			for (const unsubscribe of subscriptions) unsubscribe(); subscriptions = [];
 			try { store?.remove(); } catch { /* Never break shutdown. */ }
-			store = undefined; owner = undefined;
+			store = undefined; owner = undefined; ctx = undefined;
 		};
 		pi.on("session_start", (_event, context) => {
 			close();
-			if (context.mode !== "tui" || !context.hasUI) return;
+			if (!isExtensionContextActive(context) || context.mode !== "tui" || !context.hasUI) return;
 			ctx = context; owner = ctx.sessionManager.getSessionId();
-			if (!owner) return;
+			if (!owner) { ctx = undefined; return; }
 			try { store = (options.store ?? createAgentStatusStore)(home, owner); } catch { owner = undefined; return; }
 			working = ctx.isIdle() === false; taskActive = working; blocked = 0; last = ""; refreshed = -Infinity;
 			tasks = replayTodo(ctx.sessionManager.getBranch()).tasks;
@@ -82,18 +88,22 @@ export function createAgentStatusExtension(options: Options = {}) {
 		pi.on("agent_start", (_event, context) => { if (owns(context)) { working = true; taskActive = true; publish(); } });
 		pi.on("agent_settled", (_event, context) => {
 			if (!owns(context)) return;
-			taskActive = false; if (context.isIdle() === true) working = false; publish();
+			taskActive = false;
+			try { if (context.isIdle() === true) working = false; } catch { return; }
+			publish();
 		});
 		pi.on("session_tree", (_event, context) => {
 			if (!owns(context)) return;
-			taskActive = false; tasks = replayTodo(context.sessionManager.getBranch()).tasks; publish();
+			taskActive = false;
+			try { tasks = replayTodo(context.sessionManager.getBranch()).tasks; } catch { return; }
+			publish();
 		});
 		pi.on("tool_execution_end", (event, context) => {
 			if (!owns(context) || event.toolName !== "todo" || event.isError) return;
 			const details = (event.result as { details?: { gentleTodo?: { tasks?: unknown }; error?: unknown } })?.details;
 			if (details && Object.hasOwn(details, "gentleTodo") && !details.error) { tasks = details.gentleTodo?.tasks; publish(); }
 		});
-		pi.on("session_shutdown", (_event, context) => { if (owns(context)) close(); });
+		pi.on("session_shutdown", (_event, context) => { if (!isExtensionContextActive(context) || owns(context)) close(); });
 	};
 }
 export default createAgentStatusExtension();

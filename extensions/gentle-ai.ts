@@ -14030,7 +14030,7 @@ function createGentleAiExtensionForTesting(
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
-		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1") return;
+		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD === "1" || !isCommandContextActive(ctx)) return;
 		const sessionKey = pendingReviewConsentSessionKey(ctx, pendingReviewConsentFallbackKey);
 		const namedRuns = verifierSettleNamedRuns.get(sessionKey) ?? 0;
 		if (namedRuns > 0) verifierSettleNamedRuns.set(sessionKey, namedRuns - 1);

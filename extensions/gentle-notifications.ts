@@ -28,7 +28,10 @@ export function createNotificationExtension(pi: ExtensionAPI, deps: Notification
 	const visualNotice = deps.visualNotice ?? (() => resolveVisualSettings().settings.visibility.contextWarning);
 	let runId: string | undefined; let sessionId: string | undefined; let attachedAt = 0;
 	let contextRunId: string | undefined; let contextSequence = 0;
-	const valid = (ctx: ExtensionContext) => owner.allowed(ctx) && ctx.sessionManager.getSessionId() === sessionId;
+	const valid = (ctx: ExtensionContext) => {
+		try { return owner.allowed(ctx) && ctx.sessionManager.getSessionId() === sessionId; }
+		catch { return false; }
+	};
 	/** One sound and one optional visual notice per high episode; the latch owns rearming. */
 	const evaluateContextHigh = (ctx: ExtensionContext): void => {
 		if (!valid(ctx) || !sessionId || !contextRunId) return;

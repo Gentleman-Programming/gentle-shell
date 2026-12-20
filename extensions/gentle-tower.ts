@@ -5,6 +5,7 @@
 
 import { execFile } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isExtensionContextActive, isStaleContextError } from "../lib/extension-ctx.ts";
 import type { TowerServer } from "../lib/tower-server.ts";
 import { openInBrowser, openTowerServer, TOWER_WEB_DIR, TowerNotBuiltError } from "../lib/tower-open.ts";
 import { discoverDesktopAgentsService } from "../lib/desktop-agents-service.ts";
@@ -87,7 +88,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 
 	const publish = () => {
 		timer = undefined;
-		if (!ctx || !sessionId) return;
+		if (!ctx || !sessionId || !isExtensionContextActive(ctx)) return;
 		try {
 			const branch = ctx.sessionManager.getBranch() as readonly unknown[];
 			const stats = collectSessionStats(branch);
@@ -134,14 +135,19 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	/** An unreadable mode is shown as unknown, never as the last one seen. */
 	/** Re-reads the mode, updates the published one, and returns this read's own value. */
 	const refreshPermission = async (): Promise<string | undefined> => {
-		if (!yolo?.readSnapshot) return undefined;
+		const owner = sessionId;
+		if (!yolo?.readSnapshot || !owner) return undefined;
 		const mode = await readMode();
+		if (sessionId !== owner || !isExtensionContextActive(ctx)) return undefined;
 		if (mode !== permission) { permission = mode; schedule(); }
 		return mode;
 	};
 	const refreshReview = async (cwd: string) => {
+		const owner = sessionId;
+		if (!owner) return;
 		try {
 			const status = JSON.parse(await reviewCli(["review", "mode", "status", "--json"], cwd))?.status?.effective;
+			if (sessionId !== owner || !isExtensionContextActive(ctx)) return;
 			const next = status === "on" || status === "off" ? status : undefined;
 			if (next !== review) { review = next; schedule(); }
 		} catch { /* gentle-ai missing: no switch */ }
@@ -210,7 +216,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 		}
 	};
 	const drainInbox = async () => {
-		if (busy || !ctx || !sessionId) return;
+		if (busy || !ctx || !sessionId || !isExtensionContextActive(ctx)) return;
 		busy = true;
 		const c = ctx;
 		batch = [];
@@ -218,15 +224,21 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 		try {
 			// Each action stands alone: one failure is reported and the rest still run.
 			for (const action of consumeTowerActions(dir, sessionId)) {
+				if (ctx !== c || !isExtensionContextActive(c)) break;
 				try { await execute(action, c); }
-				catch (error) { say(`Could not ${ACTION_LABEL[action.type]}: ${error instanceof Error ? error.message : String(error)}`, false); }
+				catch (error) {
+					if (ctx !== c || !isExtensionContextActive(c) || isStaleContextError(error)) break;
+					say(`Could not ${ACTION_LABEL[action.type]}: ${error instanceof Error ? error.message : String(error)}`, false);
+				}
 			}
 		} catch { /* an unreadable inbox never disturbs the session */ }
 		finally {
 			const done = batch;
 			batch = undefined;
 			busy = false;
-			if (done.length) say(done.map((n) => n.text).join(" · "), done.every((n) => n.ok));
+			if (ctx !== c || !isExtensionContextActive(c)) {
+				// Session was replaced or shut down while draining; drop stale notices.
+			} else if (done.length) say(done.map((n) => n.text).join(" · "), done.every((n) => n.ok));
 			// A message that went through clears an older failure, so it does not read as this one's.
 			else if (delivered && notice) { notice = undefined; schedule(); }
 		}
@@ -246,6 +258,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 
 	pi.on("session_start", async (_event, c) => {
 		stop();
+		if (!isExtensionContextActive(c)) { ctx = undefined; sessionId = undefined; return; }
 		ctx = c;
 		sessionId = c.sessionManager.getSessionId();
 		schedule();
@@ -253,15 +266,15 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 		inbox.unref?.();
 		void refreshReview(c.sessionManager.getCwd());
 		const [found, adapter] = await Promise.all([discoverDesktopAgentsService(pi, c), discoverYoloUiAdapter(pi, c)]);
-		if (ctx !== c) { found?.dispose(); adapter?.dispose(); return; }
+		if (ctx !== c || !isExtensionContextActive(c)) { found?.dispose(); adapter?.dispose(); return; }
 		agents = found;
 		yolo = adapter;
 		stopObserving = found?.observe(() => schedule());
 		await refreshPermission();
-		schedule();
+		if (ctx === c && isExtensionContextActive(c)) schedule();
 	});
 	for (const name of ["turn_end", "agent_end", "tool_execution_end", "model_select"] as const) {
-		pi.on(name as "turn_end", (_event, c) => { ctx = c; schedule(); });
+		pi.on(name as "turn_end", (_event, c) => { if (!isExtensionContextActive(c)) return; ctx = c; schedule(); });
 	}
 	pi.events.on(TODO_PROGRESS_EVENT, () => schedule());
 	for (const name of QUESTION_EVENTS) pi.events.on(name, (data) => { waiting = (data as { active?: boolean })?.active === true; schedule(); });

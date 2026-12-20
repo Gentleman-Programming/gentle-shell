@@ -118,12 +118,13 @@ test("large foreground tool arguments still identify the target in status", asyn
 
 for (const period of [1, 2, 3, 4]) {
 	test(`background tool loop of period ${period} stops once and releases the queue after exit`, async () => {
-		const h = harness({ maxConcurrency: 1, exitOnKill: false });
+		const h = harness({ maxConcurrency: 1, exitOnKill: false, stallTimeoutMs: 300_000 });
 		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
 		const queued = h.runner.run(request());
 		await tick();
 		const child = h.children[0];
 		for (let i = 0; i < 8 * period; i++) {
+			if (i === 1) h.advance(180_000);
 			assert.deepEqual(child.killed, []);
 			poll(child, i, `secret-${i % period}`, period === 1 ? "pending".repeat(10000) : "pending");
 			child.emit({ type: "auto_compaction_end" });
@@ -136,7 +137,7 @@ for (const period of [1, 2, 3, 4]) {
 		await tick();
 		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
 		const error = h.store.get(task.id)?.error ?? "";
-		assert.match(error, /tool.*loop/i);
+		assert.match(error, /tool.*loop.*no progress.*3 min/i);
 		assert.doesNotMatch(error, /secret/);
 		assert.deepEqual(h.finishes, [task.id]);
 		assert.equal(h.store.get(queued.id)?.status, TASK_STATUS.RUNNING);
@@ -144,6 +145,24 @@ for (const period of [1, 2, 3, 4]) {
 		await tick();
 	});
 }
+
+test("unchanged polls survive eight repeats and reset the grace period on progress", async () => {
+	const h = harness({ stallTimeoutMs: 300_000 });
+	const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	const child = h.children[0];
+	for (let i = 0; i < 40; i++) poll(child, i, "status");
+	h.advance(170_000);
+	poll(child, 40, "status");
+	assert.deepEqual(child.killed, []);
+	for (let i = 41; i < 81; i++) poll(child, i, "status", "building");
+	h.advance(20_000);
+	poll(child, 81, "status", "building");
+	assert.deepEqual(child.killed, []);
+	h.advance(160_000);
+	poll(child, 82, "status", "building");
+	assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+});
 
 test("changing background polls and repeated foreground calls do not trigger the loop guard", async () => {
 	const h = harness();

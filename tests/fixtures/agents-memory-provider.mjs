@@ -14,8 +14,10 @@ export default function register(pi) {
 		});
 	}
 	tool("mcp__fixture__mem_save");
-	const resources = process.env.FIXTURE_RESOURCES === "1"
-		? ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"] : [];
+	// Register resources even without an exact MCP grant: those workers rely on
+	// --exclude-tools, not Pi's MCP allowlist, to hide nested resource tools.
+	const resources = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
+	const probeResources = process.env.FIXTURE_RESOURCES === "1";
 	for (const name of resources) tool(name);
 	if (!process.env.FIXTURE_COMPANION) tool("mem_save");
 
@@ -29,13 +31,16 @@ export default function register(pi) {
 			const names = pi.getAllTools().map(tool => tool.name);
 			const result = context.messages.find(m => m.role === "toolResult" && m.toolName === "mem_save");
 			const receipt = !!result && !result.isError && JSON.stringify(result.content).includes("offline-receipt");
-			const calls = resources.length ? resources : ["mem_save"];
-			const report = resources.length ? {
+			const calls = probeResources ? resources : ["mem_save"];
+			const registry = {
 				nested: names.includes("mcp__fixture__mem_save"),
 				registered: resources.filter(name => names.includes(name)),
+			};
+			const report = probeResources ? {
+				...registry,
 				attempted: resources.filter(name => context.messages.some(m => m.role === "toolResult" && m.toolName === name)),
 				succeeded: resources.filter(name => context.messages.some(m => m.role === "toolResult" && m.toolName === name && !m.isError)),
-			} : { attempted: !!result, receipt, direct: names.includes("mem_save"), nested: names.includes("mcp__fixture__mem_save") };
+			} : { ...registry, attempted: !!result, receipt, direct: names.includes("mem_save") };
 			const message = {
 				role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
 				content: first ? calls.map(name => ({ type: "toolCall", id: "call-" + name, name,

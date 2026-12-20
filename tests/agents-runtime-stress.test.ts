@@ -211,7 +211,7 @@ for (const scenario of ["allowed", "removed", "exact only", "exact plus read", "
 				? readFileSync(ledger, "utf8").trim().split("\n").map(row => JSON.parse(row).name) : [];
 			assert.deepEqual(writes.sort(), [...explicit].sort());
 		} else {
-			assert.deepEqual(JSON.parse(done.result!), { attempted: true, receipt: granted, direct: granted, nested: false });
+			assert.deepEqual(JSON.parse(done.result!), { attempted: true, receipt: granted, direct: granted, nested: false, registered: [] });
 			if (granted) {
 				const rows = readFileSync(ledger, "utf8").trim().split("\n");
 				assert.equal(rows.length, 1);

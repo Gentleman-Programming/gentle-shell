@@ -51,7 +51,7 @@ jobs:
       - name: Run agent runtime regressions
         run: >-
           node --experimental-strip-types --test
-          tests/review-host-relay-bounds.test.ts
+          tests/review-host-relay-bounds.test.ts tests/reviewer-profile-fallback.test.ts
           tests/orchestrator-presence.test.ts tests/agents-runner.test.ts
           tests/gentle-agents.test.ts tests/background-subagents-default-mode.test.ts
           tests/agents-runtime-stress.test.ts tests/agents-runner-drain.test.ts

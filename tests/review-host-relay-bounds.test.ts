@@ -15,6 +15,7 @@ import {
 const FAKE_CLI = `
 const fs = require("node:fs");
 const stage = process.argv.includes("--materialize=true") ? "materialize" : "submit";
+if (process.env.TRACE_RELAY) fs.appendFileSync("trace", stage + ";");
 if (stage === "submit") fs.writeFileSync("submitted", process.argv.at(-1).slice("--input=".length));
 if (stage === process.env.FLOOD_STAGE) {
 	process[process.env.FLOOD_STREAM].write(Buffer.alloc(Number(process.env.FLOOD_BYTES), 0xff));
@@ -82,3 +83,53 @@ for (const stage of ["materialize", "submit"]) {
 		});
 	}
 }
+
+test("a bound reviewer uses only its own explicit chain between materialization and submission", async t => {
+	const { __testing } = await import("../extensions/gentle-ai.ts");
+	const { bindSessionProfile, clearSessionProfileBinding } = await import("../lib/session-profile-binding.ts");
+	const { emptyFallbacksFile, fallbacksFilePath, writeFallbacksFile } = await import("../lib/model-fallback-store.ts");
+	const base = request(t, "none", "stdout", 0);
+	const root = base.targetCwd!;
+	const previous = process.env.GENTLE_PI_CONFIG_HOME;
+	process.env.GENTLE_PI_CONFIG_HOME = root;
+	t.after(() => {
+		clearSessionProfileBinding("profile-relay");
+		if (previous === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
+		else process.env.GENTLE_PI_CONFIG_HOME = previous;
+	});
+	bindSessionProfile("profile-relay", "owner", {
+		"review-reliability": { model: "first/model" }, "review-risk": { model: "first/other" },
+	});
+	writeFallbacksFile(fallbacksFilePath(root), { ...emptyFallbacksFile(), profiles: {
+		owner: { "*": [{ model: "ambient/default" }], "review-reliability": [{ model: "next/model" }] },
+		other: { "review-reliability": [{ model: "foreign/model" }] },
+	} });
+	const routing = __testing.readReviewerRouting(root, "profile-relay");
+	const select = (lens: string) => __testing.reviewHostRelaySelection(lens, routing.config, routing.source, routing.fallbacks);
+	assert.equal(select("risk").fallbacks, undefined);
+	const forecast = (acknowledged: boolean, binding: string) => __testing.reviewerRunPlan(
+		[{ lens: "reliability" }, { lens: "risk" }], routing, acknowledged, [root, binding]);
+	assert.equal(forecast(false, "bound").modelRuns, 3);
+	assert.equal(forecast(true, "other").authorized, false);
+	assert.equal(forecast(true, "bound").authorized, true);
+	assert.equal(forecast(true, "bound").authorized, false, "a previous forecast is not reusable");
+	const attempts: string[] = [];
+	const result = await runReviewHostRelaySlot({
+		...base, ...select("reliability"), environment: { ...base.environment, TRACE_RELAY: "1" },
+		reviewerRegistry: {
+			...base.reviewerRegistry!,
+			find: (provider, id) => ({ provider, id }) as never,
+			getProvider: provider => ({
+				streamSimple: () => {
+					attempts.push(provider);
+					return { result: async () => (provider === "first" ?
+						{ stopReason: "error", content: [], errorMessage: "usage limit reached" } :
+						{ stopReason: "stop", content: [{ type: "text", text: "verdict" }] }) as never };
+				},
+			}),
+		},
+	});
+	assert.equal(result.reviewerEvidence?.reviewerModel, "next/model");
+	assert.deepEqual(attempts, ["first", "next"]);
+	assert.equal(readFileSync(join(root, "trace"), "utf8"), "materialize;submit;");
+});

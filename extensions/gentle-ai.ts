@@ -1,5 +1,5 @@
 import { isEnvFilePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
-import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbacksFile, setChain, writeFallbacksFile, type FallbackStep } from "../lib/model-fallback-store.ts";
+import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbacksFile, setChain, writeFallbacksFile, type FallbackStep, type FallbackChain } from "../lib/model-fallback-store.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -3605,11 +3605,13 @@ function readReviewerModelConfig(cwd: string, sessionId: string | undefined, ses
 	return readReviewerRouting(cwd, sessionId, sessionCwd).config;
 }
 
+type ReviewerFallbacks = Readonly<Record<string, FallbackChain>>;
+
 /**
  * The reviewer routing snapshot and the fixed name of where it came from, so a
  * fail-closed refusal can say which routing omitted the lens (gentle-shell#2163).
  */
-function readReviewerRouting(cwd: string, sessionId: string | undefined, sessionCwd: string = cwd): { config: AgentModelConfig; source: string } {
+function readReviewerRouting(cwd: string, sessionId: string | undefined, sessionCwd: string = cwd): { config: AgentModelConfig; source: string; fallbacks?: ReviewerFallbacks } {
 	const resolution = resolveSessionProfile({ sessionId, cwd: sessionCwd, configHome: gentleAiConfigHome() });
 	// A target in another Git repository keeps its own pin layers, as launches do.
 	const target = readProfilePinStatus(cwd)?.commonDir;
@@ -3620,9 +3622,19 @@ function readReviewerRouting(cwd: string, sessionId: string | undefined, session
 	// An explicit binding carries its full modelProfiles (orchestrator included) to
 	// the fallback below; sessionProfileRoutingAt role-routes it, and launches must
 	// never see the orchestrator key (gentle-shell#2742, section 8).
-	const routed = resolution.kind === "live" ? pinnedEffectiveModelConfig(cwd)
+	// Resolve the owner and its entries together. A profile-less frozen session
+	// cannot borrow the global chain, even when a later profile has the same model.
+	const targetOptions = { cwd, configHome: gentleAiConfigHome(), foreignRepository };
+	const pin = resolution.kind === "live" || (resolution.kind === "inherited" && !resolution.profile && foreignRepository)
+		? resolveProfilePin(targetOptions) : undefined;
+	const followed = resolution.kind === "follow" ? resolveInheritedProfile(targetOptions) : undefined;
+	const routed = resolution.kind === "live" ? pin?.modelProfiles
 		: resolution.kind === "explicit" ? resolution.modelProfiles
-		: sessionProfileRoutingAt(resolution, { cwd, configHome: gentleAiConfigHome(), foreignRepository });
+		: resolution.kind === "follow" ? followed?.modelProfiles
+		: resolution.profile ? sessionProfileRoutingAt(resolution, targetOptions) : pin?.modelProfiles;
+	const owner = resolution.kind === "explicit" ? resolution.name
+		: resolution.kind === "follow" ? followed?.name
+		: pin?.profile ?? (resolution.kind === "inherited" || resolution.profile?.origin === "global" ? resolution.profile?.name : undefined);
 	// Without a binding, pin or frozen profile the reviewer reads the global
 	// effective routing the models panel shows and launches use (gentle-shell#2163,
 	// #1731); an explicit snapshot stays whole and never borrows from it. It is
@@ -3644,7 +3656,16 @@ function readReviewerRouting(cwd: string, sessionId: string | undefined, session
 			?? (resolution.profile === undefined ? undefined : readFrozenDefaultOrchestrator(sessionId))
 		: undefined;
 	if (orchestrator !== undefined) config.orchestrator = { ...orchestrator };
-	return { config, source };
+	if (!owner) return { config, source };
+	const store = readFallbacksFile(fallbacksFilePath(targetOptions.configHome));
+	const chains = store.status === "valid" ? store.file.profiles[owner] : undefined;
+	if (!chains) return { config, source };
+	// A materialized global override may have replaced the active profile's
+	// assignment. It must not inherit that profile's alternate destinations.
+	const assigned = routed ?? (resolution.kind === "live" ? resolution.profile?.modelProfiles : undefined);
+	const fallbacks = Object.fromEntries(Object.entries(chains).filter(([role]) =>
+		role.startsWith("review-") && assigned?.[role]?.model && assigned[role].model === config[role]?.model));
+	return { config, source, fallbacks };
 }
 
 /** The routing in effect once the pin is set aside: what a global save materializes. */
@@ -8383,7 +8404,7 @@ const REVIEW_CAPTURE_PARAMETERS = {
 		},
 		reviewerRunAcknowledged: {
 			type: "boolean",
-			description: "Required only after the one-slot materialize reviewer forecast; authorizes exactly one Pi host-relay run.",
+			description: "Required only after the one-slot materialize reviewer forecast; authorizes one Pi host relay up to the forecast model-run ceiling.",
 		},
 		correctionLines: {
 			type: "integer",
@@ -8412,7 +8433,7 @@ const REVIEW_CAPTURE_GROUP_PARAMETERS = {
 	properties: {
 		lineageId: { type: "string", minLength: 1, description: "Exact lineage from the current provider-issued collect transition." },
 		collectBindings: { type: "array", minItems: 1, items: REVIEW_JSON_ARGUMENT, description: "Ordered JSON objects or serialized exact copies of the complete current STATUS materialize reviewer collect set; never mix, reorder, or alter bindings." },
-		reviewerRunAcknowledged: { type: "boolean", description: "Required after the one group forecast; authorizes exactly the forecast reviewer runs." },
+		reviewerRunAcknowledged: { type: "boolean", description: "Required after the one group forecast; authorizes up to the forecast reviewer runs." },
 		workspaceRoot: { type: "string", description: "Optional existing Git worktree root, confined as the controller's workspaceRoot." },
 	},
 } as const;
@@ -10543,7 +10564,7 @@ function reviewHostRelayFailureReport(error: ReviewHostRelayError): Record<strin
 // gentle-shell#2163: a caller that knows where the snapshot came from passes
 // it, so the relay's refusal names the routing source and whether the entry
 // is missing or only lacks a model.
-function reviewHostRelaySelection(lens: string | undefined, config: AgentModelConfig, source?: string): { selection?: string; thinking?: string; tier?: AgentRoutingEntry["tier"]; routingKey: string; routingSource?: string; routingEntryMissing?: boolean } {
+function reviewHostRelaySelection(lens: string | undefined, config: AgentModelConfig, source?: string, chains?: ReviewerFallbacks): { selection?: string; fallbacks?: FallbackChain; thinking?: string; tier?: AgentRoutingEntry["tier"]; routingKey: string; routingSource?: string; routingEntryMissing?: boolean } {
 	const routingKey = lens === undefined || lens.length === 0 ? "review capture" : lens.startsWith("review-") ? lens : `review-${lens}`;
 	const entry = config[routingKey];
 	let model = typeof entry === "object" && entry !== null && typeof (entry as AgentRoutingEntry).model === "string" && (entry as AgentRoutingEntry).model!.length > 0 ? (entry as AgentRoutingEntry).model : undefined;
@@ -10576,6 +10597,8 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 	}
 	return {
 		...(model === undefined ? {} : { selection: model }),
+		// Neither a wildcard nor an inherited orchestrator is a role-specific assignment.
+		...(entry?.model && chains?.[routingKey]?.length ? { fallbacks: chains[routingKey] } : {}),
 		...(thinking === undefined ? {} : { thinking }),
 		...(entry?.tier === undefined ? {} : { tier: entry.tier }),
 		routingKey,
@@ -10719,9 +10742,32 @@ function reviewerAuthorityBlocked(tool: string, manager: SessionProfileLifecycle
 	}
 }
 
+// A boolean acknowledgement predates fallback chains. It must not silently
+// authorize extra attempts after a binding, session or routing change. Store
+// only bounded digests; restart and eviction require a fresh forecast.
+const pendingReviewerForecasts = new Map<string, string>();
+function reviewerRunPlan(slots: readonly Pick<ReviewHostRelaySlot, "routingKey" | "lens">[],
+	routing: ReturnType<typeof readReviewerRouting>, acknowledged: boolean | undefined, binding: unknown[]) {
+	const launches = slots.map(slot => reviewHostRelaySelection(slot.routingKey ?? slot.lens, routing.config, routing.source, routing.fallbacks));
+	const modelRuns = launches.reduce((sum, launch) => sum + 1
+		+ (launch.fallbacks?.filter(step => step.model !== launch.selection).length ?? 0), 0);
+	const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const key = digest(binding);
+	const previous = pendingReviewerForecasts.get(key);
+	pendingReviewerForecasts.delete(key);
+	const plan = digest(launches);
+	const authorized = acknowledged === true && (modelRuns === slots.length || previous === plan);
+	if (!authorized && modelRuns > slots.length) {
+		if (pendingReviewerForecasts.size >= 256) pendingReviewerForecasts.delete(pendingReviewerForecasts.keys().next().value!);
+		pendingReviewerForecasts.set(key, plan);
+	}
+	return { authorized, modelRuns, launches };
+}
+
 /** Relay one bound capture and preserve execution facts through admission or closure. */
 async function executeReviewHostRelayCapture(
 	slot: ReviewHostRelaySlot,
+	launch: ReturnType<typeof reviewHostRelaySelection>,
 	nativeReviewCli: NativeReviewCli,
 	cwd: string,
 	binding: ReviewLastEventClosureBinding,
@@ -10736,8 +10782,6 @@ async function executeReviewHostRelayCapture(
 	reviewerSessionId?: string,
 	implicitWorkspaceRoot?: string,
 	getReviewerTransport?: () => ReviewHostRelayRequest["reviewerTransport"],
-	// The session's own directory, so a review of another repository routes like a launch there.
-	sessionCwd: string = cwd,
 ): Promise<Record<string, unknown>> {
 	try {
 		if (slot.submission === undefined) {
@@ -10748,31 +10792,16 @@ async function executeReviewHostRelayCapture(
 			);
 		}
 		const reviewerTransport = getReviewerTransport?.();
-		const result = await activeReviewHostRelayRunner((() => {
-			// gentle-pi#311 P2 / P3: the lens's (or, for a v9 host-mediated role
-			// slot, the fixed review-refuter/review-validator routing key's)
-			// user-owned completion selection rides the request alongside the
-			// live model registry; the relay validates and refuses a missing
-			// registry or a routing entry with no configured model typed before
-			// anything launches, never a fallback to a child.
-			// gentle-shell#1544: a repository profile pin re-anchors the whole reviewer
-			// routing, so the relay resolves the pinned profile wholesale before the
-			// global routing. A pin that omits a required role stays omitted: the
-			// typed reviewer-config-invalid refusal below is fail-closed, never a
-			// silent per-role fallback to another account's routing.
-			const reviewerRouting = readReviewerRouting(cwd, reviewerSessionId, sessionCwd);
-			const launch = reviewHostRelaySelection(slot.routingKey ?? slot.lens, reviewerRouting.config, reviewerRouting.source);
-			return {
-				captureArgumentTokens: slot.captureArgumentTokens,
-				targetCwd: cwd,
-				submission: slot.submission,
-				...launch,
-				...(modelRegistry === undefined ? {} : { reviewerRegistry: modelRegistry }),
-				...(reviewerSessionId === undefined ? {} : { reviewerSessionId }),
-				...(reviewerTransport === undefined ? {} : { reviewerTransport }),
-				...(signal === undefined ? {} : { signal }),
-			};
-		})());
+		const result = await activeReviewHostRelayRunner({
+			captureArgumentTokens: slot.captureArgumentTokens,
+			targetCwd: cwd,
+			submission: slot.submission,
+			...launch,
+			...(modelRegistry === undefined ? {} : { reviewerRegistry: modelRegistry }),
+			...(reviewerSessionId === undefined ? {} : { reviewerSessionId }),
+			...(reviewerTransport === undefined ? {} : { reviewerTransport }),
+			...(signal === undefined ? {} : { signal }),
+		});
 		const hostRelay = {
 			transport: "pi_host_relay",
 			...(slot.lens === undefined ? {} : { lens: slot.lens }),
@@ -11431,23 +11460,27 @@ async function executeReviewCaptureOperationImpl(
 	const hostRelaySlots = reviewHostRelaySlots([selected.input]);
 	if (hostRelaySlots.length === 1) {
 		if (parameters.correctionLines !== undefined) return captureBindingRejected("correctionLines is valid only for a correction-plan capture");
-		if (parameters.reviewerRunAcknowledged !== true) {
+		if (parameters.reviewerRunAcknowledged === true) {
+			const blocked = reviewerAuthorityBlocked("gentle_review_capture", sessionManager);
+			if (blocked !== undefined) return blocked;
+		}
+		const plan = reviewerRunPlan(hostRelaySlots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
+			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding]);
+		if (!plan.authorized) {
 			return {
 				tool: "gentle_review_capture",
 				status: "blocked",
 				outcome: "reviewer-model-run-forecast",
 				cost_forecast: {
 					transport: "pi_host_relay",
-					model_runs: 1,
+					model_runs: plan.modelRuns,
 					lenses: hostRelaySlots[0]!.lens === undefined ? [] : [hostRelaySlots[0]!.lens],
 				},
 				mutation_performed: false,
 				mutation_outcome: "none",
 			};
 		}
-		const blocked = reviewerAuthorityBlocked("gentle_review_capture", sessionManager);
-		if (blocked !== undefined) return blocked;
-		return withCorrectionTarget(await executeReviewHostRelayCapture(hostRelaySlots[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport, sessionCwd));
+		return withCorrectionTarget(await executeReviewHostRelayCapture(hostRelaySlots[0]!, plan.launches[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport));
 	}
 
 	// gentle-pi#311 P3: gentle-ai's v9 contract renders the refuter and
@@ -11459,14 +11492,18 @@ async function executeReviewCaptureOperationImpl(
 	const hostMediatedRoleSlots = reviewHostMediatedRoleSlots([selected.input]);
 	if (hostMediatedRoleSlots.length === 1) {
 		if (parameters.correctionLines !== undefined) return captureBindingRejected("correctionLines is valid only for a correction-plan capture");
-		if (parameters.reviewerRunAcknowledged !== true) {
+		if (parameters.reviewerRunAcknowledged === true) {
+			const blocked = reviewerAuthorityBlocked("gentle_review_capture", sessionManager);
+			if (blocked !== undefined) return blocked;
+		}
+		const plan = reviewerRunPlan(hostMediatedRoleSlots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
+			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding]);
+		if (!plan.authorized) {
 			return { tool: "gentle_review_capture", status: "blocked", outcome: "reviewer-model-run-forecast",
-    cost_forecast: { transport: "pi_host_relay", model_runs: 1, roles: [hostMediatedRoleSlots[0]!.routingKey] },
+    cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, roles: [hostMediatedRoleSlots[0]!.routingKey] },
     mutation_performed: false, mutation_outcome: "none" };
 		}
-		const blocked = reviewerAuthorityBlocked("gentle_review_capture", sessionManager);
-		if (blocked !== undefined) return blocked;
-		return withCorrectionTarget(await executeReviewHostRelayCapture(hostMediatedRoleSlots[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport, sessionCwd));
+		return withCorrectionTarget(await executeReviewHostRelayCapture(hostMediatedRoleSlots[0]!, plan.launches[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport));
 	}
 
 	if (selected.input.captureOperation === "review.capture-correction-plan") {
@@ -11578,27 +11615,28 @@ async function executeReviewCaptureGroupOperationImpl(
 	const { cwd, implicitWorkspaceRoot, status, route, freshStatus } = preparedContext;
 	const group = selectExactReviewCaptureGroup(status, parameters.lineageId, canonicalBindings);
 	if (!isSelectedReviewCaptureGroup(group)) return group;
-	if (parameters.reviewerRunAcknowledged !== true) {
+	if (parameters.reviewerRunAcknowledged === true) {
+		const blocked = reviewerAuthorityBlocked("gentle_review_capture_group", sessionManager);
+		if (blocked !== undefined) return blocked;
+	}
+	const plan = reviewerRunPlan(group.slots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
+		parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBindings]);
+	if (!plan.authorized) {
 		return {
 			tool: "gentle_review_capture_group",
 			status: "blocked",
 			outcome: "reviewer-model-run-forecast",
-			cost_forecast: { transport: "pi_host_relay", model_runs: group.slots.length, lenses: group.slots.map((slot) => slot.lens).filter((lens): lens is string => lens !== undefined) },
+			cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, lenses: group.slots.map((slot) => slot.lens).filter((lens): lens is string => lens !== undefined) },
 			mutation_performed: false,
 			mutation_outcome: "none",
 		};
 	}
-	const blocked = reviewerAuthorityBlocked("gentle_review_capture_group", sessionManager);
-	if (blocked !== undefined) return blocked;
-	// Resolve session-over-pin-over-global once for the entire reviewer group,
-	// so every slot uses the same complete routing snapshot.
-	const reviewerRouting = readReviewerRouting(cwd, reviewerSessionId, sessionCwd);
 	const reviewerTransport = getReviewerTransport?.();
-	const requests: readonly ReviewHostRelayRequest[] = group.slots.map((slot) => ({
+	const requests: readonly ReviewHostRelayRequest[] = group.slots.map((slot, index) => ({
 		captureArgumentTokens: slot.captureArgumentTokens,
 		targetCwd: cwd,
 		submission: slot.submission!,
-		...reviewHostRelaySelection(slot.lens, reviewerRouting.config, reviewerRouting.source),
+		...plan.launches[index]!,
 		...(modelRegistry === undefined ? {} : { reviewerRegistry: modelRegistry }),
 		...(reviewerSessionId === undefined ? {} : { reviewerSessionId }),
 		...(reviewerTransport === undefined ? {} : { reviewerTransport }),
@@ -12820,6 +12858,8 @@ export const __testing = {
 	resolveReviewModeGate,
 	readEffectiveModelConfig,
 	readReviewerModelConfig,
+	readReviewerRouting,
+	reviewerRunPlan,
 	reviewHostRelaySelection,
 	readEffectiveModelConfigAsync,
 	followRenamedPin,
@@ -13316,7 +13356,7 @@ function createGentleAiExtensionForTesting(
 		promptSnippet: "Use one exact current STATUS collectBinding for one ordinary native capture; call fresh STATUS before every additional capture.",
 		promptGuidelines: [
 			"Pass only lineageId, the JSON-serialized exact collectBinding from current STATUS, and the route-specific optional acknowledgement or correctionLines value. Never compose provider argument tokens, prompts, results, verdicts, or lens arrays.",
-			"A materialize reviewer slot first forecasts one model run; re-submit that same exact binding with reviewerRunAcknowledged: true to authorize one host relay. Correction-plan slots require correctionLines inside the provider-issued bounds, counted in diff lines (one replaced source line is one deletion plus one addition) \u2014 a different unit from the frozen logical correction budget. Refuter or targeted-validator slots forecast and run the same way when the provider renders them host-mediated; an older provider's self-contained vector still executes exactly once as provider-rendered.",
+			"A materialize reviewer slot first forecasts its maximum model runs including configured fallbacks; re-submit that same exact binding with reviewerRunAcknowledged: true to authorize one host relay. Correction-plan slots require correctionLines inside the provider-issued bounds, counted in diff lines (one replaced source line is one deletion plus one addition) \u2014 a different unit from the frozen logical correction budget. Refuter or targeted-validator slots forecast and run the same way when the provider renders them host-mediated; an older provider's self-contained vector still executes exactly once as provider-rendered.",
 			"A native terminal closure or nonterminal capture returns directly. Do not expect automatic STATUS, FINALIZE, receipt, delivery, or another capture; call fresh STATUS before any next capture.",
 		],
 		parameters: REVIEW_CAPTURE_PARAMETERS,

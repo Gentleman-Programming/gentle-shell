@@ -444,11 +444,22 @@ function confirmedRefusal(category: TerminalErrorCategory): boolean {
 		|| category === TERMINAL_ERROR_CATEGORY.RATE_LIMIT;
 }
 
+// A single signal can describe both a limit and a failed server. Only treat
+// numbers in status positions as HTTP errors, not e.g. "500 requests per day".
+function conflictsWithRefusal(signal: unknown): boolean {
+	if (typeof signal !== "string") return false;
+	const text = signal.slice(0, 4096);
+	return /(?:^\s*|\(|\b(?:status(?:[\s_-]*code)?|http(?:\/[\d.]+)?|returned|received|response|error|upstream)["']?\s*[:=]?\s*["']?)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(text)
+		|| /unavailable|overloaded|server.?busy|(?:server|internal|transport).?(?:error|failure)|bad.?gateway|invalid.?request|bad request/i.test(text)
+		|| /time.?out|timed out|deadline exceeded|connection|network|socket|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|other side closed/i.test(text);
+}
+
 function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | undefined {
 	if (!Array.isArray(assistant.content) || assistant.content.length || assistant.usage?.output || assistant.usage?.reasoning) return;
 	// The shared classifier chooses one category by priority. A quota hint
 	// must not hide an invalid request or a gateway failure in another field.
 	const codes = Array.isArray(assistant.diagnostics) ? assistant.diagnostics.slice(0, 8) : [];
+	if (conflictsWithRefusal(assistant.rawStopReason) || codes.some(diagnostic => conflictsWithRefusal(diagnostic?.error?.code))) return;
 	const signals = [
 		{ rawStopReason: assistant.rawStopReason },
 		...codes.map(diagnostic => ({ diagnostics: [diagnostic] })),
@@ -458,8 +469,7 @@ function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | 
 		if (category !== TERMINAL_ERROR_CATEGORY.UNAVAILABLE && !confirmedRefusal(category)) return;
 	}
 	const message = typeof assistant.errorMessage === "string" ? assistant.errorMessage.slice(0, 4096) : "";
-	if (/(?:^\s*|\(|\b(?:status(?:\s+code)?|http)\s*:?\s*)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(message)) return;
-	if (/unavailable|invalid.?request|bad request|time.?out|timed out|deadline exceeded|connection|network|socket|fetch failed|ECONN|ENOTFOUND/i.test(message)) return;
+	if (conflictsWithRefusal(message)) return;
 	const category = assistantErrorCategory(assistant);
 	if (category === TERMINAL_ERROR_CATEGORY.UNAVAILABLE && /^five_hour limit\b/i.test(message)) return TERMINAL_ERROR_CATEGORY.QUOTA;
 	if (confirmedRefusal(category)) return category;

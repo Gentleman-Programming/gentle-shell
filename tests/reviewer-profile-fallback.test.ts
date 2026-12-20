@@ -83,7 +83,22 @@ test("request, ambiguous transport, partial stream and unconfigured failures sta
 	assert.equal(plain.outcome.evidence?.fallbackTried, undefined);
 });
 
+test("a quota amount is not an HTTP server status", async () => {
+	const result = await review("allowance", { ...quota, errorMessage: "Quota exceeded: 500 requests per day" });
+	assert.deepEqual(result.calls, ["primary/allowance", "backup/allowance"]);
+	assert.equal(result.outcome.kind, "text");
+});
+
 for (const [name, failure] of Object.entries({
+	spacedStatus: { errorMessage: "Authentication failed: status  code 503" },
+	transport: { errorMessage: "Authentication failed: transport failure" },
+	upstream: { errorMessage: "Quota exceeded: upstream returned 503" },
+	internal: { errorMessage: "Quota exceeded, internal error" },
+	authServer: { errorMessage: "Internal server error in authentication service" },
+	badGateway: { errorMessage: "Authentication failed: Bad Gateway" },
+	dns: { errorMessage: "Quota service: EAI_AGAIN" },
+	serverCode: { rawStopReason: "authentication_server_error", errorMessage: "Authentication failed" },
+	statusCode: { diagnostics: [{ error: { code: "quota_internal_error" } }] },
 	conflict: { rawStopReason: "invalid_request", diagnostics: [{ error: { code: "quota" } }] },
 	outage: { errorMessage: "HTTP 503 Authentication service unavailable" },
 	unavailable: { errorMessage: "Authentication service unavailable" },

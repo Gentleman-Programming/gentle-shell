@@ -129,11 +129,17 @@ for (const count of [1, 3, 5, 10]) {
 // On Windows with gentle-engram 0.1.8, the child can hit UV_HANDLE_CLOSING at
 // shutdown even on the baseline, after the result and ledger checks pass.
 // Keep the exit assertion strict: the default CI fixture cannot detect that crash.
-for (const granted of [true, false]) {
-	test("Pi RPC worker keeps MCP excluded with direct mem_save " + (granted ? "allowed" : "removed"), { timeout: 45_000 }, async t => {
+const resourceNames = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
+for (const scenario of ["allowed", "removed", "exact only", "exact plus read", "exact plus all resources"]) {
+	const resources = scenario.startsWith("exact");
+	const granted = scenario === "allowed";
+	const explicit = scenario === "exact plus read" ? ["read_mcp_resource"]
+		: scenario === "exact plus all resources" ? resourceNames : [];
+	const title = resources ? "Pi RPC worker enforces MCP resource grants: " : "Pi RPC worker keeps MCP excluded with direct mem_save ";
+	test(title + scenario, { timeout: 45_000 }, async t => {
 		const cwd = mkdtempSync(join(tmpdir(), "worker-memory-"));
 		const ledger = join(cwd, "observations.jsonl");
-		const companion = process.env.GENTLE_TEST_ENGRAM_EXTENSION;
+		const companion = resources ? undefined : process.env.GENTLE_TEST_ENGRAM_EXTENSION;
 		const extensionPaths = [resolve("tests/fixtures/agents-memory-provider.mjs")];
 		const env: NodeJS.ProcessEnv = {
 			SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOME: cwd, USERPROFILE: cwd,
@@ -175,6 +181,10 @@ for (const granted of [true, false]) {
 		const agent = parseAgentDefinition(readFileSync(file, "utf8"), file, "global");
 		assert.ok("tools" in agent);
 		if (!granted) agent.tools = agent.tools.filter(name => name !== "mem_save");
+		if (resources) {
+			env.FIXTURE_RESOURCES = "1";
+			agent.tools.push("mcp__fixture__mem_save", ...explicit);
+		}
 		const cli = fileURLToPath(new URL("./cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
 		const runner = new AgentRunner(new TaskStore(), { maxConcurrency: 1, stallTimeoutMs: 30_000 }, {
 			pi: { command: process.execPath, args: [cli] }, now: Date.now,
@@ -193,12 +203,21 @@ for (const granted of [true, false]) {
 		});
 		const done = await runner.waitFor(task.id);
 		assert.equal(done.status, TASK_STATUS.COMPLETED, done.error ?? stderr);
-		assert.deepEqual(JSON.parse(done.result!), { attempted: true, receipt: granted, direct: granted, nested: false });
-		if (granted) {
-			const rows = readFileSync(ledger, "utf8").trim().split("\n");
-			assert.equal(rows.length, 1);
-			assert.equal(JSON.parse(rows[0]!).content, "worker-marker");
-		} else assert.equal(existsSync(ledger), false);
+		if (resources) {
+			assert.deepEqual(JSON.parse(done.result!), {
+				nested: true, registered: explicit, attempted: resourceNames, succeeded: explicit,
+			});
+			const writes = existsSync(ledger)
+				? readFileSync(ledger, "utf8").trim().split("\n").map(row => JSON.parse(row).name) : [];
+			assert.deepEqual(writes.sort(), [...explicit].sort());
+		} else {
+			assert.deepEqual(JSON.parse(done.result!), { attempted: true, receipt: granted, direct: granted, nested: false });
+			if (granted) {
+				const rows = readFileSync(ledger, "utf8").trim().split("\n");
+				assert.equal(rows.length, 1);
+				assert.equal(JSON.parse(rows[0]!).content, "worker-marker");
+			} else assert.equal(existsSync(ledger), false);
+		}
 		// A settled task can otherwise mask a crashing RPC child.
 		assert.equal(child?.exitCode, 0, stderr);
 	});

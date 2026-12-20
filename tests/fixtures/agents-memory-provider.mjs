@@ -14,6 +14,9 @@ export default function register(pi) {
 		});
 	}
 	tool("mcp__fixture__mem_save");
+	const resources = process.env.FIXTURE_RESOURCES === "1"
+		? ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"] : [];
+	for (const name of resources) tool(name);
 	if (!process.env.FIXTURE_COMPANION) tool("mem_save");
 
 	let first = true;
@@ -26,11 +29,18 @@ export default function register(pi) {
 			const names = pi.getAllTools().map(tool => tool.name);
 			const result = context.messages.find(m => m.role === "toolResult" && m.toolName === "mem_save");
 			const receipt = !!result && !result.isError && JSON.stringify(result.content).includes("offline-receipt");
+			const calls = resources.length ? resources : ["mem_save"];
+			const report = resources.length ? {
+				nested: names.includes("mcp__fixture__mem_save"),
+				registered: resources.filter(name => names.includes(name)),
+				attempted: resources.filter(name => context.messages.some(m => m.role === "toolResult" && m.toolName === name)),
+				succeeded: resources.filter(name => context.messages.some(m => m.role === "toolResult" && m.toolName === name && !m.isError)),
+			} : { attempted: !!result, receipt, direct: names.includes("mem_save"), nested: names.includes("mcp__fixture__mem_save") };
 			const message = {
 				role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
-				content: first ? [{ type: "toolCall", id: "memory-call", name: "mem_save",
-					arguments: { title: "Offline test", content: "worker-marker", project: "fixture" } }]
-					: [{ type: "text", text: JSON.stringify({ attempted: !!result, receipt, direct: names.includes("mem_save"), nested: names.includes("mcp__fixture__mem_save") }) }],
+				content: first ? calls.map(name => ({ type: "toolCall", id: "call-" + name, name,
+					arguments: { title: "Offline test", content: "worker-marker", project: "fixture" } }))
+					: [{ type: "text", text: JSON.stringify(report) }],
 				stopReason: first ? "toolUse" : "stop",
 				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },

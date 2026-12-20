@@ -1074,6 +1074,16 @@ test("MCP namespaces cannot match a sanitized sibling or a truncated server", ()
 	}
 });
 
+test("a missing exact MCP ID never becomes a namespace grant even with matching ownership", () => {
+	const selector = "mcp__docs__other";
+	const id = selector + "__write";
+	const command = childArguments(request({
+		agent: { ...explorer, tools: [selector] }, mcpTools: [id], mcpNamespaces: new Map([[id, selector]]),
+	}));
+	assert.ok(command.includes("--exclude-tools"));
+	assert.ok(!command[command.indexOf("--tools") + 1].split(",").includes(id));
+});
+
 test("MCP names at Pi's length boundary remain exact after sanitization", () => {
 	for (const length of [63, 64]) {
 		const id = "mcp__docs__" + "a".repeat(length - 11);

@@ -1229,9 +1229,13 @@ Overlay sources, lowest to highest precedence (the highest wins when one source 
 
 The explicit `mcp` sentinel grants **all MCP server tools registered in the parent when the task is submitted (not refreshed while queued)**, including tools that change state. Replace it with exact names in read-only profiles. MCP resource tools such as `read_mcp_resource` reach across servers and require separate explicit grants.
 
+A selector containing another `__` after `mcp__` is always exact-only. For example, `mcp__docs__other` cannot grant an entire server even if Pi reports that namespace and no tool currently has that ID. Otherwise removing one tool could silently grant its former ID access to unrelated tools. For a server whose normalized name contains `__`, list the full registered IDs you need, such as `mcp__docs__other__read`.
+
 The first separator alone does not prove ownership: sanitizing a server name can also produce `__`. Namespace grants must agree with Pi’s namespace metadata when available. Without it, use an exact ID for names with ambiguous separators or possible truncation.
 
 For long MCP names, copy the **complete registered ID**, including any hash suffix, rather than reconstructing it from the server and tool names. Pi can truncate the server name. A long server name can still match its full namespace when Pi confirms ownership and the retained name is consistent. Otherwise, use the exact ID.
+
+**Rolling back:** Back up both the global and project `tools.json` overlays before migrating. Before running or resuming agents on an older version, restore the matching overlays and recheck effective access. Older versions can drop exact IDs or interpret them as prefixes, and discovery tools may regain implicit access. If that access is unacceptable, do not resume those agents on the older version.
 
 ## Agent-model profiles
 

@@ -701,6 +701,7 @@ export class AgentRunner {
 	private readonly processControl: ProcessControl;
 	private readonly queue: Array<{ task: TaskRecord; request: TaskRequest }> = [];
 	private readonly live = new Map<string, LiveTask>();
+	private readonly warnedImplicitMcp = new Set<string>();
 	private readonly waiters = new Map<string, Array<(task: TaskRecord) => void>>();
 	private readonly queryWaiters = new Map<string, Array<(query: TaskQuery | undefined) => void>>();
 	private readonly firstQueries = new Map<string, TaskQuery>();
@@ -1101,6 +1102,16 @@ export class AgentRunner {
 		this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
 		if (missing.length) {
 			this.store.apply(id, { type: TASK_EVENT.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + missing.join(", ") }, this.deps.now());
+		}
+		const { name, tools: declared } = request.agent;
+		if (request.mcpTools?.length && !this.warnedImplicitMcp.has(name)
+			&& (declared.includes("codemode") || declared.includes("tool_search"))
+			&& !declared.some(tool => tool === "mcp" || tool.startsWith("mcp__"))) {
+			this.warnedImplicitMcp.add(name);
+			this.store.apply(id, {
+				type: TASK_EVENT.NOTE,
+				text: "codemode and tool_search no longer grant implicit MCP access. Add the required tool ID (mcp__server__tool) to the agent allowlist.",
+			}, this.deps.now());
 		}
 		child.channel?.unref?.();
 		child.on("error", (error) => this.childError(id, error));

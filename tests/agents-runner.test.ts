@@ -1088,6 +1088,27 @@ test("an unresolved grant filters late MCP registration without revoking explici
 	assert.equal(args[args.indexOf("--exclude-tools") + 1], "mcp__*,list_mcp_resources,list_mcp_resource_templates");
 });
 
+test("implicit discovery warns once per agent only when parent MCP tools are available", async () => {
+	const h = harness();
+	async function launch(name: string, tools: string[], mcpTools = ["mcp__docs__read"]) {
+		const task = h.runner.run(request({ agent: { ...explorer, name, tools }, mcpTools }));
+		await tick();
+		const notes = h.store.thread(task.id).items.filter(item => item.kind === THREAD_ITEM.NOTE);
+		h.runner.cancel(task.id);
+		await tick();
+		return notes;
+	}
+	assert.deepEqual(await launch("a", ["codemode"], []), []);
+	assert.deepEqual(await launch("a", ["read"]), []);
+	assert.deepEqual(await launch("a", ["codemode", "mcp"]), []);
+	assert.deepEqual(await launch("a", ["tool_search", "mcp__docs"]), []);
+	const first = await launch("a", ["codemode"]);
+	assert.equal(first.length, 1);
+	assert.match(first[0]!.text, /no longer.*MCP.*mcp__.*__/);
+	assert.deepEqual(await launch("a", ["codemode"]), []);
+	assert.deepEqual(await launch("b", ["tool_search"]), first);
+});
+
 test("unresolved MCP selectors yield one task note without passing patterns to Pi", async () => {
 	const h = harness();
 	const missing = ["mcp__missing", "mcp__x__read", "mcp__x__*", "mcp__x__"];

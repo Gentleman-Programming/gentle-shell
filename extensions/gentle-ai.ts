@@ -8402,15 +8402,15 @@ const REVIEW_CAPTURE_PARAMETERS = {
 			...REVIEW_JSON_ARGUMENT,
 			description: "JSON object or serialized exact copy of one complete provider-owned collect input from current STATUS; never compose or alter it.",
 		},
-		reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id when acknowledging additional fallback attempts." },
+		reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id if issued." },
 		reviewerRunAcknowledged: {
 			type: "boolean",
-			description: "Required only after the one-slot materialize reviewer forecast; authorizes one Pi host relay up to the forecast model-run ceiling.",
+			description: "Approve one Pi relay up to the forecast run count.",
 		},
 		correctionLines: {
 			type: "integer",
 			minimum: 1,
-			description: "Positive correction-line plan in diff lines: one replaced source line counts as two (one deletion plus one addition). A different unit from the provider's frozen logical correction budget. Accepted only for the selected provider correction-plan slot and within its exact bounds.",
+			description: "Correction-plan slot only: positive diff lines within provider bounds (replacement = 2), not the logical correction budget.",
 		},
 		workspaceRoot: {
 			type: "string",
@@ -8435,7 +8435,7 @@ const REVIEW_CAPTURE_GROUP_PARAMETERS = {
 	properties: {
 		lineageId: { type: "string", minLength: 1, description: "Exact lineage from the current provider-issued collect transition." },
 		collectBindings: { type: "array", minItems: 1, items: REVIEW_JSON_ARGUMENT, description: "Ordered JSON objects or serialized exact copies of the complete current STATUS materialize reviewer collect set; never mix, reorder, or alter bindings." },
-		reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id when acknowledging additional fallback attempts." },
+		reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id if issued." },
 		reviewerRunAcknowledged: { type: "boolean", description: "Required after the one group forecast; authorizes up to the forecast reviewer runs." },
 		workspaceRoot: { type: "string", description: "Optional existing Git worktree root, confined as the controller's workspaceRoot." },
 	},
@@ -13326,7 +13326,7 @@ function createGentleAiExtensionForTesting(
 		description: "Capture one complete provider-issued materialize reviewer group: validates the exact ordered current collect set, forecasts its bounded model cost, runs reviewers concurrently, admits outputs one at a time in provider order.",
 		promptSnippet: "Use one complete exact current STATUS materialize reviewer group; acknowledge its forecast before the grouped run.",
 		promptGuidelines: [
-			"Pass only lineageId, the complete ordered collectBindings array from one current STATUS result, and reviewerRunAcknowledged with reviewerForecastId when forecast_id is present. Never mix, reorder, duplicate, or partially select bindings.",
+			"Use lineageId and all collectBindings exactly once in current STATUS order. Acknowledge with reviewerRunAcknowledged and reviewerForecastId if issued.",
 			"The group rechecks STATUS before every provider-ordered submission and stops on a closure, correction, drift, or uncertain capture outcome; it never follows another transition or replays a prepared output."
 		],
 		parameters: REVIEW_CAPTURE_GROUP_PARAMETERS,
@@ -13371,7 +13371,7 @@ function createGentleAiExtensionForTesting(
 		promptSnippet: "Use one exact current STATUS collectBinding for one ordinary native capture; call fresh STATUS before every additional capture.",
 		promptGuidelines: [
 			"Pass only lineageId, the JSON-serialized exact collectBinding from current STATUS, and the route-specific optional acknowledgement or correctionLines value. Never compose provider argument tokens, prompts, results, verdicts, or lens arrays.",
-			"A materialize reviewer slot first forecasts its maximum model runs including configured fallbacks; re-submit that same exact binding with reviewerRunAcknowledged: true and reviewerForecastId copied from cost_forecast.forecast_id when present to authorize one host relay. Correction-plan slots require correctionLines inside the provider-issued bounds, counted in diff lines (one replaced source line is one deletion plus one addition) \u2014 a different unit from the frozen logical correction budget. Refuter or targeted-validator slots forecast and run the same way when the provider renders them host-mediated; an older provider's self-contained vector still executes exactly once as provider-rendered.",
+			"Reviewer forecast includes fallbacks. Repeat the exact binding with reviewerRunAcknowledged: true and reviewerForecastId from cost_forecast.forecast_id if present. Same for host-mediated refuters and targeted validators; execute legacy vectors once as rendered. Correction-plan slots need correctionLines in provider bounds: diff lines (replacement = 2), not the frozen logical correction budget.",
 			"A native terminal closure or nonterminal capture returns directly. Do not expect automatic STATUS, FINALIZE, receipt, delivery, or another capture; call fresh STATUS before any next capture.",
 		],
 		parameters: REVIEW_CAPTURE_PARAMETERS,

@@ -470,8 +470,11 @@ function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | 
 		if (category !== TERMINAL_ERROR_CATEGORY.UNAVAILABLE && !confirmedRefusal(category)) return;
 	}
 	const message = typeof assistant.errorMessage === "string" ? assistant.errorMessage.slice(0, 4096) : "";
-	if (conflictsWithRefusal(message)) return;
-	const category = assistantErrorCategory(assistant);
+	// A concurrent connection count is a limit, not a connection failure.
+	// Keep the rest of the message and require independent refusal evidence.
+	const signal = message.replace(/\b(?:too many|maximum) concurrent connections\b/gi, "");
+	if (conflictsWithRefusal(signal)) return;
+	const category = assistantErrorCategory(signal === message ? assistant : { ...assistant, errorMessage: signal });
 	if (category === TERMINAL_ERROR_CATEGORY.UNAVAILABLE && /^five_hour limit\b/i.test(message)) return TERMINAL_ERROR_CATEGORY.QUOTA;
 	if (confirmedRefusal(category)) return category;
 }

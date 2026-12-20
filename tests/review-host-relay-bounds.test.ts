@@ -48,6 +48,30 @@ function request(t: test.TestContext, stage: string, stream: string, bytes: numb
 	};
 }
 
+test("a fully blocked relay reports the reasons and resets without starting or submitting", async t => {
+	const { sharedCooldown } = await import("../lib/model-fallback-policy.ts");
+	const base = request(t, "none", "stdout", 0);
+	const now = Date.now();
+	sharedCooldown().markModelUntil("spent/main", now + 60_000);
+	sharedCooldown().mark("spent/backup", "rate_limit", now);
+	let authCalls = 0;
+	await assert.rejects(runReviewHostRelaySlot({
+		...base, selection: "spent/main", fallbacks: [{ model: "spent/backup" }],
+		reviewerRegistry: { ...base.reviewerRegistry!, find: (provider, id) => ({ provider, id }) as never,
+			getApiKeyAndHeaders: async () => { authCalls++; return { ok: false, error: "unexpected auth" }; } },
+	}), error => {
+		assert.ok(error instanceof ReviewHostRelayError);
+		assert.deepEqual(error.reviewerEvidence?.fallbackTried, [], error.message);
+		assert.deepEqual(error.reviewerEvidence?.fallbackSkipped, [
+			{ model: "spent/main", reason: "quota", resetAt: now + 60_000 },
+			{ model: "spent/backup", reason: "rate_limit", resetAt: now + 120_000 },
+		]);
+		return true;
+	});
+	assert.equal(authCalls, 0);
+	assert.equal(existsSync(join(base.targetCwd!, "submitted")), false);
+});
+
 const LIMIT = 16 * 1024 * 1024;
 
 test("a prompt exactly at the byte limit reaches the reviewer intact", async (t) => {

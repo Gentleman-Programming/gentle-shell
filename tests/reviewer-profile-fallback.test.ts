@@ -135,7 +135,23 @@ for (const amount of ["500 requests per day", "received 500 requests in the last
 	});
 }
 
+test("provider quota and 429 fixtures still advance an explicit chain", async () => {
+	for (const errorMessage of [
+		'429 {"type":"error","error":{"type":"rate_limit_error"}}',
+		"429 You exceeded your current quota (insufficient_quota)",
+		"429 insufficient_quota: monthly usage limit reached",
+		"429 Too many concurrent connections",
+		"Rate limit exceeded: maximum concurrent connections reached",
+	]) {
+		assert.deepEqual((await review("limited", { ...quota, errorMessage })).calls, ["primary/limited", "backup/limited"], errorMessage);
+	}
+});
+
 for (const [name, failure] of Object.entries({
+	countOnly: { errorMessage: "Too many concurrent connections" },
+	connection: { errorMessage: "429 Too many concurrent connections: connection reset" },
+	network: { errorMessage: "Quota exceeded: network failure" },
+	service: { errorMessage: "429 rate limit service unavailable" },
 	spacedStatus: { errorMessage: "Authentication failed: status  code 503" },
 	connect: { errorMessage: "Authentication failed: upstream connect error" },
 	resetStream: { errorMessage: "Authentication failed: HTTP/2 stream reset" },

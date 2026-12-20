@@ -3093,12 +3093,16 @@ test("delegation target in prose requires an explicit external selector before l
 		const run = h.tools.get("subagent_run")!;
 		const dispatch = (task: string, extra = {}) => run.execute("target", { agent: "explore", task, mode: "background", ...extra }, undefined, undefined, ctx);
 		await assert.rejects(dispatch(`Work in "${linked.replaceAll("\\", "/")}". Map files.`), /workspace_root/);
+		await assert.rejects(dispatch(`repo: "${linked}"`), /workspace_root/);
+		await assert.rejects(dispatch(`target repo: ${linked}`), /workspace_root/);
 		await assert.rejects(dispatch(`Repository: ${foreign}\nMap files.`, { repository_root: "" }), /repository_root/);
 		await assert.rejects(dispatch("Map files.", { context: `cwd: ${foreign}` }), /repository_root/);
 		await assert.rejects(dispatch(`Work in the repository at "${nested}".`), /repository_root/);
 		assert.equal(runtime.children.length, 0);
 		assert.equal(dialogs.some(dialog => dialog.startsWith("confirm:")), false);
 		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
+		const reference = await dispatch("repo: /otro para comparar");
+		assert.equal((reference.details.gentleAgents as { cwd: string }).cwd, parent);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
 		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
 		const local = await dispatch(`Work in "${parent}". Compare documentation with "${foreign}".`);

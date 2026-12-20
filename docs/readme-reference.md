@@ -1207,6 +1207,8 @@ Config shape (per agent):
 
 Legacy string entries are still accepted and treated as `model`-only config.
 
+A bare `repo:` or `repository:` label with an unquoted path followed by additional words is treated as a reference, not a workspace switch. Quote paths containing spaces when indicating a destination. Use `workspace_root` for a linked worktree or `repository_root` for another repository; prose never grants access.
+
 ## Subagent tool overlay
 
 Subagent tool allowlists ship inside the package-owned agent files, but a user or extension can add or remove tools without editing those files — the same way model routing is kept outside the agent definition. The overlay is applied at load and never written back to the agent file, so the file stays package-owned and keeps receiving upgrades.

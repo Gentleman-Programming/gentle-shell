@@ -17,8 +17,10 @@ function destination(sentence: string) {
 	const name = namedRoot.exec(argument);
 	const value = argument.slice(name?.[0].length ?? 0);
 	const quoted = /^(["'`])(.+?)\1/.exec(value);
-	// A labeled path may contain spaces even when the author omitted quotes.
+	// A bare repo label with unquoted trailing words is ambiguous. Keep the
+	// inherited workspace; explicit targets and quoted paths still require a selector.
 	const unquoted = value.split(/[,;]/, 1)[0].trim().replace(/\.$/, "");
+	if (!quoted && root && /^repo(?:sitory)?\s*:/i.test(root[0]) && /\s/.test(unquoted)) return;
 	const path = nativeRootSpelling(quoted?.[2] ?? unquoted);
 	if (isAbsolute(path)) return { path, root: !!(root || name) };
 }

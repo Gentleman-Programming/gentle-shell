@@ -38,6 +38,7 @@ import { resolveHistoryCapturePolicy, writeHistoryCapturePolicy } from "../lib/h
 import { resolveTpsSettings } from "../lib/tps-policy.ts";
 import { HERDR_TASK_SUMMARY_CHANGED, resolveHerdrTaskSummarySettings, writeHerdrTaskSummarySettings } from "../lib/herdr-task-summary-policy.ts";
 import { setBundledInstallForTesting } from "../lib/gentle-shell-bundled.ts";
+import { voiceMeter } from "../lib/voice-meter.ts";
 import { readBannerConfig } from "../extensions/startup-banner.ts";
 import { listVisualProfiles, saveVisualProfile } from "../lib/visual-profiles.ts";
 import { oddPhaseRegistry } from "../lib/odd-phase.ts";
@@ -1067,6 +1068,29 @@ test("the working wave keeps time-based cadence across silent repaints", () => {
 		assert.notEqual(editor.render(80).join("\n"), first, "the next window advances the wave");
 	} finally {
 		editor.dispose();
+	}
+});
+
+test("the push-to-talk meter is drawn at the cursor row without changing the prompt width", (t) => {
+	let now = 0;
+	const editor = new GentlePromptEditor(fakeTui as never, editorTheme as never, fakeKeybindings as never, {
+		fg: (_role: string, text: string) => text, bold: (text: string) => text, requestRender() {}, pending: () => false, now: () => now,
+		doubleEscCancelEnabled: () => false, dispatchQueuedText() {}, tuiVersion: () => INSTALLED_PI,
+	});
+	t.after(() => { voiceMeter.clear(); editor.dispose(); });
+	editor.setText("hola");
+	editor.focused = true;
+	for (const width of [40, 80]) {
+		const before = editor.render(width);
+		voiceMeter.start(0);
+		voiceMeter.push(1, 0);
+		now = 2_500;
+		const rows = editor.render(width);
+		const row = rows.find((line) => line.includes(CURSOR_MARKER))!;
+		assert.ok(stripAnsi(row).includes("hola● █ 2s"), `meter at the cursor: ${JSON.stringify(row)}`);
+		assert.deepEqual(rows.map((line) => visibleWidth(line)), before.map((line) => visibleWidth(line)));
+		voiceMeter.clear();
+		assert.deepEqual(editor.render(width), before, "no meter: the prompt is byte-identical");
 	}
 });
 

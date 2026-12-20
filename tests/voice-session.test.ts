@@ -484,3 +484,37 @@ test("partial messages without a callback are ignored and many partial lines do 
 	run.worker().say({ type: "result", text: "final", truncated: false });
 	assert.deepEqual(await stopping, { text: "final", truncated: false });
 });
+
+// ---- Live microphone level (push-to-talk meter) ----
+
+test("onLevel enables levels in the start request and receives them only while recording", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const levels: number[] = [];
+	const run = scripted(fixture, { onLevel: (rms) => levels.push(rms) });
+	const starting = run.session.start();
+	await run.until(() => run.workers.length === 1);
+	assert.equal(run.worker().received[0]!.levels, true);
+	run.worker().say({ type: "recording" });
+	await starting;
+	// Far more level lines than the protocol line limit never abort the session.
+	for (let i = 0; i < 2000; i++) run.worker().say({ type: "level", rms: 0.5 });
+	assert.equal(run.session.state, "recording");
+	const stopping = run.session.stop();
+	run.worker().say({ type: "transcribing" });
+	run.worker().say({ type: "level", rms: 0.25 });
+	run.worker().say({ type: "result", text: "loud", truncated: false });
+	assert.deepEqual(await stopping, { text: "loud", truncated: false });
+	assert.equal(levels.length, 2000);
+	assert.ok(levels.every((rms) => rms === 0.5));
+});
+
+test("without onLevel the start request does not ask for levels", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const run = scripted(fixture);
+	const starting = run.session.start();
+	await run.until(() => run.workers.length === 1);
+	assert.equal(Object.hasOwn(run.worker().received[0]!, "levels"), false);
+	run.worker().say({ type: "recording" });
+	await starting;
+	await run.session.cancel();
+});

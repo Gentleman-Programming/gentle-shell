@@ -614,3 +614,29 @@ test("a failing partial decode keeps the session alive until the final decode", 
 	await h.done;
 	assert.deepEqual(h.messages[h.messages.length - 1], { schema: SCHEMA, type: "error", code: "decode" });
 });
+
+// ---- Live microphone level (push-to-talk meter) ----
+
+test("levels flag emits one level per 100 ms of recorded audio and none after stop", async (t) => {
+	const h = harness(t);
+	h.send(startRequest(h.paths, { levels: true }));
+	await h.waitFor(() => h.types().includes("recording"));
+	const stream = h.streams[0]!;
+	// Left at half scale, right silent: a quarter-scale mono signal for 0.25 s.
+	stream.options.onData(interleaved(12000, 2, (_frame, channel) => (channel === 0 ? 16384 : 0)));
+	assert.deepEqual(h.messages.slice(1), [{ schema: SCHEMA, type: "level", rms: 0.25 }, { schema: SCHEMA, type: "level", rms: 0.25 }]);
+	h.send({ schema: SCHEMA, type: "stop" });
+	await h.done;
+	stream.options.onData(interleaved(9600, 2, () => 1000));
+	assert.deepEqual(h.types(), ["recording", "level", "level", "transcribing", "result"]);
+});
+
+test("without the levels flag the worker never emits level messages", async (t) => {
+	const h = harness(t);
+	h.send(startRequest(h.paths));
+	await h.waitFor(() => h.types().includes("recording"));
+	h.streams[0]!.options.onData(interleaved(48000, 2, () => 1000));
+	h.send({ schema: SCHEMA, type: "stop" });
+	await h.done;
+	assert.deepEqual(h.types(), ["recording", "transcribing", "result"]);
+});

@@ -104,7 +104,10 @@ transcription duration on real hardware.
 Hold Space in the editor to record; release it to stop. The transcript is
 pasted at the cursor and never sent. Esc cancels while recording or
 transcribing. A one-line footer status shows preparing, recording and
-transcribing; no overlay opens, so the editor keeps the focus.
+transcribing; no overlay opens, so the editor keeps the focus. While Space
+is held, a live microphone meter and the elapsed seconds are drawn at the
+prompt cursor (`● REC` without bars under the potato animation policy), then
+`… transcribing` until the transcript is pasted.
 
 | Topic | Behavior |
 |-------|----------|
@@ -279,8 +282,11 @@ submits the text or touches the editor; the caller decides what to do with it.
 - **Protocol.** JSON lines with schema `gentle.voice/v1`. The parent sends
   `start` (with paths computed from the pinned manifests), then `stop` or
   `cancel`. The worker answers `recording`, `transcribing`, and one final
-  `result` or `error`. Any other message, an unknown field, more than 16 lines
-  or a line over 64 KB stops the worker.
+  `result` or `error`. When `start` sets `levels: true` (push-to-talk only),
+  the worker also sends `{"type":"level","rms":0.123}` for every 100 ms of
+  audio while recording, with `rms` from 0 to 1. Any other message, an unknown
+  field, more than 1024 lines (level lines are not counted) or a line over
+  64 KB stops the worker.
 
 The session has been tested only with scripted fake workers and with the real
 worker driving fake capture and recognizer modules. It has not loaded the real

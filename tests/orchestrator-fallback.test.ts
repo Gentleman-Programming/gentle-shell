@@ -9,6 +9,7 @@ const ok = [{ role: "assistant", content: [{ type: "text", text: "done" }], stop
 function setup(options: { chain?: Array<{ model: string; thinking?: "low" | "high" }>; catalog?: string[]; refuse?: string[]; throwing?: string[] } = {}) {
 	let current = "orc/primary";
 	const log: string[] = [];
+	const cooldown = new ModelCooldown();
 	const fallback = createOrchestratorFallback({
 		chain: () => options.chain ?? [{ model: "orc/second", thinking: "high" }, { model: "orc/third" }],
 		current: () => current,
@@ -24,11 +25,24 @@ function setup(options: { chain?: Array<{ model: string; thinking?: "low" | "hig
 		announce: (change) => log.push(`notice ${change.from}->${change.to} ${change.category}`),
 		resume: (message) => log.push(`resume ${/continue/i.test(message)}`),
 		thinking: () => "medium",
-		cooldown: new ModelCooldown(),
+		cooldown,
 		now: () => 1000,
 	});
-	return { fallback, log, current: () => current };
+	return { fallback, log, cooldown, current: () => current };
 }
+
+test("Antigravity login expiry stays within the episode unless structured auth takes precedence", async () => {
+	const login = { role: "assistant", stopReason: "error", errorMessage: "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn." };
+	const { fallback, cooldown, log } = setup({ chain: [{ model: "orc/second" }, { model: "orc/primary" }] });
+	assert.equal(await fallback.onSettled([login]), true);
+	assert.deepEqual(log, ["model orc/second", "thinking medium", "notice orc/primary->orc/second auth", "resume true"]);
+	assert.equal(cooldown.available("orc/primary", 1000), true);
+	assert.equal(await fallback.onSettled([login]), false, "the episode must not loop back to the primary");
+
+	const structured = setup();
+	assert.equal(await structured.fallback.onSettled([{ ...login, diagnostics: [{ error: { code: 401 } }] }]), true);
+	assert.equal(structured.cooldown.reason("orc/primary", 1000), "auth");
+});
 
 test("an orchestrator turn that hits its usage limit switches the session model and resumes", async () => {
 	const { fallback, log, current } = setup();

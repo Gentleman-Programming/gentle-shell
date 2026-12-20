@@ -240,6 +240,7 @@ interface LiveTask {
 	cancelVerdict: () => void;
 	/** The category of the last failed final response, for the fallback decision. */
 	errorCategory?: TerminalErrorCategory;
+	loginOnly?: true;
 	/** Models this run already used or tried, so a chain never loops. */
 	triedModels?: Set<string>;
 	observations?: ChildObservationBuffer;
@@ -1238,7 +1239,7 @@ export class AgentRunner {
 		const tried = (live.triedModels ??= new Set());
 		if (current) {
 			tried.add(current);
-			cooldown.mark(current, category!, now);
+			if (!live.loginOnly) cooldown.mark(current, category!, now);
 		}
 		// The next selectable step: one with a provider, untried and not cooling down.
 		const next = () => {
@@ -1252,6 +1253,7 @@ export class AgentRunner {
 		let pick = next();
 		if (!pick) return false;
 		live.errorCategory = undefined;
+		live.loginOnly = undefined;
 		this.store.update(id, { error: null, result: null, lastStep: `↪ ${pick.model}` });
 		const alive = () => this.live.get(id) === live && !live.terminal;
 		const fail = (reason: string) => { if (alive()) this.settleOrderly(id, TASK_STATUS.FAILED, reason); };
@@ -1293,6 +1295,7 @@ export class AgentRunner {
 		let reason = String(error ?? "prompt rejected");
 		if (!live.sawRunEvent && /^No API key found for /i.test(reason)) {
 			live.errorCategory = "auth";
+			live.loginOnly = undefined;
 			if (this.fallBack(id, request, live, true)) return;
 			const model = this.store.get(id)?.model ?? "default";
 			reason = `No API key found for ${model}. Check provider login and model_profiles in .pi/subagents.json or your profile's subagents.json. No configured fallback is available.`;
@@ -1500,7 +1503,10 @@ export class AgentRunner {
 			// The run an urgent message aborted ends without ending the task (S19).
 			if (live.interrupt && ((event.type === TASK_EVENT.AGENT_END && event.outcome === "aborted") || event.type === TASK_EVENT.AGENT_SETTLED)) continue;
 			live.sawRunEvent = true;
-			if (event.type === TASK_EVENT.AGENT_END) live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
+			if (event.type === TASK_EVENT.AGENT_END) {
+				live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
+				live.loginOnly = event.loginOnly;
+			}
 			this.store.apply(id, event, this.deps.now());
 			if (event.type === TASK_EVENT.TOOL_UPDATE) {
 				const running = live.inFlightTools.get(event.callId);

@@ -2951,8 +2951,18 @@ for (const configured of [true, false]) {
 		await tick(); await tick(); await tick();
 		const switches = child.written.filter(c => c.type === "set_model");
 		assert.deepEqual(switches.map(c => [c.provider, c.modelId]), configured ? [["backup", "second"]] : []);
-		if (configured) h.runner.cancel(task.id);
-		else assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+		if (!configured) {
+			assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+			return;
+		}
+		h.runner.cancel(task.id);
+
+		const other = harness({ state: { model } });
+		const next = other.runner.run(request({ parentSessionId: "s2", model, fallbacks: [{ model: "backup/second" }] }));
+		await tick();
+		const args = other.spawnOptions[0].args;
+		assert.equal(args[args.indexOf("--model") + 1], "antigravity/bridge:high");
+		other.runner.cancel(next.id);
 	});
 }
 

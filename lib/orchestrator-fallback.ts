@@ -1,4 +1,4 @@
-import { assistantErrorCategory } from "./agents-protocol.ts";
+import { assistantFailure } from "./agents-protocol.ts";
 import { fallbackContinuePrompt, type FallbackChange } from "./model-fallback-notice.ts";
 import { pickModel, shouldFallBack, type ModelCooldown } from "./model-fallback-policy.ts";
 import type { FallbackChain } from "./model-fallback-store.ts";
@@ -41,12 +41,13 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 				return false;
 			}
 			const last = [...messages].reverse().find((message) => (message as AssistantLike)?.role === "assistant") as AssistantLike | undefined;
-			const category = assistantErrorCategory(last);
-			if (category === undefined) {
+			const failure = assistantFailure(last);
+			if (!failure) {
 				// Success or an abort ends the episode.
 				tried.clear();
 				return false;
 			}
+			const category = failure.errorCategory;
 			const chain = deps.chain();
 			if (!chain.length || !shouldFallBack(category)) return false;
 			const now = deps.now();
@@ -54,7 +55,7 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 			if (tried.size === 0) episodeThinking = deps.thinking();
 			if (current) {
 				tried.add(current);
-				deps.cooldown.mark(current, category, now);
+				if (!failure.loginOnly) deps.cooldown.mark(current, category, now);
 			}
 			for (;;) {
 				const pick = pickModel(current, chain, { cooldown: deps.cooldown, now, tried });

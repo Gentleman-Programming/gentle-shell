@@ -1050,6 +1050,17 @@ test("childArguments passes --no-extensions alone for a takeover with no paths (
 	assert.deepEqual(childArguments(request({ noExtensions: true, extensionPaths: [] })), ["--mode", "rpc", "--session-dir", "/sessions", "--no-extensions", "--model", "openai-codex/gpt-5.6-terra:high", "--tools", "read,grep,subagent_parent_message", "--append-system-prompt", "You map things."]);
 });
 
+test("the explicit MCP grant includes safe truncated registry IDs without guessing their server", () => {
+	const truncated = "mcp__" + "a".repeat(50) + "_0705d675";
+	const args = (tool: string) => childArguments(request({
+		agent: { ...explorer, tools: [tool] }, mcpTools: [truncated, "mcp__*", "mcp__a,b"],
+	}));
+	const all = args("mcp");
+	assert.equal(all[all.indexOf("--tools") + 1], "codemode,tool_search," + truncated + ",subagent_parent_message");
+	assert.ok(!all.includes("--exclude-tools"));
+	assert.ok(args("mcp__a").includes("--exclude-tools"));
+});
+
 test("an exact MCP grant never expands into siblings or longer tool names", () => {
 	const exact = "mcp__code_graph__codegraph_explore";
 	const args = childArguments(request({

@@ -1227,7 +1227,7 @@ Overlay sources, lowest to highest precedence (the highest wins when one source 
 
 **MCP tools.** In an explicit allowlist, `codemode` and `tool_search` no longer grant implicit access to MCP servers. To restore a needed capability, add its registered name, for example `mcp__codegraph__codegraph_explore`. This grants only that tool and the routes needed to find and call it. A bare `mcp__codegraph` grants every tool in that namespace. The first `__` after `mcp__` separates the namespace from the tool. Use registered IDs, not wildcard patterns. Selectors with no match in the parent produce a missing-tools note and grant no server tools.
 
-The explicit `mcp` sentinel grants **all MCP server tools registered in the parent at launch**, including tools that change state. Replace it with exact names in read-only profiles. MCP resource tools such as `read_mcp_resource` reach across servers and require separate explicit grants.
+The explicit `mcp` sentinel grants **all MCP server tools registered in the parent when the task is submitted (not refreshed while queued)**, including tools that change state. Replace it with exact names in read-only profiles. MCP resource tools such as `read_mcp_resource` reach across servers and require separate explicit grants.
 
 ## Agent-model profiles
 

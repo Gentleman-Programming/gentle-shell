@@ -383,9 +383,11 @@ function resolveChildTools(tools: readonly string[], activeMcpTools: readonly st
 		const separator = tool.indexOf("__", "mcp__".length);
 		const matched = activeMcpTools.filter(name => {
 			// Never pass a glob or a comma-separated list through as an ID.
-			const boundary = name.indexOf("__", "mcp__".length);
-			if (!/^mcp__[A-Za-z0-9_-]+$/.test(name) || boundary <= "mcp__".length || boundary + 2 === name.length) return false;
+			if (!/^mcp__[A-Za-z0-9_-]+$/.test(name)) return false;
+			// Pi may truncate a registered ID before the namespace delimiter.
 			if (tool === "mcp") return true;
+			const boundary = name.indexOf("__", "mcp__".length);
+			if (boundary <= "mcp__".length || boundary + 2 === name.length) return false;
 			return separator < 0 ? name.slice(0, boundary) === tool : name === tool;
 		});
 		if (matched.length === 0) missing.add(tool);

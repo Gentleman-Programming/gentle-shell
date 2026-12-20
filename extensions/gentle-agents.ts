@@ -3523,18 +3523,18 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 
 	tool(
 		"run",
-		"Delegate a task to a named subagent. For worker and gentle-ai-worker, `allowed_edit_surfaces` generates the required section. Admission rejects writers without repository-relative `## Allowed edit surfaces`; below the context backstop, organic writers without `Spec: odd/tasks/<existing>.md, T<n>` (2+ disjoint writers alone in one message pass) and `gentle-ai-verify` without that or `Risk: item N`.",
+		"Delegate a task to a named subagent. Admission rejects writers without repository-relative `## Allowed edit surfaces`; below the context backstop, organic writers without `Spec: odd/tasks/<existing>.md, T<n>` (2+ disjoint writers alone in one message pass) and `gentle-ai-verify` without that or `Risk: item N`.",
 		{
 			required: ["agent", "task"],
 			properties: {
-				agent: { type: "string", description: "Subagent name from subagent_list_agents." },
-				task: { type: "string", description: "What the subagent must do, self-contained." },
-				allowed_edit_surfaces: { type: "array", items: { type: "string" }, minItems: 1, description: "For worker and gentle-ai-worker, use instead of a Markdown surface section. One narrow repository-relative path or glob per string; wrap paths containing spaces in backticks. No bullets or annotations." },
-				label: { type: "string", description: "Three to six words naming the work for the agents card, e.g. 'map footer data sources'." },
+				agent: { type: "string", description: "From subagent_list_agents." },
+				task: { type: "string", description: "Self-contained task." },
+				allowed_edit_surfaces: { type: "array", items: { type: "string" }, minItems: 1, description: "worker/gentle-ai-worker: replaces Markdown. Relative paths/globs; backtick spaces." },
+				label: { type: "string", description: "Card title (3-6 words)." },
 				context: { type: "string", description: "Optional extra context appended to the task." },
 				work: workDescriptorSchema,
 				workspace_root: { type: "string", description: "Optional canonical main or linked Git worktree within the parent's clone only; exclusive with repository_root." },
-				repository_root: { type: "string", description: "Optional canonical independent Git repository; needs direct interactive session-scoped consent before queueing; exclusive with workspace_root." },
+				repository_root: { type: "string", description: "Separate Git root; interactive session-scoped consent before queueing." },
 				mode: { type: "string", enum: ["task", "background"], description: "Default: agent mode, then policy on: interactive/RPC background; off or print/JSON: configured default. Print/JSON reject background." },
 			},
 		},

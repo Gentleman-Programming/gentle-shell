@@ -3,6 +3,8 @@ import test from "node:test";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { runInProcessReviewer, type InProcessReviewerRequest } from "../lib/inprocess-reviewer.ts";
 
+import { sharedCooldown } from "../lib/model-fallback-policy.ts";
+
 const quota = { stopReason: "error" as const, errorMessage: "five_hour limit", content: [] };
 async function review(name: string, failure: Partial<AssistantMessage> = quota, partial = false, chain = true) {
 	const selection = `primary/${name}`;
@@ -46,7 +48,10 @@ test("a quota refusal switches once with the same frozen prompt and deadline", a
 	assert.equal(outcome.reviewerModel, "backup/lens");
 	assert.equal(outcome.evidence?.reviewerModel, "backup/lens");
 	assert.deepEqual(outcome.evidence?.fallbackTried, calls);
-	assert.deepEqual((await review("lens")).calls, ["backup/lens"], "respect the exhausted primary cooldown");
+	assert.equal(sharedCooldown().available("primary/lens", Date.now()), true, "a reviewer cannot cool unrelated agents");
+	assert.deepEqual((await review("lens")).calls, calls, "the next capture starts fresh");
+	sharedCooldown().markModelUntil("primary/cooled", Date.now() + 60_000);
+	assert.deepEqual((await review("cooled")).calls, ["backup/cooled"], "honor existing cooldowns");
 });
 
 test("an exhausted chain names each attempted model without retrying the primary", async () => {
@@ -77,3 +82,17 @@ test("request, ambiguous transport, partial stream and unconfigured failures sta
 	assert.deepEqual(plain.calls, ["primary/plain"]);
 	assert.equal(plain.outcome.evidence?.fallbackTried, undefined);
 });
+
+for (const [name, failure] of Object.entries({
+	conflict: { rawStopReason: "invalid_request", diagnostics: [{ error: { code: "quota" } }] },
+	outage: { errorMessage: "HTTP 503 Authentication service unavailable" },
+	unavailable: { errorMessage: "Authentication service unavailable" },
+	badQuota: { errorMessage: "HTTP 400: Invalid value for quota_project" },
+	conflictingCodes: { diagnostics: [{ error: { code: "quota" } }, { error: { code: 503 } }] },
+})) {
+	test(`a conflicting refusal stays single-shot: ${name}`, async () => {
+		const result = await review(name, { ...quota, ...failure } as Partial<AssistantMessage>);
+		assert.deepEqual(result.calls, [`primary/${name}`]);
+		assert.equal(result.outcome.kind, "refused");
+	});
+}

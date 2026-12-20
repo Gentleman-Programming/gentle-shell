@@ -156,7 +156,7 @@ import {
 	type ProfilePinSource,
 	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
-import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
+import { clearSessionProfileBinding, readSessionReviewerFallbacks, snapshotReviewerFallbacks, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
 import { clearSessionProfileDrafts, sessionProfileDrafts, type ProfileBaseline, type ProfileDraftValues, type SessionProfileDraft } from "../lib/session-profile-drafts.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
@@ -3607,6 +3607,19 @@ function readReviewerModelConfig(cwd: string, sessionId: string | undefined, ses
 
 type ReviewerFallbacks = Readonly<Record<string, FallbackChain>>;
 
+function profileReviewerFallbacks(owner: string): ReviewerFallbacks | undefined {
+	const store = readFallbacksFile(fallbacksFilePath(gentleAiConfigHome()));
+	return store.status === "valid" ? store.file.profiles[owner] : undefined;
+}
+
+function freezeReviewerFallbacks(sessionId: string): void {
+	const binding = readSessionProfileBinding(sessionId);
+	if (!binding) return;
+	const chains = profileReviewerFallbacks(binding.name) ?? {};
+	snapshotReviewerFallbacks(sessionId, Object.fromEntries(Object.entries(chains).filter(([role]) =>
+		role.startsWith("review-") && binding.modelProfiles[role]?.model)));
+}
+
 /**
  * The reviewer routing snapshot and the fixed name of where it came from, so a
  * fail-closed refusal can say which routing omitted the lens (gentle-shell#2163).
@@ -3657,8 +3670,8 @@ function readReviewerRouting(cwd: string, sessionId: string | undefined, session
 		: undefined;
 	if (orchestrator !== undefined) config.orchestrator = { ...orchestrator };
 	if (!owner) return { config, source };
-	const store = readFallbacksFile(fallbacksFilePath(targetOptions.configHome));
-	const chains = store.status === "valid" ? store.file.profiles[owner] : undefined;
+	const frozen = resolution.kind === "explicit" || (resolution.kind === "inherited" && resolution.profile !== undefined);
+	const chains = frozen ? readSessionReviewerFallbacks(sessionId) : profileReviewerFallbacks(owner);
 	if (!chains) return { config, source };
 	// A materialized global override may have replaced the active profile's
 	// assignment. It must not inherit that profile's alternate destinations.
@@ -6813,6 +6826,7 @@ async function runProfilesPanelAction(
 					return false;
 				}
 				const snapshot = outcome.state.binding;
+				freezeReviewerFallbacks(sessionId);
 				// The live switch applies only while this exact snapshot is still current.
 				const current = () => {
 					if (!owned()) return false;
@@ -10764,19 +10778,25 @@ function reviewerRunPlan(slots: readonly Pick<ReviewHostRelaySlot, "routingKey" 
 	const previous = pendingReviewerForecasts.get(key);
 	const plan = digest(launches);
 	const extra = modelRuns > slots.length;
+	const forecast = (id: string) => ({
+		authorized: false, modelRuns, launches, forecastId: id,
+		next_action: `Review this forecast before proceeding. To accept, repeat the exact same tool and binding(s) with reviewerRunAcknowledged: true and reviewerForecastId: "${id}" from cost_forecast.forecast_id. This ID is single-use. If another forecast replaces it, review that forecast and use only its ID.`,
+	});
 	const matching = previous !== undefined && previous.id === forecastId && previous.plan === plan;
 	const authorized = acknowledged === true && (extra ? matching : forecastId === undefined);
 	if (authorized || !extra) pendingReviewerForecasts.delete(key);
 	if (!authorized && extra) {
 		// A stale acknowledgement must not consume a concurrent caller's forecast.
-		if (acknowledged && previous?.plan === plan) return { authorized, modelRuns, launches, forecastId: previous.id };
+		if (acknowledged && previous?.plan === plan) return forecast(previous.id);
 		const id = randomUUID();
 		pendingReviewerForecasts.delete(key);
 		if (pendingReviewerForecasts.size >= 256) pendingReviewerForecasts.delete(pendingReviewerForecasts.keys().next().value!);
 		pendingReviewerForecasts.set(key, { id, plan });
-		return { authorized, modelRuns, launches, forecastId: id };
+		return forecast(id);
 	}
-	return { authorized, modelRuns, launches };
+	return { authorized, modelRuns, launches, forecastId: undefined, next_action: !authorized && forecastId !== undefined
+		? "Review this replacement forecast. To accept, repeat the exact same tool and binding(s) with reviewerRunAcknowledged: true and omit reviewerForecastId."
+		: undefined };
 }
 
 /** Relay one bound capture and preserve execution facts through admission or closure. */
@@ -11486,6 +11506,7 @@ async function executeReviewCaptureOperationImpl(
 				tool: "gentle_review_capture",
 				status: "blocked",
 				outcome: "reviewer-model-run-forecast",
+				...(plan.next_action ? { next_action: plan.next_action } : {}),
 				cost_forecast: {
 					transport: "pi_host_relay",
 					model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}),
@@ -11515,6 +11536,7 @@ async function executeReviewCaptureOperationImpl(
 			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding], parameters.reviewerForecastId);
 		if (!plan.authorized) {
 			return { tool: "gentle_review_capture", status: "blocked", outcome: "reviewer-model-run-forecast",
+    ...(plan.next_action ? { next_action: plan.next_action } : {}),
     cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}), roles: [hostMediatedRoleSlots[0]!.routingKey] },
     mutation_performed: false, mutation_outcome: "none" };
 		}
@@ -11641,6 +11663,7 @@ async function executeReviewCaptureGroupOperationImpl(
 			tool: "gentle_review_capture_group",
 			status: "blocked",
 			outcome: "reviewer-model-run-forecast",
+			...(plan.next_action ? { next_action: plan.next_action } : {}),
 			cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}), lenses: group.slots.map((slot) => slot.lens).filter((lens): lens is string => lens !== undefined) },
 			mutation_performed: false,
 			mutation_outcome: "none",
@@ -12874,6 +12897,7 @@ export const __testing = {
 	readEffectiveModelConfig,
 	readReviewerModelConfig,
 	readReviewerRouting,
+	freezeReviewerFallbacks,
 	reviewerRunPlan,
 	reviewHostRelaySelection,
 	readEffectiveModelConfigAsync,
@@ -13696,6 +13720,13 @@ function createGentleAiExtensionForTesting(
 				startupProfile = readSessionProfileOwnStartup(profileSessionId);
 				// A3: the session records the startup state it freezes, at the same moment.
 				appendSessionProfileStartupRecord(profileSession.attachment, startupProfile, ctx.sessionManager, permissionEnvironment);
+				if (startupProfile && startupProfile !== "none") {
+					const authority = readSessionProfileAuthority(ctx.sessionManager);
+					if (authority.available && authority.binding?.origin === startupProfile.origin &&
+						authority.binding.name === startupProfile.name && isDeepStrictEqual(authority.binding.modelProfiles, startupProfile.modelProfiles)) {
+						freezeReviewerFallbacks(profileSessionId);
+					}
+				}
 			}
 		} catch { /* The startup state stays unknown. */ }
 		const left = takeSessionProfileLeftByNew(ctx.sessionManager?.getSessionFile?.());

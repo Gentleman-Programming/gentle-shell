@@ -446,10 +446,20 @@ function confirmedRefusal(category: TerminalErrorCategory): boolean {
 
 function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | undefined {
 	if (!Array.isArray(assistant.content) || assistant.content.length || assistant.usage?.output || assistant.usage?.reasoning) return;
-	const structured = assistantErrorCategory({ stopReason: "error", rawStopReason: assistant.rawStopReason, diagnostics: assistant.diagnostics });
-	if (structured !== TERMINAL_ERROR_CATEGORY.UNAVAILABLE && !confirmedRefusal(structured)) return;
+	// The shared classifier chooses one category by priority. A quota hint
+	// must not hide an invalid request or a gateway failure in another field.
+	const codes = Array.isArray(assistant.diagnostics) ? assistant.diagnostics.slice(0, 8) : [];
+	const signals = [
+		{ rawStopReason: assistant.rawStopReason },
+		...codes.map(diagnostic => ({ diagnostics: [diagnostic] })),
+	];
+	for (const signal of signals) {
+		const category = assistantErrorCategory({ stopReason: "error", ...signal });
+		if (category !== TERMINAL_ERROR_CATEGORY.UNAVAILABLE && !confirmedRefusal(category)) return;
+	}
 	const message = typeof assistant.errorMessage === "string" ? assistant.errorMessage.slice(0, 4096) : "";
-	if (/invalid.?request|bad request|time.?out|timed out|deadline exceeded|connection|network|socket|fetch failed|ECONN|ENOTFOUND/i.test(message)) return;
+	if (/(?:^\s*|\(|\b(?:status(?:\s+code)?|http)\s*:?\s*)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(message)) return;
+	if (/unavailable|invalid.?request|bad request|time.?out|timed out|deadline exceeded|connection|network|socket|fetch failed|ECONN|ENOTFOUND/i.test(message)) return;
 	const category = assistantErrorCategory(assistant);
 	if (category === TERMINAL_ERROR_CATEGORY.UNAVAILABLE && /^five_hour limit\b/i.test(message)) return TERMINAL_ERROR_CATEGORY.QUOTA;
 	if (confirmedRefusal(category)) return category;
@@ -477,7 +487,6 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 			chain.retry = undefined;
 			last = await reviewerAttempt(pick.fallback ? { ...request, selection: pick.model, thinking: pick.thinking } : request, deps, chain);
 			if (!chain.retry) return last;
-			cooldown.mark(pick.model, chain.retry, now());
 		}
 	} finally { chain.deadline.dispose(); }
 }

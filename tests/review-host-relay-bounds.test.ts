@@ -97,13 +97,21 @@ test("a bound reviewer uses only its own explicit chain between materialization 
 		if (previous === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
 		else process.env.GENTLE_PI_CONFIG_HOME = previous;
 	});
-	bindSessionProfile("profile-relay", "owner", {
-		"review-reliability": { model: "first/model" }, "review-risk": { model: "first/other" },
-	});
 	writeFallbacksFile(fallbacksFilePath(root), { ...emptyFallbacksFile(), profiles: {
 		owner: { "*": [{ model: "ambient/default" }], "review-reliability": [{ model: "next/model" }] },
 		other: { "review-reliability": [{ model: "foreign/model" }] },
 	} });
+	bindSessionProfile("profile-relay", "owner", {
+		"review-reliability": { model: "first/model" }, "review-risk": { model: "first/other" },
+	});
+	__testing.freezeReviewerFallbacks("profile-relay");
+	writeFallbacksFile(fallbacksFilePath(root), { ...emptyFallbacksFile(), profiles: {
+		owner: { "review-reliability": [{ model: "replacement/model" }] },
+	} });
+	// A successful authority read republishes the bound record before capture.
+	bindSessionProfile("profile-relay", "owner", {
+		"review-reliability": { model: "first/model" }, "review-risk": { model: "first/other" },
+	}, { origin: "user" });
 	const routing = __testing.readReviewerRouting(root, "profile-relay");
 	const select = (lens: string) => __testing.reviewHostRelaySelection(lens, routing.config, routing.source, routing.fallbacks);
 	assert.equal(select("risk").fallbacks, undefined);
@@ -111,6 +119,11 @@ test("a bound reviewer uses only its own explicit chain between materialization 
 		[{ lens: "reliability" }, { lens: "risk" }], routing, acknowledged, [root, binding], id);
 	const first = forecast(false, "bound");
 	assert.equal(first.modelRuns, 3);
+	assert.deepEqual(select("reliability").fallbacks, [{ model: "next/model" }]);
+	const replacement = forecast(true, "bound");
+	assert.equal(replacement.authorized, false);
+	assert.match(replacement.next_action!, /reviewerRunAcknowledged: true/);
+	assert.ok(replacement.next_action!.includes(`reviewerForecastId: "${replacement.forecastId}"`));
 	assert.equal(forecast(true, "other", first.forecastId).authorized, false);
 	const newer = forecast(false, "bound");
 	assert.equal(forecast(true, "bound", first.forecastId).authorized, false, "a delayed acknowledgement cannot consume another forecast");
@@ -135,4 +148,11 @@ test("a bound reviewer uses only its own explicit chain between materialization 
 	assert.equal(result.reviewerEvidence?.reviewerModel, "next/model");
 	assert.deepEqual(attempts, ["first", "next"]);
 	assert.equal(readFileSync(join(root, "trace"), "utf8"), "materialize;submit;");
+	clearSessionProfileBinding("profile-relay");
+	bindSessionProfile("profile-relay", "owner", { "review-reliability": { model: "first/model" } }, { origin: "user" });
+	const replay = __testing.readReviewerRouting(root, "profile-relay");
+	assert.equal(replay.fallbacks, undefined, "replayed routing cannot prove chain ownership");
+	const reduced = __testing.reviewerRunPlan([{ lens: "reliability" }], replay, true, [root, "bound"], first.forecastId);
+	assert.equal(reduced.authorized, false);
+	assert.match(reduced.next_action!, /omit reviewerForecastId/);
 });

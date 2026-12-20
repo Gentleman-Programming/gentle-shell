@@ -83,14 +83,18 @@ test("request, ambiguous transport, partial stream and unconfigured failures sta
 	assert.equal(plain.outcome.evidence?.fallbackTried, undefined);
 });
 
-test("a quota amount is not an HTTP server status", async () => {
-	const result = await review("allowance", { ...quota, errorMessage: "Quota exceeded: 500 requests per day" });
-	assert.deepEqual(result.calls, ["primary/allowance", "backup/allowance"]);
-	assert.equal(result.outcome.kind, "text");
-});
+for (const amount of ["500 requests per day", "received 500 requests in the last minute", "upstream returned 500 tokens"]) {
+	test(`a quota amount is not an HTTP server status: ${amount}`, async () => {
+		const result = await review("allowance", { ...quota, errorMessage: `Quota exceeded: ${amount}` });
+		assert.deepEqual(result.calls, ["primary/allowance", "backup/allowance"]);
+		assert.equal(result.outcome.kind, "text");
+	});
+}
 
 for (const [name, failure] of Object.entries({
 	spacedStatus: { errorMessage: "Authentication failed: status  code 503" },
+	connect: { errorMessage: "Authentication failed: upstream connect error" },
+	resetStream: { errorMessage: "Authentication failed: HTTP/2 stream reset" },
 	transport: { errorMessage: "Authentication failed: transport failure" },
 	upstream: { errorMessage: "Quota exceeded: upstream returned 503" },
 	internal: { errorMessage: "Quota exceeded, internal error" },

@@ -55,6 +55,7 @@ jobs:
           tests/orchestrator-presence.test.ts tests/agents-runner.test.ts
           tests/gentle-agents.test.ts tests/background-subagents-default-mode.test.ts
           tests/agents-runtime-stress.test.ts tests/agents-runner-drain.test.ts
+          tests/structured-writer-surfaces.test.ts
 
   verify:
     runs-on: ubuntu-latest

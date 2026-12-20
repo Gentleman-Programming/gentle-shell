@@ -1497,7 +1497,7 @@ Completion remains push-driven through `gentle-agents.result`. Retain the task I
 
 ### Background subagents policy
 
-The loop guard stops a background task only after a sequence of one to four tool calls repeats at least eight times with unchanged inputs and results over at least three minutes. It checks on tool completion, not on a timer. A changing result breaks the repeated pattern. Long waits with identical polls can still reach both thresholds.
+The background loop guard checks for eight identical cycles of one to four tool calls on tool completion. It stops rapid loops when the last eight cycle completions average less than 10 seconds apart. Otherwise, it stops polling after 15 minutes without a change in inputs or results, measured from the first unchanged observation. A changed result breaks the pattern. Fast polling can still look like a loop; there is no separate timer.
 
 Background delegation requires a live interactive/RPC parent and is rejected in the single-shot modes `pi -p` and `pi --mode json`, even when the policy is on. Use task mode for bounded single-shot work.
 

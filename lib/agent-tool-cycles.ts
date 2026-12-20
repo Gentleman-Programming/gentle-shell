@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 const MAX_PERIOD = 4;
 // Allow short retries and unchanged polls before treating a cycle as a runaway.
 const REPETITIONS = 8;
-export const NO_PROGRESS_MINUTES = 3;
+const FAST_CYCLE_SECONDS = 10;
+export const NO_PROGRESS_MINUTES = 15;
 
 // Frame strings by UTF-16 length and hash in chunks, so neither large outputs
 // nor lone surrogates require a second, escaped copy of the RPC message.
@@ -50,7 +51,7 @@ export class AgentToolCycles {
 		if (input) this.inputs.set(tool, input);
 	}
 
-	complete(tool: object | undefined, result: unknown, isError: boolean, now: number): number | undefined {
+	complete(tool: object | undefined, result: unknown, isError: boolean, now: number): string | undefined {
 		const input = tool && this.inputs.get(tool);
 		const call = input && result !== undefined ? fingerprint(input, result, isError) : undefined;
 		if (!call) {
@@ -71,7 +72,14 @@ export class AgentToolCycles {
 			}
 			const since = this.since.get(period) ?? history[start]!.at;
 			this.since.set(period, since);
-			if (now - since >= NO_PROGRESS_MINUTES * 60_000) return period;
+			// Compare corresponding cycle ends, not individual calls within a cycle.
+			const firstEnd = history[start + period - 1]!.at;
+			if (now - firstEnd < (REPETITIONS - 1) * FAST_CYCLE_SECONDS * 1_000) {
+				return `Stopped a rapid tool-call loop (period ${period}): no progress across ${REPETITIONS} identical cycles averaging under ${FAST_CYCLE_SECONDS} s apart.`;
+			}
+			if (now - since >= NO_PROGRESS_MINUTES * 60_000) {
+				return `Stopped repetitive tool polling (period ${period}): no progress for at least ${NO_PROGRESS_MINUTES} min (unchanged tool inputs and results).`;
+			}
 		}
 		return undefined;
 	}

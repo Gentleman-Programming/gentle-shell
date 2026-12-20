@@ -1,7 +1,7 @@
 import { pickModel, sharedCooldown, shouldFallBack, type ModelCooldown } from "./model-fallback-policy.ts";
 import type { FallbackChain } from "./model-fallback-store.ts";
 import { fallbackContinuePrompt } from "./model-fallback-notice.ts";
-import { AgentToolCycles, NO_PROGRESS_MINUTES } from "./agent-tool-cycles.ts";
+import { AgentToolCycles } from "./agent-tool-cycles.ts";
 import { isSessionChangeEvidence, type SessionChangeEvidence } from "./session-changes.ts";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -1517,7 +1517,7 @@ export class AgentRunner {
 				}
 			}
 			if (event.type === TASK_EVENT.TOOL_END) {
-				const period = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError, this.deps.now());
+				const loopError = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError, this.deps.now());
 				live.inFlightTools.delete(event.callId);
 				const mutation = live.mutationStarts.get(event.callId);
 				live.mutationStarts.delete(event.callId);
@@ -1530,8 +1530,8 @@ export class AgentRunner {
 					}
 					catch { /* Bookkeeping failure must not rewrite a successful tool or stop the child. */ }
 				}
-				if (period) {
-					this.requestStop(id, TASK_STATUS.FAILED, `Stopped a repetitive tool-call loop (period ${period}): no progress for at least ${NO_PROGRESS_MINUTES} min (unchanged tool inputs and results).`, true);
+				if (loopError) {
+					this.requestStop(id, TASK_STATUS.FAILED, loopError, true);
 					return;
 				}
 			}

@@ -246,6 +246,55 @@ test("gentle-tower continues inbox batch when a same-session event delivers a fr
 	}
 });
 
+test("gentle-tower preserves remaining queued actions in order when same-ID session_start interrupts a drain", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gs-tower-same-id-reload-"));
+	try {
+		const env = { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: dir };
+		const hubDir = towerHubDir(env);
+		const { pi, emit, messages } = makeFakePi();
+		let releaseReview: (() => void) | undefined;
+		let reviewEnableCalls = 0;
+		createTowerPublisher(pi, {
+			env,
+			debounceMs: 5,
+			inboxMs: 15,
+			reviewCli: async (args) => {
+				if (args[1] === "mode" && args[2] === "enable") {
+					reviewEnableCalls += 1;
+					await new Promise<void>((resolve) => { releaseReview = resolve; });
+					return "{}";
+				}
+				return JSON.stringify({ status: { effective: "on" } });
+			},
+		});
+
+		const first = makeInvalidatableCtx(dir, "s-reload");
+		const reloaded = makeInvalidatableCtx(dir, "s-reload");
+		await emit("session_start", {}, first.ctx);
+
+		writeTowerAction(hubDir, { type: "review", sessionId: "s-reload", enabled: true });
+		writeTowerAction(hubDir, { type: "message", sessionId: "s-reload", text: "queued before reload" });
+
+		// Wait until the review action starts executing.
+		for (let i = 0; i < 40 && reviewEnableCalls === 0; i++) await new Promise((r) => setTimeout(r, 10));
+		assert.equal(reviewEnableCalls, 1);
+
+		// A third action arrives while review is in flight, then a same-ID session_start replaces the session epoch.
+		writeTowerAction(hubDir, { type: "message", sessionId: "s-reload", text: "queued after reload" });
+		first.invalidate();
+		await emit("session_start", {}, reloaded.ctx);
+		releaseReview?.();
+
+		for (let i = 0; i < 60 && messages.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+		assert.equal(reviewEnableCalls, 1);
+		assert.deepEqual(messages, ["queued before reload", "queued after reload"]);
+
+		await emit("session_shutdown", {}, reloaded.ctx);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("gentle-desktop-feed ignores stale ctx on agent_settled", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "gs-feed-stale-"));
 	try {

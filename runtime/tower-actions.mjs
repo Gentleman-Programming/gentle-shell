@@ -80,22 +80,35 @@ export function writeTowerAction(hubDir        , action                    )    
 	return id;
 }
 
-/** Valid actions addressed to this session, oldest first; every file read is removed. */
-export function consumeTowerActions(hubDir        , sessionId        )                       {
+
+
+
+
+
+
+/** Valid actions addressed to this session, oldest first; malformed files are removed immediately, valid files on `ack()`. */
+export function readTowerActions(hubDir        , sessionId        )                       {
 	const dir = towerInboxDir(hubDir, sessionId);
 	let names          ;
 	try { names = readdirSync(dir).filter((n) => n.endsWith(".json") && !n.startsWith(".")).sort(); } catch { return []; }
 	const out                       = [];
 	for (const name of names) {
 		const path = join(dir, name);
+		let valid                                ;
 		try {
 			const st = lstatSync(path);
 			if (st.isFile() && st.size <= TOWER_ACTION_MAX_BYTES) {
 				const action = parseTowerAction(JSON.parse(readFileSync(path, "utf8")));
-				if (action && action.type !== "new-floor" && action.sessionId === sessionId) out.push(action);
+				if (action && action.type !== "new-floor" && action.sessionId === sessionId) valid = action;
 			}
 		} catch { /* dropped */ }
-		rmSync(path, { force: true });
+		if (valid) out.push({ action: valid, ack: () => rmSync(path, { force: true }) });
+		else rmSync(path, { force: true });
 	}
 	return out;
+}
+
+/** Valid actions addressed to this session, oldest first; every file read is removed. */
+export function consumeTowerActions(hubDir        , sessionId        )                       {
+	return readTowerActions(hubDir, sessionId).map((item) => { item.ack(); return item.action; });
 }

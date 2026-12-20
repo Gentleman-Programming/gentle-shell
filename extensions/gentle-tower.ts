@@ -13,7 +13,7 @@ import { oddPhaseRegistry } from "../lib/odd-phase.ts";
 import { collectSessionStats } from "../lib/shell-stats.ts";
 import { replayTodo, TODO_PROGRESS_EVENT } from "../lib/shell-todo.ts";
 import { removeTowerSnapshot, towerHubDir, writeTowerSnapshot } from "../lib/tower-hub.ts";
-import { consumeTowerActions, type TowerSessionAction } from "../lib/tower-actions.ts";
+import { readTowerActions, type TowerSessionAction } from "../lib/tower-actions.ts";
 import { discoverYoloUiAdapter } from "../lib/yolo-session-policy.ts";
 import { artifactsFromBranch, buildTowerSnapshot, chatFromBranch, latestAssistantText, type TowerAgentInput, type TowerTodo } from "../lib/tower-snapshot.ts";
 
@@ -226,12 +226,18 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 		delivered = false;
 		try {
 			// Each action stands alone: one failure is reported and the rest still run.
-			for (const action of consumeTowerActions(dir, sessionId)) {
+			// Files are acknowledged only after handling so stopping early on a session
+			// change preserves remaining queued actions on disk in order.
+			for (const item of readTowerActions(dir, sessionId)) {
 				if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx)) break;
-				try { await execute(action, ctx); }
-				catch (error) {
-					if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx) || isStaleContextError(error)) break;
-					say(`Could not ${ACTION_LABEL[action.type]}: ${error instanceof Error ? error.message : String(error)}`, false);
+				try {
+					await execute(item.action, ctx);
+					item.ack();
+				} catch (error) {
+					if (isStaleContextError(error)) break;
+					item.ack();
+					if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx)) break;
+					say(`Could not ${ACTION_LABEL[item.action.type]}: ${error instanceof Error ? error.message : String(error)}`, false);
 				}
 			}
 		} catch { /* an unreadable inbox never disturbs the session */ }

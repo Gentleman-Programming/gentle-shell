@@ -156,3 +156,22 @@ test("a bound reviewer uses only its own explicit chain between materialization 
 	assert.equal(reduced.authorized, false);
 	assert.match(reduced.next_action!, /omit reviewerForecastId/);
 });
+
+test("concurrent bindings keep their own forecast and never authorize a different primary", async () => {
+	const { __testing } = await import("../extensions/gentle-ai.ts");
+	const slots = [{ lens: "risk" }];
+	const plan = (binding: string, model: string, id?: string, extra = true) => __testing.reviewerRunPlan(slots, {
+		config: { "review-risk": { model } }, source: "profile",
+		...(extra ? { fallbacks: { "review-risk": [{ model: "backup/model" }] } } : {}),
+	}, id !== undefined, ["concurrent", binding], id);
+	const [a, b] = await Promise.all(["a", "b"].map(async key => plan(key, "first/model")));
+	assert.ok(a.forecastId && b.forecastId);
+	assert.equal(plan("b", "first/model", a.forecastId).authorized, false);
+	const changed = plan("a", "new/model", a.forecastId);
+	assert.equal(changed.authorized, false);
+	assert.notEqual(changed.forecastId, a.forecastId);
+	assert.equal(plan("b", "first/model", b.forecastId).authorized, true);
+	const reduced = plan("a", "different/model", changed.forecastId, false);
+	assert.equal(reduced.authorized, false);
+	assert.match(reduced.next_action!, /omit reviewerForecastId/);
+});

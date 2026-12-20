@@ -3101,8 +3101,17 @@ test("delegation target in prose requires an explicit external selector before l
 		assert.equal(runtime.children.length, 0);
 		assert.equal(dialogs.some(dialog => dialog.startsWith("confirm:")), false);
 		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
+		const confirm = ctx.ui.confirm;
+		ctx.ui.confirm = async () => false;
+		await assert.rejects(dispatch(`repo: ${linked}`), /workspace_root/);
+		ctx.ui.confirm = confirm;
+		ctx.hasUI = false;
+		await assert.rejects(dispatch(`Repository: ${linked}`), /repository_root/);
+		ctx.hasUI = true;
+		assert.equal(runtime.children.length, 0);
 		const reference = await dispatch("repo: /otro para comparar");
 		assert.equal((reference.details.gentleAgents as { cwd: string }).cwd, parent);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:") && dialog.includes(parent)).length, 1);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
 		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
 		const local = await dispatch(`Work in "${parent}". Compare documentation with "${foreign}".`);

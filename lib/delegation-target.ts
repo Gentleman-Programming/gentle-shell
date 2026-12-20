@@ -17,15 +17,16 @@ function destination(sentence: string) {
 	const name = namedRoot.exec(argument);
 	const value = argument.slice(name?.[0].length ?? 0);
 	const quoted = /^(["'`])(.+?)\1/.exec(value);
-	// A bare repo label with unquoted trailing words is ambiguous. Keep the
-	// inherited workspace; explicit targets and quoted paths still require a selector.
+	// Without quotes, a path with spaces and a reference with trailing prose
+	// are indistinguishable. Never probe the candidate to guess which it is.
 	const unquoted = value.split(/[,;]/, 1)[0].trim().replace(/\.$/, "");
-	if (!quoted && root && /^repo(?:sitory)?\s*:/i.test(root[0]) && /\s/.test(unquoted)) return;
+	const ambiguous = !quoted && !!root && /^repo(?:sitory)?\s*:/i.test(root[0]) && /\s/.test(unquoted);
 	const path = nativeRootSpelling(quoted?.[2] ?? unquoted);
-	if (isAbsolute(path)) return { path, root: !!(root || name) };
+	if (isAbsolute(path)) return { path, ambiguous, root: !!(root || name) };
 }
 
-export function requireDelegationSelector(cwd: string, resolveWorktree: WorktreeResolver, ...instructions: (string | undefined)[]): void {
+export function requireDelegationSelector(cwd: string, resolveWorktree: WorktreeResolver, ...instructions: (string | undefined)[]): "confirm-inheritance" | undefined {
+	let ambiguous = false;
 	let parent: string | undefined;
 	for (const instruction of instructions) {
 		if (!instruction) continue;
@@ -37,10 +38,15 @@ export function requireDelegationSelector(cwd: string, resolveWorktree: Worktree
 			parent ??= resolveWorktree(cwd, cwd)?.root ?? cwd;
 			const delta = relative(parent, target.path);
 			if (!delta) continue;
+			if (target.ambiguous) {
+				ambiguous = true;
+				continue;
+			}
 			// A subdirectory may be local unless explicitly named as another root.
 			if (target.root || delta === ".." || delta.startsWith(`..${sep}`) || isAbsolute(delta)) {
 				throw new Error("The task names a different workspace. Set workspace_root for a linked worktree or repository_root for an independent repository (interactive consent required).");
 			}
 		}
 	}
+	return ambiguous ? "confirm-inheritance" : undefined;
 }

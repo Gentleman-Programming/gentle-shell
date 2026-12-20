@@ -2699,10 +2699,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const originalManager = ctx.sessionManager;
 		const originalId = originalManager.getSessionId();
 		const originalCwd = originalManager.getCwd();
-		if (!resume && workspaceRoot === undefined && repositoryRoot === undefined) {
-			requireDelegationSelector(originalCwd, deps.resolveWorktree, prompt, context);
-		}
 		const current = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted && authorityCurrent();
+		if (!resume && workspaceRoot === undefined && repositoryRoot === undefined
+			&& requireDelegationSelector(originalCwd, deps.resolveWorktree, prompt, context) === "confirm-inheritance") {
+			const confirmed = ctx.hasUI && isInteractiveMode(ctx.mode, deps.env) && deps.env.GENTLE_PI_AGENTS_CHILD !== "1"
+				&& await decisions.decide("Confirm inherited workspace", ctx, queued => queued.ui.confirm(
+					"Run in the current workspace?",
+					`An unquoted repo label could be a path with spaces. Treat it as a reference and run in ${originalCwd}?`,
+					{ signal },
+				), signal);
+			if (!confirmed || !current()) throw new Error("Ambiguous repo label. Set workspace_root or repository_root before launch.");
+		}
 		if (isGenericBoundedWriter(agent.name) && !current()) throw new Error(`Writer session Git authority changed before admission. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		let admittedModel: string | undefined;
 		const surfaces = allowedEditSurfaces(prompt, context);

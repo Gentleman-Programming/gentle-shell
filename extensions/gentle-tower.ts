@@ -80,6 +80,8 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	let inbox: ReturnType<typeof setInterval> | undefined;
 	let busy = false;
 	let sessionEpoch = 0;
+	/** Handled inbox files whose unlink failed; retried on later polls without re-executing. */
+	const handledFiles = new Set<string>();
 	const reviewCli = options.reviewCli ?? runGentleAi;
 	const actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
 	/** Notices of the inbox batch being run; published together when it ends. */
@@ -160,33 +162,36 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 		notice = { text, ok, at: now() };
 		schedule();
 	};
-	const execute = async (action: TowerSessionAction, c: ExtensionContext) => {
+	const execute = async (action: TowerSessionAction, c: ExtensionContext, epoch: number): Promise<"done" | "aborted"> => {
 		switch (action.type) {
 			case "message":
 				// The message shows in the conversation itself; a standalone "delivered" line only confused.
 				pi.sendUserMessage(action.text, c.isIdle?.() ? undefined : { deliverAs: "followUp" });
 				delivered = true;
-				return;
+				return "done";
 			case "cancel-helper": {
 				const helper = agents?.read().agents.find((a) => a.id === action.helperId);
-				if (!agents || !helper) return say("That helper is no longer running", false);
+				if (!agents || !helper) { say("That helper is no longer running", false); return "done"; }
 				await within(Promise.resolve(agents.cancel(action.helperId)), actionTimeoutMs, "The helper");
-				return say(`Stopped ${String(helper.agent).replace(/^gentle-ai-/, "")}`, true);
+				say(`Stopped ${String(helper.agent).replace(/^gentle-ai-/, "")}`, true);
+				return "done";
 			}
 			case "permission": {
-				if (!yolo?.setMode || !yolo.readSnapshot) return say("Permissions are not available in this session", false);
+				if (!yolo?.setMode || !yolo.readSnapshot) { say("Permissions are not available in this session", false); return "done"; }
 				// Fail closed: the raise-or-lower decision needs the mode the session is in now, never a cached one.
 				// Decide on this action's own read: a late result of an earlier write may rewrite the shared value meanwhile.
 				const from = await refreshPermission();
-				if (from === undefined) return say("Permissions unchanged: could not read the current mode", false);
+				if (sessionEpoch !== epoch) return "aborted";
+				if (from === undefined) { say("Permissions unchanged: could not read the current mode", false); return "done"; }
 				const raise = !(action.mode in MODE_RANK) || !(from in MODE_RANK) || MODE_RANK[action.mode] > MODE_RANK[from];
 				if (raise) {
 					// A higher permission always passes through the human, in this session's own terminal.
 					// Not bounded on purpose: the person may take as long as they need to decide.
-					if (c.hasUI !== true || typeof c.ui?.confirm !== "function") return say(`Raising permissions to ${action.mode} needs the terminal: this session cannot ask`, false);
+					if (c.hasUI !== true || typeof c.ui?.confirm !== "function") { say(`Raising permissions to ${action.mode} needs the terminal: this session cannot ask`, false); return "done"; }
 					let approved = false;
 					try { approved = (await c.ui.confirm("Gentle Tower", `The tower asks to raise this session's permissions from ${from} to ${action.mode}. Allow?`)) === true; } catch { approved = false; }
-					if (!approved) return say(`Raising permissions to ${action.mode} was declined in the terminal`, false);
+					if (sessionEpoch !== epoch) return "aborted";
+					if (!approved) { say(`Raising permissions to ${action.mode} was declined in the terminal`, false); return "done"; }
 				}
 				const applied = `Permissions: ${action.mode}${raise ? " (approved in the terminal)" : ""}`;
 				const write = Promise.resolve(yolo.setMode(action.mode as never));
@@ -203,24 +208,37 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 						say(now === action.mode ? applied : `Permissions unchanged: the session is in ${now ?? "an unknown mode"}`, now === action.mode);
 					});
 					const now = await refreshPermission();
-					if (now === action.mode) return say(applied, true);
-					return say(`Permissions: the change to ${action.mode} is still pending; the session is in ${now ?? "an unknown mode"}`, false);
+					if (now === action.mode) { say(applied, true); return "done"; }
+					say(`Permissions: the change to ${action.mode} is still pending; the session is in ${now ?? "an unknown mode"}`, false);
+					return "done";
 				}
 				await refreshPermission();
-				if (!ok) return say("Permissions unchanged", false);
-				return say(applied, true);
+				if (!ok) { say("Permissions unchanged", false); return "done"; }
+				say(applied, true);
+				return "done";
 			}
 			case "review": {
 				const cwd = c.sessionManager.getCwd();
-				try { await reviewCli(["review", "mode", action.enabled ? "enable" : "disable"], cwd); } catch { return say("Could not change review mode", false); }
+				try { await reviewCli(["review", "mode", action.enabled ? "enable" : "disable"], cwd); } catch { say("Could not change review mode", false); return "done"; }
 				await refreshReview(cwd);
-				return say(`Review mode ${action.enabled ? "on" : "off"}`, true);
+				say(`Review mode ${action.enabled ? "on" : "off"}`, true);
+				return "done";
 			}
+		}
+	};
+	const ackHandled = (fileKey: string, ack: () => void) => {
+		handledFiles.add(fileKey);
+		try {
+			ack();
+			handledFiles.delete(fileKey);
+		} catch {
+			// Keep fileKey in handledFiles so later polls retry removal without replaying.
 		}
 	};
 	const drainInbox = async () => {
 		if (busy || !ctx || !sessionId || !isExtensionContextActive(ctx)) return;
 		busy = true;
+		const owner = sessionId;
 		const epoch = sessionEpoch;
 		batch = [];
 		delivered = false;
@@ -228,14 +246,20 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 			// Each action stands alone: one failure is reported and the rest still run.
 			// Files are acknowledged only after handling so stopping early on a session
 			// change preserves remaining queued actions on disk in order.
-			for (const item of readTowerActions(dir, sessionId)) {
+			for (const item of readTowerActions(dir, owner)) {
+				const fileKey = `${owner}/${item.name}`;
+				if (handledFiles.has(fileKey)) {
+					ackHandled(fileKey, item.ack);
+					continue;
+				}
 				if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx)) break;
 				try {
-					await execute(item.action, ctx);
-					item.ack();
+					const outcome = await execute(item.action, ctx, epoch);
+					if (outcome === "aborted") break;
+					ackHandled(fileKey, item.ack);
 				} catch (error) {
 					if (isStaleContextError(error)) break;
-					item.ack();
+					ackHandled(fileKey, item.ack);
 					if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx)) break;
 					say(`Could not ${ACTION_LABEL[item.action.type]}: ${error instanceof Error ? error.message : String(error)}`, false);
 				}

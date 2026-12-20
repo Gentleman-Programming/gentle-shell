@@ -86,6 +86,8 @@ export function writeTowerAction(hubDir        , action                    )    
 
 
 
+
+
 /** Valid actions addressed to this session, oldest first; malformed files are removed immediately, valid files on `ack()`. */
 export function readTowerActions(hubDir        , sessionId        )                       {
 	const dir = towerInboxDir(hubDir, sessionId);
@@ -102,7 +104,7 @@ export function readTowerActions(hubDir        , sessionId        )             
 				if (action && action.type !== "new-floor" && action.sessionId === sessionId) valid = action;
 			}
 		} catch { /* dropped */ }
-		if (valid) out.push({ action: valid, ack: () => rmSync(path, { force: true }) });
+		if (valid) out.push({ name, action: valid, ack: () => rmSync(path, { force: true }) });
 		else rmSync(path, { force: true });
 	}
 	return out;

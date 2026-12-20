@@ -80,6 +80,8 @@ export function writeTowerAction(hubDir: string, action: TowerSessionAction): st
 }
 
 export interface PendingTowerAction {
+	/** Inbox filename identifying this queued action. */
+	name: string;
 	action: TowerSessionAction;
 	/** Removes this action's inbox file once handled. */
 	ack(): void;
@@ -101,7 +103,7 @@ export function readTowerActions(hubDir: string, sessionId: string): PendingTowe
 				if (action && action.type !== "new-floor" && action.sessionId === sessionId) valid = action;
 			}
 		} catch { /* dropped */ }
-		if (valid) out.push({ action: valid, ack: () => rmSync(path, { force: true }) });
+		if (valid) out.push({ name, action: valid, ack: () => rmSync(path, { force: true }) });
 		else rmSync(path, { force: true });
 	}
 	return out;

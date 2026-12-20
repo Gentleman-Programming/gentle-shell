@@ -183,7 +183,7 @@ test("gentle-tower ignores stale ctx across turn_end, publish, and session_shutd
 	try {
 		const { pi, emit } = makeFakePi();
 		createTowerPublisher(pi, {
-			env: { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: dir },
+			env: { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: join(dir, "sessions") },
 			debounceMs: 5,
 			inboxMs: 50,
 		});
@@ -203,7 +203,7 @@ test("gentle-tower ignores stale ctx across turn_end, publish, and session_shutd
 test("gentle-tower continues inbox batch when a same-session event delivers a fresh ctx", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "gs-tower-same-session-"));
 	try {
-		const env = { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: dir };
+		const env = { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: join(dir, "sessions") };
 		const hubDir = towerHubDir(env);
 		const { pi, emit, messages } = makeFakePi();
 		let releaseReview: (() => void) | undefined;
@@ -249,7 +249,7 @@ test("gentle-tower continues inbox batch when a same-session event delivers a fr
 test("gentle-tower preserves remaining queued actions in order when same-ID session_start interrupts a drain", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "gs-tower-same-id-reload-"));
 	try {
-		const env = { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: dir };
+		const env = { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: join(dir, "sessions") };
 		const hubDir = towerHubDir(env);
 		const { pi, emit, messages } = makeFakePi();
 		let releaseReview: (() => void) | undefined;

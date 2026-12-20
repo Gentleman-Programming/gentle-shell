@@ -8402,6 +8402,7 @@ const REVIEW_CAPTURE_PARAMETERS = {
 			...REVIEW_JSON_ARGUMENT,
 			description: "JSON object or serialized exact copy of one complete provider-owned collect input from current STATUS; never compose or alter it.",
 		},
+		reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id when acknowledging additional fallback attempts." },
 		reviewerRunAcknowledged: {
 			type: "boolean",
 			description: "Required only after the one-slot materialize reviewer forecast; authorizes one Pi host relay up to the forecast model-run ceiling.",
@@ -8422,6 +8423,7 @@ interface ReviewCaptureParameters {
 	lineageId: string;
 	collectBinding: string;
 	reviewerRunAcknowledged?: boolean;
+	reviewerForecastId?: string;
 	correctionLines?: number;
 	workspaceRoot?: string;
 }
@@ -8433,6 +8435,7 @@ const REVIEW_CAPTURE_GROUP_PARAMETERS = {
 	properties: {
 		lineageId: { type: "string", minLength: 1, description: "Exact lineage from the current provider-issued collect transition." },
 		collectBindings: { type: "array", minItems: 1, items: REVIEW_JSON_ARGUMENT, description: "Ordered JSON objects or serialized exact copies of the complete current STATUS materialize reviewer collect set; never mix, reorder, or alter bindings." },
+		reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id when acknowledging additional fallback attempts." },
 		reviewerRunAcknowledged: { type: "boolean", description: "Required after the one group forecast; authorizes up to the forecast reviewer runs." },
 		workspaceRoot: { type: "string", description: "Optional existing Git worktree root, confined as the controller's workspaceRoot." },
 	},
@@ -8442,6 +8445,7 @@ interface ReviewCaptureGroupParameters {
 	lineageId: string;
 	collectBindings: readonly string[];
 	reviewerRunAcknowledged?: boolean;
+	reviewerForecastId?: string;
 	workspaceRoot?: string;
 }
 
@@ -8648,19 +8652,21 @@ function parseReviewControllerParameters(value: unknown): ReviewControllerParame
 
 function parseReviewCaptureParameters(value: unknown): ReviewCaptureParameters {
 	if (!isRecord(value)) throw new Error("Review capture parameters must be an object");
-	const allowed = new Set(["lineageId", "collectBinding", "reviewerRunAcknowledged", "correctionLines", "workspaceRoot"]);
+	const allowed = new Set(["lineageId", "collectBinding", "reviewerRunAcknowledged", "reviewerForecastId", "correctionLines", "workspaceRoot"]);
 	const unexpected = Object.keys(value).find((key) => !allowed.has(key));
 	if (unexpected !== undefined) throw new Error(`Review capture does not accept ${unexpected}`);
 	if (!isCanonicalProcessString(value.lineageId)) throw new Error("Review capture requires an exact non-empty lineageId");
 	const { reviewerRunAcknowledged, correctionLines, workspaceRoot } = value;
 	const collectBinding = serializeReviewJsonArgument(value.collectBinding);
 	if (collectBinding.length === 0) throw new Error("Review capture requires a non-empty collectBinding");
+	if (value.reviewerForecastId !== undefined && (!isCanonicalProcessString(value.reviewerForecastId) || value.reviewerRunAcknowledged !== true)) throw new Error("reviewerForecastId requires acknowledgement and a non-empty string");
 	if (value.reviewerRunAcknowledged !== undefined && typeof value.reviewerRunAcknowledged !== "boolean") throw new Error("Review capture reviewerRunAcknowledged must be boolean");
 	if (value.correctionLines !== undefined && (typeof value.correctionLines !== "number" || !Number.isSafeInteger(value.correctionLines) || value.correctionLines < 1)) throw new Error("Review capture correctionLines must be a positive integer");
 	if (value.workspaceRoot !== undefined && typeof value.workspaceRoot !== "string") throw new Error("Review capture workspaceRoot must be a string");
 	return {
 		lineageId: value.lineageId,
 		collectBinding,
+		...(typeof value.reviewerForecastId === "string" ? { reviewerForecastId: value.reviewerForecastId } : {}),
 		...(typeof reviewerRunAcknowledged === "boolean" ? { reviewerRunAcknowledged } : {}),
 		...(typeof correctionLines === "number" ? { correctionLines } : {}),
 		...(typeof workspaceRoot === "string" ? { workspaceRoot } : {}),
@@ -8669,7 +8675,7 @@ function parseReviewCaptureParameters(value: unknown): ReviewCaptureParameters {
 
 function parseReviewCaptureGroupParameters(value: unknown): ReviewCaptureGroupParameters {
 	if (!isRecord(value)) throw new Error("Review capture group parameters must be an object");
-	const allowed = new Set(["lineageId", "collectBindings", "reviewerRunAcknowledged", "workspaceRoot"]);
+	const allowed = new Set(["lineageId", "collectBindings", "reviewerRunAcknowledged", "reviewerForecastId", "workspaceRoot"]);
 	const unexpected = Object.keys(value).find((key) => !allowed.has(key));
 	if (unexpected !== undefined) throw new Error(`Review capture group does not accept ${unexpected}`);
 	if (!isCanonicalProcessString(value.lineageId)) throw new Error("Review capture group requires an exact non-empty lineageId");
@@ -8677,11 +8683,13 @@ function parseReviewCaptureGroupParameters(value: unknown): ReviewCaptureGroupPa
 	const { reviewerRunAcknowledged, workspaceRoot } = value;
 	const collectBindings = value.collectBindings.map(serializeReviewJsonArgument);
 	if (collectBindings.some((binding) => binding.length === 0)) throw new Error("Review capture group requires non-empty collectBindings");
+	if (value.reviewerForecastId !== undefined && (!isCanonicalProcessString(value.reviewerForecastId) || value.reviewerRunAcknowledged !== true)) throw new Error("reviewerForecastId requires acknowledgement and a non-empty string");
 	if (value.reviewerRunAcknowledged !== undefined && typeof value.reviewerRunAcknowledged !== "boolean") throw new Error("Review capture group reviewerRunAcknowledged must be boolean");
 	if (value.workspaceRoot !== undefined && typeof value.workspaceRoot !== "string") throw new Error("Review capture group workspaceRoot must be a string");
 	return {
 		lineageId: value.lineageId,
 		collectBindings,
+		...(typeof value.reviewerForecastId === "string" ? { reviewerForecastId: value.reviewerForecastId } : {}),
 		...(typeof reviewerRunAcknowledged === "boolean" ? { reviewerRunAcknowledged } : {}),
 		...(typeof workspaceRoot === "string" ? { workspaceRoot } : {}),
 	};
@@ -10745,21 +10753,28 @@ function reviewerAuthorityBlocked(tool: string, manager: SessionProfileLifecycle
 // A boolean acknowledgement predates fallback chains. It must not silently
 // authorize extra attempts after a binding, session or routing change. Store
 // only bounded digests; restart and eviction require a fresh forecast.
-const pendingReviewerForecasts = new Map<string, string>();
+const pendingReviewerForecasts = new Map<string, { id: string; plan: string }>();
 function reviewerRunPlan(slots: readonly Pick<ReviewHostRelaySlot, "routingKey" | "lens">[],
-	routing: ReturnType<typeof readReviewerRouting>, acknowledged: boolean | undefined, binding: unknown[]) {
+	routing: ReturnType<typeof readReviewerRouting>, acknowledged: boolean | undefined, binding: unknown[], forecastId?: string) {
 	const launches = slots.map(slot => reviewHostRelaySelection(slot.routingKey ?? slot.lens, routing.config, routing.source, routing.fallbacks));
 	const modelRuns = launches.reduce((sum, launch) => sum + 1
 		+ (launch.fallbacks?.filter(step => step.model !== launch.selection).length ?? 0), 0);
 	const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 	const key = digest(binding);
 	const previous = pendingReviewerForecasts.get(key);
-	pendingReviewerForecasts.delete(key);
 	const plan = digest(launches);
-	const authorized = acknowledged === true && (modelRuns === slots.length || previous === plan);
-	if (!authorized && modelRuns > slots.length) {
+	const extra = modelRuns > slots.length;
+	const matching = previous !== undefined && previous.id === forecastId && previous.plan === plan;
+	const authorized = acknowledged === true && (extra ? matching : forecastId === undefined);
+	if (authorized || !extra) pendingReviewerForecasts.delete(key);
+	if (!authorized && extra) {
+		// A stale acknowledgement must not consume a concurrent caller's forecast.
+		if (acknowledged && previous?.plan === plan) return { authorized, modelRuns, launches, forecastId: previous.id };
+		const id = randomUUID();
+		pendingReviewerForecasts.delete(key);
 		if (pendingReviewerForecasts.size >= 256) pendingReviewerForecasts.delete(pendingReviewerForecasts.keys().next().value!);
-		pendingReviewerForecasts.set(key, plan);
+		pendingReviewerForecasts.set(key, { id, plan });
+		return { authorized, modelRuns, launches, forecastId: id };
 	}
 	return { authorized, modelRuns, launches };
 }
@@ -11465,7 +11480,7 @@ async function executeReviewCaptureOperationImpl(
 			if (blocked !== undefined) return blocked;
 		}
 		const plan = reviewerRunPlan(hostRelaySlots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
-			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding]);
+			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding], parameters.reviewerForecastId);
 		if (!plan.authorized) {
 			return {
 				tool: "gentle_review_capture",
@@ -11473,7 +11488,7 @@ async function executeReviewCaptureOperationImpl(
 				outcome: "reviewer-model-run-forecast",
 				cost_forecast: {
 					transport: "pi_host_relay",
-					model_runs: plan.modelRuns,
+					model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}),
 					lenses: hostRelaySlots[0]!.lens === undefined ? [] : [hostRelaySlots[0]!.lens],
 				},
 				mutation_performed: false,
@@ -11497,10 +11512,10 @@ async function executeReviewCaptureOperationImpl(
 			if (blocked !== undefined) return blocked;
 		}
 		const plan = reviewerRunPlan(hostMediatedRoleSlots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
-			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding]);
+			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding], parameters.reviewerForecastId);
 		if (!plan.authorized) {
 			return { tool: "gentle_review_capture", status: "blocked", outcome: "reviewer-model-run-forecast",
-    cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, roles: [hostMediatedRoleSlots[0]!.routingKey] },
+    cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}), roles: [hostMediatedRoleSlots[0]!.routingKey] },
     mutation_performed: false, mutation_outcome: "none" };
 		}
 		return withCorrectionTarget(await executeReviewHostRelayCapture(hostMediatedRoleSlots[0]!, plan.launches[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport));
@@ -11620,13 +11635,13 @@ async function executeReviewCaptureGroupOperationImpl(
 		if (blocked !== undefined) return blocked;
 	}
 	const plan = reviewerRunPlan(group.slots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
-		parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBindings]);
+		parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBindings], parameters.reviewerForecastId);
 	if (!plan.authorized) {
 		return {
 			tool: "gentle_review_capture_group",
 			status: "blocked",
 			outcome: "reviewer-model-run-forecast",
-			cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, lenses: group.slots.map((slot) => slot.lens).filter((lens): lens is string => lens !== undefined) },
+			cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}), lenses: group.slots.map((slot) => slot.lens).filter((lens): lens is string => lens !== undefined) },
 			mutation_performed: false,
 			mutation_outcome: "none",
 		};
@@ -13311,7 +13326,7 @@ function createGentleAiExtensionForTesting(
 		description: "Capture one complete provider-issued materialize reviewer group: validates the exact ordered current collect set, forecasts its bounded model cost, runs reviewers concurrently, admits outputs one at a time in provider order.",
 		promptSnippet: "Use one complete exact current STATUS materialize reviewer group; acknowledge its forecast before the grouped run.",
 		promptGuidelines: [
-			"Pass only lineageId, the complete ordered collectBindings array from one current STATUS result, and reviewerRunAcknowledged after its forecast. Never mix, reorder, duplicate, or partially select bindings.",
+			"Pass only lineageId, the complete ordered collectBindings array from one current STATUS result, and reviewerRunAcknowledged with reviewerForecastId when forecast_id is present. Never mix, reorder, duplicate, or partially select bindings.",
 			"The group rechecks STATUS before every provider-ordered submission and stops on a closure, correction, drift, or uncertain capture outcome; it never follows another transition or replays a prepared output."
 		],
 		parameters: REVIEW_CAPTURE_GROUP_PARAMETERS,
@@ -13356,7 +13371,7 @@ function createGentleAiExtensionForTesting(
 		promptSnippet: "Use one exact current STATUS collectBinding for one ordinary native capture; call fresh STATUS before every additional capture.",
 		promptGuidelines: [
 			"Pass only lineageId, the JSON-serialized exact collectBinding from current STATUS, and the route-specific optional acknowledgement or correctionLines value. Never compose provider argument tokens, prompts, results, verdicts, or lens arrays.",
-			"A materialize reviewer slot first forecasts its maximum model runs including configured fallbacks; re-submit that same exact binding with reviewerRunAcknowledged: true to authorize one host relay. Correction-plan slots require correctionLines inside the provider-issued bounds, counted in diff lines (one replaced source line is one deletion plus one addition) \u2014 a different unit from the frozen logical correction budget. Refuter or targeted-validator slots forecast and run the same way when the provider renders them host-mediated; an older provider's self-contained vector still executes exactly once as provider-rendered.",
+			"A materialize reviewer slot first forecasts its maximum model runs including configured fallbacks; re-submit that same exact binding with reviewerRunAcknowledged: true and reviewerForecastId copied from cost_forecast.forecast_id when present to authorize one host relay. Correction-plan slots require correctionLines inside the provider-issued bounds, counted in diff lines (one replaced source line is one deletion plus one addition) \u2014 a different unit from the frozen logical correction budget. Refuter or targeted-validator slots forecast and run the same way when the provider renders them host-mediated; an older provider's self-contained vector still executes exactly once as provider-rendered.",
 			"A native terminal closure or nonterminal capture returns directly. Do not expect automatic STATUS, FINALIZE, receipt, delivery, or another capture; call fresh STATUS before any next capture.",
 		],
 		parameters: REVIEW_CAPTURE_PARAMETERS,

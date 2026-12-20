@@ -107,12 +107,15 @@ test("a bound reviewer uses only its own explicit chain between materialization 
 	const routing = __testing.readReviewerRouting(root, "profile-relay");
 	const select = (lens: string) => __testing.reviewHostRelaySelection(lens, routing.config, routing.source, routing.fallbacks);
 	assert.equal(select("risk").fallbacks, undefined);
-	const forecast = (acknowledged: boolean, binding: string) => __testing.reviewerRunPlan(
-		[{ lens: "reliability" }, { lens: "risk" }], routing, acknowledged, [root, binding]);
-	assert.equal(forecast(false, "bound").modelRuns, 3);
-	assert.equal(forecast(true, "other").authorized, false);
-	assert.equal(forecast(true, "bound").authorized, true);
-	assert.equal(forecast(true, "bound").authorized, false, "a previous forecast is not reusable");
+	const forecast = (acknowledged: boolean, binding: string, id?: string) => __testing.reviewerRunPlan(
+		[{ lens: "reliability" }, { lens: "risk" }], routing, acknowledged, [root, binding], id);
+	const first = forecast(false, "bound");
+	assert.equal(first.modelRuns, 3);
+	assert.equal(forecast(true, "other", first.forecastId).authorized, false);
+	const newer = forecast(false, "bound");
+	assert.equal(forecast(true, "bound", first.forecastId).authorized, false, "a delayed acknowledgement cannot consume another forecast");
+	assert.equal(forecast(true, "bound", newer.forecastId).authorized, true);
+	assert.equal(forecast(true, "bound", newer.forecastId).authorized, false, "a previous forecast is not reusable");
 	const attempts: string[] = [];
 	const result = await runReviewHostRelaySlot({
 		...base, ...select("reliability"), environment: { ...base.environment, TRACE_RELAY: "1" },

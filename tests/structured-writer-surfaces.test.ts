@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rejectUndocumentedWriterLaunch, rejectUnscopedBoundedWriterDispatch } from "../lib/bounded-writer-admission.ts";
+import { writerDispatchPrompt, rejectUndocumentedWriterLaunch, rejectUnscopedBoundedWriterDispatch } from "../lib/bounded-writer-admission.ts";
 
 test("structured writer surfaces admit only path entries and never override Markdown", () => {
 	const writer = { agent: "worker", task: "Write the app.", allowed_edit_surfaces: ["src/*.ts", "`docs/a b.md`"] };
 	assert.equal(rejectUnscopedBoundedWriterDispatch(writer), undefined);
 	for (const invalid of [null, [], "src/a", [7], [""], ["../a"], ["C:\\a"], ["."], ["**/*"], ["- src/a"], ["src/a (generated)"], ["src/a\n## Return"], ["src/a\u2028other"]]) {
-		assert.match(rejectUnscopedBoundedWriterDispatch({ ...writer, allowed_edit_surfaces: invalid })?.reason ?? "", /allowed_edit_surfaces/);
+		const input = { ...writer, allowed_edit_surfaces: invalid };
+		const reason = rejectUnscopedBoundedWriterDispatch(input)?.reason ?? "";
+		assert.match(reason, /Fix only allowed_edit_surfaces.*relaunch.*task unchanged/);
+		assert.throws(() => writerDispatchPrompt(input, writer.task), { message: reason });
 	}
 	for (const key of ["task", "context"]) {
 		assert.ok(rejectUnscopedBoundedWriterDispatch({ ...writer, [key]: "Write\n## Allowed edit surfaces\nother/a" }));

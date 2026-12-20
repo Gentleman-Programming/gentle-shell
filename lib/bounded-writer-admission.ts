@@ -230,10 +230,14 @@ function appendSurfaces(task: string, paths: readonly string[]): string {
 	return `${task}\n\n## Allowed edit surfaces\n${paths.map(path => `\`${path}\``).join("\n")}\n`;
 }
 
+function structuredRejection(problem: string): string {
+	return `${problem} Fix only allowed_edit_surfaces (omit it if unsupported or a Markdown section exists), then relaunch with the rest of the task unchanged, never shortened or re-summarized. Derive paths from the task, not the user.`;
+}
+
 export function writerDispatchPrompt(record: Record<string, unknown>, task: string): string {
 	if (!Object.hasOwn(record, "allowed_edit_surfaces")) return task;
 	const parsed = dispatchSurfaces(record);
-	if ("problem" in parsed) throw new Error(parsed.problem);
+	if ("problem" in parsed) throw new Error(structuredRejection(parsed.problem));
 	return appendSurfaces(task, parsed.paths);
 }
 
@@ -243,7 +247,7 @@ export function rejectUnscopedBoundedWriterDispatch(input: unknown): { block: tr
 	if (!Object.hasOwn(record, "allowed_edit_surfaces") && (typeof record.agent !== "string" || !WRITER_NAMES.includes(record.agent))) return undefined;
 	const parsed = dispatchSurfaces(record);
 	if ("paths" in parsed) return undefined;
-	return { block: true, reason: Object.hasOwn(record, "allowed_edit_surfaces") ? parsed.problem : `${parsed.problem} ${WRITER_EDIT_SURFACE_REJECTION}` };
+	return { block: true, reason: Object.hasOwn(record, "allowed_edit_surfaces") ? structuredRejection(parsed.problem) : `${parsed.problem} ${WRITER_EDIT_SURFACE_REJECTION}` };
 }
 
 // Pain-point iteration S16: prompt rules alone did not stop small-task delegation (a two-feature request still

@@ -4431,6 +4431,8 @@ const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number; requiresDifferenc
 	{ text: "s save", keep: 3 },
 	// Save as… (#3929) yields like `r revert`, never displacing navigation.
 	{ text: "S save as", keep: 7.75 },
+	// Compare (#3929) is read-only; it yields before Save as and revert.
+	{ text: "v compare", keep: 7.9 },
 	// Revert only shows with unsaved edits; like `w mode` it yields before the
 	// navigation and editing hints the screen relies on.
 	{ text: "r revert", keep: 7.5, requiresDifference: true },
@@ -4453,6 +4455,7 @@ type RoutingTableAction =
 	| { type: "apply-global"; name: string; config: AgentModelConfig }
 	| { type: "save"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
 	| { type: "save-as"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
+	| { type: "compare"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
 	| { type: "create" }
 	| { type: "create-live" }
 	| { type: "duplicate"; name: string }
@@ -5220,6 +5223,9 @@ class RoutingTablePanel implements OverlayComponent {
 		if (matchesKey(data, "s") || matchesKey(data, "ctrl+s")) return this.pressButton("save");
 		if (matchesKey(data, "shift+s")) {
 			return this.finish({ type: "save-as", name: this.profileName, config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft });
+		}
+		if (matchesKey(data, "v")) {
+			return this.finish({ type: "compare", name: this.profileName, config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft });
 		}
 		if (matchesKey(data, "r") && this.canRevert()) return this.finish({ type: "load", name: this.profileName, editorDraft: null });
 		if (matchesKey(data, "u")) return this.pressButton("use");
@@ -7836,6 +7842,25 @@ async function openProfilesPanelLoop(
 			feedback = `Not saved as "${name}": ${profilesErrorMessage(error)}`;
 		}
 	};
+	// Compare (#3929): the table on screen against the latest saved definition, saved → displayed.
+	// Read-only: it never assigns `file`, so the write guard keeps the revision this screen showed (#3852).
+	const compare = async (name: string, values: ProfileDraftValues): Promise<void> => {
+		const read = readProfilesFileResult(path);
+		if (read.status === "invalid") {
+			feedback = `"${name}" was not compared: ${path} is invalid JSON or not a profiles file; it was left unchanged.`;
+			return;
+		}
+		if (read.status === "missing" || !hasOwnProfile(read.file.profiles, name)) {
+			feedback = `"${name}" has no saved definition to compare with.`;
+			return;
+		}
+		const changes = profileDraftChanges(profileBaseline(read.file, name), values);
+		if (changes.length === 0) {
+			feedback = `"${name}" matches its saved definition.`;
+			return;
+		}
+		await step(() => ctx.ui.select([`Compare "${name}": saved → displayed`, ...changes].join("\n"), ["Close"]));
+	};
 	try {
 		await runProfilesPanelSteps();
 	} catch (error) {
@@ -7894,6 +7919,9 @@ async function openProfilesPanelLoop(
 					continue;
 				case "save-as":
 					await saveAs(previous, result);
+					continue;
+				case "compare":
+					await compare(previous, result);
 					continue;
 				case "custom": {
 					const label = result.target === PROFILE_ORCHESTRATOR_KEY

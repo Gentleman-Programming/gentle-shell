@@ -79,6 +79,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	let notice: { text: string; ok: boolean; at: number } | undefined;
 	let inbox: ReturnType<typeof setInterval> | undefined;
 	let busy = false;
+	let sessionEpoch = 0;
 	const reviewCli = options.reviewCli ?? runGentleAi;
 	const actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
 	/** Notices of the inbox batch being run; published together when it ends. */
@@ -218,16 +219,16 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	const drainInbox = async () => {
 		if (busy || !ctx || !sessionId || !isExtensionContextActive(ctx)) return;
 		busy = true;
-		const c = ctx;
+		const epoch = sessionEpoch;
 		batch = [];
 		delivered = false;
 		try {
 			// Each action stands alone: one failure is reported and the rest still run.
 			for (const action of consumeTowerActions(dir, sessionId)) {
-				if (ctx !== c || !isExtensionContextActive(c)) break;
-				try { await execute(action, c); }
+				if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx)) break;
+				try { await execute(action, ctx); }
 				catch (error) {
-					if (ctx !== c || !isExtensionContextActive(c) || isStaleContextError(error)) break;
+					if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx) || isStaleContextError(error)) break;
 					say(`Could not ${ACTION_LABEL[action.type]}: ${error instanceof Error ? error.message : String(error)}`, false);
 				}
 			}
@@ -236,7 +237,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 			const done = batch;
 			batch = undefined;
 			busy = false;
-			if (ctx !== c || !isExtensionContextActive(c)) {
+			if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx)) {
 				// Session was replaced or shut down while draining; drop stale notices.
 			} else if (done.length) say(done.map((n) => n.text).join(" · "), done.every((n) => n.ok));
 			// A message that went through clears an older failure, so it does not read as this one's.
@@ -258,6 +259,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 
 	pi.on("session_start", async (_event, c) => {
 		stop();
+		const epoch = ++sessionEpoch;
 		if (!isExtensionContextActive(c)) { ctx = undefined; sessionId = undefined; return; }
 		ctx = c;
 		sessionId = c.sessionManager.getSessionId();
@@ -266,12 +268,12 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 		inbox.unref?.();
 		void refreshReview(c.sessionManager.getCwd());
 		const [found, adapter] = await Promise.all([discoverDesktopAgentsService(pi, c), discoverYoloUiAdapter(pi, c)]);
-		if (ctx !== c || !isExtensionContextActive(c)) { found?.dispose(); adapter?.dispose(); return; }
+		if (sessionEpoch !== epoch || !ctx || !isExtensionContextActive(ctx)) { found?.dispose(); adapter?.dispose(); return; }
 		agents = found;
 		yolo = adapter;
 		stopObserving = found?.observe(() => schedule());
 		await refreshPermission();
-		if (ctx === c && isExtensionContextActive(c)) schedule();
+		if (sessionEpoch === epoch && ctx && isExtensionContextActive(ctx)) schedule();
 	});
 	for (const name of ["turn_end", "agent_end", "tool_execution_end", "model_select"] as const) {
 		pi.on(name as "turn_end", (_event, c) => { if (!isExtensionContextActive(c)) return; ctx = c; schedule(); });
@@ -281,6 +283,7 @@ export function createTowerPublisher(pi: ExtensionAPI, options: TowerPublisherOp
 	pi.on("turn_end", () => { void refreshPermission(); });
 	pi.on("session_shutdown", () => {
 		const id = sessionId;
+		sessionEpoch += 1;
 		stop();
 		ctx = undefined;
 		sessionId = undefined;

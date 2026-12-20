@@ -11,6 +11,8 @@ import { createHerdrAgentExtension } from "../extensions/gentle-herdr-agent.ts";
 import { createDesktopFeedExtension } from "../extensions/gentle-desktop-feed.ts";
 import { createNotificationExtension } from "../extensions/gentle-notifications.ts";
 import { createTowerPublisher } from "../extensions/gentle-tower.ts";
+import { writeTowerAction } from "../lib/tower-actions.ts";
+import { towerHubDir } from "../lib/tower-hub.ts";
 import gentleShell from "../extensions/gentle-shell.ts";
 import gentleAgents from "../extensions/gentle-agents.ts";
 
@@ -20,6 +22,7 @@ const STALE_MESSAGE =
 function makeFakePi() {
 	const handlers = new Map<string, Array<(event: any, ctx: any) => any>>();
 	const bus = new Map<string, Set<(data: unknown) => void>>();
+	const messages: string[] = [];
 	const pi = {
 		on(event: string, handler: (event: any, ctx: any) => any) {
 			const list = handlers.get(event) ?? [];
@@ -54,7 +57,7 @@ function makeFakePi() {
 		setActiveTools() {},
 		getAllTools: () => [],
 		appendEntry() {},
-		sendUserMessage() {},
+		sendUserMessage(text: string) { messages.push(text); },
 		getCommands: () => [],
 		getThinkingLevel: () => "medium",
 		setThinkingLevel() {},
@@ -66,11 +69,12 @@ function makeFakePi() {
 			await handler(payload, ctx);
 		}
 	};
-	return { pi, emit };
+	return { pi, emit, messages };
 }
 
 function makeInvalidatableCtx(cwd: string, sessionId = "sess-1") {
 	let stale = false;
+	let isIdleReads = 0;
 	const aborted: number[] = [];
 	const notices: string[] = [];
 	const target = {
@@ -89,7 +93,7 @@ function makeInvalidatableCtx(cwd: string, sessionId = "sess-1") {
 			setHeader() {},
 			onTerminalInput: () => () => {},
 		},
-		isIdle: () => true,
+		isIdle: () => { isIdleReads += 1; return true; },
 		abort: () => aborted.push(1),
 		getContextUsage: () => ({ percent: 10, tokens: 1000, contextWindow: 10000 }),
 		sessionManager: {
@@ -103,6 +107,7 @@ function makeInvalidatableCtx(cwd: string, sessionId = "sess-1") {
 	};
 	const ctx = new Proxy(target, {
 		get(obj, prop, receiver) {
+			if (prop === "isIdle") isIdleReads += 1;
 			if (stale) throw new Error(STALE_MESSAGE);
 			return Reflect.get(obj, prop, receiver);
 		},
@@ -112,6 +117,8 @@ function makeInvalidatableCtx(cwd: string, sessionId = "sess-1") {
 		invalidate() { stale = true; },
 		aborted,
 		notices,
+		getIsIdleReads: () => isIdleReads,
+		resetIsIdleReads: () => { isIdleReads = 0; },
 	};
 }
 
@@ -176,7 +183,7 @@ test("gentle-tower ignores stale ctx across turn_end, publish, and session_shutd
 	try {
 		const { pi, emit } = makeFakePi();
 		createTowerPublisher(pi, {
-			env: { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_DIR: dir },
+			env: { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: dir },
 			debounceMs: 5,
 			inboxMs: 50,
 		});
@@ -188,6 +195,52 @@ test("gentle-tower ignores stale ctx across turn_end, publish, and session_shutd
 		await assert.doesNotReject(() => emit("agent_end", {}, ctx));
 		await new Promise((r) => setTimeout(r, 20));
 		await assert.doesNotReject(() => emit("session_shutdown", {}, ctx));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("gentle-tower continues inbox batch when a same-session event delivers a fresh ctx", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "gs-tower-same-session-"));
+	try {
+		const env = { ...process.env, GENTLE_PI_AGENTS_CHILD: "0", GENTLE_TOWER_HOME: dir };
+		const hubDir = towerHubDir(env);
+		const { pi, emit, messages } = makeFakePi();
+		let releaseReview: (() => void) | undefined;
+		let reviewStarted = false;
+		createTowerPublisher(pi, {
+			env,
+			debounceMs: 5,
+			inboxMs: 15,
+			reviewCli: async (args) => {
+				if (args[1] === "mode" && args[2] === "enable") {
+					reviewStarted = true;
+					await new Promise<void>((resolve) => { releaseReview = resolve; });
+					return "{}";
+				}
+				return JSON.stringify({ status: { effective: "on" } });
+			},
+		});
+
+		const first = makeInvalidatableCtx(dir, "s-same");
+		const fresh = makeInvalidatableCtx(dir, "s-same");
+		await emit("session_start", {}, first.ctx);
+
+		writeTowerAction(hubDir, { type: "review", sessionId: "s-same", enabled: true });
+		writeTowerAction(hubDir, { type: "message", sessionId: "s-same", text: "still same session" });
+
+		// Wait until the review action starts executing.
+		for (let i = 0; i < 40 && !reviewStarted; i++) await new Promise((r) => setTimeout(r, 10));
+		assert.equal(reviewStarted, true);
+
+		// Simulate an ordinary same-session event replacing ctx with a fresh active object.
+		await emit("model_select", {}, fresh.ctx);
+		releaseReview?.();
+
+		for (let i = 0; i < 40 && messages.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+		assert.deepEqual(messages, ["still same session"]);
+
+		await emit("session_shutdown", {}, fresh.ctx);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -242,12 +295,20 @@ test("gentle-agents, gentle-shell, gentle-herdr-agent, gentle-herdr-activity, an
 
 		// 3. gentle-herdr-agent
 		{
+			const sent: Array<{ method: string }> = [];
 			const { pi, emit } = makeFakePi();
-			createHerdrAgentExtension({ env, send: async () => {} })(pi);
-			const { ctx, invalidate } = makeInvalidatableCtx(dir, "s-herdr-agent");
+			createHerdrAgentExtension({
+				env: { ...env, GENTLE_SHELL_HERDR_REPORTER: "1" },
+				send: async (req) => { sent.push({ method: req.method }); },
+			})(pi);
+			const { ctx, invalidate, getIsIdleReads, resetIsIdleReads } = makeInvalidatableCtx(dir, "s-herdr-agent");
 			await emit("session_start", {}, ctx);
+			assert.equal(sent.some((r) => r.method === "pane.report_agent_session"), true);
 			invalidate();
+			resetIsIdleReads();
 			await assert.doesNotReject(() => emit("agent_settled", {}, ctx));
+			// Guard must short-circuit before touching ctx.isIdle on a stale context.
+			assert.equal(getIsIdleReads(), 0);
 		}
 
 		// 4. gentle-herdr-activity

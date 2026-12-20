@@ -3,12 +3,21 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { PROVIDER_CONTRACT_LOCK_FILE, PROVIDER_CONTRACT_MIRROR_ROOT } from "../scripts/mirror-provider-contract.mjs";
 import {
 	REVIEW_HOST_RELAY_FAILURE,
 	ReviewHostRelayError,
 	runReviewHostRelaySlot,
 	type ReviewHostRelayRequest,
 } from "../lib/review-host-relay.ts";
+
+test("the installed Pi contract explains how to acknowledge a bound reviewer forecast", () => {
+	const root = join(import.meta.dirname, "..", PROVIDER_CONTRACT_MIRROR_ROOT);
+	const lock = JSON.parse(readFileSync(join(root, PROVIDER_CONTRACT_LOCK_FILE), "utf8"));
+	const pi = readFileSync(join(root, `v${lock.contract_semver}`, "bundle", "orchestration", "pi.md"), "utf8");
+	assert.match(pi, /reviewerRunAcknowledged: true.*reviewerForecastId.*cost_forecast\.forecast_id/);
+	assert.match(pi, /omit `reviewerForecastId` when no ID is issued/);
+});
 
 // The relay's first argument is "review": use that as the Node entrypoint
 // instead of relying on Unix shebang execution on Windows.

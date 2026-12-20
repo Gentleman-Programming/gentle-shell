@@ -892,3 +892,20 @@ test("Esc during a hold clears the prompt meter, and /gentle:voice never shows i
 	commandUi.component()!.handleInput!(ESC);
 	await done;
 });
+
+test("session shutdown clears the prompt meter before the held dictation settles", async () => {
+	const h = harness({ installed: true, pushToTalk: true });
+	const pi = register(h);
+	const ui = fakeContext();
+	await startSession(pi, ui);
+	const session = await holdUntilRecording(h, ui);
+	assert.equal(voiceMeter.current?.state, "recording");
+	await pi.fire("session_shutdown");
+	assert.equal(voiceMeter.current, undefined, "cleared before the outcome settles");
+	const newer = voiceMeter.start();
+	session.result.resolve({ text: "late", truncated: false });
+	await tick();
+	await tick();
+	assert.equal(voiceMeter.current, newer, "the old hold does not clear a newer meter");
+	voiceMeter.clear();
+});

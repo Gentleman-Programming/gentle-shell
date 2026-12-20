@@ -24,9 +24,11 @@ class VoiceMeterHolder {
 		this.requestRender = requestRender;
 	}
 
-	start(now = Date.now()): void {
-		this.current = { state: "recording", startedAt: now, levels: [] };
+	start(now = Date.now()): VoiceMeter {
+		const meter: VoiceMeter = { state: "recording", startedAt: now, levels: [] };
+		this.current = meter;
 		this.render(now);
+		return meter;
 	}
 
 	push(rms: number, now = Date.now()): void {
@@ -41,8 +43,9 @@ class VoiceMeterHolder {
 		this.render(Date.now());
 	}
 
-	clear(): void {
-		if (!this.current) return;
+	// Passing the meter from start() clears it only while it is still shown.
+	clear(owner?: VoiceMeter): void {
+		if (!this.current || (owner && owner !== this.current)) return;
 		this.current = undefined;
 		this.render(Date.now());
 	}
@@ -83,5 +86,8 @@ export function spliceVoiceMeter(lines: string[], text: string): string[] {
 	if (restWidth < 4) return lines;
 	const meter = visibleWidth(text) > restWidth ? `${sliceByColumn(text, 0, restWidth)}\x1b[0m` : text;
 	const used = visibleWidth(meter);
-	return lines.map((line, index) => (index === row ? before + meter + CURSOR_MARKER + sliceByColumn(rest, used, restWidth - used) : line));
+	// A wide character cut at the edge is dropped; pad its uncovered column.
+	const tail = sliceByColumn(rest, used, restWidth - used);
+	const pad = " ".repeat(Math.max(0, restWidth - used - visibleWidth(tail)));
+	return lines.map((line, index) => (index === row ? before + meter + CURSOR_MARKER + pad + tail : line));
 }

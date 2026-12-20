@@ -5,7 +5,7 @@ import { PARAKEET_MODEL_MANIFEST, VOICE_NOTICES, voiceRuntimeManifest, type Voic
 import { installVoiceModel, installVoiceRuntime, readVoiceStatus, VoiceInstallError, type VoiceComponentStatus, type VoiceInstallErrorCode, type VoiceInstallProgress, type VoiceInstallResult } from "./voice-install.ts";
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformDiagnosis, type VoicePlatformProbe } from "./voice-platform.ts";
 import { SpaceHoldDetector, type PushToTalkOptions } from "./voice-push-to-talk.ts";
-import { voiceMeter } from "./voice-meter.ts";
+import { voiceMeter, type VoiceMeter } from "./voice-meter.ts";
 import { createVoiceSession, VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionErrorCode, type VoiceSessionState, type VoiceTranscript } from "./voice-session.ts";
 import { readVoiceMaxRecordingMinutes, readVoicePushToTalk, writeVoicePushToTalk } from "./voice-settings.ts";
 import { pushToTalkStatus, VoiceDictationView, VoiceProgressView, type VoiceViewTheme } from "./voice-ui.ts";
@@ -539,8 +539,10 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 		};
 		const maxRecordingMs = resolveRecordingLimit();
 		// The prompt meter shows the live level at the cursor; the footer status stays.
+		let shown: VoiceMeter | undefined;
 		const meter = (state: VoiceSessionState) => {
-			if (state === "recording") voiceMeter.start();
+			if (!live()) return;
+			if (state === "recording") shown = voiceMeter.start();
 			else if (state === "transcribing") voiceMeter.set("transcribing");
 		};
 		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => { status(pushToTalkStatus(state)); meter(state); }, (rms) => voiceMeter.push(rms));
@@ -555,7 +557,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 			run.abort = () => {};
 			current.hold = undefined;
 			status(undefined);
-			voiceMeter.clear();
+			if (shown) voiceMeter.clear(shown);
 		}
 	};
 
@@ -587,6 +589,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	pi.on("session_shutdown", () => {
 		generation++;
 		active?.abort();
+		voiceMeter.clear();
 		disarm();
 	});
 }

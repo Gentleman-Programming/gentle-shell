@@ -49,3 +49,20 @@ test("the meter is spliced at the cursor without changing the row width", () => 
 	assert.deepEqual(spliceVoiceMeter([narrow], "● ▁█ 3s"), [narrow], "too little room leaves the row unchanged");
 	assert.deepEqual(spliceVoiceMeter(["no cursor"], "● 1s"), ["no cursor"]);
 });
+
+test("a wide character cut at the meter's edge is padded so the following text keeps its column", () => {
+	const row = `${CURSOR_MARKER}界界界界X     `;
+	const [spliced] = spliceVoiceMeter([row], "● ▁█ 3s");
+	assert.equal(visibleWidth(spliced!), visibleWidth(row));
+	assert.equal(spliced, `● ▁█ 3s${CURSOR_MARKER} X     `);
+});
+
+test("clearing with an old meter leaves a newer meter in place", (t) => {
+	t.after(() => voiceMeter.clear());
+	const old = voiceMeter.start(1_000);
+	const fresh = voiceMeter.start(2_000);
+	voiceMeter.clear(old);
+	assert.equal(voiceMeter.current, fresh);
+	voiceMeter.clear(fresh);
+	assert.equal(voiceMeter.current, undefined);
+});

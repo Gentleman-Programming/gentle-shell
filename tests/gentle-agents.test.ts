@@ -12,7 +12,7 @@ import { SessionChanges, type SessionChangeEvidence } from "../lib/session-chang
 import test, { after, afterEach, before, mock } from "node:test";
 import type { TestContext } from "node:test";
 import { createLocalBashOperations, generateUnifiedPatch, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { validateToolArguments, createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { sidebarState } from "../lib/shell-sidebar.ts";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "../lib/child-package-injection.ts";
@@ -382,6 +382,32 @@ test("orchestrator_session_id accepts a JSON-string state with actionable errors
 	// A valid JSON string with a flat shape names the nesting rule.
 	await assert.rejects(tool.execute("bad-shape", { state: JSON.stringify({ objective: "x", area: "flat" }) }, undefined, undefined, ctx), /work/);
 });
+
+for (const [field, work] of [
+	["topic", { topic: "private-value" }],
+	["refs[].repository", { refs: [{ kind: "issue", repository: "private-value", id: "1" }] }],
+	["tags", { tags: ["private-value", "private-value"] }],
+] as const) {
+	test(`invalid advisory work: ${field} warns without blocking local delegation`, async t => {
+		const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+		gentleAgents(h.pi, {}, runtime.deps);
+		await h.fire("session_start", ctx);
+		t.after(async () => { await h.fire("session_shutdown", ctx); });
+		const before = h.entries.length;
+		const tool = h.tools.get("subagent_run")!;
+		const args = validateToolArguments({ name: "subagent_run", description: "", parameters: tool.parameters as Parameters<typeof validateToolArguments>[0]["parameters"] }, {
+			type: "toolCall", id: "run", name: "subagent_run", arguments: { agent: "explore", task: "Map", mode: "background", work },
+		});
+		const result = await tool.execute("run", args, undefined, undefined, ctx);
+		assert.equal(runtime.children.length, 1);
+		assert.equal(h.entries.length, before);
+		assert.ok(result.content.at(-1)!.text.includes("work." + field));
+		assert.equal((result.details.workPublication as { status: string }).status, "ignored");
+		assert.doesNotMatch(JSON.stringify(result), /private-value/);
+		await tick();
+		assert.doesNotMatch(JSON.stringify(runtime.children[0].written), /private-value/);
+	});
+}
 
 test("invalid run work rejects before foreign consent or allocation", async t => {
 	const h = fakePi(), runtime = deps(), { ctx, dialogs } = fakeContext();

@@ -267,7 +267,12 @@ function diagnosticCodes(diagnostics: unknown): string[] {
 }
 
 /** Scans bounded structured signals; the scanned text itself is never retained. */
-function terminalErrorCategory(message: { errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown }): TerminalErrorCategory {
+// Older RPC envelopes may omit the provider. Only the bridge's full diagnostic
+// is a fallback signal in that case, never arbitrary login-related prose.
+const ANTIGRAVITY_LOGIN_ERROR = "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn.";
+type ErrorSignals = { provider?: unknown; errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown };
+
+function terminalErrorCategory(message: ErrorSignals): TerminalErrorCategory {
 	const signals = [
 		typeof message.errorMessage === "string" ? message.errorMessage.slice(0, ERROR_SCAN_MAX) : "",
 		typeof message.rawStopReason === "string" && ERROR_IDENTIFIER.test(message.rawStopReason) ? message.rawStopReason : "",
@@ -278,6 +283,8 @@ function terminalErrorCategory(message: { errorMessage?: unknown; rawStopReason?
 		const status = HTTP_STATUS.exec(signal)?.[1];
 		if (status) return statusCategory(Number(status));
 	}
+	if ((message.provider === undefined || message.provider === "antigravity")
+		&& message.errorMessage === ANTIGRAVITY_LOGIN_ERROR) return TERMINAL_ERROR_CATEGORY.AUTH;
 	return TERMINAL_ERROR_CATEGORY.UNAVAILABLE;
 }
 
@@ -329,14 +336,14 @@ function terminalErrorDetail(errorMessage: unknown): string | undefined {
 }
 
 /** The closed error category of a failed assistant message; undefined unless it stopped with an error. */
-export function assistantErrorCategory(message: { stopReason?: unknown; errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown } | undefined): TerminalErrorCategory | undefined {
+export function assistantErrorCategory(message: (ErrorSignals & { stopReason?: unknown }) | undefined): TerminalErrorCategory | undefined {
 	return message && clean(message.stopReason).toLowerCase() === "error" ? terminalErrorCategory(message) : undefined;
 }
 
 function terminalAssistant(messages: unknown): Omit<AgentEndEvent, "type"> {
 	if (!Array.isArray(messages)) return { text: "", outcome: "empty", diagnostic: "assistant returned no final report" };
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
-		const message = messages[index] as { role?: string; content?: unknown; stopReason?: unknown; errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown };
+		const message = messages[index] as ErrorSignals & { role?: string; content?: unknown; stopReason?: unknown };
 		if (message?.role !== "assistant") continue;
 		const stopReason = clean(message.stopReason).toLowerCase();
 		// Never an unbounded provider payload: a closed category plus, when the

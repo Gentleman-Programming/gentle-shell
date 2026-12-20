@@ -46,6 +46,12 @@ test("tailscale status: only the online devices of this tailnet with an IPv4 add
 	assert.deepEqual(parseTailscaleStatus(JSON.stringify({ ...STATUS, Peer: undefined })), { self: "100.64.0.1", peers: [] });
 });
 
+// #3664 W6 T12 (S11): a host name could reorder or hide what the picker shows.
+test("tailscale status: device names drop bidi and zero-width characters", () => {
+	const peer = { HostName: "work\u202ebox\u200b\u2066\ufeff", DNSName: "workbox.tail1234.ts.net.", TailscaleIPs: ["100.64.0.2"], Online: true };
+	assert.deepEqual(parseTailscaleStatus(JSON.stringify({ ...STATUS, Peer: { "nodekey:a": peer } }))?.peers, [{ name: "workbox", dnsName: "workbox.tail1234.ts.net", ipv4: "100.64.0.2" }]);
+});
+
 test("tailscale status: not running, logged out or unreadable output counts as no Tailscale", () => {
 	for (const state of ["Stopped", "NeedsLogin", "Starting", undefined]) {
 		assert.equal(parseTailscaleStatus(JSON.stringify({ ...STATUS, BackendState: state })), undefined, String(state));

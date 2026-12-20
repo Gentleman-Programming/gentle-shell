@@ -306,6 +306,22 @@ describe("Desktop RPC intercom pairing", { skip: process.platform === "win32" &&
 		assert.deepEqual(closing.daemon.auth.listDevices(), []);
 	});
 
+	// #3664 W6 T12 (S11): the session ends while A's confirm waits for B's owner.
+	test("a session that ends while its link confirm waits never writes the peer afterwards", async (t) => {
+		interactiveHost(t);
+		const { a, b, daemon, started, link } = await redeemed(t);
+		// The Desktop channel ends with the session, so this decide answer is never sent.
+		const deciding = a.call("intercom_link_decide", { linkId: link.linkId, decision: "confirm" }).catch(() => undefined);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		await a.shutdown();
+		await b.call("intercom_pair_decide", { pairingId: started.pairingId, decision: "confirm" });
+		await deciding;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(peersOf(a.agentHome), "missing", "A stored nothing after its session ended");
+		assert.equal(daemon.pairing.status(started.pairingId)?.state, "rejected", "A's session ended: its link was rejected");
+		assert.deepEqual(daemon.auth.listDevices(), []);
+	});
+
 	test("with no daemon B serves on the address given, or says it is not serving", async (t) => {
 		interactiveHost(t);
 		const served: string[] = [];

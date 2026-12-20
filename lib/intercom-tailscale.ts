@@ -8,6 +8,7 @@
 
 import { execFile } from "node:child_process";
 import { isIPv4 } from "node:net";
+import { INTERCOM_UNSAFE_TEXT } from "./intercom-local-ipc.ts";
 
 export interface IntercomTailnetDevice {
 	/** The device's host name, with control characters removed. */
@@ -34,8 +35,9 @@ type Node = { HostName?: unknown; DNSName?: unknown; TailscaleIPs?: unknown; Onl
 const record = (value: unknown): Record<string, unknown> | undefined =>
 	value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const ipv4Of = (node: Node) => (Array.isArray(node.TailscaleIPs) ? node.TailscaleIPs.find((ip): ip is string => typeof ip === "string" && isIPv4(ip)) : undefined);
-// Names come from other devices' owners: nothing that could drive the terminal is shown.
-const shown = (value: unknown) => (typeof value === "string" ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").slice(0, NAME_CHARS) : "");
+// Names come from other devices' owners: nothing that could drive the terminal, reorder or hide text is shown.
+const UNSAFE = new RegExp(INTERCOM_UNSAFE_TEXT.source, "gu");
+const shown = (value: unknown) => (typeof value === "string" ? value.replace(UNSAFE, "").slice(0, NAME_CHARS) : "");
 
 /** The tailnet in `tailscale status --json` output; undefined unless Tailscale is running and logged in. */
 export function parseTailscaleStatus(text: string): IntercomTailnet | undefined {

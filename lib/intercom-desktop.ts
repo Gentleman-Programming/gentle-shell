@@ -193,7 +193,8 @@ export function createIntercomDesktop(options: IntercomDesktopOptions): Intercom
 			link = undefined;
 			await Promise.all([
 				ending && !ending.ended ? ending.client.close().catch(() => {}) : undefined,
-				waiting && !waiting.deciding ? waiting.pending.reject().catch(() => {}) : undefined,
+				// Also during a confirm still waiting for B: it then writes no peer after the session ended.
+				waiting ? waiting.pending.reject().catch(() => {}) : undefined,
 			]);
 		},
 	};

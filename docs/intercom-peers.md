@@ -66,6 +66,9 @@ commands.
 3. A checks that B holds this code for the certificate it presented. A wrong
    code, or another machine in between, stops here as *unverified*, before the
    code is sent. If the check passes, both screens show the same three words.
+   Each machine adds a fresh random value to them, and A commits to its own
+   before it sees B's, so a machine in between that knows the code still gets
+   other words.
 4. Compare the words and choose **Yes** on both machines. A stores the link only
    after both owners confirmed. If either owner chooses **No**, or the code
    expires, nothing is saved on either side.

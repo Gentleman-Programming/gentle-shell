@@ -3,7 +3,7 @@
 // a message to the passive inbox; it never serves sessions, terminals, files or
 // session control, and it opens no UDP listener, so a peer is reached only at
 // the address the caller configured. While its owner runs a pairing, it also
-// answers the four pairing routes, which the pairing itself authorizes.
+// answers the five pairing routes, which the pairing itself authorizes.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIPv4, type Server as NetServer } from "node:net";
@@ -30,9 +30,12 @@ export const INTERCOM_LIMITS = {
 /**
  * Pairing, answered only while the owner runs one (see `IntercomPairingEndpoint`):
  * the pairing proof, the redeem that issues a pending credential, and the holder's
- * confirm or reject with that pending credential.
+ * reveal of the nonce it committed to, confirm or reject with that pending credential.
  */
-export const INTERCOM_PAIRING_ROUTES = { proof: "/api/pair/proof", redeem: "/api/pair", confirm: "/api/pair/confirm", reject: "/api/pair/reject" } as const;
+export const INTERCOM_PAIRING_ROUTES = { proof: "/api/pair/proof", redeem: "/api/pair", reveal: "/api/pair/reveal", confirm: "/api/pair/confirm", reject: "/api/pair/reject" } as const;
+
+/** The bytes of each side's fresh pairing nonce and of A's commitment to its own (SHA-256): part of the pairing contract. */
+export const INTERCOM_PAIRING_NONCE_BYTES = 32;
 
 /** How a pairing ended for the holder that confirmed it. */
 export type IntercomPairingDecision = "active" | "rejected" | "expired" | "too_many_devices";
@@ -42,7 +45,13 @@ export interface IntercomPairingEndpoint {
 	waiting(): boolean;
 	/** One proof per waiting code for `nonce`; undefined once the proof budget is spent. */
 	proofs(nonce: Buffer): Promise<string[]> | undefined;
-	redeem(code: unknown, name: unknown): { token: string } | { error: "invalid_code" | "rate_limited" | "too_many_devices" };
+	/** Redeems `code` with the holder's `commitment` to the nonce it reveals next; answers the pending token and this machine's fresh nonce. */
+	redeem(code: unknown, name: unknown, commitment: Buffer): { token: string; nonce: Buffer } | { error: "invalid_code" | "rate_limited" | "too_many_devices" };
+	/**
+	 * The holder reveals the nonce it committed to, with its pending token. Undefined for a token no pairing holds;
+	 * otherwise the check of the nonce: `revealed` when it matches the commitment, else the pairing ends and how it ended.
+	 */
+	reveal(token: string | undefined): ((nonce: Buffer | undefined) => "revealed" | IntercomPairingDecision) | undefined;
 	/** The holder confirms with its pending token; settles once the owner decides or the pairing ends. Undefined for a token no pairing holds. */
 	confirm(token: string | undefined): Promise<IntercomPairingDecision> | undefined;
 	/** False for a token no pairing holds. */
@@ -124,6 +133,12 @@ function bearerToken(req: IncomingMessage): string | undefined {
 	return token || undefined;
 }
 
+/** A pairing nonce or commitment as the holder sends it: INTERCOM_PAIRING_NONCE_BYTES bytes, base64url. */
+function pairingBytes(value: unknown): Buffer | undefined {
+	const bytes = typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value) ? Buffer.from(value, "base64url") : undefined;
+	return bytes?.length === INTERCOM_PAIRING_NONCE_BYTES ? bytes : undefined;
+}
+
 function requestPath(req: IncomingMessage): string {
 	return (req.url ?? "").split("?")[0];
 }
@@ -135,7 +150,7 @@ function requireMethod(req: IncomingMessage, method: string): void {
 /**
  * Answers a pairing request and resolves true, or resolves false so the request is
  * treated like any other: a pairing route is only one while a code waits (proof,
- * redeem) or for the pending token a pairing holds (confirm, reject), and only for POST.
+ * redeem) or for the pending token a pairing holds (reveal, confirm, reject), and only for POST.
  */
 async function answerPairing(req: IncomingMessage, res: ServerResponse, path: string, pairing: IntercomPairingEndpoint): Promise<boolean> {
 	if (req.method !== "POST") return false;
@@ -143,9 +158,12 @@ async function answerPairing(req: IncomingMessage, res: ServerResponse, path: st
 		if (!pairing.waiting()) return false;
 		const body = await readJsonBody(req, INTERCOM_LIMITS.bodyBytes);
 		if (path === INTERCOM_PAIRING_ROUTES.redeem) {
-			const redeemed = pairing.redeem(body.code, body.name);
+			// Checked before the code is looked at, so a malformed redeem spends no code.
+			const commitment = pairingBytes(body.commitment);
+			if (!commitment) throw new HttpError(400, "invalid_commitment", `commitment must be the SHA-256 of a ${INTERCOM_PAIRING_NONCE_BYTES}-byte nonce, base64url`);
+			const redeemed = pairing.redeem(body.code, body.name, commitment);
 			if ("error" in redeemed) throw new HttpError(REDEEM_ERRORS[redeemed.error].status, redeemed.error, REDEEM_ERRORS[redeemed.error].message);
-			sendJson(res, 200, { token: redeemed.token });
+			sendJson(res, 200, { token: redeemed.token, nonce: redeemed.nonce.toString("base64url") });
 			return true;
 		}
 		const nonce = typeof body.nonce === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(body.nonce) ? Buffer.from(body.nonce, "base64url") : undefined;
@@ -155,6 +173,15 @@ async function answerPairing(req: IncomingMessage, res: ServerResponse, path: st
 		const proofs = pairing.proofs(nonce);
 		if (!proofs) throw new HttpError(429, "rate_limited", "Too many pairing proof requests");
 		sendJson(res, 200, { proofs: await proofs });
+		return true;
+	}
+	if (path === INTERCOM_PAIRING_ROUTES.reveal) {
+		const reveal = pairing.reveal(bearerToken(req));
+		if (!reveal) return false;
+		const outcome = reveal(pairingBytes((await readJsonBody(req, INTERCOM_LIMITS.bodyBytes)).nonce));
+		if (outcome === "revealed") sendJson(res, 200, { status: "revealed" });
+		else if (outcome === "active") sendJson(res, 200, { status: "active" });
+		else sendError(res, DECISION_ANSWERS[outcome].status, DECISION_ANSWERS[outcome].code, DECISION_ANSWERS[outcome].message);
 		return true;
 	}
 	if (path === INTERCOM_PAIRING_ROUTES.reject) {

@@ -259,12 +259,17 @@ export class ServeAuth {
 		return { device: publicDevice(device), token };
 	}
 
-	/** Issues a pending device: its token authenticates from now on. */
+	/**
+	 * Issues a pending device: its token authenticates from now on. The devices file is read
+	 * again and only this device is added, so a device another process revoked meanwhile
+	 * stays revoked and no use time held in memory is written.
+	 */
 	activatePending(deviceId: string): "activated" | "missing" | "too_many_devices" {
 		this.prune();
 		const entry = this.pending.get(deviceId);
 		if (!entry) return "missing";
 		this.pending.delete(deviceId);
+		this.reloadDevices();
 		if (this.devices.length >= this.limits.maxDevices) return "too_many_devices";
 		this.devices.push(entry.device);
 		this.save();

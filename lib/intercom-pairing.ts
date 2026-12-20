@@ -3,13 +3,14 @@
 // learns B's certificate in the TLS handshake and trusts it only once B proves it
 // holds the code for that certificate (the pair proof); a machine in between with
 // another certificate cannot, so A stops before it sends the code. A then redeems the
-// code for a credential B keeps pending, and both screens show the same three words.
+// code, with a commitment to a fresh nonce, for a credential B keeps pending and B's
+// own fresh nonce; A reveals its nonce, and both screens show the same three words.
 // A writes the peer only after its owner confirmed and B reported both owners did.
 // The code, the credential and the words reach only the caller's return values; the
 // credential never leaves this module except into the owner-only peers file.
 
-import { randomBytes } from "node:crypto";
-import { INTERCOM_PAIRING_ROUTES } from "./intercom-bridge.ts";
+import { createHash, randomBytes } from "node:crypto";
+import { INTERCOM_PAIRING_NONCE_BYTES, INTERCOM_PAIRING_ROUTES } from "./intercom-bridge.ts";
 import { INTERCOM_PAIRING_TTL_MS, intercomPairingWords } from "./intercom-daemon.ts";
 import { IntercomPeersError, readIntercomPeers, validateIntercomPeers, writeIntercomPeers, type IntercomPeer, type IntercomPeersConfig } from "./intercom-peers.ts";
 import { INTERCOM_SEND_DEADLINE_MS, INTERCOM_SEND_TIMEOUT_MS, requestPeer, type PeerRequest, type PeerUnreachable } from "./intercom-remote-send.ts";
@@ -51,7 +52,10 @@ export interface IntercomPendingLink {
 	words: string[];
 	/** This machine's owner saw matching words: waits for B's owner, then stores the peer if both confirmed. */
 	confirm(): Promise<IntercomLinkOutcome>;
-	/** This machine's owner declines: B discards the pending credential (or lets it lapse if B cannot be reached). */
+	/**
+	 * This machine's owner declines: B discards the pending credential (or lets it lapse if B cannot be reached).
+	 * During a `confirm` still waiting for B, that confirm then stores nothing.
+	 */
 	reject(): Promise<void>;
 }
 
@@ -142,7 +146,9 @@ export async function startIntercomLink(input: IntercomLinkInput): Promise<Inter
 	const proofs = proof.statusCode === 200 ? parse(proof.body).proofs : undefined;
 	if (!Array.isArray(proofs) || !(await verifyPairProof({ code, fingerprint, nonce, proofs }))) return unverified(name);
 
-	const redeem = await post(INTERCOM_PAIRING_ROUTES.redeem, { code, name: holder });
+	// Committed before B's nonce is seen, revealed only after: neither side can pick its nonce to steer the words.
+	const nonceA = randomBytes(INTERCOM_PAIRING_NONCE_BYTES);
+	const redeem = await post(INTERCOM_PAIRING_ROUTES.redeem, { code, name: holder, commitment: createHash("sha256").update(nonceA).digest("base64url") });
 	if ("status" in redeem) return redeem;
 	if (redeem.statusCode !== 200) {
 		const reason = errorCode(redeem.body);
@@ -151,20 +157,32 @@ export async function startIntercomLink(input: IntercomLinkInput): Promise<Inter
 		if (reason === "too_many_devices") return { status: "refused", message: `${name} holds too many intercom credentials` };
 		return { status: "refused", message: `${name} did not accept the pairing` };
 	}
-	const issued = parse(redeem.body).token;
+	const answered = parse(redeem.body);
+	const issued = answered.token;
 	if (typeof issued !== "string" || !TOKEN.test(issued)) return { status: "refused", message: `${name} answered the pairing with a credential this client does not accept` };
+	const nonceB = typeof answered.nonce === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(answered.nonce) ? Buffer.from(answered.nonce, "base64url") : undefined;
+	const revealed = nonceB?.length === INTERCOM_PAIRING_NONCE_BYTES ? await post(INTERCOM_PAIRING_ROUTES.reveal, { nonce: nonceA.toString("base64url") }, {}, issued) : undefined;
+	if (revealed === undefined || "status" in revealed || revealed.statusCode !== 200 || parse(revealed.body).status !== "revealed") {
+		// B lets the pending credential lapse if this does not reach it.
+		await post(INTERCOM_PAIRING_ROUTES.reject, undefined, {}, issued);
+		return { status: "refused", message: `${name} did not accept the pairing` };
+	}
 
+	// Held until a decision; `cancelled` once this machine's owner rejected, so a confirm still waiting stores nothing.
 	let token: string | undefined = issued;
-	const take = () => { const held = token; token = undefined; return held; };
+	let confirming = false, cancelled = false;
 	return {
 		status: "confirming",
 		fingerprint,
-		words: intercomPairingWords(code, fingerprint),
+		words: intercomPairingWords(code, fingerprint, nonceA, nonceB!),
 		async confirm() {
-			const held = take();
-			if (held === undefined) return { status: "failed", message: "this link was already confirmed or rejected" };
+			const held = token;
+			if (held === undefined || confirming) return { status: "failed", message: "this link was already confirmed or rejected" };
+			confirming = true;
 			const waitMs = INTERCOM_PAIRING_TTL_MS + CONFIRM_GRACE_MS;
 			const answer = await post(INTERCOM_PAIRING_ROUTES.confirm, undefined, { timeoutMs: waitMs, deadlineMs: waitMs }, held);
+			token = undefined;
+			if (cancelled) return { status: "rejected" };
 			if ("status" in answer) return answer;
 			if (answer.statusCode !== 200 || parse(answer.body).status !== "active") {
 				const reason = errorCode(answer.body);
@@ -183,8 +201,11 @@ export async function startIntercomLink(input: IntercomLinkInput): Promise<Inter
 			return { status: "linked", name, replaced: latest.peers.some((p) => p.name === name) };
 		},
 		async reject() {
-			const held = take();
-			if (held !== undefined) await post(INTERCOM_PAIRING_ROUTES.reject, undefined, {}, held);
+			const held = token;
+			if (held === undefined || cancelled) return;
+			cancelled = true;
+			if (!confirming) token = undefined;
+			await post(INTERCOM_PAIRING_ROUTES.reject, undefined, {}, held);
 		},
 	};
 }

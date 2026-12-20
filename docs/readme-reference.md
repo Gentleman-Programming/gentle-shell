@@ -1524,6 +1524,10 @@ Both files use the strict shape `{"schema":"gentle-pi.background-subagents/v1","
 
 Because the project file outranks the global one, `enable` still writes the global file but reports plainly when a project file keeps the effective policy unchanged. The resolved capability (`ready` or `absent`) reports whether `subagent_run` is actually callable in this session; a policy of `on` with capability `absent` means Gentle Agents is disabled or the retired subagents package is still installed.
 
+### Oversized subagent responses
+
+The runner rejects RPC lines over 16 MiB. One exception is Pi's final `agent_end` snapshot, which repeats earlier messages and can include large images. The runner skips that snapshot, adds a note to the task thread, and uses the current assistant's completed `message_end` instead. Errors and cancellations remain unsuccessful, and the runner still waits for settlement. Without a usable report, or if the snapshot signals a retry despite an apparent success, the task fails rather than returning a partial answer.
+
 ### Esc behavior
 
 The Gentle prompt matches Claude Code's Esc model on top of Pi's own. Four flows share the frame's single hint slot on the bottom rule, each decided by its own state:

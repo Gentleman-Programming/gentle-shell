@@ -1383,6 +1383,113 @@ test("AgentRunner stops an oversized unterminated RPC line before LF and waits f
 	assert.doesNotMatch(done.error ?? "", /private payload/);
 });
 
+const report = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "final report" }], usage: { totalTokens: 12 } };
+let aggregate: Buffer | undefined;
+function oversizedSnapshot(): Buffer {
+	return aggregate ??= Buffer.from('{"type":"agent_end","messages":[{"role":"user","content":"' + "A".repeat(16 * 1024 * 1024) + '"},' + JSON.stringify(report));
+}
+const settlement = '{"type":"agent_settled"}\n';
+
+for (const split of [false, true]) {
+	test("oversized agent_end uses the final report once and awaits settlement, split=" + split, async () => {
+		const h = harness();
+		const task = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		const stdout = child.child.stdout as PassThrough;
+		child.emit({ type: "message_end", message: report });
+		child.emit({ type: "turn_end" });
+		const snapshot = oversizedSnapshot();
+		if (split) {
+			stdout.write(snapshot.subarray(0, 7));
+			stdout.write(snapshot.subarray(7));
+			stdout.write('],"willRetry":fal');
+			assert.equal(h.store.get(task.id)?.result, null);
+			assert.deepEqual(child.killed, []);
+			stdout.write("se}\r\n" + settlement);
+		} else {
+			stdout.write(Buffer.concat([snapshot, Buffer.from("]}\n")]));
+			assert.equal(h.store.get(task.id)?.result, "final report");
+			assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+			stdout.write(settlement);
+		}
+		const done = await h.runner.waitFor(task.id);
+		assert.equal(done.status, TASK_STATUS.COMPLETED);
+		assert.equal(done.result, "final report");
+		assert.equal(done.tokens, 12);
+		assert.ok(h.store.thread(task.id).items.some(item => item.kind === THREAD_ITEM.NOTE && /snapshot omitted.*16 MiB/.test(item.text)));
+		assert.deepEqual(child.killed, []);
+	});
+}
+
+test("oversized agent_end preserves an entire accepted report over 64 KiB", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const text = "X".repeat(65537);
+	child.emit({ type: "message_end", message: { ...report, content: [{ type: "text", text }] } });
+	const stdout = child.child.stdout as PassThrough;
+	stdout.write(oversizedSnapshot());
+	stdout.write("]}\n" + settlement);
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, text);
+});
+
+test("oversized tool_execution_end still fails after a valid report", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "message_end", message: report });
+	child.emit({ type: "tool_execution_end", toolCallId: "c1", toolName: "read", result: { content: [{ type: "text", text: "X".repeat(16 * 1024 * 1024) }] }, isError: false });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.equal(done.error, "RPC line exceeds 16777216 bytes");
+	assert.equal(done.result, null);
+});
+
+test("a normal agent_end wins over the cached projection and consumes it", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "message_end", message: report });
+	child.emit({ type: "agent_end", messages: [{ ...report, content: [{ type: "text", text: "authoritative" }] }] });
+	assert.equal(h.store.get(task.id)?.result, "authoritative");
+	assert.deepEqual(h.store.thread(task.id).items, []);
+	const stdout = child.child.stdout as PassThrough;
+	stdout.write(oversizedSnapshot());
+	stdout.write("]}\n" + settlement);
+	assert.match((await h.runner.waitFor(task.id)).error ?? "", /no usable assistant message_end/);
+});
+
+for (const boundary of ["missing", "turn_start", "agent_start", "message_start", "auto_retry_start", "recovered", "malformed", "truncated", "toolUse", "error", "aborted", "willRetry"]) {
+	test("oversized agent_end cannot reuse an earlier success: " + boundary, async () => {
+		const h = harness();
+		const task = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		const stdout = child.child.stdout as PassThrough;
+		if (boundary !== "missing") child.emit({ type: "message_end", message: report });
+		if (boundary === "recovered") {
+			stdout.write(oversizedSnapshot());
+			stdout.write("]}\n");
+		} else if (boundary === "malformed") stdout.write("{bad}\n");
+		else if (["error", "aborted", "toolUse"].includes(boundary)) child.emit({ type: "message_end", message: { ...report, stopReason: boundary } });
+		else if (boundary !== "truncated" && boundary !== "willRetry") child.emit({ type: boundary, message: report, messages: [report] });
+		stdout.write(oversizedSnapshot());
+		stdout.write(boundary === "truncated" ? "\n" : '],"willRetry":' + ["error", "aborted", "willRetry"].includes(boundary) + '}\n' + settlement);
+		const done = await h.runner.waitFor(task.id);
+		assert.equal(done.status, TASK_STATUS.FAILED);
+		if (boundary === "error") assert.match(done.error ?? "", /assistant reported an error/);
+		else if (boundary === "aborted") assert.match(done.error ?? "", /assistant aborted/);
+		else if (boundary === "truncated") assert.match(done.error ?? "", /incomplete agent_end/);
+		else assert.match(done.error ?? "", /no usable assistant message_end/);
+	});
+}
+
 test("JsonLines ignores malformed input but propagates handler errors without dispatching the next line", () => {
 	const values: unknown[] = [];
 	const lines = new JsonLines(value => {

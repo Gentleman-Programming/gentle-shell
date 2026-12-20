@@ -8,7 +8,7 @@ import { PassThrough } from "node:stream";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { AGENT_MODE, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
-import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type TaskRecord } from "../lib/agents-protocol.ts";
+import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, ToolArgumentProgress, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, VERDICT_GRACE_MS, VERIFY_BUDGET_MESSAGE, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
@@ -1409,7 +1409,18 @@ test("a failed RPC handler stops the child once and reports no private payload",
 	child.exit(null, "SIGTERM");
 	const done = await h.runner.waitFor(task.id);
 	assert.equal(done.status, TASK_STATUS.FAILED);
-	assert.equal(done.error, "RPC event processing failed");
+	assert.equal(done.error, "[AGENT_RPC_EVENT_FAILED] stage=apply event=tool_execution_start");
+});
+
+test("RPC diagnostic never echoes an unknown event type or handler exception", async (t) => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	t.mock.method(ToolArgumentProgress.prototype, "observe", () => { throw new Error("private provider text"); });
+	h.children[0].emit({ type: "secret-token", prompt: "private prompt" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.equal(done.error, "[AGENT_RPC_EVENT_FAILED] stage=progress event=unknown");
 });
 
 test("JsonLines splits on LF only, tolerates CRLF, and skips lines that are not JSON", () => {

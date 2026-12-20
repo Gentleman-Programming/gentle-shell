@@ -1495,6 +1495,8 @@ Ordinary idle decisions retain Pi's 15% continuation assumption. When the active
 
 Completion remains push-driven through `gentle-agents.result`. Retain the task ID, end the parent turn when independent work is done, and never sleep or periodically poll status/results to maintain cache or detect completion. Status inspection is for a concrete orchestration decision, not a heartbeat.
 
+A failed subagent RPC handler reports `[AGENT_RPC_EVENT_FAILED]` with the processing stage and a known event type (otherwise `unknown`). Include those fields when reporting a failure. The diagnostic omits the original exception and payload.
+
 ### Background subagents policy
 
 Background delegation requires a live interactive/RPC parent and is rejected in the single-shot modes `pi -p` and `pi --mode json`, even when the policy is on. Use task mode for bounded single-shot work.

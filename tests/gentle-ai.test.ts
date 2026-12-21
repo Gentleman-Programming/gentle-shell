@@ -558,7 +558,9 @@ for (const hasUI of [true, false]) {
 			assert.equal(stderr, "");
 			assert.equal(fixture.notifications[0].severity, "warning");
 		}
-		assert.match(hasUI ? fixture.notifications[0].message : stderr, /managed-assets.json.*repair/i);
+		const warning = hasUI ? fixture.notifications[0].message : stderr;
+		assert.match(warning, /managed-assets.json.*repair/i);
+		assert.doesNotMatch(warning, /model configuration was not applied/i);
 		assert.equal(readFileSync(manifest, "utf8"), "{");
 	});
 }

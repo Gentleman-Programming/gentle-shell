@@ -824,6 +824,24 @@ test("manifest symlinks survive refresh and broken links block writes", t => {
 	});
 });
 
+test("a v0.13 delegation worker without a manifest is adopted by its legacy hash", () => {
+	withIsolatedAssetHome(home => {
+		const path = join(home, workerKey);
+		mkdirSync(dirname(path));
+		const legacy = readFileSync(join(PACKAGE_ROOT, "tests/fixtures/v0.13/assets", workerKey), "utf8");
+		assert.equal(sha256(legacy), JSON.parse(readFileSync(V013_MANAGED_ASSETS, "utf8")).assets[workerKey]);
+		writeFileSync(path, legacy);
+		assert.equal(existsSync(join(home, "gentle-ai", "managed-assets.json")), false);
+		const current = readFileSync(join(PACKAGE_ROOT, "assets", workerKey), "utf8");
+		assert.notEqual(legacy, current);
+		for (let pass = 0; pass < 2; pass++) {
+			installPackageAssets(home, true, ["delegation"]);
+			assert.equal(readFileSync(path, "utf8"), current);
+			assert.equal(installedAssetManifest(home).assets[workerKey], sha256(current));
+		}
+	});
+});
+
 test("intact managed worker receives new package tools and remains managed", () => {
 	withIsolatedAssetHome(home => {
 		installPackageAssets(home, false, ["delegation"]);

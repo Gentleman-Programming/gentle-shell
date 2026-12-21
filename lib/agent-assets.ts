@@ -112,6 +112,10 @@ export type ManagedAssetsManifestReadResult =
 	| { status: "invalid" }
 	| { status: "valid"; manifest: ManagedAssetsManifest };
 
+function isAssetHashMap(value: unknown): value is Record<string, string> {
+	return isRecord(value) && Object.values(value).every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash));
+}
+
 export function readManagedAssetsManifestResult(path: string): ManagedAssetsManifestReadResult {
 	try {
 		const entry = lstatSync(path, { throwIfNoEntry: false });
@@ -121,17 +125,11 @@ export function readManagedAssetsManifestResult(path: string): ManagedAssetsMani
 		if (
 			!isRecord(parsed) ||
 			parsed.schemaVersion !== MANAGED_ASSETS_SCHEMA_VERSION ||
-			!isRecord(parsed.assets) ||
-			Object.values(parsed.assets).some(hash => typeof hash !== "string" || !/^[a-f0-9]{64}$/i.test(hash))
+			!isAssetHashMap(parsed.assets)
 		) {
 			return { status: "invalid" };
 		}
-		const assets = Object.fromEntries(
-			Object.entries(parsed.assets).filter(
-				(entry): entry is [string, string] => typeof entry[1] === "string",
-			),
-		);
-		return { status: "valid", manifest: { schemaVersion: MANAGED_ASSETS_SCHEMA_VERSION, assets } };
+		return { status: "valid", manifest: { schemaVersion: MANAGED_ASSETS_SCHEMA_VERSION, assets: parsed.assets } };
 	} catch {
 		return { status: "invalid" };
 	}

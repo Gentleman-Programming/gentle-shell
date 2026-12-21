@@ -3011,8 +3011,11 @@ function normalizeAllowedCommand(command: string): string {
 	return command.trim().replace(/\s+/g, " ");
 }
 
-function reportAssetWarnings(ctx: ExtensionContext, result: ReturnType<typeof installPackageAssets>): void {
-	for (const warning of result.warnings ?? []) {
+function reportAssetWarnings(ctx: ExtensionContext, result: ReturnType<typeof installPackageAssets>, source: "startup" | "install"): void {
+	for (const message of result.warnings ?? []) {
+		const warning = source === "startup" && result.blocked
+			? message + " Model configuration was not applied. Restart the session after repair."
+			: message;
 		if (ctx.hasUI) ctx.ui.notify(warning, "warning");
 		else process.stderr.write(warning + "\n");
 	}
@@ -13802,7 +13805,7 @@ function createGentleAiExtensionForTesting(
 		await surfaceDevBinaryOverride(ctx);
 		try {
 			const installResult = installPackageAssets(ctx.cwd, true, ["delegation", "review"]);
-			reportAssetWarnings(ctx, installResult);
+			reportAssetWarnings(ctx, installResult, "startup");
 			if (!installResult.blocked) {
 				migrateLegacyProjectModelOverrides(ctx.cwd);
 				const modelResult = await applySavedModelConfig(ctx);
@@ -14303,7 +14306,7 @@ function createGentleAiExtensionForTesting(
 			handler: async (args, ctx) => {
 				const force = args.includes("--force");
 				const result = installPackageAssets(ctx.cwd, force, [owner]);
-				reportAssetWarnings(ctx, result);
+				reportAssetWarnings(ctx, result, "install");
 				if (result.blocked) return;
 				ctx.ui.notify(
 					`Global Gentle AI ${label} assets installed: ${result.agents} agent(s), ${result.chains} chain(s), ${result.support} support file(s), ${result.skipped} already present.`,

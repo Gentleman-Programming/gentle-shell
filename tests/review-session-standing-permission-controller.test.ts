@@ -19,6 +19,7 @@ import {
 	formatReviewConsentUi,
 	presentReviewConsentUi,
 } from "../lib/review-consent-ui.ts";
+import { answerDialog, openDialogs } from "../lib/desktop-feed-dialogs.ts";
 
 // Coordination tests use fixture authority; real Windows ACL coverage lives
 // in review-candidate-view.test.ts, in a separate test process.
@@ -780,4 +781,22 @@ test("a package-owned child replays its exact pending ordinary grant from a sibl
 	broker.close();
 	childToParent.destroy();
 	parentToChild.destroy();
+});
+
+test("remote-dialog-answers S3: the TUI consent is published with its three choices and answered from the desktop", async () => {
+	const envelope = consent();
+	const model = formatReviewConsentUi(envelope);
+	// A TUI whose component waits for a key that never comes.
+	const custom = (factory: (...args: unknown[]) => unknown) => new Promise((resolve) => {
+		factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_color: string, text: string) => text, bold: (text: string) => text }, undefined, resolve);
+	});
+	const ctx = { mode: "tui", ui: { custom } } as unknown as ExtensionContext;
+	const picked = presentReviewConsentUi(ctx, envelope);
+	const dialog = openDialogs().at(-1)!;
+	assert.equal(dialog.kind, "consent");
+	assert.equal(dialog.title, model.title);
+	assert.deepEqual(dialog.options, [...model.options]);
+	assert.equal(answerDialog(dialog.id, { option: 2 }), "answered");
+	assert.deepEqual(await picked, { kind: "host-session" });
+	assert.equal(openDialogs().some((open) => open.id === dialog.id), false, "withdrawn once answered");
 });

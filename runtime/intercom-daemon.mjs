@@ -42,6 +42,8 @@ import { loadOrCreateServeTls, PairProofs } from "./serve-tls.mjs";
 
 
 
+
+
 /** How long a daemon a session started keeps serving with no session connected (`serve --while-sessions`). */
 export const INTERCOM_WHILE_SESSIONS_GRACE_MS = 5 * 60_000;
 
@@ -151,7 +153,7 @@ export function intercomPairingWords(code        , fingerprint        , nonceA  
  * failure limit, and the pair proof for `fingerprint`. Reaching the rate limit burns
  * every waiting code. Expiry is checked on every use and by a timer.
  */
-export function createIntercomPairings(options                                                                    )                   {
+export function createIntercomPairings(options                                                                                   )                   {
 	const now = options.now ?? Date.now;
 	const proofs = new PairProofs(options.fingerprint, now);
 	const pairings = new Map                 ();
@@ -215,7 +217,7 @@ export function createIntercomPairings(options                                  
 			pairing.requester = redeemed.device.name;
 			pairing.commitment = commitment;
 			pairing.nonceB = randomBytes(INTERCOM_PAIRING_NONCE_BYTES);
-			return { token: redeemed.token, nonce: pairing.nonceB };
+			return { token: redeemed.token, nonce: pairing.nonceB, ...(options.name === undefined ? {} : { name: options.name }) };
 		},
 		reveal: (token) => {
 			const pairing = byToken(token);
@@ -354,7 +356,7 @@ export async function startIntercomDaemon(options                       )       
 		.catch((error         ) => { clearTimeout(idleTimer); throw error; });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
-		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint });
+		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint, name: options.name });
 		const bridge = await startIntercomBridge({
 			host: options.host,
 			port: options.port,

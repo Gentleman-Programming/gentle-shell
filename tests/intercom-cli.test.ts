@@ -6,10 +6,11 @@ import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { readTokenLine, runIntercom } from "../lib/intercom-cli.ts";
+import { intercomMachineName, readTokenLine, runIntercom } from "../lib/intercom-cli.ts";
 import { INTERCOM_WHILE_SESSIONS_GRACE_MS, intercomDaemonSocket, intercomDevicesFile, intercomTlsDir } from "../lib/intercom-daemon.ts";
 import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
 import { spawnIntercomServe } from "../lib/intercom-pair-flow.ts";
+import { startIntercomLink } from "../lib/intercom-pairing.ts";
 import { intercomPeersPath, readIntercomPeers, writeIntercomPeers } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
@@ -417,6 +418,22 @@ test("serve runs the daemon until SIGTERM: a peer linked with pair's line is adm
 	assert.equal(await daemon.exited, 0);
 	assert.equal(daemon.stderr(), "");
 	await assertPortFree(ready.port);
+});
+
+// #3664 W6 T16 (S15): the machine name `pair --name` defaults to is the one serve sends with a pairing's redeem answer.
+test("serve answers a pairing's redeem with this machine's name", unix, async (t) => {
+	const { root } = homes(t), other = homes(t).root;
+	const daemon = await serve(t, root, ["--bind", "127.0.0.1:0", "--json"]);
+	const { port } = JSON.parse(daemon.ready) as { port: number };
+	const local = await connectIntercomLocal(await intercomDaemonSocket(join(root, ".gentle-shell", "agent")));
+	t.after(() => local.close());
+	const started = await local.pairStart();
+	assert.ok(started.ok, JSON.stringify(started));
+	const link = await startIntercomLink({ agentHome: join(other, ".gentle-shell", "agent"), name: "workbox", host: "127.0.0.1", port, code: started.code, holder: "laptop" });
+	assert.equal(link.status === "confirming" && link.peerName, intercomMachineName());
+	if (link.status === "confirming") await link.reject();
+	daemon.child.kill("SIGTERM");
+	assert.equal(await daemon.exited, 0);
 });
 
 test("serve prints a human ready line and stops cleanly on SIGINT", unix, async (t) => {

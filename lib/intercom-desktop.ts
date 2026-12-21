@@ -161,14 +161,16 @@ export function createIntercomDesktop(options: IntercomDesktopOptions): Intercom
 			linkStarting = true;
 			const started = generation;
 			try {
-				const name = input.name?.trim() || suggestedName(address.host);
-				const result = await startIntercomLink({ agentHome: options.agentHome, name, host: address.host, port: address.port, code: input.code.trim(), holder: intercomMachineName() });
+				const given = input.name?.trim();
+				const result = await startIntercomLink({ agentHome: options.agentHome, name: given || suggestedName(address.host), host: address.host, port: address.port, code: input.code.trim(), holder: intercomMachineName() });
 				// invalid, unverified, refused or unreachable; the message names no code.
 				if (result.status !== "confirming") return fail({ code: `intercom_link_${result.status}`, message: result.message });
 				if (started !== generation) {
 					await result.reject();
 					return fail(INTERCOM_UNAVAILABLE);
 				}
+				// Without a name given, B's own name when it sent a plain one (S15).
+				const name = given || result.peerName || suggestedName(address.host);
 				link = { id: randomUUID(), pending: result, name, deciding: false };
 				return ok({ linkId: link.id, words: result.words, peerName: name });
 			} finally {
@@ -187,7 +189,7 @@ export function createIntercomDesktop(options: IntercomDesktopOptions): Intercom
 					return ok({ state: REJECTED_HERE.status, peerName: current.name, message: REJECTED_HERE.text });
 				}
 				// Waits for B's owner, up to the pairing's lifetime.
-				const done = await current.pending.confirm();
+				const done = await current.pending.confirm(current.name);
 				const outcome = linkEnded(done, current.name);
 				return ok({ state: outcome.status, peerName: current.name, ...(done.status === "linked" ? { replaced: done.replaced } : {}), message: outcome.text });
 			} finally {

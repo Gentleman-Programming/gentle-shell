@@ -45,8 +45,11 @@ export interface IntercomPairingEndpoint {
 	waiting(): boolean;
 	/** One proof per waiting code for `nonce`; undefined once the proof budget is spent. */
 	proofs(nonce: Buffer): Promise<string[]> | undefined;
-	/** Redeems `code` with the holder's `commitment` to the nonce it reveals next; answers the pending token and this machine's fresh nonce. */
-	redeem(code: unknown, name: unknown, commitment: Buffer): { token: string; nonce: Buffer } | { error: "invalid_code" | "rate_limited" | "too_many_devices" };
+	/**
+	 * Redeems `code` with the holder's `commitment` to the nonce it reveals next; answers the pending token, this machine's
+	 * fresh nonce and, when it has one, this machine's name for the holder to suggest (S15).
+	 */
+	redeem(code: unknown, name: unknown, commitment: Buffer): { token: string; nonce: Buffer; name?: string } | { error: "invalid_code" | "rate_limited" | "too_many_devices" };
 	/**
 	 * The holder reveals the nonce it committed to, with its pending token. Undefined for a token no pairing holds;
 	 * otherwise the check of the nonce: `revealed` when it matches the commitment, else the pairing ends and how it ended.
@@ -163,7 +166,7 @@ async function answerPairing(req: IncomingMessage, res: ServerResponse, path: st
 			if (!commitment) throw new HttpError(400, "invalid_commitment", `commitment must be the SHA-256 of a ${INTERCOM_PAIRING_NONCE_BYTES}-byte nonce, base64url`);
 			const redeemed = pairing.redeem(body.code, body.name, commitment);
 			if ("error" in redeemed) throw new HttpError(REDEEM_ERRORS[redeemed.error].status, redeemed.error, REDEEM_ERRORS[redeemed.error].message);
-			sendJson(res, 200, { token: redeemed.token, nonce: redeemed.nonce.toString("base64url") });
+			sendJson(res, 200, { token: redeemed.token, nonce: redeemed.nonce.toString("base64url"), ...(redeemed.name === undefined ? {} : { name: redeemed.name }) });
 			return true;
 		}
 		const nonce = typeof body.nonce === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(body.nonce) ? Buffer.from(body.nonce, "base64url") : undefined;

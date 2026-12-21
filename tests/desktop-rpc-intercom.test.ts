@@ -42,10 +42,10 @@ type Handler = (event: unknown, ctx: unknown) => unknown;
 type Response = { ok: true; data: Record<string, any> } | { ok: false; error: { code: string; message: string } };
 
 /** A real daemon for `agentHome` on 127.0.0.1, an ephemeral port. */
-async function daemonFor(agentHome: string): Promise<IntercomDaemon> {
+async function daemonFor(agentHome: string, name?: string): Promise<IntercomDaemon> {
 	const socket = await intercomDaemonSocket(agentHome);
 	cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
-	const daemon = await startIntercomDaemon({ agentHome, configHome: join(dirname(agentHome), "config"), host: "127.0.0.1", port: 0 });
+	const daemon = await startIntercomDaemon({ agentHome, configHome: join(dirname(agentHome), "config"), host: "127.0.0.1", port: 0, ...(name === undefined ? {} : { name }) });
 	cleanups.push(() => daemon.close());
 	return daemon;
 }
@@ -261,6 +261,27 @@ describe("Desktop RPC intercom pairing", { skip: process.platform === "win32" &&
 
 		await b.intercom("on Backend");
 		assert.deepEqual(data(await b.call("intercom_status")), { on: true, alias: "Backend", peers: [] });
+	});
+
+	// #3664 W6 T16 (S15): without a name, intercom_link_start takes the name B sends; a name given still wins.
+	test("intercom_link_start without a name takes B's own machine name; a given name still wins", async (t) => {
+		interactiveHost(t);
+		const b = machine(t);
+		await daemonFor(b.agentHome, "tars");
+		const a = machine(t);
+		const started = data(await b.call("intercom_pair_start"));
+		const link = data(await a.call("intercom_link_start", { address: started.linkHint, code: started.code }));
+		assert.equal(link.peerName, "tars");
+		const aDecided = a.call("intercom_link_decide", { linkId: link.linkId, decision: "confirm" });
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		data(await b.call("intercom_pair_decide", { pairingId: started.pairingId, decision: "confirm" }));
+		assert.deepEqual(data(await aDecided), { state: "linked", peerName: "tars", replaced: false, message: "Linked to tars." });
+		assert.deepEqual((peersOf(a.agentHome) as Array<{ name: string }>).map((peer) => peer.name), ["tars"]);
+
+		const next = data(await b.call("intercom_pair_start"));
+		const named = data(await a.call("intercom_link_start", { address: next.linkHint, code: next.code, name: "devbox" }));
+		assert.equal(named.peerName, "devbox");
+		await a.call("intercom_link_decide", { linkId: named.linkId, decision: "reject" });
 	});
 
 	test("either owner rejects: the other side hears it and nothing is saved", async (t) => {

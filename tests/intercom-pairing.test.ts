@@ -31,12 +31,12 @@ function tempDir(): string {
 }
 
 /** Machine B: a real daemon on 127.0.0.1, an ephemeral port, homes in a fresh temp dir. */
-async function machineB() {
+async function machineB(name?: string) {
 	const root = tempDir();
 	const agentHome = join(root, "agent-b"), configHome = join(root, "config-b");
 	const socket = await intercomDaemonSocket(agentHome);
 	cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
-	const daemon = await startIntercomDaemon({ agentHome, configHome, host: "127.0.0.1", port: 0 });
+	const daemon = await startIntercomDaemon({ agentHome, configHome, host: "127.0.0.1", port: 0, ...(name === undefined ? {} : { name }) });
 	cleanups.push(() => daemon.close());
 	return { daemon, agentHome, configHome, socket };
 }
@@ -183,6 +183,48 @@ describe("intercom pairing", { skip: process.platform === "win32" && "the interc
 		assert.equal(b.daemon.pairing.status(second.id)?.state, "rejected");
 		assert.equal(b.daemon.auth.authenticate(early.token), undefined);
 		assert.deepEqual(b.daemon.auth.listDevices().map((device) => device.name), ["raw"], "only the revealed pairing issued a credential");
+	});
+
+	// #3664 W6 T16 (S15): B's own name travels with the redeem answer, outside the words, and is only a suggestion to A.
+	test("S15: B answers the redeem with its machine name; A offers it, stores the name its owner chose, and the words are unchanged", async () => {
+		const b = await machineB("tars");
+		const started = b.daemon.pairing.start();
+		const raw = await call(b.daemon.port, b.daemon.fingerprint, "POST", INTERCOM_PAIRING_ROUTES.proof, { body: { nonce: randomBytes(32).toString("base64url") } });
+		assert.deepEqual(Object.keys(raw.body), ["proofs"], "the proof, which answers without the code, carries no name");
+		const answered = await call(b.daemon.port, b.daemon.fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code: started.code, name: "raw", commitment: createHash("sha256").update(randomBytes(32)).digest("base64url") } });
+		assert.deepEqual([answered.status, Object.keys(answered.body).sort(), answered.body.name], [200, ["name", "nonce", "token"], "tars"]);
+
+		const second = b.daemon.pairing.start();
+		const aHome = machineA();
+		const link = await startIntercomLink(linkInput(aHome, b.daemon.port, second.code));
+		assert.equal(link.status, "confirming");
+		if (link.status !== "confirming") return;
+		assert.equal(link.peerName, "tars");
+		assert.deepEqual(b.daemon.pairing.status(second.id)?.words, link.words, "both screens still show the same words");
+		const outcome = link.confirm("devbox");
+		b.daemon.pairing.confirm(second.id);
+		assert.deepEqual(await outcome, { status: "linked", name: "devbox", replaced: false });
+		const read = readIntercomPeers(aHome);
+		assert.deepEqual(read.status === "valid" && read.config.peers.map((peer) => peer.name), ["devbox"]);
+
+		const unnamed = await machineB();
+		const third = unnamed.daemon.pairing.start();
+		const plain = await startIntercomLink(linkInput(machineA(), unnamed.daemon.port, third.code));
+		assert.equal(plain.status === "confirming" && plain.peerName, undefined, "a daemon given no name answers none");
+		if (plain.status === "confirming") await plain.reject();
+	});
+
+	test("S15: a name A's owner chose that is not a plain peer name ends the pairing before B is asked to confirm; nothing is stored", async () => {
+		const b = await machineB("tars");
+		const started = b.daemon.pairing.start();
+		const aHome = machineA();
+		const link = await startIntercomLink(linkInput(aHome, b.daemon.port, started.code));
+		assert.equal(link.status, "confirming");
+		if (link.status !== "confirming") return;
+		assert.deepEqual(await link.confirm("two words"), { status: "failed", message: "peer 1 name must be 1-32 letters, digits, dots, dashes, or underscores" });
+		assert.equal(b.daemon.pairing.status(started.id)?.state, "rejected");
+		assert.deepEqual(b.daemon.auth.listDevices(), []);
+		noPeers(aHome);
 	});
 
 	test("S2: a redeemed credential authenticates nothing until both owners confirmed", async () => {

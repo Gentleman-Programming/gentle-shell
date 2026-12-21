@@ -59,6 +59,9 @@ export const INTERCOM_PAIRING_NONCE_BYTES = 32;
 
 
 
+
+
+
 const REDEEM_ERRORS = {
 	invalid_code: { status: 401, message: "That pairing code is not valid" },
 	rate_limited: { status: 429, message: "Too many failed pairing attempts" },
@@ -164,7 +167,7 @@ async function answerPairing(req                 , res                , path    
 			if (!commitment) throw new HttpError(400, "invalid_commitment", `commitment must be the SHA-256 of a ${INTERCOM_PAIRING_NONCE_BYTES}-byte nonce, base64url`);
 			const redeemed = pairing.redeem(body.code, body.name, commitment);
 			if ("error" in redeemed) throw new HttpError(REDEEM_ERRORS[redeemed.error].status, redeemed.error, REDEEM_ERRORS[redeemed.error].message);
-			sendJson(res, 200, { token: redeemed.token, nonce: redeemed.nonce.toString("base64url") });
+			sendJson(res, 200, { token: redeemed.token, nonce: redeemed.nonce.toString("base64url"), ...(redeemed.name === undefined ? {} : { name: redeemed.name }) });
 			return true;
 		}
 		const nonce = typeof body.nonce === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(body.nonce) ? Buffer.from(body.nonce, "base64url") : undefined;

@@ -26,6 +26,8 @@ export interface IntercomDaemonOptions {
 	socketPath?: string;
 	/** Started by a session (D1): the daemon reports `idle` once no session has been connected for `graceMs`. */
 	whileSessions?: { graceMs: number };
+	/** This machine's name, answered to a pairing's redeem so the other machine can suggest it (S15); none without it. */
+	name?: string;
 }
 
 export interface IntercomDaemon {
@@ -150,7 +152,7 @@ interface Pairing {
  * failure limit, and the pair proof for `fingerprint`. Reaching the rate limit burns
  * every waiting code. Expiry is checked on every use and by a timer.
  */
-export function createIntercomPairings(options: { auth: () => ServeAuth; fingerprint: string; now?: () => number }): IntercomPairings {
+export function createIntercomPairings(options: { auth: () => ServeAuth; fingerprint: string; now?: () => number; name?: string }): IntercomPairings {
 	const now = options.now ?? Date.now;
 	const proofs = new PairProofs(options.fingerprint, now);
 	const pairings = new Map<string, Pairing>();
@@ -214,7 +216,7 @@ export function createIntercomPairings(options: { auth: () => ServeAuth; fingerp
 			pairing.requester = redeemed.device.name;
 			pairing.commitment = commitment;
 			pairing.nonceB = randomBytes(INTERCOM_PAIRING_NONCE_BYTES);
-			return { token: redeemed.token, nonce: pairing.nonceB };
+			return { token: redeemed.token, nonce: pairing.nonceB, ...(options.name === undefined ? {} : { name: options.name }) };
 		},
 		reveal: (token) => {
 			const pairing = byToken(token);
@@ -353,7 +355,7 @@ export async function startIntercomDaemon(options: IntercomDaemonOptions): Promi
 		.catch((error: unknown) => { clearTimeout(idleTimer); throw error; });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
-		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint });
+		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint, name: options.name });
 		const bridge = await startIntercomBridge({
 			host: options.host,
 			port: options.port,

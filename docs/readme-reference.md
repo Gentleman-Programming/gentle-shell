@@ -1233,7 +1233,7 @@ A selector containing another `__` after `mcp__` is always exact-only. For examp
 
 The first separator alone does not prove ownership: sanitizing a server name can also produce `__`. Namespace grants must agree with Pi’s namespace metadata when available. Without it, use an exact ID for names with ambiguous separators or possible truncation.
 
-For long MCP names, copy the **complete registered ID**, including any hash suffix, rather than reconstructing it from the server and tool names. Pi can truncate the server name. A long server name can still match its full namespace when Pi confirms ownership and the retained name is consistent. Otherwise, use the exact ID.
+For long MCP names, copy the **complete registered ID**, including any hash suffix, rather than reconstructing it from the server and tool names. Pi can truncate the server name. A 64-character selector ending in an underscore and eight lowercase hexadecimal digits is always exact-only, even if the tool disappears. If a server namespace has that same shape, list its individual registered tool IDs instead. Other long server names can still match their full namespace when Pi confirms ownership and the retained name is consistent. Otherwise, use the exact ID.
 
 **Rolling back:** Back up both the global and project `tools.json` overlays before migrating. Before running or resuming agents on an older version, restore the matching overlays and recheck effective access. Older versions can drop exact IDs or interpret them as prefixes, and discovery tools may regain implicit access. If that access is unacceptable, do not resume those agents on the older version.
 

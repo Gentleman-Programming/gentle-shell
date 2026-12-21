@@ -1109,6 +1109,22 @@ test("a full truncated MCP ID grants only the registered tool alongside a missin
 	h.runner.cancel(task.id);
 });
 
+test("a removed truncated MCP ID stays exact and reports the missing grant", async () => {
+	const h = harness();
+	const other = longId.slice(0, -8) + "abcdef01";
+	const task = h.runner.run(request({
+		agent: { ...explorer, tools: [longId] },
+		mcpTools: [other], mcpNamespaces: new Map([[other, longId]]),
+	}));
+	await tick();
+	const { args } = h.spawnOptions[0];
+	h.runner.cancel(task.id);
+	assert.ok(args.includes("--exclude-tools"));
+	assert.ok(!args[args.indexOf("--tools") + 1].split(",").includes(other));
+	assert.deepEqual(h.store.thread(task.id).items.filter(item => item.kind === THREAD_ITEM.NOTE),
+		[{ kind: THREAD_ITEM.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + longId }]);
+});
+
 test("a truncated MCP prefix never grants a tool through the hash separator", () => {
 	const args = (tool: string) => childArguments(request({
 		agent: { ...explorer, tools: [tool] }, mcpTools: [longId, ambiguousId],
@@ -1168,6 +1184,10 @@ test("a registered namespace resolves long servers without trusting contradictor
 		return args[args.indexOf("--tools") + 1].split(",").filter(tool => tool.startsWith("mcp__"));
 	};
 	assert.deepEqual(grants(server, id, server), [id]);
+	// Length alone does not make an unambiguous namespace an exact ID.
+	const atLimit = server.slice(0, 64);
+	assert.deepEqual(grants(atLimit, id, atLimit), [id]);
+	assert.deepEqual(grants(longId, longId, server), [longId]);
 	assert.deepEqual(grants(server, id, server + "b"), []);
 	assert.deepEqual(grants(server, id), []);
 	assert.deepEqual(grants("mcp__a", "mcp__b__x", "mcp__a"), []);

@@ -372,8 +372,11 @@ const hostProcess: ProcessControl = { platform: process.platform, kill: (pid, si
 // Pi 1.6/1.8 createMcpToolName caps IDs at 64, including the _<8 hex> suffix.
 const PI_MCP_ID_LIMIT = 64;
 
-/** Resolve selectors against the parent's snapshot. A second delimiter always
- * means exact identity, never a prefix (even when the tool contains "__"). */
+function piTruncationSuffix(name: string) {
+	return name.length === PI_MCP_ID_LIMIT ? /_[0-9a-f]{8}$/.exec(name) : null;
+}
+
+/** A saved ID must remain exact even after it disappears from the snapshot. */
 function resolveChildTools(tools: readonly string[], activeMcpTools: readonly string[] = [], namespaces?: ReadonlyMap<string, string>) {
 	const expanded = new Set<string>();
 	const missing = new Set<string>();
@@ -384,7 +387,8 @@ function resolveChildTools(tools: readonly string[], activeMcpTools: readonly st
 			expanded.add(tool);
 			continue;
 		}
-		const exactOnly = tool.includes("__", "mcp__".length) || (tool !== "mcp" && activeMcpTools.includes(tool));
+		const exactOnly = tool.includes("__", "mcp__".length) || piTruncationSuffix(tool) !== null
+			|| (tool !== "mcp" && activeMcpTools.includes(tool));
 		const matched = activeMcpTools.filter(name => {
 			// Never pass a glob or a comma-separated list through as an ID.
 			if (!/^mcp__[A-Za-z0-9_-]+$/.test(name)) return false;
@@ -393,7 +397,7 @@ function resolveChildTools(tools: readonly string[], activeMcpTools: readonly st
 			if (exactOnly) return false;
 			// Truncation can hide the real delimiter. Check both the registered
 			// owner and the bytes Pi could retain, never just a shared prefix.
-			const suffix = name.length === PI_MCP_ID_LIMIT ? /_[0-9a-f]{8}$/.exec(name) : null;
+			const suffix = piTruncationSuffix(name);
 			const owner = namespaces?.get(name);
 			if (owner !== undefined) {
 				if (owner !== tool || !/^mcp__[A-Za-z0-9_]+$/.test(owner)) return false;

@@ -350,7 +350,7 @@ export async function startIntercomDaemon(options                       )       
 		if (idle && !closed && count === 0) idleTimer = setTimeout(idle.resolve, options.whileSessions .graceMs);
 	};
 	connections(0);
-	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, pairing: () => localPairing, onConnections: connections })
+	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, pairing: () => localPairing, onConnections: connections, ...(idle ? { stop: idle.resolve } : {}) })
 		.catch((error         ) => { clearTimeout(idleTimer); throw error; });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });

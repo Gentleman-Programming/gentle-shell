@@ -36,7 +36,7 @@ export interface IntercomDaemon {
 	readonly auth: ServeAuth;
 	/** Pairing another machine with a code and three words; its secrets reach only the caller's return values. */
 	readonly pairing: IntercomPairings;
-	/** With `whileSessions`: settles once no session has been connected for the grace period; the caller then closes. */
+	/** With `whileSessions`: settles once no session has been connected for the grace period, or a session asked it to stop (S13); the caller then closes. */
 	idle?: Promise<void>;
 	close(): Promise<void>;
 }
@@ -349,7 +349,7 @@ export async function startIntercomDaemon(options: IntercomDaemonOptions): Promi
 		if (idle && !closed && count === 0) idleTimer = setTimeout(idle.resolve, options.whileSessions!.graceMs);
 	};
 	connections(0);
-	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, pairing: () => localPairing, onConnections: connections })
+	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, pairing: () => localPairing, onConnections: connections, ...(idle ? { stop: idle.resolve } : {}) })
 		.catch((error: unknown) => { clearTimeout(idleTimer); throw error; });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });

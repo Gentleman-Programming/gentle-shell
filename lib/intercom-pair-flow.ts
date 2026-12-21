@@ -10,6 +10,7 @@
 // On Tailscale (T2b), B offers its tailnet address and INTERCOM_DEFAULT_PORT to
 // serve on, and A picks B from the online devices of its own tailnet; the pair proof
 // still decides whether the device picked is the machine that shows the code.
+// B's code screen says where it serves; the owner may move a serve a session started to another address (S13).
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { isIP } from "node:net";
@@ -44,6 +45,10 @@ const MATCH = "Yes, they match: link";
 const DIFFER = "No, they differ: reject";
 const CANCEL = "Cancel pairing";
 const TYPE_ADDRESS = "Type an address";
+const ANOTHER_ADDRESS = "Serve on another address";
+/** Every address prompt says it (S13): the Tailscale address offered is no use to a machine outside the tailnet. */
+const LAN_HINT = "if the other machine is not on your tailnet, type this machine's LAN address";
+const ADDRESS_PLACEHOLDER = "this machine's Tailscale or LAN address and a free port";
 /** How often B asks its daemon whether the other machine redeemed or decided. */
 const POLL_MS = 500;
 /** How long B waits for a daemon it started to answer on the local socket. */
@@ -93,7 +98,7 @@ async function daemonClient(socketPath: string, ui: IntercomPairUi, serve: (addr
 	const offered = self === undefined ? undefined : showAddress(self, INTERCOM_DEFAULT_PORT);
 	// The title names the default too: Pi's input dialog does not show the placeholder.
 	const kept = offered ? `${offered}, this machine's Tailscale address` : undefined;
-	const typed = (await ui.input(`Intercom is not serving on this machine. Address to serve on, as host:port${kept ? ` (Enter for ${kept})` : ""}`, kept ? `Enter keeps ${kept}` : "this machine's Tailscale or LAN address and a free port"))?.trim();
+	const typed = (await ui.input(`Intercom is not serving on this machine. Address to serve on, as host:port${kept ? ` (Enter for ${kept})` : ""}; ${LAN_HINT}`, kept ? `Enter keeps ${kept}` : ADDRESS_PLACEHOLDER))?.trim();
 	if (typed === undefined || (typed === "" && offered === undefined)) return CANCELLED;
 	return servedClient(socketPath, typed || offered!, serve);
 }
@@ -109,6 +114,26 @@ export async function servedClient(socketPath: string, chosen: string, serve: (a
 		if (Date.now() >= deadline) return outcome("failed", `Intercom did not start serving on ${chosen}. Check that the address is this machine's and the port is free; \`gentle-shell intercom serve --bind ${chosen}\` shows why.`);
 		await sleep(100);
 	}
+}
+
+/**
+ * Moves a serve a session started to `chosen` (S13): asked over `client`, it stops through its own idle path, and once its
+ * socket no longer answers `serve` starts one on `chosen`. A serve its owner started refuses and keeps serving. `client` is closed.
+ */
+export async function movedClient(client: IntercomLocalClient, socketPath: string, chosen: string, serve: (address: string) => void): Promise<IntercomLocalClient | IntercomPairOutcome> {
+	const address = parseAddress(chosen);
+	if ("error" in address) return outcome("failed", address.error);
+	const stopped = await client.stop().catch((error: Error) => ({ ok: false as const, error: error.message }));
+	await client.close();
+	if ("error" in stopped) return outcome("failed", `Intercom could not move to ${chosen}: ${stopped.error}.`);
+	for (const deadline = Date.now() + READY_MS; ;) {
+		const still = await connectIntercomLocal(socketPath).catch(() => undefined);
+		if (!still) break;
+		await still.close();
+		if (Date.now() >= deadline) return outcome("failed", `Intercom kept serving here, so it did not move to ${chosen}.`);
+		await sleep(100);
+	}
+	return servedClient(socketPath, chosen, serve);
 }
 
 /**
@@ -148,11 +173,21 @@ export function ended(status: IntercomPairingStatus | undefined, requester: stri
 	return EXPIRED;
 }
 
-/** B: shows a code, then the words once the other machine redeemed it, and asks its owner to confirm or reject. */
-export async function runIntercomPairFlow(input: { socketPath: string; ui: IntercomPairUi; serve: (address: string) => void; tailnet?: IntercomTailnetReader }): Promise<IntercomPairOutcome> {
+type PairFlowInput = { socketPath: string; ui: IntercomPairUi; serve: (address: string) => void; tailnet?: IntercomTailnetReader };
+
+/**
+ * B: shows a code and the address it serves on, then the words once the other machine redeemed it, and asks its owner to
+ * confirm or reject. On the code screen the owner may move the serve to another address (S13); the pairing starts again there.
+ */
+export async function runIntercomPairFlow(input: PairFlowInput): Promise<IntercomPairOutcome> {
+	let client = await daemonClient(input.socketPath, input.ui, input.serve, input.tailnet);
+	while ("pairStart" in client) client = await pairOn(client, input);
+	return client;
+}
+
+/** One pairing on `client`: its outcome, or the client of the serve the owner moved to. */
+async function pairOn(client: IntercomLocalClient, input: PairFlowInput): Promise<IntercomLocalClient | IntercomPairOutcome> {
 	const { ui } = input;
-	const client = await daemonClient(input.socketPath, ui, input.serve, input.tailnet);
-	if (!("pairStart" in client)) return client;
 	try {
 		const started = await client.pairStart().catch((error: Error) => ({ ok: false as const, error: error.message }));
 		if ("error" in started) return intercomPairStartFailed(started.error);
@@ -162,11 +197,14 @@ export async function runIntercomPairFlow(input: { socketPath: string; ui: Inter
 		const address = started.host === "0.0.0.0" || started.host === "::" ? `<this machine's address>:${started.port}` : showAddress(started.host, started.port);
 		const until = new Date(started.expiresAt).toTimeString().slice(0, 5);
 		const redeemed = await shownWhile(
-			(signal) => ui.select(`Pairing code: ${started.code}\n\nOn the other machine run /gentle:intercom link ${address} and type this code there. It works once, until ${until}.\nWaiting for the other machine…`, [CANCEL], { signal }),
+			(signal) => ui.select(`Pairing code: ${started.code}\n\nServing on ${address}. On the other machine run /gentle:intercom link ${address} and type this code there. It works once, until ${until}.\nWaiting for the other machine…`, [CANCEL, ANOTHER_ADDRESS], { signal }),
 			status, (now) => now.state === "waiting");
 		if ("answer" in redeemed) {
 			await reject();
-			return CANCELLED;
+			if (redeemed.answer !== ANOTHER_ADDRESS) return CANCELLED;
+			const typed = (await ui.input(`Address to serve on instead of ${address}, as host:port; ${LAN_HINT}`, ADDRESS_PLACEHOLDER))?.trim();
+			if (!typed) return CANCELLED;
+			return movedClient(client, input.socketPath, typed, input.serve);
 		}
 		const requester = intercomRequester(redeemed.status) ?? "the other machine";
 		if (redeemed.status?.state !== "confirming") return ended(redeemed.status, requester);

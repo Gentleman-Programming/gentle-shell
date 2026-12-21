@@ -430,6 +430,29 @@ describe("intercom pairing over the local socket", { skip: process.platform === 
 		assert.equal(plain.daemon.idle, undefined, "without the option the daemon never goes idle");
 	});
 
+	// S13: a serve a session started stops when its pairing flow moves it to another address; a serve its owner started does not.
+	test("stop: a while-sessions daemon stops through its own idle path when asked; a plain daemon refuses and keeps serving", async () => {
+		const root = tempDir();
+		const agentHome = join(root, "agent");
+		const socket = await intercomDaemonSocket(agentHome);
+		cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
+		const daemon = await startIntercomDaemon({ agentHome, configHome: join(root, "config"), host: "127.0.0.1", port: 0, whileSessions: { graceMs: 60_000 } });
+		cleanups.push(() => daemon.close());
+		let idle = false;
+		void daemon.idle?.then(() => { idle = true; });
+		const session = await connectIntercomLocal(socket);
+		assert.deepEqual(await session.stop(), { ok: true });
+		await daemon.idle;
+		assert.equal(idle, true, "a connected session no longer keeps it serving once it was asked to stop");
+		await session.close();
+
+		const plain = await machineB();
+		const owner = await connectIntercomLocal(plain.socket);
+		assert.deepEqual(await owner.stop(), { ok: false, error: "this intercom daemon was not started by a session; stop `gentle-shell intercom serve` where it runs" });
+		assert.equal((await owner.pairStart()).ok, true, "the plain daemon still serves");
+		await owner.close();
+	});
+
 	test("while-sessions: with no session ever connecting the daemon goes idle once the grace period passed", async () => {
 		const root = tempDir();
 		const agentHome = join(root, "agent");

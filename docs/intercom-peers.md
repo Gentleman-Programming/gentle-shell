@@ -46,6 +46,16 @@ linked, rejected, expired, unverified, cancelled or failed. Without an
 interactive session (headless or RPC), the tool refuses and asks you to run the
 commands.
 
+The agent can also ask to make this session reachable: `intercom_pair` with role
+`on` and an alias opens a dialog, `Let linked machines reach this session as
+<alias>?`. Only your **Yes** turns the intercom on, exactly as
+`/gentle:intercom on <alias>` does, with the same alias rules and the same
+warning in YOLO or Super YOLO; **No** changes nothing. The agent never turns it
+on by itself. An alias the daemon would refuse opens no dialog, and without an
+interactive session the tool changes nothing and returns the command for you to
+type. Role `off` turns it off without a dialog, since that only makes the
+session unreachable. Subagent sessions do not get the tool.
+
 1. On **B**, the machine to link to, run `/gentle:intercom pair`. If no intercom
    daemon serves on B, it asks for the address to serve on, as `host:port`, and
    starts `gentle-shell intercom serve --bind <host:port> --while-sessions`
@@ -54,9 +64,17 @@ commands.
    example `(Enter for 100.64.0.1:8443, this machine's Tailscale address)`, and
    pressing Enter keeps it (see
    [Finding the other machine](#finding-the-other-machine)).
+   The prompt also says that a machine outside your tailnet needs B's LAN
+   address instead.
    That daemon stops by itself once no session has been connected to it for five
-   minutes. B then shows a single-use code, valid for 10 minutes, and the
-   command to run on A.
+   minutes. B then shows a single-use code, valid for 10 minutes, the address it
+   serves on (`Serving on <host:port>`) and the command to run on A. If A cannot
+   reach that address, choose **Serve on another address** and type one, for
+   example B's LAN address: B stops the daemon a session started, starts it on
+   the new address and shows a new code. Sessions on B that had the intercom on
+   are told on their next turn that it ended, and must turn it on again. A daemon you started yourself with
+   `gentle-shell intercom serve` is never stopped from a session: the pairing
+   then ends and tells you to stop it where it runs.
 2. On **A**, run `/gentle:intercom link <host:port>` with B's address. On
    Tailscale, `/gentle:intercom link` alone lists the devices of your tailnet to
    pick B from, and asks only for B's port (Enter keeps 8443). A asks
@@ -295,7 +313,10 @@ A session is reachable only after it opts in. In a Pi session on B, run
 `/gentle:intercom on <alias>`, for example `/gentle:intercom on Backend`. The
 session registers with B's daemon under a fresh activation id and reports it;
 `/gentle:intercom status` shows it again, and `/gentle:intercom off` ends the
-opt-in and discards unread messages. Without a running daemon, `on` says so,
+opt-in and discards unread messages. The agent can ask for the same opt-in
+with the `intercom_pair` tool (role `on` and an alias), but only through a
+dialog you confirm; see [Pair from a session](#pair-from-a-session).
+Without a running daemon, `on` says so,
 names `gentle-shell intercom serve --bind <host:port>`, and changes nothing. The
 opt-in ends with the session: a new, resumed, or reloaded session must opt in
 again and gets a new activation id, so a sender that listed the old one gets

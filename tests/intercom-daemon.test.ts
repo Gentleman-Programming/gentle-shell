@@ -391,10 +391,10 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		const drainLine = '{"op":"drain","activationId":"act-1"}\n';
 		// A bad line is answered and the connection keeps serving; an oversized one ends it.
 		assert.deepEqual(await raw(socket, `not json\n${drainLine}`), [{ ok: false, error: "a request must be one JSON object per line" }, notMine]);
-		assert.deepEqual(await raw(socket, `{"op":"steer","activationId":"act-1"}\n${drainLine}`), [{ ok: false, error: "op must be register, drain, count, ack, unregister, pair-start, pair-status, pair-confirm or pair-reject" }, notMine]);
+		assert.deepEqual(await raw(socket, `{"op":"steer","activationId":"act-1"}\n${drainLine}`), [{ ok: false, error: "op must be register, drain, count, ack, unregister, pair-start, pair-status, pair-confirm, pair-reject or stop" }, notMine]);
 		// A request id comes back on its answer, refusals included; a request without one is answered without one, as above.
 		assert.deepEqual(await raw(socket, `{"op":"drain","activationId":"act-1","id":7}\n{"op":"steer","activationId":"act-1","id":8}\n{"op":"count","activationId":"act-1","id":9}\n`),
-			[{ ...notMine, id: 7 }, { ok: false, error: "op must be register, drain, count, ack, unregister, pair-start, pair-status, pair-confirm or pair-reject", id: 8 }, { ...notMine, id: 9 }]);
+			[{ ...notMine, id: 7 }, { ok: false, error: "op must be register, drain, count, ack, unregister, pair-start, pair-status, pair-confirm, pair-reject or stop", id: 8 }, { ...notMine, id: 9 }]);
 		for (const bad of ['"7"', "1.5", "null"]) {
 			assert.deepEqual(await raw(socket, `{"op":"drain","activationId":"act-1","id":${bad}}\n`), [{ ok: false, error: "id must be an integer" }], bad);
 		}

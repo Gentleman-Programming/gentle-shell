@@ -224,7 +224,7 @@ test("B on Tailscale serves on its tailnet address and the default port when its
 	const outcome = await runIntercomPairFlow({ socketPath: b.socketPath, ui, serve: b.serve, tailnet: tailnetWith([], "100.64.0.1") });
 	assert.deepEqual(b.served, [`100.64.0.1:${INTERCOM_DEFAULT_PORT}`]);
 	// The title carries the default: Pi's input dialog does not show the placeholder.
-	assert.equal(titles[0], `Intercom is not serving on this machine. Address to serve on, as host:port (Enter for 100.64.0.1:${INTERCOM_DEFAULT_PORT}, this machine's Tailscale address) | Enter keeps 100.64.0.1:${INTERCOM_DEFAULT_PORT}, this machine's Tailscale address`);
+	assert.equal(titles[0], `Intercom is not serving on this machine. Address to serve on, as host:port (Enter for 100.64.0.1:${INTERCOM_DEFAULT_PORT}, this machine's Tailscale address); if the other machine is not on your tailnet, type this machine's LAN address | Enter keeps 100.64.0.1:${INTERCOM_DEFAULT_PORT}, this machine's Tailscale address`);
 	assert.match(titles[1]!, /^Pairing code: /);
 	assert.equal(outcome.status, "cancelled");
 });
@@ -235,6 +235,6 @@ test("B without Tailscale keeps asking for the address: Enter cancels and starts
 		const { ui, titles } = scriptedUi({ inputs: [""] });
 		assert.deepEqual(await runIntercomPairFlow({ socketPath: b.socketPath, ui, serve: b.serve, tailnet }), { status: "cancelled", text: "Pairing cancelled; nothing was saved." });
 		assert.deepEqual(b.served, []);
-		assert.deepEqual(titles, ["Intercom is not serving on this machine. Address to serve on, as host:port | this machine's Tailscale or LAN address and a free port"]);
+		assert.deepEqual(titles, ["Intercom is not serving on this machine. Address to serve on, as host:port; if the other machine is not on your tailnet, type this machine's LAN address | this machine's Tailscale or LAN address and a free port"]);
 	}
 });

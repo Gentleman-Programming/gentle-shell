@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { intercomMachineName, showAddress } from "./intercom-cli.ts";
 import type { IntercomPairingStatus } from "./intercom-daemon.ts";
 import { connectIntercomLocal, type IntercomLocalClient } from "./intercom-local-ipc.ts";
-import { ended, INTERCOM_DEFAULT_PORT, intercomPairStartFailed, intercomRequester, linkEnded, parseAddress, REJECTED_HERE, servedClient, suggestedName, type IntercomPairOutcome, type IntercomTailnetReader } from "./intercom-pair-flow.ts";
+import { ended, INTERCOM_DEFAULT_PORT, intercomPairStartFailed, intercomRequester, linkEnded, movedClient, parseAddress, REJECTED_HERE, servedClient, suggestedName, type IntercomPairOutcome, type IntercomTailnetReader } from "./intercom-pair-flow.ts";
 import { startIntercomLink, type IntercomPendingLink } from "./intercom-pairing.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
 import type { DesktopRpcOutcome, DesktopRpcState } from "./desktop-rpc.ts";
@@ -75,10 +75,8 @@ export function createIntercomDesktop(options: IntercomDesktopOptions): Intercom
 		if (current.ended) return { ...shown, state: current.ended.status, message: current.ended.text };
 		return { ...shown, state: current.last.state, ...(current.last.state === "confirming" ? { words: current.last.words ?? [] } : {}) };
 	};
-	const daemon = async (address: string | undefined): Promise<IntercomLocalClient | DesktopRpcOutcome> => {
-		const socketPath = await options.socketPath();
-		const running = await connectIntercomLocal(socketPath).catch(() => undefined);
-		if (running) return running;
+	/** Starts this machine's daemon when none answers on `socketPath`. */
+	const served = async (socketPath: string, address: string | undefined): Promise<IntercomLocalClient | DesktopRpcOutcome> => {
 		const self = address === undefined ? (await options.tailnet())?.self : undefined;
 		const chosen = address ?? (self === undefined ? undefined : showAddress(self, INTERCOM_DEFAULT_PORT));
 		if (chosen === undefined) return fail(INTERCOM_NOT_SERVING);
@@ -107,9 +105,20 @@ export function createIntercomDesktop(options: IntercomDesktopOptions): Intercom
 				// A pairing that ended since it was last read frees the slot.
 				if (pairing) await refresh(pairing);
 				if (pairing && !pairing.ended) return fail(INTERCOM_PAIRING_BUSY);
-				const client = await daemon(address);
+				const socketPath = await options.socketPath();
+				const running = await connectIntercomLocal(socketPath).catch(() => undefined);
+				let client = running ?? await served(socketPath, address);
 				if (!("pairStart" in client)) return client;
-				const answer = await client.pairStart().catch((error: Error) => ({ ok: false as const, error: error.message }));
+				const start = (on: IntercomLocalClient) => on.pairStart().catch((error: Error) => ({ ok: false as const, error: error.message }));
+				let answer = await start(client);
+				// S13: a running serve on another address than the one given moves there; closing this connection ends its pairing.
+				const wanted = address === undefined ? undefined : parseAddress(address);
+				if (running && wanted && "host" in wanted && "pairing" in answer && (answer.host !== wanted.host || answer.port !== wanted.port)) {
+					const moved = await movedClient(client, socketPath, address!, options.serve);
+					if (!("pairStart" in moved)) return unavailable(moved.text);
+					client = moved;
+					answer = await start(client);
+				}
 				if ("error" in answer) {
 					await client.close().catch(() => {});
 					return unavailable(intercomPairStartFailed(answer.error).text);

@@ -338,6 +338,41 @@ describe("Desktop RPC intercom pairing", { skip: process.platform === "win32" &&
 		assert.equal(served.at(-1), "100.64.0.7:8443", "on Tailscale B serves on its tailnet address and the default port");
 	});
 
+	// #3664 W6 T14 (S13): an address that differs from a running serve a session started moves it there.
+	test("an address other than the running serve's restarts a serve a session started there, and is refused for a serve its owner started", async (t) => {
+		interactiveHost(t);
+		const served: string[] = [];
+		const daemons: IntercomDaemon[] = [];
+		const b = machine(t, { deps: { intercomServe: (address) => { served.push(address); void serveForSessions(); } } });
+		// What `gentle-shell intercom serve --while-sessions` does: serve until idle, then close.
+		const serveForSessions = async () => {
+			const socket = await intercomDaemonSocket(b.agentHome);
+			cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
+			const started = await startIntercomDaemon({ agentHome: b.agentHome, configHome: join(dirname(b.agentHome), "config"), host: "127.0.0.1", port: 0, whileSessions: { graceMs: 60_000 } });
+			cleanups.push(() => started.close());
+			void started.idle?.then(() => started.close());
+			daemons.push(started);
+			return started;
+		};
+		const first = await serveForSessions();
+		const kept = data(await b.call("intercom_pair_start", { address: `127.0.0.1:${first.port}` }));
+		assert.deepEqual([kept.serving, served], [{ host: "127.0.0.1", port: first.port }, []], "the same address keeps the running serve");
+		data(await b.call("intercom_pair_decide", { pairingId: kept.pairingId, decision: "reject" }));
+
+		const moved = data(await b.call("intercom_pair_start", { address: "127.0.0.1:65002" }));
+		assert.deepEqual(served, ["127.0.0.1:65002"], "a new serve started on the address given");
+		assert.equal(daemons.length, 2);
+		assert.deepEqual(moved.serving, { host: "127.0.0.1", port: daemons[1]!.port });
+		assert.equal(first.pairing.endpoint.waiting(), false, "the first serve's code is gone");
+		assert.equal(await Promise.race([first.idle!.then(() => true), new Promise((resolve) => setTimeout(resolve, 100, false))]), true, "the first serve stopped through its own path");
+
+		const owner = machine(t);
+		const plain = await daemonFor(owner.agentHome);
+		assert.deepEqual(error(await owner.call("intercom_pair_start", { address: "127.0.0.1:65003" })), { code: "intercom_unavailable", message: "Intercom could not move to 127.0.0.1:65003: this intercom daemon was not started by a session; stop `gentle-shell intercom serve` where it runs." });
+		assert.equal(plain.pairing.endpoint.waiting(), false, "no code stays open");
+		assert.equal(data(await owner.call("intercom_pair_start")).serving.port, plain.port, "the owner's serve still serves");
+	});
+
 	test("invalid parameters are refused before anything runs", async (t) => {
 		interactiveHost(t);
 		const one = machine(t);

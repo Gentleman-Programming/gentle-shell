@@ -69,7 +69,7 @@ import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient
 import { INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
 import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
-import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomReadLine } from "../lib/intercom-local-ipc.ts";
+import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomAliasError, intercomReadLine } from "../lib/intercom-local-ipc.ts";
 import { INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 import { runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome, type IntercomTailnetReader } from "../lib/intercom-pair-flow.ts";
@@ -3816,15 +3816,40 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		peers: linkedPeers,
 	});
 	const unsubscribeDesktopIntercomService = pi.events.on(DESKTOP_INTERCOM_SERVICE_CHANNEL, (payload: unknown) => respondDesktopIntercomService(payload, desktopIntercom));
+	/** `/gentle:intercom on|off|status` as the command runs it: the tool follows the opt-in, and turning on in YOLO or Super YOLO warns the user. */
+	const intercomCommand = async (ctx: ExtensionContext, args: string) => {
+		const wasOn = intercom.isOn();
+		const result = await intercom.command(args);
+		syncIntercomTool();
+		ctx.ui.notify(result.text, result.level);
+		const mode = !wasOn && intercom.isOn() ? await promptsOffMode(ctx) : undefined;
+		if (mode !== undefined) ctx.ui.notify(`Permission prompts are off in this session (${mode}): messages from linked machines are untrusted text, and a model that acts without asking can be steered by them. Switch to Normal before reading them, or read them with care.`, "warning");
+		return result;
+	};
+	/** S12: the model asks; only the user's Yes in the dialog runs `/gentle:intercom on <alias>`. */
+	const intercomOnAsked = async (ctx: ExtensionContext, alias: string | undefined): Promise<string> => {
+		const refused = intercomAliasError(alias);
+		if (refused !== undefined) return `Intercom stays off: ${refused}.`;
+		const name = alias!.trim();
+		// Already on: the command says so and changes nothing, so no dialog.
+		if (intercom.isOn()) return (await intercom.command(`on ${name}`)).text;
+		if (!ctx.hasUI) return `Turning the intercom on needs the user's confirmation: ask them to run /gentle:intercom on ${name} in this session.`;
+		const allowed = await ctx.ui.confirm(`Let linked machines reach this session as ${name}?`, "Linked machines could then list this session and send it messages, which stay untrusted text. /gentle:intercom off ends it.");
+		if (!allowed) return "The user declined; intercom stays off for this session.";
+		return (await intercomCommand(ctx, `on ${name}`)).text;
+	};
 	pi.registerTool({
 		name: "intercom_pair",
 		label: "Intercom pair",
-		description: "Open the dialogs that pair this machine with another for the intercom: role pair shows this machine's code, role link asks for the other machine's code. The user completes them; you get only the outcome.",
+		description: "Open the dialogs that pair this machine with another for the intercom: role pair shows this machine's code, role link asks for the other machine's code. Role on asks the user to let linked machines reach this session as alias; off ends that. You get only the outcome.",
 		parameters: Type.Object({
-			role: Type.Union([Type.Literal("pair"), Type.Literal("link")]),
+			role: Type.Union([Type.Literal("pair"), Type.Literal("link"), Type.Literal("on"), Type.Literal("off")]),
 			address: Type.Optional(Type.String({ description: "For link: the other machine's host:port; omit it to let the user pick from their Tailscale devices." })),
+			alias: Type.Optional(Type.String()),
 		}, { additionalProperties: false }),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
+			if (params.role === "on") return text(await intercomOnAsked(ctx, params.alias));
+			if (params.role === "off") return text((await intercomCommand(ctx, "off")).text);
 			if (!ctx.hasUI) return text("Pairing needs an interactive session: ask the user to run /gentle:intercom pair (this machine shows a code) or /gentle:intercom link <host:port> (this machine takes the other machine's code) there.");
 			return text((await intercomPairing(ctx, params.role, params.role === "link" ? params.address : undefined)).text);
 		},
@@ -3839,12 +3864,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				ctx.ui.notify(result.text, result.status === "linked" || result.status === "cancelled" ? "info" : "warning");
 				return;
 			}
-			const wasOn = intercom.isOn();
-			const result = await intercom.command(args);
-			syncIntercomTool();
-			ctx.ui.notify(result.text, result.level);
-			const mode = !wasOn && intercom.isOn() ? await promptsOffMode(ctx) : undefined;
-			if (mode !== undefined) ctx.ui.notify(`Permission prompts are off in this session (${mode}): messages from linked machines are untrusted text, and a model that acts without asking can be steered by them. Switch to Normal before reading them, or read them with care.`, "warning");
+			await intercomCommand(ctx, args);
 		},
 	});
 	if (viewKey) {

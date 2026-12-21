@@ -3034,6 +3034,41 @@ test("a late get_state reply after a fallback switch does not overwrite the swit
 	assert.equal(done.result, "done on the fallback");
 });
 
+test("an inherited-model failure before the get_state identity arrives does not recover onto that same model", async () => {
+	const h = harness({ state: {}, hold: (command) => command.type === "get_state" });
+	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "cr-inh/primary" }, { model: "cr-next/second" }] }));
+	await tick();
+	const child = h.children[0]!;
+	const getState = child.written.find((command) => command.type === "get_state");
+	assert.ok(getState, "get_state was sent at launch");
+	// The inherited model fails (quota) before its get_state identity has arrived,
+	// and the profile chain's first entry is that same inherited model.
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "402 insufficient_balance: credits exhausted" }] });
+	child.emit({ type: "agent_settled" });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model"), [], "no recovery switch may be selected before the failed model's identity is known");
+	assert.notEqual(h.store.get(task.id)?.status, TASK_STATUS.FAILED, "the task waits for the startup identity instead of settling failed");
+	child.emit({ type: "response", id: getState.id, command: "get_state", success: true, data: { sessionFile: "/sessions/child.jsonl", model: { provider: "cr-inh", id: "primary" } } });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model").map((command) => [command.provider, command.modelId]), [["cr-next", "second"]], "once identified, the failed inherited model is excluded and the next chain entry is selected");
+	assert.equal(h.store.get(task.id)?.model, "cr-next/second");
+	assert.equal(h.store.get(task.id)?.fallbackFrom, "cr-inh/primary");
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done on the fallback" }], stopReason: "stop" }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "done on the fallback");
+	// The failed inherited model was recorded as tried and cooled down, so a later
+	// launch pinned to it starts on the next entry instead of retrying it.
+	const cooled = harness({ state: {} });
+	const cooledTask = cooled.runner.run(request({ model: { provider: "cr-inh", id: "primary" }, fallbacks: [{ model: "cr-next/second" }] }));
+	await tick();
+	const cooledArgs = cooled.spawnOptions[0]!.args;
+	assert.equal(cooledArgs[cooledArgs.indexOf("--model") + 1], "cr-next/second:high", "the identified failed model cools down for later launches");
+	cooled.runner.cancel(cooledTask.id);
+	await tick();
+});
+
 test("errors another model would repeat, or an exhausted chain, fail the subagent as before", async () => {
 	const context = harness({ state: {} });
 	const contextTask = context.runner.run(request({ model: { provider: "fb-d", id: "one" }, fallbacks: [{ model: "fb-e/two" }] }));

@@ -244,6 +244,11 @@ interface LiveTask {
 	errorCategory?: TerminalErrorCategory;
 	/** Models this run already used or tried, so a chain never loops. */
 	triedModels?: Set<string>;
+	/** True once the startup get_state reply has been seen, so the inherited model is either recorded or genuinely unreported. */
+	startupModelResolved?: boolean;
+	/** A fallback switch deferred until the startup identity arrives; see fallBack. */
+	fallbackDeferred?: boolean;
+	fallbackDeferredInitial?: boolean;
 	observations?: ChildObservationBuffer;
 	observationGuard?: () => boolean;
 	observationPreparation?: () => boolean;
@@ -1253,6 +1258,17 @@ export class AgentRunner {
 		const task = this.store.get(id);
 		const current = task?.model && task.model !== "default" ? task.model : request.model ? formatModelRef(request.model) : undefined;
 		const tried = (live.triedModels ??= new Set());
+		// An inherited model whose get_state reply has not arrived yet is
+		// unidentified: entering the chain on the placeholder could select the
+		// first chain entry, which may be the very model that just failed, and
+		// nothing would record that model as tried or cooled down. Defer the
+		// switch until the reply lands (receive retries it then; the stall
+		// watchdog bounds the wait if the reply never comes).
+		if (current === undefined && !live.startupModelResolved) {
+			live.fallbackDeferred = true;
+			live.fallbackDeferredInitial = initial;
+			return true;
+		}
 		if (current) {
 			tried.add(current);
 			cooldown.mark(current, category!, now);
@@ -1495,7 +1511,19 @@ export class AgentRunner {
 			const pending = typeof raw.id === "string" ? live.pending.get(raw.id) : undefined;
 			if (pending) {
 				live.pending.delete(raw.id as string);
-				if (pending.command === "get_state") this.applyStartupModel(id, live, raw);
+				if (pending.command === "get_state") {
+					this.applyStartupModel(id, live, raw);
+					live.startupModelResolved = true;
+					if (live.fallbackDeferred) {
+						live.fallbackDeferred = false;
+						const deferredInitial = live.fallbackDeferredInitial === true;
+						live.fallbackDeferredInitial = false;
+						if (!this.fallBack(id, request, live, deferredInitial)) {
+							const failed = this.store.get(id);
+							this.settleOrDrain(id, TASK_STATUS.FAILED, failed?.error ?? "assistant settled without a final report", live);
+						}
+					}
+				}
 				pending.resolve(raw);
 			}
 			return;

@@ -72,7 +72,7 @@ import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomAliasError, intercomReadLine } from "../lib/intercom-local-ipc.ts";
 import { INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
-import { runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome, type IntercomTailnetReader } from "../lib/intercom-pair-flow.ts";
+import { askedServeClient, intercomServeCommand, runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome, type IntercomTailnetReader } from "../lib/intercom-pair-flow.ts";
 import { readIntercomTailnet } from "../lib/intercom-tailscale.ts";
 import { createIntercomDesktop, respondDesktopIntercomService } from "../lib/intercom-desktop.ts";
 import { DESKTOP_INTERCOM_SERVICE_CHANNEL } from "../lib/desktop-rpc-intercom.ts";
@@ -3735,7 +3735,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// how many wait; their text reaches the model only as the result of
 	// intercom_read, a tool active only while this session is opted in. A wake, a
 	// fallback resume, or another extension's prompt is told nothing, and reads nothing.
-	const intercom = createIntercomSession(() => intercomDaemonSocket(agentHome));
+	const intercom = createIntercomSession(() => intercomDaemonSocket(agentHome), intercomServeCommand(deps.env, agentHome));
 	// Read from the real active list, so `--tools` or a resumed session cannot leave the tool active while off.
 	const syncIntercomTool = () => {
 		if (typeof pi.getActiveTools !== "function") return;
@@ -3819,7 +3819,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	/** `/gentle:intercom on|off|status` as the command runs it: the tool follows the opt-in, and turning on in YOLO or Super YOLO warns the user. */
 	const intercomCommand = async (ctx: ExtensionContext, args: string) => {
 		const wasOn = intercom.isOn();
-		const result = await intercom.command(args);
+		// S14: `on` with no daemon starts one as pairing does, with the same address prompt and a serve in this session's home.
+		const start = ctx.hasUI ? async () => {
+			const served = await askedServeClient(await intercomDaemonSocket(agentHome), ctx.ui, intercomServe, intercomTailnet);
+			if ("pairStart" in served) return served;
+			return served.status === "cancelled" ? { level: "info" as const, text: "Intercom stays off: no address to serve on was given." } : { level: "warning" as const, text: `Intercom stays off: ${served.text}` };
+		} : undefined;
+		const result = await intercom.command(args, start);
 		syncIntercomTool();
 		ctx.ui.notify(result.text, result.level);
 		const mode = !wasOn && intercom.isOn() ? await promptsOffMode(ctx) : undefined;

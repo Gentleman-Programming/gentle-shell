@@ -67,16 +67,29 @@ const wordsBlock = (words: string[]) => `\n\n    ${words.join(" · ")}\n\n`;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
+ * The launcher and home selector a session's serve runs with: only an isolated session has a config home marker, and
+ * `--isolated` gives that home its config home next to it; any other session's home is passed as `--home`.
+ */
+const serveLauncher = (env: NodeJS.ProcessEnv, agentHome: string) => [LAUNCHER, ...(env[GENTLE_SHELL_CONFIG_HOME_ENV] ? ["--isolated"] : ["--home", agentHome])];
+
+/**
  * Starts this machine's daemon the way a session does (D1): detached, quiet, stopping once no session uses it.
- * It runs in the session's own home: only an isolated session has a config home marker, and `--isolated`
- * gives that home its config home next to it; any other session's home is passed as `--home`.
+ * It runs in the session's own home (see serveLauncher).
  */
 export function spawnIntercomServe(address: string, env: NodeJS.ProcessEnv, agentHome: string): ChildProcess {
-	const home = env[GENTLE_SHELL_CONFIG_HOME_ENV] ? ["--isolated"] : ["--home", agentHome];
-	const child = spawn(process.execPath, [LAUNCHER, ...home, "intercom", "serve", "--bind", address, "--while-sessions"], { detached: true, stdio: "ignore", env, windowsHide: true });
+	const child = spawn(process.execPath, [...serveLauncher(env, agentHome), "intercom", "serve", "--bind", address, "--while-sessions"], { detached: true, stdio: "ignore", env, windowsHide: true });
 	child.on("error", () => {});
 	child.unref();
 	return child;
+}
+
+/**
+ * The serve command a message names for the user to type (S14): the node and launcher this session runs from, in its home,
+ * as spawnIntercomServe runs them, never a `gentle-shell` on the PATH that may be another installed version.
+ */
+export function intercomServeCommand(env: NodeJS.ProcessEnv, agentHome: string): string {
+	const words = [process.execPath, ...serveLauncher(env, agentHome)].map((word) => (/^[\w./:@%+=,-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`));
+	return `${words.join(" ")} intercom serve --bind <host:port>`;
 }
 
 export function parseAddress(address: string): { host: string; port: number } | { error: string } {
@@ -87,13 +100,17 @@ export function parseAddress(address: string): { host: string; port: number } | 
 	}
 }
 
-/**
- * The daemon's local socket, starting the daemon on the address the owner types when none answers. On Tailscale,
- * Enter keeps this machine's tailnet address and the default port.
- */
+/** The daemon's local socket, starting the daemon as askedServeClient does when none answers. */
 async function daemonClient(socketPath: string, ui: IntercomPairUi, serve: (address: string) => void, tailnet?: IntercomTailnetReader): Promise<IntercomLocalClient | IntercomPairOutcome> {
 	const running = await connectIntercomLocal(socketPath).catch(() => undefined);
-	if (running) return running;
+	return running ?? askedServeClient(socketPath, ui, serve, tailnet);
+}
+
+/**
+ * The daemon's local socket once `serve` started one on the address the owner types; pairing and `/gentle:intercom on`
+ * (S14) start it this way. On Tailscale, Enter keeps this machine's tailnet address and the default port.
+ */
+export async function askedServeClient(socketPath: string, ui: Pick<IntercomPairUi, "input">, serve: (address: string) => void, tailnet?: IntercomTailnetReader): Promise<IntercomLocalClient | IntercomPairOutcome> {
 	const self = (await tailnet?.())?.self;
 	const offered = self === undefined ? undefined : showAddress(self, INTERCOM_DEFAULT_PORT);
 	// The title names the default too: Pi's input dialog does not show the placeholder.
@@ -111,7 +128,7 @@ export async function servedClient(socketPath: string, chosen: string, serve: (a
 	for (const deadline = Date.now() + READY_MS; ;) {
 		const client = await connectIntercomLocal(socketPath).catch(() => undefined);
 		if (client) return client;
-		if (Date.now() >= deadline) return outcome("failed", `Intercom did not start serving on ${chosen}. Check that the address is this machine's and the port is free; \`gentle-shell intercom serve --bind ${chosen}\` shows why.`);
+		if (Date.now() >= deadline) return outcome("failed", `Intercom did not start serving on ${chosen}. Check that the address is this machine's and that the port is free.`);
 		await sleep(100);
 	}
 }

@@ -11,6 +11,7 @@ import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "
 import { connectIntercomLocal, INTERCOM_ALIAS, IntercomCallTimeout, type IntercomLocalClient, INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { intercomServeCommand } from "../lib/intercom-pair-flow.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
 import { connectPinned } from "../lib/serve-tls.ts";
@@ -172,7 +173,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 
 	test("`gentle-shell intercom revoke` while the daemon runs refuses the next send and drops what that credential queued from the session's next read", async () => {
 		const { agentHome, configHome, devicesFile, peer, peerId, socket } = await fixture();
-		const intercom = createIntercomSession(async () => socket);
+		const intercom = createIntercomSession(async () => socket, intercomServeCommand({}, agentHome));
 		cleanups.push(() => intercom.close());
 		assert.equal((await intercom.command("on Backend")).level, "info");
 		const [activation] = await list(peer);

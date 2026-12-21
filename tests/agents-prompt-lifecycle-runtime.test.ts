@@ -1114,3 +1114,75 @@ test("intercom_pair role on: No, a bad alias, or no UI leaves the intercom off (
 	assert.equal(toolResult(headless, "intercom_pair"), "Turning the intercom on needs the user's confirmation: ask them to run /gentle:intercom on Backend in this session.");
 	assert.equal(headless.session.getActiveToolNames().includes("intercom_read"), false);
 });
+
+// #3664 W6 T15 S14: `on` with no daemon starts one as pairing does: the same address prompt (Tailscale default, LAN
+// hint) and a serve --while-sessions in this session's home; the agent's ask still needs the user's Yes first.
+const NOT_SERVING = "Intercom is not serving on this machine. Address to serve on, as host:port (Enter for 100.64.0.1:8443, this machine's Tailscale address); if the other machine is not on your tailnet, type this machine's LAN address";
+async function hostWithoutDaemon(t: TestContext, script: { inputs: Array<string | undefined>; confirms?: boolean[] }) {
+	const notes: string[] = [];
+	const asked: string[] = [];
+	const served: string[] = [];
+	const daemons: Array<Awaited<ReturnType<typeof startIntercomDaemon>>> = [];
+	const configHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-intercom-config-")));
+	let agentDir = "";
+	const ui: Partial<ExtensionUIContext> = {
+		input: async (title) => { asked.push(title); return script.inputs.shift(); },
+		confirm: async (title) => { asked.push(title); return script.confirms?.shift() ?? false; },
+	};
+	const host = await createHost(t, undefined, notes, { ui, deps: { intercomTailnet: async () => ({ self: "100.64.0.1", peers: [] }), intercomServe: (address: string) => {
+		served.push(address);
+		// The real one spawns `serve --bind <address> --while-sessions` in this session's home; here the daemon binds an ephemeral loopback port.
+		void startIntercomDaemon({ agentHome: agentDir, configHome, host: "127.0.0.1", port: 0, whileSessions: { graceMs: 60_000 } }).then((started) => { daemons.push(started); });
+	} } });
+	agentDir = host.agentDir;
+	const socket = await intercomDaemonSocket(host.agentDir);
+	t.after(async () => {
+		for (const daemon of daemons) await daemon.close();
+		rmSync(configHome, { recursive: true, force: true });
+		rmSync(dirname(socket), { recursive: true, force: true });
+	});
+	const toolOn = () => host.session.getActiveToolNames().includes("intercom_read");
+	return { host, notes, asked, served, daemons, toolOn };
+}
+
+test("/gentle:intercom on with no daemon asks for the address as pairing does, starts serve there, and turns on (S14)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, notes, asked, served, daemons, toolOn } = await hostWithoutDaemon(t, { inputs: [""] });
+	host.setPermissionMode("yolo");
+	await host.session.prompt("/gentle:intercom on Backend");
+	assert.deepEqual(asked, [NOT_SERVING]);
+	assert.deepEqual(served, ["100.64.0.1:8443"], "Enter keeps the Tailscale address");
+	assert.equal(daemons.length, 1);
+	assert.match(notes.find((note) => note.startsWith("Intercom on")) ?? notes.join("\n"), /^Intercom on as Backend \(activation [0-9a-f-]{36}\)\. /);
+	assert.equal(toolOn(), true);
+	assert.equal(notes.filter((note) => note.startsWith("Permission prompts are off in this session (yolo)")).length, 1, "the YOLO warning stays");
+});
+
+test("/gentle:intercom on with no daemon: a cancelled address prompt or a refused alias starts nothing and stays off (S14)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, notes, asked, served, toolOn } = await hostWithoutDaemon(t, { inputs: [undefined] });
+	await host.session.prompt("/gentle:intercom on Backend");
+	assert.deepEqual(asked, [NOT_SERVING]);
+	assert.equal(notes.at(-1), "Intercom stays off: no address to serve on was given.");
+	await host.session.prompt("/gentle:intercom on -dash");
+	assert.deepEqual(asked, [NOT_SERVING], "an alias the daemon would refuse asks for no address");
+	assert.deepEqual(served, []);
+	assert.equal(toolOn(), false);
+	await host.session.prompt("/gentle:intercom status");
+	assert.equal(notes.at(-1), "Intercom is off. Run /gentle:intercom on <alias> to let linked machines reach this session.");
+});
+
+test("intercom_pair role on with no daemon: No starts nothing; Yes then asks for the address and starts serve (S14)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, asked, served, daemons, toolOn } = await hostWithoutDaemon(t, { inputs: ["127.0.0.1:47131"], confirms: [false, true] });
+	callTool(host, "intercom_pair", { role: "on", alias: "Backend" });
+	await host.session.prompt("let my laptop reach this session");
+	assert.equal(toolResult(host, "intercom_pair"), "The user declined; intercom stays off for this session.");
+	assert.deepEqual(asked, [ON_TITLE], "no address prompt without the user's Yes");
+	assert.deepEqual(served, []);
+
+	callTool(host, "intercom_pair", { role: "on", alias: "Backend" });
+	await host.session.prompt("again");
+	assert.deepEqual(asked, [ON_TITLE, ON_TITLE, NOT_SERVING], "the Yes comes before the address prompt");
+	assert.deepEqual(served, ["127.0.0.1:47131"]);
+	assert.equal(daemons.length, 1);
+	assert.match(toolResult(host, "intercom_pair") ?? "", /^Intercom on as Backend \(activation [0-9a-f-]{36}\)\. /);
+	assert.equal(toolOn(), true);
+});

@@ -316,9 +316,21 @@ session registers with B's daemon under a fresh activation id and reports it;
 opt-in and discards unread messages. The agent can ask for the same opt-in
 with the `intercom_pair` tool (role `on` and an alias), but only through a
 dialog you confirm; see [Pair from a session](#pair-from-a-session).
-Without a running daemon, `on` says so,
-names `gentle-shell intercom serve --bind <host:port>`, and changes nothing. The
-opt-in ends with the session: a new, resumed, or reloaded session must opt in
+Without a running daemon, `on` starts one the way pairing does: it asks for the
+address to serve on with the same prompt (on Tailscale, Enter keeps this
+machine's tailnet address and port 8443; a machine outside your tailnet needs
+this machine's LAN address), starts `serve --bind <host:port> --while-sessions`
+in the session's own home, and turns on once that daemon answers. When the agent
+asked, the address prompt comes only after your **Yes**; a **No** starts nothing.
+Cancelling the prompt, or an alias the daemon would refuse, starts nothing and
+leaves the session off. Without an interactive session, `on` says no daemon is
+running and names the command to start one with the node and launcher this
+session runs from, in its home (for example
+`/usr/bin/node /opt/gentle-shell/bin/gentle-shell.mjs --home <agent home> intercom serve --bind <host:port>`),
+not a `gentle-shell` on your `PATH` that may be another version; it changes
+nothing. The daemon it starts stops by itself once no session has been
+connected to it for five minutes, so after a restart `on` asks for the address
+again. The opt-in ends with the session: a new, resumed, or reloaded session must opt in
 again and gets a new activation id, so a sender that listed the old one gets
 `inactive`.
 

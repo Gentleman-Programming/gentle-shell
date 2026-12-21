@@ -3069,6 +3069,34 @@ test("an inherited-model failure before the get_state identity arrives does not 
 	await tick();
 });
 
+test("a failed get_state reply does not resolve the inherited identity or recover onto the inherited model", async () => {
+	const h = harness({ state: {}, hold: (command) => command.type === "get_state" });
+	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "cr2-inh/primary" }, { model: "cr2-next/second" }] }));
+	await tick();
+	const child = h.children[0]!;
+	const getStates = () => child.written.filter((command) => command.type === "get_state");
+	// Quota failure settles before any identity arrives; the first chain entry is
+	// the inherited model itself, so recovery must never select it blind.
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "402 insufficient_balance: credits exhausted" }] });
+	child.emit({ type: "agent_settled" });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model"), [], "no switch is selected before the inherited identity is known");
+	// Every get_state reply fails: identity never establishes, retries are bounded,
+	// and the deferred recovery settles failed instead of guessing the chain head.
+	for (let attempt = 0; attempt < 6; attempt++) {
+		const reply = getStates().at(-1);
+		assert.ok(reply, "a get_state attempt is in flight");
+		child.emit({ type: "response", id: reply.id, command: "get_state", success: false, error: "state unavailable" });
+		for (let i = 0; i < 6; i++) await tick();
+		assert.deepEqual(child.written.filter((command) => command.type === "set_model"), [], "a failed get_state reply must not release recovery onto the chain head");
+		if (h.store.get(task.id)?.status === "failed") break;
+	}
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED, "retry exhaustion settles the deferred recovery failed");
+	assert.match(done.error ?? "", /quota/, "the original terminal error is preserved");
+	assert.equal(getStates().length, 3, "identity attempts are bounded (initial send plus two retries)");
+});
+
 test("errors another model would repeat, or an exhausted chain, fail the subagent as before", async () => {
 	const context = harness({ state: {} });
 	const contextTask = context.runner.run(request({ model: { provider: "fb-d", id: "one" }, fallbacks: [{ model: "fb-e/two" }] }));

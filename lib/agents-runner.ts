@@ -244,8 +244,12 @@ interface LiveTask {
 	errorCategory?: TerminalErrorCategory;
 	/** Models this run already used or tried, so a chain never loops. */
 	triedModels?: Set<string>;
-	/** True once the startup get_state reply has been seen, so the inherited model is either recorded or genuinely unreported. */
+	/** True once a usable startup identity landed: a concrete model ref, or the explicit model:null known-default. Failed/model-less replies never set it. */
 	startupModelResolved?: boolean;
+	/** Unusable startup get_state replies seen; bounded by MAX_STARTUP_STATE_ATTEMPTS. */
+	startupStateFailures?: number;
+	/** Startup identity attempts exhausted without establishing who the inherited model is. */
+	startupIdentityExhausted?: boolean;
 	/** A fallback switch deferred until the startup identity arrives; see fallBack. */
 	fallbackDeferred?: boolean;
 	fallbackDeferredInitial?: boolean;
@@ -298,6 +302,8 @@ const FILE_MODE = 0o600;
 // UTF-8 bytes, not characters: argv size is what kills the child on macOS.
 export const MAX_INLINE_INSTRUCTIONS_BYTES = 1000;
 const MAX_TRANSPORT_PREFIX_CHARS = 64;
+/** Bounded startup get_state identity attempts (initial send plus retries) before an inherited model is declared unidentifiable. */
+const MAX_STARTUP_STATE_ATTEMPTS = 3;
 const CHILD_MARKER = "GENTLE_PI_AGENTS_CHILD";
 const IPC_MARKER = "GENTLE_PI_AGENTS_OWNED_IPC";
 /** Forwarded to the child only when a declared `bash_background` admitted its policy (#2266). */
@@ -1163,20 +1169,25 @@ export class AgentRunner {
 	// The received startup model lands as its reply arrives, before a later event in
 	// the same stdout chunk (such as the terminal error that selects a fallback) can
 	// read the record; the rest of the launch reply still applies in its microtask.
-	private applyStartupModel(id: string, live: LiveTask, response: Record<string, unknown>): void {
+	// Returns true only when the reply established an identity: a concrete model
+	// ref, or the explicit model:null known-default. A failed or model-less reply
+	// establishes nothing and returns false, so callers never mistake it for a
+	// genuine no-model report.
+	private applyStartupModel(id: string, live: LiveTask, response: Record<string, unknown>): boolean {
 		const data = response.data as { model?: { provider?: unknown; id?: unknown } | null } | undefined;
-		if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return;
+		if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return false;
 		// Once a fallback switch has begun, the startup model is stale: the
 		// record already names the switched model, and reverting it would
 		// reselect the tried primary. Mirrors the switching guard in the
 		// asynchronously applied get_state reply below.
-		if (live.triedModels?.size) return;
+		if (live.triedModels?.size) return false;
 		let model: string | undefined;
 		if (data.model === null) model = "default";
 		else if (typeof data.model?.provider === "string" && data.model.provider && typeof data.model.id === "string" && data.model.id) {
 			model = formatModelRef({ provider: data.model.provider, id: data.model.id });
 		}
 		if (model !== undefined) this.store.update(id, { model });
+		return model !== undefined;
 	}
 
 	// A late get_state/prompt reply must never overwrite a stage that a child
@@ -1265,6 +1276,10 @@ export class AgentRunner {
 		// switch until the reply lands (receive retries it then; the stall
 		// watchdog bounds the wait if the reply never comes).
 		if (current === undefined && !live.startupModelResolved) {
+			// Identity attempts exhausted without ever establishing the inherited
+			// model: settling failed beats guessing a chain entry that may be the
+			// very model that just failed.
+			if (live.startupIdentityExhausted) return false;
 			live.fallbackDeferred = true;
 			live.fallbackDeferredInitial = initial;
 			return true;
@@ -1276,8 +1291,9 @@ export class AgentRunner {
 		// The next selectable step: one with a provider, untried and not cooling down.
 		const next = () => {
 			for (;;) {
-				// An unresolved current (an inherited "default" whose get_state reply is still
-				// in flight in the same chunk, or arrived with no model) must not reach
+				// An unresolved current here is the established known-default (the startup
+				// model reported model:null), never an unidentified inherited model: those
+				// defer above or exhaust to failure. It must not reach
 				// pickModel as "inherit and usable": with an empty tried set that returns a
 				// non-fallback pick and settlement would fail the task without trying the
 				// chain. The sentinel marks the unknown current as already tried, so
@@ -1512,15 +1528,34 @@ export class AgentRunner {
 			if (pending) {
 				live.pending.delete(raw.id as string);
 				if (pending.command === "get_state") {
-					this.applyStartupModel(id, live, raw);
-					live.startupModelResolved = true;
-					if (live.fallbackDeferred) {
-						live.fallbackDeferred = false;
-						const deferredInitial = live.fallbackDeferredInitial === true;
-						live.fallbackDeferredInitial = false;
-						if (!this.fallBack(id, request, live, deferredInitial)) {
-							const failed = this.store.get(id);
-							this.settleOrDrain(id, TASK_STATUS.FAILED, failed?.error ?? "assistant settled without a final report", live);
+					if (this.applyStartupModel(id, live, raw)) {
+						live.startupModelResolved = true;
+						if (live.fallbackDeferred) {
+							live.fallbackDeferred = false;
+							const deferredInitial = live.fallbackDeferredInitial === true;
+							live.fallbackDeferredInitial = false;
+							if (!this.fallBack(id, request, live, deferredInitial)) {
+								const failed = this.store.get(id);
+								this.settleOrDrain(id, TASK_STATUS.FAILED, failed?.error ?? "assistant settled without a final report", live);
+							}
+						}
+					} else if (!live.startupModelResolved && !live.startupIdentityExhausted && !request.model) {
+						// Inherited model, unusable reply: identity is still unknown, so a
+						// deferred recovery must not be released onto the chain. Retry the
+						// state read a bounded number of times; on exhaustion settle the
+						// deferred recovery failed (fallBack itself refuses exhausted
+						// identities, so no chain entry is ever guessed blind).
+						live.startupStateFailures = (live.startupStateFailures ?? 0) + 1;
+						if (live.startupStateFailures < MAX_STARTUP_STATE_ATTEMPTS) {
+							void this.send(id, { type: "get_state" });
+						} else {
+							live.startupIdentityExhausted = true;
+							if (live.fallbackDeferred) {
+								live.fallbackDeferred = false;
+								live.fallbackDeferredInitial = false;
+								const failed = this.store.get(id);
+								this.settleOrDrain(id, TASK_STATUS.FAILED, failed?.error ?? "assistant settled without a final report", live);
+							}
 						}
 					}
 				}

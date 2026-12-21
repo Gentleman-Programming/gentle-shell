@@ -7793,6 +7793,147 @@ test("models screen advertises S save as without displacing navigation (#3929)",
 	assert.match(narrow, /←→ profile {2}↑↓ agent/);
 });
 
+// B3 PR2 (#3929): Compare (`v`) shows the table on screen against the latest saved
+// definition of the same name. It writes nothing, keeps the draft and never moves
+// the write guard's baseline (#3852).
+const compareTitle = (name: string, ...changes: string[]) => [`Compare "${name}": saved → displayed`, ...changes].join("\n");
+
+/** Shows `name`, runs `edit`, presses `v`, and returns the screen before Compare and the one the loop reopened with. */
+async function compareOn(s: ReturnType<typeof staleSnapshotSession>, name: string, edit: (panel: ScreenPanel) => void = () => {}) {
+	const frames: string[] = [];
+	s.fixture.onInput((panel) => {
+		if (frames.length > 0) {
+			frames.push(stripAnsi(renderComponent(panel)));
+			return panel.handleInput("\x1b");
+		}
+		showTab(panel, name);
+		edit(panel);
+		frames.push(stripAnsi(renderComponent(panel)));
+		panel.handleInput("v");
+	});
+	await s.fixture.run("gentle:profiles");
+	return { shown: frames[0]!, after: frames[1]! };
+}
+
+test("v on a clean table says it matches its saved definition and writes nothing (#3929)", async (t) => {
+	const s = staleSnapshotSession(t, "changed");
+	const before = s.bytes();
+	const { after } = await compareOn(s, "other");
+	assert.deepEqual(s.fixture.selectCalls, [], "no differences: no dialog");
+	assert.equal(profilesPanelFooter(after), '"other" matches its saved definition.');
+	assert.equal(selectedProfileTitle(after), "other");
+	assert.doesNotMatch(after, /unsaved/);
+	assert.deepEqual(s.bytes(), before, "profiles.json, models.json, settings.json, the pin and the session record keep their bytes");
+	assert.deepEqual(s.binding()?.modelProfiles, s.copy, "the session still runs its snapshot");
+	assert.equal(s.binding()?.snapshot, true);
+});
+
+test("v on a tab with no saved definition says so, writes nothing and keeps the draft (#3929)", async (t) => {
+	const s = staleSnapshotSession(t, "deleted");
+	const before = s.bytes();
+	const { shown, after } = await compareOn(s, "team", editSnapshotTab);
+	assertDraftOnTeam(shown);
+	assert.deepEqual(s.fixture.selectCalls, []);
+	assert.equal(profilesPanelFooter(after), '"team" has no saved definition to compare with.');
+	assertDraftOnTeam(after);
+	assert.match(screenTabLine(after), /team ◉/);
+	assert.deepEqual(s.bytes(), before);
+	assert.deepEqual(s.binding()?.modelProfiles, s.copy, "the session still runs its snapshot");
+	assert.equal(s.binding()?.snapshot, true);
+});
+
+test("v on an edited snapshot shows saved → displayed and keeps the draft (#3929)", async (t) => {
+	const s = staleSnapshotSession(t, "changed");
+	const before = s.bytes();
+	s.fixture.answerSelect("Close");
+	const { after } = await compareOn(s, "team", editSnapshotTab);
+	assert.deepEqual(s.fixture.selectCalls, [[compareTitle("team", "worker: openai/gamma → openai/beta · high"), ["Close"]]]);
+	assert.equal(profilesPanelFooter(after), "");
+	assertDraftOnTeam(after);
+	assert.deepEqual(s.bytes(), before);
+	assert.deepEqual(s.binding()?.modelProfiles, s.copy, "the session still runs its snapshot");
+	assert.equal(s.binding()?.snapshot, true);
+});
+
+test("v on a workflow-only draft shows the orchestrator mode and Controlled Engineering changes (#3929)", async (t) => {
+	const s = staleSnapshotSession(t, "changed");
+	const before = s.bytes();
+	s.fixture.answerSelect("Close");
+	const { shown, after } = await compareOn(s, "other", (panel) => {
+		panel.handleInput("w");
+		panel.handleInput("c");
+	});
+	assert.deepEqual(s.fixture.selectCalls, [[compareTitle("other", "Orchestrator mode: organic → full-delegation", "Controlled Engineering: off → on"), ["Close"]]]);
+	assert.match(shown, /● 2 unsaved/);
+	assert.match(after, /● 2 unsaved/);
+	assert.equal(selectedProfileTitle(after), "other");
+	assert.deepEqual(s.bytes(), before);
+});
+
+test("v on a draft with added and removed routes lists both, saved → displayed (#3929)", async (t) => {
+	const s = staleSnapshotSession(t, "changed");
+	s.writeStore({ team: s.changed, other: { orchestrator: { model: "openai/alpha" } } }, "other");
+	const before = s.bytes();
+	s.fixture.answerSelect("Close");
+	const { after } = await compareOn(s, "other", (panel) => {
+		chooseOrchestrator(panel);
+		chooseModel(panel, "leave untouched");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "beta");
+	});
+	assert.deepEqual(s.fixture.selectCalls, [[compareTitle("other", "orchestrator: openai/alpha → not set", "worker: not set → openai/beta"), ["Close"]]]);
+	assert.match(after, /● 2 unsaved/);
+	assert.match(screenWorkerRow(after), /openai\/beta/);
+	assert.deepEqual(s.bytes(), before);
+});
+
+test("v reports a profiles.json that cannot be read, never as a missing definition (#3929)", async (t) => {
+	const s = staleSnapshotSession(t, "changed");
+	const before = s.bytes();
+	const { after } = await compareOn(s, "team", (panel) => {
+		editSnapshotTab(panel);
+		writeFileSync(s.storePath, "{invalid");
+	});
+	assert.deepEqual(s.fixture.selectCalls, []);
+	assert.ok(flatScreen(after).includes(`"team" was not compared: ${s.storePath} is invalid JSON or not a profiles file; it was left unchanged.`), after);
+	assertDraftOnTeam(after);
+	assert.deepEqual(s.bytes(), ["{invalid", ...before.slice(1)]);
+});
+
+test("Compare does not move the write guard: a change made before it still refuses the next Save (#3852, #3929)", async (t) => {
+	const s = staleSnapshotSession(t, "changed");
+	const before = s.bytes();
+	const meanwhile = { worker: { model: "openai/alpha", thinking: "low" } };
+	let during: string | undefined;
+	let visits = 0;
+	s.fixture.answerSelect("Close");
+	s.fixture.onInput((panel) => {
+		visits += 1;
+		if (visits === 1) {
+			showTab(panel, "team");
+			// Another session saves "team" while this screen shows the snapshot.
+			s.writeStore({ team: meanwhile, other: s.other }, "other");
+			during = readFileSync(s.storePath, "utf8");
+			return panel.handleInput("v");
+		}
+		if (visits === 2) return panel.handleInput("s");
+		panel.handleInput("\x1b");
+	});
+	await s.fixture.run("gentle:profiles");
+	assert.deepEqual(s.fixture.selectCalls, [[compareTitle("team", "worker: openai/alpha · low → openai/beta"), ["Close"]]], "Compare shows the latest saved version; Save asks nothing because its baseline is still the shown one");
+	assert.deepEqual(s.bytes(), [during, ...before.slice(1)], "the other session's change is not overwritten");
+	assert.ok(flatScreen(s.fixture.panels.at(-1)!).includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'));
+	assert.deepEqual(s.binding()?.modelProfiles, s.copy);
+});
+
+test("models screen advertises v compare without displacing navigation (#3929)", () => {
+	const wide = renderScreen([], [], [], { width: 160 }).map(stripAnsi).join("\n");
+	assert.match(wide, /S save as {2}v compare/);
+	const narrow = renderScreen([], [], [], { width: 72 }).map(stripAnsi).join("\n");
+	assert.match(narrow, /←→ profile {2}↑↓ agent/);
+	assert.doesNotMatch(narrow, /v compare/);
+});
+
 test("an Enter binding opens on its profile while another is the default (#2451)", async (t) => {
 	const { fixture, writeStore } = profilesStoreFixture(t);
 	writeStore({ team: { worker: { model: "openai/alpha" } }, other: { worker: { model: "openai/beta" } } }, "other");

@@ -3012,10 +3012,11 @@ function normalizeAllowedCommand(command: string): string {
 }
 
 function reportAssetWarnings(ctx: ExtensionContext, result: ReturnType<typeof installPackageAssets>, source: "startup" | "install"): void {
+	const recovery = source === "startup"
+		? "Model configuration was not applied. Restart the session after repair."
+		: "Retry the installation after repair.";
 	for (const message of result.warnings ?? []) {
-		const warning = source === "startup" && result.blocked
-			? message + " Model configuration was not applied. Restart the session after repair."
-			: message;
+		const warning = result.blocked ? message + " " + recovery : message;
 		if (ctx.hasUI) ctx.ui.notify(warning, "warning");
 		else process.stderr.write(warning + "\n");
 	}

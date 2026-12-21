@@ -692,7 +692,7 @@ export function installPackageAssets(
 		const read = readManagedAssetsManifestResult(manifestPath);
 		if (read.status === "invalid") {
 			return { agents: 0, chains: 0, support: 0, skipped: 0, blocked: true,
-				warnings: ["Cannot read gentle-ai/managed-assets.json safely. Back it up and repair or restore it before retrying. No assets updated."] };
+				warnings: ["Cannot read gentle-ai/managed-assets.json safely. No assets updated. Back up the file and repair or restore it."] };
 		}
 		const warnings: string[] = [];
 		const manifest = read.status === "valid" ? read.manifest : emptyManagedAssetsManifest();

@@ -560,7 +560,8 @@ for (const hasUI of [true, false]) {
 		}
 		const warning = hasUI ? fixture.notifications[0].message : stderr;
 		assert.match(warning, /managed-assets.json.*repair/i);
-		assert.doesNotMatch(warning, /model configuration was not applied/i);
+		assert.match(warning, /retry the installation/i);
+		assert.doesNotMatch(warning, /model configuration was not applied|restart the session/i);
 		assert.equal(readFileSync(manifest, "utf8"), "{");
 	});
 }

@@ -110,6 +110,8 @@ for (const hasUI of [true, false]) {
 			if (!child) {
 				assert.ok((hasUI ? notices : stderr).includes(warnings[0]));
 				assert.match(warnings[0], /model configuration was not applied/i);
+				assert.match(warnings[0], /restart the session/i);
+				assert.doesNotMatch(warnings[0], /retry/i);
 			}
 			assert.equal(readFileSync(settings, "utf8"), before);
 			assert.equal(readFileSync(manifest, "utf8"), "{");

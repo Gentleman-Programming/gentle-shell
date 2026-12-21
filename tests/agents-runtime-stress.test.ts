@@ -44,6 +44,8 @@ function request(): TaskRequest {
 	};
 }
 
+// The fixture heats Wasm at EOF, not through Undici. Outside Windows x64
+// Node 24.18.0 this is only a shutdown smoke test, not evidence for the flag.
 test("a settled RPC child exits cleanly on immediate EOF during Wasm tier-up", { timeout: 30_000 }, async t => {
 	let child: ChildProcess | undefined;
 	let stderr = "";

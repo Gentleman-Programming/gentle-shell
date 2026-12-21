@@ -592,9 +592,9 @@ export function piCommand(
 	return { command: "pi", args: [] };
 }
 
-// Windows x64 Node 24.18.0 can abort in uv_async_send on immediate RPC exit
-// while V8 schedules delayed Wasm code caching. Disable only the cache timer
-// in that child; keep tier-up, stdin EOF and the normal exit checks intact.
+// On Windows x64 Node 24.18.0, UV_HANDLE_CLOSING at immediate RPC exit
+// can coincide with Wasm tier-up. Mitigate it by changing only the child
+// cache timer; keep tier-up, stdin EOF and normal exit checks intact.
 function rpcNodeArgs(pi: PiCommand): string[] {
 	if (process.platform !== "win32" || process.arch !== "x64" || process.versions.node !== "24.18.0"
 		|| pi.command !== process.execPath || basename(pi.command).toLowerCase() !== "node.exe"

@@ -4455,7 +4455,7 @@ type RoutingTableAction =
 	| { type: "apply-global"; name: string; config: AgentModelConfig }
 	| { type: "save"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
 	| { type: "save-as"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
-	| { type: "compare"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
+	| { type: "compare"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean; row: string }
 	| { type: "create" }
 	| { type: "create-live" }
 	| { type: "duplicate"; name: string }
@@ -4645,6 +4645,7 @@ class RoutingTablePanel implements OverlayComponent {
 			switchProfile?: RoutingProfileSwitcher;
 			fallbacks?: RoutingFallbacks;
 			retainedDraft?: SessionProfileDraft;
+			row?: string;
 		} = {},
 	) {
 		this.switchProfile = options.switchProfile;
@@ -4666,6 +4667,7 @@ class RoutingTablePanel implements OverlayComponent {
 		this.controlledDraft = retained?.controlledEngineering ?? this.committedControlled;
 		this.agents = [...agents];
 		this.rows = [PROFILE_ORCHESTRATOR_KEY, ROUTING_ALL_ROW, ...agents];
+		this.cursor = Math.max(0, this.rows.indexOf(options.row ?? PROFILE_ORCHESTRATOR_KEY));
 		// The control entries of the old panel (keep current, custom id) are not
 		// models; this screen offers inherit and custom as its own options.
 		this.catalog = modelOptions.filter((option) => !(MODEL_CONTROL_OPTIONS as readonly string[]).includes(option));
@@ -4691,9 +4693,9 @@ class RoutingTablePanel implements OverlayComponent {
 	private changeCount(): number {
 		let count = 0;
 		for (const key of [PROFILE_ORCHESTRATOR_KEY, ...this.agents]) {
-			if (this.isEdited(key, "model")) count += 1;
-			if (this.isEdited(key, "thinking")) count += 1;
-			if (this.isEdited(key, "tier")) count += 1;
+			const fields = (["model", "thinking", "tier"] as const).filter((field) => this.isEdited(key, field)).length;
+			// A route added or removed without field changes (`{}` ↔ not set) is one change Save writes (#4034 S1).
+			count += fields || ((this.draft[key] === undefined) !== (this.stored[key] === undefined) ? 1 : 0);
 		}
 		// The drafted orchestrator mode is one unsaved change, like a routing edit.
 		if (this.modeDraft !== this.committedMode) count += 1;
@@ -5225,7 +5227,7 @@ class RoutingTablePanel implements OverlayComponent {
 			return this.finish({ type: "save-as", name: this.profileName, config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft });
 		}
 		if (matchesKey(data, "v")) {
-			return this.finish({ type: "compare", name: this.profileName, config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft });
+			return this.finish({ type: "compare", name: this.profileName, config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft, row: this.rows[this.cursor] ?? PROFILE_ORCHESTRATOR_KEY });
 		}
 		if (matchesKey(data, "r") && this.canRevert()) return this.finish({ type: "load", name: this.profileName, editorDraft: null });
 		if (matchesKey(data, "u")) return this.pressButton("use");
@@ -6025,6 +6027,8 @@ interface RoutingTablePanelRequest {
 	feedback?: string;
 	notices?: string[];
 	switchProfile?: RoutingProfileSwitcher;
+	/** The row the cursor starts on; Compare reopens the screen where it was (#4034 S3). */
+	row?: string;
 }
 
 /**
@@ -6140,6 +6144,7 @@ async function showRoutingTablePanel(
 					switchProfile: request.switchProfile,
 					fallbacks: fileRoutingFallbacks(gentleAiConfigHome()),
 					retainedDraft: request.retainedDraft,
+					row: request.row,
 				},
 			);
 			const container = createNativeFullscreenInteraction({
@@ -6998,7 +7003,11 @@ async function runProfilesPanelAction(
 						confirmMessage = `${matchesRouting}.`;
 					} else if (savedRouting.status !== "valid") {
 						const modelsPath = sanitizeTerminalText(modelConfigPath(ctx.cwd));
-						confirmMessage = `Profile "${result.name}" has agent routing entries, but the current global routing in ${modelsPath} could not be read, so existing routes are not listed. Applying it will replace global routing in ${modelsPath} with this profile's routes, so every existing agent route may be replaced or cleared back to inherit${orchestratorEffects}.`;
+						// A missing models.json is no routing yet, not an unreadable one (#4034 S2).
+						const current = savedRouting.status === "missing"
+							? `there is no global routing in ${modelsPath} yet`
+							: `the current global routing in ${modelsPath} could not be read`;
+						confirmMessage = `Profile "${result.name}" has agent routing entries, but ${current}, so existing routes are not listed. Applying it will replace global routing in ${modelsPath} with this profile's routes, so every existing agent route may be replaced or cleared back to inherit${orchestratorEffects}.`;
 					} else {
 						const changeSummary = changes.length > 0
 							? changes.join("; ")
@@ -7683,6 +7692,8 @@ async function openProfilesPanelLoop(
 		?? resolveCurrentProfileTarget(ctx.cwd, { status: "valid", file, drops: { droppedProfiles: [], droppedAgents: [], droppedActive: undefined } })?.name
 		?? Object.keys(file.profiles)[0];
 	let feedback: string | undefined;
+	// The row the next visit starts on, kept only across Compare (#4034 S3).
+	let row: string | undefined;
 	const drafts = sessionProfileDrafts(ctx.sessionManager?.getSessionId?.());
 	// Read once per visit: the opening read serves the first one.
 	let authorityAvailable = true;
@@ -7878,8 +7889,9 @@ async function openProfilesPanelLoop(
 			const shown = selectedName;
 			authorityAvailable = openingAuthority ?? sessionProfileAuthorityAvailable(ctx);
 			openingAuthority = undefined;
-			const result = await step(() => showRoutingTablePanel(ctx, { ...tabView(shown, tabs, feedback), switchProfile }));
+			const result = await step(() => showRoutingTablePanel(ctx, { ...tabView(shown, tabs, feedback), switchProfile, row }));
 			feedback = undefined;
+			row = undefined;
 			const previous = selectedName;
 			// Undoing the last edit clears the draft, not the displayed revision for this action.
 			const displayed = baselineOf(previous);
@@ -7922,6 +7934,7 @@ async function openProfilesPanelLoop(
 					continue;
 				case "compare":
 					await compare(previous, result);
+					row = result.row;
 					continue;
 				case "custom": {
 					const label = result.target === PROFILE_ORCHESTRATOR_KEY

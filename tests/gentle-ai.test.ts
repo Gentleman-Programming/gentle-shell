@@ -3002,6 +3002,24 @@ test("applying a populated profile with an unreadable routing authority disclose
 	assert.deepEqual(fixture.liveSwitches, [], "declined apply must not switch the live session");
 });
 
+test("applying a populated profile with no models.json says there is no global routing yet, not that it could not be read (#4034 S2)", async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } } });
+	assert.equal(existsSync(fixture.globalPath), false);
+
+	fixture.onConfirm(async () => false);
+
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+
+	assert.deepEqual(fixture.confirmCalls, [[
+		'Apply profile "team"?',
+		`Profile "team" has agent routing entries, but there is no global routing in ${fixture.globalPath} yet, so existing routes are not listed. Applying it will replace global routing in ${fixture.globalPath} with this profile's routes, so every existing agent route may be replaced or cleared back to inherit. Continue?`,
+	]]);
+	assert.equal(existsSync(fixture.globalPath), false, "declined apply writes no models.json");
+});
+
 test("applying a populated profile with an unreadable routing authority still applies when confirmed", async (t) => {
 	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
 	writeSettings();
@@ -7883,7 +7901,8 @@ test("v on a draft with added and removed routes lists both, saved → displayed
 	});
 	assert.deepEqual(s.fixture.selectCalls, [[compareTitle("other", "orchestrator: openai/alpha → not set", "worker: not set → openai/beta"), ["Close"]]]);
 	assert.match(after, /● 2 unsaved/);
-	assert.match(screenWorkerRow(after), /openai\/beta/);
+	// Compare keeps the cursor on the worker row (#4034 S3), which screenWorkerRow does not match.
+	assert.match(after, /worker\s+openai\/beta/);
 	assert.deepEqual(s.bytes(), before);
 });
 
@@ -7925,6 +7944,48 @@ test("Compare does not move the write guard: a change made before it still refus
 	assert.ok(flatScreen(s.fixture.panels.at(-1)!).includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'));
 	assert.deepEqual(s.binding()?.modelProfiles, s.copy);
 });
+
+// #4034 S1: an inherit pick on an unset row adds a route without field changes; the count includes it and Save writes it.
+test("an inherit pick on an unset row counts as one unsaved change and Save writes it (#4034 S1)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	const other = { worker: { model: "openai/beta" } };
+	writeStore({ team: { orchestrator: { model: "openai/alpha" } }, other }, "other");
+	const frames: string[] = [];
+	fixture.onInput((panel) => {
+		if (frames.length > 0) {
+			frames.push(stripAnsi(renderComponent(panel)));
+			return panel.handleInput("\x1b");
+		}
+		showTab(panel, "team");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "inherit");
+		frames.push(stripAnsi(renderComponent(panel)));
+		panel.handleInput("s");
+	});
+	await fixture.run("gentle:profiles");
+	assert.match(frames[0]!, /● 1 unsaved/, "the added route is one unsaved change");
+	assert.equal(profilesPanelFooter(frames[1]!), 'Saved "team".', "Save writes it instead of reporting Nothing to save");
+	assert.doesNotMatch(frames[1]!, /\bunsaved\b/);
+	const store = JSON.parse(readFileSync(storePath, "utf8"));
+	assert.deepEqual(store.profiles, { team: { orchestrator: { model: "openai/alpha" }, worker: {} }, other });
+	assert.equal(store.active, "other");
+	assert.deepEqual(fixture.selectCalls, []);
+	assert.deepEqual(fixture.confirmCalls, []);
+});
+
+// #4034 S3: closing Compare, from its dialog or with its footer message, reopens the screen on the same row.
+for (const kind of ["dialog", "footer"] as const) {
+	test(`Compare keeps the selected row when the screen reopens after its ${kind} (#4034 S3)`, async (t) => {
+		const s = staleSnapshotSession(t, "changed");
+		if (kind === "dialog") s.fixture.answerSelect("Close");
+		const { shown, after } = await compareOn(s, kind === "dialog" ? "team" : "other", kind === "dialog" ? editSnapshotTab : (panel) => chooseAgent(panel, "worker"));
+		assert.equal(s.fixture.selectCalls.length, kind === "dialog" ? 1 : 0);
+		if (kind === "footer") assert.equal(profilesPanelFooter(after), '"other" matches its saved definition.');
+		assert.match(shown, /▸ worker\s/);
+		assert.match(after, /▸ worker\s/, "the cursor stays on the worker row");
+		assert.doesNotMatch(after, /▸ Orchestrator/);
+	});
+}
 
 test("models screen advertises v compare without displacing navigation (#3929)", () => {
 	const wide = renderScreen([], [], [], { width: 160 }).map(stripAnsi).join("\n");

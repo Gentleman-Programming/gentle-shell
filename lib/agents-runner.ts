@@ -15,7 +15,7 @@ import { PATH_CONSENT_TITLE } from "./path-consent-fence.ts";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
-import { AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
+import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
 import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
 import { ParentStandingReviewPermissionBroker } from "./review-session-standing-permission-ipc.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
@@ -369,13 +369,6 @@ export function formatChildExit(code: number | null | undefined, signal?: string
 
 const hostProcess: ProcessControl = { platform: process.platform, kill: (pid, signal) => process.kill(pid, signal) };
 
-// Pi 1.6/1.8 createMcpToolName caps IDs at 64, including the _<8 hex> suffix.
-const PI_MCP_ID_LIMIT = 64;
-
-function piTruncationSuffix(name: string) {
-	return name.length === PI_MCP_ID_LIMIT ? /_[0-9a-f]{8}$/.exec(name) : null;
-}
-
 /** A saved ID must remain exact even after it disappears from the snapshot. */
 function resolveChildTools(tools: readonly string[], activeMcpTools: readonly string[] = [], namespaces?: ReadonlyMap<string, string>) {
 	const expanded = new Set<string>();
@@ -387,7 +380,7 @@ function resolveChildTools(tools: readonly string[], activeMcpTools: readonly st
 			expanded.add(tool);
 			continue;
 		}
-		const exactOnly = tool.includes("__", "mcp__".length) || piTruncationSuffix(tool) !== null
+		const exactOnly = isExactMcpId(tool)
 			|| (tool !== "mcp" && activeMcpTools.includes(tool));
 		const matched = activeMcpTools.filter(name => {
 			// Never pass a glob or a comma-separated list through as an ID.

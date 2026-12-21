@@ -3011,6 +3011,13 @@ function normalizeAllowedCommand(command: string): string {
 	return command.trim().replace(/\s+/g, " ");
 }
 
+function reportAssetWarnings(ctx: ExtensionContext, result: ReturnType<typeof installPackageAssets>): void {
+	for (const warning of result.warnings ?? []) {
+		if (ctx.hasUI) ctx.ui.notify(warning, "warning");
+		else process.stderr.write(warning + "\n");
+	}
+}
+
 function sessionPermissionIdentity(command: string, pushVariant?: string): string {
 	return pushVariant === undefined ? normalizeAllowedCommand(command) : pushPermissionKey(pushVariant);
 }
@@ -13795,20 +13802,23 @@ function createGentleAiExtensionForTesting(
 		await surfaceDevBinaryOverride(ctx);
 		try {
 			const installResult = installPackageAssets(ctx.cwd, true, ["delegation", "review"]);
-			migrateLegacyProjectModelOverrides(ctx.cwd);
-			const modelResult = await applySavedModelConfig(ctx);
-			if (ctx.hasUI && modelResult.invalidPath) {
-				ctx.ui.notify(
-					`el Gentleman skipped model config because ${modelResult.invalidPath} is invalid JSON or not an object. Fix or remove the file, then run /gentle:profiles again.`,
-					"warning",
-				);
-				return;
-			}
-			if (ctx.hasUI && modelResult.updated > 0) {
-				ctx.ui.notify(
-					`el Gentleman applied saved model config to ${modelResult.updated} agent(s). Global delegation/review assets ready: ${installResult.agents} new agent(s), ${installResult.chains} new chain(s), ${installResult.support} new support file(s).`,
-					"info",
-				);
+			reportAssetWarnings(ctx, installResult);
+			if (!installResult.blocked) {
+				migrateLegacyProjectModelOverrides(ctx.cwd);
+				const modelResult = await applySavedModelConfig(ctx);
+				if (ctx.hasUI && modelResult.invalidPath) {
+					ctx.ui.notify(
+						`el Gentleman skipped model config because ${modelResult.invalidPath} is invalid JSON or not an object. Fix or remove the file, then run /gentle:profiles again.`,
+						"warning",
+					);
+					return;
+				}
+				if (ctx.hasUI && modelResult.updated > 0) {
+					ctx.ui.notify(
+						`el Gentleman applied saved model config to ${modelResult.updated} agent(s). Global delegation/review assets ready: ${installResult.agents} new agent(s), ${installResult.chains} new chain(s), ${installResult.support} new support file(s).`,
+						"info",
+					);
+				}
 			}
 		} catch (error) {
 			if (ctx.hasUI) {
@@ -14293,6 +14303,8 @@ function createGentleAiExtensionForTesting(
 			handler: async (args, ctx) => {
 				const force = args.includes("--force");
 				const result = installPackageAssets(ctx.cwd, force, [owner]);
+				reportAssetWarnings(ctx, result);
+				if (result.blocked) return;
 				ctx.ui.notify(
 					`Global Gentle AI ${label} assets installed: ${result.agents} agent(s), ${result.chains} chain(s), ${result.support} support file(s), ${result.skipped} already present.`,
 					"info",

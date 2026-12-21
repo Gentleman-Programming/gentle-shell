@@ -540,8 +540,27 @@ function routingConsumerFixture(t: test.TestContext, agents = ["worker"]) {
 		onInput(action: (panel: RoutingConsumerPanel) => void) { onInput = action; },
 		answerInputs(...answers: Array<string | undefined>) { inputAnswers.push(...answers); },
 		inputPrompts,
-		run: (name: string, args = "") => commands.get(name)!.handler(args, ctx),
+		run: (name: string, args = "", hasUI = true) => commands.get(name)!.handler(args, hasUI ? ctx : { ...ctx, hasUI }),
 	};
+}
+
+for (const hasUI of [true, false]) {
+	test(`asset warning reaches ${hasUI ? "UI" : "stderr"} without reporting success`, async t => {
+		const fixture = routingConsumerFixture(t);
+		const manifest = join(fixture.agentHome, "gentle-ai", "managed-assets.json");
+		mkdirSync(dirname(manifest), { recursive: true });
+		writeFileSync(manifest, "{");
+		let stderr = "";
+		t.mock.method(process.stderr, "write", (chunk: string) => { stderr += chunk; return true; });
+		await fixture.run("gentle:install-delegation", "--force", hasUI);
+		assert.equal(fixture.notifications.length, hasUI ? 1 : 0);
+		if (hasUI) {
+			assert.equal(stderr, "");
+			assert.equal(fixture.notifications[0].severity, "warning");
+		}
+		assert.match(hasUI ? fixture.notifications[0].message : stderr, /managed-assets.json.*repair/i);
+		assert.equal(readFileSync(manifest, "utf8"), "{");
+	});
 }
 
 const RIGHT_KEY = "\x1b[C";

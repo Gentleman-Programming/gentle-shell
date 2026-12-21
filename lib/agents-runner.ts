@@ -592,6 +592,16 @@ export function piCommand(
 	return { command: "pi", args: [] };
 }
 
+// Windows x64 Node 24.18.0 can abort in uv_async_send on immediate RPC exit
+// while V8 schedules delayed Wasm code caching. Disable only the cache timer
+// in that child; keep tier-up, stdin EOF and the normal exit checks intact.
+function rpcNodeArgs(pi: PiCommand): string[] {
+	if (process.platform !== "win32" || process.arch !== "x64" || process.versions.node !== "24.18.0"
+		|| pi.command !== process.execPath || basename(pi.command).toLowerCase() !== "node.exe"
+		|| pi.args.some(arg => /^--wasm[-_]caching[-_]timeout[-_]ms(?:=|$)/.test(arg))) return pi.args;
+	return ["--wasm-caching-timeout-ms=0", ...pi.args];
+}
+
 // Allow multi-MiB tool results and agent_end snapshots, but bound each
 // child's unfinished frame. Count wire bytes before LF (including any CR).
 const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
@@ -1050,7 +1060,7 @@ export class AgentRunner {
 		const launch = this.launchRequest(id, request);
 		try {
 			const pi = this.deps.resolvePi?.() ?? this.deps.pi;
-			child = this.deps.spawn(pi.command, [...pi.args, ...childArguments(launch.request, instructionsTransportPath)], {
+			child = this.deps.spawn(pi.command, [...rpcNodeArgs(pi), ...childArguments(launch.request, instructionsTransportPath)], {
 				cwd: request.cwd,
 				env,
 				detached,

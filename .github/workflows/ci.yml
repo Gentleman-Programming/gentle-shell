@@ -14,6 +14,48 @@ permissions:
   contents: read
 
 jobs:
+  agent-runtime:
+    name: agent runtime (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.1.1
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+        env:
+          GENTLE_PI_SKIP_GENTLE_AI_INSTALL: "1"
+      # Avoid 8.3 aliases without crossing drives: tilde fixtures must be
+      # expressible relative to the user profile, unlike D:\a\_temp.
+      - name: Use a canonical Windows temp path on the profile drive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tempPath = node -p "require('node:fs').realpathSync.native(process.env.LOCALAPPDATA + '/Temp')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "TEMP=$tempPath" >> $env:GITHUB_ENV
+          "TMP=$tempPath" >> $env:GITHUB_ENV
+      - name: Run agent runtime regressions
+        run: >-
+          node --experimental-strip-types --test
+          tests/review-host-relay-bounds.test.ts
+          tests/orchestrator-presence.test.ts tests/agents-runner.test.ts
+          tests/gentle-agents.test.ts tests/background-subagents-default-mode.test.ts
+          tests/agents-runtime-stress.test.ts tests/agents-runner-drain.test.ts
+
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -236,6 +278,10 @@ jobs:
       - name: Run Windows Git authority probe
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/review-repository.test.ts
+
+      - name: Run Windows inventory tests
+        shell: pwsh
+        run: pnpm exec node --experimental-strip-types --test tests/windows-inventory.test.ts
 
       - name: Run Windows candidate view regression
         shell: pwsh

@@ -125,6 +125,7 @@ test("capabilities advertise the wired permission domain and no agent tool", asy
 		"voice_stop",
 		"voice_cancel",
 		"apply_profile",
+		"save_profile",
 		"list_subagents",
 		"cancel_subagent",
 		"get_subagent_thread",

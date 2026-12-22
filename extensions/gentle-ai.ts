@@ -2773,11 +2773,21 @@ function shellCommandSegments(command: string): string[][] {
 // gentle-shell#3962: `git check-ignore` reports only whether a pathspec is
 // ignored; it never reads the pathspec's contents. A sensitive operand of
 // that one subcommand is therefore skipped when it is provably absent: there
-// is nothing to expose. An existing operand, an operand the guard cannot
-// resolve (a variable or glob remains, or a `cd` segment came first, which
-// this lexical guard cannot follow), and every other command keep the deny
-// exactly as before. Only flag-only git globals are followed before the
-// subcommand; anything unrecognised before it forfeits the exemption.
+// is nothing to expose. CodeRabbit walkthrough (a) on PR #3970 widens this:
+// a PLAIN operand of a bare `git check-ignore` is skipped whether it exists
+// or not, because the subcommand cannot expose its contents either way.
+// "Plain" bounds that wider allowance: the executable words are exactly
+// `git` (optionally via exactly `sudo`) with no environment-assignment
+// prefix that could redirect executable resolution, and the operand carries
+// no unresolvable syntax (`$`, `~`, glob or brace characters), shell-script
+// syntax, pathspec-magic leading `:`, or leading `-`. Anything else keeps
+// the deny exactly as before unless it qualifies for the original
+// provably-missing allowance above (e.g. a missing operand behind an env
+// prefix). An operand the guard cannot resolve (a variable or glob remains,
+// or a `cd` segment came first, which this lexical guard cannot follow), a
+// redefined `git`, and every other command keep the deny exactly as before.
+// Only flag-only git globals are followed before the subcommand; anything
+// unrecognised before it forfeits the exemption.
 const GIT_FLAG_ONLY_GLOBALS = new Set(["--no-pager", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks"]);
 const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // A shell function or alias named `git` defined on the same command line
@@ -2787,11 +2797,16 @@ const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // a definition at the start of a command or segment.
 const GIT_REDEFINITION = /(?:^|[;&|\n({])\s*(?:(?:then|do|else|elif)\s+)?(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git=)/;
 
-type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[] };
+type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[]; plainExecutable: boolean };
 
 function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | undefined {
 	let index = 0;
+	let plainExecutable = true;
 	while (index < words.length && ENVIRONMENT_ASSIGNMENT.test(words[index] as string)) {
+		// No env-assignment prefix qualifies for the existing-path allowance:
+		// an assignment such as `PATH=.` could redirect `git` resolution to a
+		// lookalike program. (The provably-missing allowance is unaffected.)
+		plainExecutable = false;
 		// GIT_WORK_TREE/GIT_DIR change which tree the pathspecs resolve
 		// against; discarding them would check the wrong base, so forfeit.
 		const assignment = words[index] as string;
@@ -2799,8 +2814,14 @@ function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | unde
 		if (name === "GIT_WORK_TREE" || name === "GIT_DIR") return undefined;
 		index += 1;
 	}
-	if (commandName(words[index] ?? "") === "sudo") index += 1;
+	if (commandName(words[index] ?? "") === "sudo") {
+		if (words[index] !== "sudo") plainExecutable = false;
+		index += 1;
+	}
 	if (commandName(words[index] ?? "") !== "git") return undefined;
+	// A path-qualified `git` (`./git`, `/tmp/git`) may be a lookalike program
+	// rather than Git itself, so it never earns the existing-path allowance.
+	if (words[index] !== "git") plainExecutable = false;
 	index += 1;
 	const cwdTokens: string[] = [];
 	let subcommand = -1;
@@ -2832,7 +2853,7 @@ function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | unde
 		if (!afterSeparator && word.startsWith("-")) continue;
 		operands.add(position);
 	}
-	return cwdTokens.length === 0 ? { operands } : { operands, cwdTokens };
+	return cwdTokens.length === 0 ? { operands, plainExecutable } : { operands, cwdTokens, plainExecutable };
 }
 
 function hasUnresolvablePathSyntax(path: string): boolean {
@@ -2840,7 +2861,10 @@ function hasUnresolvablePathSyntax(path: string): boolean {
 	// tokenizer has already dropped quote provenance, so a quoted literal
 	// `'~'` would be expanded even though the shell passes it literally.
 	// Fail closed for every leading expansion form.
-	if (/^(?:~|\$HOME|\$\{HOME\})(?=[/\\]|$)/.test(path)) return true;
+	if (/^(?:~[^/\\]*|\$HOME|\$\{HOME\})(?=[/\\]|$)/.test(path)) return true;
+	// A leading `:` is git pathspec magic (`:/`, `:(literal)`, ...), not a
+	// plain path the guard can resolve against the filesystem. Fail closed.
+	if (path.startsWith(":")) return true;
 	return ["$", "`", "*", "?", "[", "{", "}"].some((character) => path.includes(character));
 }
 
@@ -2904,7 +2928,15 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			// rule only; the reader and every other rule still apply to it.
 			const isSshIdentity = isSshSegment && words[index - 1] === "-i";
 			const isSshWrite = namesSshWriter && SSH_DIRECTORY_PATTERN.test(normalized) && !isSshIdentity;
-			if (checkIgnore?.operands.has(index) && checkIgnoreResolvable && !isScript && sensitivePathProvablyMissing(path, checkIgnoreBase)) continue;
+			if (checkIgnore?.operands.has(index) && checkIgnoreResolvable && !isScript) {
+				// Plain operands of a bare `git check-ignore` are metadata-only
+				// whether they exist or not (walkthrough (a) above); ambiguous
+				// operands fall through to the provably-missing test exactly as
+				// before, so globs, `~`/`$` forms and pathspec magic stay denied
+				// for existing paths.
+				const plainOperand = !hasUnresolvablePathSyntax(path) && !path.startsWith("~") && !path.startsWith(":") && !path.startsWith("-");
+				if ((checkIgnore.plainExecutable && plainOperand) || sensitivePathProvablyMissing(path, checkIgnoreBase)) continue;
+			}
 			if (inCommandPosition || exposed || isScript || sourcesNonEnvFile || isSshWrite) return path;
 		}
 		let firstIndex = 0;

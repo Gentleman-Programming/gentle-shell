@@ -128,8 +128,11 @@ test("an owner discovered after a reset is disposed and never cached for the nex
 // under a mixed-case directory does not exist on a case-sensitive
 // filesystem, so an existing file was misjudged "provably missing" and
 // exempted. A Windows host cannot show that through the filesystem
-// (case-insensitive), so the resolver seam is pinned directly, plus a
-// mixed-case integration case that fails on Linux before the fix.
+// (case-insensitive), so the resolver seam is pinned directly. The
+// CodeRabbit walkthrough (comment 7798814014) then widened the exemption:
+// `git check-ignore` never reads operand contents, so a plain existing
+// sensitive operand is allowed too (see the existing-path test below); the
+// resolver seam stays pinned for the `-C` base resolution it still feeds.
 test("the check-ignore existence resolver preserves case (gentle-shell#3962)", async () => {
 	const linuxHost = { platform: "linux" as const, home: "/home/SomeUser" };
 	assert.equal(resolveCasePreservedPolicyPath("Sub/.Env.Local", { ...linuxHost, cwd: "/tmp/GentleProject-AbC" }), "/tmp/GentleProject-AbC/Sub/.Env.Local");
@@ -142,7 +145,7 @@ test("the check-ignore existence resolver preserves case (gentle-shell#3962)", a
 		mkdirSync(join(project, "SubDir"));
 		writeFileSync(join(project, "SubDir", ".env.local"), "DUMMY=1\n");
 		const call = safetyToolCall(project);
-		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index SubDir/.env.local" }), { block: true, reason: sensitiveReason("SubDir/.env.local") });
+		assert.equal(await call("bash", { command: "git check-ignore -v --no-index SubDir/.env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
@@ -194,8 +197,8 @@ test("repeated -C arguments resolve cumulatively (#3962)", async () => {
 		mkdirSync(join(project, "second"));
 		writeFileSync(join(project, "first", "second", ".env.local"), "DUMMY=1\n");
 		const call = safetyToolCall(project);
-		assert.deepEqual(await call("bash", { command: "git -C first -C second check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
-		assert.deepEqual(await call("bash", { command: "git -Cfirst -C second check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.equal(await call("bash", { command: "git -C first -C second check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git -Cfirst -C second check-ignore .env.local" }), undefined);
 		assert.equal(await call("bash", { command: "git -C first -C second check-ignore .env.missing" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
@@ -233,10 +236,10 @@ test("command/builtin-wrapped directory changes forfeit the exemption (#3962)", 
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
-// gentle-shell#3962: a path-only metadata check (`git check-ignore`) on a
-// sensitive path that does not exist exposes nothing, so it is not blocked.
-// An existing sensitive path stays blocked exactly as before, and every
-// other operation (readers, mutating commands, the path tools) is unchanged.
+// gentle-shell#3962: a path-only metadata check (`git check-ignore`) exposes
+// no operand contents, so a plain sensitive operand is not blocked whether
+// it exists or not. Every other operation (readers, mutating commands, the
+// path tools) is unchanged, as are the fail-closed cases below.
 type SafetyHandler = (event: { toolName: string; input: unknown; toolCallId: string }, ctx: ExtensionContext) => unknown;
 
 function safetyToolCall(cwd: string) {
@@ -274,13 +277,34 @@ test("git check-ignore on a missing sensitive path is allowed (gentle-shell#3962
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
-test("git check-ignore on an existing sensitive path stays blocked (gentle-shell#3962)", async () => {
+// CodeRabbit walkthrough (a), comment 7798814014: `git check-ignore` only
+// reports ignore status, never operand contents, so a plain existing
+// sensitive operand is allowed exactly like a missing one. Content readers
+// on the same existing path stay blocked (next test).
+test("git check-ignore on an existing sensitive path is allowed (gentle-shell#3962)", async () => {
 	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
 	try {
 		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
 		const call = safetyToolCall(project);
-		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
-		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index .env.missing .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		for (const command of [
+			"git check-ignore -v --no-index .env.local",
+			"git check-ignore -v --no-index .env.missing .env.local",
+			"git check-ignore -v --no-index -- .env.local",
+			"sudo git check-ignore .env.local",
+			"git --no-pager check-ignore .env.local",
+		]) assert.equal(await call("bash", { command }), undefined, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("content readers on an existing sensitive path stay blocked (gentle-shell#3962)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const [command, path] of [["cat .env.local", ".env.local"], ["cp .env.local /tmp/x", ".env.local"], ["git add .env.local", ".env.local"], ["git check-ignore .env.local && cat .env.local", ".env.local"], ["git check-ignore .env.local; cp .env.local /tmp/x", ".env.local"], ["git check-ignore .env.local > .env.local", ".env.local"], ["git check-ignore < .env.local", ".env.local"]] as const) {
+			assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		}
+		assert.deepEqual(await call("read", { path: ".env.local" }), { block: true, reason: sensitiveReason(".env.local") });
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
@@ -306,5 +330,12 @@ test("the check-ignore exemption is fail-closed for chained, cd-prefixed and unr
 		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index .env.missing && cat .env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
 		assert.equal((await call("bash", { command: "cd sub && git check-ignore .env.local" }))?.block, true);
 		assert.deepEqual(await call("bash", { command: "git check-ignore $PWD/.env.local" }), { block: true, reason: sensitiveReason("$PWD/.env.local") });
+		// Ambiguous operands and non-plain executable spellings stay blocked
+		// even though the path exists: the existing-path allowance covers only
+		// plain operands of a bare `git` (optionally via bare `sudo`, no env
+		// assignment prefix that could redirect executable resolution).
+		for (const [command, path] of [["git check-ignore '.env.local*'", ".env.local*"], ["git check-ignore ~other/.env.local", "~other/.env.local"], ["git check-ignore :/.env.local", ":/.env.local"], ["./git check-ignore .env.local", ".env.local"], ["./sudo git check-ignore .env.local", ".env.local"], ["PATH=. git check-ignore .env.local", ".env.local"], ["FOO=bar git check-ignore .env.local", ".env.local"]] as const) {
+			assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		}
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });

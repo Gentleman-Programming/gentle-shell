@@ -82,8 +82,9 @@ function worktreeFingerprint(directory: string, identity: WorktreeIdentity): str
 	}
 }
 
-export interface WorktreeMemoOptions { ttlMs?: number; now?: () => number }
 interface MemoEntry { identity: WorktreeIdentity; directory: string; fingerprint: string; expiresAt: number }
+type WorktreeMemo = Map<string, MemoEntry>;
+export interface WorktreeMemoOptions { ttlMs?: number; now?: () => number; memo?: WorktreeMemo }
 const memoInvalidators = new Set<() => void>();
 
 // Startup asks the same (cwd, cwd) question from several extensions; each
@@ -91,8 +92,7 @@ const memoInvalidators = new Set<() => void>();
 // memoized, and every hit re-checks their filesystem identity, so removal,
 // replacement, a nested `.git` and bootstrap (never cached) are seen at once.
 // The TTL bounds what stat cannot see, such as Git config edits.
-export function memoizeWorktreeResolver(resolver: WorktreeResolver, { ttlMs = 5000, now = Date.now }: WorktreeMemoOptions = {}): WorktreeResolver {
-	const memo = new Map<string, MemoEntry>();
+export function memoizeWorktreeResolver(resolver: WorktreeResolver, { ttlMs = 5000, now = Date.now, memo = new Map() }: WorktreeMemoOptions = {}): WorktreeResolver {
 	memoInvalidators.add(() => memo.clear());
 	return (path, cwd) => {
 		const key = `${path}\u0000${cwd}`;
@@ -123,7 +123,14 @@ export function clearSessionWorktreeMemo(): void {
 	for (const invalidate of memoInvalidators) invalidate();
 }
 
-export const resolveSessionWorktree: WorktreeResolver = memoizeWorktreeResolver(resolveSessionWorktreeWithGit);
+/** One memo per process, whichever copy of this module an extension loaded. */
+const SHARED_MEMO = Symbol.for("gentle-pi.session-worktree-memo/v1");
+function sharedMemo(): WorktreeMemo {
+	const global = globalThis as unknown as Record<symbol, WorktreeMemo | undefined>;
+	return global[SHARED_MEMO] ??= new Map();
+}
+
+export const resolveSessionWorktree: WorktreeResolver = memoizeWorktreeResolver(resolveSessionWorktreeWithGit, { memo: sharedMemo() });
 
 export function toolWorktreePath(name: string, input: Record<string, unknown>): string | undefined {
 	if (!["read", "write", "edit", "grep", "find", "ls"].includes(name)) return undefined;

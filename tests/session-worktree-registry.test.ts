@@ -335,6 +335,21 @@ test("repeated startup resolutions of one cwd share a single Git resolution", (t
 	assert.equal(spawns(), 4, "explicit invalidation forces a fresh resolution");
 });
 
+// Pi loads every extension with its own copy of this module.
+test("copies of the module loaded by different extensions share one Git resolution", async (t) => {
+	const f = fixture(t);
+	clearSessionWorktreeMemo();
+	const copy = await import(`../lib/session-worktree-registry.ts?copy=${Date.now()}`) as typeof import("../lib/session-worktree-registry.ts");
+	assert.notEqual(copy.resolveSessionWorktree, resolveSessionWorktree);
+	const spawns = countGitSpawns(t);
+	const first = resolveSessionWorktree(f.main, f.main);
+	assert.deepEqual(copy.resolveSessionWorktree(f.main, f.main), first);
+	assert.equal(spawns(), 2, "the second copy reuses the first one's resolution");
+	copy.clearSessionWorktreeMemo();
+	resolveSessionWorktree(f.main, f.main);
+	assert.equal(spawns(), 4, "invalidation from any copy reaches every copy");
+});
+
 test("memoized identity still observes removal, nested repositories and expiry", (t) => {
 	const f = fixture(t);
 	let now = 0;

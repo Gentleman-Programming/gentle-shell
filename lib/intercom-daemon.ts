@@ -6,13 +6,13 @@
 // which issues one only once both machines' owners confirm.
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { statSync } from "node:fs";
+import { chmodSync, closeSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { runtimeSocketDirectory } from "./agents-session-transport.ts";
 import { INTERCOM_PAIRING_NONCE_BYTES, startIntercomBridge, type IntercomPairingDecision, type IntercomPairingEndpoint } from "./intercom-bridge.ts";
-import { startIntercomLocalIpc, type IntercomLocalPairing } from "./intercom-local-ipc.ts";
+import { startIntercomLocalIpc, type IntercomAttachment, type IntercomLocalPairing } from "./intercom-local-ipc.ts";
 import { hashSecret, normalizePairingCode, ServeAuth } from "./serve-auth.ts";
 import { loadOrCreateServeTls, PairProofs } from "./serve-tls.ts";
 
@@ -319,6 +319,102 @@ export function intercomDaemonPaths(configHome: string = gentlePiConfigHome()) {
  */
 export async function intercomDaemonSocket(agentHome: string): Promise<string> {
 	return join(await runtimeSocketDirectory(resolve(agentHome)), "intercom.sock");
+}
+
+/**
+ * D3: what the daemon keeps of messages over the inline bound (D2, 64 KiB). An attachment is removed 24 hours after it
+ * arrived, by a sweep when the daemon starts, every hour while it runs and before each new attachment: a day covers the
+ * work it was sent for, and the files hold untrusted data, so they do not stay longer. The folder holds at most 256 MiB
+ * (256 messages at the 1 MiB cap) and one sender at most 64 MiB of it, a quarter, since the inbox quota counts messages
+ * and not bytes; past either bound a new attachment is refused as `attachments-full`, and no older one is evicted.
+ */
+export const INTERCOM_ATTACHMENTS = { retentionMs: 24 * 60 * 60_000, sweepMs: 60 * 60_000, maxTotalBytes: 256 * 1024 * 1024, maxSenderBytes: 64 * 1024 * 1024 };
+
+/** Where attachments are kept: always this folder under the agent home, never a repository, the cwd or a path a sender names. */
+export function intercomAttachmentsDir(agentHome: string): string {
+	return join(resolve(agentHome), "intercom", "inbox");
+}
+
+/** An attachment's file name: 128 random bits, nothing a sender chose. */
+const ATTACHMENT_NAME = /^[0-9a-f]{32}\.txt$/;
+
+export interface IntercomAttachments {
+	/** Saves `bytes` from `senderId` as a new owner-only file, or refuses, writing nothing, past the disk cap or the sender's bound. */
+	store(bytes: Buffer, senderId: string): IntercomAttachment | "attachments-full";
+	/** Removes an attachment this store saved whose reference was not queued. */
+	discard(attachment: IntercomAttachment): void;
+	/** Removes the attachments past their retention; files it did not name are left alone. */
+	sweep(): void;
+}
+
+/**
+ * The attachment folder (0700) and its files (0600, never executable, never opened again by the daemon). An attachment's
+ * age is its file's modification time, set from `now`, so a restarted daemon still removes it on time. Which sender saved
+ * each file is known only to the daemon that saved it: after a restart, older files count against the disk cap alone.
+ */
+export function createIntercomAttachments(options: { dir: string; now?: () => number; retentionMs?: number; maxTotalBytes?: number; maxSenderBytes?: number }): IntercomAttachments {
+	const { dir } = options;
+	const now = options.now ?? Date.now;
+	const { retentionMs = INTERCOM_ATTACHMENTS.retentionMs, maxTotalBytes = INTERCOM_ATTACHMENTS.maxTotalBytes, maxSenderBytes = INTERCOM_ATTACHMENTS.maxSenderBytes } = options;
+	const saved = new Map<string, { senderId: string; bytes: number }>();
+	const remove = (path: string) => { try { unlinkSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } };
+	// Removes the expired attachments and answers the bytes of those kept. A folder that is not a real one is never read.
+	const sweep = (): number => {
+		if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return 0;
+		let kept = 0;
+		const present = new Set<string>();
+		for (const name of readdirSync(dir)) {
+			if (!ATTACHMENT_NAME.test(name)) continue;
+			const path = join(dir, name);
+			const stat = lstatSync(path, { throwIfNoEntry: false });
+			if (!stat?.isFile()) continue;
+			if (now() - stat.mtimeMs >= retentionMs) { remove(path); continue; }
+			present.add(name);
+			kept += stat.size;
+		}
+		for (const name of saved.keys()) if (!present.has(name)) saved.delete(name);
+		return kept;
+	};
+	const prepare = () => {
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const stat = lstatSync(dir);
+		if (stat.isSymbolicLink() || !stat.isDirectory() || (typeof process.getuid === "function" && stat.uid !== process.getuid())) {
+			throw new Error(`The intercom attachment folder ${dir} must be a real directory only its owner can access (0700)`);
+		}
+		if ((stat.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+	};
+	return {
+		store(bytes, senderId) {
+			prepare();
+			const kept = sweep();
+			let mine = 0;
+			for (const held of saved.values()) if (held.senderId === senderId) mine += held.bytes;
+			if (kept + bytes.length > maxTotalBytes || mine + bytes.length > maxSenderBytes) return "attachments-full";
+			const name = `${randomBytes(16).toString("hex")}.txt`;
+			const path = join(dir, name);
+			// `wx` creates the file or fails: never one that exists, nor through a link in its place.
+			const fd = openSync(path, "wx", 0o600);
+			try {
+				try {
+					writeFileSync(fd, bytes);
+					futimesSync(fd, now() / 1000, now() / 1000);
+				} finally { closeSync(fd); }
+			} catch (error) {
+				// A file cut short by a full disk is not left behind.
+				remove(path);
+				throw error;
+			}
+			saved.set(name, { senderId, bytes: bytes.length });
+			return { path, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+		},
+		discard(attachment) {
+			const name = basename(attachment.path);
+			if (!saved.has(name) || join(dir, name) !== attachment.path) return;
+			remove(attachment.path);
+			saved.delete(name);
+		},
+		sweep: () => void sweep(),
+	};
 }
 
 /** Starts the local socket first, so a second daemon fails before it touches the bridge port. */

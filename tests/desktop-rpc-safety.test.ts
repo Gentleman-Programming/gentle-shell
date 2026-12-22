@@ -1261,6 +1261,41 @@ test("backtick, ANSI-C-quoted and case-pattern declarer GIT_CONFIG exports forfe
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+// Verifier #19 on PR #3970 (gentle-shell#3962): two spelling families
+// still split/hid the declarer continuation from the round-19 walk —
+// ANSI-C/locale spans carrying an ESCAPED quote (`$'a\'b;c'`,
+// `$"a\"b;c"`), where the regex dequote stopped at the escaped quote
+// and the inner `;`/backtick became a real separator, and `case`
+// constructs prefixed by a pipeline/keyword word (`! case`, `time case`,
+// `then case`, `{ case`, `do case`), where the depth recomputation only
+// counted a segment-initial `case`. Each exports the following
+// GIT_CONFIG assignment in bash and executes the injected
+// `core.fsmonitor` config (evilcfg fixture, bash-verified).
+test("escaped-quote ANSI-C/locale and keyword-prefixed case declarer GIT_CONFIG exports forfeit the check-ignore exemption (#3962, verifier #19 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		const call = safetyToolCall(project);
+		for (const [command, path] of [
+			["export FOO=$'a\\'b;c' GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			['export FOO=$"a\\"b;c" GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local', ".env.local"],
+			["export FOO=$'a\\'b`c' GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$'a\\'b' GIT_CONFIG_GLOBAL=evilcfg && git check-ignore .env.local", ".env.local"],
+			["export FOO=$(! case x in x) echo hi;; esac) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(time case x in x) echo hi;; esac) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(if true; then case x in x) echo hi;; esac; fi) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$({ case x in x) echo hi;; esac; }) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(while false; do case x in x) echo hi;; esac; done) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(! time case x in x) echo hi;; esac) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(time ! case x in x) echo hi;; esac) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Preserve allowed: a benign escaped-quote ANSI-C value with no
+		// GIT_CONFIG token assigns FOO only (bash-verified no leak).
+		assert.equal(await call("bash", { command: "export FOO=$'a\\'b;c'; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 test("shell-wrapped pipeline consumer of check-ignore output forfeits the exemption (#3962, CodeRabbit thread 5022343977 PR #3970)", async () => {
 	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
 	try {

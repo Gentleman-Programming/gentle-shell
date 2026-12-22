@@ -3044,11 +3044,8 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// #10, PR #3970): the tokenizer reads `$'PATH'` as the word `$PATH`, so
 	// a literal PATH inside an ANSI-C quote was invisible to the
 	// assignment/read/printf forfeit scans (`ref=$'PATH'`,
-	// `read ref <<< $'PATH'`). Bounded regex only — `$'([^']*)'` with no
-	// escaped-quote handling beyond simple `[^']*` (limitation: an escaped
-	// quote inside the span ends it early; the remainder stays as written,
-	// fail-closed only where a literal token survives). Operand parsing
-	// stays on the original segments, so no operand handling changes.
+	// `read ref <<< $'PATH'`). Operand parsing stays on the original
+	// segments, so no operand handling changes.
 	// Verifier #18 (PR #3970): separator characters inside the extracted
 	// inner text are literal data in bash (`$'a;b'` assigns `a;b`), so
 	// they must not become segment separators in the scan copy — that
@@ -3058,7 +3055,36 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// `$'...'`, an unpaired one would corrupt the depth recomputation
 	// below) is blanked to spaces; words remain tokens and literal
 	// PATH/GIT_CONFIG text stays visible for the valued scans.
-	const scanCommand = command.replace(/\\\r?\n/g, "").replace(/\$'([^']*)'/g, (_span, inner: string) => inner.replace(/[;|&()<>\r\n`]/g, " ")).replace(/\$"([^"]*)"/g, (_span, inner: string) => inner.replace(/[;|&()<>\r\n`]/g, " "));
+	// Verifier #19 (PR #3970): the dequote must honor backslash escapes
+	// inside the span — an escaped quote does not terminate it
+	// (`$'a\'b;c'` is ONE literal span in bash) — or the remainder after
+	// the escaped quote re-tokenizes with its inner `;`/backtick as real
+	// separators and splits the declarer before the GIT_CONFIG token. A
+	// small char scanner consumes backslash pairs without terminating,
+	// so the full span extracts (and blanks) as one quoted span; literal
+	// PATH/GIT_CONFIG text inside stays visible exactly as the regex form
+	// left it. Bounded to this scan copy only.
+	const dequoteAnsiLiteralSpans = (input: string): string => {
+		let result = "";
+		let index = 0;
+		while (index < input.length) {
+			const quote = input[index] === "$" && (input[index + 1] === "'" || input[index + 1] === '"') ? input[index + 1] : undefined;
+			if (quote === undefined) { result += input[index]; index += 1; continue; }
+			let cursor = index + 2;
+			let closing = -1;
+			while (cursor < input.length) {
+				const character = input[cursor] as string;
+				if (character === "\\") { cursor += 2; continue; }
+				if (character === quote) { closing = cursor; break; }
+				cursor += 1;
+			}
+			if (closing < 0) { result += input.slice(index); break; }
+			result += input.slice(index + 2, closing).replace(/[;|&()<>\r\n`]/g, " ");
+			index = closing + 1;
+		}
+		return result;
+	};
+	const scanCommand = dequoteAnsiLiteralSpans(command.replace(/\\\r?\n/g, ""));
 	const scanDetailedSegments = shellCommandSegmentsDetailed(scanCommand);
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	// Effective command word per segment, skipping a redirection-led
@@ -3692,11 +3718,36 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		let started = false;
 		let hasWords = false;
 		let currentWord = "";
+		// Verifier #19 (PR #3970): a `case` preceded only by prefix words
+		// (`!`, `time` — with its options such as `-p`, mirroring
+		// effectiveCommandIndex — `then`/`do`/`else`/`elif`, `{`, `}`) in
+		// the same segment opens a case construct exactly like a
+		// segment-initial one (`$(! case ...)`, `$(time -p case ...)`,
+		// `$(if true; then case ...)`); the same prefix rule applies to
+		// `esac` symmetrically (bash probe: prefixed-esac spellings are
+		// syntax errors, so no valid shape changes). A `case` in operand
+		// position (`git check-ignore case ...`) never counts: its
+		// preceding words are not all prefixes. Accepted edge unchanged:
+		// an operand `case` heading a substitution segment leaves
+		// case-depth high and suppresses later `)` closes (fail-closed).
+		let segmentWords: string[] = [];
+		const CASE_PREFIX_WORDS = new Set(["!", "time", "then", "do", "else", "elif", "{", "}"]);
+		const onlyCasePrefixesBefore = (): boolean => {
+			let afterWrapper = false;
+			for (const word of segmentWords) {
+				const normalized = word.replace(/^`+/, "");
+				if (CASE_PREFIX_WORDS.has(normalized)) { if (normalized === "!" || normalized === "time") afterWrapper = true; continue; }
+				if (afterWrapper && (normalized === "--" || /^-[A-Za-z]+$/.test(normalized))) continue;
+				return false;
+			}
+			return true;
+		};
 		const flushWord = (): void => {
 			if (started) {
-				const firstWord = !hasWords;
-				if ((firstWord && currentWord === "case") || currentWord.endsWith("`case")) caseDepth += 1;
-				else if (firstWord && currentWord.replace(/`+$/, "") === "esac" && caseDepth > 0) caseDepth -= 1;
+				const prefixed = onlyCasePrefixesBefore();
+				if ((prefixed && currentWord === "case") || currentWord.endsWith("`case")) caseDepth += 1;
+				else if (prefixed && currentWord.replace(/`+$/, "") === "esac" && caseDepth > 0) caseDepth -= 1;
+				segmentWords.push(currentWord);
 				hasWords = true;
 			}
 			started = false;
@@ -3736,6 +3787,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 				if (hasWords) {
 					depths.push(segmentStartDepth);
 					hasWords = false;
+					segmentWords = [];
 				}
 				if (character === "(") depth += 1;
 				else if (character === ")" && caseDepth === 0) depth -= 1;
@@ -3913,6 +3965,41 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		return false;
 	});
 	const scanDirectoryChangedAnywhere = scanDirectoryChangedBySegment.some(Boolean);
+	// Verifier #19 (PR #3970): an escaped quote inside an ANSI-C/locale
+	// span also defeats the ORIGINAL tokenizer's quote scan (it closes
+	// at the escaped quote and reopens at the span's real close,
+	// swallowing the rest of the line — `git check-ignore .env.local`
+	// included — into one blob word), so the loop below never sees a
+	// sensitive operand word to return, however the scan-copy forfeits
+	// above fired. When the original segments contain no `check-ignore`
+	// word at all but a scan segment carries `git check-ignore`,
+	// evaluate that scan segment with the loop's allowance rules: a
+	// plain bare check-ignore with a plain operand keeps its allowance
+	// only when no scan forfeit fired; a provably-missing operand keeps
+	// the missing allowance unless a `GIT_CONFIG` prefix assignment
+	// precedes `git` (the unrecognized-segment shape the loop blocks
+	// even for missing operands). Bounded to that shape — segments the
+	// original tokenizer recognizes never reach this.
+	if (!detailedSegments.some((segment) => segment.words.includes("check-ignore"))) {
+		for (const segment of scanDetailedSegments) {
+			const gitIndex = segment.words.indexOf("git");
+			if (gitIndex < 0 || segment.words[gitIndex + 1] !== "check-ignore") continue;
+			const plainExecutable = gitIndex === 0 || (gitIndex === 1 && segment.words[0] === "sudo");
+			const hasGitConfigPrefix = segment.words.slice(0, gitIndex).some((word) => word.startsWith("GIT_CONFIG") && word.includes("="));
+			let afterSeparator = false;
+			for (let index = gitIndex + 2; index < segment.words.length; index += 1) {
+				const word = segment.words[index] as string;
+				if (!afterSeparator && word === "--") { afterSeparator = true; continue; }
+				if (!afterSeparator && word.startsWith("-")) continue;
+				const path = word.replaceAll("`", "");
+				if (!matchesSensitivePathPattern(normalizePolicyPath(path))) continue;
+				const plainOperand = !hasUnresolvablePathSyntax(path) && !path.startsWith("~") && !path.startsWith(":") && !path.startsWith("-");
+				if (!gitRedefined && !scanDirectoryChangedAnywhere && plainExecutable && plainOperand) continue;
+				if (!gitRedefined && !scanDirectoryChangedAnywhere && !hasGitConfigPrefix && sensitivePathProvablyMissing(path, cwd)) continue;
+				return path;
+			}
+		}
+	}
 	let directoryChanged = false;
 	// Pipeline consumers (threads 5020591646 + 5022343977): when a later
 	// segment is joined by `|` — recorded as that segment's

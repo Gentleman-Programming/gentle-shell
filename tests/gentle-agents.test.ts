@@ -3076,8 +3076,61 @@ test("delegation mode description distinguishes live parents from single-shot pa
 	assert.match(description, /print.*JSON.*configured default/i);
 });
 
-for (const initDuringConfirmation of [false, true]) {
-	test(`inherited launch from a non-Git subdirectory checks the confirmed root (init=${initDuringConfirmation})`, async () => {
+for (const replace of [false, true]) {
+	test(`queued inherited launch validates the confirmed directory (replace=${replace})`, async () => {
+		const fixture = realpathSync(mkdtempSync(join(tmpdir(), "inherited-queue-")));
+		const root = join(fixture, "project");
+		const h = fakePi(), runtime = deps();
+		const { ctx } = fakeContext();
+		try {
+			mkdirSync(root);
+			runtime.deps.resolveWorktree = resolveSessionWorktree;
+			gentleAgents(h.pi, {}, runtime.deps);
+			ctx.sessionManager.getCwd = () => root;
+			await h.fire("session_start", ctx);
+			const run = h.tools.get("subagent_run")!;
+			for (const task of ["first", "second", "repo: /otro para comparar"]) {
+				await run.execute(task, { agent: "explore", task, mode: "background" }, undefined, undefined, ctx);
+			}
+			await tick();
+			assert.equal(runtime.children.length, 2);
+			if (replace) {
+				renameSync(root, join(fixture, "old"));
+				mkdirSync(root);
+			}
+			runtime.children[0].exit(0);
+			await tick();
+			assert.equal(runtime.children.length, replace ? 2 : 3);
+		} finally {
+			await h.fire("session_shutdown", ctx);
+			rmSync(fixture, TEST_DIR_REMOVAL);
+		}
+	});
+}
+
+test("confirmed non-Git directory remains valid when Git canonicalizes its spelling", async () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "confirmed-alias-")));
+	const h = fakePi(), runtime = deps();
+	const { ctx } = fakeContext();
+	try {
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		ctx.sessionManager.getCwd = () => root + "/.";
+		await h.fire("session_start", ctx);
+		ctx.ui.confirm = async () => {
+			execFileSync("git", ["init", "--quiet", "--template=", root]);
+			return true;
+		};
+		await h.tools.get("subagent_run")!.execute("same-root", { agent: "explore", task: "repo: /otro para comparar", mode: "background" }, undefined, undefined, ctx);
+		assert.equal(runtime.children.length, 1);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		rmSync(root, TEST_DIR_REMOVAL);
+	}
+});
+
+for (const change of ["none", "init", "replace"]) {
+	test(`inherited launch from a non-Git subdirectory checks the confirmed root (${change})`, async () => {
 		const parent = realpathSync(mkdtempSync(join(tmpdir(), "confirm-root-")));
 		const subdir = join(parent, "subdir");
 		const h = fakePi(), runtime = deps();
@@ -3090,13 +3143,17 @@ for (const initDuringConfirmation of [false, true]) {
 			await h.fire("session_start", ctx);
 			ctx.ui.confirm = async (_title, message) => {
 				assert.ok(message.endsWith(`run in ${subdir}?`));
-				if (initDuringConfirmation) execFileSync("git", ["init", "--quiet", "--template=", parent]);
+				if (change === "init") execFileSync("git", ["init", "--quiet", "--template=", parent]);
+				if (change === "replace") {
+					renameSync(subdir, join(parent, "old"));
+					mkdirSync(subdir);
+				}
 				return true;
 			};
 			const dispatch = h.tools.get("subagent_run")!.execute("target", {
 				agent: "explore", task: "repo: /otro para comparar", mode: "background",
 			}, undefined, undefined, ctx);
-			if (initDuringConfirmation) {
+			if (change !== "none") {
 				await assert.rejects(dispatch, { message: "The inherited workspace changed after confirmation. Retry the launch." });
 				assert.equal(runtime.children.length, 0);
 			} else {

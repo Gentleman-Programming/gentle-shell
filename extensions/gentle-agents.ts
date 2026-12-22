@@ -19,7 +19,7 @@ import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
 import { createPromptQueue } from "../lib/prompt-queue.ts";
 import { MESSAGING_REASON_MAX_UTF8_BYTES, MESSAGING_REASON_MIN_CHARACTERS, normalizeMessagingReason, SessionMessagingGrants } from "../lib/session-messaging-grants.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -2700,10 +2700,18 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const originalId = originalManager.getSessionId();
 		const originalCwd = originalManager.getCwd();
 		const current = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted && authorityCurrent();
-		let confirmedRoot: string | undefined;
+		let checkConfirmedRoot: ((directory: string) => void) | undefined;
 		if (!resume && workspaceRoot === undefined && repositoryRoot === undefined
 			&& requireDelegationSelector(originalCwd, deps.resolveWorktree, prompt, context) === "confirm-inheritance") {
-			confirmedRoot = deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd;
+			const confirmedRoot = realpathSync(deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd);
+			const { dev, ino } = statSync(confirmedRoot, { bigint: true });
+			checkConfirmedRoot = directory => {
+				const resolved = realpathSync(directory);
+				const actual = statSync(resolved, { bigint: true });
+				if (resolved !== confirmedRoot || dev !== actual.dev || ino !== actual.ino) {
+					throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
+				}
+			};
 			const confirmed = ctx.hasUI && isInteractiveMode(ctx.mode, deps.env) && deps.env.GENTLE_PI_AGENTS_CHILD !== "1"
 				&& await decisions.decide("Confirm inherited workspace", ctx, queued => queued.ui.confirm(
 					"Run in the current workspace?",
@@ -2711,6 +2719,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					{ signal },
 				), signal);
 			if (!confirmed || !current()) throw new Error("Ambiguous repo label. Set workspace_root or repository_root before launch.");
+			checkConfirmedRoot(deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd);
 		}
 		if (isGenericBoundedWriter(agent.name) && !current()) throw new Error(`Writer session Git authority changed before admission. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		let admittedModel: string | undefined;
@@ -2747,9 +2756,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const parentCwd = ctx.sessionManager.getCwd();
 		// An explicit target is validated before any queue or session-dir writes.
 		const parentIdentity = deps.resolveWorktree(parentCwd, parentCwd);
-		if (confirmedRoot !== undefined && confirmedRoot !== (parentIdentity?.root ?? parentCwd)) {
-			throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
-		}
+		checkConfirmedRoot?.(parentIdentity?.root ?? parentCwd);
 		if (repositoryRoot !== undefined && workspaceRoot !== undefined) throw new Error("repository_root and workspace_root are mutually exclusive.");
 		if (repositoryRoot !== undefined && (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !isInteractiveMode(ctx.mode, deps.env) || !ctx.hasUI)) throw new Error("Foreign repository launch requires an interactive parent session.");
 		const selectedRoot = repositoryRoot ?? workspaceRoot;
@@ -2909,9 +2916,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			cwd: target ?? parentWorktreeRoot,
 			parentSessionId,
 			...(activeMcpTools && activeMcpTools.length > 0 ? { mcpTools: activeMcpTools } : {}),
-			...(admittedModel === undefined ? {} : { beforeSpawn: () => {
-				if (!current()) throw new Error("Writer session changed before spawn.");
-				registry.validate(originalCwd);
+			...(admittedModel === undefined && !checkConfirmedRoot ? {} : { beforeSpawn: () => {
+				if (checkConfirmedRoot) {
+					if (!current()) throw new Error("The session changed before workspace launch.");
+					checkConfirmedRoot(target ?? parentWorktreeRoot);
+				}
+				if (admittedModel !== undefined) {
+					if (!current()) throw new Error("Writer session changed before spawn.");
+					registry.validate(originalCwd);
+				}
 			} }),
 			...(foreign && target ? { beforeSpawn: () => {
 				if (signal?.aborted || sessions !== ctx.sessionManager || ctx.sessionManager.getSessionId() !== registry.sessionId || ctx.sessionManager.getCwd() !== parentCwd) throw new Error("Foreign clone session or tool call changed before spawn.");

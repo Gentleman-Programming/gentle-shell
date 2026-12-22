@@ -3078,7 +3078,7 @@ test("delegation mode description distinguishes live parents from single-shot pa
 
 test("delegation target in prose requires an explicit external selector before launch", async () => {
 	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "dispatch-")));
-	const parent = join(fixture, "My Project"), linked = join(fixture, "linked tree"), foreign = join(fixture, "foreign");
+	const parent = join(fixture, "My Project"), linked = join(fixture, "linked tree"), foreign = join(fixture, "foreign tree");
 	const h = fakePi(), runtime = deps();
 	const { ctx, dialogs } = fakeContext();
 	try {
@@ -3086,16 +3086,20 @@ test("delegation target in prose requires an explicit external selector before l
 		for (const path of [parent, foreign, nested]) execFileSync("git", ["init", "--quiet", "--template=", path]);
 		execFileSync("git", ["-C", parent, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "--allow-empty", "-qm", "fixture"]);
 		execFileSync("git", ["-C", parent, "worktree", "add", "-q", "--detach", linked]);
-		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		let changedRoot = false;
+		runtime.deps.resolveWorktree = (cwd, path) => changedRoot ? resolveSessionWorktree(linked, linked) : resolveSessionWorktree(cwd, path);
 		gentleAgents(h.pi, {}, runtime.deps);
-		ctx.sessionManager.getCwd = () => parent;
+		const subdir = join(parent, "subdir");
+		mkdirSync(subdir);
+		ctx.sessionManager.getCwd = () => subdir;
 		await h.fire("session_start", ctx);
 		const run = h.tools.get("subagent_run")!;
 		const dispatch = (task: string, extra = {}) => run.execute("target", { agent: "explore", task, mode: "background", ...extra }, undefined, undefined, ctx);
 		await assert.rejects(dispatch(`Work in "${linked.replaceAll("\\", "/")}". Map files.`), /workspace_root/);
 		await assert.rejects(dispatch(`repo: "${linked}"`), /workspace_root/);
 		await assert.rejects(dispatch(`target repo: ${linked}`), /workspace_root/);
-		await assert.rejects(dispatch(`Repository: ${foreign}\nMap files.`, { repository_root: "" }), /repository_root/);
+		await assert.rejects(dispatch(`Repository: "${foreign}"\nMap files.`, { repository_root: "" }), /repository_root/);
+		await assert.rejects(dispatch(`repo: the repository at ${foreign}`), /repository_root/);
 		await assert.rejects(dispatch("Map files.", { context: `cwd: ${foreign}` }), /repository_root/);
 		await assert.rejects(dispatch(`Work in the repository at "${nested}".`), /repository_root/);
 		assert.equal(runtime.children.length, 0);
@@ -3104,6 +3108,12 @@ test("delegation target in prose requires an explicit external selector before l
 		const confirm = ctx.ui.confirm;
 		ctx.ui.confirm = async () => false;
 		await assert.rejects(dispatch(`repo: ${linked}`), /workspace_root/);
+		ctx.ui.confirm = async () => {
+			changedRoot = true;
+			return true;
+		};
+		await assert.rejects(dispatch(`repo: ${linked}`), /Ambiguous repo label/);
+		changedRoot = false;
 		ctx.ui.confirm = confirm;
 		ctx.hasUI = false;
 		await assert.rejects(dispatch(`Repository: ${linked}`), /repository_root/);
@@ -3111,7 +3121,7 @@ test("delegation target in prose requires an explicit external selector before l
 		assert.equal(runtime.children.length, 0);
 		const reference = await dispatch("repo: /otro para comparar");
 		assert.equal((reference.details.gentleAgents as { cwd: string }).cwd, parent);
-		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:") && dialog.includes(parent)).length, 1);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:") && dialog.endsWith(`run in ${parent}?`)).length, 1);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
 		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
 		const local = await dispatch(`Work in "${parent}". Compare documentation with "${foreign}".`);

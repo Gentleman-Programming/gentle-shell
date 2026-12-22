@@ -20,7 +20,7 @@ function destination(sentence: string) {
 	// Without quotes, a path with spaces and a reference with trailing prose
 	// are indistinguishable. Never probe the candidate to guess which it is.
 	const unquoted = value.split(/[,;]/, 1)[0].trim().replace(/\.$/, "");
-	const ambiguous = !quoted && !!root && /^repo(?:sitory)?\s*:/i.test(root[0]) && /\s/.test(unquoted);
+	const ambiguous = !name && !quoted && !!root && /^repo(?:sitory)?\s*:/i.test(root[0]) && /\s/.test(unquoted);
 	const path = nativeRootSpelling(quoted?.[2] ?? unquoted);
 	if (isAbsolute(path)) return { path, ambiguous, root: !!(root || name) };
 }

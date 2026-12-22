@@ -49,6 +49,8 @@ export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messag
 export type IntercomRegistration = { activationId: string; alias: string };
 
 export type IntercomLocalAnswer = { ok: true } | { ok: false; error: string };
+/** A message over the inline bound, saved by the daemon as an owner-only file (`createIntercomAttachments`). */
+export type IntercomAttachment = { path: string; bytes: number; sha256: string };
 /**
  * One drained message: the sender's device name and id as the bridge authenticated them, and the text, or `page` of
  * `pages` of it for a message one read cannot hold.

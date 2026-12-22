@@ -50,6 +50,8 @@ export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messag
 
 
 
+/** A message over the inline bound, saved by the daemon as an owner-only file (`createIntercomAttachments`). */
+
 /**
  * One drained message: the sender's device name and id as the bridge authenticated them, and the text, or `page` of
  * `pages` of it for a message one read cannot hold.

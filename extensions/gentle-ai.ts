@@ -3720,7 +3720,10 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		let currentWord = "";
 		// Verifier #19 (PR #3970): a `case` preceded only by prefix words
 		// (`!`, `time` — with its options such as `-p`, mirroring
-		// effectiveCommandIndex — `then`/`do`/`else`/`elif`, `{`, `}`) in
+		// effectiveCommandIndex — `then`/`do`/`else`/`elif`, `{`, `}`, and
+		// verifier #20 `if`/`while`/`until`, whose condition/body heads a
+		// segment in `$(if case ...)`/`$(while case ...)`/`$(until case ...)`
+		// spellings) in
 		// the same segment opens a case construct exactly like a
 		// segment-initial one (`$(! case ...)`, `$(time -p case ...)`,
 		// `$(if true; then case ...)`); the same prefix rule applies to
@@ -3731,7 +3734,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		// an operand `case` heading a substitution segment leaves
 		// case-depth high and suppresses later `)` closes (fail-closed).
 		let segmentWords: string[] = [];
-		const CASE_PREFIX_WORDS = new Set(["!", "time", "then", "do", "else", "elif", "{", "}"]);
+		const CASE_PREFIX_WORDS = new Set(["!", "time", "then", "do", "else", "elif", "{", "}", "if", "while", "until"]);
 		const onlyCasePrefixesBefore = (): boolean => {
 			let afterWrapper = false;
 			for (const word of segmentWords) {
@@ -3980,7 +3983,46 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// precedes `git` (the unrecognized-segment shape the loop blocks
 	// even for missing operands). Bounded to that shape — segments the
 	// original tokenizer recognizes never reach this.
-	if (!detailedSegments.some((segment) => segment.words.includes("check-ignore"))) {
+	// Verifier #20 (PR #3970): the original gate keyed off ANY original
+	// `check-ignore` word, so an earlier innocuous (`echo check-ignore`)
+	// or legitimate (`git check-ignore src/x`) segment disabled the
+	// fallback for a later swallowed check-ignore command. Refine to a
+	// count comparison over check-ignore COMMAND segments (effective
+	// head `git`/`sudo` after assignments/keywords/wrappers, with
+	// `check-ignore` as the first non-global word): the fallback fires
+	// only when the scan copy carries MORE such segments than the
+	// original tokenizer recognized, i.e. at least one command segment
+	// exists only in the scan copy. Plain lines keep equal counts and
+	// never reach this; an earlier segment of either kind is matched
+	// one-for-one by its scan counterpart and cannot mask a later
+	// swallowed one.
+	const isCheckIgnoreCommandSegment = (words: readonly string[]): boolean => {
+		let index = 0;
+		for (;;) {
+			while (index < words.length && ENVIRONMENT_ASSIGNMENT.test(words[index] as string)) index += 1;
+			const head = commandName(words[index] ?? "");
+			if (SHELL_KEYWORD_HEADS.has(head) || head === "sudo") { index += 1; continue; }
+			if (head === "!" || head === "time" || head === "command" || head === "builtin") {
+				index += 1;
+				while (index < words.length && (words[index] === "--" || /^-[a-zA-Z]+$/.test(words[index] as string))) index += 1;
+				continue;
+			}
+			break;
+		}
+		if (commandName(words[index] ?? "") !== "git") return false;
+		index += 1;
+		while (index < words.length) {
+			const word = words[index] as string;
+			if (word === "check-ignore") return true;
+			if (word === "-C" || word === "-c" || word === "--config-env") { index += 2; continue; }
+			if (word.startsWith("-")) { index += 1; continue; }
+			return false;
+		}
+		return false;
+	};
+	const originalCheckIgnoreCommandCount = detailedSegments.filter((segment) => isCheckIgnoreCommandSegment(segment.words)).length;
+	const scanCheckIgnoreCommandCount = scanDetailedSegments.filter((segment) => isCheckIgnoreCommandSegment(segment.words)).length;
+	if (scanCheckIgnoreCommandCount > originalCheckIgnoreCommandCount) {
 		for (const segment of scanDetailedSegments) {
 			const gitIndex = segment.words.indexOf("git");
 			if (gitIndex < 0 || segment.words[gitIndex + 1] !== "check-ignore") continue;

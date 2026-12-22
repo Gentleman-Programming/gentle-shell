@@ -60,6 +60,13 @@ export function decodeWorkDescriptor(value: unknown): WorkDescriptor {
 	return descriptor(value);
 }
 
+/** Short, cheap hint naming the part of a rejected descriptor; never echoes caller text. */
+export function describeInvalidWork(value: unknown): string {
+	if (object(value) && Array.isArray(value.refs) && value.refs.some(ref => object(ref) && !repository(ref.repository)))
+		return "refs[].repository must be an explicit public host/owner/repo spelling (not a URL or a local name)";
+	return "expected {area, topic?, tags?, refs?} with refs[] as {kind: issue|pr|task, repository: host/owner/repo, id}; topic requires area, issue/pr ids are positive decimals";
+}
+
 /** Only the curated root accepts exact owner-declared task IDs. */
 export function decodeWork(value: unknown): PublishedWork {
 	if (!object(value) || !keys(value, ["area", "topic", "tags", "refs", "tasks"])) throw new Error("invalid-published-state");

@@ -90,7 +90,7 @@ import {
 	type BackgroundSubagentsPolicy,
 	type BackgroundSubagentsResolution,
 } from "../lib/background-subagents-policy.ts";
-import { installPackageAssets, getPackageAssetOwner, hasPackageAssetOwnerInstallation, type PackageAssetOwner, isPackageManagedSddAsset, updatePackageManagedSddAgentOwnership } from "../lib/agent-assets.ts";
+import { installPackageAssets, getPackageAssetOwner, hasPackageAssetOwnerInstallation, type PackageAssetOwner, readPackageOwnership, isPackagedAgentPath, INVALID_ROUTING_OWNERSHIP, isPackageManagedSddAsset, updatePackageManagedSddAgentOwnership } from "../lib/agent-assets.ts";
 import {
 	THINKING_LEVELS,
 	normalizeModelConfig,
@@ -372,7 +372,9 @@ function gentlePiAgentHome(): string {
 	return resolveGentlePiAgentHome();
 }
 
-function packageAssetAudit(owner: PackageAssetOwner): { stale: number; overrides: number } {
+function packageAssetAudit(owner: PackageAssetOwner): { stale: number; overrides: number; freshness?: "unverified" } {
+	const ownership = readPackageOwnership();
+	if (ownership.status === "invalid") return { stale: 0, overrides: 0, freshness: "unverified" };
 	let stale = 0;
 	let overrides = 0;
 	for (const [assetSubdir, installedSubdir, ownershipPrefix] of [
@@ -394,6 +396,7 @@ function packageAssetAudit(owner: PackageAssetOwner): { stale: number; overrides
 					!isPackageManagedSddAsset(
 						installedPath,
 						`${ownershipPrefix}/${entry.name}`,
+						ownership,
 					)
 				) {
 					overrides += 1;
@@ -421,15 +424,17 @@ function packageAssetAudit(owner: PackageAssetOwner): { stale: number; overrides
 }
 
 /** The counts behind `/gentle:status`'s asset lines, shared with the Desktop status read. */
-function packageAssetCounts(cwd: string, owner: PackageAssetOwner): { stale: number; overrides: number; local: number } {
+function packageAssetCounts(cwd: string, owner: PackageAssetOwner) {
 	return { ...packageAssetAudit(owner), local: localAgentOverrideCount(cwd, owner) };
 }
 
 function packageAssetDiagnosticLines(cwd: string): string[] {
 	return (["delegation", "review"] as const).flatMap((owner) => {
 		const label = owner;
-		const { stale, overrides, local } = packageAssetCounts(cwd, owner);
-		const lines = [`${stale > 0 ? "warn" : "pass"}: Global ${label} assets stale: ${stale} file(s)`];
+		const { stale, overrides, local, freshness } = packageAssetCounts(cwd, owner);
+		const lines = freshness === "unverified"
+			? [`warn: Global ${label} asset freshness unverified: invalid managed-assets.json. Repair or restore it before refreshing.`]
+			: [`${stale > 0 ? "warn" : "pass"}: Global ${label} assets stale: ${stale} file(s)`];
 		if (stale > 0) {
 			lines[0] += ` — run /gentle:install-${owner} --force to refresh managed assets`;
 		}
@@ -3011,6 +3016,17 @@ function normalizeAllowedCommand(command: string): string {
 	return command.trim().replace(/\s+/g, " ");
 }
 
+function reportAssetWarnings(ctx: ExtensionContext, result: ReturnType<typeof installPackageAssets>, source: "startup" | "install"): void {
+	const recovery = source === "startup"
+		? "Model configuration was not applied. Restart the session after repair."
+		: "Retry the installation after repair.";
+	for (const message of result.warnings ?? []) {
+		const warning = result.blocked ? message + " " + recovery : message;
+		if (ctx.hasUI) ctx.ui.notify(warning, "warning");
+		else process.stderr.write(warning + "\n");
+	}
+}
+
 function sessionPermissionIdentity(command: string, pushVariant?: string): string {
 	return pushVariant === undefined ? normalizeAllowedCommand(command) : pushPermissionKey(pushVariant);
 }
@@ -4210,10 +4226,27 @@ export async function applyModelConfigAsync(
 	cwd: string,
 	config: AgentModelConfig,
 ): Promise<{ updated: number; skipped: number }> {
+	return materializeModelConfigAsync(cwd, config);
+}
+
+async function materializeModelConfigAsync(
+	cwd: string,
+	config: AgentModelConfig,
+	pending?: Set<string>,
+): Promise<{ updated: number; skipped: number }> {
 	let updated = 0;
 	let skipped = 0;
 	const seenAgents = new Set<string>();
-	for (const agent of await listDiscoverableAgentsAsync(cwd)) {
+	const agents = await listDiscoverableAgentsAsync(cwd);
+	if (pending) {
+		for (const agent of agents) {
+			if (!isProviderReviewRole(agent.name) && config[agent.name] !== undefined) pending.add(agent.name);
+		}
+		for (const [name, entry] of Object.entries(config)) {
+			if (!isProviderReviewRole(name) && !isProfileOrchestratorKey(name) && isClearRoutingEntry(entry)) pending.add(name);
+		}
+	}
+	for (const agent of agents) {
 		if (isProviderReviewRole(agent.name)) continue;
 		seenAgents.add(agent.name);
 		const entry = config[agent.name];
@@ -4225,6 +4258,7 @@ export async function applyModelConfigAsync(
 			if (await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry))
 				updated += 1;
 			else skipped += 1;
+			pending?.delete(agent.name);
 			continue;
 		}
 		if (!agent.filePath || !(await pathExists(agent.filePath))) {
@@ -4244,6 +4278,7 @@ export async function applyModelConfigAsync(
 		if (await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry))
 			updated += 1;
 		else skipped += 1;
+		pending?.delete(agent.name);
 	}
 	for (const [name, entry] of Object.entries(config)) {
 		if (isProviderReviewRole(name)) continue;
@@ -4252,6 +4287,7 @@ export async function applyModelConfigAsync(
 			if (await updateSubagentModelProfileAsync(cwd, "user", name, entry))
 				updated += 1;
 			else skipped += 1;
+			pending?.delete(name);
 		}
 	}
 	return { updated, skipped };
@@ -4431,6 +4467,8 @@ const ROUTING_TABLE_HINTS: Array<{ text: string; keep: number; requiresDifferenc
 	{ text: "s save", keep: 3 },
 	// Save as… (#3929) yields like `r revert`, never displacing navigation.
 	{ text: "S save as", keep: 7.75 },
+	// Compare (#3929) is read-only; it yields before Save as and revert.
+	{ text: "v compare", keep: 7.9 },
 	// Revert only shows with unsaved edits; like `w mode` it yields before the
 	// navigation and editing hints the screen relies on.
 	{ text: "r revert", keep: 7.5, requiresDifference: true },
@@ -4453,6 +4491,7 @@ type RoutingTableAction =
 	| { type: "apply-global"; name: string; config: AgentModelConfig }
 	| { type: "save"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
 	| { type: "save-as"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
+	| { type: "compare"; name: string; config: AgentModelConfig; orchestratorMode?: OrchestratorMode; controlledEngineering?: boolean }
 	| { type: "create" }
 	| { type: "create-live" }
 	| { type: "duplicate"; name: string }
@@ -5220,6 +5259,9 @@ class RoutingTablePanel implements OverlayComponent {
 		if (matchesKey(data, "s") || matchesKey(data, "ctrl+s")) return this.pressButton("save");
 		if (matchesKey(data, "shift+s")) {
 			return this.finish({ type: "save-as", name: this.profileName, config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft });
+		}
+		if (matchesKey(data, "v")) {
+			return this.finish({ type: "compare", name: this.profileName, config: cloneModelConfig(this.draft), orchestratorMode: this.modeDraft, controlledEngineering: this.controlledDraft });
 		}
 		if (matchesKey(data, "r") && this.canRevert()) return this.finish({ type: "load", name: this.profileName, editorDraft: null });
 		if (matchesKey(data, "u")) return this.pressButton("use");
@@ -6192,6 +6234,25 @@ async function exportRoutingCommand(ctx: ExtensionContext): Promise<void> {
 	}
 }
 
+// Check predictable ownership failures before publishing a profile or its routes.
+// The locked per-file check remains authoritative if the filesystem changes later.
+async function profileRoutingGuard(cwd: string) {
+	if (readPackageOwnership().status !== "invalid") return undefined;
+	const packaged = new Map<string, string>();
+	for (const agent of await listDiscoverableAgentsAsync(cwd)) {
+		if (agent.source === "builtin" || !agent.filePath || isProviderReviewRole(agent.name) || !isPackagedAgentPath(agent.filePath)) continue;
+		packaged.set(agent.name, agent.filePath);
+	}
+	return (config: AgentModelConfig, clearOmitted: boolean) => {
+		for (const [name, path] of packaged) {
+			const entry = config[name];
+			if (entry === undefined && !clearOmitted) continue;
+			const current = readFileSync(path, "utf8");
+			if (updateFrontmatterRouting(current, entry ?? {}) !== current) throw new Error(INVALID_ROUTING_OWNERSHIP);
+		}
+	};
+}
+
 /** `/gentle:profiles restore-routing`: replace the saved global routing with models.export.json, then apply it. */
 async function restoreModelExport(ctx: ExtensionContext): Promise<void> {
 	const restored = await readModelExport(ctx);
@@ -6205,13 +6266,16 @@ async function restoreModelExport(ctx: ExtensionContext): Promise<void> {
 	);
 	if (!approved) return;
 	try {
+		const checkRoutes = await profileRoutingGuard(ctx.cwd);
+		checkRoutes?.(restored, false);
 		await writeModelConfigAsync(ctx.cwd, restored);
 	} catch (error) {
 		ctx.ui.notify(`Model routing restore failed before writing config: ${error instanceof Error ? error.message : String(error)}`, "warning");
 		return;
 	}
+	const pending = new Set<string>();
 	try {
-		const applyResult = await applyModelConfigAsync(ctx.cwd, restored);
+		const applyResult = await materializeModelConfigAsync(ctx.cwd, restored, pending);
 		ctx.ui.notify([
 			"el Gentleman restored global model config.",
 			`Import: ${modelExportPath(ctx.cwd)}`,
@@ -6223,6 +6287,8 @@ async function restoreModelExport(ctx: ExtensionContext): Promise<void> {
 			"el Gentleman restored global model config, but applying it to agents failed.",
 			`Global config: ${modelConfigPath(ctx.cwd)}`,
 			`Apply error: ${error instanceof Error ? error.message : String(error)}`,
+			...(pending.size ? [`Pending routes: ${[...pending].map(name => sanitizeTerminalText(name)).join(", ")}`] : []),
+			"After resolving the error, retry /gentle:profiles restore-routing to finish applying the export.",
 		].join("\n"), "warning");
 	}
 }
@@ -7011,12 +7077,29 @@ async function runProfilesPanelAction(
 			// restores the previous claim and, when the previously active profile is
 			// known, the routing that profile implies. The claim, and the draft save
 			// Make default asked for, apply to the store as it is on disk now (#3739).
+			// Read the installed routing after confirmation, before any routing writes.
+			// A valid empty config owns the rollback just like a populated one (#3851).
+			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
+			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
+			// A dangling symlink still exists as a path, so it keeps the write-through path.
+			const deferRouting = installed?.status === "missing" && lstatSync(modelConfigPath(ctx.cwd), { throwIfNoEntry: false }) === undefined;
+			let previousActiveConfig: AgentModelConfig | undefined;
 			let beforeClaim = file;
 			let claimed: AgentProfilesFile;
 			try {
+				const checkRoutes = await profileRoutingGuard(ctx.cwd);
+				checkRoutes?.(normalized, true);
 				claimed = updateProfilesFile(path, (current) => {
 					beforeClaim = current;
 					report.checkSavedProfile?.(current);
+					const previousActive = current.active;
+					previousActiveConfig = savedDefault !== undefined
+						? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
+						: previousActive !== undefined && hasOwnProfile(current.profiles, previousActive)
+							? normalizeModelConfig(current.profiles[previousActive]) ?? {}
+							: undefined;
+					// A failed apply must be able to materialize the old profile too.
+					if (previousActiveConfig) checkRoutes?.(previousActiveConfig, true);
 					return setActiveProfile(report.saveDraft ? report.saveDraft(current) : current, result.name);
 				});
 			} catch (error) {
@@ -7027,17 +7110,6 @@ async function runProfilesPanelAction(
 				return file;
 			}
 			const previousActive = beforeClaim.active;
-			// Read the installed routing after confirmation, before any routing writes.
-			// A valid empty config owns the rollback just like a populated one (#3851).
-			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
-			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
-			// A dangling symlink still exists as a path, so it keeps the write-through path.
-			const deferRouting = installed?.status === "missing" && lstatSync(modelConfigPath(ctx.cwd), { throwIfNoEntry: false }) === undefined;
-			const previousActiveConfig = savedDefault !== undefined
-				? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
-				: previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
-					? normalizeModelConfig(beforeClaim.profiles[previousActive]) ?? {}
-					: undefined;
 			// Set only when the orchestrator write succeeded, so the revert knows it has
 			// something to undo. A rollback closure (not a previous-bytes value) is used
 			// because "the file did not exist before" is a real state that must restore
@@ -7045,15 +7117,17 @@ async function runProfilesPanelAction(
 			let orchestratorRollback: (() => void) | undefined;
 			const revertClaim = async (routingWritten: boolean): Promise<AgentProfilesFile> => {
 				let restored = previousActiveConfig === undefined ? "" : "routing";
+				const pending = new Set<string>();
 				if (routingWritten && previousActiveConfig !== undefined) {
 					try {
 						if (!deferRouting) await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
 						// Materialize the previous profile again with the same
 						// replacement semantics, so the failed profile's routes do not
 						// linger in subagents.json or the agent frontmatter.
-						await applyModelConfigAsync(
+						await materializeModelConfigAsync(
 							ctx.cwd,
 							await withOmittedAgentsClearedAsync(ctx.cwd, previousActiveConfig),
+							pending,
 						);
 					} catch {
 						restored = "";
@@ -7092,7 +7166,8 @@ async function runProfilesPanelAction(
 						? ` ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} still holds this profile's routing because no previously active profile was recorded to restore.`
 						: "";
 				ctx.ui.notify(
-					`el Gentleman could not apply profile "${result.name}". Restored: ${restored}.${unresolved}`,
+					`el Gentleman could not apply profile "${result.name}". Restored: ${restored || "nothing"}.${unresolved}` +
+						(pending.size ? ` Pending rollback routes: ${[...pending].map(name => sanitizeTerminalText(name)).join(", ")}. Review the saved routing and reapply the intended profile with /gentle:profiles after resolving the conflict.` : ""),
 					"warning",
 				);
 				return restoredFile;
@@ -7836,6 +7911,25 @@ async function openProfilesPanelLoop(
 			feedback = `Not saved as "${name}": ${profilesErrorMessage(error)}`;
 		}
 	};
+	// Compare (#3929): the table on screen against the latest saved definition, saved → displayed.
+	// Read-only: it never assigns `file`, so the write guard keeps the revision this screen showed (#3852).
+	const compare = async (name: string, values: ProfileDraftValues): Promise<void> => {
+		const read = readProfilesFileResult(path);
+		if (read.status === "invalid") {
+			feedback = `"${name}" was not compared: ${path} is invalid JSON or not a profiles file; it was left unchanged.`;
+			return;
+		}
+		if (read.status === "missing" || !hasOwnProfile(read.file.profiles, name)) {
+			feedback = `"${name}" has no saved definition to compare with.`;
+			return;
+		}
+		const changes = profileDraftChanges(profileBaseline(read.file, name), values);
+		if (changes.length === 0) {
+			feedback = `"${name}" matches its saved definition.`;
+			return;
+		}
+		await step(() => ctx.ui.select([`Compare "${name}": saved → displayed`, ...changes].join("\n"), ["Close"]));
+	};
 	try {
 		await runProfilesPanelSteps();
 	} catch (error) {
@@ -7894,6 +7988,9 @@ async function openProfilesPanelLoop(
 					continue;
 				case "save-as":
 					await saveAs(previous, result);
+					continue;
+				case "compare":
+					await compare(previous, result);
 					continue;
 				case "custom": {
 					const label = result.target === PROFILE_ORCHESTRATOR_KEY
@@ -13767,20 +13864,23 @@ function createGentleAiExtensionForTesting(
 		await surfaceDevBinaryOverride(ctx);
 		try {
 			const installResult = installPackageAssets(ctx.cwd, true, ["delegation", "review"]);
-			migrateLegacyProjectModelOverrides(ctx.cwd);
-			const modelResult = await applySavedModelConfig(ctx);
-			if (ctx.hasUI && modelResult.invalidPath) {
-				ctx.ui.notify(
-					`el Gentleman skipped model config because ${modelResult.invalidPath} is invalid JSON or not an object. Fix or remove the file, then run /gentle:profiles again.`,
-					"warning",
-				);
-				return;
-			}
-			if (ctx.hasUI && modelResult.updated > 0) {
-				ctx.ui.notify(
-					`el Gentleman applied saved model config to ${modelResult.updated} agent(s). Global delegation/review assets ready: ${installResult.agents} new agent(s), ${installResult.chains} new chain(s), ${installResult.support} new support file(s).`,
-					"info",
-				);
+			reportAssetWarnings(ctx, installResult, "startup");
+			if (!installResult.blocked) {
+				migrateLegacyProjectModelOverrides(ctx.cwd);
+				const modelResult = await applySavedModelConfig(ctx);
+				if (ctx.hasUI && modelResult.invalidPath) {
+					ctx.ui.notify(
+						`el Gentleman skipped model config because ${modelResult.invalidPath} is invalid JSON or not an object. Fix or remove the file, then run /gentle:profiles again.`,
+						"warning",
+					);
+					return;
+				}
+				if (ctx.hasUI && modelResult.updated > 0) {
+					ctx.ui.notify(
+						`el Gentleman applied saved model config to ${modelResult.updated} agent(s). Global delegation/review assets ready: ${installResult.agents} new agent(s), ${installResult.chains} new chain(s), ${installResult.support} new support file(s).`,
+						"info",
+					);
+				}
 			}
 		} catch (error) {
 			if (ctx.hasUI) {
@@ -14265,6 +14365,8 @@ function createGentleAiExtensionForTesting(
 			handler: async (args, ctx) => {
 				const force = args.includes("--force");
 				const result = installPackageAssets(ctx.cwd, force, [owner]);
+				reportAssetWarnings(ctx, result, "install");
+				if (result.blocked) return;
 				ctx.ui.notify(
 					`Global Gentle AI ${label} assets installed: ${result.agents} agent(s), ${result.chains} chain(s), ${result.support} support file(s), ${result.skipped} already present.`,
 					"info",
@@ -14779,8 +14881,8 @@ function createGentleAiExtensionForTesting(
 			}
 			const savedConfig = await readModelRoutingAuthorityAsync(modelConfigPath(cwd), legacyProjectModelConfigPath(cwd));
 			const assets = (owner: PackageAssetOwner) => {
-				const { stale, overrides, local } = packageAssetCounts(cwd, owner);
-				return { stale, userOverrides: overrides, activeAgentOverrides: local };
+				const { overrides, local, ...audit } = packageAssetCounts(cwd, owner);
+				return { ...audit, userOverrides: overrides, activeAgentOverrides: local };
 			};
 			const status = {
 				package: "active" as const,

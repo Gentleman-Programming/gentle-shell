@@ -15,10 +15,10 @@ import { PATH_CONSENT_TITLE } from "./path-consent-fence.ts";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
-import { AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
+import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
 import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
 import { ParentStandingReviewPermissionBroker } from "./review-session-standing-permission-ipc.ts";
-import { isFinished, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
+import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AgentEndEvent, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
 
@@ -153,6 +153,7 @@ export interface TaskRequest {
 	env: NodeJS.ProcessEnv;
 	// Active parent MCP tools for dynamic runtime capability expansion (#1686).
 	mcpTools?: readonly string[] | string[];
+	mcpNamespaces?: ReadonlyMap<string, string>;
 	// Host-provided only: the launcher's package injection signal (#1690) or
 	// the curated fallback. Never derived from tool input or agent definitions.
 	extensionPaths?: string[];
@@ -228,6 +229,7 @@ export interface RunningTool {
 }
 
 interface LiveTask {
+	lastAssistant?: AgentEndEvent;
 	child: ChildLike;
 	sawRunEvent: boolean;
 	/** A gentle-ai-verify child: bounded by the verification budget and asked for a verdict before it is stopped (S18). */
@@ -368,44 +370,62 @@ export function formatChildExit(code: number | null | undefined, signal?: string
 
 const hostProcess: ProcessControl = { platform: process.platform, kill: (pid, signal) => process.kill(pid, signal) };
 
-/**
- * Expands declared agent tools for Pi 1.0 native MCP execution (#1686).
- * When `mcp` is declared, it is treated as a runtime capability sentinel:
- * 1. Omit the retired literal `mcp` token.
- * 2. Add `codemode` and `tool_search` to enable Pi 1.0 native MCP execution and discovery.
- * 3. Add all active parent MCP tools (`mcp__*`).
- * When a scoped prefix like `mcp__<server>` is declared, it expands to `codemode`,
- * `tool_search`, and matching `mcp__<server>__*` tools only when matching active tools exist.
- * If no matching tools exist for that server prefix, discovery tools are omitted.
- * Agents without `mcp` retain strict isolation with no MCP tools added.
- */
-export function expandChildTools(tools: readonly string[], activeMcpTools: readonly string[] = []): string[] {
-	if (tools.length === 0) return [];
-	const expanded: string[] = [];
+/** A saved ID must remain exact even after it disappears from the snapshot. */
+function resolveChildTools(tools: readonly string[], activeMcpTools: readonly string[] = [], namespaces?: ReadonlyMap<string, string>) {
+	const expanded = new Set<string>();
+	const missing = new Set<string>();
 	for (const tool of tools) {
 		// The packaged YAML deny-all rule is policy, not a Pi tool selector.
 		if (tool === '"*": false') continue;
-		if (tool === "mcp") {
-			expanded.push("codemode", "tool_search", ...activeMcpTools);
-		} else if (/^mcp__[a-zA-Z0-9_-]+$/.test(tool)) {
-			const prefix = `${tool}__`;
-			const matched = activeMcpTools.filter((t) => t.startsWith(prefix));
-			if (matched.length > 0) {
-				expanded.push("codemode", "tool_search", ...matched);
+		if (tool !== "mcp" && !tool.startsWith("mcp__")) {
+			expanded.add(tool);
+			continue;
+		}
+		const exactOnly = isExactMcpId(tool)
+			|| (tool !== "mcp" && activeMcpTools.includes(tool));
+		const matched = activeMcpTools.filter(name => {
+			// Never pass a glob or a comma-separated list through as an ID.
+			if (!/^mcp__[A-Za-z0-9_-]+$/.test(name)) return false;
+			// Pi may truncate a registered ID before the namespace delimiter.
+			if (tool === "mcp" || name === tool) return true;
+			if (exactOnly) return false;
+			// Truncation can hide the real delimiter. Check both the registered
+			// owner and the bytes Pi could retain, never just a shared prefix.
+			const suffix = piTruncationSuffix(name);
+			const owner = namespaces?.get(name);
+			if (owner !== undefined) {
+				if (owner !== tool || !/^mcp__[A-Za-z0-9_]+$/.test(owner)) return false;
+				const prefix = owner + "__";
+				if (name.startsWith(prefix) && name.length > prefix.length) return true;
+				return suffix !== null && prefix.startsWith(name.slice(0, suffix.index));
 			}
-		} else {
-			expanded.push(tool);
+			// Without metadata, sanitized separators can make two owners look alike.
+			const boundary = name.indexOf("__", "mcp__".length);
+			return !suffix && boundary > "mcp__".length && boundary + 2 < name.length
+				&& name.slice(0, boundary) === tool && !name.includes("__", boundary + 1);
+		});
+		if (matched.length === 0) missing.add(tool);
+		if (matched.length > 0 || tool === "mcp") {
+			expanded.add("codemode");
+			expanded.add("tool_search");
+			for (const name of matched) expanded.add(name);
 		}
 	}
-	return [...new Set([...expanded, PARENT_NOTIFICATION_TOOL])];
+	if (tools.length > 0) expanded.add(PARENT_NOTIFICATION_TOOL);
+	return { tools: [...expanded], missing: [...missing] };
 }
 
-// The --tools value, or undefined when Pi keeps its default tools.
-function requestedTools(request: TaskRequest): string | undefined {
-	const rawTools = request.agent.tools;
-	const tools = rawTools.length > 0 ? expandChildTools(rawTools, request.mcpTools) : DEFAULT_TOOLS;
-	return tools.length > 0 ? tools.join(",") : undefined;
+export function expandChildTools(tools: readonly string[], activeMcpTools: readonly string[] = []): string[] {
+	return resolveChildTools(tools, activeMcpTools).tools;
 }
+
+function requestedTools(request: TaskRequest) {
+	return resolveChildTools(request.agent.tools.length ? request.agent.tools : DEFAULT_TOOLS, request.mcpTools, request.mcpNamespaces);
+}
+
+// Pi keeps MCP registered for nested calls unless --tools includes an MCP ID.
+// Block implicit registrations, not CodeMode itself or explicitly named resources.
+const MCP_RESOURCES = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 
 const WEB_TOOL_NAMES = ["web_enable", "web_search", "source_check", "fetch_content", "get_search_content"];
 
@@ -461,8 +481,11 @@ export function childArguments(request: TaskRequest, instructionsPath?: string):
 	if (request.resumeSessionPath) args.push("--session", request.resumeSessionPath);
 	if (request.model) args.push("--model", request.thinking ? `${formatModelRef(request.model)}:${request.thinking}` : formatModelRef(request.model));
 	else if (request.thinking) args.push("--thinking", request.thinking);
-	const tools = requestedTools(request);
-	if (tools !== undefined) args.push("--tools", tools);
+	const { tools, missing } = requestedTools(request);
+	if (tools.length) args.push("--tools", tools.join(","));
+	if ((missing.length || tools.includes("codemode") || tools.includes("tool_search")) && !tools.some(name => name.startsWith("mcp__"))) {
+		args.push("--exclude-tools", ["mcp__*", ...MCP_RESOURCES.filter(name => !tools.includes(name))].join(","));
+	}
 	if (instructionsPath) {
 		args.push("--append-system-prompt", instructionsPath);
 	} else if (request.agent.instructions.length > 0) {
@@ -592,9 +615,43 @@ export function piCommand(
 	return { command: "pi", args: [] };
 }
 
-// Allow multi-MiB tool results and agent_end snapshots, but bound each
-// child's unfinished frame. Count wire bytes before LF (including any CR).
-const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
+// Only scan the Node option prefix. These Node 24.18 options can take a
+// separate value (e.g. --import setup.js); --name=value is already one token.
+const nodeValueOptions = new Set([
+	"-C", "-e", "-r", "--conditions", "--eval", "--require", "--import", "--loader", "--experimental-loader",
+	"--allow-fs-read", "--allow-fs-write", "--build-snapshot-config", "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name",
+	"--diagnostic-dir", "--disable-proto", "--disable-warning", "--dns-result-order", "--env-file", "--env-file-if-exists",
+	"--experimental-config-file", "--experimental-sea-config", "--heap-prof-dir", "--heap-prof-interval", "--heap-prof-name",
+	"--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--icu-data-dir", "--input-type", "--debug-port", "--inspect-port",
+	"--inspect-publish-uid", "--localstorage-file", "--max-http-header-size", "--max-old-space-size-percentage",
+	"--network-family-autoselection-attempt-timeout", "--openssl-config", "--redirect-warnings", "--report-directory", "--report-dir",
+	"--report-filename", "--report-signal", "--run", "--secure-heap", "--secure-heap-min", "--snapshot-blob", "--test-concurrency",
+	"--test-coverage-branches", "--test-coverage-exclude", "--test-coverage-functions", "--test-coverage-include", "--test-coverage-lines",
+	"--test-global-setup", "--experimental-test-isolation", "--test-isolation", "--test-name-pattern", "--test-random-seed",
+	"--test-reporter", "--test-reporter-destination", "--test-rerun-failures", "--test-shard", "--test-skip-pattern", "--test-timeout",
+	"--title", "--tls-cipher-list", "--tls-keylog", "--trace-event-categories", "--trace-event-file-pattern", "--trace-require-module",
+	"--unhandled-rejections", "--use-largepages", "--v8-pool-size", "--watch-kill-signal", "--watch-path",
+]);
+
+function hasNodeCacheTimeout(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--" || arg === "-" || !arg.startsWith("-")) break;
+		if (/^--wasm[-_]caching[-_]timeout[-_]ms(?:=|$)/.test(arg)) return true;
+		if (nodeValueOptions.has(arg)) i++;
+	}
+	return false;
+}
+
+// On Windows x64 Node 24.18.0, UV_HANDLE_CLOSING at immediate RPC exit
+// can coincide with Wasm tier-up. Mitigate it by changing only the child
+// cache timer; keep tier-up, stdin EOF and normal exit checks intact.
+function rpcNodeArgs(pi: PiCommand): string[] {
+	if (process.platform !== "win32" || process.arch !== "x64" || process.versions.node !== "24.18.0"
+		|| pi.command !== process.execPath || basename(pi.command).toLowerCase() !== "node.exe"
+		|| hasNodeCacheTimeout(pi.args)) return pi.args;
+	return ["--wasm-caching-timeout-ms=0", ...pi.args];
+}
 
 // Never persist an arbitrary event label supplied by a child.
 const RPC_EVENT_TYPES = new Set([
@@ -603,11 +660,49 @@ const RPC_EVENT_TYPES = new Set([
 	"auto_retry_start", "extension_error",
 ]);
 
+// Allow multi-MiB tool results and agent_end snapshots, but bound each
+// child's unfinished frame. Count wire bytes before LF (including any CR).
+const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
+
 class RpcLineTooLongError extends RangeError {
-	constructor() {
-		super("RPC line exceeds " + MAX_RPC_LINE_BYTES + " bytes");
+	constructor(reason = "") {
+		super("RPC line exceeds " + MAX_RPC_LINE_BYTES + " bytes" + reason);
 		this.name = "RpcLineTooLongError";
 	}
+}
+
+function snapshotCandidate(raw: Record<string, unknown>, previous?: AgentEndEvent): AgentEndEvent | undefined {
+	switch (raw.type) {
+		case "message_end": {
+			const message = raw.message as Record<string, unknown> | undefined;
+			if (message?.role !== "assistant" || typeof message.stopReason !== "string"
+				|| !["stop", "length", "error", "aborted"].includes(message.stopReason)) return;
+			const [end] = normalizeRpcEvent({ type: "agent_end", messages: [message] });
+			if (end?.type !== TASK_EVENT.AGENT_END || end.outcome === "empty") return;
+			// Detach string slices from the potentially much larger source frame.
+			return structuredClone(end);
+		}
+		case "auto_retry_end":
+			// Pi announces retry success after the new assistant message_end.
+			return raw.success === true && previous?.outcome === "success" ? previous : undefined;
+		case "agent_start": case "turn_start": case "message_start": case "message_update":
+		case "auto_retry_start": case "agent_end": case "agent_settled":
+			return;
+		default:
+			return typeof raw.type === "string" ? previous : undefined;
+	}
+}
+
+// Only Pi's compact aggregate has a redundant terminal message. Match its
+// envelope on the wire; never decode a discarded transcript or its images.
+const SNAPSHOT_PREFIX = Buffer.from('{"type":"agent_end","messages":[{');
+const RETRY_END = Buffer.from('}],"willRetry":true}');
+const SNAPSHOT_ENDS = [Buffer.from('}]}'), RETRY_END, Buffer.from('}],"willRetry":false}')];
+const SNAPSHOT_TAIL = Math.max(...SNAPSHOT_ENDS.map(end => end.length)) + 1; // optional CR
+
+interface SnapshotRecovery {
+	invalid(): void;
+	omitted(willRetry: boolean): void;
 }
 
 // RPC framing is strict JSONL: LF only, optional CR. Lines that do not parse
@@ -619,7 +714,11 @@ export class JsonLines {
 	private highSurrogate = "";
 	private readonly onValue: (value: unknown) => void;
 
-	constructor(onValue: (value: unknown) => void) {
+	private readonly recovery?: SnapshotRecovery;
+	private draining = false;
+
+	constructor(onValue: (value: unknown) => void, recovery?: SnapshotRecovery) {
+		this.recovery = recovery;
 		this.onValue = onValue;
 	}
 
@@ -643,10 +742,19 @@ export class JsonLines {
 			const lf = chunk.indexOf(10, start);
 			const end = lf < 0 ? chunk.length : lf;
 			const size = this.used + end - start;
-			if (size > MAX_RPC_LINE_BYTES) {
-				this.failed = true;
+			if (this.draining || size > MAX_RPC_LINE_BYTES) {
+				this.drainSnapshot(chunk, start, end);
+				if (lf < 0) return;
+				const tail = this.pending.at(-1) === 13 ? this.pending.subarray(0, -1) : this.pending;
+				const ending = SNAPSHOT_ENDS.find(suffix => tail.subarray(-suffix.length).equals(suffix));
+				if (!ending) {
+					this.fail(": incomplete agent_end snapshot");
+				}
 				this.pending = Buffer.alloc(0);
-				throw new RpcLineTooLongError();
+				this.draining = false;
+				this.recovery!.omitted(ending === RETRY_END);
+				start = lf + 1;
+				continue;
 			}
 
 			let line: string;
@@ -666,11 +774,35 @@ export class JsonLines {
 			try {
 				value = JSON.parse(line);
 			} catch (error) {
-				if (error instanceof SyntaxError) continue;
+				if (error instanceof SyntaxError) {
+					this.recovery?.invalid();
+					continue;
+				}
 				throw error;
 			}
 			this.onValue(value);
 		}
+	}
+
+	private fail(reason?: string): never {
+		this.failed = true;
+		this.pending = Buffer.alloc(0);
+		throw new RpcLineTooLongError(reason);
+	}
+
+	private drainSnapshot(chunk: Buffer, start: number, end: number): void {
+		const previous = this.draining ? this.pending : this.pending.subarray(0, this.used);
+		const part = chunk.subarray(start, end);
+		if (!this.draining) {
+			if (!this.recovery) this.fail();
+			const prefix = Buffer.concat([previous, part], SNAPSHOT_PREFIX.length);
+			if (!prefix.equals(SNAPSHOT_PREFIX)) this.fail();
+			this.draining = true;
+			this.used = 0;
+		}
+		this.pending = part.length >= SNAPSHOT_TAIL
+			? Buffer.from(part.subarray(-SNAPSHOT_TAIL))
+			: Buffer.concat([previous.subarray(part.length - SNAPSHOT_TAIL), part]);
 	}
 
 	// Grow geometrically; never retain a view of a larger input chunk.
@@ -699,6 +831,7 @@ export class AgentRunner {
 	private readonly processControl: ProcessControl;
 	private readonly queue: Array<{ task: TaskRecord; request: TaskRequest }> = [];
 	private readonly live = new Map<string, LiveTask>();
+	private readonly warnedImplicitMcp = new Set<string>();
 	private readonly waiters = new Map<string, Array<(task: TaskRecord) => void>>();
 	private readonly queryWaiters = new Map<string, Array<(query: TaskQuery | undefined) => void>>();
 	private readonly firstQueries = new Map<string, TaskQuery>();
@@ -904,6 +1037,7 @@ export class AgentRunner {
 		void this.send(id, { type: "abort" }).then((response) => {
 			if (this.live.get(id) !== live || live.terminal || live.interrupt !== interrupt) return;
 			live.interrupt = undefined;
+			live.lastAssistant = undefined;
 			const text = interrupt.messages.join("\n\n");
 			if (response.success === false) {
 				this.steer(id, text);
@@ -1003,8 +1137,8 @@ export class AgentRunner {
 				return;
 			}
 		}
-		const tools = requestedTools(request);
-		if (tools !== undefined) env[REQUESTED_TOOLS_ENV] = tools;
+		const { tools, missing } = requestedTools(request);
+		if (tools.length) env[REQUESTED_TOOLS_ENV] = tools.join(",");
 		else delete env[REQUESTED_TOOLS_ENV];
 		if (dropsSkillsCatalog(request.agent)) env[CHILD_SKILLS_CATALOG_ENV] = "1";
 		else delete env[CHILD_SKILLS_CATALOG_ENV];
@@ -1057,7 +1191,7 @@ export class AgentRunner {
 		const launch = this.launchRequest(id, request);
 		try {
 			const pi = this.deps.resolvePi?.() ?? this.deps.pi;
-			child = this.deps.spawn(pi.command, [...pi.args, ...childArguments(launch.request, instructionsTransportPath)], {
+			child = this.deps.spawn(pi.command, [...rpcNodeArgs(pi), ...childArguments(launch.request, instructionsTransportPath)], {
 				cwd: request.cwd,
 				env,
 				detached,
@@ -1097,6 +1231,19 @@ export class AgentRunner {
 			);
 		}
 		this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
+		if (missing.length) {
+			this.store.apply(id, { type: TASK_EVENT.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + missing.join(", ") }, this.deps.now());
+		}
+		const { name, tools: declared } = request.agent;
+		if (request.mcpTools?.length && !this.warnedImplicitMcp.has(name)
+			&& (declared.includes("codemode") || declared.includes("tool_search"))
+			&& !declared.some(tool => tool === "mcp" || tool.startsWith("mcp__"))) {
+			this.warnedImplicitMcp.add(name);
+			this.store.apply(id, {
+				type: TASK_EVENT.NOTE,
+				text: `Agent ${JSON.stringify(name)}: codemode and tool_search no longer grant implicit MCP access. Add only the required registered ID (mcp__server__tool) to this agent in .pi/gentle-ai/tools.json (project) or tools.json in the Gentle AI config home (global).`,
+			}, this.deps.now());
+		}
 		child.channel?.unref?.();
 		child.on("error", (error) => this.childError(id, error));
 		child.on("message", (value) => this.receiveChildMessage(id, value));
@@ -1124,21 +1271,32 @@ export class AgentRunner {
 		}
 		const rpc = { stage: "frame" };
 		let failedEvent = "unknown";
-		const lines = new JsonLines((value) => {
+		const receive = (value: unknown, recovered?: AgentEndEvent) => {
 			try {
-				this.receive(id, request, value, rpc);
+				this.receive(id, request, value, rpc, recovered);
 				rpc.stage = "frame";
 			} catch (error) {
 				const type = (value as { type?: unknown } | null)?.type;
 				if (typeof type === "string" && RPC_EVENT_TYPES.has(type)) failedEvent = type;
 				throw error;
 			}
+		};
+		const lines = new JsonLines(receive, {
+			invalid: () => { live.lastAssistant = undefined; },
+			omitted: (willRetry) => {
+				if (live.terminal || this.live.get(id) !== live) return;
+				if (!live.lastAssistant || (willRetry && live.lastAssistant.outcome === "success")) {
+					throw new RpcLineTooLongError(": no usable assistant message_end for agent_end");
+				}
+				receive({ type: "agent_end" }, live.lastAssistant);
+			},
 		});
 		child.stdout.on("data", (chunk: Buffer) => {
 			if (live.terminal || this.live.get(id) !== live) return;
 			try {
 				lines.push(chunk);
 			} catch (error) {
+				// Handler errors can contain provider data. Report only the failure stage.
 				const message = rpc.stage === "frame" && error instanceof RpcLineTooLongError
 					? error.message
 					: `[AGENT_RPC_EVENT_FAILED] stage=${rpc.stage} event=${failedEvent}`;
@@ -1272,6 +1430,7 @@ export class AgentRunner {
 		let pick = next();
 		if (!pick) return false;
 		live.errorCategory = undefined;
+		live.lastAssistant = undefined;
 		this.store.update(id, { error: null, result: null, lastStep: `↪ ${pick.model}` });
 		const alive = () => this.live.get(id) === live && !live.terminal;
 		const fail = (reason: string) => { if (alive()) this.settleOrderly(id, TASK_STATUS.FAILED, reason); };
@@ -1482,9 +1641,13 @@ export class AgentRunner {
 		live.observationGuard = undefined;
 	}
 
-	private receive(id: string, request: TaskRequest, value: unknown, rpc: { stage: string }): void {
+	private receive(id: string, request: TaskRequest, value: unknown, rpc: { stage: string }, recovered?: AgentEndEvent): void {
 		const live = this.live.get(id);
-		if (!live || live.terminal || !value || typeof value !== "object") return;
+		if (!live || live.terminal) return;
+		if (!value || typeof value !== "object") {
+			live.lastAssistant = undefined;
+			return;
+		}
 		const raw = value as Record<string, unknown>;
 		if (raw.type === "response") {
 			rpc.stage = "response";
@@ -1500,7 +1663,10 @@ export class AgentRunner {
 		rpc.stage = "observation";
 		this.checkObservationGrant(live);
 		rpc.stage = "normalize";
-		const events = normalizeRpcEvent(raw, { observeResponses: live.observations !== undefined });
+		live.lastAssistant = snapshotCandidate(raw, live.lastAssistant);
+		const events = recovered
+			? [{ type: TASK_EVENT.NOTE, text: "Final snapshot omitted: agent_end exceeded 16 MiB; using assistant message_end." } as const, recovered]
+			: normalizeRpcEvent(raw, { observeResponses: live.observations !== undefined });
 		// A parsed object is not progress by itself. Only a recognized run event
 		// renews the watchdog here, so fire-and-forget UI traffic that normalizes
 		// to nothing cannot keep a child that never started its run alive forever

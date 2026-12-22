@@ -3279,6 +3279,142 @@ test("a failed apply restores omitted runtime-store rows the rollback snapshot n
 	assert.equal(store.active, "old");
 });
 
+// CodeRabbit on PR #3967 (finding 1): an undiscovered phase row that
+// exists only in a runtime store is part of the current routing, so a
+// profile whose models.json routes already match must still confirm
+// before the replacement clears that row.
+test("apply confirmation diff includes an undiscovered runtime-store phase row", async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({ worker: { model: "openai/alpha" } }, null, 2)}\n`);
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	writeFileSync(userSubagentsPath, `${JSON.stringify({ model_profiles: { authorizing: { model: "openai/phase", effort: "high" } } }, null, 2)}\n`);
+	writeStore({ team: { worker: { model: "openai/alpha" } } });
+	fixture.onConfirm(async () => false);
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	assert.equal(fixture.confirmCalls.length, 1, "a runtime-only phase row the apply will clear must trigger confirmation");
+	assert.match(fixture.confirmCalls[0]?.[1] ?? "", /authorizing: openai\/phase · high → inherit/, "the confirmation names the runtime-only row being cleared");
+	assert.deepEqual(JSON.parse(readFileSync(userSubagentsPath, "utf8")).model_profiles?.authorizing, { model: "openai/phase", effort: "high" }, "declining leaves the runtime row in place");
+});
+
+// CodeRabbit on PR #3967 (finding 2): the rollback snapshot must also
+// capture a runtime row the new profile overwrites, or rolling back to a
+// previous profile that omits the row deletes the new value and loses the
+// original.
+test("a failed apply restores a runtime row the new profile overwrote", async (t) => {
+	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
+	writeFileSync(settingsPath, "{ not json\n");
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	writeFileSync(userSubagentsPath, `${JSON.stringify({ model_profiles: { authorizing: { model: "openai/before", effort: "high" } } }, null, 2)}\n`);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({}, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/alpha" }, authorizing: { model: "openai/after", thinking: "low" } },
+		old: {},
+	}, "old");
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	assert.ok(fixture.notifications.some((entry) => /could not apply profile "team"/.test(entry.message)), "the failed apply is reported");
+	assert.deepEqual(JSON.parse(readFileSync(userSubagentsPath, "utf8")).model_profiles?.authorizing, { model: "openai/before", effort: "high" }, "the overwritten runtime row's original value is restored where it lived");
+});
+
+// CodeRabbit on PR #3967 (finding 3): a snapshot row is only covered by the
+// previous routing when replay restored that same store location. Replay
+// of an undiscovered previous row writes the user store only, so a
+// captured project-store row of the same name must still be restored.
+test("a failed apply restores the project-store row replay does not rewrite", async (t) => {
+	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
+	writeFileSync(settingsPath, "{ not json\n");
+	const projectSubagentsPath = join(fixture.root, ".pi", "subagents.json");
+	writeFileSync(projectSubagentsPath, `${JSON.stringify({ model_profiles: { authorizing: { model: "openai/project-phase", effort: "high" } } }, null, 2)}\n`);
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	writeFileSync(userSubagentsPath, `${JSON.stringify({ model_profiles: { authorizing: { model: "openai/user-phase", effort: "low" } } }, null, 2)}\n`);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({ worker: { model: "openai/beta" }, authorizing: { model: "openai/prev-phase", thinking: "high" } }, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/alpha" } },
+		old: { worker: { model: "openai/beta" }, authorizing: { model: "openai/prev-phase", thinking: "high" } },
+	}, "old");
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	assert.ok(fixture.notifications.some((entry) => /could not apply profile "team"/.test(entry.message)), "the failed apply is reported");
+	assert.deepEqual(JSON.parse(readFileSync(projectSubagentsPath, "utf8")).model_profiles?.authorizing, { model: "openai/project-phase", effort: "high" }, "the project-store row replay never rewrites is restored");
+	assert.deepEqual(JSON.parse(readFileSync(userSubagentsPath, "utf8")).model_profiles?.authorizing, { model: "openai/prev-phase", effort: "high" }, "the user-store row is the previous profile's replayed value, not the stale snapshot");
+});
+
+// CodeRabbit on PR #3967 (finding 6): captured rows are restored outside
+// the routing replay, so a rollback whose materialization rethrows (here
+// a deferred corrupt project-store clear) still restores a valid
+// user-store row it deleted.
+test("a failed apply restores captured rows when rollback materialization throws", async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	rmSync(join(fixture.root, ".pi", "agents", "worker.md"), { force: true });
+	writeMarkdown(join(fixture.agentHome, "agents", "worker.md"), "---\nname: worker\ndescription: Worker\n---\nbody\n");
+	const projectSubagentsPath = join(fixture.root, ".pi", "subagents.json");
+	const corruptProject = "{ not json\n";
+	writeFileSync(projectSubagentsPath, corruptProject);
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	writeFileSync(userSubagentsPath, `${JSON.stringify({ model_profiles: { authorizing: { model: "openai/before", effort: "high" } } }, null, 2)}\n`);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({}, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/alpha" } },
+		old: {},
+	}, "old");
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	assert.ok(fixture.notifications.some((entry) => /could not apply profile "team"/.test(entry.message)), "the failed apply is reported");
+	assert.deepEqual(JSON.parse(readFileSync(userSubagentsPath, "utf8")).model_profiles?.authorizing, { model: "openai/before", effort: "high" }, "the captured user-store row is restored even though rollback materialization rethrew");
+	assert.equal(readFileSync(projectSubagentsPath, "utf8"), corruptProject, "the corrupt project store is unchanged");
+});
+
+// CodeRabbit on PR #3967 (finding 6): the same restore runs when no
+// previously active profile was recorded, so there is no routing replay
+// at all.
+test("a failed apply restores captured rows when no previous profile was recorded", async (t) => {
+	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
+	writeFileSync(settingsPath, "{ not json\n");
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	writeFileSync(userSubagentsPath, `${JSON.stringify({ model_profiles: { authorizing: { model: "openai/before", effort: "high" } } }, null, 2)}\n`);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({}, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/alpha" } },
+		old: {},
+	});
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	assert.ok(fixture.notifications.some((entry) => /could not apply profile "team"/.test(entry.message)), "the failed apply is reported");
+	assert.deepEqual(JSON.parse(readFileSync(userSubagentsPath, "utf8")).model_profiles?.authorizing, { model: "openai/before", effort: "high" }, "the captured row is restored without a previous routing replay");
+});
+
+// CodeRabbit on PR #3967 (finding 5): an undiscovered non-clear route the
+// rollback cannot replay must stay in the pending set so the diagnostic
+// names it and tells the user to review and reapply.
+test("rollback diagnostic names an undiscovered non-clear route that failed to replay", async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	const corruptUser = "{ not json\n";
+	writeFileSync(userSubagentsPath, corruptUser);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({ worker: { model: "openai/beta" }, authorizing: { model: "openai/prev-phase", thinking: "high" } }, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/alpha" }, authorizing: { model: "openai/after", thinking: "low" } },
+		old: { worker: { model: "openai/beta" }, authorizing: { model: "openai/prev-phase", thinking: "high" } },
+	}, "old");
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	const warning = fixture.notifications.find((entry) => /could not apply profile "team"/.test(entry.message));
+	assert.ok(warning, "the failed apply is reported");
+	assert.match(warning.message, /Pending rollback routes: authorizing/, "the pending diagnostic names the undiscovered non-clear route");
+	assert.match(warning.message, /Review the saved routing and reapply/, "the review instruction is present");
+	assert.equal(readFileSync(userSubagentsPath, "utf8"), corruptUser, "the corrupt store is unchanged");
+});
+
 test("a failed apply restores the previous profile's routing with the same replacement semantics", async (t) => {
 	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
 	// An unreadable settings.json makes the orchestrator write fail after the

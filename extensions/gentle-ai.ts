@@ -3760,6 +3760,31 @@ async function readGlobalEffectiveModelConfigFromAsync(
 }
 
 /**
+ * The effective routing plus every undiscovered row a runtime store
+ * carries, for the apply confirmation diff: a phase row that exists only
+ * in `subagents.json` is still live routing the replacement will clear or
+ * replace, so it must not be invisible when deciding whether the apply
+ * changes nothing. The project store wins over the user store, matching
+ * the precedence a project-local store has over the shared one; the
+ * orchestrator and provider-review-role exclusions are preserved.
+ */
+async function withRuntimeStoreRoutingAsync(
+	cwd: string,
+	routing: AgentModelConfig,
+): Promise<AgentModelConfig> {
+	const effective = cloneModelConfig(routing);
+	for (const source of ["project", "user"] as const) {
+		const profiles = await readSubagentModelProfilesAsync(agentModelProfileConfigPath(cwd, source));
+		for (const [name, value] of Object.entries(profiles)) {
+			if (isProviderReviewRole(name) || isProfileOrchestratorKey(name) || name in effective) continue;
+			const entry = routingEntryFromModelProfile(value);
+			if (entry) effective[name] = entry;
+		}
+	}
+	return effective;
+}
+
+/**
  * A profile is a complete routing snapshot: applying it must leave every
  * discoverable agent it omits on inherit, not on whatever was materialized
  * before. Padding the omitted agents with clear entries makes
@@ -3795,16 +3820,18 @@ async function withOmittedAgentsClearedAsync(
 
 /**
  * The prior values (and store locations) of the `model_profiles` rows a
- * replacement is about to remove because the new profile omits them. The
+ * replacement may overwrite or remove: rows the new profile omits are
+ * cleared, and rows it names are overwritten with its own values. The
  * rollback snapshot (`models.json` / the previous profile) never contained
  * rows that exist only in a runtime store, so without this a failed apply
- * would delete such a row and still report routing restored.
+ * would delete or replace such a row and still report routing restored.
+ * Every non-excluded row is captured; `restoreOmittedStoreRowsAsync`
+ * decides which of them the rollback replay already re-materialized.
  */
 type OmittedStoreRowSnapshot = Map<string, Map<string, unknown>>;
 
 async function snapshotOmittedStoreRowsAsync(
 	cwd: string,
-	config: AgentModelConfig,
 ): Promise<OmittedStoreRowSnapshot> {
 	const snapshot: OmittedStoreRowSnapshot = new Map();
 	for (const source of ["user", "project"] as const) {
@@ -3813,7 +3840,7 @@ async function snapshotOmittedStoreRowsAsync(
 		const profiles = await readSubagentModelProfilesAsync(storePath);
 		const rows = new Map<string, unknown>();
 		for (const [name, value] of Object.entries(profiles)) {
-			if (isProviderReviewRole(name) || isProfileOrchestratorKey(name) || name in config) continue;
+			if (isProviderReviewRole(name) || isProfileOrchestratorKey(name)) continue;
 			rows.set(name, JSON.parse(JSON.stringify(value)) as unknown);
 		}
 		if (rows.size > 0) snapshot.set(storePath, rows);
@@ -3852,14 +3879,39 @@ async function restoreModelProfileRowAtPathAsync(
 }
 
 async function restoreOmittedStoreRowsAsync(
+	cwd: string,
 	snapshot: OmittedStoreRowSnapshot,
 	previousConfig: AgentModelConfig,
 ): Promise<void> {
+	// A row is already restored by replaying the previous routing only when
+	// that replay writes the store location the row lived in: a discovered
+	// agent's own store (both stores for a clear entry, whose counterpart
+	// sweep removes the other location too), or the user store for a key no
+	// agent claims (both stores for a clear). A name match alone is not
+	// enough — replaying an undiscovered previous row never rewrites a
+	// project-store row of the same name, so skipping it would leave the
+	// row the failed apply cleared deleted.
+	const userStorePath = agentModelProfileConfigPath(cwd, "user");
+	const projectStorePath = agentModelProfileConfigPath(cwd, "project");
+	const agentsByName = new Map(
+		(await listDiscoverableAgentsAsync(cwd))
+			.filter((agent) => !isProviderReviewRole(agent.name))
+			.map((agent) => [agent.name, agent] as const),
+	);
+	const replayRestoredLocation = (name: string, storePath: string): boolean => {
+		const entry = previousConfig[name];
+		if (entry === undefined) return false;
+		const agent = agentsByName.get(name);
+		const primaryPath = agent
+			? agentModelProfileConfigPath(cwd, agent.source)
+			: userStorePath;
+		if (storePath === primaryPath) return true;
+		return isClearRoutingEntry(entry)
+			&& storePath === (primaryPath === projectStorePath ? userStorePath : projectStorePath);
+	};
 	for (const [storePath, rows] of snapshot) {
 		for (const [name, value] of rows) {
-			// A row the previous routing carries was already re-materialized
-			// by replaying it; only rows it omits need their prior value back.
-			if (name in previousConfig) continue;
+			if (replayRestoredLocation(name, storePath)) continue;
 			await restoreModelProfileRowAtPathAsync(storePath, name, value);
 		}
 	}
@@ -4287,16 +4339,26 @@ export function applyModelConfig(
 ): { updated: number; skipped: number } {
 	let updated = 0;
 	let skipped = 0;
-	// A counterpart-store sweep failure (e.g. a corrupt counterpart file)
-	// must not abort cleanup in the valid stores: record the first failure,
-	// finish every reachable clear, then report it. Invalid files are left
-	// unchanged by the writer either way.
-	let counterpartFailure: unknown;
+	// A store failure while clearing (e.g. a corrupt counterpart or primary
+	// file) must not abort cleanup in the valid stores: record the first
+	// failure, finish every reachable clear, then report it. Invalid files
+	// are left unchanged by the writer either way. Only clear writes defer;
+	// a non-clear write into a corrupt store still fails immediately.
+	let deferredFailure: unknown;
 	const sweepCounterpart = (source: AgentSource, name: string): boolean => {
 		try {
 			return updateSubagentModelProfile(cwd, source, name, undefined);
 		} catch (error) {
-			counterpartFailure ??= error;
+			deferredFailure ??= error;
+			return false;
+		}
+	};
+	const writePrimary = (source: AgentSource, name: string, entry: AgentRoutingEntry): boolean => {
+		try {
+			return updateSubagentModelProfile(cwd, source, name, entry);
+		} catch (error) {
+			if (!isClearRoutingEntry(entry)) throw error;
+			deferredFailure ??= error;
 			return false;
 		}
 	};
@@ -4310,7 +4372,7 @@ export function applyModelConfig(
 			continue;
 		}
 		if (agent.source === "builtin") {
-			let changed = updateSubagentModelProfile(cwd, agent.source, agent.name, entry);
+			let changed = writePrimary(agent.source, agent.name, entry);
 			// A clear must remove the row from each store where it exists: a
 			// phase row materialized under this name in the other store would
 			// otherwise survive a replacement that omits it.
@@ -4333,7 +4395,7 @@ export function applyModelConfig(
 				updated += 1;
 			}
 		}
-		if (updateSubagentModelProfile(cwd, agent.source, agent.name, entry)) updated += 1;
+		if (writePrimary(agent.source, agent.name, entry)) updated += 1;
 		else skipped += 1;
 		// A clear must remove the row from each store where it exists, not
 		// only this agent's source store (see the builtin branch above).
@@ -4349,13 +4411,13 @@ export function applyModelConfig(
 		// where a row for the key exists (a replacement enumerates omitted
 		// keys per store, but the config cannot carry the location).
 		if (!seenAgents.has(name)) {
-			let changed = updateSubagentModelProfile(cwd, "user", name, entry);
+			let changed = writePrimary("user", name, entry);
 			if (isClearRoutingEntry(entry) && sweepCounterpart("project", name)) changed = true;
 			if (changed) updated += 1;
 			else skipped += 1;
 		}
 	}
-	if (counterpartFailure !== undefined) throw counterpartFailure;
+	if (deferredFailure !== undefined) throw deferredFailure;
 	return { updated, skipped };
 }
 
@@ -4373,16 +4435,26 @@ async function materializeModelConfigAsync(
 ): Promise<{ updated: number; skipped: number }> {
 	let updated = 0;
 	let skipped = 0;
-	// A counterpart-store sweep failure (e.g. a corrupt counterpart file)
-	// must not abort cleanup in the valid stores: record the first failure,
-	// finish every reachable clear, then report it. Invalid files are left
-	// unchanged by the writer either way.
-	let counterpartFailure: unknown;
+	// A store failure while clearing (e.g. a corrupt counterpart or primary
+	// file) must not abort cleanup in the valid stores: record the first
+	// failure, finish every reachable clear, then report it. Invalid files
+	// are left unchanged by the writer either way. Only clear writes defer;
+	// a non-clear write into a corrupt store still fails immediately.
+	let deferredFailure: unknown;
 	const sweepCounterpart = async (source: AgentSource, name: string): Promise<boolean> => {
 		try {
 			return await updateSubagentModelProfileAsync(cwd, source, name, undefined);
 		} catch (error) {
-			counterpartFailure ??= error;
+			deferredFailure ??= error;
+			return false;
+		}
+	};
+	const writePrimary = async (source: AgentSource, name: string, entry: AgentRoutingEntry): Promise<boolean> => {
+		try {
+			return await updateSubagentModelProfileAsync(cwd, source, name, entry);
+		} catch (error) {
+			if (!isClearRoutingEntry(entry)) throw error;
+			deferredFailure ??= error;
 			return false;
 		}
 	};
@@ -4392,8 +4464,8 @@ async function materializeModelConfigAsync(
 		for (const agent of agents) {
 			if (!isProviderReviewRole(agent.name) && config[agent.name] !== undefined) pending.add(agent.name);
 		}
-		for (const [name, entry] of Object.entries(config)) {
-			if (!isProviderReviewRole(name) && !isProfileOrchestratorKey(name) && isClearRoutingEntry(entry)) pending.add(name);
+		for (const name of Object.keys(config)) {
+			if (!isProviderReviewRole(name) && !isProfileOrchestratorKey(name)) pending.add(name);
 		}
 	}
 	for (const agent of agents) {
@@ -4405,7 +4477,7 @@ async function materializeModelConfigAsync(
 			continue;
 		}
 		if (agent.source === "builtin") {
-			let changed = await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry);
+			let changed = await writePrimary(agent.source, agent.name, entry);
 			// A clear must remove the row from each store where it exists: a
 			// phase row materialized under this name in the other store would
 			// otherwise survive a replacement that omits it.
@@ -4429,7 +4501,7 @@ async function materializeModelConfigAsync(
 				updated += 1;
 			}
 		}
-		if (await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry))
+		if (await writePrimary(agent.source, agent.name, entry))
 			updated += 1;
 		else skipped += 1;
 		// A clear must remove the row from each store where it exists, not
@@ -4445,14 +4517,14 @@ async function materializeModelConfigAsync(
 		// where a row for the key exists (a replacement enumerates omitted
 		// keys per store, but the config cannot carry the location).
 		if (!seenAgents.has(name)) {
-			let changed = await updateSubagentModelProfileAsync(cwd, "user", name, entry);
+			let changed = await writePrimary("user", name, entry);
 			if (isClearRoutingEntry(entry) && await sweepCounterpart("project", name)) changed = true;
 			if (changed) updated += 1;
 			else skipped += 1;
 			pending?.delete(name);
 		}
 	}
-	if (counterpartFailure !== undefined) throw counterpartFailure;
+	if (deferredFailure !== undefined) throw deferredFailure;
 	return { updated, skipped };
 }
 
@@ -7139,7 +7211,7 @@ async function runProfilesPanelAction(
 			// agents the saved routing is silent about. models.json alone would hide
 			// materialized-only routes the approval actually clears.
 			const currentRouting = savedRouting.status === "valid"
-				? await readGlobalEffectiveModelConfigFromAsync(ctx.cwd, savedRouting.config)
+				? await withRuntimeStoreRoutingAsync(ctx.cwd, await readGlobalEffectiveModelConfigFromAsync(ctx.cwd, savedRouting.config))
 				: {};
 			const agentNames = [
 				...new Set([
@@ -7294,8 +7366,9 @@ async function runProfilesPanelAction(
 			// because "the file did not exist before" is a real state that must restore
 			// by removing the file, and `undefined` bytes cannot carry that distinction.
 			let orchestratorRollback: (() => void) | undefined;
-			// Prior runtime-store rows the new profile omits, captured before
-			// materialization so a rollback can restore them where they lived.
+			// Prior runtime-store rows the new profile may overwrite or clear,
+			// captured before materialization so a rollback can restore them
+			// where they lived.
 			let omittedStoreRows: OmittedStoreRowSnapshot | undefined;
 			const revertClaim = async (routingWritten: boolean): Promise<AgentProfilesFile> => {
 				let restored = previousActiveConfig === undefined ? "" : "routing";
@@ -7311,9 +7384,18 @@ async function runProfilesPanelAction(
 							await withOmittedAgentsClearedAsync(ctx.cwd, previousActiveConfig),
 							pending,
 						);
-						if (omittedStoreRows) {
-							await restoreOmittedStoreRowsAsync(omittedStoreRows, previousActiveConfig);
-						}
+					} catch {
+						restored = "";
+					}
+				}
+				// Captured rows restore outside the routing replay: a rollback
+				// whose materialization rethrows may already have deleted one,
+				// and with no previous profile recorded there is no replay at
+				// all. `previousActiveConfig ?? {}` keeps the location-aware
+				// skip honest in that case (nothing counts as replay-restored).
+				if (routingWritten && omittedStoreRows) {
+					try {
+						await restoreOmittedStoreRowsAsync(ctx.cwd, omittedStoreRows, previousActiveConfig ?? {});
 					} catch {
 						restored = "";
 					}
@@ -7373,7 +7455,7 @@ async function runProfilesPanelAction(
 			// Clear entries only drive materialization, not what goes into models.json.
 			let applyResult: { updated: number; skipped: number };
 			try {
-				omittedStoreRows = await snapshotOmittedStoreRowsAsync(ctx.cwd, normalized);
+				omittedStoreRows = await snapshotOmittedStoreRowsAsync(ctx.cwd);
 				applyResult = await applyModelConfigAsync(
 					ctx.cwd,
 					await withOmittedAgentsClearedAsync(ctx.cwd, normalized),

@@ -297,3 +297,45 @@ test("explicit clears and equal-value writes retain sync and async behavior", as
 		});
 	}
 });
+
+// CodeRabbit on PR #3967 (finding 4): a primary-store clear failure (a
+// corrupt store the clear itself targets) must be deferred like counterpart
+// failures, so reachable clears in the valid store still run before the
+// error is reported and the corrupt file stays byte-identical.
+test("a corrupt primary store does not stop clear cleanup in reachable stores, both variants", async (t) => {
+	for (const [name, apply] of [["sync", applyModelConfig], ["async", applyModelConfigAsync]] as const) {
+		await t.test(name, async (t) => {
+			{
+				const fixture = preservedProfilesFixture(t);
+				const helperPath = join(fixture.root, ".pi", "agents", "helper.md");
+				mkdirSync(join(fixture.root, ".pi", "agents"), { recursive: true });
+				writeFileSync(helperPath, "---\nname: helper\ndescription: Helper\n---\nbody\n");
+				const seeded = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+				seeded.model_profiles.authorizing = { model: "openai/phase", effort: "high" };
+				writeFileSync(fixture.subagentsPath, JSON.stringify(seeded));
+				const projectStorePath = join(fixture.root, ".pi", "subagents.json");
+				const corruptProject = "{ not json\n";
+				writeFileSync(projectStorePath, corruptProject);
+				const config = { helper: {}, authorizing: {} };
+				if (name === "sync") assert.throws(() => apply(fixture.root, config), /subagents\.json/);
+				else await assert.rejects(apply(fixture.root, config), /subagents\.json/);
+				const stored = JSON.parse(readFileSync(fixture.subagentsPath, "utf8"));
+				assert.equal("authorizing" in (stored.model_profiles ?? {}), false, "the later user-store clear still runs when the discovered project clear's primary store is corrupt");
+				assert.equal(readFileSync(projectStorePath, "utf8"), corruptProject, "the corrupt primary store is unchanged");
+			}
+			{
+				const fixture = preservedProfilesFixture(t);
+				const corruptUser = "{ not json\n";
+				writeFileSync(fixture.subagentsPath, corruptUser);
+				const projectStorePath = join(fixture.root, ".pi", "subagents.json");
+				mkdirSync(join(fixture.root, ".pi"), { recursive: true });
+				writeFileSync(projectStorePath, JSON.stringify({ model_profiles: { authorizing: { model: "openai/phase", effort: "high" }, checking: { model: "openai/check", effort: "low" } } }));
+				const config = { authorizing: {}, checking: {} };
+				if (name === "sync") assert.throws(() => apply(fixture.root, config), /subagents\.json/);
+				else await assert.rejects(apply(fixture.root, config), /subagents\.json/);
+				assert.deepEqual(JSON.parse(readFileSync(projectStorePath, "utf8")), {}, "counterpart clears still run when the undiscovered primary (user) store is corrupt");
+				assert.equal(readFileSync(fixture.subagentsPath, "utf8"), corruptUser, "the corrupt primary store is unchanged");
+			}
+		});
+	}
+});

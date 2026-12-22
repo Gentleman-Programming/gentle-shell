@@ -459,9 +459,6 @@ test("managed_assets projects only ownership-shaped keys and hashes", async (t) 
 			"C:/windows/system32/evil.md": hash,
 			"agents//empty-segment.md": hash,
 			"/leading.md": hash,
-			"agents/empty-hash.md": "",
-			"agents/not-a-hash.md": "not-a-sha256-digest",
-			"agents/short-hash.md": hash.slice(0, 63),
 		},
 	});
 
@@ -474,6 +471,16 @@ test("managed_assets projects only ownership-shaped keys and hashes", async (t) 
 		assert.equal(wire.includes(leaked), false, `a non-ownership entry never crosses the contract: ${leaked}`);
 	}
 	assert.equal(wire.includes(env.root), false);
+});
+
+test("managed_assets rejects corrupt hashes without projecting partial data", async t => {
+	const env = isolatedEnvironment(t);
+	for (const hash of ["", "not-a-sha256-digest", "b".repeat(63), false]) {
+		writeJson(join(env.agentHome, "gentle-ai", "managed-assets.json"), { schemaVersion: 1, assets: { "agents/bad.md": hash } });
+		const data = await readStore(bridgeFor(env), "managed_assets");
+		assert.equal(data.status, "invalid");
+		assert.equal(data.value, undefined);
+	}
 });
 
 test("managed_assets preserves a shipped legacy manifest without filtering valid entries", async (t) => {

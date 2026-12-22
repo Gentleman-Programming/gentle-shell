@@ -6868,6 +6868,9 @@ test("a remote send checks 1 MiB before consent, sends nothing on denial, and re
 	}
 });
 
+/** Options of a test that starts a real intercom daemon. */
+const daemonTest = { skip: process.platform === "win32" && "the intercom local socket is unix-only" };
+
 /** F1 T4: a real intercom daemon on loopback with one session opted in as Backend, linked into `profile` as `workbox`. */
 async function linkedDaemon(profile: string) {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "gi-")));
@@ -6915,7 +6918,7 @@ async function intercomSender(name: string, selectResult?: (title: string, optio
 const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const escapeRe = (text: string) => text.replace(/[.*+?^$()|[\]\\/{}]/g, "\\$&");
 
-test("a 30 KiB message to a linked machine is sent after one consent that states its size, and the other side reads it in pages (F1 T4)", async () => {
+test("a 30 KiB message to a linked machine is sent after one consent that states its size, and the other side reads it in pages (F1 T4)", daemonTest, async () => {
 	const sender = await intercomSender("intercom-30k-");
 	const linked = await linkedDaemon(sender.profile);
 	try {
@@ -6935,7 +6938,7 @@ test("a 30 KiB message to a linked machine is sent after one consent that states
 	} finally { await linked.close(); }
 });
 
-test("a 300 KiB message to a linked machine arrives as an attachment, and the user sees the progress of its parts (F1 T4)", async () => {
+test("a 300 KiB message to a linked machine arrives as an attachment, and the user sees the progress of its parts (F1 T4)", daemonTest, async () => {
 	const sender = await intercomSender("intercom-300k-");
 	const linked = await linkedDaemon(sender.profile);
 	try {
@@ -6967,7 +6970,7 @@ const longText = (tag: string, bytes: number) => {
 	return lines.join("") + "x".repeat(bytes - size);
 };
 
-test("a 1000 KiB message to a linked machine is sent in seconds while the session redraws its cards on every progress update, also with one in its history (F1 T7, S9)", async () => {
+test("a 1000 KiB message to a linked machine is sent in seconds while the session redraws its cards on every progress update, also with one in its history (F1 T7, S9)", daemonTest, async () => {
 	const sender = await intercomSender("intercom-1000k-");
 	const linked = await linkedDaemon(sender.profile);
 	const tool = sender.h.tools.get("orchestrator_send_message")!;

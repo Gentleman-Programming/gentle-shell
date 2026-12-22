@@ -7032,7 +7032,7 @@ test("the cards of a long outgoing message show its first 8192 bytes and how man
 	}
 });
 
-test("a local file is sent after its message: consent names it with its size and sha256, a file changed after consent is refused, and links, devices and sensitive paths never are read (F1 T4)", async () => {
+test("a local file is sent after its message: consent names it with its size and sha256, a file changed after consent is refused, and links, devices and sensitive paths never are read (F1 T4)", daemonTest, async () => {
 	let change: (() => void) | undefined;
 	const sender = await intercomSender("intercom-file-", async (_title, options) => { change?.(); return options[0]; });
 	const linked = await linkedDaemon(sender.profile);
@@ -7100,7 +7100,7 @@ test("a local file is sent after its message: consent names it with its size and
 	} finally { await linked.close(); }
 });
 
-test("the file consent names the real path of a file reached through a linked folder (F1 T4)", async () => {
+test("the file consent names the real path of a file reached through a linked folder (F1 T4)", daemonTest, async () => {
 	const sender = await intercomSender("intercom-file-real-", async (_title, options) => options[0]);
 	const linked = await linkedDaemon(sender.profile);
 	const dir = realpathSync(mkdtempSync(join(root, "intercom-real-")));
@@ -7117,7 +7117,7 @@ test("the file consent names the real path of a file reached through a linked fo
 	} finally { await linked.close(); }
 });
 
-test("a message admitted whose file is then refused reports the message queued and the file not (F1 T4)", async () => {
+test("a message admitted whose file is then refused reports the message queued and the file not (F1 T4)", daemonTest, async () => {
 	const sender = await intercomSender("intercom-file-partial-", async (_title, options) => options[0]);
 	const linked = await linkedDaemon(sender.profile);
 	const dir = realpathSync(mkdtempSync(join(root, "intercom-partial-")));

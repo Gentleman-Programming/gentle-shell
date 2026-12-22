@@ -23,6 +23,8 @@ export type RoutingState = "missing" | "invalid" | "valid";
 export interface DesktopAssetStatus {
 	/** Managed package assets missing or different from the packaged copy. */
 	stale: number;
+	/** Counts cannot establish freshness until ownership is repaired. */
+	freshness?: "unverified";
 	/** Installed files the user replaced; preserved, not drift. */
 	userOverrides: number;
 	/** Active non-builtin agents shadowing package agents. */
@@ -64,7 +66,7 @@ export function parseStatusParams(params: Record<string, unknown>): { ok: true }
 /** The severity rule of `/gentle:status`, shared so both answers agree. */
 export function packageStatusSeverity(status: Omit<DesktopPackageStatus, "severity">): "info" | "warning" {
 	const assets = [status.assets.delegation, status.assets.review];
-	return status.modelConfig.routing === "invalid" || status.devBinary.state !== "inactive" || assets.some((asset) => asset.stale > 0 || asset.activeAgentOverrides > 0)
+	return status.modelConfig.routing === "invalid" || status.devBinary.state !== "inactive" || assets.some((asset) => asset.freshness === "unverified" || asset.stale > 0 || asset.activeAgentOverrides > 0)
 		? "warning"
 		: "info";
 }
@@ -74,7 +76,8 @@ const record = (value: unknown): value is Record<string, unknown> => typeof valu
 
 function parseAssets(value: unknown): DesktopAssetStatus | undefined {
 	if (!record(value) || !count(value.stale) || !count(value.userOverrides) || !count(value.activeAgentOverrides)) return undefined;
-	return { stale: value.stale, userOverrides: value.userOverrides, activeAgentOverrides: value.activeAgentOverrides };
+	if (value.freshness !== undefined && value.freshness !== "unverified") return undefined;
+	return { ...(value.freshness === "unverified" ? { freshness: "unverified" as const } : {}), stale: value.stale, userOverrides: value.userOverrides, activeAgentOverrides: value.activeAgentOverrides };
 }
 
 /** Re-validates an owner answer field by field; anything else is `undefined`. */

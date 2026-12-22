@@ -10,9 +10,14 @@ Subagent children, plain Pi, and print/JSON runs publish nothing.
 In interactive RPC only, the native GPUI launcher can set
 `GENTLE_SHELL_GPUI_GIT_OWNER=1` alongside `GENTLE_SHELL_INTERACTIVE_HOST=1`.
 This suppresses the shell widget's background Git scans, not explicit Changes
-or diff reads. Neither signal is passed to subagents. The file feed still
-reads Git on its first flush and after settled turns: Herdr can watch any
-session, not just those launched in its own terminal.
+or diff reads. Neither signal is passed to subagents.
+
+When GPUI owns Git, the desktop feed also skips Git on its first flush and
+after settled turns unless `HERDR_ENV=1`. The feed still publishes the rest of
+the snapshot, but external readers (including Herdr watching from elsewhere)
+see `null` for `project.branch`, `project.dirty` and `changes` when scans are
+skipped. That means unknown, not a clean worktree. TUI sessions and interactive
+RPC sessions without GPUI ownership still scan as usual.
 
 ## Location
 

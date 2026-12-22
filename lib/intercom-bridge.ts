@@ -1,10 +1,12 @@
-// The LAN intercom bridge: two authenticated HTTPS routes over the vendored
+// The LAN intercom bridge: four authenticated HTTPS routes over the vendored
 // `serve` TLS/HTTP modules. It lists the activations that opted in and delivers
-// a message to the passive inbox; it never serves sessions, terminals, files or
+// a message to the passive inbox, a message over the send route's 4096 bytes as a
+// manifest and numbered parts it assembles; it never serves sessions, terminals, files or
 // session control, and it opens no UDP listener, so a peer is reached only at
 // the address the caller configured. While its owner runs a pairing, it also
 // answers the five pairing routes, which the pairing itself authorizes.
 
+import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIPv4, type Server as NetServer } from "node:net";
 import type { PassiveIntercomAdmission } from "./passive-intercom-inbox.ts";
@@ -12,8 +14,34 @@ import type { Principal } from "./serve-auth.ts";
 import { HttpError, need, readJsonBody, sendError, sendJson } from "./serve-http.ts";
 import { createServeListener, PAIR_PROOF, type ServeTlsMaterial } from "./serve-tls.ts";
 
-/** The two routes the bridge exposes, and nothing else. */
-export const INTERCOM_ROUTES = { list: "/api/intercom/activations", send: "/api/intercom/messages" } as const;
+/**
+ * The routes the bridge exposes, and nothing else: list, send, and for a message over the send route's 4096 bytes
+ * its manifest then its numbered parts. A bridge before them answers both large-message routes `404 not_found`.
+ */
+export const INTERCOM_ROUTES = { list: "/api/intercom/activations", send: "/api/intercom/messages", manifest: "/api/intercom/manifests", part: "/api/intercom/parts" } as const;
+
+/** A large message: a manifest `{to, messageId, totalParts, totalBytes, sha256}`, then its parts `{messageId, index, data}` (S2, S7). */
+export const INTERCOM_LARGE_MESSAGES = {
+	/** Part of the wire contract: every part but the last carries exactly this many bytes (base64 in `data`), the last the rest. */
+	partBytes: 48 * 1024,
+	/** D1: the default per-message cap, in bytes of the assembled text; a bridge may be given another. */
+	maxBytes: 1024 * 1024,
+	/**
+	 * How long an incomplete message lives after its manifest before it is dropped with its parts. 1 MiB over a
+	 * 100 KB/s link takes about 10 s, the sender's whole-send deadline (INTERCOM_SEND_DEADLINE_MS); two minutes is
+	 * twelve of those, while a sender that stalled holds its share of the bounds below for two minutes at most.
+	 */
+	ttlMs: 2 * 60_000,
+	/** Incomplete messages held at once per sender and in total: with the cap they bound what assembly holds (8 MiB by default). */
+	perSender: 2,
+	total: 8,
+};
+
+/** A part's body bound: `partBytes` as base64 plus its JSON fields. */
+const PART_BODY_BYTES = Math.ceil(INTERCOM_LARGE_MESSAGES.partBytes / 3) * 4 + 1024;
+const MESSAGE_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 export const INTERCOM_LIMITS = {
 	/**
@@ -112,6 +140,8 @@ export interface IntercomBridgeOptions {
 	list(): Promise<readonly IntercomActivation[]>;
 	/** The daemon's pairing; without it the pairing routes are unknown routes. */
 	pairing?: IntercomPairingEndpoint;
+	/** Overrides INTERCOM_LARGE_MESSAGES' per-message cap (D1) and incomplete-message TTL. */
+	largeMessages?: { maxBytes?: number; ttlMs?: number };
 }
 
 export interface IntercomBridge {
@@ -127,6 +157,90 @@ const ADMISSION_ANSWERS = {
 	full: { status: 409, code: "full", message: "The destination inbox is full" },
 	"too-large": { status: 413, code: "too_large", message: "The message is too large to read once escaped" },
 } as const satisfies Record<IntercomAdmission, { status: number; code: string; message: string }>;
+
+/** An incomplete large message, keyed by its sender's device id and its message id. */
+interface Incoming {
+	senderId: string;
+	to: string;
+	totalBytes: number;
+	sha256: string;
+	parts: (Buffer | undefined)[];
+	received: number;
+	timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Assembles large messages: a manifest reserves a slot within the cap and the per-sender and total bounds before
+ * any part travels; a part is stored once at its index with its exact length; the last one hands the text, once the
+ * sha256 matches, to the inbox's admit path. Each message is dropped when it completes, fails or expires.
+ */
+function createAssembly(options: IntercomBridgeOptions) {
+	const { partBytes, perSender, total } = INTERCOM_LARGE_MESSAGES;
+	const maxBytes = options.largeMessages?.maxBytes ?? INTERCOM_LARGE_MESSAGES.maxBytes;
+	const ttlMs = options.largeMessages?.ttlMs ?? INTERCOM_LARGE_MESSAGES.ttlMs;
+	const incoming = new Map<string, Incoming>();
+	const drop = (key: string) => {
+		clearTimeout(incoming.get(key)?.timer);
+		incoming.delete(key);
+	};
+	return {
+		announce(body: Record<string, unknown>, from: IntercomSender): void {
+			const { to, messageId, totalParts, totalBytes, sha256 } = body;
+			if (!isIntercomActivationId(to)) throw new HttpError(400, "invalid_destination", "to must be an activation id");
+			if (typeof messageId !== "string" || !MESSAGE_ID.test(messageId) || typeof sha256 !== "string" || !SHA256_HEX.test(sha256)
+				|| !Number.isSafeInteger(totalBytes) || (totalBytes as number) < 1 || totalParts !== Math.ceil((totalBytes as number) / partBytes)) {
+				throw new HttpError(400, "invalid_manifest", `A manifest needs a messageId (8-64 of A-Z a-z 0-9 _ -), totalBytes of at least 1, totalParts of ${partBytes}-byte parts and a lowercase hex sha256`);
+			}
+			const bytes = totalBytes as number;
+			if (bytes > maxBytes) throw new HttpError(413, "too_large", `The message is over this machine's ${maxBytes}-byte limit`);
+			const key = `${from.deviceId}/${messageId}`;
+			const held = incoming.get(key);
+			if (held) {
+				if (held.to === to && held.totalBytes === bytes && held.sha256 === sha256) return;
+				throw new HttpError(409, "message_conflict", "That message id was announced with another manifest");
+			}
+			const mine = [...incoming.values()].filter((entry) => entry.senderId === from.deviceId).length;
+			if (mine >= perSender || incoming.size >= total) throw new HttpError(409, "busy", "This machine holds too many incomplete messages; try again later");
+			const timer = setTimeout(() => incoming.delete(key), ttlMs);
+			timer.unref();
+			incoming.set(key, { senderId: from.deviceId, to, totalBytes: bytes, sha256, parts: new Array(totalParts as number).fill(undefined), received: 0, timer });
+		},
+		/** `stored` or `duplicate` for a part that does not complete the message; the assembled text and destination for the last one. */
+		store(body: Record<string, unknown>, from: IntercomSender): "stored" | "duplicate" | { to: string; text: string } {
+			const { messageId, index, data } = body;
+			if (typeof messageId !== "string" || !MESSAGE_ID.test(messageId)) throw new HttpError(400, "invalid_part", "messageId must be the announced message id");
+			const key = `${from.deviceId}/${messageId}`;
+			const entry = incoming.get(key);
+			if (!entry) throw new HttpError(410, "unknown_message", "No incomplete message has that id: it expired, completed, failed or was never announced");
+			const last = entry.parts.length - 1;
+			if (!Number.isSafeInteger(index) || (index as number) < 0 || (index as number) > last) throw new HttpError(400, "invalid_part", `index must be 0-${last}`);
+			const at = index as number;
+			if (entry.parts[at]) return "duplicate";
+			const expected = at === last ? entry.totalBytes - last * partBytes : partBytes;
+			const bytes = typeof data === "string" && BASE64.test(data) ? Buffer.from(data, "base64") : undefined;
+			if (bytes?.length !== expected) throw new HttpError(400, "invalid_part", `Part ${at} must carry exactly ${expected} bytes, base64`);
+			entry.parts[at] = bytes;
+			entry.received += 1;
+			if (entry.received < entry.parts.length) return "stored";
+			drop(key);
+			const assembled = Buffer.concat(entry.parts as Buffer[]);
+			if (createHash("sha256").update(assembled).digest("hex") !== entry.sha256) throw new HttpError(422, "checksum_mismatch", "The assembled message does not match its sha256; it was dropped");
+			let text: string;
+			// A byte order mark is kept: the text admitted is the one the sha256 covers.
+			try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(assembled); } catch { throw new HttpError(400, "invalid_message", "The assembled message is not UTF-8 text; it was dropped"); }
+			return { to: entry.to, text };
+		},
+		close(): void { for (const key of [...incoming.keys()]) drop(key); },
+	};
+}
+
+/** Answers an admission: 202 `admitted`, or its error. */
+function answerAdmission(res: ServerResponse, admission: IntercomAdmission): void {
+	// An answer outside ADMISSION_ANSWERS leaves `answer` undefined: the request handler turns that into a plain 500 `internal`.
+	const answer = ADMISSION_ANSWERS[admission];
+	if (answer.code === "admitted") return sendJson(res, answer.status, { status: answer.code });
+	throw new HttpError(answer.status, answer.code, answer.message);
+}
 
 function bearerToken(req: IncomingMessage): string | undefined {
 	const header = req.headers.authorization;
@@ -203,7 +317,7 @@ async function answerPairing(req: IncomingMessage, res: ServerResponse, path: st
 	return false;
 }
 
-async function answer(req: IncomingMessage, res: ServerResponse, options: IntercomBridgeOptions): Promise<void> {
+async function answer(req: IncomingMessage, res: ServerResponse, options: IntercomBridgeOptions, assembly: ReturnType<typeof createAssembly>): Promise<void> {
 	const path = requestPath(req);
 	if (options.pairing && await answerPairing(req, res, path, options.pairing)) return;
 	// Authorization first: an unknown route is not even named to a caller without the scope.
@@ -220,12 +334,22 @@ async function answer(req: IncomingMessage, res: ServerResponse, options: Interc
 		if (!isIntercomActivationId(body.to)) {
 			throw new HttpError(400, "invalid_destination", "to must be an activation id");
 		}
-		// An answer outside ADMISSION_ANSWERS leaves `answer` undefined: the request handler turns that into a plain 500 `internal`.
-		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text, { deviceId: principal.deviceId, name: principal.name })];
-		if (answer.code === "admitted") return sendJson(res, answer.status, { status: answer.code });
-		throw new HttpError(answer.status, answer.code, answer.message);
+		return answerAdmission(res, options.inbox.admit(body.to, body.text, { deviceId: principal.deviceId, name: principal.name }));
 	}
-	throw new HttpError(404, "not_found", "The intercom bridge serves only its list and send routes");
+	const from = { deviceId: principal.deviceId, name: principal.name };
+	if (path === INTERCOM_ROUTES.manifest) {
+		requireMethod(req, "POST");
+		assembly.announce(await readJsonBody(req, INTERCOM_LIMITS.bodyBytes), from);
+		return sendJson(res, 202, { status: "announced" });
+	}
+	if (path === INTERCOM_ROUTES.part) {
+		requireMethod(req, "POST");
+		const stored = assembly.store(await readJsonBody(req, PART_BODY_BYTES), from);
+		if (stored === "stored") return sendJson(res, 202, { status: "stored" });
+		if (stored === "duplicate") return sendJson(res, 200, { status: "duplicate" });
+		return answerAdmission(res, options.inbox.admit(stored.to, stored.text, from));
+	}
+	throw new HttpError(404, "not_found", "The intercom bridge serves only its list, send, manifest and part routes");
 }
 
 function listen(server: NetServer, host: string, port: number): Promise<number> {
@@ -266,11 +390,12 @@ export async function startIntercomBridge(options: IntercomBridgeOptions): Promi
 	if (!options.tls && !isLoopbackHost(host)) {
 		throw new Error(`The intercom bridge refuses to listen on ${host} without TLS: only loopback (127.0.0.0/8, ::1, localhost) may serve plain HTTP`);
 	}
+	const assembly = createAssembly(options);
 	const listener = createServeListener({
 		tls: options.tls,
 		setup: (server) => {
 			server.on("request", (req, res) => {
-				void answer(req, res, options).catch((error: unknown) => {
+				void answer(req, res, options, assembly).catch((error: unknown) => {
 					const httpError = error instanceof HttpError ? error : new HttpError(500, "internal", "The intercom request failed");
 					sendError(res, httpError.status, httpError.code, httpError.message);
 				});
@@ -283,6 +408,7 @@ export async function startIntercomBridge(options: IntercomBridgeOptions): Promi
 		port,
 		close() {
 			const { promise, resolve } = Promise.withResolvers<void>();
+			assembly.close();
 			listener.closeAllConnections();
 			listener.server.close(() => resolve());
 			return promise;

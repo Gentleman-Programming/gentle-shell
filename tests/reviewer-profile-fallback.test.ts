@@ -145,6 +145,7 @@ test("provider quota and 429 fixtures still advance an explicit chain", async ()
 		'429 {"type":"error","error":{"type":"rate_limit_error"}}',
 		"429 You exceeded your current quota (insufficient_quota)",
 		"429 insufficient_quota: monthly usage limit reached",
+		"429 rate limit exceeded",
 		"429 Too many concurrent connections",
 		"Rate limit exceeded: maximum concurrent connections reached",
 	]) {
@@ -154,6 +155,12 @@ test("provider quota and 429 fixtures still advance an explicit chain", async ()
 
 for (const [name, failure] of Object.entries({
 	eof: { errorMessage: "429 Too many concurrent connections: unexpected EOF while reading response body" },
+	incompleteRate: { errorMessage: "429 rate limit exceeded: unexpected EOF while reading response body" },
+	incompleteBody: { errorMessage: "Quota exceeded: incomplete response body" },
+	messageStatus: { errorMessage: "Quota exceeded: upstream returned 503 messages: gateway failure" },
+	longMessage: { errorMessage: "Quota exceeded: " + "x".repeat(4096) + " HTTP 503" },
+	longReason: { rawStopReason: "quota " + "x".repeat(4096) + " HTTP 503" },
+	excessCodes: { diagnostics: [...Array(8).fill({ error: { code: "quota" } }), { error: { code: 503 } }] },
 	closed: { errorMessage: "429 Too many concurrent connections: peer closed without sending complete message body" },
 	disconnected: { errorMessage: "429 Too many concurrent connections: remote disconnected without response" },
 	countOnly: { errorMessage: "Too many concurrent connections" },

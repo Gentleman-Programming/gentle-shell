@@ -447,9 +447,12 @@ function confirmedRefusal(category: TerminalErrorCategory): boolean {
 
 // A single signal can describe both a limit and a failed server. Only treat
 // numbers in status positions as HTTP errors, not e.g. "500 requests per day".
+const MAX_REFUSAL_SIGNAL = 4096;
+
 function conflictsWithRefusal(signal: unknown): boolean {
 	if (typeof signal !== "string") return false;
-	const text = signal.slice(0, 4096);
+	if (signal.length > MAX_REFUSAL_SIGNAL) return true;
+	const text = signal;
 	// Require status evidence, not a list of possible quota units. Some
 	// gateways substitute their own reason phrase (e.g. "502 Proxy Error").
 	for (const [, code, reason] of text.matchAll(/\(\s*(?!401\b|403\b|429\b)([45]\d\d)\b([^()]*)/g)) {
@@ -460,8 +463,9 @@ function conflictsWithRefusal(signal: unknown): boolean {
 			|| /^(?:error|failure)(?:\s*[:,;]|$)/.test(phrase)) return true;
 	}
 	return /(?:^\s*|\b(?:status(?:[\s_-]*code)?|http(?:\/[\d.]+)?|response|error)["']?\s*[:=]?\s*["']?)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(text)
-		|| /\b(?:returned|received|upstream)\s+5\d\d\b(?!\s+(?:requests?|tokens?|credits?|calls?|messages?|[\w-]+\s+per\s+\w+)\b)/i.test(text)
-		|| /unavailable|overloaded|server.?busy|(?:server|internal|transport).?(?:error|failure)|bad.?gateway|invalid.?request|bad request/i.test(text)
+		|| /\b(?:returned|received|upstream)\s+5\d\d\b(?!\s+(?:[\w-]+\s+per\s+\w+|(?:requests?|tokens?|credits?|calls?|messages?)(?:\s+in the last \w+)?)\.?\s*$)/i.test(text)
+		|| /unavailable|overloaded|server.?busy|(?:gateway|server|internal|transport).?(?:error|failure)|bad.?gateway|invalid.?request|bad request/i.test(text)
+		|| /\beof\b|end of (?:file|stream)|(?:incomplete|truncated|premature)(?: response| body| read| close| end)/i.test(text)
 		|| /time.?out|timed out|deadline exceeded|connection|connect.?error|stream.?reset|network|socket|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|other side closed/i.test(text);
 }
 
@@ -469,7 +473,9 @@ function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | 
 	if (!Array.isArray(assistant.content) || assistant.content.length || assistant.usage?.output || assistant.usage?.reasoning) return;
 	// The shared classifier chooses one category by priority. A quota hint
 	// must not hide an invalid request or a gateway failure in another field.
-	const codes = Array.isArray(assistant.diagnostics) ? assistant.diagnostics.slice(0, 8) : [];
+	// A partial scan cannot rule out contradictory evidence.
+	const codes = Array.isArray(assistant.diagnostics) ? assistant.diagnostics : [];
+	if (codes.length > 8) return;
 	if (conflictsWithRefusal(assistant.rawStopReason) || codes.some(diagnostic => conflictsWithRefusal(diagnostic?.error?.code))) return;
 	const signals = [
 		{ rawStopReason: assistant.rawStopReason },
@@ -479,11 +485,11 @@ function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | 
 		const category = assistantErrorCategory({ stopReason: "error", ...signal });
 		if (category !== TERMINAL_ERROR_CATEGORY.UNAVAILABLE && !confirmedRefusal(category)) return;
 	}
-	const message = typeof assistant.errorMessage === "string" ? assistant.errorMessage.slice(0, 4096) : "";
+	const message = typeof assistant.errorMessage === "string" ? assistant.errorMessage : "";
+	if (message.length > MAX_REFUSAL_SIGNAL) return;
 	// Accept only a complete limit response. Extra text could describe a
 	// transport failure after the request was accepted (e.g. unexpected EOF).
-	if (message === assistant.errorMessage
-		&& /^(?:HTTP )?(?:429[: ]+|rate limit exceeded: )(?:too many|maximum) concurrent connections(?: reached)?\.?$/i.test(message)) {
+	if (/^(?:HTTP )?(?:429[: ]+|rate limit exceeded: )(?:too many|maximum) concurrent connections(?: reached)?\.?$/i.test(message)) {
 		return TERMINAL_ERROR_CATEGORY.RATE_LIMIT;
 	}
 	if (conflictsWithRefusal(message)) return;

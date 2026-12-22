@@ -3575,7 +3575,42 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// blocked too. A substitution with no `check-ignore` word
 	// (`xargs cat < <(echo ...)`) is not this rule's surface.
 	const processSubstitutionCheckIgnore = (scanCommand.includes("<(") || scanCommand.includes(">(")) && /(?:^|[^A-Za-z0-9-])check-ignore(?:[^A-Za-z0-9-]|$)/.test(scanCommand);
-	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || functionSourceForwarding || embeddedDefinitionPresent || processSubstitutionCheckIgnore;
+	// Exported earlier-segment `GIT_CONFIG_*` assignments forfeit the
+	// exemption line-wide (verifier #14, PR #3970): the round-13 prefix
+	// rule in `checkIgnoreSegment` only saw assignments in the
+	// check-ignore segment's own prefix, so `export
+	// GIT_CONFIG_GLOBAL=evilcfg; git check-ignore ...` (and the
+	// `declare -x`/`typeset -x`/`GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_COUNT`
+	// trio spellings) put the value in the child git environment, where
+	// git executed the injected `core.fsmonitor` config — bash-verified
+	// leak on existing and missing operands alike. The scan keys off an
+	// export-family effective head (`export`/`declare`/`local`/
+	// `readonly`/`typeset`, the `PATH_DECLARERS` set above, via the
+	// existing wrapper stripping) carrying either a `GIT_CONFIG`
+	// assignment argument or a bare `GIT_CONFIG*` name argument. The
+	// bare form covers the assignment-then-re-export spelling
+	// (`GIT_CONFIG_GLOBAL=evilcfg; export GIT_CONFIG_GLOBAL`) with no
+	// cross-segment name tracking. Accepted allowance-only over-blocks,
+	// all name-based (values and segment order are not evaluated): a
+	// bare export of an unset name (a bash no-op), `export -n`, a benign
+	// `GIT_CONFIG_COUNT=0`, `declare` without `-x` (no export in bash),
+	// and an export after the check-ignore segment. A standalone
+	// UNEXPORTED assignment segment (`GIT_CONFIG_GLOBAL=evilcfg; git
+	// check-ignore ...`) is not an export-family head and keeps the
+	// allowance — bash-proven non-leaking, since an unexported shell
+	// variable never reaches the child git environment; a `GIT_CONFIG`
+	// word in argument position (`echo GIT_CONFIG_GLOBAL`) likewise
+	// keeps it. The `env`-prefix spelling is not covered here but was
+	// already blocked on both operands (an `env`-headed segment earns
+	// no check-ignore recognition), unchanged.
+	const GIT_CONFIG_ASSIGNMENT = /^GIT_CONFIG(?:_|$)[A-Za-z0-9_]*(\[[^\]]*\])?\+?=/;
+	const GIT_CONFIG_BARE_NAME = /^GIT_CONFIG(?:_[A-Za-z0-9_]*)?(?:\[[^\]]*\])?$/;
+	const gitConfigExportPresent = scanDetailedSegments.some((segment) => {
+		const headIndex = effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0);
+		if (!PATH_DECLARERS.has(commandName(segment.words[headIndex] ?? ""))) return false;
+		return segment.words.slice(headIndex + 1).some((word) => GIT_CONFIG_ASSIGNMENT.test(word) || GIT_CONFIG_BARE_NAME.test(word));
+	});
+	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || functionSourceForwarding || embeddedDefinitionPresent || processSubstitutionCheckIgnore || gitConfigExportPresent;
 	// Directory changes read off the scan segments for the same
 	// continuation reason as the heads above (`c\\<LF>d sub`): aligned by
 	// segment index when the scan kept the segment count, otherwise any

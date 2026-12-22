@@ -989,3 +989,68 @@ test("config-env PARAMETERS/GLOBAL/SYSTEM and pipeline-variant bypasses forfeit 
 		]) assert.equal(await call("bash", { command }), undefined, command);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #14 on PR #3970 (gentle-shell#3962): the round-13
+// `GIT_CONFIG` prefix rule only saw assignments in the check-ignore
+// segment's own prefix, so an exported `GIT_CONFIG_*` in an EARLIER
+// segment (`export GIT_CONFIG_GLOBAL=evilcfg; git check-ignore ...`,
+// the `declare -x`/`typeset -x` spellings, `GIT_CONFIG_PARAMETERS`,
+// and the `GIT_CONFIG_COUNT`/`KEY_*`/`VALUE_*` trio) reached the child
+// git environment and executed the injected `core.fsmonitor` config
+// (bash-verified leak via the evilcfg fixture). Any export-family
+// segment (`export`/`declare`/`local`/`readonly`/`typeset`, via the
+// existing wrapper stripping) carrying a `GIT_CONFIG` assignment or a
+// bare `GIT_CONFIG*` name now forfeits line-wide, folded into
+// `gitRedefined`: the bare form covers the assignment-then-re-export
+// spelling (`GIT_CONFIG_GLOBAL=evilcfg; export GIT_CONFIG_GLOBAL`)
+// without tracking which segment assigned the name. Accepted
+// allowance-only over-blocks, stated: a bare export of an unset name
+// is a no-op in bash but still forfeits (name-based, provenance not
+// evaluated); `declare -x GIT_CONFIG_COUNT=0` forfeits though the
+// value is benign; an export AFTER the check-ignore segment forfeits
+// though it cannot affect the already-run git (the scan is
+// line-wide, segment order is not evaluated), consistent with the
+// other line-wide forfeits. Dispositions proven in bash and pinned
+// below: a standalone UNEXPORTED assignment leaks nothing (the shell
+// variable never reaches the child git environment) and stays
+// allowed; `echo GIT_CONFIG_GLOBAL` is data in a non-export segment
+// and stays allowed; the `env`-prefix form was already blocked on
+// both operands before this round (an `env`-headed segment is never
+// check-ignore recognition) and is unchanged.
+test("exported earlier-segment GIT_CONFIG assignments forfeit the check-ignore exemption (#3962, verifier #14 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		const call = safetyToolCall(project);
+		for (const [command, path] of [
+			["export GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.missing", ".env.missing"],
+			["declare -x GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["typeset -x GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export GIT_CONFIG_SYSTEM=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=cat .env.local'\"; git check-ignore .env.local", ".env.local"],
+			["export GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=cat .env.local'\"; git check-ignore .env.missing", ".env.missing"],
+			["export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0=core.fsmonitor; export GIT_CONFIG_VALUE_0='cat .env.local'; git check-ignore .env.local", ".env.local"],
+			["GIT_CONFIG_GLOBAL=evilcfg; export GIT_CONFIG_GLOBAL; git check-ignore .env.local", ".env.local"],
+			["export GIT_CONFIG_GLOBAL; git check-ignore .env.local", ".env.local"],
+			["declare -x GIT_CONFIG_COUNT=0; git check-ignore .env.local", ".env.local"],
+			["git check-ignore .env.local; export GIT_CONFIG_GLOBAL=evilcfg", ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Preserve blocked: the same-segment prefix form (round 13) and
+		// the `env`-prefix form (blocked on both operands already).
+		assert.deepEqual(await call("bash", { command: "GIT_CONFIG_GLOBAL=evilcfg git check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.deepEqual(await call("bash", { command: "env GIT_CONFIG_GLOBAL=evilcfg git check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.deepEqual(await call("bash", { command: "env GIT_CONFIG_GLOBAL=evilcfg git check-ignore .env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
+		// Preserve allowed: unexported standalone assignment (bash-proven
+		// no leak), `GIT_CONFIG_GLOBAL` as echo data, a non-GIT_CONFIG
+		// export, and the plain forms.
+		for (const command of [
+			"GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local",
+			"echo GIT_CONFIG_GLOBAL; git check-ignore .env.local",
+			"export FOO=bar; git check-ignore .env.local",
+			"git check-ignore .env.local",
+			"git check-ignore .env.missing",
+		]) assert.equal(await call("bash", { command }), undefined, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

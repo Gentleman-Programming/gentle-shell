@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isExactMcpId, hasLocalToolsPolicy, LOCAL_TOOLS_MARKER, parseAgentDefinition } from "./agents-config.ts";
 import { resolveGentlePiAgentHome } from "./agent-home.ts";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -111,23 +112,24 @@ export type ManagedAssetsManifestReadResult =
 	| { status: "invalid" }
 	| { status: "valid"; manifest: ManagedAssetsManifest };
 
+function isAssetHashMap(value: unknown): value is Record<string, string> {
+	return isRecord(value) && Object.values(value).every(hash => typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash));
+}
+
 export function readManagedAssetsManifestResult(path: string): ManagedAssetsManifestReadResult {
-	if (!existsSync(path)) return { status: "missing" };
 	try {
+		const entry = lstatSync(path, { throwIfNoEntry: false });
+		if (!entry) return { status: "missing" };
+		if (!statSync(path).isFile()) return { status: "invalid" };
 		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
 		if (
 			!isRecord(parsed) ||
 			parsed.schemaVersion !== MANAGED_ASSETS_SCHEMA_VERSION ||
-			!isRecord(parsed.assets)
+			!isAssetHashMap(parsed.assets)
 		) {
 			return { status: "invalid" };
 		}
-		const assets = Object.fromEntries(
-			Object.entries(parsed.assets).filter(
-				(entry): entry is [string, string] => typeof entry[1] === "string",
-			),
-		);
-		return { status: "valid", manifest: { schemaVersion: MANAGED_ASSETS_SCHEMA_VERSION, assets } };
+		return { status: "valid", manifest: { schemaVersion: MANAGED_ASSETS_SCHEMA_VERSION, assets: parsed.assets } };
 	} catch {
 		return { status: "invalid" };
 	}
@@ -348,7 +350,58 @@ function migrateLegacyAssetContent(
 	return updateAgentFrontmatterRouting(packagedContent, routingLines);
 }
 
+function simpleToolsField(field: string): boolean {
+	const [first, ...items] = field.split("\n");
+	const value = first.slice("tools:".length).trim();
+	const simpleId = (id: string) => /^(?:[\w.-]+|"[\w.-]+"|'[\w.-]+')$/.test(id.trim());
+	if (items.length) {
+		return !value && items.every(line => {
+			const item = line.replace(/^[ \t]*-[ \t]+/, "").trim();
+			return item === '"*": false' || simpleId(item);
+		});
+	}
+	if (value === "[]") return true;
+	const list = value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
+	return list.split(",").every(simpleId);
+}
+
+// A body hash proves provenance of the instructions, not the tool grants.
+// Keep the local policy with the file so routing writes and missing manifests
+// cannot turn it into a managed copy, even if a later package matches it.
+function refreshLocalAgent(key: string, installed: string, packaged: string, warnings: string[]): string | undefined {
+	const previous = parseAgentDefinition(installed, key, "global");
+	const body = agentBody(installed);
+	const header = installed.slice(0, -body.length);
+	const fields = header.match(/^tools:.*(?:\n[ \t]*-[ \t].+)*/gm);
+	if ("error" in previous || key !== `agents/${previous.name}.md` || fields?.length !== 1 ||
+		!simpleToolsField(fields[0]) ||
+		previous.tools.some(tool => tool !== '"*": false' && !/^[\w.-]+$/.test(tool))) {
+		warnings.push(`${key}: cannot safely parse local tools. Instructions unchanged; review the frontmatter before updating.`);
+		return undefined;
+	}
+	const held = new Set(previous.tools.filter(tool => !isExactMcpId(tool) && /^(?:mcp$|mcp__|list_mcp_resources$|list_mcp_resource_templates$|read_mcp_resource$)/.test(tool)));
+	const kept = previous.tools.filter(tool => !held.has(tool));
+	if (!kept.length) kept.push('"*": false');
+	const lines = ["tools:", ...kept.map(tool => `  - ${tool}`)];
+	if (!hasLocalToolsPolicy(installed)) lines.push(LOCAL_TOOLS_MARKER);
+	if (held.size) lines.push(`# Quarantined MCP selectors: ${[...held].join(", ")}`);
+	// A comment can split a YAML list without ending it in the runtime parser.
+	// Never write a partial replacement that leaves a second active grant.
+	const next = header.replace(fields[0], lines.join("\n")) + agentBody(packaged);
+	const parsed = parseAgentDefinition(next, key, "global");
+	if ("error" in parsed || parsed.tools.length !== kept.length || parsed.tools.some((tool, i) => tool !== kept[i])) {
+		warnings.push(`${key}: ambiguous tools. Instructions unchanged; review the frontmatter before updating.`);
+		return undefined;
+	}
+	warnings.push(`${key}: updated instructions with local tools only. ` + (held.size
+		? "MCP selectors quarantined in the agent file. Review and restore approved IDs via tools.json."
+		: "Review tools.json before granting new package tools."));
+	return next;
+}
+
 function replaceManagedAssetFileAtomically(path: string, content: string): void {
+	// Replace the linked file, not the dotfiles symlink itself.
+	if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) path = realpathSync(path);
 	const temporaryPath = join(dirname(path), `.${randomUUID()}.tmp`);
 	let mode: number | undefined;
 	try {
@@ -373,6 +426,26 @@ function replaceManagedAssetFileAtomically(path: string, content: string): void 
 	}
 }
 
+function agentOwnershipKey(installedPath: string): string | undefined {
+	const relativePath = relative(join(gentlePiAgentHome(), "agents"), installedPath);
+	if (
+		relativePath.length === 0 ||
+		relativePath === ".." ||
+		relativePath.startsWith(`..${sep}`) ||
+		isAbsolute(relativePath)
+	) {
+		return undefined;
+	}
+	return `agents/${relativePath.split(sep).join("/")}`;
+}
+
+export function isPackagedAgentPath(path: string): boolean {
+	const key = agentOwnershipKey(path);
+	return key !== undefined && getPackageAssetOwner(key) !== undefined;
+}
+
+export const INVALID_ROUTING_OWNERSHIP = "Cannot verify managed-assets.json. Repair or restore it before changing agent routing.";
+
 export function updatePackageManagedSddAgentOwnership(
 	installedPath: string,
 	previousContent: string,
@@ -380,29 +453,29 @@ export function updatePackageManagedSddAgentOwnership(
 	lockOptions?: PackageAssetInstallLockOptions,
 ): boolean {
 	const agentHome = gentlePiAgentHome();
-	const relativePath = relative(join(agentHome, "agents"), installedPath);
-	if (
-		relativePath.length === 0 ||
-		relativePath === ".." ||
-		relativePath.startsWith(`..${sep}`) ||
-		isAbsolute(relativePath)
-	) {
-		return false;
-	}
-	const ownershipKey = `agents/${relativePath.split(sep).join("/")}`;
+	const ownershipKey = agentOwnershipKey(installedPath);
+	if (!ownershipKey) return false;
 	return withManagedAssetsLock(agentHome, () => {
 		const manifestPath = join(agentHome, "gentle-ai", MANAGED_ASSETS_MANIFEST);
-		const manifest = readManagedAssetsManifest(manifestPath);
-		if (manifest.assets[ownershipKey] !== managedAssetHash(previousContent)) {
-			return false;
+		const read = readManagedAssetsManifestResult(manifestPath);
+		const packaged = getPackageAssetOwner(ownershipKey) !== undefined;
+		if (read.status === "invalid" && packaged) {
+			throw new Error(INVALID_ROUTING_OWNERSHIP);
 		}
+		const manifest = read.status === "valid" ? read.manifest : emptyManagedAssetsManifest();
+		const managed = !hasLocalToolsPolicy(previousContent) && manifest.assets[ownershipKey] === managedAssetHash(previousContent);
+		if (!managed && !packaged) return false;
+
+		// A completed refresh can have quarantined grants since the caller read
+		// the file. Never hand a stale snapshot back to the unlocked fallback.
 		const installedContent = readFileSync(installedPath, "utf8");
-		// The next-content branch preserves the prior internal caller contract:
-		// callers that wrote the file before this function still receive a managed
-		// manifest update. New callers take the previous-content branch below so
-		// the file and manifest update share this lock.
 		if (installedContent !== nextContent && installedContent !== previousContent) {
-			return false;
+			throw new Error("Agent changed during routing update. Reload the agent and retry.");
+		}
+		if (!managed) {
+			// Local policy remains local; serialize this write with the installer too.
+			if (installedContent !== nextContent) replaceManagedAssetFileAtomically(installedPath, nextContent);
+			return true;
 		}
 		try {
 			if (installedContent === previousContent) {
@@ -437,20 +510,22 @@ export function hasPackageAssetOwnerInstallation(owner: PackageAssetOwner): bool
 		);
 }
 
+export function readPackageOwnership(): ManagedAssetsManifestReadResult {
+	return readManagedAssetsManifestResult(join(gentlePiAgentHome(), "gentle-ai", MANAGED_ASSETS_MANIFEST));
+}
+
 export function isPackageManagedSddAsset(
 	installedPath: string,
 	ownershipKey: string,
+	ownership = readPackageOwnership(),
 ): boolean {
-	const manifest = readManagedAssetsManifest(
-		join(gentlePiAgentHome(), "gentle-ai", MANAGED_ASSETS_MANIFEST),
-	);
+	if (ownership.status !== "valid") return false;
+	const manifest = ownership.manifest;
 	const expectedHash = manifest.assets[ownershipKey];
 	if (expectedHash === undefined || !existsSync(installedPath)) return false;
 	try {
-		return (
-			managedAssetHash(readFileSync(installedPath, "utf8")) ===
-			expectedHash
-		);
+		const content = readFileSync(installedPath, "utf8");
+		return !hasLocalToolsPolicy(content) && managedAssetHash(content) === expectedHash;
 	} catch {
 		return false;
 	}
@@ -464,7 +539,8 @@ function copyDirectoryFiles(
 	force: boolean,
 	manifest: ManagedAssetsManifest,
 	legacyAssetHashes: (() => Readonly<Record<string, readonly string[]>>) | undefined,
-	selected?: ReadonlySet<string>,
+	selected: ReadonlySet<string> | undefined,
+	warnings: string[],
 ): { copied: number; skipped: number } {
 	if (!existsSync(sourceDir)) return { copied: 0, skipped: 0 };
 	let cachedBodyHistory: Record<string, readonly string[]> | undefined;
@@ -488,6 +564,7 @@ function copyDirectoryFiles(
 				manifest,
 				legacyAssetHashes,
 				selected,
+				warnings,
 			);
 			copied += child.copied;
 			skipped += child.skipped;
@@ -496,7 +573,7 @@ function copyDirectoryFiles(
 		if (!entry.isFile() || (selected && !selected.has(ownershipKey))) continue;
 		const source = readFileSync(sourcePath, "utf8");
 		let nextSource = source;
-		let keepsLocalRouting = false;
+		let keepsLocalPolicy = false;
 		if (existsSync(targetPath)) {
 			if (!force) {
 				skipped += 1;
@@ -509,6 +586,8 @@ function copyDirectoryFiles(
 			} catch {
 				installedContent = undefined;
 			}
+			// Local policy is sticky even when a routing writer has re-hashed it.
+			const restricted = ownershipKey.startsWith("agents/") && installedContent !== undefined && hasLocalToolsPolicy(installedContent);
 			const installedHash = installedContent === undefined
 				? undefined
 				: managedAssetHash(installedContent);
@@ -517,7 +596,7 @@ function copyDirectoryFiles(
 				: managedAssetHash(
 						legacyComparableAssetContent(ownershipKey, installedContent),
 					);
-			const legacyHashes = managedHash === undefined
+			const legacyHashes = !restricted && managedHash === undefined
 				? legacyAssetHashes?.()[ownershipKey]
 				: undefined;
 			if (
@@ -532,17 +611,21 @@ function copyDirectoryFiles(
 				);
 			} else if (
 				installedContent !== undefined &&
-				installedHash !== managedHash &&
+				(restricted || installedHash !== managedHash) &&
 				// Only outdated instructions are refreshed; a frontmatter edit on the
 				// current agent (routing, tool allowlist) keeps the local-edit rules below.
 				agentBody(installedContent) !== agentBody(source) &&
 				hasShippedAgentBody(ownershipKey, installedContent, bodyHistory)
 			) {
-				nextSource = migrateLegacyAssetContent(ownershipKey, installedContent, source);
-				// Saved model config owns managed routing and a refresh resets it, so a
-				// copy carrying its own routing stays unmanaged to keep that routing.
-				keepsLocalRouting = nextSource !== source;
-			} else if (managedHash === undefined) {
+				const refreshed = refreshLocalAgent(ownershipKey, installedContent, source, warnings);
+				delete manifest.assets[ownershipKey];
+				if (!refreshed) {
+					skipped += 1;
+					continue;
+				}
+				nextSource = refreshed;
+				keepsLocalPolicy = true;
+			} else if (restricted || managedHash === undefined) {
 				delete manifest.assets[ownershipKey];
 				skipped += 1;
 				continue;
@@ -555,8 +638,9 @@ function copyDirectoryFiles(
 				nextSource = migrateLegacyAssetContent(ownershipKey, installedContent, source);
 			}
 		}
-		writeFileSync(targetPath, nextSource);
-		if (keepsLocalRouting) delete manifest.assets[ownershipKey];
+		if (keepsLocalPolicy) replaceManagedAssetFileAtomically(targetPath, nextSource);
+		else writeFileSync(targetPath, nextSource);
+		if (keepsLocalPolicy) delete manifest.assets[ownershipKey];
 		else manifest.assets[ownershipKey] = managedAssetHash(nextSource);
 		copied += 1;
 	}
@@ -631,7 +715,7 @@ export function installPackageAssets(
 	force: boolean,
 	owners?: readonly PackageAssetOwner[],
 	lockOptions?: PackageAssetInstallLockOptions,
-): { agents: number; chains: number; support: number; skipped: number } {
+): { agents: number; chains: number; support: number; skipped: number; warnings?: string[]; blocked?: boolean } {
 	const agentHome = gentlePiAgentHome();
 	return withManagedAssetsLock(agentHome, () => {
 		const selected = owners === undefined ? undefined : new Set(
@@ -644,7 +728,13 @@ export function installPackageAssets(
 			legacyAssetHashes = () =>
 				(cachedLegacyAssetHashes ??= readLegacyManagedAssetHashes());
 		}
-		const manifest = readManagedAssetsManifest(manifestPath);
+		const read = readManagedAssetsManifestResult(manifestPath);
+		if (read.status === "invalid") {
+			return { agents: 0, chains: 0, support: 0, skipped: 0, blocked: true,
+				warnings: ["Cannot read gentle-ai/managed-assets.json safely. No assets updated. Back up the file and repair or restore it."] };
+		}
+		const warnings: string[] = [];
+		const manifest = read.status === "valid" ? read.manifest : emptyManagedAssetsManifest();
 		removeRetiredManagedAssets(agentHome, manifest, selected);
 		const agents = copyDirectoryFiles(
 			join(ASSETS_DIR, "agents"),
@@ -654,6 +744,7 @@ export function installPackageAssets(
 			manifest,
 			legacyAssetHashes,
 			selected,
+			warnings,
 		);
 		const chains = copyDirectoryFiles(
 			join(ASSETS_DIR, "chains"),
@@ -663,6 +754,7 @@ export function installPackageAssets(
 			manifest,
 			legacyAssetHashes,
 			selected,
+			warnings,
 		);
 		const support = copyDirectoryFiles(
 			join(ASSETS_DIR, "support"),
@@ -672,10 +764,12 @@ export function installPackageAssets(
 			manifest,
 			legacyAssetHashes,
 			selected,
+			warnings,
 		);
 		mkdirSync(dirname(manifestPath), { recursive: true });
-		writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+		replaceManagedAssetFileAtomically(manifestPath, JSON.stringify(manifest, null, 2));
 		return {
+			...(warnings.length ? { warnings } : {}),
 			agents: agents.copied,
 			chains: chains.copied,
 			support: support.copied,

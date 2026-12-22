@@ -3210,9 +3210,14 @@ test("delegation target in prose requires an explicit external selector before l
 		await assert.rejects(dispatch(`Repository: ${linked}`), /repository_root/);
 		ctx.hasUI = true;
 		assert.equal(runtime.children.length, 0);
+		for (const delimiter of [", ", ";"]) {
+			await assert.rejects(dispatch(`repo: /otro para comparar${delimiter}cwd: "${foreign}"`), /workspace_root/);
+		}
 		const reference = await dispatch("repo: /otro para comparar");
 		assert.equal((reference.details.gentleAgents as { cwd: string }).cwd, parent);
 		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:") && dialog.endsWith(`run in ${parent}?`)).length, 1);
+		const punctuated = await dispatch(`cwd: "${join(parent, "a, b; c")}"`);
+		assert.equal((punctuated.details.gentleAgents as { cwd: string }).cwd, parent);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
 		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
 		const local = await dispatch(`Work in "${parent}". Compare documentation with "${foreign}".`);
@@ -8774,7 +8779,14 @@ test("parallel writers are admitted only with disjoint Allowed edit surfaces end
 		assert.fail(`task ${id} never completed`);
 	};
 	try {
-		const app = taskId(await run("gentle-ai-worker", scoped("src/app.ts")));
+		const structured = (entries: string[]) => h.tools.get("subagent_run")!.execute("run", {
+			agent: "gentle-ai-worker", task: "Write it.", allowed_edit_surfaces: entries, mode: "background",
+		}, undefined, undefined, ctx);
+		await assert.rejects(structured(["src/app.ts (the entry point)"]), /allowed_edit_surfaces/);
+		const app = taskId(await structured(["src/app.ts", "`docs/a b.md`"]));
+		await tick();
+		const prompt = String(runtime.children[0].written.find(frame => typeof frame.message === "string")?.message);
+		assert.match(prompt, /^Write it\.\n\n## Allowed edit surfaces\n`docs\/a b\.md`\n`src\/app\.ts`\n/);
 		const other = taskId(await run("gentle-ai-worker", scoped("`src/other.ts`")));
 		await tick();
 		assert.equal(runtime.children.length, 2, "disjoint writers run concurrently");

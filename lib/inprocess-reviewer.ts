@@ -450,7 +450,7 @@ function confirmedRefusal(category: TerminalErrorCategory): boolean {
 const MAX_REFUSAL_SIGNAL = 4096;
 // Only a complete count of metered units can disambiguate "returned 5xx".
 // Unknown units and trailing diagnostics stay single-shot.
-const USAGE_COUNT_SUFFIX = /^\s+(?:requests?|tokens?|credits?|calls?|messages?|operations?)(?:\s+(?:per|in the last)\s+(?:\d+\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))?\.?\s*$/i;
+const USAGE_COUNT_SUFFIX = /^\s+(?:requests?|tokens?|credits?|calls?|messages?|operations?)(?:\s+(?:per|in the last)\s+(?:\d+(?:\.\d+)?\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))?\.?\s*$/i;
 
 function conflictsWithRefusal(signal: unknown): boolean {
 	if (typeof signal !== "string") return false;

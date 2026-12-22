@@ -133,6 +133,7 @@ for (const amount of [
 	"(500 error-free requests per day)", "(500 requests before failure)", "(500 failure reports)",
 	"upstream returned 500 messages per day", "received 500 operations per minute",
 	"received 500 requests in the last 60 seconds", "received 500 requests per 10 minutes",
+	"received 500 requests in the last 1.5 hours",
 ]) {
 	test(`a quota amount is not an HTTP server status: ${amount}`, async () => {
 		const result = await review("allowance", { ...quota, errorMessage: `Quota exceeded: ${amount}` });

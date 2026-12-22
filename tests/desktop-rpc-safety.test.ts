@@ -756,3 +756,33 @@ test("nameref spelling variants acquiring PATH forfeit the check-ignore exemptio
 		assert.equal(await call("bash", { command: "read FOO <<< PATH; git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #11 on PR #3970 (gentle-shell#3962): a nameref acquires PATH
+// through a value that merely CONTAINS literal `PATH` as a
+// non-identifier-bounded substring — a `${UNSET:-PATH}` default, a
+// `$(printf %s PATH)` substitution, an ANSI-C `$'PATH\0junk'` (NUL
+// truncates to PATH), or a `%b` argument stopped by `\c` — instead of
+// the exact token `PATH`. The intersection rule must read the value
+// pieces with a `(^|[^A-Za-z0-9_])PATH([^A-Za-z0-9_]|$)` boundary, so a
+// larger identifier such as `PATHWAY` never counts.
+test("nameref PATH-valued larger-value spellings forfeit the check-ignore exemption (#3962, verifier #11 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"declare -n ref; ref=${VERIFY_UNSET:-PATH}; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; ref=$(printf %s PATH); ref=./evilbin; git check-ignore .env.local",
+			'declare -n ref; printf -v ref \'%s\' "$(printf %s PATH)"; ref=./evilbin; git check-ignore .env.local',
+			'declare -n ref; read ref <<< "$(printf %s PATH)"; ref=./evilbin; git check-ignore .env.local',
+			"declare -n ref; printf -v ref '%s' ${VERIFY_UNSET:-PATH}; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; read ref <<< ${VERIFY_UNSET:-PATH}; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; ref=$'PATH\\0junk'; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref '%b' 'PATH\\c'; ref=./evilbin; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: `PATHWAY` is one larger identifier — the boundary rule
+		// must not count it, and the round-11 benign printf stays allowed.
+		assert.equal(await call("bash", { command: "declare -n ref; ref=PATHWAY; ref=./evilbin; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "printf -v ref '%s' hello; declare -n ref; ref=./evilbin; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

@@ -3277,6 +3277,27 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// also PATH-valued: fail-closed forfeit when combined with a nameref
 	// declaration is acceptable, standalone it keeps the allowance via
 	// the intersection gate.
+	// Verifier #11 (PR #3970): a write is also PATH-valued when its value
+	// merely CONTAINS literal `PATH` as a non-identifier-bounded piece
+	// (`(^|[^A-Za-z0-9_])PATH([^A-Za-z0-9_]|$)` per token/piece):
+	// `${UNSET:-PATH}` / `${UNSET-PATH}` defaults, a `$(printf %s PATH)`
+	// substitution (quoted, one token carrying the bounded PATH; or
+	// unquoted, where the tokenizer splits at `(` so an assignment value
+	// arrives truncated at `$` — `ref=$` — and the PATH token heads the
+	// following substitution segment), the normalized ANSI-C inner
+	// `PATH\0junk` (`$'PATH\0junk'` truncates at the NUL to `PATH`; the
+	// main scan tokenizes that inner text unquoted, so its `\` escape
+	// would be dropped (`PATH0junk`) — a supplementary pass below
+	// re-tokenizes with ANSI-C backslashes doubled so the bounded piece
+	// survives), and
+	// a `printf -v` `%b` argument `PATH\c` (stops at `\c`). The boundary
+	// keeps a larger identifier such as `PATHWAY` from counting. An
+	// expansion `$PATH` matches too (`$` is the boundary): accepted
+	// allowance-only over-block, since this lexical guard cannot tell a
+	// literal piece from an expansion. Accepted residuals unchanged:
+	// hex-escaped assembly (`$'\x50\x41\x54\x48'`, `P$'\x41'TH`,
+	// `printf '%s%s%s%s' P A T H` split args), quoted `bash -c` payloads,
+	// and runtime-assembled names/targets with no literal `PATH` piece.
 	// Either signal alone keeps the allowance (`ref=PATH` with no `-n`
 	// declaration, `printf -v ref PATH` with no declaration,
 	// `declare -n ref` never pointed at `PATH`), as does a non-PATH
@@ -3300,21 +3321,36 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			const name = word.replace(/\[[^\]]*\]$/, "").replace(/\+$/, "");
 			return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : undefined;
 		};
-		const collectPathValuedAssignment = (word: string): void => {
+		const PATH_VALUE_PIECE = /(?:^|[^A-Za-z0-9_])PATH(?:[^A-Za-z0-9_]|$)/;
+		const valueCarriesPath = (value: string): boolean => PATH_VALUE_PIECE.test(value);
+		const collectPathValuedAssignment = (word: string, segmentIndex: number, segments: typeof scanDetailedSegments): void => {
 			const entry = assignmentEntry(word);
-			if (entry && PATH_TARGET.test(entry.value)) pathValued.add(entry.name);
+			if (!entry) return;
+			if (PATH_TARGET.test(entry.value) || valueCarriesPath(entry.value)) {
+				pathValued.add(entry.name);
+				return;
+			}
+			// Verifier #11: an unquoted `$(...)` split at `(` truncates the
+			// value at `$` (`ref=$(printf %s PATH)` reads `ref=$` + a
+			// following `printf %s PATH` segment); a bounded PATH token
+			// anywhere in that next segment makes the name PATH-valued.
+			if (entry.value.endsWith("$")) {
+				const next = segments[segmentIndex + 1];
+				if (next?.words.some((nextWord) => valueCarriesPath(nextWord))) pathValued.add(entry.name);
+			}
 		};
-		for (let segmentIndex = 0; segmentIndex < scanDetailedSegments.length; segmentIndex += 1) {
-			const segment = scanDetailedSegments[segmentIndex] as (typeof scanDetailedSegments)[number];
+		const collectIntersection = (segments: typeof scanDetailedSegments): void => {
+		for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex += 1) {
+			const segment = segments[segmentIndex] as (typeof scanDetailedSegments)[number];
 			const startIndex = segment.afterRedirection ? 1 : 0;
 			const headIndex = effectiveCommandIndex(segment.words, startIndex);
 			const head = commandName(segment.words[headIndex] ?? "");
 			const args = segment.words.slice(headIndex + 1);
-			for (const word of segment.words.slice(startIndex, headIndex)) collectPathValuedAssignment(word);
+			for (const word of segment.words.slice(startIndex, headIndex)) collectPathValuedAssignment(word, segmentIndex, segments);
 			const headWord = segment.words[headIndex];
-			if (headWord !== undefined) collectPathValuedAssignment(headWord);
+			if (headWord !== undefined) collectPathValuedAssignment(headWord, segmentIndex, segments);
 			if (PATH_DECLARERS.has(head)) {
-				for (const word of args) collectPathValuedAssignment(word);
+				for (const word of args) collectPathValuedAssignment(word, segmentIndex, segments);
 			}
 			if (PATH_NAME_REF_DECLARERS.has(head)) {
 				let hasNamerefOption = false;
@@ -3356,8 +3392,11 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 					// Verifier #10 (PR #3970): any later exact `PATH` token
 					// (covers `'%q' PATH` as well as '%s'/'%b'), or a format
 					// token containing substring `PATH` (`'%sPATH'`), makes
-					// the target PATH-valued. See the over-block comment above.
-					if (args.slice(afterTarget + 1).includes("PATH")) pathValued.add(name);
+					// the target PATH-valued. Verifier #11 widens the later-
+					// token test to a bounded PATH piece (quoted substitution
+					// token, `${UNSET:-PATH}`, `PATH\c` under `%b`). See the
+					// over-block comment above.
+					if (args.slice(afterTarget + 1).some((word) => valueCarriesPath(word))) pathValued.add(name);
 					let formatIndex = afterTarget + 1;
 					while (formatIndex < args.length && (args[formatIndex] as string).startsWith("-")) {
 						if (args[formatIndex] === "--") { formatIndex += 1; break; }
@@ -3373,10 +3412,12 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 				// covering a process-substitution source such as
 				// `< <(printf %s PATH)`, whose words land there), or when a
 				// literal `PATH` token appears after the target(s) in this
-				// segment. Targets are collected as before; without a
+				// segment (verifier #11: bounded PATH piece, e.g. a quoted
+				// `$(printf %s PATH)` token or `${UNSET:-PATH}`). Targets
+				// are collected as before; without a
 				// nameref declaration the intersection gate keeps the
 				// allowance (`read FOO <<< PATH` stays allowed).
-				const next = scanDetailedSegments[segmentIndex + 1];
+				const next = segments[segmentIndex + 1];
 				const targets: { name: string; index: number }[] = [];
 				args.forEach((word, index) => {
 					if (word.startsWith("-")) return;
@@ -3384,10 +3425,20 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 					if (name) targets.push({ name, index });
 				});
 				const firstTarget = targets[0];
-				const pathSourced = (next?.afterRedirection && next.words.includes("PATH")) || (firstTarget !== undefined && args.slice(firstTarget.index + 1).includes("PATH"));
+				const pathSourced = (next?.afterRedirection && next.words.some((word) => valueCarriesPath(word))) || (firstTarget !== undefined && args.slice(firstTarget.index + 1).some((word) => valueCarriesPath(word)));
 				if (pathSourced) for (const { name } of targets) pathValued.add(name);
 			}
 		}
+		};
+		collectIntersection(scanDetailedSegments);
+		// Verifier #11 supplementary pass: re-tokenize a copy where each
+		// ANSI-C `$'...'` span's backslashes are doubled, so the tokenizer
+		// keeps one literal backslash (`PATH\0junk` survives instead of
+		// collapsing to `PATH0junk`) and the bounded-piece test can see
+		// it in assignments, `printf -v` arguments and `read` sources
+		// alike. Lines without `$'...'` spans re-tokenize identically.
+		const ansiEscapedCommand = command.replace(/\\\r?\n/g, "").replace(/\$'([^']*)'/g, (_span, inner: string) => inner.replace(/\\/g, "\\\\")).replace(/\$"([^"]*)"/g, "$1");
+		collectIntersection(shellCommandSegmentsDetailed(ansiEscapedCommand));
 		return [...pathValued].some((name) => namerefDeclared.has(name));
 	})();
 	// A variable-headed segment (`$n 'git() {...}'`, `"$1" ...`,

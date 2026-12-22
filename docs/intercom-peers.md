@@ -542,12 +542,20 @@ confusion:
    directions use the same send path, so a reply is bounded and admitted by the
    same rules as any other message.
 
-The inbox is bounded: currently 32 queued messages per opted-in session and 4096
-bytes per message (UTF-8, non-empty after trimming), and one daemon holds at
-most 32 opted-in sessions. Past those bounds a message is rejected as
-`invalid-message` or `full` rather than truncated or retried forever. There is
-no per-peer rate limit beyond those bounds. A session's calls to its own daemon
-fail after 2 seconds without an answer.
+The inbox is bounded: currently 32 queued messages per opted-in session, at
+most 16 of them from one sender, and 4096 bytes per message (UTF-8, non-empty
+after trimming), and one daemon holds at most 32 opted-in sessions. Past those
+bounds a message is rejected as `invalid-message` or `full` rather than
+truncated or retried forever; a sender at its quota leaves room for the others.
+A session's calls to its own daemon fail after 2 seconds without an answer.
+
+The bridge also limits each paired device's bytes with a token bucket: a burst
+of 2 MiB (two messages at the 1 MiB cap), refilled at 64 KiB a second. A send
+costs its text's UTF-8 bytes and a large message its manifest's `totalBytes`, up
+front, so its parts travel paid; a duplicate part costs its bytes again. A
+request the bucket cannot cover is answered `429 rate_limited` with a
+`Retry-After` header in whole seconds, and nothing is queued; the sender reports
+`rate-limited` with those seconds. One device's limit does not affect another's.
 
 Large messages (in progress, #3664 F1): on the wire, a message over 4096 bytes
 travels as a manifest, `POST /api/intercom/manifests` with `{to, messageId,
@@ -555,7 +563,8 @@ totalParts, totalBytes, sha256}`, then its numbered parts, `POST
 /api/intercom/parts` with `{messageId, index, data}`: every part but the last
 carries exactly 48 KiB, base64. The receiving bridge refuses a manifest over its
 per-message cap (1 MiB by default, `413 too_large`) or past 2 incomplete
-messages per sender and 8 in total (`409 busy`) before any part travels; drops
+messages per sender and 8 in total (`429 busy`, with a `Retry-After` until the
+oldest of them expires) before any part travels; drops
 a duplicate part (`200 duplicate`) and an out-of-range or wrong-length one (`400
 invalid_part`); and hands the text to the same admission as a send only once
 every part arrived and the sha256 of the assembled bytes matches (`422

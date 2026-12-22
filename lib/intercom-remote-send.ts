@@ -2,12 +2,14 @@
 // to a peer's bridge. A configured peer is dialled at its own address with its paired
 // credential, over TLS pinned to the fingerprint it was linked with; there is no
 // discovery, no fallback address and no retry. The answer is the queue status the
-// bridge reported, never the remote session's reply.
+// bridge reported, never the remote session's reply. A message over 4096 bytes travels
+// as a manifest then its numbered parts, one request each, in order.
 
+import { createHash, randomUUID } from "node:crypto";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIPv4, type Socket } from "node:net";
-import { INTERCOM_LIMITS, INTERCOM_ROUTES, isIntercomActivationId } from "./intercom-bridge.ts";
+import { INTERCOM_LARGE_MESSAGES, INTERCOM_LIMITS, INTERCOM_ROUTES, isIntercomActivationId } from "./intercom-bridge.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
 import { connectPinned } from "./serve-tls.ts";
 
@@ -18,6 +20,8 @@ export type RemoteIntercomSendResult =
 	| { status: "full" }
 	| { status: "too-large" }
 	| { status: "unauthorized"; message: string }
+	/** The peer runs an intercom from before large messages: it answered the manifest route `404`. */
+	| { status: "unsupported"; message: string }
 	| PeerUnreachable;
 
 /** `possiblyQueued` is set when the failure came after the request reached the peer, so it may have been admitted. */
@@ -37,7 +41,11 @@ export interface RemoteIntercomSendInput {
 	signal?: AbortSignal;
 }
 
-/** The passive inbox's own per-message bound, in UTF-8 bytes; a caller checks it before asking for consent. */
+/**
+ * The passive inbox's own per-message bound, in UTF-8 bytes; a caller checks it before asking for consent. A message
+ * of at most this many bytes takes the single send request; a longer one, up to INTERCOM_LARGE_MESSAGES.maxBytes, a
+ * manifest and parts.
+ */
 export const INTERCOM_MESSAGE_MAX_BYTES = 4096;
 
 /**
@@ -222,6 +230,7 @@ export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput):
 	const { peer, to, text } = input;
 	// The bridge's own rule; it answers 400 for a bad destination, which maps to `invalid-message` below.
 	if (!isIntercomActivationId(to)) return { status: "invalid-message" };
+	if (Buffer.byteLength(text, "utf8") > INTERCOM_MESSAGE_MAX_BYTES) return sendLargeIntercomMessage(input);
 	const body = intercomSendBody(to, text);
 	if (body === undefined) return { status: "too-large" };
 	const answer = await requestPeer(peer, {
@@ -241,4 +250,53 @@ export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput):
 		case 413: return { status: "too-large" };
 		default: return unreachable(peer, "did not answer the intercom send");
 	}
+}
+
+/** A large send's refusal: a `404` on the manifest is a bridge without the route; on a part, the admission's `inactive`. */
+function largeRefusal(peer: IntercomPeer, statusCode: number, phase: "manifest" | "part"): RemoteIntercomSendResult {
+	switch (statusCode) {
+		case 400: return { status: "invalid-message" };
+		case 404: return phase === "manifest"
+			? { status: "unsupported", message: `${peer.name} runs an older intercom that cannot receive messages over ${INTERCOM_MESSAGE_MAX_BYTES} bytes` }
+			: { status: "inactive" };
+		case 401:
+		case 403: return { status: "unauthorized", message: `${peer.name} refused the intercom credential` };
+		case 409: return { status: "full" };
+		case 410: return unreachable(peer, "dropped the incomplete message before its last part arrived");
+		case 413: return { status: "too-large" };
+		case 422: return unreachable(peer, "refused the message because its parts did not match its sha256");
+		default: return unreachable(peer, "did not answer the intercom send");
+	}
+}
+
+/**
+ * Sends the manifest, then each part in order, within the one whole-send deadline. Only the last part can admit
+ * the message, so a failure before it never reports `possiblyQueued`.
+ */
+async function sendLargeIntercomMessage(input: RemoteIntercomSendInput): Promise<RemoteIntercomSendResult> {
+	const { peer, to } = input;
+	const bytes = Buffer.from(input.text, "utf8");
+	if (bytes.length > INTERCOM_LARGE_MESSAGES.maxBytes) return { status: "too-large" };
+	const { partBytes } = INTERCOM_LARGE_MESSAGES;
+	const totalParts = Math.ceil(bytes.length / partBytes);
+	const messageId = randomUUID();
+	const started = Date.now();
+	const deadlineMs = input.deadlineMs ?? INTERCOM_SEND_DEADLINE_MS;
+	const post = (path: string, body: unknown) => requestPeer(peer, {
+		method: "POST", path, body: JSON.stringify(body), answerBytes: INTERCOM_LIMITS.bodyBytes,
+		timeoutMs: input.timeoutMs ?? INTERCOM_SEND_TIMEOUT_MS, deadlineMs: Math.max(0, deadlineMs - (Date.now() - started)), signal: input.signal,
+	});
+	const notQueued = ({ possiblyQueued: _, ...failure }: PeerUnreachable): PeerUnreachable => failure;
+	const manifest = await post(INTERCOM_ROUTES.manifest, { to, messageId, totalParts, totalBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
+	if ("status" in manifest) return notQueued(manifest);
+	if (manifest.statusCode !== 202) return largeRefusal(peer, manifest.statusCode, "manifest");
+	for (let index = 0; index < totalParts; index += 1) {
+		const last = index === totalParts - 1;
+		const data = bytes.subarray(index * partBytes, (index + 1) * partBytes).toString("base64");
+		const answer = await post(INTERCOM_ROUTES.part, { messageId, index, data });
+		if ("status" in answer) return last ? answer : notQueued(answer);
+		if (last && answer.statusCode === 202) return { status: "admitted" };
+		if (last || answer.statusCode !== 202) return largeRefusal(peer, answer.statusCode, "part");
+	}
+	return unreachable(peer, "did not answer the intercom send");
 }

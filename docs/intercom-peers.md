@@ -561,8 +561,10 @@ invalid_part`); and hands the text to the same admission as a send only once
 every part arrived and the sha256 of the assembled bytes matches (`422
 checksum_mismatch` otherwise). An incomplete message is dropped with its parts
 2 minutes after its manifest (a later part answers `410 unknown_message`).
-The inbox still admits at most 4096 bytes per message, and no session sends
-larger ones yet.
+A machine on a version without these routes answers the manifest `404`, which
+the sender reports as `unsupported`. The inbox still admits at most 4096 bytes
+per message, and a remote send still checks 4096 bytes before consent, so
+larger messages are not usable end to end yet.
 
 A session's alias is 1 to 32 characters: letters, digits, spaces, dots,
 underscores and dashes, starting with a letter or digit (`Backend`,

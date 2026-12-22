@@ -2700,9 +2700,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const originalId = originalManager.getSessionId();
 		const originalCwd = originalManager.getCwd();
 		const current = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted && authorityCurrent();
+		let confirmedRoot: string | undefined;
 		if (!resume && workspaceRoot === undefined && repositoryRoot === undefined
 			&& requireDelegationSelector(originalCwd, deps.resolveWorktree, prompt, context) === "confirm-inheritance") {
-			const confirmedRoot = deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd;
+			confirmedRoot = deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd;
 			const confirmed = ctx.hasUI && isInteractiveMode(ctx.mode, deps.env) && deps.env.GENTLE_PI_AGENTS_CHILD !== "1"
 				&& await decisions.decide("Confirm inherited workspace", ctx, queued => queued.ui.confirm(
 					"Run in the current workspace?",
@@ -2746,6 +2747,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const parentCwd = ctx.sessionManager.getCwd();
 		// An explicit target is validated before any queue or session-dir writes.
 		const parentIdentity = deps.resolveWorktree(parentCwd, parentCwd);
+		if (confirmedRoot !== undefined && confirmedRoot !== (parentIdentity?.root ?? parentCwd)) {
+			throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
+		}
 		if (repositoryRoot !== undefined && workspaceRoot !== undefined) throw new Error("repository_root and workspace_root are mutually exclusive.");
 		if (repositoryRoot !== undefined && (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !isInteractiveMode(ctx.mode, deps.env) || !ctx.hasUI)) throw new Error("Foreign repository launch requires an interactive parent session.");
 		const selectedRoot = repositoryRoot ?? workspaceRoot;

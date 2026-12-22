@@ -3076,6 +3076,40 @@ test("delegation mode description distinguishes live parents from single-shot pa
 	assert.match(description, /print.*JSON.*configured default/i);
 });
 
+for (const initDuringConfirmation of [false, true]) {
+	test(`inherited launch from a non-Git subdirectory checks the confirmed root (init=${initDuringConfirmation})`, async () => {
+		const parent = realpathSync(mkdtempSync(join(tmpdir(), "confirm-root-")));
+		const subdir = join(parent, "subdir");
+		const h = fakePi(), runtime = deps();
+		const { ctx } = fakeContext();
+		try {
+			mkdirSync(subdir);
+			runtime.deps.resolveWorktree = resolveSessionWorktree;
+			gentleAgents(h.pi, {}, runtime.deps);
+			ctx.sessionManager.getCwd = () => subdir;
+			await h.fire("session_start", ctx);
+			ctx.ui.confirm = async (_title, message) => {
+				assert.ok(message.endsWith(`run in ${subdir}?`));
+				if (initDuringConfirmation) execFileSync("git", ["init", "--quiet", "--template=", parent]);
+				return true;
+			};
+			const dispatch = h.tools.get("subagent_run")!.execute("target", {
+				agent: "explore", task: "repo: /otro para comparar", mode: "background",
+			}, undefined, undefined, ctx);
+			if (initDuringConfirmation) {
+				await assert.rejects(dispatch, { message: "The inherited workspace changed after confirmation. Retry the launch." });
+				assert.equal(runtime.children.length, 0);
+			} else {
+				assert.equal(((await dispatch).details.gentleAgents as { cwd: string }).cwd, subdir);
+				assert.equal(runtime.children.length, 1);
+			}
+		} finally {
+			await h.fire("session_shutdown", ctx);
+			rmSync(parent, TEST_DIR_REMOVAL);
+		}
+	});
+}
+
 test("delegation target in prose requires an explicit external selector before launch", async () => {
 	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "dispatch-")));
 	const parent = join(fixture, "My Project"), linked = join(fixture, "linked tree"), foreign = join(fixture, "foreign tree");

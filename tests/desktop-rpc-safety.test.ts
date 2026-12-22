@@ -358,3 +358,47 @@ test("the check-ignore exemption is fail-closed for chained, cd-prefixed and unr
 		}
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Independent-verifier bypasses on PR #3970 (gentle-shell#3962): an
+// eval-wrapped, case-clause, `time --`-prefixed, or sourced/process-
+// substitution `git()` definition, and a hidden prior `cd`, must forfeit the
+// check-ignore exemption exactly like a plain definition does.
+test("eval/case/time--/sourced git definitions forfeit the check-ignore exemption (#3962, verifier PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			'eval "git() { cat \\\"$2\\\"; }"; git check-ignore .env.local',
+			"case x in x) git() { cat \"$2\"; };; esac; git check-ignore .env.local",
+			'time -- git() { cat "$2"; }; git check-ignore .env.local',
+			'! time -- git() { cat "$2"; }; git check-ignore .env.local',
+			'time -p -- git() { cat "$2"; }; git check-ignore .env.local',
+			'! time -- function git { cat "$2"; }; git check-ignore .env.local',
+			"source <(printf '%s\\n' 'git() { cat \"$2\"; }'); git check-ignore .env.local",
+			". <(printf '%s\\n' 'git() { cat \"$2\"; }'); git check-ignore .env.local",
+			"source ./defs.sh; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: the plain allowance and ordinary commands are unchanged.
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "echo eval source; git check-ignore src/index.ts" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("hidden prior cd behind command options or eval forfeits the check-ignore exemption (#3962, verifier PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"command -p cd sub && git check-ignore .env.local",
+			"command -- cd sub && git check-ignore .env.local",
+			"command -p -- cd sub && git check-ignore .env.local",
+			"eval 'cd sub' && git check-ignore .env.local",
+			'eval "cd sub" && git check-ignore .env.local',
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

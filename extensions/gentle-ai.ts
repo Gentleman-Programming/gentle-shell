@@ -2795,10 +2795,23 @@ const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // exemption is forfeited for the whole line (fail-closed). The prefix
 // allows leading whitespace and the separators/keywords that can precede
 // a definition at the start of a command or segment, plus the pipeline
-// prefixes `!` and `time` (optionally `time -p`) in any combination:
-// `! git() {...}`, `time git() {...}`, `! time git() {...}` and
-// `time ! git() {...}` all define `git` in bash (thread 5020591595).
-const GIT_REDEFINITION = /(?:^|[;&|\n({])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)?\s+)*(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git=)/;
+// prefixes `!` and `time` (optionally `time -p` and/or a `--` separator)
+// in any combination: `! git() {...}`, `time git() {...}`,
+// `! time git() {...}`, `time ! git() {...}` and `time -- git() {...}`
+// all define `git` in bash (thread 5020591595; verifier PR #3970). The
+// `)` anchor covers a `case` clause head (`case x in x) git() {...}`),
+// where the definition follows the clause pattern's closing paren.
+const GIT_REDEFINITION = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)*\s+(?:--\s+)?)*(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git=)/;
+// The same definition hidden inside an `eval` string or a sourced stream
+// (`eval 'git() {...}'`, `source <(printf ... 'git() {...}')`) is invisible
+// to the segment-start anchors above: the definition is data to the outer
+// command. This second pattern stays inside the outer segment (no `;`,
+// `|` or `&` before the definition) and matches a `git` definition anywhere
+// in that segment's text. A `.`/`source` segment also forfeits on its own
+// (see `sourced` in findSensitiveCommandPath): the sourced content may
+// define `git` invisibly, whether it arrives via process substitution or
+// a plain file the guard does not read.
+const GIT_REDEFINITION_INDIRECT = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)*\s+(?:--\s+)?)*(?:eval|source|\.)\s+[^;&|\n]*?(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git\s*=)/;
 
 type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[]; plainExecutable: boolean };
 
@@ -2898,7 +2911,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	const sourced = names.some((name) => name === "." || name === "source");
 	const namesSshWriter = names.some((name) => SSH_WRITER_COMMANDS.has(name));
-	const gitRedefined = GIT_REDEFINITION.test(command);
+	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced;
 	let directoryChanged = false;
 	for (const words of segments) {
 		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);
@@ -2944,8 +2957,23 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		}
 		let firstIndex = 0;
 		while (firstIndex < words.length && ENVIRONMENT_ASSIGNMENT.test(words[firstIndex] as string)) firstIndex += 1;
-		while (["command", "builtin"].includes(commandName(words[firstIndex] ?? ""))) firstIndex += 1;
+		// Strip the wrappers that can precede a directory change (or an eval
+		// of one): `!`, `time` and `command`/`builtin`, each with its own
+		// options (`time -p --`, `command -p`, `command --`). `command -p cd
+		// sub` really changes directory in bash (verifier PR #3970).
+		for (;;) {
+			const head = commandName(words[firstIndex] ?? "");
+			if (head !== "!" && head !== "time" && head !== "command" && head !== "builtin") break;
+			firstIndex += 1;
+			while (firstIndex < words.length && (words[firstIndex] === "--" || /^-[a-zA-Z]+$/.test(words[firstIndex] as string))) firstIndex += 1;
+		}
 		if (["cd", "pushd", "popd"].includes(commandName(words[firstIndex] ?? ""))) directoryChanged = true;
+		// `eval 'cd sub'` changes directory inside the evaluated string; the
+		// tokenizer keeps the quoted payload as (part of) the remaining words.
+		if (commandName(words[firstIndex] ?? "") === "eval") {
+			const payload = words.slice(firstIndex + 1).join(" ");
+			if (/(?:^|[\s;&|({])(?:cd|pushd|popd)\b/.test(payload)) directoryChanged = true;
+		}
 	}
 	return undefined;
 }

@@ -146,7 +146,7 @@ test("P1b (b): the request after a post-compaction snapshot extends it", async (
 	await s.turn();
 	await s.turn();
 	await s.request();
-	for (const sent of s.requests.slice(healed)) assert.match(String(snapshots(sent).at(-1)?.content), /\[pending\] Fix the bug/, "every request after compaction carries the list");
+	for (const sent of s.requests.slice(healed)) assert.match(String(snapshots(sent).at(-1)?.content), /\[pending\] #1 Fix the bug/, "every request after compaction carries the list");
 	assert.equal(snapshots(s.transcript).length, 1, "the missing snapshot is saved exactly once");
 	assert.deepEqual(prefixBreaks(s.requests, healed), [], "from the first request after compaction on, every request extends the previous one");
 });
@@ -186,7 +186,7 @@ test("P1b (d): a session saved before placement existed loads, and its snapshots
 		{ role: "assistant", content: [{ type: "toolCall", id: "old", name: "todo", arguments: { action: "write", tasks: [{ title: "Fix the bug" }] } }], timestamp: 2 },
 		{ role: "toolResult", toolCallId: "old", toolName: "todo", content: [{ type: "text", text: "ok" }], details: { gentleTodo: { tasks: [{ id: 1, title: "Fix the bug", status: "pending" }], nextId: 2, updatedTurn: 1 } }, isError: false, timestamp: 3 },
 		{ role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: 4 },
-		{ role: "custom", customType: "gentle-todo-state", content: "Current todo list:\n1. [pending] Fix the bug", display: false, timestamp: 5 },
+		{ role: "custom", customType: "gentle-todo-state", content: "Current todo list:\n[pending] #1 Fix the bug", display: false, timestamp: 5 },
 	];
 	const s = session(t, structuredClone(legacy));
 	await s.fire("session_start", { type: "session_start" });

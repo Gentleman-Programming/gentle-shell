@@ -110,8 +110,10 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 export const INTERCOM_LIMITS = {
+	/** The send route's text, in UTF-8 bytes: a larger one travels as a manifest and parts. */
+	sendTextBytes: 4096,
 	/**
-	 * JSON body bound: above the inbox's own 4096-byte text bound, below a flood.
+	 * JSON body bound: above the send route's 4096-byte text bound, below a flood.
 	 * JSON escaping can push a legal 4096-byte text past it (a text of control
 	 * characters becomes `\u00XX` six bytes each); that text is refused as too
 	 * large, never admitted cut.
@@ -187,7 +189,7 @@ export interface IntercomActivation {
 /** Who sent a delivery: the authenticated device, as the bridge's own auth resolved it, never a field of the body. */
 export type IntercomSender = Pick<Principal, "deviceId" | "name">;
 
-/** The passive inbox's statuses, and `too-large` for a message the receiver could not read in one piece. */
+/** The passive inbox's statuses, and `too-large` for a message the receiver could not read. */
 export type IntercomAdmission = PassiveIntercomAdmission | "too-large";
 
 export interface IntercomInbox {
@@ -411,7 +413,9 @@ async function answer(req: IncomingMessage, res: ServerResponse, options: Interc
 			throw new HttpError(400, "invalid_destination", "to must be an activation id");
 		}
 		const from = { deviceId: principal.deviceId, name: principal.name };
-		pay(rateLimit, from, typeof body.text === "string" ? Buffer.byteLength(body.text, "utf8") : 0);
+		const textBytes = typeof body.text === "string" ? Buffer.byteLength(body.text, "utf8") : 0;
+		pay(rateLimit, from, textBytes);
+		if (textBytes > INTERCOM_LIMITS.sendTextBytes) return answerAdmission(res, "invalid-message");
 		return answerAdmission(res, options.inbox.admit(body.to, body.text, from));
 	}
 	const from = { deviceId: principal.deviceId, name: principal.name };

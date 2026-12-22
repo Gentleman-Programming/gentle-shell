@@ -6,6 +6,7 @@
 // neither listed nor reachable and its unread messages are discarded. A drain is
 // two-phase: its batch stays held until the session acks it, so a read that
 // failed or timed out after the daemon answered gets the same batch again.
+// A message one read cannot hold drains a page at a time.
 // A session can also run this machine's side of a pairing (`pair-*`): the
 // pairing belongs to the connection that started it and expires when it closes.
 
@@ -18,7 +19,7 @@ import { INTERCOM_LIMITS, INTERCOM_NAME_CHARS,                                  
 import { createPassiveIntercomInbox } from "./passive-intercom-inbox.mjs";
 
 /**
- * A drain answer carries at most 32 messages of 4096 bytes, JSON-escaped, hence the larger answer bound.
+ * A drain answer carries at most 32 messages whose read lines fit the read budget, or one page, hence the larger answer bound.
  * A client gives the daemon `callTimeoutMs` to accept its connection and to answer each call.
  */
 export const INTERCOM_LOCAL_LIMITS = { requestLineBytes: 1024, answerLineBytes: 1024 * 1024, aliasChars: 32, registrations: 32, callTimeoutMs: 2000 };
@@ -33,7 +34,7 @@ export const INTERCOM_ALIAS = new RegExp(`^[A-Za-z0-9][A-Za-z0-9 ._-]{0,${INTERC
 export const INTERCOM_UNSAFE_TEXT = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u{E0000}-\u{E007F}]/u;
 const UNSAFE_EVERYWHERE = new RegExp(INTERCOM_UNSAFE_TEXT.source, "gu");
 
-/** The most one read shows: a message whose read line (`intercomReadLine`) is larger is refused at admission. */
+/** The most one read shows: a message whose read line (`intercomReadLine`) is larger is read in pages that fit it. */
 export const INTERCOM_READ_BUDGET_BYTES = 16 * 1024 - 512;
 
 /**
@@ -49,7 +50,10 @@ export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messag
 
 
 
-/** One drained message: the sender's device name and id as the bridge authenticated them, and the text. */
+/**
+ * One drained message: the sender's device name and id as the bridge authenticated them, and the text, or `page` of
+ * `pages` of it for a message one read cannot hold.
+ */
 
 /**
  * `batch` names a non-empty drain, held until `ack(batch)`; until then every drain returns it again, minus revoked senders.
@@ -59,9 +63,6 @@ export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messag
 /** How many messages a drain would still return (a held batch and the queue, minus revoked senders); counting drains nothing. */
 
 /** The most a drain takes, oldest first; bytes count each message's read line. The first message always fits. */
-
-
-
 
 
 
@@ -116,13 +117,35 @@ const alreadyListening = (path        ) => new Error(`An intercom daemon is alre
 const validSender = (from         )                         => typeof from === "object" && from !== null
 	&& typeof (from                  ).deviceId === "string" && (from                  ).deviceId !== ""
 	&& typeof (from                  ).name === "string" && (from                  ).name !== "";
+const escapeUnsafe = (json        ) => json.replace(UNSAFE_EVERYWHERE, (char) => Array.from({ length: char.length }, (_, index) => `\\u${char.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
 /**
- * A message as `intercom_read` shows it: the JSON line `{from, fromId, text}` with every character INTERCOM_UNSAFE_TEXT
- * matches written as `\uXXXX` (JSON.stringify leaves DEL, C1, format and separator characters raw), so none reaches a model raw.
+ * A message as `intercom_read` shows it: the JSON line `{from, fromId, text}`, or `{from, fromId, page, pages, text}`
+ * for a page, with every character INTERCOM_UNSAFE_TEXT matches written as
+ * `\uXXXX` (JSON.stringify leaves DEL, C1, format and separator characters raw), so none reaches a model raw.
  */
-export const intercomReadLine = (message                      ) => JSON.stringify({ from: message.from, fromId: message.fromId, text: message.text })
-	.replace(UNSAFE_EVERYWHERE, (char) => Array.from({ length: char.length }, (_, index) => `\\u${char.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
+export const intercomReadLine = (message                      ) => escapeUnsafe(JSON.stringify(message.page === undefined
+	? { from: message.from, fromId: message.fromId, text: message.text }
+	: { from: message.from, fromId: message.fromId, page: message.page, pages: message.pages, text: message.text }));
 const readLineBytes = (message                      ) => Buffer.byteLength(intercomReadLine(message));
+
+/**
+ * The pages of a text whose read line passes INTERCOM_READ_BUDGET_BYTES, cut between characters so that each page's read
+ * line, page numbers included, fits it. Each page holds at least one character, so the text's length bounds the page numbers.
+ */
+function readPages(message                                                )           {
+	const room = INTERCOM_READ_BUDGET_BYTES - readLineBytes({ ...message, text: "", page: message.text.length, pages: message.text.length });
+	const pages           = [];
+	let page = "", bytes = 0;
+	for (const char of message.text) {
+		// What the character costs in the line: JSON escaping and the unsafe-character escapes both work one character at a time.
+		const cost = Buffer.byteLength(escapeUnsafe(JSON.stringify(char).slice(1, -1)));
+		if (page !== "" && bytes + cost > room) { pages.push(page); page = ""; bytes = 0; }
+		page += char;
+		bytes += cost;
+	}
+	pages.push(page);
+	return pages;
+}
 
 /** A request line and the id its answer echoes; a request without an id gets an answer without one, as older clients expect. */
 function parseLine(line        )                                             {
@@ -197,9 +220,16 @@ export async function startIntercomLocalIpc(path        , options               
 	// (`count`, a drain's `remaining`) only informs, so it counts the message rather than failing the answer.
 	const senderValid = (fromId        )                      => { try { return options.isSenderValid?.(fromId) ?? true; } catch { return undefined; } };
 	const counted = (fromId        ) => senderValid(fromId) !== false;
-	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order.
-	// `held` is the drained batch awaiting its ack, outside the inbox.
+	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order, with the
+	// next page to read of a message read in pages.
+	// `held` is the drained batch awaiting its ack, outside the inbox; `continues` when it is a page of the first queued message.
 
+
+	const shown = (message                           )                       => ({ from: message.name, fromId: message.deviceId, text: message.text });
+	const tooLong = (message                           ) => readLineBytes(shown(message)) > INTERCOM_READ_BUDGET_BYTES;
+	// The queued messages a drain would still return: the first one, while a page of it is held, is counted with that page.
+	const queuedCount = (entry       ) => entry.senders.filter((sender) => counted(sender.deviceId)).length
+		- (entry.held?.continues && counted(entry.senders[0] .deviceId) ? 1 : 0);
 	const entries = new Map               ();
 	const connections = new Set        ();
 	// Each pairing a connection started, by id: only that connection sees or decides it.
@@ -231,23 +261,40 @@ export async function startIntercomLocalIpc(path        , options               
 		else {
 			entry.held = undefined;
 			const senders = entry.senders.splice(0);
-			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text })).filter((_, i) => keptQueued[i]);
-			let taken = limit ? 0 : messages.length, bytes = 0;
-			while (limit && taken < messages.length && taken < limit.max && (taken === 0 || bytes + readLineBytes(messages[taken]) <= limit.maxBytes)) {
-				bytes += readLineBytes(messages[taken++]);
+			const queued = entry.inbox.drainLocal().map((text, i) => ({ ...senders[i] , text })).filter((_, i) => keptQueued[i]);
+			const held                         = [];
+			let rest = queued, continues = false;
+			if (queued[0] && tooLong(queued[0])) {
+				// A message one read cannot hold drains alone, one page per drain; until its last page it stays first in the queue,
+				// the cursor already past the held page, so an unacked page comes back as the held batch and an ack moves on.
+				const [head] = queued;
+				const pages = readPages({ from: head.name, fromId: head.deviceId, text: head.text });
+				const index = head.next ?? 0;
+				held.push({ from: head.name, fromId: head.deviceId, page: index + 1, pages: pages.length, text: pages[index]  });
+				continues = index + 1 < pages.length;
+				rest = continues ? [{ ...head, next: index + 1 }, ...queued.slice(1)] : queued.slice(1);
+			} else {
+				// Oldest first within the limit, stopping before a message read in pages, which waits for a drain of its own.
+				let taken = 0, bytes = 0;
+				while (taken < queued.length && !tooLong(queued[taken] ) && (!limit || (taken < limit.max && (taken === 0 || bytes + readLineBytes(shown(queued[taken] )) <= limit.maxBytes)))) {
+					bytes += readLineBytes(shown(queued[taken] ));
+					held.push(shown(queued[taken++] ));
+				}
+				rest = queued.slice(taken);
 			}
-			const held = messages.slice(0, taken);
 			// The rest goes back in order with its senders: admission is synchronous, so no delivery interleaves. The inbox was
 			// just emptied and each text passed it before, so it is admitted again; were it not, the message and every one
 			// after it join the held batch rather than being lost, and `remaining` still counts only what is queued.
-			for (const message of messages.slice(taken)) {
-				if (held.length === taken && entry.inbox.admit(activationId, message.text, message.fromId) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
-				else held.push(message);
+			let requeued = true;
+			for (const { text, ...message } of rest) {
+				requeued &&= entry.inbox.admit(activationId, text, message.deviceId) === "admitted";
+				if (requeued) entry.senders.push(message);
+				else held.push(shown({ ...message, text }));
 			}
-			if (held.length > 0) entry.held = { batch: randomUUID(), messages: held };
+			if (held.length > 0) entry.held = { batch: randomUUID(), messages: held, ...(continues && entry.senders[0]?.next !== undefined ? { continues: true          } : {}) };
 		}
 		// Counted like the drain that would take them: a revoked sender's messages are not waiting; a check that throws counts them.
-		const remaining = limit ? { remaining: entry.senders.filter((sender) => counted(sender.deviceId)).length } : {};
+		const remaining = limit ? { remaining: queuedCount(entry) } : {};
 		return entry.held ? { ok: true, batch: entry.held.batch, messages: entry.held.messages, ...remaining } : { ok: true, messages: [], ...remaining };
 	};
 	const handle = (socket        , request         )                                                                                                                   => {
@@ -272,7 +319,7 @@ export async function startIntercomLocalIpc(path        , options               
 		if (request.op === "drain") return drain(entry, request.activationId, request.limit);
 		if (request.op === "count") {
 			const held = entry.held?.messages.filter((message) => counted(message.fromId)).length ?? 0;
-			return { ok: true, count: held + entry.senders.filter((sender) => counted(sender.deviceId)).length };
+			return { ok: true, count: held + queuedCount(entry) };
 		}
 		if (request.op === "ack") {
 			if (entry.held?.batch !== request.batch) return refuse("that batch is not awaiting an ack");
@@ -328,8 +375,6 @@ export async function startIntercomLocalIpc(path        , options               
 			const entry = entries.get(activationId);
 			if (!entry) return "inactive";
 			if (!validSender(from)) return "invalid-message";
-			// Escaping can grow a 4096-byte text about sixfold: refused here, no single read passes the budget.
-			if (typeof message === "string" && readLineBytes({ from: from.name, fromId: from.deviceId, text: message }) > INTERCOM_READ_BUDGET_BYTES) return "too-large";
 			const status = entry.inbox.admit(activationId, message, from.deviceId);
 			if (status === "admitted") entry.senders.push({ deviceId: from.deviceId, name: from.name });
 			return status;

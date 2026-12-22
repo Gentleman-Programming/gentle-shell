@@ -46,7 +46,8 @@ export function intercomNotice(count: number): string {
 /**
  * The text `intercom_read` returns for drained daemon messages: the label, then one JSON line
  * `{from, fromId, text}` per message between delimiters carrying a random per-batch tag, so a message
- * cannot end the batch early, then how many `remaining` messages still wait. Each sender is the
+ * cannot end the batch early, then which page a page is, and how many `remaining`
+ * messages still wait. Each sender is the
  * bridge-authenticated device name and device id, both with control and bidi characters removed;
  * invisible and separator characters are written as `\uXXXX` escapes (`intercomReadLine`).
  */
@@ -54,8 +55,13 @@ export function formatIntercomRead(messages: readonly IntercomLocalMessage[], re
 	if (messages.length === 0) return undefined;
 	const tag = randomBytes(4).toString("hex");
 	const lines = messages.map((message) => intercomReadLine({ ...message, from: sanitizeDisplayLabel(message.from), fromId: sanitizeDisplayLabel(message.fromId) }));
+	// The page note sits outside the delimiters, so it shows only whole numbers.
+	const paged = messages.find((message) => Number.isSafeInteger(message.page) && Number.isSafeInteger(message.pages)) as { page: number; pages: number } | undefined;
+	const page = !paged ? "" : paged.page < paged.pages
+		? `\n… This is page ${paged.page} of ${paged.pages} of a long message; call intercom_read again for the next page.`
+		: `\n… This is page ${paged.page} of ${paged.pages}, the last of that message.`;
 	const more = remaining > 0 ? `\n… ${remaining} more intercom messages are waiting; call intercom_read again to read them.` : "";
-	return `${INTERCOM_INBOX_LABEL}\n<<intercom-${tag}>>>\n${lines.join("\n")}\n<<end-intercom-${tag}>>>${more}`;
+	return `${INTERCOM_INBOX_LABEL}\n<<intercom-${tag}>>>\n${lines.join("\n")}\n<<end-intercom-${tag}>>>${page}${more}`;
 }
 
 function batch(entries: readonly unknown[], remaining: number): IntercomInboxPromptBatch | undefined {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createPassiveIntercomInbox } from "../lib/passive-intercom-inbox.ts";
+import { createPassiveIntercomInbox, PASSIVE_INTERCOM_MESSAGE_BYTES } from "../lib/passive-intercom-inbox.ts";
 
 const ACTIVATION = "receiving-activation-1";
 
@@ -15,9 +15,11 @@ test("admission acknowledges queueing only; a local drain returns verbatim messa
 	assert.deepEqual(inbox.drainLocal(), []);
 });
 
-test("admission bounds UTF-8 bytes, rejects non-text and blank input, and keeps only valid messages", () => {
+// F1 T3 (D2): text up to 64 KiB is inline.
+test("admission bounds UTF-8 bytes at 64 KiB, rejects non-text and blank input, and keeps only valid messages", () => {
 	const inbox = createPassiveIntercomInbox(ACTIVATION);
-	const limit = "🙂".repeat(1024);
+	assert.equal(PASSIVE_INTERCOM_MESSAGE_BYTES, 64 * 1024);
+	const limit = "🙂".repeat(16 * 1024);
 	assert.equal(inbox.admit(ACTIVATION, { text: "not a string" }), "invalid-message");
 	assert.equal(inbox.admit(ACTIVATION, ""), "invalid-message");
 	assert.equal(inbox.admit(ACTIVATION, " \t\n"), "invalid-message");

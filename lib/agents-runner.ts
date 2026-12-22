@@ -696,9 +696,97 @@ function snapshotCandidate(raw: Record<string, unknown>, previous?: AgentEndEven
 // Only Pi's compact aggregate has a redundant terminal message. Match its
 // envelope on the wire; never decode a discarded transcript or its images.
 const SNAPSHOT_PREFIX = Buffer.from('{"type":"agent_end","messages":[{');
-const RETRY_END = Buffer.from('}],"willRetry":true}');
-const SNAPSHOT_ENDS = [Buffer.from('}]}'), RETRY_END, Buffer.from('}],"willRetry":false}')];
+const RETRY_END = Buffer.from(',"willRetry":true}');
+const SNAPSHOT_ENDS = [Buffer.from('}'), RETRY_END, Buffer.from(',"willRetry":false}')];
 const SNAPSHOT_TAIL = Math.max(...SNAPSHOT_ENDS.map(end => end.length)) + 1; // optional CR
+
+// Scan compact JSON once, without materializing strings or building a tree.
+// Only the actual end of messages can introduce the optional retry field.
+class SnapshotDrain {
+	private readonly closers = ["]", "}"]; // already opened by SNAPSHOT_PREFIX
+	private expect: "firstKey" | "key" | "colon" | "firstValue" | "value" | "separator" = "firstKey";
+	private quoted = false;
+	private escaped = false;
+	private unicode = 0;
+	private primitive = "";
+	private readonly tail = Buffer.alloc(SNAPSHOT_TAIL);
+	private used = 0;
+
+	push(bytes: Buffer, start: number, end: number): boolean {
+		for (let i = start; i < end; i++) {
+			const byte = bytes[i];
+			if (!this.closers.length) {
+				if (this.used === this.tail.length) return false;
+				this.tail[this.used++] = byte;
+			} else if (this.quoted) {
+				if (this.unicode) {
+					if (!/[0-9a-fA-F]/.test(String.fromCharCode(byte))) return false;
+					this.unicode--;
+				} else if (this.escaped) {
+					this.escaped = false;
+					if (byte === 117) this.unicode = 4; // \u
+					else if (!'"\\/bfnrt'.includes(String.fromCharCode(byte))) return false;
+				} else if (byte === 92) this.escaped = true;
+				else if (byte === 34) this.quoted = false;
+				else if (byte < 32) return false;
+			} else if (!this.structure(String.fromCharCode(byte))) return false;
+		}
+		return true;
+	}
+
+	private structure(char: string): boolean {
+		const close = this.closers.at(-1);
+		if (this.primitive) {
+			if (char !== "," && char !== close) return this.appendPrimitive(char);
+			if (!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(this.primitive)) return false;
+			this.primitive = "";
+		}
+		if (char === close && (this.expect === "separator" || this.expect === "firstKey" || this.expect === "firstValue")) {
+			this.closers.pop();
+			this.expect = "separator";
+			return true;
+		}
+		switch (this.expect) {
+			case "separator":
+				if (char !== ",") return false;
+				this.expect = close === "}" ? "key" : "value";
+				return true;
+			case "firstKey": case "key":
+				if (char !== '"') return false;
+				this.quoted = true;
+				this.expect = "colon";
+				return true;
+			case "colon":
+				this.expect = "value";
+				return char === ":";
+			case "firstValue": case "value":
+				if (this.closers.length === 1 && char !== "{") return false;
+				if (char === "{" || char === "[") {
+					if (this.closers.length >= 512) return false;
+					this.closers.push(char === "{" ? "}" : "]");
+					this.expect = char === "{" ? "firstKey" : "firstValue";
+					return true;
+				}
+				this.expect = "separator";
+				if (char !== '"') return this.appendPrimitive(char);
+				this.quoted = true;
+				return true;
+		}
+	}
+
+	private appendPrimitive(char: string): boolean {
+		// Compact JSON.stringify numbers, booleans and null all fit in 32 bytes.
+		if (this.primitive.length >= 32) return false;
+		this.primitive += char;
+		return true;
+	}
+
+	ending(): Buffer | undefined {
+		if (this.closers.length) return;
+		const tail = this.tail.subarray(0, this.tail[this.used - 1] === 13 ? this.used - 1 : this.used);
+		return SNAPSHOT_ENDS.find(end => tail.equals(end));
+	}
+}
 
 interface SnapshotRecovery {
 	invalid(): void;
@@ -715,7 +803,7 @@ export class JsonLines {
 	private readonly onValue: (value: unknown) => void;
 
 	private readonly recovery?: SnapshotRecovery;
-	private draining = false;
+	private draining?: SnapshotDrain;
 
 	constructor(onValue: (value: unknown) => void, recovery?: SnapshotRecovery) {
 		this.recovery = recovery;
@@ -743,15 +831,23 @@ export class JsonLines {
 			const end = lf < 0 ? chunk.length : lf;
 			const size = this.used + end - start;
 			if (this.draining || size > MAX_RPC_LINE_BYTES) {
-				this.drainSnapshot(chunk, start, end);
+				if (!this.draining) {
+					if (!this.recovery) this.fail();
+					const prefix = Buffer.concat([this.pending.subarray(0, this.used), chunk.subarray(start, end)], SNAPSHOT_PREFIX.length);
+					if (!prefix.equals(SNAPSHOT_PREFIX)) this.fail();
+					this.draining = new SnapshotDrain();
+					if (!this.draining.push(this.pending, SNAPSHOT_PREFIX.length, this.used)) this.fail(": incomplete agent_end snapshot");
+					start += Math.max(0, SNAPSHOT_PREFIX.length - this.used);
+					this.pending = Buffer.alloc(0);
+					this.used = 0;
+				}
+				if (!this.draining.push(chunk, start, end)) this.fail(": incomplete agent_end snapshot");
 				if (lf < 0) return;
-				const tail = this.pending.at(-1) === 13 ? this.pending.subarray(0, -1) : this.pending;
-				const ending = SNAPSHOT_ENDS.find(suffix => tail.subarray(-suffix.length).equals(suffix));
+				const ending = this.draining.ending();
 				if (!ending) {
 					this.fail(": incomplete agent_end snapshot");
 				}
-				this.pending = Buffer.alloc(0);
-				this.draining = false;
+				this.draining = undefined;
 				this.recovery!.omitted(ending === RETRY_END);
 				start = lf + 1;
 				continue;
@@ -788,21 +884,6 @@ export class JsonLines {
 		this.failed = true;
 		this.pending = Buffer.alloc(0);
 		throw new RpcLineTooLongError(reason);
-	}
-
-	private drainSnapshot(chunk: Buffer, start: number, end: number): void {
-		const previous = this.draining ? this.pending : this.pending.subarray(0, this.used);
-		const part = chunk.subarray(start, end);
-		if (!this.draining) {
-			if (!this.recovery) this.fail();
-			const prefix = Buffer.concat([previous, part], SNAPSHOT_PREFIX.length);
-			if (!prefix.equals(SNAPSHOT_PREFIX)) this.fail();
-			this.draining = true;
-			this.used = 0;
-		}
-		this.pending = part.length >= SNAPSHOT_TAIL
-			? Buffer.from(part.subarray(-SNAPSHOT_TAIL))
-			: Buffer.concat([previous.subarray(part.length - SNAPSHOT_TAIL), part]);
 	}
 
 	// Grow geometrically; never retain a view of a larger input chunk.

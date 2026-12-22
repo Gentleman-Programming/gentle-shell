@@ -244,7 +244,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(read.messages, [{ from: "peer", fromId: "dev_1", text: "hello" }]);
 	});
 
-	test("admission refuses a message whose escaped read line passes the per-read budget and queues nothing", async () => {
+	test("a message whose escaped read line passes the per-read budget drains one page at a time: an unacked page comes back, an ack moves the cursor", async () => {
 		const path = join(tempDir(), "local.sock");
 		const local = await startIntercomLocalIpc(path);
 		cleanups.push(() => local.close());
@@ -254,13 +254,27 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		// 4096 bytes as text, about 24 KiB once each control character is escaped as \u0001.
 		const escaped = "\u0001".repeat(4096);
 		assert.ok(Buffer.byteLength(JSON.stringify({ from: from.name, fromId: from.deviceId, text: escaped })) > INTERCOM_READ_BUDGET_BYTES);
-		assert.equal(local.admit("act-1", escaped, from), "too-large");
-		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
-		const plain = "x".repeat(4096);
-		assert.equal(local.admit("act-1", plain, from), "admitted");
-		const read = await client.drain("act-1");
-		assert.ok(read.ok);
-		assert.deepEqual(read.messages, [{ from: "peer", fromId: "dev_1", text: plain }]);
+		assert.equal(local.admit("act-1", escaped, from), "admitted");
+		assert.equal(local.admit("act-1", "plain", from), "admitted");
+		const limit = { max: 8, maxBytes: INTERCOM_READ_BUDGET_BYTES };
+		const first = await client.drain("act-1", limit);
+		assert.ok(first.ok && first.batch);
+		const [page1] = first.messages as Array<{ from: string; fromId: string; page: number; pages: number; text: string }>;
+		assert.deepEqual([first.messages.length, page1!.from, page1!.fromId, page1!.page, page1!.pages, first.remaining], [1, "peer", "dev_1", 1, 2, 1]);
+		assert.ok(Buffer.byteLength(intercomReadLine(page1!)) <= INTERCOM_READ_BUDGET_BYTES);
+		// Unacked, the same page comes back; the long message counts once.
+		assert.deepEqual(await client.drain("act-1", limit), first);
+		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
+		assert.deepEqual(await client.ack("act-1", first.batch), { ok: true });
+		const second = await client.drain("act-1", limit);
+		assert.ok(second.ok && second.batch);
+		const [page2] = second.messages as Array<{ page: number; pages: number; text: string }>;
+		assert.deepEqual([second.messages.length, page2!.page, page2!.pages, second.remaining], [1, 2, 2, 1]);
+		assert.equal(page1!.text + page2!.text, escaped);
+		assert.deepEqual(await client.ack("act-1", second.batch), { ok: true });
+		const third = await client.drain("act-1", limit);
+		assert.ok(third.ok);
+		assert.deepEqual([third.messages, third.remaining], [[{ from: "peer", fromId: "dev_1", text: "plain" }], 0]);
 	});
 
 	test("a drain is held until its ack: an unacked batch comes back first, whole, so a read that timed out loses nothing", async () => {
@@ -594,7 +608,8 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 	});
 });
 
-test("the send path's read-size check, run before consent for a longest sender, refuses exactly what the daemon refuses from one (#3664)", async () => {
+// F1 T3 made the daemon page what passes the read budget: the send path's check before consent is now stricter than the daemon.
+test("the daemon admits, to be read in pages, a remote send whose read line for a longest sender passes the read budget (#3664)", async () => {
 	const { daemon, peer, client } = await fixture();
 	// pair --for allows 1-32 name characters; the credential's id is as long as ServeAuth makes it.
 	const redeemed = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "n".repeat(32));
@@ -620,9 +635,9 @@ test("the send path's read-size check, run before consent for a longest sender, 
 		verdicts[name] = [readBytes(text) > INTERCOM_READ_BUDGET_BYTES, sent.status];
 	}
 	assert.deepEqual(verdicts, {
-		"4096 DEL": [true, "too-large"],
+		"4096 DEL": [true, "admitted"],
 		"C0 controls and soft hyphens near the body limit": [false, "admitted"],
 		"a read line exactly at the budget": [false, "admitted"],
-		"one byte past the budget": [true, "too-large"],
+		"one byte past the budget": [true, "admitted"],
 	});
 });

@@ -262,27 +262,27 @@ test("the body bound counts real bytes, not the declared length, and holds at 81
 	const peer = f.token("peer", ["intercom"]);
 	const bound = INTERCOM_LIMITS.bodyBytes;
 
-	// Exactly at the bound with a content-length: read in full, so the inbox answers on
-	// the text (too long for it), never on the size.
+	// Exactly at the bound with a content-length: read in full, so the send route answers on
+	// the text (past its 4096 bytes), never on the size.
 	const atBound = await f.post(peer, bodyOfSize(bound));
-	assert.equal(atBound.body.error.code, "invalid_message", "8192 bytes still reaches the inbox");
-	assert.equal(f.counters.admit, 1);
+	assert.equal(atBound.body.error.code, "invalid_message", "8192 bytes are read and answered on the text");
+	assert.equal(f.counters.admit, 0, "a send route text past 4096 bytes never reaches admission");
 
 	// One byte more, same declared length the client chose honestly: cut at the bound.
 	const over = await f.post(peer, bodyOfSize(bound + 1));
 	assert.equal(over.status, 413);
 	assert.equal(over.body.error.code, "too_large");
-	assert.equal(f.counters.admit, 1, "an over-limit body never reaches admission");
+	assert.equal(f.counters.admit, 0, "an over-limit body never reaches admission");
 
 	// No declared length at all: the client frames it as chunked, so only the counted
 	// bytes can decide. The same bound must hold.
 	const chunkedAtBound = await f.post(peer, bodyOfSize(bound), { chunked: true });
-	assert.equal(chunkedAtBound.body.error.code, "invalid_message", "8192 chunked bytes still reaches the inbox");
-	assert.equal(f.counters.admit, 2);
+	assert.equal(chunkedAtBound.body.error.code, "invalid_message", "8192 chunked bytes are read and answered on the text");
+	assert.equal(f.counters.admit, 0);
 	const chunkedOver = await f.post(peer, bodyOfSize(bound + 1), { chunked: true });
 	assert.equal(chunkedOver.status, 413);
 	assert.equal(chunkedOver.body.error.code, "too_large");
-	assert.equal(f.counters.admit, 2);
+	assert.equal(f.counters.admit, 0);
 
 	// A declared length over the bound is refused before any body byte is read.
 	const declared = await f.post(peer, "", { headers: { "content-length": String(bound + 1) } });
@@ -297,7 +297,7 @@ test("the body bound counts real bytes, not the declared length, and holds at 81
 	assert.ok(raw.statuses.length > 0, "the bridge answered the lying request");
 	assert.ok(raw.statuses.every((status) => status >= 400), `statuses ${raw.statuses.join(",")}`);
 	assert.doesNotMatch(raw.text, /admitted|202/);
-	assert.equal(f.counters.admit, 2, "the pipelined tail is never admitted");
+	assert.equal(f.counters.admit, 0, "the pipelined tail is never admitted");
 
 	assert.deepEqual(f.drain("act-1"), []);
 });

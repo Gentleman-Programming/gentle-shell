@@ -116,7 +116,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.equal(body.split("\n").at(-1), `<<end-intercom-${batch.tag}>>>`);
 	});
 
-	test("the escaped size caps a read: control-character messages come back across several reads and none is lost, and one past the budget is refused", async (t) => {
+	test("the escaped size caps a read: control-character messages come back across several reads and none is lost, and one past the budget is read in pages", async (t) => {
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
@@ -138,10 +138,79 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.deepEqual(smallReads.map((read) => read.texts.length), [2, 2, 2, 2]);
 		assert.deepEqual(smallReads.flatMap((read) => read.texts), small);
 		for (const read of smallReads) assert.ok(read.bytes <= 16 * 1024, `a read of ${read.bytes} bytes`);
-		// 4096 control characters escape past the read budget on their own: the daemon refuses them at admission, so no read overflows.
+		// 4096 control characters escape past the read budget on their own: they come back in pages, none past the budget.
 		const large = `${"\u001b\b".repeat(2047)}\u0007\u0007`;
-		assert.equal(daemon.admit(activationId, large, { deviceId: "dev_a", name: "peer" }), "too-large");
+		assert.equal(daemon.admit(activationId, large, { deviceId: "dev_a", name: "peer" }), "admitted");
+		const largeReads = await readAll();
+		assert.equal(largeReads.length, 2);
+		assert.equal(largeReads.flatMap((read) => read.texts).join(""), large);
+		for (const read of largeReads) assert.ok(read.bytes <= 16 * 1024, `a read of ${read.bytes} bytes`);
+	});
+
+	// F1 T3 (S1, D2): text up to 64 KiB is inline; one too long for a read is paged by the daemon, one page per read.
+	test("a 30 KiB message is read in pages through a cursor, each page inside the label and its own delimiter, and the queue goes on after it", async (t) => {
+		const path = socketIn(t);
+		const daemon = await startIntercomLocalIpc(path);
+		t.after(() => daemon.close());
+		const intercom = createIntercomSession(async () => path, SERVE);
+		t.after(() => intercom.close());
+		await intercom.command("on Backend");
+		const activationId = daemon.registrations()[0]!.activationId;
+		// 30 KiB of text with a bidi override every 1000 characters, which every page must still escape.
+		const long = Array.from({ length: 30 * 1024 }, (_, index) => (index % 1000 === 999 ? "\u202e" : String.fromCharCode(97 + (index % 26)))).join("");
+		const peer = { deviceId: "dev_a", name: "peer" };
+		assert.equal(daemon.admit(activationId, long, peer), "admitted");
+		assert.equal(daemon.admit(activationId, "after", peer), "admitted");
+		assert.deepEqual(await intercom.waiting(), { count: 2 });
+		const first = (await intercom.read()).text!;
+		const page1 = parse(first);
+		assert.equal(page1.label, INTERCOM_INBOX_LABEL);
+		const [line1] = page1.messages as Array<{ from: string; fromId: string; page: number; pages: number; text: string }>;
+		assert.deepEqual(Object.keys(line1!), ["from", "fromId", "page", "pages", "text"]);
+		const pages = line1!.pages;
+		assert.ok(pages >= 2, `${pages} pages`);
+		assert.deepEqual([page1.messages.length, line1!.from, line1!.fromId, line1!.page], [1, "peer", "dev_a", 1]);
+		assert.equal(page1.after, `\n… This is page 1 of ${pages} of a long message; call intercom_read again for the next page.\n… 1 more intercom messages are waiting; call intercom_read again to read them.`);
+		// The cursor moved: the unfinished message and the one behind it still wait.
+		assert.deepEqual(await intercom.waiting(), { count: 2 });
+		const texts = [line1!.text];
+		const bodies = [first];
+		for (let page = 2; page <= pages; page += 1) {
+			const body = (await intercom.read()).text!;
+			const batch = parse(body);
+			assert.notEqual(batch.tag, page1.tag, "each page gets its own delimiter");
+			assert.equal(batch.label, INTERCOM_INBOX_LABEL);
+			const [line] = batch.messages as Array<{ from: string; fromId: string; page: number; pages: number; text: string }>;
+			assert.deepEqual([batch.messages.length, line!.page, line!.pages], [1, page, pages]);
+			const note = page === pages ? `\n… This is page ${page} of ${pages}, the last of that message.` : `\n… This is page ${page} of ${pages} of a long message; call intercom_read again for the next page.`;
+			assert.equal(batch.after, `${note}\n… 1 more intercom messages are waiting; call intercom_read again to read them.`);
+			texts.push(line!.text);
+			bodies.push(body);
+		}
+		assert.equal(texts.join(""), long, "the pages join into the exact text");
+		for (const body of bodies) {
+			assert.ok(Buffer.byteLength(body) <= 16 * 1024, `a read of ${Buffer.byteLength(body)} bytes`);
+			assert.equal(INTERCOM_UNSAFE_TEXT.test(body.replaceAll("\n", " ")), false, "every page is escaped");
+		}
+		assert.deepEqual(await intercom.waiting(), { count: 1 });
+		const last = parse((await intercom.read()).text);
+		assert.deepEqual([last.messages, last.after], [[{ from: "peer", fromId: "dev_a", text: "after" }], ""]);
 		assert.deepEqual(await intercom.read(), {});
+	});
+
+	test("a small message reads byte for byte as before paging existed", async (t) => {
+		const path = socketIn(t);
+		const daemon = await startIntercomLocalIpc(path);
+		t.after(() => daemon.close());
+		const intercom = createIntercomSession(async () => path, SERVE);
+		t.after(() => intercom.close());
+		await intercom.command("on Backend");
+		const activationId = daemon.registrations()[0]!.activationId;
+		const text = "x".repeat(4096);
+		assert.equal(daemon.admit(activationId, text, { deviceId: "dev_a", name: "peer" }), "admitted");
+		const body = (await intercom.read()).text!;
+		const { tag } = parse(body);
+		assert.equal(body, `${INTERCOM_INBOX_LABEL}\n<<intercom-${tag}>>>\n{"from":"peer","fromId":"dev_a","text":"${text}"}\n<<end-intercom-${tag}>>>`);
 	});
 
 	test("zero-width, bidi, tag, separator and C1 characters reach a read only as \\u escapes, in the sender and the text", async (t) => {

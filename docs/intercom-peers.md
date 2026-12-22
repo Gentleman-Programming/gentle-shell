@@ -379,8 +379,15 @@ escapes, never raw, so invisible characters cannot reach the model;
 message counts as its serialized JSON line `{from, fromId, text}`, escapes
 included, against 16 KiB less 512 bytes kept for the label and delimiters. The
 rest stay queued behind a line saying how many more are waiting, and the next
-call returns them. B's daemon refuses a delivery whose line alone would pass
-that budget (`too-large`), so no single message overflows a call.
+call returns them. A message whose line alone would pass that budget (up to
+64 KiB of text) is read in pages: a call returns one page of the oldest such
+message, alone, as `{"from", "fromId", "page", "pages", "text"}` inside the
+same label and delimiters, with the same escapes, followed by `… This is page 1
+of N of a long message; call intercom_read again for the next page.`; each later
+call returns the next page, and the last says `… This is page N of N, the last of
+that message.` The pages join into the exact text. Until its last page is read,
+the message counts once among the waiting ones, and the "more are waiting" line
+counts the messages behind it.
 
 If B's daemon stops while the session is opted in, the next user turn or
 `intercom_read` call ends the opt-in, deactivates the tool, and notifies the
@@ -420,9 +427,10 @@ once escaped as JSON (the bridge's request body), and must fit one read on the
 other machine: its `intercom_read` line, with invisible and control characters
 escaped as `\uXXXX` and a longest sender name (32 characters) and device id, at
 most 16 KiB less 512 bytes (15872). All three are checked before the consent
-prompt, so a message the other machine would refuse as `too-large` (4096 DEL
-characters, for example, which JSON leaves raw but a read writes as six bytes
-each) never asks for consent. Every remote send asks for consent naming `machine / alias` and
+prompt, so a message a machine on an older version would refuse as `too-large`
+(4096 DEL characters, for example, which JSON leaves raw but a read writes as
+six bytes each) never asks for consent; a machine on this version reads such a
+line in pages. Every remote send asks for consent naming `machine / alias` and
 stating that the message leaves this machine over the LAN, and shows the whole
 message, escaped; it offers only "Allow once" and "Deny", so each remote send
 needs its own approval, and a session-wide grant never covers a remote
@@ -543,8 +551,10 @@ confusion:
    same rules as any other message.
 
 The inbox is bounded: currently 32 queued messages per opted-in session, at
-most 16 of them from one sender, and 4096 bytes per message (UTF-8, non-empty
-after trimming), and one daemon holds at most 32 opted-in sessions. Past those
+most 16 of them from one sender, and 64 KiB per message inline (UTF-8, non-empty
+after trimming), and
+one daemon holds at most 32 opted-in sessions. The send route takes at most 4096
+bytes of text; a longer message travels as a manifest and parts. Past those
 bounds a message is rejected as `invalid-message` or `full` rather than
 truncated or retried forever; a sender at its quota leaves room for the others.
 A session's calls to its own daemon fail after 2 seconds without an answer.
@@ -571,9 +581,9 @@ every part arrived and the sha256 of the assembled bytes matches (`422
 checksum_mismatch` otherwise). An incomplete message is dropped with its parts
 2 minutes after its manifest (a later part answers `410 unknown_message`).
 A machine on a version without these routes answers the manifest `404`, which
-the sender reports as `unsupported`. The inbox still admits at most 4096 bytes
-per message, and a remote send still checks 4096 bytes before consent, so
-larger messages are not usable end to end yet.
+the sender reports as `unsupported`. The receiving side admits up to 64 KiB
+inline, read in pages, but a remote send from a session still checks 4096 bytes
+before consent.
 
 A session's alias is 1 to 32 characters: letters, digits, spaces, dots,
 underscores and dashes, starting with a letter or digit (`Backend`,

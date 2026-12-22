@@ -460,7 +460,7 @@ function conflictsWithRefusal(signal: unknown): boolean {
 			|| /^(?:error|failure)(?:\s*[:,;]|$)/.test(phrase)) return true;
 	}
 	return /(?:^\s*|\b(?:status(?:[\s_-]*code)?|http(?:\/[\d.]+)?|response|error)["']?\s*[:=]?\s*["']?)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(text)
-		|| /\b(?:returned|received|upstream)\s+5\d\d\b(?!\s+(?:requests?|tokens?|credits?|calls?)\b)/i.test(text)
+		|| /\b(?:returned|received|upstream)\s+5\d\d\b(?!\s+(?:requests?|tokens?|credits?|calls?|messages?|[\w-]+\s+per\s+\w+)\b)/i.test(text)
 		|| /unavailable|overloaded|server.?busy|(?:server|internal|transport).?(?:error|failure)|bad.?gateway|invalid.?request|bad request/i.test(text)
 		|| /time.?out|timed out|deadline exceeded|connection|connect.?error|stream.?reset|network|socket|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|other side closed/i.test(text);
 }

@@ -6552,7 +6552,7 @@ async function refreshSavedDefault(
 		const savedRevision = profileRevision(file, name);
 		let changedMeanwhile = false;
 		const applyReport: ProfilesPanelReport = {
-			// Check the revision after confirmation: never take back a concurrent default or edit.
+			// Check the revision again after confirmation: never take back a concurrent default or edit.
 			saveDraft: (current) => {
 				if (current.active === name && profileRevision(current, name) === savedRevision) return current;
 				changedMeanwhile = true;

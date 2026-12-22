@@ -3605,12 +3605,130 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// no check-ignore recognition), unchanged.
 	const GIT_CONFIG_ASSIGNMENT = /^GIT_CONFIG(?:_|$)[A-Za-z0-9_]*(\[[^\]]*\])?\+?=/;
 	const GIT_CONFIG_BARE_NAME = /^GIT_CONFIG(?:_[A-Za-z0-9_]*)?(?:\[[^\]]*\])?$/;
-	const gitConfigExportPresent = scanDetailedSegments.some((segment) => {
+	// Substitution-assembled declarer arguments (verifier #15, PR #3970):
+	// `export "$(printf '%s=%s' GIT_CONFIG_GLOBAL evilcfg)"` assembles
+	// the assignment at runtime, so no declarer argument literally reads
+	// as a GIT_CONFIG assignment. In this tokenizer the quoted form is
+	// ONE declarer token (`$(printf ... GIT_CONFIG_GLOBAL ...)`, spaces
+	// included) and the unquoted form splits at `(` into a declarer
+	// segment ending in a dangling `$` (`export $`) followed by the
+	// substitution segment (`printf ... GIT_CONFIG_GLOBAL ...`, its
+	// precedingSeparator is `(`). Both are caught by a bounded
+	// GIT_CONFIG name piece in a declarer-position token: the piece is
+	// `GIT_CONFIG` preceded by start/non-identifier and followed by
+	// `_`, end, or a non-identifier. A token that is itself an
+	// assignment to a NON-GIT_CONFIG name (`FOO=GIT_CONFIG_GLOBAL`,
+	// `FOO="$(printf %s GIT_CONFIG_GLOBAL)"`, `FOO=$(...)`) is excluded:
+	// it sets/exports FOO only (bash-verified), so the GIT_CONFIG word
+	// in its value is data. The converse over-block is accepted: a
+	// quoted substitution whose OUTPUT assigns a non-GIT_CONFIG name
+	// while a literal GIT_CONFIG piece sits in its arguments
+	// (`export "$(printf 'FOO=%s' GIT_CONFIG_GLOBAL)"`) still forfeits —
+	// allowance-only, and the guard cannot evaluate substitution output.
+	// `export -- GIT_CONFIG_GLOBAL=evilcfg` needs no new rule: the
+	// assignment token after `--` already matches GIT_CONFIG_ASSIGNMENT.
+	const GIT_CONFIG_NAME_PIECE = /(?:^|[^A-Za-z0-9_])GIT_CONFIG(?:_|$|[^A-Za-z0-9_])/;
+	const isNonGitConfigAssignmentToken = (word: string): boolean => {
+		const equalIndex = word.indexOf("=");
+		if (equalIndex < 0) return false;
+		const name = word.slice(0, equalIndex).replace(/(\[[^\]]*\])?\+$/, "");
+		return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !/^GIT_CONFIG(?:_|$)/.test(name);
+	};
+	const gitConfigNamePieceWord = (word: string): boolean => !isNonGitConfigAssignmentToken(word) && GIT_CONFIG_NAME_PIECE.test(word);
+	const gitConfigExportPresent = scanDetailedSegments.some((segment, segmentIndex) => {
 		const headIndex = effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0);
 		if (!PATH_DECLARERS.has(commandName(segment.words[headIndex] ?? ""))) return false;
-		return segment.words.slice(headIndex + 1).some((word) => GIT_CONFIG_ASSIGNMENT.test(word) || GIT_CONFIG_BARE_NAME.test(word));
+		const declarerWords = segment.words.slice(headIndex + 1);
+		if (declarerWords.some((word) => GIT_CONFIG_ASSIGNMENT.test(word) || GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word))) return true;
+		// Unquoted substitution: the declarer segment ends at the `(`
+		// separator with a dangling `$` word, and the substitution
+		// segment follows with precedingSeparator `(`. A dangling `$`
+		// that is a non-GIT_CONFIG assignment prefix (`FOO=$`) sets FOO
+		// only and keeps the allowance. Only the immediately following
+		// substitution segment is inspected; a second unquoted
+		// substitution in the same declarer command is an accepted
+		// residual (runtime-assembled names with no literal piece are
+		// residual generally — see the comment at the fold below).
+		const lastDeclarerWord = declarerWords[declarerWords.length - 1] ?? "";
+		if (!lastDeclarerWord.endsWith("$") || isNonGitConfigAssignmentToken(lastDeclarerWord)) return false;
+		const substitutionSegment = scanDetailedSegments[segmentIndex + 1];
+		return substitutionSegment?.precedingSeparator === "(" && substitutionSegment.words.some(gitConfigNamePieceWord);
 	});
-	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || functionSourceForwarding || embeddedDefinitionPresent || processSubstitutionCheckIgnore || gitConfigExportPresent;
+	// Allexport mode (verifier #15, PR #3970): after `set -a` (or
+	// `set -o allexport`) a standalone assignment segment IS exported
+	// by bash, so `set -a; GIT_CONFIG_GLOBAL=evilcfg; git check-ignore
+	// ...` leaks through the injected config exactly like the
+	// export-family spellings above, although no export head appears.
+	// The scan is order-aware (cheaply): segments are walked in order,
+	// `set` segments (effective head `set`, wrappers stripped) toggle
+	// allexport state, and a GIT_CONFIG assignment made while the
+	// state is active forfeits. Assignment positions are the ones that
+	// assign in bash: leading assignment tokens before the effective
+	// head (standalone and prefix forms — effectiveCommandIndex lands
+	// past them) and declarer arguments. A `GIT_CONFIG` word in plain
+	// argument position (`echo GIT_CONFIG_GLOBAL=evilcfg`) assigns
+	// nothing and keeps the allowance. Bash-verified dispositions:
+	// an assignment BEFORE `set -a` is not retro-exported (keeps the
+	// allowance), `set +a` / `set +o allexport` never export, and once
+	// an assignment made under allexport has exported the variable a
+	// later `set +a` does not un-export it (the forfeit already fired).
+	// Option parsing inside a `set` segment, in token order: a dash
+	// cluster carrying `a` (`-a`, `-ax`) enables, a plus cluster
+	// carrying `a` (`+a`) disables, `-o`/`+o` (alone or as a cluster
+	// ending in `o`, e.g. `-eo pipefail`) consumes the next token as
+	// the option name and toggles on `allexport`; scanning stops at
+	// `--`. A bare `allexport` NOT consumed as an `-o` argument is a
+	// positional parameter of `set`, not the option, and does not
+	// enable allexport. `-oallexport`-style glued tokens carry `a` in
+	// a dash cluster and enable fail-closed (allowance-only over-
+	// block of a glued spelling this lexical guard need not parse).
+	// Accepted residuals, unchanged: quoted `bash -c` payloads,
+	// runtime-assembled names/targets with no literal GIT_CONFIG piece,
+	// and GIT_CONFIG inherited from the parent environment (no line
+	// text to scan; the same-segment prefix form is already blocked).
+	const gitConfigAllexportPresent = ((): boolean => {
+		let allexportActive = false;
+		for (const segment of scanDetailedSegments) {
+			const startIndex = segment.afterRedirection ? 1 : 0;
+			const headIndex = effectiveCommandIndex(segment.words, startIndex);
+			const head = commandName(segment.words[headIndex] ?? "");
+			if (allexportActive) {
+				const leadingGitConfigAssignment = segment.words.slice(startIndex, headIndex).some((word) => GIT_CONFIG_ASSIGNMENT.test(word));
+				const declarerGitConfigAssignment = PATH_DECLARERS.has(head) && segment.words.slice(headIndex + 1).some((word) => GIT_CONFIG_ASSIGNMENT.test(word) || GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word));
+				if (leadingGitConfigAssignment || declarerGitConfigAssignment) return true;
+			}
+			if (head !== "set") continue;
+			const setWords = segment.words.slice(headIndex + 1);
+			for (let index = 0; index < setWords.length; index += 1) {
+				const word = setWords[index] as string;
+				if (word === "--") break;
+				if (word === "-o" || word === "+o") {
+					if (setWords[index + 1] === "allexport") allexportActive = word === "-o";
+					index += 1;
+					continue;
+				}
+				if (/^-[A-Za-z]+$/.test(word)) {
+					if (word.length > 2 && word.endsWith("o") && setWords[index + 1] !== undefined) {
+						if (word.slice(1, -1).includes("a") || setWords[index + 1] === "allexport") allexportActive = true;
+						index += 1;
+						continue;
+					}
+					if (word.includes("a")) allexportActive = true;
+					continue;
+				}
+				if (/^\+[A-Za-z]+$/.test(word)) {
+					if (word.length > 2 && word.endsWith("o") && setWords[index + 1] !== undefined) {
+						if (word.slice(1, -1).includes("a") || setWords[index + 1] === "allexport") allexportActive = false;
+						index += 1;
+						continue;
+					}
+					if (word.includes("a")) allexportActive = false;
+				}
+			}
+		}
+		return false;
+	})();
+	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || functionSourceForwarding || embeddedDefinitionPresent || processSubstitutionCheckIgnore || gitConfigExportPresent || gitConfigAllexportPresent;
 	// Directory changes read off the scan segments for the same
 	// continuation reason as the heads above (`c\\<LF>d sub`): aligned by
 	// segment index when the scan kept the segment count, otherwise any

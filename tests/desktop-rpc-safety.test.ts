@@ -1054,3 +1054,52 @@ test("exported earlier-segment GIT_CONFIG assignments forfeit the check-ignore e
 		]) assert.equal(await call("bash", { command }), undefined, command);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+test("allexport and substitution-assembled GIT_CONFIG exports forfeit the check-ignore exemption (#3962, verifier #15 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		const call = safetyToolCall(project);
+		// `set -a`/`set -o allexport` exports later standalone assignments to
+		// the child git environment, so a GIT_CONFIG assignment segment made
+		// while allexport is active forfeits line-wide (verifier #15).
+		for (const [command, path] of [
+			["set -a; GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["set -a; GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.missing", ".env.missing"],
+			["set -o allexport; GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["set -o pipefail -o allexport; GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["set -ax; GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["set -a; GIT_CONFIG_GLOBAL=evilcfg; git --no-pager check-ignore .env.local", ".env.local"],
+			["set -a; GIT_CONFIG_GLOBAL=evilcfg; git -C . check-ignore .env.local", ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// A substitution-assembled declarer argument whose literal text
+		// carries a bounded GIT_CONFIG name piece assigns/exports that
+		// name at runtime (verifier #15): quoted form is one declarer
+		// token, unquoted form splits at `(` into a declarer segment
+		// ending in a dangling `$` plus the substitution segment.
+		for (const [command, path] of [
+			["export \"$(printf '%s=%s' GIT_CONFIG_GLOBAL evilcfg)\"; git check-ignore .env.local", ".env.local"],
+			["export \"$(printf '%s=%s' GIT_CONFIG_GLOBAL evilcfg)\"; git check-ignore .env.missing", ".env.missing"],
+			["export $(printf '%s=%s' GIT_CONFIG_GLOBAL evilcfg); git check-ignore .env.local", ".env.local"],
+			["typeset -x \"$(printf '%s=%s' GIT_CONFIG_GLOBAL evilcfg)\"; git check-ignore .env.local", ".env.local"],
+			["typeset -x $(printf '%s=%s' GIT_CONFIG_GLOBAL evilcfg); git check-ignore .env.local", ".env.local"],
+			["export -- GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Preserve allowed: assignment made BEFORE `set -a` is not
+		// retro-exported (bash-verified), `set +a` never exports, a
+		// non-GIT_CONFIG assignment under allexport exports only itself,
+		// the standalone unexported assignment (round-15 negative pin),
+		// and a substitution in a non-GIT_CONFIG declarer assignment
+		// value (`export FOO=...`) sets FOO only.
+		for (const command of [
+			"GIT_CONFIG_GLOBAL=evilcfg; set -a; git check-ignore .env.local",
+			"set +a; GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local",
+			"set -a; FOO=bar; git check-ignore .env.local",
+			"GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local",
+			"export FOO=GIT_CONFIG_GLOBAL; git check-ignore .env.local",
+			"export FOO=\"$(printf %s GIT_CONFIG_GLOBAL)\"; git check-ignore .env.local",
+			"export FOO=$(printf %s GIT_CONFIG_GLOBAL); git check-ignore .env.local",
+		]) assert.equal(await call("bash", { command }), undefined, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

@@ -89,6 +89,36 @@ function legacySettings(cwd: string): string {
 	return path;
 }
 
+for (const hasUI of [true, false]) {
+	test(`only the parent reports blocked startup and skipped model configuration (hasUI=${hasUI})`, async t => {
+		const { cwd, agentHome } = isolate(t);
+		const settings = legacySettings(cwd);
+		const before = readFileSync(settings, "utf8");
+		const dir = join(agentHome, "gentle-ai");
+		mkdirSync(dir);
+		const manifest = join(dir, "managed-assets.json");
+		writeFileSync(manifest, "{");
+		const notices: string[] = [];
+		const stderr: string[] = [];
+		t.mock.method(process.stderr, "write", (chunk: string) => { stderr.push(String(chunk)); return true; });
+		for (const child of [true, true, false]) {
+			const h = harness(child, cwd);
+			const ctx = { ...h.ctx, hasUI, ui: { ...h.ctx.ui, notify: (text: string) => notices.push(text) } };
+			await h.handlers.get("session_start")!({ reason: "startup" }, ctx);
+			const warnings = [...notices, ...stderr].filter(line => line.includes("managed-assets.json"));
+			assert.equal(warnings.length, child ? 0 : 1);
+			if (!child) {
+				assert.ok((hasUI ? notices : stderr).includes(warnings[0]));
+				assert.match(warnings[0], /model configuration was not applied/i);
+				assert.match(warnings[0], /restart the session/i);
+				assert.doesNotMatch(warnings[0], /retry/i);
+			}
+			assert.equal(readFileSync(settings, "utf8"), before);
+			assert.equal(readFileSync(manifest, "utf8"), "{");
+		}
+	});
+}
+
 test("child session_start keeps local resets but skips parent-owned startup work", async (t) => {
 	const { cwd, agentHome } = isolate(t);
 	const settingsPath = legacySettings(cwd);

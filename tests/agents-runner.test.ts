@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
-import { AGENT_MODE, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
+import { AGENT_MODE, parseAgentDefinition, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
 import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, VERDICT_GRACE_MS, VERIFY_BUDGET_MESSAGE, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
@@ -1050,6 +1050,216 @@ test("childArguments passes --no-extensions alone for a takeover with no paths (
 	assert.deepEqual(childArguments(request({ noExtensions: true, extensionPaths: [] })), ["--mode", "rpc", "--session-dir", "/sessions", "--no-extensions", "--model", "openai-codex/gpt-5.6-terra:high", "--tools", "read,grep,subagent_parent_message", "--append-system-prompt", "You map things."]);
 });
 
+// Pi 1.8 createMcpToolName(server, "longtoolname") for 60 a's and 49 a's + "-suffix".
+const longId = "mcp__" + "a".repeat(50) + "_4b09cfb4";
+const ambiguousId = "mcp__" + "a".repeat(49) + "__2aaf8409";
+
+test("MCP namespaces cannot match a sanitized sibling or a truncated server", () => {
+	const docs = "mcp__docs";
+	const joined = docs + "___read"; // docs- / read or docs / _read
+	const nested = docs + "__other__read";
+	const truncated = docs + "__" + "x".repeat(44) + "_01234567";
+	const args = (id: string, owner?: string, tool = docs) => {
+		const command = childArguments(request({
+			agent: { ...explorer, tools: [tool] }, mcpTools: [id, "mcp__other__write"],
+			mcpNamespaces: owner ? new Map([[id, owner]]) : undefined,
+		}));
+		return command[command.indexOf("--tools") + 1].split(",").filter(name => name.startsWith("mcp__"));
+	};
+	for (const [id, owner] of [[joined, docs + "_"], [nested, docs + "__other"], [truncated, docs + "__" + "x".repeat(60)]]) {
+		assert.deepEqual(args(id, owner), []);
+		assert.deepEqual(args(id), []);
+		assert.deepEqual(args(id, docs), [id]);
+		assert.deepEqual(args(id, owner, id), [id]);
+	}
+});
+
+test("a missing exact MCP ID never becomes a namespace grant even with matching ownership", () => {
+	const selector = "mcp__docs__other";
+	const id = selector + "__write";
+	const command = childArguments(request({
+		agent: { ...explorer, tools: [selector] }, mcpTools: [id], mcpNamespaces: new Map([[id, selector]]),
+	}));
+	assert.ok(command.includes("--exclude-tools"));
+	assert.ok(!command[command.indexOf("--tools") + 1].split(",").includes(id));
+});
+
+test("MCP names at Pi's length boundary remain exact after sanitization", () => {
+	for (const length of [63, 64]) {
+		const id = "mcp__docs__" + "a".repeat(length - 11);
+		const command = childArguments(request({
+			agent: { ...explorer, tools: [id, "mcp__docs__*", "mcp__docs__read,bash"] },
+			mcpTools: [id, "mcp__docs__*", "mcp__docs__read,bash", "mcp__docs__write"],
+		}));
+		assert.equal(command[command.indexOf("--tools") + 1], "codemode,tool_search," + id + ",subagent_parent_message");
+	}
+});
+
+test("a full truncated MCP ID grants only the registered tool alongside a missing selector", async () => {
+	const h = harness();
+	const task = h.runner.run(request({
+		agent: { ...explorer, tools: [longId, "mcp__missing"] },
+		mcpTools: [longId, longId.slice(0, -1) + "5", longId + "__extra"],
+	}));
+	await tick();
+	const { args } = h.spawnOptions[0];
+	assert.equal(args[args.indexOf("--tools") + 1], "codemode,tool_search," + longId + ",subagent_parent_message");
+	assert.deepEqual(h.store.thread(task.id).items.filter(item => item.kind === THREAD_ITEM.NOTE),
+		[{ kind: THREAD_ITEM.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " mcp__missing" }]);
+	h.runner.cancel(task.id);
+});
+
+test("a removed truncated MCP ID stays exact and reports the missing grant", async () => {
+	const h = harness();
+	const other = longId.slice(0, -8) + "abcdef01";
+	const task = h.runner.run(request({
+		agent: { ...explorer, tools: [longId] },
+		mcpTools: [other], mcpNamespaces: new Map([[other, longId]]),
+	}));
+	await tick();
+	const { args } = h.spawnOptions[0];
+	h.runner.cancel(task.id);
+	assert.ok(args.includes("--exclude-tools"));
+	assert.ok(!args[args.indexOf("--tools") + 1].split(",").includes(other));
+	assert.deepEqual(h.store.thread(task.id).items.filter(item => item.kind === THREAD_ITEM.NOTE),
+		[{ kind: THREAD_ITEM.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + longId }]);
+});
+
+test("a truncated MCP prefix never grants a tool through the hash separator", () => {
+	const args = (tool: string) => childArguments(request({
+		agent: { ...explorer, tools: [tool] }, mcpTools: [longId, ambiguousId],
+	}));
+	assert.ok(args(longId.slice(0, -1)).includes("--exclude-tools"));
+	assert.ok(args(ambiguousId.slice(0, 54)).includes("--exclude-tools"));
+	const exact = args(ambiguousId);
+	assert.equal(exact[exact.indexOf("--tools") + 1], "codemode,tool_search," + ambiguousId + ",subagent_parent_message");
+});
+
+test("the explicit MCP grant includes safe truncated registry IDs without guessing their server", () => {
+	const truncated = "mcp__" + "a".repeat(50) + "_0705d675";
+	const args = (tool: string) => childArguments(request({
+		agent: { ...explorer, tools: [tool] }, mcpTools: [truncated, "mcp__*", "mcp__a,b"],
+	}));
+	const all = args("mcp");
+	assert.equal(all[all.indexOf("--tools") + 1], "codemode,tool_search," + truncated + ",subagent_parent_message");
+	assert.ok(!all.includes("--exclude-tools"));
+	assert.ok(args("mcp__a").includes("--exclude-tools"));
+});
+
+test("an exact MCP grant never expands into siblings or longer tool names", () => {
+	const exact = "mcp__code_graph__codegraph_explore";
+	const args = childArguments(request({
+		agent: { ...explorer, tools: ["read", exact, exact] },
+		mcpTools: [exact, exact + "__extra", "mcp__code_graph__write", "mcp__rea__unset_bookmark"],
+	}));
+	assert.equal(args[args.indexOf("--tools") + 1], "read,codemode,tool_search,mcp__code_graph__codegraph_explore,subagent_parent_message");
+	assert.ok(!args.includes("--exclude-tools"));
+});
+
+test("an empty MCP scope does not let discovery or CodeMode inherit every server", () => {
+	for (const tools of [["codemode"], ["tool_search", "mcp__missing"], ["codemode", "mcp__x__read"], ["mcp"]]) {
+		const args = childArguments(request({ agent: { ...explorer, tools }, mcpTools: [] }));
+		assert.ok(args[args.indexOf("--tools") + 1].includes(tools[0] === "tool_search" ? "tool_search" : "codemode"));
+		assert.equal(args[args.indexOf("--exclude-tools") + 1], "mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource");
+	}
+});
+
+test("an unresolved grant filters late MCP registration without revoking explicit resource tools", () => {
+	const args = childArguments(request({
+		agent: { ...explorer, tools: ["read", "read_mcp_resource", "mcp__missing"] },
+		mcpTools: ["mcp__unrelated__edit"],
+	}));
+	assert.equal(args[args.indexOf("--tools") + 1], "read,read_mcp_resource,subagent_parent_message");
+	assert.equal(args[args.indexOf("--exclude-tools") + 1], "mcp__*,list_mcp_resources,list_mcp_resource_templates");
+});
+
+test("a registered namespace resolves long servers without trusting contradictory metadata", () => {
+	const server = "mcp__" + "a".repeat(60);
+	const id = server.slice(0, 55) + "_12345678";
+	const grants = (selector: string, name: string, owner?: string) => {
+		const args = childArguments(request({
+			agent: { ...explorer, tools: [selector] }, mcpTools: [name],
+			mcpNamespaces: owner === undefined ? undefined : new Map([[name, owner]]),
+		}));
+		return args[args.indexOf("--tools") + 1].split(",").filter(tool => tool.startsWith("mcp__"));
+	};
+	assert.deepEqual(grants(server, id, server), [id]);
+	// Length alone does not make an unambiguous namespace an exact ID.
+	const atLimit = server.slice(0, 64);
+	assert.deepEqual(grants(atLimit, id, atLimit), [id]);
+	assert.deepEqual(grants(longId, longId, server), [longId]);
+	assert.deepEqual(grants(server, id, server + "b"), []);
+	assert.deepEqual(grants(server, id), []);
+	assert.deepEqual(grants("mcp__a", "mcp__b__x", "mcp__a"), []);
+	assert.deepEqual(grants("mcp__b__x", "mcp__b__x", "mcp__a"), ["mcp__b__x"]);
+	assert.deepEqual(grants("mcp__a", "mcp__a__x", ""), []);
+	assert.deepEqual(grants("mcp__docs", "mcp__docs__read__item"), []);
+	assert.deepEqual(grants("mcp__docs", "mcp__docs__read__item", "mcp__docs"), ["mcp__docs__read__item"]);
+});
+
+test("packaged agents keep local tools and ship MCP isolation with a named migration note", async () => {
+	const h = harness();
+	for (const name of ["gentle-ai-explore", "gentle-ai-verify", "gentle-ai-worker", "jd-fix-agent"]) {
+		const path = join("assets", "agents", name + ".md");
+		const agent = parseAgentDefinition(readFileSync(path, "utf8"), path, "global");
+		assert.ok("tools" in agent);
+		const task = h.runner.run(request({ agent, mcpTools: ["mcp__docs__write"] }));
+		await tick();
+		const { args } = h.spawnOptions.at(-1)!;
+		const allowed = args[args.indexOf("--tools") + 1].split(",");
+		assert.ok(allowed.includes("codemode"));
+		assert.ok(!allowed.some(tool => tool === "mcp" || tool.startsWith("mcp__")));
+		if (name === "gentle-ai-worker") assert.ok(allowed.includes("mem_save"));
+		assert.ok(args[args.indexOf("--exclude-tools") + 1].split(",").includes("mcp__*"));
+		const notes = h.store.thread(task.id).items.filter(item => item.kind === THREAD_ITEM.NOTE);
+		assert.equal(notes.length, 1);
+		assert.ok(notes[0]!.text.includes(JSON.stringify(name)));
+		assert.match(notes[0]!.text, /\.pi\/gentle-ai\/tools\.json/);
+		assert.ok(!notes[0]!.text.includes("mcp__docs__write"));
+		h.runner.cancel(task.id);
+		await tick();
+	}
+});
+
+test("implicit discovery warns once per agent only when parent MCP tools are available", async () => {
+	const h = harness();
+	async function launch(name: string, tools: string[], mcpTools = ["mcp__docs__read"]) {
+		const task = h.runner.run(request({ agent: { ...explorer, name, tools }, mcpTools }));
+		await tick();
+		const notes = h.store.thread(task.id).items.filter(item => item.kind === THREAD_ITEM.NOTE);
+		h.runner.cancel(task.id);
+		await tick();
+		return notes;
+	}
+	assert.deepEqual(await launch("a", ["codemode"], []), []);
+	assert.deepEqual(await launch("a", ["read"]), []);
+	assert.deepEqual(await launch("a", ["codemode", "mcp"]), []);
+	assert.deepEqual(await launch("a", ["tool_search", "mcp__docs"]), []);
+	const first = await launch("a", ["codemode"]);
+	assert.equal(first.length, 1);
+	assert.match(first[0]!.text, /no longer.*MCP.*mcp__.*__/);
+	assert.deepEqual(await launch("a", ["codemode"]), []);
+	const second = await launch("b", ["tool_search"]);
+	assert.equal(second.length, 1);
+	assert.match(second[0]!.text, /"b"/);
+	assert.deepEqual(await launch("b", ["tool_search"]), []);
+});
+
+test("unresolved MCP selectors yield one task note without passing patterns to Pi", async () => {
+	const h = harness();
+	const missing = ["mcp__missing", "mcp__x__read", "mcp__x__*", "mcp__x__"];
+	const task = h.runner.run(request({
+		agent: { ...explorer, tools: ["read", ...missing, "mcp__missing", "mcp__docs"] },
+		mcpTools: ["mcp__x__read__extra", "mcp__docs__find"],
+	}));
+	await tick();
+	const { args } = h.spawnOptions[0];
+	assert.equal(args[args.indexOf("--tools") + 1], "read,codemode,tool_search,mcp__docs__find,subagent_parent_message");
+	assert.deepEqual(h.store.thread(task.id).items.filter(item => item.kind === THREAD_ITEM.NOTE),
+		[{ kind: THREAD_ITEM.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + missing.join(", ") }]);
+	h.runner.cancel(task.id);
+});
+
 test("childArguments dynamically expands mcp sentinel into codemode, tool_search, and active mcp tools (#1686)", () => {
 	const activeMcpTools = [
 		"mcp__context7__resolve_library_id",
@@ -1311,6 +1521,33 @@ test("piCommand honors GENTLE_PI_AGENTS_PI pointing to a .cmd shim by resolving 
 	});
 });
 
+const rpcNodePrefix = process.platform === "win32" && process.arch === "x64" && process.versions.node === "24.18.0"
+	&& basename(process.execPath).toLowerCase() === "node.exe"
+	? ["--wasm-caching-timeout-ms=0"] : [];
+
+test("RPC launch preserves custom executables and explicit Node options", async () => {
+	for (const [command, args, expected] of [
+		[process.execPath, ["--no-warnings", "cli.js"], [...rpcNodePrefix, "--no-warnings", "cli.js"]],
+		[process.execPath, ["cli.js", "--wasm-caching-timeout-ms=75"], [...rpcNodePrefix, "cli.js", "--wasm-caching-timeout-ms=75"]],
+		[process.execPath, ["--", "cli.js", "--wasm_caching_timeout_ms=75"], [...rpcNodePrefix, "--", "cli.js", "--wasm_caching_timeout_ms=75"]],
+		[process.execPath, ["--import", "setup.js", "--wasm-caching-timeout-ms=75", "cli.js"], ["--import", "setup.js", "--wasm-caching-timeout-ms=75", "cli.js"]],
+		[process.execPath, ["-r", "setup.js", "cli.js", "--wasm-caching-timeout-ms=75"], [...rpcNodePrefix, "-r", "setup.js", "cli.js", "--wasm-caching-timeout-ms=75"]],
+		[process.execPath, ["--wasm-caching-timeout-ms=75", "cli.js"], ["--wasm-caching-timeout-ms=75", "cli.js"]],
+		[process.execPath, ["--wasm_caching_timeout_ms=0", "cli.js"], ["--wasm_caching_timeout_ms=0", "cli.js"]],
+		["pi.exe", [], []],
+		["other/node.exe", ["cli.js"], ["cli.js"]],
+		[join(dirname(process.execPath), "renamed.exe"), ["cli.js"], ["cli.js"]],
+	] as const) {
+		const pi = { command, args: [...args] };
+		const h = harness({ resolvePi: () => pi });
+		h.runner.run(request());
+		await tick();
+		assert.equal(h.spawnOptions[0].command, command);
+		assert.deepEqual(h.spawnOptions[0].args, [...expected, ...childArguments(request())]);
+		assert.deepEqual(pi.args, args);
+	}
+});
+
 test("runner spawns fallback pi through Node on win32 after upgrade without shell (#2887)", async () => {
 	let existsOld = true;
 	const newCli = "C:\\pnpm\\dist\\cli.js";
@@ -1329,14 +1566,15 @@ test("runner spawns fallback pi through Node on win32 after upgrade without shel
 	h.runner.run(request({ agent: { ...explorer, instructions: "audit & verify | status %VAR%" } }));
 	await tick();
 	assert.equal(h.spawnOptions[0].command, procWin.execPath);
-	assert.equal(h.spawnOptions[0].args[0], procWin.argv[1]);
+	const prefix = procWin.execPath === process.execPath ? rpcNodePrefix : [];
+	assert.deepEqual(h.spawnOptions[0].args.slice(0, prefix.length + 1), [...prefix, procWin.argv[1]]);
 
 	// Upgrade: old cli.js disappears, piCommand re-resolves via pi.cmd
 	existsOld = false;
 	h.runner.run(request({ agent: { ...explorer, instructions: "audit & verify | status %VAR%" } }));
 	await tick();
 	assert.equal(h.spawnOptions[1].command, procWin.execPath);
-	assert.equal(h.spawnOptions[1].args[0], newCli);
+	assert.deepEqual(h.spawnOptions[1].args.slice(0, prefix.length + 1), [...prefix, newCli]);
 	// Arguments with &, |, % and spaces are preserved verbatim in argv, never joined by a shell
 	assert.ok(h.spawnOptions[1].args.includes("audit & verify | status %VAR%"));
 });

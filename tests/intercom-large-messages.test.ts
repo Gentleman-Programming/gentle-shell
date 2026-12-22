@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { request } from "node:http";
+import { createServer, request, type IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { after } from "node:test";
 import { INTERCOM_LARGE_MESSAGES, INTERCOM_ROUTES, startIntercomBridge, type IntercomAdmission, type IntercomBridge, type IntercomSender } from "../lib/intercom-bridge.ts";
+import type { IntercomPeer } from "../lib/intercom-peers.ts";
+import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
 
 // F1 T1 (S2, S7, S8): a message over the 4096-byte send route travels as a manifest
@@ -81,6 +84,24 @@ test("a manifest and its numbered parts, in any order, complete into one admissi
 	assert.deepEqual(received, [{ activationId: TO, message: LARGE, from: peer.from }]);
 	// Completed: nothing is left behind, so a late part names no message.
 	assert.equal((await sendPart(bridge, peer.token, partOf(LARGE, 0))).status, 410);
+});
+
+test("the sender splits a message over 4096 bytes into a manifest and parts, and the receiver admits it", async () => {
+	const { bridge, received, pair } = await fixture();
+	const peer = pair("peer");
+	const linked: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: bridge.port, token: peer.token };
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: linked, to: TO, text: LARGE }), { status: "admitted" });
+	const justOver = "x".repeat(4097);
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: linked, to: TO, text: justOver }), { status: "admitted" });
+	assert.deepEqual(received.map((r) => r.message), [LARGE, justOver]);
+});
+
+test("the receiver's admission answer is the final part's answer", async () => {
+	const { bridge, received, pair } = await fixture(undefined, "inactive");
+	const peer = pair("peer");
+	const linked: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: bridge.port, token: peer.token };
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: linked, to: TO, text: LARGE }), { status: "inactive" });
+	assert.equal(received.length, 1);
 });
 
 test("assembled bytes whose sha256 does not match the manifest are refused, never admitted, and dropped", async () => {
@@ -200,6 +221,8 @@ test("a manifest over the per-message cap is refused before any part, by default
 	const capped = await announce(configured.bridge, small.token, manifestOf(LARGE));
 	assert.equal(capped.status, 413);
 	assert.deepEqual(configured.received, []);
+	const linked: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: configured.bridge.port, token: small.token };
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: linked, to: TO, text: LARGE }), { status: "too-large" });
 });
 
 test("a malformed manifest is refused and holds nothing", async () => {
@@ -239,4 +262,50 @@ test("the large-message routes need the intercom scope like the others", async (
 	const { bridge } = await fixture();
 	assert.equal((await announce(bridge, "not-a-token", manifestOf(LARGE))).status, 401);
 	assert.equal((await sendPart(bridge, "not-a-token", partOf(LARGE, 0))).status, 401);
+});
+
+/** A bridge stand-in that records each request and answers as `respond` says. */
+async function recordingPeer(respond: (path: string) => { status: number; body: unknown }) {
+	const requests: { method: string; path: string; contentType: string | undefined; body: string }[] = [];
+	const server = createServer((req: IncomingMessage, res) => {
+		let body = "";
+		req.setEncoding("utf8");
+		req.on("data", (chunk) => (body += chunk));
+		req.on("end", () => {
+			requests.push({ method: req.method ?? "", path: req.url ?? "", contentType: req.headers["content-type"], body });
+			const answer = respond(req.url ?? "");
+			res.writeHead(answer.status, { "content-type": "application/json; charset=utf-8" });
+			res.end(JSON.stringify(answer.body));
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+	const peer: IntercomPeer = { name: "oldbox", host: "127.0.0.1", port: (server.address() as AddressInfo).port, token: "tok" };
+	return { peer, requests };
+}
+
+/** What a bridge before F1 answers: the send route admits, every other authenticated route is a 404 `not_found`. */
+const OLD_BRIDGE = (path: string) => path === INTERCOM_ROUTES.send
+	? { status: 202, body: { status: "admitted" } }
+	: { status: 404, body: { error: { code: "not_found", message: "The intercom bridge serves only its list and send routes" } } };
+
+test("a peer on the old version answers a large message as unsupported, after one manifest and no parts", async () => {
+	const { peer, requests } = await recordingPeer(OLD_BRIDGE);
+	const result = await sendRemoteIntercomMessage({ peer, to: TO, text: LARGE });
+	assert.deepEqual(result, { status: "unsupported", message: "oldbox runs an older intercom that cannot receive messages over 4096 bytes" });
+	assert.deepEqual(requests.map((r) => r.path), [INTERCOM_ROUTES.manifest]);
+});
+
+test("a message of up to 4096 bytes keeps the single send request, byte for byte", async () => {
+	const { peer, requests } = await recordingPeer(OLD_BRIDGE);
+	const text = `${"é".repeat(2000)}${"x".repeat(96)}`;
+	assert.equal(Buffer.byteLength(text, "utf8"), 4096);
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: TO, text }), { status: "admitted" });
+	assert.deepEqual(requests, [{ method: "POST", path: INTERCOM_ROUTES.send, contentType: "application/json; charset=utf-8", body: JSON.stringify({ to: TO, text }) }]);
+});
+
+test("a message over the sender's 1 MiB cap is refused locally, so the peer never receives it", async () => {
+	const { peer, requests } = await recordingPeer(OLD_BRIDGE);
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: TO, text: "x".repeat(1024 * 1024 + 1) }), { status: "too-large" });
+	assert.deepEqual(requests, []);
 });

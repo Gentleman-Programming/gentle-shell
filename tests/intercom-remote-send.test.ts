@@ -231,8 +231,12 @@ test("an oversized message is refused locally, so the peer never receives it", a
 	const { bridge, inbox, token } = await fixture();
 	const peer = linkedPeer(bridge, token(["intercom"]));
 
-	const result = await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "x".repeat(16 * 1024) });
+	// Over 4096 bytes a message travels as parts (tests/intercom-large-messages.test.ts); over the 1 MiB cap it never leaves.
+	const result = await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "x".repeat(1024 * 1024 + 1) });
 	assert.equal(expectStatus(result, "too-large").status, "too-large");
+	// A message of at most 4096 bytes keeps its single send request, and so its local refusal once escaped past the body bound.
+	const escaped = await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "\u0001".repeat(4096) });
+	assert.equal(expectStatus(escaped, "too-large").status, "too-large");
 	assert.deepEqual(inbox.drainLocal(), []);
 });
 

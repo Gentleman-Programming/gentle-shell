@@ -108,15 +108,19 @@ function isWindowsSid(value: string): boolean {
 }
 
 export function validatePrivateWindowsDacl(dacl: string, user: string, protectedDacl: boolean, localAdministratorSid?: string): void {
+	const aces = [...dacl.matchAll(/\(([^()]*)\)/g)].map((match) => match[1]!.split(";"));
+	// Structural pass first, using the same ACE extraction the semantic loop below uses: a
+	// non-six-field ACE reports ace-shape even when the DACL is also unprotected or an earlier
+	// ACE fails a semantic check. Diagnostic precedence only — callers that classify repairs
+	// treat every WindowsDaclValidationError alike, so no classification outcome changes.
+	for (const ace of aces) if (ace.length !== 6) throw new WindowsDaclValidationError("ace-shape");
 	if (protectedDacl && !dacl.startsWith("D:P")) throw new WindowsDaclValidationError("protection");
 	const trustees = new Map([[user.toUpperCase(), "user"], [WINDOWS_SYSTEM, "system"], ["SY", "system"], [WINDOWS_ADMINISTRATORS, "administrators"], ["BA", "administrators"]]);
 	if (isWindowsSid(user) && localAdministratorSid !== undefined && isWindowsSid(localAdministratorSid) && user.toUpperCase() === localAdministratorSid.toUpperCase()) trustees.set("LA", "user");
-	const aces = [...dacl.matchAll(/\(([^()]*)\)/g)].map((match) => match[1]!.split(";"));
 	const expectedFlags = protectedDacl ? "OICI" : "ID";
 	const granted = new Set<string>();
 	for (const ace of aces) {
 		const trustee = trustees.get(ace[5]?.toUpperCase() ?? "");
-		if (ace.length !== 6) throw new WindowsDaclValidationError("ace-shape");
 		if (ace[0] !== "A") throw new WindowsDaclValidationError("ace-type");
 		if (ace[1] !== expectedFlags) throw new WindowsDaclValidationError("ace-flags");
 		if (ace[2] !== "FA") throw new WindowsDaclValidationError("ace-rights");

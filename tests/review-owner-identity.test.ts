@@ -243,6 +243,17 @@ test("Windows preparation repairs a closed five-field ACE instead of rejecting i
 	assert.deepEqual(f.probes.dacl, [...f.boundary, f.boundary[1]!], "post-write validation re-reads the repaired boundary");
 });
 
+// Preserve pin for the ace-shape precedence pre-pass in validatePrivateWindowsDacl: the thread's
+// unprotected five-field example now reports ace-shape there, but preparation classification is
+// unchanged — a balanced, canonical-flag DACL still reaches the setter and post-write validation.
+test("Windows preparation repairs the unprotected five-field ACE example instead of rejecting it before any write", (t) => {
+	const f = fixture(t);
+	f.overrideDacl(f.boundary[1]!, (enforced) => enforced ? `D:P${EXACT_ACES}` : "D:(A;OICI;FA;;SY)");
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.deepEqual(f.probes.enforce, [f.boundary[1]!], "unprotected five-field ACE reaches the setter");
+	assert.deepEqual(f.probes.dacl, [...f.boundary, f.boundary[1]!], "post-write validation re-reads the repaired boundary");
+});
+
 for (const index of [0, 1, 2]) test(`Windows preparation rejects a foreign owner at boundary ${index} before rewriting any DACL`, (t) => {
 	const f = fixture(t);
 	f.foreignOwner(f.boundary[index]!);

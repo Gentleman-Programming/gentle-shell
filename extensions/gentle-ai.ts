@@ -3026,6 +3026,55 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// and keeps the allowance; `unalias` only removes a definition, so its
 	// head does not forfeit on its own.
 	const aliasPresent = effectiveHeads.some((word) => commandName(word) === "alias");
+	// Any `hash -p <path> <name>` segment forfeits the exemption line-wide
+	// (verifier #7, PR #3970): the hash builtin repoints the hashed lookup
+	// of the name (`hash -p /usr/bin/cat git`) at an arbitrary program, so
+	// a later `git check-ignore <operand>` runs that program with the
+	// operand as its argument and reads the file. Plain `hash` (listing)
+	// and `hash -d` (delete an entry) cannot repoint a lookup and keep the
+	// allowance. The `-p` test also catches combined short-option clusters
+	// carrying `p` (`-rp`, `-pr`, `-dp`) and the attached `-p<path>` form:
+	// any dash-letter token whose leading letters end at a `p` counts;
+	// all are allowance-only fail-closed
+	// over-blocks of forms this lexical guard need not parse precisely.
+	// Scanning stops at `--` (everything after it is an operand, not an
+	// option), and `hash` as a non-head word (`git check-ignore hash ...`)
+	// is data, not a segment head.
+	const hashPathPresent = scanDetailedSegments.some((segment) => {
+		const headIndex = effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0);
+		if (commandName(segment.words[headIndex] ?? "") !== "hash") return false;
+		for (const word of segment.words.slice(headIndex + 1)) {
+			if (word === "--") break;
+			if (/^-[a-zA-Z]*p/.test(word)) return true;
+		}
+		return false;
+	});
+	// Any `PATH` assignment that affects later resolution in the same
+	// shell forfeits the exemption line-wide (verifier #7, PR #3970):
+	// `export PATH=./evilbin:$PATH`, a standalone `PATH=./evilbin;`, or a
+	// `PATH=` assignment-prefix token each redirect the next `git` lookup
+	// to a lookalike program that receives the check-ignore operand.
+	// Covered shapes: assignment-prefix tokens before the effective head
+	// (segment.words before headIndex, which is also where a standalone
+	// assignment-only segment lands — its head index runs past the end),
+	// and a PATH assignment argument of an export-family segment
+	// (`export`/`declare`/`local`/`readonly`/`typeset`, including option
+	// forms such as `declare -x PATH+=...`). Other variables never
+	// forfeit on this rule (`FOO=bar git check-ignore .env.missing` keeps
+	// its missing-branch allowance), and a `PATH=` word in operand or
+	// plain-argument position (`echo PATH=...`, `git check-ignore PATH=...`)
+	// assigns nothing in this shell, so it keeps the allowance. `export
+	// PATH` without `=` marks the existing value exported and does not
+	// reassign it, so it does not forfeit either.
+	const PATH_ASSIGNMENT = /^PATH(?:\[[^\]]*\])?\+?=/;
+	const PATH_DECLARERS = new Set(["export", "declare", "local", "readonly", "typeset"]);
+	const pathAssignmentPresent = scanDetailedSegments.some((segment) => {
+		const startIndex = segment.afterRedirection ? 1 : 0;
+		const headIndex = effectiveCommandIndex(segment.words, startIndex);
+		if (segment.words.slice(startIndex, headIndex).some((word) => PATH_ASSIGNMENT.test(word))) return true;
+		if (!PATH_DECLARERS.has(commandName(segment.words[headIndex] ?? ""))) return false;
+		return segment.words.slice(headIndex + 1).some((word) => PATH_ASSIGNMENT.test(word));
+	});
 	// A variable-headed segment (`$n 'git() {...}'`, `"$1" ...`,
 	// `command $x ...`) runs whatever the variable holds — `eval`, `cd`, a
 	// redefined `git` — and can never be the plain `git` executable the
@@ -3050,7 +3099,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// still scan the continuation-stripped line, so definitions are covered
 	// even where rejoining loses separator context.
 	const embeddedDefinitionPresent = scanDetailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
-	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
+	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
 	// Directory changes read off the scan segments for the same
 	// continuation reason as the heads above (`c\\<LF>d sub`): aligned by
 	// segment index when the scan kept the segment count, otherwise any

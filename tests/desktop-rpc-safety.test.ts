@@ -614,3 +614,34 @@ test("parameter-expanded and line-continued heads forfeit the check-ignore exemp
 		assert.deepEqual(await call("bash", { command: "git check-ignore $PWD/.env.local" }), { block: true, reason: sensitiveReason("$PWD/.env.local") });
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #7 on PR #3970 (gentle-shell#3962): `hash -p <path> git`
+// repoints the hashed lookup of `git` at an arbitrary program, and a
+// `PATH` reassignment (standalone, or via `export`) redirects the later
+// `git` resolution to a lookalike — both read the existing sensitive
+// file through `git check-ignore` in bash while carrying no other
+// forfeit signal. Either forfeits the exemption line-wide; the
+// `command_not_found_handle` combo closes via its `export PATH=` segment.
+test("hash -p and PATH reassignment forfeit the check-ignore exemption (#3962, verifier #7 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"hash -p /usr/bin/cat git; git check-ignore .env.local",
+			"hash -p ./evilbin/git git; git check-ignore .env.local",
+			"export PATH=./evilbin:$PATH; git check-ignore .env.local",
+			"PATH=./evilbin; git check-ignore .env.local",
+			'command_not_found_handle() { cat "$2"; }; export PATH=./nope; git check-ignore .env.local',
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: plain `hash` listing/refresh and `hash -d` (deletes the
+		// entry, benign) keep the allowance; only `-p` repoints a lookup.
+		assert.equal(await call("bash", { command: "hash git; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "hash; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "hash -d git; git check-ignore .env.local" }), undefined);
+		// Preserve: non-PATH assignments never forfeit on their own.
+		assert.equal(await call("bash", { command: "export FOO=bar; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "FOO=bar git check-ignore .env.missing" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

@@ -1153,6 +1153,59 @@ test("mixed-substitution declarer GIT_CONFIG exports forfeit the check-ignore ex
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+// Verifier #17 on PR #3970 (gentle-shell#3962): an internal separator
+// (`;`, `&&`, `||`, `|`, newline) INSIDE a declarer substitution
+// (`export FOO=$(echo ok; echo hi) GIT_CONFIG_GLOBAL=evilcfg`) broke
+// the round-17 paren-chain walk at the internal separator, so the
+// GIT_CONFIG assignment after the closing paren escaped and the
+// injected config executed (`core.fsmonitor`, bash-verified). The
+// declarer walk is now paren-depth-aware: internal separators at
+// depth > 0 do not stop it, and the segment where depth returns to
+// the declarer level (`)`-joined) is the outer continuation whose
+// tokens count as declarer arguments; a real outer separator after
+// the close still separates.
+test("internal-separator substitution declarer GIT_CONFIG exports forfeit the check-ignore exemption (#3962, verifier #17 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		const call = safetyToolCall(project);
+		for (const [command, path] of [
+			["export FOO=$(echo ok; echo hi) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(echo ok && echo hi) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(false || echo ok) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(echo ok | tr o O) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(echo ok\necho hi) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			// Candidate (b) pin: allexport mixed-substitution spelling,
+			// already blocked before this round (verifier #17).
+			["set -a; FOO=$(true) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			// Self-review extras (round 18), bash-verified leaks: the
+			// substitution value form, the GIT_CONFIG_SYSTEM variant,
+			// the `declare -x` spelling, a nested substitution
+			// (depth 2), and the arithmetic-expansion spelling
+			// (already blocked before this round).
+			["export FOO=$(echo ok; echo hi) GIT_CONFIG_GLOBAL=$(printf %s evilcfg); git check-ignore .env.local", ".env.local"],
+			["export FOO=$(echo a; echo b) GIT_CONFIG_SYSTEM=evilcfg; git check-ignore .env.local", ".env.local"],
+			["declare -x FOO=$(echo ok; echo hi) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(echo $(echo ok; echo hi)) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$((1+2)) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Preserve allowed: quoted/unquoted FOO-only substitutions,
+		// the standalone unexported assignment, a real outer `;`
+		// after the substitution closed (the following assignment is
+		// a new unexported command), and arithmetic FOO-only.
+		for (const command of [
+			"export FOO=$(printf %s x); git check-ignore .env.local",
+			'export FOO="$(printf %s GIT_CONFIG_GLOBAL)"; git check-ignore .env.local',
+			"export FOO=$(printf %s GIT_CONFIG_GLOBAL); git check-ignore .env.local",
+			"GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local",
+			"export FOO=$(echo ok; echo hi); GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local",
+			"export FOO=$((1+2)); git check-ignore .env.local",
+			"git check-ignore .env.local",
+		]) assert.equal(await call("bash", { command }), undefined, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 // CodeRabbit thread 5022343977 follow-up 5023697753 (Major, PR #3970):
 // a shell-wrapped pipeline consumer (`sh -c 'read -r f; cat "$f"'`)
 // reads the file named by check-ignore output, like `xargs cat` does.

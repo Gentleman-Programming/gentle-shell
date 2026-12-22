@@ -127,7 +127,7 @@ test("request, ambiguous transport, partial stream and unconfigured failures sta
 	assert.equal(plain.outcome.evidence?.fallbackTried, undefined);
 });
 
-for (const amount of ["500 requests per day", "received 500 requests in the last minute", "upstream returned 500 tokens"]) {
+for (const amount of ["500 requests per day", "(500 requests per day)", "(400 credits)", "received 500 requests in the last minute", "upstream returned 500 tokens"]) {
 	test(`a quota amount is not an HTTP server status: ${amount}`, async () => {
 		const result = await review("allowance", { ...quota, errorMessage: `Quota exceeded: ${amount}` });
 		assert.deepEqual(result.calls, ["primary/allowance", "backup/allowance"]);
@@ -160,6 +160,9 @@ for (const [name, failure] of Object.entries({
 	resetStream: { errorMessage: "Authentication failed: HTTP/2 stream reset" },
 	transport: { errorMessage: "Authentication failed: transport failure" },
 	upstream: { errorMessage: "Quota exceeded: upstream returned 503" },
+	parenthesized: { errorMessage: "Quota exceeded (503)" },
+	parenthesizedError: { errorMessage: "Quota exceeded (500 error)" },
+	parenthesizedFailure: { errorMessage: "Quota exceeded (502 failure)" },
 	internal: { errorMessage: "Quota exceeded, internal error" },
 	authServer: { errorMessage: "Internal server error in authentication service" },
 	badGateway: { errorMessage: "Authentication failed: Bad Gateway" },

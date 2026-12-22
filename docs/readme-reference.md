@@ -1222,7 +1222,7 @@ Config shape (per agent):
 
 Legacy string entries are still accepted and treated as `model`-only config.
 
-A bare `repo:` or `repository:` label with an unquoted absolute path followed by additional words may be a reference or a path containing spaces. If it differs from the current root, an interactive parent asks before treating it as a reference and running here. The parent rechecks the confirmed directory before launch, including after a queue wait. Without confirmation, the launch requires an explicit selector. Quote paths containing spaces when indicating a destination. Use `workspace_root` for a linked worktree or `repository_root` for another repository; prose never grants access.
+A bare `repo:` or `repository:` label with an unquoted absolute path followed by additional words may be a reference or a path containing spaces. An ambiguous label after a comma in ordinary prose is treated as a reference; explicit destinations in later clauses are still checked. If a standalone label differs from the current root, an interactive parent asks before treating it as a reference and running here. The parent rechecks the effective workspace root and confirmed directory before launch, including after a queue wait. Without confirmation, the launch requires an explicit selector. Quote paths containing spaces when indicating a destination. Use `workspace_root` for a linked worktree or `repository_root` for another repository; prose never grants access.
 
 ## Subagent tool overlay
 

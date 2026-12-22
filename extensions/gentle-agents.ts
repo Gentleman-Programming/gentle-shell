@@ -2922,6 +2922,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			...(admittedModel === undefined && !checkConfirmedRoot ? {} : { beforeSpawn: () => {
 				if (checkConfirmedRoot) {
 					if (!current()) throw new Error("The session changed before workspace launch.");
+					checkConfirmedRoot(deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd);
 					checkConfirmedRoot(target ?? parentWorktreeRoot);
 				}
 				if (admittedModel !== undefined) {

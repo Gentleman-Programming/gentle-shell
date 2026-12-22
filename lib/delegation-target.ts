@@ -15,13 +15,17 @@ function* instructionTargets(instruction: string) {
 }
 
 function* destinations(sentence: string) {
+	let afterProseComma = false;
 	while (sentence) {
 		const clause = destination(sentence);
-		if (clause?.target) yield clause.target;
+		// A trailing comparison label in ordinary prose was never a destination.
+		// Still inspect every following clause for an explicit directive.
+		if (clause?.target && !(afterProseComma && clause.target.ambiguous)) yield clause.target;
 		// A quoted path can contain a delimiter. Resume scanning after its closing quote.
 		const start = clause?.quotedEnd ?? 0;
 		const separator = sentence.slice(start).search(clauseBoundary);
 		if (separator < 0) return;
+		afterProseComma = !clause && sentence[start + separator] === "," && !!sentence.slice(0, separator).trim();
 		sentence = sentence.slice(start + separator + 1);
 	}
 }

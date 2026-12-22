@@ -3076,8 +3076,8 @@ test("delegation mode description distinguishes live parents from single-shot pa
 	assert.match(description, /print.*JSON.*configured default/i);
 });
 
-for (const replace of [false, true]) {
-	test(`queued inherited launch validates the confirmed directory (replace=${replace})`, async () => {
+for (const change of ["none", "replace", "init"]) {
+	test(`queued inherited launch validates the confirmed directory (${change})`, async () => {
 		const fixture = realpathSync(mkdtempSync(join(tmpdir(), "inherited-queue-")));
 		const root = join(fixture, "project");
 		const h = fakePi(), runtime = deps();
@@ -3094,19 +3094,44 @@ for (const replace of [false, true]) {
 			}
 			await tick();
 			assert.equal(runtime.children.length, 2);
-			if (replace) {
+			if (change === "init") execFileSync("git", ["init", "--quiet", "--template=", fixture]);
+			if (change === "replace") {
 				renameSync(root, join(fixture, "old"));
 				mkdirSync(root);
 			}
 			runtime.children[0].exit(0);
 			await tick();
-			assert.equal(runtime.children.length, replace ? 2 : 3);
+			assert.equal(runtime.children.length, change === "none" ? 3 : 2);
 		} finally {
 			await h.fire("session_shutdown", ctx);
 			rmSync(fixture, TEST_DIR_REMOVAL);
 		}
 	});
 }
+
+test("a noninteractive non-Git task can mention a repo after prose without hiding explicit destinations", async () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "reference-prose-")));
+	const h = fakePi(), runtime = deps();
+	const { ctx } = fakeContext();
+	try {
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		ctx.sessionManager.getCwd = () => root;
+		ctx.hasUI = false;
+		await h.fire("session_start", ctx);
+		const dispatch = (task: string) => h.tools.get("subagent_run")!.execute("ref", {
+			agent: "explore", task, mode: "background",
+		}, undefined, undefined, ctx);
+		const reference = "Compare files, repo: /otro para comparar";
+		await assert.rejects(dispatch(reference + ", cwd: /elsewhere"), /workspace_root/);
+		const result = await dispatch(reference);
+		assert.equal((result.details.gentleAgents as { cwd: string }).cwd, root);
+		assert.equal(runtime.children.length, 1);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		rmSync(root, TEST_DIR_REMOVAL);
+	}
+});
 
 test("confirmed non-Git directory remains valid when Git canonicalizes its spelling", async () => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "confirmed-alias-")));

@@ -3044,6 +3044,12 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		const headIndex = effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0);
 		if (commandName(segment.words[headIndex] ?? "") !== "hash") return false;
 		for (const word of segment.words.slice(headIndex + 1)) {
+			// Verifier #8 (PR #3970): a `$` token may expand to `-p` at
+			// runtime (`h=-p; hash $h /usr/bin/cat git`), so any variable
+			// word in a `hash` segment forfeits fail-closed, including
+			// after `--`. Plain literal `hash git`/`hash -d git` carry no
+			// `$` and keep the allowance.
+			if (word.includes("$")) return true;
 			if (word === "--") break;
 			if (/^-[a-zA-Z]*p/.test(word)) return true;
 		}
@@ -3075,6 +3081,152 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		if (!PATH_DECLARERS.has(commandName(segment.words[headIndex] ?? ""))) return false;
 		return segment.words.slice(headIndex + 1).some((word) => PATH_ASSIGNMENT.test(word));
 	});
+	// Builtin writes to `PATH` forfeit the exemption line-wide (verifier
+	// #8, PR #3970): `printf -v PATH '%s' ./evilbin` and
+	// `read PATH <<< ./evilbin` assign the variable directly, then the
+	// later `git` lookup resolves through the lookalike directory.
+	// Coverage keys off effective heads (so `builtin printf`/`builtin
+	// read` wrappers count, and `read -r PATH` counts via its bare
+	// target word) and off the tokenizer's words: quotes are stripped
+	// but `-vPATH` stays one attached token while `-v PATH` stays two.
+	// `printf` options are read only up to the format word (the first
+	// non-dash token or `--`), so a `-v` in argument position assigns
+	// nothing and keeps the allowance. `read`/`mapfile`/`readarray`
+	// forfeit on any bare `PATH` target word anywhere in the segment;
+	// this lexically cannot distinguish a target from an option value
+	// that happens to be the token `PATH` (`read -p PATH` reads its
+	// prompt into that word and assigns REPLY, `read -d PATH` uses it
+	// as a delimiter) — accepted allowance-only over-blocks of those
+	// exact-token forms, while a prompt merely containing the word
+	// (`read -p 'Enter PATH: ' FOO`, one quoted token) keeps it.
+	// `mapfile -t PATH` (array target) and `let PATH=...` (arithmetic
+	// assignment) are blocked fail-closed on the same token shapes;
+	// bash on this host does not leak through either exact form
+	// (`mapfile` leaves `git: command not found`, `let` rejects
+	// `./evilbin` as an arithmetic operand), so those two are
+	// allowance-only over-blocks closing the builtin-write family,
+	// not probe-confirmed redirects. Non-PATH targets (`printf -v
+	// FOO`, `read FOO`, `mapfile -t FOO`, `let FOO=1`) keep the
+	// allowance, as do PATH targets assembled at runtime with no
+	// literal token (`printf -v "$name" ...`) — accepted residual.
+	const PATH_TARGET = /^PATH(?:\[[^\]]*\])?$/;
+	const builtinPathWritePresent = scanDetailedSegments.some((segment) => {
+		const headIndex = effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0);
+		const head = commandName(segment.words[headIndex] ?? "");
+		const args = segment.words.slice(headIndex + 1);
+		if (head === "printf") {
+			for (let index = 0; index < args.length; index += 1) {
+				const word = args[index] as string;
+				if (word === "--") break;
+				if (word === "-v") {
+					const target = args[index + 1];
+					if (target !== undefined && PATH_TARGET.test(target)) return true;
+				} else if (word.startsWith("-v") && word.length > 2 && PATH_TARGET.test(word.slice(2))) return true;
+				else if (!word.startsWith("-")) break;
+			}
+			return false;
+		}
+		if (head === "read" || head === "mapfile" || head === "readarray") return args.some((word) => PATH_TARGET.test(word));
+		if (head === "let") return args.some((word) => PATH_ASSIGNMENT.test(word));
+		return false;
+	});
+	// A nameref declared against `PATH` forfeits line-wide at the
+	// declaration (verifier #8, PR #3970): `declare -n ref=PATH;
+	// ref=./evilbin` assigns through the ref, so the later `git`
+	// lookup resolves through the lookalike. The scan keys off the
+	// declaration segment only — a declarer head (`declare`/`local`/
+	// `typeset`/`readonly`, via wrappers and inside function bodies)
+	// whose option words before `--` carry `n` in a dash token (`-n`,
+	// combined clusters `-rn`/`-nr`) and which holds an assignment
+	// argument ending `=PATH`; tracking later ref assignments is not
+	// needed. An unused such nameref therefore over-blocks
+	// (allowance-only), while `declare ref=PATH` without `-n` (a plain
+	// string variable) and `declare -n ref=FOO` keep the allowance.
+	// `export` is not a nameref declarer (`export -n` unexports).
+	const PATH_NAME_REF_DECLARERS = new Set(["declare", "local", "typeset", "readonly"]);
+	const pathNamerefPresent = scanDetailedSegments.some((segment) => {
+		const headIndex = effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0);
+		if (!PATH_NAME_REF_DECLARERS.has(commandName(segment.words[headIndex] ?? ""))) return false;
+		const args = segment.words.slice(headIndex + 1);
+		let hasNamerefOption = false;
+		for (const word of args) {
+			if (word === "--") break;
+			if (word.startsWith("-") && !word.startsWith("--") && word.includes("n")) hasNamerefOption = true;
+		}
+		return hasNamerefOption && args.some((word) => word.endsWith("=PATH"));
+	});
+	// Write-through supplement to the declaration scan above: a nameref
+	// can also acquire `PATH` as its target in a later segment
+	// (`declare -n ref; ref=PATH; ref=./evilbin` leaks in bash,
+	// probe-verified), and assigning through a name already known to
+	// reference `PATH` then writes `PATH` itself. Track declarer`-n`
+	// names in segment order: a name whose target is the literal token
+	// `PATH` (in the declaration or in a later `name=PATH` assignment,
+	// `${name}=PATH` included) is a PATH nameref, and any later
+	// assignment entry for that name (standalone, prefix, or declarer/
+	// `export` argument) forfeits. Targets other than `PATH` never
+	// promote (`declare -n ref=FOO; ref=bar` writes FOO only and keeps
+	// the allowance), and a nameref name with no literal `PATH` target
+	// anywhere on the line is untouched. A target assembled at runtime
+	// (`declare -n ref=$x` with `x=PATH`) has no literal token and is
+	// the accepted assembled-name residual.
+	const pathNamerefWritePresent = ((): boolean => {
+		const namerefNames = new Set<string>();
+		const pathNamerefNames = new Set<string>();
+		const assignmentEntry = (word: string): { name: string; value: string } | undefined => {
+			const separator = word.indexOf("=");
+			if (separator <= 0) return undefined;
+			let name = word.slice(0, separator);
+			if (name.startsWith("${") && name.endsWith("}")) name = name.slice(2, -1);
+			else if (name.startsWith("$")) name = name.slice(1);
+			name = name.replace(/\+$/, "").replace(/\[[^\]]*\]$/, "");
+			return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? { name, value: word.slice(separator + 1) } : undefined;
+		};
+		for (const segment of scanDetailedSegments) {
+			const startIndex = segment.afterRedirection ? 1 : 0;
+			const headIndex = effectiveCommandIndex(segment.words, startIndex);
+			const head = commandName(segment.words[headIndex] ?? "");
+			const declarer = PATH_NAME_REF_DECLARERS.has(head);
+			const args = segment.words.slice(headIndex + 1);
+			const entries: { name: string; value: string }[] = [];
+			for (const word of segment.words.slice(startIndex, headIndex)) {
+				const entry = assignmentEntry(word);
+				if (entry) entries.push(entry);
+			}
+			// A `${ref}=...` word sits at the head index (not an assignment
+			// prefix the index skips), so consider the head word itself too.
+			const headWord = segment.words[headIndex];
+			if (headWord !== undefined) {
+				const entry = assignmentEntry(headWord);
+				if (entry) entries.push(entry);
+			}
+			if (declarer || head === "export") {
+				for (const word of args) {
+					const entry = assignmentEntry(word);
+					if (entry) entries.push(entry);
+				}
+			}
+			for (const entry of entries) {
+				if (pathNamerefNames.has(entry.name)) return true;
+				if (namerefNames.has(entry.name) && PATH_TARGET.test(entry.value)) return true;
+			}
+			if (!declarer) continue;
+			let hasNamerefOption = false;
+			for (const word of args) {
+				if (word === "--") break;
+				if (word.startsWith("-") && !word.startsWith("--") && word.includes("n")) hasNamerefOption = true;
+			}
+			if (!hasNamerefOption) continue;
+			for (const word of args) {
+				const entry = assignmentEntry(word);
+				if (entry) {
+					if (PATH_TARGET.test(entry.value)) pathNamerefNames.add(entry.name);
+					else namerefNames.add(entry.name);
+				} else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) namerefNames.add(word);
+			}
+		}
+		return false;
+	})();
 	// A variable-headed segment (`$n 'git() {...}'`, `"$1" ...`,
 	// `command $x ...`) runs whatever the variable holds — `eval`, `cd`, a
 	// redefined `git` — and can never be the plain `git` executable the
@@ -3099,7 +3251,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// still scan the continuation-stripped line, so definitions are covered
 	// even where rejoining loses separator context.
 	const embeddedDefinitionPresent = scanDetailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
-	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
+	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
 	// Directory changes read off the scan segments for the same
 	// continuation reason as the heads above (`c\\<LF>d sub`): aligned by
 	// segment index when the scan kept the segment count, otherwise any

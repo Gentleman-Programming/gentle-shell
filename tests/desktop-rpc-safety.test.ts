@@ -645,3 +645,31 @@ test("hash -p and PATH reassignment forfeit the check-ignore exemption (#3962, v
 		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #8 on PR #3970 (gentle-shell#3962): builtin writes to `PATH`
+// (`printf -v PATH`, `read PATH`) redirect the later `git` lookup to a
+// lookalike, a `hash` option assembled through a variable (`h=-p;
+// hash $h ...`) repoints the hashed lookup, and a nameref declared
+// against `PATH` (`declare -n ref=PATH`) then assigns through the ref.
+// Each forfeits the exemption line-wide; non-PATH targets and plain
+// `hash git` keep the allowance.
+test("builtin PATH writes, variable hash option and nameref to PATH forfeit the check-ignore exemption (#3962, verifier #8 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"printf -v PATH '%s' ./evilbin; git check-ignore .env.local",
+			"read PATH <<< ./evilbin; git check-ignore .env.local",
+			"h=-p; hash $h /usr/bin/cat git; git check-ignore .env.local",
+			"declare -n ref=PATH; ref=./evilbin; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: non-PATH builtin targets, plain `hash`, and non-PATH
+		// assignments never forfeit on these rules.
+		assert.equal(await call("bash", { command: "hash git; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "printf -v FOO '%s' x; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "read FOO <<< x; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "export FOO=bar; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

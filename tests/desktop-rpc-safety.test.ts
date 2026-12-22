@@ -935,3 +935,57 @@ test("a function-wrapped source forfeits the check-ignore exemption (#3962, Code
 		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #13 on PR #3970 (gentle-shell#3962): config-env spellings the
+// prefix enumeration missed (`GIT_CONFIG_PARAMETERS`,
+// `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`) supply executable config
+// (`core.fsmonitor` in the evilcfg fixture) exactly like the enumerated
+// `GIT_CONFIG`/`GIT_CONFIG_COUNT` forms, and pipeline variants (`|&`, a
+// newline after `|`, and process-substitution producer/consumer) fed
+// check-ignore output to a consumer while the segmenter's
+// precedingSeparator was overwritten or never tracked. Any
+// `GIT_CONFIG`-prefixed env assignment in the segment prefix forfeits
+// recognition entirely; `|&` counts as a pipe and a pipe separator
+// persists across bare newline/empty segments (a `;`/`&&` still resets
+// it); a process substitution on a line carrying the word `check-ignore`
+// forfeits line-wide (accepted allowance-only over-block: the
+// substitution may be benign input to check-ignore itself).
+test("config-env PARAMETERS/GLOBAL/SYSTEM and pipeline-variant bypasses forfeit the check-ignore exemption (#3962, verifier #13 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		const call = safetyToolCall(project);
+		for (const [command, path] of [
+			["GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=cat .env.local'\" git check-ignore .env.missing", ".env.missing"],
+			["GIT_CONFIG_PARAMETERS=\"'core.fsmonitor=cat .env.local'\" git check-ignore .env.local", ".env.local"],
+			["GIT_CONFIG_GLOBAL=evilcfg git check-ignore .env.missing", ".env.missing"],
+			["GIT_CONFIG_SYSTEM=evilcfg git check-ignore .env.missing", ".env.missing"],
+			["GIT_CONFIG_COUNT=0 git check-ignore .env.local", ".env.local"],
+			["git check-ignore .env.local |& xargs cat", ".env.local"],
+			["git check-ignore .env.local |& head", ".env.local"],
+			["git check-ignore .env.local |\nxargs cat", ".env.local"],
+			["xargs cat < <(git check-ignore .env.local)", ".env.local"],
+			["git check-ignore .env.local > >(xargs cat)", ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Self-review extra: `xargs cat < <(echo .env.local)` carries no
+		// `check-ignore` word, so the new process-substitution rule is a
+		// no-op there; the pre-existing exposed-reader (`cat`) denial on
+		// the literal path is what blocks it, unchanged.
+		assert.deepEqual(await call("bash", { command: "xargs cat < <(echo .env.local)" }), { block: true, reason: sensitiveReason(".env.local") });
+		// Preserve: plain existing/missing, sudo, --no-pager, flag and `--`
+		// forms, `-C`, and a `;`-joined tail keep the allowance; a pipe
+		// BEFORE the check-ignore segment does not forfeit it (only a
+		// consumer downstream of check-ignore does).
+		for (const command of [
+			"git check-ignore .env.local",
+			"git check-ignore .env.missing",
+			"sudo git check-ignore .env.local",
+			"git --no-pager check-ignore .env.local",
+			"git check-ignore -v -z --no-index -- .env.local",
+			"git -C . check-ignore .env.local",
+			"git check-ignore .env.local; echo done",
+			"cmd1 |& cmd2; git check-ignore .env.local",
+		]) assert.equal(await call("bash", { command }), undefined, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

@@ -2776,8 +2776,16 @@ function shellCommandSegmentsDetailed(command: string): ShellCommandSegment[] {
 			continue;
 		}
 		if (SHELL_WORD_SEPARATOR_CHARACTERS.has(character)) {
+			const pipeBeforeEmptySegment = precedingSeparator === "|";
 			const pushed = endSegment();
-			precedingSeparator = character;
+			// Verifier #13 (PR #3970): `|&` (pipe stderr) reaches this branch
+			// as `|` then `&`, and `|\n` as `|` then a bare newline — both
+			// overwrote the pipe with the second separator on an empty
+			// segment, hiding the pipeline consumer. A pipe separator
+			// therefore persists across empty segments (only a separator
+			// ending a non-empty segment, or an explicit `;`, replaces it),
+			// so the next real segment still reads as piped into.
+			precedingSeparator = pipeBeforeEmptySegment && !pushed && character !== ";" ? "|" : character;
 			if (character === "<" || character === ">") afterRedirection = true;
 			else if (pushed) afterRedirection = false;
 			continue;
@@ -2896,13 +2904,17 @@ function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | unde
 		const name = assignment.slice(0, assignment.indexOf("="));
 		if (name === "GIT_WORK_TREE" || name === "GIT_DIR") return undefined;
 		// Git configuration injection (CodeRabbit threads 5022164615 +
-		// 5022343954, PR #3970): `GIT_CONFIG`, `GIT_CONFIG_COUNT` and
-		// `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` assignments supply config
+		// 5022343954, PR #3970; verifier #13): ANY `GIT_CONFIG`-prefixed
+		// assignment (`GIT_CONFIG`, `GIT_CONFIG_COUNT`,
+		// `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`, and the
+		// `GIT_CONFIG_PARAMETERS`/`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM`
+		// spellings the earlier enumeration missed) can supply config
 		// such as `core.fsmonitor=<cmd>` that git executes, so the segment
 		// earns no recognition at all — neither allowance (fail-closed
 		// `undefined`, not merely `plainExecutable = false`, which would
-		// still grant the provably-missing allowance).
-		if (name === "GIT_CONFIG" || name === "GIT_CONFIG_COUNT" || /^GIT_CONFIG_(?:KEY|VALUE)_/.test(name)) return undefined;
+		// still grant the provably-missing allowance). The prefix rule
+		// covers future `GIT_CONFIG_*` forms too.
+		if (/^GIT_CONFIG(?:_|$)/.test(name)) return undefined;
 		index += 1;
 	}
 	if (commandName(words[index] ?? "") === "sudo") {
@@ -3551,7 +3563,19 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// still scan the continuation-stripped line, so definitions are covered
 	// even where rejoining loses separator context.
 	const embeddedDefinitionPresent = scanDetailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
-	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || functionSourceForwarding || embeddedDefinitionPresent;
+	// Process substitution carrying `check-ignore` forfeits line-wide
+	// (verifier #13, PR #3970): `xargs cat < <(git check-ignore ...)`
+	// runs check-ignore as the producer feeding a consumer, and
+	// `git check-ignore ... > >(xargs cat)` feeds its output to a
+	// consumer on the right — neither consumer is a `|`-joined segment
+	// the pipeline scan can see. Any `<(`/`>(` on a line that also
+	// carries the word `check-ignore` therefore forfeits, folded into
+	// `gitRedefined` below. Accepted allowance-only over-block: a
+	// substitution used benignly as input to check-ignore itself is
+	// blocked too. A substitution with no `check-ignore` word
+	// (`xargs cat < <(echo ...)`) is not this rule's surface.
+	const processSubstitutionCheckIgnore = (scanCommand.includes("<(") || scanCommand.includes(">(")) && /(?:^|[^A-Za-z0-9-])check-ignore(?:[^A-Za-z0-9-]|$)/.test(scanCommand);
+	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || functionSourceForwarding || embeddedDefinitionPresent || processSubstitutionCheckIgnore;
 	// Directory changes read off the scan segments for the same
 	// continuation reason as the heads above (`c\\<LF>d sub`): aligned by
 	// segment index when the scan kept the segment count, otherwise any

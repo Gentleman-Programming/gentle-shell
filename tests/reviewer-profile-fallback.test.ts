@@ -159,6 +159,8 @@ for (const [name, failure] of Object.entries({
 	incompleteRate: { errorMessage: "429 rate limit exceeded: unexpected EOF while reading response body" },
 	incompleteBody: { errorMessage: "Quota exceeded: incomplete response body" },
 	messageStatus: { errorMessage: "Quota exceeded: upstream returned 503 messages: gateway failure" },
+	statusDuration: { errorMessage: "Quota exceeded: upstream returned 503 error in the last 60 seconds" },
+	statusRate: { errorMessage: "Quota exceeded: upstream returned 503 failures per minute" },
 	longMessage: { errorMessage: "Quota exceeded: " + "x".repeat(4096) + " HTTP 503" },
 	longReason: { rawStopReason: "quota " + "x".repeat(4096) + " HTTP 503" },
 	excessCodes: { diagnostics: [...Array(8).fill({ error: { code: "quota" } }), { error: { code: 503 } }] },

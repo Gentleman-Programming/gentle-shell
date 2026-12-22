@@ -448,6 +448,9 @@ function confirmedRefusal(category: TerminalErrorCategory): boolean {
 // A single signal can describe both a limit and a failed server. Only treat
 // numbers in status positions as HTTP errors, not e.g. "500 requests per day".
 const MAX_REFUSAL_SIGNAL = 4096;
+// Only a complete count of metered units can disambiguate "returned 5xx".
+// Unknown units and trailing diagnostics stay single-shot.
+const USAGE_COUNT_SUFFIX = /^\s+(?:requests?|tokens?|credits?|calls?|messages?|operations?)(?:\s+(?:per|in the last)\s+(?:\d+\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))?\.?\s*$/i;
 
 function conflictsWithRefusal(signal: unknown): boolean {
 	if (typeof signal !== "string") return false;
@@ -462,8 +465,9 @@ function conflictsWithRefusal(signal: unknown): boolean {
 		if (!phrase || phrase.startsWith(":") || /^proxy\s+(?:error|failure)\b/.test(phrase)
 			|| /^(?:error|failure)(?:\s*[:,;]|$)/.test(phrase)) return true;
 	}
+	const upstream = /\b(?:returned|received|upstream)\s+5\d\d\b/i.exec(text);
+	if (upstream && !USAGE_COUNT_SUFFIX.test(text.slice(upstream.index + upstream[0].length))) return true;
 	return /(?:^\s*|\b(?:status(?:[\s_-]*code)?|http(?:\/[\d.]+)?|response|error)["']?\s*[:=]?\s*["']?)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(text)
-		|| /\b(?:returned|received|upstream)\s+5\d\d\b(?!\s+(?:requests?|tokens?|credits?|calls?|messages?|[\w-]+\s+(?:per|in the last)\s+(?:\d+\s+)?\w+)\.?\s*$)/i.test(text)
 		|| /unavailable|overloaded|server.?busy|(?:gateway|server|internal|transport).?(?:error|failure)|bad.?gateway|invalid.?request|bad request/i.test(text)
 		|| /\beof\b|end of (?:file|stream)|(?:incomplete|truncated|premature)(?: response| body| read| close| end)/i.test(text)
 		|| /time.?out|timed out|deadline exceeded|connection|connect.?error|stream.?reset|network|socket|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|other side closed/i.test(text);

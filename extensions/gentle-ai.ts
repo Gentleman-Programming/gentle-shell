@@ -35,7 +35,8 @@ import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
 import { resolveSessionWorktree, SESSION_GIT_DRIFT_RECOVERY, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
-import { canonicalizeTarget, clearPathGrants, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, clearPathGrants, isAdditionalDirectoryTarget, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
+import { canonicalAdditionalDirectory, resolveAdditionalDirectories, writeAdditionalDirectoriesPolicy } from "../lib/additional-directories-policy.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -14214,6 +14215,7 @@ function createGentleAiExtensionForTesting(
 		if (worktree && sessionId && typeof manager.getEntries === "function"
 			&& new SessionWorktreeRegistry(pi, manager, sessionCwd).roots().some(root => isWithinPath(root, target))) return gateWithTargetRecheck();
 		if (sessionId && isGrantedPathTarget(manager, permissionEnvironment, target)) return gateWithTargetRecheck();
+		if (isAdditionalDirectoryTarget(target, permissionEnvironment)) return gateWithTargetRecheck();
 		const displayedTarget = sanitizeTerminalText(target);
 		if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") return { block: true, reason: `Gentle AI safety policy requires interactive confirmation before accessing paths outside the session worktree: ${displayedTarget}. Ask the user for an explicit safer plan.` };
 		// #3612: a child's dialog reaches a human only through a parent with a UI;
@@ -14979,6 +14981,58 @@ function createGentleAiExtensionForTesting(
 				const capability = resolveBackgroundSubagentsCapability(ctx.cwd, readActiveToolNames(pi));
 				const report = renderBackgroundSubagentsReport(resolution, capability, wrote);
 				ctx.ui.notify(report.message, report.type);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+			}
+		},
+	});
+
+	// User-level additional directories outside the session worktree. Only the
+	// Gentle user config home is read; repository configuration never widens the
+	// path fence. The global file is written only on explicit human invocation.
+	pi.registerCommand("gentle:allowed-directories", {
+		description: "Show or edit user-level additional directories accessible to this session and its subagents (status|add <path>|remove <path>).",
+		handler: async (args, ctx) => {
+			const raw = typeof args === "string" ? args.trim() : "";
+			const match = raw.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+			const verb = raw.length === 0 ? "status" : match?.[1] ?? "status";
+			const value = (match?.[2] ?? "").trim().replace(/^(['"])([\s\S]*)\1$/, "$2");
+			const options = { gentlePiConfigHome: gentlePiConfigHome(permissionEnvironment) };
+			const resolution = resolveAdditionalDirectories(options);
+			const usage = "Usage: /gentle:allowed-directories [status | add <path> | remove <path>]";
+			if (verb === "status") {
+				const lines = [`Additional directories (user config: ${resolution.path}):`];
+				if (resolution.malformed) lines.push("  The file is malformed or unreadable; it grants nothing until repaired.");
+				else if (resolution.directories.length === 0) lines.push("  (none)");
+				else for (const directory of resolution.directories) lines.push(`  ${directory}`);
+				ctx.ui.notify(lines.join("\n"), resolution.malformed ? "warning" : "info");
+				return;
+			}
+			if ((verb !== "add" && verb !== "remove") || value.length === 0) {
+				ctx.ui.notify(usage, "warning");
+				return;
+			}
+			if (resolution.malformed) {
+				ctx.ui.notify(`${resolution.path} is malformed or unreadable; repair it before changing additional directories.`, "error");
+				return;
+			}
+			try {
+				const canonical = canonicalAdditionalDirectory(value, ctx.cwd);
+				if (verb === "add") {
+					if (resolution.directories.includes(canonical)) {
+						ctx.ui.notify(`Already an additional directory: ${canonical}`, "info");
+						return;
+					}
+					writeAdditionalDirectoriesPolicy([...resolution.directories, canonical], options);
+					ctx.ui.notify(`Added additional directory for this and later sessions, including subagents: ${canonical}`, "info");
+					return;
+				}
+				if (!resolution.directories.includes(canonical)) {
+					ctx.ui.notify(`Not an additional directory: ${canonical}`, "warning");
+					return;
+				}
+				writeAdditionalDirectoriesPolicy(resolution.directories.filter(directory => directory !== canonical), options);
+				ctx.ui.notify(`Removed additional directory: ${canonical}`, "info");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 			}

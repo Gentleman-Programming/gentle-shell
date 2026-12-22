@@ -40,11 +40,12 @@ function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: 
 	writeFileSync(join(config, "permission-mode.json"), JSON.stringify({ schema: "gentle-pi.permission-mode/v1", mode: options.mode ?? "normal" }));
 	const manager = SessionManager.inMemory(repo);
 	const prompts: string[][] = [], permissionEvents: unknown[] = [];
+	const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }>();
 	const handlers = new Map<string, ((event: any, ctx: ExtensionContext) => unknown)[]>();
 	const pi = {
 		on(name: string, handler: (event: any, ctx: ExtensionContext) => unknown) { handlers.set(name, [...handlers.get(name) ?? [], handler]); },
 		events: { on() {}, emit(name: string, data: unknown) { if (name === "pi-permission-system:permission-request") permissionEvents.push(data); } },
-		registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, registerFlag() {},
+		registerTool() {}, registerCommand(name: string, definition: { handler: (args: string, ctx: ExtensionContext) => Promise<void> | void }) { commands.set(name, definition); }, registerShortcut() {}, registerMessageRenderer() {}, registerFlag() {},
 		getFlag: () => false, getActiveTools: () => [], getAllTools: () => [],
 		appendEntry: (type: string, data: unknown) => { manager.appendCustomEntry(type, data); },
 	};
@@ -69,7 +70,7 @@ function fixture(t: test.TestContext, options: { mode?: PermissionMode; hasUI?: 
 		return undefined;
 	}
 	let callId = 0;
-	return { dir, repo, config, temp, git, manager, ctx, pi, env, prompts, permissionEvents, emit, classifications: () => classifications,
+	return { dir, repo, config, temp, git, manager, ctx, pi, env, commands, prompts, permissionEvents, emit, classifications: () => classifications,
 		call: (toolName: string, input: unknown, on?: ExtensionContext) => emit("tool_call", { type: "tool_call", toolName, input, toolCallId: `path-${++callId}` }, on),
 	};
 }
@@ -394,7 +395,7 @@ function outsideBase(t: test.TestContext): string {
 	return base;
 }
 
-function probeFixture(t: test.TestContext, base: string, env: NodeJS.ProcessEnv, options: { approve?: boolean } = {}) {
+function probeFixture(t: test.TestContext, base: string, env: NodeJS.ProcessEnv, options: { hasUI?: boolean; approve?: boolean; mode?: PermissionMode; classify?: () => "allow" | "deny" } = {}) {
 	const f = fixture(t, { ...options, env });
 	isolateFixedTempRoots(t, f.temp, base, f.repo);
 	return f;
@@ -678,4 +679,135 @@ test("a symlink in the parent session scratch resolves to its real target", { sk
 	writeFileSync(real, "fixture");
 	symlinkSync(real, join(f.parent, "link.md"));
 	assert.deepEqual(await f.call("write", { path: join(f.parent, "link.md"), content: "fixture" }), headless(real));
+});
+
+// User-level additional directories outside the session worktree apply to the
+// primary session and its subagents; repository config never widens the fence.
+const writeAdditionalDirectories = (config: string, directories: unknown) => writeFileSync(join(config, "additional-directories.json"), JSON.stringify({ schema: "gentle-pi.additional-directories/v1", directories }));
+
+test("a user-configured additional directory allows writes and edits under it in the primary session", async t => {
+	const base = outsideBase(t), allowed = join(base, "allowed"), nested = join(allowed, "deep");
+	mkdirSync(nested, { recursive: true });
+	const f = probeFixture(t, base, {}, { hasUI: false });
+	writeAdditionalDirectories(f.config, [allowed]);
+	for (const [tool, input] of [
+		["write", { path: join(nested, "notes.md"), content: "fixture" }],
+		["edit", { path: join(allowed, "notes.md"), edits: [] }],
+		["read", { path: join(nested, "notes.md") }],
+	] as const) assert.equal(await f.call(tool, input), undefined, tool);
+	const neighbor = join(base, "neighbor.md");
+	assert.deepEqual(await f.call("write", { path: neighbor, content: "fixture" }), headless(neighbor));
+	assert.deepEqual(f.prompts, []);
+});
+
+test("a child process honors the user-configured additional directory without a parent dialog", async t => {
+	const base = outsideBase(t), allowed = join(base, "allowed"), file = join(allowed, "notes.md");
+	mkdirSync(allowed, { recursive: true });
+	const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1" }, { hasUI: false });
+	writeAdditionalDirectories(f.config, [allowed]);
+	assert.equal(await f.call("write", { path: file, content: "fixture" }), undefined);
+	assert.equal(await f.call("edit", { path: file, edits: [] }), undefined);
+	const outside = join(base, "outside.md");
+	assert.deepEqual(await f.call("write", { path: outside, content: "fixture" }), headless(outside));
+	assert.deepEqual(f.prompts, []);
+});
+
+test("a symlink inside an additional directory that points outside it still needs consent", { skip: process.platform === "win32" }, async t => {
+	const base = outsideBase(t), allowed = join(base, "allowed"), elsewhere = join(base, "elsewhere");
+	mkdirSync(allowed);
+	mkdirSync(elsewhere);
+	const real = join(elsewhere, "notes.md");
+	writeFileSync(real, "fixture");
+	symlinkSync(real, join(allowed, "link.md"), "file");
+	const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1" }, { hasUI: false });
+	writeAdditionalDirectories(f.config, [allowed]);
+	assert.deepEqual(await f.call("write", { path: join(allowed, "link.md"), content: "fixture" }), headless(real));
+});
+
+test("repository-controlled additional-directories configuration never widens the fence", async t => {
+	const base = outsideBase(t), file = join(base, "notes.md");
+	const f = probeFixture(t, base, {}, { hasUI: false });
+	mkdirSync(join(f.repo, ".pi", "gentle-ai"), { recursive: true });
+	for (const path of [join(f.repo, ".pi", "gentle-ai", "additional-directories.json"), join(f.repo, "additional-directories.json")]) {
+		writeFileSync(path, JSON.stringify({ schema: "gentle-pi.additional-directories/v1", directories: [base] }));
+	}
+	assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), headless(file));
+	assert.deepEqual(f.prompts, []);
+});
+
+for (const [label, payload] of [
+	["malformed JSON", "{"],
+	["wrong schema", JSON.stringify({ schema: "gentle-pi.additional-directories/v0", directories: [] })],
+	["extra key", JSON.stringify({ schema: "gentle-pi.additional-directories/v1", directories: [], extra: true })],
+	["relative entry", JSON.stringify({ schema: "gentle-pi.additional-directories/v1", directories: ["relative"] })],
+	["filesystem root", JSON.stringify({ schema: "gentle-pi.additional-directories/v1", directories: [parse(outside).root] })],
+] as const) {
+	test(`additional-directories config holding ${label} grants nothing`, async t => {
+		const base = outsideBase(t), file = join(base, "notes.md");
+		const f = probeFixture(t, base, {}, { hasUI: false });
+		writeFileSync(join(f.config, "additional-directories.json"), payload);
+		assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), headless(file));
+		assert.deepEqual(f.prompts, []);
+	});
+}
+
+test("additional-directories entries that are files or missing directories grant nothing", async t => {
+	const base = outsideBase(t), file = join(base, "notes.md");
+	writeFileSync(file, "fixture");
+	const f = probeFixture(t, base, {}, { hasUI: false });
+	writeAdditionalDirectories(f.config, [file, join(base, "missing")]);
+	assert.deepEqual(await f.call("write", { path: join(base, "other.md"), content: "fixture" }), headless(join(base, "other.md")));
+	assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), headless(file));
+	assert.deepEqual(f.prompts, []);
+});
+
+test("sensitive paths under an additional directory stay blocked for every file tool", async t => {
+	const base = outsideBase(t), allowed = join(base, "allowed");
+	mkdirSync(allowed);
+	const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1" }, { hasUI: false });
+	writeAdditionalDirectories(f.config, [allowed]);
+	assert.equal(await f.call("write", { path: join(allowed, "notes.md"), content: "fixture" }), undefined);
+	for (const path of [join(allowed, ".en" + "v"), join(allowed, ".ssh", "config")]) {
+		for (const [tool, input] of inputs(path)) assert.deepEqual(await f.call(tool, input), sensitiveBlock(path), `${tool} ${path}`);
+	}
+});
+
+for (const mode of ["normal", "auto", "yolo", "super-yolo"] as const) {
+	test(`${mode}: an authorized additional directory bypasses the outside path prompt and keeps its mode behavior`, async t => {
+		const base = outsideBase(t), allowed = join(base, "allowed"), file = join(allowed, "notes.md");
+		mkdirSync(allowed, { recursive: true });
+		const f = probeFixture(t, base, {}, { mode, classify: () => "allow" });
+		writeAdditionalDirectories(f.config, [allowed]);
+		assert.equal(await f.call("write", { path: file, content: "fixture" }), undefined, mode);
+		assert.deepEqual(f.prompts, []);
+		assert.equal(f.classifications(), mode === "auto" ? 1 : 0, mode);
+	});
+}
+
+test("the allowed-directories command adds and removes a user-level additional directory", async t => {
+	const base = outsideBase(t), allowed = join(base, "allowed"), file = join(allowed, "notes.md");
+	mkdirSync(allowed, { recursive: true });
+	const f = probeFixture(t, base, {}, { hasUI: false });
+	const command = f.commands.get("gentle:allowed-directories");
+	assert.ok(command);
+	const notifications: Array<[string, string | undefined]> = [];
+	const ctx = { ...f.ctx, ui: { ...f.ctx.ui, notify: (message: string, type?: string) => notifications.push([message, type]) } } as unknown as ExtensionContext;
+	await command.handler(`add ${allowed}`, ctx);
+	assert.match(notifications[0]?.[0] ?? "", /Added additional directory/);
+	assert.equal(await f.call("write", { path: file, content: "fixture" }), undefined);
+	await command.handler("status", ctx);
+	assert.ok((notifications[1]?.[0] ?? "").includes(allowed));
+	await command.handler(`remove ${allowed}`, ctx);
+	assert.match(notifications[2]?.[0] ?? "", /Removed additional directory/);
+	assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), headless(file));
+});
+
+test("the additional-directories config file stays human-controlled even inside an authorized directory", async t => {
+	const base = outsideBase(t);
+	const f = probeFixture(t, base, {}, { hasUI: false });
+	const policyFile = join(f.config, "additional-directories.json");
+	writeFileSync(policyFile, JSON.stringify({ schema: "gentle-pi.additional-directories/v1", directories: [f.config] }));
+	const blocked = await f.call("write", { path: policyFile, content: "{}" }) as { block?: boolean; reason?: string } | undefined;
+	assert.equal(blocked?.block, true);
+	assert.match(blocked?.reason ?? "", /human-controlled/);
 });

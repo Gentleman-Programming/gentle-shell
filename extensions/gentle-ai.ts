@@ -4049,7 +4049,52 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	if (scanCheckIgnoreCommandCount > originalCheckIgnoreCommandCount) {
 		for (const segment of scanDetailedSegments) {
 			const subcommandIndex = checkIgnoreSubcommandIndex(segment.words);
-			if (subcommandIndex < 0) continue;
+			if (subcommandIndex < 0) {
+				// Verifier #22 (PR #3970): segments whose head the gate does
+				// not recognize (`env`/`nice`/`exec` heads, `sudo` options)
+				// escaped this body entirely, regressing the pre-#21
+				// baseline (b7b7fcfbe), whose body scanned every fallback
+				// segment for a `git` word followed by `check-ignore`.
+				// Replicate that operand-return semantics here: entry is
+				// NOT gated on a scan forfeit — the sensitive operand
+				// returns unless the baseline allowances apply, namely a
+				// plain executable (`git` at index 0, or `sudo` at 0 with
+				// `git` at 1) with a plain operand, or a provably-missing
+				// operand with no `GIT_CONFIG` prefix assignment, both
+				// additionally requiring no scan forfeit (`gitRedefined`,
+				// a scan directory change). Unrecognized heads therefore
+				// block existing operands even without a declarer
+				// trigger, and block missing operands only when a
+				// forfeit fired — exactly the baseline outcomes.
+				// `check-ignore` anywhere after the `git` word (not only
+				// immediately after it, as the baseline required) also
+				// catches globals under an unrecognized head such as
+				// `env git --no-pager check-ignore ...`, matching the
+				// main loop's disposition of the non-swallowed forms;
+				// `git`/`check-ignore` carried as mere operand words
+				// (`echo git check-ignore ...`) block for an existing
+				// operand — accepted allowance-only over-block, as at
+				// baseline.
+				const gitIndex = segment.words.findIndex((word) => commandName(word) === "git");
+				if (gitIndex < 0) continue;
+				const unrecognizedSubcommandIndex = segment.words.indexOf("check-ignore", gitIndex + 1);
+				if (unrecognizedSubcommandIndex < 0) continue;
+				const plainExecutable = gitIndex === 0 || (gitIndex === 1 && segment.words[0] === "sudo");
+				const hasGitConfigPrefix = segment.words.slice(0, gitIndex).some((word) => word.startsWith("GIT_CONFIG") && word.includes("="));
+				let afterUnrecognizedSeparator = false;
+				for (let index = unrecognizedSubcommandIndex + 1; index < segment.words.length; index += 1) {
+					const word = segment.words[index] as string;
+					if (!afterUnrecognizedSeparator && word === "--") { afterUnrecognizedSeparator = true; continue; }
+					if (!afterUnrecognizedSeparator && word.startsWith("-")) continue;
+					const path = word.replaceAll("`", "");
+					if (!matchesSensitivePathPattern(normalizePolicyPath(path))) continue;
+					const plainOperand = !hasUnresolvablePathSyntax(path) && !path.startsWith("~") && !path.startsWith(":") && !path.startsWith("-");
+					if (!gitRedefined && !scanDirectoryChangedAnywhere && plainExecutable && plainOperand) continue;
+					if (!gitRedefined && !scanDirectoryChangedAnywhere && !hasGitConfigPrefix && sensitivePathProvablyMissing(path, cwd)) continue;
+					return path;
+				}
+				continue;
+			}
 			const checkIgnore = checkIgnoreSegment(segment.words);
 			let checkIgnoreBase = cwd;
 			let checkIgnoreResolvable = true;

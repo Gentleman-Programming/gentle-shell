@@ -1367,6 +1367,72 @@ test("scan-fallback check-ignore commands behind git globals forfeit the check-i
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+// Verifier #22 (PR #3970): generalizing the fallback body to
+// gate-recognized segments regressed the baseline (b7b7fcfbe)
+// coverage of swallowed segments whose head the gate does not
+// recognize (`env`/`nice`/`exec` heads, `sudo` options): the
+// baseline body scanned every fallback segment for a `git` word
+// followed by `check-ignore` and returned the sensitive operand
+// unless its plain/missing allowances applied, so these all
+// blocked — under the GIT_CONFIG declarer trigger below the
+// scan-copy `gitRedefined` forfeits both allowances, and for an
+// existing operand the plain allowance never applied to these
+// heads at all (baseline `plainExecutable` was `git` at index 0,
+// or `sudo` at index 0 with `git` at 1). The `env git --no-pager`
+// and `env git -C .` shapes are a deliberate superset of that
+// baseline body (which required immediate adjacency and skipped
+// them): `check-ignore` anywhere after the `git` word, matching
+// the main loop, which blocks the same non-swallowed forms.
+// `echo git check-ignore ...` likewise blocks for an existing
+// operand (accepted allowance-only over-block, and the baseline
+// outcome); a missing operand there keeps the baseline missing
+// allowance when no scan forfeit fired.
+test("scan-fallback check-ignore commands behind unrecognized heads forfeit the check-ignore exemption (#3962, verifier #22 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		mkdirSync(join(project, "src"), { recursive: true });
+		writeFileSync(join(project, "src", "x"), "x\n");
+		const call = safetyToolCall(project);
+		const trigger = "export FOO=$'a\\'b;c' GIT_CONFIG_GLOBAL=evilcfg; git -C . check-ignore src/x; ";
+		const benign = "export FOO=$'a\\'b;c'; git -C . check-ignore src/x; ";
+		for (const [command, path] of [
+			[`${trigger}env git check-ignore .env.local`, ".env.local"],
+			[`${trigger}env git check-ignore .env.missing`, ".env.missing"],
+			[`${trigger}env X=1 git check-ignore .env.local`, ".env.local"],
+			[`${trigger}env -C . git check-ignore .env.local`, ".env.local"],
+			[`${trigger}env git --no-pager check-ignore .env.local`, ".env.local"],
+			[`${trigger}env git -C . check-ignore .env.local`, ".env.local"],
+			[`${trigger}env -i git check-ignore .env.local`, ".env.local"],
+			[`${trigger}command env git check-ignore .env.local`, ".env.local"],
+			[`${trigger}env git check-ignore .env.local | xargs cat`, ".env.local"],
+			[`${trigger}env git check-ignore .env.missing | xargs cat`, ".env.missing"],
+			[`${trigger}nice git check-ignore .env.local`, ".env.local"],
+			[`${trigger}nice -n 5 git check-ignore .env.local`, ".env.local"],
+			[`${trigger}exec git check-ignore .env.local`, ".env.local"],
+			[`${trigger}sudo -n git check-ignore .env.local`, ".env.local"],
+			[`${trigger}echo git check-ignore .env.local`, ".env.local"],
+			// No GIT_CONFIG declarer: an existing operand on an
+			// unrecognized head still blocked at baseline (the plain
+			// allowance requires a plain executable; the missing
+			// allowance cannot apply to an existing path).
+			[`${benign}env git check-ignore .env.local`, ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Preserve allowed: a missing operand on an unrecognized
+		// head keeps the baseline missing allowance when no scan
+		// forfeit fired, as do the plain forms, a prior check-ignore
+		// word alone, and the round-22 X6/X7 recognized-segment
+		// allowances.
+		assert.equal(await call("bash", { command: `${benign}env git check-ignore .env.missing` }), undefined);
+		assert.equal(await call("bash", { command: `${benign}echo git check-ignore .env.missing` }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "echo check-ignore; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "export FOO=$'a\\'b;c'; FOO=x git -C . check-ignore .env.missing" }), undefined);
+		assert.equal(await call("bash", { command: "git -C . check-ignore src/x; export FOO=$'a\\'b;c'; git -C . check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 test("shell-wrapped pipeline consumer of check-ignore output forfeits the exemption (#3962, CodeRabbit thread 5022343977 PR #3970)", async () => {
 	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
 	try {

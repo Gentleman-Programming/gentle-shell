@@ -127,7 +127,10 @@ test("request, ambiguous transport, partial stream and unconfigured failures sta
 	assert.equal(plain.outcome.evidence?.fallbackTried, undefined);
 });
 
-for (const amount of ["500 requests per day", "(500 requests per day)", "(400 credits)", "received 500 requests in the last minute", "upstream returned 500 tokens"]) {
+for (const amount of [
+	"500 requests per day", "(500 requests per day)", "(400 credits)", "(500 messages per day)",
+	"( 500 messages per day)", "received 500 requests in the last minute", "upstream returned 500 tokens",
+]) {
 	test(`a quota amount is not an HTTP server status: ${amount}`, async () => {
 		const result = await review("allowance", { ...quota, errorMessage: `Quota exceeded: ${amount}` });
 		assert.deepEqual(result.calls, ["primary/allowance", "backup/allowance"]);

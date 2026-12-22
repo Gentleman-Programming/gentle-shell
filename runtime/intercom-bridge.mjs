@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 
 import { isIPv4,                          } from "node:net";
 
-
+import { SERVE_AUTH_LIMITS,                } from "./serve-auth.mjs";
 import { HttpError, need, readJsonBody, sendError, sendJson } from "./serve-http.mjs";
 import { createServeListener, PAIR_PROOF,                       } from "./serve-tls.mjs";
 
@@ -37,6 +37,72 @@ export const INTERCOM_LARGE_MESSAGES = {
 	perSender: 2,
 	total: 8,
 };
+
+/**
+ * S6: a byte token bucket per sending device. A send costs its text's UTF-8 bytes and a manifest its totalBytes, up front,
+ * so its parts travel paid; a duplicate part costs what it carried again. The burst is two messages at the 1 MiB cap (D1),
+ * as many as one sender may hold incomplete (`perSender`). The refill, 64 KiB/s, is one full message every 16 s or sixteen
+ * 4096-byte sends a second: far above what a session writes, so small sends are not limited in practice, while one device
+ * gets no more than that steady share of the bridge however many requests it makes.
+ */
+export const INTERCOM_RATE_LIMIT = { burstBytes: 2 * 1024 * 1024, refillBytesPerSecond: 64 * 1024 };
+
+
+
+/**
+ * The buckets, by device id. A bucket that refilled to its burst is the same as none and is dropped, so only a sender
+ * that spent bytes in the last burst/refill seconds (32 s by default) holds one; at most `maxSenders` are held, the least
+ * recently used making room for a new one.
+ */
+export function createIntercomRateLimit(options                                                                                             ) {
+	const { burstBytes, refillBytesPerSecond, maxSenders, now } = options;
+	const buckets = new Map                                        ();
+	const level = (bucket                                , at        ) => Math.min(burstBytes, bucket.tokens + (Math.max(0, at - bucket.at) * refillBytesPerSecond) / 1000);
+	const current = (id        ) => {
+		const at = now();
+		for (const [key, bucket] of buckets) if (level(bucket, at) >= burstBytes) buckets.delete(key);
+		const bucket = buckets.get(id) ?? { tokens: burstBytes, at };
+		bucket.tokens = level(bucket, at);
+		bucket.at = at;
+		// Re-inserted last, so the map's first key is the least recently used.
+		buckets.delete(id);
+		if (buckets.size >= maxSenders) buckets.delete(buckets.keys().next().value          );
+		buckets.set(id, bucket);
+		return bucket;
+	};
+	return {
+		/** Takes `bytes` from `id`'s bucket, or refuses, taking nothing, with the whole seconds until it holds them. */
+		take(id        , bytes        )                        {
+			const bucket = current(id);
+			if (bucket.tokens >= bytes) {
+				bucket.tokens -= bytes;
+				return { ok: true };
+			}
+			return { ok: false, retryAfterSeconds: Math.max(1, Math.ceil((bytes - bucket.tokens) / refillBytesPerSecond)) };
+		},
+		/** Takes up to `bytes` without refusing: for traffic that already arrived. */
+		spend(id        , bytes        )       {
+			const bucket = current(id);
+			bucket.tokens = Math.max(0, bucket.tokens - bytes);
+		},
+		/** How many buckets are held. */
+		senders: () => buckets.size,
+	};
+}
+
+/** A `429` with its `Retry-After` seconds: the sender's bytes, or its incomplete messages, are spent for now. */
+class RetryLater extends HttpError {
+	         retryAfterSeconds        ;
+	constructor(retryAfterSeconds        , code        , message        ) {
+		super(429, code, `${message}; retry in ${retryAfterSeconds} s`);
+		this.retryAfterSeconds = retryAfterSeconds;
+	}
+}
+
+function pay(rateLimit                                            , from                , bytes        )       {
+	const taken = rateLimit.take(from.deviceId, bytes);
+	if ("retryAfterSeconds" in taken) throw new RetryLater(taken.retryAfterSeconds, "rate_limited", "This sender sent more bytes than this machine takes from one sender at a time");
+}
 
 /** A part's body bound: `partBytes` as base64 plus its JSON fields. */
 const PART_BODY_BYTES = Math.ceil(INTERCOM_LARGE_MESSAGES.partBytes / 3) * 4 + 1024;
@@ -151,6 +217,8 @@ const DEFAULT_HOST = "127.0.0.1";
 
 
 
+
+
 const ADMISSION_ANSWERS = {
 	admitted: { status: 202, code: "admitted", message: "Queued for passive delivery" },
 	inactive: { status: 404, code: "inactive", message: "That activation is not active" },
@@ -170,12 +238,13 @@ const ADMISSION_ANSWERS = {
 
 
 
+
 /**
  * Assembles large messages: a manifest reserves a slot within the cap and the per-sender and total bounds before
  * any part travels; a part is stored once at its index with its exact length; the last one hands the text, once the
  * sha256 matches, to the inbox's admit path. Each message is dropped when it completes, fails or expires.
  */
-function createAssembly(options                       ) {
+function createAssembly(options                       , now              ) {
 	const { partBytes, perSender, total } = INTERCOM_LARGE_MESSAGES;
 	const maxBytes = options.largeMessages?.maxBytes ?? INTERCOM_LARGE_MESSAGES.maxBytes;
 	const ttlMs = options.largeMessages?.ttlMs ?? INTERCOM_LARGE_MESSAGES.ttlMs;
@@ -185,7 +254,8 @@ function createAssembly(options                       ) {
 		incoming.delete(key);
 	};
 	return {
-		announce(body                         , from                )       {
+		/** Reserves the message once `pay` took its bytes; an announcement already held is not paid again. */
+		announce(body                         , from                , pay                         )       {
 			const { to, messageId, totalParts, totalBytes, sha256 } = body;
 			if (!isIntercomActivationId(to)) throw new HttpError(400, "invalid_destination", "to must be an activation id");
 			if (typeof messageId !== "string" || !MESSAGE_ID.test(messageId) || typeof sha256 !== "string" || !SHA256_HEX.test(sha256)
@@ -200,11 +270,17 @@ function createAssembly(options                       ) {
 				if (held.to === to && held.totalBytes === bytes && held.sha256 === sha256) return;
 				throw new HttpError(409, "message_conflict", "That message id was announced with another manifest");
 			}
-			const mine = [...incoming.values()].filter((entry) => entry.senderId === from.deviceId).length;
-			if (mine >= perSender || incoming.size >= total) throw new HttpError(409, "busy", "This machine holds too many incomplete messages; try again later");
+			const mine = [...incoming.values()].filter((entry) => entry.senderId === from.deviceId);
+			const blocking = mine.length >= perSender ? mine : incoming.size >= total ? [...incoming.values()] : [];
+			if (blocking.length > 0) {
+				// A slot frees when the oldest blocking message expires, at the latest.
+				const wait = Math.min(...blocking.map((entry) => entry.expiresAt)) - now();
+				throw new RetryLater(Math.max(1, Math.ceil(wait / 1000)), "busy", "This machine holds too many incomplete messages");
+			}
+			pay(bytes);
 			const timer = setTimeout(() => incoming.delete(key), ttlMs);
 			timer.unref();
-			incoming.set(key, { senderId: from.deviceId, to, totalBytes: bytes, sha256, parts: new Array(totalParts          ).fill(undefined), received: 0, timer });
+			incoming.set(key, { senderId: from.deviceId, to, totalBytes: bytes, sha256, parts: new Array(totalParts          ).fill(undefined), received: 0, expiresAt: now() + ttlMs, timer });
 		},
 		/** `stored` or `duplicate` for a part that does not complete the message; the assembled text and destination for the last one. */
 		store(body                         , from                )                                                        {
@@ -318,7 +394,7 @@ async function answerPairing(req                 , res                , path    
 	return false;
 }
 
-async function answer(req                 , res                , options                       , assembly                                   )                {
+async function answer(req                 , res                , options                       , assembly                                   , rateLimit                                            )                {
 	const path = requestPath(req);
 	if (options.pairing && await answerPairing(req, res, path, options.pairing)) return;
 	// Authorization first: an unknown route is not even named to a caller without the scope.
@@ -335,19 +411,26 @@ async function answer(req                 , res                , options        
 		if (!isIntercomActivationId(body.to)) {
 			throw new HttpError(400, "invalid_destination", "to must be an activation id");
 		}
-		return answerAdmission(res, options.inbox.admit(body.to, body.text, { deviceId: principal.deviceId, name: principal.name }));
+		const from = { deviceId: principal.deviceId, name: principal.name };
+		pay(rateLimit, from, typeof body.text === "string" ? Buffer.byteLength(body.text, "utf8") : 0);
+		return answerAdmission(res, options.inbox.admit(body.to, body.text, from));
 	}
 	const from = { deviceId: principal.deviceId, name: principal.name };
 	if (path === INTERCOM_ROUTES.manifest) {
 		requireMethod(req, "POST");
-		assembly.announce(await readJsonBody(req, INTERCOM_LIMITS.bodyBytes), from);
+		assembly.announce(await readJsonBody(req, INTERCOM_LIMITS.bodyBytes), from, (bytes) => pay(rateLimit, from, bytes));
 		return sendJson(res, 202, { status: "announced" });
 	}
 	if (path === INTERCOM_ROUTES.part) {
 		requireMethod(req, "POST");
-		const stored = assembly.store(await readJsonBody(req, PART_BODY_BYTES), from);
+		const body = await readJsonBody(req, PART_BODY_BYTES);
+		const stored = assembly.store(body, from);
 		if (stored === "stored") return sendJson(res, 202, { status: "stored" });
-		if (stored === "duplicate") return sendJson(res, 200, { status: "duplicate" });
+		if (stored === "duplicate") {
+			// Its slot was paid with the manifest and filled already: this copy is charged what it carried.
+			rateLimit.spend(from.deviceId, typeof body.data === "string" ? Buffer.byteLength(body.data, "base64") : 0);
+			return sendJson(res, 200, { status: "duplicate" });
+		}
 		return answerAdmission(res, options.inbox.admit(stored.to, stored.text, from));
 	}
 	throw new HttpError(404, "not_found", "The intercom bridge serves only its list, send, manifest and part routes");
@@ -391,12 +474,16 @@ export async function startIntercomBridge(options                       )       
 	if (!options.tls && !isLoopbackHost(host)) {
 		throw new Error(`The intercom bridge refuses to listen on ${host} without TLS: only loopback (127.0.0.0/8, ::1, localhost) may serve plain HTTP`);
 	}
-	const assembly = createAssembly(options);
+	const now = options.now ?? Date.now;
+	const assembly = createAssembly(options, now);
+	// At most one bucket per device the devices file can hold.
+	const rateLimit = createIntercomRateLimit({ ...INTERCOM_RATE_LIMIT, maxSenders: SERVE_AUTH_LIMITS.maxDevices, now });
 	const listener = createServeListener({
 		tls: options.tls,
 		setup: (server) => {
 			server.on("request", (req, res) => {
-				void answer(req, res, options, assembly).catch((error         ) => {
+				void answer(req, res, options, assembly, rateLimit).catch((error         ) => {
+					if (error instanceof RetryLater && !res.headersSent) res.setHeader("Retry-After", String(error.retryAfterSeconds));
 					const httpError = error instanceof HttpError ? error : new HttpError(500, "internal", "The intercom request failed");
 					sendError(res, httpError.status, httpError.code, httpError.message);
 				});

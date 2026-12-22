@@ -240,7 +240,7 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 			// just emptied and each text passed it before, so it is admitted again; were it not, the message and every one
 			// after it join the held batch rather than being lost, and `remaining` still counts only what is queued.
 			for (const message of messages.slice(taken)) {
-				if (held.length === taken && entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
+				if (held.length === taken && entry.inbox.admit(activationId, message.text, message.fromId) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
 				else held.push(message);
 			}
 			if (held.length > 0) entry.held = { batch: randomUUID(), messages: held };
@@ -329,7 +329,7 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 			if (!validSender(from)) return "invalid-message";
 			// Escaping can grow a 4096-byte text about sixfold: refused here, no single read passes the budget.
 			if (typeof message === "string" && readLineBytes({ from: from.name, fromId: from.deviceId, text: message }) > INTERCOM_READ_BUDGET_BYTES) return "too-large";
-			const status = entry.inbox.admit(activationId, message);
+			const status = entry.inbox.admit(activationId, message, from.deviceId);
 			if (status === "admitted") entry.senders.push({ deviceId: from.deviceId, name: from.name });
 			return status;
 		},

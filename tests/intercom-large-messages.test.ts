@@ -174,7 +174,7 @@ test("a message missing a part expires after its TTL, admits nothing and release
 		assert.equal((await sendPart(bridge, peer.token, partOf(LARGE, 0, id))).status, 202);
 	}
 	const busy = await announce(bridge, peer.token, manifestOf(LARGE, ids.at(-1)));
-	assert.equal(busy.status, 409);
+	assert.equal(busy.status, 429);
 	assert.equal(busy.body.error.code, "busy");
 	await new Promise((resolve) => setTimeout(resolve, 750));
 	for (const id of ids.slice(0, -1)) {
@@ -197,7 +197,7 @@ test("incomplete messages are bounded per sender and in total", async () => {
 				assert.equal(answer.status, 202);
 				announced += 1;
 			} else {
-				assert.equal(answer.status, 409);
+				assert.equal(answer.status, 429);
 				assert.equal(answer.body.error.code, "busy");
 			}
 		}

@@ -22,6 +22,8 @@ export type RemoteIntercomSendResult =
 	| { status: "unauthorized"; message: string }
 	/** The peer runs an intercom from before large messages: it answered the manifest route `404`. */
 	| { status: "unsupported"; message: string }
+	/** The peer answered `429`: this machine's bytes, or its incomplete messages, there are spent for now; nothing was queued. */
+	| { status: "rate-limited"; retryAfterSeconds?: number; message: string }
 	| PeerUnreachable;
 
 /** `possiblyQueued` is set when the failure came after the request reached the peer, so it may have been admitted. */
@@ -126,7 +128,7 @@ export interface PeerRequest {
  * token-free `unreachable` that names the peer and says whether the request had
  * already reached it.
  */
-export async function requestPeer(peer: IntercomPeer, request: PeerRequest): Promise<{ statusCode: number; body: string } | PeerUnreachable> {
+export async function requestPeer(peer: IntercomPeer, request: PeerRequest): Promise<PeerAnswer | PeerUnreachable> {
 	if (!peer.tlsFingerprint && !isLoopbackHost(peer.host)) {
 		return unreachable(peer, "has no pinned certificate fingerprint and is not a loopback peer, so the intercom will not send over plain HTTP");
 	}
@@ -151,8 +153,11 @@ export async function requestPeer(peer: IntercomPeer, request: PeerRequest): Pro
 	}
 }
 
-function exchange(peer: IntercomPeer, request: PeerRequest, socket: Socket | undefined, remainingMs: number, connection: { reached: boolean }): Promise<{ statusCode: number; body: string }> {
-	const { promise, resolve, reject } = Promise.withResolvers<{ statusCode: number; body: string }>();
+/** A peer's answer; `retryAfter` is its `Retry-After` header, when it sent one. */
+export type PeerAnswer = { statusCode: number; body: string; retryAfter?: string };
+
+function exchange(peer: IntercomPeer, request: PeerRequest, socket: Socket | undefined, remainingMs: number, connection: { reached: boolean }): Promise<PeerAnswer> {
+	const { promise, resolve, reject } = Promise.withResolvers<PeerAnswer>();
 	const options = {
 		host: peer.host,
 		port: peer.port,
@@ -186,7 +191,8 @@ function exchange(peer: IntercomPeer, request: PeerRequest, socket: Socket | und
 			if (size > request.answerBytes) fail(OVERSIZED_ERROR);
 			else chunks.push(chunk);
 		});
-		res.once("end", () => resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+		const retryAfter = res.headers["retry-after"];
+		res.once("end", () => resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8"), ...(retryAfter === undefined ? {} : { retryAfter }) }));
 		res.once("close", () => { if (!res.complete) reject(new Error("intercom answer was cut short")); });
 	};
 	const req = socket === undefined ? httpRequest({ ...options, agent: false }, onResponse) : httpsRequest(options, onResponse);
@@ -248,13 +254,22 @@ export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput):
 		case 403: return { status: "unauthorized", message: `${peer.name} refused the intercom credential` };
 		case 409: return { status: "full" };
 		case 413: return { status: "too-large" };
+		case 429: return rateLimited(peer, answer.retryAfter);
 		default: return unreachable(peer, "did not answer the intercom send");
 	}
 }
 
+/** A `429`, with the whole seconds of its `Retry-After` when it gave them. */
+function rateLimited(peer: IntercomPeer, retryAfter: string | undefined): RemoteIntercomSendResult {
+	const message = `${peer.name} is receiving too much from this machine right now; retry`;
+	if (retryAfter === undefined || !/^\d{1,9}$/.test(retryAfter.trim())) return { status: "rate-limited", message: `${message} later` };
+	const retryAfterSeconds = Number(retryAfter.trim());
+	return { status: "rate-limited", retryAfterSeconds, message: `${message} in ${retryAfterSeconds} s` };
+}
+
 /** A large send's refusal: a `404` on the manifest is a bridge without the route; on a part, the admission's `inactive`. */
-function largeRefusal(peer: IntercomPeer, statusCode: number, phase: "manifest" | "part"): RemoteIntercomSendResult {
-	switch (statusCode) {
+function largeRefusal(peer: IntercomPeer, answer: PeerAnswer, phase: "manifest" | "part"): RemoteIntercomSendResult {
+	switch (answer.statusCode) {
 		case 400: return { status: "invalid-message" };
 		case 404: return phase === "manifest"
 			? { status: "unsupported", message: `${peer.name} runs an older intercom that cannot receive messages over ${INTERCOM_MESSAGE_MAX_BYTES} bytes` }
@@ -265,6 +280,7 @@ function largeRefusal(peer: IntercomPeer, statusCode: number, phase: "manifest" 
 		case 410: return unreachable(peer, "dropped the incomplete message before its last part arrived");
 		case 413: return { status: "too-large" };
 		case 422: return unreachable(peer, "refused the message because its parts did not match its sha256");
+		case 429: return rateLimited(peer, answer.retryAfter);
 		default: return unreachable(peer, "did not answer the intercom send");
 	}
 }
@@ -289,14 +305,14 @@ async function sendLargeIntercomMessage(input: RemoteIntercomSendInput): Promise
 	const notQueued = ({ possiblyQueued: _, ...failure }: PeerUnreachable): PeerUnreachable => failure;
 	const manifest = await post(INTERCOM_ROUTES.manifest, { to, messageId, totalParts, totalBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
 	if ("status" in manifest) return notQueued(manifest);
-	if (manifest.statusCode !== 202) return largeRefusal(peer, manifest.statusCode, "manifest");
+	if (manifest.statusCode !== 202) return largeRefusal(peer, manifest, "manifest");
 	for (let index = 0; index < totalParts; index += 1) {
 		const last = index === totalParts - 1;
 		const data = bytes.subarray(index * partBytes, (index + 1) * partBytes).toString("base64");
 		const answer = await post(INTERCOM_ROUTES.part, { messageId, index, data });
 		if ("status" in answer) return last ? answer : notQueued(answer);
 		if (last && answer.statusCode === 202) return { status: "admitted" };
-		if (last || answer.statusCode !== 202) return largeRefusal(peer, answer.statusCode, "part");
+		if (last || answer.statusCode !== 202) return largeRefusal(peer, answer, "part");
 	}
 	return unreachable(peer, "did not answer the intercom send");
 }

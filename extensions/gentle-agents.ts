@@ -90,7 +90,7 @@ import { CARD_TONE, cachedCard, cardAwaitingResult, cardBodyRows, cardBottom, ca
 import { openInExternalEditor } from "./gentle-shell.ts";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
 import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
-import { allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
+import { writerDispatchPrompt, allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
 import { CHILD_METRICS_EVENT, CHILD_METRICS_REVOKED, childEvent, launchSelection, type LaunchSelection } from "../lib/runtime-metrics-children.ts";
 import { runtimeMetricsEnvAllows, type RuntimeMetricsPolicyDeps } from "../lib/runtime-metrics-policy.ts";
 import { NOTIFICATION_ATTENTION_EVENT, publishTaskStatusChanges } from "../lib/notification-events.ts";
@@ -2886,7 +2886,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (existsSync(fastPath)) extensions.extensionPaths = [...new Set([...(extensions.extensionPaths ?? []), fastPath])];
 		}
 		const activeMcpTools = typeof pi.getAllTools === "function"
-			? pi.getAllTools().map((tool) => tool.name).filter((name) => name.startsWith("mcp__"))
+			? pi.getAllTools().filter(tool => tool.name.startsWith("mcp__"))
 			: undefined;
 		const request: TaskRequest = {
 			agent,
@@ -2896,7 +2896,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			mode,
 			cwd: target ?? parentWorktreeRoot,
 			parentSessionId,
-			...(activeMcpTools && activeMcpTools.length > 0 ? { mcpTools: activeMcpTools } : {}),
+			...(activeMcpTools && activeMcpTools.length > 0 ? {
+				mcpTools: activeMcpTools.map(tool => tool.name),
+				mcpNamespaces: new Map(activeMcpTools.flatMap(tool => tool.namespace ? [[tool.name, tool.namespace.name] as const] : [])),
+			} : {}),
 			...(admittedModel === undefined ? {} : { beforeSpawn: () => {
 				if (!current()) throw new Error("Writer session changed before spawn.");
 				registry.validate(originalCwd);
@@ -3527,13 +3530,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		{
 			required: ["agent", "task"],
 			properties: {
-				agent: { type: "string", description: "Subagent name from subagent_list_agents." },
-				task: { type: "string", description: "What the subagent must do, self-contained." },
-				label: { type: "string", description: "Three to six words naming the work for the agents card, e.g. 'map footer data sources'." },
+				agent: { type: "string", description: "From subagent_list_agents." },
+				task: { type: "string", description: "Self-contained task." },
+				allowed_edit_surfaces: { type: "array", items: { type: "string" }, minItems: 1, description: "worker/gentle-ai-worker: replaces Markdown. Relative paths/globs; backtick spaces." },
+				label: { type: "string", description: "Card title (3-6 words)." },
 				context: { type: "string", description: "Optional extra context appended to the task." },
 				work: workDescriptorSchema,
 				workspace_root: { type: "string", description: "Optional canonical main or linked Git worktree within the parent's clone only; exclusive with repository_root." },
-				repository_root: { type: "string", description: "Optional canonical independent Git repository; needs direct interactive session-scoped consent before queueing; exclusive with workspace_root." },
+				repository_root: { type: "string", description: "Separate Git root; interactive session-scoped consent before queueing." },
 				mode: { type: "string", enum: ["task", "background"], description: "Default: agent mode, then policy on: interactive/RPC background; off or print/JSON: configured default. Print/JSON reject background." },
 			},
 		},
@@ -3562,7 +3566,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const repositoryRoot = typeof params.repository_root === "string" && params.repository_root !== "" ? params.repository_root : undefined;
 			const publication: { status: "recorded" | "unavailable" } = { status: "unavailable" };
 			const current = () => ctx.sessionManager === manager && manager.getSessionId() === sessionId && !!activeTransportFor(ctx);
-			const result = await launch(ctx, await buildRequest(ctx, agent, String(params.task ?? ""), typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
+			const result = await launch(ctx, await buildRequest(ctx, agent, writerDispatchPrompt(params, params.task), typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
 				try {
 					if (!current()) return;
 					const state = stateCache.get(manager)?.state ?? {};

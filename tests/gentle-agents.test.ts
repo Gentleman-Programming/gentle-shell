@@ -385,7 +385,7 @@ test("orchestrator_session_id accepts a JSON-string state with actionable errors
 
 for (const [field, work, constraint] of [
 	["topic", { topic: "private-value" }, "requires work.area"],
-	["refs[].id", { refs: [{ kind: "task", repository: "example.org/a/b", id: "é".repeat(129) }] }, "256 UTF-8 bytes"],
+	["refs[].id", { refs: [{ kind: "task", repository: "example.org/a/b", id: "private-value" + "é".repeat(122) }] }, "256 UTF-8 bytes"],
 	["refs[].repository", { refs: [{ kind: "issue", repository: "private-value", id: "1" }] }, "256 UTF-8 bytes"],
 	["tags", { tags: ["private-value", "private-value"] }, "distinct"],
 	["tags", { tags: ["private-value\n"] }, "control characters"],

@@ -7117,15 +7117,17 @@ async function runProfilesPanelAction(
 			let orchestratorRollback: (() => void) | undefined;
 			const revertClaim = async (routingWritten: boolean): Promise<AgentProfilesFile> => {
 				let restored = previousActiveConfig === undefined ? "" : "routing";
+				const pending = new Set<string>();
 				if (routingWritten && previousActiveConfig !== undefined) {
 					try {
 						if (!deferRouting) await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
 						// Materialize the previous profile again with the same
 						// replacement semantics, so the failed profile's routes do not
 						// linger in subagents.json or the agent frontmatter.
-						await applyModelConfigAsync(
+						await materializeModelConfigAsync(
 							ctx.cwd,
 							await withOmittedAgentsClearedAsync(ctx.cwd, previousActiveConfig),
+							pending,
 						);
 					} catch {
 						restored = "";
@@ -7164,7 +7166,8 @@ async function runProfilesPanelAction(
 						? ` ${sanitizeTerminalText(modelConfigPath(ctx.cwd))} still holds this profile's routing because no previously active profile was recorded to restore.`
 						: "";
 				ctx.ui.notify(
-					`el Gentleman could not apply profile "${result.name}". Restored: ${restored}.${unresolved}`,
+					`el Gentleman could not apply profile "${result.name}". Restored: ${restored || "nothing"}.${unresolved}` +
+						(pending.size ? ` Pending rollback routes: ${[...pending].map(name => sanitizeTerminalText(name)).join(", ")}. Review the saved routing and reapply the intended profile with /gentle:profiles after resolving the conflict.` : ""),
 					"warning",
 				);
 				return restoredFile;

@@ -8133,6 +8133,49 @@ test("restore-routing identifies unapplied routes after concurrent refresh witho
 	assert.match(readFileSync(path, "utf8"), /Quarantined MCP selectors: mcp/);
 });
 
+test("a concurrent refresh during rollback reports pending routes and preserves quarantine", async t => {
+	const { fixture, writeStore, settingsPath, storePath } = profilesStoreFixture(t);
+	const { root, agentHome, globalPath } = fixture;
+	installPackageAssets(root, false, ["delegation"]);
+	const path = join(agentHome, "agents", "gentle-ai-worker.md");
+	const stale = readFileSync(join(import.meta.dirname, "fixtures/agent-assets/gentle-ai-worker.strict-tdd-era.md"), "utf8");
+	writeFileSync(path, stale.replace("  - read", "  - read\n  - mcp"));
+	writeFileSync(settingsPath, "{");
+	const old = { "gentle-ai-worker": { model: "openai/alpha" } };
+	writeStore({ team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/beta" } }, old }, "old");
+	const later = join(root, ".pi", "agents", "worker.md");
+	const read = fs.promises.readFile;
+	let reads = 0;
+	try {
+		t.mock.method(fs.promises, "readFile", async (...args: Parameters<typeof read>) => {
+			const result = await read(...args);
+			// Rollback discovers the omitted routes, enumerates agents, then reads the routing snapshot.
+			if (args[0] === path && existsSync(globalPath) && readFileSync(globalPath, "utf8").includes("openai/alpha")
+				&& ++reads === 3) installPackageAssets(root, true, ["delegation"]);
+			return result;
+		});
+		syncBuiltinESMExports();
+		fixture.onConfirm(async () => true);
+		applyOnce(fixture);
+		await fixture.run("gentle:profiles");
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+	assert.match(readFileSync(path, "utf8"), /Quarantined MCP selectors: mcp/);
+	assert.equal(readValidProfilesStore(storePath).active, "old");
+	assert.match(readFileSync(later, "utf8"), /model: openai\/beta/);
+	const warning = fixture.notifications.find(n => n.message.includes("Restored:"))!;
+	assert.equal(warning.severity, "warning");
+	assert.match(warning.message, /pending.*gentle-ai-worker.*\bworker\b/i);
+	assert.match(warning.message, /reapply.*gentle:profiles/i);
+	applyOnce(fixture, "old");
+	await fixture.run("gentle:profiles");
+	assert.match(readFileSync(path, "utf8"), /model: openai\/alpha/);
+	assert.match(readFileSync(path, "utf8"), /Quarantined MCP selectors: mcp/);
+	assert.doesNotMatch(readFileSync(later, "utf8"), /model: openai\/beta/);
+});
+
 test("make-default refuses an unverifiable rollback before publishing any routes", async t => {
 	const { fixture, writeStore, settingsPath, storePath } = profilesStoreFixture(t);
 	const { root, agentHome, globalPath } = fixture;

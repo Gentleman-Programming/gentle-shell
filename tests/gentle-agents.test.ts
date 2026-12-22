@@ -6854,6 +6854,55 @@ test("a remote send checks 4096 bytes before consent, sends nothing on denial, a
 	}
 });
 
+const escapeRe = (text: string) => text.replace(/[.*+?^$()|[\]\\/{}]/g, "\\$&");
+
+/** Numbered UTF-8 lines with multibyte characters, exactly `bytes` bytes: distinct lines, as in a real log (a width cache hides repeated ones). */
+const longText = (tag: string, bytes: number) => {
+	const lines: string[] = [];
+	let size = 0;
+	for (let index = 0; ; index += 1) {
+		const line = `${tag} line ${String(index).padStart(6, "0")} of the run · ñandú café 漢字 the quick brown fox\n`;
+		if (size + Buffer.byteLength(line) > bytes) break;
+		lines.push(line);
+		size += Buffer.byteLength(line);
+	}
+	return lines.join("") + "x".repeat(bytes - size);
+};
+
+test("the cards of a long outgoing message show its first 8192 bytes and how many more there are; one of a local message's 8192 bytes is whole (F1 T7, S9)", () => {
+	const h = fakePi();
+	gentleAgents(h.pi, {}, deps().deps);
+	const tool = h.tools.get("orchestrator_send_message")!;
+	const theme = { fg: (_color: string, text: string) => text, bg: (_role: string, text: string) => text };
+	/** The pending call card and the accepted result card of `message`, as text. */
+	const cards = (message: string, expanded: boolean) => {
+		const args = { recipient_session_id: "workbox/act-1", message, reason: "because the peer needs the report" };
+		const result = { content: [{ type: "text", text: "Message m1 from s1 to workbox/act-1 accepted for queueing in workbox's passive inbox; the remote session reads it on its own turn." }], details: { gentleAgents: { messageId: "m1", state: "accepted", message } } };
+		const state = {};
+		return [
+			stripAnsi(tool.renderCall(args, theme, { args, state, expanded, isPartial: true }).render(120).join("\n")),
+			stripAnsi(tool.renderResult(result as never, { expanded, isPartial: false }, theme, { args, state, expanded, isPartial: false, isError: false }).render(120).join("\n")),
+		];
+	};
+	const first = `long line 000000 of the run · ñandú café 漢字 the quick brown fox`;
+	for (const expanded of [false, true]) {
+		for (const card of cards(longText("long", 1000 * 1024), expanded)) {
+			assert.ok(card.length < 32 * 1024, `${expanded ? "expanded" : "collapsed"} card of ${card.length} characters`);
+			assert.match(card, new RegExp(escapeRe(first)));
+			// Cut on a character, never inside one: between 8189 and 8192 bytes are shown.
+			if (!expanded) continue;
+			const rest = Number(/… (\d+) more bytes not shown/.exec(card)?.[1]);
+			assert.ok(rest >= 1000 * 1024 - 8192 && rest <= 1000 * 1024 - 8189, `${rest} more bytes`);
+		}
+	}
+	// A local message is at most 8192 bytes: expanded, its card shows all of it, as before.
+	const local = longText("local", 8192);
+	for (const card of cards(local, true)) {
+		assert.match(card, new RegExp(escapeRe(local.split("\n").at(-2)!)), "its last numbered line");
+		assert.doesNotMatch(card, /more bytes not shown/);
+	}
+});
+
 test("an abort before the request reaches the peer cancels the remote send; a later abort may have queued it (#3664)", async () => {
 	const h = fakePi();
 	const runtime = deps();

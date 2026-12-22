@@ -25,6 +25,26 @@ interface MessageRowContext extends CardRowContext {
 }
 
 const clean = (value: unknown): string => typeof value === "string" ? sanitizeTerminalText(value) : "";
+/**
+ * S9: a card shows at most this many UTF-8 bytes of an outgoing message: the TUI wraps a card's body on every frame,
+ * and a 1 MiB one took about 250 ms each. A local message is at most 8192 bytes, so its card shows all of it.
+ */
+const PREVIEW_BYTES = 8192;
+/** The rows of an outgoing message: up to PREVIEW_BYTES, cut on a character, then how many more bytes it holds. */
+function messageRows(value: unknown): string[] {
+	const message = typeof value === "string" ? value : "";
+	const total = Buffer.byteLength(message, "utf8");
+	if (total <= PREVIEW_BYTES) return clean(message).split("\n");
+	let shown = 0;
+	let end = 0;
+	for (const character of message) {
+		const size = Buffer.byteLength(character, "utf8");
+		if (shown + size > PREVIEW_BYTES) break;
+		shown += size;
+		end += character.length;
+	}
+	return [...clean(message.slice(0, end)).split("\n"), `… ${total - shown} more bytes not shown`];
+}
 const route = (data: OrchestratorMessageDetails, incoming = false): string =>
 	`🤖 ${clean(data.senderLabel) || (incoming ? "Orchestrator" : "You")} → 🤖 ${clean(data.recipientLabel) || (incoming ? "You" : "Orchestrator")}`;
 
@@ -51,6 +71,7 @@ export function incomingMessageCard(data: OrchestratorMessageDetails, content: s
 }
 
 export function outgoingMessageCall(args: { message?: unknown }, theme: CardTheme, context: MessageRowContext, hint: string) {
+	const message = messageRows(args.message);
 	return {
 		render(width: number) {
 			if (width <= 0) return [];
@@ -62,7 +83,7 @@ export function outgoingMessageCall(args: { message?: unknown }, theme: CardThem
 				// Fixed status titles stay on one row; long routes are clipped, not wrapped.
 				head: [cardTop({ title, subtitle: route(data), body: [], tone, glyph: "↗" }, theme, inner, hint)],
 				...(pending ? {
-					body: [...cardBodyRows(clean(args.message).split("\n"), tone, theme, inner, { expanded: !!context.expanded, previewRows: 3 }), cardRunningLine(tone, theme, inner)],
+					body: [...cardBodyRows(message, tone, theme, inner, { expanded: !!context.expanded, previewRows: 3 }), cardRunningLine(tone, theme, inner)],
 					bottom: cardBottom(tone, theme, inner),
 				} : {}),
 			}));
@@ -83,7 +104,7 @@ export function outgoingMessageResult(result: { content: Array<{ type: string; t
 	}
 	const tone = failed ? CARD_TONE.ERROR : CARD_TONE.INFO;
 	const text = result.content.filter(part => part.type === "text").map(part => part.text ?? "").join("\n");
-	const body = accepted ? clean(data.message ?? context.args?.message).split("\n") : clean(text).split("\n");
+	const body = accepted ? messageRows(data.message ?? context.args?.message) : clean(text).split("\n");
 	if (expanded && accepted) {
 		body.push("", "Queued; not a delivery or read receipt.", ...technicalRows(data));
 		const requested = clean(context.args?.recipient_session_id);

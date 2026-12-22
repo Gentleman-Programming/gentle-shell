@@ -604,3 +604,18 @@ test("S4: an omitted draft option keeps the stored one; an omitted base option m
 	assert.deepEqual(h.store().profiles.team, edited.config);
 	assert.equal(h.store().workflow?.team?.orchestratorMode, "full-delegation", "the draft left the mode unchanged");
 });
+
+test("S3: a profile changed after the confirmation was issued answers stale to its token (#4036)", async (t) => {
+	const h = ownerHarness(t);
+	for (const save of ["draft", "saved"]) {
+		h.writeStore({ team: team.config, old: {} }, "old");
+		const params = { profile: "team", mode: "default", draft: edited, base: team, save };
+		const asked = await h.call("apply_profile", params);
+		h.writeStore({ team: { worker: { model: "openai/delta" } }, old: {} }, "old");
+		const before = h.files();
+		const refused = await h.call("apply_profile", { ...params, confirmation: asked.data.confirmation.token });
+		assert.equal(refused.data.status, "stale", save);
+		assert.equal(refused.event, undefined);
+		assert.deepEqual(h.files(), before);
+	}
+});

@@ -8451,3 +8451,19 @@ test("fallback chains are saved only for profiles that exist on disk", () => {
 		rmSync(home, { recursive: true, force: true });
 	}
 });
+
+test("Make default refuses a profile another session deleted before asking to confirm, keeping the edits (#4036)", async (t) => {
+	const edited = { worker: { model: "openai/edited" } };
+	const { storePath, afterOther, screens, confirms, reopened } = await staleProfilesScreen(t, {
+		profiles: { team: staleTeamBefore, old: {} },
+		active: "old",
+		shown: "team",
+		other: (writeStore) => writeStore({ old: {} }, "old"),
+		actions: [{ type: "apply-global", name: "team", config: edited }],
+		defaultChoice: saveAndDefault,
+	});
+	assert.equal(confirms, 0);
+	assert.equal(readFileSync(storePath, "utf8"), afterOther);
+	assert.ok((screens[1] ?? "").includes(staleTeamDeleted), screens[1]);
+	assert.deepEqual(storedProfile(reopened[1]?.config), edited);
+});

@@ -6332,8 +6332,8 @@ interface ProfilesPanelReport {
 	/** Set by the caller: a workflow toggle was saved in the same use-session action. */
 	workflowSaved?: boolean;
 	/**
-	 * Set by the caller: Make default also saves the shown draft. It runs on the
-	 * store read right before the claim, after the confirmation (#3739 S3).
+	 * Set by the caller: Make default also saves the shown draft. It runs
+	 * before the confirmation (#4036) and again on the store read for the claim (#3739 S3).
 	 */
 	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
 	/** The profile edits to confirm independently of the global routing diff. */
@@ -6488,8 +6488,8 @@ const runDirectly: PanelStep = (action) => action();
 
 /**
  * Make default (#3739 S3): the guarded global apply of the saved version, or of
- * the draft saved in the same write. The guard runs on the store read for the
- * claim, after any diff confirmation; `refused` is the conflict when another
+ * the draft saved in the same write. The guard runs before any diff confirmation
+ * (#4036) and again on the store read for the claim; `refused` is the conflict when another
  * session changed the profile since `displayed`, and `saved` says the draft is
  * now the stored definition.
  */

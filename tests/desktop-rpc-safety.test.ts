@@ -197,6 +197,13 @@ test("repeated -C arguments resolve cumulatively (#3962)", async () => {
 		assert.deepEqual(await call("bash", { command: "git -C first -C second check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
 		assert.deepEqual(await call("bash", { command: "git -Cfirst -C second check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
 		assert.equal(await call("bash", { command: "git -C first -C second check-ignore .env.missing" }), undefined);
+		// Ported from c32eac436, adapted to the restored missing-only semantics:
+		// under missing-only scope the plain existing case above already
+		// distinguishes cumulative resolution (a last-`-C`-only resolution
+		// would land in `second/`, where `.env.local` is absent and would be
+		// allowed as missing). The FOO=bar prefix pins the same cumulative
+		// resolution with a benign env assignment ahead of `git`.
+		assert.deepEqual(await call("bash", { command: "FOO=bar git -C first -C second check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
@@ -306,5 +313,46 @@ test("the check-ignore exemption is fail-closed for chained, cd-prefixed and unr
 		assert.deepEqual(await call("bash", { command: "git check-ignore -v --no-index .env.missing && cat .env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
 		assert.equal((await call("bash", { command: "cd sub && git check-ignore .env.local" }))?.block, true);
 		assert.deepEqual(await call("bash", { command: "git check-ignore $PWD/.env.local" }), { block: true, reason: sensitiveReason("$PWD/.env.local") });
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// PR #3970 narrowing (gentle-shell#3962): config injection must forfeit the
+// missing-only exemption — a `-c`/`--config-env` global or a GIT_CONFIG*
+// env assignment can redirect Git's own execution/config, so the operands
+// are no longer provably the plain missing paths they appear to be.
+test("git config injection forfeits the missing-only check-ignore exemption (#3962, PR #3970 narrowing)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		const call = safetyToolCall(project);
+		for (const command of [
+			'git -c core.fsmonitor="cat .env.local" check-ignore .env.missing',
+			"git -ccore.fsmonitor=evil check-ignore .env.missing",
+			"git --config-env=core.fsmonitor=EVIL check-ignore .env.missing",
+			"GIT_CONFIG_GLOBAL=evilcfg git check-ignore .env.missing",
+			"GIT_CONFIG=evilcfg git check-ignore .env.missing",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.missing") }, command);
+		assert.equal(await call("bash", { command: "FOO=bar git check-ignore .env.missing" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore -v --no-index .env.missing" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// PR #3970 narrowing (gentle-shell#3962): the exemption applies only when
+// the check-ignore command is the sole segment of the line. Any sibling
+// segment (eval/trap/alias/function body, or even a benign `true;`) can
+// redefine what `git` or the operand means, and this lexical guard cannot
+// audit sibling segments — so compound lines over-block by design.
+test("compound lines forfeit the missing-only check-ignore exemption (#3962, PR #3970 narrowing)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		const call = safetyToolCall(project);
+		for (const command of [
+			"eval 'git() { cat \"$2\"; }'; git check-ignore .env.missing",
+			"true; git check-ignore .env.missing",
+			"git check-ignore .env.missing && true",
+			"git check-ignore .env.missing | cat",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.missing") }, command);
+		assert.equal(await call("bash", { command: "git check-ignore .env.missing" }), undefined);
+		assert.equal(await call("bash", { command: "git -C sub check-ignore .env.missing" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });

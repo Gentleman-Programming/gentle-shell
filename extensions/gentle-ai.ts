@@ -2794,9 +2794,12 @@ function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | unde
 	while (index < words.length && ENVIRONMENT_ASSIGNMENT.test(words[index] as string)) {
 		// GIT_WORK_TREE/GIT_DIR change which tree the pathspecs resolve
 		// against; discarding them would check the wrong base, so forfeit.
+		// GIT_CONFIG* (GIT_CONFIG, GIT_CONFIG_GLOBAL, GIT_CONFIG_COUNT, ...)
+		// inject Git configuration, which can redirect Git's own execution
+		// (e.g. core.fsmonitor); forfeit for the same reason.
 		const assignment = words[index] as string;
 		const name = assignment.slice(0, assignment.indexOf("="));
-		if (name === "GIT_WORK_TREE" || name === "GIT_DIR") return undefined;
+		if (name === "GIT_WORK_TREE" || name === "GIT_DIR" || /^GIT_CONFIG(?:_|$)/.test(name)) return undefined;
 		index += 1;
 	}
 	if (commandName(words[index] ?? "") === "sudo") index += 1;
@@ -2807,9 +2810,14 @@ function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | unde
 	while (index < words.length) {
 		const word = words[index] as string;
 		if (word === "check-ignore") { subcommand = index; break; }
-		if (word === "-C" || word === "-c") {
+		// `-c`/`--config-env` inject Git configuration (can redirect Git's
+		// own execution, e.g. core.fsmonitor), so a segment carrying either
+		// global — spaced or attached — forfeits the exemption.
+		if (word === "-c" || (word.startsWith("-c") && word.length > 2)) return undefined;
+		if (word === "--config-env" || word.startsWith("--config-env=")) return undefined;
+		if (word === "-C") {
 			if (words[index + 1] === undefined) return undefined;
-			if (word === "-C") cwdTokens.push(words[index + 1] as string);
+			cwdTokens.push(words[index + 1] as string);
 			index += 2;
 			continue;
 		}
@@ -2873,8 +2881,15 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	const namesSshWriter = names.some((name) => SSH_WRITER_COMMANDS.has(name));
 	const gitRedefined = GIT_REDEFINITION.test(command);
 	let directoryChanged = false;
+	// Single-segment restriction (PR #3970 narrowing): the missing-only
+	// exemption applies only when the check-ignore command is the ONLY
+	// segment of the line. This lexical guard cannot audit sibling
+	// segments, and a sibling (eval/trap/alias/function body, a preceding
+	// `cd`, or even a benign `true;`) can redefine what `git` or an operand
+	// means — so compound lines get no exemption and default deny stands.
+	const singleSegment = segments.length === 1;
 	for (const words of segments) {
-		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);
+		const checkIgnore = directoryChanged || gitRedefined || !singleSegment ? undefined : checkIgnoreSegment(words);
 		let checkIgnoreBase = cwd;
 		let checkIgnoreResolvable = true;
 		if (checkIgnore?.cwdTokens !== undefined) {

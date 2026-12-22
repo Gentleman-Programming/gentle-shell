@@ -190,6 +190,25 @@ test("a git redefinition after leading whitespace or a separator still forfeits 
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+test("a git definition after ! or time still forfeits the check-ignore exemption (#3962, thread 5020591595)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			'! git() { cat "$2"; }; git check-ignore .env',
+			'time git() { cat "$2"; }; git check-ignore .env',
+			'time -p git() { cat "$2"; }; git check-ignore .env',
+			'! time git() { cat "$2"; }; git check-ignore .env',
+			'time ! git() { cat "$2"; }; git check-ignore .env',
+			'true; ! git() { cat "$2"; }; git check-ignore .env',
+			'if true; then ! git() { cat "$2"; }; fi; git check-ignore .env',
+			'! function git { cat "$2"; }; git check-ignore .env',
+			'time alias git="cat"; git check-ignore .env',
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env") }, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 test("repeated -C arguments resolve cumulatively (#3962)", async () => {
 	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
 	try {

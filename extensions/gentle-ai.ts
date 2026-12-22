@@ -2794,8 +2794,11 @@ const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 // means a later `git check-ignore` word may not run Git at all, so the
 // exemption is forfeited for the whole line (fail-closed). The prefix
 // allows leading whitespace and the separators/keywords that can precede
-// a definition at the start of a command or segment.
-const GIT_REDEFINITION = /(?:^|[;&|\n({])\s*(?:(?:then|do|else|elif)\s+)?(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git=)/;
+// a definition at the start of a command or segment, plus the pipeline
+// prefixes `!` and `time` (optionally `time -p`) in any combination:
+// `! git() {...}`, `time git() {...}`, `! time git() {...}` and
+// `time ! git() {...}` all define `git` in bash (thread 5020591595).
+const GIT_REDEFINITION = /(?:^|[;&|\n({])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)?\s+)*(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git=)/;
 
 type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[]; plainExecutable: boolean };
 

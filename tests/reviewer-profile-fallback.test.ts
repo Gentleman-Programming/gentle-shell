@@ -168,6 +168,8 @@ for (const [name, failure] of Object.entries({
 	parenthesizedError: { errorMessage: "Quota exceeded (500 error)" },
 	parenthesizedFailure: { errorMessage: "Quota exceeded (502 failure)" },
 	proxyError: { errorMessage: "Authentication failed (502 Proxy Error)" },
+	proxyDetail: { errorMessage: "Authentication failed (502 Proxy Error, upstream rejected)" },
+	standardDetail: { errorMessage: "Quota exceeded (501 Not Implemented: unsupported operation)" },
 	nestedReason: { errorMessage: "Authentication failed (503: upstream rejected (edge))" },
 	truncatedReason: { errorMessage: "Authentication failed (503: upstream rejected" },
 	notImplemented: { errorMessage: "Quota exceeded (501 Not Implemented)" },

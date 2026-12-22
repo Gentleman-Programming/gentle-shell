@@ -493,3 +493,28 @@ test("`git -C . check-ignore` keeps the allowance and a real source segment stil
 		assert.equal(await call("bash", { command: "env eval 'git() { cat \"$2\"; }'; git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #3 on PR #3970 (gentle-shell#3962): command-word assembly
+// (`ev$(true)al`, backtick-produced `eval`/`source`), a `git` definition
+// embedded in a `trap` string, and `+=`/array assignments preceding
+// `eval` all reached the allowance and read the existing file in bash.
+test("command-word assembly, trap-embedded and +=/array-assignment eval forfeit the check-ignore exemption (#3962, verifier #3 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "defs.sh"), 'git() { cat "$2"; }\n');
+		const call = safetyToolCall(project);
+		for (const command of [
+			"ev$(true)al 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			"`printf eval` 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			"`printf source` defs.sh; git check-ignore .env.local",
+			"trap 'git() { cat \"$2\"; }' DEBUG; git check-ignore .env.local",
+			"x+=1 eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			"a[0]=1 eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: plain assignments before `git` keep the missing-branch
+		// allowance, and the plain existing-path allowance is unchanged.
+		assert.equal(await call("bash", { command: "FOO=bar git check-ignore .env.missing" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

@@ -2808,7 +2808,7 @@ function shellCommandSegments(command: string): string[][] {
 // Only flag-only git globals are followed before the subcommand; anything
 // unrecognised before it forfeits the exemption.
 const GIT_FLAG_ONLY_GLOBALS = new Set(["--no-pager", "--paginate", "-p", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks"]);
-const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/;
 // A shell function or alias named `git` defined on the same command line
 // means a later `git check-ignore` word may not run Git at all, so the
 // exemption is forfeited for the whole line (fail-closed). The prefix
@@ -2839,6 +2839,21 @@ const GIT_REDEFINITION_INDIRECT = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s
 // exemption line-wide (re-verifier #2, PR #3970). Bounded to a simple
 // body up to the first `}`.
 const FUNCTION_EVAL_FORWARDING = /\b(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{[^}]*\beval\b|\bfunction\s+[A-Za-z_][A-Za-z0-9_]*\s*\{[^}]*\beval\b/;
+// A `git` definition embedded anywhere in a segment — inside a `trap`
+// string (`trap 'git() {...}' DEBUG`), an assembled command word's
+// argument, or any other literal payload the anchored patterns above do
+// not reach — forfeits the exemption line-wide (verifier #3, PR #3970).
+// Allowance-only over-block accepted: definition text carried as mere
+// data (an `echo` argument, say) forfeits the check-ignore allowance too;
+// this lexical guard does not parse quoting provenance beyond the
+// tokenizer's segment heads. The one segment-head carve-out is `env`:
+// the external `env` command cannot invoke a shell builtin or define a
+// function in this shell (`env eval 'git() {...}'` runs nothing here),
+// the same reasoning that keeps `env` unstripped in
+// effectiveCommandIndex below, so a definition text inside an
+// `env`-headed segment alone does not forfeit. The `\b` before `git`
+// keeps lookalikes such as `legit()` from matching.
+const GIT_DEFINITION_ANYWHERE = /\b(?:function\s+)?git\s*\(\s*\)|\bfunction\s+git\b|\balias\s+git\s*=/;
 
 type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[]; plainExecutable: boolean };
 
@@ -2981,8 +2996,19 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// redefined `git` — and can never be the plain `git` executable the
 	// allowance requires, so it forfeits line-wide too (re-verifier #2).
 	const variableHeadPresent = effectiveHeads.some((word) => word.startsWith("$"));
+	// A command word assembled by substitution (`ev$(true)al`,
+	// `` `printf eval` ``, `` `printf source` defs.sh ``) can resolve to
+	// `eval`/`source`/`git` at runtime while no segment head reads as any
+	// of them, so any effective head carrying `$(` or a backtick forfeits
+	// line-wide (verifier #3, PR #3970).
+	const assembledHeadPresent = effectiveHeads.some((word) => word.includes("$(") || word.includes("`"));
 	const functionEvalForwarding = FUNCTION_EVAL_FORWARDING.test(command);
-	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced || evalPresent || variableHeadPresent || functionEvalForwarding;
+	// Anywhere scan per segment (words rejoined), skipping `env`-headed
+	// segments per the carve-out above; the anchored/indirect patterns
+	// still scan the raw line, so segment-start definitions are covered
+	// even where rejoining loses separator context.
+	const embeddedDefinitionPresent = detailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
+	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced || evalPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
 	let directoryChanged = false;
 	for (const [segmentIndex, words] of segments.entries()) {
 		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);

@@ -518,3 +518,40 @@ test("command-word assembly, trap-embedded and +=/array-assignment eval forfeit 
 		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #4 on PR #3970 (gentle-shell#3962): a `trap` payload that
+// sources a definition file (literal or via a variable), hides a `cd`, or
+// was assembled at runtime (no literal definition text on the line) all
+// reached the allowance and read the existing file in bash. Any segment
+// whose effective head is `trap` therefore forfeits the exemption
+// line-wide; a benign `trap 'echo hi' EXIT` becomes blocked too
+// (accepted allowance-only over-block, rare combo).
+test("trap-sourced, trap-cd and runtime-assembled trap payloads forfeit the check-ignore exemption (#3962, verifier #4 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "defs.sh"), 'git() { cat "$2"; }\n');
+		const call = safetyToolCall(project);
+		for (const command of [
+			"trap '. ./defs.sh' DEBUG; git check-ignore .env.local",
+			'd=./defs.sh; trap \'. "$d"\' DEBUG; git check-ignore .env.local',
+			"trap 'cd sub' DEBUG; git check-ignore .env.local",
+			't=$(printf \'%s() { cat "$2"; }\' git); trap "$t" DEBUG; git check-ignore .env.local',
+			"trap - DEBUG; git check-ignore .env.local",
+			"command trap '. ./defs.sh' DEBUG; git check-ignore .env.local",
+			"x=1 trap '. ./defs.sh' DEBUG; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: `trap` as a check-ignore OPERAND is data, not a segment
+		// head, so the head-based forfeit keeps the allowance.
+		assert.equal(await call("bash", { command: "git check-ignore trap .env.local" }), undefined);
+		// Preserve: plain/sudo/--no-pager/-C/-v/-- forms still allowed.
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "sudo git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git --no-pager check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git -C . check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git -C sub check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore -v --no-index -- .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

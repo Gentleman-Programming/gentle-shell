@@ -1373,6 +1373,8 @@ The orchestrator uses its `orchestrator` chain once the run settles (after Pi's 
 
 **Host-relay reviewers** use only explicit role chains, never `*`. A fresh profile selection or recorded startup freezes its reviewer destinations in memory. In the same live session, `/gentle:profiles clear` restores the original startup routing and reviewer chains, even if the profile or its backups changed on disk. After resuming without that snapshot, reselect the profile to enable its chain. With an explicit chain, reviewers skip models under a shared quota, authentication or rate-limit block, not a timeout or network failure from another agent. Relay evidence lists skipped models, reasons and reset times (Unix milliseconds) in `fallbackSkipped`. Without a chain the selected model still gets one attempt. Reviewers never set cooldowns for other agents. Only confirmed quota, authentication or rate-limit refusals before output can advance the chain; ambiguous responses and server errors stop it.
 
+If the fallback chain for the role you are editing changed on disk, the models panel rejects the stale edit and reloads the chain. Review the updated list before retrying. This check does not lock out simultaneous writers.
+
 The forecast counts the maximum model attempts. To accept, repeat the same tool and exact bindings with `reviewerRunAcknowledged: true` and, if present, copy `cost_forecast.forecast_id` into `reviewerForecastId`. An ID is single-use. Review any replacement forecast before accepting it and use its new ID only, omitting the field if none is issued.
 
 ### Per-repository pins

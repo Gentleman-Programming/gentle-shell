@@ -8060,6 +8060,28 @@ test("models screen keeps ↑↓ agent at 72 columns; the fallbacks key yields f
 	assert.match(plain, /↑↓ agent/);
 });
 
+test("a stale panel cannot restore a removed reviewer fallback by reordering the chain", () => {
+	const home = mkdtempSync(join(tmpdir(), "fallbacks-stale-"));
+	try {
+		writeFileSync(join(home, "profiles.json"), JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, active: "home", profiles: { home: {} } }));
+		const role = "review-risk";
+		const first = __testing.fileRoutingFallbacks(home);
+		const a = { model: "one/a" }, b = { model: "two/b" };
+		assert.equal(first.save("home", role, [a, b]), undefined);
+		const second = __testing.fileRoutingFallbacks(home);
+		const reordered = [...second.chain("home", role)].reverse();
+		assert.equal(first.save("home", role, [b]), undefined);
+		assert.match(second.save("home", role, reordered) ?? "", /changed.*reload/i);
+		assert.deepEqual(second.chain("home", role), [b]);
+		assert.deepEqual(__testing.fileRoutingFallbacks(home).chain("home", role), [b]);
+		assert.equal(first.save("home", "*", [a]), undefined);
+		assert.equal(second.save("home", role, [b, a]), undefined);
+		assert.deepEqual(__testing.fileRoutingFallbacks(home).chain("home", "*"), [a]);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
 test("fallback chains are saved only for profiles that exist on disk", () => {
 	const home = mkdtempSync(join(tmpdir(), "fallbacks-saved-only-"));
 	try {

@@ -4591,14 +4591,19 @@ interface RoutingFallbacks {
 function fileRoutingFallbacks(configHome: string): RoutingFallbacks {
 	const path = fallbacksFilePath(configHome);
 	let read = readFallbacksFile(path);
+	const current = (profile: string, key: string) => read.status === "valid" ? read.file.profiles[profile]?.[key] ?? [] : [];
 	return {
-		chain: (profile, key) => (read.status === "valid" ? read.file.profiles[profile]?.[key] ?? [] : []),
+		chain: current,
 		save: (profile, key, chain) => {
 			// Chains belong to saved profiles; a draft would leave them orphaned.
 			const profiles = readProfilesFileResult(profilesFilePath(configHome));
 			if (profiles.status !== "valid" || !hasOwnProfile(profiles.file.profiles, profile)) return `Save the profile first (s), then add its fallbacks.`;
+			const displayed = current(profile, key);
 			read = readFallbacksFile(path);
 			if (read.status === "invalid") return `${path} is malformed; fix or remove it first.`;
+			if (JSON.stringify(displayed) !== JSON.stringify(current(profile, key))) {
+				return "Fallback chain changed on disk. Reloaded the latest chain; review it before editing again.";
+			}
 			try {
 				writeFallbacksFile(path, setChain(read.status === "valid" ? read.file : emptyFallbacksFile(), profile, key, chain));
 			} catch (error) {

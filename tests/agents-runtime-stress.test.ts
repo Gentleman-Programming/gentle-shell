@@ -48,6 +48,31 @@ function request(): TaskRequest {
 	};
 }
 
+// The fixture heats Wasm at EOF, not through Undici. Outside Windows x64
+// Node 24.18.0 this is only a shutdown smoke test, not evidence for the flag.
+test("a settled RPC child exits cleanly on immediate EOF during Wasm tier-up", { timeout: 30_000 }, async t => {
+	let child: ChildProcess | undefined;
+	let stderr = "";
+	const runner = new AgentRunner(new TaskStore(), { maxConcurrency: 1, stallTimeoutMs: 15_000 }, {
+		pi: { command: process.execPath, args: ["tests/fixtures/agents-wasm-rpc.mjs"] },
+		spawn(command, args, options) {
+			child = spawn(command, args, options);
+			child.stderr?.on("data", chunk => { stderr = (stderr + chunk).slice(-512); });
+			return child;
+		},
+		now: Date.now,
+		schedule: (fn, ms) => { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); },
+	}, { askUser: async () => ({ cancelled: true }) });
+	t.after(() => {
+		if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+	});
+	const task = runner.run(request());
+	const done = await runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED, done.error ?? stderr);
+	assert.equal(done.result, "settled");
+	assert.equal(child?.exitCode, 0, stderr);
+});
+
 function harness(t: test.TestContext, concurrency: number, overflow = false) {
 	const store = new TaskStore();
 	const children: ChildProcess[] = [];

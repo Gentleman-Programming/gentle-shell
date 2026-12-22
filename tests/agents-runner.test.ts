@@ -1521,6 +1521,33 @@ test("piCommand honors GENTLE_PI_AGENTS_PI pointing to a .cmd shim by resolving 
 	});
 });
 
+const rpcNodePrefix = process.platform === "win32" && process.arch === "x64" && process.versions.node === "24.18.0"
+	&& basename(process.execPath).toLowerCase() === "node.exe"
+	? ["--wasm-caching-timeout-ms=0"] : [];
+
+test("RPC launch preserves custom executables and explicit Node options", async () => {
+	for (const [command, args, expected] of [
+		[process.execPath, ["--no-warnings", "cli.js"], [...rpcNodePrefix, "--no-warnings", "cli.js"]],
+		[process.execPath, ["cli.js", "--wasm-caching-timeout-ms=75"], [...rpcNodePrefix, "cli.js", "--wasm-caching-timeout-ms=75"]],
+		[process.execPath, ["--", "cli.js", "--wasm_caching_timeout_ms=75"], [...rpcNodePrefix, "--", "cli.js", "--wasm_caching_timeout_ms=75"]],
+		[process.execPath, ["--import", "setup.js", "--wasm-caching-timeout-ms=75", "cli.js"], ["--import", "setup.js", "--wasm-caching-timeout-ms=75", "cli.js"]],
+		[process.execPath, ["-r", "setup.js", "cli.js", "--wasm-caching-timeout-ms=75"], [...rpcNodePrefix, "-r", "setup.js", "cli.js", "--wasm-caching-timeout-ms=75"]],
+		[process.execPath, ["--wasm-caching-timeout-ms=75", "cli.js"], ["--wasm-caching-timeout-ms=75", "cli.js"]],
+		[process.execPath, ["--wasm_caching_timeout_ms=0", "cli.js"], ["--wasm_caching_timeout_ms=0", "cli.js"]],
+		["pi.exe", [], []],
+		["other/node.exe", ["cli.js"], ["cli.js"]],
+		[join(dirname(process.execPath), "renamed.exe"), ["cli.js"], ["cli.js"]],
+	] as const) {
+		const pi = { command, args: [...args] };
+		const h = harness({ resolvePi: () => pi });
+		h.runner.run(request());
+		await tick();
+		assert.equal(h.spawnOptions[0].command, command);
+		assert.deepEqual(h.spawnOptions[0].args, [...expected, ...childArguments(request())]);
+		assert.deepEqual(pi.args, args);
+	}
+});
+
 test("runner spawns fallback pi through Node on win32 after upgrade without shell (#2887)", async () => {
 	let existsOld = true;
 	const newCli = "C:\\pnpm\\dist\\cli.js";
@@ -1539,14 +1566,15 @@ test("runner spawns fallback pi through Node on win32 after upgrade without shel
 	h.runner.run(request({ agent: { ...explorer, instructions: "audit & verify | status %VAR%" } }));
 	await tick();
 	assert.equal(h.spawnOptions[0].command, procWin.execPath);
-	assert.equal(h.spawnOptions[0].args[0], procWin.argv[1]);
+	const prefix = procWin.execPath === process.execPath ? rpcNodePrefix : [];
+	assert.deepEqual(h.spawnOptions[0].args.slice(0, prefix.length + 1), [...prefix, procWin.argv[1]]);
 
 	// Upgrade: old cli.js disappears, piCommand re-resolves via pi.cmd
 	existsOld = false;
 	h.runner.run(request({ agent: { ...explorer, instructions: "audit & verify | status %VAR%" } }));
 	await tick();
 	assert.equal(h.spawnOptions[1].command, procWin.execPath);
-	assert.equal(h.spawnOptions[1].args[0], newCli);
+	assert.deepEqual(h.spawnOptions[1].args.slice(0, prefix.length + 1), [...prefix, newCli]);
 	// Arguments with &, |, % and spaces are preserved verbatim in argv, never joined by a shell
 	assert.ok(h.spawnOptions[1].args.includes("audit & verify | status %VAR%"));
 });

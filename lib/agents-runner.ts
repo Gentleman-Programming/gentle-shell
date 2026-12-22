@@ -614,6 +614,44 @@ export function piCommand(
 	return { command: "pi", args: [] };
 }
 
+// Only scan the Node option prefix. These Node 24.18 options can take a
+// separate value (e.g. --import setup.js); --name=value is already one token.
+const nodeValueOptions = new Set([
+	"-C", "-e", "-r", "--conditions", "--eval", "--require", "--import", "--loader", "--experimental-loader",
+	"--allow-fs-read", "--allow-fs-write", "--build-snapshot-config", "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name",
+	"--diagnostic-dir", "--disable-proto", "--disable-warning", "--dns-result-order", "--env-file", "--env-file-if-exists",
+	"--experimental-config-file", "--experimental-sea-config", "--heap-prof-dir", "--heap-prof-interval", "--heap-prof-name",
+	"--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--icu-data-dir", "--input-type", "--debug-port", "--inspect-port",
+	"--inspect-publish-uid", "--localstorage-file", "--max-http-header-size", "--max-old-space-size-percentage",
+	"--network-family-autoselection-attempt-timeout", "--openssl-config", "--redirect-warnings", "--report-directory", "--report-dir",
+	"--report-filename", "--report-signal", "--run", "--secure-heap", "--secure-heap-min", "--snapshot-blob", "--test-concurrency",
+	"--test-coverage-branches", "--test-coverage-exclude", "--test-coverage-functions", "--test-coverage-include", "--test-coverage-lines",
+	"--test-global-setup", "--experimental-test-isolation", "--test-isolation", "--test-name-pattern", "--test-random-seed",
+	"--test-reporter", "--test-reporter-destination", "--test-rerun-failures", "--test-shard", "--test-skip-pattern", "--test-timeout",
+	"--title", "--tls-cipher-list", "--tls-keylog", "--trace-event-categories", "--trace-event-file-pattern", "--trace-require-module",
+	"--unhandled-rejections", "--use-largepages", "--v8-pool-size", "--watch-kill-signal", "--watch-path",
+]);
+
+function hasNodeCacheTimeout(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--" || arg === "-" || !arg.startsWith("-")) break;
+		if (/^--wasm[-_]caching[-_]timeout[-_]ms(?:=|$)/.test(arg)) return true;
+		if (nodeValueOptions.has(arg)) i++;
+	}
+	return false;
+}
+
+// On Windows x64 Node 24.18.0, UV_HANDLE_CLOSING at immediate RPC exit
+// can coincide with Wasm tier-up. Mitigate it by changing only the child
+// cache timer; keep tier-up, stdin EOF and normal exit checks intact.
+function rpcNodeArgs(pi: PiCommand): string[] {
+	if (process.platform !== "win32" || process.arch !== "x64" || process.versions.node !== "24.18.0"
+		|| pi.command !== process.execPath || basename(pi.command).toLowerCase() !== "node.exe"
+		|| hasNodeCacheTimeout(pi.args)) return pi.args;
+	return ["--wasm-caching-timeout-ms=0", ...pi.args];
+}
+
 // Allow multi-MiB tool results and agent_end snapshots, but bound each
 // child's unfinished frame. Count wire bytes before LF (including any CR).
 const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
@@ -1073,7 +1111,7 @@ export class AgentRunner {
 		const launch = this.launchRequest(id, request);
 		try {
 			const pi = this.deps.resolvePi?.() ?? this.deps.pi;
-			child = this.deps.spawn(pi.command, [...pi.args, ...childArguments(launch.request, instructionsTransportPath)], {
+			child = this.deps.spawn(pi.command, [...rpcNodeArgs(pi), ...childArguments(launch.request, instructionsTransportPath)], {
 				cwd: request.cwd,
 				env,
 				detached,

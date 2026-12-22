@@ -3996,7 +3996,30 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// never reach this; an earlier segment of either kind is matched
 	// one-for-one by its scan counterpart and cannot mask a later
 	// swallowed one.
-	const isCheckIgnoreCommandSegment = (words: readonly string[]): boolean => {
+	// Verifier #21 (PR #3970): the count gate above already skips git
+	// globals (`-C <arg>`, `--no-pager`, ...) to find the subcommand,
+	// but the fallback body required `git check-ignore` adjacency, so a
+	// swallowed segment with a global between `git` and `check-ignore`
+	// was counted yet never operand-evaluated. Locate the subcommand
+	// with the gate's own skipping (shared here as
+	// `checkIgnoreSubcommandIndex`, also used for the unrecognized case
+	// below), then apply the main loop's allowance rules via
+	// `checkIgnoreSegment` itself: its `plainExecutable` (env-prefix /
+	// path-qualified `git` / non-plain `sudo` forfeits), its operand
+	// set, and its `cwdTokens` (`-C` arguments resolved cumulatively
+	// against `cwd`, mirroring the main loop's resolution boundedly —
+	// that inline block is not extracted, so the two resolutions must
+	// be kept in step). A segment the gate recognizes but
+	// `checkIgnoreSegment` refuses (`-c`/`--config-env` globals,
+	// `GIT_CONFIG*` prefixes, wrapper/keyword heads, unknown globals)
+	// earns no allowance at all — the same fail-closed outcome the
+	// main loop reaches through `exposed` (`git` is an exposing
+	// command) — so any sensitive operand after the subcommand
+	// returns here. Plain-operand and provably-missing allowances
+	// additionally require no scan forfeit (`gitRedefined`, a scan
+	// directory change), a resolvable `-C` base, and a non-script
+	// operand word, exactly as in the main loop.
+	const checkIgnoreSubcommandIndex = (words: readonly string[]): number => {
 		let index = 0;
 		for (;;) {
 			while (index < words.length && ENVIRONMENT_ASSIGNMENT.test(words[index] as string)) index += 1;
@@ -4009,35 +4032,49 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			}
 			break;
 		}
-		if (commandName(words[index] ?? "") !== "git") return false;
+		if (commandName(words[index] ?? "") !== "git") return -1;
 		index += 1;
 		while (index < words.length) {
 			const word = words[index] as string;
-			if (word === "check-ignore") return true;
+			if (word === "check-ignore") return index;
 			if (word === "-C" || word === "-c" || word === "--config-env") { index += 2; continue; }
 			if (word.startsWith("-")) { index += 1; continue; }
-			return false;
+			return -1;
 		}
-		return false;
+		return -1;
 	};
+	const isCheckIgnoreCommandSegment = (words: readonly string[]): boolean => checkIgnoreSubcommandIndex(words) >= 0;
 	const originalCheckIgnoreCommandCount = detailedSegments.filter((segment) => isCheckIgnoreCommandSegment(segment.words)).length;
 	const scanCheckIgnoreCommandCount = scanDetailedSegments.filter((segment) => isCheckIgnoreCommandSegment(segment.words)).length;
 	if (scanCheckIgnoreCommandCount > originalCheckIgnoreCommandCount) {
 		for (const segment of scanDetailedSegments) {
-			const gitIndex = segment.words.indexOf("git");
-			if (gitIndex < 0 || segment.words[gitIndex + 1] !== "check-ignore") continue;
-			const plainExecutable = gitIndex === 0 || (gitIndex === 1 && segment.words[0] === "sudo");
-			const hasGitConfigPrefix = segment.words.slice(0, gitIndex).some((word) => word.startsWith("GIT_CONFIG") && word.includes("="));
+			const subcommandIndex = checkIgnoreSubcommandIndex(segment.words);
+			if (subcommandIndex < 0) continue;
+			const checkIgnore = checkIgnoreSegment(segment.words);
+			let checkIgnoreBase = cwd;
+			let checkIgnoreResolvable = true;
+			if (checkIgnore?.cwdTokens !== undefined) {
+				let base: string | undefined = cwd;
+				for (const cwdToken of checkIgnore.cwdTokens) {
+					if (hasUnresolvablePathSyntax(cwdToken)) { checkIgnoreResolvable = false; break; }
+					base = resolveCasePreservedPolicyPath(cwdToken, { ...currentPolicyPathHost(), cwd: base });
+					if (base === undefined) { checkIgnoreResolvable = false; break; }
+				}
+				checkIgnoreBase = base;
+			}
 			let afterSeparator = false;
-			for (let index = gitIndex + 2; index < segment.words.length; index += 1) {
+			for (let index = subcommandIndex + 1; index < segment.words.length; index += 1) {
 				const word = segment.words[index] as string;
 				if (!afterSeparator && word === "--") { afterSeparator = true; continue; }
 				if (!afterSeparator && word.startsWith("-")) continue;
 				const path = word.replaceAll("`", "");
 				if (!matchesSensitivePathPattern(normalizePolicyPath(path))) continue;
-				const plainOperand = !hasUnresolvablePathSyntax(path) && !path.startsWith("~") && !path.startsWith(":") && !path.startsWith("-");
-				if (!gitRedefined && !scanDirectoryChangedAnywhere && plainExecutable && plainOperand) continue;
-				if (!gitRedefined && !scanDirectoryChangedAnywhere && !hasGitConfigPrefix && sensitivePathProvablyMissing(path, cwd)) continue;
+				const isScript = SHELL_SCRIPT_SYNTAX.test(word.replace(LEADING_VARIABLE_REFERENCE, ""));
+				if (checkIgnore?.operands.has(index) && checkIgnoreResolvable && !isScript) {
+					const plainOperand = !hasUnresolvablePathSyntax(path) && !path.startsWith("~") && !path.startsWith(":") && !path.startsWith("-");
+					if (!gitRedefined && !scanDirectoryChangedAnywhere && checkIgnore.plainExecutable && plainOperand) continue;
+					if (!gitRedefined && !scanDirectoryChangedAnywhere && sensitivePathProvablyMissing(path, checkIgnoreBase)) continue;
+				}
 				return path;
 			}
 		}

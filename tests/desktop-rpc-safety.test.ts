@@ -1329,6 +1329,44 @@ test("if/while/until-prefixed case and prior check-ignore word declarer GIT_CONF
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+// Verifier #21 (PR #3970): the scan-copy fallback gate counted
+// check-ignore command segments behind git globals, but its body
+// required `git check-ignore` adjacency, so a swallowed segment with
+// `-C <dir>`/`--no-pager` between `git` and the subcommand escaped the
+// operand evaluation entirely. Each command exports the following
+// GIT_CONFIG assignment in bash and executes the injected
+// `core.fsmonitor` config (evilcfg fixture, bash-verified).
+test("scan-fallback check-ignore commands behind git globals forfeit the check-ignore exemption (#3962, verifier #21 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		mkdirSync(join(project, "src"), { recursive: true });
+		writeFileSync(join(project, "src", "x"), "x\n");
+		mkdirSync(join(project, "sub"), { recursive: true });
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const [command, path] of [
+			["echo check-ignore; export FOO=$'a\\'b;c' GIT_CONFIG_GLOBAL=evilcfg; git -C . check-ignore .env.local", ".env.local"],
+			["git check-ignore src/x; export FOO=$'a\\'b;c' GIT_CONFIG_GLOBAL=evilcfg; git -C sub check-ignore .env.local", ".env.local"],
+			["echo check-ignore; export FOO=$'a\\'b;c' GIT_CONFIG_GLOBAL=evilcfg; git --no-pager check-ignore .env.local", ".env.local"],
+			["export FOO=$'a\\'b;c' GIT_CONFIG_GLOBAL=evilcfg; git --no-pager check-ignore .env.local", ".env.local"],
+			["export FOO=$'a\\'b;c' GIT_CONFIG_GLOBAL=evilcfg; git -C . check-ignore .env.local", ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Preserve allowed: git-global check-ignore forms keep the
+		// allowance, as do the plain forms, a prior check-ignore word
+		// with a plain (even global-carrying) following check-ignore,
+		// and a benign escaped-quote FOO-only declarer (no GIT_CONFIG
+		// token, so bash assigns FOO only).
+		assert.equal(await call("bash", { command: "git --no-pager check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git -C . check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "echo check-ignore; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "echo check-ignore; export FOO=$'a\\'b;c'; git --no-pager check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "export FOO=$'a\\'b;c'; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 test("shell-wrapped pipeline consumer of check-ignore output forfeits the exemption (#3962, CodeRabbit thread 5022343977 PR #3970)", async () => {
 	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
 	try {

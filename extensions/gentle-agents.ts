@@ -2886,7 +2886,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (existsSync(fastPath)) extensions.extensionPaths = [...new Set([...(extensions.extensionPaths ?? []), fastPath])];
 		}
 		const activeMcpTools = typeof pi.getAllTools === "function"
-			? pi.getAllTools().map((tool) => tool.name).filter((name) => name.startsWith("mcp__"))
+			? pi.getAllTools().filter(tool => tool.name.startsWith("mcp__"))
 			: undefined;
 		const request: TaskRequest = {
 			agent,
@@ -2896,7 +2896,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			mode,
 			cwd: target ?? parentWorktreeRoot,
 			parentSessionId,
-			...(activeMcpTools && activeMcpTools.length > 0 ? { mcpTools: activeMcpTools } : {}),
+			...(activeMcpTools && activeMcpTools.length > 0 ? {
+				mcpTools: activeMcpTools.map(tool => tool.name),
+				mcpNamespaces: new Map(activeMcpTools.flatMap(tool => tool.namespace ? [[tool.name, tool.namespace.name] as const] : [])),
+			} : {}),
 			...(admittedModel === undefined ? {} : { beforeSpawn: () => {
 				if (!current()) throw new Error("Writer session changed before spawn.");
 				registry.validate(originalCwd);

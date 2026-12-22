@@ -350,6 +350,21 @@ function migrateLegacyAssetContent(
 	return updateAgentFrontmatterRouting(packagedContent, routingLines);
 }
 
+function simpleToolsField(field: string): boolean {
+	const [first, ...items] = field.split("\n");
+	const value = first.slice("tools:".length).trim();
+	const simpleId = (id: string) => /^(?:[\w.-]+|"[\w.-]+"|'[\w.-]+')$/.test(id.trim());
+	if (items.length) {
+		return !value && items.every(line => {
+			const item = line.replace(/^[ \t]*-[ \t]+/, "").trim();
+			return item === '"*": false' || simpleId(item);
+		});
+	}
+	if (value === "[]") return true;
+	const list = value.startsWith("[") && value.endsWith("]") ? value.slice(1, -1) : value;
+	return list.split(",").every(simpleId);
+}
+
 // A body hash proves provenance of the instructions, not the tool grants.
 // Keep the local policy with the file so routing writes and missing manifests
 // cannot turn it into a managed copy, even if a later package matches it.
@@ -357,9 +372,9 @@ function refreshLocalAgent(key: string, installed: string, packaged: string, war
 	const previous = parseAgentDefinition(installed, key, "global");
 	const body = agentBody(installed);
 	const header = installed.slice(0, -body.length);
-	const fields = header.match(/^tools:.*(?:\n[ \t]*- .+)*/gm);
+	const fields = header.match(/^tools:.*(?:\n[ \t]*-[ \t].+)*/gm);
 	if ("error" in previous || key !== `agents/${previous.name}.md` || fields?.length !== 1 ||
-		!/^tools:(?:[ \t]*\[\]|[ \t]*[\w.-]+(?:[ \t]*,[ \t]*[\w.-]+)*|[ \t]*\[[\w., \t-]+\]|(?:\n[ \t]*- (?:[\w.-]+|"\*": false))+)$/.test(fields[0]) ||
+		!simpleToolsField(fields[0]) ||
 		previous.tools.some(tool => tool !== '"*": false' && !/^[\w.-]+$/.test(tool))) {
 		warnings.push(`${key}: cannot safely parse local tools. Instructions unchanged; review the frontmatter before updating.`);
 		return undefined;
@@ -430,17 +445,25 @@ export function updatePackageManagedSddAgentOwnership(
 	const ownershipKey = `agents/${relativePath.split(sep).join("/")}`;
 	return withManagedAssetsLock(agentHome, () => {
 		const manifestPath = join(agentHome, "gentle-ai", MANAGED_ASSETS_MANIFEST);
-		const manifest = readManagedAssetsManifest(manifestPath);
-		if (hasLocalToolsPolicy(previousContent) || manifest.assets[ownershipKey] !== managedAssetHash(previousContent)) {
-			return false;
+		const read = readManagedAssetsManifestResult(manifestPath);
+		const packaged = getPackageAssetOwner(ownershipKey) !== undefined;
+		if (read.status === "invalid" && packaged) {
+			throw new Error("Cannot verify managed-assets.json. Repair or restore it before changing agent routing.");
 		}
+		const manifest = read.status === "valid" ? read.manifest : emptyManagedAssetsManifest();
+		const managed = !hasLocalToolsPolicy(previousContent) && manifest.assets[ownershipKey] === managedAssetHash(previousContent);
+		if (!managed && !packaged) return false;
+
+		// A completed refresh can have quarantined grants since the caller read
+		// the file. Never hand a stale snapshot back to the unlocked fallback.
 		const installedContent = readFileSync(installedPath, "utf8");
-		// The next-content branch preserves the prior internal caller contract:
-		// callers that wrote the file before this function still receive a managed
-		// manifest update. New callers take the previous-content branch below so
-		// the file and manifest update share this lock.
 		if (installedContent !== nextContent && installedContent !== previousContent) {
-			return false;
+			throw new Error("Agent changed during routing update. Reload the agent and retry.");
+		}
+		if (!managed) {
+			// Local policy remains local; serialize this write with the installer too.
+			if (installedContent !== nextContent) replaceManagedAssetFileAtomically(installedPath, nextContent);
+			return true;
 		}
 		try {
 			if (installedContent === previousContent) {
@@ -475,13 +498,17 @@ export function hasPackageAssetOwnerInstallation(owner: PackageAssetOwner): bool
 		);
 }
 
+export function readPackageOwnership(): ManagedAssetsManifestReadResult {
+	return readManagedAssetsManifestResult(join(gentlePiAgentHome(), "gentle-ai", MANAGED_ASSETS_MANIFEST));
+}
+
 export function isPackageManagedSddAsset(
 	installedPath: string,
 	ownershipKey: string,
+	ownership = readPackageOwnership(),
 ): boolean {
-	const manifest = readManagedAssetsManifest(
-		join(gentlePiAgentHome(), "gentle-ai", MANAGED_ASSETS_MANIFEST),
-	);
+	if (ownership.status !== "valid") return false;
+	const manifest = ownership.manifest;
 	const expectedHash = manifest.assets[ownershipKey];
 	if (expectedHash === undefined || !existsSync(installedPath)) return false;
 	try {

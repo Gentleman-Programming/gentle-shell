@@ -18,7 +18,7 @@ import ts from "typescript";
 import { fileURLToPath } from "node:url";
 import { applyModelConfig } from "../extensions/gentle-ai.ts";
 import { resolveGentlePiAgentHome } from "../lib/agent-home.ts";
-import { agentBody, getPackageAssetOwner, installPackageAssets, readAgentBodyHistory, type PackageAssetOwner } from "../lib/agent-assets.ts";
+import { agentBody, updatePackageManagedSddAgentOwnership, getPackageAssetOwner, installPackageAssets, readAgentBodyHistory, type PackageAssetOwner } from "../lib/agent-assets.ts";
 import { discoverAgents } from "../lib/agents-config.ts";
 import { AUDITED_PI_EDITOR_VERSIONS } from "../lib/vim-editor-adapter.ts";
 import { resolveProjectPiSdkVersion, runNpmWithEnv } from "../scripts/test-packed-runner.mjs";
@@ -786,6 +786,43 @@ const oldWorker = readFileSync(join(PACKAGE_ROOT, "tests/fixtures/agent-assets/g
 function localWorkerTools(home: string) {
 	return discoverAgents({ cwd: home, home, agentHome: home, configHome: join(home, "gentle-ai") })
 		.agents.find(agent => agent.name === "gentle-ai-worker")!.tools;
+}
+
+test("stale routing cannot replace a completed quarantine", () => {
+	withIsolatedAssetHome(home => {
+		installPackageAssets(home, false, ["delegation"]);
+		const path = join(home, workerKey);
+		const original = oldWorker.replace("  - read", "  - read\n  - mcp");
+		writeFileSync(path, original);
+		const next = original.replace("name:", "model: openai/test\nname:");
+		installPackageAssets(home, true, ["delegation"]);
+		const refreshed = readFileSync(path, "utf8");
+		assert.match(refreshed, /# Quarantined MCP selectors: mcp/);
+		assert.throws(() => updatePackageManagedSddAgentOwnership(path, original, next), /changed.*retry/i);
+		assert.equal(readFileSync(path, "utf8"), refreshed);
+		applyModelConfig(home, { "gentle-ai-worker": { model: "openai/test" } });
+		const routed = readFileSync(path, "utf8");
+		assert.match(routed, /model: openai\/test/);
+		assert.match(routed, /# Quarantined MCP selectors: mcp/);
+		assert.equal(agentBody(routed), agentBody(refreshed));
+		assert.deepEqual(localWorkerTools(home), ["read", "grep", "find", "edit", "write", "bash", "mem_save"]);
+	});
+});
+
+for (const tools of [' ["read"] ', "\n  - 'read'  ", ' [ "read", "mcp" ] ']) {
+	test(`quoted tool IDs refresh without widening access: ${JSON.stringify(tools)}`, () => {
+		withIsolatedAssetHome(home => {
+			installPackageAssets(home, false, ["delegation"]);
+			const path = join(home, workerKey);
+			writeFileSync(path, oldWorker.replace(/\ntools:\n(?:  - .*\n)+/, "\ntools:" + tools + "\n"));
+			const body = agentBody(readFileSync(join(PACKAGE_ROOT, "assets", workerKey), "utf8"));
+			for (let pass = 0; pass < 2; pass++) {
+				installPackageAssets(home, true, ["delegation"]);
+				assert.ok(agentBody(readFileSync(path, "utf8")) === body);
+				assert.deepEqual(localWorkerTools(home), ["read"]);
+			}
+		});
+	});
 }
 
 test("local refresh retains exact MCP IDs but quarantines namespaces and resources", () => {

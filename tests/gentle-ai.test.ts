@@ -712,6 +712,35 @@ test("provider review roles skip migration and both projection paths even when d
 	assert.ok(JSON.parse(readFileSync(profilePaths[0], "utf8")).model_profiles.worker);
 });
 
+for (const apply of [applyModelConfig, applyModelConfigAsync]) {
+	test(`invalid ownership blocks packaged routing via ${apply.name}`, async t => {
+		const { root, agentHome } = routingConsumerFixture(t);
+		installPackageAssets(root, false, ["delegation"]);
+		const manifest = join(agentHome, "gentle-ai", "managed-assets.json");
+		const agent = join(agentHome, "agents", "gentle-ai-worker.md");
+		const profile = join(agentHome, "subagents.json");
+		const data = JSON.parse(readFileSync(manifest, "utf8"));
+		data.assets["agents/unrelated.md"] = "invalid";
+		writeFileSync(manifest, JSON.stringify(data));
+		writeFileSync(profile, "{}");
+		const snapshot = () => [agent, manifest, profile].map(file => readFileSync(file, "utf8"));
+		const before = snapshot();
+		await assert.rejects(async () => apply(root, { "gentle-ai-worker": { model: "openai/test" } }), /managed-assets.json.*repair/i);
+		assert.deepEqual(snapshot(), before);
+	});
+}
+
+test("invalid ownership does not report verified freshness or intentional overrides", async t => {
+	const f = routingConsumerFixture(t);
+	installPackageAssets(f.root, false, ["delegation", "review"]);
+	writeFileSync(join(f.agentHome, "gentle-ai", "managed-assets.json"), "{");
+	await f.run("gentle:status");
+	const report = f.notifications.at(-1)!;
+	assert.match(report.message, /freshness.*unverified.*managed-assets.json.*repair/i);
+	assert.doesNotMatch(report.message, /pass: Global .* assets stale|Global .* user overrides/);
+	assert.equal(report.severity, "warning");
+});
+
 test("an invalid saved routing file does not block the models screen", async (t) => {
 	const fixture = routingConsumerFixture(t);
 	writeFileSync(fixture.projectPath, "[]");

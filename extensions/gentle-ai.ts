@@ -90,7 +90,7 @@ import {
 	type BackgroundSubagentsPolicy,
 	type BackgroundSubagentsResolution,
 } from "../lib/background-subagents-policy.ts";
-import { installPackageAssets, getPackageAssetOwner, hasPackageAssetOwnerInstallation, type PackageAssetOwner, isPackageManagedSddAsset, updatePackageManagedSddAgentOwnership } from "../lib/agent-assets.ts";
+import { installPackageAssets, getPackageAssetOwner, hasPackageAssetOwnerInstallation, type PackageAssetOwner, readPackageOwnership, isPackageManagedSddAsset, updatePackageManagedSddAgentOwnership } from "../lib/agent-assets.ts";
 import {
 	THINKING_LEVELS,
 	normalizeModelConfig,
@@ -372,7 +372,9 @@ function gentlePiAgentHome(): string {
 	return resolveGentlePiAgentHome();
 }
 
-function packageAssetAudit(owner: PackageAssetOwner): { stale: number; overrides: number } {
+function packageAssetAudit(owner: PackageAssetOwner): { stale: number; overrides: number; freshness?: "unverified" } {
+	const ownership = readPackageOwnership();
+	if (ownership.status === "invalid") return { stale: 0, overrides: 0, freshness: "unverified" };
 	let stale = 0;
 	let overrides = 0;
 	for (const [assetSubdir, installedSubdir, ownershipPrefix] of [
@@ -394,6 +396,7 @@ function packageAssetAudit(owner: PackageAssetOwner): { stale: number; overrides
 					!isPackageManagedSddAsset(
 						installedPath,
 						`${ownershipPrefix}/${entry.name}`,
+						ownership,
 					)
 				) {
 					overrides += 1;
@@ -421,15 +424,17 @@ function packageAssetAudit(owner: PackageAssetOwner): { stale: number; overrides
 }
 
 /** The counts behind `/gentle:status`'s asset lines, shared with the Desktop status read. */
-function packageAssetCounts(cwd: string, owner: PackageAssetOwner): { stale: number; overrides: number; local: number } {
+function packageAssetCounts(cwd: string, owner: PackageAssetOwner) {
 	return { ...packageAssetAudit(owner), local: localAgentOverrideCount(cwd, owner) };
 }
 
 function packageAssetDiagnosticLines(cwd: string): string[] {
 	return (["delegation", "review"] as const).flatMap((owner) => {
 		const label = owner;
-		const { stale, overrides, local } = packageAssetCounts(cwd, owner);
-		const lines = [`${stale > 0 ? "warn" : "pass"}: Global ${label} assets stale: ${stale} file(s)`];
+		const { stale, overrides, local, freshness } = packageAssetCounts(cwd, owner);
+		const lines = freshness === "unverified"
+			? [`warn: Global ${label} asset freshness unverified: invalid managed-assets.json. Repair or restore it before refreshing.`]
+			: [`${stale > 0 ? "warn" : "pass"}: Global ${label} assets stale: ${stale} file(s)`];
 		if (stale > 0) {
 			lines[0] += ` — run /gentle:install-${owner} --force to refresh managed assets`;
 		}
@@ -14823,8 +14828,8 @@ function createGentleAiExtensionForTesting(
 			}
 			const savedConfig = await readModelRoutingAuthorityAsync(modelConfigPath(cwd), legacyProjectModelConfigPath(cwd));
 			const assets = (owner: PackageAssetOwner) => {
-				const { stale, overrides, local } = packageAssetCounts(cwd, owner);
-				return { stale, userOverrides: overrides, activeAgentOverrides: local };
+				const { overrides, local, ...audit } = packageAssetCounts(cwd, owner);
+				return { ...audit, userOverrides: overrides, activeAgentOverrides: local };
 			};
 			const status = {
 				package: "active" as const,

@@ -35,7 +35,7 @@ interface Harness {
 	advance(ms: number): void;
 }
 
-function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; verifyBudgetMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}): Harness {
+function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; verifyBudgetMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}, wallOffset = () => 0): Harness {
 	const children: FakeChild[] = [];
 	const timers: Harness["timers"] = [];
 	const asks: Harness["asks"] = [];
@@ -64,7 +64,8 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 			children.push(fake);
 			return fake.child;
 		},
-		now: () => (clock += 1),
+		now: () => (clock += 1) + wallOffset(),
+		monotonicNow: () => clock,
 		schedule: (fn, ms) => {
 			const timer = { fn, ms, cancelled: false };
 			timers.push(timer);
@@ -142,6 +143,23 @@ for (const period of [1, 2, 3, 4]) {
 		assert.deepEqual(h.finishes, [task.id]);
 		assert.equal(h.store.get(queued.id)?.status, TASK_STATUS.RUNNING);
 		h.children[1].exit(0);
+		await tick();
+	});
+}
+
+for (const step of [-3_600_000, 3_600_000]) {
+	test(`spaced polls ignore a wall clock step of ${step} ms`, async () => {
+		let offset = 0;
+		const h = harness({ stallTimeoutMs: 300_000 }, () => offset);
+		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+		await tick();
+		for (let i = 0; i < 8; i++) {
+			if (i === 7) offset = step;
+			poll(h.children[0], i, "gh pr checks");
+			assert.deepEqual(h.children[0].killed, []);
+			h.advance(30_000);
+		}
+		h.runner.cancel(task.id);
 		await tick();
 	});
 }

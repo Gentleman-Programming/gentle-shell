@@ -66,6 +66,7 @@ export interface PiCommand {
 export interface RunnerDeps {
 	spawn: Spawn;
 	now(): number;
+	monotonicNow?(): number;
 	schedule(fn: () => void, ms: number): () => void;
 	pi: PiCommand;
 	resolvePi?(): PiCommand;
@@ -1517,7 +1518,7 @@ export class AgentRunner {
 				}
 			}
 			if (event.type === TASK_EVENT.TOOL_END) {
-				const loopError = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError, this.deps.now());
+				const loopError = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError, this.deps.monotonicNow?.() ?? performance.now());
 				live.inFlightTools.delete(event.callId);
 				const mutation = live.mutationStarts.get(event.callId);
 				live.mutationStarts.delete(event.callId);

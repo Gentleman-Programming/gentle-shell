@@ -403,8 +403,9 @@ holds at most 256 MiB of attachments, and one sender at most 64 MiB of them
 (after a restart of the daemon, files saved before it count only toward the
 256 MiB).
 Past either bound a new one is refused with `409 attachments_full`, which the
-sender reports as `full`, and nothing older is evicted. These are the receiving
-side of large messages (#3664 F1); a session still checks 4096 bytes before it
+sender reports as `attachments-full` (`<machine> keeps no more intercom
+attachments from this machine for now; they expire 24 hours after they
+arrive`), and nothing older is evicted. These are the receiving side of large messages (#3664 F1); a session still checks 4096 bytes before it
 asks to send one (see below).
 
 If B's daemon stops while the session is opted in, the next user turn or
@@ -456,7 +457,12 @@ recipient. A session without an interactive prompt cannot send remotely.
 Cancelling the tool call before the request reaches the other machine cancels
 the send. Each list request to a linked machine is bounded to 3 seconds; a send
 to 5 seconds per silent phase (the pinned handshake, then the answer) and 10
-seconds in total, and it is never retried. A cancel or timeout after the request
+seconds in total, and it is never retried. A message over 4096 bytes gets 10
+seconds plus 5 per started 256 KiB (30 seconds for 1 MiB, at most 2 minutes),
+since each part is its own pinned connection and a relayed Tailscale link (DERP)
+is slow; its manifest or a part that failed in transit is sent again up to twice,
+after 250 ms and 1 s, while that deadline allows, except a last part that reached
+the other machine, which may have completed the message. A cancel or timeout after the request
 reached the other machine is reported as possibly queued: do not resend it
 blindly.
 

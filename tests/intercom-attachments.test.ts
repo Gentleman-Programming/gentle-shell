@@ -102,7 +102,7 @@ describe("intercom attachments", { skip: process.platform === "win32" && "POSIX 
 	});
 });
 
-test("an inbox refusing an attachment as attachments-full answers 409 attachments_full, which the sender reports as full", async (t) => {
+test("an inbox refusing an attachment as attachments-full answers 409 attachments_full, which the sender reports as attachments-full with its own message", async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "gentle-intercom-attachments-"));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const auth = new ServeAuth({ devicesFile: join(root, "devices.json"), adminToken: "admin-token" });
@@ -111,7 +111,7 @@ test("an inbox refusing an attachment as attachments-full answers 409 attachment
 	const bridge = await startIntercomBridge({ auth, inbox: { admit: () => "attachments-full" }, list: async () => [] });
 	t.after(() => bridge.close());
 	const peer = { name: "workbox", host: "127.0.0.1", port: bridge.port, token: paired.token };
-	assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: "act-1", text: "z".repeat(100 * KIB) }), { status: "full" });
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: "act-1", text: "z".repeat(100 * KIB) }), { status: "attachments-full", message: "workbox keeps no more intercom attachments from this machine for now; they expire 24 hours after they arrive" });
 	const manifest = { to: "act-1", messageId: "msg-0000000001", totalParts: 1, totalBytes: 3, sha256: sha(Buffer.from("abc")) };
 	const post = async (path: string, body: unknown) => {
 		const answer = await fetch(`${bridge.url}${path}`, { method: "POST", headers: { authorization: `Bearer ${paired.token}`, "content-type": "application/json" }, body: JSON.stringify(body) });

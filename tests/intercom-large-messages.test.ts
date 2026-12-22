@@ -309,3 +309,84 @@ test("a message over the sender's 1 MiB cap is refused locally, so the peer neve
 	assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: TO, text: "x".repeat(1024 * 1024 + 1) }), { status: "too-large" });
 	assert.deepEqual(requests, []);
 });
+
+// F1 T4 (S1): the sending side over a slow link: a deadline that grows with the message, and a bounded retry of a request
+// that failed in transit. A pinned TLS stand-in, so a connection dropped before its handshake never reached the peer.
+async function flakyTlsPeer(options: { dropConnections?: number[]; dropRequests?: (route: string, index: number | undefined, seen: number) => boolean }) {
+	const { createSelfSignedCertificate, certificateFingerprint } = await import("../lib/serve-tls.ts");
+	const { createServer: createTlsServer } = await import("node:https");
+	const cert = createSelfSignedCertificate({ commonName: "intercom.test", dnsNames: ["intercom.test"], ips: ["127.0.0.1"] });
+	const requests: string[] = [];
+	const stored = new Set<number>();
+	let connections = 0;
+	const server = createTlsServer({ key: cert.keyPem, cert: cert.certPem }, (req, res) => {
+		let body = "";
+		req.setEncoding("utf8").on("data", (chunk: string) => (body += chunk));
+		req.on("end", () => {
+			const parsed = JSON.parse(body);
+			const route = req.url === INTERCOM_ROUTES.manifest ? "manifest" : "part";
+			const index = route === "part" ? parsed.index as number : undefined;
+			const label = route === "manifest" ? "manifest" : `part ${index}`;
+			const seen = requests.filter((r) => r === label).length;
+			requests.push(label);
+			const last = route === "part" && index === Math.ceil(Buffer.byteLength(LARGE) / PART) - 1;
+			// What a bridge does: it stores the part, then the answer is lost on the way back.
+			const duplicate = route === "part" && stored.has(index!);
+			if (route === "part") stored.add(index!);
+			if (options.dropRequests?.(route, index, seen)) return void req.socket.destroy();
+			res.writeHead(duplicate ? 200 : 202, { "content-type": "application/json; charset=utf-8" });
+			res.end(JSON.stringify({ status: route === "manifest" ? "announced" : duplicate ? "duplicate" : last ? "admitted" : "stored" }));
+		});
+	});
+	server.on("connection", (socket) => {
+		connections += 1;
+		if (options.dropConnections?.includes(connections)) socket.destroy();
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+	cleanups.push(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+	const peer: IntercomPeer = { name: "flakybox", host: "127.0.0.1", port: (server.address() as AddressInfo).port, tlsFingerprint: certificateFingerprint(cert.der), token: "tok" };
+	return { peer, requests };
+}
+
+test("a part whose answer was lost is sent again and its duplicate answer accepted; a part that never reached the peer, the last one too, is sent again", async () => {
+	const lost = await flakyTlsPeer({ dropRequests: (route, index, seen) => route === "part" && index === 1 && seen === 0 });
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: lost.peer, to: TO, text: LARGE }), { status: "admitted" });
+	assert.deepEqual(lost.requests, ["manifest", "part 0", "part 1", "part 1", "part 2"]);
+	// Connections: 1 manifest, 2 part 0, 3 part 1, 4 part 2 (dropped before its handshake), 5 part 2 again.
+	const unreached = await flakyTlsPeer({ dropConnections: [4] });
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: unreached.peer, to: TO, text: LARGE }), { status: "admitted" });
+	assert.deepEqual(unreached.requests, ["manifest", "part 0", "part 1", "part 2"]);
+	// A manifest whose answer was lost is announced again: a bridge keeps an identical announcement and its parts.
+	const manifest = await flakyTlsPeer({ dropRequests: (route, _index, seen) => route === "manifest" && seen === 0 });
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: manifest.peer, to: TO, text: LARGE }), { status: "admitted" });
+	assert.deepEqual(manifest.requests, ["manifest", "manifest", "part 0", "part 1", "part 2"]);
+});
+
+test("a part is tried at most three times, and a last part that reached the peer is never sent again", async () => {
+	const always = await flakyTlsPeer({ dropRequests: (route, index) => route === "part" && index === 1 });
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: always.peer, to: TO, text: LARGE }), { status: "unreachable", message: "flakybox could not be reached" });
+	assert.deepEqual(always.requests, ["manifest", "part 0", "part 1", "part 1", "part 1"]);
+	// The last part reached the peer: it may have completed the message, so it is not sent again.
+	const last = await flakyTlsPeer({ dropRequests: (route, index) => route === "part" && index === 2 });
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer: last.peer, to: TO, text: LARGE }), { status: "unreachable", message: "flakybox could not be reached", possiblyQueued: true });
+	assert.deepEqual(last.requests, ["manifest", "part 0", "part 1", "part 2"]);
+});
+
+test("the whole-send deadline of a large message is 10 s plus 5 s per started 256 KiB, at most 2 minutes; the single send keeps 10 s", async () => {
+	const remoteSend: Record<string, unknown> = await import("../lib/intercom-remote-send.ts");
+	const deadline = remoteSend.intercomSendDeadlineMs as ((bytes: number) => number) | undefined;
+	assert.equal(typeof deadline, "function", "intercomSendDeadlineMs is exported");
+	const KIB = 1024;
+	assert.deepEqual([4097, 256 * KIB, 256 * KIB + 1, 1024 * KIB, 64 * 1024 * KIB].map((bytes) => deadline!(bytes)), [15_000, 15_000, 20_000, 30_000, 120_000]);
+	assert.equal(remoteSend.INTERCOM_SEND_DEADLINE_MS, 10_000);
+});
+
+test("a large send reports its progress after each part", async () => {
+	const { bridge, pair } = await fixture();
+	const linked: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: bridge.port, token: pair("peer").token };
+	const progress: [number, number][] = [];
+	const input = { peer: linked, to: TO, text: LARGE, onProgress: (sent: number, total: number) => progress.push([sent, total]) };
+	assert.deepEqual(await sendRemoteIntercomMessage(input as Parameters<typeof sendRemoteIntercomMessage>[0]), { status: "admitted" });
+	const total = Buffer.byteLength(LARGE);
+	assert.deepEqual(progress, [[PART, total], [2 * PART, total], [total, total]]);
+});

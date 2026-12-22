@@ -9,6 +9,7 @@ import { cardBody, cardHint, cardTitle, cardTone } from "./gentle-card-text.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { CARD_CONTENT, cardContent, setCardContent } from "../lib/card-content-policy.ts";
+import { formatToolCall } from "../lib/tool-call-title.ts";
 import piPretty from "../extensions/pi-pretty.ts";
 import productionQuietTools, {
 	createQuietToolRenderer,
@@ -1812,5 +1813,63 @@ test("a finished card restored from the session history keeps its expand hint ev
 			const streaming = tools.get(name).renderCall(args, passthroughTheme, routineRenderContext({ args, isPartial: true, executionStarted: false })).render(120).map(stripAnsi).join("\n");
 			assert.doesNotMatch(streaming, /to expand/, `${level} ${name}: a call still streaming has nothing to expand yet`);
 		}
+	}
+});
+
+test("quiet grep, find and ls titles paint the searched path in the accent role", () => {
+	const tools = registeredQuietTools();
+	// statusTheme closes every role, so the unpainted ` in ` separator stays
+	// visible between the pattern's and the path's accent spans of a finished call. The tags
+	// count as columns for a stub theme, so the head renders wide enough to
+	// keep every part on its rule.
+	const cases = [
+		["grep", "⌕", { pattern: "TODO", path: "src", glob: "*.ts", limit: 5 }, "<toolTitle>grep</toolTitle> <accent>/TODO/</accent> in <accent>src</accent><toolOutput> (*.ts)</toolOutput><toolOutput> limit 5</toolOutput>"],
+		["find", "⌖", { pattern: "*.ts", path: "src" }, "<toolTitle>find</toolTitle> <accent>*.ts</accent> in <accent>src</accent>"],
+		["ls", "☷", { path: "src", limit: 3 }, "<toolTitle>ls</toolTitle> <accent>src</accent><toolOutput> limit 3</toolOutput>"],
+	] as const;
+	for (const [toolName, glyph, args, title] of cases) {
+		const head = frameLines(tools.get(toolName).renderCall(args, statusTheme, routineRenderContext({ args, isPartial: false })), 200)[0];
+		assert.ok(head.includes(`<success>${glyph} ${title}</success>`), `${toolName} paints its path in accent: expected "${title}" in "${head}"`);
+	}
+});
+
+test("a theme without bold still titles every quiet tool call in the toolTitle role", (t) => {
+	// A level another test left behind must not decide how bash is titled.
+	useCardContent(t, CARD_CONTENT.DEFAULT);
+	// Pi themes carry bold; a surface that paints only the fg roles (the
+	// Agents overlay's thread cards) still gets the verb inside toolTitle.
+	const theme = {
+		fg(color: string, value: string) {
+			return `<${color}>${value}</${color}>`;
+		},
+	};
+	const cases = [
+		["read", { path: "src/a.ts", offset: 3, limit: 4 }, "<toolTitle>read</toolTitle> <accent>src/a.ts</accent><warning>:3-6</warning>"],
+		["bash", { command: "printf hi", timeout: 5 }, "<toolTitle>bash $ printf hi</toolTitle><muted> (timeout 5s)</muted>"],
+		["grep", { pattern: "TODO", path: "src" }, "<toolTitle>grep</toolTitle> <accent>/TODO/</accent> in <accent>src</accent>"],
+		["find", { pattern: "*.ts", path: "src" }, "<toolTitle>find</toolTitle> <accent>*.ts</accent> in <accent>src</accent>"],
+		["ls", { path: "src" }, "<toolTitle>ls</toolTitle> <accent>src</accent>"],
+		["edit", { path: "src/a.ts" }, "<toolTitle>edit</toolTitle> <accent>src/a.ts</accent>"],
+		["write", { path: "src/b.ts" }, "<toolTitle>write</toolTitle> <accent>src/b.ts</accent>"],
+	] as const;
+	for (const [toolName, args, title] of cases) {
+		assert.equal(formatToolCall(toolName, args, theme), title, `${toolName}: the verb is titled without bold`);
+	}
+});
+
+test("a minimal bash title clips complete graphemes, so a two-column emoji glyph never overflows its row", (t) => {
+	useCardContent(t, CARD_CONTENT.MINIMAL);
+	// `©️` is `©` plus U+FE0F: two codepoints that render as one two-column
+	// glyph, so a clip that measures codepoints keeps it one column over.
+	const cases = [
+		[9, "printf ©️abcdef", "printf …"],
+		[10, "printf ©️abcdef", "printf ©️…"],
+		[11, "printf ©️abcdef", "printf ©️a…"],
+		[10, "printf abcdefghij", "printf ab…"],
+	] as const;
+	for (const [width, command, title] of cases) {
+		const summary = formatToolCall("bash", { command }, passthroughTheme, { width });
+		assert.equal(summary, title, `${width} columns clip "${command}" before the glyph that overflows`);
+		assert.ok(visibleWidth(summary) <= width, `${width} columns: "${summary}" measures ${visibleWidth(summary)}`);
 	}
 });

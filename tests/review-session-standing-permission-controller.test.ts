@@ -19,6 +19,7 @@ import {
 	formatReviewConsentUi,
 	presentReviewConsentUi,
 } from "../lib/review-consent-ui.ts";
+import { answerDialog, openDialogs } from "../lib/desktop-feed-dialogs.ts";
 
 // Coordination tests use fixture authority; real Windows ACL coverage lives
 // in review-candidate-view.test.ts, in a separate test process.
@@ -135,7 +136,7 @@ test("selection maps only exact displayed actions and cancellation or UI failure
 
 test("non-TUI selection preserves the existing action and cancellation mapping", async () => {
 	const envelope = consent();
-	const model = formatReviewConsentUi(envelope);
+	const model = formatReviewConsentUi(envelope, "rpc");
 	const selections = [model.options[0], model.options[1], model.options[2], undefined] as const;
 	const expected = [
 		{ kind: "provider", answer: "granted" },
@@ -319,6 +320,71 @@ function interactiveContext(cwd: string, manager: object, select: (title: string
 		ui: { custom: consentCustom(select), notify() {}, setStatus() {}, theme: { fg: (_color: string, text: string) => text } },
 	} as unknown as ExtensionContext;
 }
+
+test("Desktop offers a consistent English fallback and reuses the selected grant for the next review", async (t) => {
+	const cwd = reviewRepository(t);
+	const runtime = controllerHarness(cwd, { GENTLE_SHELL_INTERACTIVE_HOST: "1" });
+	const ctx = { ...interactiveContext(cwd, {}, async () => undefined), mode: "rpc" as const };
+	const prompts: string[][] = [];
+	ctx.ui.select = async (_, options) => { prompts.push(options); return options[2]; };
+	for (const value of [3, 4]) {
+		writeFileSync(join(cwd, "app.ts"), `export const value = ${value};\n`);
+		await runtime.controller.execute(`desktop-${value}`, { operation: "start", input: { mode: "ordinary" } }, undefined, undefined, ctx);
+	}
+	assert.equal(prompts.length, 1);
+	assert.equal(prompts[0]![2], "3. Always allow (this session and repository)\nEffect: Reviews this change and allows later reviews in this session and repository; revoke anytime.");
+	assert.deepEqual(runtime.answers, ["granted", "granted"]);
+});
+
+test("Desktop permission picker preauthorizes the first review and can restore asking", async (t) => {
+	const cwd = reviewRepository(t);
+	const runtime = controllerHarness(cwd, { GENTLE_SHELL_INTERACTIVE_HOST: "1" });
+	const ctx = { ...interactiveContext(cwd, {}, async () => undefined), mode: "rpc" as const };
+	const command = runtime.commands.get("gentle:review-session-permission")!;
+	const prompts: string[][] = [];
+	const selections = [1, 0, 1];
+	const titles: string[] = [];
+	ctx.ui.select = async (title, options) => { titles.push(title); prompts.push(options); return options[selections.shift()!]; };
+	const start = { operation: "start", input: { mode: "ordinary" } };
+	await command.handler("", ctx);
+	assert.deepEqual(prompts, [["Ask every time", "Always allow (this session and repository)"]]);
+	const picker = (current: string) => `RDD review permission — ${cwd}\nCurrent: ${current}\nAllow eligible reviews without asking in this session, including sibling worktrees of this clone. Does not authorize delivery.`;
+	assert.equal(titles[0], picker("Ask every time"));
+	assert.deepEqual(runtime.answers, []);
+	await command.handler("status", ctx);
+	await runtime.controller.execute("first", start, undefined, undefined, ctx);
+	assert.equal(prompts.length, 1);
+	assert.deepEqual(runtime.answers, ["granted"]);
+	await command.handler("", ctx);
+	writeFileSync(join(cwd, "app.ts"), "export const value = 3;\n");
+	await runtime.controller.execute("ask-again", start, undefined, undefined, ctx);
+	assert.equal(prompts.length, 3);
+	assert.equal(titles[1], picker("Always allow (this session and repository)"));
+	assert.deepEqual(runtime.answers, ["granted", "declined"]);
+});
+
+test("Desktop permission picker cannot grant on cancellation, a stale session or a concurrent revoke", async (t) => {
+	const cwd = reviewRepository(t);
+	const runtime = controllerHarness(cwd, { GENTLE_SHELL_INTERACTIVE_HOST: "1" });
+	const command = runtime.commands.get("gentle:review-session-permission")!;
+	for (const action of ["cancel", "switch", "revoke"]) {
+		const manager = {};
+		const ctx = { ...interactiveContext(cwd, manager, async () => undefined), mode: "rpc" as const };
+		let prompts = 0;
+		ctx.ui.select = async (_, options) => {
+			prompts++;
+			if (options.length === 3) return options[1];
+			if (action === "switch") interactiveContext(cwd, manager, async () => undefined, "other");
+			if (action === "revoke") await command.handler("revoke", ctx);
+			return action === "cancel" ? undefined : options[1];
+		};
+		await command.handler("", ctx);
+		interactiveContext(cwd, manager, async () => undefined);
+		await runtime.controller.execute(action, { operation: "start", input: { mode: "ordinary" } }, undefined, undefined, ctx);
+		assert.equal(prompts, 2, action);
+	}
+	assert.deepEqual(runtime.answers, ["declined", "declined", "declined"]);
+});
 
 test("a validated intended-untracked selection may use the host third action only for its selected repository", async (t) => {
 	const cwd = reviewRepository(t);
@@ -715,4 +781,22 @@ test("a package-owned child replays its exact pending ordinary grant from a sibl
 	broker.close();
 	childToParent.destroy();
 	parentToChild.destroy();
+});
+
+test("remote-dialog-answers S3: the TUI consent is published with its three choices and answered from the desktop", async () => {
+	const envelope = consent();
+	const model = formatReviewConsentUi(envelope);
+	// A TUI whose component waits for a key that never comes.
+	const custom = (factory: (...args: unknown[]) => unknown) => new Promise((resolve) => {
+		factory({ terminal: { rows: 24 }, requestRender() {} }, { fg: (_color: string, text: string) => text, bold: (text: string) => text }, undefined, resolve);
+	});
+	const ctx = { mode: "tui", ui: { custom } } as unknown as ExtensionContext;
+	const picked = presentReviewConsentUi(ctx, envelope);
+	const dialog = openDialogs().at(-1)!;
+	assert.equal(dialog.kind, "consent");
+	assert.equal(dialog.title, model.title);
+	assert.deepEqual(dialog.options, [...model.options]);
+	assert.equal(answerDialog(dialog.id, { option: 2 }), "answered");
+	assert.deepEqual(await picked, { kind: "host-session" });
+	assert.equal(openDialogs().some((open) => open.id === dialog.id), false, "withdrawn once answered");
 });

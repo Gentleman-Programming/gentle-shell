@@ -300,7 +300,9 @@ test("S1/S2/S4/S5: get_snapshot with sections reads the live feed projection; re
 	assert.equal(data.sequence, legacy.data.sequence);
 	assert.deepEqual(data.state.config, legacy.data.state.config, "state.config is unchanged");
 	assert.deepEqual(Object.keys(data.state.session), ["project", "todo", "changes", "activity"]);
-	assert.deepEqual(data.state.session.project, { name: "gentle-shell", branch: null, dirty: 0 });
+	// The harness returns Git exit 128, so this inventory is unknown, not clean.
+	assert.deepEqual(data.state.session.project, { name: "gentle-shell", branch: null, dirty: null });
+	assert.equal(data.state.session.changes, null);
 	assert.deepEqual(data.state.session.todo, { items: [], progress: { done: 0, total: 0, open: 0 }, current: null, truncated: false });
 	assert.equal(data.state.session.activity.state, "idle");
 	const wire = JSON.stringify(data.state.session);
@@ -329,14 +331,14 @@ test("S5/S6: without the feed, sections answer session_unavailable and capabilit
 	assert.deepEqual(out[0].error, SESSION_UNAVAILABLE);
 	const capabilities = (await app.invoke("capabilities"))[0].data;
 	assert.equal(capabilities.events.includes(DESKTOP_SESSION_EVENT), false);
-	assert.deepEqual(capabilities.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(capabilities.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 	assert.deepEqual((await app.invoke("get_snapshot"))[0].data.state, (await app.invoke("get_snapshot", { other: 1 }))[0].data.state);
 });
 
 test("S6: with the feed wired, capabilities advertise session_snapshot", async (t) => {
 	const app = await rpcHarness(t, true);
 	const capabilities = (await app.invoke("capabilities"))[0].data;
-	assert.deepEqual(capabilities.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed", DESKTOP_SESSION_EVENT]);
+	assert.deepEqual(capabilities.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed", DESKTOP_SESSION_EVENT]);
 	assert.equal(capabilities.methods.includes("get_snapshot"), true);
 });
 

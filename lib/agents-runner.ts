@@ -1,8 +1,9 @@
 import { pickModel, sharedCooldown, shouldFallBack, type ModelCooldown } from "./model-fallback-policy.ts";
 import type { FallbackChain } from "./model-fallback-store.ts";
 import { fallbackContinuePrompt } from "./model-fallback-notice.ts";
+import { AgentToolCycles } from "./agent-tool-cycles.ts";
 import { isSessionChangeEvidence, type SessionChangeEvidence } from "./session-changes.ts";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
@@ -10,13 +11,14 @@ import { Duplex, type Readable, type Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath } from "node:url";
 import { withoutInteractiveHost } from "./rpc-host.ts";
+import { PATH_CONSENT_TITLE } from "./path-consent-fence.ts";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.ts";
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
-import { AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
+import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
 import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
 import { ParentStandingReviewPermissionBroker } from "./review-session-standing-permission-ipc.ts";
-import { isFinished, normalizeRpcEvent, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
+import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
 
@@ -78,6 +80,8 @@ export interface RunnerLimits {
 	// Longer ceiling used while an announced tool call is in flight. Optional so
 	// callers that only bound silence keep the idle budget as the tool ceiling.
 	toolStallTimeoutMs?: number;
+	// Total run time of a gentle-ai-verify child before it is asked for its verdict (S18); none when absent.
+	verifyBudgetMs?: number;
 	// Bounded asynchronous cleanup window allowed after settlement before escalating to SIGTERM/SIGKILL.
 	cleanupTimeoutMs?: number;
 	// One bounded drain granted when agent_settled arrives while a child background job still runs.
@@ -149,6 +153,7 @@ export interface TaskRequest {
 	env: NodeJS.ProcessEnv;
 	// Active parent MCP tools for dynamic runtime capability expansion (#1686).
 	mcpTools?: readonly string[] | string[];
+	mcpNamespaces?: ReadonlyMap<string, string>;
 	// Host-provided only: the launcher's package injection signal (#1690) or
 	// the curated fallback. Never derived from tool input or agent definitions.
 	extensionPaths?: string[];
@@ -213,9 +218,27 @@ interface PendingReply {
 	resolve(value: boolean): void;
 }
 
+/** S19: a tool call the child announced and has not ended; bounded, redacted, never persisted. */
+export interface RunningTool {
+	name: string;
+	startedAt: number;
+	/** The command (or the arguments) as one redacted line of at most 200 characters. */
+	command: string;
+	/** The last lines of its partial output, redacted: at most 5 lines and 600 characters. */
+	tail: string;
+}
+
 interface LiveTask {
 	child: ChildLike;
 	sawRunEvent: boolean;
+	/** A gentle-ai-verify child: bounded by the verification budget and asked for a verdict before it is stopped (S18). */
+	verifier: boolean;
+	/** Urgent messages waiting for the aborted run to go idle (S19); while set, that run's aborted end never ends the task. */
+	interrupt?: { messages: string[] };
+	/** The verifier was already asked for its verdict; the grace timer then owns the stop. */
+	verdictDemanded?: boolean;
+	/** Cancels the pending verification budget timer, or the verdict grace once it started. */
+	cancelVerdict: () => void;
 	/** The category of the last failed final response, for the fallback decision. */
 	errorCategory?: TerminalErrorCategory;
 	/** Models this run already used or tried, so a chain never loops. */
@@ -237,6 +260,8 @@ interface LiveTask {
 	instructionsTransportDir?: string;
 	/** The child's own TMPDIR, removed when the child ends unless its exit is unconfirmed. */
 	scratchDir?: string;
+	/** The identity of scratchDir when it was created, so a replaced directory is never reported as it (#3357). */
+	scratchIdentity?: { realPath: string; dev: number; ino: number };
 	cleanupDeadlineAt: number | undefined;
 	/** The child's last reported background-job state, if any (#2266). */
 	childJobState?: { running: number; pending: boolean };
@@ -251,8 +276,9 @@ interface LiveTask {
 	mutationStarts: Map<string, { toolName: "write" | "edit"; toolCallId: string; path: string }>;
 	// Tool calls the child announced and has not ended yet. A call in flight is
 	// live work, so the watchdog gives it the tool ceiling instead of the idle
-	// silence budget. Keyed by call id, holding the announced tool name.
-	inFlightTools: Map<string, string>;
+	// silence budget. Keyed by call id, in announcement order.
+	inFlightTools: Map<string, RunningTool>;
+	toolCycles?: AgentToolCycles;
 	argumentProgress: ToolArgumentProgress;
 	// Bounded ring buffer of the child's raw stderr output, capped to the last
 	// STDERR_TAIL_MAX characters. Only surfaced on the stall and pre-settle exit
@@ -271,6 +297,16 @@ const IPC_MARKER = "GENTLE_PI_AGENTS_OWNED_IPC";
 /** Forwarded to the child only when a declared `bash_background` admitted its policy (#2266). */
 export const CHILD_JOBS_ENV = "GENTLE_PI_AGENTS_CHILD_JOBS";
 const PARENT_NOTIFICATION_TOOL = "subagent_parent_message";
+const VERIFIER_AGENT = "gentle-ai-verify";
+/** The private job tools a child registers once its `bash_background` is admitted (#2266). */
+const CHILD_JOB_TOOLS: ReadonlySet<string> = new Set(["bash_background", "job_stop", "job_list"]);
+/** What a verifier is told when its total budget runs out (S18). */
+export const VERIFY_BUDGET_MESSAGE = "Verification budget exhausted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.";
+/** How long an interrupted verifier has to return its verdict before it is stopped (S18). */
+export const VERDICT_GRACE_MS = 3 * 60_000;
+const RUNNING_COMMAND_MAX = 200;
+const RUNNING_TAIL_LINES = 5;
+const RUNNING_TAIL_MAX = 600;
 /** The exact --tools list, so the child can report requested names Pi dropped silently (#1690). */
 export const REQUESTED_TOOLS_ENV = "GENTLE_PI_AGENTS_REQUESTED_TOOLS";
 /** Set only for the package-owned generic agents: the child drops Pi's skills catalog. */
@@ -333,42 +369,62 @@ export function formatChildExit(code: number | null | undefined, signal?: string
 
 const hostProcess: ProcessControl = { platform: process.platform, kill: (pid, signal) => process.kill(pid, signal) };
 
-/**
- * Expands declared agent tools for Pi 1.0 native MCP execution (#1686).
- * When `mcp` is declared, it is treated as a runtime capability sentinel:
- * 1. Omit the retired literal `mcp` token.
- * 2. Add `codemode` and `tool_search` to enable Pi 1.0 native MCP execution and discovery.
- * 3. Add all active parent MCP tools (`mcp__*`).
- * When a scoped prefix like `mcp__<server>` is declared, it expands to `codemode`,
- * `tool_search`, and matching `mcp__<server>__*` tools only when matching active tools exist.
- * If no matching tools exist for that server prefix, discovery tools are omitted.
- * Agents without `mcp` retain strict isolation with no MCP tools added.
- */
-export function expandChildTools(tools: readonly string[], activeMcpTools: readonly string[] = []): string[] {
-	if (tools.length === 0) return [];
-	const expanded: string[] = [];
+/** A saved ID must remain exact even after it disappears from the snapshot. */
+function resolveChildTools(tools: readonly string[], activeMcpTools: readonly string[] = [], namespaces?: ReadonlyMap<string, string>) {
+	const expanded = new Set<string>();
+	const missing = new Set<string>();
 	for (const tool of tools) {
-		if (tool === "mcp") {
-			expanded.push("codemode", "tool_search", ...activeMcpTools);
-		} else if (/^mcp__[a-zA-Z0-9_-]+$/.test(tool)) {
-			const prefix = `${tool}__`;
-			const matched = activeMcpTools.filter((t) => t.startsWith(prefix));
-			if (matched.length > 0) {
-				expanded.push("codemode", "tool_search", ...matched);
+		// The packaged YAML deny-all rule is policy, not a Pi tool selector.
+		if (tool === '"*": false') continue;
+		if (tool !== "mcp" && !tool.startsWith("mcp__")) {
+			expanded.add(tool);
+			continue;
+		}
+		const exactOnly = isExactMcpId(tool)
+			|| (tool !== "mcp" && activeMcpTools.includes(tool));
+		const matched = activeMcpTools.filter(name => {
+			// Never pass a glob or a comma-separated list through as an ID.
+			if (!/^mcp__[A-Za-z0-9_-]+$/.test(name)) return false;
+			// Pi may truncate a registered ID before the namespace delimiter.
+			if (tool === "mcp" || name === tool) return true;
+			if (exactOnly) return false;
+			// Truncation can hide the real delimiter. Check both the registered
+			// owner and the bytes Pi could retain, never just a shared prefix.
+			const suffix = piTruncationSuffix(name);
+			const owner = namespaces?.get(name);
+			if (owner !== undefined) {
+				if (owner !== tool || !/^mcp__[A-Za-z0-9_]+$/.test(owner)) return false;
+				const prefix = owner + "__";
+				if (name.startsWith(prefix) && name.length > prefix.length) return true;
+				return suffix !== null && prefix.startsWith(name.slice(0, suffix.index));
 			}
-		} else {
-			expanded.push(tool);
+			// Without metadata, sanitized separators can make two owners look alike.
+			const boundary = name.indexOf("__", "mcp__".length);
+			return !suffix && boundary > "mcp__".length && boundary + 2 < name.length
+				&& name.slice(0, boundary) === tool && !name.includes("__", boundary + 1);
+		});
+		if (matched.length === 0) missing.add(tool);
+		if (matched.length > 0 || tool === "mcp") {
+			expanded.add("codemode");
+			expanded.add("tool_search");
+			for (const name of matched) expanded.add(name);
 		}
 	}
-	return [...new Set([...expanded, PARENT_NOTIFICATION_TOOL])];
+	if (tools.length > 0) expanded.add(PARENT_NOTIFICATION_TOOL);
+	return { tools: [...expanded], missing: [...missing] };
 }
 
-// The --tools value, or undefined when Pi keeps its default tools.
-function requestedTools(request: TaskRequest): string | undefined {
-	const rawTools = request.agent.tools;
-	const tools = rawTools.length > 0 ? expandChildTools(rawTools, request.mcpTools) : DEFAULT_TOOLS;
-	return tools.length > 0 ? tools.join(",") : undefined;
+export function expandChildTools(tools: readonly string[], activeMcpTools: readonly string[] = []): string[] {
+	return resolveChildTools(tools, activeMcpTools).tools;
 }
+
+function requestedTools(request: TaskRequest) {
+	return resolveChildTools(request.agent.tools.length ? request.agent.tools : DEFAULT_TOOLS, request.mcpTools, request.mcpNamespaces);
+}
+
+// Pi keeps MCP registered for nested calls unless --tools includes an MCP ID.
+// Block implicit registrations, not CodeMode itself or explicitly named resources.
+const MCP_RESOURCES = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
 
 const WEB_TOOL_NAMES = ["web_enable", "web_search", "source_check", "fetch_content", "get_search_content"];
 
@@ -402,9 +458,12 @@ function requestedWebPackagePaths(request: TaskRequest): string[] {
 // agent reusing a name keeps the catalog.
 const NO_SKILLS_CATALOG_AGENTS = new Set(["gentle-ai-worker", "gentle-ai-explore", "gentle-ai-verify"]);
 
+function installedByPackage(agent: TaskRequest["agent"]): boolean {
+	return agent.scope === "global" && basename(dirname(agent.filePath)) === "agents" && basename(agent.filePath) === `${agent.name}.md`;
+}
+
 function dropsSkillsCatalog(agent: TaskRequest["agent"]): boolean {
-	return NO_SKILLS_CATALOG_AGENTS.has(agent.name) && agent.scope === "global" &&
-		basename(dirname(agent.filePath)) === "agents" && basename(agent.filePath) === `${agent.name}.md`;
+	return NO_SKILLS_CATALOG_AGENTS.has(agent.name) && installedByPackage(agent);
 }
 
 export function childArguments(request: TaskRequest, instructionsPath?: string): string[] {
@@ -421,8 +480,11 @@ export function childArguments(request: TaskRequest, instructionsPath?: string):
 	if (request.resumeSessionPath) args.push("--session", request.resumeSessionPath);
 	if (request.model) args.push("--model", request.thinking ? `${formatModelRef(request.model)}:${request.thinking}` : formatModelRef(request.model));
 	else if (request.thinking) args.push("--thinking", request.thinking);
-	const tools = requestedTools(request);
-	if (tools !== undefined) args.push("--tools", tools);
+	const { tools, missing } = requestedTools(request);
+	if (tools.length) args.push("--tools", tools.join(","));
+	if ((missing.length || tools.includes("codemode") || tools.includes("tool_search")) && !tools.some(name => name.startsWith("mcp__"))) {
+		args.push("--exclude-tools", ["mcp__*", ...MCP_RESOURCES.filter(name => !tools.includes(name))].join(","));
+	}
 	if (instructionsPath) {
 		args.push("--append-system-prompt", instructionsPath);
 	} else if (request.agent.instructions.length > 0) {
@@ -552,29 +614,129 @@ export function piCommand(
 	return { command: "pi", args: [] };
 }
 
+// Only scan the Node option prefix. These Node 24.18 options can take a
+// separate value (e.g. --import setup.js); --name=value is already one token.
+const nodeValueOptions = new Set([
+	"-C", "-e", "-r", "--conditions", "--eval", "--require", "--import", "--loader", "--experimental-loader",
+	"--allow-fs-read", "--allow-fs-write", "--build-snapshot-config", "--cpu-prof-dir", "--cpu-prof-interval", "--cpu-prof-name",
+	"--diagnostic-dir", "--disable-proto", "--disable-warning", "--dns-result-order", "--env-file", "--env-file-if-exists",
+	"--experimental-config-file", "--experimental-sea-config", "--heap-prof-dir", "--heap-prof-interval", "--heap-prof-name",
+	"--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--icu-data-dir", "--input-type", "--debug-port", "--inspect-port",
+	"--inspect-publish-uid", "--localstorage-file", "--max-http-header-size", "--max-old-space-size-percentage",
+	"--network-family-autoselection-attempt-timeout", "--openssl-config", "--redirect-warnings", "--report-directory", "--report-dir",
+	"--report-filename", "--report-signal", "--run", "--secure-heap", "--secure-heap-min", "--snapshot-blob", "--test-concurrency",
+	"--test-coverage-branches", "--test-coverage-exclude", "--test-coverage-functions", "--test-coverage-include", "--test-coverage-lines",
+	"--test-global-setup", "--experimental-test-isolation", "--test-isolation", "--test-name-pattern", "--test-random-seed",
+	"--test-reporter", "--test-reporter-destination", "--test-rerun-failures", "--test-shard", "--test-skip-pattern", "--test-timeout",
+	"--title", "--tls-cipher-list", "--tls-keylog", "--trace-event-categories", "--trace-event-file-pattern", "--trace-require-module",
+	"--unhandled-rejections", "--use-largepages", "--v8-pool-size", "--watch-kill-signal", "--watch-path",
+]);
+
+function hasNodeCacheTimeout(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--" || arg === "-" || !arg.startsWith("-")) break;
+		if (/^--wasm[-_]caching[-_]timeout[-_]ms(?:=|$)/.test(arg)) return true;
+		if (nodeValueOptions.has(arg)) i++;
+	}
+	return false;
+}
+
+// On Windows x64 Node 24.18.0, UV_HANDLE_CLOSING at immediate RPC exit
+// can coincide with Wasm tier-up. Mitigate it by changing only the child
+// cache timer; keep tier-up, stdin EOF and normal exit checks intact.
+function rpcNodeArgs(pi: PiCommand): string[] {
+	if (process.platform !== "win32" || process.arch !== "x64" || process.versions.node !== "24.18.0"
+		|| pi.command !== process.execPath || basename(pi.command).toLowerCase() !== "node.exe"
+		|| hasNodeCacheTimeout(pi.args)) return pi.args;
+	return ["--wasm-caching-timeout-ms=0", ...pi.args];
+}
+
+// Allow multi-MiB tool results and agent_end snapshots, but bound each
+// child's unfinished frame. Count wire bytes before LF (including any CR).
+const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
+
+class RpcLineTooLongError extends RangeError {
+	constructor() {
+		super("RPC line exceeds " + MAX_RPC_LINE_BYTES + " bytes");
+		this.name = "RpcLineTooLongError";
+	}
+}
+
 // RPC framing is strict JSONL: LF only, optional CR. Lines that do not parse
 // are dropped (pi's own parse errors arrive as responses anyway).
 export class JsonLines {
-	private buffer = "";
+	private pending = Buffer.alloc(0);
+	private used = 0;
+	private failed = false;
+	private highSurrogate = "";
 	private readonly onValue: (value: unknown) => void;
 
 	constructor(onValue: (value: unknown) => void) {
 		this.onValue = onValue;
 	}
 
-	push(chunk: string): void {
-		this.buffer += chunk;
-		const lines = this.buffer.split("\n");
-		this.buffer = lines.pop() ?? "";
-		for (const raw of lines) {
-			const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-			if (line.length === 0) continue;
-			try {
-				this.onValue(JSON.parse(line));
-			} catch {
-				// not JSON: ignore
-			}
+	push(chunk: string | Buffer): void {
+		if (this.failed) return;
+		// String callers can split a surrogate pair; stdout supplies raw bytes.
+		if (typeof chunk === "string") {
+			const text = this.highSurrogate + chunk;
+			const last = text.charCodeAt(text.length - 1);
+			this.highSurrogate = last >= 0xd800 && last <= 0xdbff ? String.fromCharCode(last) : "";
+			chunk = Buffer.from(this.highSurrogate ? text.slice(0, -1) : text);
+		} else if (this.highSurrogate) {
+			this.highSurrogate = "";
+			this.consume(Buffer.from("\ufffd"));
 		}
+		this.consume(chunk);
+	}
+
+	private consume(chunk: Buffer): void {
+		for (let start = 0; start < chunk.length;) {
+			const lf = chunk.indexOf(10, start);
+			const end = lf < 0 ? chunk.length : lf;
+			const size = this.used + end - start;
+			if (size > MAX_RPC_LINE_BYTES) {
+				this.failed = true;
+				this.pending = Buffer.alloc(0);
+				throw new RpcLineTooLongError();
+			}
+
+			let line: string;
+			if (lf >= 0 && !this.used) {
+				line = chunk.toString("utf8", start, end);
+			} else {
+				this.append(chunk, start, end);
+				if (lf < 0) return;
+				line = this.pending.toString("utf8", 0, size);
+				this.used = 0;
+				if (this.pending.length > 64 * 1024) this.pending = Buffer.alloc(0);
+			}
+			start = lf + 1;
+			if (line.endsWith("\r")) line = line.slice(0, -1);
+			if (!line) continue;
+			let value: unknown;
+			try {
+				value = JSON.parse(line);
+			} catch (error) {
+				if (error instanceof SyntaxError) continue;
+				throw error;
+			}
+			this.onValue(value);
+		}
+	}
+
+	// Grow geometrically; never retain a view of a larger input chunk.
+	private append(chunk: Buffer, start: number, end: number): void {
+		const size = this.used + end - start;
+		if (size > this.pending.length) {
+			const capacity = Math.max(size, this.pending.length * 2, 4096);
+			const next = Buffer.allocUnsafe(Math.min(MAX_RPC_LINE_BYTES, capacity));
+			this.pending.copy(next, 0, 0, this.used);
+			this.pending = next;
+		}
+		chunk.copy(this.pending, this.used, start, end);
+		this.used = size;
 	}
 }
 
@@ -590,6 +752,7 @@ export class AgentRunner {
 	private readonly processControl: ProcessControl;
 	private readonly queue: Array<{ task: TaskRecord; request: TaskRequest }> = [];
 	private readonly live = new Map<string, LiveTask>();
+	private readonly warnedImplicitMcp = new Set<string>();
 	private readonly waiters = new Map<string, Array<(task: TaskRecord) => void>>();
 	private readonly queryWaiters = new Map<string, Array<(query: TaskQuery | undefined) => void>>();
 	private readonly firstQueries = new Map<string, TaskQuery>();
@@ -651,6 +814,30 @@ export class AgentRunner {
 		this.queue.push({ task, request });
 		queueMicrotask(() => this.pump());
 		return task;
+	}
+
+	/**
+	 * The scratch directory assigned to a live task of this runner, never
+	 * persisted (#3357). Undefined when the task is not live here; the path only
+	 * while it is still the very directory created at launch.
+	 */
+	liveScratch(id: string): { path: string } | { unavailable: string } | undefined {
+		const live = this.live.get(id);
+		const task = this.store.get(id);
+		if (!live || live.terminal || !task || isFinished(task.status)) return undefined;
+		if (!live.scratchDir) return { unavailable: "no scratch directory was allocated for this task" };
+		if (!live.scratchIdentity) return { unavailable: "the scratch directory identity was not recorded at launch" };
+		let current: { realPath: string; dev: number; ino: number; directory: boolean };
+		try {
+			const stat = statSync(live.scratchDir);
+			current = { realPath: realpathSync(live.scratchDir), dev: stat.dev, ino: stat.ino, directory: stat.isDirectory() };
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { unavailable: "the scratch directory was removed" };
+			return { unavailable: `the scratch directory cannot be checked: ${(error as NodeJS.ErrnoException).code ?? "error"}` };
+		}
+		const original = live.scratchIdentity;
+		if (!current.directory || current.dev !== original.dev || current.ino !== original.ino || current.realPath !== original.realPath) return { unavailable: "the scratch directory was replaced after launch" };
+		return { path: live.scratchDir };
 	}
 
 	waitFor(id: string): Promise<TaskRecord> {
@@ -747,6 +934,68 @@ export class AgentRunner {
 		return true;
 	}
 
+	/**
+	 * An urgent message (S19). Pi's `steer` waits for the running tool, so with a
+	 * tool in flight the run is aborted (Pi aborts its tools too) and the message
+	 * becomes the child's next prompt once it is idle; that abort never ends the
+	 * task. Without a tool in flight the message is steered. Undefined when the
+	 * task is not running here.
+	 */
+	interrupt(id: string, message: string): "interrupted" | "steered" | undefined {
+		const live = this.live.get(id);
+		const task = this.store.get(id);
+		if (!live || live.terminal || !task || isFinished(task.status)) return undefined;
+		if (live.interrupt) {
+			live.interrupt.messages.push(message);
+			return "interrupted";
+		}
+		const tool = live.inFlightTools.values().next().value;
+		if (!tool) return this.steer(id, message) ? "steered" : undefined;
+		const interrupt = { messages: [message] };
+		live.interrupt = interrupt;
+		this.store.apply(id, { type: TASK_EVENT.NOTE, text: `interrupted ${tool.name} to deliver an urgent message` }, this.deps.now());
+		// Pi answers `abort` only once the run is idle, after its agent_end and agent_settled.
+		void this.send(id, { type: "abort" }).then((response) => {
+			if (this.live.get(id) !== live || live.terminal || live.interrupt !== interrupt) return;
+			live.interrupt = undefined;
+			const text = interrupt.messages.join("\n\n");
+			if (response.success === false) {
+				this.steer(id, text);
+				return;
+			}
+			void this.send(id, { type: "prompt", message: text }).then((prompted) => {
+				if (prompted.success === false) this.requestStop(id, TASK_STATUS.FAILED, `could not deliver an urgent message: ${String(prompted.error ?? "prompt rejected")}`);
+			});
+		});
+		return "interrupted";
+	}
+
+	/** S19: the oldest tool call still in flight in a live task of this runner. */
+	runningTool(id: string): RunningTool | undefined {
+		const live = this.live.get(id);
+		if (!live || live.terminal) return undefined;
+		const tool = live.inFlightTools.values().next().value;
+		return tool ? { ...tool } : undefined;
+	}
+
+	/**
+	 * S18: asks the verifier for its verdict instead of killing it silently, then
+	 * stops it after a grace, keeping its last answer text as the result.
+	 */
+	private demandVerdict(id: string, live: LiveTask, message: string, reason: string): void {
+		live.verdictDemanded = true;
+		live.cancelVerdict();
+		this.interrupt(id, message);
+		live.cancelVerdict = this.deps.schedule(() => {
+			if (this.live.get(id) !== live || live.terminal) return;
+			if (!this.store.get(id)?.result) {
+				const answer = this.store.thread(id).items.findLast((item) => item.kind === THREAD_ITEM.TEXT);
+				if (answer?.kind === THREAD_ITEM.TEXT) this.store.update(id, { result: answer.text });
+			}
+			this.requestStop(id, TASK_STATUS.TIMED_OUT, reason);
+		}, VERDICT_GRACE_MS);
+	}
+
 	private pump(): void {
 		while (this.live.size < this.limits.maxConcurrency && this.queue.length > 0) {
 			const entry = this.queue.shift();
@@ -781,22 +1030,35 @@ export class AgentRunner {
 		// Do not forward stale legacy child selection or authorization.
 		delete env.GENTLE_PI_SDD_REMEDIATION_PLAN;
 		delete env.GENTLE_PI_RESEARCH_SELECTION;
-		if (request.agent.name === "gentle-ai-verify") env.GENTLE_PI_VERIFIER_PREPARER = fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url));
-		else delete env.GENTLE_PI_VERIFIER_PREPARER;
-		const tools = requestedTools(request);
+		if (request.agent.name === VERIFIER_AGENT) {
+			env.GENTLE_PI_VERIFIER_PREPARER = fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url));
+			env.GENTLE_PI_VERIFIER_PROBE_RUNNER = fileURLToPath(new URL("../scripts/run-probe.mjs", import.meta.url));
+		} else {
+			delete env.GENTLE_PI_VERIFIER_PREPARER;
+			delete env.GENTLE_PI_VERIFIER_PROBE_RUNNER;
+		}
+		delete env[CHILD_JOBS_ENV];
 		if (request.agent.tools.includes("bash_background")) {
 			const policy = resolveBackgroundSubagentsPolicy(request.cwd, { env: request.env, gentlePiConfigHome: gentlePiConfigHome(request.env) });
-			if (policy.policy === "off") {
+			if (policy.policy === "on") {
+				// Admission passed: the child registers its own private job tools and is
+				// trusted to report job state for the settlement drain.
+				env[CHILD_JOBS_ENV] = "1";
+			} else if (request.agent.name === VERIFIER_AGENT && installedByPackage(request.agent) && request.agent.tools.some((tool) => !CHILD_JOB_TOOLS.has(tool))) {
+				// The packaged verifier still runs without its job tools: its prompt
+				// reports every server-dependent probe unverified with its command.
+				// An empty remainder fails below instead: no --tools would give the
+				// child Pi's default tools (edit, write), not an allowlist.
+				request = { ...request, agent: { ...request.agent, tools: request.agent.tools.filter((tool) => !CHILD_JOB_TOOLS.has(tool)) } };
+			} else {
 				const file = policy.source === "global_file" ? policy.globalFile : policy.projectFile;
 				this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
 				this.finish(id, TASK_STATUS.FAILED, `could not start pi: explicit tool bash_background requires background-subagents policy on. Set ${file} to {"schema":"gentle-pi.background-subagents/v1","policy":"on"}; inspect or change policy with /gentle:background-subagents enable|disable|status.`);
 				return;
 			}
-			// Admission passed: the child registers its own private job tools and is
-			// trusted to report job state for the settlement drain.
-			env[CHILD_JOBS_ENV] = "1";
-		} else delete env[CHILD_JOBS_ENV];
-		if (tools !== undefined) env[REQUESTED_TOOLS_ENV] = tools;
+		}
+		const { tools, missing } = requestedTools(request);
+		if (tools.length) env[REQUESTED_TOOLS_ENV] = tools.join(",");
 		else delete env[REQUESTED_TOOLS_ENV];
 		if (dropsSkillsCatalog(request.agent)) env[CHILD_SKILLS_CATALOG_ENV] = "1";
 		else delete env[CHILD_SKILLS_CATALOG_ENV];
@@ -824,6 +1086,7 @@ export class AgentRunner {
 		// instead of asking the parent. Best effort: without it the child keeps
 		// the inherited TMPDIR.
 		let scratchDir: string | undefined;
+		let scratchIdentity: LiveTask["scratchIdentity"];
 		try {
 			const inherited = request.env.TMPDIR?.trim();
 			// A relative TMPDIR would resolve against this process, not the child cwd.
@@ -834,12 +1097,21 @@ export class AgentRunner {
 			try { chmodSync(scratchDir, DIR_MODE); } catch { /* best effort */ }
 			env.TMPDIR = scratchDir;
 			if (this.processControl.platform === "win32") { env.TMP = scratchDir; env.TEMP = scratchDir; }
+			try {
+				const created = statSync(scratchDir);
+				scratchIdentity = { realPath: realpathSync(scratchDir), dev: created.dev, ino: created.ino };
+			} catch { /* Without an identity the assignment is reported unavailable, never guessed. */ }
 		} catch { scratchDir = undefined; }
+		if (request.agent.name === VERIFIER_AGENT) {
+			// A default for local stdio servers, not an override of server env or CLI flags.
+			if (scratchDir && scratchIdentity) env.PLAYWRIGHT_MCP_OUTPUT_DIR = join(scratchDir, ".playwright-mcp");
+			else delete env.PLAYWRIGHT_MCP_OUTPUT_DIR;
+		}
 		let child: ChildLike;
 		const launch = this.launchRequest(id, request);
 		try {
 			const pi = this.deps.resolvePi?.() ?? this.deps.pi;
-			child = this.deps.spawn(pi.command, [...pi.args, ...childArguments(launch.request, instructionsTransportPath)], {
+			child = this.deps.spawn(pi.command, [...rpcNodeArgs(pi), ...childArguments(launch.request, instructionsTransportPath)], {
 				cwd: request.cwd,
 				env,
 				detached,
@@ -857,7 +1129,8 @@ export class AgentRunner {
 		}
 		launch.announce?.();
 		const processGroup = detached && typeof child.pid === "number" && child.pid > 0 ? child.pid : undefined;
-		const live: LiveTask = { child, sawRunEvent: false, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
+		const live: LiveTask = { child, sawRunEvent: false, verifier: request.agent.name === VERIFIER_AGENT, cancelVerdict: () => {}, mutationStarts: new Map(), inFlightTools: new Map(), argumentProgress: new ToolArgumentProgress(), pending: new Map(), queries: new Map(), replies: new Map(), cancelStall: () => {}, cancelGrace: () => {}, processGroup, terminal: undefined, childExit: undefined, childExitSignal: undefined, instructionsTransportDir, scratchDir, scratchIdentity, cleanupDeadlineAt: undefined, quarantined: false, nextId: 0, ipcClosed: false, acknowledgedIpcIds: new Set(), acknowledgedIpcOrder: [], stderrTail: "" };
+		if (request.mode === AGENT_MODE.BACKGROUND) live.toolCycles = new AgentToolCycles();
 		if (request.prepareResponseObservations) {
 			let ready = false;
 			live.observationPreparation = () => ready;
@@ -878,6 +1151,19 @@ export class AgentRunner {
 			);
 		}
 		this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
+		if (missing.length) {
+			this.store.apply(id, { type: TASK_EVENT.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + missing.join(", ") }, this.deps.now());
+		}
+		const { name, tools: declared } = request.agent;
+		if (request.mcpTools?.length && !this.warnedImplicitMcp.has(name)
+			&& (declared.includes("codemode") || declared.includes("tool_search"))
+			&& !declared.some(tool => tool === "mcp" || tool.startsWith("mcp__"))) {
+			this.warnedImplicitMcp.add(name);
+			this.store.apply(id, {
+				type: TASK_EVENT.NOTE,
+				text: `Agent ${JSON.stringify(name)}: codemode and tool_search no longer grant implicit MCP access. Add only the required registered ID (mcp__server__tool) to this agent in .pi/gentle-ai/tools.json (project) or tools.json in the Gentle AI config home (global).`,
+			}, this.deps.now());
+		}
 		child.channel?.unref?.();
 		child.on("error", (error) => this.childError(id, error));
 		child.on("message", (value) => this.receiveChildMessage(id, value));
@@ -896,9 +1182,23 @@ export class AgentRunner {
 		}
 		child.stdin.on("error", () => {});
 		this.armStall(id, live);
+		const budget = this.limits.verifyBudgetMs;
+		if (live.verifier && budget) {
+			live.cancelVerdict = this.deps.schedule(() => {
+				if (this.live.get(id) !== live || live.terminal || live.verdictDemanded) return;
+				this.demandVerdict(id, live, VERIFY_BUDGET_MESSAGE, `verification budget of ${Math.round(budget / 60_000)} min exhausted; no verdict ${VERDICT_GRACE_MS / 60_000} min after asking for one`);
+			}, budget);
+		}
 		const lines = new JsonLines((value) => this.receive(id, request, value));
-		child.stdout.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => lines.push(chunk));
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (live.terminal || this.live.get(id) !== live) return;
+			try {
+				lines.push(chunk);
+			} catch (error) {
+				// Handler errors can contain provider data. Report only the failure stage.
+				this.requestStop(id, TASK_STATUS.FAILED, error instanceof RpcLineTooLongError ? error.message : "RPC event processing failed");
+			}
+		});
 		child.stderr?.setEncoding("utf8");
 		child.stderr?.on("data", (chunk: string) => {
 			const tail = live.stderrTail + chunk;
@@ -907,9 +1207,14 @@ export class AgentRunner {
 		void this.send(id, { type: "get_state" }).then((response) => {
 			const data = response.data as { sessionFile?: unknown; model?: { provider?: unknown; id?: unknown } | null; thinkingLevel?: unknown } | undefined;
 			if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return;
+			const switching = !!live.triedModels?.size;
 			const resolved: Partial<TaskRecord> = {};
 			if (this.canAdvanceLastStep(id, ["starting"])) resolved.lastStep = "pi ready";
 			if (typeof data.sessionFile === "string" && data.sessionFile) resolved.sessionPath = data.sessionFile;
+			if (switching) {
+				if (resolved.sessionPath) this.store.update(id, { sessionPath: resolved.sessionPath });
+				return;
+			}
 			if (data.model === null) resolved.model = "default";
 			else if (typeof data.model?.provider === "string" && data.model.provider && typeof data.model.id === "string" && data.model.id) {
 				resolved.model = formatModelRef({ provider: data.model.provider, id: data.model.id });
@@ -919,7 +1224,7 @@ export class AgentRunner {
 		});
 		void this.send(id, { type: "prompt", message: promptText(request) }).then((response) => {
 			if (response.success === false) {
-				this.requestStop(id, TASK_STATUS.FAILED, String(response.error ?? "prompt rejected"));
+				this.rejectInitialPrompt(id, request, live, response.error);
 				return;
 			}
 			if (!live.terminal && this.live.get(id) === live && this.canAdvanceLastStep(id, ["starting", "pi ready"])) this.store.update(id, { lastStep: "prompt accepted" });
@@ -946,7 +1251,7 @@ export class AgentRunner {
 	// A finished tool call returns the task to idle silence.
 	private armStall(id: string, live: LiveTask): void {
 		live.cancelStall();
-		const tool = live.inFlightTools.values().next().value;
+		const tool = live.inFlightTools.values().next().value?.name;
 		const base = tool === undefined ? this.limits.stallTimeoutMs : Math.max(this.limits.toolStallTimeoutMs ?? this.limits.stallTimeoutMs, this.limits.stallTimeoutMs);
 		const now = this.deps.now();
 		let queryWait = 0;
@@ -959,6 +1264,11 @@ export class AgentRunner {
 			if (tool === undefined) {
 				const boundary = lastStep === "prompt accepted" && !live.sawRunEvent ? `; no first run event received for model: ${this.store.get(id)?.model}` : "";
 				this.requestStop(id, TASK_STATUS.TIMED_OUT, `stalled for ${minutes} min after: ${lastStep}${boundary}${this.stderrSuffix(live)}`);
+			}
+			else if (live.verifier && !live.verdictDemanded) {
+				// S18: a stuck probe is interrupted and the verifier asked for its verdict, never killed silently.
+				this.demandVerdict(id, live, `The probe running in tool "${tool}" made no progress for ${minutes} min and was interrupted: stop running probes and return your verdict now: what passed, what failed, and the exact checks left unrun.`,
+					`stalled for ${minutes} min with tool "${tool}" still running after: ${lastStep}; no verdict ${VERDICT_GRACE_MS / 60_000} min after the interrupt${this.stderrSuffix(live)}`);
 			}
 			else this.requestStop(id, TASK_STATUS.TIMED_OUT, `stalled for ${minutes} min with tool "${tool}" still running after: ${lastStep}${this.stderrSuffix(live)}`);
 		}, budget);
@@ -991,7 +1301,7 @@ export class AgentRunner {
 	 * when the error would repeat on any model or nothing is left: the caller
 	 * then fails the task as before.
 	 */
-	private fallBack(id: string, request: TaskRequest, live: LiveTask): boolean {
+	private fallBack(id: string, request: TaskRequest, live: LiveTask, initial = false): boolean {
 		const chain = request.fallbacks ?? [];
 		const category = live.errorCategory;
 		if (!chain.length || live.terminal || !shouldFallBack(category)) return false;
@@ -1042,10 +1352,26 @@ export class AgentRunner {
 			const updated = this.store.get(id);
 			try { if (updated) this.hooks.onFallback?.(updated, { from: current ?? "default", to, category: category! }); }
 			catch { /* A notice failure must not stop the switch. */ }
-			const resumed = await this.send(id, { type: "prompt", message: fallbackContinuePrompt(current, to, category!) });
+			const message = initial ? promptText(request) : fallbackContinuePrompt(current, to, category!);
+			const resumed = await this.send(id, { type: "prompt", message });
+			if (initial && resumed.success === false) return this.rejectInitialPrompt(id, request, live, resumed.error);
 			if (resumed.success === false) fail(`could not continue on ${to}: ${String(resumed.error ?? "prompt rejected")}`);
 		})().catch((error) => fail(`could not continue: ${error instanceof Error ? error.message : String(error)}`));
 		return true;
+	}
+
+	// Pi rejects missing credentials during prompt preflight, before it records
+	// the task. A continuation would leave the next model without instructions.
+	private rejectInitialPrompt(id: string, request: TaskRequest, live: LiveTask, error: unknown): void {
+		if (live.terminal || this.live.get(id) !== live) return;
+		let reason = String(error ?? "prompt rejected");
+		if (!live.sawRunEvent && /^No API key found for /i.test(reason)) {
+			live.errorCategory = "auth";
+			if (this.fallBack(id, request, live, true)) return;
+			const model = this.store.get(id)?.model ?? "default";
+			reason = `No API key found for ${model}. Check provider login and model_profiles in .pi/subagents.json or your profile's subagents.json. No configured fallback is available.`;
+		}
+		this.requestStop(id, TASK_STATUS.FAILED, reason);
 	}
 
 	private send(id: string, command: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -1245,17 +1571,27 @@ export class AgentRunner {
 				}
 				continue; // Separate from store persistence, UI totals and notifications.
 			}
+			// The run an urgent message aborted ends without ending the task (S19).
+			if (live.interrupt && ((event.type === TASK_EVENT.AGENT_END && event.outcome === "aborted") || event.type === TASK_EVENT.AGENT_SETTLED)) continue;
 			live.sawRunEvent = true;
 			if (event.type === TASK_EVENT.AGENT_END) live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
 			this.store.apply(id, event, this.deps.now());
+			if (event.type === TASK_EVENT.TOOL_UPDATE) {
+				const running = live.inFlightTools.get(event.callId);
+				if (running) running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
+			}
 			if (event.type === TASK_EVENT.TOOL_START && event.callId) {
-				live.inFlightTools.set(event.callId, event.name);
+				const shown = typeof event.args.command === "string" ? event.args.command : JSON.stringify(event.args);
+				const tool = { name: event.name, startedAt: this.deps.now(), command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "" };
+				live.inFlightTools.set(event.callId, tool);
+				live.toolCycles?.start(tool, event.name, event.args);
 				live.mutationStarts.delete(event.callId);
 				if ((event.name === "write" || event.name === "edit") && typeof event.args.path === "string" && event.args.path.trim()) {
 					live.mutationStarts.set(event.callId, { toolName: event.name, toolCallId: event.callId, path: event.args.path });
 				}
 			}
 			if (event.type === TASK_EVENT.TOOL_END) {
+				const period = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError);
 				live.inFlightTools.delete(event.callId);
 				const mutation = live.mutationStarts.get(event.callId);
 				live.mutationStarts.delete(event.callId);
@@ -1267,6 +1603,10 @@ export class AgentRunner {
 						void Promise.resolve(this.hooks.onSuccessfulMutation?.(task, observed)).catch(() => {});
 					}
 					catch { /* Bookkeeping failure must not rewrite a successful tool or stop the child. */ }
+				}
+				if (period) {
+					this.requestStop(id, TASK_STATUS.FAILED, `Stopped a repetitive tool-call loop (period ${period}): inputs and results did not change.`, true);
+					return;
 				}
 			}
 			if (event.type === TASK_EVENT.ASK) void this.answer(id, request, live, event.request, raw);
@@ -1283,10 +1623,12 @@ export class AgentRunner {
 	}
 
 	// Task-mode subagents may ask the human through the host; background ones
-	// get their dialog cancelled so they never block on nobody.
+	// get their dialog cancelled so they never block on nobody. #3612: the
+	// outside-path confirmation goes to the host in both modes; a host without
+	// a UI cancels it, and a background child waits only while the human answers.
 	private async answer(id: string, request: TaskRequest, live: LiveTask, ask: AskRequest, raw: Record<string, unknown>): Promise<void> {
 		let answer: AskAnswer = { cancelled: true };
-		if (request.mode === "task") {
+		if (request.mode === "task" || (ask.method === "confirm" && ask.title === PATH_CONSENT_TITLE)) {
 			try {
 				answer = await this.hooks.askUser(id, ask, raw);
 			} catch {
@@ -1465,6 +1807,7 @@ export class AgentRunner {
 		live.permissionBroker?.close();
 		this.closeIpc(live);
 		live.cancelStall();
+		live.cancelVerdict();
 		live.cancelGrace();
 		live.drain?.cancel();
 		live.drain = undefined;

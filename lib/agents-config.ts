@@ -77,6 +77,8 @@ export interface AgentsConfig {
 	modelProfiles: Record<string, ModelProfile>;
 	stallTimeoutMs: number;
 	toolStallTimeoutMs: number;
+	/** Total run time of a `gentle-ai-verify` child before it is asked for its verdict (`verify_budget_minutes`). */
+	verifyBudgetMs: number;
 	maxConcurrency: number;
 	historyMaxTasks: number;
 	/** UTF-8 bytes of a child report delivered into the parent's context (`report_max_bytes`); subagent_result always returns the full text. */
@@ -117,6 +119,7 @@ export interface Frontmatter {
 
 const DEFAULT_STALL_TIMEOUT_MS = 4 * 60_000;
 const DEFAULT_TOOL_STALL_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_VERIFY_BUDGET_MINUTES = 60;
 const DEFAULT_MAX_CONCURRENCY = 5;
 const DEFAULT_HISTORY_MAX_TASKS = 200;
 const THINKING_LEVELS: readonly string[] = ROUTING_THINKING_LEVELS;
@@ -196,6 +199,21 @@ const KNOWN_AGENT_FRONTMATTER_KEYS: readonly string[] = ["name", "description", 
 // gentle-shell#3386: a key nothing reads (for example `extensions:`) used to be dropped silently.
 export function unknownFrontmatterKeys(text: string): string[] {
 	return Object.keys(parseFrontmatter(text).data).filter((key) => !KNOWN_AGENT_FRONTMATTER_KEYS.includes(key));
+}
+
+// Pi 1.6/1.8 createMcpToolName caps IDs at 64, including the _<8 hex> suffix.
+export function piTruncationSuffix(name: string) {
+	return name.length === 64 ? /_[0-9a-f]{8}$/.exec(name) : null;
+}
+
+export function isExactMcpId(name: string): boolean {
+	return name.startsWith("mcp__") && (name.includes("__", "mcp__".length) || piTruncationSuffix(name) !== null);
+}
+
+export const LOCAL_TOOLS_MARKER = "# gentle-shell: local tools";
+
+export function hasLocalToolsPolicy(text: string): boolean {
+	return text.startsWith("---") && text.split(/\r?\n---/, 1)[0].split(/\r?\n/).includes(LOCAL_TOOLS_MARKER);
 }
 
 export function parseAgentDefinition(text: string, filePath: string, scope: AgentScope): AgentDefinition | AgentDefinitionError {
@@ -297,7 +315,11 @@ export function discoverAgentsIn(roots: DiscoveryRoots, directories: readonly Ag
 			else {
 				for (const key of unknownFrontmatterKeys(text)) overlays.notices.push(`${filePath}: unknown frontmatter key "${key}" is ignored`);
 				const tools = applyToolOverlay(parsed.tools, overlays.entries[parsed.name]);
-				agents.set(parsed.name, { ...parsed, tools });
+				// Empty lists normally select runner defaults. A restricted copy
+				// whose last grant was removed by an overlay must not inherit them.
+				if (!tools.length && hasLocalToolsPolicy(text)) {
+					agents.set(parsed.name, { ...parsed, tools: ['"*": false'] });
+				} else agents.set(parsed.name, { ...parsed, tools });
 				sources.set(parsed.name, source);
 			}
 		}
@@ -359,6 +381,7 @@ export function parseAgentsConfig(global: RawConfig, project: RawConfig): Agents
 		// longer ceiling; the idle budget still bounds a genuinely quiet child and
 		// remains the hard floor for this one.
 		toolStallTimeoutMs: Math.max(positiveInteger(merged.tool_stall_timeout_ms, DEFAULT_TOOL_STALL_TIMEOUT_MS), stallTimeoutMs),
+		verifyBudgetMs: positiveInteger(merged.verify_budget_minutes, DEFAULT_VERIFY_BUDGET_MINUTES) * 60_000,
 		maxConcurrency: positiveInteger(merged.max_concurrency, DEFAULT_MAX_CONCURRENCY),
 		historyMaxTasks: positiveInteger(merged.history_max_tasks, DEFAULT_HISTORY_MAX_TASKS),
 		reportMaxBytes: positiveInteger(merged.report_max_bytes, DEFAULT_REPORT_MAX_BYTES),

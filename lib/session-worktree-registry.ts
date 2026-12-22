@@ -2,9 +2,14 @@ import { execFileSync } from "node:child_process";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isInteractiveRpcHost } from "./rpc-host.ts";
 
 export const SESSION_WORKTREE_ENTRY = "gentle-pi.session-worktree/v1";
 export const SESSION_WORKTREE_CHANGED = "gentle-pi:session-worktree-changed";
+// A session pins its Git clone at startup and never adopts a replacement in
+// place (git init in a subdirectory, a moved .git). Reloading rebuilds that
+// authority from the current cwd, so guards that fail closed on drift say so.
+export const SESSION_GIT_DRIFT_RECOVERY = "If this session's Git repository was replaced (for example by git init in a subdirectory), run /reload to rebind the session to the current repository (it stops running subagents), or start a new session there.";
 export interface WorktreeIdentity { root: string; commonDir: string }
 export type WorktreeResolver = (path: string, cwd: string) => WorktreeIdentity | undefined;
 interface SessionReader {
@@ -42,7 +47,14 @@ export function resolveSessionWorktreeWithGit(path: string, cwd: string, run: ty
 		const directory = canonicalDirectory(path, cwd);
 		// Ambient Git routing must not redirect a path into another repository.
 		const env = worktreeGitEnvironment();
-		const git = (arg: string) => String(run("git", ["--no-optional-locks", "-C", directory, "rev-parse", "--path-format=absolute", arg], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, env })).replace(/\r?\n$/, "");
+		const git = (...args: string[]) => String(run("git", ["--no-optional-locks", "-C", directory, "rev-parse", "--path-format=absolute", ...args], { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true, env })).replace(/\r?\n$/, "");
+		// Windows paths cannot contain line breaks. Keep POSIX paths opaque.
+		const mode = process.argv.indexOf("--mode", 2);
+		if (process.platform === "win32" && mode >= 0 && isInteractiveRpcHost(process.argv[mode + 1] ?? "")) {
+			const paths = git("--show-toplevel", "--git-common-dir").split(/\r?\n/);
+			if (paths.length !== 2 || !paths.every(isAbsolute)) return undefined;
+			return { root: realpathSync(paths[0]!), commonDir: realpathSync(paths[1]!) };
+		}
 		return { root: realpathSync(git("--show-toplevel")), commonDir: realpathSync(git("--git-common-dir")) };
 	} catch {
 		return undefined;
@@ -167,7 +179,7 @@ export class SessionWorktreeRegistry {
 		// Never adopt a requested target, or replace an already established clone.
 		const current = this.resolver(this.cwd, this.cwd);
 		if (this.identity && (!current || current.root !== this.identity.root || current.commonDir !== this.identity.commonDir)) {
-			throw new Error("Session Git identity changed; cannot register a worktree.");
+			throw new Error(`Session Git identity changed; cannot register a worktree. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		}
 		if (!this.identity && current) this.identity = { ...current };
 		return this.identity;

@@ -19,6 +19,8 @@ function fixture(t: test.TestContext) {
 	let replacedMarker = false;
 	let whoamiUser: string | undefined;
 	let foreignPath: string | undefined;
+	// When set, a boundary directory reads back a non-private (unprotected) DACL until it is enforced.
+	let nonPrivateUntilEnforced = false;
 	const probes = { user: 0, whoami: 0, administrator: 0, owner: [] as string[], dacl: [] as string[], enforce: [] as string[], sddl: [] as string[] };
 	const native = fs.realpathSync.native;
 	t.mock.method(fs.realpathSync, "native", (path: string) =>
@@ -42,8 +44,9 @@ function fixture(t: test.TestContext) {
 					probes.owner.push(request.path); probes.dacl.push(request.path);
 					const directory = request.kind === "directory";
 					const flags = directory ? "OICI" : "ID";
+					const protection = directory && !(nonPrivateUntilEnforced && !probes.enforce.includes(request.path)) ? "P" : "";
 					return { index, owner: (replacedMarker && request.path.endsWith(".owner.json")) || request.path === foreignPath ? "S-1-5-21-9-8-7-1002" : user,
-						dacl: `D:${directory ? "P" : ""}(A;${flags};FA;;;${user})(A;${flags};FA;;;SY)(A;${flags};FA;;;BA)` };
+						dacl: `D:${protection}(A;${flags};FA;;;${user})(A;${flags};FA;;;SY)(A;${flags};FA;;;BA)` };
 				}) });
 			}
 			if (script.includes("SetAccessControl")) {
@@ -68,6 +71,7 @@ function fixture(t: test.TestContext) {
 		failIdentity: (kind: string) => { identityFailure = kind; },
 		disagreeWhoami: () => { whoamiUser = "S-1-5-21-7-7-7-1003"; },
 		foreignOwner: (path: string) => { foreignPath = path; },
+		nonPrivateBoundary: () => { nonPrivateUntilEnforced = true; },
 		replaceMarker: () => { replacedMarker = true; } };
 }
 
@@ -91,6 +95,7 @@ test("Windows creation refreshes identity at each boundary and preserves every f
 
 test("Windows preparation retains fresh pre-write and post-write owner/DACL checks", (t) => {
 	const f = fixture(t);
+	f.nonPrivateBoundary();
 	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
 	assert.equal(f.probes.user, 4, "one pre-write identity batch plus one fresh read-back per directory");
 	assert.equal(f.probes.whoami, 0);
@@ -107,10 +112,24 @@ test("Windows preparation takes its identity from the probe that reads owners ba
 	// whoami and the .NET token can only disagree in theory; preparation must
 	// not depend on a second identity source it never re-reads.
 	f.disagreeWhoami();
+	f.nonPrivateBoundary();
 	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
 	assert.equal(f.probes.whoami, 0);
 	assert.deepEqual(f.probes.enforce, f.boundary);
 	for (const sddl of f.probes.sddl) assert.match(sddl, /^D:P\(A;OICI;FA;;;S-1-5-21-1-2-3-1001\)/);
+});
+
+// #3676: rewriting an inheritable DACL re-propagates it through the whole Git common directory;
+// a boundary the pre-write probe already reads back as exactly private is kept as is.
+test("Windows preparation keeps an already-private boundary without rewriting any DACL", (t) => {
+	const f = fixture(t);
+	assert.equal(prepareCandidateOwnerParent(f.commonDir, "win32"), f.parent);
+	assert.equal(f.probes.user, 1, "one identity batch, no read-back after a rewrite");
+	assert.equal(f.probes.whoami, 0);
+	assert.equal(f.probes.administrator, 1);
+	assert.deepEqual(f.probes.owner, f.boundary);
+	assert.deepEqual(f.probes.dacl, f.boundary);
+	assert.deepEqual(f.probes.enforce, []);
 });
 
 for (const index of [0, 1, 2]) test(`Windows preparation rejects a foreign owner at boundary ${index} before rewriting any DACL`, (t) => {

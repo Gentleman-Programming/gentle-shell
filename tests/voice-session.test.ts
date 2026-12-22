@@ -402,6 +402,21 @@ test("a transcript split inside UTF-8 characters at any byte is decoded exactly"
 	}
 });
 
+test("a session forwards the silence opt-in and retains the autonomous transcript", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const run = scripted(fixture, { stopOnSilence: true });
+	const started = run.session.start();
+	await run.until(() => run.workers.length === 1);
+	run.worker().say({ type: "recording" });
+	await started;
+	run.worker().say({ type: "transcribing" });
+	run.worker().say({ type: "result", text: "finished", truncated: false });
+	run.worker().exit();
+	await run.until(() => run.session.state === "finished");
+	assert.deepEqual(await run.session.stop(), { text: "finished", truncated: false });
+	assert.equal(run.worker().received[0]!.stopOnSilence, true);
+});
+
 test("a transcript produced by the recording limit is returned by a later stop", async (t) => {
 	const fixture = await installFixture(t, "linux-x64");
 	const run = scripted(fixture, { maxRecordingMs: 1000 });
@@ -431,4 +446,41 @@ test("the real worker process records and transcribes through fake installed mod
 	await cancelled.cancel();
 	assert.equal(cancelled.state, "finished");
 	await rejectsWith(cancelled.stop(), "cancelled");
+});
+
+// ---- Live partials (S3) ----
+
+test("onPartial forwards live partials and the start request enables them", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const partials: string[] = [];
+	const run = scripted(fixture, { onPartial: (text) => partials.push(text) });
+	const starting = run.session.start();
+	await run.until(() => run.workers.length === 1);
+	run.worker().say({ type: "recording" });
+	await starting;
+	assert.equal(run.worker().received[0]!.stopOnSilence, undefined);
+	assert.equal(run.worker().received[0]!.partials, true);
+	run.worker().say({ type: "partial", text: "hola" });
+	run.worker().say({ type: "partial", text: "hola mundo" });
+	await run.until(() => partials.length === 2);
+	assert.deepEqual(partials, ["hola", "hola mundo"]);
+	const stopping = run.session.stop();
+	run.worker().say({ type: "transcribing" });
+	run.worker().say({ type: "result", text: "hola mundo", truncated: false });
+	assert.deepEqual(await stopping, { text: "hola mundo", truncated: false });
+});
+
+test("partial messages without a callback are ignored and many partial lines do not abort the protocol", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const run = scripted(fixture);
+	const starting = run.session.start();
+	await run.until(() => run.workers.length === 1);
+	run.worker().say({ type: "recording" });
+	await starting;
+	assert.equal(run.worker().received[0]!.partials, false);
+	for (let i = 0; i < 40; i++) run.worker().say({ type: "partial", text: `p${i}` });
+	const stopping = run.session.stop();
+	run.worker().say({ type: "transcribing" });
+	run.worker().say({ type: "result", text: "final", truncated: false });
+	assert.deepEqual(await stopping, { text: "final", truncated: false });
 });

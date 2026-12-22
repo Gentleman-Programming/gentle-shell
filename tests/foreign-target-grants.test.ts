@@ -10,6 +10,13 @@ function context(confirm?: () => Promise<boolean>) {
 	return { ctx, setId: (next: string) => { id = next; }, calls: () => calls };
 }
 
+test("foreign clone consent says later subagents may read and write the repository (#3612)", async () => {
+	const seen: string[] = [];
+	const ctx = { sessionManager: { getSessionId: () => "session-one" }, hasUI: true, ui: { confirm: async (title: string, message: string) => { seen.push(title, message); return true; } } };
+	await new ForeignTargetGrants().authorize(ctx as never, target);
+	assert.deepEqual(seen, ["Authorize foreign clone subagent", "Launch a subagent in /foreign? Git common directory: /foreign/.git. This grant applies only to this live session and clone, and lets later subagents of this session read and write in that repository."]);
+});
+
 test("foreign grant requires interactive consent and reuses only the same live session and clone", async () => {
 	const grants = new ForeignTargetGrants();
 	const h = context(async () => true);

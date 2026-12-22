@@ -555,3 +555,27 @@ test("trap-sourced, trap-cd and runtime-assembled trap payloads forfeit the chec
 		assert.equal(await call("bash", { command: "git check-ignore -v --no-index -- .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #5 on PR #3970 (gentle-shell#3962): an alias name assembled at
+// runtime (`alias "$a$b=cat"` with expand_aliases on) redefines `git`
+// with no literal `alias git=` text on the line, yet already allowed the
+// secret read in bash. Any segment whose effective head is `alias`
+// therefore forfeits the exemption line-wide, like `trap`/`eval`.
+test("runtime-assembled alias forfeits the check-ignore exemption (#3962, verifier #5 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"a=g; b=it; shopt -s expand_aliases\nalias \"$a$b=cat\"\ngit check-ignore .env.local",
+			"a=g; b=it; shopt -s expand_aliases\nbuiltin alias \"$a$b=cat\"\ngit check-ignore .env.local",
+			"a=g; b=it; shopt -s expand_aliases\ncommand alias \"$a$b=cat\"\ngit check-ignore .env.local",
+			"alias git=cat; git check-ignore .env.local",
+			"shopt -s expand_aliases\nalias git=cat\ngit check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: `alias` as an operand/argument is data, not a segment head.
+		assert.equal(await call("bash", { command: "git check-ignore alias .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "echo alias; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

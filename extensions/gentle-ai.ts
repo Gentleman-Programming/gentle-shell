@@ -3002,6 +3002,20 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// (`git check-ignore trap ...`) is data, not a segment head, and keeps
 	// the allowance.
 	const trapPresent = effectiveHeads.some((word) => commandName(word) === "trap");
+	// Any `alias` segment forfeits the exemption line-wide (verifier #5,
+	// PR #3970): the alias builtin can redefine `git` at runtime,
+	// including names assembled at runtime (`a=g; b=it; alias "$a$b=cat"`
+	// with `shopt -s expand_aliases`), where no literal `alias git=` text
+	// exists for the definition scans to see. This lexical guard cannot
+	// resolve alias expansion timing/content reliably, so the `alias`
+	// effective head itself forfeits (through `builtin`/`command` wrappers
+	// too, via effectiveCommandIndex). Benign alias definitions combined
+	// with `git check-ignore` become blocked too -- accepted allowance-only
+	// over-block (rare combo). `alias` as an operand (`git check-ignore
+	// alias ...`) or argument (`echo alias`) is data, not a segment head,
+	// and keeps the allowance; `unalias` only removes a definition, so its
+	// head does not forfeit on its own.
+	const aliasPresent = effectiveHeads.some((word) => commandName(word) === "alias");
 	// A variable-headed segment (`$n 'git() {...}'`, `"$1" ...`,
 	// `command $x ...`) runs whatever the variable holds — `eval`, `cd`, a
 	// redefined `git` — and can never be the plain `git` executable the
@@ -3019,7 +3033,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// still scan the raw line, so segment-start definitions are covered
 	// even where rejoining loses separator context.
 	const embeddedDefinitionPresent = detailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
-	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced || evalPresent || trapPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
+	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced || evalPresent || trapPresent || aliasPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
 	let directoryChanged = false;
 	for (const [segmentIndex, words] of segments.entries()) {
 		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);

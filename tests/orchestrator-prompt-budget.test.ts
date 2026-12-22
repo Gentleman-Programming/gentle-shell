@@ -137,7 +137,14 @@ const schemaDigests: Record<string, string> = {
 };
 for (const tool of selected) {
 	test(`${tool.name} schema retains its non-description contract`, () => {
-		const digest = createHash("sha256").update(JSON.stringify(withoutDescriptions(tool.parameters))).digest("hex");
+		const schema = withoutDescriptions(tool.parameters) as { properties: Record<string, unknown> };
+		if (tool.name === "subagent_run") {
+			// Pin the additive field independently and retain the entire legacy contract.
+			const { allowed_edit_surfaces, ...legacy } = schema.properties;
+			assert.deepEqual(allowed_edit_surfaces, { type: "array", items: { type: "string" }, minItems: 1 });
+			schema.properties = legacy;
+		}
+		const digest = createHash("sha256").update(JSON.stringify(schema)).digest("hex");
 		assert.equal(digest, schemaDigests[tool.name]);
 	});
 }

@@ -1224,7 +1224,19 @@ Overlay sources, lowest to highest precedence (the highest wins when one source 
 2. global — `tools.json` in the Gentle AI config home (next to `models.json`),
 3. project — `.pi/gentle-ai/tools.json`.
 
-`add` appends tools (deduplicated); `remove` removes tools, including ones the package ships, and removing an absent tool is a no-op. An invalid overlay file or entry is ignored and reported as a notice next to agent parse errors; an overlay entry naming an agent that does not exist is reported the same way. A tool name the child runtime does not provide is passed through and surfaced by the child's own missing-tools notice.
+`add` appends tools (deduplicated); `remove` removes tools, including ones the package ships, and removing an absent tool is a no-op. An invalid overlay file or entry is ignored and reported as a notice next to agent parse errors; an overlay entry naming an agent that does not exist is reported the same way. A non-MCP tool name the child runtime does not provide is passed through and surfaced by the child's own missing-tools notice.
+
+**MCP tools.** In an explicit allowlist, `codemode` and `tool_search` no longer grant implicit access to MCP servers. When the parent has active MCP tools, the first run of each affected agent per runner gets a note naming the agent and both overlay locations. No dialog opens and no grants are added. Use the project overlay for a project-specific grant; do not edit packaged agent files. To restore a needed capability, add its registered name, for example `mcp__codegraph__codegraph_explore`. This grants only that tool and the routes needed to find and call it. A bare `mcp__codegraph` grants matching tools in that namespace. An exact registered ID takes precedence over namespace expansion. Use registered IDs, not wildcard patterns. Selectors with no match in the parent produce a missing-tools note and grant no server tools.
+
+The explicit `mcp` sentinel grants **all MCP server tools registered in the parent when the task is submitted (not refreshed while queued)**, including tools that change state. Replace it with exact names in read-only profiles. MCP resource tools such as `read_mcp_resource` reach across servers and require separate explicit grants.
+
+A selector containing another `__` after `mcp__` is always exact-only. For example, `mcp__docs__other` cannot grant an entire server even if Pi reports that namespace and no tool currently has that ID. Otherwise removing one tool could silently grant its former ID access to unrelated tools. For a server whose normalized name contains `__`, list the full registered IDs you need, such as `mcp__docs__other__read`.
+
+The first separator alone does not prove ownership: sanitizing a server name can also produce `__`. Namespace grants must agree with Pi’s namespace metadata when available. Without it, use an exact ID for names with ambiguous separators or possible truncation.
+
+For long MCP names, copy the **complete registered ID**, including any hash suffix, rather than reconstructing it from the server and tool names. Pi can truncate the server name. A 64-character selector ending in an underscore and eight lowercase hexadecimal digits is always exact-only, even if the tool disappears. If a server namespace has that same shape, list its individual registered tool IDs instead. Other long server names can still match their full namespace when Pi confirms ownership and the retained name is consistent. Otherwise, use the exact ID.
+
+**Rolling back:** Back up both the global and project `tools.json` overlays before migrating. Before running or resuming agents on an older version, restore the matching overlays and recheck effective access. Older versions can drop exact IDs or interpret them as prefixes, and discovery tools may regain implicit access. If that access is unacceptable, do not resume those agents on the older version.
 
 ## Agent-model profiles
 

@@ -1,4 +1,5 @@
 import { fallbackNotice, MODEL_FALLBACK_ENTRY, profileFallbackChain, type FallbackChange } from "../lib/model-fallback-notice.ts";
+import { isExtensionContextActive, isStaleContextError } from "../lib/extension-ctx.ts";
 import { sharedCooldown } from "../lib/model-fallback-policy.ts";
 import { createOrchestratorFallback } from "../lib/orchestrator-fallback.ts";
 import type { ThinkingLevel } from "../lib/model-routing-authority.ts";
@@ -833,39 +834,52 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		ui?.notify(fallbackNotice(change, prices), "warning");
 	};
 	// One episode state per main session: a chain is walked once until a turn succeeds.
-	const orchestratorFallbacks = new Map<string, ReturnType<typeof createOrchestratorFallback>>();
+	const orchestratorFallbacks = new Map<string, { fallback: ReturnType<typeof createOrchestratorFallback>; setCtx: (next: ExtensionContext) => void }>();
 	const orchestratorFallbackFor = (ctx: ExtensionContext) => {
 		const sessionId = ctx.sessionManager.getSessionId() ?? "";
-		let fallback = orchestratorFallbacks.get(sessionId);
-		if (fallback) return fallback;
+		const existing = orchestratorFallbacks.get(sessionId);
+		if (existing) {
+			existing.setCtx(ctx);
+			return existing.fallback;
+		}
+		let currentCtx: ExtensionContext | undefined = ctx;
+		const activeCtx = (): ExtensionContext | undefined => (isExtensionContextActive(currentCtx) ? currentCtx : undefined);
 		const find = (model: string) => {
+			const liveCtx = activeCtx();
+			if (!liveCtx) return undefined;
 			const ref = parseModelRef(model);
-			return ref?.provider ? ctx.modelRegistry?.find(ref.provider, ref.id) : undefined;
+			return ref?.provider ? liveCtx.modelRegistry?.find(ref.provider, ref.id) : undefined;
 		};
-		fallback = createOrchestratorFallback({
+		const fallback = createOrchestratorFallback({
 			chain: () => {
+				const liveCtx = activeCtx();
+				if (!liveCtx) return [];
 				const configHome = gentlePiConfigHome(deps.env);
-				const resolution = resolveSessionProfile({ sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.sessionManager.getCwd(), configHome, resolveWorktree: deps.resolveWorktree, env: deps.env });
+				const resolution = resolveSessionProfile({ sessionId: liveCtx.sessionManager.getSessionId(), cwd: liveCtx.sessionManager.getCwd(), configHome, resolveWorktree: deps.resolveWorktree, env: deps.env });
 				return profileFallbackChain(configHome, resolution.kind === "explicit" ? resolution.name : resolution.profile?.name, "orchestrator");
 			},
-			current: () => (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
+			current: () => {
+				const liveCtx = activeCtx();
+				return liveCtx?.model ? `${liveCtx.model.provider}/${liveCtx.model.id}` : undefined;
+			},
 			available: (model) => find(model) !== undefined,
 			setModel: async (model) => {
 				const found = find(model);
 				return found ? pi.setModel(found) : false;
 			},
-			setThinking: (level) => pi.setThinkingLevel(level),
+			setThinking: (level) => { if (activeCtx()) pi.setThinkingLevel(level); },
 			// Unknown effort (an older host without the call) keeps each step's own effort only.
 			thinking: () => {
+				if (!activeCtx()) return undefined;
 				try { return typeof pi.getThinkingLevel === "function" ? pi.getThinkingLevel() as ThinkingLevel : undefined; }
 				catch { return undefined; }
 			},
-			announce: (change) => announceFallback(change, undefined),
-			resume: (message) => pi.sendUserMessage(message, { deliverAs: "followUp" }),
+			announce: (change) => { if (activeCtx()) announceFallback(change, undefined); },
+			resume: (message) => { if (activeCtx()) pi.sendUserMessage(message, { deliverAs: "followUp" }); },
 			cooldown: sharedCooldown(),
 			now: () => deps.now(),
 		});
-		orchestratorFallbacks.set(sessionId, fallback);
+		orchestratorFallbacks.set(sessionId, { fallback, setCtx: (next) => { currentCtx = next; } });
 		return fallback;
 	};
 	let host: { requestRender(): void } | undefined;
@@ -2121,7 +2135,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const messages = lastRunMessages;
 		lastRunMessages = [];
 		// A child's own failures are handled by the parent's runner, never by the child.
-		if (deps.env.GENTLE_PI_AGENTS_CHILD !== "1" && ctx) void orchestratorFallbackFor(ctx).onSettled(messages, { aborted: event?.aborted === true }).catch((error: unknown) => ui?.notify(`Model fallback failed: ${error instanceof Error ? error.message : String(error)}`, "error"));
+		if (deps.env.GENTLE_PI_AGENTS_CHILD !== "1" && isExtensionContextActive(ctx)) {
+			void orchestratorFallbackFor(ctx).onSettled(messages, { aborted: event?.aborted === true }).catch((error: unknown) => {
+				if (!isExtensionContextActive(ctx) || isStaleContextError(error)) return;
+				try { ui?.notify(`Model fallback failed: ${error instanceof Error ? error.message : String(error)}`, "error"); } catch { /* stale UI */ }
+			});
+		}
 	});
 	pi.on("turn_end", (_event, ctx) => { if (ownsInboundDisplay(ctx)) settleInboundDisplay(); flushAll(); });
 	pi.on("session_compact", scheduleBoundaryFlush);
@@ -3948,6 +3967,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		resetActivityPublish();
 		for (const view of overlays) { view.handleInput("q"); view.dispose(); }
 		overlays.clear();
+		orchestratorFallbacks.clear();
+		ui = undefined;
+		widgetCtx = undefined;
+		modelRegistry = undefined;
 		sessions = undefined;
 		stopVisualUpdates?.();
 		stopVisualUpdates = undefined;

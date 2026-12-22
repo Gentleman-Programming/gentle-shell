@@ -1,6 +1,7 @@
 import net from "node:net";
 import { posix, win32 } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isExtensionContextActive } from "../lib/extension-ctx.ts";
 import { HERDR_REPORTER_ENV } from "../lib/gentle-shell-launcher.ts";
 import { herdrAgentLabel, herdrDetected } from "../lib/herdr-activity.ts";
 
@@ -134,7 +135,8 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			publish();
 		});
 		pi.on("agent_settled", (_event, ctx) => {
-			if (!rootSession || ctx.isIdle?.() !== true) return;
+			if (!rootSession || !isExtensionContextActive(ctx)) return;
+			try { if (ctx.isIdle?.() !== true) return; } catch { return; }
 			agentActive = false;
 			publish();
 		});

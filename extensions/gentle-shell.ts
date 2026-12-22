@@ -1,4 +1,5 @@
 import { sharedCooldown, syncUsageCooldown } from "../lib/model-fallback-policy.ts";
+import { isExtensionContextActive } from "../lib/extension-ctx.ts";
 import { CustomEditor, keyHint, type ExtensionAPI, type ExtensionContext, type KeybindingsManager } from "@earendil-works/pi-coding-agent";
 import { isHomeOrBroadUserDirectory } from "../lib/bounded-writer-admission.ts";
 import { Editor, Image, Key, decodeKittyPrintable, getCapabilities, isKeyRelease, matchesKey, parseKey, truncateToWidth, visibleWidth, type Component, type EditorTheme, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -3921,12 +3922,19 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		// Pi clears its own run-active flag before emitting agent_settled, so
 		// this is normally idle; if a run is somehow still in flight the prompt
 		// stays working and the pending text waits for the next settle.
-		if (!ctx.isIdle()) return;
+		if (!isExtensionContextActive(ctx)) return;
+		let sessionId: string | undefined;
+		try {
+			if (!ctx.isIdle()) return;
+			sessionId = ctx.sessionManager.getSessionId();
+		} catch {
+			return;
+		}
 		// Covers both a normal finish and an aborted turn settling idle: the
 		// input falls back to the generic "working…" label until the next
 		// turn's own agent_start clears it again (belt-and-suspenders with the
 		// clear above).
-		oddPhaseRegistry.clear(ctx.sessionManager.getSessionId());
+		oddPhaseRegistry.clear(sessionId);
 		prompt?.setWorking(false);
 		if (pendingQueuedText === undefined) return;
 		const queued = pendingQueuedText;

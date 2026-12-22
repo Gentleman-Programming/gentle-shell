@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { HERDR_TASK_SUMMARY_CHANGED, resolveHerdrTaskSummarySettings } from "../lib/herdr-task-summary-policy.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isExtensionContextActive } from "../lib/extension-ctx.ts";
 import { activitySummary, ActivityPublisher, createActivityColumns, herdrDetected, metadataTransport } from "../lib/herdr-activity.ts";
 import { replayTodo, type TodoState } from "../lib/shell-todo.ts";
 
@@ -31,7 +32,10 @@ export function createHerdrActivityExtension(options: ActivityOptions = {}) {
 		let active = false;
 		let refreshAt = 0;
 		const columns = options.columns ?? createActivityColumns(env.HERDR_SOCKET_PATH!, options.now);
-		const owns = (ctx: ExtensionContext) => owner !== undefined && ctx.sessionManager.getSessionId() === owner;
+		const owns = (ctx: ExtensionContext) => {
+			if (owner === undefined) return false;
+			try { return ctx.sessionManager.getSessionId() === owner; } catch { return false; }
+		};
 		const publish = () => {
 			if (!active || !publisher || !enabled) return;
 			const now = (options.now ?? Date.now)();
@@ -89,7 +93,7 @@ export function createHerdrActivityExtension(options: ActivityOptions = {}) {
 		});
 		pi.on("agent_settled", (_event, ctx) => { if (owns(ctx)) idle(); });
 		pi.on("session_shutdown", (_event, ctx) => {
-			if (!owns(ctx)) return;
+			if (isExtensionContextActive(ctx) && !owns(ctx)) return;
 			idle(); stop?.(); stop = undefined;
 			unsubscribeSettings?.(); unsubscribeSettings = undefined;
 			publisher?.close(); publisher = undefined; owner = undefined; tasks = [];

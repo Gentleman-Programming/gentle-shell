@@ -725,3 +725,34 @@ test("printf format-argument PATH through a nameref forfeits the check-ignore ex
 		assert.equal(await call("bash", { command: "printf -v ref '%s' PATH; git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #10 on PR #3970 (gentle-shell#3962): nameref-write spelling
+// variants with literal lexical signals — `%q` format with a later PATH
+// token, PATH embedded in the format token, ANSI-C-quoted PATH
+// (`$'PATH'`) through read/printf/assignment, and a process-substitution
+// read source containing a literal PATH token — each let a declared
+// nameref acquire PATH and then write through it, leaking via a lookalike.
+test("nameref spelling variants acquiring PATH forfeit the check-ignore exemption (#3962, verifier #10 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"declare -n ref; printf -v ref '%q' PATH; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref '%sPATH'; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; read ref <<< $'PATH'; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref '%s' $'PATH'; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; ref=$'PATH'; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; read ref < <(printf %s PATH); ref=./evilbin; git check-ignore .env.local",
+			// Self-review extra (round 11): locale-string `$"PATH"` reads as
+			// `$PATH` to the tokenizer exactly like `$'PATH'` did, and bash
+			// assigns the literal PATH — same scan-copy normalization.
+			"declare -n ref; read ref <<< $\"PATH\"; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; ref=$\"PATH\"; ref=./evilbin; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: a nameref never PATH-valued, and a read of PATH into a
+		// non-nameref name, keep the allowance (intersection/allowance gate).
+		assert.equal(await call("bash", { command: "printf -v ref '%s' hello; declare -n ref; ref=./evilbin; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "read FOO <<< PATH; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

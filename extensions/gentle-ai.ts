@@ -2983,8 +2983,18 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// recognition. Only the forfeit scans below (effective heads,
 	// redefinition patterns, directory changes) read this copy; operand and
 	// segment parsing for the allowance itself stays on the original segments,
-	// so no operand handling changes (verifier #6, PR #3970).
-	const scanCommand = command.replace(/\\\r?\n/g, "");
+	// so no operand handling changes (verifier #6, PR #3970). The scan copy
+	// also normalizes ANSI-C `$'...'` spans (and, by the same token shape,
+	// locale-string `$"..."` spans) to their inner text (verifier
+	// #10, PR #3970): the tokenizer reads `$'PATH'` as the word `$PATH`, so
+	// a literal PATH inside an ANSI-C quote was invisible to the
+	// assignment/read/printf forfeit scans (`ref=$'PATH'`,
+	// `read ref <<< $'PATH'`). Bounded regex only — `$'([^']*)'` with no
+	// escaped-quote handling beyond simple `[^']*` (limitation: an escaped
+	// quote inside the span ends it early; the remainder stays as written,
+	// fail-closed only where a literal token survives). Operand parsing
+	// stays on the original segments, so no operand handling changes.
+	const scanCommand = command.replace(/\\\r?\n/g, "").replace(/\$'([^']*)'/g, "$1").replace(/\$"([^"]*)"/g, "$1");
 	const scanDetailedSegments = shellCommandSegmentsDetailed(scanCommand);
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	// Effective command word per segment, skipping a redirection-led
@@ -3245,15 +3255,28 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// `b` and intersects on `b`; (b) PATH-valued names assigned the
 	// literal token `PATH` anywhere: assignment entries `name=PATH`
 	// (prefix/head/standalone tokens and export-family args),
-	// `printf -v name` whose next token is exactly `PATH` (spaced
-	// `-v name PATH` and attached `-vname PATH` alike; the option scan
-	// stops at the format word) or whose format token (first non-option
-	// token after the `-v` target) contains `%s`/`%b` with a later token
-	// in the same segment exactly `PATH` (`printf -v ref '%s' PATH`
-	// assigns the literal `PATH` through the format, gap found in round
-	// 10 and closed per parent verdict), and `read name` targets when the
-	// here-string token is `PATH` (the tokenizer splits at `<`, so the
-	// `<<< PATH` word heads the following redirection-led segment).
+	// `printf -v name` PATH-valued when any token after the `-v` target
+	// in its segment is exactly `PATH` (spaced `-v name PATH` and
+	// attached `-vname PATH` alike; the option scan stops at the format
+	// word — covers `%s`/`%b`/`%q` formats with a later PATH argument) or
+	// when the format token (first non-option token after the `-v`
+	// target) contains substring `PATH` (`printf -v ref '%sPATH'`
+	// assigns the literal `PATH`; verifier #10, PR #3970). Allowance-only
+	// over-block accepted and stated: `printf -v ref 'PATH: %s' x` with a
+	// declared nameref is blocked fail-closed though the value is not
+	// exactly `PATH`, as is a no-conversion format with an unused PATH
+	// argument — this lexical guard does not evaluate printf formats.
+	// `read name` targets are PATH-valued when the here-string token is
+	// `PATH` (the tokenizer splits at `<`, so the `<<< PATH` word heads
+	// the following redirection-led segment), when a literal `PATH`
+	// token appears anywhere after the target(s) in the read segment,
+	// or when the following redirection-led segment holds a literal
+	// `PATH` token anywhere (`read ref < <(printf %s PATH)` — the
+	// process-substitution words land in that following segment;
+	// verifier #10). The filename form `read ref < PATH` is therefore
+	// also PATH-valued: fail-closed forfeit when combined with a nameref
+	// declaration is acceptable, standalone it keeps the allowance via
+	// the intersection gate.
 	// Either signal alone keeps the allowance (`ref=PATH` with no `-n`
 	// declaration, `printf -v ref PATH` with no declaration,
 	// `declare -n ref` never pointed at `PATH`), as does a non-PATH
@@ -3330,30 +3353,39 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 					} else if (!word.startsWith("-")) break;
 				}
 				for (const { name, afterTarget } of printfTargets) {
-					if (args[afterTarget + 1] === "PATH") pathValued.add(name);
-					// Bounded gap-1 extension (parent verdict, round 10):
-					// format token (first non-option token after the target,
-					// skipping `--` terminators and further `-v` pairs)
-					// containing `%s`/`%b` with a later exact `PATH` token
-					// also assigns the literal `PATH`.
+					// Verifier #10 (PR #3970): any later exact `PATH` token
+					// (covers `'%q' PATH` as well as '%s'/'%b'), or a format
+					// token containing substring `PATH` (`'%sPATH'`), makes
+					// the target PATH-valued. See the over-block comment above.
+					if (args.slice(afterTarget + 1).includes("PATH")) pathValued.add(name);
 					let formatIndex = afterTarget + 1;
 					while (formatIndex < args.length && (args[formatIndex] as string).startsWith("-")) {
 						if (args[formatIndex] === "--") { formatIndex += 1; break; }
 						formatIndex += args[formatIndex] === "-v" ? 2 : 1;
 					}
 					const format = args[formatIndex];
-					if (format !== undefined && (format.includes("%s") || format.includes("%b")) && args.slice(formatIndex + 1).includes("PATH")) pathValued.add(name);
+					if (format !== undefined && format.includes("PATH")) pathValued.add(name);
 				}
 			}
 			if (head === "read") {
+				// Verifier #10 (PR #3970): PATH-valued when the here-string
+				// heads the following redirection segment (anywhere in it,
+				// covering a process-substitution source such as
+				// `< <(printf %s PATH)`, whose words land there), or when a
+				// literal `PATH` token appears after the target(s) in this
+				// segment. Targets are collected as before; without a
+				// nameref declaration the intersection gate keeps the
+				// allowance (`read FOO <<< PATH` stays allowed).
 				const next = scanDetailedSegments[segmentIndex + 1];
-				if (next?.afterRedirection && next.words[0] === "PATH") {
-					for (const word of args) {
-						if (word.startsWith("-")) continue;
-						const name = plainName(word);
-						if (name) pathValued.add(name);
-					}
-				}
+				const targets: { name: string; index: number }[] = [];
+				args.forEach((word, index) => {
+					if (word.startsWith("-")) return;
+					const name = plainName(word);
+					if (name) targets.push({ name, index });
+				});
+				const firstTarget = targets[0];
+				const pathSourced = (next?.afterRedirection && next.words.includes("PATH")) || (firstTarget !== undefined && args.slice(firstTarget.index + 1).includes("PATH"));
+				if (pathSourced) for (const { name } of targets) pathValued.add(name);
 			}
 		}
 		return [...pathValued].some((name) => namerefDeclared.has(name));

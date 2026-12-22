@@ -423,9 +423,7 @@ test("S3: a draft edited against a profile changed elsewhere is refused stale an
 	writeFileSync(h.modelsPath, "{}\n");
 	const before = h.files();
 	for (const save of ["draft", "saved"]) {
-		const params = { profile: "team", mode: "default", draft: edited, base: { config: { worker: { model: "openai/gamma" } } }, save };
-		const asked = await h.call("apply_profile", params);
-		const refused = await h.call("apply_profile", { ...params, confirmation: asked.data.confirmation.token });
+		const refused = await h.call("apply_profile", { profile: "team", mode: "default", draft: edited, base: { config: { worker: { model: "openai/gamma" } } }, save });
 		assert.equal(refused.data.status, "stale", save);
 		assert.match(refused.data.notes.at(-1).text, /"team" was changed in another session/);
 		assert.equal(refused.event, undefined);

@@ -6945,6 +6945,22 @@ async function runProfilesPanelAction(
 				ctx.ui.notify(pinNote, "info");
 				return file;
 			}
+			// Never ask to approve a diff of a version another session already replaced (#4036).
+			// The claim runs the same check again for a change made while the dialog is open.
+			const checkRevision = report.saveDraft ?? report.checkSavedProfile;
+			const stored = checkRevision === undefined ? undefined : readProfilesFileResult(path);
+			// An unreadable store is reported by the claim, which leaves it unchanged.
+			if (stored !== undefined && stored.status !== "invalid") {
+				try {
+					checkRevision?.(stored.status === "valid" ? stored.file : emptyProfilesFile());
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not update ${sanitizeTerminalText(path)}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return file;
+				}
+			}
 			const normalized = cloneModelConfig(result.config);
 			const orchestratorEntry = readProfileOrchestrator(normalized);
 			const hasAgentRoutes = Object.keys(normalized).some((name) => !isProfileOrchestratorKey(name));

@@ -2976,11 +2976,21 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	const detailedSegments = shellCommandSegmentsDetailed(command);
 	const segments = detailedSegments.map((segment) => segment.words);
 	const names = commandLineNames(command);
+	// Scan-local copy with line continuations (`\\<LF>`, `\\<CR><LF>`) removed,
+	// using the same replace `commandLineNames` applies: the tokenizer keeps a
+	// continuation inside the word (`al\\<LF>ias` reads as one word carrying the
+	// newline, never as the `alias` head), while bash removes it before word
+	// recognition. Only the forfeit scans below (effective heads,
+	// redefinition patterns, directory changes) read this copy; operand and
+	// segment parsing for the allowance itself stays on the original segments,
+	// so no operand handling changes (verifier #6, PR #3970).
+	const scanCommand = command.replace(/\\\r?\n/g, "");
+	const scanDetailedSegments = shellCommandSegmentsDetailed(scanCommand);
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	// Effective command word per segment, skipping a redirection-led
 	// segment's target word. Every line-wide forfeit below keys off this
 	// head, never off a word in operand/argument position.
-	const effectiveHeads = detailedSegments.map((segment) => segment.words[effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0)] ?? "");
+	const effectiveHeads = scanDetailedSegments.map((segment) => segment.words[effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0)] ?? "");
 	// Only a segment whose effective head is `.`/`source` sources a file:
 	// a `.` operand elsewhere (`git -C . check-ignore ...`) is data, not a
 	// source command (re-verifier #2 advisory, PR #3970).
@@ -3020,20 +3030,39 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// `command $x ...`) runs whatever the variable holds — `eval`, `cd`, a
 	// redefined `git` — and can never be the plain `git` executable the
 	// allowance requires, so it forfeits line-wide too (re-verifier #2).
-	const variableHeadPresent = effectiveHeads.some((word) => word.startsWith("$"));
+	// A `$` anywhere in the head word is the same assembly in the middle
+	// or end of the word (`alias${x}`, `al${m}s`, `ev${x}`, `sour${x}`,
+	// `tr${x}`): parameter expansion there still resolves to
+	// alias/eval/source/trap at runtime, so startsWith is not enough
+	// (verifier #6, PR #3970). Plain heads (`git`/`sudo`/`eval`/`alias`
+	// literal) carry no `$`; a `$` in operand position is not a head and
+	// keeps its existing operand handling below.
+	const variableHeadPresent = effectiveHeads.some((word) => word.includes("$"));
 	// A command word assembled by substitution (`ev$(true)al`,
 	// `` `printf eval` ``, `` `printf source` defs.sh ``) can resolve to
 	// `eval`/`source`/`git` at runtime while no segment head reads as any
 	// of them, so any effective head carrying `$(` or a backtick forfeits
 	// line-wide (verifier #3, PR #3970).
 	const assembledHeadPresent = effectiveHeads.some((word) => word.includes("$(") || word.includes("`"));
-	const functionEvalForwarding = FUNCTION_EVAL_FORWARDING.test(command);
+	const functionEvalForwarding = FUNCTION_EVAL_FORWARDING.test(scanCommand);
 	// Anywhere scan per segment (words rejoined), skipping `env`-headed
 	// segments per the carve-out above; the anchored/indirect patterns
-	// still scan the raw line, so segment-start definitions are covered
+	// still scan the continuation-stripped line, so definitions are covered
 	// even where rejoining loses separator context.
-	const embeddedDefinitionPresent = detailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
-	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced || evalPresent || trapPresent || aliasPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
+	const embeddedDefinitionPresent = scanDetailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
+	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
+	// Directory changes read off the scan segments for the same
+	// continuation reason as the heads above (`c\\<LF>d sub`): aligned by
+	// segment index when the scan kept the segment count, otherwise any
+	// scan `cd` forfeits fail-closed (allowance-only over-block).
+	const scanDirectoryChangedBySegment = scanDetailedSegments.map((segment) => {
+		const scanIndex = effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0);
+		const scanHead = commandName(segment.words[scanIndex] ?? "");
+		if (["cd", "pushd", "popd"].includes(scanHead)) return true;
+		if (scanHead === "eval") return /(?:^|[\s;&|({])(?:cd|pushd|popd)\b/.test(segment.words.slice(scanIndex + 1).join(" "));
+		return false;
+	});
+	const scanDirectoryChangedAnywhere = scanDirectoryChangedBySegment.some(Boolean);
 	let directoryChanged = false;
 	for (const [segmentIndex, words] of segments.entries()) {
 		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);
@@ -3088,6 +3117,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			const payload = words.slice(firstIndex + 1).join(" ");
 			if (/(?:^|[\s;&|({])(?:cd|pushd|popd)\b/.test(payload)) directoryChanged = true;
 		}
+		if (scanDetailedSegments.length === detailedSegments.length ? scanDirectoryChangedBySegment[segmentIndex] : scanDirectoryChangedAnywhere) directoryChanged = true;
 	}
 	return undefined;
 }

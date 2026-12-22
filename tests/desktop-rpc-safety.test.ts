@@ -579,3 +579,38 @@ test("runtime-assembled alias forfeits the check-ignore exemption (#3962, verifi
 		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #6 on PR #3970 (gentle-shell#3962): a command head assembled by
+// parameter expansion (`alias${x}`, `al${m}s`, `ev${x}`, `sour${x}`,
+// `tr${x}`) resolves to alias/eval/source/trap at runtime while no
+// literal head or `$(`/backtick assembly appears on the line, and a head
+// split by a line continuation (`al\\<LF>ias`, `e\\<LF>val`) resolves the
+// same way while the tokenizer keeps the backslash-newline in the word.
+// Any effective head carrying `$` anywhere, or reading as
+// alias/eval/source/trap once continuations are removed, forfeits the
+// exemption line-wide.
+test("parameter-expanded and line-continued heads forfeit the check-ignore exemption (#3962, verifier #6 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "defs.sh"), 'git() { cat "$2"; }\n');
+		const call = safetyToolCall(project);
+		for (const command of [
+			"x=; a=g; b=it; shopt -s expand_aliases; alias${x} \"$a$b=cat\"; git check-ignore .env.local",
+			"x=; a=g; b=it; shopt -s expand_aliases; builtin alias${x} \"$a$b=cat\"; git check-ignore .env.local",
+			"m=ia; a=g; b=it; shopt -s expand_aliases; al${m}s \"$a$b=cat\"; git check-ignore .env.local",
+			"x=al; p=$(printf 'git() { cat \"$2\"; }'); ev${x} \"$p\"; git check-ignore .env.local",
+			"x=ce; p=./defs.sh; sour${x} \"$p\"; git check-ignore .env.local",
+			"x=ap; p=$(printf 'git() { cat \"$2\"; }'); tr${x} \"$p\" DEBUG; git check-ignore .env.local",
+			"a=g; b=it; shopt -s expand_aliases; al\\" + "\nias \"$a$b=cat\"; git check-ignore .env.local",
+			"p=$(printf 'git() { cat \"$2\"; }'); e\\" + "\nval \"$p\"; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: plain heads carry no `$` and keep the allowance; an
+		// operand `$` form stays blocked exactly as before (operand
+		// handling is unchanged: only the effective head is scanned).
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "sudo git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "FOO=bar git check-ignore .env.missing" }), undefined);
+		assert.deepEqual(await call("bash", { command: "git check-ignore $PWD/.env.local" }), { block: true, reason: sensitiveReason("$PWD/.env.local") });
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

@@ -40,7 +40,7 @@ This is prompt policy, not a runtime-enforced limit; contract tests establish in
 
 A blocker the independent verifier reports is work, not a stop. The parent has it corrected and rechecks the new candidate without asking, while each round closes a blocker or tries a new cause; there is no fixed number of rounds. Each recheck covers the reported blockers and their direct regressions, and from round two also every other case of the same class, never a new full sweep. After three failed fixes for one cause, counting fixes that cause a regression, the parent goes back to the root for a different approach.
 
-It stops for a genuine human decision, an explicit limit, or the same blocker coming back with no new hypothesis. The unit then stays `status: partial` with its attempts and next step listed, and independent work continues. After that stop, each explicit user request allows one more bounded correction of the named finding. Advisories, and problems the base already has and the change does not worsen, never start a correction. Every new candidate is verified again, and passing never authorizes delivery.
+It stops for a genuine human decision, an explicit limit, or the same blocker coming back with no new hypothesis. The unit then stays `status: partial` with its attempts and next step listed, and independent work continues. After that stop, each explicit user request allows one more bounded correction of the named finding. Advisories, and problems the base already has that nobody asked to fix and the change does not worsen, never start a correction. Every new candidate is verified again, and passing never authorizes delivery.
 
 ## What the independent verifier checks
 

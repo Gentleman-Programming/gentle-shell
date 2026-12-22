@@ -209,7 +209,7 @@ test("P8 B1: the parent passes the user's environment and runs the real-case che
 	], "verification handoff B1");
 	// Cost-speed S15 P5a: the always-on verifier-setup paragraph moved into this module (MODULE_BUDGETS in
 	// tests/task-size-routing-contract.test.ts holds the arithmetic): 7,900 -> 8,608 B; mode-neutral wording: 8,656 B; P16 conditional commit, paid by trimming restated phrases: 8,648 B; gentle-shell#3082 terminal-disposition raise: 8,900 B (#3149); gentle-shell#3698 verify-handoff preflight with an uncommitted-candidate worktree: 9,004 B; #3526/#3400/#3027 suite-cost seam check, user-requested correction, explicit transient-failure attempt: 9,846 B.
-	assert.ok(verification.length > 0 && Buffer.byteLength(verification) <= 10_092, "the module stays within its 10,092 B budget");
+	assert.ok(verification.length > 0 && Buffer.byteLength(verification) <= 10_105, "the module stays within its 10,105 B budget");
 });
 
 // B2: the verifier never re-runs the writer's reported suite, and no other sentence of its body orders it.

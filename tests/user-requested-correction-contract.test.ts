@@ -36,5 +36,5 @@ test("#4049: no new hypothesis stops the loop and leaves the attempts listed", (
 });
 
 test("#4049: advisories and problems the base already has never start a correction", () => {
-	assert.ok(correction.includes("Advisories never start a correction; a base problem not worsened is separate work: record it."));
+	assert.ok(correction.includes("Advisories never start a correction; an unrequested base problem not worsened is separate work: record it."));
 });

@@ -468,6 +468,19 @@ request reached the other machine is reported as possibly queued: do not resend
 it blindly. A `429` is reported with its wait, for example `rate-limited:
 workbox is receiving too much from this machine right now; retry in 7 s`.
 
+The send tool's optional `file` sends a local file to a session on a linked
+machine, after the message, as a message of its own: a regular UTF-8 text file
+of at most 1 MiB, never a symbolic link, a device or a directory, and never a
+path on the sensitive-path list (environment files, keys, `auth.json`, the
+intercom's own credentials and the rest of `lib/sensitive-paths.ts`), by its
+name or its real path, nor anything under Linux's `/proc` or `/sys`. The
+consent names its real path, with its size and sha256
+(`File: /work/run.log, 204800 bytes (200.0 KiB), sha256 …; sent after the
+message, workbox receives it as an attachment file, not inline.`). The file is
+read again after the consent; if its sha256 changed it is refused and nothing
+is sent, not even the message. Over 64 KiB it arrives as an attachment whose
+sha256 is the one the consent showed.
+
 To reply, B's session sends a new message the same way. That needs a link in the
 opposite direction (a credential A issued with `pair`, linked on B), and the
 reply goes to a session B picks from A's list: `from` names the sending machine's

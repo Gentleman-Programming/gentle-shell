@@ -28,8 +28,8 @@ export const INTERCOM_LARGE_MESSAGES = {
 	maxBytes: 1024 * 1024,
 	/**
 	 * How long an incomplete message lives after its manifest before it is dropped with its parts. 1 MiB over a
-	 * 100 KB/s link takes about 10 s, the sender's whole-send deadline (INTERCOM_SEND_DEADLINE_MS); two minutes is
-	 * twelve of those, while a sender that stalled holds its share of the bounds below for two minutes at most.
+	 * 100 KB/s link takes about 10 s; the sender's whole-send deadline for it is 30 s and never more than these two
+	 * minutes (intercomSendDeadlineMs), while a sender that stalled holds its share of the bounds below for two minutes at most.
 	 */
 	ttlMs: 2 * 60_000,
 	/** Incomplete messages held at once per sender and in total: with the cap they bound what assembly holds (8 MiB by default). */

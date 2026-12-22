@@ -121,6 +121,10 @@ test("SessionMessagingGrants - a remote consent states the size and whether the 
 	await assert.rejects(grants.authorize(h.ctx as never, "workbox/act-1", { message: "x".repeat(1024 * 1024 + 1), reason, remote }), /invalid/);
 	assert.equal(h.calls(), 5, "past 1 MiB nothing is asked");
 	await assert.rejects(grants.authorize(h.ctx as never, "peer-alpha", { message: "x".repeat(8193), reason }), /invalid/, "a local message keeps its 8192 bytes");
+	// A file sent after the message: its name, size and sha256, escaped.
+	const file = { path: "/work/run\u202e.log", bytes: 204800, sha256: "ab".repeat(32) };
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: "the log of the run", reason, remote: { ...remote, file } });
+	assert.equal(h.dialogs()[5].title, `${head}\nSize: 18 bytes; workbox reads it inline.\nFile: /work/run\\u202E.log, 204800 bytes (200.0 KiB), sha256 ${"ab".repeat(32)}; sent after the message, workbox receives it as an attachment file, not inline.\nReason: ${reason}\nMessage: the log of the run`);
 });
 
 test("SessionMessagingGrants - a supplementary-plane format character is shown as its UTF-16 escape pair (#3664)", async () => {

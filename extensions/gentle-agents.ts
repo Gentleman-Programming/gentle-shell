@@ -67,7 +67,7 @@ import { discoverOrchestrators } from "../lib/orchestrator-discovery.ts";
 import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
 import { INTERCOM_LARGE_MESSAGES, INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
-import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, readIntercomSendFile, sendRemoteIntercomMessage, type IntercomSendFile, type RemoteIntercomSendResult } from "../lib/intercom-remote-send.ts";
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { intercomAliasError } from "../lib/intercom-local-ipc.ts";
 import { PASSIVE_INTERCOM_MESSAGE_BYTES } from "../lib/passive-intercom-inbox.ts";
@@ -3327,31 +3327,59 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		progress(0);
 		try { return await sendRemoteIntercomMessage({ peer, to, text: payload, signal, onProgress: progress }); } finally { status(undefined); }
 	};
-	const sendToLinkedSession = async (ctx: ExtensionContext, senderSessionId: string, peer: IntercomPeer, recipient: string, activationId: string, message: string, reason: string, signal: AbortSignal | undefined) => {
+	const sendToLinkedSession = async (ctx: ExtensionContext, senderSessionId: string, peer: IntercomPeer, recipient: string, activationId: string, message: string, reason: string, signal: AbortSignal | undefined, filePath: string | undefined) => {
 		const bytes = Buffer.byteLength(message, "utf8");
 		// D1: up to the intercom's 1 MiB cap; a message over 4096 bytes travels as a manifest and parts, and the
 		// receiver reads in pages what one read cannot hold.
 		if (bytes > INTERCOM_LARGE_MESSAGES.maxBytes) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LARGE_MESSAGES.maxBytes} UTF-8 bytes.`, { error: "too-large" });
 		if (bytes <= INTERCOM_MESSAGE_MAX_BYTES && intercomSendBody(activationId, message) === undefined) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LIMITS.bodyBytes} bytes once escaped as JSON.`, { error: "too-large" });
+		// S3: a local file goes after the message as a message of its own; it is checked and hashed for the consent, and read again after it.
+		let file: IntercomSendFile | undefined;
+		if (filePath !== undefined) {
+			const read = readIntercomSendFile(resolve(ctx.cwd, filePath));
+			if ("error" in read) return text(`Error: ${read.error}.`, { error: "file refused" });
+			if (read.bytes <= INTERCOM_MESSAGE_MAX_BYTES && intercomSendBody(activationId, read.text) === undefined) return text(`Error: ${read.path} cannot be sent: it is over ${INTERCOM_LIMITS.bodyBytes} bytes once escaped as JSON.`, { error: "file refused" });
+			file = read;
+		}
 		// One bounded list call names the session in the prompt; a peer that cannot list is named by the id.
 		const listed = await listRemoteIntercomActivations(peer, { signal });
 		const recipientLabel = `${peer.name} / ${(listed.status === "ok" ? listed.activations.find(row => row.activationId === activationId)?.alias : undefined) ?? activationId}`;
+		const consented = file && { path: file.path, bytes: file.bytes, sha256: file.sha256 };
 		try {
-			await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal, remote: { peer: peer.name, label: recipientLabel } }), signal);
+			await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal, remote: { peer: peer.name, label: recipientLabel, ...(consented ? { file: consented } : {}) } }), signal);
 		} catch (error) {
 			if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 			return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
 		}
-		const senderLabel = sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? "");
-		const sent = await sendWithProgress(ctx.ui, peer, activationId, message, signal);
-		if (sent.status === "admitted") {
-			const messageId = randomUUID();
-			return text(`Message ${messageId} from ${senderSessionId} to ${recipient} accepted for queueing in ${peer.name}'s passive inbox; the remote session reads it on its own turn.`, { gentleAgents: { messageId, senderSessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel } });
+		if (consented) {
+			// What is sent is what the user allowed: a file changed since the consent is refused, and nothing is sent.
+			const read = readIntercomSendFile(consented.path);
+			if ("error" in read) return text(`Error: ${read.error}; nothing was sent.`, { error: "file refused" });
+			if (read.sha256 !== consented.sha256) return text(`Error: ${consented.path} changed after consent (sha256 ${read.sha256}, not the ${consented.sha256} shown); nothing was sent.`, { error: "file changed" });
+			file = read;
 		}
-		// Checked before the abort: a cancel after the request reached the peer may still have queued it.
-		if (sent.status === "unreachable" && sent.possiblyQueued) return text(`Error: ${sent.message}; the message may have been queued, so do not resend it blindly.`, { error: "possibly queued" });
-		if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
-		return text(`Error: message to ${recipient} was not queued (${sent.status})${"message" in sent ? `: ${sent.message}` : ""}.`, { error: sent.status });
+		const senderLabel = sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? "");
+		const ui = ctx.ui;
+		/** A refusal as the tool reports it: `what` was not queued; `subject` may have been. */
+		const refusal = (sent: Exclude<RemoteIntercomSendResult, { status: "admitted" }>, what: string, subject: string) => {
+			// Checked before the abort: a cancel after the request reached the peer may still have queued it.
+			if (sent.status === "unreachable" && sent.possiblyQueued) return { text: `Error: ${sent.message}; ${subject} may have been queued, so do not resend it blindly.`, error: "possibly queued" };
+			if (signal?.aborted) return { text: "Cross-orchestrator communication was cancelled.", error: "cancelled" };
+			return { text: `Error: ${what} was not queued (${sent.status})${"message" in sent ? `: ${sent.message}` : ""}.`, error: sent.status };
+		};
+		const sent = await sendWithProgress(ui, peer, activationId, message, signal);
+		if (sent.status !== "admitted") {
+			const refused = refusal(sent, `message to ${recipient}`, "the message");
+			return text(refused.text, { error: refused.error });
+		}
+		const messageId = randomUUID();
+		const accepted = `Message ${messageId} from ${senderSessionId} to ${recipient} accepted for queueing in ${peer.name}'s passive inbox; the remote session reads it on its own turn.`;
+		const details = { messageId, senderSessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel };
+		if (!file) return text(accepted, { gentleAgents: details });
+		const attached = await sendWithProgress(ui, peer, activationId, file.text, signal);
+		if (attached.status === "admitted") return text(`${accepted} The file ${file.path} (${file.bytes} bytes, sha256 ${file.sha256}) was queued after it.`, { gentleAgents: details });
+		const refused = refusal(attached, `the file ${file.path}`, "the file");
+		return text(`${accepted} ${refused.text}`, { gentleAgents: details, error: refused.error });
 	};
 	pi.registerTool({
 		name: "orchestrator_list",
@@ -3459,12 +3487,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			properties: {
 				recipient_session_id: { type: "string" },
 				message: { type: "string" },
+				file: { type: "string", description: "Linked machine only: UTF-8 file (max 1 MiB) sent after message." },
 				reason: { type: "string", minLength: MESSAGING_REASON_MIN_CHARACTERS, maxLength: MESSAGING_REASON_MAX_UTF8_BYTES, description: "Required concrete caller-supplied reason: at least 8 characters after trimming and at most 512 UTF-8 bytes." },
 			},
 		} as never,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			const transport = activeTransportFor(ctx);
-			const input = params as { recipient_session_id?: unknown; message?: unknown; reason?: unknown };
+			const input = params as { recipient_session_id?: unknown; message?: unknown; reason?: unknown; file?: unknown };
 			if (!transport) return text("Error: session messaging is not ready.", { error: "not ready" });
 			const message = input.message;
 			// With no machine linked, a `peer/activation` id stays an invalid local id, exactly as before.
@@ -3472,15 +3501,16 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const linked = remote ? linkedPeers() : [];
 			const toLinked = remote !== undefined && linked.length > 0;
 			// A message to a linked machine is bounded in sendToLinkedSession (1 MiB); a local one keeps 8192 bytes.
-			if (typeof message !== "string" || (!toLinked && Buffer.byteLength(message, "utf8") > 8192)) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
+			if (typeof message !== "string" || (!toLinked && Buffer.byteLength(message, "utf8") > 8192) || (input.file !== undefined && typeof input.file !== "string")) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
 			let reason: string;
 			try { reason = normalizeMessagingReason(input.reason); }
 			catch { return text("Error: recipient session ID or message is invalid; a concrete reason of at least 8 trimmed characters and at most 512 UTF-8 bytes is required.", { error: "invalid input" }); }
 			if (remote && toLinked) {
 				const peer = linked.find(candidate => candidate.name === remote.peer);
 				if (!peer) return text(`Error: ${remote.peer} is not a linked intercom peer. ${REMOTE_SESSIONS_HINT}`, { error: "unknown peer" });
-				return sendToLinkedSession(ctx, transport.sessionId, peer, input.recipient_session_id as string, remote.activationId, message, reason, signal);
+				return sendToLinkedSession(ctx, transport.sessionId, peer, input.recipient_session_id as string, remote.activationId, message, reason, signal, input.file as string | undefined);
 			}
+			if (input.file !== undefined) return text("Error: file is only for a session on a linked machine.", { error: "invalid input" });
 			let recipient: string | undefined;
 			let activation: PresenceRecord | undefined;
 			if (input.recipient_session_id !== undefined) {

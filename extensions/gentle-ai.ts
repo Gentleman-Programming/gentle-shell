@@ -2714,7 +2714,12 @@ function shellCommandWords(command: string): string[] {
 	return shellCommandSegments(command).flat();
 }
 
-type ShellCommandSegment = { words: string[]; afterRedirection: boolean };
+// `precedingSeparator` records the separator character that ended the
+// previous segment (`;`, `|`, `&`, a paren, a redirection or a newline),
+// so a later scan can tell a pipeline consumer (`a | b`, CodeRabbit
+// threads 5020591646 + 5022343977 on PR #3970) apart from a merely
+// following `;`/`&&` segment. Callers that never read it are unaffected.
+type ShellCommandSegment = { words: string[]; afterRedirection: boolean; precedingSeparator?: string };
 
 // The tokenizer splits at `<`/`>`, so a redirection-led segment begins
 // with its target word (`2>/dev/null eval ...` presents as the segment
@@ -2730,6 +2735,7 @@ function shellCommandSegmentsDetailed(command: string): ShellCommandSegment[] {
 	let word = "";
 	let started = false;
 	let afterRedirection = false;
+	let precedingSeparator: string | undefined;
 	const flush = (): void => {
 		if (started) words.push(word);
 		word = "";
@@ -2738,7 +2744,8 @@ function shellCommandSegmentsDetailed(command: string): ShellCommandSegment[] {
 	const endSegment = (): boolean => {
 		flush();
 		const pushed = words.length > 0;
-		if (pushed) segments.push({ words, afterRedirection });
+		if (pushed) segments.push({ words, afterRedirection, precedingSeparator });
+		precedingSeparator = undefined;
 		words = [];
 		return pushed;
 	};
@@ -2770,6 +2777,7 @@ function shellCommandSegmentsDetailed(command: string): ShellCommandSegment[] {
 		}
 		if (SHELL_WORD_SEPARATOR_CHARACTERS.has(character)) {
 			const pushed = endSegment();
+			precedingSeparator = character;
 			if (character === "<" || character === ">") afterRedirection = true;
 			else if (pushed) afterRedirection = false;
 			continue;
@@ -2819,8 +2827,11 @@ const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=/;
 // `! time git() {...}`, `time ! git() {...}` and `time -- git() {...}`
 // all define `git` in bash (thread 5020591595; verifier PR #3970). The
 // `)` anchor covers a `case` clause head (`case x in x) git() {...}`),
-// where the definition follows the clause pattern's closing paren.
-const GIT_REDEFINITION = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)*\s+(?:--\s+)?)*(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git=)/;
+// where the definition follows the clause pattern's closing paren. The
+// same alternatives cover `sudo` (threads 5020591633 + 5022343941):
+// `sudo() { cat "$3"; }; sudo git check-ignore .env` runs the function,
+// not sudo(8), so a `sudo` redefinition forfeits exactly like `git`.
+const GIT_REDEFINITION = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)*\s+(?:--\s+)?)*(?:(?:function\s+)?(?:git|sudo)\s*\(\s*\)|function\s+(?:git|sudo)\b|alias\s+(?:git|sudo)=)/;
 // The same definition hidden inside an `eval` string or a sourced stream
 // (`eval 'git() {...}'`, `source <(printf ... 'git() {...}')`) is invisible
 // to the segment-start anchors above: the definition is data to the outer
@@ -2830,7 +2841,7 @@ const GIT_REDEFINITION = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*
 // (see `sourced` in findSensitiveCommandPath): the sourced content may
 // define `git` invisibly, whether it arrives via process substitution or
 // a plain file the guard does not read.
-const GIT_REDEFINITION_INDIRECT = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)*\s+(?:--\s+)?)*(?:eval|source|\.)\s+[^;&|\n]*?(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git\s*=)/;
+const GIT_REDEFINITION_INDIRECT = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)*\s+(?:--\s+)?)*(?:eval|source|\.)\s+[^;&|\n]*?(?:(?:function\s+)?(?:git|sudo)\s*\(\s*\)|function\s+(?:git|sudo)\b|alias\s+(?:git|sudo)\s*=)/;
 // A same-line function whose simple body forwards to `eval`
 // (`f() { eval "$@"; }; f 'git() {...}'`) runs its argument as code when
 // the later call segment runs, invisible to the segment-head scans below:
@@ -2839,6 +2850,20 @@ const GIT_REDEFINITION_INDIRECT = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s
 // exemption line-wide (re-verifier #2, PR #3970). Bounded to a simple
 // body up to the first `}`.
 const FUNCTION_EVAL_FORWARDING = /\b(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{[^}]*\beval\b|\bfunction\s+[A-Za-z_][A-Za-z0-9_]*\s*\{[^}]*\beval\b/;
+// A same-line function whose body sources a file (`f() { source
+// ./defs.sh; }; f; git check-ignore ...`, `function f { source ... }`,
+// or the `. ./defs.sh` dot form; CodeRabbit thread 5022343970 on PR
+// #3970) installs whatever the file defines when the later call segment
+// runs — invisibly to the effective-head `sourced` check, which reads
+// `source` only as a segment head (the `function f {` spelling puts no
+// segment boundary before it). Any function definition whose simple
+// body up to the first `}` carries a `source`/dot command word forfeits
+// line-wide, analogous to FUNCTION_EVAL_FORWARDING above; the word
+// appearing as mere body data (`echo source`) over-blocks the same way
+// the eval pattern does — accepted, allowance-only. The `(?=\s)` after
+// the dot requires the dot form to stand as its own command word (a
+// `./defs.sh` filename argument never matches it).
+const FUNCTION_SOURCE_FORWARDING = /\b(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{[^}]*?(?:\bsource\b|\s\.(?=\s))|\bfunction\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*\(\s*\))?\s*\{[^}]*?(?:\bsource\b|\s\.(?=\s))/;
 // A `git` definition embedded anywhere in a segment — inside a `trap`
 // string (`trap 'git() {...}' DEBUG`), an assembled command word's
 // argument, or any other literal payload the anchored patterns above do
@@ -2853,7 +2878,7 @@ const FUNCTION_EVAL_FORWARDING = /\b(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\
 // effectiveCommandIndex below, so a definition text inside an
 // `env`-headed segment alone does not forfeit. The `\b` before `git`
 // keeps lookalikes such as `legit()` from matching.
-const GIT_DEFINITION_ANYWHERE = /\b(?:function\s+)?git\s*\(\s*\)|\bfunction\s+git\b|\balias\s+git\s*=/;
+const GIT_DEFINITION_ANYWHERE = /\b(?:function\s+)?(?:git|sudo)\s*\(\s*\)|\bfunction\s+(?:git|sudo)\b|\balias\s+(?:git|sudo)\s*=/;
 
 type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[]; plainExecutable: boolean };
 
@@ -2870,6 +2895,14 @@ function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | unde
 		const assignment = words[index] as string;
 		const name = assignment.slice(0, assignment.indexOf("="));
 		if (name === "GIT_WORK_TREE" || name === "GIT_DIR") return undefined;
+		// Git configuration injection (CodeRabbit threads 5022164615 +
+		// 5022343954, PR #3970): `GIT_CONFIG`, `GIT_CONFIG_COUNT` and
+		// `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` assignments supply config
+		// such as `core.fsmonitor=<cmd>` that git executes, so the segment
+		// earns no recognition at all — neither allowance (fail-closed
+		// `undefined`, not merely `plainExecutable = false`, which would
+		// still grant the provably-missing allowance).
+		if (name === "GIT_CONFIG" || name === "GIT_CONFIG_COUNT" || /^GIT_CONFIG_(?:KEY|VALUE)_/.test(name)) return undefined;
 		index += 1;
 	}
 	if (commandName(words[index] ?? "") === "sudo") {
@@ -2886,9 +2919,19 @@ function checkIgnoreSegment(words: readonly string[]): CheckIgnoreSegment | unde
 	while (index < words.length) {
 		const word = words[index] as string;
 		if (word === "check-ignore") { subcommand = index; break; }
-		if (word === "-C" || word === "-c") {
+		// Git configuration injection (threads 5022164615 + 5022343954): a
+		// `-c name=value` global in either spelling (`-c value`, attached
+		// `-cvalue`) or a `--config-env[=...]` global can supply an
+		// executable config value (`core.fsmonitor=<cmd>`) while looking
+		// like a metadata check, so forfeit recognition entirely
+		// (`undefined` — see the GIT_CONFIG note above). This keys off the
+		// global position only: a `-c` after the subcommand is not a git
+		// global (git parses globals before the subcommand), and `-C`
+		// directory handling below is unchanged.
+		if (word === "-c" || (word.startsWith("-c") && word.length > 2) || word === "--config-env" || word.startsWith("--config-env=")) return undefined;
+		if (word === "-C") {
 			if (words[index + 1] === undefined) return undefined;
-			if (word === "-C") cwdTokens.push(words[index + 1] as string);
+			cwdTokens.push(words[index + 1] as string);
 			index += 2;
 			continue;
 		}
@@ -3321,8 +3364,33 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			const name = word.replace(/\[[^\]]*\]$/, "").replace(/\+$/, "");
 			return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : undefined;
 		};
-		const PATH_VALUE_PIECE = /(?:^|[^A-Za-z0-9_])PATH(?:[^A-Za-z0-9_]|$)/;
+		// Verifier #12 (PR #3970): an escape prefix before PATH also counts
+		// as the boundary — the supplementary ANSI-C pass below yields
+		// tokens like `\0PATH` / `\x00PATH` for `$'\0'PATH` /
+		// `$'\x00'PATH`, where bash truncates at the NUL and the nameref
+		// acquires `PATH`; the main scan collapses the same span to
+		// `0PATH`, whose digit boundary must NOT count (a literal `0PATH`
+		// value is not PATH). An escape that decodes to a non-NUL byte
+		// before PATH (`\x41PATH` -> `APATH`) over-blocks when
+		// intersected — accepted, allowance-only.
+		const PATH_VALUE_PIECE = /(?:^|[^A-Za-z0-9_]|\\[0-9x][0-9a-fA-F]*)PATH(?:[^A-Za-z0-9_]|$)/;
 		const valueCarriesPath = (value: string): boolean => PATH_VALUE_PIECE.test(value);
+		// Verifier #12: an unquoted `$(...)` split at `(` leaves the write
+		// token truncated at `$`, and the substitution body may land
+		// several segments later (`x=1;` / nested `echo $(...)` segments,
+		// or a following redirection segment holding only `$` for a
+		// `read`). Scan subsequent segments for a bounded PATH piece,
+		// stopping at (and including) the segment carrying a write-through
+		// assignment to the same name, past which a coincidental PATH
+		// token proves nothing. Only matters when intersected below.
+		const subsequentHasPathPiece = (segments: typeof scanDetailedSegments, fromIndex: number, name: string): boolean => {
+			for (let index = fromIndex; index < segments.length; index += 1) {
+				const words = (segments[index] as (typeof segments)[number]).words;
+				if (words.some((word) => valueCarriesPath(word))) return true;
+				if (words.some((word) => assignmentEntry(word)?.name === name)) break;
+			}
+			return false;
+		};
 		const collectPathValuedAssignment = (word: string, segmentIndex: number, segments: typeof scanDetailedSegments): void => {
 			const entry = assignmentEntry(word);
 			if (!entry) return;
@@ -3330,13 +3398,14 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 				pathValued.add(entry.name);
 				return;
 			}
-			// Verifier #11: an unquoted `$(...)` split at `(` truncates the
-			// value at `$` (`ref=$(printf %s PATH)` reads `ref=$` + a
-			// following `printf %s PATH` segment); a bounded PATH token
-			// anywhere in that next segment makes the name PATH-valued.
+			// Verifier #11/#12: an unquoted `$(...)` split at `(` truncates
+			// the value at `$` (`ref=$(printf %s PATH)` reads `ref=$` + a
+			// following `printf %s PATH` segment; `ref=$(x=1; printf %s
+			// PATH)` puts the body two segments on); a bounded PATH piece in
+			// any subsequent segment up to the write-through assignment
+			// makes the name PATH-valued.
 			if (entry.value.endsWith("$")) {
-				const next = segments[segmentIndex + 1];
-				if (next?.words.some((nextWord) => valueCarriesPath(nextWord))) pathValued.add(entry.name);
+				if (subsequentHasPathPiece(segments, segmentIndex + 1, entry.name)) pathValued.add(entry.name);
 			}
 		};
 		const collectIntersection = (segments: typeof scanDetailedSegments): void => {
@@ -3397,6 +3466,12 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 					// token, `${UNSET:-PATH}`, `PATH\c` under `%b`). See the
 					// over-block comment above.
 					if (args.slice(afterTarget + 1).some((word) => valueCarriesPath(word))) pathValued.add(name);
+					// Verifier #12: an unquoted substitution argument splits at
+					// `(` leaving a `$`-truncated token in this segment
+					// (`printf -v ref '%s' $(printf %s PATH)`), so the PATH
+					// piece sits in a following segment — scan on until the
+					// write-through assignment to this name.
+					else if (args.slice(afterTarget + 1).some((word) => word.endsWith("$")) && subsequentHasPathPiece(segments, segmentIndex + 1, name)) pathValued.add(name);
 					let formatIndex = afterTarget + 1;
 					while (formatIndex < args.length && (args[formatIndex] as string).startsWith("-")) {
 						if (args[formatIndex] === "--") { formatIndex += 1; break; }
@@ -3427,6 +3502,13 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 				const firstTarget = targets[0];
 				const pathSourced = (next?.afterRedirection && next.words.some((word) => valueCarriesPath(word))) || (firstTarget !== undefined && args.slice(firstTarget.index + 1).some((word) => valueCarriesPath(word)));
 				if (pathSourced) for (const { name } of targets) pathValued.add(name);
+				// Verifier #12: an unquoted substitution source splits so the
+				// following redirection segment holds only `$` (`read ref <<<
+				// $(printf %s PATH)`) and the PATH piece sits further on —
+				// scan subsequent segments until each target's write-through.
+				else if ((next?.afterRedirection && next.words.some((word) => word.endsWith("$"))) || (firstTarget !== undefined && args.slice(firstTarget.index + 1).some((word) => word.endsWith("$")))) {
+					for (const { name } of targets) if (subsequentHasPathPiece(segments, segmentIndex + 1, name)) pathValued.add(name);
+				}
 			}
 		}
 		};
@@ -3460,12 +3542,16 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// line-wide (verifier #3, PR #3970).
 	const assembledHeadPresent = effectiveHeads.some((word) => word.includes("$(") || word.includes("`"));
 	const functionEvalForwarding = FUNCTION_EVAL_FORWARDING.test(scanCommand);
+	// A function definition whose body sources a file forfeits line-wide
+	// (thread 5022343970): invoking the function installs whatever the
+	// sourced file defines before the check-ignore segment runs.
+	const functionSourceForwarding = FUNCTION_SOURCE_FORWARDING.test(scanCommand);
 	// Anywhere scan per segment (words rejoined), skipping `env`-headed
 	// segments per the carve-out above; the anchored/indirect patterns
 	// still scan the continuation-stripped line, so definitions are covered
 	// even where rejoining loses separator context.
 	const embeddedDefinitionPresent = scanDetailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
-	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
+	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || functionSourceForwarding || embeddedDefinitionPresent;
 	// Directory changes read off the scan segments for the same
 	// continuation reason as the heads above (`c\\<LF>d sub`): aligned by
 	// segment index when the scan kept the segment count, otherwise any
@@ -3479,8 +3565,21 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	});
 	const scanDirectoryChangedAnywhere = scanDirectoryChangedBySegment.some(Boolean);
 	let directoryChanged = false;
+	// Pipeline consumers (threads 5020591646 + 5022343977): when a later
+	// segment is joined by `|` — recorded as that segment's
+	// precedingSeparator by the segmenter — check-ignore output flows
+	// into it, and the consumer may read the named file
+	// (`git check-ignore .env | xargs cat`, `| while read f; do cat "$f";
+	// done`) though it carries no literal sensitive path. Conservatively
+	// ANY later pipe consumer forfeits that segment's exemption,
+	// including a metadata-safe `| head` (accepted allowance-only
+	// over-block); a `;`/`&&`-joined segment is not a consumer and keeps
+	// it. A check-ignore segment that is itself the consumer (something
+	// piped INTO it) is unaffected. The last pipe-joined index bounds
+	// every earlier segment fail-closed.
+	const lastPipelineConsumerIndex = detailedSegments.reduce((last, segment, index) => segment.precedingSeparator === "|" ? index : last, -1);
 	for (const [segmentIndex, words] of segments.entries()) {
-		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);
+		const checkIgnore = directoryChanged || gitRedefined || segmentIndex < lastPipelineConsumerIndex ? undefined : checkIgnoreSegment(words);
 		let checkIgnoreBase = cwd;
 		let checkIgnoreResolvable = true;
 		if (checkIgnore?.cwdTokens !== undefined) {

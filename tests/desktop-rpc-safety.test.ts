@@ -219,6 +219,13 @@ test("repeated -C arguments resolve cumulatively (#3962)", async () => {
 		assert.equal(await call("bash", { command: "git -C first -C second check-ignore .env.local" }), undefined);
 		assert.equal(await call("bash", { command: "git -Cfirst -C second check-ignore .env.local" }), undefined);
 		assert.equal(await call("bash", { command: "git -C first -C second check-ignore .env.missing" }), undefined);
+		// CodeRabbit thread 5020591656: the assertions above pass even if only
+		// the last `-C` token were retained (bare git permits existing and
+		// missing plain operands alike). An env prefix disables the
+		// existing-path allowance, so this case blocks only when resolution
+		// is cumulative: the file exists under first/second but not under
+		// second alone. The missing-path case above stays the control.
+		assert.deepEqual(await call("bash", { command: "FOO=bar git -C first -C second check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
@@ -784,5 +791,147 @@ test("nameref PATH-valued larger-value spellings forfeit the check-ignore exempt
 		// must not count it, and the round-11 benign printf stays allowed.
 		assert.equal(await call("bash", { command: "declare -n ref; ref=PATHWAY; ref=./evilbin; git check-ignore .env.local" }), undefined);
 		assert.equal(await call("bash", { command: "printf -v ref '%s' hello; declare -n ref; ref=./evilbin; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// Verifier #12 on PR #3970 (gentle-shell#3962): an unquoted `$(...)`
+// substitution splits the write across segments (the tokenizer splits at
+// `(`), so a PATH token two or more segments later — past `x=1;`, an
+// intervening `echo $`, or a following redirection segment holding only
+// `$` — was invisible to the own-segment / next-segment lookahead, and
+// an ANSI-C NUL prefix (`$'\0'PATH`, `$'\x00'PATH`) normalized to a
+// digit/hex-bounded token (`0PATH`) whose PATH boundary was lost.
+// The lookahead now scans subsequent segments until the write-through
+// assignment to the same name, and an escape prefix before PATH counts
+// as a boundary. Cases 5/6 were already blocked by the round-11 rule
+// and are re-pinned here so the class cannot regress.
+test("nameref PATH through multi-segment substitutions and NUL prefixes forfeits the check-ignore exemption (#3962, verifier #12 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"declare -n ref; printf -v ref '%s' $(printf %s PATH); ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; read ref <<< $(printf %s PATH); ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; ref=$(x=1; printf %s PATH); ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; ref=$(echo $(printf %s PATH)); ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref '%s' ${VERIFY_UNSET:-PATH}; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; read ref <<< ${VERIFY_UNSET:-PATH}; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; ref=$'\\0'PATH; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref '%s' $'\\x00'PATH; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; read ref <<< $'\\0'PATH; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref '%s' $'\\0'PATH; ref=./evilbin; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: the extended lookahead stops at the write-through
+		// assignment and never sees a PATH piece in a non-PATH substitution;
+		// `PATHWAY` stays one larger identifier.
+		assert.equal(await call("bash", { command: "declare -n ref; printf -v ref '%s' $(printf %s hello); ref=./evilbin; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "declare -n ref; ref=PATHWAY; ref=./evilbin; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// CodeRabbit threads 5020591633 + 5022343941 (Major, PR #3970): the
+// redefinition patterns matched only `git`, so a `sudo` shell function
+// (`sudo() { cat "$3"; }; sudo git check-ignore .env`) kept the
+// allowance and read the file through the function body. Any `sudo`
+// function/alias definition on the line now forfeits line-wide, exactly
+// like a `git` definition; a standalone `sudo` prefix is unchanged.
+test("a sudo function or alias redefinition forfeits the check-ignore exemption (#3962, CodeRabbit PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			'sudo() { cat "$3"; }; sudo git check-ignore .env.local',
+			'function sudo { cat "$3"; }; sudo git check-ignore .env.local',
+			"function sudo() { cat \"$3\"; }; sudo git check-ignore .env.local",
+			"alias sudo=cat; sudo git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: a bare `sudo` prefix and the plain form stay allowed.
+		assert.equal(await call("bash", { command: "sudo git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// CodeRabbit threads 5022164615 + 5022343954 (Major, PR #3970): git
+// configuration injection (`-c core.fsmonitor=<cmd>`, `--config-env`,
+// `GIT_CONFIG_*` environment assignments) executes while the parser
+// discarded the `-c` value and kept the exemption — for missing operands
+// too, so merely clearing `plainExecutable` is not enough. Any such
+// global in the segment, or such an env assignment in its prefix,
+// returns no check-ignore recognition at all (fail-closed `undefined`):
+// neither the existing-path nor the provably-missing allowance applies.
+// A `-c` AFTER the subcommand (`git check-ignore -c x ...`) is not a git
+// global there — git parses globals only before the subcommand — so it
+// keeps the current operand handling; `-C` directory handling is
+// unchanged.
+test("git configuration injection forfeits the check-ignore exemption (#3962, CodeRabbit PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git -c core.fsmonitor='cat .env.local' check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.deepEqual(await call("bash", { command: "git -c 'core.fsmonitor=cat .env.local >&2 #' check-ignore .env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
+		assert.deepEqual(await call("bash", { command: "git --config-env=core.fsmonitor=EVIL_VAR check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.deepEqual(await call("bash", { command: "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0='cat .env.local' git check-ignore .env.missing" }), { block: true, reason: sensitiveReason(".env.missing") });
+		assert.deepEqual(await call("bash", { command: "GIT_CONFIG=core.fsmonitor=cat git check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		// Preserve: `-C` handling and the plain forms are unchanged.
+		assert.equal(await call("bash", { command: "git -C . check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.missing" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// CodeRabbit threads 5020591646 + 5022343977 (Major, PR #3970): with an
+// existing ignored `.env`, `git check-ignore .env | xargs cat` passed
+// because the exemption skipped the only sensitive literal and the
+// downstream segment carries no literal path. When a pipeline consumer
+// (a later segment joined by `|`) follows the check-ignore segment, the
+// exemption no longer applies to that segment — conservatively for ANY
+// consumer (a shell-wrapped reader included), so even a metadata-safe
+// `| head` forfeits (accepted allowance-only over-block). A `;`-joined
+// later segment is not a pipeline consumer and keeps the allowance.
+test("check-ignore output feeding a pipeline consumer forfeits the exemption (#3962, CodeRabbit PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, ".env"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git check-ignore .env | xargs cat" }), { block: true, reason: sensitiveReason(".env") });
+		assert.deepEqual(await call("bash", { command: 'git check-ignore .env.local | while read f; do cat "$f"; done' }), { block: true, reason: sensitiveReason(".env.local") });
+		assert.deepEqual(await call("bash", { command: "git check-ignore .env.local | head -1" }), { block: true, reason: sensitiveReason(".env.local") });
+		// Preserve: standalone and `;`-joined forms keep the allowance;
+		// the downstream reader denial on a literal path is unchanged.
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local; echo done" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// CodeRabbit thread 5022343970 (Major, PR #3970): `f() { source
+// ./defs.sh; }; f; git check-ignore .env.local` installs a `git()`
+// redefinition invisibly when `f` runs — the `source` inside the body
+// is not the effective head of any segment the sourced check reads
+// (the `function f { ... }` spelling was confirmed bypassing; the
+// parenthesized forms were only incidentally caught by the paren
+// split). Any function definition whose body carries a `source` or
+// dot command word now forfeits line-wide, analogous to the
+// eval-forwarding pattern.
+test("a function-wrapped source forfeits the check-ignore exemption (#3962, CodeRabbit PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "defs.sh"), 'git() { cat "$2"; }\n');
+		const call = safetyToolCall(project);
+		for (const command of [
+			"f() { source ./defs.sh; }; f; git check-ignore .env.local",
+			"function f { source ./defs.sh; }; f; git check-ignore .env.local",
+			"f() { . ./defs.sh; }; f; git check-ignore .env.local",
+			"function f() { . ./defs.sh; }; f; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: a benign function definition and the plain form keep
+		// the allowance.
+		assert.equal(await call("bash", { command: "f() { echo hi; }; f; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });

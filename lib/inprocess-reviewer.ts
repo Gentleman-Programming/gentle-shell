@@ -22,6 +22,7 @@
 // role vectors. This file stays a pure completion, never invoked from here.
 
 import { randomUUID } from "node:crypto";
+import { STATUS_CODES } from "node:http";
 import type { Api, AssistantMessage, Context, Model, ProviderEnv, ProviderHeaders, SimpleStreamOptions, TextContent, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { completeSimple } from "@earendil-works/pi-ai/compat";
 import { SAFE_MODEL_ID_PATTERN, type ServiceTier } from "./model-routing-authority.ts";
@@ -449,8 +450,14 @@ function confirmedRefusal(category: TerminalErrorCategory): boolean {
 function conflictsWithRefusal(signal: unknown): boolean {
 	if (typeof signal !== "string") return false;
 	const text = signal.slice(0, 4096);
+	// Require status evidence, not a list of possible quota units. Some
+	// gateways substitute their own reason phrase (e.g. "502 Proxy Error").
+	for (const [, code, reason] of text.matchAll(/\(\s*(?!401\b|403\b|429\b)([45]\d\d)\b([^()]*)\)/g)) {
+		const phrase = reason.trim().toLowerCase();
+		if (!phrase || phrase.startsWith(":") || phrase === STATUS_CODES[Number(code)]?.toLowerCase()
+			|| /\b(?:error|failure)\b/.test(phrase)) return true;
+	}
 	return /(?:^\s*|\b(?:status(?:[\s_-]*code)?|http(?:\/[\d.]+)?|response|error)["']?\s*[:=]?\s*["']?)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(text)
-		|| /\(\s*(?!401\b|403\b|429\b)[45]\d\d\b(?=\s*(?:\)|:|error\b|failure\b))/i.test(text)
 		|| /\b(?:returned|received|upstream)\s+5\d\d\b(?!\s+(?:requests?|tokens?|credits?|calls?)\b)/i.test(text)
 		|| /unavailable|overloaded|server.?busy|(?:server|internal|transport).?(?:error|failure)|bad.?gateway|invalid.?request|bad request/i.test(text)
 		|| /time.?out|timed out|deadline exceeded|connection|connect.?error|stream.?reset|network|socket|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|other side closed/i.test(text);

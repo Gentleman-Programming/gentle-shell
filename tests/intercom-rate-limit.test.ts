@@ -181,7 +181,7 @@ test("each inbox holds at most 16 queued messages per sender; the others still g
 	// A capped drain puts the rest back with their senders: the quota still counts them.
 	const read = await client.drain(TO, { max: 8, maxBytes: 64 * 1024 });
 	assert.ok(read.ok && read.batch);
-	assert.deepEqual(read.messages.map((m) => m.text), Array.from({ length: 8 }, (_, i) => `greedy ${i}`));
+	assert.deepEqual(read.messages.map((m) => "text" in m && m.text), Array.from({ length: 8 }, (_, i) => `greedy ${i}`));
 	assert.deepEqual(await client.ack(TO, read.batch), { ok: true });
 	for (let i = 16; i < 24; i += 1) assert.equal(local.admit(TO, `greedy ${i}`, greedy), "admitted");
 	assert.equal(local.admit(TO, "greedy 24", greedy), "full");

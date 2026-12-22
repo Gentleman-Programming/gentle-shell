@@ -1,5 +1,5 @@
 const MAX_MESSAGES = 32;
-/** D2: text up to 64 KiB is inline, read in pages when one read cannot hold it. */
+/** D2: text up to 64 KiB is inline, read in pages when one read cannot hold it; the daemon makes a larger one an attachment. */
 export const PASSIVE_INTERCOM_MESSAGE_BYTES = 64 * 1024;
 /** S6: half the inbox, so one sender never fills it; another always finds room unless a second one also hits its quota. */
 const MAX_MESSAGES_PER_SENDER = 16;

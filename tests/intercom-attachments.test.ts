@@ -4,7 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
+import { startIntercomBridge } from "../lib/intercom-bridge.ts";
 import { createIntercomAttachments, INTERCOM_ATTACHMENTS, intercomAttachmentsDir } from "../lib/intercom-daemon.ts";
+import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { ServeAuth } from "../lib/serve-auth.ts";
 
 // F1 T3 (S3, D3): a message over 64 KiB lands as a quarantined file under the agent
 // home, `intercom/inbox/`. The store through its public surface; the clock is injected.
@@ -96,5 +99,27 @@ describe("intercom attachments", { skip: process.platform === "win32" && "POSIX 
 		clock.now += INTERCOM_ATTACHMENTS.retentionMs;
 		assert.equal(typeof attachments.store(payload, "dev_d"), "object", "expired attachments free their space");
 		assert.equal(readdirSync(dir).length, 1);
+	});
+});
+
+test("an inbox refusing an attachment as attachments-full answers 409 attachments_full, which the sender reports as full", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-intercom-attachments-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const auth = new ServeAuth({ devicesFile: join(root, "devices.json"), adminToken: "admin-token" });
+	const paired = auth.redeem(auth.mintPairingCode(["intercom"]).code, "peer");
+	assert.ok("token" in paired);
+	const bridge = await startIntercomBridge({ auth, inbox: { admit: () => "attachments-full" }, list: async () => [] });
+	t.after(() => bridge.close());
+	const peer = { name: "workbox", host: "127.0.0.1", port: bridge.port, token: paired.token };
+	assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: "act-1", text: "z".repeat(100 * KIB) }), { status: "full" });
+	const manifest = { to: "act-1", messageId: "msg-0000000001", totalParts: 1, totalBytes: 3, sha256: sha(Buffer.from("abc")) };
+	const post = async (path: string, body: unknown) => {
+		const answer = await fetch(`${bridge.url}${path}`, { method: "POST", headers: { authorization: `Bearer ${paired.token}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+		return { status: answer.status, body: await answer.json() };
+	};
+	assert.equal((await post("/api/intercom/manifests", manifest)).status, 202);
+	assert.deepEqual(await post("/api/intercom/parts", { messageId: manifest.messageId, index: 0, data: Buffer.from("abc").toString("base64") }), {
+		status: 409,
+		body: { error: { code: "attachments_full", message: "This machine keeps no more intercom attachments from this sender or in total for now; they expire 24 hours after they arrive" } },
 	});
 });

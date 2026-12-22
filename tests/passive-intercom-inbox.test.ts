@@ -15,7 +15,7 @@ test("admission acknowledges queueing only; a local drain returns verbatim messa
 	assert.deepEqual(inbox.drainLocal(), []);
 });
 
-// F1 T3 (D2): text up to 64 KiB is inline.
+// F1 T3 (D2): text up to 64 KiB is inline; above that the daemon makes it an attachment first.
 test("admission bounds UTF-8 bytes at 64 KiB, rejects non-text and blank input, and keeps only valid messages", () => {
 	const inbox = createPassiveIntercomInbox(ACTIVATION);
 	assert.equal(PASSIVE_INTERCOM_MESSAGE_BYTES, 64 * 1024);

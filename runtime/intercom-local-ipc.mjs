@@ -6,7 +6,8 @@
 // neither listed nor reachable and its unread messages are discarded. A drain is
 // two-phase: its batch stays held until the session acks it, so a read that
 // failed or timed out after the daemon answered gets the same batch again.
-// A message one read cannot hold drains a page at a time.
+// A message one read cannot hold drains a page at a time, and a message the
+// daemon saved as an attachment drains as a reference to its file.
 // A session can also run this machine's side of a pairing (`pair-*`): the
 // pairing belongs to the connection that started it and expires when it closes.
 
@@ -54,7 +55,7 @@ export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messag
 
 /**
  * One drained message: the sender's device name and id as the bridge authenticated them, and the text, or `page` of
- * `pages` of it for a message one read cannot hold.
+ * `pages` of it for a message one read cannot hold; or, in place of the text, the attachment the daemon saved it as.
  */
 
 /**
@@ -65,6 +66,8 @@ export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messag
 /** How many messages a drain would still return (a held batch and the queue, minus revoked senders); counting drains nothing. */
 
 /** The most a drain takes, oldest first; bytes count each message's read line. The first message always fits. */
+
+
 
 
 
@@ -121,13 +124,14 @@ const validSender = (from         )                         => typeof from === "
 	&& typeof (from                  ).name === "string" && (from                  ).name !== "";
 const escapeUnsafe = (json        ) => json.replace(UNSAFE_EVERYWHERE, (char) => Array.from({ length: char.length }, (_, index) => `\\u${char.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
 /**
- * A message as `intercom_read` shows it: the JSON line `{from, fromId, text}`, or `{from, fromId, page, pages, text}`
- * for a page, with every character INTERCOM_UNSAFE_TEXT matches written as
+ * A message as `intercom_read` shows it: the JSON line `{from, fromId, text}`, `{from, fromId, page, pages, text}` for a page,
+ * or `{from, fromId, attachment: {path, bytes, sha256}}`, with every character INTERCOM_UNSAFE_TEXT matches written as
  * `\uXXXX` (JSON.stringify leaves DEL, C1, format and separator characters raw), so none reaches a model raw.
  */
-export const intercomReadLine = (message                      ) => escapeUnsafe(JSON.stringify(message.page === undefined
-	? { from: message.from, fromId: message.fromId, text: message.text }
-	: { from: message.from, fromId: message.fromId, page: message.page, pages: message.pages, text: message.text }));
+export const intercomReadLine = (message                      ) => escapeUnsafe(JSON.stringify("attachment" in message
+	? { from: message.from, fromId: message.fromId, attachment: { path: message.attachment.path, bytes: message.attachment.bytes, sha256: message.attachment.sha256 } }
+	: message.page === undefined ? { from: message.from, fromId: message.fromId, text: message.text }
+		: { from: message.from, fromId: message.fromId, page: message.page, pages: message.pages, text: message.text }));
 const readLineBytes = (message                      ) => Buffer.byteLength(intercomReadLine(message));
 
 /**
@@ -223,12 +227,14 @@ export async function startIntercomLocalIpc(path        , options               
 	const senderValid = (fromId        )                      => { try { return options.isSenderValid?.(fromId) ?? true; } catch { return undefined; } };
 	const counted = (fromId        ) => senderValid(fromId) !== false;
 	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order, with the
-	// next page to read of a message read in pages.
+	// next page to read of a message read in pages, or the attachment whose path the inbox holds in its place.
 	// `held` is the drained batch awaiting its ack, outside the inbox; `continues` when it is a page of the first queued message.
 
 
-	const shown = (message                           )                       => ({ from: message.name, fromId: message.deviceId, text: message.text });
-	const tooLong = (message                           ) => readLineBytes(shown(message)) > INTERCOM_READ_BUDGET_BYTES;
+	const shown = (message                           )                       => message.attachment
+		? { from: message.name, fromId: message.deviceId, attachment: message.attachment }
+		: { from: message.name, fromId: message.deviceId, text: message.text };
+	const tooLong = (message                           ) => !message.attachment && readLineBytes(shown(message)) > INTERCOM_READ_BUDGET_BYTES;
 	// The queued messages a drain would still return: the first one, while a page of it is held, is counted with that page.
 	const queuedCount = (entry       ) => entry.senders.filter((sender) => counted(sender.deviceId)).length
 		- (entry.held?.continues && counted(entry.senders[0] .deviceId) ? 1 : 0);
@@ -371,16 +377,19 @@ export async function startIntercomLocalIpc(path        , options               
 		return new Promise      ((resolve) => server.close(() => resolve()));
 	};
 	await chmod(path, 0o600).catch(async (error         ) => { await close(); throw error; });
+	const queue = (activationId        , message         , from                , attachment                     )                    => {
+		const entry = entries.get(activationId);
+		if (!entry) return "inactive";
+		if (!validSender(from)) return "invalid-message";
+		const status = entry.inbox.admit(activationId, message, from.deviceId);
+		if (status === "admitted") entry.senders.push({ deviceId: from.deviceId, name: from.name, ...(attachment ? { attachment } : {}) });
+		return status;
+	};
 	return {
 		registrations: () => [...entries].map(([activationId, entry]) => ({ activationId, alias: entry.alias })),
-		admit: (activationId, message, from) => {
-			const entry = entries.get(activationId);
-			if (!entry) return "inactive";
-			if (!validSender(from)) return "invalid-message";
-			const status = entry.inbox.admit(activationId, message, from.deviceId);
-			if (status === "admitted") entry.senders.push({ deviceId: from.deviceId, name: from.name });
-			return status;
-		},
+		admit: (activationId, message, from) => queue(activationId, message, from),
+		// The inbox holds the path in the attachment's place, so it counts against the same bounds as any message.
+		attach: (activationId, attachment, from) => queue(activationId, attachment.path, from, attachment),
 		close,
 	};
 }

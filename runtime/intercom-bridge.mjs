@@ -190,7 +190,10 @@ const DEFAULT_HOST = "127.0.0.1";
 /** Who sent a delivery: the authenticated device, as the bridge's own auth resolved it, never a field of the body. */
 
 
-/** The passive inbox's statuses, and `too-large` for a message the receiver could not read. */
+/**
+ * The passive inbox's statuses, `too-large` for a message the receiver could not read, and `attachments-full` for one
+ * over the inline bound when the receiver keeps no more attachments from that sender or in total.
+ */
 
 
 
@@ -227,6 +230,7 @@ const ADMISSION_ANSWERS = {
 	"invalid-message": { status: 400, code: "invalid_message", message: "The message must be non-blank text of at most 4096 bytes" },
 	full: { status: 409, code: "full", message: "The destination inbox is full" },
 	"too-large": { status: 413, code: "too_large", message: "The message is too large to read once escaped" },
+	"attachments-full": { status: 409, code: "attachments_full", message: "This machine keeps no more intercom attachments from this sender or in total for now; they expire 24 hours after they arrive" },
 }                                                                                                ;
 
 /** An incomplete large message, keyed by its sender's device id and its message id. */

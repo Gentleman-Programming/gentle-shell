@@ -4,7 +4,8 @@
 // exactly the live registrations and routes each delivery to the registered
 // inbox. Credentials are minted by the CLI's pairing, or by a pairing the owner
 // runs here (`pairing`, also reachable from a session over the local socket),
-// which issues one only once both machines' owners confirm.
+// which issues one only once both machines' owners confirm. A message over the
+// inline bound is saved as an owner-only attachment under the agent home.
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, closeSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
@@ -14,6 +15,7 @@ import { gentlePiConfigHome } from "./agent-home.mjs";
 import { runtimeSocketDirectory } from "./agents-session-transport.mjs";
 import { INTERCOM_PAIRING_NONCE_BYTES, startIntercomBridge,                                                            } from "./intercom-bridge.mjs";
 import { startIntercomLocalIpc,                                                    } from "./intercom-local-ipc.mjs";
+import { PASSIVE_INTERCOM_MESSAGE_BYTES } from "./passive-intercom-inbox.mjs";
 import { hashSecret, normalizePairingCode, ServeAuth } from "./serve-auth.mjs";
 import { loadOrCreateServeTls, PairProofs } from "./serve-tls.mjs";
 
@@ -450,6 +452,12 @@ export async function startIntercomDaemon(options                       )       
 	connections(0);
 	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, pairing: () => localPairing, onConnections: connections, ...(idle ? { stop: idle.resolve } : {}) })
 		.catch((error         ) => { clearTimeout(idleTimer); throw error; });
+	const attachments = createIntercomAttachments({ dir: intercomAttachmentsDir(options.agentHome) });
+	// A sweep that fails is tried again an hour later; a new attachment sweeps first and reports its own failure.
+	const sweep = () => { try { attachments.sweep(); } catch { /* retried */ } };
+	sweep();
+	const sweeper = setInterval(sweep, INTERCOM_ATTACHMENTS.sweepMs);
+	sweeper.unref();
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
 		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint, name: options.name });
@@ -458,7 +466,20 @@ export async function startIntercomDaemon(options                       )       
 			port: options.port,
 			auth: { authenticate: (token) => current().authenticate(token) },
 			tls: { certPem: tls.certPem, keyPem: tls.keyPem },
-			inbox: { admit: local.admit },
+			inbox: {
+				admit: (activationId, message, from) => {
+					// D2: text over the inline bound is saved as an attachment and queued as a reference to it.
+					if (typeof message !== "string" || Buffer.byteLength(message, "utf8") <= PASSIVE_INTERCOM_MESSAGE_BYTES) return local.admit(activationId, message, from);
+					// Refused as a short one would be, before anything is written to disk.
+					if (message.trim() === "") return "invalid-message";
+					if (!local.registrations().some((registration) => registration.activationId === activationId)) return "inactive";
+					const stored = attachments.store(Buffer.from(message, "utf8"), from.deviceId);
+					if (stored === "attachments-full") return stored;
+					const status = local.attach(activationId, stored, from);
+					if (status !== "admitted") attachments.discard(stored);
+					return status;
+				},
+			},
 			list: async () => local.registrations().map((r) => ({ sessionId: r.activationId, alias: r.alias })),
 			pairing: pairing.endpoint,
 		});
@@ -469,11 +490,12 @@ export async function startIntercomDaemon(options                       )       
 			get auth() { return current(); },
 			pairing,
 			...(idle ? { idle: idle.promise } : {}),
-			close: async () => { closed = true; clearTimeout(idleTimer); pairing.close(); await Promise.all([bridge.close(), local.close()]); },
+			close: async () => { closed = true; clearTimeout(idleTimer); clearInterval(sweeper); pairing.close(); await Promise.all([bridge.close(), local.close()]); },
 		};
 	} catch (error) {
 		closed = true;
 		clearTimeout(idleTimer);
+		clearInterval(sweeper);
 		await local.close();
 		throw error;
 	}

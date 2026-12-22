@@ -3,6 +3,7 @@ import { parseNpmPackResult } from "../scripts/npm-pack-result.mjs";
 import { createHash } from "node:crypto";
 import {
 	existsSync,
+	lstatSync, renameSync, symlinkSync,
 	mkdtempSync,
 	mkdirSync,
 	readdirSync,
@@ -17,7 +18,7 @@ import ts from "typescript";
 import { fileURLToPath } from "node:url";
 import { applyModelConfig } from "../extensions/gentle-ai.ts";
 import { resolveGentlePiAgentHome } from "../lib/agent-home.ts";
-import { agentBody, getPackageAssetOwner, installPackageAssets, readAgentBodyHistory, type PackageAssetOwner } from "../lib/agent-assets.ts";
+import { agentBody, updatePackageManagedSddAgentOwnership, getPackageAssetOwner, installPackageAssets, readAgentBodyHistory, type PackageAssetOwner } from "../lib/agent-assets.ts";
 import { discoverAgents } from "../lib/agents-config.ts";
 import { AUDITED_PI_EDITOR_VERSIONS } from "../lib/vim-editor-adapter.ts";
 import { resolveProjectPiSdkVersion, runNpmWithEnv } from "../scripts/test-packed-runner.mjs";
@@ -744,6 +745,261 @@ test("ODD delegation assets retain applicable test-first checks and independent 
 	assert.match(worker, /review lifecycle.*parent/i);
 });
 
+test("two forced verifier refreshes preserve v5.4.0 tool restrictions and overlay precedence", () => {
+	withIsolatedAssetHome(agentHome => {
+		const key = "agents/gentle-ai-verify.md";
+		const path = join(agentHome, key);
+		const current = readFileSync(join(PACKAGE_ROOT, "assets", key), "utf8");
+		const previous = current.replace(/^If Playwright MCP is not available to this agent, .+\n\n/m, "");
+		assert.equal(sha256(previous), "08f26b9e6050294ed84f12fd8c264972ed041c80ac77ec3eefd9491af700ab8f");
+		installPackageAssets(agentHome, false, ["delegation"]);
+		const manifest = installedAssetManifest(agentHome);
+		manifest.assets[key] = sha256(previous);
+		writeFileSync(join(agentHome, "gentle-ai", "managed-assets.json"), JSON.stringify(manifest));
+		writeFileSync(path, previous.replace("  - bash\n", ""));
+		const overlayPath = join(agentHome, "gentle-ai", "tools.json");
+		const overlay = JSON.stringify({ "gentle-ai-verify": { remove: ["grep"], add: ["custom_probe"] } });
+		writeFileSync(overlayPath, overlay);
+		const effective = () => {
+			const { agents, errors } = discoverAgents({
+				cwd: agentHome, home: agentHome, agentHome, configHome: join(agentHome, "gentle-ai"),
+			});
+			assert.deepEqual(errors, []);
+			return agents.find(agent => agent.name === "gentle-ai-verify")!.tools;
+		};
+		const before = effective();
+		assert.ok(!before.includes("bash") && !before.includes("grep") && before.includes("custom_probe"));
+		const snapshots = [1, 2].map(() => {
+			installPackageAssets(agentHome, true, ["delegation"]);
+			return { content: readFileSync(path, "utf8"), tools: effective(), overlay: readFileSync(overlayPath, "utf8") };
+		});
+		assert.deepEqual(snapshots[1], snapshots[0]);
+		assert.equal(snapshots[0].overlay, overlay);
+		assert.equal(agentBody(snapshots[0].content), agentBody(current));
+		assert.deepEqual(snapshots[0].tools, before);
+	});
+});
+
+const workerKey = "agents/gentle-ai-worker.md";
+const oldWorker = readFileSync(join(PACKAGE_ROOT, "tests/fixtures/agent-assets/gentle-ai-worker.strict-tdd-era.md"), "utf8");
+
+function localWorkerTools(home: string) {
+	return discoverAgents({ cwd: home, home, agentHome: home, configHome: join(home, "gentle-ai") })
+		.agents.find(agent => agent.name === "gentle-ai-worker")!.tools;
+}
+
+test("stale routing cannot replace a completed quarantine", () => {
+	withIsolatedAssetHome(home => {
+		installPackageAssets(home, false, ["delegation"]);
+		const path = join(home, workerKey);
+		const original = oldWorker.replace("  - read", "  - read\n  - mcp");
+		writeFileSync(path, original);
+		const next = original.replace("name:", "model: openai/test\nname:");
+		installPackageAssets(home, true, ["delegation"]);
+		const refreshed = readFileSync(path, "utf8");
+		assert.match(refreshed, /# Quarantined MCP selectors: mcp/);
+		assert.throws(() => updatePackageManagedSddAgentOwnership(path, original, next), /changed.*retry/i);
+		assert.equal(readFileSync(path, "utf8"), refreshed);
+		applyModelConfig(home, { "gentle-ai-worker": { model: "openai/test" } });
+		const routed = readFileSync(path, "utf8");
+		assert.match(routed, /model: openai\/test/);
+		assert.match(routed, /# Quarantined MCP selectors: mcp/);
+		assert.equal(agentBody(routed), agentBody(refreshed));
+		assert.deepEqual(localWorkerTools(home), ["read", "grep", "find", "edit", "write", "bash", "mem_save"]);
+	});
+});
+
+for (const tools of [' ["read"] ', "\n  - 'read'  ", ' [ "read", "mcp" ] ']) {
+	test(`quoted tool IDs refresh without widening access: ${JSON.stringify(tools)}`, () => {
+		withIsolatedAssetHome(home => {
+			installPackageAssets(home, false, ["delegation"]);
+			const path = join(home, workerKey);
+			writeFileSync(path, oldWorker.replace(/\ntools:\n(?:  - .*\n)+/, "\ntools:" + tools + "\n"));
+			const body = agentBody(readFileSync(join(PACKAGE_ROOT, "assets", workerKey), "utf8"));
+			for (let pass = 0; pass < 2; pass++) {
+				installPackageAssets(home, true, ["delegation"]);
+				assert.ok(agentBody(readFileSync(path, "utf8")) === body);
+				assert.deepEqual(localWorkerTools(home), ["read"]);
+			}
+		});
+	});
+}
+
+test("local refresh retains exact MCP IDs but quarantines namespaces and resources", () => {
+	withIsolatedAssetHome(home => {
+		installPackageAssets(home, false, ["delegation"]);
+		const path = join(home, workerKey);
+		const exact = ["mcp__docs__read", "mcp__" + "a".repeat(50) + "_0123abcd"];
+		const held = ["mcp", "mcp__docs", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
+		writeFileSync(path, oldWorker.replace(/\ntools:\n(?:  - .*\n)+/, "\ntools: " + [...exact, ...held].join(", ") + "\n"));
+		for (let pass = 0; pass < 2; pass++) {
+			installPackageAssets(home, true, ["delegation"]);
+			assert.deepEqual(localWorkerTools(home), exact);
+			assert.ok(readFileSync(path, "utf8").includes("# Quarantined MCP selectors: " + held.join(", ")));
+		}
+	});
+});
+
+test("manifest symlinks survive refresh and broken links block writes", t => {
+	withIsolatedAssetHome(home => {
+		installPackageAssets(home, false, ["delegation"]);
+		const path = join(home, "gentle-ai", "managed-assets.json");
+		const target = join(home, "ownership.json");
+		renameSync(path, target);
+		try { symlinkSync(target, path, "file"); } catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+			t.skip("file symlink privilege unavailable");
+			return;
+		}
+		assert.ok(installPackageAssets(home, true, ["review"]).agents > 0);
+		assert.ok(lstatSync(path).isSymbolicLink());
+		assert.ok(JSON.parse(readFileSync(target, "utf8")).assets["agents/review-risk.md"]);
+		rmSync(target);
+		assert.equal(installPackageAssets(home, true, ["review"]).blocked, true);
+		assert.ok(lstatSync(path).isSymbolicLink());
+		assert.ok(!existsSync(target));
+	});
+});
+
+test("a v0.13 delegation worker without a manifest is adopted by its legacy hash", () => {
+	withIsolatedAssetHome(home => {
+		const path = join(home, workerKey);
+		mkdirSync(dirname(path));
+		const legacy = readFileSync(join(PACKAGE_ROOT, "tests/fixtures/v0.13/assets", workerKey), "utf8");
+		assert.equal(sha256(legacy), JSON.parse(readFileSync(V013_MANAGED_ASSETS, "utf8")).assets[workerKey]);
+		writeFileSync(path, legacy);
+		assert.equal(existsSync(join(home, "gentle-ai", "managed-assets.json")), false);
+		const current = readFileSync(join(PACKAGE_ROOT, "assets", workerKey), "utf8");
+		assert.notEqual(legacy, current);
+		for (let pass = 0; pass < 2; pass++) {
+			installPackageAssets(home, true, ["delegation"]);
+			assert.equal(readFileSync(path, "utf8"), current);
+			assert.equal(installedAssetManifest(home).assets[workerKey], sha256(current));
+		}
+	});
+});
+
+test("intact managed worker receives new package tools and remains managed", () => {
+	withIsolatedAssetHome(home => {
+		installPackageAssets(home, false, ["delegation"]);
+		writeFileSync(join(home, workerKey), oldWorker);
+		const manifest = installedAssetManifest(home);
+		manifest.assets[workerKey] = sha256(oldWorker);
+		writeFileSync(join(home, "gentle-ai", "managed-assets.json"), JSON.stringify(manifest));
+		assert.ok(!localWorkerTools(home).includes("codemode"));
+		for (let i = 0; i < 2; i++) {
+			installPackageAssets(home, true, ["delegation"]);
+			assert.ok(localWorkerTools(home).includes("codemode"));
+			assert.equal(installedAssetManifest(home).assets[workerKey], sha256(readFileSync(join(PACKAGE_ROOT, "assets", workerKey), "utf8")));
+		}
+	});
+});
+
+for (const invalid of ["{", '{"schemaVersion":1,"assets":{"agents/gentle-ai-worker.md":false}}', "directory"]) {
+	test(`invalid ownership manifest blocks refresh until explicit repair: ${invalid}`, () => {
+		withIsolatedAssetHome(home => {
+			installPackageAssets(home, false, ["delegation"]);
+			const manifest = join(home, "gentle-ai", "managed-assets.json");
+			const path = join(home, workerKey);
+			writeFileSync(path, oldWorker);
+			rmSync(manifest);
+			if (invalid === "directory") mkdirSync(manifest);
+			else writeFileSync(manifest, invalid);
+			const result = installPackageAssets(home, true, ["delegation"]);
+			assert.match(result.warnings?.join(" ") ?? "", /managed-assets.json.*repair/i);
+			assert.equal(readFileSync(path, "utf8"), oldWorker);
+			if (invalid !== "directory") assert.equal(readFileSync(manifest, "utf8"), invalid);
+			rmSync(manifest, { recursive: true });
+			installPackageAssets(home, true, ["delegation"]);
+			assert.ok(!localWorkerTools(home).includes("codemode"));
+			assert.notEqual(agentBody(readFileSync(path, "utf8")), agentBody(oldWorker));
+		});
+	});
+}
+
+for (const [tools, expected] of [
+	["read, custom_probe", ["read", "custom_probe"]],
+	["[]", [DENY_ALL_TOOLS_MARKER]],
+	["mcp", [DENY_ALL_TOOLS_MARKER]],
+] as const) {
+	test(`unowned worker refresh never defaults or widens: ${tools}`, () => {
+		withIsolatedAssetHome(home => {
+			installPackageAssets(home, false, ["delegation"]);
+			rmSync(join(home, "gentle-ai", "managed-assets.json"));
+			const path = join(home, workerKey);
+			writeFileSync(path, oldWorker.replace(/\ntools:\n(?:  - .*\n)+/, `\ntools: ${tools}\n`));
+			const first = installPackageAssets(home, true, ["delegation"]);
+			assert.match(first.warnings?.join(" ") ?? "", /gentle-ai-worker/);
+			assert.deepEqual(localWorkerTools(home), expected);
+			const restricted = readFileSync(path, "utf8");
+			assert.equal(agentBody(restricted), agentBody(readFileSync(join(PACKAGE_ROOT, "assets", workerKey), "utf8")));
+			installPackageAssets(home, true, ["delegation"]);
+			assert.equal(readFileSync(path, "utf8"), restricted);
+			assert.equal(installedAssetManifest(home).assets[workerKey], undefined);
+			if (tools === "read, custom_probe") {
+				writeFileSync(join(home, "gentle-ai", "tools.json"), JSON.stringify({
+					"gentle-ai-worker": { remove: expected },
+				}));
+				assert.deepEqual(localWorkerTools(home), [DENY_ALL_TOOLS_MARKER]);
+			}
+		});
+	});
+}
+
+test("a restricted worker stays local across another body update even if its hash was recorded", () => {
+	withIsolatedAssetHome(home => {
+		installPackageAssets(home, false, ["delegation"]);
+		const path = join(home, workerKey);
+		writeFileSync(path, oldWorker.replace("  - bash\n", ""));
+		installPackageAssets(home, true, ["delegation"]);
+		const first = readFileSync(path, "utf8");
+		const older = first.slice(0, -agentBody(first).length) + agentBody(oldWorker);
+		writeFileSync(path, older);
+		const manifest = installedAssetManifest(home);
+		manifest.assets[workerKey] = sha256(older);
+		writeFileSync(join(home, "gentle-ai", "managed-assets.json"), JSON.stringify(manifest));
+		installPackageAssets(home, true, ["delegation"]);
+		assert.equal(readFileSync(path, "utf8"), first);
+		assert.equal(installedAssetManifest(home).assets[workerKey], undefined);
+	});
+});
+
+test("unpublished verifier edits are not adopted; intact tracked branch installs still upgrade", () => {
+	withIsolatedAssetHome(home => {
+		installPackageAssets(home, false, ["delegation"]);
+		const key = "agents/gentle-ai-verify.md";
+		const path = join(home, key);
+		const packaged = readFileSync(path, "utf8");
+		const interim = packaged.replace("Do not claim full verification if a required browser check was omitted. Never change permissions", "Never claim full verification or change permissions");
+		assert.equal(sha256(agentBody(interim)), "24733260b9a101341dc96e630742853b7eb2425a47c8926a319e4f3b88eec645");
+		const manifest = installedAssetManifest(home);
+		manifest.assets[key] = sha256(interim);
+		writeFileSync(join(home, "gentle-ai", "managed-assets.json"), JSON.stringify(manifest));
+		writeFileSync(path, interim);
+		installPackageAssets(home, true, ["delegation"]);
+		assert.equal(readFileSync(path, "utf8"), packaged);
+		const edited = interim.replace("  - bash\n", "");
+		writeFileSync(path, edited);
+		installPackageAssets(home, true, ["delegation"]);
+		assert.equal(readFileSync(path, "utf8"), edited);
+		assert.equal(installedAssetManifest(home).assets[key], undefined);
+	});
+});
+
+for (const field of ["tools: read\ntools:", "tools:\n  - read\n  # split list\n  - mcp"]) {
+	test(`ambiguous tools stay byte-identical with an actionable notice: ${field.split("\n")[0]}`, () => {
+		withIsolatedAssetHome(home => {
+			installPackageAssets(home, false, ["delegation"]);
+			const path = join(home, workerKey);
+			const ambiguous = oldWorker.replace("tools:", field);
+			writeFileSync(path, ambiguous);
+			const result = installPackageAssets(home, true, ["delegation"]);
+			assert.equal(readFileSync(path, "utf8"), ambiguous);
+			assert.match(result.warnings?.join(" ") ?? "", /gentle-ai-worker.*review the frontmatter/i);
+		});
+	});
+}
+
 // A package agent whose frontmatter another tool rewrote (inline tools, model
 // routing) once fell out of the manifest and froze on an outdated contract,
 // such as the retired Strict TDD mode prompt.
@@ -761,21 +1017,29 @@ test("forced refresh updates a frozen package agent with a shipped body and keep
 		delete manifest.assets[key];
 		writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
-		installPackageAssets(agentHome, true, ["delegation"]);
+		const result = installPackageAssets(agentHome, true, ["delegation"]);
+		assert.match(result.warnings?.join(" ") ?? "", /gentle-ai-worker.*quarantined.*tools.json/);
 		const refreshed = readFileSync(installedPath, "utf8");
 		assert.doesNotMatch(refreshed, /effective TDD mode/);
-		assert.equal(
-			refreshed,
-			packaged.replace(/^(description:.*)$/m, "$1\nmodel: openai/test-model\nthinking: max"),
-		);
+		assert.equal(agentBody(refreshed), agentBody(packaged));
+		assert.match(refreshed, /model: openai\/test-model\nthinking: max/);
+		assert.match(refreshed, /^# Quarantined MCP selectors: mcp$/m);
+		const expected = ["read", "grep", "find", "edit", "write", "bash", "mem_save"];
+		assert.deepEqual(localWorkerTools(agentHome), expected);
 		assert.equal(installedAssetManifest(agentHome).assets[key], undefined, "a locally routed copy stays unmanaged");
 
-		installPackageAssets(agentHome, true, ["delegation"]);
-		assert.equal(readFileSync(installedPath, "utf8"), refreshed, "a second refresh must keep the routing");
+		assert.equal(installPackageAssets(agentHome, true, ["delegation"]).warnings, undefined);
+		assert.equal(readFileSync(installedPath, "utf8"), refreshed, "a second refresh must keep routing and quarantine");
+		assert.deepEqual(localWorkerTools(agentHome), expected);
+		const overlay = join(agentHome, "gentle-ai", "tools.json");
+		writeFileSync(overlay, JSON.stringify({ "gentle-ai-worker": { add: ["mcp__docs__read"] } }));
+		assert.deepEqual(localWorkerTools(agentHome), [...expected, "mcp__docs__read"]);
+		rmSync(overlay);
+		assert.deepEqual(localWorkerTools(agentHome), expected);
 	});
 });
 
-test("forced refresh restores an old shipped agent without routing to the managed copy", () => {
+test("forced refresh with a mismatched hash updates instructions without adopting new grants", () => {
 	withIsolatedAssetHome((agentHome) => {
 		const key = "agents/gentle-ai-worker.md";
 		const installedPath = join(agentHome, key);
@@ -789,8 +1053,10 @@ test("forced refresh restores an old shipped agent without routing to the manage
 		writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
 		const result = installPackageAssets(agentHome, true, ["delegation"]);
-		assert.equal(readFileSync(installedPath, "utf8"), packaged);
-		assert.equal(installedAssetManifest(agentHome).assets[key], sha256(packaged));
+		assert.equal(agentBody(readFileSync(installedPath, "utf8")), agentBody(packaged));
+		assert.deepEqual(localWorkerTools(agentHome), ["read", "grep", "find", "edit", "write", "bash", "mem_save"]);
+		assert.equal(installedAssetManifest(agentHome).assets[key], undefined);
+		assert.match(result.warnings?.join(" ") ?? "", /local tools/);
 		assert.equal(result.skipped, 0);
 	});
 });
@@ -1298,6 +1564,7 @@ test("first forced sync migrates untouched v0.14 review contracts and preserves 
 
 		const migrated = readFileSync(installedReviewRisk, "utf8");
 		assert.notEqual(migrated, routedLegacySource);
+		assert.equal(installedAssetManifest(temporaryAgentHome).assets["agents/review-risk.md"], sha256(migrated));
 		assert.match(migrated, /^model: private\/v014-model$/m);
 		assert.match(migrated, /^thinking: high$/m);
 		assert.match(migrated, /initial_review_tree/);
@@ -1859,6 +2126,8 @@ test("normal and forced installation copy generic agents with complete role cont
 						assert.match(source, /exact test, build, lint, or spec example commands explicitly authorized by the parent/);
 						assert.match(source, /only outputs the parent explicitly identified as expected/);
 						assert.match(source, /unexpected mutation as a blocker/);
+						assert.match(source, /Do not claim full verification if a required browser check was omitted\./);
+						assert.match(source, /Never change permissions to complete a probe\./);
 						assert.match(source, /do not clean it up or fix it/);
 					}
 				}

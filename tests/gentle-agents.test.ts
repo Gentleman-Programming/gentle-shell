@@ -8660,7 +8660,14 @@ test("parallel writers are admitted only with disjoint Allowed edit surfaces end
 		assert.fail(`task ${id} never completed`);
 	};
 	try {
-		const app = taskId(await run("gentle-ai-worker", scoped("src/app.ts")));
+		const structured = (entries: string[]) => h.tools.get("subagent_run")!.execute("run", {
+			agent: "gentle-ai-worker", task: "Write it.", allowed_edit_surfaces: entries, mode: "background",
+		}, undefined, undefined, ctx);
+		await assert.rejects(structured(["src/app.ts (the entry point)"]), /allowed_edit_surfaces/);
+		const app = taskId(await structured(["src/app.ts", "`docs/a b.md`"]));
+		await tick();
+		const prompt = String(runtime.children[0].written.find(frame => typeof frame.message === "string")?.message);
+		assert.match(prompt, /^Write it\.\n\n## Allowed edit surfaces\n`docs\/a b\.md`\n`src\/app\.ts`\n/);
 		const other = taskId(await run("gentle-ai-worker", scoped("`src/other.ts`")));
 		await tick();
 		assert.equal(runtime.children.length, 2, "disjoint writers run concurrently");

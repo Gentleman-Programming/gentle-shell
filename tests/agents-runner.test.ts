@@ -1661,6 +1661,39 @@ for (const split of [false, true]) {
 	});
 }
 
+for (const [scenario, tail] of [
+	["unfinished string", ',{"content":"unfinished}]}\n'],
+	["nested array", ',{"content":[{}]}\n'],
+	["extra envelope fields", '],"willRetry":true,"extra":[{}]}\n'],
+]) {
+	test("oversized agent_end rejects misleading closing bytes: " + scenario, async () => {
+		const h = harness();
+		const task = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		child.emit({ type: "message_end", message: report });
+		const stdout = child.child.stdout as PassThrough;
+		stdout.write(oversizedSnapshot());
+		stdout.write(tail + settlement);
+		const done = await h.runner.waitFor(task.id);
+		assert.equal(done.status, TASK_STATUS.FAILED);
+		assert.match(done.error ?? "", /incomplete agent_end/);
+		assert.equal(done.result, null);
+	});
+}
+
+test("oversized agent_end handles escaped delimiters and nested values across chunks", () => {
+	const retries: boolean[] = [];
+	const lines = new JsonLines(assert.fail, { invalid: assert.fail, omitted: retry => retries.push(retry) });
+	const snapshot = oversizedSnapshot();
+	lines.push(snapshot.subarray(0, 16 * 1024 * 1024));
+	lines.push(snapshot.subarray(16 * 1024 * 1024));
+	for (const char of ',{"content":[{"text":"\\\"}]}\\\\\\u0041"},null,true,false,-1.2e+3]}],"willRetry":true}\r\n') {
+		lines.push(char);
+	}
+	assert.deepEqual(retries, [true]);
+});
+
 test("oversized agent_end preserves an entire accepted report over 64 KiB", async () => {
 	const h = harness();
 	const task = h.runner.run(request());

@@ -1312,15 +1312,21 @@ test("piCommand honors GENTLE_PI_AGENTS_PI pointing to a .cmd shim by resolving 
 });
 
 const rpcNodePrefix = process.platform === "win32" && process.arch === "x64" && process.versions.node === "24.18.0"
+	&& basename(process.execPath).toLowerCase() === "node.exe"
 	? ["--wasm-caching-timeout-ms=0"] : [];
 
 test("RPC launch preserves custom executables and explicit Node options", async () => {
 	for (const [command, args, expected] of [
 		[process.execPath, ["--no-warnings", "cli.js"], [...rpcNodePrefix, "--no-warnings", "cli.js"]],
+		[process.execPath, ["cli.js", "--wasm-caching-timeout-ms=75"], [...rpcNodePrefix, "cli.js", "--wasm-caching-timeout-ms=75"]],
+		[process.execPath, ["--", "cli.js", "--wasm_caching_timeout_ms=75"], [...rpcNodePrefix, "--", "cli.js", "--wasm_caching_timeout_ms=75"]],
+		[process.execPath, ["--import", "setup.js", "--wasm-caching-timeout-ms=75", "cli.js"], ["--import", "setup.js", "--wasm-caching-timeout-ms=75", "cli.js"]],
+		[process.execPath, ["-r", "setup.js", "cli.js", "--wasm-caching-timeout-ms=75"], [...rpcNodePrefix, "-r", "setup.js", "cli.js", "--wasm-caching-timeout-ms=75"]],
 		[process.execPath, ["--wasm-caching-timeout-ms=75", "cli.js"], ["--wasm-caching-timeout-ms=75", "cli.js"]],
 		[process.execPath, ["--wasm_caching_timeout_ms=0", "cli.js"], ["--wasm_caching_timeout_ms=0", "cli.js"]],
 		["pi.exe", [], []],
 		["other/node.exe", ["cli.js"], ["cli.js"]],
+		[join(dirname(process.execPath), "renamed.exe"), ["cli.js"], ["cli.js"]],
 	] as const) {
 		const pi = { command, args: [...args] };
 		const h = harness({ resolvePi: () => pi });

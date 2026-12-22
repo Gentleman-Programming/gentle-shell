@@ -5848,6 +5848,32 @@ test("starting up into an existing session also restores its own finished histor
 	}
 });
 
+// Pi records the model and thinking level (and a CLI session name) of a new
+// session before session_start, so its entries are never empty (gentle-shell#2862).
+test("a new session's startup reads no stored history, whatever Pi recorded before session_start", async () => {
+	const historyHome = join(root, "own-start-history-home");
+	const task: TaskRecord = { id: "own-start-1", agent: "explore-own-start", mode: "background", prompt: "p", label: "p", cwd, parentSessionId: "own-start-session", status: TASK_STATUS.COMPLETED, createdAt: 1, startedAt: 1, endedAt: 100, model: "m", thinking: undefined, sessionPath: null, error: null, result: "done", lastStep: "responded", lastActivityAt: 100, turns: 1, toolCalls: 0, tokens: 0, cost: 0 };
+	await saveTask(historyDir(historyHome), task, emptyThread());
+	const pair = [{ type: "session_info" }, { type: "model_change" }, { type: "thinking_level_change" }];
+	for (const { entries, restored } of [
+		{ entries: pair, restored: false },
+		{ entries: [...pair, ...pair], restored: true },
+	]) {
+		const { pi, fire, tools } = fakePi();
+		const harness = deps();
+		harness.deps.home = historyHome;
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		ctx.sessionManager.getSessionId = () => "own-start-session";
+		ctx.sessionManager.getEntries = (() => entries) as typeof ctx.sessionManager.getEntries;
+		await fire("session_start", ctx, { reason: "startup" });
+		// list_tasks waits for the restoration that session_start began.
+		const listed = await tools.get("subagent_list_tasks")!.execute("c1", {}, undefined, undefined, ctx);
+		assert.equal(JSON.stringify(listed).includes("own-start-1"), restored, restored ? "a session that started before restores its tasks" : "a new session reads nothing");
+		await fire("session_shutdown", ctx);
+	}
+});
+
 test("Alt+S confirms a snapshot of active subagents and suppresses their follow-up delivery", async () => {
 	const { pi, tools, fire, shortcuts, sent } = fakePi();
 	const harness = deps();

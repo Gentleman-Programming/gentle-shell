@@ -98,6 +98,30 @@ test("provider and model windows block even over a longer timeout, with actionab
 	assert.deepEqual((await review("window", quota, false, true, 3000)).calls, ["primary/window", "backup/window"]);
 });
 
+test("a usage block cannot bypass a missing primary model", async () => {
+	const selection = "primary/missing";
+	sharedCooldown().markModelUntil(selection, 2000);
+	const lookups: string[] = [];
+	const outcome = await runInProcessReviewer({
+		selection, prompt: Buffer.from("frozen"), timeoutMs: 3000, routingKey: "review-risk",
+		fallbacks: [{ model: "backup/available" }],
+	}, {
+		now: () => 1000,
+		registry: {
+			find(provider, id) {
+				lookups.push(`${provider}/${id}`);
+				return provider === "primary" ? undefined : { provider, id } as Model<Api>;
+			},
+			getApiKeyAndHeaders: async () => assert.fail("unexpected authentication"),
+		},
+		complete: async () => assert.fail("unexpected dispatch"),
+	});
+	assert.deepEqual(lookups, [selection]);
+	assert.equal(outcome.kind, "refused");
+	assert.equal(outcome.code, "model-not-found");
+	assert.deepEqual(outcome.evidence?.fallbackTried, []);
+});
+
 test("an exhausted chain names each attempted model without retrying the primary", async () => {
 	const { calls, outcome } = await review("spent", { ...quota, errorMessage: "usage limit reached" });
 	assert.equal(outcome.kind, "refused");

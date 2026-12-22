@@ -533,15 +533,15 @@ export async function runInProcessReviewer(request: InProcessReviewerRequest, de
 				return refuse(INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
 					`All configured models for ${request.routingKey} are cooling down.`, { fallbackTried: [], fallbackSkipped });
 			}
-			chain.tried.add(pick.model);
 			chain.retry = undefined;
-			last = await reviewerAttempt(pick.fallback ? { ...request, selection: pick.model, thinking: pick.thinking } : request, deps, chain);
+			const skippedPrimary = !last && pick.fallback ? request.selection : undefined;
+			last = await reviewerAttempt(pick.fallback ? { ...request, selection: pick.model, thinking: pick.thinking } : request, deps, chain, skippedPrimary);
 			if (!chain.retry) return last;
 		}
 	} finally { chain.deadline.dispose(); }
 }
 
-async function reviewerAttempt(request: InProcessReviewerRequest, deps: InProcessReviewerDeps, chain?: ReviewerChain): Promise<InProcessReviewerOutcome> {
+async function reviewerAttempt(request: InProcessReviewerRequest, deps: InProcessReviewerDeps, chain?: ReviewerChain, skippedPrimary?: string): Promise<InProcessReviewerOutcome> {
 	const began = performance.now();
 	let phase: "configuration" | "auth" | "completion" = "configuration";
 	let resolvedModel: Model<Api> | undefined, resolvedAssistant: AssistantMessage | undefined;
@@ -581,6 +581,12 @@ async function reviewerAttempt(request: InProcessReviewerRequest, deps: InProces
 		return { ...outcome, evidence: finalEvidence };
 	};
 	try {
+		// A usage block skips primary authentication and dispatch, not configuration validation.
+		if (skippedPrimary !== undefined) {
+			const primary = resolveInProcessReviewerModel({ selection: skippedPrimary, routingKey: request.routingKey }, deps.registry);
+			if (primary.kind === "refused") return finish(primary);
+		}
+		chain?.tried.add(request.selection);
 		const resolved = resolveInProcessReviewerModel(request, deps.registry);
 		if (resolved.kind === "refused") return finish(resolved);
 		const { model, provider, providerId } = resolved;

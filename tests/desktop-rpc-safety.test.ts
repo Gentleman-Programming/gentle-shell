@@ -1103,3 +1103,69 @@ test("allexport and substitution-assembled GIT_CONFIG exports forfeit the check-
 		]) assert.equal(await call("bash", { command }), undefined, command);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #16 on PR #3970 (gentle-shell#3962): a mixed-substitution
+// declarer (`export FOO=$(...) GIT_CONFIG_GLOBAL=evilcfg`) splits at
+// `(` in the tokenizer, so the GIT_CONFIG assignment token lands in a
+// segment following the substitution (precedingSeparator `)`) that the
+// declarer scan never inspected, and the injected config executed
+// (`core.fsmonitor` in the evilcfg fixture, bash-verified). Declarer
+// following-segments while precedingSeparator is `(`/`)` now count:
+// assignment tokens there, and bare GIT_CONFIG names in a `)`-joined
+// outer-continuation segment, forfeit line-wide. The value-side
+// preserves stay allowed: a bare GIT_CONFIG word inside the `(`
+// substitution of a non-GIT_CONFIG assignment is data setting FOO
+// only (`export FOO=$(printf %s GIT_CONFIG_GLOBAL)`), and the quoted
+// form is one declarer token assigned to FOO.
+test("mixed-substitution declarer GIT_CONFIG exports forfeit the check-ignore exemption (#3962, verifier #16 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		const call = safetyToolCall(project);
+		for (const [command, path] of [
+			["export FOO=$(true) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(printf %s x) GIT_CONFIG_GLOBAL=$(printf %s evilcfg); git check-ignore .env.local", ".env.local"],
+			["export FOO=$(printf %s x) GIT_CONFIG_GLOBAL=$(printf %s evilcfg); git check-ignore .env.missing", ".env.missing"],
+			["export FOO=$(printf %s x) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			// Self-review extras (round 17): two substitutions before the
+			// assignment, the `declare -x` spelling with GIT_CONFIG_SYSTEM,
+			// the exact-name `GIT_CONFIG=` assignment, and a bare
+			// GIT_CONFIG_GLOBAL name in the outer continuation segment.
+			["export FOO=$(true) BAR=$(printf %s x) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["declare -x FOO=$(printf %s x) GIT_CONFIG_SYSTEM=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(date) GIT_CONFIG=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(true) GIT_CONFIG_GLOBAL; git check-ignore .env.local", ".env.local"],
+			// Quoted variant: one declarer token for the substitution, but
+			// the GIT_CONFIG assignment token sits in the declarer segment
+			// itself, so it was already blocked before this round.
+			['export "FOO=$(true)" GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local', ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Preserve allowed: no GIT_CONFIG token after the substitution,
+		// and the round-16 value-side pins (quoted and unquoted) that set
+		// FOO only.
+		for (const command of [
+			"export FOO=$(printf %s x); git check-ignore .env.local",
+			'export FOO="$(printf %s GIT_CONFIG_GLOBAL)"; git check-ignore .env.local',
+			"export FOO=$(printf %s GIT_CONFIG_GLOBAL); git check-ignore .env.local",
+			"git check-ignore .env.local",
+		]) assert.equal(await call("bash", { command }), undefined, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// CodeRabbit thread 5022343977 follow-up 5023697753 (Major, PR #3970):
+// a shell-wrapped pipeline consumer (`sh -c 'read -r f; cat "$f"'`)
+// reads the file named by check-ignore output, like `xargs cat` does.
+// Pinned separately from the round-17 mixed-substitution block above so
+// each failure is attributable (this disposition was already blocked by
+// the conservative any-pipeline-consumer rule when pinned).
+test("shell-wrapped pipeline consumer of check-ignore output forfeits the exemption (#3962, CodeRabbit thread 5022343977 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "git check-ignore .env | sh -c 'read -r f; cat \"$f\"'" }), { block: true, reason: sensitiveReason(".env") });
+		// Preserve: the standalone metadata check keeps the allowance.
+		assert.equal(await call("bash", { command: "git check-ignore .env" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

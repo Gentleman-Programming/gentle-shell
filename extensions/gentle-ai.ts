@@ -3640,6 +3640,37 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		if (!PATH_DECLARERS.has(commandName(segment.words[headIndex] ?? ""))) return false;
 		const declarerWords = segment.words.slice(headIndex + 1);
 		if (declarerWords.some((word) => GIT_CONFIG_ASSIGNMENT.test(word) || GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word))) return true;
+		// Mixed substitution (verifier #16, PR #3970): the tokenizer
+		// splits at `(`/`)`, so in `export FOO=$(true) GIT_CONFIG_GLOBAL=evilcfg`
+		// the declarer segment ends at `FOO=$`, the substitution interior
+		// follows with precedingSeparator `(`, and the GIT_CONFIG
+		// assignment token lands in the outer-continuation segment with
+		// precedingSeparator `)` — still a declarer argument in bash, but
+		// invisible to the own-segment scan above. Walk the following
+		// segments while they are `(`/`)`-joined (the same substitution,
+		// or the declarer command continuing after it closes, including a
+		// second substitution's interior and continuation): a
+		// GIT_CONFIG assignment token in any of them forfeits, and a bare
+		// GIT_CONFIG name in a `)`-joined continuation segment forfeits
+		// like a bare declarer word. A bare name inside a `(` interior
+		// does NOT forfeit on this scan (`export FOO=$(printf %s
+		// GIT_CONFIG_GLOBAL)` sets FOO only — the round-16 value-side
+		// pin), and the walk stops at the first non-paren separator, so a
+		// standalone unexported assignment after `;` keeps its allowance.
+		// A `;` INSIDE a substitution breaks the paren chain the same way
+		// (accepted residual, indistinguishable from an outer `;` here).
+		for (let followingIndex = segmentIndex + 1; followingIndex < scanDetailedSegments.length; followingIndex += 1) {
+			const following = scanDetailedSegments[followingIndex] as (typeof scanDetailedSegments)[number];
+			if (following.precedingSeparator !== "(" && following.precedingSeparator !== ")") break;
+			if (following.words.some((word) => GIT_CONFIG_ASSIGNMENT.test(word))) return true;
+			// A `)` continuation word is a declarer argument like an
+			// own-segment word: the name-piece rule applies there too,
+			// which also catches the exact-name `GIT_CONFIG=` assignment
+			// (the assignment regex requires `_` or end after GIT_CONFIG,
+			// so `=` slips it; the own-segment scan catches that spelling
+			// via the piece rule).
+			if (following.precedingSeparator === ")" && following.words.some((word) => GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word))) return true;
+		}
 		// Unquoted substitution: the declarer segment ends at the `(`
 		// separator with a dangling `$` word, and the substitution
 		// segment follows with precedingSeparator `(`. A dangling `$`

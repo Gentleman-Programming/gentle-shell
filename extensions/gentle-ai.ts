@@ -3227,6 +3227,137 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		}
 		return false;
 	})();
+	// Order-insensitive intersection supplement (verifier #9, PR #3970):
+	// the segment-order scan above only sees a `PATH` target established
+	// through an assignment entry after the `-n` declaration. A nameref
+	// can also acquire the literal target `PATH` before its declaration
+	// (`ref=PATH; declare -n ref`, also via `export ref=PATH`) or through
+	// a builtin write in either order (`printf -v ref PATH`,
+	// `read ref <<< PATH`), and a later assignment through the ref then
+	// writes `PATH` itself — all probe-verified leaks in bash. Track both
+	// name sets line-wide, order-insensitively, and forfeit iff they
+	// intersect: (a) nameref-declared names from declarer segments
+	// (`declare`/`local`/`typeset`/`readonly` carrying an `n` dash option,
+	// the existing declarer set retained fail-closed — `readonly -n` forms
+	// no nameref in bash, so that combo stays an allowance-only
+	// over-block) with names taken from bare args and the name part of
+	// `name=value` args, so `declare -n a b=PATH` declares both `a` and
+	// `b` and intersects on `b`; (b) PATH-valued names assigned the
+	// literal token `PATH` anywhere: assignment entries `name=PATH`
+	// (prefix/head/standalone tokens and export-family args),
+	// `printf -v name` whose next token is exactly `PATH` (spaced
+	// `-v name PATH` and attached `-vname PATH` alike; the option scan
+	// stops at the format word) or whose format token (first non-option
+	// token after the `-v` target) contains `%s`/`%b` with a later token
+	// in the same segment exactly `PATH` (`printf -v ref '%s' PATH`
+	// assigns the literal `PATH` through the format, gap found in round
+	// 10 and closed per parent verdict), and `read name` targets when the
+	// here-string token is `PATH` (the tokenizer splits at `<`, so the
+	// `<<< PATH` word heads the following redirection-led segment).
+	// Either signal alone keeps the allowance (`ref=PATH` with no `-n`
+	// declaration, `printf -v ref PATH` with no declaration,
+	// `declare -n ref` never pointed at `PATH`), as does a non-PATH
+	// target. Targets assembled at runtime with no literal `PATH` token
+	// (`declare -n ref=$x` with `x=PATH`, `printf -v "$n"`, `read $n`)
+	// stay the accepted assembled-name residual. This complements the two scans above;
+	// neither is weakened.
+	const pathNamerefIntersectionPresent = ((): boolean => {
+		const namerefDeclared = new Set<string>();
+		const pathValued = new Set<string>();
+		const assignmentEntry = (word: string): { name: string; value: string } | undefined => {
+			const separator = word.indexOf("=");
+			if (separator <= 0) return undefined;
+			let name = word.slice(0, separator);
+			if (name.startsWith("${") && name.endsWith("}")) name = name.slice(2, -1);
+			else if (name.startsWith("$")) name = name.slice(1);
+			name = name.replace(/\+$/, "").replace(/\[[^\]]*\]$/, "");
+			return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? { name, value: word.slice(separator + 1) } : undefined;
+		};
+		const plainName = (word: string): string | undefined => {
+			const name = word.replace(/\[[^\]]*\]$/, "").replace(/\+$/, "");
+			return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : undefined;
+		};
+		const collectPathValuedAssignment = (word: string): void => {
+			const entry = assignmentEntry(word);
+			if (entry && PATH_TARGET.test(entry.value)) pathValued.add(entry.name);
+		};
+		for (let segmentIndex = 0; segmentIndex < scanDetailedSegments.length; segmentIndex += 1) {
+			const segment = scanDetailedSegments[segmentIndex] as (typeof scanDetailedSegments)[number];
+			const startIndex = segment.afterRedirection ? 1 : 0;
+			const headIndex = effectiveCommandIndex(segment.words, startIndex);
+			const head = commandName(segment.words[headIndex] ?? "");
+			const args = segment.words.slice(headIndex + 1);
+			for (const word of segment.words.slice(startIndex, headIndex)) collectPathValuedAssignment(word);
+			const headWord = segment.words[headIndex];
+			if (headWord !== undefined) collectPathValuedAssignment(headWord);
+			if (PATH_DECLARERS.has(head)) {
+				for (const word of args) collectPathValuedAssignment(word);
+			}
+			if (PATH_NAME_REF_DECLARERS.has(head)) {
+				let hasNamerefOption = false;
+				for (const word of args) {
+					if (word === "--") break;
+					if (word.startsWith("-") && !word.startsWith("--") && word.includes("n")) hasNamerefOption = true;
+				}
+				if (hasNamerefOption) {
+					for (const word of args) {
+						const entry = assignmentEntry(word);
+						if (entry) namerefDeclared.add(entry.name);
+						else {
+							const name = plainName(word);
+							if (name) namerefDeclared.add(name);
+						}
+					}
+				}
+			}
+			if (head === "printf") {
+				// Collect each pre-format `-v` target with the index of its
+				// target token (spaced) or option token (attached); the
+				// scan stops at `--` or the first non-option (format) word,
+				// so a `-v` in argument position assigns nothing.
+				const printfTargets: { name: string; afterTarget: number }[] = [];
+				for (let index = 0; index < args.length; index += 1) {
+					const word = args[index] as string;
+					if (word === "--") break;
+					if (word === "-v") {
+						const target = args[index + 1];
+						const name = target !== undefined ? plainName(target) : undefined;
+						if (name) printfTargets.push({ name, afterTarget: index + 1 });
+						index += 1;
+					} else if (word.startsWith("-v") && word.length > 2) {
+						const name = plainName(word.slice(2));
+						if (name) printfTargets.push({ name, afterTarget: index });
+					} else if (!word.startsWith("-")) break;
+				}
+				for (const { name, afterTarget } of printfTargets) {
+					if (args[afterTarget + 1] === "PATH") pathValued.add(name);
+					// Bounded gap-1 extension (parent verdict, round 10):
+					// format token (first non-option token after the target,
+					// skipping `--` terminators and further `-v` pairs)
+					// containing `%s`/`%b` with a later exact `PATH` token
+					// also assigns the literal `PATH`.
+					let formatIndex = afterTarget + 1;
+					while (formatIndex < args.length && (args[formatIndex] as string).startsWith("-")) {
+						if (args[formatIndex] === "--") { formatIndex += 1; break; }
+						formatIndex += args[formatIndex] === "-v" ? 2 : 1;
+					}
+					const format = args[formatIndex];
+					if (format !== undefined && (format.includes("%s") || format.includes("%b")) && args.slice(formatIndex + 1).includes("PATH")) pathValued.add(name);
+				}
+			}
+			if (head === "read") {
+				const next = scanDetailedSegments[segmentIndex + 1];
+				if (next?.afterRedirection && next.words[0] === "PATH") {
+					for (const word of args) {
+						if (word.startsWith("-")) continue;
+						const name = plainName(word);
+						if (name) pathValued.add(name);
+					}
+				}
+			}
+		}
+		return [...pathValued].some((name) => namerefDeclared.has(name));
+	})();
 	// A variable-headed segment (`$n 'git() {...}'`, `"$1" ...`,
 	// `command $x ...`) runs whatever the variable holds — `eval`, `cd`, a
 	// redefined `git` — and can never be the plain `git` executable the
@@ -3251,7 +3382,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// still scan the continuation-stripped line, so definitions are covered
 	// even where rejoining loses separator context.
 	const embeddedDefinitionPresent = scanDetailedSegments.some((segment, segmentIndex) => commandName(effectiveHeads[segmentIndex] ?? "") !== "env" && GIT_DEFINITION_ANYWHERE.test(segment.words.join(" ")));
-	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
+	const gitRedefined = GIT_REDEFINITION.test(scanCommand) || GIT_REDEFINITION_INDIRECT.test(scanCommand) || sourced || evalPresent || trapPresent || aliasPresent || hashPathPresent || pathAssignmentPresent || builtinPathWritePresent || pathNamerefPresent || pathNamerefWritePresent || pathNamerefIntersectionPresent || variableHeadPresent || assembledHeadPresent || functionEvalForwarding || embeddedDefinitionPresent;
 	// Directory changes read off the scan segments for the same
 	// continuation reason as the heads above (`c\\<LF>d sub`): aligned by
 	// segment index when the scan kept the segment count, otherwise any

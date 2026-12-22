@@ -673,3 +673,55 @@ test("builtin PATH writes, variable hash option and nameref to PATH forfeit the 
 		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Verifier #9 on PR #3970 (gentle-shell#3962): a nameref can acquire the
+// literal target `PATH` before its `-n` declaration, or through a builtin
+// write (`printf -v`, `read ... <<< PATH`) rather than an assignment token,
+// so the segment-order write-through scan misses it in either direction.
+// The order-insensitive intersection rule forfeits line-wide when a name is
+// both nameref-declared anywhere on the line and assigned the literal token
+// `PATH` anywhere on the line.
+test("nameref acquiring PATH before declaration or via builtin writes forfeits the check-ignore exemption (#3962, verifier #9 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"ref=PATH; declare -n ref; ref=./evilbin; git check-ignore .env.local",
+			"export ref=PATH; declare -n ref; ref=./evilbin; git check-ignore .env.local",
+			"printf -v ref PATH; declare -n ref; ref=./evilbin; git check-ignore .env.local",
+			"read ref <<< PATH; declare -n ref; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref PATH; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; read ref <<< PATH; ref=./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref PATH; read ref <<< ./evilbin; git check-ignore .env.local",
+			"declare -n ref; printf -v ref PATH; declare ref=./evilbin; git check-ignore .env.local",
+			"typeset -n ref; ref=PATH; ref=./evilbin; git check-ignore .env.local",
+			"f() { local -n ref; printf -v ref PATH; ref=./evilbin; }; f; git check-ignore .env.local",
+			"declare -n a b=PATH; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+		// Preserve: the intersection needs BOTH a nameref declaration and a
+		// literal PATH value for the same name; either signal alone, or a
+		// non-PATH target, keeps the allowance.
+		assert.equal(await call("bash", { command: "declare -n ref=FOO; ref=./evilbin; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "ref=PATH; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "printf -v ref PATH; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "declare -n ref; ref=./evilbin; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "declare -n a; b=PATH; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+// Round-10 gap follow-up (parent verdict on PR #3970): `printf -v ref '%s'
+// PATH` assigns the literal `PATH` through the format argument, so a
+// nameref declared for that name writes `PATH` on the later assignment —
+// bash-verified leak that the next-token-only printf rule allowed.
+test("printf format-argument PATH through a nameref forfeits the check-ignore exemption (#3962, verifier #9 gap PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		assert.deepEqual(await call("bash", { command: "printf -v ref '%s' PATH; declare -n ref; ref=./evilbin; git check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		// Preserve: without a nameref declaration the same builtin write is
+		// a plain string variable and keeps the allowance.
+		assert.equal(await call("bash", { command: "printf -v ref '%s' PATH; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

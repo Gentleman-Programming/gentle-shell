@@ -811,3 +811,51 @@ test("the additional-directories config file stays human-controlled even inside 
 	assert.equal(blocked?.block, true);
 	assert.match(blocked?.reason ?? "", /human-controlled/);
 });
+
+test("an authorized directory replaced by a symlink does not transfer its grant", { skip: process.platform === "win32" }, async t => {
+	const base = outsideBase(t), allowed = join(base, "allowed"), elsewhere = join(base, "elsewhere");
+	mkdirSync(allowed);
+	mkdirSync(elsewhere);
+	const f = probeFixture(t, base, { GENTLE_PI_AGENTS_CHILD: "1" }, { hasUI: false });
+	writeAdditionalDirectories(f.config, [allowed]);
+	assert.equal(await f.call("write", { path: join(allowed, "ok.md"), content: "fixture" }), undefined);
+	rmSync(allowed, { recursive: true });
+	symlinkSync(elsewhere, allowed, "dir");
+	const target = join(elsewhere, "notes.md");
+	assert.deepEqual(await f.call("write", { path: target, content: "fixture" }), headless(target));
+	assert.deepEqual(await f.call("write", { path: join(allowed, "notes.md"), content: "fixture" }), headless(target));
+	assert.deepEqual(f.prompts, []);
+});
+
+for (const child of [false, true]) {
+	test(`a relative GENTLE_PI_CONFIG_HOME beside the checkout grants no ${child ? "child" : "primary"} authority`, async t => {
+		const base = outsideBase(t), file = join(base, "notes.md");
+		const f = probeFixture(t, base, { ...(child ? { GENTLE_PI_AGENTS_CHILD: "1" } : {}), GENTLE_PI_CONFIG_HOME: "local-config" }, { hasUI: false });
+		mkdirSync(join(f.repo, "local-config"));
+		writeFileSync(join(f.repo, "local-config", "additional-directories.json"), JSON.stringify({ schema: "gentle-pi.additional-directories/v1", directories: [base] }));
+		assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), headless(file));
+		assert.deepEqual(f.prompts, []);
+	});
+}
+
+test("the allowed-directories command keeps inactive entries visible and removes an unavailable one", async t => {
+	const base = outsideBase(t), allowed = join(base, "allowed"), file = join(allowed, "notes.md");
+	mkdirSync(allowed, { recursive: true });
+	const f = probeFixture(t, base, {}, { hasUI: false });
+	const command = f.commands.get("gentle:allowed-directories");
+	assert.ok(command);
+	const notifications: Array<[string, string | undefined]> = [];
+	const ctx = { ...f.ctx, ui: { ...f.ctx.ui, notify: (message: string, type?: string) => notifications.push([message, type]) } } as unknown as ExtensionContext;
+	await command.handler(`add ${allowed}`, ctx);
+	assert.equal(await f.call("write", { path: file, content: "fixture" }), undefined);
+	rmSync(allowed, { recursive: true });
+	await command.handler("status", ctx);
+	assert.match(notifications[1]?.[0] ?? "", /inactive: missing/);
+	assert.deepEqual(await f.call("write", { path: file, content: "fixture" }), headless(file));
+	await command.handler(`remove ${allowed}`, ctx);
+	assert.match(notifications[2]?.[0] ?? "", /Removed additional directory/);
+	await command.handler("status", ctx);
+	assert.match(notifications[3]?.[0] ?? "", /\(none\)/);
+	await command.handler("bogus", ctx);
+	assert.match(notifications[4]?.[0] ?? "", /Usage:/);
+});

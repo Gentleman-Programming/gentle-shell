@@ -15003,8 +15003,10 @@ function createGentleAiExtensionForTesting(
 			if (verb === "status") {
 				const lines = [`Additional directories (user config: ${resolution.path}):`];
 				if (resolution.malformed) lines.push("  The file is malformed or unreadable; it grants nothing until repaired.");
-				else if (resolution.directories.length === 0) lines.push("  (none)");
-				else for (const directory of resolution.directories) lines.push(`  ${directory}`);
+				else if (resolution.entries.length === 0) lines.push("  (none)");
+				else for (const entry of resolution.entries) {
+					lines.push(entry.active ? `  ${entry.path}` : `  ${entry.path} (inactive: ${entry.reason ?? "unavailable"}; grants nothing)`);
+				}
 				ctx.ui.notify(lines.join("\n"), resolution.malformed ? "warning" : "info");
 				return;
 			}
@@ -15017,22 +15019,27 @@ function createGentleAiExtensionForTesting(
 				return;
 			}
 			try {
-				const canonical = canonicalAdditionalDirectory(value, ctx.cwd);
 				if (verb === "add") {
-					if (resolution.directories.includes(canonical)) {
+					const canonical = canonicalAdditionalDirectory(value, ctx.cwd);
+					if (resolution.entries.some(entry => entry.active && entry.path === canonical)) {
 						ctx.ui.notify(`Already an additional directory: ${canonical}`, "info");
 						return;
 					}
-					writeAdditionalDirectoriesPolicy([...resolution.directories, canonical], options);
+					const stored = [...resolution.entries.map(entry => entry.path), canonical];
+					writeAdditionalDirectoriesPolicy(stored, options, resolution.revision ?? null);
 					ctx.ui.notify(`Added additional directory for this and later sessions, including subagents: ${canonical}`, "info");
 					return;
 				}
-				if (!resolution.directories.includes(canonical)) {
-					ctx.ui.notify(`Not an additional directory: ${canonical}`, "warning");
+				const resolved = resolve(ctx.cwd, value);
+				let canonical: string | undefined;
+				try { canonical = canonicalAdditionalDirectory(value, ctx.cwd); } catch { /* Removing an unavailable entry matches by path. */ }
+				const remaining = resolution.entries.map(entry => entry.path).filter(path => path !== resolved && path !== canonical);
+				if (remaining.length === resolution.entries.length) {
+					ctx.ui.notify(`Not an additional directory: ${value}`, "warning");
 					return;
 				}
-				writeAdditionalDirectoriesPolicy(resolution.directories.filter(directory => directory !== canonical), options);
-				ctx.ui.notify(`Removed additional directory: ${canonical}`, "info");
+				writeAdditionalDirectoriesPolicy(remaining, options, resolution.revision ?? null);
+				ctx.ui.notify(`Removed additional directory: ${resolved}`, "info");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 			}

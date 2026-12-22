@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, parse, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
 
@@ -12,16 +12,61 @@ export const ADDITIONAL_DIRECTORIES_SCHEMA = "gentle-pi.additional-directories/v
 
 export interface AdditionalDirectoriesOptions { gentlePiConfigHome?: string }
 
+export type InactiveDirectoryReason = "missing" | "not-directory" | "root" | "changed";
+
+export interface AdditionalDirectoryEntry {
+	/** Absolute path exactly as persisted in the user config file. */
+	path: string;
+	active: boolean;
+	reason?: InactiveDirectoryReason;
+}
+
 export interface AdditionalDirectoriesResolution {
-	/** Canonical existing directories the user authorized; empty when malformed or missing. */
+	/** Canonical active directories the fence honors; empty when malformed or missing. */
 	directories: string[];
-	/** The file exists but failed the strict decode; no directory is honored then. */
+	/** Every persisted entry, including inactive ones kept for status and explicit removal. */
+	entries: AdditionalDirectoryEntry[];
+	/** The file exists but failed the strict decode, is unreadable, or the config home is not absolute. */
 	malformed: boolean;
+	/** SHA-256 of the current policy file bytes; undefined when the file does not exist. */
+	revision?: string;
 	path: string;
 }
 
+interface PolicyLocation { home: string; path: string; absolute: boolean }
+
+function policyLocation(options: AdditionalDirectoriesOptions = {}): PolicyLocation {
+	const home = options.gentlePiConfigHome ?? gentlePiConfigHome();
+	return { home, path: join(home, ADDITIONAL_DIRECTORIES_FILE), absolute: isAbsolute(home) };
+}
+
 export function additionalDirectoriesPolicyPath(options: AdditionalDirectoriesOptions = {}): string {
-	return join(options.gentlePiConfigHome ?? gentlePiConfigHome(), ADDITIONAL_DIRECTORIES_FILE);
+	return policyLocation(options).path;
+}
+
+type DirectoryProblem = InactiveDirectoryReason | "invalid" | "relative";
+type DirectoryInspection = { canonical: string } | { problem: DirectoryProblem };
+
+function inspectAdditionalDirectory(input: string, baseCwd?: string): DirectoryInspection {
+	if (typeof input !== "string" || input.length === 0 || input.includes("\0")) return { problem: "invalid" };
+	const candidate = baseCwd === undefined ? input : resolve(baseCwd, input);
+	if (!isAbsolute(candidate)) return { problem: "relative" };
+	if (parse(candidate).root === candidate) return { problem: "root" };
+	const entryStat = lstatSync(candidate, { throwIfNoEntry: false });
+	if (!entryStat) return { problem: "missing" };
+	let canonical: string;
+	try {
+		canonical = realpathSync.native(candidate);
+	} catch {
+		return { problem: entryStat.isSymbolicLink() ? "changed" : "missing" };
+	}
+	if (parse(canonical).root === canonical) return { problem: "root" };
+	try {
+		if (!statSync(canonical).isDirectory()) return { problem: "not-directory" };
+	} catch {
+		return { problem: "missing" };
+	}
+	return { canonical };
 }
 
 /**
@@ -29,13 +74,15 @@ export function additionalDirectoriesPolicyPath(options: AdditionalDirectoriesOp
  * paths without a base, missing paths, non-directories and the filesystem root.
  */
 export function canonicalAdditionalDirectory(input: string, baseCwd?: string): string {
-	if (typeof input !== "string" || input.length === 0 || input.includes("\0")) throw new Error("Additional directory must be a non-empty path.");
-	const candidate = baseCwd === undefined ? input : resolve(baseCwd, input);
-	if (!isAbsolute(candidate)) throw new Error("Additional directory must be an absolute path.");
-	const canonical = realpathSync.native(candidate);
-	if (parse(canonical).root === canonical) throw new Error("The filesystem root cannot be an additional directory.");
-	if (!statSync(canonical).isDirectory()) throw new Error("Additional directory must be an existing directory.");
-	return canonical;
+	const inspection = inspectAdditionalDirectory(input, baseCwd);
+	if ("canonical" in inspection) return inspection.canonical;
+	switch (inspection.problem) {
+		case "invalid": throw new Error("Additional directory must be a non-empty path.");
+		case "relative": throw new Error("Additional directory must be an absolute path.");
+		case "root": throw new Error("The filesystem root cannot be an additional directory.");
+		case "changed": throw new Error("Additional directory could not be resolved safely.");
+		default: throw new Error("Additional directory must be an existing directory.");
+	}
 }
 
 /** Strict decode: exact schema and keys, every entry an absolute path string. */
@@ -59,56 +106,105 @@ export function parseAdditionalDirectoriesPolicyFile(raw: string): string[] | un
 	return directories;
 }
 
-function existingDirectory(entry: string): string | undefined {
-	try {
-		return canonicalAdditionalDirectory(entry);
-	} catch {
-		return undefined;
+function inspectStoredEntry(entry: string): AdditionalDirectoryEntry {
+	const inspection = inspectAdditionalDirectory(entry);
+	if ("canonical" in inspection) {
+		// A stored grant must keep resolving to its own path: replacing the
+		// directory or an ancestor with a symlink must not move the grant.
+		return inspection.canonical === entry
+			? { path: entry, active: true }
+			: { path: entry, active: false, reason: "changed" };
+	}
+	switch (inspection.problem) {
+		case "root": return { path: entry, active: false, reason: "root" };
+		case "not-directory": return { path: entry, active: false, reason: "not-directory" };
+		case "changed": return { path: entry, active: false, reason: "changed" };
+		default: return { path: entry, active: false, reason: "missing" };
 	}
 }
 
-/** Load the user-level list. A missing file grants nothing; a malformed file grants nothing. */
+/** Load the user-level list. Missing, malformed or non-absolute config grants nothing. */
 export function resolveAdditionalDirectories(options: AdditionalDirectoriesOptions = {}): AdditionalDirectoriesResolution {
-	const path = additionalDirectoriesPolicyPath(options);
+	const { path, absolute } = policyLocation(options);
+	if (!absolute) return { directories: [], entries: [], malformed: true, path };
 	let raw: string;
 	try {
 		raw = readFileSync(path, "utf8");
 	} catch (error) {
 		const missing = typeof error === "object" && error !== null && "code" in error && (error as NodeJS.ErrnoException).code === "ENOENT";
-		return { directories: [], malformed: !missing, path };
+		return { directories: [], entries: [], malformed: !missing, path };
 	}
+	const revision = createHash("sha256").update(raw).digest("hex");
 	const parsed = parseAdditionalDirectoriesPolicyFile(raw);
-	if (parsed === undefined) return { directories: [], malformed: true, path };
+	if (parsed === undefined) return { directories: [], entries: [], malformed: true, revision, path };
+	const entries: AdditionalDirectoryEntry[] = [];
 	const directories: string[] = [];
-	for (const entry of parsed) {
-		const canonical = existingDirectory(entry);
-		if (canonical !== undefined && !directories.includes(canonical)) directories.push(canonical);
+	for (const rawEntry of parsed) {
+		if (entries.some(entry => entry.path === rawEntry)) continue;
+		const entry = inspectStoredEntry(rawEntry);
+		entries.push(entry);
+		if (entry.active && !directories.includes(entry.path)) directories.push(entry.path);
 	}
-	return { directories, malformed: false, path };
+	return { directories, entries, malformed: false, revision, path };
 }
 
 /**
- * Atomic private replacement of the user-level list. Malformed or unreadable
- * existing configuration refuses the write: a human repairs it first.
+ * Atomic private replacement of the user-level list. A malformed file or a
+ * stale expected revision refuses the write, and an exclusive lock serializes
+ * concurrent updates from other Gentle processes.
  */
-export function writeAdditionalDirectoriesPolicy(directories: readonly string[], options: AdditionalDirectoriesOptions = {}): string {
-	const resolution = resolveAdditionalDirectories(options);
-	if (resolution.malformed) throw new Error("Additional directories configuration is malformed or unreadable; repair it before saving.");
-	const canonical: string[] = [];
-	for (const entry of directories) {
-		const normalized = canonicalAdditionalDirectory(entry);
-		if (!canonical.includes(normalized)) canonical.push(normalized);
-	}
-	const path = resolution.path;
-	const home = options.gentlePiConfigHome ?? gentlePiConfigHome();
-	const temporary = `${path}.${randomUUID()}.tmp`;
+export function writeAdditionalDirectoriesPolicy(
+	directories: readonly string[],
+	options: AdditionalDirectoriesOptions = {},
+	expectedRevision?: string | null,
+): string {
+	const { home, path, absolute } = policyLocation(options);
+	if (!absolute) throw new Error("Additional directories configuration home must be absolute.");
 	mkdirSync(home, { recursive: true });
+	const lockPath = `${path}.lock`;
 	try {
-		writeFileSync(temporary, `${JSON.stringify({ schema: ADDITIONAL_DIRECTORIES_SCHEMA, directories: canonical }, null, "\t")}\n`, { flag: "wx", mode: 0o600 });
-		if (resolveAdditionalDirectories(options).malformed) throw new Error("Additional directories configuration changed or is unreadable.");
-		renameSync(temporary, path);
+		mkdirSync(lockPath);
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && (error as NodeJS.ErrnoException).code === "EEXIST") {
+			throw new Error(`Another additional directories update is in progress; retry after it finishes (if none is running, remove ${lockPath}).`);
+		}
+		throw error;
+	}
+	try {
+		const current = resolveAdditionalDirectories(options);
+		if (current.malformed) throw new Error("Additional directories configuration is malformed or unreadable; repair it before saving.");
+		if (expectedRevision !== undefined && (current.revision ?? null) !== expectedRevision) {
+			throw new Error("Additional directories configuration changed during the update; re-read status and retry.");
+		}
+		const existing = new Set(current.entries.map(entry => entry.path));
+		const stored: string[] = [];
+		for (const entry of directories) {
+			if (typeof entry !== "string" || entry.length === 0 || entry.includes("\0") || !isAbsolute(entry)) {
+				throw new Error("Additional directory must be an absolute path.");
+			}
+			if (stored.includes(entry)) continue;
+			if (existing.has(entry)) {
+				// Keep inactive entries verbatim; only a new entry is canonicalized.
+				stored.push(entry);
+				continue;
+			}
+			const canonical = canonicalAdditionalDirectory(entry);
+			if (!stored.includes(canonical)) stored.push(canonical);
+		}
+		const temporary = `${path}.${randomUUID()}.tmp`;
+		try {
+			writeFileSync(temporary, `${JSON.stringify({ schema: ADDITIONAL_DIRECTORIES_SCHEMA, directories: stored }, null, "\t")}\n`, { flag: "wx", mode: 0o600 });
+			const recheck = resolveAdditionalDirectories(options);
+			if (recheck.malformed) throw new Error("Additional directories configuration changed or is unreadable.");
+			if (expectedRevision !== undefined && (recheck.revision ?? null) !== expectedRevision) {
+				throw new Error("Additional directories configuration changed during the update; re-read status and retry.");
+			}
+			renameSync(temporary, path);
+		} finally {
+			try { unlinkSync(temporary); } catch { /* Rename already consumed it. */ }
+		}
 	} finally {
-		try { unlinkSync(temporary); } catch { /* Rename already consumed it. */ }
+		try { rmdirSync(lockPath); } catch { /* Lock cleanup is best effort. */ }
 	}
 	return path;
 }

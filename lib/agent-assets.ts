@@ -426,6 +426,26 @@ function replaceManagedAssetFileAtomically(path: string, content: string): void 
 	}
 }
 
+function agentOwnershipKey(installedPath: string): string | undefined {
+	const relativePath = relative(join(gentlePiAgentHome(), "agents"), installedPath);
+	if (
+		relativePath.length === 0 ||
+		relativePath === ".." ||
+		relativePath.startsWith(`..${sep}`) ||
+		isAbsolute(relativePath)
+	) {
+		return undefined;
+	}
+	return `agents/${relativePath.split(sep).join("/")}`;
+}
+
+export function isPackagedAgentPath(path: string): boolean {
+	const key = agentOwnershipKey(path);
+	return key !== undefined && getPackageAssetOwner(key) !== undefined;
+}
+
+export const INVALID_ROUTING_OWNERSHIP = "Cannot verify managed-assets.json. Repair or restore it before changing agent routing.";
+
 export function updatePackageManagedSddAgentOwnership(
 	installedPath: string,
 	previousContent: string,
@@ -433,22 +453,14 @@ export function updatePackageManagedSddAgentOwnership(
 	lockOptions?: PackageAssetInstallLockOptions,
 ): boolean {
 	const agentHome = gentlePiAgentHome();
-	const relativePath = relative(join(agentHome, "agents"), installedPath);
-	if (
-		relativePath.length === 0 ||
-		relativePath === ".." ||
-		relativePath.startsWith(`..${sep}`) ||
-		isAbsolute(relativePath)
-	) {
-		return false;
-	}
-	const ownershipKey = `agents/${relativePath.split(sep).join("/")}`;
+	const ownershipKey = agentOwnershipKey(installedPath);
+	if (!ownershipKey) return false;
 	return withManagedAssetsLock(agentHome, () => {
 		const manifestPath = join(agentHome, "gentle-ai", MANAGED_ASSETS_MANIFEST);
 		const read = readManagedAssetsManifestResult(manifestPath);
 		const packaged = getPackageAssetOwner(ownershipKey) !== undefined;
 		if (read.status === "invalid" && packaged) {
-			throw new Error("Cannot verify managed-assets.json. Repair or restore it before changing agent routing.");
+			throw new Error(INVALID_ROUTING_OWNERSHIP);
 		}
 		const manifest = read.status === "valid" ? read.manifest : emptyManagedAssetsManifest();
 		const managed = !hasLocalToolsPolicy(previousContent) && manifest.assets[ownershipKey] === managedAssetHash(previousContent);

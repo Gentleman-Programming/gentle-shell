@@ -8069,6 +8069,46 @@ test("the subagents.json notice follows whether the session resolves a profile, 
 	assert.match(unfrozen, /subagents\.json routes "explor", which no agent matches, so it is ignored\./, "a pin written after the freeze does not replace them");
 });
 
+for (const operation of ["restore-routing", "make-default"] as const) {
+	test(`${operation} rejects invalid ownership before committing profile state`, async t => {
+		const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+		const { root, agentHome, globalPath, exportPath } = fixture;
+		installPackageAssets(root, false, ["delegation"]);
+		const name = "gentle-ai-worker";
+		const agent = join(agentHome, "agents", name + ".md");
+		const manifest = join(agentHome, "gentle-ai", "managed-assets.json");
+		applyModelConfig(root, { [name]: { model: "openai/alpha" } });
+		const data = JSON.parse(readFileSync(manifest, "utf8"));
+		data.assets["agents/unrelated.md"] = "broken";
+		writeFileSync(manifest, JSON.stringify(data));
+		const routes = { worker: { model: "openai/beta" } };
+		writeStore({ team: routes }); // Make default must clear the omitted packaged worker.
+		writeMarkdown(globalPath, JSON.stringify({ [name]: { model: "openai/alpha" } }));
+		writeMarkdown(exportPath, JSON.stringify({ kind: "gentle-pi.agent_model_routing", version: 1, agents: { ...routes, [name]: { model: "openai/beta" } } }));
+		const snapshot = () => [globalPath, storePath, agent, manifest, join(agentHome, "subagents.json"),
+			join(root, ".pi", "agents", "worker.md"), join(root, ".pi", "subagents.json")]
+			.map(path => existsSync(path) ? readFileSync(path, "utf8") : undefined);
+		const before = snapshot();
+		fixture.onConfirm(async () => true);
+		if (operation === "make-default") applyOnce(fixture);
+		await fixture.run("gentle:profiles", operation === "restore-routing" ? operation : "");
+		assert.deepEqual(snapshot(), before);
+		assert.match(fixture.notifications.map(n => n.message).join("\n"), /managed-assets.json.*repair/i);
+	});
+}
+
+test("restore-routing still applies unrelated project routes with invalid package ownership", async t => {
+	const { fixture } = profilesStoreFixture(t);
+	installPackageAssets(fixture.root, false, ["delegation"]);
+	writeFileSync(join(fixture.agentHome, "gentle-ai", "managed-assets.json"), "{");
+	const agents = { worker: { model: "openai/beta" } };
+	writeMarkdown(fixture.exportPath, JSON.stringify({ kind: "gentle-pi.agent_model_routing", version: 1, agents }));
+	fixture.onConfirm(async () => true);
+	await fixture.run("gentle:profiles", "restore-routing");
+	assert.deepEqual(JSON.parse(readFileSync(fixture.globalPath, "utf8")), agents);
+	assert.match(readFileSync(join(fixture.root, ".pi", "agents", "worker.md"), "utf8"), /model: openai\/beta/);
+});
+
 test("file operations are subcommands: profiles restore-routing, export and import, and usage for anything else", async (t) => {
 	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
 	writeStore({ team: { worker: { model: "openai/alpha", thinking: "high" } } }, "team");

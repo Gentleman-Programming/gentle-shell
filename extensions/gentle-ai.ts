@@ -90,7 +90,7 @@ import {
 	type BackgroundSubagentsPolicy,
 	type BackgroundSubagentsResolution,
 } from "../lib/background-subagents-policy.ts";
-import { installPackageAssets, getPackageAssetOwner, hasPackageAssetOwnerInstallation, type PackageAssetOwner, readPackageOwnership, isPackageManagedSddAsset, updatePackageManagedSddAgentOwnership } from "../lib/agent-assets.ts";
+import { installPackageAssets, getPackageAssetOwner, hasPackageAssetOwnerInstallation, type PackageAssetOwner, readPackageOwnership, isPackagedAgentPath, INVALID_ROUTING_OWNERSHIP, isPackageManagedSddAsset, updatePackageManagedSddAgentOwnership } from "../lib/agent-assets.ts";
 import {
 	THINKING_LEVELS,
 	normalizeModelConfig,
@@ -6214,6 +6214,19 @@ async function exportRoutingCommand(ctx: ExtensionContext): Promise<void> {
 	}
 }
 
+// Check predictable ownership failures before publishing a profile or its routes.
+// The locked per-file check remains authoritative if the filesystem changes later.
+async function preflightProfileRouting(cwd: string, config: AgentModelConfig, clearOmitted: boolean): Promise<void> {
+	if (readPackageOwnership().status !== "invalid") return;
+	for (const agent of await listDiscoverableAgentsAsync(cwd)) {
+		if (agent.source === "builtin" || !agent.filePath || isProviderReviewRole(agent.name) || !isPackagedAgentPath(agent.filePath)) continue;
+		const entry = config[agent.name];
+		if (entry === undefined && !clearOmitted) continue;
+		const current = await readFile(agent.filePath, "utf8");
+		if (updateFrontmatterRouting(current, entry ?? {}) !== current) throw new Error(INVALID_ROUTING_OWNERSHIP);
+	}
+}
+
 /** `/gentle:profiles restore-routing`: replace the saved global routing with models.export.json, then apply it. */
 async function restoreModelExport(ctx: ExtensionContext): Promise<void> {
 	const restored = await readModelExport(ctx);
@@ -6227,6 +6240,7 @@ async function restoreModelExport(ctx: ExtensionContext): Promise<void> {
 	);
 	if (!approved) return;
 	try {
+		await preflightProfileRouting(ctx.cwd, restored, false);
 		await writeModelConfigAsync(ctx.cwd, restored);
 	} catch (error) {
 		ctx.ui.notify(`Model routing restore failed before writing config: ${error instanceof Error ? error.message : String(error)}`, "warning");
@@ -7036,6 +7050,7 @@ async function runProfilesPanelAction(
 			let beforeClaim = file;
 			let claimed: AgentProfilesFile;
 			try {
+				await preflightProfileRouting(ctx.cwd, normalized, true);
 				claimed = updateProfilesFile(path, (current) => {
 					beforeClaim = current;
 					report.checkSavedProfile?.(current);

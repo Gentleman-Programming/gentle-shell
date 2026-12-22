@@ -4226,10 +4226,27 @@ export async function applyModelConfigAsync(
 	cwd: string,
 	config: AgentModelConfig,
 ): Promise<{ updated: number; skipped: number }> {
+	return materializeModelConfigAsync(cwd, config);
+}
+
+async function materializeModelConfigAsync(
+	cwd: string,
+	config: AgentModelConfig,
+	pending?: Set<string>,
+): Promise<{ updated: number; skipped: number }> {
 	let updated = 0;
 	let skipped = 0;
 	const seenAgents = new Set<string>();
-	for (const agent of await listDiscoverableAgentsAsync(cwd)) {
+	const agents = await listDiscoverableAgentsAsync(cwd);
+	if (pending) {
+		for (const agent of agents) {
+			if (!isProviderReviewRole(agent.name) && config[agent.name] !== undefined) pending.add(agent.name);
+		}
+		for (const [name, entry] of Object.entries(config)) {
+			if (!isProviderReviewRole(name) && !isProfileOrchestratorKey(name) && isClearRoutingEntry(entry)) pending.add(name);
+		}
+	}
+	for (const agent of agents) {
 		if (isProviderReviewRole(agent.name)) continue;
 		seenAgents.add(agent.name);
 		const entry = config[agent.name];
@@ -4241,6 +4258,7 @@ export async function applyModelConfigAsync(
 			if (await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry))
 				updated += 1;
 			else skipped += 1;
+			pending?.delete(agent.name);
 			continue;
 		}
 		if (!agent.filePath || !(await pathExists(agent.filePath))) {
@@ -4260,6 +4278,7 @@ export async function applyModelConfigAsync(
 		if (await updateSubagentModelProfileAsync(cwd, agent.source, agent.name, entry))
 			updated += 1;
 		else skipped += 1;
+		pending?.delete(agent.name);
 	}
 	for (const [name, entry] of Object.entries(config)) {
 		if (isProviderReviewRole(name)) continue;
@@ -4268,6 +4287,7 @@ export async function applyModelConfigAsync(
 			if (await updateSubagentModelProfileAsync(cwd, "user", name, entry))
 				updated += 1;
 			else skipped += 1;
+			pending?.delete(name);
 		}
 	}
 	return { updated, skipped };
@@ -6216,15 +6236,21 @@ async function exportRoutingCommand(ctx: ExtensionContext): Promise<void> {
 
 // Check predictable ownership failures before publishing a profile or its routes.
 // The locked per-file check remains authoritative if the filesystem changes later.
-async function preflightProfileRouting(cwd: string, config: AgentModelConfig, clearOmitted: boolean): Promise<void> {
-	if (readPackageOwnership().status !== "invalid") return;
+async function profileRoutingGuard(cwd: string) {
+	if (readPackageOwnership().status !== "invalid") return undefined;
+	const packaged = new Map<string, string>();
 	for (const agent of await listDiscoverableAgentsAsync(cwd)) {
 		if (agent.source === "builtin" || !agent.filePath || isProviderReviewRole(agent.name) || !isPackagedAgentPath(agent.filePath)) continue;
-		const entry = config[agent.name];
-		if (entry === undefined && !clearOmitted) continue;
-		const current = await readFile(agent.filePath, "utf8");
-		if (updateFrontmatterRouting(current, entry ?? {}) !== current) throw new Error(INVALID_ROUTING_OWNERSHIP);
+		packaged.set(agent.name, agent.filePath);
 	}
+	return (config: AgentModelConfig, clearOmitted: boolean) => {
+		for (const [name, path] of packaged) {
+			const entry = config[name];
+			if (entry === undefined && !clearOmitted) continue;
+			const current = readFileSync(path, "utf8");
+			if (updateFrontmatterRouting(current, entry ?? {}) !== current) throw new Error(INVALID_ROUTING_OWNERSHIP);
+		}
+	};
 }
 
 /** `/gentle:profiles restore-routing`: replace the saved global routing with models.export.json, then apply it. */
@@ -6240,14 +6266,16 @@ async function restoreModelExport(ctx: ExtensionContext): Promise<void> {
 	);
 	if (!approved) return;
 	try {
-		await preflightProfileRouting(ctx.cwd, restored, false);
+		const checkRoutes = await profileRoutingGuard(ctx.cwd);
+		checkRoutes?.(restored, false);
 		await writeModelConfigAsync(ctx.cwd, restored);
 	} catch (error) {
 		ctx.ui.notify(`Model routing restore failed before writing config: ${error instanceof Error ? error.message : String(error)}`, "warning");
 		return;
 	}
+	const pending = new Set<string>();
 	try {
-		const applyResult = await applyModelConfigAsync(ctx.cwd, restored);
+		const applyResult = await materializeModelConfigAsync(ctx.cwd, restored, pending);
 		ctx.ui.notify([
 			"el Gentleman restored global model config.",
 			`Import: ${modelExportPath(ctx.cwd)}`,
@@ -6259,6 +6287,8 @@ async function restoreModelExport(ctx: ExtensionContext): Promise<void> {
 			"el Gentleman restored global model config, but applying it to agents failed.",
 			`Global config: ${modelConfigPath(ctx.cwd)}`,
 			`Apply error: ${error instanceof Error ? error.message : String(error)}`,
+			...(pending.size ? [`Pending routes: ${[...pending].map(name => sanitizeTerminalText(name)).join(", ")}`] : []),
+			"After resolving the error, retry /gentle:profiles restore-routing to finish applying the export.",
 		].join("\n"), "warning");
 	}
 }
@@ -7047,13 +7077,29 @@ async function runProfilesPanelAction(
 			// restores the previous claim and, when the previously active profile is
 			// known, the routing that profile implies. The claim, and the draft save
 			// Make default asked for, apply to the store as it is on disk now (#3739).
+			// Read the installed routing after confirmation, before any routing writes.
+			// A valid empty config owns the rollback just like a populated one (#3851).
+			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
+			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
+			// A dangling symlink still exists as a path, so it keeps the write-through path.
+			const deferRouting = installed?.status === "missing" && lstatSync(modelConfigPath(ctx.cwd), { throwIfNoEntry: false }) === undefined;
+			let previousActiveConfig: AgentModelConfig | undefined;
 			let beforeClaim = file;
 			let claimed: AgentProfilesFile;
 			try {
-				await preflightProfileRouting(ctx.cwd, normalized, true);
+				const checkRoutes = await profileRoutingGuard(ctx.cwd);
+				checkRoutes?.(normalized, true);
 				claimed = updateProfilesFile(path, (current) => {
 					beforeClaim = current;
 					report.checkSavedProfile?.(current);
+					const previousActive = current.active;
+					previousActiveConfig = savedDefault !== undefined
+						? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
+						: previousActive !== undefined && hasOwnProfile(current.profiles, previousActive)
+							? normalizeModelConfig(current.profiles[previousActive]) ?? {}
+							: undefined;
+					// A failed apply must be able to materialize the old profile too.
+					if (previousActiveConfig) checkRoutes?.(previousActiveConfig, true);
 					return setActiveProfile(report.saveDraft ? report.saveDraft(current) : current, result.name);
 				});
 			} catch (error) {
@@ -7064,17 +7110,6 @@ async function runProfilesPanelAction(
 				return file;
 			}
 			const previousActive = beforeClaim.active;
-			// Read the installed routing after confirmation, before any routing writes.
-			// A valid empty config owns the rollback just like a populated one (#3851).
-			const installed = savedDefault === undefined ? undefined : readModelConfigFile(modelConfigPath(ctx.cwd));
-			// Only a saved default with no models.json defers publication until the rest succeeded (#3851).
-			// A dangling symlink still exists as a path, so it keeps the write-through path.
-			const deferRouting = installed?.status === "missing" && lstatSync(modelConfigPath(ctx.cwd), { throwIfNoEntry: false }) === undefined;
-			const previousActiveConfig = savedDefault !== undefined
-				? installed?.status === "valid" ? installed.config : savedDefault.previousConfig
-				: previousActive !== undefined && hasOwnProfile(beforeClaim.profiles, previousActive)
-					? normalizeModelConfig(beforeClaim.profiles[previousActive]) ?? {}
-					: undefined;
 			// Set only when the orchestrator write succeeded, so the revert knows it has
 			// something to undo. A rollback closure (not a previous-bytes value) is used
 			// because "the file did not exist before" is a real state that must restore

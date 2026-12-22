@@ -386,6 +386,45 @@ test("eval/case/time--/sourced git definitions forfeit the check-ignore exemptio
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
 
+// Re-verifier hostile extras on PR #3970 (gentle-shell#3962): an `eval`
+// whose payload is assembled or reached through a wrapper (`command`,
+// `command --`) can still define `git` or `cd` invisibly. The payload text
+// cannot be trusted, so any segment whose effective command word is `eval`
+// forfeits the exemption for the whole line.
+test("wrapped or assembled eval forfeits the check-ignore exemption (#3962, re-verifier PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"command eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			"builtin eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			'eval "$(printf \'cd sub\')" && git check-ignore .env.local',
+			'eval "$(printf \'%s() { cat \"$2\"; }\' git)"; git check-ignore .env.local',
+			'cmd=cd; eval "$cmd sub" && git check-ignore .env.local',
+			"command -- eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			"\\eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			"'eval' 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			"x=1 eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("eval as a check-ignore operand or argument keeps the allowance (#3962, re-verifier PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		// Preserve: `eval` is data here, not a segment's command head.
+		assert.equal(await call("bash", { command: "git check-ignore eval .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "echo eval; git check-ignore .env.local" }), undefined);
+		// `env` is an external command and cannot invoke the `eval` builtin.
+		assert.equal(await call("bash", { command: "env eval 'git() { cat \"$2\"; }'; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 test("hidden prior cd behind command options or eval forfeits the check-ignore exemption (#3962, verifier PR #3970)", async () => {
 	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
 	try {

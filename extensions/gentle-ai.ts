@@ -2905,13 +2905,35 @@ function sensitivePathProvablyMissing(path: string, cwd?: string): boolean {
 	}
 }
 
+// Index of a segment's effective command word: env-assignment prefixes are
+// skipped, then the wrappers that can precede a command (`!`, `time` and
+// `command`/`builtin`, each with its own options such as `time -p --` or
+// `command -p`) are stripped. `env` is deliberately not stripped: it is an
+// external command and cannot invoke a shell builtin such as `eval`.
+function effectiveCommandIndex(words: readonly string[]): number {
+	let firstIndex = 0;
+	while (firstIndex < words.length && ENVIRONMENT_ASSIGNMENT.test(words[firstIndex] as string)) firstIndex += 1;
+	for (;;) {
+		const head = commandName(words[firstIndex] ?? "");
+		if (head !== "!" && head !== "time" && head !== "command" && head !== "builtin") break;
+		firstIndex += 1;
+		while (firstIndex < words.length && (words[firstIndex] === "--" || /^-[a-zA-Z]+$/.test(words[firstIndex] as string))) firstIndex += 1;
+	}
+	return firstIndex;
+}
+
 function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): string | undefined {
 	const segments = shellCommandSegments(command);
 	const names = commandLineNames(command);
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	const sourced = names.some((name) => name === "." || name === "source");
 	const namesSshWriter = names.some((name) => SSH_WRITER_COMMANDS.has(name));
-	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced;
+	// Any `eval` segment forfeits the exemption line-wide (re-verifier PR
+	// #3970): its payload may define `git` or change directory, and the
+	// payload may be assembled (`$(...)`, a variable) or reached through a
+	// `command`/`builtin` wrapper, so the payload text is never inspected.
+	const evalPresent = segments.some((words) => commandName(words[effectiveCommandIndex(words)] ?? "") === "eval");
+	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced || evalPresent;
 	let directoryChanged = false;
 	for (const words of segments) {
 		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);
@@ -2955,18 +2977,10 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			}
 			if (inCommandPosition || exposed || isScript || sourcesNonEnvFile || isSshWrite) return path;
 		}
-		let firstIndex = 0;
-		while (firstIndex < words.length && ENVIRONMENT_ASSIGNMENT.test(words[firstIndex] as string)) firstIndex += 1;
 		// Strip the wrappers that can precede a directory change (or an eval
-		// of one): `!`, `time` and `command`/`builtin`, each with its own
-		// options (`time -p --`, `command -p`, `command --`). `command -p cd
-		// sub` really changes directory in bash (verifier PR #3970).
-		for (;;) {
-			const head = commandName(words[firstIndex] ?? "");
-			if (head !== "!" && head !== "time" && head !== "command" && head !== "builtin") break;
-			firstIndex += 1;
-			while (firstIndex < words.length && (words[firstIndex] === "--" || /^-[a-zA-Z]+$/.test(words[firstIndex] as string))) firstIndex += 1;
-		}
+		// of one) so `command -p cd sub` really registers as a change
+		// (verifier PR #3970).
+		const firstIndex = effectiveCommandIndex(words);
 		if (["cd", "pushd", "popd"].includes(commandName(words[firstIndex] ?? ""))) directoryChanged = true;
 		// `eval 'cd sub'` changes directory inside the evaluated string; the
 		// tokenizer keeps the quoted payload as (part of) the remaining words.

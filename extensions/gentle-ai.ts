@@ -4922,6 +4922,7 @@ class RoutingTablePanel implements OverlayComponent {
 	private saveChain(chain: FallbackStep[], message: string): boolean {
 		const error = this.fallbacks?.save(this.profileName, this.chainKey(this.target), chain);
 		if (error) {
+			this.fallbackCursor = Math.min(this.fallbackCursor, Math.max(0, this.chain().length - 1));
 			this.say(error);
 			return false;
 		}

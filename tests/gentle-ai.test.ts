@@ -8060,6 +8060,26 @@ test("models screen keeps ↑↓ agent at 72 columns; the fallbacks key yields f
 	assert.match(plain, /↑↓ agent/);
 });
 
+test("a rejected reorder keeps the fallback cursor inside the reloaded list", () => {
+	const steps = [{ model: "one/a" }, { model: "two/b" }];
+	let saves = 0;
+	const fallbacks = {
+		chain: () => steps,
+		save: () => {
+			saves++;
+			steps.pop();
+			return "Fallback chain changed on disk.";
+		},
+	};
+	const down = "\x1b[B", shiftUp = "\x1b[1;2A";
+	const lines = __testing.routingTablePanel(screenConfig(), SCREEN_MODELS, SCREEN_AGENTS, 100, undefined, 30,
+		[down, down, "f", down, shiftUp, shiftUp], [], [],
+		{ file: screenFile(), sessionBoundName: "current", fallbacks } as never);
+	assert.equal(saves, 1);
+	assert.deepEqual(steps, [{ model: "one/a" }]);
+	assert.match(lines.map(stripAnsi).join("\n"), /Fallback chain changed on disk/);
+});
+
 test("a stale panel cannot restore a removed reviewer fallback by reordering the chain", () => {
 	const home = mkdtempSync(join(tmpdir(), "fallbacks-stale-"));
 	try {
@@ -8076,6 +8096,7 @@ test("a stale panel cannot restore a removed reviewer fallback by reordering the
 		assert.deepEqual(__testing.fileRoutingFallbacks(home).chain("home", role), [b]);
 		assert.equal(first.save("home", "*", [a]), undefined);
 		assert.equal(second.save("home", role, [b, a]), undefined);
+		assert.deepEqual(__testing.fileRoutingFallbacks(home).chain("home", role), [b, a]);
 		assert.deepEqual(__testing.fileRoutingFallbacks(home).chain("home", "*"), [a]);
 	} finally {
 		rmSync(home, { recursive: true, force: true });

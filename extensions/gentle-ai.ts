@@ -2714,20 +2714,33 @@ function shellCommandWords(command: string): string[] {
 	return shellCommandSegments(command).flat();
 }
 
-function shellCommandSegments(command: string): string[][] {
-	const segments: string[][] = [];
+type ShellCommandSegment = { words: string[]; afterRedirection: boolean };
+
+// The tokenizer splits at `<`/`>`, so a redirection-led segment begins
+// with its target word (`2>/dev/null eval ...` presents as the segment
+// `["/dev/null", "eval", ...]`, `2>&1 eval ...` as `["1", "eval", ...]`,
+// `>file eval ...` as `["file", "eval", ...]`). `afterRedirection` marks
+// exactly those segments so the effective-head scans can skip the target
+// word; the flag survives empty segments between the operator and the
+// target (`>&`) and clears once a non-redirection separator ends a
+// segment.
+function shellCommandSegmentsDetailed(command: string): ShellCommandSegment[] {
+	const segments: ShellCommandSegment[] = [];
 	let words: string[] = [];
 	let word = "";
 	let started = false;
+	let afterRedirection = false;
 	const flush = (): void => {
 		if (started) words.push(word);
 		word = "";
 		started = false;
 	};
-	const endSegment = (): void => {
+	const endSegment = (): boolean => {
 		flush();
-		if (words.length > 0) segments.push(words);
+		const pushed = words.length > 0;
+		if (pushed) segments.push({ words, afterRedirection });
 		words = [];
+		return pushed;
 	};
 	for (let index = 0; index < command.length; index += 1) {
 		const character = command[index] as string;
@@ -2756,7 +2769,9 @@ function shellCommandSegments(command: string): string[][] {
 			continue;
 		}
 		if (SHELL_WORD_SEPARATOR_CHARACTERS.has(character)) {
-			endSegment();
+			const pushed = endSegment();
+			if (character === "<" || character === ">") afterRedirection = true;
+			else if (pushed) afterRedirection = false;
 			continue;
 		}
 		if (/\s/.test(character)) {
@@ -2768,6 +2783,10 @@ function shellCommandSegments(command: string): string[][] {
 	}
 	endSegment();
 	return segments;
+}
+
+function shellCommandSegments(command: string): string[][] {
+	return shellCommandSegmentsDetailed(command).map((segment) => segment.words);
 }
 
 // gentle-shell#3962: `git check-ignore` reports only whether a pathspec is
@@ -2812,6 +2831,14 @@ const GIT_REDEFINITION = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*
 // define `git` invisibly, whether it arrives via process substitution or
 // a plain file the guard does not read.
 const GIT_REDEFINITION_INDIRECT = /(?:^|[;&|\n({)])\s*(?:(?:then|do|else|elif)\s+|\s*!\s*|time(?:\s+-p)*\s+(?:--\s+)?)*(?:eval|source|\.)\s+[^;&|\n]*?(?:(?:function\s+)?git\s*\(\s*\)|function\s+git\b|alias\s+git\s*=)/;
+// A same-line function whose simple body forwards to `eval`
+// (`f() { eval "$@"; }; f 'git() {...}'`) runs its argument as code when
+// the later call segment runs, invisible to the segment-head scans below:
+// the defining segment's head is the function name, and the calling
+// segment holds only the payload text. Any such definition forfeits the
+// exemption line-wide (re-verifier #2, PR #3970). Bounded to a simple
+// body up to the first `}`.
+const FUNCTION_EVAL_FORWARDING = /\b(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\s*\)\s*\{[^}]*\beval\b|\bfunction\s+[A-Za-z_][A-Za-z0-9_]*\s*\{[^}]*\beval\b/;
 
 type CheckIgnoreSegment = { operands: ReadonlySet<number>; cwdTokens?: readonly string[]; plainExecutable: boolean };
 
@@ -2910,11 +2937,19 @@ function sensitivePathProvablyMissing(path: string, cwd?: string): boolean {
 // `command`/`builtin`, each with its own options such as `time -p --` or
 // `command -p`) are stripped. `env` is deliberately not stripped: it is an
 // external command and cannot invoke a shell builtin such as `eval`.
-function effectiveCommandIndex(words: readonly string[]): number {
-	let firstIndex = 0;
-	while (firstIndex < words.length && ENVIRONMENT_ASSIGNMENT.test(words[firstIndex] as string)) firstIndex += 1;
+// `startIndex` skips the target word heading a redirection-led segment
+// (see shellCommandSegmentsDetailed), and shell keywords heading a
+// segment (`then`/`do`/`else`/`elif`/`while`/`until`/`if`/`for`/`{`) are
+// stripped interleaved with the wrappers, so `then ! command eval ...`
+// resolves to `eval`.
+const SHELL_KEYWORD_HEADS = new Set(["then", "do", "else", "elif", "while", "until", "if", "for", "{", "}"]);
+
+function effectiveCommandIndex(words: readonly string[], startIndex = 0): number {
+	let firstIndex = startIndex;
 	for (;;) {
+		while (firstIndex < words.length && ENVIRONMENT_ASSIGNMENT.test(words[firstIndex] as string)) firstIndex += 1;
 		const head = commandName(words[firstIndex] ?? "");
+		if (SHELL_KEYWORD_HEADS.has(head)) { firstIndex += 1; continue; }
 		if (head !== "!" && head !== "time" && head !== "command" && head !== "builtin") break;
 		firstIndex += 1;
 		while (firstIndex < words.length && (words[firstIndex] === "--" || /^-[a-zA-Z]+$/.test(words[firstIndex] as string))) firstIndex += 1;
@@ -2923,19 +2958,33 @@ function effectiveCommandIndex(words: readonly string[]): number {
 }
 
 function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): string | undefined {
-	const segments = shellCommandSegments(command);
+	const detailedSegments = shellCommandSegmentsDetailed(command);
+	const segments = detailedSegments.map((segment) => segment.words);
 	const names = commandLineNames(command);
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
-	const sourced = names.some((name) => name === "." || name === "source");
+	// Effective command word per segment, skipping a redirection-led
+	// segment's target word. Every line-wide forfeit below keys off this
+	// head, never off a word in operand/argument position.
+	const effectiveHeads = detailedSegments.map((segment) => segment.words[effectiveCommandIndex(segment.words, segment.afterRedirection ? 1 : 0)] ?? "");
+	// Only a segment whose effective head is `.`/`source` sources a file:
+	// a `.` operand elsewhere (`git -C . check-ignore ...`) is data, not a
+	// source command (re-verifier #2 advisory, PR #3970).
+	const sourced = effectiveHeads.some((word) => { const head = commandName(word); return head === "." || head === "source"; });
 	const namesSshWriter = names.some((name) => SSH_WRITER_COMMANDS.has(name));
 	// Any `eval` segment forfeits the exemption line-wide (re-verifier PR
 	// #3970): its payload may define `git` or change directory, and the
 	// payload may be assembled (`$(...)`, a variable) or reached through a
 	// `command`/`builtin` wrapper, so the payload text is never inspected.
-	const evalPresent = segments.some((words) => commandName(words[effectiveCommandIndex(words)] ?? "") === "eval");
-	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced || evalPresent;
+	const evalPresent = effectiveHeads.some((word) => commandName(word) === "eval");
+	// A variable-headed segment (`$n 'git() {...}'`, `"$1" ...`,
+	// `command $x ...`) runs whatever the variable holds — `eval`, `cd`, a
+	// redefined `git` — and can never be the plain `git` executable the
+	// allowance requires, so it forfeits line-wide too (re-verifier #2).
+	const variableHeadPresent = effectiveHeads.some((word) => word.startsWith("$"));
+	const functionEvalForwarding = FUNCTION_EVAL_FORWARDING.test(command);
+	const gitRedefined = GIT_REDEFINITION.test(command) || GIT_REDEFINITION_INDIRECT.test(command) || sourced || evalPresent || variableHeadPresent || functionEvalForwarding;
 	let directoryChanged = false;
-	for (const words of segments) {
+	for (const [segmentIndex, words] of segments.entries()) {
 		const checkIgnore = directoryChanged || gitRedefined ? undefined : checkIgnoreSegment(words);
 		let checkIgnoreBase = cwd;
 		let checkIgnoreResolvable = true;
@@ -2980,7 +3029,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		// Strip the wrappers that can precede a directory change (or an eval
 		// of one) so `command -p cd sub` really registers as a change
 		// (verifier PR #3970).
-		const firstIndex = effectiveCommandIndex(words);
+		const firstIndex = effectiveCommandIndex(words, detailedSegments[segmentIndex]?.afterRedirection ? 1 : 0);
 		if (["cd", "pushd", "popd"].includes(commandName(words[firstIndex] ?? ""))) directoryChanged = true;
 		// `eval 'cd sub'` changes directory inside the evaluated string; the
 		// tokenizer keeps the quoted payload as (part of) the remaining words.

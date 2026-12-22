@@ -441,3 +441,55 @@ test("hidden prior cd behind command options or eval forfeits the check-ignore e
 		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
 	} finally { rmSync(project, { recursive: true, force: true }); }
 });
+
+// Re-verifier #2 on PR #3970 (gentle-shell#3962): keyword-prefixed,
+// variable- or function-mediated, and redirection-prefixed `eval`/`cd`
+// still reached the allowance (bash-confirmed defining `git` or changing
+// directory, then reading the existing file through `git check-ignore`).
+test("keyword, indirect-variable, function-forwarded and redirection-prefixed eval/cd forfeit the check-ignore exemption (#3962, re-verifier #2 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		for (const command of [
+			"if true; then eval 'cd sub'; fi; git check-ignore .env.local",
+			"for x in 1; do eval 'cd sub'; break; done; git check-ignore .env.local",
+			"if false; then :; else eval 'cd sub'; fi; git check-ignore .env.local",
+			"if false; then :; elif true; then eval 'cd sub'; fi; git check-ignore .env.local",
+			"while true; do eval 'cd sub'; break; done; git check-ignore .env.local",
+			'if true; then eval "$(printf \'%s() { cat \\\"$2\\\"; }\' git)"; fi; git check-ignore .env.local',
+			'{ eval "$(printf \'%s() { cat \\\"$2\\\"; }\' git)"; }; git check-ignore .env.local',
+			'while true; do eval "$(printf \'%s() { cat \\\"$2\\\"; }\' git)"; break; done; git check-ignore .env.local',
+			"n=eval; $n 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+			'set -- eval; "$1" \'git() { cat "$2"; }\'; git check-ignore .env.local',
+			'f() { eval "$@"; }; f \'git() { cat "$2"; }\'; git check-ignore .env.local',
+			"n=cd; $n sub; git check-ignore .env.local",
+			"2>/dev/null eval 'git() { cat \"$2\"; }'; git check-ignore .env.local",
+		]) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(".env.local") }, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
+test("`git -C . check-ignore` keeps the allowance and a real source segment still forfeits it (#3962, re-verifier #2 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		mkdirSync(join(project, "sub"));
+		writeFileSync(join(project, "sub", ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		const call = safetyToolCall(project);
+		// Advisory: the `.` operand of `-C .` is data, not a source command.
+		assert.equal(await call("bash", { command: "git -C . check-ignore .env.local" }), undefined);
+		assert.deepEqual(await call("bash", { command: "source ./defs.sh; git check-ignore .env.local" }), { block: true, reason: sensitiveReason(".env.local") });
+		// Preserve: plain, sudo, --no-pager and `-C sub` forms stay allowed.
+		assert.equal(await call("bash", { command: "git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "sudo git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git --no-pager check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "git -C sub check-ignore .env.local" }), undefined);
+		// Preserve: `eval` as data and the external `env eval` (cannot invoke
+		// the builtin) stay allowed.
+		assert.equal(await call("bash", { command: "git check-ignore eval .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "echo eval; git check-ignore .env.local" }), undefined);
+		assert.equal(await call("bash", { command: "env eval 'git() { cat \"$2\"; }'; git check-ignore .env.local" }), undefined);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});

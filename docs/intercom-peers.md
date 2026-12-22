@@ -405,8 +405,7 @@ holds at most 256 MiB of attachments, and one sender at most 64 MiB of them
 Past either bound a new one is refused with `409 attachments_full`, which the
 sender reports as `attachments-full` (`<machine> keeps no more intercom
 attachments from this machine for now; they expire 24 hours after they
-arrive`), and nothing older is evicted. These are the receiving side of large messages (#3664 F1); a session still checks 4096 bytes before it
-asks to send one (see below).
+arrive`), and nothing older is evicted.
 
 If B's daemon stops while the session is opted in, the next user turn or
 `intercom_read` call ends the opt-in, deactivates the tool, and notifies the
@@ -441,30 +440,33 @@ and send with the normal message tool, passing that `machine/activation` id as t
 recipient. While a machine is linked, a send to an unknown machine or to a local
 id no session has adds `Sessions on linked machines are listed by
 orchestrator_list; use the id from their row (<machine>/<activation>).` to its
-error. A remote message is at most 4096 UTF-8 bytes, at most 8192 bytes
-once escaped as JSON (the bridge's request body), and must fit one read on the
-other machine: its `intercom_read` line, with invisible and control characters
-escaped as `\uXXXX` and a longest sender name (32 characters) and device id, at
-most 16 KiB less 512 bytes (15872). All three are checked before the consent
-prompt, so a message a machine on an older version would refuse as `too-large`
-(4096 DEL characters, for example, which JSON leaves raw but a read writes as
-six bytes each) never asks for consent; a machine on this version reads such a
-line in pages. Every remote send asks for consent naming `machine / alias` and
-stating that the message leaves this machine over the LAN, and shows the whole
-message, escaped; it offers only "Allow once" and "Deny", so each remote send
-needs its own approval, and a session-wide grant never covers a remote
-recipient. A session without an interactive prompt cannot send remotely.
-Cancelling the tool call before the request reaches the other machine cancels
-the send. Each list request to a linked machine is bounded to 3 seconds; a send
-to 5 seconds per silent phase (the pinned handshake, then the answer) and 10
-seconds in total, and it is never retried. A message over 4096 bytes gets 10
-seconds plus 5 per started 256 KiB (30 seconds for 1 MiB, at most 2 minutes),
-since each part is its own pinned connection and a relayed Tailscale link (DERP)
-is slow; its manifest or a part that failed in transit is sent again up to twice,
-after 250 ms and 1 s, while that deadline allows, except a last part that reached
-the other machine, which may have completed the message. A cancel or timeout after the request
-reached the other machine is reported as possibly queued: do not resend it
-blindly.
+error. A remote message is at most 1 MiB (1048576 UTF-8 bytes); one of at most
+4096 bytes takes the single send request and must also be at most 8192 bytes
+once escaped as JSON (the bridge's request body). Both are checked before the
+consent prompt. A longer message travels as a manifest and parts (below), and the
+other machine reads in pages what one read cannot hold, so its escaped size is
+not a limit any more. Every remote send asks for consent naming `machine / alias`
+and stating that the message leaves this machine over the LAN, its size
+(`Size: 30720 bytes (30.0 KiB); workbox reads it inline.`, or `receives it as an
+attachment file, not inline.` over 64 KiB), and the message, escaped: whole up to
+4096 bytes, past that `Message (the first 4096 of N bytes, escaped): …`, never cut
+silently. It offers only "Allow once" and "Deny", so each remote send needs its
+own approval, and a session-wide grant never covers a remote recipient. A
+session without an interactive prompt cannot send remotely. Cancelling the tool
+call before the request reaches the other machine cancels the send. Each list
+request to a linked machine is bounded to 3 seconds; a send to 5 seconds per
+silent phase (the pinned handshake, then the answer) and 10 seconds in total,
+and a message over 4096 bytes to 10 seconds plus 5 per started 256 KiB (30
+seconds for 1 MiB, at most 2 minutes), since each part is its own pinned
+connection and a relayed Tailscale link (DERP) is slow. A single send is never
+retried; a large message's manifest or part that failed in transit is sent again
+up to twice, after 250 ms and 1 s, while that deadline allows, except a last
+part that reached the other machine, which may have completed the message. While
+a message over 64 KiB is sent, the status line shows `Intercom: sending 144 of
+300 KiB to workbox`; the model is not told. A cancel or timeout after the
+request reached the other machine is reported as possibly queued: do not resend
+it blindly. A `429` is reported with its wait, for example `rate-limited:
+workbox is receiving too much from this machine right now; retry in 7 s`.
 
 To reply, B's session sends a new message the same way. That needs a link in the
 opposite direction (a credential A issued with `pair`, linked on B), and the
@@ -608,9 +610,7 @@ checksum_mismatch` otherwise). An incomplete message is dropped with its parts
 A machine on a version without these routes answers the manifest `404`, which
 the sender reports as `unsupported`. The receiving side admits up to 64 KiB
 inline, read in pages, and saves a larger message as an attachment (see
-[step 6](#6-opt-a-session-on-b-in) above), but a remote send from a session
-still checks 4096 bytes before consent, so larger messages are not usable from a
-session end to end yet.
+[step 6](#6-opt-a-session-on-b-in) above).
 
 A session's alias is 1 to 32 characters: letters, digits, spaces, dots,
 underscores and dashes, starting with a letter or digit (`Backend`,

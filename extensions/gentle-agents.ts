@@ -66,10 +66,11 @@ import { orchestratorToolRenderers } from "../lib/orchestrator-tool-card.ts";
 import { discoverOrchestrators } from "../lib/orchestrator-discovery.ts";
 import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
-import { INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
+import { INTERCOM_LARGE_MESSAGES, INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
 import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
-import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomAliasError, intercomReadLine } from "../lib/intercom-local-ipc.ts";
+import { intercomAliasError } from "../lib/intercom-local-ipc.ts";
+import { PASSIVE_INTERCOM_MESSAGE_BYTES } from "../lib/passive-intercom-inbox.ts";
 import { INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 import { askedServeClient, intercomServeCommand, runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome, type IntercomTailnetReader } from "../lib/intercom-pair-flow.ts";
@@ -158,6 +159,8 @@ const TOOL_PREFIX = "subagent_";
 // unhide the wakes of existing sessions.
 const PARENT_WAKE_TEXT = "[System-generated Gentle Agents notification, not written by the user] Subagent output was delivered to this session above. Review it and continue.";
 const PARENT_WAKE_TYPE = "gentle-agents.wake";
+/** The status line key of a large intercom send's progress (F1 T4). */
+const INTERCOM_SEND_STATUS = "gentle-intercom-send";
 const BRIDGE_WAKE_IDENTITY_TYPE = "gentle-agents.wake-identity";
 interface BridgeWakeIdentity {
 	sessionId: string;
@@ -3314,13 +3317,22 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 	// S16: a send refused for an unknown target tells the model where the ids of sessions on linked machines are.
 	const REMOTE_SESSIONS_HINT = "Sessions on linked machines are listed by orchestrator_list; use the id from their row (<machine>/<activation>).";
+	/** F1 T4: sends `payload`; one over the inline bound (64 KiB) shows its progress in the status line, never to the model. */
+	const sendWithProgress = async (ui: ExtensionContext["ui"], peer: IntercomPeer, to: string, payload: string, signal: AbortSignal | undefined) => {
+		const total = Buffer.byteLength(payload, "utf8");
+		if (total <= PASSIVE_INTERCOM_MESSAGE_BYTES) return sendRemoteIntercomMessage({ peer, to, text: payload, signal });
+		// Status is cosmetic: a session replaced mid-send must not stop the parts still to go.
+		const status = (line: string | undefined) => { try { ui.setStatus(INTERCOM_SEND_STATUS, line); } catch { /* cosmetic */ } };
+		const progress = (sent: number) => status(`Intercom: sending ${Math.round(sent / 1024)} of ${Math.round(total / 1024)} KiB to ${peer.name}`);
+		progress(0);
+		try { return await sendRemoteIntercomMessage({ peer, to, text: payload, signal, onProgress: progress }); } finally { status(undefined); }
+	};
 	const sendToLinkedSession = async (ctx: ExtensionContext, senderSessionId: string, peer: IntercomPeer, recipient: string, activationId: string, message: string, reason: string, signal: AbortSignal | undefined) => {
-		if (Buffer.byteLength(message, "utf8") > INTERCOM_MESSAGE_MAX_BYTES) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_MESSAGE_MAX_BYTES} UTF-8 bytes.`, { error: "too-large" });
-		if (intercomSendBody(activationId, message) === undefined) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LIMITS.bodyBytes} bytes once escaped as JSON.`, { error: "too-large" });
-		// The receiving daemon refuses a message whose read line passes one read, so that is refused here, before consent.
-		if (Buffer.byteLength(intercomReadLine({ from: INTERCOM_LONGEST_SENDER.name, fromId: INTERCOM_LONGEST_SENDER.deviceId, text: message })) > INTERCOM_READ_BUDGET_BYTES) {
-			return text(`Error: a message to a session on another machine must fit one read on the other side (at most ${INTERCOM_READ_BUDGET_BYTES} bytes once invisible and control characters are escaped).`, { error: "too-large" });
-		}
+		const bytes = Buffer.byteLength(message, "utf8");
+		// D1: up to the intercom's 1 MiB cap; a message over 4096 bytes travels as a manifest and parts, and the
+		// receiver reads in pages what one read cannot hold.
+		if (bytes > INTERCOM_LARGE_MESSAGES.maxBytes) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LARGE_MESSAGES.maxBytes} UTF-8 bytes.`, { error: "too-large" });
+		if (bytes <= INTERCOM_MESSAGE_MAX_BYTES && intercomSendBody(activationId, message) === undefined) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LIMITS.bodyBytes} bytes once escaped as JSON.`, { error: "too-large" });
 		// One bounded list call names the session in the prompt; a peer that cannot list is named by the id.
 		const listed = await listRemoteIntercomActivations(peer, { signal });
 		const recipientLabel = `${peer.name} / ${(listed.status === "ok" ? listed.activations.find(row => row.activationId === activationId)?.alias : undefined) ?? activationId}`;
@@ -3331,7 +3343,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
 		}
 		const senderLabel = sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? "");
-		const sent = await sendRemoteIntercomMessage({ peer, to: activationId, text: message, signal });
+		const sent = await sendWithProgress(ctx.ui, peer, activationId, message, signal);
 		if (sent.status === "admitted") {
 			const messageId = randomUUID();
 			return text(`Message ${messageId} from ${senderSessionId} to ${recipient} accepted for queueing in ${peer.name}'s passive inbox; the remote session reads it on its own turn.`, { gentleAgents: { messageId, senderSessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel } });
@@ -3455,14 +3467,16 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const input = params as { recipient_session_id?: unknown; message?: unknown; reason?: unknown };
 			if (!transport) return text("Error: session messaging is not ready.", { error: "not ready" });
 			const message = input.message;
-			if (typeof message !== "string" || Buffer.byteLength(message, "utf8") > 8192) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
-			let reason: string;
-			try { reason = normalizeMessagingReason(input.reason); }
-			catch { return text("Error: recipient session ID or message is invalid; a concrete reason of at least 8 trimmed characters and at most 512 UTF-8 bytes is required.", { error: "invalid input" }); }
 			// With no machine linked, a `peer/activation` id stays an invalid local id, exactly as before.
 			const remote = typeof input.recipient_session_id === "string" ? parseRemoteRecipient(input.recipient_session_id) : undefined;
 			const linked = remote ? linkedPeers() : [];
-			if (remote && linked.length > 0) {
+			const toLinked = remote !== undefined && linked.length > 0;
+			// A message to a linked machine is bounded in sendToLinkedSession (1 MiB); a local one keeps 8192 bytes.
+			if (typeof message !== "string" || (!toLinked && Buffer.byteLength(message, "utf8") > 8192)) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
+			let reason: string;
+			try { reason = normalizeMessagingReason(input.reason); }
+			catch { return text("Error: recipient session ID or message is invalid; a concrete reason of at least 8 trimmed characters and at most 512 UTF-8 bytes is required.", { error: "invalid input" }); }
+			if (remote && toLinked) {
 				const peer = linked.find(candidate => candidate.name === remote.peer);
 				if (!peer) return text(`Error: ${remote.peer} is not a linked intercom peer. ${REMOTE_SESSIONS_HINT}`, { error: "unknown peer" });
 				return sendToLinkedSession(ctx, transport.sessionId, peer, input.recipient_session_id as string, remote.activationId, message, reason, signal);

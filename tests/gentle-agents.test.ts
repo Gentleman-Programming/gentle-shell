@@ -39,6 +39,10 @@ import { taskHeader } from "../lib/agents-view.ts";
 import { readFrozenInheritedProfile, resetFrozenInheritedProfilesForTesting } from "../lib/session-profile-freeze.ts";
 import { CHILD_METRICS_EVENT } from "../lib/runtime-metrics-children.ts";
 import { startIntercomBridge } from "../lib/intercom-bridge.ts";
+import { startIntercomDaemon } from "../lib/intercom-daemon.ts";
+import { listRemoteIntercomActivations } from "../lib/intercom-remote-list.ts";
+import { createIntercomSession } from "../lib/intercom-session.ts";
+import { createHash } from "node:crypto";
 import { writeIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { createPassiveIntercomInbox } from "../lib/passive-intercom-inbox.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
@@ -259,6 +263,7 @@ function fakeContext(tui: { requestRender(): void } = fakeTui, confirmResult: (t
 				return inputResult(title, placeholder);
 			},
 			editor: async () => "edited",
+			setStatus() {},
 		},
 	} as unknown as ExtensionContext;
 	const widget = () => {
@@ -6657,12 +6662,12 @@ async function linkedIntercom(profile: string, extraPeers: (workbox: IntercomPee
 }
 
 /** A pinned HTTPS peer that lists `act-1` as `Slow` and hands every send to `onSend`. */
-async function scriptedIntercomPeer(name: string, onSend: (req: import("node:http").IncomingMessage) => void): Promise<{ peer: IntercomPeer; close(): void }> {
+async function scriptedIntercomPeer(name: string, onSend: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void): Promise<{ peer: IntercomPeer; close(): void }> {
 	const cert = createSelfSignedCertificate({ commonName: "intercom.test", dnsNames: ["intercom.test"], ips: ["127.0.0.1"] });
 	const { createServer } = await import("node:https");
 	const server = createServer({ key: cert.keyPem, cert: cert.certPem }, (req, res) => {
 		if (req.method === "GET") res.end(JSON.stringify({ activations: [{ sessionId: "act-1", alias: "Slow" }] }));
-		else onSend(req);
+		else onSend(req, res);
 	});
 	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
 	const port = (server.address() as import("node:net").AddressInfo).port;
@@ -6742,7 +6747,7 @@ test("orchestrator_send_message reaches a session on a linked machine through th
 		assert.deepEqual([unlinked.content[0].text, unlinked.details], ["Error: recipient session ID or message is invalid.", { error: "invalid input" }], "with no machine linked, the id stays an invalid local id");
 		linked = await linkedIntercom(profile);
 		const sent = await send("workbox/act-1");
-		assert.deepEqual(dialogs, ["select:Authorize cross-orchestrator message to workbox / Backend?\nThis message leaves this machine over the LAN to workbox.\nReason: because the peer needs an update\nMessage: hello remote:Allow once|Deny"]);
+		assert.deepEqual(dialogs, ["select:Authorize cross-orchestrator message to workbox / Backend?\nThis message leaves this machine over the LAN to workbox.\nSize: 12 bytes; workbox reads it inline.\nReason: because the peer needs an update\nMessage: hello remote:Allow once|Deny"]);
 		assert.deepEqual(linked.inbox.drainLocal(), ["hello remote"]);
 		assert.match(sent.content[0].text, /^Message [0-9a-f-]{36} from s1 to workbox\/act-1 accepted for queueing in workbox's passive inbox; the remote session reads it on its own turn\.$/);
 		const details = sent.details.gentleAgents as Record<string, unknown>;
@@ -6798,7 +6803,7 @@ test("orchestrator_send_message to an unknown local session points to orchestrat
 	} finally { await linked?.close(); }
 });
 
-test("a remote send checks 4096 bytes before consent, sends nothing on denial, and reports each refusal (#3664)", async () => {
+test("a remote send checks 1 MiB before consent, sends nothing on denial, and reports each refusal (#3664)", async () => {
 	const h = fakePi();
 	const runtime = deps();
 	const profile = realpathSync(mkdtempSync(join(root, "intercom-send-results-")));
@@ -6812,31 +6817,36 @@ test("a remote send checks 4096 bytes before consent, sends nothing on denial, a
 	const outcome = (result: { content: { text: string }[]; details: unknown }) => [result.content[0].text, (result.details as { error?: string }).error];
 	let linked: Awaited<ReturnType<typeof linkedIntercom>> | undefined;
 	let dropping: Awaited<ReturnType<typeof scriptedIntercomPeer>> | undefined;
+	let full: Awaited<ReturnType<typeof scriptedIntercomPeer>> | undefined;
+	let busy: Awaited<ReturnType<typeof scriptedIntercomPeer>> | undefined;
 	try {
 		await h.fire("session_start", ctx);
 		await eventually(() => ready, "transport ready");
 		dropping = await scriptedIntercomPeer("dropbox", req => { req.resume(); req.once("end", () => req.socket.destroy()); });
 		const dropPeer = dropping.peer;
-		linked = await linkedIntercom(profile, workbox => [{ ...workbox, name: "badbox", token: "gss_not-a-real-token" }, dropPeer]);
+		// F1 T4: a peer out of attachment room answers a large message's part 409 attachments_full; a busy one, 429 with its wait.
+		const answer = (res: import("node:http").ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => { res.writeHead(status, { "content-type": "application/json", ...headers }); res.end(JSON.stringify(body)); };
+		full = await scriptedIntercomPeer("fullbox", (req, res) => { req.resume(); req.once("end", () => req.url === "/api/intercom/manifests" ? answer(res, 202, { status: "announced" }) : answer(res, 409, { error: { code: "attachments_full", message: "full" } })); });
+		busy = await scriptedIntercomPeer("busybox", (req, res) => { req.resume(); req.once("end", () => answer(res, 429, { error: { code: "rate_limited", message: "busy" } }, { "retry-after": "7" })); });
+		const extra = [dropPeer, full.peer, busy.peer];
+		linked = await linkedIntercom(profile, workbox => [{ ...workbox, name: "badbox", token: "gss_not-a-real-token" }, ...extra]);
 
-		const tooLong = await send("workbox/act-1", `${"é".repeat(2048)}x`);
-		assert.deepEqual(outcome(tooLong), ["Error: a message to a session on another machine must be at most 4096 UTF-8 bytes.", "too-large"]);
+		const tooLong = await send("workbox/act-1", "x".repeat(1024 * 1024 + 1));
+		assert.deepEqual(outcome(tooLong), ["Error: a message to a session on another machine must be at most 1048576 UTF-8 bytes.", "too-large"]);
 		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "refused before the label lookup, consent and any connection");
 		// 2200 raw bytes of quotes and controls escape to more than the bridge's 8 KiB body.
 		const escaped = await send("workbox/act-1", "\u0001\"".repeat(1100));
 		assert.deepEqual(outcome(escaped), ["Error: a message to a session on another machine must be at most 8192 bytes once escaped as JSON.", "too-large"]);
 		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "the escaped size is also refused before consent and any connection");
-		// 4096 DEL fit both limits above (JSON leaves DEL raw) but read as \u007f, six bytes each: past one read on the other side.
-		const unreadable = await send("workbox/act-1", "\u007f".repeat(4096));
-		assert.deepEqual(outcome(unreadable), ["Error: a message to a session on another machine must fit one read on the other side (at most 15872 bytes once invisible and control characters are escaped).", "too-large"]);
-		assert.deepEqual([dialogs, linked.calls], [[], { lists: 0, admits: 0 }], "the read size is also refused before consent and any connection");
+		// F1 T3 pages what one read cannot hold, so 4096 DEL, read as \u007f six bytes each, are sent like any other.
+		assert.match((await send("workbox/act-1", "\u007f".repeat(4096))).content[0].text, /accepted for queueing/);
 		assert.match((await send("workbox/act-1", "é".repeat(2048))).content[0].text, /accepted for queueing/);
-		assert.deepEqual(linked.inbox.drainLocal(), ["é".repeat(2048)]);
+		assert.deepEqual(linked.inbox.drainLocal(), ["\u007f".repeat(4096), "é".repeat(2048)]);
 
 		choice = "Deny";
 		const denied = await send("workbox/act-1", "never sent");
 		assert.deepEqual(outcome(denied), ["Error: Cross-orchestrator communication denied by user.", "denied"]);
-		assert.equal(linked.calls.admits, 1, "a denied send never reaches the bridge's send route");
+		assert.equal(linked.calls.admits, 2, "a denied send never reaches the bridge's send route");
 		assert.deepEqual(linked.inbox.drainLocal(), []);
 		choice = "Allow once";
 
@@ -6846,15 +6856,103 @@ test("a remote send checks 4096 bytes before consent, sends nothing on denial, a
 		assert.deepEqual(outcome(await send("workbox/act-1", "overflow")), ["Error: message to workbox/act-1 was not queued (full).", "full"]);
 		assert.equal(linked.inbox.drainLocal().length, 32);
 		assert.deepEqual(outcome(await send("dropbox/act-1", "hello")), ["Error: dropbox could not be reached; the message may have been queued, so do not resend it blindly.", "possibly queued"]);
+		assert.deepEqual(outcome(await send("fullbox/act-1", "z".repeat(100 * 1024))), ["Error: message to fullbox/act-1 was not queued (attachments-full): fullbox keeps no more intercom attachments from this machine for now; they expire 24 hours after they arrive.", "attachments-full"]);
+		assert.deepEqual(outcome(await send("busybox/act-1", "hello")), ["Error: message to busybox/act-1 was not queued (rate-limited): busybox is receiving too much from this machine right now; retry in 7 s.", "rate-limited"]);
 		assert.doesNotMatch(JSON.stringify(dialogs), /Allow for this session/);
 		await h.fire("session_shutdown", ctx);
 	} finally {
 		dropping?.close();
+		full?.close();
+		busy?.close();
 		await linked?.close();
 	}
 });
 
+/** F1 T4: a real intercom daemon on loopback with one session opted in as Backend, linked into `profile` as `workbox`. */
+async function linkedDaemon(profile: string) {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "gi-")));
+	const socketPath = join(home, "d.sock");
+	const daemon = await startIntercomDaemon({ agentHome: join(home, "agent"), configHome: join(home, "config"), host: "127.0.0.1", port: 0, socketPath });
+	const redeemed = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "sender");
+	assert.ok("token" in redeemed);
+	const peer: IntercomPeer = { name: "workbox", host: "127.0.0.1", port: daemon.port, tlsFingerprint: daemon.fingerprint, token: redeemed.token };
+	writeIntercomPeers(profile, { peers: [peer], exposed: [] });
+	const intercom = createIntercomSession(async () => socketPath, "gentle-shell intercom serve");
+	assert.equal((await intercom.command("on Backend")).level, "info");
+	const listed = await listRemoteIntercomActivations(peer);
+	assert.ok(listed.status === "ok");
+	/** Every read until none is left, as the lines each read carried inside its delimiter. */
+	const readAll = async () => {
+		const lines: Record<string, any>[] = [];
+		for (let body = (await intercom.read()).text; body !== undefined; body = (await intercom.read()).text) {
+			const match = /^[^\n]*\n<<intercom-([0-9a-f]{8})>>>\n([\s\S]*?)\n<<end-intercom-\1>>>/.exec(body);
+			assert.ok(match, body.slice(0, 200));
+			lines.push(...match[2]!.split("\n").map(line => JSON.parse(line)));
+		}
+		return lines;
+	};
+	return { intercom, readAll, recipient: `workbox/${listed.activations[0]!.activationId}`, close: async () => { await intercom.close(); await daemon.close(); rmSync(home, { recursive: true, force: true }); } };
+}
+
+/** A sending session with a status line recorder; `send` calls orchestrator_send_message. */
+async function intercomSender(name: string, selectResult?: (title: string, options: string[]) => Promise<string | undefined>) {
+	const h = fakePi();
+	const runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, name)));
+	let ready = false;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, selectResult);
+	const statuses: [string, string | undefined][] = [];
+	(ctx.ui as unknown as { setStatus(key: string, text: string | undefined): void }).setStatus = (key, text) => statuses.push([key, text]);
+	await h.fire("session_start", ctx);
+	await eventually(() => ready, "transport ready");
+	const send = (recipient: string, message: string) => h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: recipient, message, reason: "because the peer needs the report" }, undefined, undefined, ctx);
+	return { h, ctx, dialogs, statuses, profile, send };
+}
+
+const sha256 = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const escapeRe = (text: string) => text.replace(/[.*+?^$()|[\]\\/{}]/g, "\\$&");
+
+test("a 30 KiB message to a linked machine is sent after one consent that states its size, and the other side reads it in pages (F1 T4)", async () => {
+	const sender = await intercomSender("intercom-30k-");
+	const linked = await linkedDaemon(sender.profile);
+	try {
+		const message = Array.from({ length: 30 * 1024 }, (_, index) => String.fromCharCode(97 + (index % 26))).join("");
+		const sent = await sender.send(linked.recipient, message);
+		assert.match(sent.content[0].text, /^Message [0-9a-f-]{36} from s1 to workbox\/[0-9a-f-]{36} accepted for queueing in workbox's passive inbox; the remote session reads it on its own turn\.$/);
+		assert.equal(sender.dialogs.length, 1);
+		assert.match(sender.dialogs[0]!, /\nSize: 30720 bytes \(30\.0 KiB\); workbox reads it inline\.\nReason: because the peer needs the report\nMessage \(the first 4096 of 30720 bytes, escaped\): abcdefghijklmnopqrstuvwxyz/);
+		assert.deepEqual(sender.statuses, [], "a message read inline shows no progress");
+		// S5: it is queued, nothing more; the other session sees it only through its own read.
+		assert.deepEqual(await linked.intercom.waiting(), { count: 1 });
+		const lines = await linked.readAll();
+		assert.ok(lines.length >= 2, `${lines.length} pages`);
+		assert.deepEqual(lines.map(line => [line.from, line.page, line.pages]), lines.map((_, index) => ["sender", index + 1, lines.length]));
+		assert.equal(lines.map(line => line.text).join(""), message);
+		await sender.h.fire("session_shutdown", sender.ctx);
+	} finally { await linked.close(); }
+});
+
+test("a 300 KiB message to a linked machine arrives as an attachment, and the user sees the progress of its parts (F1 T4)", async () => {
+	const sender = await intercomSender("intercom-300k-");
+	const linked = await linkedDaemon(sender.profile);
+	try {
+		const message = "report line\n".repeat(25_600);
+		assert.equal(Buffer.byteLength(message), 300 * 1024);
+		assert.match((await sender.send(linked.recipient, message)).content[0].text, /accepted for queueing in workbox's passive inbox/);
+		assert.match(sender.dialogs[0]!, /\nSize: 307200 bytes \(300\.0 KiB\); workbox receives it as an attachment file, not inline\.\n/);
+		const shown = sender.statuses.map(([key, text]) => `${key}: ${text}`);
+		assert.deepEqual([shown[0], shown.at(-2), shown.at(-1)], ["gentle-intercom-send: Intercom: sending 0 of 300 KiB to workbox", "gentle-intercom-send: Intercom: sending 300 of 300 KiB to workbox", "gentle-intercom-send: undefined"]);
+		assert.equal(shown.length, 1 + Math.ceil(300 / 48) + 1, "once before the first part, once after each part, then cleared");
+		const [line, ...rest] = await linked.readAll();
+		assert.deepEqual(rest, []);
+		assert.deepEqual({ ...line, attachment: { ...line!.attachment, path: typeof line!.attachment.path } }, { from: "sender", fromId: line!.fromId, attachment: { path: "string", bytes: 300 * 1024, sha256: sha256(message) } });
+		assert.equal(readFileSync(line!.attachment.path, "utf8"), message);
+		await sender.h.fire("session_shutdown", sender.ctx);
+	} finally { await linked.close(); }
+});
 
 /** Numbered UTF-8 lines with multibyte characters, exactly `bytes` bytes: distinct lines, as in a real log (a width cache hides repeated ones). */
 const longText = (tag: string, bytes: number) => {
@@ -6868,6 +6966,33 @@ const longText = (tag: string, bytes: number) => {
 	}
 	return lines.join("") + "x".repeat(bytes - size);
 };
+
+test("a 1000 KiB message to a linked machine is sent in seconds while the session redraws its cards on every progress update, also with one in its history (F1 T7, S9)", async () => {
+	const sender = await intercomSender("intercom-1000k-");
+	const linked = await linkedDaemon(sender.profile);
+	const tool = sender.h.tools.get("orchestrator_send_message")!;
+	const theme = { fg: (_color: string, text: string) => text, bg: (_role: string, text: string) => text };
+	// As the TUI does: a status update requests a frame, and a frame renders every tool card of the session.
+	const cards: { render(width: number): string[] }[] = [];
+	(sender.ctx.ui as unknown as { setStatus(key: string, text: string | undefined): void }).setStatus = () => { for (const card of cards) card.render(120); };
+	try {
+		for (const tag of ["first", "second"]) {
+			const message = longText(tag, 1000 * 1024);
+			const args = { recipient_session_id: linked.recipient, message, reason: "because the peer needs the report" };
+			const state = {};
+			cards.push(tool.renderCall(args, theme, { args, state, expanded: false, isPartial: true }));
+			const started = performance.now();
+			const sent = await sender.send(linked.recipient, message);
+			const elapsed = Math.round(performance.now() - started);
+			assert.match(sent.content[0].text, /accepted for queueing in workbox's passive inbox/, `${tag} after ${elapsed} ms`);
+			assert.ok(elapsed < 5000, `the ${tag} 1000 KiB message took ${elapsed} ms`);
+			cards.push(tool.renderResult(sent as never, { expanded: false, isPartial: false }, theme, { args, state, expanded: false, isPartial: false, isError: false }));
+		}
+		const lines = await linked.readAll();
+		assert.deepEqual(lines.map(line => [line.attachment.bytes, line.attachment.sha256]), ["first", "second"].map(tag => [1000 * 1024, sha256(longText(tag, 1000 * 1024))]));
+		await sender.h.fire("session_shutdown", sender.ctx);
+	} finally { await linked.close(); }
+});
 
 test("the cards of a long outgoing message show its first 8192 bytes and how many more there are; one of a local message's 8192 bytes is whole (F1 T7, S9)", () => {
 	const h = fakePi();

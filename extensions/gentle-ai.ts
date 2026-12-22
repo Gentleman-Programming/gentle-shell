@@ -3049,7 +3049,16 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// quote inside the span ends it early; the remainder stays as written,
 	// fail-closed only where a literal token survives). Operand parsing
 	// stays on the original segments, so no operand handling changes.
-	const scanCommand = command.replace(/\\\r?\n/g, "").replace(/\$'([^']*)'/g, "$1").replace(/\$"([^"]*)"/g, "$1");
+	// Verifier #18 (PR #3970): separator characters inside the extracted
+	// inner text are literal data in bash (`$'a;b'` assigns `a;b`), so
+	// they must not become segment separators in the scan copy — that
+	// split the declarer before the GIT_CONFIG token in a following
+	// segment (`export FOO=$'a;b' GIT_CONFIG_GLOBAL=evilcfg`). The whole
+	// tokenizer separator set plus backtick (also literal inside
+	// `$'...'`, an unpaired one would corrupt the depth recomputation
+	// below) is blanked to spaces; words remain tokens and literal
+	// PATH/GIT_CONFIG text stays visible for the valued scans.
+	const scanCommand = command.replace(/\\\r?\n/g, "").replace(/\$'([^']*)'/g, (_span, inner: string) => inner.replace(/[;|&()<>\r\n`]/g, " ")).replace(/\$"([^"]*)"/g, (_span, inner: string) => inner.replace(/[;|&()<>\r\n`]/g, " "));
 	const scanDetailedSegments = shellCommandSegmentsDetailed(scanCommand);
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	// Effective command word per segment, skipping a redirection-led
@@ -3646,20 +3655,59 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 	// tokenizer pushes one (a started word flushed by whitespace or
 	// a separator), keeping indexes aligned with
 	// scanDetailedSegments.
+	// Verifier #18 (PR #3970) extends the same recomputation two ways,
+	// both found by probing the tokenizer shapes: (a) backtick
+	// substitutions carry no paren — the tokenizer keeps backticks glued
+	// to words (`FOO=`echo`, `hi``) and splits at the interior `;`, so a
+	// backtick toggles the depth exactly like a paren pair (opening
+	// ++, closing --; an escaped or quoted backtick never reaches this
+	// branch, matching the tokenizer's quote/escape handling above).
+	// (b) a `case` pattern `)` is not a paren close: word tracking here
+	// mirrors just enough grammar — a segment-initial `case` (or a word
+	// ending in `` `case `` when the case opens a backtick substitution,
+	// `FOO=`case ...`) increments case-depth, a segment-initial `esac`
+	// (trailing backtick stripped) decrements it, and `)` while
+	// case-depth > 0 does not decrement paren depth. Without it,
+	// `export FOO=$(case x in x) echo hi;; esac) GIT_...` recomputed
+	// depth -1 at the GIT_CONFIG segment and the walk stopped below
+	// the declarer base. `case`/`esac` as mere operands
+	// (`git check-ignore case ...`) never head a walked segment, so
+	// the tracking is inert there. Accepted allowance-only edges: an
+	// operand `case` heading a substitution segment, or an unclosed
+	// `case`, leaves case-depth high and suppresses later `)` closes
+	// (fail-closed direction only).
 	const parenDepthAtSegmentStart: number[] = (() => {
 		const depths: number[] = [];
 		let depth = 0;
+		// Depth at the current segment's start, captured after the
+		// separator that opened the segment. Recording the live depth at
+		// segment end (the pre-existing shape) misstates segments that
+		// contain a backtick toggle mid-word: the declarer segment
+		// `FOO=`case` would read base depth 1, and a segment holding the
+		// closing backtick plus the continuation token would read 0
+		// (verifier #18 extra: case inside backticks).
+		let segmentStartDepth = 0;
+		let caseDepth = 0;
+		let inBacktick = false;
 		let started = false;
 		let hasWords = false;
+		let currentWord = "";
 		const flushWord = (): void => {
-			if (started) hasWords = true;
+			if (started) {
+				const firstWord = !hasWords;
+				if ((firstWord && currentWord === "case") || currentWord.endsWith("`case")) caseDepth += 1;
+				else if (firstWord && currentWord.replace(/`+$/, "") === "esac" && caseDepth > 0) caseDepth -= 1;
+				hasWords = true;
+			}
 			started = false;
+			currentWord = "";
 		};
 		for (let index = 0; index < scanCommand.length; index += 1) {
 			const character = scanCommand[index] as string;
 			if (character === "'") {
 				started = true;
 				const closing = scanCommand.indexOf("'", index + 1);
+				currentWord += scanCommand.slice(index + 1, closing < 0 ? scanCommand.length : closing);
 				index = closing < 0 ? scanCommand.length : closing;
 				continue;
 			}
@@ -3667,22 +3715,31 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 				started = true;
 				let closing = scanCommand.indexOf('"', index + 1);
 				while (closing > 0 && scanCommand[closing - 1] === "\\") closing = scanCommand.indexOf('"', closing + 1);
+				currentWord += scanCommand.slice(index + 1, closing < 0 ? scanCommand.length : closing);
 				index = closing < 0 ? scanCommand.length : closing;
 				continue;
 			}
 			if (character === "\\" && index + 1 < scanCommand.length) {
 				index += 1;
 				started = true;
+				currentWord += scanCommand[index] as string;
+				continue;
+			}
+			if (character === "`") {
+				started = true;
+				currentWord += character;
+				if (inBacktick) { inBacktick = false; depth -= 1; } else { inBacktick = true; depth += 1; }
 				continue;
 			}
 			if (SHELL_WORD_SEPARATOR_CHARACTERS.has(character)) {
 				flushWord();
 				if (hasWords) {
-					depths.push(depth);
+					depths.push(segmentStartDepth);
 					hasWords = false;
 				}
 				if (character === "(") depth += 1;
-				else if (character === ")") depth -= 1;
+				else if (character === ")" && caseDepth === 0) depth -= 1;
+				segmentStartDepth = depth;
 				continue;
 			}
 			if (/\s/.test(character)) {
@@ -3690,9 +3747,10 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 				continue;
 			}
 			started = true;
+			currentWord += character;
 		}
 		flushWord();
-		if (hasWords) depths.push(depth);
+		if (hasWords) depths.push(segmentStartDepth);
 		return depths;
 	})();
 	const gitConfigExportPresent = scanDetailedSegments.some((segment, segmentIndex) => {
@@ -3725,18 +3783,34 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 		// (`export FOO=$(printf %s GIT_CONFIG_GLOBAL)` sets FOO only —
 		// the round-16 value-side pin).
 		const baseDepth = parenDepthAtSegmentStart[segmentIndex] ?? 0;
+		// Verifier #18 (PR #3970): a bare GIT_CONFIG name after a closing
+		// backtick in the same walked segment (`...hi` GIT_CONFIG_GLOBAL`)
+		// is a declarer argument too, although the segment's recorded
+		// separator is the interior `;` and its start depth is still the
+		// backtick level. A word ending in a backtick marks the close;
+		// interior bare words before any close keep the round-16
+		// value-side allowance. Accepted allowance-only edge: a bare
+		// name after a nested backtick close inside `$()` over-blocks.
+		const bareAfterBacktickClose = (words: readonly string[]): boolean => {
+			let closed = false;
+			for (const word of words) {
+				if (closed && (GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word))) return true;
+				if (word.endsWith("`")) closed = true;
+			}
+			return false;
+		};
 		for (let followingIndex = segmentIndex + 1; followingIndex < scanDetailedSegments.length; followingIndex += 1) {
 			const following = scanDetailedSegments[followingIndex] as (typeof scanDetailedSegments)[number];
 			const followingDepth = parenDepthAtSegmentStart[followingIndex] ?? baseDepth;
 			if (followingDepth < baseDepth) {
 				// The paren context enclosing the declarer closed: a
 				// `)`-joined segment keeps the legacy check, then stop.
-				if (following.precedingSeparator === ")" && following.words.some((word) => GIT_CONFIG_ASSIGNMENT.test(word) || GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word))) return true;
+				if ((following.precedingSeparator === ")" && following.words.some((word) => GIT_CONFIG_ASSIGNMENT.test(word) || GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word))) || bareAfterBacktickClose(following.words)) return true;
 				break;
 			}
 			if (followingDepth === baseDepth && following.precedingSeparator !== ")") break;
 			if (following.words.some((word) => GIT_CONFIG_ASSIGNMENT.test(word))) return true;
-			if (following.precedingSeparator === ")" && following.words.some((word) => GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word))) return true;
+			if ((following.precedingSeparator === ")" && following.words.some((word) => GIT_CONFIG_BARE_NAME.test(word) || gitConfigNamePieceWord(word))) || bareAfterBacktickClose(following.words)) return true;
 		}
 		// Unquoted substitution: the declarer segment ends at the `(`
 		// separator with a dangling `$` word, and the substitution

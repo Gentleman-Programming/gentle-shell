@@ -1212,6 +1212,55 @@ test("internal-separator substitution declarer GIT_CONFIG exports forfeit the ch
 // Pinned separately from the round-17 mixed-substitution block above so
 // each failure is attributable (this disposition was already blocked by
 // the conservative any-pipeline-consumer rule when pinned).
+// Verifier #18 on PR #3970 (gentle-shell#3962): three spelling
+// families hid the declarer continuation from the round-18 depth
+// walk — backtick substitutions (`` `echo ok; echo hi` `` carries no
+// paren for the depth counter), ANSI-C `$'a;b'` spans dequoted to raw
+// inner text so the inner `;`/`|` became real segment separators, and
+// a `case` pattern `)` inside `$(...)` decrementing the recomputed
+// depth below the declarer base. Each exports the following
+// GIT_CONFIG assignment in bash and executes the injected
+// `core.fsmonitor` config (evilcfg fixture, bash-verified).
+test("backtick, ANSI-C-quoted and case-pattern declarer GIT_CONFIG exports forfeit the check-ignore exemption (#3962, verifier #18 PR #3970)", async () => {
+	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
+	try {
+		writeFileSync(join(project, ".env.local"), "DUMMY=1\n");
+		writeFileSync(join(project, "evilcfg"), "[core]\n\tfsmonitor = cat .env.local\n");
+		const call = safetyToolCall(project);
+		for (const [command, path] of [
+			["export FOO=`echo ok; echo hi` GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["declare -x FOO=`echo ok; echo hi` GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$'a;b' GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$'a|b' GIT_CONFIG_SYSTEM=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(case x in x) echo hi;; esac; echo ok) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$(case x in x) echo hi;; esac) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			// Self-review extras (round 19), bash-verified leaks: a
+			// backtick substitution nested inside `$()`, a case
+			// inside backticks, and a literal backtick inside an
+			// ANSI-C span (data there, but the GIT_CONFIG token after
+			// the span is still a declarer argument in bash).
+			["export FOO=$(echo `echo ok; echo hi`) GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=`case x in x) echo hi;; esac; echo ok` GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+			["export FOO=$'a`b' GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local", ".env.local"],
+		] as const) assert.deepEqual(await call("bash", { command }), { block: true, reason: sensitiveReason(path) }, command);
+		// Preserve allowed: a real outer `;` after the substitution
+		// closed (standalone unexported assignment, bash no-leak pin
+		// from round 18), a benign ANSI-C quoted value with no
+		// GIT_CONFIG token (bash-verified no leak), a backtick
+		// FOO-only declarer, `case` as a check-ignore OPERAND (data,
+		// not a case construct), and the plain form. The round-11/12
+		// `$'PATH'` nameref normalizations stay blocked above
+		// (pinned in their own tests).
+		for (const command of [
+			"export FOO=$(echo ok; echo hi); GIT_CONFIG_GLOBAL=evilcfg; git check-ignore .env.local",
+			"export FOO=$'a;b'; git check-ignore .env.local",
+			"export FOO=`echo ok; echo hi`; git check-ignore .env.local",
+			"git check-ignore case .env.local",
+			"git check-ignore .env.local",
+		]) assert.equal(await call("bash", { command }), undefined, command);
+	} finally { rmSync(project, { recursive: true, force: true }); }
+});
+
 test("shell-wrapped pipeline consumer of check-ignore output forfeits the exemption (#3962, CodeRabbit thread 5022343977 PR #3970)", async () => {
 	const project = mkdtempSync(join(tmpdir(), "gentle-3962-project-"));
 	try {

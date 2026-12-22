@@ -8,8 +8,10 @@ const directoryLabel = /^(?:cwd|working directory)\s*[:=]\s*/i;
 const imperative = /^(?:cd|(?:work|run|operate|implement|make changes)\s+(?:only\s+)?(?:in|from|at))\s+/i;
 const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+)?/i;
 
+const clauseBoundary = /[,;]|[.!?](?=\s)/;
+
 function* instructionTargets(instruction: string) {
-	for (const sentence of instruction.split(/\r?\n|[.!?]\s+/)) yield* destinations(sentence);
+	for (const line of instruction.split(/\r?\n/)) yield* destinations(line);
 }
 
 function* destinations(sentence: string) {
@@ -18,7 +20,7 @@ function* destinations(sentence: string) {
 		if (clause?.target) yield clause.target;
 		// A quoted path can contain a delimiter. Resume scanning after its closing quote.
 		const start = clause?.quotedEnd ?? 0;
-		const separator = sentence.slice(start).search(/[,;]/);
+		const separator = sentence.slice(start).search(clauseBoundary);
 		if (separator < 0) return;
 		sentence = sentence.slice(start + separator + 1);
 	}
@@ -35,7 +37,7 @@ function destination(sentence: string) {
 	const quoted = /^(["'`])(.+?)\1/.exec(value);
 	// Without quotes, a path with spaces and a reference with trailing prose
 	// are indistinguishable. Never probe the candidate to guess which it is.
-	const unquoted = quoted ? "" : value.split(/[,;]/, 1)[0].trim().replace(/\.$/, "");
+	const unquoted = quoted ? "" : value.split(clauseBoundary, 1)[0].trim().replace(/\.$/, "");
 	const ambiguous = !name && !quoted && !!root && /^repo(?:sitory)?\s*:/i.test(root[0]) && /\s/.test(unquoted);
 	const path = nativeRootSpelling(quoted?.[2] ?? unquoted);
 	return {

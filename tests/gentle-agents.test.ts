@@ -3216,6 +3216,10 @@ test("delegation target in prose requires an explicit external selector before l
 		const reference = await dispatch("repo: /otro para comparar");
 		assert.equal((reference.details.gentleAgents as { cwd: string }).cwd, parent);
 		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:") && dialog.endsWith(`run in ${parent}?`)).length, 1);
+		for (const quote of ['"', "'", "`"]) {
+			await assert.rejects(dispatch(`Work in ${quote}${join(foreign, "dir. x! y? z")}${quote}`), /workspace_root/);
+			await assert.rejects(dispatch(`Work in ${quote}${parent}${quote}. cwd: "${foreign}"`), /workspace_root/);
+		}
 		const punctuated = await dispatch(`cwd: "${join(parent, "a, b; c")}"`);
 		assert.equal((punctuated.details.gentleAgents as { cwd: string }).cwd, parent);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);

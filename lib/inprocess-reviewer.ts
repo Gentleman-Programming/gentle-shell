@@ -452,10 +452,10 @@ function conflictsWithRefusal(signal: unknown): boolean {
 	const text = signal.slice(0, 4096);
 	// Require status evidence, not a list of possible quota units. Some
 	// gateways substitute their own reason phrase (e.g. "502 Proxy Error").
-	for (const [, code, reason] of text.matchAll(/\(\s*(?!401\b|403\b|429\b)([45]\d\d)\b([^()]*)\)/g)) {
+	for (const [, code, reason] of text.matchAll(/\(\s*(?!401\b|403\b|429\b)([45]\d\d)\b([^()]*)/g)) {
 		const phrase = reason.trim().toLowerCase();
 		if (!phrase || phrase.startsWith(":") || phrase === STATUS_CODES[Number(code)]?.toLowerCase()
-			|| /\b(?:error|failure)\b/.test(phrase)) return true;
+			|| /^(?:proxy\s+)?(?:error|failure)(?:\s*:|$)/.test(phrase)) return true;
 	}
 	return /(?:^\s*|\b(?:status(?:[\s_-]*code)?|http(?:\/[\d.]+)?|response|error)["']?\s*[:=]?\s*["']?)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(text)
 		|| /\b(?:returned|received|upstream)\s+5\d\d\b(?!\s+(?:requests?|tokens?|credits?|calls?)\b)/i.test(text)

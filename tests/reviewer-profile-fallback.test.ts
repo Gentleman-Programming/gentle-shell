@@ -130,6 +130,7 @@ test("request, ambiguous transport, partial stream and unconfigured failures sta
 for (const amount of [
 	"500 requests per day", "(500 requests per day)", "(400 credits)", "(500 messages per day)",
 	"( 500 messages per day)", "received 500 requests in the last minute", "upstream returned 500 tokens",
+	"(500 error-free requests per day)", "(500 requests before failure)", "(500 failure reports)",
 ]) {
 	test(`a quota amount is not an HTTP server status: ${amount}`, async () => {
 		const result = await review("allowance", { ...quota, errorMessage: `Quota exceeded: ${amount}` });
@@ -167,6 +168,8 @@ for (const [name, failure] of Object.entries({
 	parenthesizedError: { errorMessage: "Quota exceeded (500 error)" },
 	parenthesizedFailure: { errorMessage: "Quota exceeded (502 failure)" },
 	proxyError: { errorMessage: "Authentication failed (502 Proxy Error)" },
+	nestedReason: { errorMessage: "Authentication failed (503: upstream rejected (edge))" },
+	truncatedReason: { errorMessage: "Authentication failed (503: upstream rejected" },
 	notImplemented: { errorMessage: "Quota exceeded (501 Not Implemented)" },
 	notFound: { errorMessage: "Authentication failed (404 Not Found)" },
 	internal: { errorMessage: "Quota exceeded, internal error" },

@@ -2960,8 +2960,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const foregroundCalls = new Set<{ sessionId: string; release(): Release | Promise<Release> }>();
 	// `launch` sets `release` when its wait starts; a command that came earlier
 	// leaves `requested`. `unlink` stops the turn's abort from reaching the call.
-	// `mode` is set while only the continued task's record tells it.
-	interface TaskWait { requested: boolean; mode?: Promise<string | undefined>; release?: () => boolean; unlink(): void }
+	// `mode` is set while only the continued task's record tells it, and `background`
+	// once the call launched one, which keeps following the turn's signal.
+	interface TaskWait { requested: boolean; mode?: Promise<string | undefined>; background?: boolean; release?: () => boolean; unlink(): void }
 	// The call gets its own signal, which follows the turn's until the release: a
 	// queued child reads it again before it starts.
 	const releasable = async (ctx: ExtensionContext, mode: unknown, turn: AbortSignal | undefined, execute: (signal: AbortSignal | undefined, wait?: TaskWait) => Promise<ToolText>): Promise<ToolText> => {
@@ -2986,8 +2987,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			return await execute(own.signal, wait);
 		} finally {
 			foregroundCalls.delete(call);
-			// A continuation that turned out to be background keeps the turn's signal, as any background launch.
-			if (wait.release) wait.unlink();
+			if (!wait.background) wait.unlink();
 		}
 	};
 
@@ -3024,6 +3024,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		});
 		if (observe) metricTasks.set(task.id, metrics);
 		launchedTaskId = task.id;
+		if (wait && request.mode === AGENT_MODE.BACKGROUND) wait.background = true;
 		const foreignRequest = foreignRequests.get(request);
 		if (launched && foreignRequest) foreignTasks.set(task.id, foreignRequest);
 		ownedTaskIds.add(task.id);
@@ -3054,8 +3055,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const released = new Promise<"released">((resolve) => {
 				if (!wait) return;
 				wait.release = () => {
-					// An aborted call is already cancelling its child, which finishes only once it exits.
-					if (signal?.aborted || yieldedTaskIds.has(task.id) || isFinished((store.get(task.id) ?? task).status)) return false;
+					// An aborted call, or a stop from elsewhere, is already ending the child, which finishes only once it exits.
+					if (signal?.aborted || runner.stopping(task.id) || yieldedTaskIds.has(task.id) || isFinished((store.get(task.id) ?? task).status)) return false;
 					yieldedTaskIds.add(task.id);
 					runner.guardToolCycles(task.id);
 					wait.unlink();

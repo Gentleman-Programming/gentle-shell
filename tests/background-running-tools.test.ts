@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -316,6 +317,32 @@ test("a command that arrives after the turn was aborted does not claim the cance
 	assert.doesNotMatch((await waiting.result).content[0]!.text, /keeps running/);
 	await h.boundary();
 	assert.equal(h.of(RESULT).length, 0);
+});
+
+test("a command that arrives after the task was cancelled does not claim it keeps running", async (t) => {
+	const h = await session(t);
+	const waiting = h.run();
+	await h.spawned(1);
+	// It takes its time to exit, so its task is not finished when the command arrives.
+	h.children[0]!.child.kill = () => true;
+	const [id] = /task-\S+|\S+-\d+-\S+/.exec((await h.call("list_tasks", {}).result).content[0]!.text)!;
+	assert.equal((await h.call("cancel", { task_id: id }).result).content[0]!.text, `Cancelled task ${id}.`);
+	await h.toBackground();
+	assert.deepEqual(h.notices.filter((notice) => /^(Moved|Nothing)/.test(notice)), [NOTHING]);
+	h.children[0]!.exit(null);
+	assert.match((await waiting.result).content[0]!.text, /cancelled/);
+	await h.boundary();
+	assert.deepEqual(h.of(RESULT), []);
+});
+
+test("a call that ends without starting its task leaves nothing listening to the turn", async (t) => {
+	const h = await session(t);
+	const turn = new AbortController();
+	const listening = () => getEventListeners(turn.signal, "abort").length;
+	assert.match((await h.run({ agent: "nobody" }, turn.signal).result).content[0]!.text, /nobody/);
+	assert.equal(listening(), 0);
+	assert.match((await h.call("continue", { task_id: "gone", prompt: "go on" }, turn.signal).result).content[0]!.text, /gone/);
+	assert.equal(listening(), 0);
 });
 
 test("a call released during its consent still starts after the turn is aborted while it is queued", async (t) => {

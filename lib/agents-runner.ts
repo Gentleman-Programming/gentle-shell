@@ -1077,6 +1077,11 @@ export class AgentRunner {
 		return true;
 	}
 
+	/** Whether a running task was told to stop, or ended, and only its process is left. */
+	stopping(id: string): boolean {
+		return Boolean(this.live.get(id)?.terminal);
+	}
+
 	/** A task-mode task moved to the background gets the tool-cycle guard of a background
 	 * launch: at once while it runs, or when it starts while it is still queued. */
 	guardToolCycles(id: string): void {

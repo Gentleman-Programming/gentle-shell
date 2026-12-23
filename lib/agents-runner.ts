@@ -243,6 +243,7 @@ interface LiveTask {
 	cancelVerdict: () => void;
 	/** The category of the last failed final response, for the fallback decision. */
 	errorCategory?: TerminalErrorCategory;
+	loginOnly?: true;
 	/** Models this run already used or tried, so a chain never loops. */
 	triedModels?: Set<string>;
 	observations?: ChildObservationBuffer;
@@ -1467,11 +1468,11 @@ export class AgentRunner {
 		const cooldown = this.deps.cooldown ?? sharedCooldown();
 		const now = this.deps.now();
 		const primary = formatModelRef(request.model);
-		const pick = pickModel(primary, chain, { cooldown, now });
+		const pick = pickModel(primary, chain, { cooldown, now, sessionId: request.parentSessionId });
 		const model = pick?.fallback && pick.model ? parseModelRef(pick.model) : undefined;
 		if (!model?.provider || !pick?.model) return { request };
 		const updated = this.store.update(id, { model: pick.model, fallbackFrom: primary, ...(pick.thinking ? { thinking: pick.thinking } : {}) });
-		const category = cooldown.reason(primary, now);
+		const category = cooldown.reason(primary, now, request.parentSessionId);
 		const to = pick.model;
 		// Announced by the caller once the child actually started.
 		const announce = () => {
@@ -1495,15 +1496,17 @@ export class AgentRunner {
 		const now = this.deps.now();
 		const task = this.store.get(id);
 		const current = task?.model && task.model !== "default" ? task.model : request.model ? formatModelRef(request.model) : undefined;
+		if (live.loginOnly && !current?.startsWith("antigravity/")) return false;
 		const tried = (live.triedModels ??= new Set());
 		if (current) {
 			tried.add(current);
-			cooldown.mark(current, category!, now);
+			if (live.loginOnly) cooldown.markLogin(current, now, request.parentSessionId);
+			else cooldown.mark(current, category!, now);
 		}
 		// The next selectable step: one with a provider, untried and not cooling down.
 		const next = () => {
 			for (;;) {
-				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried });
+				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried, sessionId: request.parentSessionId });
 				if (!pick?.fallback || !pick.model) return undefined;
 				tried.add(pick.model);
 				if (parseModelRef(pick.model)?.provider) return pick;
@@ -1512,6 +1515,7 @@ export class AgentRunner {
 		let pick = next();
 		if (!pick) return false;
 		live.errorCategory = undefined;
+		live.loginOnly = undefined;
 		live.lastAssistant = undefined;
 		this.store.update(id, { error: null, result: null, lastStep: `↪ ${pick.model}` });
 		const alive = () => this.live.get(id) === live && !live.terminal;
@@ -1554,6 +1558,7 @@ export class AgentRunner {
 		let reason = String(error ?? "prompt rejected");
 		if (!live.sawRunEvent && /^No API key found for /i.test(reason)) {
 			live.errorCategory = "auth";
+			live.loginOnly = undefined;
 			if (this.fallBack(id, request, live, true)) return;
 			const model = this.store.get(id)?.model ?? "default";
 			reason = `No API key found for ${model}. Check provider login and model_profiles in .pi/subagents.json or your profile's subagents.json. No configured fallback is available.`;
@@ -1772,7 +1777,10 @@ export class AgentRunner {
 			// The run an urgent message aborted ends without ending the task (S19).
 			if (live.interrupt && ((event.type === TASK_EVENT.AGENT_END && event.outcome === "aborted") || event.type === TASK_EVENT.AGENT_SETTLED)) continue;
 			live.sawRunEvent = true;
-			if (event.type === TASK_EVENT.AGENT_END) live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
+			if (event.type === TASK_EVENT.AGENT_END) {
+				live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
+				live.loginOnly = event.loginOnly;
+			}
 			rpc.stage = "apply";
 			this.store.apply(id, event, this.deps.now());
 			rpc.stage = "dispatch";

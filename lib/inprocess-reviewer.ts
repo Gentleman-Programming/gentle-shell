@@ -29,7 +29,7 @@ import { SAFE_MODEL_ID_PATTERN, type ServiceTier } from "./model-routing-authori
 import { applyOpenAITier, supportsOpenAIFast } from "./openai-fast-tier.ts";
 import { pickModel, sharedCooldown } from "./model-fallback-policy.ts";
 import type { FallbackChain } from "./model-fallback-store.ts";
-import { assistantErrorCategory, TERMINAL_ERROR_CATEGORY, type TerminalErrorCategory, redactedLine } from "./agents-protocol.ts";
+import { assistantErrorCategory, assistantFailure, TERMINAL_ERROR_CATEGORY, type TerminalErrorCategory, redactedLine } from "./agents-protocol.ts";
 import { readReviewerStream, type ReviewerStream, type ReviewerProgressObserver } from "./reviewer-stream.ts";
 
 // ---------------------------------------------------------------------------
@@ -497,7 +497,10 @@ function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | 
 		return TERMINAL_ERROR_CATEGORY.RATE_LIMIT;
 	}
 	if (conflictsWithRefusal(message)) return;
-	const category = assistantErrorCategory(assistant);
+	// A bridge login hint alone cannot prove the prompt was refused.
+	const failure = assistantFailure(assistant);
+	if (failure?.loginOnly) return;
+	const category = failure?.errorCategory;
 	if (category === TERMINAL_ERROR_CATEGORY.UNAVAILABLE && /^five_hour limit\b/i.test(message)) return TERMINAL_ERROR_CATEGORY.QUOTA;
 	if (confirmedRefusal(category)) return category;
 }

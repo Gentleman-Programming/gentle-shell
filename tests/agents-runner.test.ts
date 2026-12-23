@@ -8,7 +8,7 @@ import { PassThrough } from "node:stream";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { AGENT_MODE, parseAgentDefinition, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
-import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, ToolArgumentProgress, type TaskRecord } from "../lib/agents-protocol.ts";
+import { assistantErrorCategory, MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, ToolArgumentProgress, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, VERDICT_GRACE_MS, VERIFY_BUDGET_MESSAGE, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
@@ -3411,6 +3411,64 @@ test("advisories S2: session shutdown keeps a running or quarantined subagent's 
 });
 
 const quotaEnd = { type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "429 insufficient_quota: monthly usage limit reached" }] };
+
+const expiredLogin = { role: "assistant", stopReason: "error", errorMessage: "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn." };
+
+test("Antigravity login expiry is specific to the bridge and respects structured errors", () => {
+	assert.equal(assistantErrorCategory(expiredLogin), "auth");
+	assert.equal(assistantErrorCategory({ ...expiredLogin, provider: "other" }), "unavailable");
+	assert.equal(assistantErrorCategory({ ...expiredLogin, errorMessage: "login missing or expired" }), "unavailable");
+	assert.equal(assistantErrorCategory({ ...expiredLogin, diagnostics: [{ error: { code: 503 } }] }), "provider_unavailable");
+	assert.equal(assistantErrorCategory({ ...expiredLogin, stopReason: "stop" }), undefined);
+});
+
+test("Antigravity login text cannot switch a known foreign child model", async () => {
+	const model = { provider: "foreign", id: "bridge" };
+	const h = harness({ state: { model } });
+	const task = h.runner.run(request({ model, fallbacks: [{ model: "backup/second" }] }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "agent_end", messages: [expiredLogin] });
+	child.emit({ type: "agent_settled" });
+	await tick(); await tick(); await tick();
+	assert.equal(child.written.some(c => c.type === "set_model"), false);
+	assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+});
+
+for (const configured of [true, false]) {
+	test(`Antigravity login expiry uses only a configured fallback (configured=${configured})`, async () => {
+		const model = { provider: "antigravity", id: configured ? "bridge" : "without-chain" };
+		const h = harness({ state: { model } });
+		const task = h.runner.run(request({ model, fallbacks: configured ? [{ model: "backup/second" }] : [] }));
+		await tick();
+		const child = h.children[0];
+		child.emit({ type: "agent_end", messages: [{ ...expiredLogin, provider: model.provider }] });
+		child.emit({ type: "agent_settled" });
+		await tick(); await tick(); await tick();
+		const switches = child.written.filter(c => c.type === "set_model");
+		assert.deepEqual(switches.map(c => [c.provider, c.modelId]), configured ? [["backup", "second"]] : []);
+		if (!configured) {
+			assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+			return;
+		}
+		h.runner.cancel(task.id);
+
+		const other = harness({ state: { model } });
+		const next = other.runner.run(request({ parentSessionId: "s2", model, fallbacks: [{ model: "backup/second" }] }));
+		await tick();
+		const args = other.spawnOptions[0].args;
+		assert.equal(args[args.indexOf("--model") + 1], "antigravity/bridge:high");
+		other.runner.cancel(next.id);
+		for (const [elapsed, expected] of [[0, "backup/second:high"], [30 * 60_000, "antigravity/bridge:high"]] as const) {
+			const same = harness({ state: { model } }, () => elapsed + 100);
+			const retry = same.runner.run(request({ model, fallbacks: [{ model: "backup/second" }] }));
+			await tick();
+			const argv = same.spawnOptions[0].args;
+			assert.equal(argv[argv.indexOf("--model") + 1], expected);
+			same.runner.cancel(retry.id);
+		}
+	});
+}
 
 test("a subagent that runs out of quota switches its child to the next model in place and continues", async () => {
 	const fallbacks: Array<{ task: string; from: string; to: string; category: string }> = [];

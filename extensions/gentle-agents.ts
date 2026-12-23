@@ -2955,12 +2955,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 
 	// The calls in flight that TO_BACKGROUND_COMMAND_NAME moves to the background.
-	// `release` returns false when the call has nothing left to release, and "later"
+	// `release` returns false when the call has nothing left to release, "later"
 	// when the call is still being prepared.
-	const foregroundCalls = new Set<{ sessionId: string; release(): boolean | "later" }>();
+	type Release = boolean | "later";
+	const foregroundCalls = new Set<{ sessionId: string; release(): Release | Promise<Release> }>();
 	// `launch` sets `release` when its wait starts; a command that came earlier
 	// leaves `requested`. `unlink` stops the turn's abort from reaching the call.
-	interface TaskWait { requested: boolean; release?: () => boolean; unlink(): void }
+	// `mode` is set while only the continued task's record tells it.
+	interface TaskWait { requested: boolean; mode?: Promise<string | undefined>; release?: () => boolean; unlink(): void }
 	// The call gets its own signal, which follows the turn's until the release: a
 	// queued child reads it again before it starts.
 	const releasable = async (ctx: ExtensionContext, mode: unknown, turn: AbortSignal | undefined, execute: (signal: AbortSignal | undefined, wait?: TaskWait) => Promise<ToolText>): Promise<ToolText> => {
@@ -2972,11 +2974,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const wait: TaskWait = { requested: false, unlink: () => turn?.removeEventListener("abort", follow) };
 		const call = {
 			sessionId: ctx.sessionManager.getSessionId() ?? "",
-			release: (): boolean | "later" => {
+			release: (): Release | Promise<Release> => {
 				if (wait.release) return wait.release();
 				if (wait.requested || own.signal.aborted) return false;
 				wait.requested = true;
-				return "later";
+				// A continuation that turns out to be background never waits: it has nothing to release.
+				return wait.mode?.then((known) => known === AGENT_MODE.BACKGROUND ? false : "later") ?? "later";
 			},
 		};
 		foregroundCalls.add(call);
@@ -3081,6 +3084,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					// An aborted call is already cancelling its child, which finishes only once it exits.
 					if (signal?.aborted || yieldedTaskIds.has(task.id) || isFinished((store.get(task.id) ?? task).status)) return false;
 					yieldedTaskIds.add(task.id);
+					runner.guardToolCycles(task.id);
 					wait.unlink();
 					resolve("released");
 					return true;
@@ -3769,7 +3773,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		(params, ctx, turnSignal) => releasable(ctx, params.mode, turnSignal, async (signal, wait) => {
 			requireSessionProfileAuthority(ctx.sessionManager);
 			if (Object.hasOwn(params, "sdd_change") || Object.hasOwn(params, "remediation") || Object.hasOwn(params, "research_selection")) return text("Error: retired SDD delegation is not supported.", { error: "retired SDD delegation" });
-			const previous = await resolveTask(String(params.task_id));
+			const lookup = resolveTask(String(params.task_id));
+			if (wait && params.mode === undefined) wait.mode = lookup.then((task) => task?.mode, () => undefined);
+			const previous = await lookup;
 			if (!previous) return unknownTask(params.task_id, ctx);
 			if (retiredSddAgent(previous.agent)) return text("Error: retired SDD agents cannot be continued.", { error: "retired SDD delegation" });
 			if (!isFinished(previous.status) || !previous.sessionPath) return text(`Error: task ${previous.id} cannot be continued yet (${previous.status}).`, { error: "not continuable" });
@@ -3834,10 +3840,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				ctx.ui.notify("Tool calls cannot move to the background in print or JSON mode: the session ends before it could receive the result.", "warning");
 				return;
 			}
+			// Every call is released in this step; only the answer of one still being prepared may come later.
+			const releases = [...foregroundCalls].filter((call) => call.sessionId === activeSessionId()).map((call) => call.release());
 			let moved = 0, later = 0;
-			for (const call of foregroundCalls) {
-				if (call.sessionId !== activeSessionId()) continue;
-				const released = call.release();
+			for (const released of await Promise.all(releases)) {
 				if (released === "later") later += 1;
 				else if (released) moved += 1;
 			}

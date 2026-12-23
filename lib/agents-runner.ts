@@ -912,7 +912,7 @@ export class AgentRunner {
 	private readonly deps: RunnerDeps;
 	private readonly hooks: RunnerHooks;
 	private readonly processControl: ProcessControl;
-	private readonly queue: Array<{ task: TaskRecord; request: TaskRequest }> = [];
+	private readonly queue: Array<{ task: TaskRecord; request: TaskRequest; guardToolCycles?: boolean }> = [];
 	private readonly live = new Map<string, LiveTask>();
 	private readonly warnedImplicitMcp = new Set<string>();
 	private readonly waiters = new Map<string, Array<(task: TaskRecord) => void>>();
@@ -1077,6 +1077,15 @@ export class AgentRunner {
 		return true;
 	}
 
+	/** A task-mode task moved to the background gets the tool-cycle guard of a background
+	 * launch: at once while it runs, or when it starts while it is still queued. */
+	guardToolCycles(id: string): void {
+		const queued = this.queue.find((entry) => entry.task.id === id);
+		if (queued) queued.guardToolCycles = true;
+		const live = this.live.get(id);
+		if (live) live.toolCycles ??= new AgentToolCycles();
+	}
+
 	/** Parent-known revocation clears buffered metadata immediately, including
 	 * during an idle provider call. No task/store/status mutation. */
 	discardResponseObservations(id: string): void {
@@ -1165,6 +1174,7 @@ export class AgentRunner {
 			if (!entry) continue;
 			const { task, request } = entry;
 			this.launch(task.id, request);
+			if (entry.guardToolCycles) this.guardToolCycles(task.id);
 		}
 	}
 

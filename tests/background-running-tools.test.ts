@@ -6,12 +6,14 @@ import { join, resolve } from "node:path";
 import test, { after, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import gentleAgents, { type AgentsDeps } from "../extensions/gentle-agents.ts";
+import { historyDir, saveTask } from "../lib/agents-history.ts";
+import { emptyThread } from "../lib/agents-protocol.ts";
 import { AgentRunner } from "../lib/agents-runner.ts";
 import { extensionCommandWorksOverRpc } from "../lib/desktop-command-rpc.ts";
 import { resolveSessionWorktree } from "../lib/session-worktree-registry.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 
-// `/gentle:to-background` (odd/tasks/background-running-tools.md, S1-S6): the
+// `/gentle:to-background` on waiting subagent calls: the
 // registered tools and command drive fake children, and the assertions read
 // what the tool returned, what the parent was sent and what the child was told.
 
@@ -340,6 +342,95 @@ test("a call released during its consent still starts after the turn is aborted 
 	await h.boundary();
 	assert.match(h.of(RESULT).filter((message) => message.content.includes(id)).map((message) => message.content).join("|"), /^[^|]*mapped foreign$/);
 });
+
+// The same call with the same result, faster than any useful poll.
+const loop = (child: FakeChild, times: number) => {
+	for (let index = 0; index < times; index += 1) {
+		child.emit({ type: "tool_execution_start", toolCallId: `poll-${index}`, toolName: "read", args: { path: "status" } });
+		child.emit({ type: "tool_execution_end", toolCallId: `poll-${index}`, isError: false, result: { content: [{ type: "text", text: "pending" }] } });
+	}
+};
+
+for (const queued of [false, true]) {
+	test(`a task released while ${queued ? "queued" : "running"} is stopped when it loops, like a background one`, async (t) => {
+		const h = await session(t);
+		const busy = queued ? SLOTS : 0;
+		for (let slot = 0; slot < busy; slot += 1) await h.run({ mode: "background" }).result;
+		if (queued) await h.spawned(busy);
+		const waiting = h.run();
+		if (queued) await h.boundary();
+		else await h.spawned(1);
+		assert.equal(h.children.length, queued ? SLOTS : 1);
+		await h.toBackground();
+		const id = assertReleased(await waiting.result);
+		if (queued) h.finish(h.children[0]!, "slot free");
+		await h.spawned(busy + 1);
+		loop(h.children[busy]!, 8);
+		await until(() => h.children[busy]!.killed.length > 0, "the looping child was stopped");
+		await h.boundary();
+		const results = h.of(RESULT).map((message) => message.content).filter((content) => content.includes(id));
+		assert.equal(results.length, 1);
+		assert.match(results[0]!, /failed[^]*Stopped a rapid tool-call loop/);
+	});
+}
+
+test("a task nobody released may repeat a tool call, with or without a queue before it", async (t) => {
+	const h = await session(t);
+	const waiting = Array.from({ length: SLOTS + 1 }, () => h.run());
+	await h.spawned(SLOTS);
+	h.finish(h.children[0]!, "slot free");
+	await h.spawned(SLOTS + 1);
+	for (const index of [1, SLOTS]) {
+		loop(h.children[index]!, 40);
+		h.finish(h.children[index]!, "mapped");
+		assert.match((await waiting[index]!.result).content[0]!.text, /finished\.\n\nmapped$/);
+	}
+});
+
+for (const restored of [false, true]) {
+	const where = restored ? "read back from disk" : "of this session";
+	const finishedTask = async (t: TestContext, mode: "task" | "background") => {
+		const h = await session(t);
+		if (restored) {
+			const id = `earlier-${mode}`;
+			await saveTask(historyDir(home), {
+				id, agent: "explore", mode, prompt: "Map files", label: "Map files", cwd, parentSessionId: "s1", status: "completed", createdAt: 1, startedAt: 1, endedAt: 2,
+				model: "", thinking: undefined, sessionPath: "/sessions/child.jsonl", error: null, result: "first answer", lastStep: "completed", lastActivityAt: 2, turns: 1, toolCalls: 0, tokens: 0, cost: 0,
+			}, emptyThread());
+			return { h, id, started: 0 };
+		}
+		const run = h.run({ mode });
+		await h.spawned(1);
+		h.finish(h.children[0]!, "first answer");
+		const id = taskIdOf(await run.result);
+		await h.boundary();
+		return { h, id, started: 1 };
+	};
+
+	test(`continuing a background task ${where} without a mode is never announced as moving`, async (t) => {
+		const { h, id, started } = await finishedTask(t, "background");
+		const continued = h.call("continue", { task_id: id, prompt: "Go on" });
+		await h.toBackground();
+		assert.deepEqual(h.notices, [NOTHING]);
+		assert.match((await continued.result).content[0]!.text, /^Started explore in the background as task /);
+		await h.spawned(started + 1);
+		assert.deepEqual(h.children[started]!.killed, []);
+	});
+
+	test(`continuing a waiting task ${where} without a mode is released as soon as it would wait`, async (t) => {
+		const { h, id, started } = await finishedTask(t, "task");
+		const continued = h.call("continue", { task_id: id, prompt: "Go on" });
+		const command = h.toBackground();
+		assert.equal(h.children.length, started, "the command ran before the call reached its wait");
+		await command;
+		assert.deepEqual(h.notices, ["1 tool call is still starting and will move to the background once it would wait."]);
+		assertReleased(await continued.result);
+		await h.spawned(started + 1);
+		h.finish(h.children[started]!, "second answer");
+		await h.boundary();
+		assert.equal(h.of(RESULT).filter((message) => message.content.includes("second answer")).length, 1);
+	});
+}
 
 test("with nothing to release the command says so in one notice", async (t) => {
 	const h = await session(t);

@@ -16,7 +16,7 @@ permissions:
 # Suites that run on the three systems: macOS runs them in its single job.
 env:
   AGENT_RUNTIME_TESTS: >-
-    tests/review-host-relay-bounds.test.ts
+    tests/review-host-relay-bounds.test.ts tests/reviewer-profile-fallback.test.ts
     tests/orchestrator-presence.test.ts tests/agents-runner.test.ts
     tests/gentle-agents.test.ts tests/background-subagents-default-mode.test.ts
     tests/agents-runtime-stress.test.ts tests/agents-runner-drain.test.ts

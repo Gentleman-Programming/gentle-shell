@@ -18,12 +18,14 @@ function nextBoundary(text: string, start: number) {
 	for (let token; (token = tokens.exec(text));) {
 		const mark = token[1];
 		if (!mark) return token.index;
+		const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(tokens.lastIndex, tokens.lastIndex + 3));
 		for (let i = tokens.lastIndex; i < text.length; i++) {
-			if (text[i] === "\\") { i++; continue; }
+			if (!windowsPath && text[i] === "\\") { i++; continue; }
 			if (text[i] !== mark) continue;
-			// A suffix such as "sample"s still closes the literal. Only leave
-			// the quote unpaired if it could introduce an absolute path.
-			if (!/^(?:[/\\]|[A-Za-z]:[/\\])/.test(text.slice(i + 1, i + 4))) tokens.lastIndex = i + 1;
+			// Don't pair a stray mark with the start of a later argument.
+			// A path separator after a closing quote is a valid suffix.
+			const opensArgument = /[\s=:]/.test(text[i - 1]) && /\S/.test(text[i + 1] ?? "");
+			if (!opensArgument) tokens.lastIndex = i + 1;
 			break;
 		}
 	}

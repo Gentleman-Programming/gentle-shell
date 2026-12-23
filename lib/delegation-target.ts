@@ -21,8 +21,9 @@ function nextBoundary(text: string, start: number) {
 		for (let i = tokens.lastIndex; i < text.length; i++) {
 			if (text[i] === "\\") { i++; continue; }
 			if (text[i] !== mark) continue;
-			// Don't consume the opening quote of a subsequent path.
-			if (!/[\p{L}\p{N}/\\]/u.test(text[i + 1] ?? "")) tokens.lastIndex = i + 1;
+			// A suffix such as "sample"s still closes the literal. Only leave
+			// the quote unpaired if it could introduce an absolute path.
+			if (!/^(?:[/\\]|[A-Za-z]:[/\\])/.test(text.slice(i + 1, i + 4))) tokens.lastIndex = i + 1;
 			break;
 		}
 	}

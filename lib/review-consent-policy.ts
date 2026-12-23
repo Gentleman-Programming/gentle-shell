@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writ
 import { randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
-import { assertManagedStorePathV1, resolveRepositoryAuthorityV1, reviewGitEnvironment } from "./review-repository.ts";
+import { assertManagedStorePathV1, reviewGitEnvironment } from "./review-repository.ts";
 
 // ---------------------------------------------------------------------------
 // Review consent policy — clone > global > default (manual)
@@ -84,12 +84,6 @@ function globalPolicyPath(options: ReviewConsentPolicyOptions): string {
 	return join(options.gentlePiConfigHome ?? gentlePiConfigHome(), REVIEW_CONSENT_POLICY_FILE);
 }
 
-/** Clone-local, Git-common-dir scoped: a grant never follows the user into another repository. */
-function clonePolicyPath(cwd: string): string {
-	const authority = resolveRepositoryAuthorityV1(cwd);
-	return assertManagedStorePathV1(authority.common_directory, join(authority.common_directory, "gentle-pi", "review-consent", "policy.json"));
-}
-
 type GitCommonDirectoryProbe =
 	| { status: "found"; commonDirectory: string }
 	| { status: "not-a-repository" }
@@ -124,34 +118,28 @@ function probeGitCommonDirectoryV1(cwd: string): GitCommonDirectoryProbe {
 	}
 }
 
-/** Clone store file names: the policy and Pi's one-time latch (`asked.json`, see review-consent-latch.ts). */
-const CLONE_CONSENT_STORE_FILES = ["policy.json", "asked.json"] as const;
-
-/** A present-but-unresolvable clone authority fails closed on the clone instead of falling to a looser global. */
-const CLONE_CONSENT_FAIL_CLOSED: ReviewConsentPolicyResolution = { preset: "manual", levels: SAFE_LEVELS, source: "clone", malformed: true };
-
-/** `failed` is distinct from a confirmed non-repository so a hardlink guard can fail closed when the probe cannot rule out a store. */
-export type CloneConsentFileDiscoveryV1 =
-	| { status: "found"; paths: string[] }
-	| { status: "not-a-repository" }
-	| { status: "failed" };
+/** Clone-local policy file inside an already-probed Git common directory: the distinctive name keeps lookalike directories such as `review-consent-docs` out of the guards. */
+function clonePolicyPathInCommonDirectory(commonDirectory: string): string {
+	return assertManagedStorePathV1(commonDirectory, join(commonDirectory, "gentle-pi", REVIEW_CONSENT_POLICY_FILE));
+}
 
 /**
- * Best-effort absolute paths of the clone-local review consent files: the
- * shared inodes a hardlink outside the store could alias without its
- * pathname naming the store. Identity-independent: a corrupt pinned identity
- * must not blind the model-tool alias guard. Returns a distinct failure state
- * so callers can fail closed on hardlinked aliases instead of treating a
- * failed probe as having no clone store.
+ * Clone-local, Git-common-dir scoped: a grant never follows the user into another repository.
+ * Identity-independent: resolving the Git common directory alone is enough, so a corrupt pinned
+ * identity — or a shallow clone, where the pinned identity cannot be established — can no longer
+ * decide whether a clone has a review-consent source at all. Throws when the cwd is not a
+ * repository or the probe failed, so user-initiated writes fail closed instead of creating a
+ * stray file.
  */
-export function cloneConsentFilePathsV1(cwd: string): CloneConsentFileDiscoveryV1 {
+function clonePolicyPath(cwd: string): string {
 	const probe = probeGitCommonDirectoryV1(cwd);
-	if (probe.status !== "found") return { status: probe.status };
-	return {
-		status: "found",
-		paths: CLONE_CONSENT_STORE_FILES.map((file) => join(probe.commonDirectory, "gentle-pi", "review-consent", file)),
-	};
+	if (probe.status === "failed") throw new Error("the Git common directory probe failed; the clone review consent policy cannot be resolved");
+	if (probe.status === "not-a-repository") throw new Error("not a Git repository; there is no clone review consent policy");
+	return clonePolicyPathInCommonDirectory(probe.commonDirectory);
 }
+
+/** A failed probe cannot rule out a clone policy, so it fails closed on the clone instead of falling to a looser global. */
+const CLONE_CONSENT_FAIL_CLOSED: ReviewConsentPolicyResolution = { preset: "manual", levels: SAFE_LEVELS, source: "clone", malformed: true };
 
 /**
  * A policy that can approve reviews must be a regular file owned by the current user
@@ -191,28 +179,19 @@ function lstatExists(path: string): boolean {
  */
 export function resolveReviewConsentPolicy(cwd: string, options: ReviewConsentPolicyOptions = {}): ReviewConsentPolicyResolution {
 	try {
-		let clonePath: string | undefined;
-		try {
-			clonePath = clonePolicyPath(cwd);
-		} catch {
-			// Two distinct failures reach here. (1) The clone's review authority is unusable: not a Git clone, a corrupt or
-			// unreadable pinned identity, a shallow clone, or an unsafe review store. (2) The policy path itself is unsafe
-			// (for example a symlinked directory) while the authority resolves. A present clone policy fails closed on the
-			// clone in both cases instead of falling through to a looser global policy; a directory outside any Git
-			// repository still has no clone source and no clone policy path to inspect. A probe that failed without
-			// confirming a non-repository (for example an inherited GIT_DIR) cannot rule out a clone policy, so it asks too.
-			const probe = probeGitCommonDirectoryV1(cwd);
-			if (probe.status === "failed") return CLONE_CONSENT_FAIL_CLOSED;
-			if (probe.status === "found") {
-				const common = probe.commonDirectory;
-				let policyPath: string | undefined;
-				try { policyPath = assertManagedStorePathV1(common, join(common, "gentle-pi", "review-consent", "policy.json")); } catch { policyPath = undefined; }
-				// An uninspectable policy path cannot be consulted safely; a resolvable path holding a policy file whose
-				// authority failed must not fall through either. Without a clone policy there is nothing to protect.
-				if (policyPath === undefined || lstatExists(policyPath)) return CLONE_CONSENT_FAIL_CLOSED;
-			}
+		const probe = probeGitCommonDirectoryV1(cwd);
+		// A probe that failed without confirming a non-repository (for example an inherited GIT_DIR) cannot rule out a
+		// clone policy, so it fails closed on the clone instead of falling through to a looser global policy.
+		if (probe.status === "failed") return CLONE_CONSENT_FAIL_CLOSED;
+		if (probe.status === "found") {
+			let clonePath: string | undefined;
+			try { clonePath = clonePolicyPathInCommonDirectory(probe.commonDirectory); } catch { clonePath = undefined; }
+			// An uninspectable policy path (for example a planted symlink) cannot be consulted safely, so a clone with
+			// such a path fails closed on the clone instead of falling through to a more permissive lower source.
+			if (clonePath === undefined) return CLONE_CONSENT_FAIL_CLOSED;
+			if (lstatExists(clonePath)) return decide("clone", clonePath);
 		}
-		if (clonePath !== undefined && lstatExists(clonePath)) return decide("clone", clonePath);
+		// A confirmed non-repository has no clone source; resolution continues with the global policy only.
 		const globalPath = globalPolicyPath(options);
 		if (lstatExists(globalPath)) return decide("global", globalPath);
 	} catch {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -96,7 +96,8 @@ test("a malformed deciding file fails closed to ask and does not fall through to
 	writeFileSync(join(configHome, REVIEW_CONSENT_POLICY_FILE), `{"schema":"${REVIEW_CONSENT_POLICY_SCHEMA}","preset":"unattended"}\n`);
 	writeReviewConsentPolicy("clone", root, "manual", options);
 	const common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir");
-	writeFileSync(join(common, "gentle-pi", "review-consent", "policy.json"), "{not json");
+	mkdirSync(join(common, "gentle-pi"), { recursive: true });
+	writeFileSync(join(common, "gentle-pi", REVIEW_CONSENT_POLICY_FILE), "{not json");
 	const resolution = resolveReviewConsentPolicy(root, options);
 	assert.equal(resolution.source, "clone");
 	assert.equal(resolution.malformed, true);
@@ -131,7 +132,7 @@ test("a custom file can decline a level; writes are exact canonical bytes", (t) 
 	assert.equal(readFileSync(path, "utf8"), `{"schema":"${REVIEW_CONSENT_POLICY_SCHEMA}","preset":"risk-based"}\n`);
 });
 
-test("an unsafe clone store (symlinked directory or file) fails closed on the clone instead of falling to a looser global", (t) => {
+test("an unsafe clone store (symlinked store file or gentle-pi directory) fails closed on the clone instead of falling to a looser global", (t) => {
 	for (const kind of ["directory", "file"] as const) {
 		const { root, options } = fixture(t);
 		writeReviewConsentPolicy("global", root, "unattended", options);
@@ -139,12 +140,11 @@ test("an unsafe clone store (symlinked directory or file) fails closed on the cl
 		const target = join(root, "elsewhere");
 		mkdirSync(target);
 		if (kind === "directory") {
-			mkdirSync(join(common, "gentle-pi"), { recursive: true });
-			symlinkSync(target, join(common, "gentle-pi", "review-consent"));
+			symlinkSync(target, join(common, "gentle-pi"));
 		} else {
-			mkdirSync(join(common, "gentle-pi", "review-consent"), { recursive: true });
+			mkdirSync(join(common, "gentle-pi"));
 			writeFileSync(join(target, "p.json"), `{"schema":"${REVIEW_CONSENT_POLICY_SCHEMA}","preset":"unattended"}`);
-			symlinkSync(join(target, "p.json"), join(common, "gentle-pi", "review-consent", "policy.json"));
+			symlinkSync(join(target, "p.json"), join(common, "gentle-pi", REVIEW_CONSENT_POLICY_FILE));
 		}
 		const resolution = resolveReviewConsentPolicy(root, options);
 		assert.equal(resolution.source, "clone", kind);
@@ -153,16 +153,17 @@ test("an unsafe clone store (symlinked directory or file) fails closed on the cl
 	}
 });
 
-test("a corrupt pinned identity fails closed on the clone instead of falling to a looser global", (t) => {
+test("a corrupt pinned identity does not blind the clone policy: the Git common directory is enough", (t) => {
 	const { root, options } = fixture(t);
 	writeReviewConsentPolicy("global", root, "unattended", options);
 	writeReviewConsentPolicy("clone", root, "manual", options);
 	const common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir");
+	mkdirSync(join(common, "gentle-ai", "reviews"), { recursive: true });
 	writeFileSync(join(common, "gentle-ai", "reviews", IDENTITY_FILENAME), "{corrupt");
 	const resolution = resolveReviewConsentPolicy(root, options);
 	assert.equal(resolution.source, "clone");
 	assert.equal(resolution.preset, "manual");
-	assert.equal(resolution.malformed, true);
+	assert.equal(resolution.malformed, false);
 	assert.equal(reviewConsentActionForRisk(resolution, "high"), "ask");
 	assert.equal(reviewConsentActionForRisk(resolution, "medium"), "ask");
 });
@@ -176,6 +177,28 @@ test("a corrupt pinned identity without a clone policy still follows the global 
 	const resolution = resolveReviewConsentPolicy(root, options);
 	assert.equal(resolution.source, "global");
 	assert.equal(resolution.preset, "risk-based");
+	assert.equal(resolution.malformed, false);
+});
+
+test("a shallow clone sets manual over a global unattended from the Git common directory alone", (t) => {
+	const { root, options } = fixture(t);
+	const shallow = join(root, "..", "shallow");
+	git(root, "clone", "--depth", "1", `file://${root}`, shallow);
+	writeReviewConsentPolicy("global", shallow, "unattended", options);
+	writeReviewConsentPolicy("clone", shallow, "manual", options);
+	const resolution = resolveReviewConsentPolicy(shallow, options);
+	assert.deepEqual({ preset: resolution.preset, source: resolution.source }, { preset: "manual", source: "clone" });
+	assert.equal(resolution.malformed, false);
+});
+
+test("the clone store is the distinctive file directly under gentle-pi in the Git common directory", (t) => {
+	const { root, options } = fixture(t);
+	writeReviewConsentPolicy("clone", root, "manual", options);
+	const common = git(root, "rev-parse", "--path-format=absolute", "--git-common-dir");
+	assert.equal(existsSync(join(common, "gentle-pi", REVIEW_CONSENT_POLICY_FILE)), true);
+	assert.equal(existsSync(join(common, "gentle-pi", "review-consent")), false, "the old nested store directory is not created");
+	const resolution = resolveReviewConsentPolicy(root, options);
+	assert.deepEqual({ preset: resolution.preset, source: resolution.source }, { preset: "manual", source: "clone" });
 	assert.equal(resolution.malformed, false);
 });
 

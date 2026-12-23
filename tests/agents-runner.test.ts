@@ -35,7 +35,7 @@ interface Harness {
 	advance(ms: number): void;
 }
 
-function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; verifyBudgetMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}): Harness {
+function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; verifyBudgetMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}, wallOffset = () => 0): Harness {
 	const children: FakeChild[] = [];
 	const timers: Harness["timers"] = [];
 	const asks: Harness["asks"] = [];
@@ -64,7 +64,8 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 			children.push(fake);
 			return fake.child;
 		},
-		now: () => (clock += 1),
+		now: () => (clock += 1) + wallOffset(),
+		monotonicNow: () => clock,
 		schedule: (fn, ms) => {
 			const timer = { fn, ms, cancelled: false };
 			timers.push(timer);
@@ -118,12 +119,13 @@ test("large foreground tool arguments still identify the target in status", asyn
 
 for (const period of [1, 2, 3, 4]) {
 	test(`background tool loop of period ${period} stops once and releases the queue after exit`, async () => {
-		const h = harness({ maxConcurrency: 1, exitOnKill: false });
+		const h = harness({ maxConcurrency: 1, exitOnKill: false, stallTimeoutMs: 300_000 });
 		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
 		const queued = h.runner.run(request());
 		await tick();
 		const child = h.children[0];
 		for (let i = 0; i < 8 * period; i++) {
+			if (i) h.advance(1_000);
 			assert.deepEqual(child.killed, []);
 			poll(child, i, `secret-${i % period}`, period === 1 ? "pending".repeat(10000) : "pending");
 			child.emit({ type: "auto_compaction_end" });
@@ -136,7 +138,7 @@ for (const period of [1, 2, 3, 4]) {
 		await tick();
 		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
 		const error = h.store.get(task.id)?.error ?? "";
-		assert.match(error, /tool.*loop/i);
+		assert.match(error, /tool.*loop.*no progress.*8.*under 10 s/i);
 		assert.doesNotMatch(error, /secret/);
 		assert.deepEqual(h.finishes, [task.id]);
 		assert.equal(h.store.get(queued.id)?.status, TASK_STATUS.RUNNING);
@@ -144,6 +146,60 @@ for (const period of [1, 2, 3, 4]) {
 		await tick();
 	});
 }
+
+for (const step of [-3_600_000, 3_600_000]) {
+	test(`spaced polls ignore a wall clock step of ${step} ms`, async () => {
+		let offset = 0;
+		const h = harness({ stallTimeoutMs: 300_000 }, () => offset);
+		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+		await tick();
+		for (let i = 0; i < 8; i++) {
+			if (i === 7) offset = step;
+			poll(h.children[0], i, "gh pr checks");
+			assert.deepEqual(h.children[0].killed, []);
+			h.advance(30_000);
+		}
+		h.runner.cancel(task.id);
+		await tick();
+	});
+}
+
+for (const gap of [10_000, 30_000]) {
+	test(`unchanged polls every ${gap} ms survive ten minutes and stop at fifteen`, async () => {
+		const h = harness({ stallTimeoutMs: 300_000 });
+		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+		await tick();
+		const child = h.children[0];
+		for (let elapsed = 0; elapsed < 900_000; elapsed += gap) {
+			poll(child, elapsed, "gh pr checks");
+			assert.deepEqual(child.killed, []);
+			h.advance(gap);
+		}
+		poll(child, 900_000, "gh pr checks");
+		assert.deepEqual(child.killed, ["SIGTERM"]);
+		assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+		assert.match(h.store.get(task.id)?.error ?? "", /polling.*no progress.*15 min/i);
+	});
+}
+
+test("changed polling results restart both the deadline and the rapid cycle count", async () => {
+	const h = harness({ stallTimeoutMs: 300_000 });
+	const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	const child = h.children[0];
+	for (let i = 0; i < 60; i++) {
+		poll(child, i, "status", i < 30 ? "pending" : "building");
+		assert.deepEqual(child.killed, []);
+		h.advance(30_000);
+	}
+	for (let i = 60; i < 68; i++) {
+		assert.deepEqual(child.killed, []);
+		h.advance(1_000);
+		poll(child, i, "status", "testing");
+	}
+	assert.deepEqual(child.killed, ["SIGTERM"]);
+	assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+});
 
 test("changing background polls and repeated foreground calls do not trigger the loop guard", async () => {
 	const h = harness();

@@ -13,6 +13,25 @@ concurrency:
 permissions:
   contents: read
 
+# Suites that run on the three systems: macOS runs them in its single job.
+env:
+  AGENT_RUNTIME_TESTS: >-
+    tests/review-host-relay-bounds.test.ts tests/reviewer-profile-fallback.test.ts
+    tests/orchestrator-presence.test.ts tests/agents-runner.test.ts
+    tests/orchestrator-fallback.test.ts
+    tests/gentle-agents.test.ts tests/background-subagents-default-mode.test.ts
+    tests/agents-runtime-stress.test.ts tests/agents-runner-drain.test.ts
+    tests/structured-writer-surfaces.test.ts
+  INSTALLER_TESTS: >-
+    tests/install-wizard.test.ts
+    tests/installer-server.test.ts
+    tests/verify-package-files.test.ts
+    tests/installer-probes.test.ts
+    tests/installer-runner.test.ts
+    tests/installer-preflight.test.ts
+    tests/installer-posix-bootstrap.test.ts
+    tests/installer-windows-bootstrap.test.ts
+
 jobs:
   agent-runtime:
     name: agent runtime (${{ matrix.os }})
@@ -21,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -51,11 +70,7 @@ jobs:
       - name: Run agent runtime regressions
         run: >-
           node --experimental-strip-types --test
-          tests/review-host-relay-bounds.test.ts
-          tests/orchestrator-presence.test.ts tests/agents-runner.test.ts
-          tests/orchestrator-fallback.test.ts
-          tests/gentle-agents.test.ts tests/background-subagents-default-mode.test.ts
-          tests/agents-runtime-stress.test.ts tests/agents-runner-drain.test.ts
+          ${{ env.AGENT_RUNTIME_TESTS }}
 
   verify:
     runs-on: ubuntu-latest
@@ -94,36 +109,64 @@ jobs:
       - name: Verify packed installation
         run: pnpm run test:packed-package
 
+  # Every macOS check runs in this one job. GitHub is short of macOS runners and
+  # an organization gets five at a time, so one job per suite left pull requests
+  # waiting for minutes of tests. Its name is a required check on main.
   session-transport-macos:
     runs-on: macos-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      # Before the dependencies: the installer must work without them.
+      - name: Run installer suites
+        run: node --experimental-strip-types --test ${{ env.INSTALLER_TESTS }}
+
+      # From here on, a failing suite doesn't hide the result of the next ones.
+      - name: Test installer TAP verifier
+        if: ${{ !cancelled() }}
+        run: node --experimental-strip-types --test tests/verify-installer-tap.test.ts
+
       - name: Setup pnpm
+        if: ${{ !cancelled() }}
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11.1.1
 
-      - name: Setup Node.js
+      # Again, now that pnpm is there, for its cache.
+      - name: Restore the pnpm cache
+        if: ${{ !cancelled() }}
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
           cache: "pnpm"
 
       - name: Install dependencies
+        if: ${{ !cancelled() }}
         run: pnpm install --frozen-lockfile
         env:
           GENTLE_PI_SKIP_GENTLE_AI_INSTALL: "1"
 
       - name: Run Darwin session transport tests
-        run: pnpm exec node --experimental-strip-types --test tests/agents-session-transport.test.ts tests/agents-session-transport-process.test.ts tests/gentle-agents.test.ts tests/session-scratch.test.ts
+        if: ${{ !cancelled() }}
+        run: pnpm exec node --experimental-strip-types --test tests/agents-session-transport.test.ts tests/agents-session-transport-process.test.ts tests/session-scratch.test.ts
+
+      - name: Run agent runtime regressions
+        if: ${{ !cancelled() }}
+        run: node --experimental-strip-types --test ${{ env.AGENT_RUNTIME_TESTS }}
 
       - name: Run coordinator portability tests
+        if: ${{ !cancelled() }}
         run: pnpm exec node --experimental-strip-types --test tests/review-coordinator-runtime.test.ts
 
       - name: Verify generated runtime modules
+        if: ${{ !cancelled() }}
         run: pnpm run check:runtime-modules
 
   review-routing-focused-windows:
@@ -334,7 +377,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -370,7 +413,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          node --experimental-strip-types --test --test-reporter=tap tests/install-wizard.test.ts tests/installer-server.test.ts tests/verify-package-files.test.ts tests/installer-probes.test.ts tests/installer-runner.test.ts tests/installer-preflight.test.ts tests/installer-posix-bootstrap.test.ts tests/installer-windows-bootstrap.test.ts | tee "$RUNNER_TEMP/installer.tap"
+          node --experimental-strip-types --test --test-reporter=tap ${{ env.INSTALLER_TESTS }} | tee "$RUNNER_TEMP/installer.tap"
           status=("${PIPESTATUS[@]}")
           if [ "${status[0]}" -ne 0 ]; then exit "${status[0]}"; fi
           if [ "${status[1]}" -ne 0 ]; then exit "${status[1]}"; fi

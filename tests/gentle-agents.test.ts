@@ -43,6 +43,7 @@ import { startIntercomDaemon } from "../lib/intercom-daemon.ts";
 import { listRemoteIntercomActivations } from "../lib/intercom-remote-list.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 import { createHash } from "node:crypto";
+import { symlinkSync } from "node:fs";
 import { writeIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { createPassiveIntercomInbox } from "../lib/passive-intercom-inbox.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
@@ -6897,7 +6898,7 @@ async function linkedDaemon(profile: string) {
 	return { intercom, readAll, recipient: `workbox/${listed.activations[0]!.activationId}`, close: async () => { await intercom.close(); await daemon.close(); rmSync(home, { recursive: true, force: true }); } };
 }
 
-/** A sending session with a status line recorder; `send` calls orchestrator_send_message. */
+/** A sending session with a status line recorder; `send` calls orchestrator_send_message with an optional file. */
 async function intercomSender(name: string, selectResult?: (title: string, options: string[]) => Promise<string | undefined>) {
 	const h = fakePi();
 	const runtime = deps();
@@ -6911,7 +6912,7 @@ async function intercomSender(name: string, selectResult?: (title: string, optio
 	(ctx.ui as unknown as { setStatus(key: string, text: string | undefined): void }).setStatus = (key, text) => statuses.push([key, text]);
 	await h.fire("session_start", ctx);
 	await eventually(() => ready, "transport ready");
-	const send = (recipient: string, message: string) => h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: recipient, message, reason: "because the peer needs the report" }, undefined, undefined, ctx);
+	const send = (recipient: string, message: string, file?: string) => h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: recipient, message, reason: "because the peer needs the report", ...(file === undefined ? {} : { file }) }, undefined, undefined, ctx);
 	return { h, ctx, dialogs, statuses, profile, send };
 }
 
@@ -7029,6 +7030,109 @@ test("the cards of a long outgoing message show its first 8192 bytes and how man
 		assert.match(card, new RegExp(escapeRe(local.split("\n").at(-2)!)), "its last numbered line");
 		assert.doesNotMatch(card, /more bytes not shown/);
 	}
+});
+
+test("a local file is sent after its message: consent names it with its size and sha256, a file changed after consent is refused, and links, devices and sensitive paths never are read (F1 T4)", daemonTest, async () => {
+	let change: (() => void) | undefined;
+	const sender = await intercomSender("intercom-file-", async (_title, options) => { change?.(); return options[0]; });
+	const linked = await linkedDaemon(sender.profile);
+	const dir = realpathSync(mkdtempSync(join(root, "intercom-files-")));
+	try {
+		const log = join(dir, "run.log");
+		const content = "line of the run\n".repeat(12_800);
+		writeFileSync(log, content);
+		const sent = await sender.send(linked.recipient, "the log of the run", log);
+		assert.equal(sender.dialogs.length, 1);
+		assert.match(sender.dialogs[0]!, new RegExp(`\\nSize: 18 bytes; workbox reads it inline\\.\\nFile: ${escapeRe(log)}, 204800 bytes \\(200\\.0 KiB\\), sha256 ${sha256(content)}; sent after the message, workbox receives it as an attachment file, not inline\\.\\nReason: `));
+		assert.match(sent.content[0].text, new RegExp(`accepted for queueing in workbox's passive inbox; the remote session reads it on its own turn\\. The file ${escapeRe(log)} \\(204800 bytes, sha256 ${sha256(content)}\\) was queued after it\\.$`));
+		const [note, file, ...rest] = await linked.readAll();
+		assert.deepEqual(rest, []);
+		assert.equal(note!.text, "the log of the run");
+		assert.deepEqual([file!.attachment.bytes, file!.attachment.sha256], [204800, sha256(content)], "the receiver's sha256 is the one the consent showed");
+		assert.equal(readFileSync(file!.attachment.path, "utf8"), content);
+
+		// Changed between the consent and the read that sends it: refused, nothing sent, not even the message.
+		change = () => writeFileSync(log, `${content}one more line\n`);
+		const changed = await sender.send(linked.recipient, "the log of the run", log);
+		change = undefined;
+		assert.deepEqual([changed.content[0].text, (changed.details as { error?: string }).error], [`Error: ${log} changed after consent (sha256 ${sha256(`${content}one more line\n`)}, not the ${sha256(content)} shown); nothing was sent.`, "file changed"]);
+		assert.deepEqual(await linked.intercom.waiting(), { count: 0 });
+
+		mkdirSync(join(dir, "secrets"));
+		writeFileSync(join(dir, "secrets", "token.txt"), "s3cret");
+		symlinkSync(join(dir, "secrets"), join(dir, "plain"));
+		symlinkSync(log, join(dir, "link.log"));
+		for (const name of [".env", "id.pem", "auth.json"]) writeFileSync(join(dir, name), "s3cret");
+		writeFileSync(join(dir, "binary.bin"), Buffer.from([0xff, 0xfe, 0x00]));
+		writeFileSync(join(dir, "huge.log"), "x".repeat(1024 * 1024 + 1));
+		writeFileSync(join(dir, "blank.log"), " \n");
+		writeFileSync(join(dir, "escapes.log"), "\u001b".repeat(2000));
+		mkdirSync(join(dir, "closed"), { mode: 0 });
+		const sensitive = "it is on the sensitive-path list (environment files, keys, credentials)";
+		const refusals: [string, string][] = [
+			[join(dir, "link.log"), "it is a symbolic link"],
+			[join(dir, ".env"), sensitive],
+			[join(dir, "id.pem"), sensitive],
+			[join(dir, "auth.json"), sensitive],
+			[join(dir, "plain", "token.txt"), sensitive],
+			[join(dir, "binary.bin"), "it is not UTF-8 text"],
+			[join(dir, "huge.log"), "it is over 1048576 bytes"],
+			[join(dir, "missing.log"), "it does not exist"],
+			[join(dir, "blank.log"), "it is blank"],
+			[join(dir, "escapes.log"), "it is over 8192 bytes once escaped as JSON"],
+			...(process.platform === "linux" ? [["/proc/self/status", "it is a system file, not a stored one"] as [string, string]] : []),
+			...(process.platform === "win32" || process.getuid?.() === 0 ? [] : [[join(dir, "closed", "x.log"), "it could not be read"] as [string, string]]),
+			[dir, "it is not a regular file"],
+			...(process.platform === "win32" ? [] : [["/dev/null", "it is not a regular file"] as [string, string]]),
+		];
+		for (const [path, why] of refusals) {
+			const refused = await sender.send(linked.recipient, "the file", path);
+			assert.deepEqual([refused.content[0].text, (refused.details as { error?: string }).error], [`Error: ${path} cannot be sent: ${why}.`, "file refused"], path);
+		}
+		chmodSync(join(dir, "closed"), 0o700);
+		assert.equal(sender.dialogs.length, 2, "a refused file is refused before consent");
+		assert.deepEqual(await linked.intercom.waiting(), { count: 0 });
+		const local = await sender.send("peer-session", "the log", log);
+		assert.deepEqual([local.content[0].text, (local.details as { error?: string }).error], ["Error: file is only for a session on a linked machine.", "invalid input"]);
+		const notAPath = await sender.h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: linked.recipient, message: "the log", reason: "because the peer needs the report", file: 7 }, undefined, undefined, sender.ctx);
+		assert.deepEqual([notAPath.content[0].text, (notAPath.details as { error?: string }).error], ["Error: recipient session ID or message is invalid.", "invalid input"]);
+		await sender.h.fire("session_shutdown", sender.ctx);
+	} finally { await linked.close(); }
+});
+
+test("the file consent names the real path of a file reached through a linked folder (F1 T4)", daemonTest, async () => {
+	const sender = await intercomSender("intercom-file-real-", async (_title, options) => options[0]);
+	const linked = await linkedDaemon(sender.profile);
+	const dir = realpathSync(mkdtempSync(join(root, "intercom-real-")));
+	try {
+		mkdirSync(join(dir, "elsewhere"));
+		writeFileSync(join(dir, "elsewhere", "run.log"), "a line\n");
+		symlinkSync(join(dir, "elsewhere"), join(dir, "project"), "junction");
+		const sent = await sender.send(linked.recipient, "the log", join(dir, "project", "run.log"));
+		const real = escapeRe(join(dir, "elsewhere", "run.log"));
+		assert.match(sender.dialogs[0]!, new RegExp(`\\nFile: ${real}, 7 bytes`));
+		assert.match(sent.content[0].text, new RegExp(`The file ${real} \\(7 bytes`));
+		assert.deepEqual((await linked.readAll()).map((entry) => entry.text), ["the log", "a line\n"]);
+		await sender.h.fire("session_shutdown", sender.ctx);
+	} finally { await linked.close(); }
+});
+
+test("a message admitted whose file is then refused reports the message queued and the file not (F1 T4)", daemonTest, async () => {
+	const sender = await intercomSender("intercom-file-partial-", async (_title, options) => options[0]);
+	const linked = await linkedDaemon(sender.profile);
+	const dir = realpathSync(mkdtempSync(join(root, "intercom-partial-")));
+	try {
+		const log = join(dir, "run.log");
+		writeFileSync(log, "x".repeat(1024 * 1024));
+		// The receiver takes a 2 MiB burst from one sender: by the third file it has no bytes left for it.
+		for (const _ of [1, 2]) await sender.send(linked.recipient, "earlier", log);
+		await linked.readAll();
+		const sent = await sender.send(linked.recipient, "the last log", log);
+		assert.match(sent.content[0].text, new RegExp(`accepted for queueing in workbox's passive inbox; the remote session reads it on its own turn\\. Error: the file ${escapeRe(log)} was not queued \\(rate-limited\\): .*retry in \\d+ s\\.$`));
+		assert.equal((sent.details as { error?: string }).error, "rate-limited");
+		assert.deepEqual((await linked.readAll()).map((entry) => entry.text), ["the last log"], "only the message arrived");
+		await sender.h.fire("session_shutdown", sender.ctx);
+	} finally { await linked.close(); }
 });
 
 test("an abort before the request reaches the peer cancels the remote send; a later abort may have queued it (#3664)", async () => {

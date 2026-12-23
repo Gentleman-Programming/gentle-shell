@@ -7,11 +7,13 @@
 // that failed in transit is sent again, a bounded number of times.
 
 import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIPv4, type Socket } from "node:net";
 import { INTERCOM_LARGE_MESSAGES, INTERCOM_LIMITS, INTERCOM_ROUTES, isIntercomActivationId } from "./intercom-bridge.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
+import { isSensitiveRepositoryPath } from "./sensitive-paths.ts";
 import { connectPinned } from "./serve-tls.ts";
 
 export type RemoteIntercomSendResult =
@@ -377,4 +379,44 @@ async function sendLargeIntercomMessage(input: RemoteIntercomSendInput): Promise
 		input.onProgress?.(Math.min(bytes.length, (index + 1) * partBytes), bytes.length);
 	}
 	return unreachable(peer, "did not answer the intercom send");
+}
+
+/** F1 T4 (S3): a local file read to be sent as a message, with what its consent names; `path` is its real path. */
+export interface IntercomSendFile { path: string; text: string; bytes: number; sha256: string }
+
+/**
+ * Reads the file at the absolute `path` to send it: a regular file, not a symbolic link, not on the sensitive-path list
+ * (lib/sensitive-paths.ts) by its own name or its real one, not under Linux's /proc or /sys (process and kernel state,
+ * environments included), at most the 1 MiB cap (D1), and UTF-8 text that is not blank. It is opened
+ * without following a link and checked again once open, so a file swapped in after the checks is not read either.
+ */
+export function readIntercomSendFile(path: string): IntercomSendFile | { error: string } {
+	const refused = (why: string) => ({ error: `${path} cannot be sent: ${why}` });
+	const sensitive = refused("it is on the sensitive-path list (environment files, keys, credentials)");
+	if (isSensitiveRepositoryPath(path)) return sensitive;
+	let stat: ReturnType<typeof lstatSync>;
+	try { stat = lstatSync(path, { throwIfNoEntry: false }); } catch { return refused("it could not be read"); }
+	if (!stat) return refused("it does not exist");
+	if (stat.isSymbolicLink()) return refused("it is a symbolic link");
+	if (!stat.isFile()) return refused("it is not a regular file");
+	let real: string;
+	try { real = realpathSync(path); } catch { return refused("it could not be read"); }
+	if (isSensitiveRepositoryPath(real)) return sensitive;
+	if (/^\/(?:proc|sys)\//.test(real)) return refused("it is a system file, not a stored one");
+	const { maxBytes } = INTERCOM_LARGE_MESSAGES;
+	if (stat.size > maxBytes) return refused(`it is over ${maxBytes} bytes`);
+	let bytes: Buffer;
+	try {
+		const fd = openSync(real, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+		try {
+			if (!fstatSync(fd).isFile()) return refused("it is not a regular file");
+			bytes = readFileSync(fd);
+		} finally { closeSync(fd); }
+	} catch { return refused("it could not be read"); }
+	if (bytes.length > maxBytes) return refused(`it is over ${maxBytes} bytes`);
+	let text: string;
+	// A byte order mark is kept, so the text sent re-encodes to the very bytes hashed.
+	try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return refused("it is not UTF-8 text"); }
+	if (text.trim() === "") return refused("it is blank");
+	return { path: real, text, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
 }

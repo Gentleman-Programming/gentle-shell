@@ -74,8 +74,11 @@ export interface MessagingConsentOptions {
 	reason: string;
 	/** Optional abort signal for request cancellation. */
 	signal?: AbortSignal;
-	/** A session on a linked machine: consent covers this message only, and the prompt names the machine and states the size and how the receiver gets it. */
-	remote?: { peer: string; label: string };
+	/**
+	 * A session on a linked machine: consent covers this message only, and the prompt names the machine, states the size
+	 * and how the receiver gets it, and names a local `file` sent after the message with its size and sha256.
+	 */
+	remote?: { peer: string; label: string; file?: { path: string; bytes: number; sha256: string } };
 }
 
 /**
@@ -127,7 +130,8 @@ export class SessionMessagingGrants {
 				? `Message (${message.length} chars, preview): ${escapePreviewText(message.slice(0, 197))}...`
 				: `Message: ${escapePreviewText(message)}`;
 		const peer = remote && escapePreviewText(remote.peer);
-		const lan = remote ? `\nThis message leaves this machine over the LAN to ${peer}.\nSize: ${sizeText(bytes)}; ${receivedAs(peer as string, bytes)}.` : "";
+		const file = remote?.file && `\nFile: ${escapePreviewText(remote.file.path)}, ${sizeText(remote.file.bytes)}, sha256 ${remote.file.sha256}; sent after the message, ${receivedAs(peer as string, remote.file.bytes)}.`;
+		const lan = remote ? `\nThis message leaves this machine over the LAN to ${peer}.\nSize: ${sizeText(bytes)}; ${receivedAs(peer as string, bytes)}.${file || ""}` : "";
 		const title = `Authorize cross-orchestrator message to ${escapePreviewText(remote?.label ?? recipient)}?${lan}\nReason: ${escapePreviewText(reason)}\n${messageLabel}`;
 
 		const selected = await ctx.ui.select(

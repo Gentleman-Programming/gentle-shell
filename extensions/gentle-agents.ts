@@ -27,6 +27,7 @@ import { join, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLocalBashOperations, keyHint, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createJobRegistry, isStandaloneSleep, waitForJobStop, type JobExecOperations, type JobRecord } from "../lib/background-jobs.ts";
+import { createReleasableBash } from "../lib/background-bash.ts";
 import { JOB_GLYPH, JOB_NOTICE_TYPE, jobDetails, jobNoticeText, monitorEventsText, monitorStoppedText, registerBackgroundJobTools, type BackgroundJobsChange } from "../lib/background-jobs-tools.ts";
 import { createMonitorController, mergeMonitorBatches, type MonitorNotice } from "../lib/background-monitor.ts";
 import { DESKTOP_JOBS_SERVICE_CHANNEL, DESKTOP_JOBS_SERVICE_SCHEMA, projectDesktopJob, projectDesktopJobOutput, selectDesktopJobs, type DesktopJobsCancelOutcome, type DesktopJobsOutputOutcome, type DesktopJobsOwnerRead, type DesktopJobsService } from "../lib/desktop-rpc-jobs.ts";
@@ -2987,6 +2988,32 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (wait.release) wait.unlink();
 		}
 	};
+	// Replaces Pi's own `bash` with the same definition, able to release a running
+	// command. Only at session start are the mode, the effective settings and the
+	// owner of `bash` known: print and JSON sessions and another extension's `bash`
+	// are left alone.
+	const registerReleasableBash = (ctx: ExtensionContext): void => {
+		if (isSingleShotMode(ctx.mode)) return;
+		let settings: SettingsManager;
+		try {
+			if (pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.source !== "builtin") return;
+			settings = SettingsManager.inMemory(pi.getSettings());
+		} catch { return; /* A host that cannot answer keeps its own bash. */ }
+		pi.registerTool(createReleasableBash(ctx.cwd, {
+			shellPath: settings.getShellPath(), commandPrefix: settings.getShellCommandPrefix(), now: deps.now,
+			track: (callCtx, release) => {
+				const call = { sessionId: callCtx.sessionManager.getSessionId() ?? "", release };
+				foregroundCalls.add(call);
+				return () => foregroundCalls.delete(call);
+			},
+			startJob: (callCtx, request) => {
+				const job = jobs.start({ ...request, ownerSessionId: callCtx.sessionManager.getSessionId() ?? "" });
+				refreshJobStatus();
+				requestRender();
+				return job;
+			},
+		}));
+	};
 
 	const launch = async (ctx: ExtensionContext, request: TaskRequest, signal?: AbortSignal, publishWork?: (id: string) => void, wait?: TaskWait): Promise<ToolText> => {
 		if (isSingleShotMode(ctx.mode) && request.mode === AGENT_MODE.BACKGROUND) throw new Error(SINGLE_SHOT_BACKGROUND_ERROR);
@@ -3801,7 +3828,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 	});
 	pi.registerCommand(TO_BACKGROUND_COMMAND_NAME, {
-		description: "Move the subagent calls this turn is waiting on to the background: the turn goes on, nothing is cancelled, and each result arrives when it is ready.",
+		description: "Move the subagent calls and bash commands this turn is waiting on to the background: the turn goes on, nothing is cancelled, and each result arrives when it is ready.",
 		handler: async (_args, ctx) => {
 			if (isSingleShotMode(ctx.mode)) {
 				ctx.ui.notify("Tool calls cannot move to the background in print or JSON mode: the session ends before it could receive the result.", "warning");
@@ -3924,6 +3951,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	pi.on("session_start", async (event, ctx) => {
 		shuttingDown = false;
+		registerReleasableBash(ctx);
 		// A new, resumed, or reloaded session opts in again and gets a new activation.
 		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
 		void intercom.close();

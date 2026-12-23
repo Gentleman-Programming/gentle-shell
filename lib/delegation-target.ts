@@ -11,23 +11,21 @@ const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+
 const clauseBoundary = /[,;]|[.!?](?=\s)/;
 
 function nextBoundary(text: string, start: number) {
-	// Only skip complete literals. A quote before a new clause cannot open
-	// one, and an escaped quote inside a literal cannot close it.
-	const tokens = /(?<!\p{N})(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?,;](?:\s|$))|[,;]|[.!?](?=\s)/giu;
+	// A prose quote can protect a comma, never a sentence boundary. A
+	// quoted destination path has already been consumed before 'start'.
+	const tokens = /(?<![\p{N}/])(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?,;](?:\s|$))|[,;]|[.!?](?=\s)/giu;
 	tokens.lastIndex = start;
 	for (let token; (token = tokens.exec(text));) {
 		const mark = token[1];
 		if (!mark) return token.index;
-		// A standalone mark in prose cannot open a literal. Decide here,
-		// before looking at quotes belonging to later clauses.
-		if (/\s/.test(text[tokens.lastIndex] ?? "")) continue;
 		const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(tokens.lastIndex, tokens.lastIndex + 3));
 		for (let i = tokens.lastIndex; i < text.length; i++) {
-			if (!windowsPath && text[i] === "\\") { i++; continue; }
+			if (text[i] === ";" || (/[.!?]/.test(text[i]) && /\s/.test(text[i + 1] ?? ""))) break;
+			if (!windowsPath && text[i] === "\\" && (text[i + 1] === mark || text[i + 1] === "\\")) { i++; continue; }
 			if (text[i] !== mark) continue;
-			// Don't pair a stray mark with the start of a later argument.
-			// A path separator after a closing quote is a valid suffix.
-			const opensArgument = /[\s=:]/.test(text[i - 1]) && /\S/.test(text[i + 1] ?? "");
+			// An apostrophe within a word is not a closing delimiter.
+			if (mark === "'" && /\p{L}/u.test(text[i - 1]) && /\p{L}/u.test(text[i + 1] ?? "")) continue;
+			const opensArgument = /[\s([{=:]/.test(text[i - 1]) && !/[\s,;.!?)]/.test(text[i + 1] ?? " ");
 			if (!opensArgument) tokens.lastIndex = i + 1;
 			break;
 		}

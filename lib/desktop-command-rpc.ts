@@ -42,6 +42,8 @@ const RPC_CAPABLE_EXTENSION_COMMANDS: ReadonlySet<string> = new Set([
 	"gentle:telemetry",
 	// extensions/gentle-ai.ts "gentle:background-subagents": ui.select when hasUI (true in RPC), then notify.
 	"gentle:background-subagents",
+	// extensions/gentle-agents.ts TO_BACKGROUND_COMMAND_NAME ("gentle:to-background"): releases waiting calls, notify only.
+	"gentle:to-background",
 	// extensions/gentle-ai.ts "gentle:status": notify only.
 	"gentle:status",
 	// extensions/gentle-design.ts DESIGN_COMMAND_NAME ("gentle:design"): opens the browser canvas,

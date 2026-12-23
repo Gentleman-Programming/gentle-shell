@@ -105,6 +105,7 @@ import { codemodeReaches, COORDINATION_TOOLS_ROUTE, hideBehindCodemode } from ".
 export const AGENTS_WIDGET_KEY = "gentle-agents";
 export const AGENTS_COMMAND_NAME = "gentle:agents";
 export const JOBS_COMMAND_NAME = "gentle:jobs";
+export const TO_BACKGROUND_COMMAND_NAME = "gentle:to-background";
 export const AGENTS_RESULT_TYPE = "gentle-agents.result";
 export const AGENTS_MESSAGE_TYPE = "gentle-agents.message";
 export const AGENTS_ORCHESTRATOR_MESSAGE_TYPE = "gentle-agents.orchestrator-message";
@@ -716,6 +717,8 @@ export function isSingleShotMode(mode: string | undefined): boolean {
 }
 
 const SINGLE_SHOT_BACKGROUND_ERROR = "Background subagents are unavailable in single-shot modes: pi -p and pi --mode json exit before a parent session can receive results. Use task mode, RPC mode, or interactive Pi.";
+
+const BACKGROUND_TASK_GUIDANCE = "Retain that id; completion is pushed automatically. Never sleep or periodically poll subagent_status/subagent_result for completion or cache maintenance. Inspect status only at a real orchestration decision boundary; never relaunch equivalent queued/running work.";
 
 // The default mode for a subagent_run request that named neither an explicit
 // mode nor an agent-defined one. Background is a runtime default only when
@@ -2950,7 +2953,42 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		return request;
 	};
 
-	const launch = async (ctx: ExtensionContext, request: TaskRequest, signal?: AbortSignal, publishWork?: (id: string) => void): Promise<ToolText> => {
+	// The calls in flight that TO_BACKGROUND_COMMAND_NAME moves to the background.
+	// `release` returns false when the call has nothing left to release, and "later"
+	// when the call is still being prepared.
+	const foregroundCalls = new Set<{ sessionId: string; release(): boolean | "later" }>();
+	// `launch` sets `release` when its wait starts; a command that came earlier
+	// leaves `requested`. `unlink` stops the turn's abort from reaching the call.
+	interface TaskWait { requested: boolean; release?: () => boolean; unlink(): void }
+	// The call gets its own signal, which follows the turn's until the release: a
+	// queued child reads it again before it starts.
+	const releasable = async (ctx: ExtensionContext, mode: unknown, turn: AbortSignal | undefined, execute: (signal: AbortSignal | undefined, wait?: TaskWait) => Promise<ToolText>): Promise<ToolText> => {
+		if (mode === AGENT_MODE.BACKGROUND) return execute(turn);
+		const own = new AbortController();
+		const follow = (): void => own.abort(turn?.reason);
+		if (turn?.aborted) follow();
+		else turn?.addEventListener("abort", follow, { once: true });
+		const wait: TaskWait = { requested: false, unlink: () => turn?.removeEventListener("abort", follow) };
+		const call = {
+			sessionId: ctx.sessionManager.getSessionId() ?? "",
+			release: (): boolean | "later" => {
+				if (wait.release) return wait.release();
+				if (wait.requested || own.signal.aborted) return false;
+				wait.requested = true;
+				return "later";
+			},
+		};
+		foregroundCalls.add(call);
+		try {
+			return await execute(own.signal, wait);
+		} finally {
+			foregroundCalls.delete(call);
+			// A continuation that turned out to be background keeps the turn's signal, as any background launch.
+			if (wait.release) wait.unlink();
+		}
+	};
+
+	const launch = async (ctx: ExtensionContext, request: TaskRequest, signal?: AbortSignal, publishWork?: (id: string) => void, wait?: TaskWait): Promise<ToolText> => {
 		if (isSingleShotMode(ctx.mode) && request.mode === AGENT_MODE.BACKGROUND) throw new Error(SINGLE_SHOT_BACKGROUND_ERROR);
 		if (retiredSddAgent(request.agent.name)) throw new Error("Retired SDD agents cannot be dispatched.");
 
@@ -2991,7 +3029,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		publishActivityPrompt(); // Admission's summary notification precedes runtime ownership.
 		refreshHerdrBusy(); // So does the busy raise: ownership lands after that notification.
 		store.subscribe(task.id, () => { publishActivity(); requestRender(); });
-		if (request.mode === AGENT_MODE.BACKGROUND) return text(`Started ${task.agent} in the background as task ${task.id}. Retain that id; completion is pushed automatically. Never sleep or periodically poll subagent_status/subagent_result for completion or cache maintenance. Inspect status only at a real orchestration decision boundary; never relaunch equivalent queued/running work.`, taskDetails(task));
+		if (request.mode === AGENT_MODE.BACKGROUND) return text(`Started ${task.agent} in the background as task ${task.id}. ${BACKGROUND_TASK_GUIDANCE}`, taskDetails(task));
 		// A tool call aborted by the host (a human interrupting the turn, a timeout)
 		// would otherwise leave the child running and end the call with no result and
 		// no recorded reason. Cancel through the runner so the lifecycle runs and the
@@ -3007,7 +3045,23 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (signal?.aborted) onAbort();
 		else signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			const query = await runner.waitForQuery(task.id);
+			// A released call yields like one whose child asked a question: the child
+			// keeps running and `onFinish` wakes the parent. Marking it in the same step
+			// that stops the wait leaves one owner for the result, inline or the wake.
+			const released = new Promise<"released">((resolve) => {
+				if (!wait) return;
+				wait.release = () => {
+					// An aborted call is already cancelling its child, which finishes only once it exits.
+					if (signal?.aborted || yieldedTaskIds.has(task.id) || isFinished((store.get(task.id) ?? task).status)) return false;
+					yieldedTaskIds.add(task.id);
+					wait.unlink();
+					resolve("released");
+					return true;
+				};
+				if (wait.requested) wait.release();
+			});
+			const query = await Promise.race([runner.waitForQuery(task.id), released]);
+			if (query === "released") return text(`The user moved ${task.agent} to the background: task ${task.id} keeps running in the background. ${BACKGROUND_TASK_GUIDANCE}`, taskDetails(store.get(task.id) ?? task));
 			if (query) {
 				const live = store.get(task.id) ?? task;
 				messages.consumeQuery(task.id, query.requestId);
@@ -3546,7 +3600,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				mode: { type: "string", enum: ["task", "background"], description: "Default: agent mode, then policy on: interactive/RPC background; off or print/JSON: configured default. Print/JSON reject background." },
 			},
 		},
-		async (params, ctx, signal) => {
+		async (params, ctx, turnSignal) => {
 			requireSessionProfileAuthority(ctx.sessionManager);
 			let workWarning: string | undefined;
 			const work = (() => {
@@ -3585,14 +3639,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const repositoryRoot = typeof params.repository_root === "string" && params.repository_root !== "" ? params.repository_root : undefined;
 			const publication: { status: "recorded" | "unavailable" } = { status: "unavailable" };
 			const current = () => ctx.sessionManager === manager && manager.getSessionId() === sessionId && !!activeTransportFor(ctx);
-			const result = await launch(ctx, await buildRequest(ctx, agent, writerDispatchPrompt(params, params.task), typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
+			const prompt = writerDispatchPrompt(params, params.task);
+			const result = await releasable(ctx, mode, turnSignal, async (signal, wait) => launch(ctx, await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
 				try {
 					if (!current()) return;
 					const state = stateCache.get(manager)?.state ?? {};
 					stateCache.publish(manager, { ...state, work: { ...state.work, tasks: { ...state.work?.tasks, [id]: work } } }, (type, data) => pi.appendEntry(type, data));
 					if (current()) publication.status = "recorded";
 				} catch { /* Optional metadata cannot invalidate an allocated task. */ }
-			} : undefined);
+			} : undefined, wait));
 			if (workWarning) {
 				return { ...result, content: [...result.content, { type: "text", text: workWarning }],
 					details: { ...result.details, workPublication: { status: "ignored" } } };
@@ -3684,7 +3739,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		"continue",
 		"Resume a finished subagent task in its own session with a follow-up prompt.",
 		{ required: ["task_id", "prompt"], properties: { task_id: { type: "string" }, prompt: { type: "string" }, label: { type: "string", description: "Three to six words naming the follow-up." }, mode: { type: "string", enum: ["task", "background"] } } },
-		async (params, ctx, signal) => {
+		(params, ctx, turnSignal) => releasable(ctx, params.mode, turnSignal, async (signal, wait) => {
 			requireSessionProfileAuthority(ctx.sessionManager);
 			if (Object.hasOwn(params, "sdd_change") || Object.hasOwn(params, "remediation") || Object.hasOwn(params, "research_selection")) return text("Error: retired SDD delegation is not supported.", { error: "retired SDD delegation" });
 			const previous = await resolveTask(String(params.task_id));
@@ -3700,8 +3755,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const mode = (params.mode as AgentMode | undefined) ?? (previous.mode as AgentMode);
 			const foreignContinuation = foreignTasks.has(previous.id);
 			const prompt = inheritAllowedEditSurfaces(previous.agent, String(params.prompt ?? ""), params.context, previous.prompt);
-			return launch(ctx, await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, previous.sessionPath, foreignContinuation ? undefined : previous.cwd, signal, foreignContinuation ? previous.cwd : undefined), signal);
-		},
+			return launch(ctx, await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, previous.sessionPath, foreignContinuation ? undefined : previous.cwd, signal, foreignContinuation ? previous.cwd : undefined), signal, undefined, wait);
+		}),
 	);
 
 	if (collapseKey) {
@@ -3743,6 +3798,27 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				});
 				return view;
 			}, { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", margin: 0, anchor: "center" } }).finally(() => view?.dispose());
+		},
+	});
+	pi.registerCommand(TO_BACKGROUND_COMMAND_NAME, {
+		description: "Move the subagent calls this turn is waiting on to the background: the turn goes on, nothing is cancelled, and each result arrives when it is ready.",
+		handler: async (_args, ctx) => {
+			if (isSingleShotMode(ctx.mode)) {
+				ctx.ui.notify("Tool calls cannot move to the background in print or JSON mode: the session ends before it could receive the result.", "warning");
+				return;
+			}
+			let moved = 0, later = 0;
+			for (const call of foregroundCalls) {
+				if (call.sessionId !== activeSessionId()) continue;
+				const released = call.release();
+				if (released === "later") later += 1;
+				else if (released) moved += 1;
+			}
+			const notice = [
+				moved > 0 ? `Moved ${moved} tool call${moved === 1 ? "" : "s"} to the background.` : "",
+				later > 0 ? `${later} tool call${later === 1 ? " is" : "s are"} still starting and will move to the background once ${later === 1 ? "it" : "they"} would wait.` : "",
+			].filter(Boolean).join(" ");
+			ctx.ui.notify(notice || "Nothing to move: no tool call is waiting that can go to the background.", "info");
 		},
 	});
 	pi.registerCommand(AGENTS_COMMAND_NAME, {

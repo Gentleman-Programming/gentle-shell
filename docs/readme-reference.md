@@ -740,6 +740,7 @@ Synthetic tests prove the observer's behavior, not the cause of issue #213. A ne
 /gentle:profiles           Open the models screen on this repository's profile. Subcommands: export <name>, import, publish <name>, export-routing, restore-routing, clear.
 /gentle:persona            Switch between gentleman and neutral persona modes.
 /gentle:background-subagents  Show or set the managed background-subagents policy, with its deciding source.
+/gentle:to-background         Move the subagent calls this turn is waiting on to the background.
 /gentle:rdd                  Open the interactive RDD selector for this repository or an explicit machine-wide choice.
 /gentle:review-mode          Show or set the receipt-driven development mode (status|enable|disable).
 /gentle:status-timing        Arm, clear, or inspect session-only STATUS diagnostics (enable|disable|show).
@@ -1508,6 +1509,7 @@ The notice appears once per distinct change: further launches stay quiet until t
 | `/gentle:commands`               | Opens the command palette (default `alt+k`): a curated, grouped menu (Configuration, Session, Diagnostics, Skills) of registered Gentle commands; search and run by label. |
 | `/gentle:persona`                | Switches global persona mode, with project override support.        |
 | `/gentle:background-subagents`   | Shows or sets the managed background-subagents policy (`status\|enable\|disable`), naming the source that decided it. |
+| `/gentle:to-background`          | Moves the subagent calls the current turn is waiting on to the background, without stopping the turn or cancelling them; see [Moving a waiting subagent to the background](#moving-a-waiting-subagent-to-the-background). |
 | `/gentle:double-esc-cancel`      | Shows or sets the double-esc-cancel preference (`status\|enable\|disable`); no argument toggles it. |
 | `/gentle:animations`            | Shows or sets global animations (`status\|quality\|performance\|potato`); no argument opens a selector. |
 | `/gentle:vim`                   | Shows or sets opt-in prompt Vim mode (`status\|enable\|disable`); no argument opens a selector. |
@@ -1569,6 +1571,12 @@ Four sources can decide the policy, and the first hit wins:
 Both files use the strict shape `{"schema":"gentle-pi.background-subagents/v1","policy":"on"}`. A file that is present but malformed fails closed to `off` and is **not** skipped in favor of a lower-priority source, so a typo in the project file disables background subagents rather than silently handing the decision to the global file. The command reports that case as a warning instead of an ordinary `off`.
 
 Because the project file outranks the global one, `enable` still writes the global file but reports plainly when a project file keeps the effective policy unchanged. The resolved capability (`ready` or `absent`) reports whether `subagent_run` is actually callable in this session; a policy of `on` with capability `absent` means Gentle Agents is disabled or the retired subagents package is still installed.
+
+#### Moving a waiting subagent to the background
+
+A `mode: "task"` call makes the parent wait, so a message you queue meanwhile is read only after the subagent finishes. Run `/gentle:to-background` while it waits: every waiting `subagent_run` and `subagent_continue` call of this session returns at once, a call still being prepared returns as soon as it would wait, and the turn goes on to its next step, where the queued message is read. Nothing is cancelled or restarted.
+
+A moved task behaves like a background one from then on: its result is delivered once when it finishes, its questions arrive as messages, and stopping the turn no longer cancels it (`subagent_cancel` does). The command changes nothing and says so when no call is waiting, and it refuses in `pi -p` and `pi --mode json`, where the session ends before a later result could arrive. It works from RPC clients.
 
 ### Oversized subagent responses
 

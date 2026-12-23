@@ -1,0 +1,380 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test, { after, type TestContext } from "node:test";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import gentleAgents, { type AgentsDeps } from "../extensions/gentle-agents.ts";
+import { AgentRunner } from "../lib/agents-runner.ts";
+import { extensionCommandWorksOverRpc } from "../lib/desktop-command-rpc.ts";
+import { resolveSessionWorktree } from "../lib/session-worktree-registry.ts";
+import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
+
+// `/gentle:to-background` (odd/tasks/background-running-tools.md, S1-S6): the
+// registered tools and command drive fake children, and the assertions read
+// what the tool returned, what the parent was sent and what the child was told.
+
+const COMMAND = "gentle:to-background";
+const RESULT = "gentle-agents.result";
+const QUESTION = "gentle-agents.message";
+const NOTHING = "Nothing to move: no tool call is waiting that can go to the background.";
+
+const SLOTS = 4;
+const REMOVAL = { recursive: true, force: true, maxRetries: 5, retryDelay: 50 } as const;
+const root = realpathSync(mkdtempSync(join(tmpdir(), "to-bg-")));
+after(() => rmSync(root, REMOVAL));
+const home = join(root, "home");
+const cwd = join(root, "project");
+const configHome = join(root, "config");
+for (const dir of [join(home, ".pi", "agent", "agents"), cwd, configHome]) mkdirSync(dir, { recursive: true });
+writeFileSync(join(home, ".pi", "agent", "agents", "explore.md"), "---\ndescription: maps things\ntools: [read]\n---\nYou map things.");
+writeFileSync(join(home, ".pi", "agent", "subagents.json"), JSON.stringify({ max_concurrency: SLOTS }));
+
+interface Result { content: Array<{ text: string }>; details: { gentleAgents?: { taskId: string; requestId?: string } }; terminate?: boolean }
+type Tool = { name: string; execute(id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext): Promise<Result> };
+
+const tick = () => new Promise<void>((done) => setImmediate(done));
+async function until(check: () => boolean, what: string): Promise<void> {
+	for (let turn = 0; turn < 500; turn += 1) {
+		if (check()) return;
+		await tick();
+	}
+	assert.fail(`never happened: ${what}`);
+}
+
+async function session(t: TestContext, options: { mode?: string; overrides?: Partial<AgentsDeps>; confirm?: () => Promise<boolean>; cwd?: string } = {}) {
+	const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
+	const tools = new Map<string, Tool>();
+	const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
+	const sent: Array<{ customType: string; content: string }> = [];
+	const notices: string[] = [];
+	const children: FakeChild[] = [];
+	const state = { sessionId: "s1", idle: true, aborts: 0 };
+	const pi = {
+		events: { emit() {}, on: () => () => {} },
+		on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
+		sendMessage: (message: { customType: string; content: string }) => { sent.push(message); },
+		sendUserMessage() {}, appendEntry() {}, registerMarkdownTransformer() {}, registerMessageRenderer() {}, registerEntryRenderer() {}, registerShortcut() {},
+		registerTool: (tool: Tool) => tools.set(tool.name, tool),
+		registerCommand: (name: string, command: { handler(args: string, ctx: ExtensionContext): Promise<void> }) => commands.set(name, command.handler),
+	} as unknown as ExtensionAPI;
+	const directory = options.cwd ?? cwd;
+	const ctx = {
+		cwd: directory, hasUI: true, mode: options.mode ?? "tui", isIdle: () => state.idle, abort: () => { state.aborts += 1; }, model: undefined,
+		sessionManager: { getSessionId: () => state.sessionId, getCwd: () => directory, getEntries: () => [], getBranch: () => [], getSessionFile: () => undefined },
+		ui: { notify: (message: string) => notices.push(message), setWidget() {}, confirm: options.confirm ?? (async () => true) },
+	} as unknown as ExtensionContext;
+	let clock = 1000;
+	gentleAgents(pi, { GENTLE_PI_CONFIG_HOME: configHome, GENTLE_PI_BACKGROUND_SUBAGENTS: "off" }, {
+		runtimeMetricsPolicy: { resolve: () => { throw new Error("not configured"); } },
+		spawn: () => { const child = fakeChild(); children.push(child); return child.child; },
+		now: () => (clock += 1), schedule: () => () => {}, pi: { command: "pi", args: [] }, home,
+		resolveWorktree: (path, base) => ({ root: resolve(base, path), commonDir: "/fixture/common" }),
+		env: { PATH: process.env.PATH, GENTLE_PI_CONFIG_HOME: configHome },
+		sessionTransport: {
+			createRegistry: async () => ({ list: async () => [], listActivations: async () => [] }),
+			createListener: (registry) => ({ registry, start: async () => {}, close: async () => {} }),
+			createClient: () => ({ close() {}, sendNotification: async () => { throw new Error("inert"); } }),
+		},
+		...options.overrides,
+	});
+	const fire = async (event: string) => { for (const handler of handlers.get(event) ?? []) await handler({}, ctx); };
+	await fire("session_start");
+	t.after(() => fire("session_shutdown"));
+	// The parent is mid-turn, as it is whenever a tool call waits.
+	state.idle = false;
+	await fire("agent_start");
+	const call = (name: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+		const entry = { returned: false, result: tools.get(`subagent_${name}`)!.execute(name, params, signal, undefined, ctx) };
+		void entry.result.then(() => { entry.returned = true; }, () => { entry.returned = true; });
+		return entry;
+	};
+	return {
+		sent, notices, children, state, call, fire,
+		of: (type: string) => sent.filter((message) => message.customType === type),
+		run: (params: Record<string, unknown> = {}, signal?: AbortSignal) => call("run", { agent: "explore", task: "Map files", mode: "task", ...params }, signal),
+		toBackground: async () => { await commands.get(COMMAND)!("", ctx); },
+		spawned: (count: number) => until(() => children.length === count && children[count - 1]!.written.some((command) => command.type === "prompt"), `child ${count} started`),
+		finish: (child: FakeChild, answer: string) => {
+			child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: answer }], stopReason: "stop" }] });
+			child.emit({ type: "agent_settled" });
+		},
+		// A turn boundary delivers what was held for the busy parent.
+		boundary: async () => { for (let turn = 0; turn < 5; turn += 1) await tick(); await fire("turn_end"); await tick(); },
+	};
+}
+
+const taskIdOf = (result: Result): string => result.details.gentleAgents!.taskId;
+
+function assertReleased(result: Result): string {
+	const id = taskIdOf(result);
+	assert.match(result.content[0]!.text, new RegExp(`task ${id} keeps running in the background`));
+	assert.match(result.content[0]!.text, /completion is pushed automatically/);
+	assert.notEqual(result.terminate, true, "the turn goes on to its next step");
+	return id;
+}
+
+test("the command returns a waiting subagent_run at once and aborts, cancels or restarts nothing", async (t) => {
+	const h = await session(t);
+	const turn = new AbortController();
+	const waiting = h.run({}, turn.signal);
+	await h.spawned(1);
+	assert.equal(waiting.returned, false, "task mode waits");
+	await h.toBackground();
+	assertReleased(await waiting.result);
+	assert.deepEqual(h.notices, ["Moved 1 tool call to the background."]);
+	assert.equal(turn.signal.aborted, false);
+	assert.equal(h.state.aborts, 0);
+	assert.deepEqual(h.children[0]!.killed, []);
+	assert.equal(h.children.length, 1);
+	assert.deepEqual(h.sent, [], "nothing is sent until the task has something to say");
+	assert.equal(extensionCommandWorksOverRpc(COMMAND), true, "a desktop client may send it");
+});
+
+test("the command returns a waiting subagent_continue at once and its result arrives once", async (t) => {
+	const h = await session(t);
+	const first = h.run();
+	await h.spawned(1);
+	h.finish(h.children[0]!, "first answer");
+	const continued = h.call("continue", { task_id: taskIdOf(await first.result), prompt: "Go on" });
+	await h.spawned(2);
+	assert.equal(continued.returned, false);
+	await h.toBackground();
+	const id = assertReleased(await continued.result);
+	assert.deepEqual(h.children[1]!.killed, []);
+	h.finish(h.children[1]!, "second answer");
+	await h.boundary();
+	assert.equal(h.of(RESULT).length, 1);
+	assert.match(h.of(RESULT)[0]!.content, new RegExp(`task ${id}[^]*second answer`));
+});
+
+test("a released task delivers its result exactly once, through the completion wake", async (t) => {
+	const h = await session(t);
+	const waiting = h.run();
+	await h.spawned(1);
+	await h.toBackground();
+	const id = assertReleased(await waiting.result);
+	h.finish(h.children[0]!, "mapped");
+	await h.boundary();
+	await h.boundary();
+	assert.equal(h.of(RESULT).length, 1);
+	assert.match(h.of(RESULT)[0]!.content, new RegExp(`task ${id}[^]*mapped`));
+});
+
+test("a question asked after the release reaches the parent as a message and can be answered", async (t) => {
+	const h = await session(t);
+	const waiting = h.run();
+	await h.spawned(1);
+	await h.toBackground();
+	const id = assertReleased(await waiting.result);
+	h.children[0]!.message({ id: "q1", kind: "query", message: "Which directory?" });
+	await h.boundary();
+	assert.equal(h.of(QUESTION).length, 1);
+	assert.match(h.of(QUESTION)[0]!.content, /Which directory\?/);
+	assert.equal((await h.call("reply", { task_id: id, request_id: "q1", message: "lib" }).result).content[0]!.text, "Reply accepted for delivery.");
+	assert.deepEqual(h.children[0]!.sent.at(-1), { id: "q1", kind: "reply", message: "lib" });
+	h.finish(h.children[0]!, "mapped lib");
+	await h.boundary();
+	assert.equal(h.of(RESULT).length, 1);
+	assert.equal(h.of(QUESTION).length, 1);
+});
+
+test("cancelling a released task delivers no completion", async (t) => {
+	const h = await session(t);
+	const waiting = h.run();
+	await h.spawned(1);
+	await h.toBackground();
+	const id = assertReleased(await waiting.result);
+	assert.equal((await h.call("cancel", { task_id: id }).result).content[0]!.text, `Cancelled task ${id}.`);
+	await until(() => h.children[0]!.killed.length > 0 || h.children[0]!.child.stdin.writableEnded, "the child was stopped");
+	await h.boundary();
+	assert.deepEqual(h.of(RESULT), []);
+});
+
+test("one command releases every waiting call of a parallel batch", async (t) => {
+	const h = await session(t);
+	const batch = [h.run(), h.run()];
+	await h.spawned(2);
+	await h.toBackground();
+	const ids = (await Promise.all(batch.map((entry) => entry.result))).map(assertReleased);
+	assert.equal(new Set(ids).size, 2);
+	assert.deepEqual(h.notices, ["Moved 2 tool calls to the background."]);
+	assert.deepEqual(h.children.flatMap((child) => child.killed), []);
+	h.finish(h.children[0]!, "one");
+	h.finish(h.children[1]!, "two");
+	await h.boundary();
+	assert.equal(h.of(RESULT).length, 2);
+});
+
+test("a call in flight but not yet waiting is released as soon as it would wait", async (t) => {
+	const h = await session(t);
+	const first = h.run();
+	const command = h.toBackground();
+	assert.equal(h.children.length, 0, "the command ran before the call reached its wait");
+	await command;
+	assert.deepEqual(h.notices, ["1 tool call is still starting and will move to the background once it would wait."]);
+	assertReleased(await first.result);
+	await h.spawned(1);
+	assert.deepEqual(h.children[0]!.killed, []);
+	h.finish(h.children[0]!, "mapped");
+	await h.boundary();
+	assert.equal(h.of(RESULT).length, 1);
+
+	const later = h.run();
+	await h.spawned(2);
+	await h.boundary();
+	assert.equal(later.returned, false, "a call made after the command waits as usual");
+	h.finish(h.children[1]!, "later");
+	assert.match((await later.result).content[0]!.text, /later$/);
+});
+
+test("a command that arrives as the task finishes delivers the result exactly once", async (t) => {
+	// Finished first: the answer is already on its way inline.
+	const inline = await session(t);
+	const waitForQuery = AgentRunner.prototype.waitForQuery;
+	const late = t.mock.method(AgentRunner.prototype, "waitForQuery", function (this: AgentRunner, id: string) {
+		return waitForQuery.call(this, id).then(async (query) => { await inline.toBackground(); return query; });
+	});
+	const waiting = inline.run();
+	await inline.spawned(1);
+	inline.finish(inline.children[0]!, "mapped");
+	assert.match((await waiting.result).content[0]!.text, /mapped$/);
+	await inline.boundary();
+	assert.deepEqual(inline.of(RESULT), []);
+	assert.deepEqual(inline.notices, [NOTHING]);
+	late.mock.restore();
+
+	// Released first: the task finishes before the call has returned.
+	const wake = await session(t);
+	const released = wake.run();
+	await wake.spawned(1);
+	const command = wake.toBackground();
+	wake.finish(wake.children[0]!, "mapped");
+	await command;
+	assertReleased(await released.result);
+	await wake.boundary();
+	assert.equal(wake.of(RESULT).length, 1);
+});
+
+test("without the command task mode waits for the answer, aborting cancels, and background returns at once", async (t) => {
+	const h = await session(t);
+	const waiting = h.run();
+	await h.spawned(1);
+	await h.boundary();
+	assert.equal(waiting.returned, false);
+	h.finish(h.children[0]!, "mapped");
+	assert.match((await waiting.result).content[0]!.text, /finished\.\n\nmapped$/);
+
+	const turn = new AbortController();
+	const aborted = h.run({}, turn.signal);
+	await h.spawned(2);
+	turn.abort("interrupted");
+	assert.match((await aborted.result).content[0]!.text, /cancelled: the tool call was aborted \(interrupted\)/);
+	assert.ok(h.children[1]!.killed.length > 0);
+	await h.boundary();
+	assert.deepEqual(h.of(RESULT), []);
+
+	const background = await h.run({ mode: "background" }).result;
+	assert.match(background.content[0]!.text, /^Started explore in the background as task /);
+	await h.spawned(3);
+	h.notices.length = 0;
+	await h.toBackground();
+	assert.deepEqual(h.notices, [NOTHING], "a background task is not a waiting call");
+});
+
+test("aborting the turn after a release does not cancel the released task", async (t) => {
+	const h = await session(t);
+	const turn = new AbortController();
+	const waiting = h.run({}, turn.signal);
+	await h.spawned(1);
+	// The abort lands before the released call has even returned.
+	const command = h.toBackground();
+	turn.abort("interrupted");
+	await command;
+	assertReleased(await waiting.result);
+	await h.boundary();
+	assert.deepEqual(h.children[0]!.killed, []);
+	h.finish(h.children[0]!, "mapped");
+	await h.boundary();
+	assert.equal(h.of(RESULT).length, 1);
+	assert.match(h.of(RESULT)[0]!.content, /mapped/);
+});
+
+test("a command that arrives after the turn was aborted does not claim the cancelled task keeps running", async (t) => {
+	const h = await session(t);
+	const turn = new AbortController();
+	const waiting = h.run({}, turn.signal);
+	await h.spawned(1);
+	turn.abort("interrupted");
+	// The child has not exited yet, so its task is not finished either.
+	await h.toBackground();
+	assert.deepEqual(h.notices.filter((notice) => /^(Moved|Nothing)/.test(notice)), [NOTHING]);
+	h.children[0]!.exit(null);
+	assert.doesNotMatch((await waiting.result).content[0]!.text, /keeps running/);
+	await h.boundary();
+	assert.equal(h.of(RESULT).length, 0);
+});
+
+test("a call released during its consent still starts after the turn is aborted while it is queued", async (t) => {
+	const parent = join(root, "parent"), foreign = join(root, "foreign"), template = join(root, "template");
+	mkdirSync(template);
+	for (const path of [parent, foreign]) execFileSync("git", ["init", "--quiet", `--template=${template}`, path]);
+	const asked = Promise.withResolvers<void>(), consent = Promise.withResolvers<boolean>();
+	const h = await session(t, { cwd: parent, overrides: { resolveWorktree: resolveSessionWorktree }, confirm: () => { asked.resolve(); return consent.promise; } });
+	// Fill every slot, so the released child waits in the queue.
+	for (let slot = 0; slot < SLOTS; slot += 1) await h.run({ mode: "background" }).result;
+	await h.spawned(SLOTS);
+	const turn = new AbortController();
+	const waiting = h.run({ repository_root: foreign }, turn.signal);
+	await asked.promise;
+	await h.toBackground();
+	assert.equal(waiting.returned, false, "the consent still belongs to the user");
+	consent.resolve(true);
+	const id = assertReleased(await waiting.result);
+	turn.abort("interrupted");
+	assert.equal(h.children.length, SLOTS, "still queued when the turn is aborted");
+	h.finish(h.children[0]!, "slot free");
+	await h.spawned(SLOTS + 1);
+	h.finish(h.children[SLOTS]!, "mapped foreign");
+	await h.boundary();
+	assert.match(h.of(RESULT).filter((message) => message.content.includes(id)).map((message) => message.content).join("|"), /^[^|]*mapped foreign$/);
+});
+
+test("with nothing to release the command says so in one notice", async (t) => {
+	const h = await session(t);
+	await h.toBackground();
+	assert.deepEqual(h.notices, [NOTHING]);
+	assert.deepEqual(h.sent, []);
+	assert.equal(h.state.aborts, 0);
+});
+
+test("a call of another session is not released", async (t) => {
+	const h = await session(t);
+	const waiting = h.run();
+	await h.spawned(1);
+	h.state.sessionId = "s2";
+	await h.toBackground();
+	assert.deepEqual(h.notices, [NOTHING]);
+	h.state.sessionId = "s1";
+	await h.boundary();
+	assert.equal(waiting.returned, false);
+	h.finish(h.children[0]!, "mapped");
+	assert.match((await waiting.result).content[0]!.text, /mapped$/);
+});
+
+for (const mode of ["print", "json"]) {
+	test(`${mode} mode refuses and the call keeps waiting`, async (t) => {
+		const h = await session(t, { mode });
+		const waiting = h.run();
+		await h.spawned(1);
+		await h.toBackground();
+		assert.deepEqual(h.notices, ["Tool calls cannot move to the background in print or JSON mode: the session ends before it could receive the result."]);
+		await h.boundary();
+		assert.equal(waiting.returned, false);
+		h.finish(h.children[0]!, "mapped");
+		assert.match((await waiting.result).content[0]!.text, /mapped$/);
+		await h.boundary();
+		assert.deepEqual(h.of(RESULT), []);
+	});
+}

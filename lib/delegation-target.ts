@@ -11,14 +11,13 @@ const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+
 const clauseBoundary = /[,;]|[.!?](?=\s)/;
 
 function nextBoundary(text: string, start: number) {
-	// Skip complete quoted examples, but don't let an unmatched quote or a
-	// contraction hide the next instruction.
-	const tokens = /(["'`])|[,;]|[.!?](?=\s)/g;
+	// Quotes attached to a word or number (contractions, inch marks) cannot
+	// open a quoted example and hide a later directive.
+	const tokens = /(?<![\p{L}\p{N}])(["'`])|[,;]|[.!?](?=\s)/gu;
 	tokens.lastIndex = start;
 	for (let token; (token = tokens.exec(text));) {
 		const mark = token[1];
 		if (!mark) return token.index;
-		if (mark === "'" && token.index > 0 && /[\p{L}\p{N}]/u.test(text[token.index - 1]!)) continue;
 		const end = text.indexOf(mark, tokens.lastIndex);
 		if (end !== -1) tokens.lastIndex = end + 1;
 	}

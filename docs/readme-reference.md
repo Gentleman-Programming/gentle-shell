@@ -1535,6 +1535,8 @@ Ordinary idle decisions retain Pi's 15% continuation assumption. When the active
 
 Completion remains push-driven through `gentle-agents.result`. Retain the task ID, end the parent turn when independent work is done, and never sleep or periodically poll status/results to maintain cache or detect completion. Status inspection is for a concrete orchestration decision, not a heartbeat.
 
+A failed subagent RPC handler reports `[AGENT_RPC_EVENT_FAILED]` with the processing stage and a known event type (otherwise `unknown`). Include those fields when reporting a failure. The diagnostic omits the original exception and payload.
+
 ### Background subagents policy
 
 The background loop guard checks for eight identical cycles of one to four tool calls on tool completion. It stops rapid loops when the last eight cycle completions average less than 10 seconds apart. Otherwise, it stops polling after 15 minutes without a change in inputs or results, measured from the first unchanged observation. A changed result breaks the pattern. Fast polling can still look like a loop; there is no separate timer.

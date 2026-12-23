@@ -47,7 +47,7 @@ function literalEnd(text: string, start: number, mark: string): number | undefin
 			const next = text.indexOf(mark, i + 1);
 			// A closing mark after padding or punctuation can precede another quotation.
 			// A lone later closer instead belongs to a competing argument.
-			if (next !== -1 && !(/[\s=:]/.test(before) && /[\s,;.!?]/.test(after)
+			if (next !== -1 && !(/[\s([{=:]/.test(before) && /[\s,;.!?]/.test(after)
 				&& /[\s([{=:]/.test(text[next - 1]) && text.includes(mark, next + 1))) return;
 		}
 		return i + 1;

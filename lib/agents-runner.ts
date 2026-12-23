@@ -145,6 +145,7 @@ export interface TaskRequest {
 	mode: AgentMode;
 	cwd: string;
 	parentSessionId: string;
+	confirmedWorkspace?: string;
 	model: ModelRef | undefined;
 	thinking: string | undefined;
 	/** Ordered fallbacks for when `model` runs out or keeps failing; only models the user chose. */
@@ -945,6 +946,7 @@ export class AgentRunner {
 			explicitLabel: taskLabel("", request.label) || undefined,
 			cwd: request.cwd,
 			parentSessionId: request.parentSessionId,
+			...(request.confirmedWorkspace === undefined ? {} : { confirmedWorkspace: request.confirmedWorkspace }),
 			status: TASK_STATUS.QUEUED,
 			createdAt: now,
 			startedAt: null,

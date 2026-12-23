@@ -3137,6 +3137,11 @@ for (const change of ["none", "replace", "init", "init-here"]) {
 			if (change !== "none") {
 				const failure = await h.tools.get("subagent_result")!.execute("failure", { task_id: taskId }, undefined, undefined, ctx);
 				assert.match(failure.content[0].text, /The inherited workspace changed after confirmation\./);
+				if (change === "init") {
+					renameSync(join(fixture, ".git"), join(fixture, "transient"));
+					await run.execute("retry", { agent: "explore", task: "repo: /otro para comparar", mode: "background" }, undefined, undefined, ctx);
+					assert.equal(runtime.children.length, 3, "rejected transient Git discovery must not bind the session");
+				}
 			}
 		} finally {
 			await h.fire("session_shutdown", ctx);
@@ -3216,6 +3221,11 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch('Check the 12" display; cwd: /elsewhere; compare the 14" model'), /workspace_root/);
 		const example = 'Explain the text "example, cwd: /elsewhere" without changing directories.';
 		await assert.rejects(dispatch('Explain "' + '\\"'.repeat(8192) + '; cwd: /elsewhere'), /workspace_root/);
+		for (const suffix of ["(", "[", "{"]) {
+			const task = `Explain "example, cwd: /elsewhere${suffix}" and "ok"`;
+			assert.equal(((await dispatch(task)).details.gentleAgents as { cwd: string }).cwd, root);
+			await assert.rejects(dispatch(task + "; cwd: /elsewhere"), /workspace_root/);
+		}
 		for (const trailing of ['Explain "example, cwd: /elsewhere " and "ok"', 'Explain " example, cwd: /elsewhere " and "ok"', 'Explain "example, cwd: /elsewhere:" and "ok"']) {
 			assert.equal(((await dispatch(trailing)).details.gentleAgents as { cwd: string }).cwd, root);
 			await assert.rejects(dispatch(trailing + "; cwd: /elsewhere"), /workspace_root/);
@@ -3265,7 +3275,7 @@ for (const tools of ["write", "edit", "bash", ""]) {
 }
 
 for (const phase of ["resolve", "spawn"]) {
-	for (const location of ["here", "ancestor", "replace-git"]) {
+	for (const location of ["here", "ancestor", "replace-git", "replace-metadata"]) {
 		test(`confirmed workspace rejects late Git drift (${phase}, ${location})`, async () => {
 			const parent = realpathSync(mkdtempSync(join(tmpdir(), "late-git-")));
 			const root = join(parent, "project");
@@ -3275,8 +3285,9 @@ for (const phase of ["resolve", "spawn"]) {
 				mkdirSync(root);
 				runtime.deps.resolveWorktree = resolveSessionWorktree;
 				const initGit = () => execFileSync("git", ["init", "--quiet", "--template=", location === "ancestor" ? parent : root]);
-				if (location === "replace-git") initGit();
+				if (location.startsWith("replace-")) initGit();
 				const init = () => {
+					if (location === "replace-metadata") renameSync(join(root, ".git"), join(parent, "old-git"));
 					if (location === "replace-git") {
 						renameSync(root, join(parent, "old"));
 						mkdirSync(root);
@@ -4138,7 +4149,7 @@ test("writer admission names /reload after git init replaces the session reposit
 	} finally { unbind(); await h.fire("session_shutdown", ctx); }
 });
 
-for (const scenario of ["implicit-worker", "explicit-worker", "implicit-gentle-ai-worker", "explicit-gentle-ai-worker", "scope", "task", "mode", "model", "profile-model", "profile-valid", "foreign", "nested", "repository", "print", "cancelled", "missing", "off", "shutdown", "replacement", "changed-id", "during-cancel", "docs", "read-only", "review", "jd"] as const) {
+for (const scenario of ["confirm-accept", "confirm-deny", "implicit-worker", "explicit-worker", "implicit-gentle-ai-worker", "explicit-gentle-ai-worker", "scope", "task", "mode", "model", "profile-model", "profile-valid", "foreign", "nested", "repository", "print", "cancelled", "missing", "off", "shutdown", "replacement", "changed-id", "during-cancel", "docs", "read-only", "review", "jd"] as const) {
 	test(`bounded writer executor admission before bootstrap: ${scenario}`, async t => {
 		const fixture = realpathSync(mkdtempSync(join(root, "writer-admission-")));
 		const project = join(fixture, "project");
@@ -4185,6 +4196,17 @@ for (const scenario of ["implicit-worker", "explicit-worker", "implicit-gentle-a
 		const agent = scenario.includes("gentle-ai-worker") ? "gentle-ai-worker" : scenario === "read-only" ? "explore" : scenario === "review" ? "reviewer" : scenario === "jd" ? "jd-fix-agent" : "worker";
 		const task = `Implement source\n## Allowed edit surfaces\n${scenario === "docs" ? "odd/tasks/feature.md" : "src/app.ts"}\n## Return\nReport`;
 		const params = { agent, task: scenario === "scope" ? "No surface" : scenario === "task" ? 42 : task, mode: scenario === "mode" ? "invalid" : "background", ...(scenario.startsWith("explicit") ? { workspace_root: project } : {}), ...(scenario === "nested" ? { workspace_root: join(project, "nested") } : {}), ...(scenario === "foreign" ? { workspace_root: fixtureHome } : {}), ...(scenario === "repository" ? { repository_root: fixtureHome } : {}) };
+		if (scenario.startsWith("confirm-")) {
+			let prompts = 0;
+			ctx.ui.confirm = async () => ++prompts === 1 || scenario === "confirm-accept";
+			const result = h.tools.get("subagent_run")!.execute("admission", { ...params, task: "repo: /otro para comparar\n" + task }, abort.signal, undefined, ctx);
+			if (scenario === "confirm-accept") await result;
+			else await assert.rejects(result, /Ambiguous repo label/);
+			assert.equal(calls, 1);
+			assert.equal(prompts, 2);
+			assert.equal(runtime.children.length, scenario === "confirm-accept" ? 1 : 0);
+			return;
+		}
 		const accepted = scenario.startsWith("implicit-") || scenario.startsWith("explicit-") || scenario === "profile-valid" || ["docs", "read-only", "review", "jd"].includes(scenario);
 		const result = h.tools.get("subagent_run")!.execute("admission", params, abort.signal, undefined, ctx);
 		if (accepted) await result; else await assert.rejects(result);
@@ -4279,6 +4301,48 @@ for (const explicit of [false, true]) {
 		const taskId = (result.details.gentleAgents as { taskId: string }).taskId;
 		assert.match((await h.tools.get("subagent_status")!.execute("status", { task_id: taskId }, undefined, undefined, ctx)).content[0].text, /completed/);
 		assert.equal(h.entries.some(entry => entry.customType === REVIEW_REMINDER_RECEIPT), false, "spawn registration is not mutation evidence");
+	});
+}
+
+for (const change of ["none", "here", "ancestor", "metadata"]) {
+	test(`continued confirmed workspace preserves identity (${change})`, async () => {
+		const fixture = realpathSync(mkdtempSync(join(tmpdir(), "confirmed-continue-")));
+		const project = join(fixture, "project");
+		const h = fakePi(), runtime = deps();
+		const { ctx } = fakeContext();
+		const init = (path: string) => execFileSync("git", ["init", "--quiet", "--template=", path]);
+		try {
+			mkdirSync(project);
+			if (change === "metadata") init(project);
+			runtime.deps.resolveWorktree = resolveSessionWorktree;
+			gentleAgents(h.pi, {}, runtime.deps);
+			ctx.sessionManager.getCwd = () => project;
+			await h.fire("session_start", ctx);
+			let result = await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "repo: /otro para comparar", mode: "background" }, undefined, undefined, ctx);
+			for (let n = 0; n < 2; n++) {
+				await tick();
+				const child = runtime.children[n];
+				child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "mapped" }] }] });
+				child.emit({ type: "agent_settled" });
+				await tick();
+				if (n === 1 && change !== "none") {
+					if (change === "metadata") renameSync(join(project, ".git"), join(fixture, "old-git"));
+					init(change === "ancestor" ? fixture : project);
+				}
+				const task_id = (result.details.gentleAgents as { taskId: string }).taskId;
+				const next = h.tools.get("subagent_continue")!.execute("follow", { task_id, prompt: "Follow up", mode: "background" }, undefined, undefined, ctx);
+				if (n === 1 && change !== "none") {
+					await assert.rejects(next, /inherited workspace changed/i);
+					assert.equal(runtime.children.length, 2);
+				} else {
+					result = await next;
+					assert.equal(runtime.children.length, n + 2);
+				}
+			}
+		} finally {
+			await h.fire("session_shutdown", ctx);
+			rmSync(fixture, TEST_DIR_REMOVAL);
+		}
 	});
 }
 

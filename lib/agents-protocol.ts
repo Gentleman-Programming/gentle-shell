@@ -158,6 +158,8 @@ export interface TaskRecord {
 	explicitLabel?: string;
 	cwd: string;
 	parentSessionId: string;
+	/** A restriction on continuations, never a grant to register a new repository. */
+	confirmedWorkspace?: string;
 	status: TaskStatus;
 	createdAt: number;
 	startedAt: number | null;

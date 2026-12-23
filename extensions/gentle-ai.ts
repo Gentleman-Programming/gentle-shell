@@ -2380,6 +2380,7 @@ interface BashCommandPolicy {
 		yoloActive: boolean,
 		autoGate?: () => Promise<ToolCallEventResult | undefined>,
 		superYoloActive?: boolean,
+		configHome?: string,
 	) => Promise<ToolCallEventResult | undefined>;
 }
 
@@ -2388,8 +2389,8 @@ const BASH_COMMAND_POLICIES: readonly BashCommandPolicy[] = [
 		name: "runtime-guardrails",
 		// Thin adapter preserving confirmCommand's async signature; the guard
 		// logic itself stays byte-identical inside confirmCommand.
-		evaluate: async (command, ctx, events, herdrLifecycle, yoloActive, autoGate, superYoloActive) =>
-			confirmCommand(command, ctx, events, herdrLifecycle, yoloActive, autoGate, superYoloActive),
+		evaluate: async (command, ctx, events, herdrLifecycle, yoloActive, autoGate, superYoloActive, configHome) =>
+			confirmCommand(command, ctx, events, herdrLifecycle, yoloActive, autoGate, superYoloActive, configHome),
 	},
 ];
 
@@ -3131,6 +3132,10 @@ async function confirmCommand(
 	yoloActive = false,
 	autoGate?: () => Promise<ToolCallEventResult | undefined>,
 	superActive = false,
+	// Config home resolved from the caller's permission environment: tests
+	// inject an isolated `processEnv`, so guardrail reads must not fall back
+	// to the global process.env-derived home (yolo test isolation).
+	configHome?: string,
 ): Promise<ToolCallEventResult | undefined> {
 	if (superActive) {
 		// Sensitive-path and delivered-test guards already ran before this call;
@@ -3143,7 +3148,7 @@ async function confirmCommand(
 		}
 		return autoGate?.();
 	}
-	const guardrailsConfig = loadRuntimeGuardrailsConfig(ctx.cwd);
+	const guardrailsConfig = loadRuntimeGuardrailsConfig(ctx.cwd, { gentlePiConfigHome: configHome });
 	const evaluation = evaluateGuardedCommand(command, guardrailsConfig);
 	const pushVariant = gitPushPermissionVariant(command);
 	// Configuration provenance is distinct from legacy autonomy resolution, which
@@ -3151,7 +3156,7 @@ async function confirmCommand(
 	// cannot waive a restriction from either user or project configuration layer.
 	const waivableKeys = evaluation.matches.map((match) => match.key).filter((key) => YOLO_WAIVABLE_KEYS.has(key));
 	const configuredRestriction = yoloActive && waivableKeys.length > 0
-		? yoloConfiguredRestriction(ctx.cwd, waivableKeys) : undefined;
+		? yoloConfiguredRestriction(ctx.cwd, waivableKeys, { gentlePiConfigHome: configHome }) : undefined;
 	const classification = evaluation.action === "block" || configuredRestriction === "block"
 		? "block" : configuredRestriction ?? evaluation.action;
 
@@ -3176,7 +3181,7 @@ async function confirmCommand(
 	// ask/block rule or the independent data-loss confirmation.
 	if (autoGate && !evaluation.dataLoss) {
 		let explicit = false;
-		for (const path of [join(gentleAiConfigHome(), "runtime-guardrails.json"), join(ctx.cwd, ".pi", "gentle-ai", "runtime-guardrails.json")]) {
+		for (const path of [join(configHome ?? gentleAiConfigHome(), "runtime-guardrails.json"), join(ctx.cwd, ".pi", "gentle-ai", "runtime-guardrails.json")]) {
 			try {
 				if (!existsSync(path)) continue;
 				const settings: unknown = JSON.parse(readFileSync(path, "utf8"));
@@ -3246,7 +3251,10 @@ async function confirmCommand(
  * to return a verdict terminates evaluation with that verdict, while an
  * `undefined` from a policy defers to the remaining policies. `yoloActive`
  * threads the session YOLO state through to every policy, and `autoGate`
- * threads the Auto permission-mode gate the same way. The optional
+ * threads the Auto permission-mode gate the same way. `configHome` threads
+ * the config home resolved from the caller's permission environment, so
+ * guardrail reads honor an isolated `processEnv` injected by tests; in
+ * production it resolves to the same default home. The optional
  * `policies` argument exists for tests and future composition; production
  * callers use the default ordered list.
  */
@@ -3259,9 +3267,10 @@ async function evaluateBashPolicies(
 	policies: readonly BashCommandPolicy[] = BASH_COMMAND_POLICIES,
 	autoGate?: () => Promise<ToolCallEventResult | undefined>,
 	superYoloActive = false,
+	configHome?: string,
 ): Promise<ToolCallEventResult | undefined> {
 	for (const policy of policies) {
-		const verdict = await policy.evaluate(command, ctx, events, herdrLifecycle, yoloActive, autoGate, superYoloActive);
+		const verdict = await policy.evaluate(command, ctx, events, herdrLifecycle, yoloActive, autoGate, superYoloActive, configHome);
 		if (verdict !== undefined) return verdict;
 	}
 	return undefined;
@@ -14466,6 +14475,7 @@ function createGentleAiExtensionForTesting(
 			BASH_COMMAND_POLICIES,
 			autoGate,
 			superYoloActive,
+			gentlePiConfigHome(permissionEnvironment),
 		);
 		if (commandDenied) return commandDenied;
 		if (primaryToolCall) await warnUnreviewedDelivery(nativeReviewCli, ctx, command);

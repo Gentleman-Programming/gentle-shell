@@ -24,7 +24,7 @@ import {
 	resolveCanonicalCandidateBase,
 	type NativeCandidateProjectionDescriptor,
 } from "../lib/review-candidate-view.ts";
-import { assertCandidateOwnerParent, assertTrustedWindowsOwner, prepareCandidateOwnerParent, removeCandidateOwner, setWindowsAclAuthorityForTesting, sweepCandidateOwners, validatePrivateWindowsDacl, validatePrivateWindowsOwner, WindowsDaclValidationError, WindowsOwnerValidationError, type CandidateViewOwner } from "../lib/review-candidate-view-owner.ts";
+import { assertCandidateOwnerParent, assertTrustedWindowsOwner, prepareCandidateOwnerParent, removeCandidateOwner, setWindowsAclAuthorityForTesting, sweepCandidateOwners, validatePrivateWindowsDacl, validatePrivateWindowsOwner, windowsChildEnvironment, WindowsDaclValidationError, WindowsOwnerValidationError, type CandidateViewOwner } from "../lib/review-candidate-view-owner.ts";
 
 function git(cwd: string, ...arguments_: string[]): string {
 	return execFileSync("git", arguments_, { cwd, encoding: "utf8" }).trim();
@@ -105,6 +105,34 @@ function mockOwnerProbe(t: test.TestContext, code?: string): void {
 		return true;
 	});
 }
+
+test("windowsChildEnvironment removes every case-variant of SystemRoot and windir, keeping one canonical key each", () => {
+	const base: NodeJS.ProcessEnv = { SYSTEMROOT: "spoofed", SystemRoot: "real-root", WINDIR: "spoofed-windir", windir: "real-windir", PATH: "preserved", GENTLE_PI_CANDIDATE_OWNER_PATH: "kept" };
+	const result = windowsChildEnvironment(base, { SystemRoot: "C:\\WINDOWS" });
+	assert.deepEqual(Object.keys(result).filter((key) => key.toLowerCase() === "systemroot"), ["SystemRoot"]);
+	assert.equal(result.SystemRoot, "C:\\WINDOWS");
+	assert.deepEqual(Object.keys(result).filter((key) => key.toLowerCase() === "windir"), ["windir"]);
+	assert.equal(result.windir, "real-windir");
+	assert.equal(result.PATH, "preserved");
+	assert.equal(result.GENTLE_PI_CANDIDATE_OWNER_PATH, "kept");
+	// The caller's environment object is never mutated.
+	assert.deepEqual(base, { SYSTEMROOT: "spoofed", SystemRoot: "real-root", WINDIR: "spoofed-windir", windir: "real-windir", PATH: "preserved", GENTLE_PI_CANDIDATE_OWNER_PATH: "kept" });
+});
+
+test("windowsChildEnvironment preserves the canonical-cased value when only a variant is present, and is a no-op for empty input", () => {
+	const canonicalPreferred = windowsChildEnvironment({ SYSTEMROOT: "spoofed", SystemRoot: "real-root" });
+	assert.deepEqual(Object.keys(canonicalPreferred).filter((key) => key.toLowerCase() === "systemroot"), ["SystemRoot"]);
+	assert.equal(canonicalPreferred.SystemRoot, "real-root");
+	const variantOnly = windowsChildEnvironment({ SYSTEMROOT: "C:\\ONLY-UPPER", WINDIR: "C:\\ONLY-WINDIR" });
+	assert.equal(variantOnly.SystemRoot, "C:\\ONLY-UPPER");
+	assert.equal(variantOnly.windir, "C:\\ONLY-WINDIR");
+	assert.equal(windowsChildEnvironment({ SYSTEMROOT: undefined, systemroot: "C:\\LOWER" }).SystemRoot, "C:\\LOWER");
+	assert.deepEqual(windowsChildEnvironment({}), {});
+	assert.deepEqual(windowsChildEnvironment({ PATH: "only-path" }), { PATH: "only-path" });
+	const overriddenVariant = windowsChildEnvironment({ windir: "old" }, { WINDIR: "C:\\NEW" });
+	assert.deepEqual(Object.keys(overriddenVariant).filter((key) => key.toLowerCase() === "windir"), ["windir"]);
+	assert.equal(overriddenVariant.windir, "C:\\NEW");
+});
 
 test("candidate ownership is private and durable before the view is cloned; ordinary cleanup removes its marker", (t) => {
 	const cwd = repository(t);

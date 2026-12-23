@@ -22,9 +22,14 @@ type PiPrettyExtension = (pi: unknown, deps?: unknown) => unknown;
 
 let piPrettyExtensionPromise: Promise<PiPrettyExtension> | undefined;
 
+// Reuse is optional: a file that cannot be read is just not a match.
 function fileIdentity(path: string | URL): string | undefined {
-	const entry = statSync(path, { bigint: true, throwIfNoEntry: false });
-	return entry && `${entry.dev}:${entry.ino}`;
+	try {
+		const { dev, ino } = statSync(path, { bigint: true });
+		return `${dev}:${ino}`;
+	} catch {
+		return undefined;
+	}
 }
 
 // Native imports inside pi-pretty bypass Pi's extension aliases. Reuse the

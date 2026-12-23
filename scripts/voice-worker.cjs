@@ -1,10 +1,11 @@
 "use strict";
 // Voice dictation worker (S1-S3). lib/voice-session.ts runs this file as its own
 // Node process, so capture callbacks, the blocking recognizer load and the decode
-// never run inside Gentle AI. It speaks JSON lines: stdin receives one `start`
+// never run inside Gentle AI. It speaks JSON lines: stdin receives a `start`
 // request, then `stop` or `cancel`; stdout carries `recording`, `transcribing`,
 // and one final `result` or `error`. Errors carry a closed code only, never a
-// message, path or native error text.
+// message, path or native error text. Desktop sends `start-desktop` per take;
+// only a successful take leaves a recognizer waiting for the next request.
 //
 // Capture starts as soon as the runtime files pass validation and node-cpal is
 // loaded, so the first words are recorded. The model digests are then verified
@@ -85,7 +86,7 @@ function parseStart(message) {
 		if (typeof message?.[key] === "boolean") baseKeys.push(key);
 	}
 	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
-	if (message.schema !== SCHEMA || message.type !== "start" || !TARGETS.includes(message.target)) fail("invalid-request");
+	if (message.schema !== SCHEMA || !["start", "start-desktop"].includes(message.type) || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
 	const { runtime, model } = message;
 	if (!hasExactKeys(runtime, ["root", "files"]) || !hasExactKeys(model, ["root", "files"])) fail("invalid-request");
@@ -280,7 +281,8 @@ function resample(input, fromRate) {
 }
 
 class WorkerSession {
-	constructor(io, exit) {
+	constructor(io, exit, warm) {
+		this.warm = warm;
 		this.io = io;
 		this.exit = exit;
 		this.state = "waiting";
@@ -312,18 +314,31 @@ class WorkerSession {
 		if (this.partialTimer) clearTimeout(this.partialTimer);
 		this.verification.abort();
 		await this.closeStream();
+		this.recorder = undefined;
 		if (final) this.send(final);
-		this.exit(final?.type === "error" ? 1 : 0);
+		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text) {
+			this.exit(0, { request: this.request, recognizer: this.recognizer });
+		} else {
+			this.exit(final?.type === "error" ? 1 : 0);
+		}
 	}
 
 	async closeStream() {
 		const stream = this.stream;
 		this.stream = undefined;
-		if (stream) await Promise.resolve(stream.close()).catch(() => {});
+		if (!stream) return;
+		try {
+			await stream.close();
+		} catch {
+			// Never park a worker whose device may still be open.
+			if (this.state === "transcribing" && this.request.type === "start-desktop") fail("capture");
+		}
 	}
 
 	async handle(message) {
-		if (this.state === "waiting") return this.begin(parseStart(message));
+		if (this.state === "waiting" && !(this.warm && ["stop", "cancel"].includes(message?.type))) {
+			return this.begin(parseStart(message));
+		}
 		if (!hasExactKeys(message, ["schema", "type"]) || message.schema !== SCHEMA) fail("invalid-request");
 		if (message.type === "cancel") return this.end(undefined);
 		if (message.type === "stop") {
@@ -351,6 +366,15 @@ class WorkerSession {
 		// A cancel can arrive during any await; each step re-checks before going on.
 		await validateRuntime(request.runtime, io.uid, usePulse ? [PULSE_ENTRY, pulseNative(request.target)] : []);
 		if (this.state !== "loading") return;
+		if (this.warm) {
+			const previous = this.warm.request;
+			if (request.type !== previous.type || request.numThreads !== previous.numThreads ||
+				JSON.stringify(request.runtime) !== JSON.stringify(previous.runtime) ||
+				JSON.stringify(request.model) !== JSON.stringify(previous.model)) fail("invalid-request");
+			// Both decode paths still await this take's model verification.
+			this.recognizer = this.warm.recognizer;
+			this.warm = undefined;
+		}
 		this.request = request;
 		this.partials = request.partials === true;
 		let cpal;
@@ -527,7 +551,7 @@ class WorkerSession {
 	}
 }
 
-// Runs one dictation session. `io` supplies stdin, stdout, exit, the module
+// Runs one worker process. `io` supplies stdin, stdout, exit, the module
 // loader, an optional file reader (`openRead`, fs.createReadStream by default)
 // and the process facts, so tests can drive the worker in-process with
 // fake modules; the real entry point below passes Node's own.
@@ -535,17 +559,23 @@ class WorkerSession {
 function runVoiceWorker(io) {
 	return new Promise((resolve) => {
 		let buffered = "";
-		const session = new WorkerSession(io, (code) => {
+		const finish = (code, warm) => {
+			if (warm) {
+				session = new WorkerSession(io, finish, warm);
+				return;
+			}
 			io.input.removeListener("data", onData);
 			io.input.removeListener("end", onEnd);
 			io.exit(code);
 			resolve();
-		});
+		};
+		let session = new WorkerSession(io, finish);
 		// Messages are handled as they arrive, not queued: a cancel must reach the
 		// session while it is still validating or loading.
 		const dispatch = (handler) => {
+			const current = session;
 			try {
-				void Promise.resolve(handler()).catch((error) => session.fail(error));
+				void Promise.resolve(handler()).catch((error) => current.fail(error));
 			} catch (error) {
 				void session.fail(error);
 			}

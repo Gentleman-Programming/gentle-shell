@@ -354,7 +354,9 @@ export async function runReviewCoordinator(value: unknown, deps: ReviewCoordinat
   let capture = await invoke(tool, parameters);
   if (capture.outcome === "reviewer-model-run-forecast") {
    if (await deps.presentForecast?.(capture) !== true) return finish("forecast", capture);
-   capture = await invoke(tool, { ...parameters, reviewerRunAcknowledged: true });
+   const forecastId = record(capture.cost_forecast).forecast_id;
+   capture = await invoke(tool, { ...parameters, reviewerRunAcknowledged: true,
+    ...(typeof forecastId === "string" ? { reviewerForecastId: forecastId } : {}) });
   }
   // A group whose every reviewer result was admitted without a closing event
   // reports native-reviewer-group-status-reconciled after the facade's own

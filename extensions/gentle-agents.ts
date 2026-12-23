@@ -77,7 +77,7 @@ import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
 import { OrchestratorStateCache } from "../lib/orchestrator-state.ts";
 import { TODO_PROGRESS_EVENT, type TodoProgress } from "../lib/shell-todo.ts";
 import { normalizeTaskSubject } from "../lib/orchestrator-alias.ts";
-import { decodeWorkDescriptor } from "../lib/orchestrator-work.ts";
+import { decodeWorkDescriptor, InvalidWorkDescriptor } from "../lib/orchestrator-work.ts";
 import { validateWorkFilter, searchPublishedWork } from "../lib/orchestrator-work-search.ts";
 import { OrchestratorScopeCache, type RepositoryFact } from "../lib/orchestrator-scope.ts";
 import { createRpcActivityPublisher, type RpcActivityPublisher } from "../lib/agents-rpc-publisher.ts";
@@ -90,7 +90,7 @@ import { CARD_TONE, cachedCard, cardAwaitingResult, cardBodyRows, cardBottom, ca
 import { openInExternalEditor } from "./gentle-shell.ts";
 import { gentlePiConfigHome } from "../lib/agent-home.ts";
 import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
-import { allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
+import { writerDispatchPrompt, allowedEditSurfaces, inheritAllowedEditSurfaces, isBoundedWriter, isDevelopmentSurface, isGenericBoundedWriter, prepareBoundSessionRepository, rejectUnscopedBoundedWriterDispatch, safeBootstrapDirectory, sessionRepositoryAuthority } from "../lib/bounded-writer-admission.ts";
 import { CHILD_METRICS_EVENT, CHILD_METRICS_REVOKED, childEvent, launchSelection, type LaunchSelection } from "../lib/runtime-metrics-children.ts";
 import { runtimeMetricsEnvAllows, type RuntimeMetricsPolicyDeps } from "../lib/runtime-metrics-policy.ts";
 import { NOTIFICATION_ATTENTION_EVENT, publishTaskStatusChanges } from "../lib/notification-events.ts";
@@ -843,6 +843,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			return ref?.provider ? ctx.modelRegistry?.find(ref.provider, ref.id) : undefined;
 		};
 		fallback = createOrchestratorFallback({
+			sessionId,
 			chain: () => {
 				const configHome = gentlePiConfigHome(deps.env);
 				const resolution = resolveSessionProfile({ sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.sessionManager.getCwd(), configHome, resolveWorktree: deps.resolveWorktree, env: deps.env });
@@ -2886,7 +2887,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (existsSync(fastPath)) extensions.extensionPaths = [...new Set([...(extensions.extensionPaths ?? []), fastPath])];
 		}
 		const activeMcpTools = typeof pi.getAllTools === "function"
-			? pi.getAllTools().map((tool) => tool.name).filter((name) => name.startsWith("mcp__"))
+			? pi.getAllTools().filter(tool => tool.name.startsWith("mcp__"))
 			: undefined;
 		const request: TaskRequest = {
 			agent,
@@ -2896,7 +2897,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			mode,
 			cwd: target ?? parentWorktreeRoot,
 			parentSessionId,
-			...(activeMcpTools && activeMcpTools.length > 0 ? { mcpTools: activeMcpTools } : {}),
+			...(activeMcpTools && activeMcpTools.length > 0 ? {
+				mcpTools: activeMcpTools.map(tool => tool.name),
+				mcpNamespaces: new Map(activeMcpTools.flatMap(tool => tool.namespace ? [[tool.name, tool.namespace.name] as const] : [])),
+			} : {}),
 			...(admittedModel === undefined ? {} : { beforeSpawn: () => {
 				if (!current()) throw new Error("Writer session changed before spawn.");
 				registry.validate(originalCwd);
@@ -3527,19 +3531,38 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		{
 			required: ["agent", "task"],
 			properties: {
-				agent: { type: "string", description: "Subagent name from subagent_list_agents." },
-				task: { type: "string", description: "What the subagent must do, self-contained." },
-				label: { type: "string", description: "Three to six words naming the work for the agents card, e.g. 'map footer data sources'." },
+				agent: { type: "string", description: "From subagent_list_agents." },
+				task: { type: "string", description: "Self-contained task." },
+				allowed_edit_surfaces: { type: "array", items: { type: "string" }, minItems: 1, description: "worker/gentle-ai-worker: replaces Markdown. Relative paths/globs; backtick spaces." },
+				label: { type: "string", description: "Card title (3-6 words)." },
 				context: { type: "string", description: "Optional extra context appended to the task." },
-				work: workDescriptorSchema,
+				// Pi validates before execute and includes rejected input in errors.
+				// Let the strict decoder below handle advisory metadata instead.
+				work: { description: workDescriptorSchema.description
+					+ " Optional object: area and topic strings, tags (unique strings), refs ({kind: issue/pr/task, repository: host/owner/repo, id: string})."
+					+ " Invalid classification is ignored with a warning for local runs. For explicit root selectors, correct or omit it before launch." },
 				workspace_root: { type: "string", description: "Optional canonical main or linked Git worktree within the parent's clone only; exclusive with repository_root." },
-				repository_root: { type: "string", description: "Optional canonical independent Git repository; needs direct interactive session-scoped consent before queueing; exclusive with workspace_root." },
+				repository_root: { type: "string", description: "Separate Git root; interactive session-scoped consent before queueing." },
 				mode: { type: "string", enum: ["task", "background"], description: "Default: agent mode, then policy on: interactive/RPC background; off or print/JSON: configured default. Print/JSON reject background." },
 			},
 		},
 		async (params, ctx, signal) => {
 			requireSessionProfileAuthority(ctx.sessionManager);
-			const work = Object.hasOwn(params, "work") ? decodeWorkDescriptor(params.work) : undefined;
+			let workWarning: string | undefined;
+			const work = (() => {
+				if (!Object.hasOwn(params, "work")) return undefined;
+				try {
+					return decodeWorkDescriptor(params.work);
+				} catch (error) {
+					if (!(error instanceof InvalidWorkDescriptor)) throw error;
+					// Keep explicit destination changes fail-closed before consent.
+					if (params.repository_root || params.workspace_root) {
+						throw new Error(`invalid-published-state: ${error.guidance}. Correct or omit work before launch.`);
+					}
+					workWarning = `Optional work classification ignored: ${error.guidance}. Do not relaunch just to set metadata.`;
+					return undefined;
+				}
+			})();
 			const manager = ctx.sessionManager, sessionId = manager.getSessionId();
 			if (typeof params.agent !== "string" || !params.agent.trim() || typeof params.task !== "string" || !params.task.trim() || (params.context !== undefined && typeof params.context !== "string") || (params.label !== undefined && typeof params.label !== "string")) throw new Error("Subagent dispatch requires a named agent, non-empty task and string context/label.");
 			if (params.mode !== undefined && params.mode !== AGENT_MODE.TASK && params.mode !== AGENT_MODE.BACKGROUND) throw new Error("Subagent mode must be task or background.");
@@ -3562,7 +3585,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const repositoryRoot = typeof params.repository_root === "string" && params.repository_root !== "" ? params.repository_root : undefined;
 			const publication: { status: "recorded" | "unavailable" } = { status: "unavailable" };
 			const current = () => ctx.sessionManager === manager && manager.getSessionId() === sessionId && !!activeTransportFor(ctx);
-			const result = await launch(ctx, await buildRequest(ctx, agent, String(params.task ?? ""), typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
+			const result = await launch(ctx, await buildRequest(ctx, agent, writerDispatchPrompt(params, params.task), typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
 				try {
 					if (!current()) return;
 					const state = stateCache.get(manager)?.state ?? {};
@@ -3570,6 +3593,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					if (current()) publication.status = "recorded";
 				} catch { /* Optional metadata cannot invalidate an allocated task. */ }
 			} : undefined);
+			if (workWarning) {
+				return { ...result, content: [...result.content, { type: "text", text: workWarning }],
+					details: { ...result.details, workPublication: { status: "ignored" } } };
+			}
 			if (!work) return result;
 			if (!current()) publication.status = "unavailable";
 			const note = publication.status === "recorded"

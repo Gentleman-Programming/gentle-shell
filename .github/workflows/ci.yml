@@ -138,6 +138,14 @@ jobs:
         with:
           version: 11.1.1
 
+      # Again, now that pnpm is there, for its cache.
+      - name: Restore the pnpm cache
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
       - name: Install dependencies
         if: ${{ !cancelled() }}
         run: pnpm install --frozen-lockfile

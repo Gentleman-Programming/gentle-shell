@@ -377,21 +377,6 @@ test("memoized identity still observes removal, nested repositories and expiry",
 	assert.equal(calls, 4, "a missing repository is never memoized, so bootstrap is observed at once");
 });
 
-test("a memoized identity observes Git config edits that move the root", (t) => {
-	const f = fixture(t);
-	const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { env: worktreeGitEnvironment(), stdio: "pipe" });
-	const resolver = memoizeWorktreeResolver(resolveSessionWorktreeWithGit, { now: () => 0 });
-	git(f.main, "config", "extensions.worktreeConfig", "true");
-	const narrow = join(f.dir, "narrow");
-	mkdirSync(narrow);
-	assert.equal(resolver(f.linked, f.linked)?.root, f.linked);
-	git(f.linked, "config", "--worktree", "core.worktree", narrow);
-	assert.equal(resolver(f.linked, f.linked)?.root, realpathSync(narrow), "the config of one linked worktree");
-	assert.equal(resolver(f.main, f.main)?.root, f.main);
-	git(f.main, "config", "core.worktree", narrow);
-	assert.equal(resolver(f.main, f.main)?.root, realpathSync(narrow), "the config of the clone");
-});
-
 test("Windows root spelling accepts forward slashes as the native separator only (gentle-shell#2314)", () => {
 	// Git prints C:/repo while realpath returns C:\\repo; both name the same root.
 	assert.equal(nativeRootSpelling("C:/path/to/sibling-repo", "win32"), "C:\\path\\to\\sibling-repo");

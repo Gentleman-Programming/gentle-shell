@@ -10,7 +10,7 @@ import { Type } from "typebox";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { isTempTarget, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_TARGETS_ENV } from "../lib/path-consent-fence.ts";
 import type { PermissionMode } from "../lib/permission-mode-policy.ts";
-import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
+import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, resolveSessionWorktree, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 import { PARENT_SUPER_YOLO_ENV } from "../lib/yolo-session-policy.ts";
 
 // path-consent-reads-and-children S1: only write and edit ask, so the dialog names one scope.
@@ -678,4 +678,18 @@ test("a symlink in the parent session scratch resolves to its real target", { sk
 	writeFileSync(real, "fixture");
 	symlinkSync(real, join(f.parent, "link.md"));
 	assert.deepEqual(await f.call("write", { path: join(f.parent, "link.md"), content: "fixture" }), headless(real));
+});
+
+test("a root memoized by another extension never stands in for the current consent boundary", async (t) => {
+	const f = fixture(t);
+	const narrow = join(f.repo, "narrow");
+	mkdirSync(narrow);
+	assert.equal(resolveSessionWorktree(f.repo, f.repo)?.root, f.repo);
+	f.git("config", "core.worktree", narrow);
+	const target = join(f.repo, "notes.md");
+	isolateFixedTempRoots(t, f.temp, target, f.config);
+	assert.deepEqual(await f.call("write", { path: target, content: "x" }), declined);
+	assert.deepEqual(f.prompts, [prompt("write", target)]);
+	assert.equal(await f.call("write", { path: join(narrow, "notes.md"), content: "x" }), undefined, "the current root still needs no consent");
+	assert.equal(f.prompts.length, 1);
 });

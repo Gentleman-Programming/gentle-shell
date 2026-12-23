@@ -34,7 +34,7 @@ import { boundedFindingClaims, parseReviewCoordinatorInput, runReviewCoordinator
 import { StatusTimingDiagnostics } from "../lib/status-timing-diagnostics.ts";
 import { isOddPhase, oddPhaseRegistry, ODD_PHASES } from "../lib/odd-phase.ts";
 import { shellEnabled } from "../lib/shell-bar.ts";
-import { resolveSessionWorktree, SESSION_GIT_DRIFT_RECOVERY, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
+import { clearSessionWorktreeMemo, resolveSessionWorktree, SESSION_GIT_DRIFT_RECOVERY, SessionWorktreeRegistry, toolWorktreePath } from "../lib/session-worktree-registry.ts";
 import { canonicalizeTarget, clearPathGrants, isGrantedPathTarget, isTempTarget, isWithinPath, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_TITLE, recordPathGrant } from "../lib/path-consent-fence.ts";
 import { declareReviewRelayHandshake } from "../lib/review-relay-contract.ts";
 import { execFileSync } from "node:child_process";
@@ -14206,6 +14206,9 @@ function createGentleAiExtensionForTesting(
 		let target: string;
 		try { target = canonicalizeTarget(path, cwd, toolName); }
 		catch { return { block: true, reason: "Gentle AI safety policy cannot safely resolve the requested path." }; }
+		// This boundary decides whether consent is needed: ask Git now rather than
+		// trust a root that another extension memoized.
+		clearSessionWorktreeMemo();
 		const worktree = resolveSessionWorktree(sessionCwd, sessionCwd);
 		// Files outside a Git checkout use the session directory as their boundary.
 		let root = worktree?.root ?? sessionCwd;

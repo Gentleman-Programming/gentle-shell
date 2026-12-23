@@ -14,7 +14,7 @@ import { publishForeignSessionChange } from "../lib/session-change-capture.ts";
 import { grantedChildPaths, PATH_CONSENT_PARENT_ASKS_ENV, recordRepositoryRootGrant } from "../lib/path-consent-fence.ts";
 import { discoverYoloUiAdapter, isSuperYoloSession, PARENT_SUPER_YOLO_ENV } from "../lib/yolo-session-policy.ts";
 import { requireDelegationSelector } from "../lib/delegation-target.ts";
-import { SESSION_GIT_DRIFT_RECOVERY, SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, SessionWorktreeRegistry, nativeRootSpelling, resolveSessionWorktree, type WorktreeResolver } from "../lib/session-worktree-registry.ts";
+import { SESSION_GIT_DRIFT_RECOVERY, SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, SessionWorktreeRegistry, clearSessionWorktreeMemo, nativeRootSpelling, resolveSessionWorktree, type WorktreeResolver } from "../lib/session-worktree-registry.ts";
 import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
 import { createPromptQueue } from "../lib/prompt-queue.ts";
@@ -1003,6 +1003,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (!worktrees || worktreeManager !== ctx.sessionManager || worktrees.sessionId !== ctx.sessionManager.getSessionId()) {
 			worktrees?.close();
 			worktreeManager = ctx.sessionManager;
+			// The session pins this answer, so it must come from Git, not from what
+			// another extension memoized.
+			clearSessionWorktreeMemo();
 			worktreeAuthority = sessionRepositoryAuthority(ctx.sessionManager.getCwd(), deps.resolveWorktree);
 			worktrees = new SessionWorktreeRegistry(pi, ctx.sessionManager, ctx.sessionManager.getCwd(), deps.resolveWorktree);
 		}

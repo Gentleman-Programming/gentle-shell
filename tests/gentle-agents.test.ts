@@ -6,7 +6,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pendingReviewMutation, pendingReviewMutationProfiles, REVIEW_REMINDER_RECEIPT } from "../lib/review-reminder-receipt.ts";
-import { SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, resolveSessionWorktree } from "../lib/session-worktree-registry.ts";
+import { SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, clearSessionWorktreeMemo, resolveSessionWorktree } from "../lib/session-worktree-registry.ts";
 import { installSessionChangeCapture } from "../lib/session-change-capture.ts";
 import { SessionChanges, type SessionChangeEvidence } from "../lib/session-changes.ts";
 import test, { after, afterEach, before, mock } from "node:test";
@@ -3238,6 +3238,31 @@ test("a frozen session profile routes a foreign repository launch over that repo
 	await h.tools.get("subagent_run")!.execute("foreign-frozen", { agent: "explore", task: "Map", repository_root: foreign, mode: "background" }, undefined, undefined, ctx);
 	await tick();
 	assert.equal(runtime.spawned[0]?.[runtime.spawned[0]!.indexOf("--model") + 1], "openai/session-model:low", "the session profile wins over the foreign pin");
+});
+
+test("binding a session pins the current Git identity, not one memoized by another extension", async (t) => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "bind-identity-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const home = join(root, "home"), definitions = join(home, ".pi", "agent", "agents"), cwd = join(root, "repo", "narrow");
+	for (const path of [definitions, cwd]) mkdirSync(path, { recursive: true });
+	writeFileSync(join(definitions, "worker.md"), "---\ndescription: fixture\nmodel: offline/good\n---\nFixture");
+	execFileSync("git", ["init", "--quiet", join(root, "repo")]);
+	assert.equal(resolveSessionWorktree(cwd, cwd)?.root, join(root, "repo"));
+	execFileSync("git", ["-C", join(root, "repo"), "config", "core.worktree", cwd]);
+	const h = fakePi(), runtime = deps();
+	Object.assign(runtime.deps, { home, resolveWorktree: resolveSessionWorktree });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx } = fakeContext();
+	Object.assign(ctx, { cwd, modelRegistry: { find: () => ({ provider: "offline", id: "good" }) } });
+	ctx.sessionManager.getCwd = () => cwd;
+	await h.fire("session_start", ctx);
+	const unbind = bindSessionRepositoryPreparation(ctx.sessionManager, cwd, async () => true, () => true);
+	t.after(async () => { unbind(); await h.fire("session_shutdown", ctx); await tick(); });
+	// What the memo's expiry does later: the next lookup asks Git again.
+	clearSessionWorktreeMemo();
+	await h.tools.get("subagent_run")!.execute("bound", { agent: "worker", task: "Implement\n## Allowed edit surfaces\nsrc/app.ts\n## Return\nReport", mode: "background" }, undefined, undefined, ctx);
+	await tick();
+	assert.equal(runtime.children.length, 1);
 });
 
 test("foreign child Changes require successful target-bound tool evidence, never model claims or sibling writes", async () => {

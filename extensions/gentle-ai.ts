@@ -79,6 +79,7 @@ import type {
 	ToolResultEvent,
 	ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
+import { parseArgs } from "@earendil-works/pi-coding-agent";
 import { Text, isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { resolveGentlePiAgentHome, gentlePiConfigHome } from "../lib/agent-home.ts";
 import {
@@ -7497,7 +7498,7 @@ async function runProfilesPanelAction(
 				result.source === "local"
 					? [
 						`el Gentleman pinned profile "${result.name}" for this clone in ${sanitizeTerminalText(pinPath)}.`,
-						"Subagent launches in this repository resolve that profile at launch; the orchestrator and every other repository keep their global routing. Choose Stop using in this repo in the profile menu (▾) to unpin.",
+						"New sessions in this repository start on that profile, orchestrator included; this session keeps its model, and other repositories keep their routing. Choose Stop using in this repo in the profile menu (▾) to unpin.",
 					].join("\n")
 					: [
 						`el Gentleman declared profile "${result.name}" for this worktree in ${sanitizeTerminalText(pinPath)}.`,
@@ -13901,9 +13902,13 @@ function createGentleAiExtensionForTesting(
 			// nor leave the outcome unreported. Checked before and after the await.
 			try {
 				if (!current()) return;
+				// #4035: Pi does not tell extensions that `--model` chose the model, so read
+				// it as Pi does. It wins for the whole run, like Pi keeps it across /new.
 				const note = orchestrator?.model
-					? await switchLiveOrchestrator(ctx, pi, orchestrator, current)
-						|| "\nThe profile's orchestrator model is invalid; this session keeps its current model."
+					? parseArgs(process.argv.slice(2)).model
+						? "\n--model was given, so this session keeps that model instead of the profile's orchestrator."
+						: await switchLiveOrchestrator(ctx, pi, orchestrator, current)
+							|| "\nThe profile's orchestrator model is invalid; this session keeps its current model."
 					: `\nprofile "${startupProfile.name}" has no orchestrator model; this session keeps its current model.`;
 				if (!current()) return;
 				// A headless session (pi -p) has no notify surface: the startup note

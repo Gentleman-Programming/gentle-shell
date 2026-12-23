@@ -3163,6 +3163,12 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		const result = await dispatch(reference);
 		assert.equal((result.details.gentleAgents as { cwd: string }).cwd, root);
 		assert.equal(runtime.children.length, 1);
+		for (const flag of ["r", "b", "f", "color=red"]) {
+			const quoted = `Explain "example, cwd: /elsewhere; flag ${flag}" and "ok"`;
+			const accepted = await dispatch(quoted);
+			assert.equal((accepted.details.gentleAgents as { cwd: string }).cwd, root);
+			await assert.rejects(dispatch(quoted + "; cwd: /elsewhere"), /workspace_root/);
+		}
 		await assert.rejects(dispatch(String.raw`Explain "a\"b". cwd: "/elsewhere"`), /workspace_root/);
 		await assert.rejects(dispatch("Explain r'sample!'. cwd: '/elsewhere'"), /workspace_root/);
 		await assert.rejects(dispatch('Explain r"sample!". cwd: "/elsewhere"'), /workspace_root/);
@@ -3180,6 +3186,8 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; compare the '80s music'."), /workspace_root/);
 		await assert.rejects(dispatch("Compare '90s music. cwd: /elsewhere. Include '80s music."), /workspace_root/);
 		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print(r"ok")'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print(r"./file")'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print(r" ok")'), /workspace_root/);
 		await assert.rejects(dispatch(String.raw`Read "C:\dir\"; cwd: /elsewhere; print "ok"`), /workspace_root/);
 		const suffix = await dispatch('Explain "example, cwd: /elsewhere"s. cwd: "./elsewhere"');
 		assert.equal((suffix.details.gentleAgents as { cwd: string }).cwd, root);

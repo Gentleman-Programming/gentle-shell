@@ -10,25 +10,34 @@ const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+
 
 const clauseBoundary = /[,;]|[.!?](?=\s)/;
 
+// Only a complete literal shields clause separators. An ambiguous mark
+// before another quoted argument must leave the intervening prose visible.
+function literalEnd(text: string, start: number, mark: string): number | undefined {
+	const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(start, start + 3));
+	for (let i = start; i < text.length; i++) {
+		if (!windowsPath && text[i] === "\\" && (text[i + 1] === mark || text[i + 1] === "\\")) {
+			i++;
+			continue;
+		}
+		if (text[i] !== mark) continue;
+		const before = text[i - 1];
+		const after = text[i + 1];
+		if (mark === "'" && /\p{L}/u.test(before) && /\p{L}/u.test(after ?? "")) continue;
+		// Prefer a new argument over pairing a stray mark across clauses,
+		// even when the new argument starts with whitespace or punctuation.
+		if (/[\s([{=:]/.test(before) && after && text.includes(mark, i + 1)) return;
+		return i + 1;
+	}
+}
+
 function nextBoundary(text: string, start: number) {
-	// A prose quote can protect a comma, never a sentence boundary. A
-	// quoted destination path has already been consumed before 'start'.
 	const tokens = /(?<![\p{N}/])(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?,;](?:\s|$))|[,;]|[.!?](?=\s)/giu;
 	tokens.lastIndex = start;
 	for (let token; (token = tokens.exec(text));) {
 		const mark = token[1];
 		if (!mark) return token.index;
-		const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(tokens.lastIndex, tokens.lastIndex + 3));
-		for (let i = tokens.lastIndex; i < text.length; i++) {
-			if (text[i] === ";" || (/[.!?]/.test(text[i]) && /\s/.test(text[i + 1] ?? ""))) break;
-			if (!windowsPath && text[i] === "\\" && (text[i + 1] === mark || text[i + 1] === "\\")) { i++; continue; }
-			if (text[i] !== mark) continue;
-			// An apostrophe within a word is not a closing delimiter.
-			if (mark === "'" && /\p{L}/u.test(text[i - 1]) && /\p{L}/u.test(text[i + 1] ?? "")) continue;
-			const opensArgument = /[\s([{=:]/.test(text[i - 1]) && !/[\s,;.!?)]/.test(text[i + 1] ?? " ");
-			if (!opensArgument) tokens.lastIndex = i + 1;
-			break;
-		}
+		const end = literalEnd(text, tokens.lastIndex, mark);
+		if (end !== undefined) tokens.lastIndex = end;
 	}
 	return -1;
 }

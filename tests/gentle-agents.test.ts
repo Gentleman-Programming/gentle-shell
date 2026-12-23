@@ -3170,6 +3170,8 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch('Read "dir"/file; cwd: /elsewhere; print "ok"'), /workspace_root/);
 		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print "ok"'), /workspace_root/);
 		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print " (ok)"'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character, cwd: /elsewhere, print " (ok)"'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character, cwd: /elsewhere, print("./file")'), /workspace_root/);
 		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print("/file")'), /workspace_root/);
 		await assert.rejects(dispatch("Explain the ' character; cwd: /elsewhere; print ' (ok)'"), /workspace_root/);
 		await assert.rejects(dispatch('Review /"/; cwd: /elsewhere; print("ok")'), /workspace_root/);
@@ -3187,6 +3189,12 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch(padded + " cwd: /elsewhere"), /workspace_root/);
 		const local = await dispatch(padded);
 		assert.equal((local.details.gentleAgents as { cwd: string }).cwd, root);
+		for (const delimiter of [";", ".", "!", "?"]) {
+			const quoted = `Explain "example${delimiter} cwd: /elsewhere" without changing directories.`;
+			await assert.rejects(dispatch(quoted + " cwd: /elsewhere"), /workspace_root/);
+			const accepted = await dispatch(quoted);
+			assert.equal((accepted.details.gentleAgents as { cwd: string }).cwd, root);
+		}
 	} finally {
 		await h.fire("session_shutdown", ctx);
 		rmSync(root, TEST_DIR_REMOVAL);

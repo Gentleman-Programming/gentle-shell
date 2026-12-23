@@ -3,8 +3,8 @@
 // Node process, so capture callbacks, the blocking recognizer load and the decode
 // never run inside Gentle AI. It speaks JSON lines: stdin receives one `start`
 // request, then `stop` or `cancel`; stdout carries `recording`, `transcribing`,
-// and one final `result` or `error`. Errors carry a closed code only, never a
-// message, path or native error text.
+// optional `partial` and `level` messages, and one final `result` or `error`.
+// Errors carry a closed code only, never a message, path or native error text.
 //
 // Capture starts as soon as the runtime files pass validation and node-cpal is
 // loaded, so the first words are recorded. The model digests are then verified
@@ -49,6 +49,8 @@ const QUIET_RMS = 0.005; // About -46 dBFS on normalized mono audio.
 // never while a previous decode is still running.
 const PARTIAL_INTERVAL_MS = 1500;
 const PARTIAL_MIN_NEW_SECONDS = 1.2;
+// Live microphone level for the push-to-talk meter: one RMS per this much audio.
+const LEVEL_SECONDS = 0.1;
 const SAFE_SEGMENT = /^[A-Za-z0-9@_][A-Za-z0-9._@+-]*$/;
 // Integer formats are scaled to [-1, 1]; unsigned formats are centred first.
 const SAMPLE_FORMATS = {
@@ -81,7 +83,7 @@ const isInteger = (value, min, max) => Number.isSafeInteger(value) && value >= m
 
 function parseStart(message) {
 	const baseKeys = ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"];
-	for (const key of ["partials", "stopOnSilence"]) {
+	for (const key of ["partials", "stopOnSilence", "levels"]) {
 		if (typeof message?.[key] === "boolean") baseKeys.push(key);
 	}
 	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
@@ -201,9 +203,14 @@ class DesktopSilence {
 }
 
 // Collects interleaved device frames as mono samples at the device rate.
+// With `onLevel`, reports the RMS (0..1) of every LEVEL_SECONDS of audio.
 class MonoRecorder {
-	constructor(config, maxSamples, stopOnSilence) {
+	constructor(config, maxSamples, stopOnSilence, onLevel) {
 		if (stopOnSilence) this.silence = new DesktopSilence(config.sampleRate);
+		this.onLevel = onLevel;
+		this.levelWindow = Math.round(config.sampleRate * LEVEL_SECONDS);
+		this.levelCount = 0;
+		this.levelEnergy = 0;
 		this.config = config;
 		this.format = SAMPLE_FORMATS[config.sampleFormat];
 		this.maxSamples = maxSamples;
@@ -221,6 +228,7 @@ class MonoRecorder {
 			for (let channel = 0; channel < channels; channel++) sum += (Number(data[frame * channels + channel]) - offset) / scale;
 			const value = sum / channels;
 			mono[frame] = Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+			if (this.onLevel) this.level(mono[frame]);
 			if (this.silence?.push(mono[frame])) {
 				this.chunks.push(mono.subarray(0, frame + 1));
 				this.length += frame + 1;
@@ -230,6 +238,14 @@ class MonoRecorder {
 		this.chunks.push(mono);
 		this.length += frames;
 		return this.length === this.maxSamples ? "limit" : undefined;
+	}
+
+	level(sample) {
+		this.levelEnergy += sample * sample;
+		if (++this.levelCount < this.levelWindow) return;
+		this.onLevel(Math.round(Math.sqrt(this.levelEnergy / this.levelCount) * 1000) / 1000);
+		this.levelCount = 0;
+		this.levelEnergy = 0;
 	}
 
 	samples() {
@@ -419,7 +435,10 @@ class WorkerSession {
 			throw error instanceof WorkerFailure ? error : new WorkerFailure("unsupported-input");
 		}
 		const maxSamples = Math.ceil((config.sampleRate * maxRecordingMs) / 1000);
-		this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence);
+		const onLevel = this.request.levels ? (rms) => {
+			if (this.state === "recording") this.send({ type: "level", rms });
+		} : undefined;
+		this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence, onLevel);
 		try {
 			// The native layer holds the stream weakly; this session keeps it alive.
 			this.stream = await convenience.createInputStream({

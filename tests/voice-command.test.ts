@@ -10,6 +10,7 @@ import { VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA } from "../lib/voice-setting
 import { VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionState, type VoiceTranscript } from "../lib/voice-session.ts";
 import { VOICE_COMMAND_NAME, type VoiceCommandDeps, type VoiceDictation } from "../lib/voice-command.ts";
 import type { PushToTalkTimers } from "../lib/voice-push-to-talk.ts";
+import { voiceMeter } from "../lib/voice-meter.ts";
 
 // /gentle:voice through its registered command, with fake UI, acquisition and
 // session adapters: nothing here downloads, loads native code or opens a
@@ -126,9 +127,11 @@ class FakeSession implements VoiceDictation {
 	readonly started = deferred<void>();
 	readonly result = deferred<VoiceTranscript>();
 	readonly onStateChange: (state: VoiceSessionState) => void;
-	constructor(onStateChange: (state: VoiceSessionState) => void, maxRecordingMs?: number) {
+	readonly onLevel: ((rms: number) => void) | undefined;
+	constructor(onStateChange: (state: VoiceSessionState) => void, maxRecordingMs?: number, onLevel?: (rms: number) => void) {
 		this.onStateChange = onStateChange;
 		this.maxRecordingMs = maxRecordingMs;
+		this.onLevel = onLevel;
 		this.result.promise.catch(() => {});
 	}
 	emit(state: VoiceSessionState) {
@@ -215,7 +218,7 @@ function harness(overrides: { platform?: string; arch?: string; installed?: bool
 		installModel: async (options) => { calls.push("install:model"); installs.push({ kind: "model", options: options as unknown as Record<string, unknown> }); return install("model", options); },
 		createSession: (options) => {
 			calls.push(`session:${options.target}`);
-			const session = new FakeSession(options.onStateChange, options.maxRecordingMs);
+			const session = new FakeSession(options.onStateChange, options.maxRecordingMs, options.onLevel);
 			sessions.push(session);
 			return session;
 		},
@@ -851,4 +854,58 @@ test("a hold right after a word keeps one space before the pasted transcript", a
 	await until(() => session.calls.includes("stop"));
 	session.result.resolve({ text: "there", truncated: false });
 	await until(() => ui.editor() === "draft: hi there");
+});
+
+test("a hold drives the prompt meter from recording to transcribing and clears it after the paste", async () => {
+	const h = harness({ installed: true, pushToTalk: true });
+	const pi = register(h);
+	const ui = fakeContext();
+	await startSession(pi, ui);
+	const session = await holdUntilRecording(h, ui);
+	assert.equal(voiceMeter.current?.state, "recording");
+	session.onLevel?.(0.5);
+	assert.deepEqual(voiceMeter.current?.levels, [0.5]);
+	h.clock.advance(RELEASE);
+	await until(() => session.calls.includes("stop"));
+	assert.equal(voiceMeter.current?.state, "transcribing");
+	session.result.resolve({ text: "hola", truncated: false });
+	await until(() => ui.editor() === "draft: hola");
+	await until(() => voiceMeter.current === undefined);
+});
+
+test("Esc during a hold clears the prompt meter, and /gentle:voice never shows it", async () => {
+	const h = harness({ installed: true, pushToTalk: true });
+	const pi = register(h);
+	const ui = fakeContext();
+	await startSession(pi, ui);
+	await holdUntilRecording(h, ui);
+	assert.equal(voiceMeter.current?.state, "recording");
+	ui.type(ESC);
+	await until(() => voiceMeter.current === undefined);
+	await until(() => ui.statuses.at(-1) === undefined);
+	const command = harness({ installed: true });
+	const commandPi = register(command);
+	const commandUi = fakeContext({ select: pick(/start dictation/i) });
+	const { done, session } = await startDictation(command, commandPi, commandUi);
+	assert.equal(session.onLevel, undefined);
+	assert.equal(voiceMeter.current, undefined);
+	commandUi.component()!.handleInput!(ESC);
+	await done;
+});
+
+test("session shutdown clears the prompt meter before the held dictation settles", async () => {
+	const h = harness({ installed: true, pushToTalk: true });
+	const pi = register(h);
+	const ui = fakeContext();
+	await startSession(pi, ui);
+	const session = await holdUntilRecording(h, ui);
+	assert.equal(voiceMeter.current?.state, "recording");
+	await pi.fire("session_shutdown");
+	assert.equal(voiceMeter.current, undefined, "cleared before the outcome settles");
+	const newer = voiceMeter.start();
+	session.result.resolve({ text: "late", truncated: false });
+	await tick();
+	await tick();
+	assert.equal(voiceMeter.current, newer, "the old hold does not clear a newer meter");
+	voiceMeter.clear();
 });

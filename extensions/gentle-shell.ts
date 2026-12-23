@@ -48,6 +48,7 @@ import { GentleAiDevBinaryOverrideError, resolveGentleAiDevBinaryOverride } from
 import { DOUBLE_ESC_CANCEL_HINT, floatPromptRow, framePromptLines, panelPromptRow, resolvePromptLayout, IDLE_ESC_CLEAR_HINT, PANEL_BUTTON, PROMPT_HINT, PROMPT_STATE, SHELL_PULSE_MS, SHELL_PULSE_WATCHDOG_MS, withPromptHint, workingTick, type PromptState } from "../lib/shell-prompt.ts";
 import { stripAnsi } from "../lib/terminal-theme.ts";
 import { oddPhaseRegistry } from "../lib/odd-phase.ts";
+import { renderVoiceMeter, spliceVoiceMeter, voiceMeter } from "../lib/voice-meter.ts";
 import { CLAUDE_BRIDGE_PROVIDER, priceBridgeMessage } from "../lib/bridge-cost.ts";
 import { inferOddPhase } from "../lib/odd-phase-inference.ts";
 import { gpuiOwnsGit, isInteractiveMode } from "../lib/rpc-host.ts";
@@ -1413,8 +1414,10 @@ export class GentlePromptEditor extends CustomEditor {
 		const layout = resolvePromptLayout(width, cardStyle(), this.deps.bg, this.deps.panelChrome?.() ?? false);
 		this.floatMouseLayout = layout.background || layout.panel ? layout : undefined;
 		const inner = layout.nativeWidth;
-		const lines = super.render(inner);
-		if (this.getText() === "" && lines.length === 3) lines[1] = withPromptHint(lines[1], PROMPT_HINT, this.deps.fg);
+		// A push-to-talk hold draws its live microphone meter at the cursor.
+		const meter = voiceMeter.current;
+		const lines = meter ? spliceVoiceMeter(super.render(inner), renderVoiceMeter(meter, this.deps.now(), this.animationPolicy === "potato", this.deps.fg)) : super.render(inner);
+		if (!meter && this.getText() === "" && lines.length === 3) lines[1] = withPromptHint(lines[1], PROMPT_HINT, this.deps.fg);
 		const state = this.promptState === PROMPT_STATE.WORKING && this.deps.pending() ? PROMPT_STATE.QUEUED : this.promptState;
 		// Neon keeps the shell's border role; float follows Pi's live public
 		// borderColor callback so thinking/bash mode accents survive.
@@ -1606,6 +1609,7 @@ function installPrompt(
 		// run at all under the "potato" animation policy. Register this session's
 		// redraw so a phase reported by the tool is visible immediately.
 		oddPhaseRegistry.setRenderRequest(ctx.sessionManager.getSessionId(), () => tui.requestRender());
+		voiceMeter.setRenderRequest(() => tui.requestRender());
 		onCreated(prompt);
 		return prompt;
 	};

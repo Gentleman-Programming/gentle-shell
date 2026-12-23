@@ -128,6 +128,9 @@ export interface VoiceSessionOptions {
 	// Live partials (S3): when set, the worker re-decodes while recording and
 	// each text so far arrives here. The TUI leaves it unset: no partials.
 	onPartial?: (text: string) => void;
+	// Live microphone level (RMS, 0..1) about every 100 ms while recording, for
+	// the push-to-talk meter. Unset: the worker sends no levels.
+	onLevel?: (rms: number) => void;
 	// The pinned manifests are the default; overriding them selects other
 	// installed components under the same voice home, as the installer allows.
 	manifests?: { model?: VoiceModelManifest; runtime?: VoiceRuntimeManifest };
@@ -136,11 +139,11 @@ export interface VoiceSessionOptions {
 	nodeVersion?: string;
 }
 
-type WorkerMessage = { type: "recording" } | { type: "transcribing" } | { type: "partial"; text: string } | { type: "result"; text: string; truncated: boolean } | { type: "error"; code: WorkerErrorCode };
+type WorkerMessage = { type: "recording" } | { type: "transcribing" } | { type: "partial"; text: string } | { type: "level"; rms: number } | { type: "result"; text: string; truncated: boolean } | { type: "error"; code: WorkerErrorCode };
 
 const hasExactKeys = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 
-// Accepts only the four known messages with exactly their fields.
+// Accepts only the known messages with exactly their fields.
 function parseWorkerLine(line: string): WorkerMessage | undefined {
 	let value: unknown;
 	try {
@@ -158,6 +161,9 @@ function parseWorkerLine(line: string): WorkerMessage | undefined {
 		case "partial":
 			if (!hasExactKeys(record, ["schema", "type", "text"]) || typeof record.text !== "string" || record.text.length > MAX_TEXT) return undefined;
 			return { type: "partial", text: record.text };
+		case "level":
+			if (!hasExactKeys(record, ["schema", "type", "rms"]) || typeof record.rms !== "number" || !(record.rms >= 0 && record.rms <= 1)) return undefined;
+			return { type: "level", rms: record.rms };
 		case "result":
 			if (!hasExactKeys(record, ["schema", "type", "text", "truncated"]) || typeof record.text !== "string" || record.text.length > MAX_TEXT || typeof record.truncated !== "boolean") return undefined;
 			return { type: "result", text: record.text, truncated: record.truncated };
@@ -325,6 +331,7 @@ export class VoiceSession {
 			target,
 			partials: this.options.onPartial !== undefined,
 			...(this.options.stopOnSilence ? { stopOnSilence: true } : {}),
+			...(this.options.onLevel ? { levels: true } : {}),
 			maxRecordingMs: this.options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs,
 			numThreads: VOICE_SESSION_DEFAULTS.numThreads,
 			runtime: { root, files: runtime.packages.flatMap((pkg) => pkg.requiredFiles.map((file) => `node_modules/${pkg.name}/${file}`)) },
@@ -359,8 +366,9 @@ export class VoiceSession {
 			while ((newline = buffered.indexOf("\n")) !== -1) {
 				const line = buffered.slice(0, newline);
 				buffered = buffered.slice(newline + 1);
-				const message = ++lines <= MAX_LINES && line.length <= MAX_LINE ? parseWorkerLine(line) : undefined;
-				if (message) this.onMessage(message);
+				// Level lines arrive every 100 ms for the whole recording; they do not count.
+				const message = line.length <= MAX_LINE ? parseWorkerLine(line) : undefined;
+				if (message && (message.type === "level" || ++lines <= MAX_LINES)) this.onMessage(message);
 				else this.abort("protocol");
 			}
 			if (buffered.length > MAX_LINE) this.abort("protocol");
@@ -405,6 +413,9 @@ export class VoiceSession {
 				// Live text so far; only meaningful while recording. Without a
 				// callback (the TUI) partials are dropped, never an error.
 				if (this.currentState === "recording") this.options.onPartial?.(message.text);
+				return;
+			case "level":
+				if (this.currentState === "recording") this.options.onLevel?.(message.rms);
 				return;
 			case "result":
 				if (this.currentState !== "transcribing") return this.abort("protocol");

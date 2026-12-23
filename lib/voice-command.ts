@@ -5,6 +5,7 @@ import { PARAKEET_MODEL_MANIFEST, VOICE_NOTICES, voiceRuntimeManifest, type Voic
 import { installVoiceModel, installVoiceRuntime, readVoiceStatus, VoiceInstallError, type VoiceComponentStatus, type VoiceInstallErrorCode, type VoiceInstallProgress, type VoiceInstallResult } from "./voice-install.ts";
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformDiagnosis, type VoicePlatformProbe } from "./voice-platform.ts";
 import { SpaceHoldDetector, type PushToTalkOptions } from "./voice-push-to-talk.ts";
+import { voiceMeter, type VoiceMeter } from "./voice-meter.ts";
 import { createVoiceSession, VOICE_SESSION_DEFAULTS, VoiceSessionError, type VoiceSessionErrorCode, type VoiceSessionState, type VoiceTranscript } from "./voice-session.ts";
 import { readVoiceMaxRecordingMinutes, readVoicePushToTalk, writeVoicePushToTalk } from "./voice-settings.ts";
 import { pushToTalkStatus, VoiceDictationView, VoiceProgressView, type VoiceViewTheme } from "./voice-ui.ts";
@@ -49,7 +50,7 @@ export interface VoiceCommandDeps {
 	readStatus?: (target: VoiceTarget) => Promise<VoiceStatusSnapshot>;
 	installRuntime?: (options: VoiceInstallRequest & { target: VoiceTarget }) => Promise<VoiceInstallResult>;
 	installModel?: (options: VoiceInstallRequest) => Promise<VoiceInstallResult>;
-	createSession?: (options: { target: VoiceTarget; maxRecordingMs: number; onStateChange(state: VoiceSessionState): void }) => VoiceDictation;
+	createSession?: (options: { target: VoiceTarget; maxRecordingMs: number; onStateChange(state: VoiceSessionState): void; onLevel?(rms: number): void }) => VoiceDictation;
 	settings?: { read(): boolean; write(enabled: boolean): void; readMaxRecordingMinutes?(): number | undefined };
 	pushToTalk?: PushToTalkOptions;
 }
@@ -138,7 +139,7 @@ function deliver(ctx: ExtensionContext, result: Outcome, platform: string, start
 // One dictation session driven to an Outcome. stop() and cancel() settle only
 // after the worker has exited; a transcript that lands while cancelling is
 // dropped. A release before recording starts waits for recording.
-function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession"]>, target: VoiceTarget, maxRecordingMs: number, onState: (state: VoiceSessionState) => void) {
+function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession"]>, target: VoiceTarget, maxRecordingMs: number, onState: (state: VoiceSessionState) => void, onLevel?: (rms: number) => void) {
 	let settled = false;
 	let stopping = false;
 	let cancelled = false;
@@ -172,7 +173,7 @@ function runDictation(createSession: NonNullable<VoiceCommandDeps["createSession
 			/* the observer is advisory */
 		}
 	};
-	const session = createSession({ target, maxRecordingMs, onStateChange });
+	const session = createSession({ target, maxRecordingMs, onStateChange, ...(onLevel ? { onLevel } : {}) });
 	return {
 		session,
 		outcome,
@@ -537,7 +538,14 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 			}
 		};
 		const maxRecordingMs = resolveRecordingLimit();
-		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => status(pushToTalkStatus(state)));
+		// The prompt meter shows the live level at the cursor; the footer status stays.
+		let shown: VoiceMeter | undefined;
+		const meter = (state: VoiceSessionState) => {
+			if (!live()) return;
+			if (state === "recording") shown = voiceMeter.start();
+			else if (state === "transcribing") voiceMeter.set("transcribing");
+		};
+		const dictation = runDictation(createSession, target, maxRecordingMs, (state) => { status(pushToTalkStatus(state)); meter(state); }, (rms) => voiceMeter.push(rms));
 		run.abort = dictation.cancel;
 		current.hold = { release: dictation.stop, cancel: dictation.cancel };
 		status(pushToTalkStatus("starting"));
@@ -549,6 +557,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 			run.abort = () => {};
 			current.hold = undefined;
 			status(undefined);
+			if (shown) voiceMeter.clear(shown);
 		}
 	};
 
@@ -580,6 +589,7 @@ export function registerVoiceCommand(pi: ExtensionAPI, deps: VoiceCommandDeps = 
 	pi.on("session_shutdown", () => {
 		generation++;
 		active?.abort();
+		voiceMeter.clear();
 		disarm();
 	});
 }

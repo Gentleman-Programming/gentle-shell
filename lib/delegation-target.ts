@@ -8,14 +8,24 @@ const directoryLabel = /^(?:cwd|working directory)\s*[:=]\s*/i;
 const imperative = /^(?:cd|(?:work|run|operate|implement|make changes)\s+(?:only\s+)?(?:in|from|at))\s+/i;
 const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+)?/i;
 
-const clauseBoundary = /[,;]|[.!?](?=\s)/;
+// Directives start a line or follow a separator. Commas are soft separators;
+// semicolons and sentence ends also terminate inline numeric apostrophe spans.
+const hardBoundary = /;|[.!?](?=\s)/;
+const clauseBoundary = new RegExp(`,|${hardBoundary.source}`);
+const openingMark = /(?<![\p{N}/])(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?,;](?:\s|$))/iu;
+const clauseToken = new RegExp(`${openingMark.source}|${clauseBoundary.source}`, "giu");
 
-// Only a complete literal shields clause separators. An ambiguous mark
-// before another quoted argument must leave the intervening prose visible.
+function numericOpener(text: string, start: number, mark: string) {
+	return mark === "'" && /^\p{N}/u.test(text.slice(start, start + 2));
+}
+
+// Only complete literals shield separators. An apostrophe before a number
+// can also be punctuation, so it cannot quote across a hard boundary.
 function literalEnd(text: string, start: number, mark: string): number | undefined {
-	const abbreviatedYear = mark === "'" && /^\d{2}s?\b/i.test(text.slice(start, start + 4));
+	const inlineOnly = numericOpener(text, start, mark);
 	const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(start, start + 3));
 	for (let i = start; i < text.length; i++) {
+		if (inlineOnly && text.slice(i, i + 2).search(hardBoundary) === 0) return;
 		if (!windowsPath && text[i] === "\\" && (text[i + 1] === mark || text[i + 1] === "\\")) {
 			i++;
 			continue;
@@ -23,17 +33,13 @@ function literalEnd(text: string, start: number, mark: string): number | undefin
 		if (text[i] !== mark) continue;
 		const before = text[i - 1];
 		const after = text[i + 1];
-		// A leading apostrophe on a number ('80s, '99) belongs to the
-		// number, not to an earlier quotation or abbreviated year.
-		if (mark === "'" && /[\s([{=:]/.test(before) && /\p{N}/u.test(after ?? "")) return;
+		// A second numeric opener is not a closing delimiter.
+		if (/[\s([{=:]/.test(before) && numericOpener(text, i + 1, mark)) return;
 		if (mark === "'" && /\p{L}/u.test(before) && /\p{L}/u.test(after ?? "")) continue;
 		// Don't pair a stray mark with the start of another argument.
 		// Recognize the argument boundary, not a list of string prefixes.
 		let word = i;
 		while (word > start && /\w/.test(text[word - 1])) word--;
-		// Don't pair '90s with a later possessive (artists' names).
-		// A path ending in s, such as /projects, isn't a standalone word.
-		if (abbreviatedYear && /s/i.test(before) && /\s/.test(text[word - 1])) return;
 		const argument = /[\s=:]/.test(before) || /[([{]/.test(text[word - 1]);
 		const midToken = /\s/.test(text[start]) && /[\p{L}\p{N}_/]/u.test(after ?? "");
 		if ((argument || midToken) && after && text.includes(mark, i + 1)) return;
@@ -42,13 +48,12 @@ function literalEnd(text: string, start: number, mark: string): number | undefin
 }
 
 function nextBoundary(text: string, start: number) {
-	const tokens = /(?<![\p{N}/])(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?,;](?:\s|$))|[,;]|[.!?](?=\s)/giu;
-	tokens.lastIndex = start;
-	for (let token; (token = tokens.exec(text));) {
+	clauseToken.lastIndex = start;
+	for (let token; (token = clauseToken.exec(text));) {
 		const mark = token[1];
 		if (!mark) return token.index;
-		const end = literalEnd(text, tokens.lastIndex, mark);
-		if (end !== undefined) tokens.lastIndex = end;
+		const end = literalEnd(text, clauseToken.lastIndex, mark);
+		if (end !== undefined) clauseToken.lastIndex = end;
 	}
 	return -1;
 }

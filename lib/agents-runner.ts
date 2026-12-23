@@ -175,6 +175,9 @@ export interface TaskRequest {
 	// Synchronous admission recheck at dequeue, before any OS spawn. Throws fail
 	// only this task; unlike onLaunch, it must never persist Changes evidence.
 	beforeSpawn?: () => void;
+	// Pure identity check after launch preparation and again before the first
+	// RPC command. Never register a newly discovered workspace here.
+	checkSpawnWorkspace?: () => void;
 	// Captures the originating session; invoked only after successful OS spawn.
 	onLaunch?: () => void;
 	/** Default off. Parent owns policy before opting into bounded local buffering,
@@ -1274,7 +1277,9 @@ export class AgentRunner {
 		const launch = this.launchRequest(id, request);
 		try {
 			const pi = this.deps.resolvePi?.() ?? this.deps.pi;
-			child = this.deps.spawn(pi.command, [...rpcNodeArgs(pi), ...childArguments(launch.request, instructionsTransportPath)], {
+			const args = [...rpcNodeArgs(pi), ...childArguments(launch.request, instructionsTransportPath)];
+			request.checkSpawnWorkspace?.();
+			child = this.deps.spawn(pi.command, args, {
 				cwd: request.cwd,
 				env,
 				detached,
@@ -1391,6 +1396,11 @@ export class AgentRunner {
 			const tail = live.stderrTail + chunk;
 			live.stderrTail = tail.length > STDERR_TAIL_MAX ? tail.slice(-STDERR_TAIL_MAX) : tail;
 		});
+		try { request.checkSpawnWorkspace?.(); }
+		catch (error) {
+			this.requestStop(id, TASK_STATUS.FAILED, `could not start pi: ${error instanceof Error ? error.message : String(error)}`);
+			return;
+		}
 		void this.send(id, { type: "get_state" }).then((response) => {
 			const data = response.data as { sessionFile?: unknown; model?: { provider?: unknown; id?: unknown } | null; thinkingLevel?: unknown } | undefined;
 			if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return;

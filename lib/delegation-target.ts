@@ -43,7 +43,13 @@ function literalEnd(text: string, start: number, mark: string): number | undefin
 		while (word > start && /\w/.test(text[word - 1])) word--;
 		const argument = /[\s=:]/.test(before) || /[([{]/.test(text[word - 1]);
 		const midToken = /\s/.test(text[start]) && /[\p{L}\p{N}_/]/u.test(after ?? "");
-		if ((argument || midToken) && after && text.includes(mark, i + 1)) return;
+		if ((argument || midToken) && after) {
+			const next = text.indexOf(mark, i + 1);
+			// A padded closing mark can precede another complete quotation.
+			// A lone later closer instead belongs to a competing argument.
+			if (next !== -1 && !(/\s/.test(before) && /[\s,;.!?]/.test(after)
+				&& /[\s([{=:]/.test(text[next - 1]) && text.includes(mark, next + 1))) return;
+		}
 		return i + 1;
 	}
 }

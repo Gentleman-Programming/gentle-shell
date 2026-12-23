@@ -3215,6 +3215,11 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch('Check the 12" display. cwd: "/elsewhere"'), /workspace_root/);
 		await assert.rejects(dispatch('Check the 12" display; cwd: /elsewhere; compare the 14" model'), /workspace_root/);
 		const example = 'Explain the text "example, cwd: /elsewhere" without changing directories.';
+		for (const trailing of ['Explain "example, cwd: /elsewhere " and "ok"', 'Explain " example, cwd: /elsewhere " and "ok"']) {
+			assert.equal(((await dispatch(trailing)).details.gentleAgents as { cwd: string }).cwd, root);
+			await assert.rejects(dispatch(trailing + "; cwd: /elsewhere"), /workspace_root/);
+		}
+		await assert.rejects(dispatch('Explain "broken; cwd: /elsewhere; print " (ok)"'), /workspace_root/);
 		await assert.rejects(dispatch(example + " cwd: /elsewhere"), /workspace_root/);
 		const explanation = await dispatch(example);
 		assert.equal((explanation.details.gentleAgents as { cwd: string }).cwd, root);
@@ -3233,6 +3238,52 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		rmSync(root, TEST_DIR_REMOVAL);
 	}
 });
+
+for (const phase of ["resolve", "spawn"]) {
+	for (const location of ["here", "ancestor"]) {
+		test(`confirmed non-Git launch rejects late Git discovery (${phase}, ${location})`, async () => {
+			const parent = realpathSync(mkdtempSync(join(tmpdir(), "late-git-")));
+			const root = join(parent, "project");
+			const h = fakePi(), runtime = deps();
+			const { ctx } = fakeContext();
+			try {
+				mkdirSync(root);
+				runtime.deps.resolveWorktree = resolveSessionWorktree;
+				const init = () => execFileSync("git", ["init", "--quiet", "--template=", location === "here" ? root : parent]);
+				const spawn = runtime.deps.spawn!;
+				runtime.deps.resolvePi = () => {
+					if (phase === "resolve") init();
+					return runtime.deps.pi!;
+				};
+				runtime.deps.spawn = (...args) => {
+					const child = spawn(...args);
+					if (phase === "spawn") init();
+					return child;
+				};
+				gentleAgents(h.pi, {}, runtime.deps);
+				ctx.sessionManager.getCwd = () => root;
+				await h.fire("session_start", ctx);
+				const result = await h.tools.get("subagent_run")!.execute("late", {
+					agent: "explore", task: "repo: /otro para comparar", mode: "background",
+				}, undefined, undefined, ctx);
+				assert.equal(runtime.children.length, phase === "resolve" ? 0 : 1);
+				if (phase === "spawn") {
+					const child = runtime.children[0];
+					assert.deepEqual(child.written, []);
+					assert.deepEqual(child.killed, ["SIGTERM"]);
+					child.exit(1);
+				}
+				await tick();
+				const { taskId } = result.details.gentleAgents as { taskId: string };
+				const failure = await h.tools.get("subagent_result")!.execute("late-result", { task_id: taskId }, undefined, undefined, ctx);
+				assert.match(failure.content[0].text, /The inherited workspace changed after confirmation\./);
+			} finally {
+				await h.fire("session_shutdown", ctx);
+				rmSync(parent, TEST_DIR_REMOVAL);
+			}
+		});
+	}
+}
 
 test("confirmed non-Git directory remains valid when Git canonicalizes its spelling", async () => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "confirmed-alias-")));

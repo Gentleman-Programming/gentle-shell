@@ -2908,6 +2908,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const activeMcpTools = typeof pi.getAllTools === "function"
 			? pi.getAllTools().filter(tool => tool.name.startsWith("mcp__"))
 			: undefined;
+		const recheckWorkspace = () => {
+			if (!checkConfirmedRoot) return;
+			if (!current()) throw new Error("The session changed before workspace launch.");
+			const identity = deps.resolveWorktree(originalCwd, originalCwd);
+			// Registration and routing were fixed when the request entered the queue.
+			if (identity?.commonDir !== parentIdentity?.commonDir) {
+				throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
+			}
+			checkConfirmedRoot(identity?.root ?? originalCwd);
+			checkConfirmedRoot(target ?? parentWorktreeRoot);
+		};
 		const request: TaskRequest = {
 			agent,
 			prompt,
@@ -2920,17 +2931,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				mcpTools: activeMcpTools.map(tool => tool.name),
 				mcpNamespaces: new Map(activeMcpTools.flatMap(tool => tool.namespace ? [[tool.name, tool.namespace.name] as const] : [])),
 			} : {}),
+			// A confirmed non-Git launch has no onLaunch registration callback.
+			// Reject late Git discovery rather than implicitly adopting that root.
+			...(checkConfirmedRoot && !parentIdentity ? { checkSpawnWorkspace: recheckWorkspace } : {}),
 			...(admittedModel === undefined && !checkConfirmedRoot ? {} : { beforeSpawn: () => {
-				if (checkConfirmedRoot) {
-					if (!current()) throw new Error("The session changed before workspace launch.");
-					const identity = deps.resolveWorktree(originalCwd, originalCwd);
-					// Registration and routing were fixed when the request entered the queue.
-					if (identity?.commonDir !== parentIdentity?.commonDir) {
-						throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
-					}
-					checkConfirmedRoot(identity?.root ?? originalCwd);
-					checkConfirmedRoot(target ?? parentWorktreeRoot);
-				}
+				recheckWorkspace();
 				if (admittedModel !== undefined) {
 					if (!current()) throw new Error("Writer session changed before spawn.");
 					registry.validate(originalCwd);

@@ -654,6 +654,13 @@ function rpcNodeArgs(pi: PiCommand): string[] {
 	return ["--wasm-caching-timeout-ms=0", ...pi.args];
 }
 
+// Never persist an arbitrary event label supplied by a child.
+const RPC_EVENT_TYPES = new Set([
+	"response", "message_update", "message_end", "turn_end", "agent_end", "agent_settled",
+	"tool_execution_start", "tool_execution_update", "tool_execution_end", "extension_ui_request",
+	"auto_retry_start", "extension_error",
+]);
+
 // Allow multi-MiB tool results and agent_end snapshots, but bound each
 // child's unfinished frame. Count wire bytes before LF (including any CR).
 const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
@@ -1344,14 +1351,26 @@ export class AgentRunner {
 				this.demandVerdict(id, live, VERIFY_BUDGET_MESSAGE, `verification budget of ${Math.round(budget / 60_000)} min exhausted; no verdict ${VERDICT_GRACE_MS / 60_000} min after asking for one`);
 			}, budget);
 		}
-		const lines = new JsonLines((value) => this.receive(id, request, value), {
+		const rpc = { stage: "frame" };
+		let failedEvent = "unknown";
+		const receive = (value: unknown, recovered?: AgentEndEvent) => {
+			try {
+				this.receive(id, request, value, rpc, recovered);
+				rpc.stage = "frame";
+			} catch (error) {
+				const type = (value as { type?: unknown } | null)?.type;
+				if (typeof type === "string" && RPC_EVENT_TYPES.has(type)) failedEvent = type;
+				throw error;
+			}
+		};
+		const lines = new JsonLines(receive, {
 			invalid: () => { live.lastAssistant = undefined; },
 			omitted: (willRetry) => {
 				if (live.terminal || this.live.get(id) !== live) return;
 				if (!live.lastAssistant || (willRetry && live.lastAssistant.outcome === "success")) {
 					throw new RpcLineTooLongError(": no usable assistant message_end for agent_end");
 				}
-				this.receive(id, request, { type: "agent_end" }, live.lastAssistant);
+				receive({ type: "agent_end" }, live.lastAssistant);
 			},
 		});
 		child.stdout.on("data", (chunk: Buffer) => {
@@ -1360,7 +1379,10 @@ export class AgentRunner {
 				lines.push(chunk);
 			} catch (error) {
 				// Handler errors can contain provider data. Report only the failure stage.
-				this.requestStop(id, TASK_STATUS.FAILED, error instanceof RpcLineTooLongError ? error.message : "RPC event processing failed");
+				const message = rpc.stage === "frame" && error instanceof RpcLineTooLongError
+					? error.message
+					: `[AGENT_RPC_EVENT_FAILED] stage=${rpc.stage} event=${failedEvent}`;
+				this.requestStop(id, TASK_STATUS.FAILED, message);
 			}
 		});
 		child.stderr?.setEncoding("utf8");
@@ -1701,7 +1723,7 @@ export class AgentRunner {
 		live.observationGuard = undefined;
 	}
 
-	private receive(id: string, request: TaskRequest, value: unknown, recovered?: AgentEndEvent): void {
+	private receive(id: string, request: TaskRequest, value: unknown, rpc: { stage: string }, recovered?: AgentEndEvent): void {
 		const live = this.live.get(id);
 		if (!live || live.terminal) return;
 		if (!value || typeof value !== "object") {
@@ -1710,6 +1732,7 @@ export class AgentRunner {
 		}
 		const raw = value as Record<string, unknown>;
 		if (raw.type === "response") {
+			rpc.stage = "response";
 			this.armStall(id, live);
 			if (!live.observationPreparation) this.checkObservationGrant(live);
 			const pending = typeof raw.id === "string" ? live.pending.get(raw.id) : undefined;
@@ -1719,7 +1742,9 @@ export class AgentRunner {
 			}
 			return;
 		}
+		rpc.stage = "observation";
 		this.checkObservationGrant(live);
+		rpc.stage = "normalize";
 		live.lastAssistant = snapshotCandidate(raw, live.lastAssistant);
 		const events = recovered
 			? [{ type: TASK_EVENT.NOTE, text: "Final snapshot omitted: agent_end exceeded 16 MiB; using assistant message_end." } as const, recovered]
@@ -1728,6 +1753,7 @@ export class AgentRunner {
 		// renews the watchdog here, so fire-and-forget UI traffic that normalizes
 		// to nothing cannot keep a child that never started its run alive forever
 		// (#1034); the pre-existing timer stays armed until real progress arrives.
+		rpc.stage = "progress";
 		const argumentProgress = live.argumentProgress.observe(raw);
 		if (argumentProgress) {
 			live.sawRunEvent = true;
@@ -1747,7 +1773,9 @@ export class AgentRunner {
 			if (live.interrupt && ((event.type === TASK_EVENT.AGENT_END && event.outcome === "aborted") || event.type === TASK_EVENT.AGENT_SETTLED)) continue;
 			live.sawRunEvent = true;
 			if (event.type === TASK_EVENT.AGENT_END) live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
+			rpc.stage = "apply";
 			this.store.apply(id, event, this.deps.now());
+			rpc.stage = "dispatch";
 			if (event.type === TASK_EVENT.TOOL_UPDATE) {
 				const running = live.inFlightTools.get(event.callId);
 				if (running) running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
@@ -1791,6 +1819,7 @@ export class AgentRunner {
 				else this.settleOrDrain(id, TASK_STATUS.FAILED, "assistant settled without a final report", live);
 			}
 		}
+		rpc.stage = "watchdog";
 		if (!live.terminal && progress) this.armStall(id, live);
 	}
 

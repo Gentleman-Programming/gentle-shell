@@ -6377,8 +6377,8 @@ interface ProfilesPanelReport {
 	/** Set by the caller: a workflow toggle was saved in the same use-session action. */
 	workflowSaved?: boolean;
 	/**
-	 * Set by the caller: Make default also saves the shown draft. It runs on the
-	 * store read right before the claim, after the confirmation (#3739 S3).
+	 * Set by the caller: Make default also saves the shown draft. It runs
+	 * before the confirmation (#4036) and again on the store read for the claim (#3739 S3).
 	 */
 	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
 	/** The profile edits to confirm independently of the global routing diff. */
@@ -6533,8 +6533,8 @@ const runDirectly: PanelStep = (action) => action();
 
 /**
  * Make default (#3739 S3): the guarded global apply of the saved version, or of
- * the draft saved in the same write. The guard runs on the store read for the
- * claim, after any diff confirmation; `refused` is the conflict when another
+ * the draft saved in the same write. The guard runs before any diff confirmation
+ * (#4036) and again on the store read for the claim; `refused` is the conflict when another
  * session changed the profile since `displayed`, and `saved` says the draft is
  * now the stored definition.
  */
@@ -6597,7 +6597,7 @@ async function refreshSavedDefault(
 		const savedRevision = profileRevision(file, name);
 		let changedMeanwhile = false;
 		const applyReport: ProfilesPanelReport = {
-			// Check the revision after confirmation: never take back a concurrent default or edit.
+			// Check the revision again after confirmation: never take back a concurrent default or edit.
 			saveDraft: (current) => {
 				if (current.active === name && profileRevision(current, name) === savedRevision) return current;
 				changedMeanwhile = true;
@@ -6990,6 +6990,22 @@ async function runProfilesPanelAction(
 				}
 				ctx.ui.notify(pinNote, "info");
 				return file;
+			}
+			// Never ask to approve a diff of a version another session already replaced (#4036).
+			// The claim runs the same check again for a change made while the dialog is open.
+			const checkRevision = report.saveDraft ?? report.checkSavedProfile;
+			const stored = checkRevision === undefined ? undefined : readProfilesFileResult(path);
+			// An unreadable store is reported by the claim, which leaves it unchanged.
+			if (stored !== undefined && stored.status !== "invalid") {
+				try {
+					checkRevision?.(stored.status === "valid" ? stored.file : emptyProfilesFile());
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not update ${sanitizeTerminalText(path)}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return file;
+				}
 			}
 			const normalized = cloneModelConfig(result.config);
 			const orchestratorEntry = readProfileOrchestrator(normalized);

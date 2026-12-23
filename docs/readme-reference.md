@@ -1537,6 +1537,8 @@ Completion remains push-driven through `gentle-agents.result`. Retain the task I
 
 ### Background subagents policy
 
+The background loop guard checks for eight identical cycles of one to four tool calls on tool completion. It stops rapid loops when the last eight cycle completions average less than 10 seconds apart. Otherwise, it stops polling after 15 minutes without a change in inputs or results, measured from the first unchanged observation. A changed result breaks the pattern. Fast polling can still look like a loop; there is no separate timer.
+
 Background delegation requires a live interactive/RPC parent and is rejected in the single-shot modes `pi -p` and `pi --mode json`, even when the policy is on. Use task mode for bounded single-shot work.
 
 With the policy `on`, `subagent_run` defaults to `mode: "background"` at the runtime level in interactive and RPC sessions; print and json modes keep `task` regardless of the policy, since `pi -p` and `pi --mode json` exit before a parent session can receive a background result. `mode: "task"` remains available as an explicit opt-in for work that must ask the human mid-flight, such as a dialog-driven task or one the caller wants to wait on.

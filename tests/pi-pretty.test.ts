@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import pretty from "../extensions/pi-pretty.ts";
@@ -111,7 +111,7 @@ test("in a bundled install pi-pretty gets the agent home and Pi's tool factories
 });
 
 // A fresh loader must not inherit the SDK imported by this test file.
-test("Desktop RPC keeps pi-pretty without loading a second Pi SDK", (t) => {
+for (const linked of [false, true]) test(`Desktop RPC keeps pi-pretty without loading a second Pi SDK${linked ? " when the CLI path is a link" : ""}`, (t) => {
 	const cwd = mkdtempSync(join(tmpdir(), "pretty-rpc-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const probe = String.raw`
@@ -120,8 +120,8 @@ import { writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-const [sdk, extension] = process.argv.slice(1);
-process.argv = [process.execPath, fileURLToPath(new URL("./bundle/cli.js", sdk)), "--mode", "rpc"];
+const [sdk, extension, linkedDist] = process.argv.slice(1);
+process.argv = [process.execPath, linkedDist ? join(linkedDist, "bundle", "cli.js") : fileURLToPath(new URL("./bundle/cli.js", sdk)), "--mode", "rpc"];
 const { DefaultResourceLoader, SettingsManager } = await import(new URL("./bundle/index.js", sdk));
 let duplicate = false;
 const observer = registerHooks({ load(url, context, next) {
@@ -149,8 +149,16 @@ const result = await pretty.tools.get("read").definition.execute("check", { path
 assert.deepEqual(result.content, [{ type: "text", text: "example" }]);
 assert.equal(duplicate, false, "pi-pretty loaded the unbundled SDK again");
 `;
+	const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
+	const links: string[] = [];
+	if (linked) {
+		const packageLink = join(cwd, "@earendil-works", "pi-coding-agent");
+		mkdirSync(dirname(packageLink), { recursive: true });
+		symlinkSync(fileURLToPath(new URL("..", sdk)), packageLink, "junction");
+		links.push(join(packageLink, "dist"));
+	}
 	execFileSync(process.execPath, ["--input-type=module", "--eval", probe,
-		import.meta.resolve("@earendil-works/pi-coding-agent"), fileURLToPath(new URL("../extensions/pi-pretty.ts", import.meta.url))], {
+		sdk, fileURLToPath(new URL("../extensions/pi-pretty.ts", import.meta.url)), ...links], {
 		cwd, env: { HOME: cwd, USERPROFILE: cwd, TEMP: cwd, TMP: cwd, PI_CODING_AGENT_DIR: join(cwd, "agent"),
 			PI_OFFLINE: "1", GENTLE_SHELL_INTERACTIVE_HOST: "1", GENTLE_PI_QUIET_TOOLS: "0", PRETTY_ENABLE_TOOLS: "ls" },
 	});

@@ -7,7 +7,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { pathToFileURL } from "node:url";
 import { bundledGentlePiAgentHome } from "../lib/agent-home.ts";
@@ -26,10 +26,11 @@ let piPrettyExtensionPromise: Promise<PiPrettyExtension> | undefined;
 // Native imports inside pi-pretty bypass Pi's extension aliases. Reuse the
 // running CLI's bundle only for pi-pretty's own copy of that exact SDK.
 function prettySdkHook() {
-	if (!process.argv[1]) return;
+	if (!process.argv[1] || !existsSync(process.argv[1])) return;
 	const mode = process.argv.indexOf("--mode", 2);
 	if (mode < 0 || !isInteractiveRpcHost(process.argv[mode + 1] ?? "")) return;
-	const cli = pathToFileURL(process.argv[1]);
+	// Node resolves imports to real paths, but argv keeps the link Pi started from.
+	const cli = pathToFileURL(realpathSync(process.argv[1]));
 	if (!cli.pathname.endsWith("/@earendil-works/pi-coding-agent/dist/bundle/cli.js")) return;
 	const bundle = new URL("./index.js", cli);
 	if (!existsSync(bundle)) return;

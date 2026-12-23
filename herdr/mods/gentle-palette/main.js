@@ -57,7 +57,7 @@ const PERM = [
   { mode: "normal", label: "Normal", about: "Standard permission prompts", tone: null },
   { mode: "auto", label: "Auto", about: "Independent checks; extra model calls", tone: null },
   { mode: "yolo", label: "YOLO", about: "Scoped work; destructive actions ask", tone: "warn" },
-  { mode: "super-yolo", label: "Super-YOLO", about: "No permission prompts; private paths blocked; consent remains", tone: "err" },
+  { mode: "super-yolo", label: "Super-YOLO", about: "No permission prompts; private paths blocked; consent remains (review consent: /gentle:rdd)", tone: "err" },
 ];
 
 const LIST_H = 440;

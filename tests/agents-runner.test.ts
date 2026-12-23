@@ -8,7 +8,7 @@ import { PassThrough } from "node:stream";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { AGENT_MODE, parseAgentDefinition, parseAgentsConfig, resolveAgentProfile, type AgentDefinition } from "../lib/agents-config.ts";
-import { MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, type TaskRecord } from "../lib/agents-protocol.ts";
+import { assistantErrorCategory, MISSING_TOOLS_NOTE_PREFIX, TASK_STATUS, TaskStore, THREAD_ITEM, ToolArgumentProgress, type TaskRecord } from "../lib/agents-protocol.ts";
 import { AgentRunner, childArguments, JsonLines, piCommand, abortReasonText, REQUESTED_TOOLS_ENV, CHILD_SKILLS_CATALOG_ENV, VERDICT_GRACE_MS, VERIFY_BUDGET_MESSAGE, type ChildLike, type RunnerDeps, type RunnerHooks, type TaskRequest } from "../lib/agents-runner.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
@@ -35,7 +35,7 @@ interface Harness {
 	advance(ms: number): void;
 }
 
-function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; verifyBudgetMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}): Harness {
+function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boolean; process?: RunnerDeps["process"]; pid?: number; maxConcurrency?: number; stallTimeoutMs?: number; toolStallTimeoutMs?: number; verifyBudgetMs?: number; cleanupTimeoutMs?: number; drainTimeoutMs?: number; answer?: Record<string, unknown>; exitOnKill?: boolean; exitOnStdinEnd?: boolean; state?: Record<string, unknown>; stateSuccess?: boolean; onNotification?: RunnerHooks["onNotification"]; onSuccessfulMutation?: RunnerHooks["onSuccessfulMutation"]; onFinish?: RunnerHooks["onFinish"]; onFallback?: RunnerHooks["onFallback"]; reject?: (command: Record<string, unknown>) => boolean; hold?: (command: Record<string, unknown>) => boolean } = {}, wallOffset = () => 0): Harness {
 	const children: FakeChild[] = [];
 	const timers: Harness["timers"] = [];
 	const asks: Harness["asks"] = [];
@@ -64,7 +64,8 @@ function harness(options: { resolvePi?: RunnerDeps["resolvePi"]; failStart?: boo
 			children.push(fake);
 			return fake.child;
 		},
-		now: () => (clock += 1),
+		now: () => (clock += 1) + wallOffset(),
+		monotonicNow: () => clock,
 		schedule: (fn, ms) => {
 			const timer = { fn, ms, cancelled: false };
 			timers.push(timer);
@@ -118,12 +119,13 @@ test("large foreground tool arguments still identify the target in status", asyn
 
 for (const period of [1, 2, 3, 4]) {
 	test(`background tool loop of period ${period} stops once and releases the queue after exit`, async () => {
-		const h = harness({ maxConcurrency: 1, exitOnKill: false });
+		const h = harness({ maxConcurrency: 1, exitOnKill: false, stallTimeoutMs: 300_000 });
 		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
 		const queued = h.runner.run(request());
 		await tick();
 		const child = h.children[0];
 		for (let i = 0; i < 8 * period; i++) {
+			if (i) h.advance(1_000);
 			assert.deepEqual(child.killed, []);
 			poll(child, i, `secret-${i % period}`, period === 1 ? "pending".repeat(10000) : "pending");
 			child.emit({ type: "auto_compaction_end" });
@@ -136,7 +138,7 @@ for (const period of [1, 2, 3, 4]) {
 		await tick();
 		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
 		const error = h.store.get(task.id)?.error ?? "";
-		assert.match(error, /tool.*loop/i);
+		assert.match(error, /tool.*loop.*no progress.*8.*under 10 s/i);
 		assert.doesNotMatch(error, /secret/);
 		assert.deepEqual(h.finishes, [task.id]);
 		assert.equal(h.store.get(queued.id)?.status, TASK_STATUS.RUNNING);
@@ -144,6 +146,60 @@ for (const period of [1, 2, 3, 4]) {
 		await tick();
 	});
 }
+
+for (const step of [-3_600_000, 3_600_000]) {
+	test(`spaced polls ignore a wall clock step of ${step} ms`, async () => {
+		let offset = 0;
+		const h = harness({ stallTimeoutMs: 300_000 }, () => offset);
+		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+		await tick();
+		for (let i = 0; i < 8; i++) {
+			if (i === 7) offset = step;
+			poll(h.children[0], i, "gh pr checks");
+			assert.deepEqual(h.children[0].killed, []);
+			h.advance(30_000);
+		}
+		h.runner.cancel(task.id);
+		await tick();
+	});
+}
+
+for (const gap of [10_000, 30_000]) {
+	test(`unchanged polls every ${gap} ms survive ten minutes and stop at fifteen`, async () => {
+		const h = harness({ stallTimeoutMs: 300_000 });
+		const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+		await tick();
+		const child = h.children[0];
+		for (let elapsed = 0; elapsed < 900_000; elapsed += gap) {
+			poll(child, elapsed, "gh pr checks");
+			assert.deepEqual(child.killed, []);
+			h.advance(gap);
+		}
+		poll(child, 900_000, "gh pr checks");
+		assert.deepEqual(child.killed, ["SIGTERM"]);
+		assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+		assert.match(h.store.get(task.id)?.error ?? "", /polling.*no progress.*15 min/i);
+	});
+}
+
+test("changed polling results restart both the deadline and the rapid cycle count", async () => {
+	const h = harness({ stallTimeoutMs: 300_000 });
+	const task = h.runner.run(request({ mode: AGENT_MODE.BACKGROUND }));
+	await tick();
+	const child = h.children[0];
+	for (let i = 0; i < 60; i++) {
+		poll(child, i, "status", i < 30 ? "pending" : "building");
+		assert.deepEqual(child.killed, []);
+		h.advance(30_000);
+	}
+	for (let i = 60; i < 68; i++) {
+		assert.deepEqual(child.killed, []);
+		h.advance(1_000);
+		poll(child, i, "status", "testing");
+	}
+	assert.deepEqual(child.killed, ["SIGTERM"]);
+	assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+});
 
 test("changing background polls and repeated foreground calls do not trigger the loop guard", async () => {
 	const h = harness();
@@ -1621,6 +1677,168 @@ test("AgentRunner stops an oversized unterminated RPC line before LF and waits f
 	assert.doesNotMatch(done.error ?? "", /private payload/);
 });
 
+const report = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "final report" }], usage: { totalTokens: 12 } };
+let aggregate: Buffer | undefined;
+function oversizedSnapshot(): Buffer {
+	return aggregate ??= Buffer.from('{"type":"agent_end","messages":[{"role":"user","content":"' + "A".repeat(16 * 1024 * 1024) + '"},' + JSON.stringify(report));
+}
+const settlement = '{"type":"agent_settled"}\n';
+
+for (const split of [false, true]) {
+	test("oversized agent_end uses the final report once and awaits settlement, split=" + split, async () => {
+		const h = harness();
+		const task = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		const stdout = child.child.stdout as PassThrough;
+		child.emit({ type: "message_end", message: report });
+		child.emit({ type: "turn_end" });
+		const snapshot = oversizedSnapshot();
+		if (split) {
+			stdout.write(snapshot.subarray(0, 7));
+			stdout.write(snapshot.subarray(7));
+			stdout.write('],"willRetry":fal');
+			assert.equal(h.store.get(task.id)?.result, null);
+			assert.deepEqual(child.killed, []);
+			stdout.write("se}\r");
+			stdout.write("\n" + settlement);
+		} else {
+			stdout.write(Buffer.concat([snapshot, Buffer.from("]}\n")]));
+			assert.equal(h.store.get(task.id)?.result, "final report");
+			assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING);
+			stdout.write(settlement);
+		}
+		const done = await h.runner.waitFor(task.id);
+		assert.equal(done.status, TASK_STATUS.COMPLETED);
+		assert.equal(done.result, "final report");
+		assert.equal(done.tokens, 12);
+		assert.ok(h.store.thread(task.id).items.some(item => item.kind === THREAD_ITEM.NOTE && /snapshot omitted.*16 MiB/.test(item.text)));
+		assert.deepEqual(child.killed, []);
+	});
+}
+
+for (const [scenario, tail] of [
+	["unfinished string", ',{"content":"unfinished}]}\n'],
+	["nested array", ',{"content":[{}]}\n'],
+	["extra envelope fields", '],"willRetry":true,"extra":[{}]}\n'],
+]) {
+	test("oversized agent_end rejects misleading closing bytes: " + scenario, async () => {
+		const h = harness();
+		const task = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		child.emit({ type: "message_end", message: report });
+		const stdout = child.child.stdout as PassThrough;
+		stdout.write(oversizedSnapshot());
+		stdout.write(tail + settlement);
+		const done = await h.runner.waitFor(task.id);
+		assert.equal(done.status, TASK_STATUS.FAILED);
+		assert.match(done.error ?? "", /incomplete agent_end/);
+		assert.equal(done.result, null);
+	});
+}
+
+test("oversized agent_end handles escaped delimiters and nested values across chunks", () => {
+	const retries: boolean[] = [];
+	const lines = new JsonLines(assert.fail, { invalid: assert.fail, omitted: retry => retries.push(retry) });
+	const snapshot = oversizedSnapshot();
+	lines.push(snapshot.subarray(0, 16 * 1024 * 1024));
+	lines.push(snapshot.subarray(16 * 1024 * 1024));
+	for (const char of ',{"content":[{"text":"\\\"}]}\\\\\\u0041"},null,true,false,-1.2e+3]}],"willRetry":true}\r\n') {
+		lines.push(char);
+	}
+	assert.deepEqual(retries, [true]);
+});
+
+test("oversized agent_end preserves an entire accepted report over 64 KiB", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const text = "X".repeat(65537);
+	child.emit({ type: "message_end", message: { ...report, content: [{ type: "text", text }] } });
+	const stdout = child.child.stdout as PassThrough;
+	stdout.write(oversizedSnapshot());
+	stdout.write("]}\n" + settlement);
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, text);
+});
+
+test("oversized tool_execution_end still fails after a valid report", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "message_end", message: report });
+	child.emit({ type: "tool_execution_end", toolCallId: "c1", toolName: "read", result: { content: [{ type: "text", text: "X".repeat(16 * 1024 * 1024) }] }, isError: false });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.equal(done.error, "RPC line exceeds 16777216 bytes");
+	assert.equal(done.result, null);
+});
+
+test("a normal agent_end wins over the cached projection and consumes it", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "message_end", message: report });
+	child.emit({ type: "agent_end", messages: [{ ...report, content: [{ type: "text", text: "authoritative" }] }] });
+	assert.equal(h.store.get(task.id)?.result, "authoritative");
+	assert.deepEqual(h.store.thread(task.id).items, []);
+	const stdout = child.child.stdout as PassThrough;
+	stdout.write(oversizedSnapshot());
+	stdout.write("]}\n" + settlement);
+	assert.match((await h.runner.waitFor(task.id)).error ?? "", /no usable assistant message_end/);
+});
+
+test("a successful Pi retry keeps its own message_end through auto_retry_end", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const failed = { ...report, stopReason: "error", errorMessage: "503 Service Unavailable", content: [] };
+	child.emit({ type: "message_end", message: failed });
+	child.emit({ type: "agent_end", messages: [failed], willRetry: true });
+	child.emit({ type: "auto_retry_start", attempt: 1 });
+	child.emit({ type: "agent_start" });
+	child.emit({ type: "message_end", message: report });
+	child.emit({ type: "auto_retry_end", success: true, attempt: 1 });
+	child.emit({ type: "turn_end", message: report, toolResults: [] });
+	const stdout = child.child.stdout as PassThrough;
+	stdout.write(oversizedSnapshot());
+	stdout.write('],"willRetry":false}\n' + settlement);
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED, done.error ?? "");
+	assert.equal(done.result, "final report");
+});
+
+for (const boundary of ["missing", "auto_retry_end", "turn_start", "agent_start", "message_start", "auto_retry_start", "recovered", "malformed", "truncated", "toolUse", "error", "aborted", "willRetry"]) {
+	test("oversized agent_end cannot reuse an earlier success: " + boundary, async () => {
+		const h = harness();
+		const task = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		const stdout = child.child.stdout as PassThrough;
+		if (boundary !== "missing") child.emit({ type: "message_end", message: report });
+		if (boundary === "recovered") {
+			stdout.write(oversizedSnapshot());
+			stdout.write("]}\n");
+		} else if (boundary === "malformed") stdout.write("{bad}\n");
+		else if (["error", "aborted", "toolUse"].includes(boundary)) child.emit({ type: "message_end", message: { ...report, stopReason: boundary } });
+		else if (boundary !== "truncated" && boundary !== "willRetry") child.emit({ type: boundary, message: report, messages: [report] });
+		stdout.write(oversizedSnapshot());
+		stdout.write(boundary === "truncated" ? "\n" : '],"willRetry":' + ["error", "aborted", "willRetry"].includes(boundary) + '}\n' + settlement);
+		const done = await h.runner.waitFor(task.id);
+		assert.equal(done.status, TASK_STATUS.FAILED);
+		if (boundary === "error") assert.match(done.error ?? "", /assistant reported an error/);
+		else if (boundary === "aborted") assert.match(done.error ?? "", /assistant aborted/);
+		else if (boundary === "truncated") assert.match(done.error ?? "", /incomplete agent_end/);
+		else assert.match(done.error ?? "", /no usable assistant message_end/);
+	});
+}
+
 test("JsonLines ignores malformed input but propagates handler errors without dispatching the next line", () => {
 	const values: unknown[] = [];
 	const lines = new JsonLines(value => {
@@ -1647,7 +1865,34 @@ test("a failed RPC handler stops the child once and reports no private payload",
 	child.exit(null, "SIGTERM");
 	const done = await h.runner.waitFor(task.id);
 	assert.equal(done.status, TASK_STATUS.FAILED);
-	assert.equal(done.error, "RPC event processing failed");
+	assert.equal(done.error, "[AGENT_RPC_EVENT_FAILED] stage=apply event=tool_execution_start");
+});
+
+test("a recovered agent_end retains its event type on a handler failure", async t => {
+	const h = harness({ exitOnKill: false });
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "message_end", message: report });
+	const apply = t.mock.method(h.store, "apply", () => { throw new Error("private snapshot"); });
+	const stdout = child.child.stdout as PassThrough;
+	stdout.write(oversizedSnapshot());
+	stdout.write("]}\n");
+	apply.mock.restore();
+	child.exit(null, "SIGTERM");
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.error, "[AGENT_RPC_EVENT_FAILED] stage=apply event=agent_end");
+});
+
+test("RPC diagnostic never echoes an unknown event type or handler exception", async (t) => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	t.mock.method(ToolArgumentProgress.prototype, "observe", () => { throw new Error("private provider text"); });
+	h.children[0].emit({ type: "secret-token", prompt: "private prompt" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED);
+	assert.equal(done.error, "[AGENT_RPC_EVENT_FAILED] stage=progress event=unknown");
 });
 
 test("JsonLines splits on LF only, tolerates CRLF, and skips lines that are not JSON", () => {
@@ -3166,6 +3411,64 @@ test("advisories S2: session shutdown keeps a running or quarantined subagent's 
 });
 
 const quotaEnd = { type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "429 insufficient_quota: monthly usage limit reached" }] };
+
+const expiredLogin = { role: "assistant", stopReason: "error", errorMessage: "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn." };
+
+test("Antigravity login expiry is specific to the bridge and respects structured errors", () => {
+	assert.equal(assistantErrorCategory(expiredLogin), "auth");
+	assert.equal(assistantErrorCategory({ ...expiredLogin, provider: "other" }), "unavailable");
+	assert.equal(assistantErrorCategory({ ...expiredLogin, errorMessage: "login missing or expired" }), "unavailable");
+	assert.equal(assistantErrorCategory({ ...expiredLogin, diagnostics: [{ error: { code: 503 } }] }), "provider_unavailable");
+	assert.equal(assistantErrorCategory({ ...expiredLogin, stopReason: "stop" }), undefined);
+});
+
+test("Antigravity login text cannot switch a known foreign child model", async () => {
+	const model = { provider: "foreign", id: "bridge" };
+	const h = harness({ state: { model } });
+	const task = h.runner.run(request({ model, fallbacks: [{ model: "backup/second" }] }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "agent_end", messages: [expiredLogin] });
+	child.emit({ type: "agent_settled" });
+	await tick(); await tick(); await tick();
+	assert.equal(child.written.some(c => c.type === "set_model"), false);
+	assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+});
+
+for (const configured of [true, false]) {
+	test(`Antigravity login expiry uses only a configured fallback (configured=${configured})`, async () => {
+		const model = { provider: "antigravity", id: configured ? "bridge" : "without-chain" };
+		const h = harness({ state: { model } });
+		const task = h.runner.run(request({ model, fallbacks: configured ? [{ model: "backup/second" }] : [] }));
+		await tick();
+		const child = h.children[0];
+		child.emit({ type: "agent_end", messages: [{ ...expiredLogin, provider: model.provider }] });
+		child.emit({ type: "agent_settled" });
+		await tick(); await tick(); await tick();
+		const switches = child.written.filter(c => c.type === "set_model");
+		assert.deepEqual(switches.map(c => [c.provider, c.modelId]), configured ? [["backup", "second"]] : []);
+		if (!configured) {
+			assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+			return;
+		}
+		h.runner.cancel(task.id);
+
+		const other = harness({ state: { model } });
+		const next = other.runner.run(request({ parentSessionId: "s2", model, fallbacks: [{ model: "backup/second" }] }));
+		await tick();
+		const args = other.spawnOptions[0].args;
+		assert.equal(args[args.indexOf("--model") + 1], "antigravity/bridge:high");
+		other.runner.cancel(next.id);
+		for (const [elapsed, expected] of [[0, "backup/second:high"], [30 * 60_000, "antigravity/bridge:high"]] as const) {
+			const same = harness({ state: { model } }, () => elapsed + 100);
+			const retry = same.runner.run(request({ model, fallbacks: [{ model: "backup/second" }] }));
+			await tick();
+			const argv = same.spawnOptions[0].args;
+			assert.equal(argv[argv.indexOf("--model") + 1], expected);
+			same.runner.cancel(retry.id);
+		}
+	});
+}
 
 test("a subagent that runs out of quota switches its child to the next model in place and continues", async () => {
 	const fallbacks: Array<{ task: string; from: string; to: string; category: string }> = [];

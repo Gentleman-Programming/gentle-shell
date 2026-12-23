@@ -18,6 +18,9 @@ function nextBoundary(text: string, start: number) {
 	for (let token; (token = tokens.exec(text));) {
 		const mark = token[1];
 		if (!mark) return token.index;
+		// A standalone mark in prose cannot open a literal. Decide here,
+		// before looking at quotes belonging to later clauses.
+		if (/\s/.test(text[tokens.lastIndex] ?? "")) continue;
 		const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(tokens.lastIndex, tokens.lastIndex + 3));
 		for (let i = tokens.lastIndex; i < text.length; i++) {
 			if (!windowsPath && text[i] === "\\") { i++; continue; }

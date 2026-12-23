@@ -39,7 +39,9 @@ class FakeSession {
 		this.options = options;
 	}
 
-	async start(): Promise<void> {
+	canResume(): boolean { return this.state === "finished"; }
+
+	async startDesktop(): Promise<void> {
 		this.starts += 1;
 		this.state = "starting";
 		this.options.onStateChange?.("starting");
@@ -301,6 +303,20 @@ test("voice_start on an unsupported platform answers voice_unavailable", async (
 	assert.equal(errorCode(await call(fixture, "voice_start")), VOICE_UNAVAILABLE.code);
 });
 
+test("Desktop does not signal recording before the microphone is open", async () => {
+	const gate = deferred<void>();
+	const fixture = makeFixture({ installed: true, startGate: gate.promise });
+	okData(await call(fixture, "voice_start"));
+	await settle();
+	assert.equal((await statusOf(fixture)).recording, false);
+	assert.ok(updates(fixture).every(update => !update.recording));
+	gate.resolve();
+	await settle();
+	assert.equal((await statusOf(fixture)).recording, true);
+	assert.equal(updates(fixture).at(-1)?.recording, true);
+	fixture.bridge.reset();
+});
+
 test("voice_start answers immediately, records with the settings cap and emits the recording state", async () => {
 	const fixture = makeFixture({ installed: true, maxRecordingMinutes: 5 });
 	assert.deepEqual(okData(await call(fixture, "voice_start")), { ok: true });
@@ -331,6 +347,23 @@ test("finished before startup rejects preserves the installation error", async (
 	assert.deepEqual(updates(fixture).map((update) => update.error).filter(Boolean), ["not_installed"]);
 });
 
+test("a failed warm restart does not collect the previous recording", async () => {
+	const fixture = makeFixture({ installed: true });
+	okData(await call(fixture, "voice_start"));
+	await settle();
+	const session = fixture.sessions[0]!;
+	session.finishAutomatically();
+	await settle();
+	const gate = deferred<void>();
+	session.startResult = gate.promise;
+	okData(await call(fixture, "voice_start"));
+	gate.reject(new VoiceSessionError("not-installed"));
+	await settle();
+	assert.equal(session.starts, 2);
+	assert.equal(session.stops, 1);
+	assert.equal((await statusOf(fixture)).error, "not_installed");
+});
+
 test("a microphone failure travels as capture_failed in the status and events", async () => {
 	const fixture = makeFixture({ installed: true, failStartWith: "no-input-device" });
 	// The synchronous answer accepts the request; the failure settles later.
@@ -339,9 +372,13 @@ test("a microphone failure travels as capture_failed in the status and events", 
 	const status = await statusOf(fixture);
 	assert.equal(status.recording, false);
 	assert.equal(status.error, "capture_failed");
+	assert.equal(fixture.sessions[0]!.stops, 0);
 	assert.ok(updates(fixture).some((update) => update.error === "capture_failed"));
-	// A later start is accepted again: the failed session left nothing behind.
+	// The same failure on a later attempt must still end the starting indicator.
+	const count = updates(fixture).length;
 	assert.deepEqual(okData(await call(fixture, "voice_start")), { ok: true });
+	await settle();
+	assert.equal(updates(fixture).slice(count).filter(update => update.error === "capture_failed").length, 1);
 });
 
 // ---- voice_stop (async: the transcript travels in voice_update) ----
@@ -411,6 +448,7 @@ test("retrying after silence clears the previous error before the microphone ope
 	assert.equal((await statusOf(fixture)).error, null);
 	assert.ok(updates(fixture).length > 0);
 	assert.ok(updates(fixture).every((update) => update.error === null));
+	assert.ok(updates(fixture).every((update) => !update.recording));
 	gate.resolve();
 	await settle();
 	assert.equal((await statusOf(fixture)).recording, true);
@@ -435,6 +473,35 @@ test("no-speech and decode failures travel as their codes", async () => {
 });
 
 // ---- voice_cancel ----
+
+test("late warm cancellation after reset cannot clear a replacement capture failure", async () => {
+	const options = { installed: true, startGate: Promise.resolve() };
+	const fixture = makeFixture(options);
+	okData(await call(fixture, "voice_start"));
+	await settle();
+	okData(await call(fixture, "voice_stop"));
+	await settle();
+	const cleanup = deferred<void>();
+	const warm = fixture.sessions[0]!;
+	warm.cancel = () => { warm.cancels += 1; return cleanup.promise; };
+	const cancelling = call(fixture, "voice_cancel");
+	assert.equal(warm.cancels, 1);
+	fixture.bridge.reset();
+	fixture.bridge.attach({} as ExtensionContext);
+	fixture.bridge.wire((event, data) => fixture.emitted.push({ event, data }));
+
+	const mic = deferred<void>();
+	options.startGate = mic.promise;
+	okData(await call(fixture, "voice_start"));
+	mic.reject(new VoiceSessionError("capture"));
+	await settle();
+	assert.equal((await statusOf(fixture)).error, "capture_failed");
+	cleanup.resolve();
+	okData(await cancelling);
+	await settle();
+	assert.equal((await statusOf(fixture)).error, "capture_failed");
+	assert.equal(updates(fixture).at(-1)?.error, "capture_failed");
+});
 
 test("a pending stop from a reset host cannot fail the replacement recording", async () => {
 	const options = { installed: true, startGate: Promise.resolve() };
@@ -578,4 +645,43 @@ test("live partials travel one-shot in voice_update and clear on stop", async ()
 	await settle();
 	assert.equal((await statusOf(fixture)).recording, false);
 	assert.equal(updates(fixture).at(-1)!.partial, undefined);
+});
+
+test("concurrent starts and a cancelled final cannot clobber the next take", async () => {
+	const fixture = makeFixture({ installed: true });
+	const [first, duplicate] = await Promise.all([call(fixture, "voice_start"), call(fixture, "voice_start")]);
+	okData(first);
+	assert.equal(errorCode(duplicate), "already_recording");
+	await settle();
+	const late = deferred<VoiceTranscript>();
+	fixture.sessions[0]!.stopResult = late.promise;
+	await call(fixture, "voice_stop");
+	await call(fixture, "voice_cancel");
+	okData(await call(fixture, "voice_start"));
+	await settle();
+	late.resolve({ text: "discard", truncated: false });
+	fixture.sessions[0]!.options.onPartial?.("discard");
+	await settle();
+	assert.equal((await statusOf(fixture)).recording, true);
+	assert.ok(updates(fixture).every(u => !u.transcript && !u.partial));
+	fixture.bridge.reset();
+});
+
+test("successive Desktop takes reuse the session until reset and deliver distinct results", async () => {
+	const fixture = makeFixture({ installed: true });
+	for (const text of ["first", "second"]) {
+		okData(await call(fixture, "voice_start"));
+		await settle();
+		const session = fixture.sessions.at(-1)!;
+		session.options.onPartial?.(text);
+		await settle();
+		session.stopResult = Promise.resolve({ text, truncated: false });
+		okData(await call(fixture, "voice_stop"));
+		await settle();
+	}
+	assert.deepEqual(updates(fixture).flatMap(u => u.partial ?? []), ["first", "second"]);
+	assert.deepEqual(updates(fixture).flatMap(u => u.transcript?.text ?? []), ["first", "second"]);
+	assert.equal(fixture.sessions.length, 1);
+	fixture.bridge.reset();
+	assert.equal(fixture.sessions[0]!.cancels, 1);
 });

@@ -24,8 +24,8 @@ import { createSessionScratchExtension } from "../extensions/session-scratch.ts"
 import { MAX_RUNNING_JOBS } from "../lib/background-jobs.ts";
 import { commitSliceToolResult } from "../lib/commit-slice-signal.ts";
 
-// `/gentle:to-background` on a running `bash` (odd/tasks/background-running-tools.md,
-// S1, S4-S7). A real Pi session with a scripted model runs real commands: each
+// `/gentle:to-background` on a running `bash`. A real Pi session with a
+// scripted model runs real commands: each
 // is a node process that connects back here, prints and exits when told, and
 // whose closed connection is the proof that it ended.
 
@@ -33,6 +33,7 @@ const COMMAND = "/gentle:to-background";
 const NOTICE = "gentle-jobs.notice";
 const NOTHING = "Nothing to move: no tool call is waiting that can go to the background.";
 const MOVED_ONE = "Moved 1 tool call to the background.";
+const LIMIT = `1 bash command stays in the foreground: ${MAX_RUNNING_JOBS} background jobs are already running. Stop one, for example from /gentle:jobs, and run /gentle:to-background again to move it.`;
 const BOUND_MS = 10_000;
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "to-bg-bash-")));
@@ -242,6 +243,24 @@ test("output larger than Pi keeps in memory reaches the job's log whole and in o
 	assert.equal(readFileSync(log, "utf8"), lines(0, 3100));
 });
 
+test("a log that could not get the earlier output says so before the later output", async (t) => {
+	const h = await host(t);
+	const job = probe();
+	let kept: string | undefined;
+	const call = h.bash({ command: job.command }, { onUpdate: (partial) => { kept ??= (partial.details as { fullOutputPath?: string } | undefined)?.fullOutputPath; } });
+	await job.started();
+	job.print("x".repeat(200_000));
+	await until("Pi keeps the output in a file only", () => kept !== undefined && existsSync(kept));
+	rmSync(kept!);
+	await h.toBackground();
+	const { log } = releasedJob(await call.result);
+	job.print("after\n");
+	job.exit(0);
+	await until("the exit notice", () => h.exits.length > 0);
+	assert.match(readFileSync(log, "utf8"), /^\n\[Output from before the move is missing here: ENOENT[^\n]*\]\nafter\n$/);
+	assert.match(h.exits[0]!, /Output from before the move is missing here/);
+});
+
 test("job_stop ends the released command's process tree and sends no exit notice", async (t) => {
 	const h = await host(t);
 	const job = probe();
@@ -308,12 +327,41 @@ test("with every job slot taken the command is neither moved nor lost", async (t
 	const call = h.bash({ command: job.command });
 	await job.started();
 	await h.toBackground();
-	assert.deepEqual(h.notices, [NOTHING]);
+	assert.deepEqual(h.notices, [LIMIT]);
 	assert.equal(call.returned, false);
+	assert.equal((await h.jobs()).split("\n").length, MAX_RUNNING_JOBS);
 	job.print("finished here");
 	job.exit(0);
 	assert.equal(textOf((await call.result).content), "finished here");
-	assert.equal((await h.jobs()).split("\n").length, MAX_RUNNING_JOBS);
+});
+
+test("a command refused at the job limit moves once a job was stopped, and the rest stay", async (t) => {
+	const h = await host(t, { overrides: { jobShell: () => ({ operations: { exec: (_command, _cwd, { signal }) => new Promise((_done, fail) => signal!.addEventListener("abort", () => fail(new Error("aborted")))) } }) } });
+	for (let slot = 0; slot < MAX_RUNNING_JOBS; slot += 1) await h.run("bash_background", { command: `slot ${slot}` }).result;
+	const jobs = [probe(), probe()];
+	const calls = jobs.map((job) => h.bash({ command: job.command }));
+	await Promise.all(jobs.map((job) => job.started()));
+	await h.toBackground();
+	await h.run("job_stop", { job_id: "job-1" }).result;
+	await h.toBackground();
+	assert.deepEqual(h.notices, [LIMIT.replace("1 bash command stays", "2 bash commands stay"), `${MOVED_ONE} ${LIMIT}`]);
+	releasedJob(await calls[0]!.result);
+	for (const job of jobs) job.exit(0);
+	assert.equal(textOf((await calls[1]!.result).content), "(no output)");
+});
+
+test("a command that cannot become a job for another reason stays, and the notice gives the reason", async (t) => {
+	const h = await host(t, { overrides: { jobOutputDir: () => { throw new Error("no space left for job logs"); } } });
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	await h.toBackground();
+	assert.deepEqual(h.notices, ["1 bash command stays in the foreground: no space left for job logs"]);
+	assert.equal(call.returned, false);
+	assert.equal(await h.jobs(), "No background jobs in this session.");
+	job.print("finished here");
+	job.exit(0);
+	assert.equal(textOf((await call.result).content), "finished here");
 });
 
 test("one command moves every running bash of a batch, and a second one finds nothing left", async (t) => {

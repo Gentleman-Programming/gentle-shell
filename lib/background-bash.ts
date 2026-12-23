@@ -22,13 +22,15 @@ const MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
 /** Pi's id for a call another tool made, such as codemode: `<parent id>/<n>`. */
 const NESTED_CALL_ID = /\/\d+$/;
 
+const reasonOf = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 export interface ReleasableBashOptions {
 	/** The effective settings Pi's own bash uses. */
 	shellPath?: string;
 	commandPrefix?: string;
 	now(): number;
-	/** Tracks a running call until the returned function is called. `release` returns false when the call keeps its command. */
-	track(ctx: ExtensionContext, release: () => boolean): () => void;
+	/** Tracks a running call until the returned function is called. `release` returns false when the call has ended, and the reason when its command cannot become a job. */
+	track(ctx: ExtensionContext, release: () => boolean | { refused: string }): () => void;
 	/** Registers the running command as a job; throws when it cannot. */
 	startJob(ctx: ExtensionContext, request: Omit<JobStartRequest, "ownerSessionId">): JobRecord;
 }
@@ -40,7 +42,7 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 
 	const execute: typeof native.execute = async (id, params, signal, onUpdate, ctx) => {
 		if (NESTED_CALL_ID.test(id)) return native.execute(id, params, signal, onUpdate, ctx);
-		let moved: { job: JobRecord; drain(fullOutputPath: string | undefined, shown: string): Promise<void> } | undefined;
+		let moved: { job: JobRecord; drain(fullOutputPath: string | undefined, shown: string, failure: unknown): Promise<void> } | undefined;
 		let untrack: (() => void) | undefined;
 		let shellExit: string | undefined;
 
@@ -117,14 +119,16 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 						jobOptions.signal.addEventListener("abort", () => own.abort(), { once: true });
 						return logged.then(() => run);
 					} } });
-				} catch { return false; }
+				} catch (error) { return { refused: reasonOf(error) }; }
 				clearTimeout(timer);
 				turn?.removeEventListener("abort", follow);
 				const later: Buffer[] = [];
 				sink = (data) => { later.push(data); };
-				moved = { job, drain: async (fullOutputPath, shown) => {
-					try { for await (const data of kept ?? (fullOutputPath ? createReadStream(fullOutputPath) : [Buffer.from(shown)])) write(data as Buffer); }
-					catch { /* Later output still reaches the log. */ }
+				moved = { job, drain: async (fullOutputPath, shown, failure) => {
+					try {
+						if (!kept && failure) throw failure;
+						for await (const data of kept ?? (fullOutputPath ? createReadStream(fullOutputPath) : [Buffer.from(shown)])) write(data as Buffer);
+					} catch (error) { write(Buffer.from(`\n[Output from before the move is missing here: ${reasonOf(error)}]\n`)); }
 					for (const data of later) write(data);
 					sink = write;
 					drained();
@@ -136,16 +140,19 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 		});
 
 		let result: Awaited<ReturnType<typeof native.execute>> | undefined;
+		let failure: unknown;
 		try {
 			result = await createBashToolDefinition(cwd, { operations: { exec }, commandPrefix }).execute(id, params, signal, onUpdate, ctx);
 		} catch (error) {
 			if (!moved) throw shellExit && error instanceof Error ? new Error(error.message + shellExit) : error;
+			// Pi reads its own copy of a long output once the call ends, which can fail too.
+			failure = error;
 		} finally {
 			untrack?.();
 		}
 		if (!moved) return result!;
 		const shown = result?.content[0];
-		void moved.drain(result?.details?.fullOutputPath, shown?.type === "text" ? shown.text : "");
+		void moved.drain(result?.details?.fullOutputPath, shown?.type === "text" ? shown.text : "", failure);
 		return { content: [{ type: "text", text: movedToBackgroundText(moved.job) }], details: jobDetails(moved.job) as BashToolDetails };
 	};
 	return { ...native, execute };

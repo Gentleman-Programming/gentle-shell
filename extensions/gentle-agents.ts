@@ -26,7 +26,7 @@ import os from "node:os";
 import { join, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createLocalBashOperations, keyHint, SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createJobRegistry, isStandaloneSleep, waitForJobStop, type JobExecOperations, type JobRecord } from "../lib/background-jobs.ts";
+import { createJobRegistry, isStandaloneSleep, MAX_RUNNING_JOBS, waitForJobStop, type JobExecOperations, type JobRecord } from "../lib/background-jobs.ts";
 import { createReleasableBash } from "../lib/background-bash.ts";
 import { JOB_GLYPH, JOB_NOTICE_TYPE, jobDetails, jobNoticeText, monitorEventsText, monitorStoppedText, registerBackgroundJobTools, type BackgroundJobsChange } from "../lib/background-jobs-tools.ts";
 import { createMonitorController, mergeMonitorBatches, type MonitorNotice } from "../lib/background-monitor.ts";
@@ -2955,9 +2955,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 
 	// The calls in flight that TO_BACKGROUND_COMMAND_NAME moves to the background.
-	// `release` returns false when the call has nothing left to release, "later"
-	// when the call is still being prepared.
-	type Release = boolean | "later";
+	// `release` returns false when the call has nothing left to release, "later" when
+	// the call is still being prepared, and the reason when it cannot move now.
+	type Release = boolean | "later" | { refused: string };
 	const foregroundCalls = new Set<{ sessionId: string; release(): Release | Promise<Release> }>();
 	// `launch` sets `release` when its wait starts; a command that came earlier
 	// leaves `requested`. `unlink` stops the turn's abort from reaching the call.
@@ -3010,6 +3010,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				return () => foregroundCalls.delete(call);
 			},
 			startJob: (callCtx, request) => {
+				if (jobs.running() >= MAX_RUNNING_JOBS) throw new Error(`${MAX_RUNNING_JOBS} background jobs are already running. Stop one, for example from /${JOBS_COMMAND_NAME}, and run /${TO_BACKGROUND_COMMAND_NAME} again to move it.`);
 				const job = jobs.start({ ...request, ownerSessionId: callCtx.sessionManager.getSessionId() ?? "" });
 				refreshJobStatus();
 				requestRender();
@@ -3843,13 +3844,16 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			// Every call is released in this step; only the answer of one still being prepared may come later.
 			const releases = [...foregroundCalls].filter((call) => call.sessionId === activeSessionId()).map((call) => call.release());
 			let moved = 0, later = 0;
+			const refused: string[] = [];
 			for (const released of await Promise.all(releases)) {
 				if (released === "later") later += 1;
+				else if (typeof released === "object") refused.push(released.refused);
 				else if (released) moved += 1;
 			}
 			const notice = [
 				moved > 0 ? `Moved ${moved} tool call${moved === 1 ? "" : "s"} to the background.` : "",
 				later > 0 ? `${later} tool call${later === 1 ? " is" : "s are"} still starting and will move to the background once ${later === 1 ? "it" : "they"} would wait.` : "",
+				refused.length > 0 ? `${refused.length} bash command${refused.length === 1 ? " stays" : "s stay"} in the foreground: ${[...new Set(refused)].join(" ")}` : "",
 			].filter(Boolean).join(" ");
 			ctx.ui.notify(notice || "Nothing to move: no tool call is waiting that can go to the background.", "info");
 		},

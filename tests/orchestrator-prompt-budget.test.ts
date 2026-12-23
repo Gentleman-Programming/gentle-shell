@@ -133,7 +133,8 @@ const schemaDigests: Record<string, string> = {
 	// (parsed and validated with the same rules as the object form).
 	orchestrator_session_id: "fdd8a6164daeab8625e2569345af0a8fe35a3407c9911823bca44333160e9c9d",
 	orchestrator_list: "fe50d306a023bfaf20fddeb8696a3e62b84534b02efb6d699f9991b129a709fa",
-	subagent_run: "02e15acc80fde692b0e7ceab434c248b733f33783b176606119969952cd16036",
+	// #3848: validate advisory work at execution, not during Pi argument parsing.
+	subagent_run: "48b5bc0b5e3e63264ad5b6308a73a0232ec33140a6f6c4c1ff7a72851fa7df80",
 };
 for (const tool of selected) {
 	test(`${tool.name} schema retains its non-description contract`, () => {

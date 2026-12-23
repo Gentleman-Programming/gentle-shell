@@ -15,6 +15,7 @@ import {
 const FAKE_CLI = `
 const fs = require("node:fs");
 const stage = process.argv.includes("--materialize=true") ? "materialize" : "submit";
+if (process.env.TRACE_RELAY) fs.appendFileSync("trace", stage + ";");
 if (stage === "submit") fs.writeFileSync("submitted", process.argv.at(-1).slice("--input=".length));
 if (stage === process.env.FLOOD_STAGE) {
 	process[process.env.FLOOD_STREAM].write(Buffer.alloc(Number(process.env.FLOOD_BYTES), 0xff));
@@ -46,6 +47,30 @@ function request(t: test.TestContext, stage: string, stream: string, bytes: numb
 		routingKey: "review-reliability",
 	};
 }
+
+test("a fully blocked relay reports the reasons and resets without starting or submitting", async t => {
+	const { sharedCooldown } = await import("../lib/model-fallback-policy.ts");
+	const base = request(t, "none", "stdout", 0);
+	const now = Date.now();
+	sharedCooldown().markModelUntil("spent/main", now + 60_000);
+	sharedCooldown().mark("spent/backup", "rate_limit", now);
+	let authCalls = 0;
+	await assert.rejects(runReviewHostRelaySlot({
+		...base, selection: "spent/main", fallbacks: [{ model: "spent/backup" }],
+		reviewerRegistry: { ...base.reviewerRegistry!, find: (provider, id) => ({ provider, id }) as never,
+			getApiKeyAndHeaders: async () => { authCalls++; return { ok: false, error: "unexpected auth" }; } },
+	}), error => {
+		assert.ok(error instanceof ReviewHostRelayError);
+		assert.deepEqual(error.reviewerEvidence?.fallbackTried, [], error.message);
+		assert.deepEqual(error.reviewerEvidence?.fallbackSkipped, [
+			{ model: "spent/main", reason: "quota", resetAt: now + 60_000 },
+			{ model: "spent/backup", reason: "rate_limit", resetAt: now + 120_000 },
+		]);
+		return true;
+	});
+	assert.equal(authCalls, 0);
+	assert.equal(existsSync(join(base.targetCwd!, "submitted")), false);
+});
 
 const LIMIT = 16 * 1024 * 1024;
 
@@ -82,3 +107,95 @@ for (const stage of ["materialize", "submit"]) {
 		});
 	}
 }
+
+test("a bound reviewer uses only its own explicit chain between materialization and submission", async t => {
+	const { __testing } = await import("../extensions/gentle-ai.ts");
+	const { bindSessionProfile, clearSessionProfileBinding } = await import("../lib/session-profile-binding.ts");
+	const { emptyFallbacksFile, fallbacksFilePath, writeFallbacksFile } = await import("../lib/model-fallback-store.ts");
+	const base = request(t, "none", "stdout", 0);
+	const root = base.targetCwd!;
+	const previous = process.env.GENTLE_PI_CONFIG_HOME;
+	process.env.GENTLE_PI_CONFIG_HOME = root;
+	t.after(() => {
+		clearSessionProfileBinding("profile-relay");
+		if (previous === undefined) delete process.env.GENTLE_PI_CONFIG_HOME;
+		else process.env.GENTLE_PI_CONFIG_HOME = previous;
+	});
+	writeFallbacksFile(fallbacksFilePath(root), { ...emptyFallbacksFile(), profiles: {
+		owner: { "*": [{ model: "ambient/default" }], "review-reliability": [{ model: "next/model" }] },
+		other: { "review-reliability": [{ model: "foreign/model" }] },
+	} });
+	bindSessionProfile("profile-relay", "owner", {
+		"review-reliability": { model: "first/model" }, "review-risk": { model: "first/other" },
+	});
+	__testing.freezeReviewerFallbacks("profile-relay");
+	writeFallbacksFile(fallbacksFilePath(root), { ...emptyFallbacksFile(), profiles: {
+		owner: { "review-reliability": [{ model: "replacement/model" }] },
+	} });
+	// A successful authority read republishes the bound record before capture.
+	bindSessionProfile("profile-relay", "owner", {
+		"review-reliability": { model: "first/model" }, "review-risk": { model: "first/other" },
+	}, { origin: "user" });
+	const routing = __testing.readReviewerRouting(root, "profile-relay");
+	const select = (lens: string) => __testing.reviewHostRelaySelection(lens, routing.config, routing.source, routing.fallbacks);
+	assert.equal(select("risk").fallbacks, undefined);
+	const forecast = (acknowledged: boolean, binding: string, id?: string) => __testing.reviewerRunPlan(
+		[{ lens: "reliability" }, { lens: "risk" }], routing, acknowledged, [root, binding], id);
+	const first = forecast(false, "bound");
+	assert.equal(first.modelRuns, 3);
+	assert.deepEqual(select("reliability").fallbacks, [{ model: "next/model" }]);
+	const replacement = forecast(true, "bound");
+	assert.equal(replacement.authorized, false);
+	assert.match(replacement.next_action!, /reviewerRunAcknowledged: true/);
+	assert.ok(replacement.next_action!.includes(`reviewerForecastId: "${replacement.forecastId}"`));
+	assert.equal(forecast(true, "other", first.forecastId).authorized, false);
+	const newer = forecast(false, "bound");
+	assert.equal(forecast(true, "bound", first.forecastId).authorized, false, "a delayed acknowledgement cannot consume another forecast");
+	assert.equal(forecast(true, "bound", newer.forecastId).authorized, true);
+	assert.equal(forecast(true, "bound", newer.forecastId).authorized, false, "a previous forecast is not reusable");
+	const attempts: string[] = [];
+	const result = await runReviewHostRelaySlot({
+		...base, ...select("reliability"), environment: { ...base.environment, TRACE_RELAY: "1" },
+		reviewerRegistry: {
+			...base.reviewerRegistry!,
+			find: (provider, id) => ({ provider, id }) as never,
+			getProvider: provider => ({
+				streamSimple: () => {
+					attempts.push(provider);
+					return { result: async () => (provider === "first" ?
+						{ stopReason: "error", content: [], errorMessage: "usage limit reached" } :
+						{ stopReason: "stop", content: [{ type: "text", text: "verdict" }] }) as never };
+				},
+			}),
+		},
+	});
+	assert.equal(result.reviewerEvidence?.reviewerModel, "next/model");
+	assert.deepEqual(attempts, ["first", "next"]);
+	assert.equal(readFileSync(join(root, "trace"), "utf8"), "materialize;submit;");
+	clearSessionProfileBinding("profile-relay");
+	bindSessionProfile("profile-relay", "owner", { "review-reliability": { model: "first/model" } }, { origin: "user" });
+	const replay = __testing.readReviewerRouting(root, "profile-relay");
+	assert.equal(replay.fallbacks, undefined, "replayed routing cannot prove chain ownership");
+	const reduced = __testing.reviewerRunPlan([{ lens: "reliability" }], replay, true, [root, "bound"], first.forecastId);
+	assert.equal(reduced.authorized, false);
+	assert.match(reduced.next_action!, /omit reviewerForecastId/);
+});
+
+test("concurrent bindings keep their own forecast and never authorize a different primary", async () => {
+	const { __testing } = await import("../extensions/gentle-ai.ts");
+	const slots = [{ lens: "risk" }];
+	const plan = (binding: string, model: string, id?: string, extra = true) => __testing.reviewerRunPlan(slots, {
+		config: { "review-risk": { model } }, source: "profile",
+		...(extra ? { fallbacks: { "review-risk": [{ model: "backup/model" }] } } : {}),
+	}, id !== undefined, ["concurrent", binding], id);
+	const [a, b] = await Promise.all(["a", "b"].map(async key => plan(key, "first/model")));
+	assert.ok(a.forecastId && b.forecastId);
+	assert.equal(plan("b", "first/model", a.forecastId).authorized, false);
+	const changed = plan("a", "new/model", a.forecastId);
+	assert.equal(changed.authorized, false);
+	assert.notEqual(changed.forecastId, a.forecastId);
+	assert.equal(plan("b", "first/model", b.forecastId).authorized, true);
+	const reduced = plan("a", "different/model", changed.forecastId, false);
+	assert.equal(reduced.authorized, false);
+	assert.match(reduced.next_action!, /omit reviewerForecastId/);
+});

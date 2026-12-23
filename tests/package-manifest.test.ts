@@ -745,12 +745,18 @@ test("ODD delegation assets retain applicable test-first checks and independent 
 	assert.match(worker, /review lifecycle.*parent/i);
 });
 
+// gentle-shell#4049 reworded the verifier's recheck rule after v5.4.0; undo it to rebuild the bodies pinned below.
+const beforeProgressCorrections = (verifier: string) => verifier.replace(
+	"correcting and rechecking while there is progress. On a recheck, verify only the reported blockers, their direct regressions and, when the parent names a class, every other case of it; never",
+	"with one correction batch and one recheck limited to the reported blockers, and a second correction only when the recheck shows the same blocker still failing, never for a new finding. On a recheck, verify only those blockers and their direct regressions; never",
+);
+
 test("two forced verifier refreshes preserve v5.4.0 tool restrictions and overlay precedence", () => {
 	withIsolatedAssetHome(agentHome => {
 		const key = "agents/gentle-ai-verify.md";
 		const path = join(agentHome, key);
 		const current = readFileSync(join(PACKAGE_ROOT, "assets", key), "utf8");
-		const previous = current.replace(/^If Playwright MCP is not available to this agent, .+\n\n/m, "");
+		const previous = beforeProgressCorrections(current).replace(/^If Playwright MCP is not available to this agent, .+\n\n/m, "");
 		assert.equal(sha256(previous), "08f26b9e6050294ed84f12fd8c264972ed041c80ac77ec3eefd9491af700ab8f");
 		installPackageAssets(agentHome, false, ["delegation"]);
 		const manifest = installedAssetManifest(agentHome);
@@ -970,7 +976,7 @@ test("unpublished verifier edits are not adopted; intact tracked branch installs
 		const key = "agents/gentle-ai-verify.md";
 		const path = join(home, key);
 		const packaged = readFileSync(path, "utf8");
-		const interim = packaged.replace("Do not claim full verification if a required browser check was omitted. Never change permissions", "Never claim full verification or change permissions");
+		const interim = beforeProgressCorrections(packaged).replace("Do not claim full verification if a required browser check was omitted. Never change permissions", "Never claim full verification or change permissions");
 		assert.equal(sha256(agentBody(interim)), "24733260b9a101341dc96e630742853b7eb2425a47c8926a319e4f3b88eec645");
 		const manifest = installedAssetManifest(home);
 		manifest.assets[key] = sha256(interim);

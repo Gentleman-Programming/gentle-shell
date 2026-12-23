@@ -226,6 +226,25 @@ test("S2: the snapshot carries every TUI field in the v1 schema shape", () => {
 	});
 });
 
+test("usage entries carry the owner's notes, raw allowance numbers and a note for windowless readings", () => {
+	const credit = {
+		provider: "nan",
+		status: "ok" as const,
+		fetchedAt: 5,
+		notes: ["credits · 820 / 3,000 used (27.3%)"],
+		limits: [{ name: "credits", limitReached: false, windows: [{ label: "", usedPercent: 27.3, windowSeconds: 0, resetAt: null, used: 820, budget: 3_000 }] }],
+	};
+	const withCredits = buildDesktopFeedSnapshot(fixtureInput({ usage: credit, usageProviders: [credit] }));
+	assert.deepEqual(withCredits.usage?.notes, ["credits · 820 / 3,000 used (27.3%)"]);
+	assert.deepEqual(withCredits.usage?.limits[0].windows[0], { label: "", usedPercent: 27.3, windowSeconds: 0, resetAt: null, used: 820, budget: 3_000 });
+	assert.equal(withCredits.usage?.note, null, "a meter with windows is not explained by a note");
+	// credits: null reports no windows, so the note is what the desktop panel shows.
+	const token = { provider: "nan", status: "ok" as const, fetchedAt: 5, notes: ["per-model token billing · percentage unavailable (quota and period unknown)"], limits: [] };
+	const withToken = buildDesktopFeedSnapshot(fixtureInput({ usage: token, usageProviders: [token] }));
+	assert.deepEqual(withToken.usage?.notes, ["per-model token billing · percentage unavailable (quota and period unknown)"]);
+	assert.equal(withToken.usage?.note, "per-model token billing · percentage unavailable (quota and period unknown)");
+});
+
 test("S2: unknown sources stay null instead of guessed values", () => {
 	const snapshot = buildDesktopFeedSnapshot(fixtureInput({ branch: undefined, model: undefined, context: undefined, usage: undefined, permission: undefined, changes: undefined, agents: undefined, jobs: undefined, review: undefined, identity: { ...fixtureInput().identity, env: {} } }));
 	assert.equal(snapshot.project.branch, null);

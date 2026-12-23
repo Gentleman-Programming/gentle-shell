@@ -135,7 +135,7 @@ import {
 	type DoubleEscCancelPolicy,
 	type DoubleEscCancelResolution,
 } from "../lib/double-esc-cancel-policy.ts";
-import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_USAGE_URL, parseCodexUsage, parseNanQuota, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
+import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_USAGE_URL, parseCodexUsage, parseNanUsage, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
 import {
 	DESKTOP_USAGE_SERVICE_CHANNEL,
 	DESKTOP_USAGE_SERVICE_SCHEMA,
@@ -2020,7 +2020,7 @@ export async function fetchNanUsage(apiKey: string | undefined, fetchFn: typeof 
 			headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json", "User-Agent": "gentle-pi" },
 		});
 		if (!response.ok) return undefined;
-		const parsed = parseNanQuota(await response.json(), now);
+		const parsed = parseNanUsage(await response.json(), now);
 		// A snapshot with notes still explains why no meter can be drawn (token
 		// plan, missing allowance). A malformed report has neither and stays out,
 		// so the last valid snapshot survives.

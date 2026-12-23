@@ -11,7 +11,7 @@ import {
 	NAN_UNAVAILABLE_NOTE,
 	parseAnthropicHeaders,
 	parseCodexHeaders,
-	parseNanQuota,
+	parseNanUsage,
 	parseProviderUsage,
 	parseUsageHeaders,
 	parseCodexUsage,
@@ -234,11 +234,11 @@ const NAN_USAGE_REPORT = {
 	},
 };
 
-test("parseNanQuota degrades to no meter instead of throwing on malformed /v1/usage reports", () => {
+test("parseNanUsage degrades to no meter instead of throwing on malformed /v1/usage reports", () => {
 	// Nothing in a network payload is trusted: a report without a readable
 	// `credits` field is not a snapshot at all, so the last valid one survives.
 	for (const payload of [undefined, null, 7, "usage", [], {}, { credits: [] }, { credits: "nope" }, { credits: 3_000 }, { credits: { allowance: "3,000", used: 820 } }, { credits: { allowance: Number.NaN, used: 820 } }]) {
-		const usage = parseNanQuota(payload, NOW);
+		const usage = parseNanUsage(payload, NOW);
 		assert.deepEqual(usage.limits, [], `payload: ${JSON.stringify(payload)}`);
 		assert.equal(usage.notes, undefined, `no readable credits is no snapshot: ${JSON.stringify(payload)}`);
 		assert.equal(usage.provider, "nan");
@@ -247,14 +247,14 @@ test("parseNanQuota degrades to no meter instead of throwing on malformed /v1/us
 	// A readable but incomplete credit reading marks itself unavailable; it
 	// never invents a percentage from partial data.
 	for (const credits of [{ allowance: 3_000, used: "820" }, { allowance: 3_000, used: Number.POSITIVE_INFINITY }, { allowance: 3_000, used: -1 }]) {
-		const usage = parseNanQuota({ ...NAN_USAGE_REPORT, credits }, NOW);
+		const usage = parseNanUsage({ ...NAN_USAGE_REPORT, credits }, NOW);
 		assert.deepEqual(usage.limits, [], JSON.stringify(credits));
 		assert.deepEqual(usage.notes, [NAN_UNAVAILABLE_NOTE], JSON.stringify(credits));
 	}
 });
 
-test("parseNanQuota ignores unreadable by_model rows and undocumented credit fields", () => {
-	const usage = parseNanQuota({
+test("parseNanUsage ignores unreadable by_model rows and undocumented credit fields", () => {
+	const usage = parseNanUsage({
 		...NAN_USAGE_REPORT,
 		credits: { ...NAN_USAGE_REPORT.credits, model_limits: [{ model: "glm5.3", cap: 1_000_000 }] },
 		totals: { by_model: [null, "glm5.3", 7, [], { model: "" }, { model: "glm5.3", credits: "500" }, { model: "qwen3.8-flash", credits: 100 }] },
@@ -262,7 +262,7 @@ test("parseNanQuota ignores unreadable by_model rows and undocumented credit fie
 	assert.deepEqual(usage.limits.map((limit) => limit.name), ["credits", "qwen3.8-flash"]);
 	assert.equal(usage.limits[1].windows[0].usedPercent, (100 / 3_000) * 100);
 	assert.equal(JSON.stringify(usage).includes("model_limits"), false, "an undocumented extension is never recorded");
-	const malformedTotals = parseNanQuota({ ...NAN_USAGE_REPORT, totals: { by_model: "none" } }, NOW);
+	const malformedTotals = parseNanUsage({ ...NAN_USAGE_REPORT, totals: { by_model: "none" } }, NOW);
 	assert.deepEqual(malformedTotals.limits.map((limit) => limit.name), ["credits"]);
 	assert.equal(malformedTotals.notes?.includes(NAN_MODEL_WINDOW_NOTE), false, "no per-model window note without rows");
 });
@@ -398,7 +398,7 @@ test("parseProviderUsage rejects malformed inputs outright", () => {
 });
 
 test("renderUsagePanel renders NaN's notes as dim lines after the meter rows", () => {
-	const usage = parseNanQuota(NAN_USAGE_REPORT, NOW);
+	const usage = parseNanUsage(NAN_USAGE_REPORT, NOW);
 	assert.ok(usage.notes && usage.notes.length > 0);
 	const lines = renderUsagePanel([usage], plainTheme, 100, NOW, { provider: "nan" });
 	for (const line of lines) assert.ok(visibleWidth(line) <= 100, `too wide: ${line}`);
@@ -424,8 +424,8 @@ test("renderUsageBar leaves providers without raw allowances on their first limi
 	assert.equal(renderUsageBar(parseCodexUsage(CODEX_PAYLOAD, NOW), plainTheme, "gpt-5.2-codex"), "codex week ▰▰▰▱▱▱▱▱ 40%");
 });
 
-test("parseNanQuota keeps the raw credit numbers, and Codex still reports none", () => {
-	const [credits] = parseNanQuota(NAN_USAGE_REPORT, NOW).limits;
+test("parseNanUsage keeps the raw credit numbers, and Codex still reports none", () => {
+	const [credits] = parseNanUsage(NAN_USAGE_REPORT, NOW).limits;
 	assert.equal(credits.name, "credits");
 	assert.equal(credits.scope, "provider");
 	assert.equal(credits.windows[0].used, 820);
@@ -435,10 +435,21 @@ test("parseNanQuota keeps the raw credit numbers, and Codex still reports none",
 	assert.equal(codex.budget, undefined);
 });
 
-test("groupUsageLimits leaves the provider-scoped credit balance and its percentage-only rows ungrouped", () => {
-	const usage = parseNanQuota(NAN_USAGE_REPORT, NOW);
+test("groupUsageLimits keeps the credit balance first and orders NaN's per-model rows by family and consumption", () => {
+	// The payload reports the biggest consumer last and the two glm rows apart:
+	// the panel still prints one family per block, most used first (docs/gentle-shell.md).
+	const usage = parseNanUsage({
+		...NAN_USAGE_REPORT,
+		totals: { by_model: [{ model: "glm5.3", credits: 10 }, { model: "deepseek-v4-flash", credits: 600 }, { model: "glm5.3-flash", credits: 200 }] },
+	}, NOW);
 	assert.equal(allowanceGroupsSupported(usage.limits), false, "percentage-only windows are not allowances");
-	assert.deepEqual(groupUsageLimits(usage.limits).map((limit) => limit.name), ["credits", "glm5.3", "deepseek-v4-flash"]);
+	assert.deepEqual(groupUsageLimits(usage.limits).map((limit) => limit.name), ["credits", "deepseek-v4-flash", "glm5.3-flash", "glm5.3"]);
+	const lines = renderUsagePanel([usage], plainTheme, 90, NOW, { provider: "nan" });
+	assert.deepEqual(
+		lines.slice(2, 5).map((line) => line.trim().split(/\s+/)[0]),
+		["deepseek-v4-flash", "glm5.3-flash", "glm5.3"],
+		"the shared balance leads and the per-model rows keep the documented order",
+	);
 	const codex = parseCodexUsage(CODEX_PAYLOAD, NOW);
 	assert.deepEqual(groupUsageLimits(codex.limits).map((limit) => limit.name), ["codex", "codex_spark"], "Codex's grouping is untouched");
 });
@@ -462,7 +473,7 @@ test("UsageStore keeps the latest snapshot per provider and lists them in order"
 
 test("UsageStore keeps a NaN credit snapshot with its notes under the nan key", () => {
 	const store = new UsageStore();
-	const usage = parseNanQuota(NAN_USAGE_REPORT, NOW);
+	const usage = parseNanUsage(NAN_USAGE_REPORT, NOW);
 	store.record(usage);
 	assert.equal(store.get("nan"), usage);
 	assert.deepEqual(store.get("nan")?.notes, usage.notes, "the credit caveats survive recording");
@@ -524,7 +535,7 @@ function scopePanel(usages: ProviderUsage[], providers: string[], failed: string
 
 test("renderUsagePanel draws the targeted scope in scope order with no-data and failed-fetch notes", () => {
 	const codex = parseCodexUsage(CODEX_PAYLOAD, NOW);
-	const nan = parseNanQuota(NAN_USAGE_REPORT, NOW);
+	const nan = parseNanUsage(NAN_USAGE_REPORT, NOW);
 	const lines = scopePanel([nan, codex], ["openai-codex", "nan", "acme-cloud"], ["acme-cloud"]);
 	assert.match(lines[0], /^✿ openai-codex · pro/);
 	assert.match(lines.find((line) => line.startsWith("nan")) ?? "", /^nan$/, "NaN's headline claims no freshness from the local fetch time");
@@ -552,7 +563,7 @@ test("renderUsagePanel keeps a headers-only targeted provider pending, never a f
 
 test("renderUsagePanel never presents a provider outside the current scope after a profile switch", () => {
 	const codex = parseCodexUsage(CODEX_PAYLOAD, NOW);
-	const nan = parseNanQuota(NAN_USAGE_REPORT, NOW);
+	const nan = parseNanUsage(NAN_USAGE_REPORT, NOW);
 	const lines = scopePanel([nan, codex], ["openai-codex"]);
 	assert.ok(lines.some((line) => line.startsWith("✿ openai-codex · pro")));
 	assert.equal(lines.some((line) => line === "nan" || line.startsWith("nan ·")), false, "the previous profile's provider is not current scope");

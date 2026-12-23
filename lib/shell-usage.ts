@@ -384,7 +384,7 @@ function nanWindowLabel(start: unknown, end: unknown): string {
  * freshness for NaN. A report without a readable `credits` field is not a
  * snapshot at all, so the last valid one survives.
  */
-export function parseNanQuota(payload: unknown, now: number): ProviderUsage {
+export function parseNanUsage(payload: unknown, now: number): ProviderUsage {
 	const empty = { provider: NAN_PROVIDER, plan: undefined, limits: [], fetchedAt: now };
 	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return empty;
 	const raw = payload as RawNanUsageReport;
@@ -501,7 +501,19 @@ function allowanceTotal(name: string, limits: readonly UsageLimit[]): UsageLimit
 // act on only costs space. Every row is a limit block, so nothing here
 // introduces a shape the other providers do not already use.
 export function groupUsageLimits(limits: readonly UsageLimit[]): UsageLimit[] {
+	// A provider-scoped meter carrying raw allowance numbers (NaN's shared credit
+	// balance) is not a per-model row: it stays first, and the rows behind it —
+	// percentage-only when the API reports no per-model caps — keep the order.
+	const shared = limits.filter((limit) => limit.scope === "provider" && rawAllowance(limit) !== undefined);
+	if (shared.length > 0) {
+		const rest = limits.filter((limit) => !shared.includes(limit));
+		return [...limits.filter((limit) => shared.includes(limit)), ...orderedRows(rest)];
+	}
 	if (!allowanceGroupsSupported(limits)) return [...limits];
+	return orderedRows(limits);
+}
+
+function orderedRows(limits: readonly UsageLimit[]): UsageLimit[] {
 	const order: string[] = [];
 	const members = new Map<string, UsageLimit[]>();
 	for (const limit of limits) {

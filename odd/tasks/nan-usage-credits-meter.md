@@ -20,6 +20,12 @@ S7 (freshness contract, verbatim from #3294 comments): "`/v1/usage` has no serve
 
 S8 (verbatim field contract from arkamax404-max, #3294 comment 2026-12-10): "`credits`: `allowance`, `used`, `remaining`, `pack_credits`, `pack_expires_at`, `period_start`, `period_end`, `frozen`." and "NaN’s `totals.by_model` covers the requested dates, not necessarily the billing period." `credits.model_limits[]` is an undocumented extension and is explicitly ruled out by S2.
 
+S9 (verbatim from lepinx, #3973 issuecomment-7975893427, 2026-12-23): "`ProviderUsage.notes`/`used`/`budget` do not reach the desktop RPC (`projectUsageEntry`) or feed (`usageEntry`), so the desktop panel shows nothing for credits". Review detail (efolchm, #3973): "For a `credits: null` token-billed account, or a missing/zero allowance, `limits` is `[]` while `status` is `"ok"`, so `usageNote` (lib/desktop-feed.ts:477-488) returns `null`: the desktop shows neither a percentage nor the `percentage unavailable` note the TUI prints."
+
+S10 (verbatim from efolchm, #3973 review): "`allowanceGroupsSupported` (lib/shell-usage.ts:471-473) requires *every* limit to carry a raw allowance. NaN now mixes the credit row (raw `used`/`budget`) with percentage-only model rows, so grouping is off and `groupUsageLimits` returns payload order." and "Sorting the percentage-only rows after the credits row would keep the doc true; the new test pins the ungrouped result, so worth deciding explicitly."
+
+S11 (verbatim from lepinx, #3973 issuecomment-7975893427, 2026-12-23): "The nits (stale comment in `lib/model-fallback-policy.ts:92-95`, display text built inside the parser, `parseNanQuota` name) can be folded in or deferred."
+
 ## Tasks
 
 T1 — S3, S4, S6, S7 — inline, test-first RED: one test per requested rule (12.5% credit oracle, `credits: null` token branch marks unavailable/stale rather than guessing, missing or zero allowance, switching models keeps the shared balance), plus differential-proof tests for Codex/Anthropic previous behavior; commit 11ad574e0.
@@ -27,6 +33,9 @@ T2 — S1, S6, S8 — inline: replace legacy feed URL and `RawNan*` types with a
 T3 — S1, S2, S3, S7 — inline: `selectUsageLimit`/`renderUsageBar`/`renderUsagePanel`/`updatedAgo` for the shared balance, honest freshness, pack credits separate, per-model window labels; commit 11ad574e0.
 T4 — S4, S5 — inline: update `docs/gentle-shell.md` usage bullet (remove false credit-balance premise) and any README usage description; commit 11ad574e0.
 T5 — S1-S8 — inline verification: `pnpm test`, `pnpm typecheck`, one differential script for Codex/Anthropic, independent `gentle-ai-verify` (Risk: item 3), native review with RDD on; commit 11ad574e0.
+T6 — S9 — inline, test-first RED: project `notes` through `projectUsageEntry` and `usageEntry`, raw `used`/`budget` in the feed windows, and let the feed `note` carry the first snapshot note when there are no windows; commit pending.
+T7 — S10 — inline, test-first RED: keep the provider-scoped credit balance first and restore the documented family/consumption order for percentage-only per-model rows (the efolchm example: `glm5.3 10, deepseek-v4-flash 600, glm5.3-flash 200`); commit pending.
+T8 — S11 — inline: fix the stale `lib/model-fallback-policy.ts` comment and rename `parseNanQuota` to `parseNanUsage`; the structured-fields refactor is deferred by L17; commit pending.
 
 ## Log
 
@@ -45,3 +54,5 @@ L12 (evidence, RDD assess): `gentle_review assess` with `escalate item 3` return
 L13 (commit): work-unit commit `11ad574e0` on `fix/nan-usage-credits-meter` holds T1-T5 (10 files, 533 insertions / 410 deletions). Slice boundary: 943 authored changed lines in 1 commit since origin/main; delivery shape is chosen only when the user asks to publish.
 L14 (evidence, full documented suite): `pnpm test` (5m17s) → `FAIL unit-tests`, `PASS provider-contract`, `PASS runtime-harness`. Full unit-stage log: 12697 tests, 12576 pass, 5 fail (314s), all 5 reproduced by the parent on base commit a193535965cb9d889917f33a34685a231e52eacb (git 2.34.1/environment): `registered canonical root governs real Git discovery`, `valid canonical ranges, including safe integer floors`, `S1: the orphan sweep`, `failed Git removal of an older worktree-backed view`, `candidate view treats an unborn sha256 repository base`. No NaN-named test fails.
 L15 (evidence, full documented suite, continued): `git worktree list --porcelain -z` is unsupported on this host's Git (`unknown switch 'z'`) and the sha256 empty tree cannot be read by `git read-tree`, which explains the candidate-view failures above. All five failures were reproduced on base with `--test-name-pattern` in a `mktemp -d` archive.
+L16 (user's request for this follow-up, verbatim): "encara los 3 puntos entonces" — the three points of lepinx's #3973 comment (issuecomment-7975893427): undraft plus CI, the two content items (S9, S10) and the nits (S11). Work happens on the tracker branch `feat/nan-usage-credits-meter-tracker` (PR #3973 head).
+L17 (decision, T8): the structured-fields refactor (moving `remaining`/`periodStart`/`packCredits` out of parser-built display text) is deferred. S9 is satisfied by projecting the owner's `notes` verbatim through both desktop surfaces, so no view needs to re-format the credit line; moving it is a shape change with no open finding behind it.

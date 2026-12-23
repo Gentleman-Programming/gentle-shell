@@ -62,6 +62,10 @@ export interface DesktopUsageEntry {
 	fetchedAt?: number;
 	plan?: string;
 	limits?: DesktopUsageLimit[];
+	/** The owner's own caveats about what the meter means: NaN's credit line,
+	 * remaining balance, billing period, pack credits and the per-model window.
+	 * Plain sentences the parser built — never an account id, URL, key or error. */
+	notes?: string[];
 	refresh?: "unsupported" | "out_of_scope";
 }
 
@@ -158,6 +162,7 @@ export function projectUsageEntry(
 	if (snapshot) {
 		entry.fetchedAt = snapshot.fetchedAt;
 		if (snapshot.plan !== undefined) entry.plan = snapshot.plan;
+		if (snapshot.notes !== undefined && snapshot.notes.length > 0) entry.notes = [...snapshot.notes];
 		entry.limits = snapshot.limits.map((limit) => ({
 			name: limit.name,
 			limitReached: limit.limitReached,

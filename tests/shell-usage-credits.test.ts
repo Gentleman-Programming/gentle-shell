@@ -4,7 +4,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import {
 	parseAnthropicHeaders,
 	parseCodexUsage,
-	parseNanQuota,
+	parseNanUsage,
 	renderUsageBar,
 	renderUsagePanel,
 } from "../lib/shell-usage.ts";
@@ -50,7 +50,7 @@ const CODEX_PAYLOAD = {
 };
 
 test("credit plans show 12.5% used (876.4/7,000), not the 49% token reading", () => {
-	const usage = parseNanQuota(CREDITS_REPORT, NOW);
+	const usage = parseNanUsage(CREDITS_REPORT, NOW);
 	const [balance] = usage.limits;
 	assert.equal(balance.name, "credits");
 	assert.equal(balance.windows[0].usedPercent, (876.4 / 7_000) * 100);
@@ -67,7 +67,7 @@ test("credit plans show 12.5% used (876.4/7,000), not the 49% token reading", ()
 });
 
 test("switching models does not change the shared credit balance", () => {
-	const usage = parseNanQuota(CREDITS_REPORT, NOW);
+	const usage = parseNanUsage(CREDITS_REPORT, NOW);
 	const glm = renderUsageBar(usage, plainTheme, "glm5.3");
 	const deepseek = renderUsageBar(usage, plainTheme, "deepseek-v4-flash");
 	const gemma = renderUsageBar(usage, plainTheme, "gemma4");
@@ -80,7 +80,7 @@ test("switching models does not change the shared credit balance", () => {
 
 test("a token-billed account (credits: null) marks the percentage unavailable instead of guessing", () => {
 	const tokenReport = { ...CREDITS_REPORT, credits: null };
-	const usage = parseNanQuota(tokenReport, NOW);
+	const usage = parseNanUsage(tokenReport, NOW);
 	assert.deepEqual(usage.limits, []);
 	assert.ok(usage.notes?.some((note) => note.includes("percentage unavailable")));
 	const lines = renderUsagePanel([usage], plainTheme, 100, NOW, { provider: "nan" });
@@ -92,7 +92,7 @@ test("a token-billed account (credits: null) marks the percentage unavailable in
 
 test("missing or zero allowance marks the balance unavailable", () => {
 	for (const credits of [undefined, {}, { ...CREDITS, allowance: 0 }, { ...CREDITS, allowance: -1 }, { ...CREDITS, used: undefined }]) {
-		const usage = parseNanQuota({ ...CREDITS_REPORT, credits }, NOW);
+		const usage = parseNanUsage({ ...CREDITS_REPORT, credits }, NOW);
 		assert.deepEqual(usage.limits, [], JSON.stringify(credits));
 		if (credits === undefined || (typeof credits === "object" && !("allowance" in credits))) {
 			assert.equal(usage.notes, undefined, "an absent credit report is not a snapshot at all");
@@ -104,7 +104,7 @@ test("missing or zero allowance marks the balance unavailable", () => {
 });
 
 test("pack credits stay separate from the allowance", () => {
-	const usage = parseNanQuota({
+	const usage = parseNanUsage({
 		...CREDITS_REPORT,
 		credits: { ...CREDITS, pack_credits: 250, pack_expires_at: "2026-12-01T00:00:00.000Z" },
 	}, NOW);
@@ -117,7 +117,7 @@ test("pack credits stay separate from the allowance", () => {
 });
 
 test("per-model rows are labeled with the window they cover and are never summed into the balance", () => {
-	const usage = parseNanQuota(CREDITS_REPORT, NOW);
+	const usage = parseNanUsage(CREDITS_REPORT, NOW);
 	assert.deepEqual(usage.limits.map((limit) => limit.name), ["credits", "glm5.3", "deepseek-v4-flash"]);
 	const [balance, glm, deepseek] = usage.limits;
 	assert.equal(glm.windows[0].label, "2026-09-01..2026-09-05");
@@ -139,14 +139,14 @@ test("the credit meter does not require undocumented fields", () => {
 		credits: { allowance: 7_000, used: 876.4, remaining: 6_123.6, period_end: "2026-09-21T00:00:00.000Z" },
 		totals: { by_model: [] },
 	};
-	const usage = parseNanQuota(minimal, NOW);
+	const usage = parseNanUsage(minimal, NOW);
 	assert.equal(usage.limits.length, 1);
 	assert.equal(usage.limits[0].windows[0].usedPercent, (876.4 / 7_000) * 100);
 	assert.equal(JSON.stringify(usage).includes("model_limits"), false);
 });
 
 test("NaN stops claiming freshness; Codex and Anthropic keep their previous panels", () => {
-	const nan = parseNanQuota(CREDITS_REPORT, NOW);
+	const nan = parseNanUsage(CREDITS_REPORT, NOW);
 	assert.match(renderUsagePanel([nan], plainTheme, 100, NOW, { provider: "nan" })[0], /^✿ nan$/);
 	assert.equal(nan.fetchedAt, NOW, "fetchedAt stays for the store, but is not presented as freshness");
 	const codex = parseCodexUsage(CODEX_PAYLOAD, NOW);

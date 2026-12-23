@@ -89,9 +89,9 @@ type UsageLike = {
  * a reading with room releases it. A full window whose reset already passed
  * is a stale reading and blocks nothing; a spent limit with no reset time at
  * all waits the usual exhausted time. A model's own failures stay.
- * NaN's reading is advisory: it reports legacy per-model token caps while
- * billing from a shared credit pool, so it never cools anything down; NaN's
- * real quota errors still do, through `mark`.
+ * NaN's reading is advisory: it reports the account's shared credit balance
+ * from GET /v1/usage, which names no per-model allowance to cool down, so it
+ * never cools anything down; NaN's real quota errors still do, through `mark`.
  */
 export function syncUsageCooldown(usage: UsageLike, cooldown: ModelCooldown, now: number): void {
 	if (ADVISORY_USAGE_PROVIDERS.has(usage.provider)) {

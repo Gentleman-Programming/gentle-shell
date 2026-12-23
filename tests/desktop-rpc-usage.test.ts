@@ -22,7 +22,7 @@ import {
 	type DesktopUsageService,
 } from "../lib/desktop-rpc-usage.ts";
 import { DesktopUsageBridge, discoverDesktopUsageService } from "../lib/desktop-usage-service.ts";
-import { parseAnthropicHeaders, parseCodexUsage, parseNanQuota, type ProviderUsage } from "../lib/shell-usage.ts";
+import { NAN_TOKEN_NOTE, parseAnthropicHeaders, parseCodexUsage, parseNanUsage, type ProviderUsage } from "../lib/shell-usage.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
 const NOW = 1_788_600_000_000;
@@ -38,8 +38,8 @@ function codexSnapshot(fetchedAt = NOW, plan = "pro"): ProviderUsage {
 
 // GET /v1/usage report: `credits` is the billing-period balance and
 // `totals.by_model` covers the requested dates only.
-function nanSnapshot(fetchedAt = NOW): ProviderUsage {
-	return parseNanQuota({
+function nanReport() {
+	return {
 		object: "usage.report",
 		start_date: "2026-09-01",
 		end_date: "2026-09-05",
@@ -51,7 +51,11 @@ function nanSnapshot(fetchedAt = NOW): ProviderUsage {
 			used: 820,
 			remaining: 2_180,
 		},
-	}, fetchedAt);
+	};
+}
+
+function nanSnapshot(fetchedAt = NOW): ProviderUsage {
+	return parseNanUsage(nanReport(), fetchedAt);
 }
 
 function anthropicSnapshot(fetchedAt = NOW): ProviderUsage {
@@ -167,6 +171,21 @@ test("projectUsageEntry keeps only safe fields and the plan only when already pu
 	assert.equal(nan.limits?.[0].windows[0].budget, 3_000, "the credits window carries the allowance");
 	assert.equal("scope" in (nan.limits?.[0] ?? {}), false, "the internal scope marker never crosses the wire for NaN either");
 	assert.equal(JSON.stringify(codex).includes("example.com"), false);
+});
+
+test("projectUsageEntry carries the snapshot notes the credit meter and its caveats live in", () => {
+	const nan = projectUsageEntry("nan", "ok", nanSnapshot());
+	assert.deepEqual(nan.notes, nanSnapshot().notes, "the desktop RPC carries the same caveats the TUI panel prints");
+	assert.match(nan.notes?.[0] ?? "", /^credits · 820 \/ 3,000 used \(27\.3%\)$/);
+	// A token-billed account reports no windows at all: the note is the only
+	// thing that says why there is no percentage.
+	const token = projectUsageEntry(
+		"nan",
+		"ok",
+		parseNanUsage({ ...nanReport(), credits: null }, NOW),
+	);
+	assert.deepEqual(token.limits, []);
+	assert.deepEqual(token.notes, [NAN_TOKEN_NOTE]);
 });
 
 test("parseUsageProviderParam accepts empty or exactly one provider and rejects the rest", () => {

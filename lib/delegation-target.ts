@@ -13,6 +13,7 @@ const clauseBoundary = /[,;]|[.!?](?=\s)/;
 // Only a complete literal shields clause separators. An ambiguous mark
 // before another quoted argument must leave the intervening prose visible.
 function literalEnd(text: string, start: number, mark: string): number | undefined {
+	const abbreviatedYear = mark === "'" && /^\d{2}s?\b/i.test(text.slice(start, start + 4));
 	const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(start, start + 3));
 	for (let i = start; i < text.length; i++) {
 		if (!windowsPath && text[i] === "\\" && (text[i + 1] === mark || text[i + 1] === "\\")) {
@@ -30,6 +31,9 @@ function literalEnd(text: string, start: number, mark: string): number | undefin
 		// Recognize the argument boundary, not a list of string prefixes.
 		let word = i;
 		while (word > start && /\w/.test(text[word - 1])) word--;
+		// Don't pair '90s with a later possessive (artists' names).
+		// A path ending in s, such as /projects, isn't a standalone word.
+		if (abbreviatedYear && /s/i.test(before) && /\s/.test(text[word - 1])) return;
 		const argument = /[\s=:]/.test(before) || /[([{]/.test(text[word - 1]);
 		const midToken = /\s/.test(text[start]) && /[\p{L}\p{N}_/]/u.test(after ?? "");
 		if ((argument || midToken) && after && text.includes(mark, i + 1)) return;

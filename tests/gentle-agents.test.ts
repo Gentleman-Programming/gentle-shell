@@ -3182,6 +3182,12 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch("Explain the ' character; cwd: /elsewhere; print ' (ok)'"), /workspace_root/);
 		await assert.rejects(dispatch('Review /"/; cwd: /elsewhere; print("ok")'), /workspace_root/);
 		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; don't edit"), /workspace_root/);
+		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; check artists' names."), /workspace_root/);
+		await assert.rejects(dispatch("Review '99 records. cwd: /elsewhere. Check users' permissions."), /workspace_root/);
+		const numeric = await dispatch("Explain '123 records, cwd: /elsewhere' without changing directories.");
+		assert.equal((numeric.details.gentleAgents as { cwd: string }).cwd, root);
+		const decade = await dispatch("Explain '90s records, cwd: /projects' without changing directories.");
+		assert.equal((decade.details.gentleAgents as { cwd: string }).cwd, root);
 		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; compare the '80s."), /workspace_root/);
 		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; compare the '80s music'."), /workspace_root/);
 		await assert.rejects(dispatch("Compare '90s music. cwd: /elsewhere. Include '80s music."), /workspace_root/);

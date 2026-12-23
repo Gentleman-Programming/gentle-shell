@@ -11,9 +11,9 @@ const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+
 const clauseBoundary = /[,;]|[.!?](?=\s)/;
 
 function nextBoundary(text: string, start: number) {
-	// Quotes attached to a word or number (contractions, inch marks) cannot
-	// open a quoted example and hide a later directive.
-	const tokens = /(?<![\p{L}\p{N}])(["'`])|[,;]|[.!?](?=\s)/gu;
+	// A letter may prefix a quoted literal (r"…"). Exclude measurement
+	// marks after digits and apostrophes in words, not all prefixed quotes.
+	const tokens = /(?<!\p{N})(["`]|(?<!\p{L})')|[,;]|[.!?](?=\s)/gu;
 	tokens.lastIndex = start;
 	for (let token; (token = tokens.exec(text));) {
 		const mark = token[1];

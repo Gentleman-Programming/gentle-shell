@@ -269,8 +269,8 @@ test("S11: the default delegation pointer resolves to the lean card and the refe
 // Focused on the two claims that carry the fix, not on the exact wording around them.
 test("delegation reports a capability gap instead of substituting inline work for a fired trigger", () => {
 	assert.match(delegation, /declared `tools` in `subagent_list_agents` before launching/);
-	// P5b (C4): the explorer declares web and MCP tools; only shell work is outside a read-only explorer.
-	assert.match(delegation, /never give a read-only explorer shell work/);
+	// #1269: the explorer declares a shell for inspection; work that changes something stays outside it.
+	assert.match(delegation, /never give a read-only explorer work that writes, runs test suites, or mutates state/);
 	assert.doesNotMatch(delegation, /HTTP or MCP work/);
 	assert.match(delegation, /report the capability gap; a fired trigger is never replaced by inline work/);
 	assert.equal(delegation.split("report the capability gap").length - 1, 1);

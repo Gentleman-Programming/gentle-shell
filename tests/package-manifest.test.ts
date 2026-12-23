@@ -62,7 +62,7 @@ const V014_MANAGED_ASSETS = join(
 // gentle-ai-explore.md as their exemplar (packaged, absent from the v0.13
 // manifest) after review-refuter.md was retired together with every
 // Pi-authored adversarial review verdict.
-const MANAGED_EXEMPLAR_TOOLS = ["read", "grep", "find", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"];
+const MANAGED_EXEMPLAR_TOOLS = ["read", "grep", "find", "bash", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"];
 const RETIRED_ADVERSARIAL_AGENTS = ["review-refuter.md", "review-validator.md"];
 
 interface ManagedAssetsManifest {
@@ -1631,7 +1631,7 @@ test("forced package installation refreshes an asset recorded as package-managed
 		"managed-assets.json",
 	);
 	const previousPackageSource =
-		"---\nname: gentle-ai-explore\ntools:\n  - read\n  - bash\n---\nprevious package version\n";
+		"---\nname: gentle-ai-explore\ntools:\n  - read\n  - write\n---\nprevious package version\n";
 	const routedPreviousPackageSource = previousPackageSource.replace(
 		"name: gentle-ai-explore\n",
 		"name: gentle-ai-explore\nmodel: openai/previous-package\nthinking: high\n",
@@ -1659,7 +1659,7 @@ test("forced package installation refreshes an asset recorded as package-managed
 
 		const refreshed = readAgentDefinition(installedExemplar);
 		assert.deepEqual(refreshed.tools, MANAGED_EXEMPLAR_TOOLS);
-		assert.doesNotMatch(refreshed.source, /^  - bash$/m);
+		assert.doesNotMatch(refreshed.source, /^  - write$/m);
 	} finally {
 		if (previousAgentHome === undefined) {
 			delete process.env.GENTLE_PI_AGENT_HOME;
@@ -2101,7 +2101,7 @@ test("global model routing uses PI_CODING_AGENT_DIR for package-installed agents
 test("normal and forced installation copy generic agents with complete role contracts", () => {
 	const previousAgentHome = process.env.GENTLE_PI_AGENT_HOME;
 	const expectedTools = {
-		"gentle-ai-explore": ["read", "grep", "find", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"],
+		"gentle-ai-explore": ["read", "grep", "find", "bash", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"],
 		"gentle-ai-verify": ["read", "grep", "find", "bash", "codemode", "bash_background", "job_stop", "job_list"],
 	} as const;
 
@@ -2122,7 +2122,7 @@ test("normal and forced installation copy generic agents with complete role cont
 					assert.match(source, /generic ODD work/);
 					assert.match(source, /Do not (?:fix findings, delegate to child agents|delegate to child agents, commit)/);
 					if (name === "gentle-ai-explore") {
-						assert.match(source, /Read and search only\. Do not edit, write, run commands, or mutate project state\./);
+						assert.match(source, /Read and search only\. Do not edit, write, or mutate project state\. `bash` is for read-only inspection/);
 					}
 					assert.match(source, /Do not (?:edit, write|edit, write, or fix findings)/);
 					// Cost/speed S4: reports are compact and never restate the task.

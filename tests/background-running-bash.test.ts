@@ -151,6 +151,9 @@ async function host(t: TestContext, options: HostOptions = {}) {
 	t.after(shutdown);
 	const ui = new Proxy({ notify: (message: string) => void notices.push(message) } as Record<string, unknown>, { get: (target, key) => target[String(key)] ?? (() => undefined) });
 	await session.bindExtensions({ mode: options.mode ?? "rpc", uiContext: ui as unknown as ExtensionUIContext });
+	// The releasable bash comes with the first run.
+	await session.prompt("hello");
+	requests.length = 0;
 	const tool = (name: string) => session.agent.state.tools.find((entry) => entry.name === name)!;
 	const run = (name: string, params: unknown, extra: { id?: string; signal?: AbortSignal; onUpdate?: (partial: Result) => void } = {}) => {
 		const entry = { returned: false, shown: "", result: undefined as unknown as Promise<Result> };
@@ -550,6 +553,12 @@ test("a bash another extension registered, such as pi-pretty's with GENTLE_PI_QU
 	assert.equal(textOf((await h.bash({ command: "printf mine" }).result).content), "the other bash");
 });
 
+test("a bash another extension registers when the session starts, after this one, stays in charge", async (t) => {
+	const other = (pi: ExtensionAPI) => { pi.on("session_start", () => pi.registerTool({ ...createBashToolDefinition(cwd), execute: async () => ({ content: [{ type: "text", text: "the late bash" }], details: undefined }) })); };
+	const h = await host(t, { extensions: [other] });
+	assert.equal(textOf((await h.bash({ command: "printf mine" }).result).content), "the late bash");
+});
+
 test("the model is told exactly what Pi's own bash tells it", async (t) => {
 	const own = await host(t, { mode: "print" });
 	const releasable = await host(t);
@@ -670,6 +679,7 @@ test("reloads keep one releasable bash and end what was released before", async 
 		releasedJob(await call.result);
 		await h.session.reload();
 		await job.ended();
+		await h.session.prompt("hello again");
 		assert.equal(h.session.getAllTools().filter((entry) => entry.name === "bash").length, 1);
 		assert.notEqual(h.source(), "builtin");
 	}

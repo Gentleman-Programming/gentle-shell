@@ -2992,9 +2992,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 	};
 	// Replaces Pi's own `bash` with the same definition, able to release a running
-	// command. Only at session start are the mode, the effective settings and the
-	// owner of `bash` known: print and JSON sessions and another extension's `bash`
-	// are left alone.
+	// command. It waits for the session's first run, when every extension has had its
+	// session start to register a `bash` of its own: that one, and print and JSON
+	// sessions, are left alone.
+	let releasableBashPending = false;
 	const registerReleasableBash = (ctx: ExtensionContext): void => {
 		if (isSingleShotMode(ctx.mode)) return;
 		let settings: SettingsManager;
@@ -3920,6 +3921,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// A steer or follow-up typed while a run streams joins that run; it starts none, so it changes nothing here.
 	pi.on("input", (event) => { if (event.streamingBehavior === undefined) userStartedPrompt = event.source !== "extension"; });
 	pi.on("agent_end", () => { userRun = false; userStartedPrompt = false; });
+	pi.on("before_agent_start", (_event, ctx) => {
+		if (!releasableBashPending) return;
+		releasableBashPending = false;
+		registerReleasableBash(ctx);
+	});
 	pi.on("before_agent_start", async (event, ctx) => {
 		userRun = userStartedPrompt && event.messageType === "user";
 		userStartedPrompt = false;
@@ -3961,7 +3967,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	pi.on("session_start", async (event, ctx) => {
 		shuttingDown = false;
-		registerReleasableBash(ctx);
+		releasableBashPending = true;
 		// A new, resumed, or reloaded session opts in again and gets a new activation.
 		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
 		void intercom.close();

@@ -3878,10 +3878,16 @@ async function restoreModelProfileRowAtPathAsync(
 	return true;
 }
 
+/** The `appliedLocations` key for one materialized store row. */
+function appliedLocationKey(storePath: string, name: string): string {
+	return `${storePath}\0${name}`;
+}
+
 async function restoreOmittedStoreRowsAsync(
 	cwd: string,
 	snapshot: OmittedStoreRowSnapshot,
 	previousConfig: AgentModelConfig,
+	replayAppliedLocations?: ReadonlySet<string>,
 ): Promise<void> {
 	// A row is already restored by replaying the previous routing only when
 	// that replay writes the store location the row lived in: a discovered
@@ -3890,7 +3896,14 @@ async function restoreOmittedStoreRowsAsync(
 	// agent claims (both stores for a clear). A name match alone is not
 	// enough — replaying an undiscovered previous row never rewrites a
 	// project-store row of the same name, so skipping it would leave the
-	// row the failed apply cleared deleted.
+	// row the failed apply cleared deleted. Presence in `previousConfig`
+	// alone never proves a replay happened: when the caller tracked the
+	// locations materialization actually applied (`replayAppliedLocations`),
+	// a row is skipped only after its own location's replay succeeded, so
+	// a rollback that stopped before that row still restores the captured
+	// row instead of leaving the failed apply's value behind. When the
+	// replay succeeded, the previous routing's value keeps precedence over
+	// the captured row.
 	const userStorePath = agentModelProfileConfigPath(cwd, "user");
 	const projectStorePath = agentModelProfileConfigPath(cwd, "project");
 	const agentsByName = new Map(
@@ -3911,7 +3924,10 @@ async function restoreOmittedStoreRowsAsync(
 	};
 	for (const [storePath, rows] of snapshot) {
 		for (const [name, value] of rows) {
-			if (replayRestoredLocation(name, storePath)) continue;
+			if (
+				replayRestoredLocation(name, storePath)
+				&& (replayAppliedLocations === undefined || replayAppliedLocations.has(appliedLocationKey(storePath, name)))
+			) continue;
 			await restoreModelProfileRowAtPathAsync(storePath, name, value);
 		}
 	}
@@ -4432,6 +4448,7 @@ async function materializeModelConfigAsync(
 	cwd: string,
 	config: AgentModelConfig,
 	pending?: Set<string>,
+	appliedLocations?: Set<string>,
 ): Promise<{ updated: number; skipped: number }> {
 	let updated = 0;
 	let skipped = 0;
@@ -4441,20 +4458,35 @@ async function materializeModelConfigAsync(
 	// are left unchanged by the writer either way. Only clear writes defer;
 	// a non-clear write into a corrupt store still fails immediately.
 	let deferredFailure: unknown;
+	// Names whose deferred clear write or counterpart sweep failed. A
+	// failed write returns `false` exactly like a successful no-op, so
+	// `pending` removal and applied-location tracking must key off this
+	// set, never off the boolean: a name leaves `pending` only after a
+	// successful write or a successful no-op.
+	const failedClears = new Set<string>();
+	const markApplied = (source: AgentSource, name: string): void => {
+		appliedLocations?.add(appliedLocationKey(agentModelProfileConfigPath(cwd, source), name));
+	};
 	const sweepCounterpart = async (source: AgentSource, name: string): Promise<boolean> => {
 		try {
-			return await updateSubagentModelProfileAsync(cwd, source, name, undefined);
+			const changed = await updateSubagentModelProfileAsync(cwd, source, name, undefined);
+			markApplied(source, name);
+			return changed;
 		} catch (error) {
 			deferredFailure ??= error;
+			failedClears.add(name);
 			return false;
 		}
 	};
 	const writePrimary = async (source: AgentSource, name: string, entry: AgentRoutingEntry): Promise<boolean> => {
 		try {
-			return await updateSubagentModelProfileAsync(cwd, source, name, entry);
+			const changed = await updateSubagentModelProfileAsync(cwd, source, name, entry);
+			markApplied(source, name);
+			return changed;
 		} catch (error) {
 			if (!isClearRoutingEntry(entry)) throw error;
 			deferredFailure ??= error;
+			failedClears.add(name);
 			return false;
 		}
 	};
@@ -4484,7 +4516,7 @@ async function materializeModelConfigAsync(
 			if (isClearRoutingEntry(entry) && await sweepCounterpart("project", agent.name)) changed = true;
 			if (changed) updated += 1;
 			else skipped += 1;
-			pending?.delete(agent.name);
+			if (!failedClears.has(agent.name)) pending?.delete(agent.name);
 			continue;
 		}
 		if (!agent.filePath || !(await pathExists(agent.filePath))) {
@@ -4507,7 +4539,7 @@ async function materializeModelConfigAsync(
 		// A clear must remove the row from each store where it exists, not
 		// only this agent's source store (see the builtin branch above).
 		if (isClearRoutingEntry(entry) && await sweepCounterpart(agent.source === "project" ? "user" : "project", agent.name)) updated += 1;
-		pending?.delete(agent.name);
+		if (!failedClears.has(agent.name)) pending?.delete(agent.name);
 	}
 	for (const [name, entry] of Object.entries(config)) {
 		if (isProviderReviewRole(name)) continue;
@@ -4521,7 +4553,7 @@ async function materializeModelConfigAsync(
 			if (isClearRoutingEntry(entry) && await sweepCounterpart("project", name)) changed = true;
 			if (changed) updated += 1;
 			else skipped += 1;
-			pending?.delete(name);
+			if (!failedClears.has(name)) pending?.delete(name);
 		}
 	}
 	if (deferredFailure !== undefined) throw deferredFailure;
@@ -7373,6 +7405,10 @@ async function runProfilesPanelAction(
 			const revertClaim = async (routingWritten: boolean): Promise<AgentProfilesFile> => {
 				let restored = previousActiveConfig === undefined ? "" : "routing";
 				const pending = new Set<string>();
+				// Locations whose rollback replay actually succeeded, tracked
+				// even when materialization throws part-way: a captured row is
+				// skipped only for a location in this set.
+				const replayAppliedLocations = new Set<string>();
 				if (routingWritten && previousActiveConfig !== undefined) {
 					try {
 						if (!deferRouting) await writeModelConfigAsync(ctx.cwd, previousActiveConfig);
@@ -7383,6 +7419,7 @@ async function runProfilesPanelAction(
 							ctx.cwd,
 							await withOmittedAgentsClearedAsync(ctx.cwd, previousActiveConfig),
 							pending,
+							replayAppliedLocations,
 						);
 					} catch {
 						restored = "";
@@ -7395,7 +7432,7 @@ async function runProfilesPanelAction(
 				// skip honest in that case (nothing counts as replay-restored).
 				if (routingWritten && omittedStoreRows) {
 					try {
-						await restoreOmittedStoreRowsAsync(ctx.cwd, omittedStoreRows, previousActiveConfig ?? {});
+						await restoreOmittedStoreRowsAsync(ctx.cwd, omittedStoreRows, previousActiveConfig ?? {}, replayAppliedLocations);
 					} catch {
 						restored = "";
 					}

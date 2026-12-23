@@ -3415,6 +3415,103 @@ test("rollback diagnostic names an undiscovered non-clear route that failed to r
 	assert.equal(readFileSync(userSubagentsPath, "utf8"), corruptUser, "the corrupt store is unchanged");
 });
 
+// CodeRabbit on PR #3967 (thread 5025375431): a snapshot row may only
+// be skipped when rollback replay actually wrote that store location.
+// A discovered project worker with a corrupt project store makes the
+// rollback's non-clear worker write throw before the undiscovered
+// authorizing route is ever replayed, so the captured user-store row
+// must be restored instead of leaving the failed apply's value behind.
+test("a failed apply restores the user-store row whose replay never ran", async (t) => {
+	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
+	writeFileSync(settingsPath, "{ not json\n");
+	const projectSubagentsPath = join(fixture.root, ".pi", "subagents.json");
+	const corruptProject = "{ not json\n";
+	writeFileSync(projectSubagentsPath, corruptProject);
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	writeFileSync(userSubagentsPath, `${JSON.stringify({ model_profiles: { authorizing: { model: "openai/before", effort: "high" } } }, null, 2)}\n`);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({ worker: { model: "openai/beta" }, authorizing: { model: "openai/replayed", thinking: "high" } }, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: {}, authorizing: { model: "openai/after", thinking: "low" } },
+		old: { worker: { model: "openai/beta" }, authorizing: { model: "openai/replayed", thinking: "high" } },
+	}, "old");
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	assert.ok(fixture.notifications.some((entry) => /could not apply profile "team"/.test(entry.message)), "the failed apply is reported");
+	assert.deepEqual(JSON.parse(readFileSync(userSubagentsPath, "utf8")).model_profiles?.authorizing, { model: "openai/before", effort: "high" }, "the captured user-store row is restored because its replay never ran");
+	assert.equal(readFileSync(projectSubagentsPath, "utf8"), corruptProject, "the corrupt project store is unchanged");
+});
+
+// CodeRabbit on PR #3967 (thread 5025375438): a failed clear write is
+// not a successful no-op. Importing `authorizing: {}` while the user
+// store is corrupt defers the failure, and the route must stay in the
+// pending set so the restore-routing diagnostic names it.
+test("restore-routing names a clear route whose user-store write failed in Pending routes", async (t) => {
+	const { fixture } = profilesStoreFixture(t);
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	const corruptUser = "{ not json\n";
+	writeFileSync(userSubagentsPath, corruptUser);
+	writeMarkdown(fixture.exportPath, `${JSON.stringify({ kind: "gentle-pi.agent_model_routing", version: 1, agents: { authorizing: {} } }, null, 2)}\n`);
+	fixture.onConfirm(async () => true);
+	await fixture.run("gentle:profiles", "restore-routing");
+	const warning = fixture.notifications.find((entry) => /applying it to agents failed/.test(entry.message));
+	assert.ok(warning, "the failed restore-routing apply is reported");
+	assert.match(warning.message, /Pending routes: authorizing/, "the pending diagnostic names the route whose clear failed");
+	assert.equal(readFileSync(userSubagentsPath, "utf8"), corruptUser, "the corrupt user store is unchanged");
+});
+
+// CodeRabbit on PR #3967 (thread 5025375438): the same rule on the
+// rollback path for a discovered agent — a deferred primary-clear
+// failure during rollback replay keeps the agent in the pending set
+// so the rollback diagnostic names it.
+test("rollback diagnostic names a discovered agent whose primary clear failed to replay", async (t) => {
+	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
+	writeFileSync(settingsPath, "{ not json\n");
+	const projectSubagentsPath = join(fixture.root, ".pi", "subagents.json");
+	const corruptProject = "{ not json\n";
+	writeFileSync(projectSubagentsPath, corruptProject);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({ worker: { model: "openai/beta" } }, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/alpha" } },
+		old: { worker: {} },
+	}, "old");
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	const warning = fixture.notifications.find((entry) => /could not apply profile "team"/.test(entry.message));
+	assert.ok(warning, "the failed apply is reported");
+	assert.match(warning.message, /Pending rollback routes: worker/, "the pending diagnostic names the discovered agent whose clear failed");
+	assert.equal(readFileSync(projectSubagentsPath, "utf8"), corruptProject, "the corrupt project store is unchanged");
+});
+
+// CodeRabbit on PR #3967 (thread 5025375438): a counterpart-clear
+// failure counts the same as a primary failure — the discovered user
+// agent's primary clear succeeds but its project counterpart store is
+// corrupt, so the agent stays pending in the rollback diagnostic.
+test("rollback diagnostic names a discovered agent whose counterpart clear failed to replay", async (t) => {
+	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
+	writeFileSync(settingsPath, "{ not json\n");
+	rmSync(join(fixture.root, ".pi", "agents", "worker.md"), { force: true });
+	writeMarkdown(join(fixture.agentHome, "agents", "worker.md"), "---\nname: worker\ndescription: Worker\n---\nbody\n");
+	const projectSubagentsPath = join(fixture.root, ".pi", "subagents.json");
+	const corruptProject = "{ not json\n";
+	writeFileSync(projectSubagentsPath, corruptProject);
+	const userSubagentsPath = join(fixture.agentHome, "subagents.json");
+	writeFileSync(userSubagentsPath, `${JSON.stringify({ model_profiles: {} }, null, 2)}\n`);
+	mkdirSync(fixture.configHome, { recursive: true });
+	writeFileSync(fixture.globalPath, `${JSON.stringify({ worker: { model: "openai/beta" } }, null, 2)}\n`);
+	writeStore({
+		team: { orchestrator: { model: "nan/glm5.3" }, worker: { model: "openai/alpha" } },
+		old: { worker: {} },
+	}, "old");
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+	const warning = fixture.notifications.find((entry) => /could not apply profile "team"/.test(entry.message));
+	assert.ok(warning, "the failed apply is reported");
+	assert.match(warning.message, /Pending rollback routes: worker/, "the pending diagnostic names the discovered agent whose counterpart clear failed");
+	assert.equal(readFileSync(projectSubagentsPath, "utf8"), corruptProject, "the corrupt project store is unchanged");
+});
+
 test("a failed apply restores the previous profile's routing with the same replacement semantics", async (t) => {
 	const { fixture, settingsPath, writeStore } = profilesStoreFixture(t);
 	// An unreadable settings.json makes the orchestrator write fail after the

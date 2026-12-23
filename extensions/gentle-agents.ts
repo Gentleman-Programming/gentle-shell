@@ -2758,6 +2758,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// An explicit target is validated before any queue or session-dir writes.
 		const parentIdentity = deps.resolveWorktree(parentCwd, parentCwd);
 		checkConfirmedRoot?.(parentIdentity?.root ?? parentCwd);
+		// Confirmation of a directory cannot authorize a Git root discovered
+		// by a writer later. Empty declarations inherit Pi's writable defaults.
+		if (checkConfirmedRoot && !parentIdentity && (!agent.tools.length
+			|| !agent.tools.every(tool => ["read", "grep", "find", "ls"].includes(tool)))) {
+			throw new Error("Ambiguous repo label. Outside Git, confirmation requires an explicit read-only tool list. Remove the ambiguous label or select a Git workspace with workspace_root or repository_root.");
+		}
 		if (repositoryRoot !== undefined && workspaceRoot !== undefined) throw new Error("repository_root and workspace_root are mutually exclusive.");
 		if (repositoryRoot !== undefined && (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !isInteractiveMode(ctx.mode, deps.env) || !ctx.hasUI)) throw new Error("Foreign repository launch requires an interactive parent session.");
 		const selectedRoot = repositoryRoot ?? workspaceRoot;
@@ -2931,9 +2937,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				mcpTools: activeMcpTools.map(tool => tool.name),
 				mcpNamespaces: new Map(activeMcpTools.flatMap(tool => tool.namespace ? [[tool.name, tool.namespace.name] as const] : [])),
 			} : {}),
-			// A confirmed non-Git launch has no onLaunch registration callback.
-			// Reject late Git discovery rather than implicitly adopting that root.
-			...(checkConfirmedRoot && !parentIdentity ? { checkSpawnWorkspace: recheckWorkspace } : {}),
+			// Neither launch preparation nor process creation may change the confirmed root.
+			...(checkConfirmedRoot ? { checkSpawnWorkspace: recheckWorkspace } : {}),
 			...(admittedModel === undefined && !checkConfirmedRoot ? {} : { beforeSpawn: () => {
 				recheckWorkspace();
 				if (admittedModel !== undefined) {

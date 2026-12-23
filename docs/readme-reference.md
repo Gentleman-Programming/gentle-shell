@@ -1226,6 +1226,8 @@ A bare `repo:` or `repository:` label with an unquoted absolute path followed by
 
 Workspace directives are checked at the start of a line and after a comma, a semicolon, or `.`, `!`, `?` followed by whitespace. Complete quoted examples protect their internal separators. A standalone single or double quote (surrounded by spaces or at line start before a space) and an apostrophe immediately before a number can quote a comma-separated example, but cannot span a semicolon or sentence boundary. For multi-sentence examples, use backticks or double quotes with no leading space inside. Put actual destinations on their own line, outside examples. These rules do not split a quoted destination path.
 
+If the confirmed directory is still outside Git after normal project preparation, only agents explicitly limited to `read`, `grep`, `find` and/or `ls` can use this confirmation. This excludes default tool sets, shell access, CodeMode and custom tools, including the bundled explorer with CodeMode. Remove the ambiguous label to use the normal local launch, or select a Git workspace. The parent does not grant access to a repository discovered later.
+
 ## Subagent tool overlay
 
 Subagent tool allowlists ship inside the package-owned agent files, but a user or extension can add or remove tools without editing those files — the same way model routing is kept outside the agent definition. The overlay is applied at load and never written back to the agent file, so the file stays package-owned and keeps receiving upgrades.

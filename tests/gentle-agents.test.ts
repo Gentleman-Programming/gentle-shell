@@ -3215,7 +3215,8 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch('Check the 12" display. cwd: "/elsewhere"'), /workspace_root/);
 		await assert.rejects(dispatch('Check the 12" display; cwd: /elsewhere; compare the 14" model'), /workspace_root/);
 		const example = 'Explain the text "example, cwd: /elsewhere" without changing directories.';
-		for (const trailing of ['Explain "example, cwd: /elsewhere " and "ok"', 'Explain " example, cwd: /elsewhere " and "ok"']) {
+		await assert.rejects(dispatch('Explain "' + '\\"'.repeat(8192) + '; cwd: /elsewhere'), /workspace_root/);
+		for (const trailing of ['Explain "example, cwd: /elsewhere " and "ok"', 'Explain " example, cwd: /elsewhere " and "ok"', 'Explain "example, cwd: /elsewhere:" and "ok"']) {
 			assert.equal(((await dispatch(trailing)).details.gentleAgents as { cwd: string }).cwd, root);
 			await assert.rejects(dispatch(trailing + "; cwd: /elsewhere"), /workspace_root/);
 		}
@@ -3239,9 +3240,33 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 	}
 });
 
+for (const tools of ["write", "edit", "bash", ""]) {
+	test(`ambiguous non-Git launch cannot admit untracked writes (${tools || "default tools"})`, async () => {
+		const h = fakePi(), runtime = deps();
+		const { ctx } = fakeContext();
+		const agent = "custom-" + (tools || "defaults");
+		const file = join(home, ".pi", "agent", "agents", agent + ".md");
+		try {
+			writeFileSync(file, `---\ndescription: fixture\n${tools ? "tools: [" + tools + "]\n" : ""}---\nEdit docs.`);
+			runtime.deps.resolveWorktree = () => undefined;
+			gentleAgents(h.pi, {}, runtime.deps);
+			ctx.sessionManager.getCwd = () => nonGitCwd;
+			await h.fire("session_start", ctx);
+			const dispatch = (task: string) => h.tools.get("subagent_run")!.execute("docs", { agent, task, mode: "background" }, undefined, undefined, ctx);
+			await assert.rejects(dispatch("repo: /otro para comparar"), /Ambiguous repo label.*read-only/);
+			assert.equal(runtime.children.length, 0);
+			await dispatch("Edit the local README.");
+			assert.equal(runtime.children.length, 1);
+		} finally {
+			await h.fire("session_shutdown", ctx);
+			rmSync(file, { force: true });
+		}
+	});
+}
+
 for (const phase of ["resolve", "spawn"]) {
-	for (const location of ["here", "ancestor"]) {
-		test(`confirmed non-Git launch rejects late Git discovery (${phase}, ${location})`, async () => {
+	for (const location of ["here", "ancestor", "replace-git"]) {
+		test(`confirmed workspace rejects late Git drift (${phase}, ${location})`, async () => {
 			const parent = realpathSync(mkdtempSync(join(tmpdir(), "late-git-")));
 			const root = join(parent, "project");
 			const h = fakePi(), runtime = deps();
@@ -3249,7 +3274,15 @@ for (const phase of ["resolve", "spawn"]) {
 			try {
 				mkdirSync(root);
 				runtime.deps.resolveWorktree = resolveSessionWorktree;
-				const init = () => execFileSync("git", ["init", "--quiet", "--template=", location === "here" ? root : parent]);
+				const initGit = () => execFileSync("git", ["init", "--quiet", "--template=", location === "ancestor" ? parent : root]);
+				if (location === "replace-git") initGit();
+				const init = () => {
+					if (location === "replace-git") {
+						renameSync(root, join(parent, "old"));
+						mkdirSync(root);
+					}
+					initGit();
+				};
 				const spawn = runtime.deps.spawn!;
 				runtime.deps.resolvePi = () => {
 					if (phase === "resolve") init();

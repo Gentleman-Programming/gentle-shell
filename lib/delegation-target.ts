@@ -45,9 +45,9 @@ function literalEnd(text: string, start: number, mark: string): number | undefin
 		const midToken = /\s/.test(text[start]) && /[\p{L}\p{N}_/]/u.test(after ?? "");
 		if ((argument || midToken) && after) {
 			const next = text.indexOf(mark, i + 1);
-			// A padded closing mark can precede another complete quotation.
+			// A closing mark after padding or punctuation can precede another quotation.
 			// A lone later closer instead belongs to a competing argument.
-			if (next !== -1 && !(/\s/.test(before) && /[\s,;.!?]/.test(after)
+			if (next !== -1 && !(/[\s=:]/.test(before) && /[\s,;.!?]/.test(after)
 				&& /[\s([{=:]/.test(text[next - 1]) && text.includes(mark, next + 1))) return;
 		}
 		return i + 1;
@@ -59,6 +59,11 @@ function nextBoundary(text: string, start: number) {
 	for (let token; (token = clauseToken.exec(text));) {
 		const mark = token[1];
 		if (!mark) return token.index;
+		// An escaped mark cannot open a literal. In particular, don't rescan
+		// the remaining suffix for every escaped mark after an unmatched opener.
+		let slash = token.index;
+		while (slash > start && text[slash - 1] === "\\") slash--;
+		if ((token.index - slash) % 2 !== 0) continue;
 		const end = literalEnd(text, clauseToken.lastIndex, mark);
 		if (end !== undefined) clauseToken.lastIndex = end;
 	}

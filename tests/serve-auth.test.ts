@@ -112,3 +112,17 @@ test("helpers: code normalization, constant-time compare, scope parsing", () => 
 	assert.deepEqual(parseScopes(["root"]), { error: 'unknown scope "root" (expected sessions:read, sessions:operate, terminal, admin, intercom)' });
 	assert.deepEqual(parseScopes([","]), { error: "--scope needs at least one scope" });
 });
+
+test("a paired device name honors the instance deviceNameChars limit", () => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-serve-auth-"));
+	roots.push(root);
+	const devicesFile = join(root, "serve", "devices.json");
+	const auth = new ServeAuth({ devicesFile, adminToken: "gsa_local-admin", limits: { deviceNameChars: 4 } });
+	const paired = auth.redeem(auth.mintPairingCode().code, "a-very-long-device-name");
+	assert.ok("token" in paired);
+	assert.equal(paired.device.name, "a-ve");
+	const stored = readDevicesFile(devicesFile);
+	assert.equal(stored.length, 1);
+	assert.equal(stored[0].name, "a-ve");
+	assert.equal(auth.authenticate(paired.token)?.name, "a-ve");
+});

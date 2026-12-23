@@ -224,7 +224,7 @@ export class ServeAuth {
 		const token = `gss_${randomBytes(32).toString("base64url")}`;
 		const device               = {
 			id: `dev_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
-			name: cleanDeviceName(name),
+			name: cleanDeviceName(name, this.limits.deviceNameChars),
 			scopes: entry.scopes,
 			tokenHash: hashSecret(token).toString("hex"),
 			createdAt: new Date(now).toISOString(),
@@ -276,9 +276,9 @@ export class ServeAuth {
 	}
 }
 
-export function cleanDeviceName(name         )         {
+export function cleanDeviceName(name         , maxChars         = SERVE_AUTH_LIMITS.deviceNameChars)         {
 	const text = typeof name === "string" ? name.replace(/[\u0000-\u001f\u007f]/g, " ").trim() : "";
-	return (text || "device").slice(0, SERVE_AUTH_LIMITS.deviceNameChars);
+	return (text || "device").slice(0, maxChars);
 }
 
 /** Parses `--scope` values: comma lists, repeated flags; unknown names are an error. */

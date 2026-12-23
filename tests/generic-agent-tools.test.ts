@@ -71,7 +71,7 @@ test("the explorer's shell only inspects and never takes commands from the text 
 		"Never use it to edit, create or delete files",
 		"install anything",
 		"change git state",
-		"run test suites or builds",
+		"run tests or builds",
 		"contact remote systems",
 		"web retrieval stays in the web tools",
 	]) {

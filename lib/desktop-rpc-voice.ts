@@ -12,7 +12,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
 import { installVoiceModel, installVoiceRuntime, readVoiceStatus, type VoiceInstallProgress } from "./voice-install.ts";
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformProbe } from "./voice-platform.ts";
-import { createVoiceSession, VoiceSessionError, type VoiceSession, type VoiceSessionOptions, type VoiceSessionState } from "./voice-session.ts";
+import { createVoiceSession, VoiceSessionError, type VoiceSession, type VoiceSessionOptions } from "./voice-session.ts";
 import { readVoiceMaxRecordingMinutes, type VoiceSettingsOptions } from "./voice-settings.ts";
 import type { VoiceTarget } from "./voice-artifacts.ts";
 
@@ -125,6 +125,7 @@ export class DesktopVoiceBridge {
 	private host: ExtensionContext | undefined;
 	private emit: Emit | undefined;
 	private generation = 0;
+	private takeSequence = 0;
 	private session: VoiceSession | undefined;
 	private warm: VoiceSession | undefined;
 	private stopping = false;
@@ -232,6 +233,9 @@ export class DesktopVoiceBridge {
 	private async install(): Promise<DesktopRpcOutcome> {
 		const target = this.target();
 		if (!target) return { ok: false, error: VOICE_UNAVAILABLE };
+		// Installation can publish the model before staging cleanup finishes.
+		// A newer take owns the error field, even after it has stopped.
+		const take = this.takeSequence;
 		if ((await this.status()).installed) return { ok: false, error: VOICE_ERRORS.already_installed };
 		if (this.installTask) return { ok: false, error: VOICE_ERRORS.already_installing };
 		const onProgress = (progress: VoiceInstallProgress) => {
@@ -248,14 +252,14 @@ export class DesktopVoiceBridge {
 			await (this.options.installModel ?? installVoiceModel)(common);
 		})();
 		this.installTask = task;
-		this.lastError = null;
+		if (take === this.takeSequence) this.lastError = null;
 		this.queueStatus();
 		void task.then(
 			() => {
 				if (this.installTask !== task) return;
 				this.installTask = undefined;
 				this.installProgress = null;
-				this.lastError = null;
+				if (take === this.takeSequence) this.lastError = null;
 				this.queueStatus();
 			},
 			() => {
@@ -263,7 +267,7 @@ export class DesktopVoiceBridge {
 				this.installTask = undefined;
 				this.installProgress = null;
 				// Raw install errors carry URLs and paths; only the code crosses.
-				this.lastError = "install_failed";
+				if (take === this.takeSequence) this.lastError = "install_failed";
 				this.queueStatus();
 			},
 		);
@@ -275,17 +279,19 @@ export class DesktopVoiceBridge {
 		if (!target) return { ok: false, error: VOICE_UNAVAILABLE };
 		if (this.session) return { ok: false, error: VOICE_ERRORS.already_recording };
 		const generation = this.generation;
+		const take = this.takeSequence;
 		if (this.pendingTranscript) await this.emitChain;
 		const { installed } = await this.status();
 		if (generation !== this.generation) return { ok: false, error: VOICE_UNAVAILABLE };
-		if (this.session) return { ok: false, error: VOICE_ERRORS.already_recording };
+		// Another start may have claimed the microphone during the install check.
+		if (take !== this.takeSequence) return { ok: false, error: VOICE_ERRORS.already_recording };
 		if (this.warm && (!installed || !this.warm.canResume(target))) {
 			void this.warm.cancel().catch(() => {});
 			this.warm = undefined;
 		}
 		if (!installed) return { ok: false, error: VOICE_ERRORS.not_installed };
 		const minutes = (this.options.maxRecordingMinutes ?? readVoiceMaxRecordingMinutes)({ env: this.options.env }) ?? DEFAULT_MAX_RECORDING_MINUTES;
-		let previousState: VoiceSessionState = "idle";
+		let reachedRecording = false;
 		const session: VoiceSession = this.warm ?? (this.options.createSession ?? createVoiceSession)({
 			target,
 			voiceHome: this.options.voiceHome,
@@ -299,22 +305,30 @@ export class DesktopVoiceBridge {
 			},
 			onStateChange: (state) => {
 				if (this.session !== session) return;
+				// Warm takes reuse this callback, including its capture flag.
+				if (state === "starting") reachedRecording = false;
+				if (state === "recording") reachedRecording = true;
 				this.queueStatus();
-				// A failed start also finishes, but its rejection owns the error.
-				// Collect only takes that reached capture (silence or recording limit).
-				if (state === "finished" && previousState !== "starting" && !this.stopping) this.collect(session);
-				previousState = state;
+				// A failed startup also emits "finished". Let start() map its error.
+				if (state === "finished" && reachedRecording && !this.stopping) this.collect(session);
 			},
 		});
 		this.session = session;
 		this.warm = undefined;
-		// The same startup failure must reach the UI on every attempt.
+		this.takeSequence += 1;
+		this.stopping = false;
+		// start() can publish "starting" before the microphone opens.
 		this.lastError = null;
 		this.lastEmitted = undefined;
 		// The serial Desktop RPC channel must not wait for the microphone: the
 		// start settles in the background and its state travels in events.
 		void session.startDesktop(minutes * 60_000).then(
 			() => {
+				if (generation !== this.generation) {
+					if (this.session === session) this.session = undefined;
+					void session.cancel().catch(() => {});
+					return;
+				}
 				if (this.session !== session) return;
 				this.queueStatus();
 			},
@@ -371,8 +385,8 @@ export class DesktopVoiceBridge {
 		this.warm = undefined;
 		this.pendingTranscript = undefined;
 		this.pendingPartial = undefined;
-		if (session) await session.cancel().catch(() => {});
 		this.lastError = null;
+		if (session) await session.cancel().catch(() => {});
 		this.queueStatus();
 		return { ok: true, data: { ok: true } };
 	}

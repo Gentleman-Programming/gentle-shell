@@ -94,9 +94,33 @@ test("SessionMessagingGrants - a remote consent shows the whole escaped message;
 	assert.equal(message.length, 3900);
 	const reason = "because the peer needs an update";
 	await grants.authorize(h.ctx as never, "workbox/act-1", { message, reason, remote: { peer: "workbox", label: "workbox / Backend" } });
-	assert.equal(h.dialogs()[0].title, `Authorize cross-orchestrator message to workbox / Backend?\nThis message leaves this machine over the LAN to workbox.\nReason: ${reason}\nMessage: ${"a".repeat(3887)}\\u200B\\u2028secret-tail`);
+	assert.equal(h.dialogs()[0].title, `Authorize cross-orchestrator message to workbox / Backend?\nThis message leaves this machine over the LAN to workbox.\nSize: 3904 bytes (3.8 KiB); workbox reads it inline.\nReason: ${reason}\nMessage: ${"a".repeat(3887)}\\u200B\\u2028secret-tail`);
 	await grants.authorize(h.ctx as never, "peer-alpha", { message, reason });
 	assert.equal(h.dialogs()[1].title, `Authorize cross-orchestrator message to peer-alpha?\nReason: ${reason}\nMessage (3900 chars, preview): ${"a".repeat(197)}...`);
+});
+
+// F1 T4 (S1, S5, D1, D2): the one consent per remote message states its total size and how the receiver gets it; past
+// 4096 bytes it shows the first 4096, says so and how many there are, never a silent cut.
+test("SessionMessagingGrants - a remote consent states the size and whether the receiver reads it inline or as an attachment, and names a preview's cut", async () => {
+	const grants = new SessionMessagingGrants();
+	const h = context(async () => MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE);
+	const remote = { peer: "workbox", label: "workbox / Backend" };
+	const reason = "because the peer needs the report";
+	const head = "Authorize cross-orchestrator message to workbox / Backend?\nThis message leaves this machine over the LAN to workbox.";
+	const inline = "\u00e9".repeat(15 * 1024);
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: inline, reason, remote });
+	assert.equal(h.dialogs()[0].title, `${head}\nSize: 30720 bytes (30.0 KiB); workbox reads it inline.\nReason: ${reason}\nMessage (the first 4096 of 30720 bytes, escaped): ${"\u00e9".repeat(2048)}…`);
+	const large = `${"\u0001".repeat(10)}${"x".repeat(300 * 1024 - 10)}`;
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: large, reason, remote });
+	assert.equal(h.dialogs()[1].title, `${head}\nSize: 307200 bytes (300.0 KiB); workbox receives it as an attachment file, not inline.\nReason: ${reason}\nMessage (the first 4096 of 307200 bytes, escaped): ${"\\u0001".repeat(10)}${"x".repeat(4086)}…`);
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: "x".repeat(64 * 1024), reason, remote });
+	assert.match(h.dialogs()[2].title, /\nSize: 65536 bytes \(64\.0 KiB\); workbox reads it inline\.\n/);
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: "x".repeat(64 * 1024 + 1), reason, remote });
+	assert.match(h.dialogs()[3].title, /\nSize: 65537 bytes \(64\.0 KiB\); workbox receives it as an attachment file, not inline\.\n/);
+	await grants.authorize(h.ctx as never, "workbox/act-1", { message: "x".repeat(1024 * 1024), reason, remote });
+	await assert.rejects(grants.authorize(h.ctx as never, "workbox/act-1", { message: "x".repeat(1024 * 1024 + 1), reason, remote }), /invalid/);
+	assert.equal(h.calls(), 5, "past 1 MiB nothing is asked");
+	await assert.rejects(grants.authorize(h.ctx as never, "peer-alpha", { message: "x".repeat(8193), reason }), /invalid/, "a local message keeps its 8192 bytes");
 });
 
 test("SessionMessagingGrants - a supplementary-plane format character is shown as its UTF-16 escape pair (#3664)", async () => {
@@ -285,7 +309,7 @@ test("SessionMessagingGrants - a remote recipient is consented once per message,
 	await grants.authorize(h.ctx as never, "workbox/act-1", { message: "hello remote", reason: "sync state", remote });
 	assert.equal(h.calls(), 2, "the earlier session grant does not cover a remote send");
 	assert.deepEqual(h.dialogs()[1], {
-		title: "Authorize cross-orchestrator message to workbox / Backend?\nThis message leaves this machine over the LAN to workbox.\nReason: sync state\nMessage: hello remote",
+		title: "Authorize cross-orchestrator message to workbox / Backend?\nThis message leaves this machine over the LAN to workbox.\nSize: 12 bytes; workbox reads it inline.\nReason: sync state\nMessage: hello remote",
 		options: [MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE, MESSAGING_CONSENT_DECISIONS.DENY],
 	});
 

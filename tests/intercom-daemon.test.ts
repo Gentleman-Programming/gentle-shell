@@ -610,7 +610,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 	});
 });
 
-// F1 T3 made the daemon page what passes the read budget: the send path's check before consent is now stricter than the daemon.
+// F1 T3 made the daemon page what passes the read budget, so F1 T4 dropped the send path's read-size check before consent.
 test("the daemon admits, to be read in pages, a remote send whose read line for a longest sender passes the read budget (#3664)", async () => {
 	const { daemon, peer, client } = await fixture();
 	// pair --for allows 1-32 name characters; the credential's id is as long as ServeAuth makes it.

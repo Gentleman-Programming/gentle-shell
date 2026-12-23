@@ -3327,14 +3327,49 @@ test("confirmed non-Git directory remains valid when Git canonicalizes its spell
 		gentleAgents(h.pi, {}, runtime.deps);
 		ctx.sessionManager.getCwd = () => root + "/.";
 		await h.fire("session_start", ctx);
+		let approvals = 0;
 		ctx.ui.confirm = async () => {
-			execFileSync("git", ["init", "--quiet", "--template=", root]);
+			if (++approvals === 1) execFileSync("git", ["init", "--quiet", "--template=", root]);
 			return true;
 		};
 		await h.tools.get("subagent_run")!.execute("same-root", { agent: "explore", task: "repo: /otro para comparar", mode: "background" }, undefined, undefined, ctx);
+		assert.equal(approvals, 2);
 		assert.equal(runtime.children.length, 1);
 	} finally {
 		await h.fire("session_shutdown", ctx);
+		rmSync(root, TEST_DIR_REMOVAL);
+	}
+});
+
+test("a directory confirmation cannot authorize a writer for a newly discovered repository", async () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "confirm-git-")));
+	const h = fakePi(), runtime = deps();
+	const { ctx } = fakeContext();
+	const file = join(home, ".pi", "agent", "agents", "local-docs.md");
+	try {
+		writeFileSync(file, "---\ndescription: edit docs\ntools: [read, edit]\n---\nEdit docs.");
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		ctx.sessionManager.getCwd = () => root;
+		await h.fire("session_start", ctx);
+		let prompts = 0;
+		ctx.ui.confirm = async (_title, message) => {
+			if (++prompts === 1) {
+				execFileSync("git", ["init", "--quiet", "--template=", root]);
+				return true;
+			}
+			assert.match(message, /Git repository/);
+			assert.ok(message.includes(root));
+			return false;
+		};
+		await assert.rejects(h.tools.get("subagent_run")!.execute("docs", {
+			agent: "local-docs", task: "repo: /otro para comparar", mode: "background",
+		}, undefined, undefined, ctx), /Ambiguous repo label/);
+		assert.equal(prompts, 2);
+		assert.equal(runtime.children.length, 0);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		rmSync(file, { force: true });
 		rmSync(root, TEST_DIR_REMOVAL);
 	}
 });

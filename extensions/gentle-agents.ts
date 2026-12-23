@@ -2700,11 +2700,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const originalManager = ctx.sessionManager;
 		const originalId = originalManager.getSessionId();
 		const originalCwd = originalManager.getCwd();
-		const current = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted && authorityCurrent();
+		const sameSession = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted;
+		const current = () => sameSession() && authorityCurrent();
 		let checkConfirmedRoot: ((directory: string) => void) | undefined;
+		let confirmedCommonDir: string | undefined;
 		if (!resume && workspaceRoot === undefined && repositoryRoot === undefined
 			&& requireDelegationSelector(originalCwd, deps.resolveWorktree, prompt, context) === "confirm-inheritance") {
-			const confirmedRoot = realpathSync(deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd);
+			const initial = deps.resolveWorktree(originalCwd, originalCwd);
+			const confirmedRoot = realpathSync(initial?.root ?? originalCwd);
+			confirmedCommonDir = initial?.commonDir;
 			const { dev, ino } = statSync(confirmedRoot, { bigint: true });
 			checkConfirmedRoot = directory => {
 				const resolved = realpathSync(directory);
@@ -2719,8 +2723,25 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					`An unquoted repo label could be a path with spaces. Treat it as a reference and run in ${confirmedRoot}?`,
 					{ signal },
 				), signal);
-			if (!confirmed || !current()) throw new Error("Ambiguous repo label. Set workspace_root or repository_root before launch.");
-			checkConfirmedRoot(deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd);
+			// Recheck existing Git authority immediately, but do not pin a first
+			// discovery to the session until the repository itself is approved.
+			if (!confirmed || !sameSession() || (initial && !authorityCurrent())) throw new Error("Ambiguous repo label. Set workspace_root or repository_root before launch.");
+			let observed = deps.resolveWorktree(originalCwd, originalCwd);
+			checkConfirmedRoot(observed?.root ?? originalCwd);
+			// A directory decision does not authorize a newly discovered repository.
+			// Ask once for the new identity; any further drift requires a retry.
+			if (!initial && observed) {
+				const approved = await decisions.decide("Confirm new Git repository", ctx, queued => queued.ui.confirm(
+					"Run in the newly detected Git repository?",
+					`A Git repository appeared at ${confirmedRoot} during confirmation. Run ${agent.name} in this repository?`,
+					{ signal },
+				), signal);
+				if (!approved || !sameSession()) throw new Error("Ambiguous repo label. Set workspace_root or repository_root before launch.");
+				confirmedCommonDir = observed.commonDir;
+				observed = deps.resolveWorktree(originalCwd, originalCwd);
+				checkConfirmedRoot(observed?.root ?? originalCwd);
+			}
+			if (observed?.commonDir !== confirmedCommonDir || !current()) throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
 		}
 		if (isGenericBoundedWriter(agent.name) && !current()) throw new Error(`Writer session Git authority changed before admission. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		let admittedModel: string | undefined;
@@ -2751,13 +2772,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const catalogModel = model?.provider ? ctx.modelRegistry?.find(model.provider, model.id) : ctx.modelRegistry?.getAll().find(candidate => candidate.id === model?.id);
 			if (!catalogModel) throw new Error("Writer bootstrap requires a valid effective model in this session's catalog.");
 			admittedModel = `${catalogModel.provider}/${catalogModel.id}`;
-			if (!current() || !await prepareBoundSessionRepository(originalManager, originalCwd, signal) || !current() || safeBootstrapDirectory(originalCwd) !== root || resolveSessionWorktree(originalCwd, originalCwd)?.root !== root) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
+			if (!current() || !await prepareBoundSessionRepository(originalManager, originalCwd, signal) || !current() || safeBootstrapDirectory(originalCwd) !== root) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
+			const prepared = resolveSessionWorktree(originalCwd, originalCwd);
+			if (prepared?.root !== root) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
+			if (checkConfirmedRoot) confirmedCommonDir = prepared.commonDir;
 		}
 		requireSessionProfileAuthority(originalManager);
 		const parentCwd = ctx.sessionManager.getCwd();
 		// An explicit target is validated before any queue or session-dir writes.
 		const parentIdentity = deps.resolveWorktree(parentCwd, parentCwd);
 		checkConfirmedRoot?.(parentIdentity?.root ?? parentCwd);
+		if (checkConfirmedRoot && parentIdentity?.commonDir !== confirmedCommonDir) throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
 		// Confirmation of a directory cannot authorize a Git root discovered
 		// by a writer later. Empty declarations inherit Pi's writable defaults.
 		if (checkConfirmedRoot && !parentIdentity && (!agent.tools.length

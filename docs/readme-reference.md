@@ -1228,6 +1228,8 @@ Workspace directives are checked at the start of a line and after a comma, a sem
 
 If the confirmed directory is still outside Git after normal project preparation, only agents explicitly limited to `read`, `grep`, `find` and/or `ls` can use this confirmation. This excludes default tool sets, shell access, CodeMode and custom tools, including the bundled explorer with CodeMode. Remove the ambiguous label to use the normal local launch, or select a Git workspace. The parent does not grant access to a repository discovered later.
 
+If Git appears in the same directory while the confirmation dialog is open, the parent asks separately before using that repository. Declining cancels the launch. A different root or another identity change requires a retry.
+
 ## Subagent tool overlay
 
 Subagent tool allowlists ship inside the package-owned agent files, but a user or extension can add or remove tools without editing those files — the same way model routing is kept outside the agent definition. The overlay is applied at load and never written back to the agent file, so the file stays package-owned and keeps receiving upgrades.

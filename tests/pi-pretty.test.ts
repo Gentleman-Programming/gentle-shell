@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import pretty from "../extensions/pi-pretty.ts";
@@ -152,10 +152,9 @@ assert.equal(duplicate, false, "pi-pretty loaded the unbundled SDK again");
 	const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
 	const links: string[] = [];
 	if (linked) {
-		const packageLink = join(cwd, "@earendil-works", "pi-coding-agent");
-		mkdirSync(dirname(packageLink), { recursive: true });
-		symlinkSync(fileURLToPath(new URL("..", sdk)), packageLink, "junction");
-		links.push(join(packageLink, "dist"));
+		// A directory link needs no privileges on Windows.
+		links.push(join(cwd, "linked-dist"));
+		symlinkSync(fileURLToPath(new URL(".", sdk)), links[0]!, "junction");
 	}
 	execFileSync(process.execPath, ["--input-type=module", "--eval", probe,
 		sdk, fileURLToPath(new URL("../extensions/pi-pretty.ts", import.meta.url)), ...links], {

@@ -41,6 +41,17 @@ async function review(name: string, failure: Partial<AssistantMessage> = quota, 
 	return { calls, signals, outcome };
 }
 
+test("a bridge login diagnostic alone never replays the reviewer prompt", async () => {
+	const login = { ...quota, errorMessage: "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn." };
+	for (const provider of [undefined, "antigravity"]) {
+		const { calls, outcome } = await review("login", { ...login, provider });
+		assert.deepEqual(calls, ["primary/login"]);
+		assert.equal(outcome.kind, "refused");
+	}
+	const confirmed = await review("confirmed", { ...login, rawStopReason: "401" });
+	assert.deepEqual(confirmed.calls, ["primary/confirmed", "backup/confirmed"]);
+});
+
 test("a quota refusal switches once with the same frozen prompt and deadline", async () => {
 	const { calls, signals, outcome } = await review("lens");
 	assert.deepEqual(calls, ["primary/lens", "backup/lens"]);

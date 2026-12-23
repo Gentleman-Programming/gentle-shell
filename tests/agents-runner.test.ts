@@ -3422,9 +3422,22 @@ test("Antigravity login expiry is specific to the bridge and respects structured
 	assert.equal(assistantErrorCategory({ ...expiredLogin, stopReason: "stop" }), undefined);
 });
 
+test("Antigravity login text cannot switch a known foreign child model", async () => {
+	const model = { provider: "foreign", id: "bridge" };
+	const h = harness({ state: { model } });
+	const task = h.runner.run(request({ model, fallbacks: [{ model: "backup/second" }] }));
+	await tick();
+	const child = h.children[0];
+	child.emit({ type: "agent_end", messages: [expiredLogin] });
+	child.emit({ type: "agent_settled" });
+	await tick(); await tick(); await tick();
+	assert.equal(child.written.some(c => c.type === "set_model"), false);
+	assert.equal((await h.runner.waitFor(task.id)).status, TASK_STATUS.FAILED);
+});
+
 for (const configured of [true, false]) {
 	test(`Antigravity login expiry uses only a configured fallback (configured=${configured})`, async () => {
-		const model = { provider: "antigravity", id: "bridge" };
+		const model = { provider: "antigravity", id: configured ? "bridge" : "without-chain" };
 		const h = harness({ state: { model } });
 		const task = h.runner.run(request({ model, fallbacks: configured ? [{ model: "backup/second" }] : [] }));
 		await tick();
@@ -3446,6 +3459,14 @@ for (const configured of [true, false]) {
 		const args = other.spawnOptions[0].args;
 		assert.equal(args[args.indexOf("--model") + 1], "antigravity/bridge:high");
 		other.runner.cancel(next.id);
+		for (const [elapsed, expected] of [[0, "backup/second:high"], [30 * 60_000, "antigravity/bridge:high"]] as const) {
+			const same = harness({ state: { model } }, () => elapsed + 100);
+			const retry = same.runner.run(request({ model, fallbacks: [{ model: "backup/second" }] }));
+			await tick();
+			const argv = same.spawnOptions[0].args;
+			assert.equal(argv[argv.indexOf("--model") + 1], expected);
+			same.runner.cancel(retry.id);
+		}
 	});
 }
 

@@ -1468,11 +1468,11 @@ export class AgentRunner {
 		const cooldown = this.deps.cooldown ?? sharedCooldown();
 		const now = this.deps.now();
 		const primary = formatModelRef(request.model);
-		const pick = pickModel(primary, chain, { cooldown, now });
+		const pick = pickModel(primary, chain, { cooldown, now, sessionId: request.parentSessionId });
 		const model = pick?.fallback && pick.model ? parseModelRef(pick.model) : undefined;
 		if (!model?.provider || !pick?.model) return { request };
 		const updated = this.store.update(id, { model: pick.model, fallbackFrom: primary, ...(pick.thinking ? { thinking: pick.thinking } : {}) });
-		const category = cooldown.reason(primary, now);
+		const category = cooldown.reason(primary, now, request.parentSessionId);
 		const to = pick.model;
 		// Announced by the caller once the child actually started.
 		const announce = () => {
@@ -1496,15 +1496,17 @@ export class AgentRunner {
 		const now = this.deps.now();
 		const task = this.store.get(id);
 		const current = task?.model && task.model !== "default" ? task.model : request.model ? formatModelRef(request.model) : undefined;
+		if (live.loginOnly && !current?.startsWith("antigravity/")) return false;
 		const tried = (live.triedModels ??= new Set());
 		if (current) {
 			tried.add(current);
-			if (!live.loginOnly) cooldown.mark(current, category!, now);
+			if (live.loginOnly) cooldown.markLogin(current, now, request.parentSessionId);
+			else cooldown.mark(current, category!, now);
 		}
 		// The next selectable step: one with a provider, untried and not cooling down.
 		const next = () => {
 			for (;;) {
-				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried });
+				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried, sessionId: request.parentSessionId });
 				if (!pick?.fallback || !pick.model) return undefined;
 				tried.add(pick.model);
 				if (parseModelRef(pick.model)?.provider) return pick;

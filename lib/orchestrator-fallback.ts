@@ -12,6 +12,7 @@ import type { ThinkingLevel } from "./model-routing-authority.ts";
 // succeeds or the user aborts, so a chain is walked at most once.
 
 export interface OrchestratorFallbackDeps {
+	sessionId?: string;
 	chain(): FallbackChain;
 	/** `provider/id` of the session model, undefined when unknown. */
 	current(): string | undefined;
@@ -52,13 +53,15 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 			if (!chain.length || !shouldFallBack(category)) return false;
 			const now = deps.now();
 			const current = deps.current();
+			if (failure.loginOnly && !current?.startsWith("antigravity/")) return false;
 			if (tried.size === 0) episodeThinking = deps.thinking();
 			if (current) {
 				tried.add(current);
-				if (!failure.loginOnly) deps.cooldown.mark(current, category, now);
+				if (failure.loginOnly) deps.cooldown.markLogin(current, now, deps.sessionId);
+				else deps.cooldown.mark(current, category, now);
 			}
 			for (;;) {
-				const pick = pickModel(current, chain, { cooldown: deps.cooldown, now, tried });
+				const pick = pickModel(current, chain, { cooldown: deps.cooldown, now, tried, sessionId: deps.sessionId });
 				if (!pick?.fallback || !pick.model) return false;
 				tried.add(pick.model);
 				if (!deps.available(pick.model)) continue;

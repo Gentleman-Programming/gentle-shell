@@ -843,6 +843,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			return ref?.provider ? ctx.modelRegistry?.find(ref.provider, ref.id) : undefined;
 		};
 		fallback = createOrchestratorFallback({
+			sessionId,
 			chain: () => {
 				const configHome = gentlePiConfigHome(deps.env);
 				const resolution = resolveSessionProfile({ sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.sessionManager.getCwd(), configHome, resolveWorktree: deps.resolveWorktree, env: deps.env });

@@ -22,10 +22,15 @@ function literalEnd(text: string, start: number, mark: string): number | undefin
 		if (text[i] !== mark) continue;
 		const before = text[i - 1];
 		const after = text[i + 1];
+		// A leading apostrophe on a number ('80s, '99) belongs to the
+		// number, not to an earlier quotation or abbreviated year.
+		if (mark === "'" && /[\s([{=:]/.test(before) && /\p{N}/u.test(after ?? "")) return;
 		if (mark === "'" && /\p{L}/u.test(before) && /\p{L}/u.test(after ?? "")) continue;
 		// Prefer a new argument over pairing a stray mark across clauses,
-		// even when the new argument starts with whitespace or punctuation.
-		if (/[\s([{=:]/.test(before) && after && text.includes(mark, i + 1)) return;
+		// including a raw string whose opening quote follows its prefix.
+		const argumentStart = /[\s([{=:]/.test(before)
+			|| /[\s([{=:](?:r[bf]?|[bf]r?)$/i.test(text.slice(Math.max(0, i - 3), i));
+		if (argumentStart && after && text.includes(mark, i + 1)) return;
 		return i + 1;
 	}
 }

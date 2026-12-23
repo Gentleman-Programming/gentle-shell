@@ -3176,6 +3176,10 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch("Explain the ' character; cwd: /elsewhere; print ' (ok)'"), /workspace_root/);
 		await assert.rejects(dispatch('Review /"/; cwd: /elsewhere; print("ok")'), /workspace_root/);
 		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; don't edit"), /workspace_root/);
+		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; compare the '80s."), /workspace_root/);
+		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; compare the '80s music'."), /workspace_root/);
+		await assert.rejects(dispatch("Compare '90s music. cwd: /elsewhere. Include '80s music."), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print(r"ok")'), /workspace_root/);
 		await assert.rejects(dispatch(String.raw`Read "C:\dir\"; cwd: /elsewhere; print "ok"`), /workspace_root/);
 		const suffix = await dispatch('Explain "example, cwd: /elsewhere"s. cwd: "./elsewhere"');
 		assert.equal((suffix.details.gentleAgents as { cwd: string }).cwd, root);

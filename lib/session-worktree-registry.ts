@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isInteractiveRpcHost } from "./rpc-host.ts";
@@ -61,8 +61,15 @@ export function resolveSessionWorktreeWithGit(path: string, cwd: string, run: ty
 	}
 }
 
+// Git replaces a config file on every edit, so its stat tells edits apart.
+function configFingerprint(path: string): string {
+	const entry = statSync(path, { throwIfNoEntry: false });
+	return entry ? `${entry.dev}:${entry.ino}:${entry.size}:${entry.mtimeMs}` : "none";
+}
+
 // Filesystem identity of everything Git used to answer: no `.git` between the
-// directory and its root, and the same root, `.git` entry and common dir.
+// directory and its root, and the same root, `.git` entry, common dir and
+// repository config, where `core.worktree` can move the root.
 // Undefined when any of it cannot be proven, so the answer is not memoized.
 function worktreeFingerprint(directory: string, identity: WorktreeIdentity): string | undefined {
 	const same = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
@@ -74,8 +81,13 @@ function worktreeFingerprint(directory: string, identity: WorktreeIdentity): str
 		}
 		const marker = lstatSync(join(identity.root, ".git"));
 		const parts = [statSync(identity.root), marker, statSync(identity.commonDir)].map(entry => `${entry.dev}:${entry.ino}`);
+		let gitDir = identity.commonDir;
 		// A linked worktree's `.git` file can be rewritten in place to another clone.
-		if (marker.isFile()) parts.push(`${marker.size}:${marker.mtimeMs}`);
+		if (marker.isFile()) {
+			parts.push(`${marker.size}:${marker.mtimeMs}`);
+			gitDir = resolve(identity.root, readFileSync(join(identity.root, ".git"), "utf8").replace(/^gitdir:\s*/, "").replace(/\r?\n$/, ""));
+		}
+		parts.push(configFingerprint(join(identity.commonDir, "config")), configFingerprint(join(gitDir, "config.worktree")));
 		return parts.join("|");
 	} catch {
 		return undefined;
@@ -91,7 +103,7 @@ const memoInvalidators = new Set<() => void>();
 // answer costs two synchronous Git children. Only proven repositories are
 // memoized, and every hit re-checks their filesystem identity, so removal,
 // replacement, a nested `.git` and bootstrap (never cached) are seen at once.
-// The TTL bounds what stat cannot see, such as Git config edits.
+// The TTL bounds what stat cannot see, such as edits to the user's Git config.
 export function memoizeWorktreeResolver(resolver: WorktreeResolver, { ttlMs = 5000, now = Date.now, memo = new Map() }: WorktreeMemoOptions = {}): WorktreeResolver {
 	memoInvalidators.add(() => memo.clear());
 	return (path, cwd) => {

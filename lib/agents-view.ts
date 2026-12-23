@@ -1,8 +1,10 @@
-import { Key, matchesKey, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { Key, matchesKey, truncateToWidth, visibleWidth, type Component, type KeybindingsManager, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { measureAgentsViewLayout, type AgentsViewLayout } from "./agents-view-layout.ts";
 import { HOVER_ROLE, paintHoverable } from "./shell-hover.ts";
-import { emptyThread, isFinished, TASK_STATUS, type TaskRecord, type TaskStore, type TaskThread, type ThreadItem } from "./agents-protocol.ts";
-import { renderThreadItem, type AgentsThreadTheme } from "./agents-thread-view.ts";
+import { emptyThread, isFinished, TASK_STATUS, THREAD_ITEM, type TaskRecord, type TaskStore, type TaskThread, type ThreadItem } from "./agents-protocol.ts";
+import { expandableTool, renderThreadItem, type AgentsThreadTheme } from "./agents-thread-view.ts";
+import { cardContent } from "./card-content-policy.ts";
+import { cardStyle } from "./shell-card.ts";
 import { formatElapsed } from "./agents-widget.ts";
 import { createNativePointerScope, type NativePointerRegion } from "./native-pointer-region.ts";
 import { formatCost, formatTokens } from "./shell-bar.ts";
@@ -30,6 +32,8 @@ export interface AgentsViewDeps {
 	store: TaskStore;
 	sessionId?: string;
 	presence?: { profile: string; target?: Readonly<Target> };
+	/** The keybindings pi injects into a ctx.ui.custom component: the overlay matches and words its rebindable toggles through them. */
+	keybindings: Pick<KeybindingsManager, "matches" | "getKeys">;
 	now(): number;
 	onCancel(task: TaskRecord): void;
 	canCancel?(task: TaskRecord): boolean;
@@ -81,6 +85,25 @@ const CLOSE_BUTTON = "[× Close]";
 // At the 60-cell split boundary these four controls fit before any hints.
 const STOP_BUTTON = "[Stop]";
 const SCOPE_BUTTON = "[Scope]";
+// A visible scrollbar needs its own column beside the transcript, with one
+// blank column between the content and the track.
+const SCROLLBAR_MIN_WIDTH = 14;
+const SCROLLBAR_TRACK = "│";
+const SCROLLBAR_THUMB = "┃";
+// The theme tokens track and thumb paint through, the main context's
+// scrollbar's own, with the roles pi falls back to for a theme without them.
+const SCROLLBAR_ROLE = {
+	TRACK: { token: "scrollbarTrack", fallback: "muted" },
+	THUMB: { token: "scrollbarThumb", fallback: "text" },
+} as const;
+// Pi's rebindable actions the overlay shares with the main transcript.
+const TOOLS_EXPAND_ACTION = "app.tools.expand";
+const THINKING_TOGGLE_ACTION = "app.thinking.toggle";
+// Startup visibility defaults, per the user's decision: the overlay opens with
+// thinking hidden (one label row per reasoning block) and tool output collapsed
+// to its preview. These live in code, with no customize entry.
+const DEFAULT_SHOW_THINKING = false;
+const DEFAULT_EXPAND_TOOL_OUTPUT = false;
 const KEYS = [
 	["j/k", "task"],
 	["ctrl+j/k", "scroll"],
@@ -88,6 +111,10 @@ const KEYS = [
 	["o", "open session"],
 	["esc", "back"],
 	["q", "close"],
+] as const;
+const EDGE_KEYS = [
+	["ctrl+home", "top"],
+	["ctrl+end", "bottom"],
 ] as const;
 
 const EMPTY_COMPONENT: Component = {
@@ -100,11 +127,21 @@ interface PointerButtonLayout {
 	width: number;
 }
 
+// The transcript scrollbar: one column whose rows 1..rows-1 are the track,
+// with the total line count captured when the frame was rendered.
+interface PointerScrollbar {
+	x: number;
+	top: number;
+	rows: number;
+	total: number;
+}
+
 interface PointerLayout extends AgentsViewLayout {
 	narrowView: "list" | "details";
 	sourceHeight?: number;
 	closeButton?: PointerButtonLayout;
 	modeButton?: PointerButtonLayout;
+	scrollbar?: PointerScrollbar;
 	actions?: Array<PointerButtonLayout & { region: NativePointerRegion }>;
 }
 
@@ -121,6 +158,13 @@ type VisibleRow =
 
 function rule(length: number): string {
 	return "─".repeat(Math.max(0, length));
+}
+
+// An action's key text in the words of pi's keyText, which reads the global
+// manager instead of the injected one: every key joined by "/", alt named
+// option on macOS (keybinding-hints.js formatKeyText, not exported by pi).
+function keyLabel(keybindings: AgentsViewDeps["keybindings"], action: typeof TOOLS_EXPAND_ACTION | typeof THINKING_TOGGLE_ACTION): string {
+	return keybindings.getKeys(action).map((key) => key.split("+").map((part) => (process.platform === "darwin" && part.toLowerCase() === "alt" ? "option" : part)).join("+")).join("/");
 }
 
 function fit(text: string, width: number): string {
@@ -147,6 +191,17 @@ export function taskHeader(task: TaskRecord, now: number): string {
 	// records without one render exactly as before.
 	const parts = [task.agent, task.status, task.model, ...(task.modelSource === undefined ? [] : [task.modelSource]), task.tokens > 0 ? formatTokens(task.tokens) : "", task.cost > 0 ? formatCost(task.cost) : "", task.startedAt === null ? "" : formatElapsed((task.endedAt ?? now) - task.startedAt)];
 	return parts.filter((part) => part.length > 0).join(" · ");
+}
+
+// Track and thumb read the theme's scrollbar tokens, the ones the main
+// context's scrollbar reads; a theme from a pi without them throws for an
+// unknown token, so they fall back to the roles pi itself uses then.
+function paintScrollbar(theme: AgentsViewTheme, role: { token: string; fallback: string }, glyph: string): string {
+	try {
+		return theme.fg(role.token, glyph);
+	} catch {
+		return theme.fg(role.fallback, glyph);
+	}
 }
 
 export class AgentsView {
@@ -183,8 +238,29 @@ export class AgentsView {
 	private unsubscribeTask: (() => void) | undefined;
 	private subscribedTaskId: string | undefined;
 	private readonly unsubscribeSummary: () => void;
-	private cache = new WeakMap<ThreadItem, string[]>();
-	private cacheWidth = -1;
+	// One entry per rendered item: its rows under `layout` (width and card
+	// preferences) and `state` (the item's own visibility), and whether a tool
+	// card has content to expand, which depends on the layout alone. A changed
+	// layout drops the entry; a changed state re-renders that item only, so a
+	// click or a global toggle never re-renders unchanged text.
+	private cache = new WeakMap<ThreadItem, { layout: string; state?: boolean; rows?: string[]; expandable?: boolean }>();
+	private showThinking = DEFAULT_SHOW_THINKING;
+	private showToolOutput = DEFAULT_EXPAND_TOOL_OUTPUT;
+	// Per-tool expansions (callId to that card's state) that outrank the global
+	// showToolOutput until the tools toggle resets them.
+	private readonly toolOverrides = new Map<string, Map<string, boolean>>();
+	// Per-thinking-block visibility, keyed `thinking:<task id>:<position>`: the
+	// position counts an item from the start of its untrimmed thread, so another
+	// task's block never shares a key and front retention never moves one. It
+	// outranks the global showThinking until the thinking toggle resets it.
+	private readonly thinkingOverrides = new Map<string, boolean>();
+	// Transcript click hit-testing: one entry per rendered thread line — a tool
+	// card by callId or a thinking block by its override key — and the window
+	// start body row r>=1 maps to (flat line start + r - 1).
+	private threadRowCards: Array<{ callId: string } | { thinking: string } | undefined> = [];
+	private threadRowStart = 0;
+	private lastThreadLines = 0;
+	private scrollbarDrag: { grab: number; y: number; scroll: number; onThumb: boolean } | undefined;
 	private peers: SessionGroup[] = [];
 	private remoteThreads = new Map<string, TaskThread>();
 	private presenceCursor?: PresenceCursor;
@@ -220,9 +296,14 @@ export class AgentsView {
 									// args, so compare against the stored sanitized form.
 									const sanitized = item.kind === "tool" ? { ...item, args: {} } : item;
 									const previous = prior?.items[index];
-									// Reuse the prior object when content is render-equivalent so the
-									// WeakMap render cache hits; any delta keeps a fresh identity.
-									return previous !== undefined && sameItemValue(previous, sanitized) ? previous : sanitized;
+									// Reuse the prior object when content is render-equivalent at the same
+									// position of the untrimmed thread, so the WeakMap render cache hits;
+									// any delta keeps a fresh identity. Front retention moves every surviving
+									// item to another index, so a changed dropped count is a changed
+									// position: an identically worded block that slid into the slot of a
+									// revealed peer must not inherit the rows cached under that peer.
+									const samePosition = prior?.dropped === thread.dropped;
+									return samePosition && previous !== undefined && sameItemValue(previous, sanitized) ? previous : sanitized;
 								}) as ThreadItem[] });
 							return task;
 						});
@@ -308,6 +389,7 @@ export class AgentsView {
 
 	dispose(): void {
 		this.closed = true;
+		this.scrollbarDrag = undefined;
 		this.stopPresenceRefresh();
 		this.pointerLayout = undefined;
 		this.pointerScope.dispose();
@@ -329,6 +411,15 @@ export class AgentsView {
 		if (this.closed) return;
 		if (data === "q") return this.close();
 		if (matchesKey(data, Key.escape)) return this.back();
+		// The main transcript's toggles, through pi's rebindable actions.
+		const keybindings = this.deps.keybindings;
+		if (keybindings.matches(data, THINKING_TOGGLE_ACTION)) return this.toggleThinking();
+		if (keybindings.matches(data, TOOLS_EXPAND_ACTION)) return this.toggleToolOutput();
+		// Plain Home and End scroll only a transcript on screen; the narrow list
+		// view leaves them alone.
+		const thread = this.threadArea(this.layout()) !== undefined;
+		if (matchesKey(data, Key.ctrl("home")) || (thread && matchesKey(data, Key.home))) return this.scrollToStart();
+		if (matchesKey(data, Key.ctrl("end")) || (thread && matchesKey(data, Key.end))) return this.scrollToEnd();
 		if (data === "F" && !this.isNarrow()) {
 			this.setNarrowView(this.narrowView === "list" ? "details" : "list");
 			return;
@@ -362,11 +453,30 @@ export class AgentsView {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (this.closed) return undefined;
+		// A release ends a captured drag before any geometry check: a task update
+		// during the drag clears the pointer layout, and the release may land on
+		// a header control. The drag's own movement still needs the layout.
+		if (event.type === "release" && this.scrollbarDrag !== undefined) {
+			this.scrollbarDrag = undefined;
+			this.deps.requestRender();
+			return { handled: true, render: true };
+		}
 		const live = this.layout(event.width);
 		const liveHeight = live.mode === "fallback" ? Math.min(1, live.height) : live.height;
 		if (event.width !== live.width || event.height !== liveHeight) return undefined;
 		const layout = this.pointerLayout;
 		if (!layout || (layout.sourceHeight !== undefined && layout.sourceHeight !== live.height) || event.width !== layout.width || event.height !== layout.height || live.mode !== layout.mode || layout.narrowView !== this.narrowView || event.x < 0 || event.y < 0 || event.x >= layout.width || event.y >= layout.height) return undefined;
+		const bar = layout.scrollbar;
+		if (bar) {
+			// A captured drag owns the pointer ahead of the header controls and keeps
+			// moving the thumb even when the pointer leaves the column; without a
+			// capture the pointer must land on the bar itself.
+			const dragging = this.scrollbarDrag !== undefined && event.type === "drag";
+			if (dragging || (event.x === bar.x && event.y > bar.top && event.y < bar.top + bar.rows)) {
+				const result = this.scrollbarPointer(event, layout);
+				if (result) return result;
+			}
+		}
 		if (event.y === 0) {
 			if (this.isInButton(event.x, layout.modeButton)) return this.modeRegion.handleMouse(event);
 			if (this.isInButton(event.x, layout.closeButton)) return this.closeRegion.handleMouse(event);
@@ -375,7 +485,8 @@ export class AgentsView {
 			const row = event.y - 1;
 			if (layout.mode === "narrow" && event.x >= layout.listX && event.x < layout.listX + layout.listWidth) {
 				if (event.type === "wheel") return this.narrowView === "list" ? this.listRegion.handleMouse(event) : this.threadRegion.handleMouse(event);
-				const visible = this.narrowView === "list" ? this.visibleRows()[this.listScroll + row] : undefined;
+				if (this.narrowView === "details") return this.clickThreadCard(event, layout, row);
+				const visible = this.visibleRows()[this.listScroll + row];
 				return visible ? this.taskRegion(row).handleMouse(event) : undefined;
 			}
 			if (layout.mode === "panes" && event.x >= layout.listX && event.x < layout.listX + layout.listWidth) {
@@ -384,6 +495,8 @@ export class AgentsView {
 				return visible ? this.taskRegion(row).handleMouse(event) : undefined;
 			}
 			if (layout.mode === "panes" && event.x >= layout.threadX && event.x < layout.threadX + layout.threadWidth && event.type === "wheel") return this.threadRegion.handleMouse(event);
+			const card = this.clickThreadCard(event, layout, row);
+			if (card) return card;
 		}
 		if (event.y === layout.footerY) {
 			for (const action of layout.actions ?? []) if (this.isInButton(event.x, action)) return action.region.handleMouse(event);
@@ -419,14 +532,24 @@ export class AgentsView {
 		const closeWidth = visibleWidth(closeLabel ?? "");
 		const modeWidth = visibleWidth(modeLabel ?? "");
 		const closeX = layout.width - 1 - closeWidth;
+		// The transcript pane keeps one column for the scrollbar, so its text
+		// renders narrower and the bar occupies the pane's last cell.
+		const area = this.threadArea(layout);
+		const showsScrollbar = area !== undefined && area >= SCROLLBAR_MIN_WIDTH && layout.bodyRows >= 3;
+		const textWidth = area === undefined ? layout.threadWidth : this.threadTextWidth(layout, area);
+		this.lastThreadLines = 0;
+		const detail = area === undefined ? [] : this.threadWindow(layout.bodyRows, textWidth, area);
 		this.pointerLayout = {
 			...layout,
 			narrowView: this.narrowView,
 			closeButton: closeLabel ? { x: closeX, width: closeWidth } : undefined,
 			modeButton: modeLabel ? { x: closeX - modeWidth - 1, width: modeWidth } : undefined,
+			scrollbar: showsScrollbar && area !== undefined
+				? { x: (layout.mode === "panes" ? layout.threadX : layout.listX) + area - 1, top: 1, rows: layout.bodyRows, total: this.lastThreadLines }
+				: undefined,
 		};
 		this.listRegion.render(layout.listWidth);
-		this.threadRegion.render(layout.threadWidth);
+		this.threadRegion.render(textWidth);
 		if (closeLabel) this.closeRegion.render(closeWidth);
 		if (modeLabel) this.modeRegion.render(modeWidth);
 		const scope = this.deps.sessionId === undefined ? "" : `${SCOPE_LABEL[this.scope]} · `;
@@ -435,11 +558,15 @@ export class AgentsView {
 		const mode = modeLabel ? ` ${theme.fg(this.hoveredControl === "mode" ? "warning" : ROLE.KEY, modeLabel)}` : "";
 		const close = closeLabel ? ` ${theme.fg(this.hoveredControl === "close" ? "warning" : ROLE.KEY, closeLabel)}` : "";
 		const top = theme.fg(ROLE.FRAME, "╭─ ") + theme.fg(ROLE.TITLE, title) + theme.fg(ROLE.FRAME, ` ${rule(inner - visibleWidth(title) - 3 - controlsWidth)}`) + mode + close + theme.fg(ROLE.FRAME, "╮");
-		const detail = layout.mode === "panes" || this.narrowView === "details" ? this.threadWindow(layout.bodyRows, layout.threadWidth) : [];
 		const body: string[] = [];
 		for (let row = 0; row < layout.bodyRows; row += 1) {
-			if (layout.mode === "panes") body.push(`${theme.fg(ROLE.FRAME, "│")} ${fit(this.taskLine(row), layout.listWidth)} ${theme.fg(ROLE.FRAME, "│")} ${fit(detail[row] ?? "", layout.threadWidth)}${theme.fg(ROLE.FRAME, "│")}`);
-			else body.push(`${theme.fg(ROLE.FRAME, "│")} ${fit(this.narrowView === "list" ? this.taskLine(row) : detail[row] ?? "", layout.listWidth)} ${theme.fg(ROLE.FRAME, "│")}`);
+			// The task header row leaves the scrollbar column blank, so it spends the
+			// pane's full width; only the transcript rows give up the track's columns.
+			const header = row === 0 && area !== undefined;
+			const track = this.pointerLayout.scrollbar === undefined || header ? "" : ` ${this.scrollbarCell(row)}`;
+			const detailWidth = header ? area : textWidth;
+			if (layout.mode === "panes") body.push(`${theme.fg(ROLE.FRAME, "│")} ${fit(this.taskLine(row), layout.listWidth)} ${theme.fg(ROLE.FRAME, "│")} ${fit(detail[row] ?? "", detailWidth)}${track}${theme.fg(ROLE.FRAME, "│")}`);
+			else body.push(`${theme.fg(ROLE.FRAME, "│")} ${fit(this.narrowView === "list" ? this.taskLine(row) : detail[row] ?? "", detailWidth)}${track} ${theme.fg(ROLE.FRAME, "│")}`);
 		}
 		const keyHints = this.selectedRow()?.kind === "heading" ? [["←/→", "group"] as const, ...this.keys(layout.mode === "narrow")] : this.keys(layout.mode === "narrow");
 		const keys = keyHints.map(([key, label]) => `${theme.fg(ROLE.KEY, key)} ${theme.fg(ROLE.KEY_TEXT, label)}`).join("   ");
@@ -475,7 +602,9 @@ export class AgentsView {
 		const details = narrow && task ? [["tab", this.narrowView === "list" ? "details" : "back"]] as const : [];
 		const stop = task && this.canCancel(task) ? [["s", "Stop selected"]] as const : [];
 		const scope = this.deps.sessionId === undefined ? [] : [["a", SCOPE_KEY[this.scope]]] as const;
-		return [...KEYS.slice(0, 1), ...details, ...KEYS.slice(1, 3), ...stop, ...scope, ...KEYS.slice(3)];
+		// The thinking toggle leads the hints, so the footer room left beside the
+		// controls at 80 columns still shows it.
+		return [[keyLabel(this.deps.keybindings, THINKING_TOGGLE_ACTION), "thinking"], ...KEYS.slice(0, 1), ...details, ...KEYS.slice(1, 3), ...stop, ...scope, ...KEYS.slice(3), ...EDGE_KEYS];
 	}
 
 	// A new scope reads from the top: selection, list window, and thread reset.
@@ -668,6 +797,9 @@ export class AgentsView {
 	private subscribeSelected(): void {
 		const task = this.selectedTask();
 		if (task?.id === this.subscribedTaskId) return;
+		// A scrollbar grab belongs to the transcript it was pressed on: once
+		// another transcript is selected, no captured drag may move it.
+		this.scrollbarDrag = undefined;
 		this.unsubscribeTask?.();
 		this.unsubscribeTask = undefined;
 		this.subscribedTaskId = task?.id;
@@ -717,36 +849,90 @@ export class AgentsView {
 		return `Orchestrator ${group.sessionId.slice(0, 8)}`;
 	}
 
-	private threadLines(thread: TaskThread, width: number): string[] {
-		if (this.cacheWidth !== width) {
-			this.cache = new WeakMap();
-			this.cacheWidth = width;
-		}
+	private threadLines(taskId: string, thread: TaskThread, width: number, publish = false): string[] {
+		// Rows depend on the width and the card preferences (a /gentle:customize
+		// change switches them under an item that keeps its identity), and a tool
+		// card's or thinking block's rows on its own visibility as well.
+		// The expand key the cards' hints name sizes their headings as well.
+		const expandKey = keyLabel(this.deps.keybindings, TOOLS_EXPAND_ACTION);
+		const layout = `${width}:${cardStyle()}:${cardContent()}:${expandKey}`;
+		const expandedTools = this.toolOverrides.get(taskId);
+		const options = { showThinking: this.showThinking, showThinkingItems: this.thinkingOverrides, showToolOutput: this.showToolOutput, expandedTools, expandKey };
 		const lines: string[] = [];
-		if (thread.dropped > 0) lines.push(this.deps.theme.fg(ROLE.META, `… ${thread.dropped} earlier items not kept`));
-		for (const item of thread.items) {
-			let rendered = this.cache.get(item);
-			if (!rendered) {
-				rendered = renderThreadItem(item, this.deps.theme, width);
-				this.cache.set(item, rendered);
+		const cards: Array<{ callId: string } | { thinking: string } | undefined> = [];
+		// A hidden item leaves no gap of its own behind, and main-transcript
+		// blocks sit one blank row apart, never glued together.
+		const push = (block: string[], card: { callId: string } | { thinking: string } | undefined): void => {
+			if (block.length === 0) return;
+			if (lines.length > 0) {
+				lines.push("");
+				cards.push(undefined);
 			}
-			lines.push(...rendered);
+			// One row and its hit target per iteration: a block of some hundred
+			// thousand rows (an expanded generic argument) overflows the call-argument
+			// limit of the engine through a spread.
+			for (const row of block) {
+				lines.push(row);
+				cards.push(card);
+			}
+		};
+		if (thread.dropped > 0) push([this.deps.theme.fg(ROLE.META, `… ${thread.dropped} earlier items not kept`)], undefined);
+		for (const [index, item] of thread.items.entries()) {
+			// A thinking block's override key names its task and its position in the
+			// untrimmed thread (dropped + index): another task's block at the same
+			// index never shares it, and front retention, which drops items from the
+			// front, leaves every surviving item's position unchanged.
+			const thinkingKey = item.kind === THREAD_ITEM.THINKING ? `thinking:${taskId}:${thread.dropped + index}` : undefined;
+			const state = item.kind === THREAD_ITEM.TOOL ? expandedTools?.get(item.callId) ?? this.showToolOutput
+				: thinkingKey !== undefined ? this.thinkingOverrides.get(thinkingKey) ?? this.showThinking
+					: undefined;
+			let entry = this.cache.get(item);
+			if (entry?.layout !== layout) {
+				entry = { layout };
+				this.cache.set(item, entry);
+			}
+			if (entry.rows === undefined || entry.state !== state) {
+				// A thinking block resolves its own override through its key;
+				// every other item shares the options.
+				const itemOptions = thinkingKey === undefined ? options : { ...options, thinkingKey };
+				entry.rows = renderThreadItem(item, this.deps.theme, width, itemOptions);
+				entry.state = state;
+			}
+			// Every row of a tool card with expandable content and of every thinking block
+			// is clickable, row by row; text, notes and separators stay inert.
+			// The click target carries the same key the block rendered under.
+			let card: { callId: string } | { thinking: string } | undefined;
+			if (item.kind === THREAD_ITEM.TOOL) {
+				entry.expandable ??= expandableTool(item, this.deps.theme, width, expandKey);
+				if (entry.expandable) card = { callId: item.callId };
+			} else if (thinkingKey !== undefined) card = { thinking: thinkingKey };
+			push(entry.rows, card);
 		}
+		if (publish) this.threadRowCards = cards;
 		return lines;
 	}
 
-	private threadWindow(rows: number, width: number): string[] {
+	// `width` is the transcript's text width; `headerWidth` the pane's, which
+	// the task header row spends whole.
+	private threadWindow(rows: number, width: number, headerWidth: number): string[] {
 		const task = this.selectedTask();
-		if (!task) return [this.deps.theme.fg(ROLE.EMPTY, "Select a task to inspect its thread")];
+		if (!task) {
+			// Nothing is displayed in this pane, so stale card rows must not stay clickable.
+			this.threadRowCards = [];
+			return [this.deps.theme.fg(ROLE.EMPTY, "Select a task to inspect its thread")];
+		}
 		const theme = this.deps.theme;
-		const header = theme.fg(ROLE.META, truncateToWidth(taskHeader(task, this.deps.now()), width, "…"));
-		const lines = this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width);
+		const header = theme.fg(ROLE.META, truncateToWidth(taskHeader(task, this.deps.now()), headerWidth, "…"));
+		const lines = this.threadLines(task.id, this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width, true);
+		this.lastThreadLines = lines.length;
 		if (lines.length === 0) return [header, theme.fg(ROLE.EMPTY, task.error ?? EMPTY_THREAD)];
 		const visible = Math.max(0, rows - 1);
 		const maxScroll = Math.max(0, lines.length - visible);
 		if (this.follow) this.scroll = maxScroll;
 		// A taller/wider presentation may clamp its window, not the saved position.
 		const start = Math.min(this.scroll, maxScroll);
+		// The click hit-test maps body row r>=1 to flat line start + r - 1.
+		this.threadRowStart = start;
 		return [header, ...lines.slice(start, start + visible)];
 	}
 
@@ -780,11 +966,171 @@ export class AgentsView {
 	private scrollBy(delta: number): void {
 		const task = this.selectedTask();
 		const layout = this.layout();
-		const lines = task ? this.threadLines(this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), layout.threadWidth) : [];
+		// Scroll limits count the rows at the width render() displays the thread
+		// in: wrapped text takes more rows there than at the pane's full width.
+		const area = this.threadArea(layout);
+		const width = area === undefined ? layout.threadWidth : this.threadTextWidth(layout, area);
+		const lines = task ? this.threadLines(task.id, this.remoteThreads.get(task.id) ?? this.deps.store.thread(task.id), width) : [];
 		const maxScroll = Math.max(0, lines.length - Math.max(0, layout.bodyRows - 1));
-		this.follow = false;
+		// A followed viewport sits at the tail whatever offset the last frame
+		// painted: End and Follow re-arm it between frames, so a scroll from
+		// Follow moves one delta from the tail, not from the stale offset.
+		const current = this.follow ? maxScroll : this.scroll;
 		// Clamp the current visible position before moving, including after resize.
-		this.scroll = Math.max(0, Math.min(maxScroll, Math.min(this.scroll, maxScroll) + delta));
+		this.scroll = Math.max(0, Math.min(maxScroll, Math.min(current, maxScroll) + delta));
+		// Landing on the tail re-arms follow: a wheel-down at the tail (a visual
+		// no-op), PageDown to the end, and scrolling back down after reading up all
+		// keep new events arriving in view; only a stop above the tail leaves follow off.
+		this.follow = this.scroll >= maxScroll;
+		this.deps.requestRender();
+	}
+
+	private toggleThinking(): void {
+		this.showThinking = !this.showThinking;
+		// The global flip reclaims every block, mirroring how pi's
+		// setHideThinkingBlock clears its per-run overrides and how the tools toggle
+		// resets the card overrides below.
+		this.thinkingOverrides.clear();
+		this.deps.requestRender();
+	}
+
+	private toggleToolOutput(): void {
+		this.showToolOutput = !this.showToolOutput;
+		// The global flip reclaims every card: no individual override survives,
+		// so each card follows the new global state.
+		this.toolOverrides.clear();
+		this.deps.requestRender();
+	}
+
+	// Card overrides live under the selected task's id, so an expansion choice
+	// never reaches another task's card that reuses a callId. No selected task
+	// means no card to toggle, and the click path already returned.
+	private taskToolOverrides(): Map<string, boolean> | undefined {
+		const task = this.selectedTask();
+		if (task === undefined) return undefined;
+		let overrides = this.toolOverrides.get(task.id);
+		if (overrides === undefined) {
+			overrides = new Map();
+			this.toolOverrides.set(task.id, overrides);
+		}
+		return overrides;
+	}
+
+	// ctrl+home/ctrl+end: the two positions every pager offers. The end re-arms
+	// follow so new events keep arriving in view.
+	private scrollToStart(): void {
+		this.follow = false;
+		this.scroll = 0;
+		this.deps.requestRender();
+	}
+
+	private scrollToEnd(): void {
+		this.scrollBy(Number.POSITIVE_INFINITY);
+	}
+
+	// The pane that shows the selected task's transcript, or undefined when the
+	// narrow list view shows the task list instead.
+	private threadArea(layout: AgentsViewLayout): number | undefined {
+		if (layout.mode === "panes") return layout.threadWidth;
+		return this.narrowView === "details" ? layout.listWidth : undefined;
+	}
+
+	// The transcript's text columns: the pane minus the scrollbar's track and
+	// its separating blank whenever the scrollbar shows. render() paints the
+	// transcript in exactly these columns and click hit-testing uses them.
+	private threadTextWidth(layout: AgentsViewLayout, area: number): number {
+		return area >= SCROLLBAR_MIN_WIDTH && layout.bodyRows >= 3 ? area - 2 : area;
+	}
+
+	// Track rows exclude the transcript's own header row.
+	private scrollbarThumb(bar: PointerScrollbar): { start: number; size: number } {
+		const track = Math.max(1, bar.rows - 1);
+		const visible = Math.max(1, bar.rows - 1);
+		const maxScroll = Math.max(0, bar.total - visible);
+		if (maxScroll === 0) return { start: 0, size: track };
+		const size = Math.max(1, Math.min(track, Math.round((track * visible) / Math.max(1, bar.total))));
+		const start = Math.round((Math.min(Math.max(0, this.scroll), maxScroll) / maxScroll) * Math.max(0, track - size));
+		return { start, size };
+	}
+
+	private scrollbarCell(row: number): string {
+		const bar = this.pointerLayout?.scrollbar;
+		const theme = this.deps.theme;
+		if (!bar || row < bar.top || row > bar.rows) return " ";
+		// Nothing to scroll: the whole track stays a track.
+		if (bar.total <= Math.max(1, bar.rows - 1)) return paintScrollbar(theme, SCROLLBAR_ROLE.TRACK, SCROLLBAR_TRACK);
+		const thumb = this.scrollbarThumb(bar);
+		const index = row - bar.top;
+		if (index < thumb.start || index >= thumb.start + thumb.size) return paintScrollbar(theme, SCROLLBAR_ROLE.TRACK, SCROLLBAR_TRACK);
+		// The thumb keeps one colour while it is dragged, like the main context's.
+		return paintScrollbar(theme, SCROLLBAR_ROLE.THUMB, SCROLLBAR_THUMB);
+	}
+
+	private scrollbarPointer(event: TuiMouseEvent, layout: PointerLayout): TuiMouseEventResult | undefined {
+		const bar = layout.scrollbar;
+		if (!bar) return undefined;
+		// pi-tui follows a stationary press and release with a synthesized click at
+		// the same cell. A track press already moved the transcript, so only a press
+		// starts the drag: the click must not arm it again once the release ended it.
+		if (event.type === "press") {
+			if (event.button !== "left") return undefined;
+			// No scroll range (the frame draws no thumb): a press there must neither
+			// grab the pointer nor leave Follow, so output that later overflows keeps
+			// arriving in view. A release still ends a grab that outlived the range.
+			if (bar.total <= Math.max(1, bar.rows - 1)) return undefined;
+			const thumb = this.scrollbarThumb(bar);
+			const index = Math.max(0, Math.min(Math.max(0, bar.rows - 2), event.y - bar.top - 1));
+			const onThumb = index >= thumb.start && index < thumb.start + thumb.size;
+			// Grabbing the thumb keeps its offset and leaves the transcript where it
+			// is: the thumb's row is a rounded position that does not map back (104
+			// rows in a four-row viewport: 50 reads as index 2, which re-derives as
+			// 67). The drag then moves the thumb by the pointer's displacement.
+			// Grabbing the track centres the thumb on the pointer instead.
+			// A resize can leave this.scroll beyond the range the frame shows, so the
+			// baseline is clamped to that range: the first drag responds at once,
+			// while the saved position itself is kept. The grab also leaves Follow:
+			// output arriving before the drag must not move the viewport out from
+			// under the baseline.
+			const maxScroll = Math.max(0, bar.total - Math.max(1, bar.rows - 1));
+			this.scrollbarDrag = { grab: onThumb ? index - thumb.start : Math.floor(thumb.size / 2), y: event.y, scroll: Math.min(this.scroll, maxScroll), onThumb };
+			this.follow = false;
+			if (!onThumb) this.scrollToPointer(bar, event.y);
+			return { handled: true, capture: true, render: true };
+		}
+		if (event.type === "drag") {
+		// Only a press on the bar arms the drag: a text-selection or
+		// right-button drag that wanders into the column moves nothing.
+		if (this.scrollbarDrag === undefined) return undefined;
+			if (this.scrollbarDrag.onThumb) {
+				const maxScroll = Math.max(0, bar.total - Math.max(1, bar.rows - 1));
+				const span = Math.max(1, bar.rows - 1 - this.scrollbarThumb(bar).size);
+				const moved = event.y - this.scrollbarDrag.y;
+				const row = event.y - bar.top - 1;
+				// A drag that reaches an end of the track lands on the scroll position
+				// of that end, where the displacement alone stops short of it; a drag
+				// that has not moved vertically keeps the position it grabbed.
+				const end = moved === 0 ? undefined : row <= 0 ? 0 : row >= bar.rows - 2 ? maxScroll : undefined;
+				this.follow = false;
+				this.scroll = end ?? Math.max(0, Math.min(maxScroll, Math.round(this.scrollbarDrag.scroll + moved * maxScroll / span)));
+				this.deps.requestRender();
+			} else {
+				this.scrollToPointer(bar, event.y);
+			}
+			return { handled: true, render: true };
+		}
+		return undefined;
+	}
+
+	private scrollToPointer(bar: PointerScrollbar, y: number): void {
+		const track = Math.max(1, bar.rows - 1);
+		const visible = Math.max(1, bar.rows - 1);
+		const thumb = this.scrollbarThumb(bar);
+		const maxScroll = Math.max(0, bar.total - visible);
+		const grab = this.scrollbarDrag?.grab ?? Math.floor(thumb.size / 2);
+		const start = Math.max(0, Math.min(Math.max(0, track - thumb.size), y - bar.top - 1 - grab));
+		const span = Math.max(1, track - thumb.size);
+		this.follow = false;
+		this.scroll = maxScroll === 0 ? 0 : Math.round((start / span) * maxScroll);
 		this.deps.requestRender();
 	}
 
@@ -966,6 +1312,34 @@ export class AgentsView {
 		const delta = event.wheelDelta ?? 0;
 		if (delta === 0) return { handled: true, render: false };
 		this.scrollBy(delta);
+		return { handled: true, render: true };
+	}
+
+	// A left click inside the transcript's text columns toggles the tool card
+	// or thinking block it lands on; the scrollbar column, the frame, and
+	// every non-card row stay inert exactly as before.
+	private clickThreadCard(event: TuiMouseEvent, layout: AgentsViewLayout, row: number): TuiMouseEventResult | undefined {
+		if (event.type !== "click" || event.button !== "left") return undefined;
+		const area = this.threadArea(layout);
+		if (area === undefined) return undefined;
+		if (event.x < layout.threadX || event.x >= layout.threadX + this.threadTextWidth(layout, area)) return undefined;
+		// Body row 0 is the task header line, which toggles nothing: only body
+		// row r>=1 shows a transcript line, flat line start + r - 1.
+		if (row <= 0) return undefined;
+		const card = this.threadRowCards[this.threadRowStart + row - 1];
+		if (card === undefined) return undefined;
+		if ("thinking" in card) {
+			const shown = this.thinkingOverrides.get(card.thinking) ?? this.showThinking;
+			this.thinkingOverrides.set(card.thinking, !shown);
+		} else {
+			// A callId identifies a card inside one task's thread, so the choice
+			// belongs to the selected task: a sibling reusing the id keeps its own
+			// collapsed state.
+			const overrides = this.taskToolOverrides();
+			const expanded = overrides?.get(card.callId) ?? this.showToolOutput;
+			overrides?.set(card.callId, !expanded);
+		}
+		this.deps.requestRender();
 		return { handled: true, render: true };
 	}
 }

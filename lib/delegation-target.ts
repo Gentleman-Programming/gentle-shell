@@ -11,15 +11,20 @@ const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+
 const clauseBoundary = /[,;]|[.!?](?=\s)/;
 
 function nextBoundary(text: string, start: number) {
-	// A letter may prefix a quoted literal (r"…"). Exclude measurement
-	// marks after digits and apostrophes in words, not all prefixed quotes.
-	const tokens = /(?<!\p{N})(["`]|(?<!\p{L})')|[,;]|[.!?](?=\s)/gu;
+	// Only skip complete literals. A quote before a new clause cannot open
+	// one, and an escaped quote inside a literal cannot close it.
+	const tokens = /(?<!\p{N})(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?,;](?:\s|$))|[,;]|[.!?](?=\s)/giu;
 	tokens.lastIndex = start;
 	for (let token; (token = tokens.exec(text));) {
 		const mark = token[1];
 		if (!mark) return token.index;
-		const end = text.indexOf(mark, tokens.lastIndex);
-		if (end !== -1) tokens.lastIndex = end + 1;
+		for (let i = tokens.lastIndex; i < text.length; i++) {
+			if (text[i] === "\\") { i++; continue; }
+			if (text[i] !== mark) continue;
+			// Don't consume the opening quote of a subsequent path.
+			if (!/[\p{L}\p{N}/\\]/u.test(text[i + 1] ?? "")) tokens.lastIndex = i + 1;
+			break;
+		}
 	}
 	return -1;
 }

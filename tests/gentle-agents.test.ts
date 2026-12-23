@@ -3134,6 +3134,8 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		const result = await dispatch(reference);
 		assert.equal((result.details.gentleAgents as { cwd: string }).cwd, root);
 		assert.equal(runtime.children.length, 1);
+		await assert.rejects(dispatch(String.raw`Explain "a\"b". cwd: "/elsewhere"`), /workspace_root/);
+		await assert.rejects(dispatch("Explain r'sample!'. cwd: '/elsewhere'"), /workspace_root/);
 		await assert.rejects(dispatch('Explain r"sample!". cwd: "/elsewhere"'), /workspace_root/);
 		await assert.rejects(dispatch('Check the 12" display. cwd: "/elsewhere"'), /workspace_root/);
 		await assert.rejects(dispatch('Check the 12" display; cwd: /elsewhere; compare the 14" model'), /workspace_root/);

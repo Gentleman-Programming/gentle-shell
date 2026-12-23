@@ -3175,6 +3175,12 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch('Explain "sample"s. cwd: /elsewhere; print " (ok)"'), /workspace_root/);
 		await assert.rejects(dispatch('Read "dir"/file; cwd: /elsewhere; print "ok"'), /workspace_root/);
 		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print "ok"'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; check the 12" display.'), /workspace_root/);
+		await assert.rejects(dispatch("Explain the ' character. cwd: /elsewhere. Check users' permissions."), /workspace_root/);
+		for (const quoted of ['" example, cwd: /repo12"', '"example; cwd: /repo12"']) {
+			const accepted = await dispatch(`Explain ${quoted} without changes.`);
+			assert.equal((accepted.details.gentleAgents as { cwd: string }).cwd, root);
+		}
 		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print " (ok)"'), /workspace_root/);
 		await assert.rejects(dispatch('Explain the " character, cwd: /elsewhere, print " (ok)"'), /workspace_root/);
 		await assert.rejects(dispatch('Explain the " character, cwd: /elsewhere, print("./file")'), /workspace_root/);

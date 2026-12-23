@@ -9,7 +9,7 @@ const imperative = /^(?:cd|(?:work|run|operate|implement|make changes)\s+(?:only
 const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+)?/i;
 
 // Directives start a line or follow a separator. Commas are soft separators;
-// semicolons and sentence ends also terminate inline numeric apostrophe spans.
+// semicolons and sentence ends also terminate ambiguous inline spans.
 const hardBoundary = /;|[.!?](?=\s)/;
 const clauseBoundary = new RegExp(`,|${hardBoundary.source}`);
 const openingMark = /(?<![\p{N}/])(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?,;](?:\s|$))/iu;
@@ -19,10 +19,11 @@ function numericOpener(text: string, start: number, mark: string) {
 	return mark === "'" && /^\p{N}/u.test(text.slice(start, start + 2));
 }
 
-// Only complete literals shield separators. An apostrophe before a number
-// can also be punctuation, so it cannot quote across a hard boundary.
+// A standalone quote token or an apostrophe before a number can be
+// punctuation. Neither can open a literal across a hard boundary.
 function literalEnd(text: string, start: number, mark: string): number | undefined {
-	const inlineOnly = numericOpener(text, start, mark);
+	const standalone = mark !== "`" && (start === 1 || /\s/.test(text[start - 2])) && /\s/.test(text[start]);
+	const inlineOnly = standalone || numericOpener(text, start, mark);
 	const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(start, start + 3));
 	for (let i = start; i < text.length; i++) {
 		if (inlineOnly && text.slice(i, i + 2).search(hardBoundary) === 0) return;

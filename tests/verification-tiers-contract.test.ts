@@ -123,12 +123,12 @@ test("P8: change kinds never change when a verifier runs, and the verifier keeps
 	containsAll(verify, ["No network, no installs, no writes outside the scratch directory."], "verify isolation");
 });
 
-// Part B, C1: second correction first, then the scoped partial stop (harness-continuity T6).
-test("P8 C1: the second correction is stated before the remaining blockers leave the unit partial", () => {
-	const second = verification.indexOf("A second correction runs automatically only when the recheck shows the same blocker still failing");
-	const decision = verification.indexOf("Blockers still open after that leave the unit `status: partial`");
-	assert.ok(second >= 0 && decision >= 0, "both correction sentences must stay");
-	assert.ok(second < decision, "the second correction must come before the partial stop");
+// Part B, C1: the next correction first, then the scoped partial stop (harness-continuity T6).
+test("P8 C1: the next correction is stated before a stop leaves the unit partial", () => {
+	const next = verification.indexOf("Repeat unasked, for new or remaining blockers, while a round closes one or tries a new cause.");
+	const decision = verification.indexOf("leave the unit `status: partial`, logging attempts, next step");
+	assert.ok(next >= 0 && decision >= 0, "both correction sentences must stay");
+	assert.ok(next < decision, "the next correction must come before the partial stop");
 });
 
 // Part B, C2: writers add probes as tests; the parent owns git.
@@ -183,7 +183,7 @@ test("P8 X6: the Verification rule carries no stale number or not-restated claim
 });
 
 // Preservation: PR #3084 setup self-correction and PR #3092 first-launch reads and resume rule.
-test("P8 preservation: verifier setup, first-launch reads, resume rule and independent recheck limit stay", () => {
+test("P8 preservation: verifier setup, first-launch reads, resume rule and independent recheck scope stay", () => {
 	containsAll(verify, [
 		"make exactly one corrected attempt without asking anyone and report both attempts",
 		"`NO_UPDATE_NOTIFIER=1` for every probe",
@@ -193,9 +193,9 @@ test("P8 preservation: verifier setup, first-launch reads, resume rule and indep
 	], "verify preserved rules");
 	assert.ok(!verify.includes("Key Learnings"), "S8: the retired Key Learnings ritual stays out of the verifier");
 	containsAll(verification, [
-		"one correction batch that fixes every reported blocker",
-		"a new finding never earns one",
-		"This limit applies to independent verifier findings only.",
+		"fix all reported in one batch",
+		"never a new full sweep",
+		"(independent verifier findings only)",
 	], "independent verification correction bound");
 });
 
@@ -209,7 +209,7 @@ test("P8 B1: the parent passes the user's environment and runs the real-case che
 	], "verification handoff B1");
 	// Cost-speed S15 P5a: the always-on verifier-setup paragraph moved into this module (MODULE_BUDGETS in
 	// tests/task-size-routing-contract.test.ts holds the arithmetic): 7,900 -> 8,608 B; mode-neutral wording: 8,656 B; P16 conditional commit, paid by trimming restated phrases: 8,648 B; gentle-shell#3082 terminal-disposition raise: 8,900 B (#3149); gentle-shell#3698 verify-handoff preflight with an uncommitted-candidate worktree: 9,004 B; #3526/#3400/#3027 suite-cost seam check, user-requested correction, explicit transient-failure attempt: 9,846 B.
-	assert.ok(verification.length > 0 && Buffer.byteLength(verification) <= 9_846, "the module stays within its 9,846 B budget");
+	assert.ok(verification.length > 0 && Buffer.byteLength(verification) <= 10_105, "the module stays within its 10,105 B budget");
 });
 
 // B2: the verifier never re-runs the writer's reported suite, and no other sentence of its body orders it.

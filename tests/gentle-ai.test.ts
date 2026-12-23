@@ -3053,6 +3053,24 @@ test("applying a populated profile with an unreadable routing authority disclose
 	assert.deepEqual(fixture.liveSwitches, [], "declined apply must not switch the live session");
 });
 
+test("applying a populated profile with no models.json says there is no global routing yet, not that it could not be read (#4034 S2)", async (t) => {
+	const { fixture, writeStore, writeSettings } = profilesStoreFixture(t);
+	writeSettings();
+	writeStore({ team: { worker: { model: "openai/alpha" } } });
+	assert.equal(existsSync(fixture.globalPath), false);
+
+	fixture.onConfirm(async () => false);
+
+	applyOnce(fixture);
+	await fixture.run("gentle:profiles");
+
+	assert.deepEqual(fixture.confirmCalls, [[
+		'Apply profile "team"?',
+		`Profile "team" has agent routing entries, but there is no global routing in ${fixture.globalPath} yet, so existing routes are not listed. Applying it will replace global routing in ${fixture.globalPath} with this profile's routes, so every existing agent route may be replaced or cleared back to inherit. Continue?`,
+	]]);
+	assert.equal(existsSync(fixture.globalPath), false, "declined apply writes no models.json");
+});
+
 test("applying a populated profile with an unreadable routing authority still applies when confirmed", async (t) => {
 	const { fixture, storePath, writeStore, writeSettings } = profilesStoreFixture(t);
 	writeSettings();
@@ -6613,6 +6631,46 @@ test("a resume on a startup record with an orchestrator leaves the live orchestr
 	assert.ok(h.liveCalls.includes("model"), "Use in this session does switch it");
 });
 
+for (const thinking of [undefined, "high"] as const) {
+	test(`profiles clear restores only the live startup reviewer chain after disk edits (thinking: ${thinking ?? "omitted"})`, async (t) => {
+		const { emptyFallbacksFile, fallbacksFilePath, writeFallbacksFile } = await import("../lib/model-fallback-store.ts");
+		const role = "review-risk";
+		const profiles = { team: { [role]: { model: "openai/alpha" } }, fast: { [role]: { model: "openai/gamma" } } };
+		const h = profilesCommandHarness(t, profiles);
+		resetFrozenInheritedProfilesForTesting();
+		t.after(() => resetFrozenInheritedProfilesForTesting());
+		const save = (primary: string, backup: string) => {
+			writeFileSync(h.storePath, JSON.stringify({ kind: PROFILES_KIND, version: PROFILES_VERSION, active: "team",
+				profiles: { ...profiles, team: { [role]: { model: primary, thinking } } } }));
+			writeFallbacksFile(fallbacksFilePath(dirname(h.storePath)), { ...emptyFallbacksFile(), profiles: {
+				team: { [role]: [{ model: backup }] }, fast: { [role]: [{ model: "backup/fast" }] },
+			} });
+		};
+		save("openai/alpha", "backup/original");
+		const manager = SessionManager.create(h.ctx.cwd, join(h.ctx.cwd, "review-start-sessions"));
+		const ctx = { ...h.ctx, sessionManager: manager } as unknown as ExtensionCommandContext;
+		const check = (primary: string, backup?: string) => {
+			const routing = __testing.readReviewerRouting(ctx.cwd, manager.getSessionId());
+			assert.equal(routing.config[role]?.model, primary);
+			assert.deepEqual(routing.fallbacks?.[role], backup ? [{ model: backup }] : undefined);
+		};
+		await h.start({ type: "session_start", reason: "startup" }, ctx);
+		manager.appendMessage({ role: "user", content: "flush startup", timestamp: 1 });
+		check("openai/alpha", "backup/original");
+		await useInSession({ ...h, ctx }, "fast");
+		check("openai/gamma", "backup/fast");
+		save("openai/beta", "backup/replacement");
+		await h.run("clear", ctx);
+		check("openai/alpha", "backup/original");
+
+		// Reattaching the same session restores routing, not in-memory privileges.
+		await h.start({ type: "session_start", reason: "resume" }, ctx);
+		await useInSession({ ...h, ctx }, "fast");
+		await h.run("clear", ctx);
+		check("openai/alpha");
+	});
+}
+
 test("clear after a session's own start goes back to the defaults it started with", async (t) => {
 	const h = profilesCommandHarness(t, withFast);
 	resetFrozenInheritedProfilesForTesting();
@@ -7934,7 +7992,8 @@ test("v on a draft with added and removed routes lists both, saved → displayed
 	});
 	assert.deepEqual(s.fixture.selectCalls, [[compareTitle("other", "orchestrator: openai/alpha → not set", "worker: not set → openai/beta"), ["Close"]]]);
 	assert.match(after, /● 2 unsaved/);
-	assert.match(screenWorkerRow(after), /openai\/beta/);
+	// Compare keeps the cursor on the worker row (#4034 S3), which screenWorkerRow does not match.
+	assert.match(after, /worker\s+openai\/beta/);
 	assert.deepEqual(s.bytes(), before);
 });
 
@@ -7976,6 +8035,48 @@ test("Compare does not move the write guard: a change made before it still refus
 	assert.ok(flatScreen(s.fixture.panels.at(-1)!).includes('"team" was changed in another session. Reopened it with the saved values; your edits are still on screen.'));
 	assert.deepEqual(s.binding()?.modelProfiles, s.copy);
 });
+
+// #4034 S1: an inherit pick on an unset row adds a route without field changes; the count includes it and Save writes it.
+test("an inherit pick on an unset row counts as one unsaved change and Save writes it (#4034 S1)", async (t) => {
+	const { fixture, storePath, writeStore } = profilesStoreFixture(t);
+	const other = { worker: { model: "openai/beta" } };
+	writeStore({ team: { orchestrator: { model: "openai/alpha" } }, other }, "other");
+	const frames: string[] = [];
+	fixture.onInput((panel) => {
+		if (frames.length > 0) {
+			frames.push(stripAnsi(renderComponent(panel)));
+			return panel.handleInput("\x1b");
+		}
+		showTab(panel, "team");
+		chooseAgent(panel, "worker");
+		chooseModel(panel, "inherit");
+		frames.push(stripAnsi(renderComponent(panel)));
+		panel.handleInput("s");
+	});
+	await fixture.run("gentle:profiles");
+	assert.match(frames[0]!, /● 1 unsaved/, "the added route is one unsaved change");
+	assert.equal(profilesPanelFooter(frames[1]!), 'Saved "team".', "Save writes it instead of reporting Nothing to save");
+	assert.doesNotMatch(frames[1]!, /\bunsaved\b/);
+	const store = JSON.parse(readFileSync(storePath, "utf8"));
+	assert.deepEqual(store.profiles, { team: { orchestrator: { model: "openai/alpha" }, worker: {} }, other });
+	assert.equal(store.active, "other");
+	assert.deepEqual(fixture.selectCalls, []);
+	assert.deepEqual(fixture.confirmCalls, []);
+});
+
+// #4034 S3: closing Compare, from its dialog or with its footer message, reopens the screen on the same row.
+for (const kind of ["dialog", "footer"] as const) {
+	test(`Compare keeps the selected row when the screen reopens after its ${kind} (#4034 S3)`, async (t) => {
+		const s = staleSnapshotSession(t, "changed");
+		if (kind === "dialog") s.fixture.answerSelect("Close");
+		const { shown, after } = await compareOn(s, kind === "dialog" ? "team" : "other", kind === "dialog" ? editSnapshotTab : (panel) => chooseAgent(panel, "worker"));
+		assert.equal(s.fixture.selectCalls.length, kind === "dialog" ? 1 : 0);
+		if (kind === "footer") assert.equal(profilesPanelFooter(after), '"other" matches its saved definition.');
+		assert.match(shown, /▸ worker\s/);
+		assert.match(after, /▸ worker\s/, "the cursor stays on the worker row");
+		assert.doesNotMatch(after, /▸ Orchestrator/);
+	});
+}
 
 test("models screen advertises v compare without displacing navigation (#3929)", () => {
 	const wide = renderScreen([], [], [], { width: 160 }).map(stripAnsi).join("\n");
@@ -8351,6 +8452,49 @@ test("models screen fallback card explains itself and the * chain belongs to the
 test("models screen keeps ↑↓ agent at 72 columns; the fallbacks key yields first", () => {
 	const plain = renderScreen([], [], [], { width: 72 }).map(stripAnsi).join("\n");
 	assert.match(plain, /↑↓ agent/);
+});
+
+test("a rejected reorder keeps the fallback cursor inside the reloaded list", () => {
+	const steps = [{ model: "one/a" }, { model: "two/b" }];
+	let saves = 0;
+	const fallbacks = {
+		chain: () => steps,
+		save: () => {
+			saves++;
+			steps.pop();
+			return "Fallback chain changed on disk.";
+		},
+	};
+	const down = "\x1b[B", shiftUp = "\x1b[1;2A";
+	const lines = __testing.routingTablePanel(screenConfig(), SCREEN_MODELS, SCREEN_AGENTS, 100, undefined, 30,
+		[down, down, "f", down, shiftUp, shiftUp], [], [],
+		{ file: screenFile(), sessionBoundName: "current", fallbacks } as never);
+	assert.equal(saves, 1);
+	assert.deepEqual(steps, [{ model: "one/a" }]);
+	assert.match(lines.map(stripAnsi).join("\n"), /Fallback chain changed on disk/);
+});
+
+test("a stale panel cannot restore a removed reviewer fallback by reordering the chain", () => {
+	const home = mkdtempSync(join(tmpdir(), "fallbacks-stale-"));
+	try {
+		writeFileSync(join(home, "profiles.json"), JSON.stringify({ kind: "gentle-pi.agent_model_profiles", version: 1, active: "home", profiles: { home: {} } }));
+		const role = "review-risk";
+		const first = __testing.fileRoutingFallbacks(home);
+		const a = { model: "one/a" }, b = { model: "two/b" };
+		assert.equal(first.save("home", role, [a, b]), undefined);
+		const second = __testing.fileRoutingFallbacks(home);
+		const reordered = [...second.chain("home", role)].reverse();
+		assert.equal(first.save("home", role, [b]), undefined);
+		assert.match(second.save("home", role, reordered) ?? "", /changed.*reload/i);
+		assert.deepEqual(second.chain("home", role), [b]);
+		assert.deepEqual(__testing.fileRoutingFallbacks(home).chain("home", role), [b]);
+		assert.equal(first.save("home", "*", [a]), undefined);
+		assert.equal(second.save("home", role, [b, a]), undefined);
+		assert.deepEqual(__testing.fileRoutingFallbacks(home).chain("home", role), [b, a]);
+		assert.deepEqual(__testing.fileRoutingFallbacks(home).chain("home", "*"), [a]);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
 });
 
 test("fallback chains are saved only for profiles that exist on disk", () => {

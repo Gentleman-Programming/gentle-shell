@@ -66,6 +66,7 @@ export interface PiCommand {
 export interface RunnerDeps {
 	spawn: Spawn;
 	now(): number;
+	monotonicNow?(): number;
 	schedule(fn: () => void, ms: number): () => void;
 	pi: PiCommand;
 	resolvePi?(): PiCommand;
@@ -1591,7 +1592,7 @@ export class AgentRunner {
 				}
 			}
 			if (event.type === TASK_EVENT.TOOL_END) {
-				const period = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError);
+				const loopError = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError, this.deps.monotonicNow?.() ?? performance.now());
 				live.inFlightTools.delete(event.callId);
 				const mutation = live.mutationStarts.get(event.callId);
 				live.mutationStarts.delete(event.callId);
@@ -1604,8 +1605,8 @@ export class AgentRunner {
 					}
 					catch { /* Bookkeeping failure must not rewrite a successful tool or stop the child. */ }
 				}
-				if (period) {
-					this.requestStop(id, TASK_STATUS.FAILED, `Stopped a repetitive tool-call loop (period ${period}): inputs and results did not change.`, true);
+				if (loopError) {
+					this.requestStop(id, TASK_STATUS.FAILED, loopError, true);
 					return;
 				}
 			}

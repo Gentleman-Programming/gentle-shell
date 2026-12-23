@@ -29,6 +29,20 @@ const providerOf = (model: string) => (model.includes("/") ? model.slice(0, mode
 
 export class ModelCooldown {
 	private readonly until = new Map<string, number>();
+	// A later transport failure can outlast a real limit. Keep its reset independent.
+	private readonly limits = new Map<string, { reason: TerminalErrorCategory; resetAt: number }>();
+	private recordLimit(model: string, reason: TerminalErrorCategory, resetAt: number): void {
+		if (resetAt >= (this.limits.get(model)?.resetAt ?? 0)) this.limits.set(model, { reason, resetAt });
+	}
+	activeLimit(model: string, now: number) {
+		const limit = this.limits.get(model);
+		const provider = providerOf(model);
+		const resetAt = provider === undefined ? undefined : this.providers.get(provider);
+		if (resetAt !== undefined && resetAt > now && (!limit || resetAt >= limit.resetAt)) {
+			return { reason: TERMINAL_ERROR_CATEGORY.QUOTA, resetAt };
+		}
+		return limit && limit.resetAt > now ? { ...limit } : undefined;
+	}
 	private readonly why = new Map<string, TerminalErrorCategory>();
 	/** Providers whose subscription window is full, until it resets. */
 	private readonly providers = new Map<string, number>();
@@ -49,11 +63,13 @@ export class ModelCooldown {
 	mark(model: string, category: TerminalErrorCategory, now: number): void {
 		if (!shouldFallBack(category)) return;
 		const until = now + (EXHAUSTED.has(category) ? COOLDOWN_MS.exhausted : COOLDOWN_MS.transient);
+		if (EXHAUSTED.has(category) || category === TERMINAL_ERROR_CATEGORY.RATE_LIMIT) this.recordLimit(model, category, until);
 		if (until >= (this.until.get(model) ?? 0)) this.why.set(model, category);
 		this.until.set(model, Math.max(this.until.get(model) ?? 0, until));
 	}
 	/** A model whose own usage limit is spent waits until that limit resets. */
 	markModelUntil(model: string, until: number): void {
+		this.recordLimit(model, TERMINAL_ERROR_CATEGORY.QUOTA, until);
 		if (until <= (this.until.get(model) ?? 0)) return;
 		this.until.set(model, until);
 		this.why.set(model, TERMINAL_ERROR_CATEGORY.QUOTA);
@@ -70,6 +86,7 @@ export class ModelCooldown {
 		if (now < until) return false;
 		this.until.delete(model);
 		this.why.delete(model);
+		this.limits.delete(model);
 		return true;
 	}
 }
@@ -139,7 +156,7 @@ export type ModelPick = { model: string | undefined; thinking?: ThinkingLevel; f
  * else the first chain step neither tried in this run nor cooling down.
  * Undefined when nothing is left. An undefined primary means "inherit".
  */
-export function pickModel(primary: string | undefined, chain: FallbackChain, state: { cooldown: ModelCooldown; now: number; tried?: ReadonlySet<string> }): ModelPick | undefined {
+export function pickModel(primary: string | undefined, chain: FallbackChain, state: { cooldown: Pick<ModelCooldown, "available">; now: number; tried?: ReadonlySet<string> }): ModelPick | undefined {
 	const usable = (model: string) => !state.tried?.has(model) && state.cooldown.available(model, state.now);
 	if (primary === undefined ? !state.tried?.size : usable(primary)) return { model: primary, fallback: false };
 	for (const step of chain) {

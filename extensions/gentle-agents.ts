@@ -2922,7 +2922,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			...(admittedModel === undefined && !checkConfirmedRoot ? {} : { beforeSpawn: () => {
 				if (checkConfirmedRoot) {
 					if (!current()) throw new Error("The session changed before workspace launch.");
-					checkConfirmedRoot(deps.resolveWorktree(originalCwd, originalCwd)?.root ?? originalCwd);
+					const identity = deps.resolveWorktree(originalCwd, originalCwd);
+					// Registration and routing were fixed when the request entered the queue.
+					if (identity?.commonDir !== parentIdentity?.commonDir) {
+						throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
+					}
+					checkConfirmedRoot(identity?.root ?? originalCwd);
 					checkConfirmedRoot(target ?? parentWorktreeRoot);
 				}
 				if (admittedModel !== undefined) {

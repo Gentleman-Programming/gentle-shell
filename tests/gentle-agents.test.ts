@@ -3076,7 +3076,7 @@ test("delegation mode description distinguishes live parents from single-shot pa
 	assert.match(description, /print.*JSON.*configured default/i);
 });
 
-for (const change of ["none", "replace", "init"]) {
+for (const change of ["none", "replace", "init", "init-here"]) {
 	test(`queued inherited launch validates the confirmed directory (${change})`, async () => {
 		const fixture = realpathSync(mkdtempSync(join(tmpdir(), "inherited-queue-")));
 		const root = join(fixture, "project");
@@ -3089,12 +3089,15 @@ for (const change of ["none", "replace", "init"]) {
 			ctx.sessionManager.getCwd = () => root;
 			await h.fire("session_start", ctx);
 			const run = h.tools.get("subagent_run")!;
+			let taskId = "";
 			for (const task of ["first", "second", "repo: /otro para comparar"]) {
-				await run.execute(task, { agent: "explore", task, mode: "background" }, undefined, undefined, ctx);
+				const result = await run.execute(task, { agent: "explore", task, mode: "background" }, undefined, undefined, ctx);
+				taskId = (result.details.gentleAgents as { taskId: string }).taskId;
 			}
 			await tick();
 			assert.equal(runtime.children.length, 2);
 			if (change === "init") execFileSync("git", ["init", "--quiet", "--template=", fixture]);
+			if (change === "init-here") execFileSync("git", ["init", "--quiet", "--template=", root]);
 			if (change === "replace") {
 				renameSync(root, join(fixture, "old"));
 				mkdirSync(root);
@@ -3102,6 +3105,10 @@ for (const change of ["none", "replace", "init"]) {
 			runtime.children[0].exit(0);
 			await tick();
 			assert.equal(runtime.children.length, change === "none" ? 3 : 2);
+			if (change !== "none") {
+				const failure = await h.tools.get("subagent_result")!.execute("failure", { task_id: taskId }, undefined, undefined, ctx);
+				assert.match(failure.content[0].text, /The inherited workspace changed after confirmation\./);
+			}
 		} finally {
 			await h.fire("session_shutdown", ctx);
 			rmSync(fixture, TEST_DIR_REMOVAL);
@@ -3127,6 +3134,10 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		const result = await dispatch(reference);
 		assert.equal((result.details.gentleAgents as { cwd: string }).cwd, root);
 		assert.equal(runtime.children.length, 1);
+		const example = 'Explain the text "example, cwd: /elsewhere" without changing directories.';
+		await assert.rejects(dispatch(example + " cwd: /elsewhere"), /workspace_root/);
+		const explanation = await dispatch(example);
+		assert.equal((explanation.details.gentleAgents as { cwd: string }).cwd, root);
 	} finally {
 		await h.fire("session_shutdown", ctx);
 		rmSync(root, TEST_DIR_REMOVAL);

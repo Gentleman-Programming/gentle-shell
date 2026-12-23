@@ -10,6 +10,21 @@ const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+
 
 const clauseBoundary = /[,;]|[.!?](?=\s)/;
 
+function nextBoundary(text: string, start: number) {
+	// Skip complete quoted examples, but don't let an unmatched quote or a
+	// contraction hide the next instruction.
+	const tokens = /(["'`])|[,;]|[.!?](?=\s)/g;
+	tokens.lastIndex = start;
+	for (let token; (token = tokens.exec(text));) {
+		const mark = token[1];
+		if (!mark) return token.index;
+		if (mark === "'" && token.index > 0 && /[\p{L}\p{N}]/u.test(text[token.index - 1]!)) continue;
+		const end = text.indexOf(mark, tokens.lastIndex);
+		if (end !== -1) tokens.lastIndex = end + 1;
+	}
+	return -1;
+}
+
 function* instructionTargets(instruction: string) {
 	for (const line of instruction.split(/\r?\n/)) yield* destinations(line);
 }
@@ -23,10 +38,10 @@ function* destinations(sentence: string) {
 		if (clause?.target && !(afterProseComma && clause.target.ambiguous)) yield clause.target;
 		// A quoted path can contain a delimiter. Resume scanning after its closing quote.
 		const start = clause?.quotedEnd ?? 0;
-		const separator = sentence.slice(start).search(clauseBoundary);
+		const separator = nextBoundary(sentence, start);
 		if (separator < 0) return;
-		afterProseComma = !clause && sentence[start + separator] === "," && !!sentence.slice(0, separator).trim();
-		sentence = sentence.slice(start + separator + 1);
+		afterProseComma = !clause && sentence[separator] === "," && !!sentence.slice(0, separator).trim();
+		sentence = sentence.slice(separator + 1);
 	}
 }
 

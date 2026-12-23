@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 const MAX_PERIOD = 4;
 // Allow short retries and unchanged polls before treating a cycle as a runaway.
 const REPETITIONS = 8;
+const FAST_CYCLE_SECONDS = 10;
+export const NO_PROGRESS_MINUTES = 15;
 
 // Frame strings by UTF-16 length and hash in chunks, so neither large outputs
 // nor lone surrogates require a second, escaped copy of the RPC message.
@@ -40,35 +42,51 @@ function fingerprint(...fields: unknown[]): string | undefined {
 export class AgentToolCycles {
 	// Reuse the runner's in-flight lifetime; never retain arguments or results.
 	private readonly inputs = new WeakMap<object, string>();
-	private readonly history: string[] = [];
+	private readonly history: { call: string; at: number }[] = [];
+	// A matching run can outlive the bounded fingerprint window.
+	private readonly since = new Map<number, number>();
 
 	start(tool: object, name: string, args: Record<string, unknown>): void {
 		const input = fingerprint(name, args);
 		if (input) this.inputs.set(tool, input);
 	}
 
-	complete(tool: object | undefined, result: unknown, isError: boolean): number | undefined {
+	complete(tool: object | undefined, result: unknown, isError: boolean, now: number): string | undefined {
 		const input = tool && this.inputs.get(tool);
 		const call = input && result !== undefined ? fingerprint(input, result, isError) : undefined;
 		if (!call) {
 			this.history.length = 0;
+			this.since.clear();
 			return;
 		}
 
 		const history = this.history;
-		history.push(call);
+		history.push({ call, at: now });
 		if (history.length > MAX_PERIOD * REPETITIONS) history.shift();
 		for (let period = 1; period <= MAX_PERIOD; period++) {
 			const start = history.length - period * REPETITIONS;
 			if (start < 0) break;
-			if (this.matchesPeriod(start, period)) return period;
+			if (!this.matchesPeriod(start, period)) {
+				this.since.delete(period);
+				continue;
+			}
+			const since = this.since.get(period) ?? history[start]!.at;
+			this.since.set(period, since);
+			// Compare corresponding cycle ends, not individual calls within a cycle.
+			const firstEnd = history[start + period - 1]!.at;
+			if (now - firstEnd < (REPETITIONS - 1) * FAST_CYCLE_SECONDS * 1_000) {
+				return `Stopped a rapid tool-call loop (period ${period}): no progress across ${REPETITIONS} identical cycles averaging under ${FAST_CYCLE_SECONDS} s apart.`;
+			}
+			if (now - since >= NO_PROGRESS_MINUTES * 60_000) {
+				return `Stopped repetitive tool polling (period ${period}): no progress for at least ${NO_PROGRESS_MINUTES} min (unchanged tool inputs and results).`;
+			}
 		}
 		return undefined;
 	}
 
 	private matchesPeriod(start: number, period: number): boolean {
 		for (let i = start + period; i < this.history.length; i++) {
-			if (this.history[i] !== this.history[i - period]) return false;
+			if (this.history[i]!.call !== this.history[i - period]!.call) return false;
 		}
 		return true;
 	}

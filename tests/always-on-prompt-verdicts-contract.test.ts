@@ -77,7 +77,7 @@ test("C12: only workers save memory, and only with a validated project", () => {
 test("X1: the RDD ownership boundary states the contract is injected only while RDD is not off", () => {
 	for (const mode of MODES) for (const rdd of ["off", "on", "unknown"] as const) {
 		const prompt = render(mode, rdd);
-		assert.ok(prompt.includes("While RDD is not off, this package injects the mirrored provider-bundle review execution contract; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions."), `[${mode}/${rdd}] ownership boundary`);
+		assert.ok(prompt.includes("While RDD is not off, this package injects the mirrored provider-bundle review execution contract's entry rule and path; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions."), `[${mode}/${rdd}] ownership boundary`);
 		assert.ok(!prompt.includes("into this session's system prompt at start"), `[${mode}/${rdd}] false injection claim must go`);
 	}
 });

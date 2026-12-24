@@ -488,7 +488,7 @@ test("shipped controller fails closed while static prompts defer RDD lifecycle o
 	assert.doesNotMatch(toolContract, /START throws.*lineage does not exist/is);
 
 	// cost-speed-painpoints S15 P5a (verdict X1): the contract is injected only while RDD is not off.
-	const boundary = "While RDD is not off, this package injects the mirrored provider-bundle review execution contract; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.";
+	const boundary = "While RDD is not off, this package injects the mirrored provider-bundle review execution contract's entry rule and path; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.";
 	const core = readFileSync("assets/orchestrator.md", "utf8");
 	assert.match(core, new RegExp(boundary.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 

@@ -28,6 +28,7 @@ import {
 	decodeReviewStartV3,
 	type ReviewStatusV3,
 } from "../lib/review-integration-v2.ts";
+import { breakReviewContract } from "./support/broken-review-contract.ts";
 
 // Coordination tests use fixture authority; real Windows ACL coverage lives
 // in review-candidate-view.test.ts, in a separate test process.
@@ -392,6 +393,34 @@ test("synthetic default-ON status reaches review consent without changing RDD mo
 	assert.ok(operations.length > 0);
 	assert.ok(operations.every((operation) => operation === "status"), "automation must only read RDD mode");
 	assert.deepEqual(fixture.answers, [], "default ON does not grant candidate consent");
+});
+
+// gentle-shell#2213: the prompt only points at the packaged contract, so without it no review may start.
+for (const how of ["missing", "altered"] as const) {
+	test(`START is refused before any native call when the packaged review contract is ${how}`, async (t) => {
+		const cwd = repository(t);
+		const fixture = consentNative(cwd);
+		const runtime = parityRuntime(fixture.native);
+		breakReviewContract(t, how);
+		const refused = await executeController(runtime, { operation: "start", input: JSON.stringify({ mode: "ordinary" }) }, cwd);
+		assert.equal(fixture.starts.count, 0, "native START must not run");
+		assert.equal(refused.outcome, "review-contract-unavailable");
+		assert.equal(refused.lineage_created, false);
+		assert.match(String(refused.reason), /Reinstall gentle-pi/);
+		assert.deepEqual([(refused.blocker as Record<string, unknown>).category, (refused.blocker as Record<string, unknown>).actor], ["configuration", "user"]);
+	});
+}
+
+test("a consent pending when the contract disappears cannot be granted, and can still be declined", async (t) => {
+	const cwd = repository(t);
+	const fixture = consentNative(cwd);
+	const runtime = parityRuntime(fixture.native);
+	const { consent_binding: binding } = await beginConsent(runtime, cwd);
+	breakReviewContract(t, "missing");
+	const refused = await answerConsent(runtime, cwd, binding, "granted");
+	assert.equal(refused.outcome, "review-contract-unavailable");
+	assert.deepEqual(fixture.answers, [], "a grant creates the lineage, so it must not reach the provider");
+	assert.equal((await answerConsent(runtime, cwd, binding, "declined")).outcome, "consent-declined-this-candidate");
 });
 
 test("review-mode gate retains every off-source continuation and fails closed on native errors", async () => {

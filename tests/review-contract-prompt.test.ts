@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import test, { after, before } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -11,8 +11,9 @@ import type { NativeReviewCli } from "../lib/native-review-cli.ts";
 
 // gentle-pi#560 / gentle-ai#4056, #4057: since 2026-08-01 Gentle AI stopped
 // writing a runtime-specific review execution contract into Pi's generated
-// APPEND_SYSTEM composition. This package now injects the mirrored provider
-// contract bundle's own `orchestration/pi.md` text at session start instead.
+// APPEND_SYSTEM composition. This package now injects the entry rule of the
+// mirrored provider contract bundle's own `orchestration/pi.md` at session start
+// instead, with a pointer to the whole file (gentle-shell#2213).
 // These tests exercise the real committed mirror (contracts/review-provider-contract-mirror/)
 // rather than a fake one: the mirror IS the package under test.
 
@@ -102,7 +103,10 @@ test("before_agent_start injects the mirrored review execution contract for the 
 	const result = await beforeAgentStart(event, ctx());
 	assert.equal(result, undefined, "the handler must not return a replacement systemPrompt");
 	const appended = event.systemPromptOptions.appendSystemPrompt;
-	const expected = mirroredPiOrchestrationText();
+	const contract = mirroredPiOrchestrationText();
+	const lensSelection = contract.indexOf("\n## Lens selection\n");
+	assert.ok(lensSelection > contract.indexOf("\n## Entry rule\n"));
+	const resident = contract.slice(0, lensSelection).trim();
 	assert.match(appended, /large tasks get ODD tracking and workers/);
 	assert.match(appended, /For behavior changes with applicable runnable deterministic tests and a clear expected outcome, use test-first by default: observe RED, GREEN, then refactor with focused checks/);
 	assert.match(appended, /Test presence alone does not establish applicability; no chat or TUI toggle activates it/);
@@ -116,15 +120,24 @@ test("before_agent_start injects the mirrored review execution contract for the 
 	assert.doesNotMatch(appended, /Prefer SDD\/OpenSpec artifacts/);
 	const { contract_semver } = JSON.parse(readFileSync(MIRROR_LOCK_PATH, "utf8")) as { contract_semver: string };
 	assert.ok(appended.includes(`## Gentle AI review execution contract (mirrored provider bundle ${contract_semver})`), "the heading names the locked mirror version");
-	assert.ok(appended.includes(expected), "the mirrored orchestration/pi.md text must appear verbatim");
-	assert.match(appended, /call `gentle_review` with {"operation":"inspect"}/);
-	assert.match(appended, /call `gentle_review` with operation `status`, the exact retained `lineageId`, and `workspaceRoot`/);
-	assert.match(appended, /Use `gentle_review_capture` for one current returned slot or `gentle_review_capture_group` for the complete current reviewer group/);
+	assert.ok(appended.includes(`${resident}\n\n## Read the full review contract first\n`), "title, preamble and entry rule stay verbatim, followed by the pointer");
+	for (const heading of contract.slice(lensSelection).match(/^#{2,3} .+$/gm)!) assert.ok(!appended.includes(heading), `${heading} loads on demand`);
+	assert.match(resident, /call `gentle_review` with {"operation":"inspect"}/);
+	const packagedPath = /`([^`]+[\\/]orchestration[\\/]pi\.md)`/.exec(appended)?.[1];
+	assert.ok(packagedPath !== undefined && isAbsolute(packagedPath), "the pointer names one absolute path");
+	const packaged = readFileSync(packagedPath, "utf8");
+	assert.equal(packaged.trim(), contract, "the pointer reaches the pinned contract");
+	const pointer = appended.slice(appended.indexOf("## Read the full review contract first"));
+	for (const moment of ["inspect", "start", "`gentle_review_run`", "status", "capture", "acknowledge", "recover", "abandon", "when resuming a review", "again after a compaction", "start no review and ask the user to reinstall gentle-pi"]) {
+		assert.ok(pointer.includes(moment), `the pointer covers: ${moment}`);
+	}
+	assert.match(packaged, /call `gentle_review` with operation `status`, the exact retained `lineageId`, and `workspaceRoot`/);
+	assert.match(packaged, /Use `gentle_review_capture` for one current returned slot or `gentle_review_capture_group` for the complete current reviewer group/);
 	assert.match(appended, /An eligible interactive Pi host may resolve `gentle-ai\.review-integration\.consent\/v3` before the envelope reaches the model/);
 	assert.match(appended, /If `gentle_review` returns the envelope unresolved, it is still the original provider-owned two-choice contract/);
 	assert.match(appended, /Never add the host action to a decoded or relayed provider envelope/);
-	assert.match(appended, /An approved capture awaits acknowledgement; it is not burned\. On `approved`, use bound facade STATUS to obtain or replay the exact provider-issued `acknowledge-approved` continuation, then execute it unchanged\. Only its successful returned envelope burns authority; do not issue STATUS after that burn\./);
-	let previousLifecycleIndex = appended.indexOf("## Gentle AI review execution contract");
+	assert.match(packaged, /An approved capture awaits acknowledgement; it is not burned\. On `approved`, use bound facade STATUS to obtain or replay the exact provider-issued `acknowledge-approved` continuation, then execute it unchanged\. Only its successful returned envelope burns authority; do not issue STATUS after that burn\./);
+	let previousLifecycleIndex = packaged.indexOf("## Atomic lifecycle");
 	for (const marker of [
 		'call `gentle_review` with {"operation":"inspect"}',
 		"2. **Freeze once.**",
@@ -132,12 +145,12 @@ test("before_agent_start injects the mirrored review execution contract for the 
 		"Use `gentle_review_capture` for one current returned slot",
 		"5. **Acknowledge exactly.**",
 	]) {
-		const markerIndex = appended.indexOf(marker, previousLifecycleIndex + 1);
+		const markerIndex = packaged.indexOf(marker, previousLifecycleIndex + 1);
 		assert.ok(markerIndex > previousLifecycleIndex, `${marker} must follow the previous lifecycle step`);
 		previousLifecycleIndex = markerIndex;
 	}
-	assert.doesNotMatch(appended, /authority is already burned/);
-	assert.doesNotMatch(appended, /gentle-ai review status\b.*--agent pi/);
+	assert.doesNotMatch(appended + packaged, /authority is already burned/);
+	assert.doesNotMatch(appended + packaged, /gentle-ai review status\b.*--agent pi/);
 });
 
 test("before_agent_start does not inject the review execution contract for a named agent session", async () => {
@@ -210,8 +223,11 @@ function tempMirror(text: string, entrySha256: string): string {
 
 test("rejects a tampered mirror, accepts a matching one, and warns once", async () => {
 	const tampered = tempMirror("tampered contract text", "0".repeat(64));
-	const matchingText = "matching contract text";
-	const matching = tempMirror(matchingText, createHash("sha256").update(Buffer.from(matchingText, "utf8")).digest("hex"));
+	const verifiedMirror = (text: string) => tempMirror(text, createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex"));
+	const matchingText = "# Contract\n\nPreamble.\n\n## Entry rule\n\nWhen to review.";
+	const matching = verifiedMirror(`${matchingText}\n\n## Lens selection\n\nDetail.\n`);
+	// A reshaped contract must fail loudly, never keep or drop the wrong part.
+	const reshaped = ["Preamble.\n\n## Entry rule\n\nWhen.\n\n## Next\n", "# Contract\n\n## Lens selection\n\nDetail.\n\n## Entry rule\n\nWhen.\n", "# Contract\n\n## Entry rule\n\nWhen.\n"].map(verifiedMirror);
 	try {
 		// Cache-bust: isolate this module's fragment cache from the real-mirror tests above.
 		const cacheBustedUrl = `${pathToFileURL(join(import.meta.dirname, "..", "extensions", "gentle-ai.ts")).href}?tamper=${Math.random()}`;
@@ -221,15 +237,18 @@ test("rejects a tampered mirror, accepts a matching one, and warns once", async 
 		};
 		const fresh = (await import(cacheBustedUrl)) as { __testing: Testing };
 		assert.equal(fresh.__testing.readMirroredReviewContractFragment(tampered), null);
-		assert.ok(fresh.__testing.readMirroredReviewContractFragment(matching)?.includes(matchingText));
+		const fragment = fresh.__testing.readMirroredReviewContractFragment(matching);
+		assert.ok(fragment?.includes(`${matchingText}\n\n## Read the full review contract first`));
+		assert.doesNotMatch(fragment, /Detail\./);
+		for (const root of reshaped) assert.throws(() => fresh.__testing.readMirroredReviewContractFragment(root), /unexpected shape/);
 		let notifyCount = 0;
 		const spyCtx = { hasUI: true, ui: { notify: () => { notifyCount += 1; } } } as unknown as ExtensionContext;
 		fresh.__testing.loadReviewContractPromptFragment(spyCtx, tampered);
 		fresh.__testing.loadReviewContractPromptFragment(spyCtx, tampered);
 		assert.equal(notifyCount, 1);
+		assert.equal(fresh.__testing.loadReviewContractPromptFragment(spyCtx, matching), fragment, "a repaired package brings the pointer back");
 	} finally {
-		rmSync(tampered, { recursive: true, force: true });
-		rmSync(matching, { recursive: true, force: true });
+		for (const root of [tampered, matching, ...reshaped]) rmSync(root, { recursive: true, force: true });
 	}
 });
 

@@ -98,7 +98,7 @@ test("fixed primary host system assembly fits the byte budget", async t => {
 	const replacements: Array<[string, string]> = [
 		[getReadmePath(), "/fixture/pi/README.md"], [getDocsPath(), "/fixture/pi/docs"],
 		[getExamplesPath(), "/fixture/pi/examples"], [assets, "/fixture/assets"],
-		[join(root, "skills"), "/fixture/skills"], [fixture, "/fixture/cwd"],
+		[join(root, "skills"), "/fixture/skills"], [join(root, "contracts"), "/fixture/contracts"], [fixture, "/fixture/cwd"],
 		[dirname(dist), "/fixture/pi"],
 	];
 	let normalized = system;
@@ -107,7 +107,8 @@ test("fixed primary host system assembly fits the byte budget", async t => {
 	}
 	const bytes = Buffer.byteLength(normalized, "utf8");
 	t.diagnostic(`assembled system ${bytes} B; selected declarations ${declarationBytes} B`);
-	assert.ok(bytes <= 40000, `assembled system: ${bytes} B`);
+	// #2213: only the review contract's entry rule and a pointer stay resident; measured 38,967 -> 29,295 B: 40,000 -> 29,300 B.
+	assert.ok(bytes <= 29300, `assembled system: ${bytes} B`);
 });
 
 test("fixed harness is independent of ambient background policy", () => {

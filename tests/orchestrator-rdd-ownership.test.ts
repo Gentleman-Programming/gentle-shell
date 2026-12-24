@@ -8,7 +8,7 @@ const ROOT = join(import.meta.dirname, "..");
 const ASSETS = join(ROOT, "assets");
 // cost-speed-painpoints S15 P5a (verdict X1): the contract is injected only while RDD is not off.
 const BOUNDARY =
-	"While RDD is not off, this package injects the mirrored provider-bundle review execution contract; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.";
+	"While RDD is not off, this package injects the mirrored provider-bundle review execution contract's entry rule and path; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.";
 
 function read(relativePath: string): string {
 	return readFileSync(join(ROOT, relativePath), "utf8");

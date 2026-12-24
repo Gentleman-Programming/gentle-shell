@@ -324,7 +324,7 @@ test("Judgment Day fix routing has one canonical shape and never falls back to g
 
 test("orchestrator, injected skill, and technical reference defer RDD lifecycle ownership to Gentle AI", () => {
 	// cost-speed-painpoints S15 P5a (verdict X1): the contract is injected only while RDD is not off.
-	const boundary = "While RDD is not off, this package injects the mirrored provider-bundle review execution contract; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.";
+	const boundary = "While RDD is not off, this package injects the mirrored provider-bundle review execution contract's entry rule and path; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.";
 	const orchestrator = union(ORCHESTRATOR);
 	assert.ok(orchestrator.includes(boundary), "orchestrator must carry the sole static ownership boundary");
 

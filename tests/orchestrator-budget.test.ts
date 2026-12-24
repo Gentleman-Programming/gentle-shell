@@ -426,7 +426,7 @@ test("lazy coordination detail retains subject guidance without inflating the co
 test("core-alone: dynamic Gentle AI ownership replaces package lifecycle instructions", () => {
 	const core = readRealAsset("orchestrator.md");
 	// cost-speed-painpoints S15 P5a (verdict X1): the contract is injected only while RDD is not off.
-	assert.match(core, /While RDD is not off, this package injects the mirrored provider-bundle review execution contract;/);
+	assert.match(core, /While RDD is not off, this package injects the mirrored provider-bundle review execution contract's entry rule and path;/);
 	assert.match(core, /Absent that mirrored contract, this package invents no lifecycle instructions/);
 	assert.doesNotMatch(core, /start -> finalize -> validate/i);
 	assert.doesNotMatch(core, /receipt validation/i);

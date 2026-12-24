@@ -335,6 +335,25 @@ test("a command that arrives after the task was cancelled does not claim it keep
 	assert.deepEqual(h.of(RESULT), []);
 });
 
+test("a released child's ordinary questions are dismissed like a background one's, so it never waits for nobody", async (t) => {
+	let asked = 0;
+	const h = await session(t, { confirm: async () => { asked += 1; return true; } });
+	const waiting = h.run();
+	await h.spawned(1);
+	const ask = async (id: string) => {
+		h.children[0]!.emit({ type: "extension_ui_request", id, method: "confirm", title: "Delete?" });
+		const answered = () => h.children[0]!.written.find((command) => command.type === "extension_ui_response" && command.id === id);
+		await until(() => answered() !== undefined, `question ${id} was answered`);
+		return answered()!;
+	};
+	assert.equal((await ask("before")).confirmed, true, "a waiting call's child asks the human");
+	assert.equal(asked, 1);
+	await h.toBackground();
+	assertReleased(await waiting.result);
+	assert.equal((await ask("after")).cancelled, true);
+	assert.equal(asked, 1, "the human was not asked again");
+});
+
 test("a call that ends without starting its task leaves nothing listening to the turn", async (t) => {
 	const h = await session(t);
 	const turn = new AbortController();

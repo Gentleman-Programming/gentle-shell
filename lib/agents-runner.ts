@@ -282,6 +282,8 @@ interface LiveTask {
 	// silence budget. Keyed by call id, in announcement order.
 	inFlightTools: Map<string, RunningTool>;
 	toolCycles?: AgentToolCycles;
+	/** Moved to the background while it ran or was queued. */
+	released?: boolean;
 	argumentProgress: ToolArgumentProgress;
 	// Bounded ring buffer of the child's raw stderr output, capped to the last
 	// STDERR_TAIL_MAX characters. Only surfaced on the stall and pre-settle exit
@@ -912,7 +914,7 @@ export class AgentRunner {
 	private readonly deps: RunnerDeps;
 	private readonly hooks: RunnerHooks;
 	private readonly processControl: ProcessControl;
-	private readonly queue: Array<{ task: TaskRecord; request: TaskRequest; guardToolCycles?: boolean }> = [];
+	private readonly queue: Array<{ task: TaskRecord; request: TaskRequest; released?: boolean }> = [];
 	private readonly live = new Map<string, LiveTask>();
 	private readonly warnedImplicitMcp = new Set<string>();
 	private readonly waiters = new Map<string, Array<(task: TaskRecord) => void>>();
@@ -1082,13 +1084,16 @@ export class AgentRunner {
 		return Boolean(this.live.get(id)?.terminal);
 	}
 
-	/** A task-mode task moved to the background gets the tool-cycle guard of a background
-	 * launch: at once while it runs, or when it starts while it is still queued. */
-	guardToolCycles(id: string): void {
+	/** A task-mode task moved to the background runs like a background launch, with its
+	 * tool-cycle guard and its dialogs dismissed: at once while it runs, or when it
+	 * starts while it is still queued. */
+	release(id: string): void {
 		const queued = this.queue.find((entry) => entry.task.id === id);
-		if (queued) queued.guardToolCycles = true;
+		if (queued) queued.released = true;
 		const live = this.live.get(id);
-		if (live) live.toolCycles ??= new AgentToolCycles();
+		if (!live) return;
+		live.released = true;
+		live.toolCycles ??= new AgentToolCycles();
 	}
 
 	/** Parent-known revocation clears buffered metadata immediately, including
@@ -1179,7 +1184,7 @@ export class AgentRunner {
 			if (!entry) continue;
 			const { task, request } = entry;
 			this.launch(task.id, request);
-			if (entry.guardToolCycles) this.guardToolCycles(task.id);
+			if (entry.released) this.release(task.id);
 		}
 	}
 
@@ -1852,7 +1857,7 @@ export class AgentRunner {
 	// a UI cancels it, and a background child waits only while the human answers.
 	private async answer(id: string, request: TaskRequest, live: LiveTask, ask: AskRequest, raw: Record<string, unknown>): Promise<void> {
 		let answer: AskAnswer = { cancelled: true };
-		if (request.mode === "task" || (ask.method === "confirm" && ask.title === PATH_CONSENT_TITLE)) {
+		if ((request.mode === "task" && !live.released) || (ask.method === "confirm" && ask.title === PATH_CONSENT_TITLE)) {
 			try {
 				answer = await this.hooks.askUser(id, ask, raw);
 			} catch {

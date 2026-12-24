@@ -3087,7 +3087,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					// An aborted call, or a stop from elsewhere, is already ending the child, which finishes only once it exits.
 					if (signal?.aborted || runner.stopping(task.id) || yieldedTaskIds.has(task.id) || isFinished((store.get(task.id) ?? task).status)) return false;
 					yieldedTaskIds.add(task.id);
-					runner.guardToolCycles(task.id);
+					runner.release(task.id);
 					wait.unlink();
 					resolve("released");
 					return true;

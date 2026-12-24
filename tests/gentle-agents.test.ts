@@ -3130,7 +3130,7 @@ test("delegation target in prose requires an explicit external selector before l
 		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
 		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
-		for (const task of [`cd ${parent} && pnpm test`, `Work in ${parent} on branch main`, `Workspace: ${parent} (branch main)`]) {
+		for (const task of [`cd ${parent} && pnpm test`, `Work in ${parent} on branch main`, `Workspace: ${parent} (branch main)`, `Workspace: ${parent}${sep} on branch main`]) {
 			const same = await dispatch(task);
 			assert.equal((same.details.gentleAgents as { cwd: string }).cwd, parent, task);
 		}

@@ -36,7 +36,7 @@ export function requireDelegationSelector(cwd: string, resolveWorktree: Worktree
 			const delta = relative(parent, target.path);
 			if (!delta) continue;
 			// Without quotes, what follows the parent's own path is prose or shell.
-			if (!target.quoted && /\s/.test(target.path[parent.length] ?? "") && !relative(parent, target.path.slice(0, parent.length))) continue;
+			if (!target.quoted && /^[\\/]?\s/.test(target.path.slice(parent.length)) && !relative(parent, target.path.slice(0, parent.length))) continue;
 			// A subdirectory may be local unless explicitly named as another root.
 			if (target.root || delta === ".." || delta.startsWith(`..${sep}`) || isAbsolute(delta)) {
 				throw new Error("The task names a different workspace. Set workspace_root for a linked worktree or repository_root for an independent repository (interactive consent required).");

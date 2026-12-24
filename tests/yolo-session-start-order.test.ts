@@ -14,7 +14,17 @@ type Adapter = NonNullable<Awaited<ReturnType<typeof discoverYoloUiAdapter>>>;
 /** The real extension, plus one that reads the mode from its own session_start hook, as the tower does. */
 async function harness(t: test.TestContext, readerFirst: boolean) {
 	const home = mkdtempSync(join(tmpdir(), "yolo-start-order-"));
-	t.after(() => rmSync(home, { recursive: true, force: true }));
+	// Startup also reads these from the process, to migrate settings and install assets.
+	const isolated = { GENTLE_PI_CONFIG_HOME: home, GENTLE_PI_AGENT_HOME: join(home, "agent") };
+	const previous = Object.keys(isolated).map(key => [key, process.env[key]] as const);
+	Object.assign(process.env, isolated);
+	t.after(() => {
+		for (const [key, value] of previous) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		rmSync(home, { recursive: true, force: true });
+	});
 	writePermissionModePolicy("super-yolo", { gentlePiConfigHome: home });
 	const cwd = process.cwd(), bus = createEventBus(), runtime = createExtensionRuntime();
 	let adapter: Adapter | undefined;

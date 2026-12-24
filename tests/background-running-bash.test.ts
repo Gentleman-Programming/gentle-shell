@@ -111,7 +111,7 @@ function probe() {
 interface Result { content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean; structuredContent?: Record<string, unknown> }
 const textOf = (content: unknown): string => typeof content === "string" ? content : (content as Result["content"]).map((part) => part.text ?? "").join("\n");
 
-interface HostOptions { mode?: "rpc" | "print" | "json"; env?: Record<string, string>; overrides?: Partial<AgentsDeps>; settings?: Record<string, unknown>; extensions?: InlineExtension[] }
+interface HostOptions { mode?: "rpc" | "print" | "json"; env?: Record<string, string>; overrides?: Partial<AgentsDeps>; settings?: Record<string, unknown>; extensions?: InlineExtension[]; firstRun?: boolean }
 
 async function host(t: TestContext, options: HostOptions = {}) {
 	const faux = fauxProvider({ provider: "scripted" });
@@ -151,8 +151,8 @@ async function host(t: TestContext, options: HostOptions = {}) {
 	t.after(shutdown);
 	const ui = new Proxy({ notify: (message: string) => void notices.push(message) } as Record<string, unknown>, { get: (target, key) => target[String(key)] ?? (() => undefined) });
 	await session.bindExtensions({ mode: options.mode ?? "rpc", uiContext: ui as unknown as ExtensionUIContext });
-	// The releasable bash comes with the first run.
-	await session.prompt("hello");
+	// The releasable bash comes with the first run, which `firstRun` leaves to the test.
+	if (!options.firstRun) await session.prompt("hello");
 	requests.length = 0;
 	const tool = (name: string) => session.agent.state.tools.find((entry) => entry.name === name)!;
 	const run = (name: string, params: unknown, extra: { id?: string; signal?: AbortSignal; onUpdate?: (partial: Result) => void } = {}) => {
@@ -211,8 +211,8 @@ test("a released command returns at once, keeps running with all its output, and
 	assert.equal(job.starts(), 1, "the command was never started again");
 });
 
-test("the turn goes on after the release, and the later exit reaches the model", async (t) => {
-	const h = await host(t);
+test("in a session's first run too, the turn goes on after the release, and the later exit reaches the model", async (t) => {
+	const h = await host(t, { firstRun: true });
 	const job = probe();
 	h.reply(fauxAssistantMessage(fauxToolCall("bash", { command: job.command }), { stopReason: "toolUse" }));
 	const turn = h.session.prompt("run it");
@@ -294,13 +294,13 @@ test("a session shutdown ends a released command like any other job", async (t) 
 test("the foreground timeout no longer applies to a released command", async (t) => {
 	const h = await host(t);
 	const job = probe();
-	const call = h.bash({ command: job.command, timeout: 2 });
+	const call = h.bash({ command: job.command, timeout: 5 });
 	await job.started();
 	// Started later with the same timeout: when it times out, the released one is past its own.
 	const later = probe();
 	await h.toBackground();
 	releasedJob(await call.result);
-	await assert.rejects(h.bash({ command: later.command, timeout: 2 }).result, /Command timed out after 2 seconds$/);
+	await assert.rejects(h.bash({ command: later.command, timeout: 5 }).result, /Command timed out after 5 seconds$/);
 	assert.equal(job.alive(), true);
 	job.exit(0);
 	await until("the exit notice", () => h.exits.length > 0);

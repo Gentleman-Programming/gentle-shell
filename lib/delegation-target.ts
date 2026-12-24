@@ -21,10 +21,11 @@ function numericOpener(text: string, start: number, mark: string) {
 
 // A standalone quote token or an apostrophe before a number can be
 // punctuation. Neither can open a literal across a hard boundary.
-function literalEnd(text: string, start: number, mark: string): number | undefined {
+function literalEnd(text: string, start: number, mark: string, exhausted: Set<string>): number | undefined {
 	const standalone = mark !== "`" && (start === 1 || /\s/.test(text[start - 2])) && /\s/.test(text[start]);
 	const inlineOnly = standalone || numericOpener(text, start, mark);
 	const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(start, start + 3));
+	if (!windowsPath && exhausted.has(mark)) return;
 	for (let i = start; i < text.length; i++) {
 		if (inlineOnly && text.slice(i, i + 2).search(hardBoundary) === 0) return;
 		if (!windowsPath && text[i] === "\\" && (text[i + 1] === mark || text[i + 1] === "\\")) {
@@ -52,9 +53,12 @@ function literalEnd(text: string, start: number, mark: string): number | undefin
 		}
 		return i + 1;
 	}
+	// Only a full scan proves that later openers on this line have no closer.
+	// Windows paths use different backslash rules and must still be checked.
+	if (!windowsPath) exhausted.add(mark);
 }
 
-function nextBoundary(text: string, start: number) {
+function nextBoundary(text: string, start: number, exhausted: Set<string>) {
 	clauseToken.lastIndex = start;
 	for (let token; (token = clauseToken.exec(text));) {
 		const mark = token[1];
@@ -64,7 +68,7 @@ function nextBoundary(text: string, start: number) {
 		let slash = token.index;
 		while (slash > start && text[slash - 1] === "\\") slash--;
 		if ((token.index - slash) % 2 !== 0) continue;
-		const end = literalEnd(text, clauseToken.lastIndex, mark);
+		const end = literalEnd(text, clauseToken.lastIndex, mark, exhausted);
 		if (end !== undefined) clauseToken.lastIndex = end;
 	}
 	return -1;
@@ -75,6 +79,7 @@ function* instructionTargets(instruction: string) {
 }
 
 function* destinations(sentence: string) {
+	const exhausted = new Set<string>();
 	let afterProseComma = false;
 	while (sentence) {
 		const clause = destination(sentence);
@@ -83,7 +88,7 @@ function* destinations(sentence: string) {
 		if (clause?.target && !(afterProseComma && clause.target.ambiguous)) yield clause.target;
 		// A quoted path can contain a delimiter. Resume scanning after its closing quote.
 		const start = clause?.quotedEnd ?? 0;
-		const separator = nextBoundary(sentence, start);
+		const separator = nextBoundary(sentence, start, exhausted);
 		if (separator < 0) return;
 		afterProseComma = !clause && sentence[separator] === "," && !!sentence.slice(0, separator).trim();
 		sentence = sentence.slice(separator + 1);

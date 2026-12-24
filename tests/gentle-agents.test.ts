@@ -3221,6 +3221,7 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch('Check the 12" display; cwd: /elsewhere; compare the 14" model'), /workspace_root/);
 		const example = 'Explain the text "example, cwd: /elsewhere" without changing directories.';
 		await assert.rejects(dispatch('Explain "' + '\\"'.repeat(8192) + '; cwd: /elsewhere'), /workspace_root/);
+		await assert.rejects(dispatch("r'a ".repeat(8192) + "; cwd: /elsewhere"), /workspace_root/);
 		for (const suffix of ["(", "[", "{"]) {
 			const task = `Explain "example, cwd: /elsewhere${suffix}" and "ok"`;
 			assert.equal(((await dispatch(task)).details.gentleAgents as { cwd: string }).cwd, root);
@@ -4200,11 +4201,14 @@ for (const scenario of ["confirm-accept", "confirm-deny", "implicit-worker", "ex
 			let prompts = 0;
 			ctx.ui.confirm = async () => ++prompts === 1 || scenario === "confirm-accept";
 			const result = h.tools.get("subagent_run")!.execute("admission", { ...params, task: "repo: /otro para comparar\n" + task }, abort.signal, undefined, ctx);
-			if (scenario === "confirm-accept") await result;
-			else await assert.rejects(result, /Ambiguous repo label/);
+			await assert.rejects(result, /Ambiguous repo label/);
+			assert.equal(calls, 0);
+			assert.equal(prompts, 1);
+			assert.equal(existsSync(join(project, ".git")), false);
+			assert.equal(runtime.children.length, 0);
+			await h.tools.get("subagent_run")!.execute("retry", params, abort.signal, undefined, ctx);
 			assert.equal(calls, 1);
-			assert.equal(prompts, 2);
-			assert.equal(runtime.children.length, scenario === "confirm-accept" ? 1 : 0);
+			assert.equal(runtime.children.length, 1);
 			return;
 		}
 		const accepted = scenario.startsWith("implicit-") || scenario.startsWith("explicit-") || scenario === "profile-valid" || ["docs", "read-only", "review", "jd"].includes(scenario);
@@ -4321,6 +4325,7 @@ for (const change of ["none", "here", "ancestor", "metadata"]) {
 			let result = await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "repo: /otro para comparar", mode: "background" }, undefined, undefined, ctx);
 			for (let n = 0; n < 2; n++) {
 				await tick();
+				await h.fire("agent_start", ctx);
 				const child = runtime.children[n];
 				child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "mapped" }] }] });
 				child.emit({ type: "agent_settled" });
@@ -4338,6 +4343,9 @@ for (const change of ["none", "here", "ancestor", "metadata"]) {
 					result = await next;
 					assert.equal(runtime.children.length, n + 2);
 				}
+				await h.fire("turn_end", ctx);
+				assert.equal(h.sent.filter(entry => entry.message.customType === "gentle-agents.result").length,
+					n === 1 && change !== "none" ? 1 : 0);
 			}
 		} finally {
 			await h.fire("session_shutdown", ctx);

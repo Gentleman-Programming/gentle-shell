@@ -2727,7 +2727,6 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			}
 		};
 		const approveRepository = async (identity: NonNullable<ReturnType<WorktreeResolver>>) => {
-			// Preparation can report success for a repository it did not create.
 			// Consent must cover the observed instance, not just the directory.
 			if (identity.root !== confirmedRoot || workspaceBinding(originalId, identity.root) !== confirmedWorkspace) {
 				throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
@@ -2767,9 +2766,16 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				else verifyWorkspace(observed);
 			}
 		}
+		const surfaces = allowedEditSurfaces(prompt, context);
+		const mayBootstrap = !resume && isGenericBoundedWriter(agent.name) && surfaces?.some(isDevelopmentSurface) && repositoryRoot === undefined;
+		if (mayBootstrap && confirmedWorkspace) {
+			// Preparation can bind session authority before a new repository can be approved.
+			const identity = deps.resolveWorktree(originalCwd, originalCwd);
+			verifyWorkspace(identity);
+			if (!identity) throw new Error("Ambiguous repo label. Remove the label before writer bootstrap or select an existing Git workspace.");
+		}
 		if (isGenericBoundedWriter(agent.name) && !current()) throw new Error(`Writer session Git authority changed before admission. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		let admittedModel: string | undefined;
-		const surfaces = allowedEditSurfaces(prompt, context);
 		// gentle-shell#1064 slice 2: the session profile is resolved once per task
 		// request, before admission, so the admitted model and the launch routing
 		// resolve the same session layer and can never disagree about it (#1558: a
@@ -2785,7 +2791,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			resolveWorktree: deps.resolveWorktree,
 			env: deps.env,
 		});
-		if (!resume && isGenericBoundedWriter(agent.name) && surfaces?.some(isDevelopmentSurface) && !deps.resolveWorktree(originalCwd, originalCwd) && repositoryRoot === undefined) {
+		if (mayBootstrap && !confirmedWorkspace && !deps.resolveWorktree(originalCwd, originalCwd)) {
 			const root = safeBootstrapDirectory(originalCwd);
 			if (!root || (workspaceRoot !== undefined && (!isAbsolute(workspaceRoot) || safeBootstrapDirectory(workspaceRoot) !== root))) throw new Error("Writer bootstrap requires the original safe project root.");
 			const config = withPinnedModelProfiles(
@@ -2799,7 +2805,6 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (!current() || !await prepareBoundSessionRepository(originalManager, originalCwd, signal) || !sameSession() || safeBootstrapDirectory(originalCwd) !== root) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
 			const prepared = resolveSessionWorktree(originalCwd, originalCwd);
 			if (prepared?.root !== root) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
-			if (confirmedWorkspace) await approveRepository(prepared);
 			if (!current()) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
 		}
 		requireSessionProfileAuthority(originalManager);
@@ -3782,16 +3787,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (!previous) return unknownTask(params.task_id, ctx);
 			if (retiredSddAgent(previous.agent)) return text("Error: retired SDD agents cannot be continued.", { error: "retired SDD delegation" });
 			if (!isFinished(previous.status) || !previous.sessionPath) return text(`Error: task ${previous.id} cannot be continued yet (${previous.status}).`, { error: "not continuable" });
-			// Continuing acts on the previous result, so any pending completion for
-			// it is already consumed by the parent.
-			completions.consume(previous.id);
-			messages.invalidateTask(previous.id);
 			const agent = discoverAgents(roots(ctx)).agents.find((candidate) => candidate.name === previous.agent);
 			if (!agent) return text(`Error: subagent "${previous.agent}" is no longer defined.`, { error: "unknown agent" });
 			const mode = (params.mode as AgentMode | undefined) ?? (previous.mode as AgentMode);
 			const foreignContinuation = foreignTasks.has(previous.id);
 			const prompt = inheritAllowedEditSurfaces(previous.agent, String(params.prompt ?? ""), params.context, previous.prompt);
-			return launch(ctx, await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, previous, foreignContinuation ? undefined : previous.cwd, signal, foreignContinuation ? previous.cwd : undefined), signal);
+			const request = await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, previous, foreignContinuation ? undefined : previous.cwd, signal, foreignContinuation ? previous.cwd : undefined);
+			return launch(ctx, request, signal, () => {
+				// Only an admitted continuation consumes the previous result.
+				completions.consume(previous.id);
+				messages.invalidateTask(previous.id);
+			});
 		},
 	);
 

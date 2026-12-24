@@ -69,8 +69,10 @@ function queuedAdapter(results: readonly QueuedResult[]): {
 	};
 }
 
+const fixtureExecutable = "/package/.gentle-ai/gentle-ai";
+
 function client(adapter: ExecFileAdapter): NativeReviewCliV216 {
-	return new NativeReviewCliV216(adapter, "/package/.gentle-ai/gentle-ai", 30_000, 1024 * 1024);
+	return new NativeReviewCliV216(adapter, fixtureExecutable, 30_000, 1024 * 1024);
 }
 
 const modeClients = [
@@ -197,14 +199,25 @@ test("negotiated STATUS refuses an older status envelope with the actionable min
 test("negotiated STATUS accepts the pinned status/v9 receipt before routing its transition", async () => {
 	const status = statusV9(fixture("status-v5.captured.json"));
 	const queue = queuedAdapter([{ stdout: JSON.stringify(status) }]);
-	const result = await client(queue.adapter).targetStatus({ cwd: "/repo", lineageId: "review-status-fixture", agent: "pi" });
+	const result = await createNativeReviewCli(queue.adapter, fixtureExecutable).targetStatus({ cwd: "/repo", lineageId: "review-status-fixture", agent: "pi" });
 	assert.deepEqual(result.receipt, { status: "not_applicable" });
 	assert.equal(result.nextTransition?.kind, "collect");
 	assert.deepEqual(queue.calls[0]?.arguments, [
 		"review", "status", "--contract", "gentle-ai.review-integration/v2", "--cwd", "/repo",
 		"--projection", "workspace", "--lineage", "review-status-fixture", "--agent", "pi", "--next-transition",
 	]);
-	assert.equal(queue.calls[0]?.timeoutMs, 30_000);
+	assert.equal(queue.calls[0]?.timeoutMs, 125_000);
+});
+
+test("negotiated STATUS retains the unbound default and explicit bound timeout overrides", async () => {
+	const stdout = JSON.stringify(currentStatusFixture());
+	const queue = queuedAdapter([{ stdout }, { stdout }, { stdout }]);
+	const bound = { cwd: "/repo", lineageId: "review-current", agent: "pi" } as const;
+	await createNativeReviewCli(queue.adapter, fixtureExecutable).targetStatus({ cwd: bound.cwd });
+	for (const timeout of [30_000, 0]) {
+		await new NativeReviewCliV216(queue.adapter, fixtureExecutable, timeout).targetStatus(bound);
+	}
+	assert.deepEqual(queue.calls.map(call => call.timeoutMs), [30_000, 30_000, 0]);
 });
 
 test("a final reviewer capture returns its native last-event closure without a follow-up command", async () => {
@@ -460,7 +473,7 @@ function reviewingStartV4(targetIdentity: string): Record<string, unknown> {
 
 test("negotiated STATUS forwards its exact ordered workspace, base, lineage, and untracked selection argv", async () => {
 	const queue = queuedAdapter([{ stdout: JSON.stringify(currentStatusFixture()) }]);
-	const result = await client(queue.adapter).targetStatus({
+	const result = await createNativeReviewCli(queue.adapter, fixtureExecutable).targetStatus({
 		cwd: "/repo with spaces",
 		projection: "staged",
 		baseRef: "origin/main",
@@ -478,7 +491,7 @@ test("negotiated STATUS forwards its exact ordered workspace, base, lineage, and
 		"--intended-untracked=new.txt", "--intended-untracked=nested/other.txt", "--base-ref", "origin/main", "--committed-only",
 		"--lineage", "review-current", "--agent", "pi", "--next-transition",
 	]);
-	assert.equal(queue.calls[0]?.timeoutMs, 30_000);
+	assert.equal(queue.calls[0]?.timeoutMs, 125_000);
 });
 
 test("negotiated STATUS emits the explicit committed selector argv", async () => {

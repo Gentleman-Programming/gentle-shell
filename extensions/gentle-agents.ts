@@ -19,8 +19,8 @@ import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
 import { createPromptQueue } from "../lib/prompt-queue.ts";
 import { MESSAGING_REASON_MAX_UTF8_BYTES, MESSAGING_REASON_MIN_CHARACTERS, normalizeMessagingReason, SessionMessagingGrants } from "../lib/session-messaging-grants.ts";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { join, resolve, isAbsolute } from "node:path";
@@ -388,6 +388,20 @@ function ownedChildIpc(env: NodeJS.ProcessEnv, candidate: IpcEndpoint | undefine
 // syntactically valid name is registered. Empty declarations omit --tools and
 // use Pi defaults. The runner adds parent messaging separately.
 const TOOL_NAME = /^[A-Za-z0-9_.:-]+$/;
+
+// Retain only a comparison token in task history. Reopening the same paths
+// must not transfer a confirmation to a different directory or Git instance.
+function workspaceBinding(session: string, root: string, commonDir?: string): string {
+	const directory = statSync(root, { bigint: true });
+	const parts = [session, root, directory.dev, directory.ino];
+	if (commonDir) {
+		const marker = lstatSync(join(root, ".git"), { bigint: true });
+		const common = statSync(commonDir, { bigint: true });
+		parts.push(commonDir, common.dev, common.ino, marker.dev, marker.ino);
+		if (marker.isFile()) parts.push(marker.mtimeNs, marker.size);
+	}
+	return createHash("sha256").update(JSON.stringify(parts.map(String))).digest("hex");
+}
 
 function declaredToolInventory(agent: AgentDefinition): string {
 	const usable = agent.tools.filter((name) => TOOL_NAME.test(name));
@@ -2688,7 +2702,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// match no agent and suggest none, so the notice fires once per session.
 	const unmatchedKeysNotifiedSessions = new Set<string>();
 
-	const buildRequest = async (ctx: ExtensionContext, agent: AgentDefinition, prompt: string, label: string | undefined, context: string | undefined, mode: AgentMode, resume?: string, workspaceRoot?: string, signal?: AbortSignal, repositoryRoot?: string): Promise<TaskRequest> => {
+	const buildRequest = async (ctx: ExtensionContext, agent: AgentDefinition, prompt: string, label: string | undefined, context: string | undefined, mode: AgentMode, previous?: TaskRecord, workspaceRoot?: string, signal?: AbortSignal, repositoryRoot?: string): Promise<TaskRequest> => {
+		const resume = previous?.sessionPath ?? undefined;
 		if (retiredSddAgent(agent.name)) throw new Error("Retired SDD agents cannot be dispatched.");
 		if (![AGENT_MODE.TASK, AGENT_MODE.BACKGROUND].includes(mode)) throw new Error("Subagent mode must be task or background.");
 		if (isSingleShotMode(ctx.mode) && mode === AGENT_MODE.BACKGROUND) throw new Error(SINGLE_SHOT_BACKGROUND_ERROR);
@@ -2700,13 +2715,67 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const originalManager = ctx.sessionManager;
 		const originalId = originalManager.getSessionId();
 		const originalCwd = originalManager.getCwd();
-		if (!resume && workspaceRoot === undefined && repositoryRoot === undefined) {
-			requireDelegationSelector(originalCwd, deps.resolveWorktree, prompt, context);
+		const sameSession = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted;
+		const current = () => sameSession() && authorityCurrent();
+		let confirmedRoot: string | undefined;
+		let confirmedWorkspace: string | undefined;
+		const verifyWorkspace = (identity: ReturnType<WorktreeResolver>) => {
+			if (!confirmedWorkspace) return;
+			const root = realpathSync(identity?.root ?? originalCwd);
+			if (root !== confirmedRoot || workspaceBinding(originalId, root, identity?.commonDir) !== confirmedWorkspace) {
+				throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
+			}
+		};
+		const approveRepository = async (identity: NonNullable<ReturnType<WorktreeResolver>>) => {
+			// Consent must cover the observed instance, not just the directory.
+			if (identity.root !== confirmedRoot || workspaceBinding(originalId, identity.root) !== confirmedWorkspace) {
+				throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
+			}
+			const binding = workspaceBinding(originalId, identity.root, identity.commonDir);
+			const approved = await decisions.decide("Confirm new Git repository", ctx, queued => queued.ui.confirm(
+				"Run in the newly detected Git repository?",
+				`A Git repository appeared at ${identity.root}. Run ${agent.name} in this repository?`,
+				{ signal },
+			), signal);
+			if (!approved || !sameSession()) throw new Error("Ambiguous repo label. Set workspace_root or repository_root before launch.");
+			confirmedWorkspace = binding;
+			verifyWorkspace(deps.resolveWorktree(originalCwd, originalCwd));
+		};
+		if (previous?.confirmedWorkspace !== undefined || (!resume && workspaceRoot === undefined && repositoryRoot === undefined
+			&& requireDelegationSelector(originalCwd, deps.resolveWorktree, prompt, context) === "confirm-inheritance")) {
+			const initial = deps.resolveWorktree(originalCwd, originalCwd);
+			confirmedRoot = realpathSync(initial?.root ?? originalCwd);
+			confirmedWorkspace = workspaceBinding(originalId, confirmedRoot, initial?.commonDir);
+			if (previous) {
+				if (previous.parentSessionId !== originalId || previous.cwd !== (initial?.root ?? originalCwd)
+					|| previous.confirmedWorkspace !== confirmedWorkspace) {
+					throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
+				}
+			} else {
+				const confirmed = ctx.hasUI && isInteractiveMode(ctx.mode, deps.env) && deps.env.GENTLE_PI_AGENTS_CHILD !== "1"
+					&& await decisions.decide("Confirm inherited workspace", ctx, queued => queued.ui.confirm(
+						"Run in the current workspace?",
+						`An unquoted repo label could be a path with spaces. Treat it as a reference and run in ${confirmedRoot}?`,
+						{ signal },
+					), signal);
+				// Recheck existing Git authority immediately, but do not pin a first
+				// discovery to the session until the repository itself is approved.
+				if (!confirmed || !sameSession() || (initial && !authorityCurrent())) throw new Error("Ambiguous repo label. Set workspace_root or repository_root before launch.");
+				const observed = deps.resolveWorktree(originalCwd, originalCwd);
+				if (!initial && observed) await approveRepository(observed);
+				else verifyWorkspace(observed);
+			}
 		}
-		const current = () => sessions === originalManager && originalManager.getSessionId() === originalId && originalManager.getCwd() === originalCwd && !signal?.aborted && authorityCurrent();
+		const surfaces = allowedEditSurfaces(prompt, context);
+		const mayBootstrap = !resume && isGenericBoundedWriter(agent.name) && surfaces?.some(isDevelopmentSurface) && repositoryRoot === undefined;
+		if (mayBootstrap && confirmedWorkspace) {
+			// Preparation can bind session authority before a new repository can be approved.
+			const identity = deps.resolveWorktree(originalCwd, originalCwd);
+			verifyWorkspace(identity);
+			if (!identity) throw new Error("Ambiguous repo label. Remove the label before writer bootstrap or select an existing Git workspace.");
+		}
 		if (isGenericBoundedWriter(agent.name) && !current()) throw new Error(`Writer session Git authority changed before admission. ${SESSION_GIT_DRIFT_RECOVERY}`);
 		let admittedModel: string | undefined;
-		const surfaces = allowedEditSurfaces(prompt, context);
 		// gentle-shell#1064 slice 2: the session profile is resolved once per task
 		// request, before admission, so the admitted model and the launch routing
 		// resolve the same session layer and can never disagree about it (#1558: a
@@ -2722,7 +2791,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			resolveWorktree: deps.resolveWorktree,
 			env: deps.env,
 		});
-		if (!resume && isGenericBoundedWriter(agent.name) && surfaces?.some(isDevelopmentSurface) && !deps.resolveWorktree(originalCwd, originalCwd) && repositoryRoot === undefined) {
+		if (mayBootstrap && !confirmedWorkspace && !deps.resolveWorktree(originalCwd, originalCwd)) {
 			const root = safeBootstrapDirectory(originalCwd);
 			if (!root || (workspaceRoot !== undefined && (!isAbsolute(workspaceRoot) || safeBootstrapDirectory(workspaceRoot) !== root))) throw new Error("Writer bootstrap requires the original safe project root.");
 			const config = withPinnedModelProfiles(
@@ -2733,12 +2802,22 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const catalogModel = model?.provider ? ctx.modelRegistry?.find(model.provider, model.id) : ctx.modelRegistry?.getAll().find(candidate => candidate.id === model?.id);
 			if (!catalogModel) throw new Error("Writer bootstrap requires a valid effective model in this session's catalog.");
 			admittedModel = `${catalogModel.provider}/${catalogModel.id}`;
-			if (!current() || !await prepareBoundSessionRepository(originalManager, originalCwd, signal) || !current() || safeBootstrapDirectory(originalCwd) !== root || resolveSessionWorktree(originalCwd, originalCwd)?.root !== root) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
+			if (!current() || !await prepareBoundSessionRepository(originalManager, originalCwd, signal) || !sameSession() || safeBootstrapDirectory(originalCwd) !== root) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
+			const prepared = resolveSessionWorktree(originalCwd, originalCwd);
+			if (prepared?.root !== root) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
+			if (!current()) throw new Error("Writer repository preparation was unavailable or its session/target changed.");
 		}
 		requireSessionProfileAuthority(originalManager);
 		const parentCwd = ctx.sessionManager.getCwd();
 		// An explicit target is validated before any queue or session-dir writes.
 		const parentIdentity = deps.resolveWorktree(parentCwd, parentCwd);
+		verifyWorkspace(parentIdentity);
+		// Confirmation of a directory cannot authorize a Git root discovered
+		// by a writer later. Empty declarations inherit Pi's writable defaults.
+		if (confirmedWorkspace && !parentIdentity && (!agent.tools.length
+			|| !agent.tools.every(tool => ["read", "grep", "find", "ls"].includes(tool)))) {
+			throw new Error("Ambiguous repo label. Outside Git, confirmation requires an explicit read-only tool list. Remove the ambiguous label or select a Git workspace with workspace_root or repository_root.");
+		}
 		if (repositoryRoot !== undefined && workspaceRoot !== undefined) throw new Error("repository_root and workspace_root are mutually exclusive.");
 		if (repositoryRoot !== undefined && (deps.env.GENTLE_PI_AGENTS_CHILD === "1" || !isInteractiveMode(ctx.mode, deps.env) || !ctx.hasUI)) throw new Error("Foreign repository launch requires an interactive parent session.");
 		const selectedRoot = repositoryRoot ?? workspaceRoot;
@@ -2889,6 +2968,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const activeMcpTools = typeof pi.getAllTools === "function"
 			? pi.getAllTools().filter(tool => tool.name.startsWith("mcp__"))
 			: undefined;
+		const recheckWorkspace = () => {
+			if (!confirmedWorkspace) return;
+			if (!sameSession()) throw new Error("The session changed before workspace launch.");
+			const identity = deps.resolveWorktree(originalCwd, originalCwd);
+			// Never let a rejected first discovery pin session authority.
+			verifyWorkspace(identity);
+			if (realpathSync(target ?? parentWorktreeRoot) !== confirmedRoot) throw new Error("The inherited workspace changed after confirmation. Retry the launch.");
+			if (identity && !authorityCurrent()) throw new Error("The session changed before workspace launch.");
+		};
 		const request: TaskRequest = {
 			agent,
 			prompt,
@@ -2901,9 +2989,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				mcpTools: activeMcpTools.map(tool => tool.name),
 				mcpNamespaces: new Map(activeMcpTools.flatMap(tool => tool.namespace ? [[tool.name, tool.namespace.name] as const] : [])),
 			} : {}),
-			...(admittedModel === undefined ? {} : { beforeSpawn: () => {
-				if (!current()) throw new Error("Writer session changed before spawn.");
-				registry.validate(originalCwd);
+			// Neither launch preparation nor process creation may change the confirmed root.
+			...(confirmedWorkspace ? { confirmedWorkspace, checkSpawnWorkspace: recheckWorkspace } : {}),
+			...(admittedModel === undefined && !confirmedWorkspace ? {} : { beforeSpawn: () => {
+				recheckWorkspace();
+				if (admittedModel !== undefined) {
+					if (!current()) throw new Error("Writer session changed before spawn.");
+					registry.validate(originalCwd);
+				}
 			} }),
 			...(foreign && target ? { beforeSpawn: () => {
 				if (signal?.aborted || sessions !== ctx.sessionManager || ctx.sessionManager.getSessionId() !== registry.sessionId || ctx.sessionManager.getCwd() !== parentCwd) throw new Error("Foreign clone session or tool call changed before spawn.");
@@ -2912,7 +3005,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				if (!identity || identity.root !== target || identity.commonDir !== foreignIdentity?.commonDir || parent?.root !== foreignParent?.root || parent?.commonDir !== foreignParent?.commonDir) throw new Error("Foreign clone identity changed before spawn.");
 				foreignGrants.assertCurrent(ctx, identity);
 			} } : {}),
-			...(target === undefined || foreign ? {} : { onLaunch: () => { registry.register(target, "subagent:spawn"); } }),
+			...(target === undefined || foreign ? {} : { onLaunch: () => {
+				recheckWorkspace();
+				registry.register(target, "subagent:spawn");
+			} }),
 			model: profile.model,
 			...(modelSource === undefined ? {} : { modelSource }),
 			thinking: profile.thinking,
@@ -3691,16 +3787,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (!previous) return unknownTask(params.task_id, ctx);
 			if (retiredSddAgent(previous.agent)) return text("Error: retired SDD agents cannot be continued.", { error: "retired SDD delegation" });
 			if (!isFinished(previous.status) || !previous.sessionPath) return text(`Error: task ${previous.id} cannot be continued yet (${previous.status}).`, { error: "not continuable" });
-			// Continuing acts on the previous result, so any pending completion for
-			// it is already consumed by the parent.
-			completions.consume(previous.id);
-			messages.invalidateTask(previous.id);
 			const agent = discoverAgents(roots(ctx)).agents.find((candidate) => candidate.name === previous.agent);
 			if (!agent) return text(`Error: subagent "${previous.agent}" is no longer defined.`, { error: "unknown agent" });
 			const mode = (params.mode as AgentMode | undefined) ?? (previous.mode as AgentMode);
 			const foreignContinuation = foreignTasks.has(previous.id);
 			const prompt = inheritAllowedEditSurfaces(previous.agent, String(params.prompt ?? ""), params.context, previous.prompt);
-			return launch(ctx, await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, previous.sessionPath, foreignContinuation ? undefined : previous.cwd, signal, foreignContinuation ? previous.cwd : undefined), signal);
+			const request = await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, previous, foreignContinuation ? undefined : previous.cwd, signal, foreignContinuation ? previous.cwd : undefined);
+			return launch(ctx, request, signal, () => {
+				// Only an admitted continuation consumes the previous result.
+				completions.consume(previous.id);
+				messages.invalidateTask(previous.id);
+			});
 		},
 	);
 

@@ -3105,9 +3105,328 @@ test("delegation mode description distinguishes live parents from single-shot pa
 	assert.match(description, /print.*JSON.*configured default/i);
 });
 
+for (const change of ["none", "replace", "init", "init-here"]) {
+	test(`queued inherited launch validates the confirmed directory (${change})`, async () => {
+		const fixture = realpathSync(mkdtempSync(join(tmpdir(), "inherited-queue-")));
+		const root = join(fixture, "project");
+		const h = fakePi(), runtime = deps();
+		const { ctx } = fakeContext();
+		try {
+			mkdirSync(root);
+			runtime.deps.resolveWorktree = resolveSessionWorktree;
+			gentleAgents(h.pi, {}, runtime.deps);
+			ctx.sessionManager.getCwd = () => root;
+			await h.fire("session_start", ctx);
+			const run = h.tools.get("subagent_run")!;
+			let taskId = "";
+			for (const task of ["first", "second", "repo: /otro para comparar"]) {
+				const result = await run.execute(task, { agent: "explore", task, mode: "background" }, undefined, undefined, ctx);
+				taskId = (result.details.gentleAgents as { taskId: string }).taskId;
+			}
+			await tick();
+			assert.equal(runtime.children.length, 2);
+			if (change === "init") execFileSync("git", ["init", "--quiet", "--template=", fixture]);
+			if (change === "init-here") execFileSync("git", ["init", "--quiet", "--template=", root]);
+			if (change === "replace") {
+				renameSync(root, join(fixture, "old"));
+				mkdirSync(root);
+			}
+			runtime.children[0].exit(0);
+			await tick();
+			assert.equal(runtime.children.length, change === "none" ? 3 : 2);
+			if (change !== "none") {
+				const failure = await h.tools.get("subagent_result")!.execute("failure", { task_id: taskId }, undefined, undefined, ctx);
+				assert.match(failure.content[0].text, /The inherited workspace changed after confirmation\./);
+				if (change === "init") {
+					renameSync(join(fixture, ".git"), join(fixture, "transient"));
+					await run.execute("retry", { agent: "explore", task: "repo: /otro para comparar", mode: "background" }, undefined, undefined, ctx);
+					assert.equal(runtime.children.length, 3, "rejected transient Git discovery must not bind the session");
+				}
+			}
+		} finally {
+			await h.fire("session_shutdown", ctx);
+			rmSync(fixture, TEST_DIR_REMOVAL);
+		}
+	});
+}
+
+test("a noninteractive non-Git task can mention a repo after prose without hiding explicit destinations", async () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "reference-prose-")));
+	const h = fakePi(), runtime = deps();
+	const { ctx } = fakeContext();
+	try {
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		ctx.sessionManager.getCwd = () => root;
+		ctx.hasUI = false;
+		await h.fire("session_start", ctx);
+		const dispatch = (task: string) => h.tools.get("subagent_run")!.execute("ref", {
+			agent: "explore", task, mode: "background",
+		}, undefined, undefined, ctx);
+		const reference = "Compare files, repo: /otro para comparar";
+		await assert.rejects(dispatch(reference + ", cwd: /elsewhere"), /workspace_root/);
+		const result = await dispatch(reference);
+		assert.equal((result.details.gentleAgents as { cwd: string }).cwd, root);
+		assert.equal(runtime.children.length, 1);
+		for (const flag of ["r", "b", "f", "color=red"]) {
+			const quoted = `Explain "example, cwd: /elsewhere; flag ${flag}" and "ok"`;
+			const accepted = await dispatch(quoted);
+			assert.equal((accepted.details.gentleAgents as { cwd: string }).cwd, root);
+			await assert.rejects(dispatch(quoted + "; cwd: /elsewhere"), /workspace_root/);
+		}
+		await assert.rejects(dispatch(String.raw`Explain "a\"b". cwd: "/elsewhere"`), /workspace_root/);
+		await assert.rejects(dispatch("Explain r'sample!'. cwd: '/elsewhere'"), /workspace_root/);
+		await assert.rejects(dispatch('Explain r"sample!". cwd: "/elsewhere"'), /workspace_root/);
+		await assert.rejects(dispatch('Explain "sample"s. cwd: /elsewhere; print " (ok)"'), /workspace_root/);
+		await assert.rejects(dispatch('Read "dir"/file; cwd: /elsewhere; print "ok"'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print "ok"'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; check the 12" display.'), /workspace_root/);
+		await assert.rejects(dispatch("Explain the ' character. cwd: /elsewhere. Check users' permissions."), /workspace_root/);
+		for (const quoted of ['" example, cwd: /repo12"', '"example; cwd: /repo12"']) {
+			const accepted = await dispatch(`Explain ${quoted} without changes.`);
+			assert.equal((accepted.details.gentleAgents as { cwd: string }).cwd, root);
+		}
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print " (ok)"'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character, cwd: /elsewhere, print " (ok)"'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character, cwd: /elsewhere, print("./file")'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print("/file")'), /workspace_root/);
+		await assert.rejects(dispatch("Explain the ' character; cwd: /elsewhere; print ' (ok)'"), /workspace_root/);
+		await assert.rejects(dispatch('Review /"/; cwd: /elsewhere; print("ok")'), /workspace_root/);
+		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; don't edit"), /workspace_root/);
+		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; check artists' names."), /workspace_root/);
+		await assert.rejects(dispatch("Review '99 records. cwd: /elsewhere. Check users' permissions."), /workspace_root/);
+		const numeric = await dispatch("Explain '123 records, cwd: /elsewhere' without changing directories.");
+		assert.equal((numeric.details.gentleAgents as { cwd: string }).cwd, root);
+		const decade = await dispatch("Explain '90s records, cwd: /projects' without changing directories.");
+		assert.equal((decade.details.gentleAgents as { cwd: string }).cwd, root);
+		const inline = "Explain '90s records, cwd: /elsewhere, check files' without changing directories.";
+		const quotedList = await dispatch(inline);
+		assert.equal((quotedList.details.gentleAgents as { cwd: string }).cwd, root);
+		const followed = await dispatch("Explain '90s records, cwd: /elsewhere'; continue");
+		assert.equal((followed.details.gentleAgents as { cwd: string }).cwd, root);
+		await assert.rejects(dispatch(inline + " cwd: /elsewhere"), /workspace_root/);
+		for (const boundary of [";", ".", "!", "?"]) {
+			await assert.rejects(dispatch(`Review '90s plans${boundary} cwd: /elsewhere, check the 12' span.`), /workspace_root/);
+		}
+		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; compare the '80s."), /workspace_root/);
+		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; compare the '80s music'."), /workspace_root/);
+		await assert.rejects(dispatch("Compare '90s music. cwd: /elsewhere. Include '80s music."), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print(r"ok")'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print(r"./file")'), /workspace_root/);
+		await assert.rejects(dispatch('Explain the " character; cwd: /elsewhere; print(r" ok")'), /workspace_root/);
+		await assert.rejects(dispatch(String.raw`Read "C:\dir\"; cwd: /elsewhere; print "ok"`), /workspace_root/);
+		const suffix = await dispatch('Explain "example, cwd: /elsewhere"s. cwd: "./elsewhere"');
+		assert.equal((suffix.details.gentleAgents as { cwd: string }).cwd, root);
+		await assert.rejects(dispatch('Check the 12" display. cwd: "/elsewhere"'), /workspace_root/);
+		await assert.rejects(dispatch('Check the 12" display; cwd: /elsewhere; compare the 14" model'), /workspace_root/);
+		const example = 'Explain the text "example, cwd: /elsewhere" without changing directories.';
+		await assert.rejects(dispatch('Explain "' + '\\"'.repeat(8192) + '; cwd: /elsewhere'), /workspace_root/);
+		await assert.rejects(dispatch("r'a ".repeat(8192) + "; cwd: /elsewhere"), /workspace_root/);
+		for (const suffix of ["(", "[", "{"]) {
+			const task = `Explain "example, cwd: /elsewhere${suffix}" and "ok"`;
+			assert.equal(((await dispatch(task)).details.gentleAgents as { cwd: string }).cwd, root);
+			await assert.rejects(dispatch(task + "; cwd: /elsewhere"), /workspace_root/);
+		}
+		for (const trailing of ['Explain "example, cwd: /elsewhere " and "ok"', 'Explain " example, cwd: /elsewhere " and "ok"', 'Explain "example, cwd: /elsewhere:" and "ok"']) {
+			assert.equal(((await dispatch(trailing)).details.gentleAgents as { cwd: string }).cwd, root);
+			await assert.rejects(dispatch(trailing + "; cwd: /elsewhere"), /workspace_root/);
+		}
+		await assert.rejects(dispatch('Explain "broken; cwd: /elsewhere; print " (ok)"'), /workspace_root/);
+		await assert.rejects(dispatch(example + " cwd: /elsewhere"), /workspace_root/);
+		const explanation = await dispatch(example);
+		assert.equal((explanation.details.gentleAgents as { cwd: string }).cwd, root);
+		const padded = 'Explain " example, cwd: /elsewhere" without changing directories.';
+		await assert.rejects(dispatch(padded + " cwd: /elsewhere"), /workspace_root/);
+		const local = await dispatch(padded);
+		assert.equal((local.details.gentleAgents as { cwd: string }).cwd, root);
+		for (const delimiter of [";", ".", "!", "?"]) {
+			const quoted = `Explain "example${delimiter} cwd: /elsewhere" without changing directories.`;
+			await assert.rejects(dispatch(quoted + " cwd: /elsewhere"), /workspace_root/);
+			const accepted = await dispatch(quoted);
+			assert.equal((accepted.details.gentleAgents as { cwd: string }).cwd, root);
+		}
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		rmSync(root, TEST_DIR_REMOVAL);
+	}
+});
+
+for (const tools of ["write", "edit", "bash", ""]) {
+	test(`ambiguous non-Git launch cannot admit untracked writes (${tools || "default tools"})`, async () => {
+		const h = fakePi(), runtime = deps();
+		const { ctx } = fakeContext();
+		const agent = "custom-" + (tools || "defaults");
+		const file = join(home, ".pi", "agent", "agents", agent + ".md");
+		try {
+			writeFileSync(file, `---\ndescription: fixture\n${tools ? "tools: [" + tools + "]\n" : ""}---\nEdit docs.`);
+			runtime.deps.resolveWorktree = () => undefined;
+			gentleAgents(h.pi, {}, runtime.deps);
+			ctx.sessionManager.getCwd = () => nonGitCwd;
+			await h.fire("session_start", ctx);
+			const dispatch = (task: string) => h.tools.get("subagent_run")!.execute("docs", { agent, task, mode: "background" }, undefined, undefined, ctx);
+			await assert.rejects(dispatch("repo: /otro para comparar"), /Ambiguous repo label.*read-only/);
+			assert.equal(runtime.children.length, 0);
+			await dispatch("Edit the local README.");
+			assert.equal(runtime.children.length, 1);
+		} finally {
+			await h.fire("session_shutdown", ctx);
+			rmSync(file, { force: true });
+		}
+	});
+}
+
+for (const phase of ["resolve", "spawn"]) {
+	for (const location of ["here", "ancestor", "replace-git", "replace-metadata"]) {
+		test(`confirmed workspace rejects late Git drift (${phase}, ${location})`, async () => {
+			const parent = realpathSync(mkdtempSync(join(tmpdir(), "late-git-")));
+			const root = join(parent, "project");
+			const h = fakePi(), runtime = deps();
+			const { ctx } = fakeContext();
+			try {
+				mkdirSync(root);
+				runtime.deps.resolveWorktree = resolveSessionWorktree;
+				const initGit = () => execFileSync("git", ["init", "--quiet", "--template=", location === "ancestor" ? parent : root]);
+				if (location.startsWith("replace-")) initGit();
+				const init = () => {
+					if (location === "replace-metadata") renameSync(join(root, ".git"), join(parent, "old-git"));
+					if (location === "replace-git") {
+						renameSync(root, join(parent, "old"));
+						mkdirSync(root);
+					}
+					initGit();
+				};
+				const spawn = runtime.deps.spawn!;
+				runtime.deps.resolvePi = () => {
+					if (phase === "resolve") init();
+					return runtime.deps.pi!;
+				};
+				runtime.deps.spawn = (...args) => {
+					const child = spawn(...args);
+					if (phase === "spawn") init();
+					return child;
+				};
+				gentleAgents(h.pi, {}, runtime.deps);
+				ctx.sessionManager.getCwd = () => root;
+				await h.fire("session_start", ctx);
+				const result = await h.tools.get("subagent_run")!.execute("late", {
+					agent: "explore", task: "repo: /otro para comparar", mode: "background",
+				}, undefined, undefined, ctx);
+				assert.equal(runtime.children.length, phase === "resolve" ? 0 : 1);
+				if (phase === "spawn") {
+					const child = runtime.children[0];
+					assert.deepEqual(child.written, []);
+					assert.deepEqual(child.killed, ["SIGTERM"]);
+					child.exit(1);
+				}
+				await tick();
+				const { taskId } = result.details.gentleAgents as { taskId: string };
+				const failure = await h.tools.get("subagent_result")!.execute("late-result", { task_id: taskId }, undefined, undefined, ctx);
+				assert.match(failure.content[0].text, /The inherited workspace changed after confirmation\./);
+			} finally {
+				await h.fire("session_shutdown", ctx);
+				rmSync(parent, TEST_DIR_REMOVAL);
+			}
+		});
+	}
+}
+
+test("confirmed non-Git directory remains valid when Git canonicalizes its spelling", async () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "confirmed-alias-")));
+	const h = fakePi(), runtime = deps();
+	const { ctx } = fakeContext();
+	try {
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		ctx.sessionManager.getCwd = () => root + "/.";
+		await h.fire("session_start", ctx);
+		let approvals = 0;
+		ctx.ui.confirm = async () => {
+			if (++approvals === 1) execFileSync("git", ["init", "--quiet", "--template=", root]);
+			return true;
+		};
+		await h.tools.get("subagent_run")!.execute("same-root", { agent: "explore", task: "repo: /otro para comparar", mode: "background" }, undefined, undefined, ctx);
+		assert.equal(approvals, 2);
+		assert.equal(runtime.children.length, 1);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		rmSync(root, TEST_DIR_REMOVAL);
+	}
+});
+
+test("a directory confirmation cannot authorize a writer for a newly discovered repository", async () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "confirm-git-")));
+	const h = fakePi(), runtime = deps();
+	const { ctx } = fakeContext();
+	const file = join(home, ".pi", "agent", "agents", "local-docs.md");
+	try {
+		writeFileSync(file, "---\ndescription: edit docs\ntools: [read, edit]\n---\nEdit docs.");
+		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		gentleAgents(h.pi, {}, runtime.deps);
+		ctx.sessionManager.getCwd = () => root;
+		await h.fire("session_start", ctx);
+		let prompts = 0;
+		ctx.ui.confirm = async (_title, message) => {
+			if (++prompts === 1) {
+				execFileSync("git", ["init", "--quiet", "--template=", root]);
+				return true;
+			}
+			assert.match(message, /Git repository/);
+			assert.ok(message.includes(root));
+			return false;
+		};
+		await assert.rejects(h.tools.get("subagent_run")!.execute("docs", {
+			agent: "local-docs", task: "repo: /otro para comparar", mode: "background",
+		}, undefined, undefined, ctx), /Ambiguous repo label/);
+		assert.equal(prompts, 2);
+		assert.equal(runtime.children.length, 0);
+	} finally {
+		await h.fire("session_shutdown", ctx);
+		rmSync(file, { force: true });
+		rmSync(root, TEST_DIR_REMOVAL);
+	}
+});
+
+for (const change of ["none", "init", "replace"]) {
+	test(`inherited launch from a non-Git subdirectory checks the confirmed root (${change})`, async () => {
+		const parent = realpathSync(mkdtempSync(join(tmpdir(), "confirm-root-")));
+		const subdir = join(parent, "subdir");
+		const h = fakePi(), runtime = deps();
+		const { ctx } = fakeContext();
+		try {
+			mkdirSync(subdir);
+			runtime.deps.resolveWorktree = resolveSessionWorktree;
+			gentleAgents(h.pi, {}, runtime.deps);
+			ctx.sessionManager.getCwd = () => subdir;
+			await h.fire("session_start", ctx);
+			ctx.ui.confirm = async (_title, message) => {
+				assert.ok(message.endsWith(`run in ${subdir}?`));
+				if (change === "init") execFileSync("git", ["init", "--quiet", "--template=", parent]);
+				if (change === "replace") {
+					renameSync(subdir, join(parent, "old"));
+					mkdirSync(subdir);
+				}
+				return true;
+			};
+			const dispatch = h.tools.get("subagent_run")!.execute("target", {
+				agent: "explore", task: "repo: /otro para comparar", mode: "background",
+			}, undefined, undefined, ctx);
+			if (change !== "none") {
+				await assert.rejects(dispatch, { message: "The inherited workspace changed after confirmation. Retry the launch." });
+				assert.equal(runtime.children.length, 0);
+			} else {
+				assert.equal(((await dispatch).details.gentleAgents as { cwd: string }).cwd, subdir);
+				assert.equal(runtime.children.length, 1);
+			}
+		} finally {
+			await h.fire("session_shutdown", ctx);
+			rmSync(parent, TEST_DIR_REMOVAL);
+		}
+	});
+}
+
 test("delegation target in prose requires an explicit external selector before launch", async () => {
 	const fixture = realpathSync(mkdtempSync(join(tmpdir(), "dispatch-")));
-	const parent = join(fixture, "My Project"), linked = join(fixture, "linked tree"), foreign = join(fixture, "foreign");
+	const parent = join(fixture, "My Project"), linked = join(fixture, "linked tree"), foreign = join(fixture, "foreign tree");
 	const h = fakePi(), runtime = deps();
 	const { ctx, dialogs } = fakeContext();
 	try {
@@ -3115,19 +3434,51 @@ test("delegation target in prose requires an explicit external selector before l
 		for (const path of [parent, foreign, nested]) execFileSync("git", ["init", "--quiet", "--template=", path]);
 		execFileSync("git", ["-C", parent, "-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "--allow-empty", "-qm", "fixture"]);
 		execFileSync("git", ["-C", parent, "worktree", "add", "-q", "--detach", linked]);
-		runtime.deps.resolveWorktree = resolveSessionWorktree;
+		let changedRoot = false;
+		runtime.deps.resolveWorktree = (cwd, path) => changedRoot ? resolveSessionWorktree(linked, linked) : resolveSessionWorktree(cwd, path);
 		gentleAgents(h.pi, {}, runtime.deps);
-		ctx.sessionManager.getCwd = () => parent;
+		const subdir = join(parent, "subdir");
+		mkdirSync(subdir);
+		ctx.sessionManager.getCwd = () => subdir;
 		await h.fire("session_start", ctx);
 		const run = h.tools.get("subagent_run")!;
 		const dispatch = (task: string, extra = {}) => run.execute("target", { agent: "explore", task, mode: "background", ...extra }, undefined, undefined, ctx);
 		await assert.rejects(dispatch(`Work in "${linked.replaceAll("\\", "/")}". Map files.`), /workspace_root/);
-		await assert.rejects(dispatch(`Repository: ${foreign}\nMap files.`, { repository_root: "" }), /repository_root/);
+		await assert.rejects(dispatch(`repo: "${linked}"`), /workspace_root/);
+		await assert.rejects(dispatch(`target repo: ${linked}`), /workspace_root/);
+		await assert.rejects(dispatch(`Repository: "${foreign}"\nMap files.`, { repository_root: "" }), /repository_root/);
+		await assert.rejects(dispatch(`repo: the repository at ${foreign}`), /repository_root/);
 		await assert.rejects(dispatch("Map files.", { context: `cwd: ${foreign}` }), /repository_root/);
 		await assert.rejects(dispatch(`Work in the repository at "${nested}".`), /repository_root/);
 		assert.equal(runtime.children.length, 0);
 		assert.equal(dialogs.some(dialog => dialog.startsWith("confirm:")), false);
 		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
+		const confirm = ctx.ui.confirm;
+		ctx.ui.confirm = async () => false;
+		await assert.rejects(dispatch(`repo: ${linked}`), /workspace_root/);
+		ctx.ui.confirm = async () => {
+			changedRoot = true;
+			return true;
+		};
+		await assert.rejects(dispatch(`repo: ${linked}`), /Ambiguous repo label/);
+		changedRoot = false;
+		ctx.ui.confirm = confirm;
+		ctx.hasUI = false;
+		await assert.rejects(dispatch(`Repository: ${linked}`), /repository_root/);
+		ctx.hasUI = true;
+		assert.equal(runtime.children.length, 0);
+		for (const delimiter of [", ", ";"]) {
+			await assert.rejects(dispatch(`repo: /otro para comparar${delimiter}cwd: "${foreign}"`), /workspace_root/);
+		}
+		const reference = await dispatch("repo: /otro para comparar");
+		assert.equal((reference.details.gentleAgents as { cwd: string }).cwd, parent);
+		assert.equal(dialogs.filter(dialog => dialog.startsWith("confirm:") && dialog.endsWith(`run in ${parent}?`)).length, 1);
+		for (const quote of ['"', "'", "`"]) {
+			await assert.rejects(dispatch(`Work in ${quote}${join(foreign, "dir. x! y? z")}${quote}`), /workspace_root/);
+			await assert.rejects(dispatch(`Work in ${quote}${parent}${quote}. cwd: "${foreign}"`), /workspace_root/);
+		}
+		const punctuated = await dispatch(`cwd: "${join(parent, "a, b; c")}"`);
+		assert.equal((punctuated.details.gentleAgents as { cwd: string }).cwd, parent);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
 		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
 		const local = await dispatch(`Work in "${parent}". Compare documentation with "${foreign}".`);
@@ -3799,7 +4150,7 @@ test("writer admission names /reload after git init replaces the session reposit
 	} finally { unbind(); await h.fire("session_shutdown", ctx); }
 });
 
-for (const scenario of ["implicit-worker", "explicit-worker", "implicit-gentle-ai-worker", "explicit-gentle-ai-worker", "scope", "task", "mode", "model", "profile-model", "profile-valid", "foreign", "nested", "repository", "print", "cancelled", "missing", "off", "shutdown", "replacement", "changed-id", "during-cancel", "docs", "read-only", "review", "jd"] as const) {
+for (const scenario of ["confirm-accept", "confirm-deny", "implicit-worker", "explicit-worker", "implicit-gentle-ai-worker", "explicit-gentle-ai-worker", "scope", "task", "mode", "model", "profile-model", "profile-valid", "foreign", "nested", "repository", "print", "cancelled", "missing", "off", "shutdown", "replacement", "changed-id", "during-cancel", "docs", "read-only", "review", "jd"] as const) {
 	test(`bounded writer executor admission before bootstrap: ${scenario}`, async t => {
 		const fixture = realpathSync(mkdtempSync(join(root, "writer-admission-")));
 		const project = join(fixture, "project");
@@ -3846,6 +4197,20 @@ for (const scenario of ["implicit-worker", "explicit-worker", "implicit-gentle-a
 		const agent = scenario.includes("gentle-ai-worker") ? "gentle-ai-worker" : scenario === "read-only" ? "explore" : scenario === "review" ? "reviewer" : scenario === "jd" ? "jd-fix-agent" : "worker";
 		const task = `Implement source\n## Allowed edit surfaces\n${scenario === "docs" ? "odd/tasks/feature.md" : "src/app.ts"}\n## Return\nReport`;
 		const params = { agent, task: scenario === "scope" ? "No surface" : scenario === "task" ? 42 : task, mode: scenario === "mode" ? "invalid" : "background", ...(scenario.startsWith("explicit") ? { workspace_root: project } : {}), ...(scenario === "nested" ? { workspace_root: join(project, "nested") } : {}), ...(scenario === "foreign" ? { workspace_root: fixtureHome } : {}), ...(scenario === "repository" ? { repository_root: fixtureHome } : {}) };
+		if (scenario.startsWith("confirm-")) {
+			let prompts = 0;
+			ctx.ui.confirm = async () => ++prompts === 1 || scenario === "confirm-accept";
+			const result = h.tools.get("subagent_run")!.execute("admission", { ...params, task: "repo: /otro para comparar\n" + task }, abort.signal, undefined, ctx);
+			await assert.rejects(result, /Ambiguous repo label/);
+			assert.equal(calls, 0);
+			assert.equal(prompts, 1);
+			assert.equal(existsSync(join(project, ".git")), false);
+			assert.equal(runtime.children.length, 0);
+			await h.tools.get("subagent_run")!.execute("retry", params, abort.signal, undefined, ctx);
+			assert.equal(calls, 1);
+			assert.equal(runtime.children.length, 1);
+			return;
+		}
 		const accepted = scenario.startsWith("implicit-") || scenario.startsWith("explicit-") || scenario === "profile-valid" || ["docs", "read-only", "review", "jd"].includes(scenario);
 		const result = h.tools.get("subagent_run")!.execute("admission", params, abort.signal, undefined, ctx);
 		if (accepted) await result; else await assert.rejects(result);
@@ -3940,6 +4305,52 @@ for (const explicit of [false, true]) {
 		const taskId = (result.details.gentleAgents as { taskId: string }).taskId;
 		assert.match((await h.tools.get("subagent_status")!.execute("status", { task_id: taskId }, undefined, undefined, ctx)).content[0].text, /completed/);
 		assert.equal(h.entries.some(entry => entry.customType === REVIEW_REMINDER_RECEIPT), false, "spawn registration is not mutation evidence");
+	});
+}
+
+for (const change of ["none", "here", "ancestor", "metadata"]) {
+	test(`continued confirmed workspace preserves identity (${change})`, async () => {
+		const fixture = realpathSync(mkdtempSync(join(tmpdir(), "confirmed-continue-")));
+		const project = join(fixture, "project");
+		const h = fakePi(), runtime = deps();
+		const { ctx } = fakeContext();
+		const init = (path: string) => execFileSync("git", ["init", "--quiet", "--template=", path]);
+		try {
+			mkdirSync(project);
+			if (change === "metadata") init(project);
+			runtime.deps.resolveWorktree = resolveSessionWorktree;
+			gentleAgents(h.pi, {}, runtime.deps);
+			ctx.sessionManager.getCwd = () => project;
+			await h.fire("session_start", ctx);
+			let result = await h.tools.get("subagent_run")!.execute("run", { agent: "explore", task: "repo: /otro para comparar", mode: "background" }, undefined, undefined, ctx);
+			for (let n = 0; n < 2; n++) {
+				await tick();
+				await h.fire("agent_start", ctx);
+				const child = runtime.children[n];
+				child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "mapped" }] }] });
+				child.emit({ type: "agent_settled" });
+				await tick();
+				if (n === 1 && change !== "none") {
+					if (change === "metadata") renameSync(join(project, ".git"), join(fixture, "old-git"));
+					init(change === "ancestor" ? fixture : project);
+				}
+				const task_id = (result.details.gentleAgents as { taskId: string }).taskId;
+				const next = h.tools.get("subagent_continue")!.execute("follow", { task_id, prompt: "Follow up", mode: "background" }, undefined, undefined, ctx);
+				if (n === 1 && change !== "none") {
+					await assert.rejects(next, /inherited workspace changed/i);
+					assert.equal(runtime.children.length, 2);
+				} else {
+					result = await next;
+					assert.equal(runtime.children.length, n + 2);
+				}
+				await h.fire("turn_end", ctx);
+				assert.equal(h.sent.filter(entry => entry.message.customType === "gentle-agents.result").length,
+					n === 1 && change !== "none" ? 1 : 0);
+			}
+		} finally {
+			await h.fire("session_shutdown", ctx);
+			rmSync(fixture, TEST_DIR_REMOVAL);
+		}
 	});
 }
 

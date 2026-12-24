@@ -13932,7 +13932,7 @@ function createGentleAiExtensionForTesting(
 		readSessionProfileAuthority(ctx.sessionManager);
 		if (ctx.hasUI) notifySessionProfileProblem(ctx);
 		auto.reset();
-		yolo.reset(ctx);
+		yolo.start(ctx);
 		// Package-owned children reset local state but never initialize primary defaults.
 		if (permissionEnvironment.GENTLE_PI_AGENTS_CHILD !== "1") await yolo.mode(ctx);
 		// A shutdown during the asynchronous startup must not revive its owner.

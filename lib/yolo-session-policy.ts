@@ -146,6 +146,8 @@ export interface YoloSessionController {
 	epoch(): number;
 	humanAction(action: HumanAction, context: ExtensionContext, current?: () => boolean): Promise<boolean>;
 	reset(context: ExtensionContext): void;
+	/** Resets for a starting session, unless other extensions have only read its mode so far. */
+	start(context: ExtensionContext): void;
 }
 interface ModeIdentity {
 	manager: ExtensionContext["sessionManager"];
@@ -163,6 +165,8 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 	let liveMode: PermissionMode = "normal";
 	let binding: ModeIdentity | undefined;
 	let interactiveGrant = false;
+	// True until the session starts or a person sets its mode: only reads can have bound it.
+	let unstarted = true;
 	// A same-session revocation must not replay the global elevated preference.
 	const seen = new WeakMap<object, Set<string>>();
 	const observers = new Set<() => void>();
@@ -294,12 +298,23 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 		if (scope && [...pendingCaptures].some(pending => pending.manager === scope.manager && pending.id === scope.id)) remember(scope);
 		binding = undefined; liveMode = "normal"; interactiveGrant = false;
 		changed(ctx); observers.clear();
+		unstarted = true;
+	};
+	// Extension load order is not fixed, so another extension's session_start hook can read the
+	// mode first (#4044). That read already applied the saved default, or Normal for an observed
+	// session; resetting here would revoke it and disconnect that reader.
+	const start = (ctx: ExtensionContext): void => {
+		const scope = session(ctx);
+		const onlyRead = unstarted && !!binding && binding.manager === scope?.manager && binding.id === scope.id;
+		if (!onlyRead) reset(ctx);
+		unstarted = false;
 	};
 	const setMode = async (requested: PermissionMode, ctx: ExtensionContext, lifetime = () => true, expectedIdentity?: ModeIdentity): Promise<boolean> => {
 		if (!isPermissionMode(requested) || !interactive(ctx) || !lifetime()) return false;
 		const current = bindCurrent(ctx, () => !lifetime());
 		// Revoke immediately, including off versus a pending activation race.
 		const scope = session(ctx); if (scope) remember(scope);
+		unstarted = false;
 		binding = undefined; liveMode = "normal"; interactiveGrant = false; changed(ctx);
 		const epoch = generation;
 		const identity = await capture(ctx);
@@ -425,5 +440,5 @@ export function registerYoloSessionPolicy(pi: ExtensionAPI, env: NodeJS.ProcessE
 			await humanAction(action === "enable" ? HUMAN_ACTION.on : HUMAN_ACTION.off, ctx);
 		},
 	});
-	return { active, superActive, mode, setMode, defaultMode, saveDefault, epoch: () => generation, humanAction, reset };
+	return { active, superActive, mode, setMode, defaultMode, saveDefault, epoch: () => generation, humanAction, reset, start };
 }

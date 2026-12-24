@@ -1228,7 +1228,7 @@ Workspace directives are checked at the start of a line and after a comma, a sem
 
 If the confirmed directory is still outside Git, only agents explicitly limited to `read`, `grep`, `find` and/or `ls` can use this confirmation. This excludes default tool sets, shell access, CodeMode and custom tools, including the bundled explorer with CodeMode. An ambiguous label cannot start writer repository preparation. Remove the label to use the normal local launch, or select an existing Git workspace. The parent does not grant access to a repository discovered later.
 
-If Git appears in the same directory during confirmation or writer preparation, the parent asks separately before using that repository. Preparation may already have initialized Git; declining cancels the launch, not the initialization. A different root or a change in directory or Git metadata identity requires a retry.
+If Git appears in the same directory during initial confirmation, the parent asks separately before using that repository. A different root or a change in directory or Git metadata identity requires a retry. Older versions can read results saved with workspace confirmation but cannot continue those tasks because they cannot validate the binding.
 
 Tasks launched by confirmation retain a workspace fingerprint in task history. Continuing them requires the same parent session and workspace identity. If either changes, start a fresh task instead. The fingerprint does not grant access to a new repository.
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -3222,6 +3222,10 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		const example = 'Explain the text "example, cwd: /elsewhere" without changing directories.';
 		await assert.rejects(dispatch('Explain "' + '\\"'.repeat(8192) + '; cwd: /elsewhere'), /workspace_root/);
 		await assert.rejects(dispatch("r'a ".repeat(8192) + "; cwd: /elsewhere"), /workspace_root/);
+		const comma = 'Explain ", cwd: /elsewhere" without changing directories.';
+		assert.equal(((await dispatch(comma)).details.gentleAgents as { cwd: string }).cwd, root);
+		await assert.rejects(dispatch(comma + " cwd: /elsewhere"), /workspace_root/);
+		await assert.rejects(dispatch('Explain ", cwd: /elsewhere'), /workspace_root/);
 		for (const suffix of ["(", "[", "{"]) {
 			const task = `Explain "example, cwd: /elsewhere${suffix}" and "ok"`;
 			assert.equal(((await dispatch(task)).details.gentleAgents as { cwd: string }).cwd, root);
@@ -4318,6 +4322,18 @@ for (const change of ["none", "here", "ancestor", "metadata"]) {
 		try {
 			mkdirSync(project);
 			if (change === "metadata") init(project);
+			const spawns: Array<() => void> = [];
+			const spawn = runtime.deps.spawn!;
+			runtime.deps.spawn = (command, args, options) => {
+				const child = spawn(command, args, options);
+				const on = child.on.bind(child);
+				child.on = ((event: string, listener: () => void) => {
+					if (event === "spawn") spawns.push(listener);
+					else on(event as "exit", listener);
+					return child;
+				}) as typeof child.on;
+				return child;
+			};
 			runtime.deps.resolveWorktree = resolveSessionWorktree;
 			gentleAgents(h.pi, {}, runtime.deps);
 			ctx.sessionManager.getCwd = () => project;
@@ -4342,10 +4358,12 @@ for (const change of ["none", "here", "ancestor", "metadata"]) {
 				} else {
 					result = await next;
 					assert.equal(runtime.children.length, n + 2);
+					// Deliver the first continuation's spawn; leave the last one unconfirmed.
+					if (n === 0) spawns[1]();
 				}
 				await h.fire("turn_end", ctx);
 				assert.equal(h.sent.filter(entry => entry.message.customType === "gentle-agents.result").length,
-					n === 1 && change !== "none" ? 1 : 0);
+					n === 1 ? 1 : 0);
 			}
 		} finally {
 			await h.fire("session_shutdown", ctx);
@@ -5991,35 +6009,49 @@ test("an in-flight task is persisted on launch, and reconciles to interrupted if
 test("a task that finishes before its launch save settles ends terminal on disk (#1741)", async (t) => {
 	const { pi, tools, fire } = fakePi();
 	const harness = deps();
+	// Other harnesses reuse the same fake timestamps and prune their history.
+	const profile = liveProfile("launch-save-race");
+	harness.deps.agentHome = profile;
 	// A large in-flight thread makes the stale launch write slower than the terminal one.
 	const thread = TaskStore.prototype.thread;
-	const slow = applyTaskEvent(emptyThread(), { type: TASK_EVENT.TEXT, text: "x".repeat(32 * 1024 * 1024) });
+	const launchBytes = 32 * 1024 * 1024;
+	const slow = applyTaskEvent(emptyThread(), { type: TASK_EVENT.TEXT, text: "x".repeat(launchBytes) });
+	let injected = false;
 	t.mock.method(TaskStore.prototype, "thread", function (this: TaskStore, id: string) {
 		const current = this.get(id);
-		return current && current.status !== TASK_STATUS.COMPLETED ? slow : thread.call(this, id);
+		// Returning the synthetic thread during TaskStore.apply would copy it
+		// into the terminal snapshot too, defeating the intended size difference.
+		if (current?.status !== TASK_STATUS.QUEUED) return thread.call(this, id);
+		injected = true;
+		return slow;
 	});
 	gentleAgents(pi, {}, harness.deps);
 	const { ctx } = fakeContext();
 	await fire("session_start", ctx);
-	const started = await tools.get("subagent_run")!.execute("race", { agent: "explore", task: "Finish fast", mode: "background" }, undefined, undefined, ctx);
+	const started = await tools.get("subagent_run")!.execute("race", { agent: "local", task: "Finish fast", mode: "background" }, undefined, undefined, ctx);
 	const id = (started.details.gentleAgents as { taskId: string }).taskId;
 	await tick();
 	harness.children[0].emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }] });
 	harness.children[0].emit({ type: "agent_settled" });
-	const tasksDir = historyDir(home);
+	const tasksDir = historyDir(home, profile);
 	const pendingWrites = () => { try { return readdirSync(tasksDir).filter((name) => name.startsWith(`${id}.json.`)).length; } catch { return 1; } };
-	let stored = await loadStoredTask(tasksDir, id);
-	for (let attempt = 0; attempt < 120 && (stored?.task.status !== TASK_STATUS.COMPLETED || pendingWrites() > 0); attempt += 1) {
+	assert.ok(injected);
+	// Observe the atomic replacement without repeatedly opening the large
+	// launch file while the writer is trying to replace it on Windows.
+	const file = join(tasksDir, `${id}.json`);
+	for (let attempt = 0; attempt < 120; attempt += 1) {
+		const stat = statSync(file, { throwIfNoEntry: false });
+		if (stat && stat.size < launchBytes && pendingWrites() === 0) break;
 		await new Promise((resolve) => setTimeout(resolve, 25));
-		stored = await loadStoredTask(tasksDir, id);
 	}
 	// Give any stale launch write that is still in flight time to land.
 	for (let settle = 0; settle < 8; settle += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		assert.equal(pendingWrites(), 0);
 	}
-	stored = await loadStoredTask(tasksDir, id);
+	const stored = await loadStoredTask(tasksDir, id);
 	assert.equal(stored?.task.status, TASK_STATUS.COMPLETED, "the terminal record is never overwritten by a launch write");
+	assert.ok(statSync(file).size < launchBytes);
 	assert.equal(stored?.task.result, "done");
 });
 

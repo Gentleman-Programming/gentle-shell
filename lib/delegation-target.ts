@@ -12,7 +12,7 @@ const namedRoot = /^(?:the\s+)?(?:worktree|workspace|repo(?:sitory)?)\s+(?:at\s+
 // semicolons and sentence ends also terminate ambiguous inline spans.
 const hardBoundary = /;|[.!?](?=\s)/;
 const clauseBoundary = new RegExp(`,|${hardBoundary.source}`);
-const openingMark = /(?<![\p{N}/])(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?,;](?:\s|$))/iu;
+const openingMark = /(?<![\p{N}/])(["`]|(?<!\p{L})'|(?<=\br)')(?![.!?;](?:\s|$))/iu;
 const clauseToken = new RegExp(`${openingMark.source}|${clauseBoundary.source}`, "giu");
 
 function numericOpener(text: string, start: number, mark: string) {

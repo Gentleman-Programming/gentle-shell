@@ -3793,11 +3793,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const foreignContinuation = foreignTasks.has(previous.id);
 			const prompt = inheritAllowedEditSurfaces(previous.agent, String(params.prompt ?? ""), params.context, previous.prompt);
 			const request = await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, previous, foreignContinuation ? undefined : previous.cwd, signal, foreignContinuation ? previous.cwd : undefined);
-			return launch(ctx, request, signal, () => {
-				// Only an admitted continuation consumes the previous result.
+			const register = request.onLaunch;
+			request.onLaunch = () => {
+				// A queued continuation can still fail the workspace check before spawn.
+				register?.();
 				completions.consume(previous.id);
 				messages.invalidateTask(previous.id);
-			});
+			};
+			return launch(ctx, request, signal);
 		},
 	);
 

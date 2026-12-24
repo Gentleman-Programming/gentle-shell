@@ -46,7 +46,7 @@ async function until(check: () => boolean, what: string): Promise<void> {
 	assert.fail(`never happened: ${what}`);
 }
 
-async function session(t: TestContext, options: { mode?: string; overrides?: Partial<AgentsDeps>; confirm?: () => Promise<boolean>; cwd?: string } = {}) {
+async function session(t: TestContext, options: { mode?: string; overrides?: Partial<AgentsDeps>; confirm?: (title: string) => Promise<boolean>; cwd?: string } = {}) {
 	const handlers = new Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>();
 	const tools = new Map<string, Tool>();
 	const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
@@ -352,6 +352,24 @@ test("a released child's ordinary questions are dismissed like a background one'
 	assertReleased(await waiting.result);
 	assert.equal((await ask("after")).cancelled, true);
 	assert.equal(asked, 1, "the human was not asked again");
+});
+
+test("a question still in line behind another when its child is released is never shown", async (t) => {
+	const shown: string[] = [];
+	const first = Promise.withResolvers<boolean>();
+	const h = await session(t, { confirm: async (title) => { shown.push(title); return first.promise; } });
+	const batch = [h.run(), h.run()];
+	await h.spawned(2);
+	h.children.forEach((child, index) => child.emit({ type: "extension_ui_request", id: `q${index}`, method: "confirm", title: `Delete ${index}?` }));
+	await until(() => shown.length === 1, "the first question was shown");
+	await h.toBackground();
+	(await Promise.all(batch.map((entry) => entry.result))).forEach(assertReleased);
+	first.resolve(true);
+	const answerOf = (index: number) => h.children[index]!.written.find((command) => command.type === "extension_ui_response");
+	await until(() => answerOf(0) !== undefined && answerOf(1) !== undefined, "both were answered");
+	assert.equal(answerOf(0)!.confirmed, true, "the one on screen stays the human's to answer");
+	assert.equal(answerOf(1)!.cancelled, true);
+	assert.equal(shown.length, 1);
 });
 
 test("a call that ends without starting its task leaves nothing listening to the turn", async (t) => {

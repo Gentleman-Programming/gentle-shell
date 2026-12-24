@@ -1837,7 +1837,7 @@ export class AgentRunner {
 					return;
 				}
 			}
-			if (event.type === TASK_EVENT.ASK) void this.answer(id, request, live, event.request, raw);
+			if (event.type === TASK_EVENT.ASK) void this.answer(id, live, event.request, raw);
 			if (event.type === TASK_EVENT.AGENT_SETTLED) {
 				if (live.observations) live.observations.agentSettled = true;
 				const terminal = this.store.get(id);
@@ -1855,9 +1855,15 @@ export class AgentRunner {
 	// get their dialog cancelled so they never block on nobody. #3612: the
 	// outside-path confirmation goes to the host in both modes; a host without
 	// a UI cancels it, and a background child waits only while the human answers.
-	private async answer(id: string, request: TaskRequest, live: LiveTask, ask: AskRequest, raw: Record<string, unknown>): Promise<void> {
+	asksHuman(id: string, ask: AskRequest): boolean {
+		const live = this.live.get(id);
+		if (!live) return false;
+		return (this.store.get(id)?.mode === "task" && !live.released) || (ask.method === "confirm" && ask.title === PATH_CONSENT_TITLE);
+	}
+
+	private async answer(id: string, live: LiveTask, ask: AskRequest, raw: Record<string, unknown>): Promise<void> {
 		let answer: AskAnswer = { cancelled: true };
-		if ((request.mode === "task" && !live.released) || (ask.method === "confirm" && ask.title === PATH_CONSENT_TITLE)) {
+		if (this.asksHuman(id, ask)) {
 			try {
 				answer = await this.hooks.askUser(id, ask, raw);
 			} catch {

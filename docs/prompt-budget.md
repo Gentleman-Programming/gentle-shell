@@ -13,7 +13,7 @@ Use isolated temporary and Gentle Pi configuration directories when running test
 | Measurement | Ceiling | Before | After |
 | --- | ---: | ---: | ---: |
 | Rendered orchestrator core plus selected declarations | 16,600 B | 16,990 B | 16,554 B |
-| Fixed assembled system text | 29,300 B | 38,967 B | 29,295 B |
+| Fixed assembled system text | 30,000 B | 38,967 B | 29,273 B |
 
 The core is 9,114 B in both targeted measurements. The selected declarations decreased from 7,876 B to 7,440 B: a 436 B reduction. They are measured as UTF-8 bytes of compact JSON containing each registered tool's name, description and parameters, in the fixed order `orchestrator_session_id`, `orchestrator_list`, `subagent_run`. The targeted cap leaves 46 B of headroom. Only descriptions changed; the test also pins each tool's schema with descriptions excluded. The focused command includes the existing session-subject contract tests, retaining their exact exemption, identity-preservation, and privacy phrases.
 

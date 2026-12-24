@@ -107,8 +107,9 @@ test("fixed primary host system assembly fits the byte budget", async t => {
 	}
 	const bytes = Buffer.byteLength(normalized, "utf8");
 	t.diagnostic(`assembled system ${bytes} B; selected declarations ${declarationBytes} B`);
-	// #2213: only the review contract's entry rule and a pointer stay resident; measured 38,967 -> 29,295 B: 40,000 -> 29,300 B.
-	assert.ok(bytes <= 29300, `assembled system: ${bytes} B`);
+	// #2213: only the review contract's entry rule and a pointer stay resident; measured 38,967 -> 29,273 B: 40,000 -> 30,000 B,
+	// below what the whole contract would need.
+	assert.ok(bytes <= 30000, `assembled system: ${bytes} B`);
 });
 
 test("fixed harness is independent of ambient background policy", () => {

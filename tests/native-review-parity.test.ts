@@ -28,7 +28,7 @@ import {
 	decodeReviewStartV3,
 	type ReviewStatusV3,
 } from "../lib/review-integration-v2.ts";
-import { breakReviewContract } from "./support/broken-review-contract.ts";
+import { breakReviewContract, REVIEW_CONTRACT_BREAKAGES } from "./support/broken-review-contract.ts";
 
 // Coordination tests use fixture authority; real Windows ACL coverage lives
 // in review-candidate-view.test.ts, in a separate test process.
@@ -396,8 +396,8 @@ test("synthetic default-ON status reaches review consent without changing RDD mo
 });
 
 // gentle-shell#2213: the prompt only points at the packaged contract, so without it no review may start.
-for (const how of ["missing", "altered"] as const) {
-	test(`START is refused before any native call when the packaged review contract is ${how}`, async (t) => {
+for (const how of REVIEW_CONTRACT_BREAKAGES) {
+	test(`native START never runs when the packaged review contract is ${how}`, async (t) => {
 		const cwd = repository(t);
 		const fixture = consentNative(cwd);
 		const runtime = parityRuntime(fixture.native);

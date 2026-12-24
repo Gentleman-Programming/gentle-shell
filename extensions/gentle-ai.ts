@@ -1647,7 +1647,6 @@ function renderOrchestratorPrompt(
 const PROVIDER_CONTRACT_MIRROR_ROOT = join(PACKAGE_ROOT, "contracts", "review-provider-contract-mirror");
 const PROVIDER_CONTRACT_LOCK_FILE = "provider-contract.lock.json";
 const PI_MIRROR_RUNTIME = "pi";
-const REVIEW_CONTRACT_BUNDLE_PATH = `orchestration/${PI_MIRROR_RUNTIME}.md`;
 
 let reviewContractPromptFragmentCache: string | null | undefined;
 let reviewContractPromptMissingWarned = false;
@@ -1675,27 +1674,27 @@ function readVerifiedMirrorFile(mirrorRoot: string, bundlePath: string): { contr
 
 // Verifies the mirrored orchestration/pi.md bytes against the lock's digest before injection (gentle-ai R1/R3).
 function readMirroredReviewContractFragment(mirrorRoot: string = PROVIDER_CONTRACT_MIRROR_ROOT): string | null {
-	const file = readVerifiedMirrorFile(mirrorRoot, REVIEW_CONTRACT_BUNDLE_PATH);
-	if (file === null) return null;
-	return `## Gentle AI review execution contract (mirrored provider bundle ${file.contractSemver})\n\n${residentReviewContract(file.text)}\n\n## Read the full review contract first\n\nOnly the entry rule is above. The whole contract (lens selection, lifecycle, consent, capture, correction and stop codes) is in \`${file.path}\`. Read that file in full before the first review operation (inspect, start, \`gentle_review_run\`, status, capture, acknowledge, recover, abandon), when resuming a review, and again after a compaction. If it cannot be read, start no review and ask the user to reinstall gentle-pi and restart the session.`;
+	const file = readVerifiedMirrorFile(mirrorRoot, `orchestration/${PI_MIRROR_RUNTIME}.md`);
+	const resident = file === null ? null : residentReviewContract(file.text);
+	if (file === null || resident === null) return null;
+	return `## Gentle AI review execution contract (mirrored provider bundle ${file.contractSemver})\n\n${resident}\n\n## Read the full review contract first\n\nOnly the entry rule is above. The whole contract (lens selection, lifecycle, consent, capture, correction and stop codes) is in \`${file.path}\`. Read that file in full before the first review operation (inspect, start, \`gentle_review_run\`, status, capture, acknowledge, recover, abandon), when resuming a review, and again after a compaction. If it cannot be read, start no review and ask the user to reinstall gentle-pi and restart the session.`;
 }
 
 // The verbatim part of the contract that stays in the prompt: title, preamble and the whole entry rule.
-// Like extractOddProtocolLines, a reshaped bundle fails instead of keeping the wrong part.
-function residentReviewContract(contract: string): string {
+// Null for any other layout, so the wrong part never stands in for it.
+function residentReviewContract(contract: string): string | null {
 	const [preamble, entryRule, ...rest] = contract.split(/\n(?=## )/);
-	if (!preamble!.startsWith("# ") || !entryRule?.startsWith("## Entry rule\n") || rest.length === 0) {
-		throw new Error(`The mirrored provider bundle's ${REVIEW_CONTRACT_BUNDLE_PATH} has an unexpected shape: expected a title, "## Entry rule", and further sections.`);
-	}
+	if (!preamble!.startsWith("# ") || !/^## Entry rule\n\s*\S/.test(entryRule ?? "") || rest.length === 0) return null;
 	return `${preamble}\n${entryRule}`.trim();
 }
 
-const REVIEW_CONTRACT_UNAVAILABLE = "The Gentle AI review execution contract packaged with gentle-pi is missing, unreadable, or fails digest verification, so no review can start. Reinstall gentle-pi and restart the session. A review already started can still be finished or released.";
+const REVIEW_CONTRACT_UNAVAILABLE = "The Gentle AI review execution contract packaged with gentle-pi is missing, unreadable, fails digest verification, or has an unexpected layout, so no review can start. Reinstall gentle-pi and restart the session. A review already started can still be finished or released.";
 
-// The prompt only points at the contract, so a review that could not read it must not begin. Read on every
-// call: the package can change after the session started. Undefined while the contract is intact.
+// The prompt only points at the contract, so a review that could not read it must not begin: refuse exactly
+// what the prompt refuses. Read on every call: the package can change after the session started. Judgment Day
+// START is not covered: it does not use this contract.
 function reviewContractRefusal(operation: ReviewControllerOperation): Record<string, unknown> | undefined {
-	if (readVerifiedMirrorFile(PROVIDER_CONTRACT_MIRROR_ROOT, REVIEW_CONTRACT_BUNDLE_PATH) !== null) return undefined;
+	if (readMirroredReviewContractFragment() !== null) return undefined;
 	return { operation, status: "blocked", outcome: "review-contract-unavailable", reason: REVIEW_CONTRACT_UNAVAILABLE, ...nativeStartPreAuthorityRejection() };
 }
 

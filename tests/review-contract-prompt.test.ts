@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGentleAiExtension, __testing } from "../extensions/gentle-ai.ts";
 import type { NativeReviewCli } from "../lib/native-review-cli.ts";
+import { breakReviewContract, REVIEW_CONTRACT_BREAKAGES } from "./support/broken-review-contract.ts";
 
 // gentle-pi#560 / gentle-ai#4056, #4057: since 2026-08-01 Gentle AI stopped
 // writing a runtime-specific review execution contract into Pi's generated
@@ -62,7 +63,7 @@ function mirroredPiOrchestrationText(): string {
 	).trim();
 }
 
-function harness(nativeReviewCli: NativeReviewCli | null, processEnv?: NodeJS.ProcessEnv): { beforeAgentStart: BeforeAgentStartHandler } {
+function harness(nativeReviewCli: NativeReviewCli | null, processEnv?: NodeJS.ProcessEnv, createExtension = createGentleAiExtension): { beforeAgentStart: BeforeAgentStartHandler } {
 	const handlers = new Map<string, BeforeAgentStartHandler>();
 	const pi = {
 		on(name: string, handler: BeforeAgentStartHandler) {
@@ -72,7 +73,7 @@ function harness(nativeReviewCli: NativeReviewCli | null, processEnv?: NodeJS.Pr
 		registerCommand() {},
 		registerTool() {},
 	} as unknown as ExtensionAPI;
-	createGentleAiExtension({
+	createExtension({
 		nativeReviewCli,
 		processEnv: { ...fixtureEnvironment, GENTLE_PI_AGENTS_CHILD: "0", ...processEnv, GENTLE_AI_TELEMETRY: "0" },
 		resolveTelemetryTriggerBinary: () => join(fixtureCwd, "never-executed"),
@@ -221,26 +222,52 @@ function tempMirror(text: string, entrySha256: string): string {
 	return root;
 }
 
+/** A new module instance, whose fragment cache no other test has filled. */
+const freshExtensionUrl = () => `${pathToFileURL(join(REPO_ROOT, "extensions", "gentle-ai.ts")).href}?fresh=${Math.random()}`;
+
+test("the packaged contract has the layout the prompt accepts, so a mirror update cannot ship another one", () => {
+	assert.notEqual(__testing.readMirroredReviewContractFragment(), null);
+});
+
+for (const how of REVIEW_CONTRACT_BREAKAGES) {
+	test(`before_agent_start keeps the rest of the prompt, warns once and adds no pointer when the contract is ${how}`, async (t) => {
+		__testing.clearRddStatusMemoForTesting();
+		t.after(() => __testing.clearRddStatusMemoForTesting());
+		// Its own session: the RDD line is pinned per session.
+		const sessionManager = { getSessionId: () => `broken-contract-${how}` };
+		const expected = primaryEvent();
+		await harness(rddCli("on")).beforeAgentStart(expected, ctx({ sessionManager }));
+		const [withoutContract] = expected.systemPromptOptions.appendSystemPrompt.split("\n\n## Gentle AI review execution contract");
+		breakReviewContract(t, how);
+		const fresh = (await import(freshExtensionUrl())) as { createGentleAiExtension: typeof createGentleAiExtension };
+		const { beforeAgentStart } = harness(rddCli("on"), undefined, fresh.createGentleAiExtension);
+		const warnings: string[] = [];
+		for (let turn = 0; turn < 2; turn++) {
+			const event = primaryEvent();
+			await beforeAgentStart(event, ctx({ sessionManager, ui: { notify: (message: string) => { warnings.push(message); } } }));
+			assert.equal(event.systemPromptOptions.appendSystemPrompt, withoutContract);
+		}
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0]!, /no review can start\. Reinstall gentle-pi/);
+	});
+}
+
 test("rejects a tampered mirror, accepts a matching one, and warns once", async () => {
 	const tampered = tempMirror("tampered contract text", "0".repeat(64));
 	const verifiedMirror = (text: string) => tempMirror(text, createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex"));
 	const matchingText = "# Contract\n\nPreamble.\n\n## Entry rule\n\nWhen to review.";
 	const matching = verifiedMirror(`${matchingText}\n\n## Lens selection\n\nDetail.\n`);
-	// A reshaped contract must fail loudly, never keep or drop the wrong part.
-	const reshaped = ["Preamble.\n\n## Entry rule\n\nWhen.\n\n## Next\n", "# Contract\n\n## Lens selection\n\nDetail.\n\n## Entry rule\n\nWhen.\n", "# Contract\n\n## Entry rule\n\nWhen.\n"].map(verifiedMirror);
 	try {
 		// Cache-bust: isolate this module's fragment cache from the real-mirror tests above.
-		const cacheBustedUrl = `${pathToFileURL(join(import.meta.dirname, "..", "extensions", "gentle-ai.ts")).href}?tamper=${Math.random()}`;
 		type Testing = {
 			readMirroredReviewContractFragment: (mirrorRoot?: string) => string | null;
 			loadReviewContractPromptFragment: (ctx: ExtensionContext, mirrorRoot?: string) => string | null;
 		};
-		const fresh = (await import(cacheBustedUrl)) as { __testing: Testing };
+		const fresh = (await import(freshExtensionUrl())) as { __testing: Testing };
 		assert.equal(fresh.__testing.readMirroredReviewContractFragment(tampered), null);
 		const fragment = fresh.__testing.readMirroredReviewContractFragment(matching);
 		assert.ok(fragment?.includes(`${matchingText}\n\n## Read the full review contract first`));
 		assert.doesNotMatch(fragment, /Detail\./);
-		for (const root of reshaped) assert.throws(() => fresh.__testing.readMirroredReviewContractFragment(root), /unexpected shape/);
 		let notifyCount = 0;
 		const spyCtx = { hasUI: true, ui: { notify: () => { notifyCount += 1; } } } as unknown as ExtensionContext;
 		fresh.__testing.loadReviewContractPromptFragment(spyCtx, tampered);
@@ -248,7 +275,7 @@ test("rejects a tampered mirror, accepts a matching one, and warns once", async 
 		assert.equal(notifyCount, 1);
 		assert.equal(fresh.__testing.loadReviewContractPromptFragment(spyCtx, matching), fragment, "a repaired package brings the pointer back");
 	} finally {
-		for (const root of [tampered, matching, ...reshaped]) rmSync(root, { recursive: true, force: true });
+		for (const root of [tampered, matching]) rmSync(root, { recursive: true, force: true });
 	}
 });
 

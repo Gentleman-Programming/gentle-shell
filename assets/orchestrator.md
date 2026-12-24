@@ -74,7 +74,7 @@ For skill-shaped requests, `<available_skills>` is a discovery aid only, never o
 
 ## Gentle AI RDD ownership
 
-While RDD is not off, this package injects the mirrored provider-bundle review execution contract's entry rule and path; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.
+While RDD is not off, this package injects the mirrored provider-bundle review execution contract; Gentle AI writes nothing into this prompt. Absent that mirrored contract, this package invents no lifecycle instructions.
 
 ## Safety
 

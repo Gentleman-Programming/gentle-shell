@@ -2151,12 +2151,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 
 	const runner = new AgentRunner(store, loadAgentsConfig({ cwd: process.cwd(), home: deps.home, agentHome }), deps, {
 		// R4-001: a child that becomes terminal dismisses its shown dialog or skips its queued one.
+		// One released to the background while its dialog was in line skips it too.
 		askUser: (taskId, ask, raw) => {
 			const childEnded = new AbortController();
 			const current = store.get(taskId);
 			if (!current || isFinished(current.status)) childEnded.abort();
 			const unsubscribe = childEnded.signal.aborted ? () => {} : store.subscribe(taskId, task => { if (isFinished(task.status)) childEnded.abort(); });
-			return decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => answerThroughUi(queued.ui, ask, raw, childEnded.signal), childEnded.signal).finally(unsubscribe);
+			return decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => runner.asksHuman(taskId, ask) ? answerThroughUi(queued.ui, ask, raw, childEnded.signal) : Promise.resolve({ cancelled: true }), childEnded.signal).finally(unsubscribe);
 		},
 		onNotification: (task, message) => {
 			if (activeSessionId() !== task.parentSessionId || isFinished(task.status)) return false;

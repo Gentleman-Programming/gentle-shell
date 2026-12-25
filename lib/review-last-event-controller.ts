@@ -17,6 +17,7 @@ export async function reconcileUnknownReviewLastEventCapture(
 	cwd: string,
 	binding: ReviewLastEventClosureBinding,
 	selector?: ReviewLastEventCaptureSelector,
+	signal?: AbortSignal,
 ): Promise<ReviewStatusV3> {
 	if (nativeReviewCli.targetStatus === undefined) {
 		throw new TypeError("native target-scoped STATUS is required to reconcile an ambiguous capture outcome");
@@ -25,6 +26,7 @@ export async function reconcileUnknownReviewLastEventCapture(
 		cwd,
 		lineageId: binding.lineageId,
 		...(selector === undefined ? {} : selector),
+		...(signal === undefined ? {} : { signal }),
 	});
 	if (status.applicability !== "current_target") {
 		throw new TypeError("capture reconciliation STATUS is not current for the bound target");

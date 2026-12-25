@@ -276,22 +276,19 @@ test("active YOLO waives a push with harmless redirections and a read-only filte
 
 test("active command path preserves configured push confirmations and blocks, including legacy env override", async () => {
 	const configHome = mkdtempSync(join(tmpdir(), "gentle-yolo-config-"));
-	const previousHome = process.env.GENTLE_PI_CONFIG_HOME;
 	const previousAutonomy = process.env.GENTLE_PI_AUTONOMOUS_MODE;
-	process.env.GENTLE_PI_CONFIG_HOME = configHome;
 	try {
 		for (const envOverride of [undefined, "1"]) {
 			if (envOverride === undefined) delete process.env.GENTLE_PI_AUTONOMOUS_MODE;
 			else process.env.GENTLE_PI_AUTONOMOUS_MODE = envOverride;
 			for (const action of ["confirm", "block"]) {
 				writeFileSync(join(configHome, "runtime-guardrails.json"), JSON.stringify({ autonomousMode: false, guardedCommands: { gitPush: action } }));
-				const h = harness(); await h.command("enable");
+				const h = harness({ GENTLE_PI_CONFIG_HOME: configHome }); await h.command("enable");
 				assert.ok(await h.emit("tool_call", { toolName: "bash", input: { command: "git push origin main" } }));
 				assert.equal(h.confirmations(), action === "confirm" ? 1 : 0);
 			}
 		}
 	} finally {
-		if (previousHome === undefined) delete process.env.GENTLE_PI_CONFIG_HOME; else process.env.GENTLE_PI_CONFIG_HOME = previousHome;
 		if (previousAutonomy === undefined) delete process.env.GENTLE_PI_AUTONOMOUS_MODE; else process.env.GENTLE_PI_AUTONOMOUS_MODE = previousAutonomy;
 		rmSync(configHome, { recursive: true, force: true });
 	}

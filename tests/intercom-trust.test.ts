@@ -148,7 +148,7 @@ describe("trusted messages in the daemon", { skip: process.platform === "win32" 
 		assert.deepEqual(signals, [{ from: "tars", fromId: tars.id }]);
 		assert.deepEqual(await texts(other.id), []);
 		const taken = await take(tars.id, 1);
-		assert.deepEqual(taken.messages, [{ from: "tars", fromId: tars.id, text: "before trust" }]);
+		assert.deepEqual(taken.messages.map(({ id, ...message }) => [typeof id, message]), [["string", { from: "tars", fromId: tars.id, text: "before trust" }]]);
 		assert.deepEqual((await take(tars.id)).messages, taken.messages, "held until its ack");
 		await client.ack("act-1", taken.batch!);
 		const second = await take(tars.id);

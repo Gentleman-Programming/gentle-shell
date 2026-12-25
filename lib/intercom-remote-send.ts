@@ -12,7 +12,8 @@ import type { IntercomPeer } from "./intercom-peers.ts";
 import { connectPinned } from "./serve-tls.ts";
 
 export type RemoteIntercomSendResult =
-	| { status: "admitted" }
+	/** `messageId` is the id the peer gave the message, null from a peer too old to give one. */
+	| { status: "admitted"; messageId: string | null }
 	| { status: "inactive" }
 	| { status: "invalid-message" }
 	| { status: "full" }
@@ -212,6 +213,14 @@ export function intercomSendBody(to: string, text: string): string | undefined {
 	return Buffer.byteLength(body, "utf8") > INTERCOM_LIMITS.bodyBytes ? undefined : body;
 }
 
+/** The message id in a 202 body, checked at this trust boundary. */
+function admittedId(body: string): string | null {
+	try {
+		const { messageId } = JSON.parse(body) as { messageId?: unknown };
+		return typeof messageId === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(messageId) ? messageId : null;
+	} catch { return null; }
+}
+
 /**
  * Delivers `text` to the activation `to` on `peer` and maps the bridge's answer to
  * its own status. The local pre-checks run before any connection: a destination the
@@ -232,7 +241,7 @@ export async function sendRemoteIntercomMessage(input: RemoteIntercomSendInput):
 	const status = answer.statusCode;
 
 	switch (status) {
-		case 202: return { status: "admitted" };
+		case 202: return { status: "admitted", messageId: admittedId(answer.body) };
 		case 400: return { status: "invalid-message" };
 		case 404: return { status: "inactive" };
 		case 401:

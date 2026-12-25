@@ -430,6 +430,7 @@ listens on, for example its tailnet IP and 8443.
 | `peers --check`: `refused` | The machine answers but nothing listens there: its daemon is not running, or uses another port. |
 | `peers --check`: `timeout` | No answer in 3 seconds: a firewall drops the port, or the machine is off. If its `serve` still runs, it is the firewall. |
 | `peers --check`: `certificate-mismatch` | Something else answers there, or the machine's identity was made again. Repeat steps 3 to 8. |
+| `peers --check`: `not-intercom` | Something accepts connections there but does not complete a TLS handshake: another program has that port, or a proxy cuts it. Check the address and port of the link. |
 | `peers --check`: `unreachable`, `no-certificate-pinned` | The name does not resolve or there is no route; the peer was linked without `--fingerprint`. |
 | `session_intercom`: `intercom_daemon_unavailable` | No daemon runs for that session's home. |
 
@@ -440,6 +441,14 @@ does not say whether the credential still works. Without `--check`, `peers` dial
 With A on Windows, skip steps 1, 5 and 6, and step 10 in its sessions. They can still
 list and write to B (steps 2, 3, 4, 7 and 8); `credential` is then `null` in step 7
 and `peer` in step 8, and B cannot answer.
+
+### Drawing a message between two machines
+
+Both ends name one message by one id, which the receiving machine creates when it
+admits the message. The two Desktop RPC records that carry it are described in
+[Messages between machines](desktop-rpc.md#messages-between-machines), with an example
+of each. A recipient too old to return the id leaves it `null` on the sending end;
+the message still arrives.
 
 ### Turning it off
 
@@ -535,7 +544,9 @@ confusion:
 
 1. **Admitted** — the bridge authenticated the sender, resolved the destination
    to one exact activation, and queued the message in that activation's passive
-   inbox. Admission is a queue status: `admitted`, or `inactive`,
+   inbox. The answer to an admitted message is `202` with
+   `{"status":"admitted","messageId":"<uuid>"}`; the id names that message on both
+   machines and is no proof of delivery. Admission is a queue status: `admitted`, or `inactive`,
    `invalid-message`, or `full` when the destination is gone, the payload is not
    acceptable, or the queue is at its bound. It is never an acknowledgement that
    a session received anything, and, from a machine you do not trust, it never starts a turn.

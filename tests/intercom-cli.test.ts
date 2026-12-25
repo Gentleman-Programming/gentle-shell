@@ -406,7 +406,9 @@ test("serve runs the daemon until SIGTERM: a peer linked with pair's line is adm
 	assert.equal((await sendRemoteIntercomMessage({ peer: peers.config.peers[0], to: "act-1", text: "hello" })).status, "admitted");
 	const drained = await local.drain("act-1");
 	assert.ok(drained.ok && drained.batch, JSON.stringify(drained));
-	assert.deepEqual(drained, { ok: true, batch: drained.batch, messages: [{ from: "tars", fromId: deviceId, text: "hello" }] });
+	const { id, ...message } = drained.messages[0]!;
+	assert.match(String(id), /^[0-9a-f-]{36}$/);
+	assert.deepEqual([message, drained.messages.length], [{ from: "tars", fromId: deviceId, text: "hello" }, 1]);
 	assert.deepEqual(await local.ack("act-1", drained.batch), { ok: true });
 	assert.deepEqual(await local.drain("act-1"), { ok: true, messages: [] });
 	const second = launch(root, ["serve", "--bind", "127.0.0.1:0"]);
@@ -430,8 +432,16 @@ test("peers --check says which linked machines answer with their pinned certific
 	await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
 	const closedPort = (closed.address() as { port: number }).port;
 	await new Promise((resolve) => closed.close(resolve));
+	const answering = async (onSocket: (socket: import("node:net").Socket) => void) => {
+		const server = createServer((socket) => { socket.on("error", () => {}); onSocket(socket); });
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		t.after(() => server.close());
+		return (server.address() as { port: number }).port;
+	};
+	const plain = await answering((socket) => socket.end("HTTP/1.1 400 Bad Request\r\n\r\n")), cut = await answering((socket) => socket.end()), reset = await answering((socket) => socket.resetAndDestroy());
 	const link = (name: string, at: number, fp: string) => assert.equal(launch(root, ["link", name, `127.0.0.1:${at}`, "--token", "-", "--fingerprint", fp], `${TOKEN}\n`).status, 0);
 	link("good", port, fingerprint); link("other-cert", port, FP); link("refused", closedPort, FP); link("silent", (silent.address() as { port: number }).port, FP);
+	link("plain", plain, FP); link("cut", cut, FP); link("reset", reset, FP);
 	const started = Date.now();
 	// Not spawnSync: the silent server lives in this process and must accept.
 	const child = spawn(process.execPath, [bin, "intercom", "peers", "--check", "--json"], { env: launcherEnv(root), stdio: ["ignore", "pipe", "pipe"] });
@@ -440,9 +450,10 @@ test("peers --check says which linked machines answer with their pinned certific
 	assert.equal(await new Promise((resolve) => child.once("close", resolve)), 0);
 	assert.equal(err, "");
 	assert.ok(Date.now() - started < 10_000, "bounded, also by a peer that never answers");
-	assert.deepEqual(JSON.parse(out).peers.map((p: { name: string; reachable: boolean; reason: unknown }) => [p.name, p.reachable, p.reason]), [["good", true, null], ["other-cert", false, "certificate-mismatch"], ["refused", false, "refused"], ["silent", false, "timeout"]]);
+	assert.deepEqual(JSON.parse(out).peers.map((p: { name: string; reachable: boolean; reason: unknown }) => [p.name, p.reachable, p.reason]), [["good", true, null], ["other-cert", false, "certificate-mismatch"], ["refused", false, "refused"], ["silent", false, "timeout"], ["plain", false, "not-intercom"], ["cut", false, "not-intercom"], ["reset", false, "not-intercom"]]);
 	assert.ok(!out.includes(TOKEN));
 	assert.deepEqual(Object.keys(JSON.parse(launch(root, ["peers", "--json"]).stdout).peers[0]), ["name", "host", "port", "fingerprint", "trusted"]);
+	for (const name of ["plain", "cut", "reset"]) launch(root, ["unlink", name]);
 	launch(root, ["unlink", "silent"]); launch(root, ["unlink", "refused"]);
 	assert.equal(launch(root, ["peers", "--check"]).stdout, `good  127.0.0.1:${port}  ${fingerprint}  reachable\nother-cert  127.0.0.1:${port}  ${FP}  not reachable (certificate-mismatch)\n`);
 });

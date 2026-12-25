@@ -8,7 +8,7 @@ import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
 import { runIntercom } from "../lib/intercom-cli.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
-import { connectIntercomLocal, INTERCOM_ALIAS, IntercomCallTimeout, type IntercomLocalClient, INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { connectIntercomLocal, INTERCOM_ALIAS, IntercomCallTimeout, type IntercomLocalClient, type IntercomLocalMessage, INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
@@ -99,6 +99,12 @@ function raw(socket: string, text: string): Promise<unknown[]> {
 	return promise;
 }
 
+/** Drained messages without the id the bridge gave each one, which must be there. */
+const withoutIds = (messages: readonly IntercomLocalMessage[]) => messages.map(({ id, ...message }) => {
+	assert.match(String(id), /^[0-9a-f-]{36}$/);
+	return message;
+});
+
 describe("intercom daemon", { skip: process.platform === "win32" && "the intercom local socket is unix-only" }, () => {
 	test("lists only registered activations and admits a remote send that one local drain reads once", async () => {
 		const { peer, peerId, client } = await fixture();
@@ -108,7 +114,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.equal(await send(peer, "act-1", "hello"), "admitted");
 		const read = await client.drain("act-1");
 		assert.ok(read.ok && read.batch);
-		assert.deepEqual(read, { ok: true, batch: read.batch, messages: [{ from: "peer", fromId: peerId, text: "hello" }] });
+		assert.deepEqual(withoutIds(read.messages), [{ from: "peer", fromId: peerId, text: "hello" }]);
 		assert.deepEqual(await client.ack("act-1", read.batch), { ok: true });
 		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
 		assert.equal(await send(peer, "act-unregistered"), "inactive");
@@ -123,7 +129,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 			assert.ok(drained.ok && drained.batch);
 			assert.deepEqual(await client.ack("act-1", drained.batch), { ok: true });
 			const { batch: _batch, ...rest } = drained;
-			return rest;
+			return { ...rest, messages: withoutIds(rest.messages) };
 		};
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
 		for (const text of ["one", "two", "three", "four", "five"]) assert.equal(await send(peer, "act-1", text), "admitted");
@@ -149,7 +155,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await (await connect(socket)).count("act-1"), notMine);
 		const drained = await client.drain("act-1");
 		assert.ok(drained.ok && drained.batch);
-		assert.deepEqual(drained.messages, ["one", "two"].map((text) => ({ from: "peer", fromId: peerId, text })));
+		assert.deepEqual(withoutIds(drained.messages), ["one", "two"].map((text) => ({ from: "peer", fromId: peerId, text })));
 		// Until its ack, the batch still waits: a read that failed gets it again.
 		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
 		assert.deepEqual(await client.ack("act-1", drained.batch), { ok: true });
@@ -204,16 +210,16 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		for (const [sender, text] of [[peer, "a"], [laptop, "b"]] as const) assert.equal(await send(sender, "act-1", text), "admitted");
 		const first = await client.drain("act-1");
 		assert.ok(first.ok && first.batch);
-		assert.deepEqual(first.messages, [fromPeer("a"), { from: "laptop", fromId: paired.device.id, text: "b" }]);
+		assert.deepEqual(withoutIds(first.messages), [fromPeer("a"), { from: "laptop", fromId: paired.device.id, text: "b" }]);
 		for (const [sender, text] of [[laptop, "c"], [peer, "d"]] as const) assert.equal(await send(sender, "act-1", text), "admitted");
 		assert.equal(cli.revoke(paired.device.id), true);
 		// The count leaves out the revoked sender too: "a" held, "d" queued.
 		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
-		assert.deepEqual(await client.drain("act-1"), { ok: true, batch: first.batch, messages: [fromPeer("a")] });
+		assert.deepEqual(await client.drain("act-1"), { ok: true, batch: first.batch, messages: [first.messages[0]] });
 		assert.deepEqual(await client.ack("act-1", first.batch), { ok: true });
 		const second = await client.drain("act-1");
 		assert.ok(second.ok && second.batch);
-		assert.deepEqual(second.messages, [fromPeer("d")]);
+		assert.deepEqual(withoutIds(second.messages), [fromPeer("d")]);
 	});
 
 	test("authenticated lists and sends never rewrite the paired devices file", async () => {

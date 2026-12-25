@@ -6809,6 +6809,7 @@ test("orchestrator_send_message reaches a session on a linked machine through th
 		assert.deepEqual({ ...details, messageId: typeof details.messageId }, {
 			messageId: "string", senderSessionId: "s1", recipientSessionId: "workbox/act-1", state: "accepted",
 			message: "hello remote", reason: "because the peer needs an update", senderLabel: "", recipientLabel: "workbox / Backend",
+			remote: { messageId: details.messageId, activationId: "act-1", machine: "workbox", direction: "outgoing" },
 		});
 		await send("workbox/act-1");
 		assert.equal(dialogs.length, 2, "every remote send asks again");
@@ -6826,6 +6827,28 @@ test("orchestrator_send_message reaches a session on a linked machine through th
 		assert.deepEqual(linked.inbox.drainLocal(), []);
 		await h.fire("session_shutdown", ctx);
 	} finally { await linked?.close(); }
+});
+
+test("a recipient too old to give a message id: the send works, remote.messageId is null and the message keeps a local id", async () => {
+	const h = fakePi(), runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-noid-")));
+	let ready = false;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx } = fakeContext();
+	const { createServer } = await import("node:http");
+	const server = createServer((req, res) => { res.statusCode = req.method === "GET" ? 200 : 202; res.end(req.method === "GET" ? '{"activations":[]}' : '{"status":"admitted"}'); });
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+	writeIntercomPeers(profile, { peers: [{ name: "old", host: "127.0.0.1", port: (server.address() as import("node:net").AddressInfo).port, token: "gss_fixture", trusted: true }], exposed: [] });
+	try {
+		await h.fire("session_start", ctx);
+		await eventually(() => ready, "transport ready");
+		const { gentleAgents: details } = (await h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "old/act-1", message: "hello", reason: "because the peer needs an update" }, undefined, undefined, ctx)).details as { gentleAgents: Record<string, unknown> };
+		assert.deepEqual(details.remote, { messageId: null, activationId: "act-1", machine: "old", direction: "outgoing" });
+		assert.match(String(details.messageId), /^[0-9a-f-]{36}$/);
+		await h.fire("session_shutdown", ctx);
+	} finally { server.close(); }
 });
 
 test("a trusted machine is written to without asking, over its pinned certificate; the same machine untrusted asks (S37)", async () => {

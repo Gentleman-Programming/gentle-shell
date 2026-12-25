@@ -25,6 +25,8 @@ export interface IntercomSession {
 	command(args: string): Promise<IntercomCommandResult>;
 	isOn(): boolean;
 	state(): IntercomSessionState;
+	/** Ends an opt-in whose daemon connection closed, and says so once. It asks the daemon nothing, so a daemon that only pauses loses nothing. */
+	dropped(): Promise<boolean>;
 	/**
 	 * How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in.
 	 * An older daemon that does not know `count`, or a count that timed out on an open connection, answers 0 and keeps the
@@ -32,13 +34,13 @@ export interface IntercomSession {
 	 */
 	waiting(): Promise<{ count: number; lost?: true }>;
 	/**
-	 * Drains one capped batch as `intercom_read` returns it and acks it; no `text` when off or nothing waits. One read runs at a time.
+	 * Drains one capped batch as `intercom_read` returns it, with its messages and the activation they came to, and acks it; no `text` when off or nothing waits. One read runs at a time.
 	 * A read whose `signal` aborted by the time the batch is drained acks nothing and has no `text`: the next read returns that batch.
 	 * A daemon whose sender check failed, or a drain that timed out on an open connection, keeps the messages queued: the
 	 * opt-in stands and `text` says to try later. Any other refusal, a lost connection, or the INTERCOM_UNANSWERED_LIMIT-th
 	 * call in a row left unanswered, ends it like a loss.
 	 */
-	read(signal?: AbortSignal): Promise<{ text?: string; lost?: true }>;
+	read(signal?: AbortSignal): Promise<{ text?: string; messages?: readonly IntercomLocalMessage[]; activationId?: string; lost?: true }>;
 	/**
 	 * Hands `deliver` at most `max` waiting messages of one trusted sender, and acks them when it returns true. `kept`: it
 	 * returned false, so the daemon holds them for the next call. `none`: nothing waits, or the sender is not trusted now.
@@ -138,6 +140,11 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 		close,
 		isOn: () => current !== undefined,
 		state: () => ({ on: current !== undefined, alias: current?.alias ?? null, activationId: current?.activationId ?? null }),
+		async dropped() {
+			if (!current || current.client.isOpen()) return false;
+			await end();
+			return true;
+		},
 		command(args) {
 			const started = generation;
 			return commands(() => run(args, started));
@@ -160,6 +167,7 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 			return await acked(batch) ? "delivered" : "lost";
 		}),
 		read: (signal) => reads(async () => {
+			const activationId = current?.activationId;
 			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT), (error) => error === INTERCOM_SENDER_CHECK_FAILED);
 			if (answer === "lost") return { lost: true };
 			if (answer === "timeout") return { text: ANSWER_LATER };
@@ -172,7 +180,7 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 			// that never reached the daemon shows it once more on the next read rather than losing it.
 			const batch = answer !== undefined && answer.ok ? answer.batch : undefined;
 			if (batch !== undefined && !await acked(batch)) return { lost: true };
-			return { text };
+			return { text, activationId, messages: answer?.ok ? answer.messages : [] };
 		}),
 	};
 }

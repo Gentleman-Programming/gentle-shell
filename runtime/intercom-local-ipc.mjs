@@ -46,7 +46,7 @@ export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messag
 
 
 
-/** One drained message: the sender's device name and id as the bridge authenticated them, and the text. */
+/** One drained message: the sender's device name and id as the bridge authenticated them, the text, and the bridge's id for it (none from an older daemon). */
 
 /**
  * `batch` names a non-empty drain, held until `ack(batch)`; until then every drain returns it again, minus revoked senders.
@@ -192,7 +192,7 @@ export async function startIntercomLocalIpc(path        , options               
 		let batch = own?.held;
 		if (!batch) {
 			const senders = entry.senders.splice(0);
-			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text })).filter((_, i) => keptQueued[i]);
+			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text, id: senders[i].messageId })).filter((_, i) => keptQueued[i]);
 			const wanted = from === undefined ? messages : messages.filter((message) => message.fromId === from);
 			let taken = limit ? 0 : wanted.length, bytes = 0;
 			while (limit && taken < wanted.length && taken < limit.max && (taken === 0 || bytes + readLineBytes(wanted[taken]) <= limit.maxBytes)) {
@@ -204,7 +204,7 @@ export async function startIntercomLocalIpc(path        , options               
 			// just emptied and each text passed it before, so it is admitted again; were it not, the message and every one
 			// after it join the held batch rather than being lost, and `remaining` still counts only what is queued.
 			for (const message of messages.filter((message) => !takenMessages.has(message))) {
-				if (held.length === taken && entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
+				if (held.length === taken && entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from, messageId: message.id });
 				else held.push(message);
 			}
 			if (held.length > 0) entry.held.push(batch = { batch: randomUUID(), messages: held });
@@ -278,7 +278,7 @@ export async function startIntercomLocalIpc(path        , options               
 	await chmod(path, 0o600).catch(async (error         ) => { await close(); throw error; });
 	return {
 		registrations: () => [...entries].map(([activationId, entry]) => ({ activationId, alias: entry.alias })),
-		admit: (activationId, message, from) => {
+		admit: (activationId, message, from, messageId) => {
 			const entry = entries.get(activationId);
 			if (!entry) return "inactive";
 			if (!validSender(from)) return "invalid-message";
@@ -286,7 +286,7 @@ export async function startIntercomLocalIpc(path        , options               
 			if (typeof message === "string" && readLineBytes({ from: from.name, fromId: from.deviceId, text: message }) > INTERCOM_READ_BUDGET_BYTES) return "too-large";
 			const status = entry.inbox.admit(activationId, message);
 			if (status === "admitted") {
-				entry.senders.push({ deviceId: from.deviceId, name: from.name });
+				entry.senders.push({ deviceId: from.deviceId, name: from.name, messageId });
 				if (entry.wake && senderTrusted(from.deviceId)) entry.owner.write(`${JSON.stringify({ trusted: { from: from.name, fromId: from.deviceId } })}\n`);
 			}
 			return status;
@@ -294,6 +294,8 @@ export async function startIntercomLocalIpc(path        , options               
 		close,
 	};
 }
+
+
 
 
 
@@ -387,6 +389,7 @@ export async function connectIntercomLocal(path        , options                
 		ack: (activationId, batch) => call({ op: "ack", activationId, batch }),
 		count: (activationId) => call({ op: "count", activationId }),
 		unregister: (activationId) => call({ op: "unregister", activationId }),
+		isOpen: () => socket.writable,
 		close: async () => {
 			socket.end();
 			const timer = setTimeout(() => socket.destroy(), timeoutMs);

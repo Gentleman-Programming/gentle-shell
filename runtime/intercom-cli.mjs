@@ -254,7 +254,7 @@ function unlink(args          , io               )         {
 }
 
 const CHECK_TIMEOUT_MS = 3_000;
-const CHECK_FAILURES                         = { ECONNREFUSED: "refused", ETIMEDOUT: "timeout", fingerprint_mismatch: "certificate-mismatch" };
+const CHECK_FAILURES                         = { ECONNREFUSED: "refused", ETIMEDOUT: "timeout", ECONNRESET: "not-intercom", fingerprint_mismatch: "certificate-mismatch" };
 
 /** Whether `peer` answers a TLS handshake with its pinned certificate. Nothing is sent, so its credential is not checked. */
 async function checkPeer({ host, port, tlsFingerprint }              )                                                         {
@@ -263,11 +263,13 @@ async function checkPeer({ host, port, tlsFingerprint }              )          
 	const failed = Promise.withResolvers       ();
 	const timer = setTimeout(() => failed.reject(Object.assign(new Error("no answer"), { code: "ETIMEDOUT" })), CHECK_TIMEOUT_MS);
 	socket.on("error", failed.reject);
+	let connected = false;
+	socket.once("connect", () => { connected = true; });
 	try {
 		await Promise.race([connectPinned({ socket }, tlsFingerprint), failed.promise]);
 		return { reachable: true, reason: null };
 	} catch (error) {
-		return { reachable: false, reason: CHECK_FAILURES[String((error                      ).code)] ?? "unreachable" };
+		return { reachable: false, reason: CHECK_FAILURES[String((error                      ).code)] ?? (connected ? "not-intercom" : "unreachable") };
 	} finally {
 		clearTimeout(timer);
 		socket.destroy();

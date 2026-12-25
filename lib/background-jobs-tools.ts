@@ -25,6 +25,11 @@ const noun = (job: JobRecord) => (job.kind === "monitor" ? "Monitor" : "Backgrou
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const JOB_WAIT_TEXT = "Continue independent in-scope work now; end the turn to wait only when none remains.";
 
+/** Model-facing result of a foreground `bash` the user moved to the background. */
+export function movedToBackgroundText(job: JobRecord): string {
+	return `The user moved this command to the background. It has not finished: it keeps running in the background as ${job.id}, and its timeout no longer applies.\nOutput, including everything printed so far: ${job.outputPath}\nIts exit notice is pushed automatically, once. Do not run the command again. ${JOB_WAIT_TEXT} Resume dependent work on the exit notice. Stop it with job_stop.`;
+}
+
 /** What changed on the registry, so a listener can ignore a no-op stop. */
 export type BackgroundJobsChange =
 	| { kind: "start"; job: JobRecord }

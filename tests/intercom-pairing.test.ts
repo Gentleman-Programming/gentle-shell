@@ -118,6 +118,18 @@ describe("intercom pairing", { skip: process.platform === "win32" && "the interc
 		assert.notDeepEqual(intercomPairingWords("ABCD-EFGJ", fp(one.der)), words);
 	});
 
+	test("a machine with no code waiting, or a release without pairing, is named as such and not as a wrong code", async () => {
+		// v5.5.0 answers its unknown pairing route with the same 401 as a machine where no code waits.
+		const b = await machineB();
+		const aHome = machineA();
+		const proof = await call(b.daemon.port, b.daemon.fingerprint, "POST", INTERCOM_PAIRING_ROUTES.proof, { body: {} });
+		assert.deepEqual([proof.status, (proof.body.error as { code: string }).code], [401, "unauthorized"]);
+		const link = await startIntercomLink(linkInput(aHome, b.daemon.port, "0000-0000"));
+		assert.equal(link.status, "unverified");
+		assert.match("message" in link ? link.message : "", / has no pairing code waiting: the code was used or expired, or its gentle-shell is too old to pair this way\. Start a new pairing there, or update it or link manually$/);
+		noPeers(aHome);
+	});
+
 	test("a relay with another certificate fails the pair proof: A aborts before redeeming and nothing is written", async () => {
 		const b = await machineB();
 		const aHome = machineA();

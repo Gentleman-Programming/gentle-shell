@@ -1,5 +1,5 @@
 import { isEnvFilePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
-import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbacksFile, setChain, writeFallbacksFile, type FallbackStep } from "../lib/model-fallback-store.ts";
+import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbacksFile, setChain, writeFallbacksFile, type FallbackStep, type FallbackChain } from "../lib/model-fallback-store.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -79,6 +79,7 @@ import type {
 	ToolResultEvent,
 	ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
+import { parseArgs } from "@earendil-works/pi-coding-agent";
 import { Text, isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { resolveGentlePiAgentHome, gentlePiConfigHome } from "../lib/agent-home.ts";
 import {
@@ -156,11 +157,11 @@ import {
 	type ProfilePinSource,
 	type ProfilePinStatus,
 } from "../lib/agent-profile-pin.ts";
-import { clearSessionProfileBinding, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
+import { type SessionProfileBinding, clearSessionProfileBinding, readSessionReviewerFallbacks, snapshotReviewerFallbacks, readSessionProfileBinding, readSessionProfileStartupNone, rememberSessionProfileLeftByNew, takeSessionProfileLeftByNew } from "../lib/session-profile-binding.ts";
 import { clearSessionProfileDrafts, sessionProfileDrafts, type ProfileBaseline, type ProfileDraftValues, type SessionProfileDraft } from "../lib/session-profile-drafts.ts";
 import { createSessionProfileIntegration, hasPendingSessionProfileSelection, readCurrentSessionProfileOutcome, runCurrentSessionProfileSelection, waitCurrentSessionProfileSelection, type SessionProfileLifecycleManager } from "../lib/session-profile-integration.ts";
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
-import { isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
+import { createSessionProfileStartupBind, isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
 import type { SessionProfileAppendOutcome, SessionProfileAttachment } from "../lib/session-profile-append-controller.ts";
 import { isSessionOwnStart } from "../lib/session-own-start.ts";
 import { freezeSessionProfileAtOwnStart, presentsEditedSnapshot, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveInheritedProfile, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
@@ -1639,10 +1640,10 @@ function renderOrchestratorPrompt(
 // gentle-pi#560 / gentle-ai#4056, #4057: Gentle AI stopped writing a
 // runtime-specific review execution contract into Pi's generated
 // APPEND_SYSTEM composition on 2026-08-01. This package now injects the
-// mirrored provider contract bundle's own `orchestration/pi.md` text
-// instead, read once from the package-local mirror
-// (contracts/review-provider-contract-mirror/) and cached as the fully
-// rendered fragment for the process lifetime. It is deliberately NOT folded
+// mirrored provider contract bundle's own `orchestration/pi.md` entry rule
+// instead, plus a pointer to the whole file (gentle-shell#2213), read once
+// from the package-local mirror (contracts/review-provider-contract-mirror/)
+// and cached as the rendered fragment for the process lifetime. It is deliberately NOT folded
 // into getOrchestratorPrompt/orchestratorPromptCache: that core prompt has its own byte budget (tests/orchestrator-budget.test.ts).
 const PROVIDER_CONTRACT_MIRROR_ROOT = join(PACKAGE_ROOT, "contracts", "review-provider-contract-mirror");
 const PROVIDER_CONTRACT_LOCK_FILE = "provider-contract.lock.json";
@@ -1652,7 +1653,7 @@ let reviewContractPromptFragmentCache: string | null | undefined;
 let reviewContractPromptMissingWarned = false;
 
 // Reads one mirrored bundle file after verifying its bytes against the lock's digest (gentle-ai R1/R3).
-function readVerifiedMirrorFile(mirrorRoot: string, bundlePath: string): { contractSemver: string; text: string } | null {
+function readVerifiedMirrorFile(mirrorRoot: string, bundlePath: string): { contractSemver: string; path: string; text: string } | null {
 	try {
 		const lockPath = join(mirrorRoot, PROVIDER_CONTRACT_LOCK_FILE);
 		const lock = JSON.parse(readFileSync(lockPath, "utf8")) as {
@@ -1666,7 +1667,7 @@ function readVerifiedMirrorFile(mirrorRoot: string, bundlePath: string): { contr
 		const rawBytes = readFileSync(filePath);
 		const actualSha256 = createHash("sha256").update(rawBytes).digest("hex");
 		if (!timingSafeEqual(Buffer.from(expectedSha256, "hex"), Buffer.from(actualSha256, "hex"))) return null;
-		return { contractSemver: lock.contract_semver, text: rawBytes.toString("utf8") };
+		return { contractSemver: lock.contract_semver, path: filePath, text: rawBytes.toString("utf8") };
 	} catch {
 		return null;
 	}
@@ -1675,10 +1676,27 @@ function readVerifiedMirrorFile(mirrorRoot: string, bundlePath: string): { contr
 // Verifies the mirrored orchestration/pi.md bytes against the lock's digest before injection (gentle-ai R1/R3).
 function readMirroredReviewContractFragment(mirrorRoot: string = PROVIDER_CONTRACT_MIRROR_ROOT): string | null {
 	const file = readVerifiedMirrorFile(mirrorRoot, `orchestration/${PI_MIRROR_RUNTIME}.md`);
-	if (file === null) return null;
-	const text = file.text.trim();
-	if (text.length === 0) return null;
-	return `## Gentle AI review execution contract (mirrored provider bundle ${file.contractSemver})\n\n${text}`;
+	const resident = file === null ? null : residentReviewContract(file.text);
+	if (file === null || resident === null) return null;
+	return `## Gentle AI review execution contract (mirrored provider bundle ${file.contractSemver})\n\n${resident}\n\n## Read the full review contract first\n\nOnly the entry rule is above. The whole contract (lens selection, lifecycle, consent, capture, correction and stop codes) is in \`${file.path}\`. Read that file in full before the first review operation (inspect, start, \`gentle_review_run\`, status, capture, acknowledge, recover, abandon), when resuming a review, and again after a compaction. If it cannot be read, start no review and ask the user to reinstall gentle-pi and restart the session.`;
+}
+
+// The verbatim part of the contract that stays in the prompt: title, preamble and the whole entry rule.
+// Null for any other layout, so the wrong part never stands in for it.
+function residentReviewContract(contract: string): string | null {
+	const [preamble, entryRule, ...rest] = contract.split(/\n(?=## )/);
+	if (!preamble!.startsWith("# ") || !/^## Entry rule\n\s*\S/.test(entryRule ?? "") || rest.length === 0) return null;
+	return `${preamble}\n${entryRule}`.trim();
+}
+
+const REVIEW_CONTRACT_UNAVAILABLE = "The Gentle AI review execution contract packaged with gentle-pi is missing, unreadable, fails digest verification, or has an unexpected layout, so no review can start. Reinstall gentle-pi and restart the session. A review already started can still be finished or released.";
+
+// The prompt only points at the contract, so a review that could not read it must not begin: refuse exactly
+// what the prompt refuses. Read on every call: the package can change after the session started. Judgment Day
+// START is not covered: it does not use this contract.
+function reviewContractRefusal(operation: ReviewControllerOperation): Record<string, unknown> | undefined {
+	if (readMirroredReviewContractFragment() !== null) return undefined;
+	return { operation, status: "blocked", outcome: "review-contract-unavailable", reason: REVIEW_CONTRACT_UNAVAILABLE, ...nativeStartPreAuthorityRejection() };
 }
 
 // gentle-ai R3: the harness ODD steps 1-7, the phase-reporting line, and the
@@ -1729,16 +1747,12 @@ function loadReviewContractPromptFragment(
 	ctx: Pick<ExtensionContext, "hasUI" | "ui">,
 	mirrorRoot: string = PROVIDER_CONTRACT_MIRROR_ROOT,
 ): string | null {
-	if (reviewContractPromptFragmentCache === undefined) {
-		reviewContractPromptFragmentCache = readMirroredReviewContractFragment(mirrorRoot);
-	}
+	// Only a good read is kept: START checks the file on every call, so a repaired package must also bring back the pointer.
+	reviewContractPromptFragmentCache ??= readMirroredReviewContractFragment(mirrorRoot);
 	if (reviewContractPromptFragmentCache === null && !reviewContractPromptMissingWarned) {
 		reviewContractPromptMissingWarned = true;
 		if (ctx.hasUI) {
-			ctx.ui.notify(
-				"Gentle AI review execution contract is unavailable: the mirrored provider bundle is missing, unreadable, or fails digest verification. Review preflight instructions will not be injected this session.",
-				"warning",
-			);
+			ctx.ui.notify(REVIEW_CONTRACT_UNAVAILABLE, "warning");
 		}
 	}
 	return reviewContractPromptFragmentCache;
@@ -3622,11 +3636,31 @@ function readReviewerModelConfig(cwd: string, sessionId: string | undefined, ses
 	return readReviewerRouting(cwd, sessionId, sessionCwd).config;
 }
 
+type ReviewerFallbacks = Readonly<Record<string, FallbackChain>>;
+
+function profileReviewerFallbacks(owner: string): ReviewerFallbacks | undefined {
+	const store = readFallbacksFile(fallbacksFilePath(gentleAiConfigHome()));
+	return store.status === "valid" ? store.file.profiles[owner] : undefined;
+}
+
+// Only a live attachment that witnessed startup can restore its original
+// destinations. A replayed session ID or matching profile name is not enough.
+const startupReviewerFallbacks = new WeakMap<SessionProfileAttachment, { binding: SessionProfileBinding; chains: ReviewerFallbacks }>();
+
+function freezeReviewerFallbacks(sessionId: string, startupAttachment?: SessionProfileAttachment): void {
+	const binding = readSessionProfileBinding(sessionId);
+	if (!binding) return;
+	const chains = Object.fromEntries(Object.entries(profileReviewerFallbacks(binding.name) ?? {}).filter(([role]) =>
+		role.startsWith("review-") && binding.modelProfiles[role]?.model));
+	snapshotReviewerFallbacks(sessionId, chains);
+	if (startupAttachment) startupReviewerFallbacks.set(startupAttachment, { binding, chains });
+}
+
 /**
  * The reviewer routing snapshot and the fixed name of where it came from, so a
  * fail-closed refusal can say which routing omitted the lens (gentle-shell#2163).
  */
-function readReviewerRouting(cwd: string, sessionId: string | undefined, sessionCwd: string = cwd): { config: AgentModelConfig; source: string } {
+function readReviewerRouting(cwd: string, sessionId: string | undefined, sessionCwd: string = cwd): { config: AgentModelConfig; source: string; fallbacks?: ReviewerFallbacks } {
 	const resolution = resolveSessionProfile({ sessionId, cwd: sessionCwd, configHome: gentleAiConfigHome() });
 	// A target in another Git repository keeps its own pin layers, as launches do.
 	const target = readProfilePinStatus(cwd)?.commonDir;
@@ -3637,9 +3671,19 @@ function readReviewerRouting(cwd: string, sessionId: string | undefined, session
 	// An explicit binding carries its full modelProfiles (orchestrator included) to
 	// the fallback below; sessionProfileRoutingAt role-routes it, and launches must
 	// never see the orchestrator key (gentle-shell#2742, section 8).
-	const routed = resolution.kind === "live" ? pinnedEffectiveModelConfig(cwd)
+	// Resolve the owner and its entries together. A profile-less frozen session
+	// cannot borrow the global chain, even when a later profile has the same model.
+	const targetOptions = { cwd, configHome: gentleAiConfigHome(), foreignRepository };
+	const pin = resolution.kind === "live" || (resolution.kind === "inherited" && !resolution.profile && foreignRepository)
+		? resolveProfilePin(targetOptions) : undefined;
+	const followed = resolution.kind === "follow" ? resolveInheritedProfile(targetOptions) : undefined;
+	const routed = resolution.kind === "live" ? pin?.modelProfiles
 		: resolution.kind === "explicit" ? resolution.modelProfiles
-		: sessionProfileRoutingAt(resolution, { cwd, configHome: gentleAiConfigHome(), foreignRepository });
+		: resolution.kind === "follow" ? followed?.modelProfiles
+		: resolution.profile ? sessionProfileRoutingAt(resolution, targetOptions) : pin?.modelProfiles;
+	const owner = resolution.kind === "explicit" ? resolution.name
+		: resolution.kind === "follow" ? followed?.name
+		: pin?.profile ?? (resolution.kind === "inherited" || resolution.profile?.origin === "global" ? resolution.profile?.name : undefined);
 	// Without a binding, pin or frozen profile the reviewer reads the global
 	// effective routing the models panel shows and launches use (gentle-shell#2163,
 	// #1731); an explicit snapshot stays whole and never borrows from it. It is
@@ -3661,7 +3705,16 @@ function readReviewerRouting(cwd: string, sessionId: string | undefined, session
 			?? (resolution.profile === undefined ? undefined : readFrozenDefaultOrchestrator(sessionId))
 		: undefined;
 	if (orchestrator !== undefined) config.orchestrator = { ...orchestrator };
-	return { config, source };
+	if (!owner) return { config, source };
+	const frozen = resolution.kind === "explicit" || (resolution.kind === "inherited" && resolution.profile !== undefined);
+	const chains = frozen ? readSessionReviewerFallbacks(sessionId) : profileReviewerFallbacks(owner);
+	if (!chains) return { config, source };
+	// A materialized global override may have replaced the active profile's
+	// assignment. It must not inherit that profile's alternate destinations.
+	const assigned = routed ?? (resolution.kind === "live" ? resolution.profile?.modelProfiles : undefined);
+	const fallbacks = Object.fromEntries(Object.entries(chains).filter(([role]) =>
+		role.startsWith("review-") && assigned?.[role]?.model && assigned[role].model === config[role]?.model));
+	return { config, source, fallbacks };
 }
 
 /** The routing in effect once the pin is set aside: what a global save materializes. */
@@ -4592,14 +4645,19 @@ interface RoutingFallbacks {
 function fileRoutingFallbacks(configHome: string): RoutingFallbacks {
 	const path = fallbacksFilePath(configHome);
 	let read = readFallbacksFile(path);
+	const current = (profile: string, key: string) => read.status === "valid" ? read.file.profiles[profile]?.[key] ?? [] : [];
 	return {
-		chain: (profile, key) => (read.status === "valid" ? read.file.profiles[profile]?.[key] ?? [] : []),
+		chain: current,
 		save: (profile, key, chain) => {
 			// Chains belong to saved profiles; a draft would leave them orphaned.
 			const profiles = readProfilesFileResult(profilesFilePath(configHome));
 			if (profiles.status !== "valid" || !hasOwnProfile(profiles.file.profiles, profile)) return `Save the profile first (s), then add its fallbacks.`;
+			const displayed = current(profile, key);
 			read = readFallbacksFile(path);
 			if (read.status === "invalid") return `${path} is malformed; fix or remove it first.`;
+			if (JSON.stringify(displayed) !== JSON.stringify(current(profile, key))) {
+				return "Fallback chain changed on disk. Reloaded the latest chain; review it before editing again.";
+			}
 			try {
 				writeFallbacksFile(path, setChain(read.status === "valid" ? read.file : emptyFallbacksFile(), profile, key, chain));
 			} catch (error) {
@@ -4920,6 +4978,7 @@ class RoutingTablePanel implements OverlayComponent {
 	private saveChain(chain: FallbackStep[], message: string): boolean {
 		const error = this.fallbacks?.save(this.profileName, this.chainKey(this.target), chain);
 		if (error) {
+			this.fallbackCursor = Math.min(this.fallbackCursor, Math.max(0, this.chain().length - 1));
 			this.say(error);
 			return false;
 		}
@@ -6333,8 +6392,8 @@ interface ProfilesPanelReport {
 	/** Set by the caller: a workflow toggle was saved in the same use-session action. */
 	workflowSaved?: boolean;
 	/**
-	 * Set by the caller: Make default also saves the shown draft. It runs on the
-	 * store read right before the claim, after the confirmation (#3739 S3).
+	 * Set by the caller: Make default also saves the shown draft. It runs
+	 * before the confirmation (#4036) and again on the store read for the claim (#3739 S3).
 	 */
 	saveDraft?: (current: AgentProfilesFile) => AgentProfilesFile;
 	/** The profile edits to confirm independently of the global routing diff. */
@@ -6489,8 +6548,8 @@ const runDirectly: PanelStep = (action) => action();
 
 /**
  * Make default (#3739 S3): the guarded global apply of the saved version, or of
- * the draft saved in the same write. The guard runs on the store read for the
- * claim, after any diff confirmation; `refused` is the conflict when another
+ * the draft saved in the same write. The guard runs before any diff confirmation
+ * (#4036) and again on the store read for the claim; `refused` is the conflict when another
  * session changed the profile since `displayed`, and `saved` says the draft is
  * now the stored definition.
  */
@@ -6553,7 +6612,7 @@ async function refreshSavedDefault(
 		const savedRevision = profileRevision(file, name);
 		let changedMeanwhile = false;
 		const applyReport: ProfilesPanelReport = {
-			// Check the revision after confirmation: never take back a concurrent default or edit.
+			// Check the revision again after confirmation: never take back a concurrent default or edit.
 			saveDraft: (current) => {
 				if (current.active === name && profileRevision(current, name) === savedRevision) return current;
 				changedMeanwhile = true;
@@ -6864,6 +6923,7 @@ async function runProfilesPanelAction(
 					return false;
 				}
 				const snapshot = outcome.state.binding;
+				freezeReviewerFallbacks(sessionId);
 				// The live switch applies only while this exact snapshot is still current.
 				const current = () => {
 					if (!owned()) return false;
@@ -6945,6 +7005,22 @@ async function runProfilesPanelAction(
 				}
 				ctx.ui.notify(pinNote, "info");
 				return file;
+			}
+			// Never ask to approve a diff of a version another session already replaced (#4036).
+			// The claim runs the same check again for a change made while the dialog is open.
+			const checkRevision = report.saveDraft ?? report.checkSavedProfile;
+			const stored = checkRevision === undefined ? undefined : readProfilesFileResult(path);
+			// An unreadable store is reported by the claim, which leaves it unchanged.
+			if (stored !== undefined && stored.status !== "invalid") {
+				try {
+					checkRevision?.(stored.status === "valid" ? stored.file : emptyProfilesFile());
+				} catch (error) {
+					ctx.ui.notify(
+						`el Gentleman could not update ${sanitizeTerminalText(path)}: ${profilesErrorMessage(error)}`,
+						"warning",
+					);
+					return file;
+				}
 			}
 			const normalized = cloneModelConfig(result.config);
 			const orchestratorEntry = readProfileOrchestrator(normalized);
@@ -7436,7 +7512,7 @@ async function runProfilesPanelAction(
 				result.source === "local"
 					? [
 						`el Gentleman pinned profile "${result.name}" for this clone in ${sanitizeTerminalText(pinPath)}.`,
-						"Subagent launches in this repository resolve that profile at launch; the orchestrator and every other repository keep their global routing. Choose Stop using in this repo in the profile menu (▾) to unpin.",
+						"New sessions in this repository start on that profile, orchestrator included; this session keeps its model, and other repositories keep their routing. Choose Stop using in this repo in the profile menu (▾) to unpin.",
 					].join("\n")
 					: [
 						`el Gentleman declared profile "${result.name}" for this worktree in ${sanitizeTerminalText(pinPath)}.`,
@@ -8261,6 +8337,11 @@ async function handleProfilesClear(ctx: ExtensionContext): Promise<void> {
 			);
 			return false;
 		}
+		const original = startupReviewerFallbacks.get(attachment);
+		if (original && typeof startup === "object" && owned() && isDeepStrictEqual(authority.binding, original.binding)
+			&& isDeepStrictEqual(readSessionProfileBinding(sessionId), original.binding)) {
+			snapshotReviewerFallbacks(sessionId, original.chains);
+		}
 		const what = prior.status === "bound" ? `session profile "${prior.binding.name}"` : prior.status === "cleared" ? "the recorded startup state" : "the unreadable session profile record";
 		const persistence = outcome.status === "persisted" ? "persisted in this session" : "not yet persisted; active only until detach or disk corroboration";
 		if (startup !== undefined) {
@@ -8471,14 +8552,15 @@ const REVIEW_CAPTURE_PARAMETERS = {
 			...REVIEW_JSON_ARGUMENT,
 			description: "JSON object or serialized exact copy of one complete provider-owned collect input from current STATUS; never compose or alter it.",
 		},
+		reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id if issued." },
 		reviewerRunAcknowledged: {
 			type: "boolean",
-			description: "Required only after the one-slot materialize reviewer forecast; authorizes exactly one Pi host-relay run.",
+			description: "Approve one Pi relay up to the forecast run count.",
 		},
 		correctionLines: {
 			type: "integer",
 			minimum: 1,
-			description: "Positive correction-line plan in diff lines: one replaced source line counts as two (one deletion plus one addition). A different unit from the provider's frozen logical correction budget. Accepted only for the selected provider correction-plan slot and within its exact bounds.",
+			description: "Correction-plan slot only: positive diff lines within provider bounds (replacement = 2), not the logical correction budget.",
 		},
 		workspaceRoot: {
 			type: "string",
@@ -8491,6 +8573,7 @@ interface ReviewCaptureParameters {
 	lineageId: string;
 	collectBinding: string;
 	reviewerRunAcknowledged?: boolean;
+	reviewerForecastId?: string;
 	correctionLines?: number;
 	workspaceRoot?: string;
 }
@@ -8502,7 +8585,8 @@ const REVIEW_CAPTURE_GROUP_PARAMETERS = {
 	properties: {
 		lineageId: { type: "string", minLength: 1, description: "Exact lineage from the current provider-issued collect transition." },
 		collectBindings: { type: "array", minItems: 1, items: REVIEW_JSON_ARGUMENT, description: "Ordered JSON objects or serialized exact copies of the complete current STATUS materialize reviewer collect set; never mix, reorder, or alter bindings." },
-		reviewerRunAcknowledged: { type: "boolean", description: "Required after the one group forecast; authorizes exactly the forecast reviewer runs." },
+		reviewerForecastId: { type: "string", description: "Echo cost_forecast.forecast_id if issued." },
+		reviewerRunAcknowledged: { type: "boolean", description: "Required after the one group forecast; authorizes up to the forecast reviewer runs." },
 		workspaceRoot: { type: "string", description: "Optional existing Git worktree root, confined as the controller's workspaceRoot." },
 	},
 } as const;
@@ -8511,6 +8595,7 @@ interface ReviewCaptureGroupParameters {
 	lineageId: string;
 	collectBindings: readonly string[];
 	reviewerRunAcknowledged?: boolean;
+	reviewerForecastId?: string;
 	workspaceRoot?: string;
 }
 
@@ -8717,19 +8802,21 @@ function parseReviewControllerParameters(value: unknown): ReviewControllerParame
 
 function parseReviewCaptureParameters(value: unknown): ReviewCaptureParameters {
 	if (!isRecord(value)) throw new Error("Review capture parameters must be an object");
-	const allowed = new Set(["lineageId", "collectBinding", "reviewerRunAcknowledged", "correctionLines", "workspaceRoot"]);
+	const allowed = new Set(["lineageId", "collectBinding", "reviewerRunAcknowledged", "reviewerForecastId", "correctionLines", "workspaceRoot"]);
 	const unexpected = Object.keys(value).find((key) => !allowed.has(key));
 	if (unexpected !== undefined) throw new Error(`Review capture does not accept ${unexpected}`);
 	if (!isCanonicalProcessString(value.lineageId)) throw new Error("Review capture requires an exact non-empty lineageId");
 	const { reviewerRunAcknowledged, correctionLines, workspaceRoot } = value;
 	const collectBinding = serializeReviewJsonArgument(value.collectBinding);
 	if (collectBinding.length === 0) throw new Error("Review capture requires a non-empty collectBinding");
+	if (value.reviewerForecastId !== undefined && (!isCanonicalProcessString(value.reviewerForecastId) || value.reviewerRunAcknowledged !== true)) throw new Error("reviewerForecastId requires acknowledgement and a non-empty string");
 	if (value.reviewerRunAcknowledged !== undefined && typeof value.reviewerRunAcknowledged !== "boolean") throw new Error("Review capture reviewerRunAcknowledged must be boolean");
 	if (value.correctionLines !== undefined && (typeof value.correctionLines !== "number" || !Number.isSafeInteger(value.correctionLines) || value.correctionLines < 1)) throw new Error("Review capture correctionLines must be a positive integer");
 	if (value.workspaceRoot !== undefined && typeof value.workspaceRoot !== "string") throw new Error("Review capture workspaceRoot must be a string");
 	return {
 		lineageId: value.lineageId,
 		collectBinding,
+		...(typeof value.reviewerForecastId === "string" ? { reviewerForecastId: value.reviewerForecastId } : {}),
 		...(typeof reviewerRunAcknowledged === "boolean" ? { reviewerRunAcknowledged } : {}),
 		...(typeof correctionLines === "number" ? { correctionLines } : {}),
 		...(typeof workspaceRoot === "string" ? { workspaceRoot } : {}),
@@ -8738,7 +8825,7 @@ function parseReviewCaptureParameters(value: unknown): ReviewCaptureParameters {
 
 function parseReviewCaptureGroupParameters(value: unknown): ReviewCaptureGroupParameters {
 	if (!isRecord(value)) throw new Error("Review capture group parameters must be an object");
-	const allowed = new Set(["lineageId", "collectBindings", "reviewerRunAcknowledged", "workspaceRoot"]);
+	const allowed = new Set(["lineageId", "collectBindings", "reviewerRunAcknowledged", "reviewerForecastId", "workspaceRoot"]);
 	const unexpected = Object.keys(value).find((key) => !allowed.has(key));
 	if (unexpected !== undefined) throw new Error(`Review capture group does not accept ${unexpected}`);
 	if (!isCanonicalProcessString(value.lineageId)) throw new Error("Review capture group requires an exact non-empty lineageId");
@@ -8746,11 +8833,13 @@ function parseReviewCaptureGroupParameters(value: unknown): ReviewCaptureGroupPa
 	const { reviewerRunAcknowledged, workspaceRoot } = value;
 	const collectBindings = value.collectBindings.map(serializeReviewJsonArgument);
 	if (collectBindings.some((binding) => binding.length === 0)) throw new Error("Review capture group requires non-empty collectBindings");
+	if (value.reviewerForecastId !== undefined && (!isCanonicalProcessString(value.reviewerForecastId) || value.reviewerRunAcknowledged !== true)) throw new Error("reviewerForecastId requires acknowledgement and a non-empty string");
 	if (value.reviewerRunAcknowledged !== undefined && typeof value.reviewerRunAcknowledged !== "boolean") throw new Error("Review capture group reviewerRunAcknowledged must be boolean");
 	if (value.workspaceRoot !== undefined && typeof value.workspaceRoot !== "string") throw new Error("Review capture group workspaceRoot must be a string");
 	return {
 		lineageId: value.lineageId,
 		collectBindings,
+		...(typeof value.reviewerForecastId === "string" ? { reviewerForecastId: value.reviewerForecastId } : {}),
 		...(typeof reviewerRunAcknowledged === "boolean" ? { reviewerRunAcknowledged } : {}),
 		...(typeof workspaceRoot === "string" ? { workspaceRoot } : {}),
 	};
@@ -10633,7 +10722,7 @@ function reviewHostRelayFailureReport(error: ReviewHostRelayError): Record<strin
 // gentle-shell#2163: a caller that knows where the snapshot came from passes
 // it, so the relay's refusal names the routing source and whether the entry
 // is missing or only lacks a model.
-function reviewHostRelaySelection(lens: string | undefined, config: AgentModelConfig, source?: string): { selection?: string; thinking?: string; tier?: AgentRoutingEntry["tier"]; routingKey: string; routingSource?: string; routingEntryMissing?: boolean } {
+function reviewHostRelaySelection(lens: string | undefined, config: AgentModelConfig, source?: string, chains?: ReviewerFallbacks): { selection?: string; fallbacks?: FallbackChain; thinking?: string; tier?: AgentRoutingEntry["tier"]; routingKey: string; routingSource?: string; routingEntryMissing?: boolean } {
 	const routingKey = lens === undefined || lens.length === 0 ? "review capture" : lens.startsWith("review-") ? lens : `review-${lens}`;
 	const entry = config[routingKey];
 	let model = typeof entry === "object" && entry !== null && typeof (entry as AgentRoutingEntry).model === "string" && (entry as AgentRoutingEntry).model!.length > 0 ? (entry as AgentRoutingEntry).model : undefined;
@@ -10666,6 +10755,8 @@ function reviewHostRelaySelection(lens: string | undefined, config: AgentModelCo
 	}
 	return {
 		...(model === undefined ? {} : { selection: model }),
+		// Neither a wildcard nor an inherited orchestrator is a role-specific assignment.
+		...(entry?.model && chains?.[routingKey]?.length ? { fallbacks: chains[routingKey] } : {}),
 		...(thinking === undefined ? {} : { thinking }),
 		...(entry?.tier === undefined ? {} : { tier: entry.tier }),
 		routingKey,
@@ -10809,9 +10900,45 @@ function reviewerAuthorityBlocked(tool: string, manager: SessionProfileLifecycle
 	}
 }
 
+// A boolean acknowledgement predates fallback chains. It must not silently
+// authorize extra attempts after a binding, session or routing change. Store
+// only bounded digests; restart and eviction require a fresh forecast.
+const pendingReviewerForecasts = new Map<string, { id: string; plan: string }>();
+function reviewerRunPlan(slots: readonly Pick<ReviewHostRelaySlot, "routingKey" | "lens">[],
+	routing: ReturnType<typeof readReviewerRouting>, acknowledged: boolean | undefined, binding: unknown[], forecastId?: string) {
+	const launches = slots.map(slot => reviewHostRelaySelection(slot.routingKey ?? slot.lens, routing.config, routing.source, routing.fallbacks));
+	const modelRuns = launches.reduce((sum, launch) => sum + 1
+		+ (launch.fallbacks?.filter(step => step.model !== launch.selection).length ?? 0), 0);
+	const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+	const key = digest(binding);
+	const previous = pendingReviewerForecasts.get(key);
+	const plan = digest(launches);
+	const extra = modelRuns > slots.length;
+	const forecast = (id: string) => ({
+		authorized: false, modelRuns, launches, forecastId: id,
+		next_action: `Review this forecast before proceeding. To accept, repeat the exact same tool and binding(s) with reviewerRunAcknowledged: true and reviewerForecastId: "${id}" from cost_forecast.forecast_id. This ID is single-use. If another forecast replaces it, review that forecast and use only its ID.`,
+	});
+	const matching = previous !== undefined && previous.id === forecastId && previous.plan === plan;
+	const authorized = acknowledged === true && (extra ? matching : forecastId === undefined);
+	if (authorized || !extra) pendingReviewerForecasts.delete(key);
+	if (!authorized && extra) {
+		// A stale acknowledgement must not consume a concurrent caller's forecast.
+		if (acknowledged && previous?.plan === plan) return forecast(previous.id);
+		const id = randomUUID();
+		pendingReviewerForecasts.delete(key);
+		if (pendingReviewerForecasts.size >= 256) pendingReviewerForecasts.delete(pendingReviewerForecasts.keys().next().value!);
+		pendingReviewerForecasts.set(key, { id, plan });
+		return forecast(id);
+	}
+	return { authorized, modelRuns, launches, forecastId: undefined, next_action: !authorized && forecastId !== undefined
+		? "Review this replacement forecast. To accept, repeat the exact same tool and binding(s) with reviewerRunAcknowledged: true and omit reviewerForecastId."
+		: undefined };
+}
+
 /** Relay one bound capture and preserve execution facts through admission or closure. */
 async function executeReviewHostRelayCapture(
 	slot: ReviewHostRelaySlot,
+	launch: ReturnType<typeof reviewHostRelaySelection>,
 	nativeReviewCli: NativeReviewCli,
 	cwd: string,
 	binding: ReviewLastEventClosureBinding,
@@ -10826,8 +10953,6 @@ async function executeReviewHostRelayCapture(
 	reviewerSessionId?: string,
 	implicitWorkspaceRoot?: string,
 	getReviewerTransport?: () => ReviewHostRelayRequest["reviewerTransport"],
-	// The session's own directory, so a review of another repository routes like a launch there.
-	sessionCwd: string = cwd,
 ): Promise<Record<string, unknown>> {
 	try {
 		if (slot.submission === undefined) {
@@ -10838,31 +10963,16 @@ async function executeReviewHostRelayCapture(
 			);
 		}
 		const reviewerTransport = getReviewerTransport?.();
-		const result = await activeReviewHostRelayRunner((() => {
-			// gentle-pi#311 P2 / P3: the lens's (or, for a v9 host-mediated role
-			// slot, the fixed review-refuter/review-validator routing key's)
-			// user-owned completion selection rides the request alongside the
-			// live model registry; the relay validates and refuses a missing
-			// registry or a routing entry with no configured model typed before
-			// anything launches, never a fallback to a child.
-			// gentle-shell#1544: a repository profile pin re-anchors the whole reviewer
-			// routing, so the relay resolves the pinned profile wholesale before the
-			// global routing. A pin that omits a required role stays omitted: the
-			// typed reviewer-config-invalid refusal below is fail-closed, never a
-			// silent per-role fallback to another account's routing.
-			const reviewerRouting = readReviewerRouting(cwd, reviewerSessionId, sessionCwd);
-			const launch = reviewHostRelaySelection(slot.routingKey ?? slot.lens, reviewerRouting.config, reviewerRouting.source);
-			return {
-				captureArgumentTokens: slot.captureArgumentTokens,
-				targetCwd: cwd,
-				submission: slot.submission,
-				...launch,
-				...(modelRegistry === undefined ? {} : { reviewerRegistry: modelRegistry }),
-				...(reviewerSessionId === undefined ? {} : { reviewerSessionId }),
-				...(reviewerTransport === undefined ? {} : { reviewerTransport }),
-				...(signal === undefined ? {} : { signal }),
-			};
-		})());
+		const result = await activeReviewHostRelayRunner({
+			captureArgumentTokens: slot.captureArgumentTokens,
+			targetCwd: cwd,
+			submission: slot.submission,
+			...launch,
+			...(modelRegistry === undefined ? {} : { reviewerRegistry: modelRegistry }),
+			...(reviewerSessionId === undefined ? {} : { reviewerSessionId }),
+			...(reviewerTransport === undefined ? {} : { reviewerTransport }),
+			...(signal === undefined ? {} : { signal }),
+		});
 		const hostRelay = {
 			transport: "pi_host_relay",
 			...(slot.lens === undefined ? {} : { lens: slot.lens }),
@@ -11521,23 +11631,28 @@ async function executeReviewCaptureOperationImpl(
 	const hostRelaySlots = reviewHostRelaySlots([selected.input]);
 	if (hostRelaySlots.length === 1) {
 		if (parameters.correctionLines !== undefined) return captureBindingRejected("correctionLines is valid only for a correction-plan capture");
-		if (parameters.reviewerRunAcknowledged !== true) {
+		if (parameters.reviewerRunAcknowledged === true) {
+			const blocked = reviewerAuthorityBlocked("gentle_review_capture", sessionManager);
+			if (blocked !== undefined) return blocked;
+		}
+		const plan = reviewerRunPlan(hostRelaySlots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
+			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding], parameters.reviewerForecastId);
+		if (!plan.authorized) {
 			return {
 				tool: "gentle_review_capture",
 				status: "blocked",
 				outcome: "reviewer-model-run-forecast",
+				...(plan.next_action ? { next_action: plan.next_action } : {}),
 				cost_forecast: {
 					transport: "pi_host_relay",
-					model_runs: 1,
+					model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}),
 					lenses: hostRelaySlots[0]!.lens === undefined ? [] : [hostRelaySlots[0]!.lens],
 				},
 				mutation_performed: false,
 				mutation_outcome: "none",
 			};
 		}
-		const blocked = reviewerAuthorityBlocked("gentle_review_capture", sessionManager);
-		if (blocked !== undefined) return blocked;
-		return withCorrectionTarget(await executeReviewHostRelayCapture(hostRelaySlots[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport, sessionCwd));
+		return withCorrectionTarget(await executeReviewHostRelayCapture(hostRelaySlots[0]!, plan.launches[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport));
 	}
 
 	// gentle-pi#311 P3: gentle-ai's v9 contract renders the refuter and
@@ -11549,14 +11664,19 @@ async function executeReviewCaptureOperationImpl(
 	const hostMediatedRoleSlots = reviewHostMediatedRoleSlots([selected.input]);
 	if (hostMediatedRoleSlots.length === 1) {
 		if (parameters.correctionLines !== undefined) return captureBindingRejected("correctionLines is valid only for a correction-plan capture");
-		if (parameters.reviewerRunAcknowledged !== true) {
+		if (parameters.reviewerRunAcknowledged === true) {
+			const blocked = reviewerAuthorityBlocked("gentle_review_capture", sessionManager);
+			if (blocked !== undefined) return blocked;
+		}
+		const plan = reviewerRunPlan(hostMediatedRoleSlots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
+			parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBinding], parameters.reviewerForecastId);
+		if (!plan.authorized) {
 			return { tool: "gentle_review_capture", status: "blocked", outcome: "reviewer-model-run-forecast",
-    cost_forecast: { transport: "pi_host_relay", model_runs: 1, roles: [hostMediatedRoleSlots[0]!.routingKey] },
+    ...(plan.next_action ? { next_action: plan.next_action } : {}),
+    cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}), roles: [hostMediatedRoleSlots[0]!.routingKey] },
     mutation_performed: false, mutation_outcome: "none" };
 		}
-		const blocked = reviewerAuthorityBlocked("gentle_review_capture", sessionManager);
-		if (blocked !== undefined) return blocked;
-		return withCorrectionTarget(await executeReviewHostRelayCapture(hostMediatedRoleSlots[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport, sessionCwd));
+		return withCorrectionTarget(await executeReviewHostRelayCapture(hostMediatedRoleSlots[0]!, plan.launches[0]!, nativeReviewCli, cwd, selected.binding, retainedUntrackedSelections, route, signal, modelRegistry, reviewerSessionId, implicitWorkspaceRoot, getReviewerTransport));
 	}
 
 	if (selected.input.captureOperation === "review.capture-correction-plan") {
@@ -11668,27 +11788,29 @@ async function executeReviewCaptureGroupOperationImpl(
 	const { cwd, implicitWorkspaceRoot, status, route, freshStatus } = preparedContext;
 	const group = selectExactReviewCaptureGroup(status, parameters.lineageId, canonicalBindings);
 	if (!isSelectedReviewCaptureGroup(group)) return group;
-	if (parameters.reviewerRunAcknowledged !== true) {
+	if (parameters.reviewerRunAcknowledged === true) {
+		const blocked = reviewerAuthorityBlocked("gentle_review_capture_group", sessionManager);
+		if (blocked !== undefined) return blocked;
+	}
+	const plan = reviewerRunPlan(group.slots, readReviewerRouting(cwd, reviewerSessionId, sessionCwd),
+		parameters.reviewerRunAcknowledged, [cwd, reviewerSessionId, parameters.lineageId, canonicalBindings], parameters.reviewerForecastId);
+	if (!plan.authorized) {
 		return {
 			tool: "gentle_review_capture_group",
 			status: "blocked",
 			outcome: "reviewer-model-run-forecast",
-			cost_forecast: { transport: "pi_host_relay", model_runs: group.slots.length, lenses: group.slots.map((slot) => slot.lens).filter((lens): lens is string => lens !== undefined) },
+			...(plan.next_action ? { next_action: plan.next_action } : {}),
+			cost_forecast: { transport: "pi_host_relay", model_runs: plan.modelRuns, ...(plan.forecastId ? { forecast_id: plan.forecastId } : {}), lenses: group.slots.map((slot) => slot.lens).filter((lens): lens is string => lens !== undefined) },
 			mutation_performed: false,
 			mutation_outcome: "none",
 		};
 	}
-	const blocked = reviewerAuthorityBlocked("gentle_review_capture_group", sessionManager);
-	if (blocked !== undefined) return blocked;
-	// Resolve session-over-pin-over-global once for the entire reviewer group,
-	// so every slot uses the same complete routing snapshot.
-	const reviewerRouting = readReviewerRouting(cwd, reviewerSessionId, sessionCwd);
 	const reviewerTransport = getReviewerTransport?.();
-	const requests: readonly ReviewHostRelayRequest[] = group.slots.map((slot) => ({
+	const requests: readonly ReviewHostRelayRequest[] = group.slots.map((slot, index) => ({
 		captureArgumentTokens: slot.captureArgumentTokens,
 		targetCwd: cwd,
 		submission: slot.submission!,
-		...reviewHostRelaySelection(slot.lens, reviewerRouting.config, reviewerRouting.source),
+		...plan.launches[index]!,
 		...(modelRegistry === undefined ? {} : { reviewerRegistry: modelRegistry }),
 		...(reviewerSessionId === undefined ? {} : { reviewerSessionId }),
 		...(reviewerTransport === undefined ? {} : { reviewerTransport }),
@@ -12325,6 +12447,9 @@ async function executeReviewControllerOperationImpl(
 			cleanupPendingReviewConsent(pending, pendingReviewConsentRegistry, owningSession);
 			return { ...nativeStartRejection("request-context-sensitive-path"), operation: parameters.operation };
 		}
+		// A grant creates the lineage; a decline stays available.
+		const contractRefusal = input.answer === "granted" ? reviewContractRefusal(parameters.operation) : undefined;
+		if (contractRefusal !== undefined) return contractRefusal;
 		if (nativeReviewCli?.answerConsent === undefined) throw new Error("Native review consent follow-up is unavailable");
 		if (!consumePendingReviewConsent(pending, pendingReviewConsentRegistry, owningSession)) {
 			const stale = staleConsentBindingDiagnostics(
@@ -12632,6 +12757,9 @@ async function executeReviewControllerOperationImpl(
 			} catch (error) {
 				return nativeOperationFailure(parameters.operation, error);
 			}
+			// Existing authority already returned above, so only a new review is refused.
+			const contractRefusal = reviewContractRefusal(parameters.operation);
+			if (contractRefusal !== undefined) return contractRefusal;
 			// gentle-pi#323: the replay key must fold in the current candidate
 			// content identity. Without it, a second START with identical
 			// {cwd, lineageId, input, inputPath} reuses a still-live (never
@@ -12910,6 +13038,9 @@ export const __testing = {
 	resolveReviewModeGate,
 	readEffectiveModelConfig,
 	readReviewerModelConfig,
+	readReviewerRouting,
+	freezeReviewerFallbacks,
+	reviewerRunPlan,
 	reviewHostRelaySelection,
 	readEffectiveModelConfigAsync,
 	followRenamedPin,
@@ -13361,7 +13492,7 @@ function createGentleAiExtensionForTesting(
 		description: "Capture one complete provider-issued materialize reviewer group: validates the exact ordered current collect set, forecasts its bounded model cost, runs reviewers concurrently, admits outputs one at a time in provider order.",
 		promptSnippet: "Use one complete exact current STATUS materialize reviewer group; acknowledge its forecast before the grouped run.",
 		promptGuidelines: [
-			"Pass only lineageId, the complete ordered collectBindings array from one current STATUS result, and reviewerRunAcknowledged after its forecast. Never mix, reorder, duplicate, or partially select bindings.",
+			"Use lineageId and all collectBindings exactly once in current STATUS order. Acknowledge with reviewerRunAcknowledged and reviewerForecastId if issued.",
 			"The group rechecks STATUS before every provider-ordered submission and stops on a closure, correction, drift, or uncertain capture outcome; it never follows another transition or replays a prepared output."
 		],
 		parameters: REVIEW_CAPTURE_GROUP_PARAMETERS,
@@ -13406,7 +13537,7 @@ function createGentleAiExtensionForTesting(
 		promptSnippet: "Use one exact current STATUS collectBinding for one ordinary native capture; call fresh STATUS before every additional capture.",
 		promptGuidelines: [
 			"Pass only lineageId, the JSON-serialized exact collectBinding from current STATUS, and the route-specific optional acknowledgement or correctionLines value. Never compose provider argument tokens, prompts, results, verdicts, or lens arrays.",
-			"A materialize reviewer slot first forecasts one model run; re-submit that same exact binding with reviewerRunAcknowledged: true to authorize one host relay. Correction-plan slots require correctionLines inside the provider-issued bounds, counted in diff lines (one replaced source line is one deletion plus one addition) \u2014 a different unit from the frozen logical correction budget. Refuter or targeted-validator slots forecast and run the same way when the provider renders them host-mediated; an older provider's self-contained vector still executes exactly once as provider-rendered.",
+			"Reviewer forecast includes fallbacks. Repeat the exact binding with reviewerRunAcknowledged: true and reviewerForecastId from cost_forecast.forecast_id if present. Same for host-mediated refuters and targeted validators; execute legacy vectors once as rendered. Correction-plan slots need correctionLines in provider bounds: diff lines (replacement = 2), not the frozen logical correction budget.",
 			"A native terminal closure or nonterminal capture returns directly. Do not expect automatic STATUS, FINALIZE, receipt, delivery, or another capture; call fresh STATUS before any next capture.",
 		],
 		parameters: REVIEW_CAPTURE_PARAMETERS,
@@ -13731,6 +13862,16 @@ function createGentleAiExtensionForTesting(
 				startupProfile = readSessionProfileOwnStartup(profileSessionId);
 				// A3: the session records the startup state it freezes, at the same moment.
 				appendSessionProfileStartupRecord(profileSession.attachment, startupProfile, ctx.sessionManager, permissionEnvironment);
+				if (startupProfile && startupProfile !== "none") {
+					const authority = readSessionProfileAuthority(ctx.sessionManager);
+					// Compare the same normalized route shape the startup record stores
+					// (e.g. an omitted thinking level is not an own property).
+					const recorded = createSessionProfileStartupBind(startupProfile.origin, startupProfile.name, startupProfile.modelProfiles);
+					if (authority.available && authority.binding?.origin === recorded.origin &&
+						authority.binding.name === recorded.name && isDeepStrictEqual(authority.binding.modelProfiles, recorded.modelProfiles)) {
+						freezeReviewerFallbacks(profileSessionId, profileSession.attachment);
+					}
+				}
 			}
 		} catch { /* The startup state stays unknown. */ }
 		const left = takeSessionProfileLeftByNew(ctx.sessionManager?.getSessionFile?.());
@@ -13760,9 +13901,13 @@ function createGentleAiExtensionForTesting(
 			// nor leave the outcome unreported. Checked before and after the await.
 			try {
 				if (!current()) return;
+				// #4035: Pi does not tell extensions that `--model` chose the model, so read
+				// it as Pi does. It wins for the whole run, like Pi keeps it across /new.
 				const note = orchestrator?.model
-					? await switchLiveOrchestrator(ctx, pi, orchestrator, current)
-						|| "\nThe profile's orchestrator model is invalid; this session keeps its current model."
+					? parseArgs(process.argv.slice(2)).model
+						? "\n--model was given, so this session keeps that model instead of the profile's orchestrator."
+						: await switchLiveOrchestrator(ctx, pi, orchestrator, current)
+							|| "\nThe profile's orchestrator model is invalid; this session keeps its current model."
 					: `\nprofile "${startupProfile.name}" has no orchestrator model; this session keeps its current model.`;
 				if (!current()) return;
 				// A headless session (pi -p) has no notify surface: the startup note

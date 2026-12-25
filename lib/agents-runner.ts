@@ -18,7 +18,7 @@ import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
 import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
 import { ParentStandingReviewPermissionBroker } from "./review-session-standing-permission-ipc.ts";
-import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
+import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AgentEndEvent, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
 
@@ -66,6 +66,7 @@ export interface PiCommand {
 export interface RunnerDeps {
 	spawn: Spawn;
 	now(): number;
+	monotonicNow?(): number;
 	schedule(fn: () => void, ms: number): () => void;
 	pi: PiCommand;
 	resolvePi?(): PiCommand;
@@ -229,6 +230,7 @@ export interface RunningTool {
 }
 
 interface LiveTask {
+	lastAssistant?: AgentEndEvent;
 	child: ChildLike;
 	sawRunEvent: boolean;
 	/** A gentle-ai-verify child: bounded by the verification budget and asked for a verdict before it is stopped (S18). */
@@ -241,6 +243,7 @@ interface LiveTask {
 	cancelVerdict: () => void;
 	/** The category of the last failed final response, for the fallback decision. */
 	errorCategory?: TerminalErrorCategory;
+	loginOnly?: true;
 	/** Models this run already used or tried, so a chain never loops. */
 	triedModels?: Set<string>;
 	observations?: ChildObservationBuffer;
@@ -652,15 +655,144 @@ function rpcNodeArgs(pi: PiCommand): string[] {
 	return ["--wasm-caching-timeout-ms=0", ...pi.args];
 }
 
+// Never persist an arbitrary event label supplied by a child.
+const RPC_EVENT_TYPES = new Set([
+	"response", "message_update", "message_end", "turn_end", "agent_end", "agent_settled",
+	"tool_execution_start", "tool_execution_update", "tool_execution_end", "extension_ui_request",
+	"auto_retry_start", "extension_error",
+]);
+
 // Allow multi-MiB tool results and agent_end snapshots, but bound each
 // child's unfinished frame. Count wire bytes before LF (including any CR).
 const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
 
 class RpcLineTooLongError extends RangeError {
-	constructor() {
-		super("RPC line exceeds " + MAX_RPC_LINE_BYTES + " bytes");
+	constructor(reason = "") {
+		super("RPC line exceeds " + MAX_RPC_LINE_BYTES + " bytes" + reason);
 		this.name = "RpcLineTooLongError";
 	}
+}
+
+function snapshotCandidate(raw: Record<string, unknown>, previous?: AgentEndEvent): AgentEndEvent | undefined {
+	switch (raw.type) {
+		case "message_end": {
+			const message = raw.message as Record<string, unknown> | undefined;
+			if (message?.role !== "assistant" || typeof message.stopReason !== "string"
+				|| !["stop", "length", "error", "aborted"].includes(message.stopReason)) return;
+			const [end] = normalizeRpcEvent({ type: "agent_end", messages: [message] });
+			if (end?.type !== TASK_EVENT.AGENT_END || end.outcome === "empty") return;
+			// Detach string slices from the potentially much larger source frame.
+			return structuredClone(end);
+		}
+		case "auto_retry_end":
+			// Pi announces retry success after the new assistant message_end.
+			return raw.success === true && previous?.outcome === "success" ? previous : undefined;
+		case "agent_start": case "turn_start": case "message_start": case "message_update":
+		case "auto_retry_start": case "agent_end": case "agent_settled":
+			return;
+		default:
+			return typeof raw.type === "string" ? previous : undefined;
+	}
+}
+
+// Only Pi's compact aggregate has a redundant terminal message. Match its
+// envelope on the wire; never decode a discarded transcript or its images.
+const SNAPSHOT_PREFIX = Buffer.from('{"type":"agent_end","messages":[{');
+const RETRY_END = Buffer.from(',"willRetry":true}');
+const SNAPSHOT_ENDS = [Buffer.from('}'), RETRY_END, Buffer.from(',"willRetry":false}')];
+const SNAPSHOT_TAIL = Math.max(...SNAPSHOT_ENDS.map(end => end.length)) + 1; // optional CR
+
+// Scan compact JSON once, without materializing strings or building a tree.
+// Only the actual end of messages can introduce the optional retry field.
+class SnapshotDrain {
+	private readonly closers = ["]", "}"]; // already opened by SNAPSHOT_PREFIX
+	private expect: "firstKey" | "key" | "colon" | "firstValue" | "value" | "separator" = "firstKey";
+	private quoted = false;
+	private escaped = false;
+	private unicode = 0;
+	private primitive = "";
+	private readonly tail = Buffer.alloc(SNAPSHOT_TAIL);
+	private used = 0;
+
+	push(bytes: Buffer, start: number, end: number): boolean {
+		for (let i = start; i < end; i++) {
+			const byte = bytes[i];
+			if (!this.closers.length) {
+				if (this.used === this.tail.length) return false;
+				this.tail[this.used++] = byte;
+			} else if (this.quoted) {
+				if (this.unicode) {
+					if (!/[0-9a-fA-F]/.test(String.fromCharCode(byte))) return false;
+					this.unicode--;
+				} else if (this.escaped) {
+					this.escaped = false;
+					if (byte === 117) this.unicode = 4; // \u
+					else if (!'"\\/bfnrt'.includes(String.fromCharCode(byte))) return false;
+				} else if (byte === 92) this.escaped = true;
+				else if (byte === 34) this.quoted = false;
+				else if (byte < 32) return false;
+			} else if (!this.structure(String.fromCharCode(byte))) return false;
+		}
+		return true;
+	}
+
+	private structure(char: string): boolean {
+		const close = this.closers.at(-1);
+		if (this.primitive) {
+			if (char !== "," && char !== close) return this.appendPrimitive(char);
+			if (!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(this.primitive)) return false;
+			this.primitive = "";
+		}
+		if (char === close && (this.expect === "separator" || this.expect === "firstKey" || this.expect === "firstValue")) {
+			this.closers.pop();
+			this.expect = "separator";
+			return true;
+		}
+		switch (this.expect) {
+			case "separator":
+				if (char !== ",") return false;
+				this.expect = close === "}" ? "key" : "value";
+				return true;
+			case "firstKey": case "key":
+				if (char !== '"') return false;
+				this.quoted = true;
+				this.expect = "colon";
+				return true;
+			case "colon":
+				this.expect = "value";
+				return char === ":";
+			case "firstValue": case "value":
+				if (this.closers.length === 1 && char !== "{") return false;
+				if (char === "{" || char === "[") {
+					if (this.closers.length >= 512) return false;
+					this.closers.push(char === "{" ? "}" : "]");
+					this.expect = char === "{" ? "firstKey" : "firstValue";
+					return true;
+				}
+				this.expect = "separator";
+				if (char !== '"') return this.appendPrimitive(char);
+				this.quoted = true;
+				return true;
+		}
+	}
+
+	private appendPrimitive(char: string): boolean {
+		// Compact JSON.stringify numbers, booleans and null all fit in 32 bytes.
+		if (this.primitive.length >= 32) return false;
+		this.primitive += char;
+		return true;
+	}
+
+	ending(): Buffer | undefined {
+		if (this.closers.length) return;
+		const tail = this.tail.subarray(0, this.tail[this.used - 1] === 13 ? this.used - 1 : this.used);
+		return SNAPSHOT_ENDS.find(end => tail.equals(end));
+	}
+}
+
+interface SnapshotRecovery {
+	invalid(): void;
+	omitted(willRetry: boolean): void;
 }
 
 // RPC framing is strict JSONL: LF only, optional CR. Lines that do not parse
@@ -672,7 +804,11 @@ export class JsonLines {
 	private highSurrogate = "";
 	private readonly onValue: (value: unknown) => void;
 
-	constructor(onValue: (value: unknown) => void) {
+	private readonly recovery?: SnapshotRecovery;
+	private draining?: SnapshotDrain;
+
+	constructor(onValue: (value: unknown) => void, recovery?: SnapshotRecovery) {
+		this.recovery = recovery;
 		this.onValue = onValue;
 	}
 
@@ -696,10 +832,27 @@ export class JsonLines {
 			const lf = chunk.indexOf(10, start);
 			const end = lf < 0 ? chunk.length : lf;
 			const size = this.used + end - start;
-			if (size > MAX_RPC_LINE_BYTES) {
-				this.failed = true;
-				this.pending = Buffer.alloc(0);
-				throw new RpcLineTooLongError();
+			if (this.draining || size > MAX_RPC_LINE_BYTES) {
+				if (!this.draining) {
+					if (!this.recovery) this.fail();
+					const prefix = Buffer.concat([this.pending.subarray(0, this.used), chunk.subarray(start, end)], SNAPSHOT_PREFIX.length);
+					if (!prefix.equals(SNAPSHOT_PREFIX)) this.fail();
+					this.draining = new SnapshotDrain();
+					if (!this.draining.push(this.pending, SNAPSHOT_PREFIX.length, this.used)) this.fail(": incomplete agent_end snapshot");
+					start += Math.max(0, SNAPSHOT_PREFIX.length - this.used);
+					this.pending = Buffer.alloc(0);
+					this.used = 0;
+				}
+				if (!this.draining.push(chunk, start, end)) this.fail(": incomplete agent_end snapshot");
+				if (lf < 0) return;
+				const ending = this.draining.ending();
+				if (!ending) {
+					this.fail(": incomplete agent_end snapshot");
+				}
+				this.draining = undefined;
+				this.recovery!.omitted(ending === RETRY_END);
+				start = lf + 1;
+				continue;
 			}
 
 			let line: string;
@@ -719,11 +872,20 @@ export class JsonLines {
 			try {
 				value = JSON.parse(line);
 			} catch (error) {
-				if (error instanceof SyntaxError) continue;
+				if (error instanceof SyntaxError) {
+					this.recovery?.invalid();
+					continue;
+				}
 				throw error;
 			}
 			this.onValue(value);
 		}
+	}
+
+	private fail(reason?: string): never {
+		this.failed = true;
+		this.pending = Buffer.alloc(0);
+		throw new RpcLineTooLongError(reason);
 	}
 
 	// Grow geometrically; never retain a view of a larger input chunk.
@@ -958,6 +1120,7 @@ export class AgentRunner {
 		void this.send(id, { type: "abort" }).then((response) => {
 			if (this.live.get(id) !== live || live.terminal || live.interrupt !== interrupt) return;
 			live.interrupt = undefined;
+			live.lastAssistant = undefined;
 			const text = interrupt.messages.join("\n\n");
 			if (response.success === false) {
 				this.steer(id, text);
@@ -1189,14 +1352,38 @@ export class AgentRunner {
 				this.demandVerdict(id, live, VERIFY_BUDGET_MESSAGE, `verification budget of ${Math.round(budget / 60_000)} min exhausted; no verdict ${VERDICT_GRACE_MS / 60_000} min after asking for one`);
 			}, budget);
 		}
-		const lines = new JsonLines((value) => this.receive(id, request, value));
+		const rpc = { stage: "frame" };
+		let failedEvent = "unknown";
+		const receive = (value: unknown, recovered?: AgentEndEvent) => {
+			try {
+				this.receive(id, request, value, rpc, recovered);
+				rpc.stage = "frame";
+			} catch (error) {
+				const type = (value as { type?: unknown } | null)?.type;
+				if (typeof type === "string" && RPC_EVENT_TYPES.has(type)) failedEvent = type;
+				throw error;
+			}
+		};
+		const lines = new JsonLines(receive, {
+			invalid: () => { live.lastAssistant = undefined; },
+			omitted: (willRetry) => {
+				if (live.terminal || this.live.get(id) !== live) return;
+				if (!live.lastAssistant || (willRetry && live.lastAssistant.outcome === "success")) {
+					throw new RpcLineTooLongError(": no usable assistant message_end for agent_end");
+				}
+				receive({ type: "agent_end" }, live.lastAssistant);
+			},
+		});
 		child.stdout.on("data", (chunk: Buffer) => {
 			if (live.terminal || this.live.get(id) !== live) return;
 			try {
 				lines.push(chunk);
 			} catch (error) {
 				// Handler errors can contain provider data. Report only the failure stage.
-				this.requestStop(id, TASK_STATUS.FAILED, error instanceof RpcLineTooLongError ? error.message : "RPC event processing failed");
+				const message = rpc.stage === "frame" && error instanceof RpcLineTooLongError
+					? error.message
+					: `[AGENT_RPC_EVENT_FAILED] stage=${rpc.stage} event=${failedEvent}`;
+				this.requestStop(id, TASK_STATUS.FAILED, message);
 			}
 		});
 		child.stderr?.setEncoding("utf8");
@@ -1281,11 +1468,11 @@ export class AgentRunner {
 		const cooldown = this.deps.cooldown ?? sharedCooldown();
 		const now = this.deps.now();
 		const primary = formatModelRef(request.model);
-		const pick = pickModel(primary, chain, { cooldown, now });
+		const pick = pickModel(primary, chain, { cooldown, now, sessionId: request.parentSessionId });
 		const model = pick?.fallback && pick.model ? parseModelRef(pick.model) : undefined;
 		if (!model?.provider || !pick?.model) return { request };
 		const updated = this.store.update(id, { model: pick.model, fallbackFrom: primary, ...(pick.thinking ? { thinking: pick.thinking } : {}) });
-		const category = cooldown.reason(primary, now);
+		const category = cooldown.reason(primary, now, request.parentSessionId);
 		const to = pick.model;
 		// Announced by the caller once the child actually started.
 		const announce = () => {
@@ -1309,15 +1496,17 @@ export class AgentRunner {
 		const now = this.deps.now();
 		const task = this.store.get(id);
 		const current = task?.model && task.model !== "default" ? task.model : request.model ? formatModelRef(request.model) : undefined;
+		if (live.loginOnly && !current?.startsWith("antigravity/")) return false;
 		const tried = (live.triedModels ??= new Set());
 		if (current) {
 			tried.add(current);
-			cooldown.mark(current, category!, now);
+			if (live.loginOnly) cooldown.markLogin(current, now, request.parentSessionId);
+			else cooldown.mark(current, category!, now);
 		}
 		// The next selectable step: one with a provider, untried and not cooling down.
 		const next = () => {
 			for (;;) {
-				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried });
+				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried, sessionId: request.parentSessionId });
 				if (!pick?.fallback || !pick.model) return undefined;
 				tried.add(pick.model);
 				if (parseModelRef(pick.model)?.provider) return pick;
@@ -1326,6 +1515,8 @@ export class AgentRunner {
 		let pick = next();
 		if (!pick) return false;
 		live.errorCategory = undefined;
+		live.loginOnly = undefined;
+		live.lastAssistant = undefined;
 		this.store.update(id, { error: null, result: null, lastStep: `↪ ${pick.model}` });
 		const alive = () => this.live.get(id) === live && !live.terminal;
 		const fail = (reason: string) => { if (alive()) this.settleOrderly(id, TASK_STATUS.FAILED, reason); };
@@ -1367,6 +1558,7 @@ export class AgentRunner {
 		let reason = String(error ?? "prompt rejected");
 		if (!live.sawRunEvent && /^No API key found for /i.test(reason)) {
 			live.errorCategory = "auth";
+			live.loginOnly = undefined;
 			if (this.fallBack(id, request, live, true)) return;
 			const model = this.store.get(id)?.model ?? "default";
 			reason = `No API key found for ${model}. Check provider login and model_profiles in .pi/subagents.json or your profile's subagents.json. No configured fallback is available.`;
@@ -1536,11 +1728,16 @@ export class AgentRunner {
 		live.observationGuard = undefined;
 	}
 
-	private receive(id: string, request: TaskRequest, value: unknown): void {
+	private receive(id: string, request: TaskRequest, value: unknown, rpc: { stage: string }, recovered?: AgentEndEvent): void {
 		const live = this.live.get(id);
-		if (!live || live.terminal || !value || typeof value !== "object") return;
+		if (!live || live.terminal) return;
+		if (!value || typeof value !== "object") {
+			live.lastAssistant = undefined;
+			return;
+		}
 		const raw = value as Record<string, unknown>;
 		if (raw.type === "response") {
+			rpc.stage = "response";
 			this.armStall(id, live);
 			if (!live.observationPreparation) this.checkObservationGrant(live);
 			const pending = typeof raw.id === "string" ? live.pending.get(raw.id) : undefined;
@@ -1550,12 +1747,18 @@ export class AgentRunner {
 			}
 			return;
 		}
+		rpc.stage = "observation";
 		this.checkObservationGrant(live);
-		const events = normalizeRpcEvent(raw, { observeResponses: live.observations !== undefined });
+		rpc.stage = "normalize";
+		live.lastAssistant = snapshotCandidate(raw, live.lastAssistant);
+		const events = recovered
+			? [{ type: TASK_EVENT.NOTE, text: "Final snapshot omitted: agent_end exceeded 16 MiB; using assistant message_end." } as const, recovered]
+			: normalizeRpcEvent(raw, { observeResponses: live.observations !== undefined });
 		// A parsed object is not progress by itself. Only a recognized run event
 		// renews the watchdog here, so fire-and-forget UI traffic that normalizes
 		// to nothing cannot keep a child that never started its run alive forever
 		// (#1034); the pre-existing timer stays armed until real progress arrives.
+		rpc.stage = "progress";
 		const argumentProgress = live.argumentProgress.observe(raw);
 		if (argumentProgress) {
 			live.sawRunEvent = true;
@@ -1574,8 +1777,13 @@ export class AgentRunner {
 			// The run an urgent message aborted ends without ending the task (S19).
 			if (live.interrupt && ((event.type === TASK_EVENT.AGENT_END && event.outcome === "aborted") || event.type === TASK_EVENT.AGENT_SETTLED)) continue;
 			live.sawRunEvent = true;
-			if (event.type === TASK_EVENT.AGENT_END) live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
+			if (event.type === TASK_EVENT.AGENT_END) {
+				live.errorCategory = event.outcome === "error" ? event.errorCategory : undefined;
+				live.loginOnly = event.loginOnly;
+			}
+			rpc.stage = "apply";
 			this.store.apply(id, event, this.deps.now());
+			rpc.stage = "dispatch";
 			if (event.type === TASK_EVENT.TOOL_UPDATE) {
 				const running = live.inFlightTools.get(event.callId);
 				if (running) running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
@@ -1591,7 +1799,7 @@ export class AgentRunner {
 				}
 			}
 			if (event.type === TASK_EVENT.TOOL_END) {
-				const period = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError);
+				const loopError = live.toolCycles?.complete(live.inFlightTools.get(event.callId), raw.result, event.isError, this.deps.monotonicNow?.() ?? performance.now());
 				live.inFlightTools.delete(event.callId);
 				const mutation = live.mutationStarts.get(event.callId);
 				live.mutationStarts.delete(event.callId);
@@ -1604,8 +1812,8 @@ export class AgentRunner {
 					}
 					catch { /* Bookkeeping failure must not rewrite a successful tool or stop the child. */ }
 				}
-				if (period) {
-					this.requestStop(id, TASK_STATUS.FAILED, `Stopped a repetitive tool-call loop (period ${period}): inputs and results did not change.`, true);
+				if (loopError) {
+					this.requestStop(id, TASK_STATUS.FAILED, loopError, true);
 					return;
 				}
 			}
@@ -1619,6 +1827,7 @@ export class AgentRunner {
 				else this.settleOrDrain(id, TASK_STATUS.FAILED, "assistant settled without a final report", live);
 			}
 		}
+		rpc.stage = "watchdog";
 		if (!live.terminal && progress) this.armStall(id, live);
 	}
 

@@ -62,7 +62,7 @@ const V014_MANAGED_ASSETS = join(
 // gentle-ai-explore.md as their exemplar (packaged, absent from the v0.13
 // manifest) after review-refuter.md was retired together with every
 // Pi-authored adversarial review verdict.
-const MANAGED_EXEMPLAR_TOOLS = ["read", "grep", "find", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"];
+const MANAGED_EXEMPLAR_TOOLS = ["read", "grep", "find", "bash", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"];
 const RETIRED_ADVERSARIAL_AGENTS = ["review-refuter.md", "review-validator.md"];
 
 interface ManagedAssetsManifest {
@@ -432,14 +432,14 @@ test("package manifest installs pi-pretty through a wrapper without bundling nat
 	);
 });
 
-test("package verification binds the published Gentle AI v5.3.1 runtime pin", () => {
+test("package verification binds the published Gentle AI v5.4.0 runtime pin", () => {
 	const installer = readFileSync(join(PACKAGE_ROOT, "scripts", "gentle-ai-installer.mjs"), "utf8");
 	const binary = readFileSync(join(PACKAGE_ROOT, "lib", "gentle-ai-binary.ts"), "utf8");
 	const verifier = readFileSync(join(PACKAGE_ROOT, "scripts", "verify-package-files.mjs"), "utf8");
 
-	assert.match(installer, /INSTALLER_VERSION = "5\.3\.1"/);
+	assert.match(installer, /INSTALLER_VERSION = "5\.4\.0"/);
 	assert.match(installer, /GENTLE_AI_WINDOWS_SOURCE_PACKAGE.*GENTLE_AI_WINDOWS_SOURCE_MODULE/);
-	assert.match(installer, /GENTLE_AI_WINDOWS_SOURCE_MODULE_CHECKSUM = "h1:AyJqts4\+WIhxnUoSGs20eL0HCTozO9KvVVX6EjJy1no="/);
+	assert.match(installer, /GENTLE_AI_WINDOWS_SOURCE_MODULE_CHECKSUM = "h1:WS0a7p6cwFYa4tqWWDNUeHB9ISHNW2vsGc83et6Yr\/4="/);
 	assert.match(installer, /GOTOOLCHAIN: "local"/);
 	assert.match(installer, /GOSUMDB: "sum\.golang\.org"/);
 	assert.match(binary, /GENTLE_AI_VERSION = INSTALLER_VERSION/);
@@ -745,12 +745,18 @@ test("ODD delegation assets retain applicable test-first checks and independent 
 	assert.match(worker, /review lifecycle.*parent/i);
 });
 
+// gentle-shell#4049 reworded the verifier's recheck rule after v5.4.0; undo it to rebuild the bodies pinned below.
+const beforeProgressCorrections = (verifier: string) => verifier.replace(
+	"correcting and rechecking while there is progress. On a recheck, verify only the reported blockers, their direct regressions and, when the parent names a class, every other case of it; never",
+	"with one correction batch and one recheck limited to the reported blockers, and a second correction only when the recheck shows the same blocker still failing, never for a new finding. On a recheck, verify only those blockers and their direct regressions; never",
+);
+
 test("two forced verifier refreshes preserve v5.4.0 tool restrictions and overlay precedence", () => {
 	withIsolatedAssetHome(agentHome => {
 		const key = "agents/gentle-ai-verify.md";
 		const path = join(agentHome, key);
 		const current = readFileSync(join(PACKAGE_ROOT, "assets", key), "utf8");
-		const previous = current.replace(/^If Playwright MCP is not available to this agent, .+\n\n/m, "");
+		const previous = beforeProgressCorrections(current).replace(/^If Playwright MCP is not available to this agent, .+\n\n/m, "");
 		assert.equal(sha256(previous), "08f26b9e6050294ed84f12fd8c264972ed041c80ac77ec3eefd9491af700ab8f");
 		installPackageAssets(agentHome, false, ["delegation"]);
 		const manifest = installedAssetManifest(agentHome);
@@ -970,7 +976,7 @@ test("unpublished verifier edits are not adopted; intact tracked branch installs
 		const key = "agents/gentle-ai-verify.md";
 		const path = join(home, key);
 		const packaged = readFileSync(path, "utf8");
-		const interim = packaged.replace("Do not claim full verification if a required browser check was omitted. Never change permissions", "Never claim full verification or change permissions");
+		const interim = beforeProgressCorrections(packaged).replace("Do not claim full verification if a required browser check was omitted. Never change permissions", "Never claim full verification or change permissions");
 		assert.equal(sha256(agentBody(interim)), "24733260b9a101341dc96e630742853b7eb2425a47c8926a319e4f3b88eec645");
 		const manifest = installedAssetManifest(home);
 		manifest.assets[key] = sha256(interim);
@@ -1625,7 +1631,7 @@ test("forced package installation refreshes an asset recorded as package-managed
 		"managed-assets.json",
 	);
 	const previousPackageSource =
-		"---\nname: gentle-ai-explore\ntools:\n  - read\n  - bash\n---\nprevious package version\n";
+		"---\nname: gentle-ai-explore\ntools:\n  - read\n  - write\n---\nprevious package version\n";
 	const routedPreviousPackageSource = previousPackageSource.replace(
 		"name: gentle-ai-explore\n",
 		"name: gentle-ai-explore\nmodel: openai/previous-package\nthinking: high\n",
@@ -1653,7 +1659,7 @@ test("forced package installation refreshes an asset recorded as package-managed
 
 		const refreshed = readAgentDefinition(installedExemplar);
 		assert.deepEqual(refreshed.tools, MANAGED_EXEMPLAR_TOOLS);
-		assert.doesNotMatch(refreshed.source, /^  - bash$/m);
+		assert.doesNotMatch(refreshed.source, /^  - write$/m);
 	} finally {
 		if (previousAgentHome === undefined) {
 			delete process.env.GENTLE_PI_AGENT_HOME;
@@ -2095,7 +2101,7 @@ test("global model routing uses PI_CODING_AGENT_DIR for package-installed agents
 test("normal and forced installation copy generic agents with complete role contracts", () => {
 	const previousAgentHome = process.env.GENTLE_PI_AGENT_HOME;
 	const expectedTools = {
-		"gentle-ai-explore": ["read", "grep", "find", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"],
+		"gentle-ai-explore": ["read", "grep", "find", "bash", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"],
 		"gentle-ai-verify": ["read", "grep", "find", "bash", "codemode", "bash_background", "job_stop", "job_list"],
 	} as const;
 
@@ -2116,7 +2122,7 @@ test("normal and forced installation copy generic agents with complete role cont
 					assert.match(source, /generic ODD work/);
 					assert.match(source, /Do not (?:fix findings, delegate to child agents|delegate to child agents, commit)/);
 					if (name === "gentle-ai-explore") {
-						assert.match(source, /Read and search only\. Do not edit, write, run commands, or mutate project state\./);
+						assert.match(source, /Read and search only\. Do not edit, write, or mutate project state\. `bash` is for read-only inspection/);
 					}
 					assert.match(source, /Do not (?:edit, write|edit, write, or fix findings)/);
 					// Cost/speed S4: reports are compact and never restate the task.
@@ -2213,9 +2219,9 @@ test("pi-pretty wrapper uses cached ESM loading for compiled and pnpm symlink in
 	assert.match(wrapper, /quietToolsEnabled/);
 });
 
-test("Gentle Shell v5.4.0 package manifest declares the release version", () => {
+test("Gentle Shell v5.5.0 package manifest declares the release version", () => {
 	const packageJson = readPackageJson();
-	assert.equal(packageJson.version, "5.4.0", "the release manifest must be explicitly pinned to v5.4.0");
+	assert.equal(packageJson.version, "5.5.0", "the release manifest must be explicitly pinned to v5.5.0");
 	assert.equal(packageJson.scripts?.test, "node scripts/run-test-suite.mjs");
 	assert.ok(packageJson.files?.includes("assets/"));
 	assert.ok(packageJson.files?.includes("contracts/"));

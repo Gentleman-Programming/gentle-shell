@@ -71,7 +71,7 @@ import { INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
 import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomReadLine } from "../lib/intercom-local-ipc.ts";
-import { INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, intercomNotice } from "../lib/intercom-inbox-read.ts";
+import { formatIntercomRead, INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, INTERCOM_TRUSTED_LABEL, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 import { createPeerMessageLimit, PEER_MESSAGE_LIMIT } from "../lib/intercom-exchange-limit.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
@@ -1739,7 +1739,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 
 	const hasHeldContent = (): boolean =>
-		heldOrchestratorMessages.length > 0 || wakeOwed || completionsMaybePending || messages.pendingCount() > 0 || jobNotices.length > 0;
+		heldOrchestratorMessages.length > 0 || trustedWaiting.size > 0 || wakeOwed || completionsMaybePending || messages.pendingCount() > 0 || jobNotices.length > 0;
 	const stopHoldRecheck = () => {
 		cancelHoldRecheck?.();
 		cancelHoldRecheck = undefined;
@@ -1853,7 +1853,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const pausedSenders = new Set<string>();
 	const resetMessageLimit = () => { messageLimit.reset(); pausedSenders.clear(); };
 	/** Whether this session takes one more message from `sender`; the first refusal tells the person. */
-	const takesPeerMessage = (sender: string, label: string): boolean => {
+	const takesPeerMessage = (sender: string, label: string, refused = `new ones are refused until you write in this session or ${PEER_MESSAGE_LIMIT.quietMs / 60_000} quiet minutes pass.`): boolean => {
 		if (messageLimit.left(sender) > 0) {
 			pausedSenders.delete(sender);
 			messageLimit.spend(sender);
@@ -1861,9 +1861,40 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 		if (!pausedSenders.has(sender)) {
 			pausedSenders.add(sender);
-			try { parentCtx?.ui.notify(`Messages from ${sanitizeDisplayLabel(label)} are paused: ${PEER_MESSAGE_LIMIT.messages} arrived in a row without you writing here. This stops two agents from answering each other for ever; new ones are refused until you write in this session or ${PEER_MESSAGE_LIMIT.quietMs / 60_000} quiet minutes pass.`, "warning"); } catch { /* Headless or stale: the sender still learns it. */ }
+			try { parentCtx?.ui.notify(`Messages from ${sanitizeDisplayLabel(label)} are paused: ${PEER_MESSAGE_LIMIT.messages} arrived in a row without you writing here. This stops two agents from answering each other for ever; ${refused}`, "warning"); } catch { /* Headless or stale: the sender still learns it. */ }
 		}
 		return false;
+	};
+	// S36: senders on trusted machines with messages waiting in the intercom daemon, by device id. They wait there, not
+	// here, until this session is idle: the daemon checks the trust again when they are taken, so lifting it stops them.
+	const trustedWaiting = new Map<string, string>();
+	let takingTrusted = false;
+	const takeTrustedMessages = async () => {
+		for (let next = trustedWaiting.entries().next().value; next; next = trustedWaiting.entries().next().value) {
+			const [device, machine] = next;
+			trustedWaiting.delete(device);
+			const label = `agent on ${sanitizeDisplayLabel(machine)}`;
+			if (messageLimit.left(device) <= 0) {
+				takesPeerMessage(device, label, "new ones wait for your next message here, when intercom_read shows them.");
+				continue;
+			}
+			const taken = await intercom.take(device, 1 /* so the limit is checked for each */, (messages, activationId) => {
+				const recipientSessionId = activeSessionId();
+				if (!recipientSessionId || deliveryRoute(false) !== "idle") return false;
+				for (const message of messages) {
+					takesPeerMessage(device, label);
+					sendToParent({ customType: AGENTS_ORCHESTRATOR_MESSAGE_TYPE, content: formatIntercomRead([message], 0, INTERCOM_TRUSTED_LABEL)!, display: true, details: { gentleAgents: { recipientSessionId, direction: "incoming", message: message.text, senderLabel: label, recipientLabel: sanitizeDisplayLabel(parentCtx?.sessionManager.getSessionName?.() ?? ""), remote: { machine: message.from, deviceId: message.fromId, activationId } } } }, "idle");
+				}
+				return true;
+			});
+			if (taken !== "none") trustedWaiting.set(device, machine);
+			if (taken === "kept") return;
+		}
+	};
+	const flushTrustedMessages = () => {
+		if (takingTrusted || trustedWaiting.size === 0 || deliveryRoute(false) !== "idle") return;
+		takingTrusted = true;
+		void takeTrustedMessages().catch(() => { /* Untaken messages stay in the daemon for the next user turn. */ }).finally(() => { takingTrusted = false; });
 	};
 	const flushOrchestratorMessages = () => {
 		if (heldOrchestratorMessages.length === 0) return;
@@ -1986,6 +2017,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 
 	const flushAll = () => {
 		flushOrchestratorMessages();
+		flushTrustedMessages();
 		flushMessages();
 		flushCompletions();
 		flushJobNotices();
@@ -2016,6 +2048,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		wakeOwed = false;
 		heldOrchestratorMessages = [];
 		resetMessageLimit();
+		trustedWaiting.clear();
 		for (const entry of inboundDisplay.values()) { try { entry.cancel(); } catch { /* Display only. */ } }
 		inboundDisplay.clear();
 		completionsMaybePending = false;
@@ -3339,8 +3372,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// One bounded list call names the session in the prompt; a peer that cannot list is named by the id.
 		const listed = await listRemoteIntercomActivations(peer, { signal });
 		const recipientLabel = `${peer.name} / ${(listed.status === "ok" ? listed.activations.find(row => row.activationId === activationId)?.alias : undefined) ?? activationId}`;
-		// S37: a machine on the tailnet is written to without a question; any other linked machine asks every time.
-		if (!isTailnetHost(peer.host)) try {
+		// S37: a trusted machine or one on the tailnet is written to without a question; any other linked machine asks every time.
+		if (!peer.trusted && !isTailnetHost(peer.host)) try {
 			await decisions.decide("Cross-orchestrator message consent", ctx, queued => authorizeRemoteMessage(queued, { message, reason, signal, remote: { peer: peer.name, label: recipientLabel } }), signal);
 		} catch (error) {
 			if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
@@ -3768,12 +3801,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		description: "Show this session's active subagents; a lists open orchestrators in this profile. Peer threads are read-only; o opens a local task's transcript in $EDITOR.",
 		handler: async (_args, ctx) => openOverlay(ctx),
 	});
-	// LAN intercom opt-in (#3664): there is no arrival hook at all. A linked
-	// machine's messages wait in the daemon. A turn the user started is told only
+	// LAN intercom opt-in (#3664): an arrival does nothing here unless the person trusts the
+	// sending machine (S36, takeTrustedMessages). Any other linked machine's messages wait in the daemon. A turn the user started is told only
 	// how many wait; their text reaches the model only as the result of
 	// intercom_read, a tool active only while this session is opted in. A wake, a
 	// fallback resume, or another extension's prompt is told nothing, and reads nothing.
-	const intercom = createIntercomSession(() => intercomDaemonSocket(agentHome));
+	const intercom = createIntercomSession(() => intercomDaemonSocket(agentHome), {
+		onTrusted: ({ from, fromId }) => { trustedWaiting.set(fromId, from); flushTrustedMessages(); },
+	});
 	// Read from the real active list, so `--tools` or a resumed session cannot leave the tool active while off.
 	const syncIntercomTool = () => {
 		if (typeof pi.getActiveTools !== "function") return;

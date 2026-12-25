@@ -2001,7 +2001,11 @@ function headlessDeliveryNote(hostMode: string | undefined): string {
 const GIT_GLOBAL_FLAGS_SRC = String.raw`(?:\s+--?\S+(?:\s+[^-\s]\S*)?)*\s+`;
 const GIT_PUSH_RE = new RegExp(String.raw`\bgit${GIT_GLOBAL_FLAGS_SRC}(push)\b`);
 
+// S36: trusting a machine lets its agents wake this one's, so only the person does it. Denied in every mode, like the rest below.
+const INTERCOM_TRUST_RE = /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?trust\b/;
+
 const DENIED_BASH_PATTERNS: RegExp[] = [
+	INTERCOM_TRUST_RE,
 	// Block rm -rf targeting /, ~ or ~/subdir, $HOME or $HOME/subdir, .. or .
 	/\brm\s+-rf\s+(?:\/(?:\s|$)|~(?:\/|\s|$)|[$]HOME(?:\/|\s|$)|\.\.?(?:\s|$))/,
 	/\bgit\s+reset\s+--hard\b/,
@@ -2072,7 +2076,7 @@ const GUARDED_KEY_PATTERNS: Record<GuardedCommandKey, RegExp> = {
 	npmPublish: /\bnpm\s+(publish)\b/,
 	piRemove: /\bpi\s+(remove)\b/,
 	// #3664: issuing, storing or revoking LAN credentials and opening a listener.
-	intercomCredential: /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?(pair|link|unlink|revoke|serve)\b/,
+	intercomCredential: /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?(pair|link|unlink|revoke|serve|untrust)\b/,
 };
 
 const AUTONOMOUS_DEFAULT_ACTIONS: Record<GuardedCommandKey, GuardAction> = {
@@ -2090,7 +2094,7 @@ const GUARDED_COMMAND_LABELS: Record<GuardedCommandKey, string> = {
 	gitBranchDeleteForce: "forced git branch deletion",
 	npmPublish: "npm publish",
 	piRemove: "pi remove",
-	intercomCredential: "gentle-shell intercom pair/link/unlink/revoke/serve",
+	intercomCredential: "gentle-shell intercom pair/link/unlink/revoke/serve/untrust",
 };
 
 // A guarded push grant is the operation plus its option variant; operands stay
@@ -3138,6 +3142,12 @@ async function requestToolConfirmation(
 	}
 }
 
+/** What a hard-denied command answers: the trust refusal names who can do it, every other one asks for a safer plan. */
+function deniedCommandReason(command: string, kind: string): string {
+	if (INTERCOM_TRUST_RE.test(command)) return "Only the user can trust a linked machine: ask them to run `gentle-shell intercom trust <name>` in their own terminal, or to turn it on in the app.";
+	return `Gentle AI safety policy blocked a ${kind} shell command. Ask the user for an explicit safer plan.`;
+}
+
 async function confirmCommand(
 	command: string,
 	ctx: ExtensionContext,
@@ -3153,7 +3163,7 @@ async function confirmCommand(
 		if (evaluateSuperYoloCommand(command) === "block") {
 			return {
 				block: true,
-				reason: "Gentle AI safety policy blocked a catastrophic destructive shell command. Ask the user for an explicit safer plan.",
+				reason: deniedCommandReason(command, "catastrophic destructive"),
 			};
 		}
 		return autoGate?.();
@@ -3173,8 +3183,7 @@ async function confirmCommand(
 	if (classification === "block") {
 		return {
 			block: true,
-			reason:
-				"Gentle AI safety policy blocked a destructive shell command. Ask the user for an explicit safer plan.",
+			reason: deniedCommandReason(command, "destructive"),
 		};
 	}
 

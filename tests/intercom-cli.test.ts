@@ -119,7 +119,7 @@ test("devices lists the issued credentials without tokens or hashes", (t) => {
 	const json = run(env, ["devices", "--json"]);
 	assert.equal(json.code, 0);
 	const listed = JSON.parse(json.stdout).devices;
-	assert.deepEqual(listed.map((d: Record<string, unknown>) => Object.keys(d)), [["id", "name", "scopes", "createdAt", "lastUsedAt"], ["id", "name", "scopes", "createdAt", "lastUsedAt"]]);
+	assert.deepEqual(listed.map((d: Record<string, unknown>) => Object.keys(d)), [["id", "name", "scopes", "createdAt", "lastUsedAt", "trusted"], ["id", "name", "scopes", "createdAt", "lastUsedAt", "trusted"]]);
 	assert.deepEqual(listed.map((d: { id: string; name: string; scopes: string[]; lastUsedAt: unknown }) => [d.id, d.name, d.scopes, d.lastUsedAt]), [[tars.device.id, "tars", ["intercom"], null], [box.device.id, "workbox", ["intercom"], null]]);
 	const human = run(env, ["devices"]);
 	assert.equal(human.code, 0);
@@ -297,8 +297,8 @@ test("peers lists name, address and fingerprint but never the token; unlink remo
 	assert.deepEqual(run(env, ["peers"]), { code: 0, stdout: `workbox  192.0.2.10:8443  ${FP}\ntars  tars.lan:9443  ${FP}\n`, stderr: "" });
 	const json = run(env, ["peers", "--json"]);
 	assert.deepEqual(JSON.parse(json.stdout), { peers: [
-		{ name: "workbox", host: "192.0.2.10", port: 8443, fingerprint: FP },
-		{ name: "tars", host: "tars.lan", port: 9443, fingerprint: FP },
+		{ name: "workbox", host: "192.0.2.10", port: 8443, fingerprint: FP, trusted: false },
+		{ name: "tars", host: "tars.lan", port: 9443, fingerprint: FP, trusted: false },
 	] });
 	assert.ok(!json.stdout.includes(TOKEN));
 	assert.deepEqual(run(env, ["unlink", "workbox"]), { code: 0, stdout: "Unlinked peer workbox. Its credential stays valid on workbox until it is revoked there with: gentle-shell intercom revoke\n", stderr: "" });
@@ -345,7 +345,7 @@ test("the gentle-shell launcher dispatches intercom against the resolved isolate
 	assert.equal(stored.status === "valid" && stored.config.peers.find((peer) => peer.name === "tars")?.token, `${TOKEN}_2`, "the launcher reads the token from stdin");
 	const bad = spawnSync(process.execPath, [bin, "intercom", "bogus"], { env, encoding: "utf8", timeout: 20000 });
 	assert.equal(bad.status, 2);
-	assert.equal(bad.stderr, `gentle-shell intercom: unknown subcommand "bogus" (expected serve, pair, link, unlink, peers, devices or revoke)\n`);
+	assert.equal(bad.stderr, `gentle-shell intercom: unknown subcommand "bogus" (expected serve, pair, link, unlink, peers, devices, revoke, trust or untrust)\n`);
 	const secret = spawnSync(process.execPath, [bin, "intercom", "link", "tars", "192.0.2.10:8443", `--token=${TOKEN}`, "--fingerprint", FP], { env, encoding: "utf8", timeout: 20000 });
 	assert.equal(secret.status, 2);
 	assert.ok(!secret.stderr.includes(TOKEN), "the launcher never echoes an option value");

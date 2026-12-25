@@ -22,6 +22,8 @@ export interface IntercomPeer {
 	tlsFingerprint?: string;
 	/** Opaque pairing credential. Stored, never printed. */
 	token: string;
+	/** The person trusts this machine (S36): a message to it asks nothing. `link` writes a new entry, so it starts without it. */
+	trusted?: true;
 }
 
 export interface IntercomExposedSession {
@@ -146,6 +148,7 @@ function normalizeConfig(value: unknown): IntercomPeersConfig {
 			token: token(entry.token, `peer "${peerName}" token`),
 		};
 		if (entry.tlsFingerprint !== undefined) peer.tlsFingerprint = tlsFingerprint(entry.tlsFingerprint, `peer "${peerName}" TLS fingerprint`);
+		if (entry.trusted === true) peer.trusted = true;
 		peers.push(peer);
 	}
 

@@ -6828,6 +6828,28 @@ test("orchestrator_send_message reaches a session on a linked machine through th
 	} finally { await linked?.close(); }
 });
 
+test("a trusted machine is written to without asking, over its pinned certificate; the same machine untrusted asks (S37)", async () => {
+	const h = fakePi(), runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-trusted-")));
+	let ready = false;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, async () => "Deny");
+	const linked = await linkedIntercom(profile, workbox => [{ ...workbox, name: "trustbox", trusted: true }, { ...workbox, name: "imposter", trusted: true, tlsFingerprint: "A".repeat(43) }]);
+	const send = (name: string) => h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: `${name}/act-1`, message: "hello trusted", reason: "because the peer needs an update" }, undefined, undefined, ctx);
+	try {
+		await h.fire("session_start", ctx);
+		await eventually(() => ready, "transport ready");
+		assert.match((await send("trustbox")).content[0].text, /accepted for queueing/);
+		assert.equal((await send("imposter")).details.error, "unreachable", "trust never replaces the certificate");
+		assert.deepEqual([dialogs, linked.inbox.drainLocal()], [[], ["hello trusted"]]);
+		assert.equal((await send("workbox")).details.error, "denied");
+		assert.equal(dialogs.length, 1);
+		await h.fire("session_shutdown", ctx);
+	} finally { await linked.close(); }
+});
+
 test("a remote send checks 4096 bytes before consent, sends nothing on denial, and reports each refusal (#3664)", async () => {
 	const h = fakePi();
 	const runtime = deps();

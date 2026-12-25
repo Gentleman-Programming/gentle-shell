@@ -40,6 +40,8 @@ import { INTERCOM_NAME_CHARS } from "./intercom-bridge.mjs";
 
 
 
+
+
 export class IntercomPeersError extends Error {
 	         code                                                                            ;
 
@@ -147,6 +149,7 @@ function normalizeConfig(value         )                      {
 			token: token(entry.token, `peer "${peerName}" token`),
 		};
 		if (entry.tlsFingerprint !== undefined) peer.tlsFingerprint = tlsFingerprint(entry.tlsFingerprint, `peer "${peerName}" TLS fingerprint`);
+		if (entry.trusted === true) peer.trusted = true;
 		peers.push(peer);
 	}
 

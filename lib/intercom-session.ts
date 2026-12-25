@@ -1,13 +1,13 @@
 // One Pi session's opt-in to the LAN intercom (`/gentle:intercom`). The session
 // owns one connection to the per-host daemon; its registration lives exactly as
 // long as that connection, so closing it unregisters and discards unread
-// messages. Nothing here reacts to an arrival: messages wait in the daemon until
-// the session counts them on a turn its user started and reads them through
-// `intercom_read`.
+// messages. Messages wait in the daemon until the session counts them on a turn
+// its user started and reads them through `intercom_read`. Only one from a machine
+// the person trusts is announced (S36): the session then takes it when it can.
 
 import { randomUUID } from "node:crypto";
 import { formatIntercomRead } from "./intercom-inbox-read.ts";
-import { connectIntercomLocal, IntercomCallTimeout, INTERCOM_READ_BUDGET_BYTES, INTERCOM_SENDER_CHECK_FAILED, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient } from "./intercom-local-ipc.ts";
+import { connectIntercomLocal, IntercomCallTimeout, INTERCOM_READ_BUDGET_BYTES, INTERCOM_SENDER_CHECK_FAILED, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient, type IntercomLocalMessage, type IntercomTrustedSignal } from "./intercom-local-ipc.ts";
 
 /** One read takes at most 8 messages within the daemon's read budget, which leaves room for the label and delimiters. The rest waits. */
 export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: INTERCOM_READ_BUDGET_BYTES };
@@ -35,6 +35,11 @@ export interface IntercomSession {
 	 * call in a row left unanswered, ends it like a loss.
 	 */
 	read(signal?: AbortSignal): Promise<{ text?: string; lost?: true }>;
+	/**
+	 * Hands `deliver` at most `max` waiting messages of one trusted sender, and acks them when it returns true. `kept`: it
+	 * returned false, so the daemon holds them for the next call. `none`: nothing waits, or the sender is not trusted now.
+	 */
+	take(fromId: string, max: number, deliver: (messages: readonly IntercomLocalMessage[], activationId: string) => boolean): Promise<"delivered" | "kept" | "none">;
 	/** Ends the opt-in, also one still starting; the daemon drops the registration and its unread messages. */
 	close(): Promise<void>;
 }
@@ -57,7 +62,7 @@ function serial() {
 	};
 }
 
-export function createIntercomSession(socketPath: () => Promise<string>): IntercomSession {
+export function createIntercomSession(socketPath: () => Promise<string>, options: { onTrusted?(signal: IntercomTrustedSignal): void } = {}): IntercomSession {
 	// `unanswered` counts the calls in a row this opt-in's daemon left unanswered; any answer resets it.
 	let current: { client: IntercomLocalClient; activationId: string; alias: string; unanswered: number } | undefined;
 	// A close (a session change) moves this on, so an opt-in started before it never takes effect.
@@ -75,9 +80,9 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 		if (current) return { level: "warning", text: `Intercom is already on as ${current.alias}; run /gentle:intercom off first.` };
 		if (started !== generation) return CANCELLED;
 		let client: IntercomLocalClient;
-		try { client = await connectIntercomLocal(await socketPath()); } catch { return { level: "warning", text: NO_DAEMON }; }
+		try { client = await connectIntercomLocal(await socketPath(), { onTrusted: (signal) => { if (current?.client === client) options.onTrusted?.(signal); } }); } catch { return { level: "warning", text: NO_DAEMON }; }
 		const activationId = randomUUID();
-		const answer: IntercomLocalAnswer = await client.register(activationId, alias).catch((error: Error) => ({ ok: false, error: error.message }));
+		const answer: IntercomLocalAnswer = await client.register(activationId, alias, options.onTrusted !== undefined).catch((error: Error) => ({ ok: false, error: error.message }));
 		if (answer.ok === false || started !== generation) {
 			await client.close();
 			return answer.ok === false ? { level: "warning", text: `Intercom opt-in refused: ${answer.error}` } : CANCELLED;
@@ -135,6 +140,15 @@ export function createIntercomSession(socketPath: () => Promise<string>): Interc
 			if (answer === "lost") return { count: 0, lost: true };
 			return { count: answer !== "timeout" && answer?.ok ? answer.count : 0 };
 		},
+		take: (fromId, max, deliver) => reads(async () => {
+			const asked = current;
+			// A failed call leaves the messages in the daemon, where the next user turn counts them.
+			const answer = await ask((client, id) => client.drain(id, { ...INTERCOM_BATCH_LIMIT, max: Math.min(max, INTERCOM_BATCH_LIMIT.max) }, fromId), () => true);
+			if (!asked || answer === undefined || typeof answer === "string" || !answer.ok || answer.batch === undefined) return "none";
+			if (!deliver(answer.messages, asked.activationId)) return "kept";
+			await asked.client.ack(asked.activationId, answer.batch).catch(() => {});
+			return "delivered";
+		}),
 		read: (signal) => reads(async () => {
 			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT), (error) => error === INTERCOM_SENDER_CHECK_FAILED);
 			if (answer === "lost") return { lost: true };

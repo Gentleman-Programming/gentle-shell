@@ -38,7 +38,7 @@ export interface RemoteMessageConsentOptions {
 }
 
 /**
- * Asks the user before one message goes to a linked machine that is not on the tailnet; everything else sends
+ * Asks the user before one message goes to a linked machine that is neither trusted nor on the tailnet; everything else sends
  * without a question. Fails closed without an interactive prompt, on an abort, and when the session changed meanwhile.
  */
 export async function authorizeRemoteMessage(ctx: Pick<ExtensionContext, "sessionManager" | "hasUI" | "ui">, options: RemoteMessageConsentOptions): Promise<void> {

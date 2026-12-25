@@ -125,7 +125,7 @@ test("applyTodo list reports the state without changing it", () => {
 	const state = seeded();
 	const listed = applyTodo(state, { action: "list" }, 5);
 	assert.strictEqual(listed.state, state);
-	assert.match(listed.text, /\[done\] #1 Add quiet tool rendering/);
+	assert.match(listed.text, /\[done\] #1 Add quiet tool rendering$/m);
 	assert.match(listed.text, /\[in_progress\] #2 Fix quiet tools conflict — fixing conflict/);
 	assert.match(listed.text, /\[pending\] #3 Show git bash tails/);
 });
@@ -162,13 +162,24 @@ test("todoPromptBlock is the byte-stable rules block; todoStateMessage carries t
 	assert.doesNotMatch(block, /Add quiet tool rendering/, "the rules block never contains task content");
 	const message = todoStateMessage(seeded());
 	assert.ok(message);
-	assert.match(message, /1\. \[done\] Add quiet tool rendering/);
-	assert.match(message, /2\. \[in_progress\] Fix quiet tools conflict — fixing conflict/);
-	assert.match(message, /3\. \[pending\] Show git bash tails/);
+	assert.match(message, /^\[done\] #1 Add quiet tool rendering$/m);
+	assert.match(message, /^\[in_progress\] #2 Fix quiet tools conflict — fixing conflict$/m);
+	assert.match(message, /^\[pending\] #3 Show git bash tails$/m);
 	assert.doesNotMatch(message, /stale/);
 	assert.equal(todoStateMessage(emptyTodo()), undefined);
 	const allDone = applyTodo(seeded(), { action: "write", tasks: [{ title: "A", status: "done" }] }, 1).state;
 	assert.equal(todoStateMessage(allDone), undefined);
+});
+
+test("the snapshot and the write result name tasks by the id update accepts, not by position (#737)", () => {
+	const first = applyTodo(emptyTodo(), { action: "write", tasks: [{ title: "A" }, { title: "B" }, { title: "C" }] }, 1);
+	const kept = applyTodo(first.state, { action: "write", tasks: [{ id: 2, title: "B" }, { id: 3, title: "C" }] }, 1);
+	assert.equal(todoStateMessage(kept.state), "Current todo list:\n[pending] #2 B\n[pending] #3 C");
+	assert.equal(kept.text, "Todo list written: 2 tasks · 0 done · 0 in progress\n[pending] #2 B\n[pending] #3 C");
+	const renumbered = applyTodo(kept.state, { action: "write", tasks: [{ title: "B" }, { title: "C" }] }, 1);
+	assert.equal(renumbered.text, "Todo list written: 2 tasks · 0 done · 0 in progress\n[pending] #4 B\n[pending] #5 C", "a write without ids reports the ids it assigned");
+	assert.equal(applyTodo(renumbered.state, { action: "update", id: 5, status: "done" }, 1).text, "#5 C → done");
+	assert.equal(applyTodo(renumbered.state, { action: "write", tasks: [] }, 1).text, "Todo list written: 0 tasks · 0 done · 0 in progress");
 });
 
 test("collapsed long tasks occupy one body line, including stale state, without losing task data", (t) => {
@@ -458,7 +469,7 @@ test("blocked tasks stay open but alone never make the list stale; an actionable
 	const blockedOnly = applyTodo(emptyTodo(), { action: "write", tasks: [{ title: "A", status: "done" }, { title: "Deploy", status: "blocked", note: "waiting for an admin" }] }, 1).state;
 	assert.deepEqual(todoSummary(blockedOnly), { done: 1, total: 2, open: 1 });
 	assert.equal(staleTurns(blockedOnly, 9), 0);
-	assert.match(todoStateMessage(blockedOnly) ?? "", /2\. \[blocked\] Deploy — waiting for an admin/);
+	assert.match(todoStateMessage(blockedOnly) ?? "", /\[blocked\] #2 Deploy — waiting for an admin/);
 	const block = todoPromptBlock();
 	assert.match(block, /A blocked task waits on something outside the list: do not work on it until its condition holds/);
 	assert.match(block, /mark the tasks it made obsolete dropped instead of leaving them pending or marking them done/);

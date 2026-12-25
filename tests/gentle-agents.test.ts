@@ -3130,6 +3130,12 @@ test("delegation target in prose requires an explicit external selector before l
 		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
 		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
+		for (const task of [`cd ${parent} && pnpm test`, `Work in ${parent} on branch main`, `Workspace: ${parent} (branch main)`, `Workspace: ${parent}${sep} on branch main`]) {
+			const same = await dispatch(task);
+			assert.equal((same.details.gentleAgents as { cwd: string }).cwd, parent, task);
+		}
+		await assert.rejects(dispatch(`Work in ${foreign} on branch main`), /repository_root/);
+		await assert.rejects(dispatch(`Work in ${parent}-old on branch main`), /repository_root/);
 		const local = await dispatch(`Work in "${parent}". Compare documentation with "${foreign}".`);
 		assert.equal((local.details.gentleAgents as { cwd: string }).cwd, parent);
 		const selected = await dispatch(`Work in "${linked}".`, { workspace_root: linked });
@@ -5873,6 +5879,32 @@ test("starting up into an existing session also restores its own finished histor
 		assert.doesNotMatch(stripAnsi(overlays[0]!.render(100).join("\n")), /explore-startup/, "a startup report with no prior entries restores nothing");
 		overlays[0]!.handleInput("\x1b");
 		await opened;
+		await fire("session_shutdown", ctx);
+	}
+});
+
+// Pi records the model and thinking level (and a CLI session name) of a new
+// session before session_start, so its entries are never empty (gentle-shell#2862).
+test("a new session's startup reads no stored history, whatever Pi recorded before session_start", async () => {
+	const historyHome = join(root, "own-start-history-home");
+	const task: TaskRecord = { id: "own-start-1", agent: "explore-own-start", mode: "background", prompt: "p", label: "p", cwd, parentSessionId: "own-start-session", status: TASK_STATUS.COMPLETED, createdAt: 1, startedAt: 1, endedAt: 100, model: "m", thinking: undefined, sessionPath: null, error: null, result: "done", lastStep: "responded", lastActivityAt: 100, turns: 1, toolCalls: 0, tokens: 0, cost: 0 };
+	await saveTask(historyDir(historyHome), task, emptyThread());
+	const pair = [{ type: "session_info" }, { type: "model_change" }, { type: "thinking_level_change" }];
+	for (const { entries, restored } of [
+		{ entries: pair, restored: false },
+		{ entries: [...pair, ...pair], restored: true },
+	]) {
+		const { pi, fire, tools } = fakePi();
+		const harness = deps();
+		harness.deps.home = historyHome;
+		gentleAgents(pi, {}, harness.deps);
+		const { ctx } = fakeContext();
+		ctx.sessionManager.getSessionId = () => "own-start-session";
+		ctx.sessionManager.getEntries = (() => entries) as typeof ctx.sessionManager.getEntries;
+		await fire("session_start", ctx, { reason: "startup" });
+		// list_tasks waits for the restoration that session_start began.
+		const listed = await tools.get("subagent_list_tasks")!.execute("c1", {}, undefined, undefined, ctx);
+		assert.equal(JSON.stringify(listed).includes("own-start-1"), restored, restored ? "a session that started before restores its tasks" : "a new session reads nothing");
 		await fire("session_shutdown", ctx);
 	}
 });

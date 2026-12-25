@@ -210,16 +210,17 @@ function unref(handle: ReturnType<typeof setTimeout>): ReturnType<typeof setTime
 	return handle;
 }
 
-// Single use: idle -> starting -> recording -> transcribing -> finished. A
-// successful start() resolves while the worker keeps recording; stop(),
-// cancel() and a failed start() settle only after the worker process has
-// closed, so a finished session never leaves a child behind.
+// start() remains single use. Desktop owns the session until cancel/reset:
+// a successful take finishes without closing the child, but never keeps
+// capture open. A failure, cancellation or disposal waits for process close.
 export class VoiceSession {
 	private readonly options: VoiceSessionOptions;
 	private currentState: VoiceSessionState = "idle";
 	private child: VoiceWorkerChild | undefined;
 	private outcome: { transcript: VoiceTranscript } | { error: VoiceSessionError } | undefined;
-	private readonly recording = deferred<void>();
+	private recording = deferred<void>();
+	private finished = deferred<void>();
+	private lines = 0;
 	private readonly closed = deferred<void>();
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private exitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -234,21 +235,45 @@ export class VoiceSession {
 		return this.currentState;
 	}
 
+	canResume(target: VoiceTarget): boolean {
+		return target === this.options.target && this.currentState === "finished" && !!this.child && !this.outcome;
+	}
+
 	// Resolves once the microphone is recording.
-	async start(): Promise<void> {
-		if (this.currentState !== "idle") throw fail("invalid-state");
+	start(): Promise<void> {
+		return this.startTake("start");
+	}
+
+	startDesktop(maxRecordingMs: number): Promise<void> {
+		return this.startTake("start-desktop", maxRecordingMs);
+	}
+
+	private async startTake(type: "start" | "start-desktop", maxRecordingMs?: number): Promise<void> {
+		if (type === "start-desktop" && this.canResume(this.options.target)) {
+			this.recording = deferred<void>();
+			this.finished = deferred<void>();
+		} else if (this.currentState !== "idle") {
+			throw fail("invalid-state");
+		}
+		if (maxRecordingMs !== undefined) this.options.maxRecordingMs = maxRecordingMs;
+		this.lines = 0;
 		this.setState("starting");
-		let launch: { root: string; request: Record<string, unknown> };
 		try {
-			launch = await this.prepare();
+			const launch = await this.prepare();
+			if (this.outcome) throw this.outcomeError();
+			if (!this.child) this.launch(launch.root, type);
+			this.arm(this.options.startTimeoutMs ?? VOICE_SESSION_DEFAULTS.startTimeoutMs);
+			this.send({ ...launch.request, type });
 		} catch (error) {
 			this.outcome ??= { error: error instanceof VoiceSessionError ? error : fail("not-installed") };
+			if (this.child) {
+				this.endWorker(this.options.exitGraceMs ?? VOICE_SESSION_DEFAULTS.exitGraceMs);
+				await this.closed.promise;
+			}
 			this.setState("finished");
 			throw this.outcomeError();
 		}
-		if (this.outcome) throw this.outcomeError();
-		this.launch(launch.root, launch.request);
-		const exited = this.closed.promise.then(() => {
+		const exited = this.finished.promise.then(() => {
 			throw this.outcomeError();
 		});
 		exited.catch(() => {});
@@ -265,8 +290,14 @@ export class VoiceSession {
 		}
 		// A finished session answers with its outcome, such as a transcript the
 		// recording limit produced before stop() was called.
-		if (this.child) await this.closed.promise;
-		if (this.outcome && "transcript" in this.outcome) return this.outcome.transcript;
+		if (this.child) await this.finished.promise;
+		if (this.outcome && "transcript" in this.outcome) {
+			const transcript = this.outcome.transcript;
+			// Only Desktop can finish with a live child. Do not retain its text
+			// in the idle session or allow another take before collection.
+			if (this.child) this.outcome = undefined;
+			return transcript;
+		}
 		throw this.outcomeError();
 	}
 
@@ -321,7 +352,6 @@ export class VoiceSession {
 		const root = voiceComponentPath(voiceHome, "runtime", runtime);
 		const request = {
 			schema: VOICE_WORKER_SCHEMA,
-			type: "start",
 			target,
 			partials: this.options.onPartial !== undefined,
 			...(this.options.stopOnSilence ? { stopOnSilence: true } : {}),
@@ -336,7 +366,7 @@ export class VoiceSession {
 		return { root, request };
 	}
 
-	private launch(root: string, request: Record<string, unknown>): void {
+	private launch(root: string, type: "start" | "start-desktop"): void {
 		const workerPath = this.options.workerPath ?? fileURLToPath(VOICE_WORKER_URL);
 		// The worker runs from the runtime directory, never the user's project.
 		const child = (this.options.spawn ?? defaultSpawn)(process.execPath, [workerPath], {
@@ -349,7 +379,6 @@ export class VoiceSession {
 		});
 		this.child = child;
 		let buffered = "";
-		let lines = 0;
 		// Pipe chunks can end inside a multibyte character; the decoder holds the
 		// partial bytes until the rest arrives.
 		const decoder = new StringDecoder("utf8");
@@ -359,8 +388,8 @@ export class VoiceSession {
 			while ((newline = buffered.indexOf("\n")) !== -1) {
 				const line = buffered.slice(0, newline);
 				buffered = buffered.slice(newline + 1);
-				const message = ++lines <= MAX_LINES && line.length <= MAX_LINE ? parseWorkerLine(line) : undefined;
-				if (message) this.onMessage(message);
+				const message = ++this.lines <= MAX_LINES && line.length <= MAX_LINE ? parseWorkerLine(line) : undefined;
+				if (message) this.onMessage(message, type);
 				else this.abort("protocol");
 			}
 			if (buffered.length > MAX_LINE) this.abort("protocol");
@@ -381,13 +410,12 @@ export class VoiceSession {
 			this.outcome ??= { error: fail("worker-exited") };
 			this.child = undefined;
 			this.setState("finished");
+			this.finished.resolve();
 			this.closed.resolve();
 		});
-		this.send(request);
-		this.arm(this.options.startTimeoutMs ?? VOICE_SESSION_DEFAULTS.startTimeoutMs);
 	}
 
-	private onMessage(message: WorkerMessage): void {
+	private onMessage(message: WorkerMessage, type: "start" | "start-desktop"): void {
 		if (this.outcome) return;
 		switch (message.type) {
 			case "recording":
@@ -409,6 +437,12 @@ export class VoiceSession {
 			case "result":
 				if (this.currentState !== "transcribing") return this.abort("protocol");
 				this.outcome = message.text.trim() ? { transcript: { text: message.text.trim(), truncated: message.truncated } } : { error: fail("no-speech") };
+				if (type === "start-desktop" && "transcript" in this.outcome) {
+					this.clearTimers();
+					this.setState("finished");
+					this.finished.resolve();
+					return;
+				}
 				this.endWorker(this.options.exitGraceMs ?? VOICE_SESSION_DEFAULTS.exitGraceMs);
 				return;
 			case "error":

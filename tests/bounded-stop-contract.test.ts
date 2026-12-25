@@ -65,9 +65,8 @@ const CANONICAL_CLOSE = [
 	"Hedged wording is not a stop.",
 ] as const;
 
-test("T23(a): the independent verifier's correction limit never grants an extra verify run", () => {
-	containsAll(lineStarting(verification, "5. **One correction**"), [
-		"This limit applies to independent verifier findings only.",
+test("T23(a): the independent verifier's correction rule never grants an extra verify run", () => {
+	containsAll(lineStarting(verification, "5. **Correction bounds** (independent verifier findings only)"), [
 		"No extra verifier run for a `partial` or `blocked` writer or partial, blocked, unavailable or exhausted proof.",
 	], "verification correction bound");
 	for (const persona of personas) {
@@ -209,10 +208,10 @@ test("S2: the post-exhaustion route follows the active delegation mode", () => {
 	}
 });
 
-test("T23(f): the verify agent allows a second correction only for the same blocker still failing", () => {
+test("T23(f): the verify agent rechecks blockers while there is progress, never a new full sweep", () => {
 	containsAll(lineStarting(verify, "5. **Every item.**"), [
-		"one correction batch and one recheck limited to the reported blockers",
-		"a second correction only when the recheck shows the same blocker still failing, never for a new finding",
+		"correcting and rechecking while there is progress",
+		"On a recheck, verify only the reported blockers, their direct regressions and, when the parent names a class, every other case of it; never start a new full sweep.",
 	], "verify item 5");
 });
 

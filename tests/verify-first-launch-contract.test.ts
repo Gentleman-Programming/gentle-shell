@@ -150,11 +150,11 @@ test("S4: successful setup retains independent probes, isolation, consent and fi
 		"independent probes required by the risk tier",
 		"never run `git worktree` or `git stash` yourself or create a link into the workspace (the helper's dependency links are the only ones)",
 		"No network, no installs, no writes outside the scratch directory",
-		"one correction batch and one recheck limited to the reported blockers",
+		"On a recheck, verify only the reported blockers, their direct regressions",
 	], "verification safeguards");
 	containsAll(verification, [
 		"one separate `gentle-ai-verify` run",
-		"one correction batch that fixes every reported blocker",
+		"fix all reported in one batch",
 	], "parent safeguards");
 	assert.ok(read("docs/delegated-verification.md").includes("human consent for native review"));
 });
@@ -408,17 +408,16 @@ test("T21: verify grades severity by provenance and realistic inputs", () => {
 
 // T22 (L45): R-xh x4 ran about six verify/fix/recheck rounds on one delivery
 // (each recheck found something new) and hit the 60 min timeout; the only rule
-// was "resolve every unmet item before closing". Corrections are bounded.
-test("T22: verify blockers get one correction batch and one scoped recheck", () => {
+// was "resolve every unmet item before closing". Each recheck stays scoped, and
+// gentle-shell#4049 bounds the corrections by progress instead of a round count.
+test("T22: verify blockers get correction batches with scoped rechecks", () => {
 	containsAll(verification, [
-		"5. **One correction**",
-		"one correction batch that fixes every reported blocker",
-		"one re-verify limited to those blockers",
+		"5. **Correction bounds**",
+		"fix all reported in one batch",
+		"recheck only those and their direct regressions",
 		"never a new full sweep",
-		"Blockers still open after that leave the unit `status: partial`, naming any genuine human decision; independent authorized work continues",
+		"leave the unit `status: partial`",
 		"Advisories never start a correction",
-		"A second correction runs automatically only when the recheck shows the same blocker still failing",
-		"a new finding never earns one",
 	], "verification correction bound");
 	containsAll(verify, [
 		"Keep the scratch path in your commands; never write it, or anything else, to a file outside the scratch",

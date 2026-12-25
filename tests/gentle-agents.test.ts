@@ -12,7 +12,7 @@ import { SessionChanges, type SessionChangeEvidence } from "../lib/session-chang
 import test, { after, afterEach, before, mock } from "node:test";
 import type { TestContext } from "node:test";
 import { createLocalBashOperations, generateUnifiedPatch, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
+import { validateToolArguments, createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { sidebarState } from "../lib/shell-sidebar.ts";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "../lib/child-package-injection.ts";
@@ -382,6 +382,35 @@ test("orchestrator_session_id accepts a JSON-string state with actionable errors
 	// A valid JSON string with a flat shape names the nesting rule.
 	await assert.rejects(tool.execute("bad-shape", { state: JSON.stringify({ objective: "x", area: "flat" }) }, undefined, undefined, ctx), /work/);
 });
+
+for (const [field, work, constraint] of [
+	["topic", { topic: "private-value" }, "requires work.area"],
+	["refs[].id", { refs: [{ kind: "task", repository: "example.org/a/b", id: "private-value" + "é".repeat(122) }] }, "256 UTF-8 bytes"],
+	["refs[].repository", { refs: [{ kind: "issue", repository: "private-value", id: "1" }] }, "256 UTF-8 bytes"],
+	["tags", { tags: ["private-value", "private-value"] }, "distinct"],
+	["tags", { tags: ["private-value\n"] }, "control characters"],
+] as const) {
+	test(`invalid advisory work: ${field} (${constraint}) warns without blocking local delegation`, async t => {
+		const h = fakePi(), runtime = deps(), { ctx } = fakeContext();
+		gentleAgents(h.pi, {}, runtime.deps);
+		await h.fire("session_start", ctx);
+		t.after(async () => { await h.fire("session_shutdown", ctx); });
+		const before = h.entries.length;
+		const tool = h.tools.get("subagent_run")!;
+		const args = validateToolArguments({ name: "subagent_run", description: "", parameters: tool.parameters as Parameters<typeof validateToolArguments>[0]["parameters"] }, {
+			type: "toolCall", id: "run", name: "subagent_run", arguments: { agent: "explore", task: "Map", mode: "background", work },
+		});
+		const result = await tool.execute("run", args, undefined, undefined, ctx);
+		assert.equal(runtime.children.length, 1);
+		assert.equal(h.entries.length, before);
+		assert.ok(result.content.at(-1)!.text.includes("work." + field));
+		assert.ok(result.content.at(-1)!.text.includes(constraint));
+		assert.equal((result.details.workPublication as { status: string }).status, "ignored");
+		assert.doesNotMatch(JSON.stringify(result), /private-value/);
+		await tick();
+		assert.doesNotMatch(JSON.stringify(runtime.children[0].written), /private-value/);
+	});
+}
 
 test("invalid run work rejects before foreign consent or allocation", async t => {
 	const h = fakePi(), runtime = deps(), { ctx, dialogs } = fakeContext();
@@ -3101,6 +3130,12 @@ test("delegation target in prose requires an explicit external selector before l
 		assert.deepEqual(h.entries.filter(entry => entry.customType === SESSION_WORKTREE_ENTRY), []);
 		const inherited = await dispatch(`Workspace: ${parent}\nMap files.`);
 		assert.equal((inherited.details.gentleAgents as { cwd: string }).cwd, parent);
+		for (const task of [`cd ${parent} && pnpm test`, `Work in ${parent} on branch main`, `Workspace: ${parent} (branch main)`, `Workspace: ${parent}${sep} on branch main`]) {
+			const same = await dispatch(task);
+			assert.equal((same.details.gentleAgents as { cwd: string }).cwd, parent, task);
+		}
+		await assert.rejects(dispatch(`Work in ${foreign} on branch main`), /repository_root/);
+		await assert.rejects(dispatch(`Work in ${parent}-old on branch main`), /repository_root/);
 		const local = await dispatch(`Work in "${parent}". Compare documentation with "${foreign}".`);
 		assert.equal((local.details.gentleAgents as { cwd: string }).cwd, parent);
 		const selected = await dispatch(`Work in "${linked}".`, { workspace_root: linked });
@@ -8660,7 +8695,14 @@ test("parallel writers are admitted only with disjoint Allowed edit surfaces end
 		assert.fail(`task ${id} never completed`);
 	};
 	try {
-		const app = taskId(await run("gentle-ai-worker", scoped("src/app.ts")));
+		const structured = (entries: string[]) => h.tools.get("subagent_run")!.execute("run", {
+			agent: "gentle-ai-worker", task: "Write it.", allowed_edit_surfaces: entries, mode: "background",
+		}, undefined, undefined, ctx);
+		await assert.rejects(structured(["src/app.ts (the entry point)"]), /allowed_edit_surfaces/);
+		const app = taskId(await structured(["src/app.ts", "`docs/a b.md`"]));
+		await tick();
+		const prompt = String(runtime.children[0].written.find(frame => typeof frame.message === "string")?.message);
+		assert.match(prompt, /^Write it\.\n\n## Allowed edit surfaces\n`docs\/a b\.md`\n`src\/app\.ts`\n/);
 		const other = taskId(await run("gentle-ai-worker", scoped("`src/other.ts`")));
 		await tick();
 		assert.equal(runtime.children.length, 2, "disjoint writers run concurrently");

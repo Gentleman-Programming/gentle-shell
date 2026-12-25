@@ -266,7 +266,13 @@ each) never asks for consent.
 
 A send to a machine you [trust](#trusting-a-machine), or to one on your tailnet, asks nothing. On your tailnet means an address, as
 you linked it, in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, or a
-`*.ts.net` name. Its certificate is still pinned. A send to any other linked
+`*.ts.net` name. Its certificate is still pinned. `100.64.0.0/10` is not only
+Tailscale's: it is shared address space (RFC 6598) that internet providers and
+some company and cloud networks also hand out. A machine you linked at such an
+address on another network is not asked about either; the pinned certificate still
+means only the machine you linked can receive the message, but it may cross a
+network that is not your tailnet, encrypted. Link it by a name outside
+`*.ts.net` if you want to be asked. A send to any other linked
 machine asks for consent naming `machine / alias` and
 stating that the message leaves this machine over the LAN, and shows the whole
 message, escaped; it offers only "Allow once" and "Deny", so each of those sends
@@ -311,6 +317,11 @@ that name has on this machine:
 - **The peer you linked** (`link <name>`; `peer` is its name, or `null`). Messages
   to it are sent without asking. Its certificate is still pinned.
 
+`untrust` lifts the credential's mark first, even when the peers file cannot be
+read: it then says that the peer was not changed and why, and exits 1; run it again
+once the file is readable. Given a credential id, `untrust` also finds the linked
+peer of that credential's name, while `trust` marks the credential alone.
+
 Name both ends of one machine alike, or the command marks only one of them.
 `devices` and `peers` show the mark: `trusted` at the end of the line, and a
 `trusted` field in `--json`. The mark lives in the credential's own record and in
@@ -329,21 +340,26 @@ work without anyone being asked.
 `untrust` and `revoke` work at once. A message waits in the daemon until the
 session can take it, and the daemon checks the mark again at that moment: after
 `untrust` it waits to be read like any other, and after `revoke` it is dropped.
-What the model already received stays in its conversation.
+What the model already received stays in its conversation. A daemon that does not
+answer in time is asked again a second later; one that is lost, or leaves three
+calls in a row unanswered, ends the opt-in and you are told.
 
 **The limit.** A session takes at most 20 messages in a row from one machine. After
 that they wake nobody and wait to be read, and you see one warning. The count
 starts again when you write in that session, or after 30 minutes without a message
-from that machine. Local sessions have the same limit, where the messages past it
-are refused instead. A loop needs both agents to keep waking, so it ends when one
+from that machine. In a session without an interface the warning goes to the session
+file, as a `gentle-agents.peer-paused` entry. Local sessions have the same limit, where the messages past it
+are refused instead: `orchestrator_send_message` then answers with the error
+`paused` and tells the model not to resend. Any other refusal is `not accepted`,
+without that advice. A loop needs both agents to keep waking, so it ends when one
 stops; two agents that take more than 30 minutes for each answer are not stopped.
 
 **Only you should trust a machine.** No intercom tool, message or answer of a remote
 machine sets the mark, and an agent's file tools are refused the two stores that
 hold it, as is a shell command in which the guard recognizes one of them. An agent's shell is refused `gentle-shell intercom trust` in every
 permission mode, without asking you; `untrust` asks like `revoke`. The refusal
-recognizes the same forms as the guard above, so it shares its gaps: launcher
-options before `intercom` (`gentle-shell --home x intercom trust`), a variable or
+recognizes the same forms as the guard above, and also launcher options before
+`intercom` (`gentle-shell --home x intercom trust`). It shares the other gaps: a variable or
 split quotes inside the command, an encoded command, and a script file. A process
 your permission mode lets run is not sandboxed and can still reach your own files.
 

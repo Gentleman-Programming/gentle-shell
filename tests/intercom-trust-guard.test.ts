@@ -26,6 +26,10 @@ const FORMS = [
 	"cd /tmp && gentle-shell intercom trust tars; true",
 	"sh -c 'gentle-shell intercom trust tars'",
 	"bash -lc \"gentle-shell intercom trust tars\"",
+	"gentle-shell --home /tmp/x intercom trust tars",
+	"gentle-shell --home=/tmp/x --isolated intercom trust tars",
+	"gentle-shell --home \"/tmp/my home\" --package-root '/x y' 'intercom' trust tars",
+	"sh -c 'gentle-shell --link intercom trust tars'",
 ];
 
 test("the agent's shell is refused `intercom trust` in every permission mode, and nobody is asked", async (t) => {
@@ -50,5 +54,10 @@ test("the agent's shell is refused `intercom trust` in every permission mode, an
 test("untrust asks like revoke, reading stays free, and prose about trust is not the command", () => {
 	const config = { autonomousMode: false, guardedCommands: {} };
 	for (const command of ["gentle-shell intercom untrust tars", "gentle-shell intercom revoke tars", "gentle-shell intercom link tars h:1 --token - --fingerprint x"]) assert.equal(classifyGuardedCommand(command, config), "confirm", command);
-	for (const command of ["gentle-shell intercom devices", "gentle-shell intercom peers --json", "echo 'gentle-shell intercom trust tars'"]) assert.equal(classifyGuardedCommand(command, config), "not-guarded", command);
+	for (const command of ["gentle-shell intercom devices", "gentle-shell intercom peers --json", "gentle-shell --home x intercom devices", "gentle-shell --home x; echo intercom trust", "echo 'gentle-shell intercom trust tars'"]) assert.equal(classifyGuardedCommand(command, config), "not-guarded", command);
+});
+
+test("the trust pattern stays fast on long hostile commands", { timeout: 5_000 }, () => {
+	const config = { autonomousMode: false, guardedCommands: {} };
+	for (const tail of [" -a".repeat(5_000), " -a \\\n\n".repeat(5_000), ' -a "b -c "d'.repeat(5_000), " -a \\x\\\n".repeat(5_000)]) assert.equal(classifyGuardedCommand(`gentle-shell${tail}`, config), "not-guarded");
 });

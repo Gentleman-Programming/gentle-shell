@@ -38,8 +38,9 @@ export interface IntercomSession {
 	/**
 	 * Hands `deliver` at most `max` waiting messages of one trusted sender, and acks them when it returns true. `kept`: it
 	 * returned false, so the daemon holds them for the next call. `none`: nothing waits, or the sender is not trusted now.
+	 * `later`: the daemon did not answer in time and the opt-in stands. `lost`: it went away, which ended the opt-in.
 	 */
-	take(fromId: string, max: number, deliver: (messages: readonly IntercomLocalMessage[], activationId: string) => boolean): Promise<"delivered" | "kept" | "none">;
+	take(fromId: string, max: number, deliver: (messages: readonly IntercomLocalMessage[], activationId: string) => boolean): Promise<"delivered" | "kept" | "none" | "later" | "lost">;
 	/** Ends the opt-in, also one still starting; the daemon drops the registration and its unread messages. */
 	close(): Promise<void>;
 }
@@ -127,6 +128,8 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 		await end();
 		return "lost";
 	};
+	/** Acks a batch already handed over; false when the daemon was lost. A refused or timed-out ack changes nothing. */
+	const acked = async (batch: string) => await ask(async (client, id) => { await client.ack(id, batch); return { ok: true }; }) !== "lost";
 	return {
 		close,
 		isOn: () => current !== undefined,
@@ -142,12 +145,14 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 		},
 		take: (fromId, max, deliver) => reads(async () => {
 			const asked = current;
-			// A failed call leaves the messages in the daemon, where the next user turn counts them.
+			// A refused call leaves the messages in the daemon, where the next user turn counts them.
 			const answer = await ask((client, id) => client.drain(id, { ...INTERCOM_BATCH_LIMIT, max: Math.min(max, INTERCOM_BATCH_LIMIT.max) }, fromId), () => true);
-			if (!asked || answer === undefined || typeof answer === "string" || !answer.ok || answer.batch === undefined) return "none";
+			if (answer === "lost") return "lost";
+			if (answer === "timeout") return "later";
+			const batch = answer?.ok ? answer.batch : undefined;
+			if (!asked || !answer?.ok || batch === undefined) return "none";
 			if (!deliver(answer.messages, asked.activationId)) return "kept";
-			await asked.client.ack(asked.activationId, answer.batch).catch(() => {});
-			return "delivered";
+			return await acked(batch) ? "delivered" : "lost";
 		}),
 		read: (signal) => reads(async () => {
 			const answer = await ask((client, id) => client.drain(id, INTERCOM_BATCH_LIMIT), (error) => error === INTERCOM_SENDER_CHECK_FAILED);
@@ -161,7 +166,7 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 			// Only a lost connection ends the opt-in; a refused or timed-out ack changes nothing: the batch shows, and an ack
 			// that never reached the daemon shows it once more on the next read rather than losing it.
 			const batch = answer !== undefined && answer.ok ? answer.batch : undefined;
-			if (batch !== undefined && await ask(async (client, id) => { await client.ack(id, batch); return { ok: true }; }) === "lost") return { lost: true };
+			if (batch !== undefined && !await acked(batch)) return { lost: true };
 			return { text };
 		}),
 	};

@@ -2002,7 +2002,8 @@ const GIT_GLOBAL_FLAGS_SRC = String.raw`(?:\s+--?\S+(?:\s+[^-\s]\S*)?)*\s+`;
 const GIT_PUSH_RE = new RegExp(String.raw`\bgit${GIT_GLOBAL_FLAGS_SRC}(push)\b`);
 
 // S36: trusting a machine lets its agents wake this one's, so only the person does it. Denied in every mode, like the rest below.
-const INTERCOM_TRUST_RE = /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?trust\b/;
+// Launcher options (`--home x`, quoted or not) may stand before `intercom`.
+const INTERCOM_TRUST_RE = /\bgentle-shell(?:@[\w.^~-]+)?(?:\.mjs)?["']?(?:(?:\s|\\\n)+-(?:[^\s;|&"'\\]|\\(?!\n)|"[^"]*"|'[^']*')*(?:(?:\s|\\\n)+(?:[^\s;|&"'\\-]|\\(?!\n)|"[^"]*"|'[^']*')(?:[^\s;|&"'\\]|\\(?!\n)|"[^"]*"|'[^']*')*)?)*(?:\s|\\\n)+["']?intercom["']?(?:\s|\\\n)+["']?trust\b/;
 
 const DENIED_BASH_PATTERNS: RegExp[] = [
 	INTERCOM_TRUST_RE,

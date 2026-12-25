@@ -7350,20 +7350,97 @@ test("20 messages in a row from one session are delivered, more are refused unti
 	await h.fire("session_shutdown", ctx);
 });
 
-test("a message the other session refused says so and says not to resend it (S37)", async () => {
+test("only the message limit tells the sender not to resend: real listener and real client, end to end (S37)", { skip: process.platform === "win32" && "unix sockets" }, async () => {
+	const profile = realpathSync(mkdtempSync("/tmp/ga-paused-"));
+	const start = async (id: string) => {
+		const h = fakePi(), runtime = deps();
+		runtime.deps.agentHome = profile;
+		let client: ActiveSessionClient | undefined;
+		let deliver = (received: (notification: any) => Promise<void>, notification: unknown) => received(notification);
+		runtime.deps.sessionTransport = {
+			createRegistry: (home: string) => SessionPresenceRegistry.create(home),
+			createListener: (registry: SessionPresenceRegistry, sessionId: string, received: any) => new ActiveSessionListener(registry, sessionId, (notification) => deliver(received, notification)),
+			createClient: (registry: SessionPresenceRegistry, sessionId: string) => (client = new ActiveSessionClient(registry, sessionId)),
+		} as never;
+		gentleAgents(h.pi, {}, runtime.deps);
+		const { ctx } = fakeContext();
+		Object.assign(ctx, { isIdle: () => true });
+		(ctx.sessionManager as { getSessionId: () => string }).getSessionId = () => id;
+		await h.fire("session_start", ctx);
+		await eventually(() => !!client, `${id} ready`);
+		return { h, ctx, breakDelivery: () => { deliver = async () => { throw new Error("stale session transport"); }; } };
+	};
+	const sender = await start("sender"), receiver = await start("receiver");
+	const send = async () => {
+		const result = await sender.h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "receiver", message: "ping", reason: "because the peer needs an update" }, undefined, undefined, sender.ctx);
+		return [result.content[0].text, result.details.error];
+	};
+	try {
+		let accepted = 0;
+		for (let attempt = 0; attempt < 120 && accepted === 0; attempt += 1) { if ((await send())[1] === undefined) accepted += 1; else await new Promise((resolve) => setTimeout(resolve, 25)); }
+		while (accepted < 20) { assert.equal((await send())[1], undefined); accepted += 1; }
+		assert.deepEqual(await send(), ["Error: session message was not accepted. The other session received too many in a row without its person writing there. Do not resend it; tell the user.", "paused"]);
+		receiver.breakDelivery();
+		assert.deepEqual(await send(), ["Error: session message was not accepted.", "not accepted"], "a stale transport is only a failed send");
+	} finally {
+		await sender.h.fire("session_shutdown", sender.ctx); await receiver.h.fire("session_shutdown", receiver.ctx);
+		rmSync(profile, { recursive: true, force: true });
+	}
+});
+
+test("without a person to notify, a pause is recorded in the receiving session, once, and a failed notice is tried again (S37)", async () => {
 	const h = fakePi(), runtime = deps();
+	let receive!: (notification: { id: string; senderSessionId: string; message: string }) => Promise<void>;
 	const registry = { list: async () => [], listActivations: async () => [] };
 	runtime.deps.sessionTransport = {
 		createRegistry: async () => registry,
-		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
-		createClient: () => ({ close: () => {}, sendNotification: async () => { throw new ActiveSessionClientError("remote_rejected"); } }),
+		createListener: (_registry: unknown, _id: string, received: typeof receive) => { receive = received; return { registry, start: async () => {}, close: async () => {} }; },
+		createClient: () => ({ close: () => {}, sendNotification: async () => { throw new Error("unused"); } }),
 	} as never;
+	const entries: Array<[string, unknown]> = [];
+	let broken = true;
+	(h.pi as unknown as { appendEntry: unknown }).appendEntry = (type: string, data: unknown) => {
+		if (type !== "gentle-agents.peer-paused") return;
+		if (broken) throw new Error("the session file is not writable");
+		entries.push([type, data]);
+	};
 	gentleAgents(h.pi, {}, runtime.deps);
-	const { ctx } = fakeContext();
+	const { ctx, dialogs } = fakeContext();
+	Object.assign(ctx, { isIdle: () => true, hasUI: false });
 	await h.fire("session_start", ctx);
-	const refused = await h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "peer", message: "ping", reason: "because the peer needs an update" }, undefined, undefined, ctx);
-	assert.deepEqual([refused.content[0].text, refused.details], ["Error: session message was not accepted. The other session refused it: it may have received too many in a row without its person writing there. Do not resend it; tell the user.", { error: "not accepted" }]);
+	await eventually(() => !!receive, "listener ready");
+	const ping = (id: number) => receive({ id: `n${id}`, senderSessionId: "peer-a", message: "ping" }).catch(() => {});
+	for (let i = 0; i < 21; i += 1) await ping(i);
+	assert.deepEqual(entries, [], "nobody was told yet");
+	broken = false;
+	for (let i = 21; i < 24; i += 1) await ping(i);
+	assert.deepEqual(entries, [["gentle-agents.peer-paused", { text: "Messages from peer-a are paused: 20 arrived in a row without you writing here. This stops two agents from answering each other for ever; new ones are refused until you write in this session or 30 quiet minutes pass." }]]);
+	assert.deepEqual(dialogs.filter(dialog => dialog.includes("are paused")), []);
 	await h.fire("session_shutdown", ctx);
+});
+
+test("cancelling while the other machine lists its sessions sends nothing, on a path that never asks", async () => {
+	const h = fakePi(), runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-cancel-")));
+	let ready = false, sends = 0;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx, dialogs } = fakeContext();
+	const abort = new AbortController();
+	const cert = createSelfSignedCertificate({ commonName: "intercom.test", dnsNames: ["intercom.test"], ips: ["127.0.0.1"] });
+	const { createServer } = await import("node:https");
+	const server = createServer({ key: cert.keyPem, cert: cert.certPem }, (req) => { if (req.method === "GET") abort.abort(); else sends += 1; });
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+	// Trusted, so it takes the same unasked path as a tailnet host without leaving this machine.
+	writeIntercomPeers(profile, { peers: [{ name: "box", host: "127.0.0.1", port: (server.address() as import("node:net").AddressInfo).port, tlsFingerprint: certificateFingerprint(cert.der), token: "gss_fixture", trusted: true }], exposed: [] });
+	try {
+		await h.fire("session_start", ctx);
+		await eventually(() => ready, "transport ready");
+		const result = await h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "box/act-1", message: "hello", reason: "because the peer needs an update" }, abort.signal, undefined, ctx);
+		assert.deepEqual([result.details, sends, dialogs], [{ error: "cancelled" }, 0, []]);
+		await h.fire("session_shutdown", ctx);
+	} finally { server.closeAllConnections(); server.close(); }
 });
 
 test("a linked machine on the tailnet is written to without asking, and still only with its pinned certificate (S37)", async () => {

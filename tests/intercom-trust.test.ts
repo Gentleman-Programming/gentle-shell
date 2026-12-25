@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
@@ -44,6 +45,7 @@ test("trust is off by default, set and lifted by name in both directions, shown 
 	assert.doesNotMatch(m.run("trust", "tars").stdout + m.run("devices", "--json").stdout, /gss_|[0-9a-f]{64}/);
 	for (let i = 0; i < 2; i += 1) assert.deepEqual(m.run("untrust", "tars", "--json"), { code: 0, stdout: `{"name":"tars","trusted":false,"credential":"${device.id}","peer":"tars"}\n`, stderr: "" });
 	assert.deepEqual(m.trusted(), { in: [false], out: [false] });
+	assert.match(m.run("untrust", "tars").stdout, /^tars is no longer trusted\. Its messages wait to be read, those already waiting included\. Messages to it ask again, unless it is on your tailnet\.\n$/);
 	assert.deepEqual(m.json("trust", device.id), { name: "tars", trusted: true, credential: device.id, peer: null }, "an id names the credential alone");
 });
 
@@ -71,6 +73,33 @@ test("trust refuses an unknown machine and a store it cannot read, changing noth
 	assert.equal(m.run("trust", "tars").code, 1);
 	assert.equal(readFileSync(m.devicesFile, "utf8"), "{broken");
 	assert.equal(readFileSync(intercomPeersPath(m.agentHome), "utf8"), peers, "neither half is trusted when one cannot be");
+});
+
+test("untrust lifts the inbound trust first and always; by id it also finds the peer of that name; the output says which half changed", (t) => {
+	const m = machine(t);
+	const { device } = m.json("pair", "--for", "tars");
+	m.link(); m.json("trust", "tars");
+	assert.deepEqual(m.json("untrust", device.id), { name: "tars", trusted: false, credential: device.id, peer: "tars" });
+	assert.deepEqual(m.trusted(), { in: [false], out: [false] });
+
+	m.json("trust", "tars");
+	const store = readFileSync(intercomPeersPath(m.agentHome), "utf8");
+	writeFileSync(intercomPeersPath(m.agentHome), "{broken");
+	for (const target of ["tars", device.id]) {
+		m.json("devices");
+		assert.deepEqual(m.run("untrust", target, "--json"), { code: 1, stdout: "", stderr: `gentle-shell intercom: the credential tars (${device.id}) is no longer trusted, but the linked peer was not changed: intercom peers file is not valid JSON\n` });
+		assert.deepEqual(m.json("devices").devices.map((d: { trusted: boolean }) => d.trusted), [false]);
+	}
+	assert.deepEqual(m.run("untrust", "nobody"), { code: 1, stdout: "", stderr: "gentle-shell intercom: intercom peers file is not valid JSON\n" });
+	writeFileSync(intercomPeersPath(m.agentHome), store);
+	assert.deepEqual(m.trusted(), { in: [false], out: [true] }, "run again, it finishes");
+	assert.equal(m.run("untrust", "tars").code, 0);
+	assert.deepEqual(m.trusted(), { in: [false], out: [false] });
+
+	m.json("revoke", "tars");
+	assert.equal(m.run("untrust", "tars").stdout, "tars is no longer trusted. It holds no credential here. Messages to it ask again, unless it is on your tailnet.\n");
+	m.json("pair", "--for", "tars"); m.json("unlink", "tars");
+	assert.equal(m.run("untrust", "tars").stdout, "tars is no longer trusted. Its messages wait to be read, those already waiting included. No linked peer has that name.\n");
 });
 
 test("only the exact value true is trust; an older store without the field is untrusted and stays valid", (t) => {
@@ -176,6 +205,28 @@ describe("trusted messages in the daemon", { skip: process.platform === "win32" 
 		assert.deepEqual(await texts(tars.id), []);
 		assert.equal(await settled(), 0, "a revoked sender's messages are gone");
 		assert.equal(await tars.send("three"), "unauthorized");
+	});
+
+	test("a drain that names a sender without its limits is refused, never answered with everybody's messages", async (t) => {
+		const { client, other, settled } = await served(t);
+		await other.send("other 1");
+		assert.deepEqual(await client.drain("act-1", undefined, other.id), { ok: false, error: "from needs max and maxBytes" });
+		assert.equal(await settled(), 1);
+	});
+
+	test("take reports a lost daemon, and an unanswered one as later until the limit", async (t) => {
+		const m = machine(t), socketPath = join(m.root, "s.sock");
+		let answering = true;
+		const server = createServer((socket) => socket.setEncoding("utf8").on("data", (chunk: string) => {
+			for (const line of chunk.split("\n").filter(Boolean)) if (answering) socket.write(`${JSON.stringify({ id: JSON.parse(line).id, ok: true })}\n`);
+		}));
+		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+		t.after(() => server.close());
+		const session = createIntercomSession(async () => socketPath, { onTrusted: () => {} });
+		await session.command("on Backend");
+		answering = false;
+		const take = () => session.take("dev_a", 1, () => true);
+		assert.deepEqual([await take(), session.isOn(), await take(), await take(), session.isOn(), await take()], ["later", true, "later", "lost", false, "none"]);
 	});
 
 	test("a session that did not ask to be woken gets no signal, and an ended opt-in takes nothing", async (t) => {

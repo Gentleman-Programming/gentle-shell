@@ -52,7 +52,7 @@ import { isFinished, MISSING_TOOLS_NOTE_PREFIX, TASK_EVENT, TASK_STATUS, TaskSto
 import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type RunningTool, type TaskRequest } from "../lib/agents-runner.ts";
 import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
 import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
-import { ActiveSessionClient, ActiveSessionClientError, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
+import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
 import { hasReviewSessionPermission, resolveCanonicalGitRepositoryIdentitySync, type ReviewSessionManager } from "../lib/review-session-standing-permission.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
@@ -1111,7 +1111,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				listener = sessionTransport.createListener(registry, sessionId, async (notification) => {
 					const active = activeSessionTransport;
 					if (!active || active.generation !== generation || active.sessionManager !== sessionManager || active.sessionId !== sessionId || sessions !== sessionManager || activeSessionId() !== sessionId) throw new Error("stale session transport");
-					if (!takesPeerMessage(notification.senderSessionId, messagePeerLabel(agentHome, notification.senderSessionId) || notification.senderSessionId)) throw new Error("too many messages in a row");
+					if (!takesPeerMessage(notification.senderSessionId, messagePeerLabel(agentHome, notification.senderSessionId) || notification.senderSessionId)) throw new PeerPausedError();
 					deliverOrchestratorMessage({ customType: AGENTS_ORCHESTRATOR_MESSAGE_TYPE, content: `Session message from ${notification.senderSessionId} (correlation ${notification.id}): ${notification.message}`, display: true, details: { gentleAgents: { senderSessionId: notification.senderSessionId, recipientSessionId: sessionId, correlationId: notification.id, direction: "incoming", message: notification.message, senderLabel: messagePeerLabel(agentHome, notification.senderSessionId), recipientLabel: sanitizeDisplayLabel(sessionManager.getSessionName?.() ?? "") } } }, sessionId);
 				});
 				client = sessionTransport.createClient(registry, sessionId);
@@ -1860,8 +1860,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			return true;
 		}
 		if (!pausedSenders.has(sender)) {
-			pausedSenders.add(sender);
-			try { parentCtx?.ui.notify(`Messages from ${sanitizeDisplayLabel(label)} are paused: ${PEER_MESSAGE_LIMIT.messages} arrived in a row without you writing here. This stops two agents from answering each other for ever; ${refused}`, "warning"); } catch { /* Headless or stale: the sender still learns it. */ }
+			const notice = `Messages from ${sanitizeDisplayLabel(label)} are paused: ${PEER_MESSAGE_LIMIT.messages} arrived in a row without you writing here. This stops two agents from answering each other for ever; ${refused}`;
+			try {
+				// Nobody reads a headless session's notices, so there the session's own record keeps it.
+				if (parentCtx?.hasUI) parentCtx.ui.notify(notice, "warning");
+				else pi.appendEntry("gentle-agents.peer-paused", { text: notice });
+				pausedSenders.add(sender);
+			} catch { /* Not told, so the next refusal tries again. */ }
 		}
 		return false;
 	};
@@ -1887,8 +1892,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				}
 				return true;
 			});
+			if (taken === "lost") {
+				trustedWaiting.clear();
+				if (parentCtx) intercomLost(parentCtx);
+				return;
+			}
 			if (taken !== "none") trustedWaiting.set(device, machine);
-			if (taken === "kept") return;
+			if (taken === "later") armHoldRecheck();
+			if (taken === "kept" || taken === "later") return;
 		}
 	};
 	const flushTrustedMessages = () => {
@@ -3563,9 +3574,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				if (current) emitHerdr(HERDR_DESKTOP_SEND, { sessionId: transport.sessionId, target: recipient });
 				return text(`Message ${accepted.id} from ${transport.sessionId} to ${recipient} accepted for delivery; it is not a delivery or read receipt.`, { gentleAgents: { messageId: accepted.id, senderSessionId: transport.sessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: messagePeerLabel(agentHome, recipient) } });
 			} catch (error) {
-				const refused = error instanceof ActiveSessionClientError && error.code === "remote_rejected"
-					? " The other session refused it: it may have received too many in a row without its person writing there. Do not resend it; tell the user." : "";
-				return text(`Error: session message was not accepted.${refused}`, { error: "not accepted" });
+				if (error instanceof ActiveSessionClientError && error.code === "remote_paused") return text("Error: session message was not accepted. The other session received too many in a row without its person writing there. Do not resend it; tell the user.", { error: "paused" });
+				return text("Error: session message was not accepted.", { error: "not accepted" });
 			}
 		},
 	});

@@ -116,6 +116,7 @@ function parseRequest({ op, activationId, alias, max, maxBytes, batch, from, wak
 		if (from !== undefined && (typeof from !== "string" || from === "")) return "from must be a device id";
 		return { op, activationId, limit: { max: max          , maxBytes: maxBytes           }, ...(typeof from === "string" ? { from } : {}) };
 	}
+	if (op === "drain" && from !== undefined) return "from needs max and maxBytes";
 	if (op === "ack") {
 		if (typeof batch !== "string" || batch.length === 0 || batch.length > 64) return "batch must be the id a drain returned";
 		return { op, activationId, batch };

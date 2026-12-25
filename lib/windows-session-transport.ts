@@ -909,7 +909,7 @@ export class WindowsActiveSessionClient {
 			try {
 				const ack = decoder.finish() as AckFrame;
 				if (ack.kind !== "ack" || ack.id !== id) pending.settle(new ActiveSessionClientError("invalid_ack"));
-				else if (!ack.accepted) pending.settle(new ActiveSessionClientError("remote_rejected"));
+				else if (!ack.accepted) pending.settle(new ActiveSessionClientError(ack.error === "busy" ? "remote_paused" : "remote_rejected"));
 				else pending.settle(undefined, Object.freeze({ id, accepted: true }));
 			} catch { pending.settle(new ActiveSessionClientError("invalid_ack")); }
 		};

@@ -300,33 +300,58 @@ function revoke(args          , io               )         {
 }
 
 /**
- * Marks a machine as trusted, or lifts it: the credential it holds (its messages wake this machine's reachable sessions)
- * and the linked peer of the same name (messages to it ask nothing). Both stores are read before either changes.
+ * Marks a machine as trusted: the credential it holds (its messages wake this machine's reachable sessions) and the
+ * linked peer of the same name (messages to it ask nothing). Both stores are read before either changes, and the
+ * credential, the half that lets the other machine in, is marked last.
  */
-function trust(args          , io               , trusted         )         {
+function trust(args          , io               )         {
 	const parsed = parse(args, []);
 	const [target] = positionals(parsed, ["id|name"]);
-	const device = findDevice(issued(io), target, trusted ? "trust" : "untrust");
+	const device = findDevice(issued(io), target, "trust");
 	const agentHome = resolveGentlePiAgentHome(io.env);
 	const config = readPeers(agentHome);
 	const peer = config.peers.find((candidate) => candidate.name === target);
-	if (!device && !peer) {
-		io.stderr(`gentle-shell intercom: no intercom credential or linked peer named "${target}"\n`);
-		return 1;
-	}
-	const steps = [
-		() => { if (peer) writeIntercomPeers(agentHome, { ...config, peers: config.peers.map((candidate) => candidate === peer ? { ...candidate, trusted: trusted || undefined } : candidate) }); },
-		() => { if (device) setDeviceTrust(intercomDevicesFile(gentlePiConfigHome(io.env)), device.id, trusted); },
-	];
-	// The credential is the half that lets the other machine in: trusted last, lifted first, should a write fail between them.
-	for (const step of trusted ? steps : steps.reverse()) step();
+	if (!device && !peer) return unknownMachine(target, io);
+	if (peer) setPeerTrust(agentHome, config, peer.name, true);
+	if (device) setDeviceTrust(intercomDevicesFile(gentlePiConfigHome(io.env)), device.id, true);
 	const name = device?.name ?? target;
 	io.stdout(parsed.json
-		? `${JSON.stringify({ name, trusted, credential: device?.id ?? null, peer: peer?.name ?? null })}\n`
-		: trusted
-			? `Trusted ${name}.${device ? ` Messages from it (${device.id}) now wake this machine's reachable sessions.` : " It holds no credential here, so it cannot reach this machine's sessions."}${peer ? " Messages to it ask nothing." : ""} Lift it with: gentle-shell intercom untrust ${target}\n`
-			: `${name} is no longer trusted. Its messages wait to be read, those already waiting included.\n`);
+		? `${JSON.stringify({ name, trusted: true, credential: device?.id ?? null, peer: peer?.name ?? null })}\n`
+		: `Trusted ${name}.${device ? ` Messages from it (${device.id}) now wake this machine's reachable sessions.` : " It holds no credential here, so it cannot reach this machine's sessions."}${peer ? " Messages to it ask nothing." : ""} Lift it with: gentle-shell intercom untrust ${target}\n`);
 	return 0;
+}
+
+/** Lifts the trust. The credential comes first and whatever the peers store holds; by its id, the peer of its name follows. */
+function untrust(args          , io               )         {
+	const parsed = parse(args, []);
+	const [target] = positionals(parsed, ["id|name"]);
+	const device = findDevice(issued(io), target, "untrust");
+	if (device) setDeviceTrust(intercomDevicesFile(gentlePiConfigHome(io.env)), device.id, false);
+	const name = device?.name ?? target;
+	const agentHome = resolveGentlePiAgentHome(io.env);
+	let peer                    ;
+	try {
+		const config = readPeers(agentHome);
+		peer = config.peers.find((candidate) => candidate.name === name)?.name;
+		if (peer !== undefined) setPeerTrust(agentHome, config, peer, false);
+	} catch (error) {
+		if (!device) throw error;
+		throw new Error(`the credential ${name} (${device.id}) is no longer trusted, but the linked peer was not changed: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (!device && peer === undefined) return unknownMachine(target, io);
+	io.stdout(parsed.json
+		? `${JSON.stringify({ name, trusted: false, credential: device?.id ?? null, peer: peer ?? null })}\n`
+		: `${name} is no longer trusted. ${device ? "Its messages wait to be read, those already waiting included." : "It holds no credential here."} ${peer === undefined ? "No linked peer has that name." : "Messages to it ask again, unless it is on your tailnet."}\n`);
+	return 0;
+}
+
+function unknownMachine(target        , io               )         {
+	io.stderr(`gentle-shell intercom: no intercom credential or linked peer named "${target}"\n`);
+	return 1;
+}
+
+function setPeerTrust(agentHome        , config                     , name        , trusted         )       {
+	writeIntercomPeers(agentHome, { ...config, peers: config.peers.map((peer) => peer.name === name ? { ...peer, trusted: trusted || undefined } : peer) });
 }
 
 function serveArgs(args          ) {
@@ -370,7 +395,8 @@ export function runIntercom(io               )                           {
 		else if (command === "peers") peers(args, io);
 		else if (command === "devices") devices(args, io);
 		else if (command === "revoke") return revoke(args, io);
-		else if (command === "trust" || command === "untrust") return trust(args, io, command === "trust");
+		else if (command === "trust") return trust(args, io);
+		else if (command === "untrust") return untrust(args, io);
 		else throw new UsageError(command === undefined ? `missing subcommand (${USAGE})` : `unknown subcommand "${command}" (${USAGE})`);
 		return 0;
 	} catch (error) {

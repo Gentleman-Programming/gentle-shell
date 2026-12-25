@@ -180,6 +180,59 @@ test("explicit selections and invalid policies are disabled without depending on
 	assert.equal(shell.engramProbeAllowed({ ENGRAM_BIN: "  " }), true);
 });
 
+test("a persisted ENGRAM_URL naming exactly the default endpoint does not block the probe (3740)", () => {
+	const env = { ENGRAM_URL: shell.ENGRAM_DEFAULT_URL };
+	assert.equal(shell.ENGRAM_DEFAULT_URL, "http://127.0.0.1:7437");
+	assert.equal(shell.engramProbeAllowed(env), true);
+	// The probe result now decides, with the usual /compatibility semantics.
+	assert.deepEqual(classify({ env, endpoint: listening(true) }), { policy: "allow", url: shell.ENGRAM_DEFAULT_URL });
+	assert.deepEqual(classify({ env, endpoint: REFUSED }), { policy: "allow", url: shell.ENGRAM_DEFAULT_URL, spawn: true });
+	assert.equal(classify({ env, endpoint: listening(false) }).policy, "disabled");
+	// An invalid policy still blocks even with the default URL as the only selection.
+	assert.equal(shell.engramProbeAllowed({ ...env, ENGRAM_STARTUP_POLICY: "disabled" }), false);
+	assert.equal(classify({ env: { ...env, ENGRAM_STARTUP_POLICY: "disabled" }, endpoint: listening(true) }).policy, "disabled");
+});
+
+test("a non-default ENGRAM_URL stays disabled and the notice names ENGRAM_URL (3740)", () => {
+	for (const url of ["https://chosen.invalid", "http://127.0.0.1:9999", "http://127.0.0.1:7437/", "http://localhost:7437", "https://127.0.0.1:7437"]) {
+		const env = { ENGRAM_URL: url };
+		assert.equal(shell.engramProbeAllowed(env), false, url);
+		for (const endpoint of [listening(true), REFUSED]) {
+			const result = classify({ env, endpoint });
+			assert.deepEqual([result.policy, result.spawn, result.url], ["disabled", undefined, undefined], url);
+			assert.match(result.notice!, /ENGRAM_URL/, url);
+			assert.notEqual(result.notice, shell.ENGRAM_RECOVERY_NOTICE, url);
+		}
+	}
+});
+
+test("other explicit selections stay disabled and are named, alone or next to the default ENGRAM_URL (3740)", () => {
+	const dataDir = classify({ env: { ENGRAM_DATA_DIR: "/chosen" }, endpoint: listening(true) });
+	assert.deepEqual([dataDir.policy, dataDir.spawn], ["disabled", undefined]);
+	assert.match(dataDir.notice!, /ENGRAM_DATA_DIR/);
+	assert.equal(shell.engramProbeAllowed({ ENGRAM_DATA_DIR: "/chosen" }), false);
+	// The default URL alone would not block; the port selection is the blocker here.
+	const env = { ENGRAM_URL: shell.ENGRAM_DEFAULT_URL, ENGRAM_PORT: "9999" };
+	assert.equal(shell.engramProbeAllowed(env), false);
+	const result = classify({ env, endpoint: listening(true) });
+	assert.equal(result.policy, "disabled");
+	assert.match(result.notice!, /ENGRAM_PORT/);
+	// Every responsible variable is named when several block together.
+	const both = classify({ env: { ENGRAM_BIN: "/chosen", ENGRAM_SOCKET: "/chosen.sock" }, endpoint: REFUSED });
+	assert.match(both.notice!, /ENGRAM_BIN/);
+	assert.match(both.notice!, /ENGRAM_SOCKET/);
+});
+
+test("no explicit selections keeps the previous probe and notice behavior (3740 preserve)", () => {
+	assert.equal(shell.engramProbeAllowed({}), true);
+	assert.equal(shell.engramProbeAllowed({ ENGRAM_URL: "  " }), true);
+	assert.deepEqual(classify(), { policy: "allow", url: "http://127.0.0.1:7437", spawn: true });
+	assert.deepEqual(classify({ endpoint: listening(true) }), { policy: "allow", url: "http://127.0.0.1:7437" });
+	const unverified = classify({ endpoint: listening(false) });
+	assert.equal(unverified.policy, "disabled");
+	assert.equal(unverified.notice, shell.ENGRAM_RECOVERY_NOTICE);
+});
+
 test("a verified /compatibility contract reuses the running server through an explicit URL", () => {
 	// Reused unchanged, whatever the store header or the bundled core.
 	for (const input of [{}, { userVersion: 2 }, { core: false }]) {

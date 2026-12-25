@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import gentleAgents, { type SessionTransportFactory } from "../extensions/gentle-agents.ts";
 import { runIntercom } from "../lib/intercom-cli.ts";
+import { DesktopIntercomSessionBridge } from "../lib/desktop-intercom-session.ts";
 import { intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
 import { INTERCOM_INBOX_LABEL, INTERCOM_TRUSTED_LABEL } from "../lib/intercom-inbox-read.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
@@ -74,6 +75,8 @@ const occurrences = (haystack: string, needle: string) => haystack.split(needle)
 
 interface Host {
 	agentDir: string;
+	/** The extensions' event bus. */
+	events: ExtensionAPI["events"];
 	session: AgentSession;
 	requests: RecordedRequest[];
 	beforeAgentStarts: string[];
@@ -152,7 +155,9 @@ async function createHost(
 	const beforeAgentStarts: string[] = [];
 	const inputHolds: Array<{ reached: () => void; released: Promise<void> }> = [];
 	let permissionMode: "normal" | "auto" | "yolo" | "super-yolo" | undefined;
+	let events!: ExtensionAPI["events"];
 	const probe = (pi: ExtensionAPI) => {
+		events = pi.events;
 		// Stands in for the permission-mode owner (gentle-ai), which answers on this channel.
 		pi.events.on("gentle:yolo:host-ui", (request) => {
 			const mode = permissionMode;
@@ -253,6 +258,7 @@ async function createHost(
 	};
 	return {
 		agentDir, session, requests, beforeAgentStarts, children, errors, until,
+		events,
 		setPermissionMode: (mode) => { permissionMode = mode; },
 		notify: async (message) => { await listener!({ id: "n1", senderSessionId: "peer-session", message }); },
 		reply: (...messages) => { replies.push(...messages); },
@@ -918,4 +924,38 @@ test("a daemon that leaves one take unanswered delivers it at the next idle mome
 	await run;
 	await host.until("the notice", () => notes.some((note) => note.startsWith("Intercom ended")));
 	assert.deepEqual(notes.filter((note) => note.startsWith("Intercom ended")), [LOST]);
+});
+
+test("session_intercom does what /gentle:intercom does for the app, and nothing a model can call (S34)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, listed, toolOn, stop, notes } = await linkedHost(t);
+	const context = host.session.extensionRunner.createContext();
+	const bridge = new DesktopIntercomSessionBridge({ events: host.events } as never);
+	const call = (params: Record<string, unknown>) => bridge.handle("session_intercom", params);
+	const OFF = { ok: true, data: { on: false, alias: null, activationId: null } };
+	assert.equal((await call({ action: "state" }) as { error: { code: string } }).error.code, "session_intercom_unavailable", "no session attached");
+	bridge.attach(context);
+	assert.deepEqual([await call({ action: "state" }), await listed(), toolOn()], [OFF, [], false], "never reachable by itself");
+	for (const params of [{}, { action: "on" }, { action: "on", alias: "bad/alias" }, { action: "on", alias: " x" }, { action: "off", alias: "x" }, { action: "state", extra: 1 }, { action: "ON", alias: "x" }]) {
+		assert.deepEqual(await call(params), { ok: false, error: { code: "invalid_request", message: "Invalid session_intercom parameters" } }, JSON.stringify(params));
+	}
+	assert.deepEqual(await listed(), []);
+	const on = await call({ action: "on", alias: "Backend" });
+	const [activation] = await listed();
+	assert.deepEqual(on, { ok: true, data: { on: true, alias: "Backend", activationId: activation!.activationId } });
+	assert.equal(toolOn(), true);
+	assert.deepEqual([await call({ action: "on", alias: "Backend" }), await call({ action: "state" })], [on, on], "asking again changes nothing");
+	assert.deepEqual(await call({ action: "on", alias: "Other" }), { ok: false, error: { code: "session_intercom_refused", message: "Intercom is already on as Backend; run /gentle:intercom off first." } });
+	assert.deepEqual([await call({ action: "off" }), await call({ action: "off" }), await listed(), toolOn()], [OFF, OFF, [], false]);
+	host.setPermissionMode("yolo");
+	await call({ action: "on", alias: "Backend" });
+	assert.equal(notes.filter((note) => note.startsWith("Permission prompts are off")).length, 1, "the same warning as the command");
+	assert.equal(notes.filter((note) => note.startsWith("Intercom on as")).length, 0, "the answer already says it");
+	assert.deepEqual(host.session.getAllTools().map((tool) => tool.name).filter((name) => /intercom/.test(name)), ["intercom_read"]);
+	await stop();
+	assert.deepEqual(await call({ action: "state" }), OFF, "a daemon that went away is noticed when asked");
+	assert.deepEqual(notes.filter((note) => note.startsWith("Intercom ended")), [LOST]);
+	assert.equal((await call({ action: "on", alias: "Backend" }) as { error: { code: string } }).error.code, "intercom_daemon_unavailable");
+	const elsewhere = new DesktopIntercomSessionBridge({ events: host.events } as never);
+	elsewhere.attach({ ...context, sessionManager: {} } as never);
+	assert.equal((await elsewhere.handle("session_intercom", { action: "state" }) as { error: { code: string } }).error.code, "session_intercom_unavailable", "another session is not answered for");
 });

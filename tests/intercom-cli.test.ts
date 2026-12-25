@@ -382,7 +382,8 @@ test("serve runs the daemon until SIGTERM: a peer linked with pair's line is adm
 	const daemon = await serve(t, root, ["--bind", "127.0.0.1:0", "--json"]);
 	const ready = JSON.parse(daemon.ready);
 	assert.equal(daemon.ready.split("\n").length, 2, "one JSON line");
-	assert.deepEqual(Object.keys(ready), ["host", "port", "fingerprint"]);
+	assert.deepEqual(Object.keys(ready), ["host", "port", "fingerprint", "pid"]);
+	assert.equal(ready.pid, daemon.child.pid, "whoever started it can stop it later");
 	assert.equal(ready.host, "127.0.0.1");
 	assert.ok(Number.isInteger(ready.port) && ready.port > 0);
 	const paired = launch(root, ["pair", "--for", "tars", "--name", "workbox", "--address", `127.0.0.1:${ready.port}`]);
@@ -416,6 +417,66 @@ test("serve runs the daemon until SIGTERM: a peer linked with pair's line is adm
 	assert.equal(await daemon.exited, 0);
 	assert.equal(daemon.stderr(), "");
 	await assertPortFree(ready.port);
+});
+
+test("peers --check says which linked machines answer with their pinned certificate, never sending the token; peers alone dials nobody", unix, async (t) => {
+	const { root } = homes(t);
+	const daemon = await serve(t, root, ["--bind", "127.0.0.1:0", "--json"]);
+	const { port, fingerprint } = JSON.parse(daemon.ready);
+	const silent = createServer(() => {});
+	await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+	t.after(() => silent.close());
+	const closed = createServer();
+	await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
+	const closedPort = (closed.address() as { port: number }).port;
+	await new Promise((resolve) => closed.close(resolve));
+	const link = (name: string, at: number, fp: string) => assert.equal(launch(root, ["link", name, `127.0.0.1:${at}`, "--token", "-", "--fingerprint", fp], `${TOKEN}\n`).status, 0);
+	link("good", port, fingerprint); link("other-cert", port, FP); link("refused", closedPort, FP); link("silent", (silent.address() as { port: number }).port, FP);
+	const started = Date.now();
+	// Not spawnSync: the silent server lives in this process and must accept.
+	const child = spawn(process.execPath, [bin, "intercom", "peers", "--check", "--json"], { env: launcherEnv(root), stdio: ["ignore", "pipe", "pipe"] });
+	let out = "", err = "";
+	child.stdout.on("data", (chunk) => { out += chunk; }); child.stderr.on("data", (chunk) => { err += chunk; });
+	assert.equal(await new Promise((resolve) => child.once("close", resolve)), 0);
+	assert.equal(err, "");
+	assert.ok(Date.now() - started < 10_000, "bounded, also by a peer that never answers");
+	assert.deepEqual(JSON.parse(out).peers.map((p: { name: string; reachable: boolean; reason: unknown }) => [p.name, p.reachable, p.reason]), [["good", true, null], ["other-cert", false, "certificate-mismatch"], ["refused", false, "refused"], ["silent", false, "timeout"]]);
+	assert.ok(!out.includes(TOKEN));
+	assert.deepEqual(Object.keys(JSON.parse(launch(root, ["peers", "--json"]).stdout).peers[0]), ["name", "host", "port", "fingerprint", "trusted"]);
+	launch(root, ["unlink", "silent"]); launch(root, ["unlink", "refused"]);
+	assert.equal(launch(root, ["peers", "--check"]).stdout, `good  127.0.0.1:${port}  ${fingerprint}  reachable\nother-cert  127.0.0.1:${port}  ${FP}  not reachable (certificate-mismatch)\n`);
+});
+
+test("both directions are set up, repeated, resumed after an interruption and undone with nobody typing (S34)", unix, async (t) => {
+	const a = homes(t).root, b = homes(t).root;
+	const json = (root: string, argv: string[], input?: string) => {
+		const result = launch(root, [...argv, "--json"], input);
+		assert.deepEqual([result.status, result.stderr], [0, ""], argv.join(" "));
+		assert.equal(result.stdout.split("\n").length, 2, "one JSON line");
+		return JSON.parse(result.stdout);
+	};
+	const ready = { a: JSON.parse((await serve(t, a, ["--bind", "127.0.0.1:0", "--json"])).ready), b: JSON.parse((await serve(t, b, ["--bind", "127.0.0.1:0", "--json"])).ready) };
+	/** `to` lets `from` in, and `from` stores the way there. */
+	const direction = (from: string, fromName: string, to: string, toName: string, at: { port: number }) => {
+		const paired = json(to, ["pair", "--for", fromName, "--name", toName, "--address", `127.0.0.1:${at.port}`, "--replace"]);
+		const linked = json(from, ["link", toName, `127.0.0.1:${at.port}`, "--token", "-", "--fingerprint", paired.fingerprint], `${paired.token}\n`);
+		assert.ok(!JSON.stringify(linked).includes(paired.token));
+	};
+	const state = (root: string) => [json(root, ["devices"]).devices.map((d: { name: string; trusted: boolean }) => [d.name, d.trusted]), json(root, ["peers", "--check"]).peers.map((p: { name: string; trusted: boolean; reachable: boolean }) => [p.name, p.trusted, p.reachable])];
+	// Interrupted: B issued a credential that A never stored. Running it all again, twice, ends in the same state.
+	json(b, ["pair", "--for", "a", "--name", "b", "--replace"]);
+	for (let i = 0; i < 2; i += 1) {
+		direction(a, "a", b, "b", ready.b); direction(b, "b", a, "a", ready.a);
+		json(a, ["trust", "b"]); json(b, ["trust", "a"]);
+		assert.deepEqual([state(a), state(b)], [[[["b", true]], [["b", true, true]]], [[["a", true]], [["a", true, true]]]]);
+	}
+	for (const [root, other] of [[a, "b"], [b, "a"]] as const) {
+		assert.equal(json(root, ["untrust", other]).trusted, false);
+		for (const device of json(root, ["devices"]).devices) assert.equal(json(root, ["revoke", device.id]).revoked, true);
+		assert.equal(json(root, ["unlink", other]).removed, true);
+		assert.deepEqual(state(root), [[], []]);
+		for (const verb of ["untrust", "revoke", "unlink"]) assert.deepEqual([launch(root, [verb, other]).status, launch(root, [verb, other]).stdout], [1, ""], "already undone: exit 1, nothing changes");
+	}
 });
 
 test("serve prints a human ready line and stops cleanly on SIGINT", unix, async (t) => {

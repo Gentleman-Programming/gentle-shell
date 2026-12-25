@@ -73,6 +73,7 @@ import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomReadLine } from "../lib/intercom-local-ipc.ts";
 import { formatIntercomRead, INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, INTERCOM_TRUSTED_LABEL, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
+import { DESKTOP_INTERCOM_SESSION_CHANNEL, type DesktopIntercomRequest, type DesktopIntercomResult } from "../lib/desktop-intercom-session.ts";
 import { createPeerMessageLimit, PEER_MESSAGE_LIMIT } from "../lib/intercom-exchange-limit.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
 import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
@@ -3880,15 +3881,35 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (waiting.count === 0) return;
 		return { message: { customType: INTERCOM_NOTICE_CUSTOM_TYPE, content: intercomNotice(waiting.count), display: true } };
 	});
+	const runIntercomCommand = async (args: string, ctx: ExtensionContext) => {
+		const wasOn = intercom.isOn();
+		const result = await intercom.command(args);
+		syncIntercomTool();
+		const mode = !wasOn && intercom.isOn() ? await promptsOffMode(ctx) : undefined;
+		return { result, warning: mode === undefined ? undefined : `Permission prompts are off in this session (${mode}): messages from linked machines are untrusted text, and a model that acts without asking can be steered by them. Switch to Normal before reading them, or read them with care.` };
+	};
+	// S34: the same opt-in asked by the app that hosts this session (`session_intercom`). No tool reaches this channel.
+	const runDesktopIntercom = async ({ context, action }: DesktopIntercomRequest): Promise<DesktopIntercomResult> => {
+		// Counting asks the daemon, so an opt-in whose daemon went away is not reported, nor kept, as on.
+		if ((await intercom.waiting()).lost) intercomLost(context);
+		if (action.action === "off") await runIntercomCommand("off", context);
+		if (action.action === "on" && intercom.state().alias !== action.alias) {
+			const { result, warning } = await runIntercomCommand(`on ${action.alias}`, context);
+			if (warning) context.ui.notify(warning, "warning");
+			if (intercom.state().alias !== action.alias) return { refused: result.text, noDaemon: result.noDaemon === true };
+		}
+		return { state: intercom.state() };
+	};
+	const unsubscribeDesktopIntercom = pi.events.on(DESKTOP_INTERCOM_SESSION_CHANNEL, (value) => {
+		const request = value as DesktopIntercomRequest;
+		if (sessions !== undefined && request.context.sessionManager === sessions) request.respond(runDesktopIntercom(request));
+	});
 	pi.registerCommand("gentle:intercom", {
 		description: "Let linked machines reach this session: on <alias> | off | status. Your next turn says how many messages wait; intercom_read shows them.",
 		handler: async (args, ctx) => {
-			const wasOn = intercom.isOn();
-			const result = await intercom.command(args);
-			syncIntercomTool();
+			const { result, warning } = await runIntercomCommand(args, ctx);
 			ctx.ui.notify(result.text, result.level);
-			const mode = !wasOn && intercom.isOn() ? await promptsOffMode(ctx) : undefined;
-			if (mode !== undefined) ctx.ui.notify(`Permission prompts are off in this session (${mode}): messages from linked machines are untrusted text, and a model that acts without asking can be steered by them. Switch to Normal before reading them, or read them with care.`, "warning");
+			if (warning) ctx.ui.notify(warning, "warning");
 		},
 	});
 	if (viewKey) {
@@ -4010,6 +4031,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		stopAgentsProgressNotifications();
 		// Both Desktop owner services leave the bus with the session, so a
 		// replaced runtime is never discovered through a stale owner.
+		unsubscribeDesktopIntercom();
 		unsubscribeDesktopJobsService();
 		unsubscribeDesktopAgentsService();
 		unsubscribeHerdrTasks();

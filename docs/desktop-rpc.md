@@ -64,7 +64,7 @@ Returns the currently implemented contract; clients must not infer support from 
   "schema": "gentle-shell.desktop-rpc/v1",
   "command": "gentle:desktop",
   "widget": "gentle-desktop-rpc",
-  "methods": ["capabilities", "get_snapshot", "get_config", "set_config", "get_permission_mode", "set_permission_mode", "get_subscription_usage", "refresh_subscription_usage", "get_design_canvas", "list_jobs", "cancel_job", "get_job_output", "apply_profile", "save_profile", "list_subagents", "cancel_subagent", "get_subagent_thread", "list_sessions", "switch_session", "get_changes", "get_change_diff", "get_review_mode", "set_review_mode", "get_usage_stats", "get_update_status", "list_agent_definitions", "get_status", "get_background_subagents", "set_background_subagents", "get_profile_binding", "clear_profile_binding", "get_auth_status", "reload_credentials", "get_telemetry", "set_telemetry"],
+  "methods": ["capabilities", "get_snapshot", "get_config", "set_config", "get_permission_mode", "set_permission_mode", "get_subscription_usage", "refresh_subscription_usage", "get_design_canvas", "list_jobs", "cancel_job", "get_job_output", "apply_profile", "save_profile", "list_subagents", "cancel_subagent", "get_subagent_thread", "list_sessions", "switch_session", "get_changes", "get_change_diff", "get_review_mode", "set_review_mode", "get_usage_stats", "get_update_status", "list_agent_definitions", "get_status", "get_background_subagents", "set_background_subagents", "get_profile_binding", "clear_profile_binding", "get_auth_status", "reload_credentials", "get_telemetry", "set_telemetry", "session_intercom"],
   "events": ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed", "session_snapshot"]
 }
 ```
@@ -1717,6 +1717,26 @@ Any other key or type is `invalid_request`, and gentle-ai is not run.
 - If the write succeeds but the re-read fails, the error is the re-read's; the preference may already have changed, so read again.
 
 Errors (both methods): `invalid_request`, `telemetry_binary_missing`, `telemetry_timeout`, `telemetry_command_failed`, `telemetry_output_invalid`, `telemetry_policy_unsupported`.
+
+### `session_intercom`
+
+Makes this session reachable from [linked machines](intercom-peers.md), stops it, or says which it is. It does what `/gentle:intercom on <alias>` and `off` do in this session, and nothing more: it pairs no machine and starts no daemon. A session is never reachable until this method or that command asks for it, and never again after a restart, a resume or a session switch. It is not a tool: no model can call it. An older Gentle Shell does not list it in `capabilities` and answers `unsupported_method`.
+
+| Params | Effect |
+| --- | --- |
+| `{"action":"on","alias":"Backend"}` | Reachable as `alias`: 1 to 32 letters, digits, spaces, `.`, `_` and `-`, starting with a letter or digit. Already on with that alias, nothing changes. |
+| `{"action":"off"}` | Not reachable; unread messages are discarded. Already off, nothing changes. |
+| `{"action":"state"}` | Only asks. |
+
+Every success answers the state after it:
+
+```json
+{ "ok": true, "data": { "on": true, "alias": "Backend", "activationId": "5b0c1f0e-3f0a-4c59-9d53-0f6a3c1f2b77" } }
+```
+
+`alias` and `activationId` are `null` while it is off. `activationId` is new at each `on`; it is the id linked machines address this session by. Every action first checks that the daemon still answers, so a session whose daemon went away reports `on: false`.
+
+In YOLO or Super YOLO, turning it on also shows the notice the command shows. Errors: `invalid_request`; `intercom_daemon_unavailable` (no daemon runs for this agent home; start `gentle-shell intercom serve`); `session_intercom_refused` (already on with another alias, or the alias is taken by another session; `message` says which); `session_intercom_unavailable` (no Gentle Agents owner in this session, or the session was replaced meanwhile). There is no event: ask `state` again.
 
 ## Responses
 

@@ -73,7 +73,7 @@ gentle-shell intercom serve --bind 192.168.1.20:8443
 ```
 
 It prints one ready line, `intercom: serving on <host>:<port> (fingerprint <fp>)`
-(`--json` prints `{host, port, fingerprint}` instead), and runs in the
+(`--json` prints `{host, port, fingerprint, pid}` instead), and runs in the
 foreground until Ctrl+C or SIGTERM, then closes the listener and frees the
 port. Write an IPv6 address as `[fe80::1]:8443`. One daemon runs per machine
 and home: a second `serve` on the same home exits 1 with "already listening",
@@ -140,7 +140,8 @@ prints the token. `--token <value>` still works, but the token then lands in
 your shell history and, while `link` runs, in the process list of every user on
 A (for example with `ps`), so prefer `--token -`.
 
-`gentle-shell intercom peers` lists the links without their tokens, and
+`gentle-shell intercom peers` lists the links without their tokens, `peers --check`
+also says which of them answer now ([details](#a-program-that-links-two-machines)), and
 `gentle-shell intercom unlink <name>` removes one from A. Unlinking does not
 revoke anything: the credential stays valid on B until it is revoked there with
 `gentle-shell intercom revoke`.
@@ -371,6 +372,98 @@ An attacker who controls a machine you trust:
   question, give itself or another machine trust, change your permission mode,
   read anything back unless your agent sends it, or go on after `untrust` or
   `revoke`. Your agent, once persuaded, sends to that machine without asking you.
+
+## A program that links two machines
+
+An app that already runs commands on both machines can do all of the above with
+nobody typing. No command here asks a question when its input is not a terminal.
+With `--json` a success is exit 0 and one JSON line on standard output. A failure
+prints nothing there, and one line on standard error without any token: exit 2 is
+a wrong argument or an ambiguous name, exit 1 anything else. Run the commands of one machine
+one after another, never two at once: each rewrites a whole file.
+
+Use the launcher and home of the sessions the app hosts, since the daemon and the
+stores belong to that home. `A` and `B` are the names each machine is known by; use
+the same name in `--for` and in `link`. `<A>` and `<B>` are the address and port each one
+listens on, for example its tailnet IP and 8443.
+
+### Turning it on
+
+| # | On | Command | Standard input | Answer |
+| --- | --- | --- | --- | --- |
+| 1 | A | `gentle-shell intercom serve --bind <A> --json` | none | `{"host":"100.64.0.1","port":8443,"fingerprint":"<fpA>","pid":4242}`, then it keeps running |
+| 2 | B | `gentle-shell intercom serve --bind <B> --json` | none | the same, with B's values |
+| 3 | B | `gentle-shell intercom pair --for A --name B --address <B> --replace --json` | none | `{"token":"gss_…","fingerprint":"<fpB>","scopes":["intercom"],"device":{"id":"dev_…","name":"A"},"linkCommand":"…","revoked":[]}` |
+| 4 | A | `gentle-shell intercom link B <B> --token - --fingerprint <fpB> --json` | the token of step 3 and a newline | `{"name":"B","host":"100.64.0.2","port":8443,"fingerprint":"<fpB>","replaced":false}` |
+| 5 | A | `gentle-shell intercom pair --for B --name A --address <A> --replace --json` | none | as step 3 |
+| 6 | B | `gentle-shell intercom link A <A> --token - --fingerprint <fpA> --json` | the token of step 5 and a newline | as step 4 |
+| 7 | A | `gentle-shell intercom trust B --json` | none | `{"name":"B","trusted":true,"credential":"dev_…","peer":"B"}` |
+| 8 | B | `gentle-shell intercom trust A --json` | none | the same, for A |
+| 9 | A and B | `gentle-shell intercom peers --check --json` | none | `{"peers":[{"name":"B","host":"100.64.0.2","port":8443,"fingerprint":"<fpB>","trusted":true,"reachable":true,"reason":null}]}` |
+| 10 | each hosted session | `session_intercom` with `{"action":"on","alias":"Backend"}` | | `{"on":true,"alias":"Backend","activationId":"<uuid>"}` |
+
+- `serve` must live while the switch is on, on both machines: when it ends, every
+  session there stops being reachable and unread messages are lost. It does not end
+  with the connection that started it, so keep `pid` to stop it later.
+- The token exists only in the output of `pair` and in the input of `link`. Pass it
+  from one to the other without storing or logging that output. Never use
+  `--token <value>`.
+- Steps 3 to 8 can be repeated, all of them, after an interruption or to repair a
+  link: `--replace` revokes what an earlier attempt left, and `link` replaces the
+  peer. Both start untrusted, so 7 and 8 always come after. Trust is ready when
+  neither `credential` nor `peer` is `null`.
+- Step 10 is a [Desktop RPC method](desktop-rpc.md#session_intercom). A session is
+  never made reachable by the steps before it.
+
+### What a failure means
+
+| Seen | Meaning |
+| --- | --- |
+| `serve`: exit 1, `An intercom daemon is already listening on <socket>` | One already runs for this home, perhaps on another address. Use step 9 from the other machine to tell; stop it by its `pid` to change the address. |
+| `serve`: exit 1, `EADDRINUSE` | Another program has that port. Choose another and repeat from step 3. |
+| `serve`: exit 1, `EADDRNOTAVAIL` | The address is not on this machine now, for example with Tailscale off. |
+| `serve`: exit 1, `Windows is not supported` | See Windows below. |
+| `serve` ends later | The daemon died. Start it again with the same `--bind` and ask every session `on` again; links and trust are kept. |
+| `pair`: exit 1, `too_many_devices` | This machine holds 64 credentials; revoke some. |
+| Any: exit 1, about a file that is not valid or could not be read | That store is damaged. Nothing was granted. |
+| `trust`, `untrust`, `revoke`: exit 2, `more than one credential is named` | A `pair` was interrupted. Repeat it with `--replace`, or revoke by the ids `devices --json` lists. |
+| `peers --check`: `refused` | The machine answers but nothing listens there: its daemon is not running, or uses another port. |
+| `peers --check`: `timeout` | No answer in 3 seconds: a firewall drops the port, or the machine is off. If its `serve` still runs, it is the firewall. |
+| `peers --check`: `certificate-mismatch` | Something else answers there, or the machine's identity was made again. Repeat steps 3 to 8. |
+| `peers --check`: `unreachable`, `no-certificate-pinned` | The name does not resolve or there is no route; the peer was linked without `--fingerprint`. |
+| `session_intercom`: `intercom_daemon_unavailable` | No daemon runs for that session's home. |
+
+`peers --check` only completes the pinned TLS handshake and sends nothing, so it
+does not say whether the credential still works. Without `--check`, `peers` dials nobody.
+
+**Windows.** The daemon does not run there, so a Windows machine cannot be reached.
+With A on Windows, skip steps 1, 5 and 6, and step 10 in its sessions. They can still
+list and write to B (steps 2, 3, 4, 7 and 8); `credential` is then `null` in step 7
+and `peer` in step 8, and B cannot answer.
+
+### Turning it off
+
+On each machine, in this order, with the other's name:
+
+1. In every session: `session_intercom` with `{"action":"off"}`.
+2. `gentle-shell intercom untrust <other> --json`: `{"name":"B","trusted":false,"credential":"dev_…","peer":"B"}`.
+   Its messages stop waking anyone at once.
+3. `gentle-shell intercom devices --json`: `{"devices":[{"id":"dev_…","name":"B","scopes":["intercom"],"createdAt":"…","lastUsedAt":null,"trusted":false}]}`.
+   For each one with that name, `gentle-shell intercom revoke <id> --json`: `{"id":"dev_…","name":"B","revoked":true}`.
+4. If `gentle-shell intercom peers --json` still lists it, `gentle-shell intercom unlink <other> --json`:
+   `{"name":"B","removed":true,"credentialRevoked":false,"note":"…"}`.
+5. When no other machine uses it, send SIGTERM to the `pid` of `serve`; it exits 0 and frees the port.
+
+Repeating it is safe: `untrust`, `revoke` and `unlink` exit 1 with `no intercom
+credential …` or `no linked peer …` when nothing is left. An `untrust` that exits 1 saying the
+credential `is no longer trusted, but the linked peer was not changed` has already
+closed the way in; go on with step 3.
+
+**One machine unreachable.** Do it on the one you reach: that closes both
+directions there, since its `revoke` stops the other from writing to it and its
+`unlink` deletes the token it wrote with. The other machine still holds a credential
+that nobody has the token of, and a peer whose token no longer works. Run
+the same steps there when it is back, and until then show it as pending.
 
 ## Security model
 

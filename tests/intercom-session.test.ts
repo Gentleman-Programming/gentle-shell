@@ -26,6 +26,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		assert.deepEqual(await intercom.command("on Backend"), {
 			level: "warning",
 			text: "No intercom daemon is running for this agent home. Start one with `gentle-shell intercom serve --bind <host:port>`, then run /gentle:intercom on <alias> again.",
+			noDaemon: true,
 		});
 		assert.deepEqual(await intercom.command("status"), OFF);
 		assert.deepEqual(await intercom.read(), {});

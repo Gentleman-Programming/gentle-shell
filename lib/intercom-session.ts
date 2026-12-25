@@ -15,12 +15,16 @@ export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: INTE
 /** This many daemon calls in a row left unanswered on an open connection end the opt-in like a lost daemon. */
 export const INTERCOM_UNANSWERED_LIMIT = 3;
 
-export type IntercomCommandResult = { level: "info" | "warning"; text: string };
+/** `noDaemon`: an opt-in found no daemon to register with. */
+export type IntercomCommandResult = { level: "info" | "warning"; text: string; noDaemon?: true };
+/** Whether this session is reachable, under which alias, and the activation id linked machines address it by. */
+export type IntercomSessionState = { on: boolean; alias: string | null; activationId: string | null };
 
 export interface IntercomSession {
 	/** Runs `/gentle:intercom <args>`; overlapping calls run one after another. */
 	command(args: string): Promise<IntercomCommandResult>;
 	isOn(): boolean;
+	state(): IntercomSessionState;
 	/**
 	 * How many messages wait, without reading them; `lost` when the daemon went away, which ended the opt-in.
 	 * An older daemon that does not know `count`, or a count that timed out on an open connection, answers 0 and keeps the
@@ -81,7 +85,7 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 		if (current) return { level: "warning", text: `Intercom is already on as ${current.alias}; run /gentle:intercom off first.` };
 		if (started !== generation) return CANCELLED;
 		let client: IntercomLocalClient;
-		try { client = await connectIntercomLocal(await socketPath(), { onTrusted: (signal) => { if (current?.client === client) options.onTrusted?.(signal); } }); } catch { return { level: "warning", text: NO_DAEMON }; }
+		try { client = await connectIntercomLocal(await socketPath(), { onTrusted: (signal) => { if (current?.client === client) options.onTrusted?.(signal); } }); } catch { return { level: "warning", text: NO_DAEMON, noDaemon: true }; }
 		const activationId = randomUUID();
 		const answer: IntercomLocalAnswer = await client.register(activationId, alias, options.onTrusted !== undefined).catch((error: Error) => ({ ok: false, error: error.message }));
 		if (answer.ok === false || started !== generation) {
@@ -133,6 +137,7 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 	return {
 		close,
 		isOn: () => current !== undefined,
+		state: () => ({ on: current !== undefined, alias: current?.alias ?? null, activationId: current?.activationId ?? null }),
 		command(args) {
 			const started = generation;
 			return commands(() => run(args, started));

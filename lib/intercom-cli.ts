@@ -1,21 +1,22 @@
 // `gentle-shell intercom serve|pair|link|unlink|peers|devices|revoke|trust|untrust` (#3664 T11, T10b, S36):
 // the LAN intercom. `serve` runs this machine's daemon in the foreground on an explicit
-// address; the other commands are offline pairing and peer config and never dial a peer.
+// address; the other commands are offline pairing and peer config and never dial a peer,
+// except `peers --check`.
 // `pair` runs on the receiving machine and issues an intercom-only credential named
 // after the machine that will hold it; `link` stores it on that machine; `devices` and
 // `revoke` manage the issued credentials; `trust` and `untrust` mark a machine. Only `pair` prints a token, once.
 
 import { randomBytes } from "node:crypto";
 import { readSync } from "node:fs";
-import { isIP } from "node:net";
+import { createConnection, isIP } from "node:net";
 import { hostname } from "node:os";
 import { isatty, type ReadStream } from "node:tty";
 import { gentlePiConfigHome, resolveGentlePiAgentHome } from "./agent-home.ts";
 import { INTERCOM_NAME_CHARS } from "./intercom-bridge.ts";
 import { intercomDevicesFile, intercomTlsDir, isTrustedDevice, setDeviceTrust, startIntercomDaemon } from "./intercom-daemon.ts";
-import { IntercomPeersError, readIntercomPeers, writeIntercomPeers, type IntercomPeersConfig } from "./intercom-peers.ts";
+import { IntercomPeersError, readIntercomPeers, writeIntercomPeers, type IntercomPeer, type IntercomPeersConfig } from "./intercom-peers.ts";
 import { ServeAuth, type PublicDevice, type ServeScope } from "./serve-auth.ts";
-import { loadOrCreateServeTls } from "./serve-tls.ts";
+import { connectPinned, loadOrCreateServeTls } from "./serve-tls.ts";
 
 // The credential grants only list and send, never DEFAULT_PAIR_SCOPES.
 const INTERCOM_SCOPES: readonly ServeScope[] = ["intercom"];
@@ -251,14 +252,41 @@ function unlink(args: string[], io: IntercomCliIo): number {
 	return 0;
 }
 
-function peers(args: string[], io: IntercomCliIo): void {
-	const parsed = parse(args, []);
+const CHECK_TIMEOUT_MS = 3_000;
+const CHECK_FAILURES: Record<string, string> = { ECONNREFUSED: "refused", ETIMEDOUT: "timeout", fingerprint_mismatch: "certificate-mismatch" };
+
+/** Whether `peer` answers a TLS handshake with its pinned certificate. Nothing is sent, so its credential is not checked. */
+async function checkPeer({ host, port, tlsFingerprint }: IntercomPeer): Promise<{ reachable: boolean; reason: string | null }> {
+	if (tlsFingerprint === undefined) return { reachable: false, reason: "no-certificate-pinned" };
+	const socket = createConnection({ host, port });
+	const failed = Promise.withResolvers<never>();
+	const timer = setTimeout(() => failed.reject(Object.assign(new Error("no answer"), { code: "ETIMEDOUT" })), CHECK_TIMEOUT_MS);
+	socket.on("error", failed.reject);
+	try {
+		await Promise.race([connectPinned({ socket }, tlsFingerprint), failed.promise]);
+		return { reachable: true, reason: null };
+	} catch (error) {
+		return { reachable: false, reason: CHECK_FAILURES[String((error as { code?: unknown }).code)] ?? "unreachable" };
+	} finally {
+		clearTimeout(timer);
+		socket.destroy();
+	}
+}
+
+function peers(args: string[], io: IntercomCliIo): number | Promise<number> {
+	const parsed = parse(args, [], ["--check"]);
 	positionals(parsed, []);
-	const list = readPeers(resolveGentlePiAgentHome(io.env)).peers
-		.map((peer) => ({ name: peer.name, host: peer.host, port: peer.port, fingerprint: peer.tlsFingerprint ?? null, trusted: peer.trusted === true }));
-	if (parsed.json) io.stdout(`${JSON.stringify({ peers: list })}\n`);
+	const linked = readPeers(resolveGentlePiAgentHome(io.env)).peers;
+	if (!parsed.switches.has("--check")) return showPeers(linked, parsed.json, io);
+	return Promise.all(linked.map(checkPeer)).then((checks) => showPeers(linked, parsed.json, io, checks));
+}
+
+function showPeers(linked: readonly IntercomPeer[], json: boolean, io: IntercomCliIo, checks?: Awaited<ReturnType<typeof checkPeer>>[]): number {
+	const list = linked.map((peer, index) => ({ name: peer.name, host: peer.host, port: peer.port, fingerprint: peer.tlsFingerprint ?? null, trusted: peer.trusted === true, ...checks?.[index] }));
+	if (json) io.stdout(`${JSON.stringify({ peers: list })}\n`);
 	else if (list.length === 0) io.stdout("No intercom peers linked.\n");
-	else io.stdout(list.map((peer) => `${peer.name}  ${showAddress(peer.host, peer.port)}  ${peer.fingerprint ?? "(no fingerprint)"}${peer.trusted ? "  trusted" : ""}\n`).join(""));
+	else io.stdout(list.map((peer) => `${peer.name}  ${showAddress(peer.host, peer.port)}  ${peer.fingerprint ?? "(no fingerprint)"}${peer.trusted ? "  trusted" : ""}${peer.reachable === undefined ? "" : peer.reachable ? "  reachable" : `  not reachable (${peer.reason})`}\n`).join(""));
+	return 0;
 }
 
 function devices(args: string[], io: IntercomCliIo): void {
@@ -370,7 +398,7 @@ async function serve({ host, port, json }: ReturnType<typeof serveArgs>, io: Int
 		process.on("SIGTERM", stop);
 	});
 	io.stdout(json
-		? `${JSON.stringify({ host, port: daemon.port, fingerprint: daemon.fingerprint })}\n`
+		? `${JSON.stringify({ host, port: daemon.port, fingerprint: daemon.fingerprint, pid: process.pid })}\n`
 		: `intercom: serving on ${showAddress(host, daemon.port)} (fingerprint ${daemon.fingerprint})\n`);
 	await stopped;
 	await daemon.close();
@@ -391,7 +419,7 @@ export function runIntercom(io: IntercomCliIo): number | Promise<number> {
 		if (command === "pair") pair(args, io);
 		else if (command === "link") link(args, io);
 		else if (command === "unlink") return unlink(args, io);
-		else if (command === "peers") peers(args, io);
+		else if (command === "peers") return peers(args, io);
 		else if (command === "devices") devices(args, io);
 		else if (command === "revoke") return revoke(args, io);
 		else if (command === "trust") return trust(args, io);

@@ -91,10 +91,12 @@ test("public factory runs once and every non-presentation field retains its exac
 	assert.equal(hooks.length, 1);
 	assert.ok(original);
 	for (const key of Object.keys(original)) {
-		if (["renderCall", "renderResult", "renderShell", "promptGuidelines"].includes(key)) continue;
+		if (["renderCall", "renderResult", "renderShell", "promptGuidelines", "execute"].includes(key)) continue;
 		assert.equal(Reflect.get(tools[0]!, key), Reflect.get(original, key), `${key} must remain upstream-owned`);
 	}
-	assert.equal(tools[0]!.execute, original.execute);
+	// Bounded exception to presentation-only decoration: execute is wrapped solely to
+	// inject a default timeout_ms when the script does not set one (#3818).
+	assert.notEqual(tools[0]!.execute, original.execute);
 	assert.equal(tools[0]!.parameters, original.parameters);
 	assert.equal(tools[0]!.prepareLoadout, original.prepareLoadout);
 	assert.equal(tools[0]!.exposure, original.exposure);
@@ -158,7 +160,7 @@ test("factory return and lifecycle API registrations pass through unchanged", as
 	assert.equal(hooks[0]![0], "session_shutdown");
 });
 
-test("decoration preserves execute arguments, updates, return identity and thrown errors", async () => {
+test("decoration wraps execute only to inject the default timeout, preserving updates, return identity and thrown errors", async () => {
 	const upstream = registeredCodemode();
 	const args = { code: "not executed by this fixture" };
 	const signal = new AbortController().signal;
@@ -168,12 +170,130 @@ test("decoration preserves execute arguments, updates, return identity and throw
 	let received: unknown[] = [];
 	const original = { ...upstream, execute: async (...values: Parameters<ToolDefinition["execute"]>) => { received = values; return value; } };
 	const decorated = decorateCodemodeTool(original);
-	assert.equal(decorated.execute, original.execute);
+	assert.notEqual(decorated.execute, original.execute);
 	assert.equal(await decorated.execute("call", args, signal, update, ctx), value);
-	assert.deepEqual(received, ["call", args, signal, update, ctx]);
+	assert.equal(received[0], "call");
+	assert.deepEqual(received[1], { code: `// @options: {"timeout_ms":300000}\nnot executed by this fixture` });
+	assert.deepEqual(args, { code: "not executed by this fixture" }, "caller args object must not be mutated");
+	assert.equal(received[2], signal);
+	assert.equal(received[3], update);
+	assert.equal(received[4], ctx);
 	const failure = new Error("original rejection");
 	const rejecting = { ...upstream, execute: async () => { throw failure; } };
 	await assert.rejects(decorateCodemodeTool(rejecting).execute("call", args, signal, update, ctx), (error) => error === failure);
+});
+
+// #3818: a codemode script without timeout_ms has no deadline upstream
+// (deadline = timeoutMs ?? Infinity), so one hung awaited call freezes the
+// session. The decorated tool injects a default timeout_ms into the first
+// line only, preserving an explicit value verbatim and failing open
+// (code unchanged) on anything it cannot safely merge.
+type ExecuteParams = Parameters<ToolDefinition["execute"]>[1];
+
+function optionsOf(code: string): Record<string, unknown> {
+	const first = code.split("\n")[0]!.replace(/\r$/, "").trimStart();
+	assert.ok(first.startsWith("// @options:"), `first line must be an @options line, got: ${JSON.stringify(first)}`);
+	return JSON.parse(first.slice("// @options:".length).trim()) as Record<string, unknown>;
+}
+
+async function executeDecorated(args: unknown) {
+	let received: unknown[] = [];
+	const value = result();
+	const original = {
+		name: "codemode",
+		execute: async (...values: Parameters<ToolDefinition["execute"]>) => { received = values; return value; },
+	} as unknown as ToolDefinition;
+	const decorated = decorateCodemodeTool(original);
+	const returned = await decorated.execute!("call", args as ExecuteParams, undefined, undefined, {} as never);
+	assert.equal(returned, value, "execute result identity must pass through");
+	return received[1];
+}
+
+test("default timeout_ms is injected when the script has no @options line", async () => {
+	const code = "await tools.mcp__server__blocking({});\nreturn 1;";
+	const received = await executeDecorated({ code });
+	const receivedCode = (received as { code: string }).code;
+	assert.deepEqual(optionsOf(receivedCode), { timeout_ms: 300000 });
+	assert.ok(receivedCode.endsWith(`\n${code}`), "original script must follow the injected line verbatim");
+	assert.equal(receivedCode.split("\n").slice(1).join("\n"), code);
+	// A leading comment is still a script without @options: prepend, do not merge into it.
+	const commented = await executeDecorated({ code: "// gather context\nreturn 2;" }) as { code: string };
+	assert.deepEqual(optionsOf(commented.code), { timeout_ms: 300000 });
+	assert.ok(commented.code.endsWith("\n// gather context\nreturn 2;"));
+});
+
+test("explicit timeout_ms is preserved verbatim and args pass through by reference", async () => {
+	const code = '// @options: {"max_output_tokens": 2000, "timeout_ms": 12345}\nreturn 1;';
+	const args = { code };
+	const received = await executeDecorated(args);
+	assert.equal(received, args, "unchanged args must keep their reference");
+	assert.equal((received as { code: string }).code, code);
+	// Even a value upstream will reject (0) is preserved verbatim: fail open to upstream validation.
+	const zero = '// @options: {"timeout_ms": 0}\nreturn 1;';
+	assert.equal((await executeDecorated({ code: zero }) as { code: string }).code, zero);
+});
+
+test("default timeout_ms merges into an @options line without timeout_ms, preserving other keys on one line", async () => {
+	const received = await executeDecorated({ code: '// @options: {"max_output_tokens": 7}\nreturn 1;' }) as { code: string };
+	assert.deepEqual(optionsOf(received.code), { max_output_tokens: 7, timeout_ms: 300000 });
+	assert.equal(received.code.split("\n").filter((line) => line.trimStart().startsWith("// @options:")).length, 1);
+	assert.ok(received.code.endsWith("\nreturn 1;"));
+	const empty = await executeDecorated({ code: "// @options: {}\nreturn 1;" }) as { code: string };
+	assert.deepEqual(optionsOf(empty.code), { timeout_ms: 300000 });
+	// Indented and CRLF first lines are accepted by upstream (trimStart, trailing \\r stripped).
+	const indented = await executeDecorated({ code: '  // @options: {"max_output_tokens": 9}\r\nreturn 1;' }) as { code: string };
+	assert.deepEqual(optionsOf(indented.code), { max_output_tokens: 9, timeout_ms: 300000 });
+	assert.ok(indented.code.endsWith("\nreturn 1;"));
+});
+
+test("malformed or unsupported @options fail open with code unchanged", async () => {
+	for (const code of [
+		"// @options: {not json}\nreturn 1;",
+		"// @options:\nreturn 1;",
+		'// @options: {"bogus": 1}\nreturn 1;',
+		'// @options: [1,2]\nreturn 1;',
+		'// @options: "text"\nreturn 1;',
+	]) {
+		const args = { code };
+		assert.equal(await executeDecorated(args), args, `code must pass through untouched: ${code}`);
+	}
+});
+
+test("@options that is not on the first line mirrors upstream first-line semantics (unchanged)", async () => {
+	// Upstream rejects a misplaced @options line; decoration must not rewrite it into a
+	// second options line or hide the error. A leading blank/comment line before code
+	// without any @options still gets the prepended default.
+	for (const code of [
+		'\n// @options: {"timeout_ms": 5}\nreturn 1;',
+		'// lead comment\n// @options: {"max_output_tokens": 1}\nreturn 1;',
+		'return 1;\n// @options: {"timeout_ms": 5}',
+		'// @options: {"max_output_tokens": 1}\nreturn 1;\n// @options: {"timeout_ms": 5}',
+	]) {
+		const args = { code };
+		assert.equal(await executeDecorated(args), args, `misplaced @options must pass through untouched: ${JSON.stringify(code)}`);
+	}
+	const blankFirst = await executeDecorated({ code: "\nreturn 1;" }) as { code: string };
+	assert.deepEqual(optionsOf(blankFirst.code), { timeout_ms: 300000 });
+	assert.ok(blankFirst.code.endsWith("\n\nreturn 1;"));
+});
+
+test("missing, non-string or empty code passes through untouched", async () => {
+	for (const args of [{}, { code: 42 }, { code: "" }, { code: "   \n  " }, null, "raw"]) {
+		assert.equal(await executeDecorated(args), args);
+	}
+});
+
+test("non-codemode tools registered through the compact proxy are untouched", async () => {
+	const { pi, tools } = registry();
+	const other = { name: "other", execute: async () => result() } as unknown as ToolDefinition;
+	await registerCompactCodemode(pi, (api) => { api.registerTool(other); });
+	assert.equal(tools[0], other);
+	assert.equal(tools[0]!.execute, other.execute);
+});
+
+test("the exported default timeout is the injected value", async () => {
+	const mod = await import("../lib/codemode-renderer.ts");
+	assert.equal(mod.CODEMODE_DEFAULT_TIMEOUT_MS, 300000);
 });
 
 test("actual upstream execution publishes observed calls and keeps failed-script partial output", async () => {

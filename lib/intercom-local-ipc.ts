@@ -91,14 +91,25 @@ export interface IntercomLocalIpcOptions {
 	pairing?(): IntercomLocalPairing | undefined;
 	/** Called with the number of open session connections each time it changes. */
 	onConnections?(count: number): void;
+	/** Stops a daemon a session started (`serve --while-sessions`) through its own idle path; without it `stop` is refused. */
+	stop?(): void;
 }
 
 type PairOp = "pair-status" | "pair-confirm" | "pair-reject";
 type Request = { op: "register"; activationId: string; alias: string } | { op: "drain"; activationId: string; limit?: IntercomDrainLimit }
 	| { op: "ack"; activationId: string; batch: string } | { op: "count" | "unregister"; activationId: string }
-	| { op: "pair-start" } | { op: PairOp; pairing: string };
+	| { op: "pair-start" } | { op: "stop" } | { op: PairOp; pairing: string };
 
 const refuse = (error: string) => ({ ok: false as const, error });
+/** Why the daemon refuses `alias` for a registration, or undefined when it accepts it (trimmed). */
+export function intercomAliasError(alias: unknown): string | undefined {
+	if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars) {
+		return `alias must be non-blank text of at most ${INTERCOM_LOCAL_LIMITS.aliasChars} characters`;
+	}
+	if (INTERCOM_UNSAFE_TEXT.test(alias)) return "alias must not contain control, bidi or line separator characters";
+	if (!INTERCOM_ALIAS.test(alias.trim())) return "alias must start with a letter or digit and contain only letters, digits, spaces, dots, underscores and dashes";
+	return undefined;
+}
 const sameUser = (uid: number) => typeof process.getuid !== "function" || uid === process.getuid();
 const alreadyListening = (path: string) => new Error(`An intercom daemon is already listening on ${path}`);
 const validSender = (from: unknown): from is IntercomSender => typeof from === "object" && from !== null
@@ -125,12 +136,13 @@ function parseLine(line: string): { id?: number; request: Request | string } {
 
 function parseRequest({ op, activationId, alias, max, maxBytes, batch, pairing }: Record<string, unknown>): Request | string {
 	if (op === "pair-start") return pairing === undefined ? { op } : "pair-start takes no pairing";
+	if (op === "stop") return { op };
 	if (op === "pair-status" || op === "pair-confirm" || op === "pair-reject") {
 		if (typeof pairing !== "string" || pairing.length === 0 || pairing.length > 64) return "pairing must be the id pair-start returned";
 		return { op, pairing };
 	}
 	if (op !== "register" && op !== "drain" && op !== "count" && op !== "ack" && op !== "unregister") {
-		return "op must be register, drain, count, ack, unregister, pair-start, pair-status, pair-confirm or pair-reject";
+		return "op must be register, drain, count, ack, unregister, pair-start, pair-status, pair-confirm, pair-reject or stop";
 	}
 	// The bridge's own rule for a destination, so every registered id is addressable.
 	if (typeof activationId !== "string" || activationId.length === 0 || activationId.length > INTERCOM_LIMITS.activationIdChars) {
@@ -145,12 +157,8 @@ function parseRequest({ op, activationId, alias, max, maxBytes, batch, pairing }
 		return { op, activationId, batch };
 	}
 	if (op !== "register") return { op, activationId };
-	if (typeof alias !== "string" || alias.trim() === "" || alias.length > INTERCOM_LOCAL_LIMITS.aliasChars) {
-		return `alias must be non-blank text of at most ${INTERCOM_LOCAL_LIMITS.aliasChars} characters`;
-	}
-	if (INTERCOM_UNSAFE_TEXT.test(alias)) return "alias must not contain control, bidi or line separator characters";
-	if (!INTERCOM_ALIAS.test(alias.trim())) return "alias must start with a letter or digit and contain only letters, digits, spaces, dots, underscores and dashes";
-	return { op, activationId, alias: alias.trim() };
+	const refused = intercomAliasError(alias);
+	return refused ?? { op, activationId, alias: (alias as string).trim() };
 }
 
 /** True when something accepts connections on `path`; any answer other than a refusal counts, so a live daemon is never displaced. */
@@ -242,6 +250,12 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 		return entry.held ? { ok: true, batch: entry.held.batch, messages: entry.held.messages, ...remaining } : { ok: true, messages: [], ...remaining };
 	};
 	const handle = (socket: Socket, request: Request): IntercomLocalAnswer | IntercomLocalDrain | IntercomLocalCount | IntercomLocalPairStart | IntercomLocalPairStatus => {
+		if (request.op === "stop") {
+			if (!options.stop) return refuse("this intercom daemon was not started by a session; stop `gentle-shell intercom serve` where it runs");
+			// The answer is written before the daemon closes, which happens after this turn.
+			setImmediate(options.stop);
+			return { ok: true };
+		}
 		if (!("activationId" in request)) return pair(socket, request);
 		const entry = entries.get(request.activationId);
 		if (request.op === "register") {
@@ -336,6 +350,8 @@ export interface IntercomLocalClient {
 	/** This machine's owner saw matching words. */
 	pairConfirm(pairing: string): Promise<IntercomLocalPairStatus>;
 	pairReject(pairing: string): Promise<IntercomLocalPairStatus>;
+	/** Asks a daemon a session started to stop; one its owner started refuses. */
+	stop(): Promise<IntercomLocalAnswer>;
 	/** Ends the connection; the daemon drops its registrations before this resolves. */
 	close(): Promise<void>;
 }
@@ -421,6 +437,7 @@ export async function connectIntercomLocal(path: string, options: { timeoutMs?: 
 		pairStatus: (pairing) => call({ op: "pair-status", pairing }),
 		pairConfirm: (pairing) => call({ op: "pair-confirm", pairing }),
 		pairReject: (pairing) => call({ op: "pair-reject", pairing }),
+		stop: () => call({ op: "stop" }),
 		close: async () => {
 			socket.end();
 			const timer = setTimeout(() => socket.destroy(), timeoutMs);

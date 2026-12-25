@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { readTokenLine, runIntercom } from "../lib/intercom-cli.ts";
+import { intercomMachineName, readTokenLine, runIntercom } from "../lib/intercom-cli.ts";
 import { INTERCOM_WHILE_SESSIONS_GRACE_MS, intercomDaemonSocket, intercomDevicesFile, intercomTlsDir } from "../lib/intercom-daemon.ts";
 import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
 import { spawnIntercomServe } from "../lib/intercom-pair-flow.ts";
+import { startIntercomLink } from "../lib/intercom-pairing.ts";
 import { intercomPeersPath, readIntercomPeers, writeIntercomPeers } from "../lib/intercom-peers.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
@@ -419,6 +420,22 @@ test("serve runs the daemon until SIGTERM: a peer linked with pair's line is adm
 	await assertPortFree(ready.port);
 });
 
+// #3664 W6 T16 (S15): the machine name `pair --name` defaults to is the one serve sends with a pairing's redeem answer.
+test("serve answers a pairing's redeem with this machine's name", unix, async (t) => {
+	const { root } = homes(t), other = homes(t).root;
+	const daemon = await serve(t, root, ["--bind", "127.0.0.1:0", "--json"]);
+	const { port } = JSON.parse(daemon.ready) as { port: number };
+	const local = await connectIntercomLocal(await intercomDaemonSocket(join(root, ".gentle-shell", "agent")));
+	t.after(() => local.close());
+	const started = await local.pairStart();
+	assert.ok(started.ok, JSON.stringify(started));
+	const link = await startIntercomLink({ agentHome: join(other, ".gentle-shell", "agent"), name: "workbox", host: "127.0.0.1", port, code: started.code, holder: "laptop" });
+	assert.equal(link.status === "confirming" && link.peerName, intercomMachineName());
+	if (link.status === "confirming") await link.reject();
+	daemon.child.kill("SIGTERM");
+	assert.equal(await daemon.exited, 0);
+});
+
 test("serve prints a human ready line and stops cleanly on SIGINT", unix, async (t) => {
 	const { root } = homes(t);
 	const daemon = await serve(t, root, ["--bind", "127.0.0.1:0"]);
@@ -457,11 +474,11 @@ test("serve --while-sessions exits 0 once no session connected for the grace per
 	assert.deepEqual(valued, { code: 2, stdout: "", stderr: "gentle-shell intercom: option \"--while-sessions\" takes no value\n" });
 });
 
-test("the serve a session spawns runs detached in the launcher's home, where a session can start a pairing", unix, async (t) => {
-	const { root } = homes(t);
-	const socket = await intercomDaemonSocket(join(root, ".gentle-shell", "agent"));
+/** Spawns the serve a session with this env and agent home would, and waits for its local socket to answer. */
+async function spawnedServe(t: test.TestContext, env: Record<string, string | undefined>, agentHome: string) {
+	const socket = await intercomDaemonSocket(agentHome);
 	t.after(() => rmSync(dirname(socket), { recursive: true, force: true }));
-	const child = spawnIntercomServe("127.0.0.1:0", launcherEnv(root));
+	const child = spawnIntercomServe("127.0.0.1:0", env, agentHome);
 	const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));
 	t.after(() => { child.kill("SIGKILL"); });
 	let client: Awaited<ReturnType<typeof connectIntercomLocal>> | undefined;
@@ -469,12 +486,39 @@ test("the serve a session spawns runs detached in the launcher's home, where a s
 		client = await connectIntercomLocal(socket).catch(() => undefined);
 		if (!client) await new Promise((resolve) => setTimeout(resolve, 100));
 	}
-	assert.ok(client, "the spawned daemon answers on the launcher home's socket");
+	assert.ok(client, "the spawned daemon answers on the session home's socket");
+	return { client, child, exited };
+}
+
+test("the serve a session spawns runs detached in the launcher's home, where a session can start a pairing", unix, async (t) => {
+	const { root } = homes(t);
+	// An isolated session, as buildPiInvocation sets its env: its config home sits next to its agent home.
+	const agentHome = join(root, ".gentle-shell", "agent");
+	const configHome = join(root, ".gentle-shell", "gentle-ai");
+	const env = { ...launcherEnv(root), GENTLE_PI_AGENT_HOME: agentHome, PI_CODING_AGENT_DIR: agentHome, GENTLE_SHELL_CONFIG_HOME: configHome };
+	const { client, child, exited } = await spawnedServe(t, env, agentHome);
 	const started = await client.pairStart();
 	assert.deepEqual(started.ok && [started.host, started.port > 0], ["127.0.0.1", true]);
 	await client.close();
 	child.kill("SIGTERM");
 	assert.equal(await exited, 0);
+	assert.ok(existsSync(intercomTlsDir(configHome)), "the daemon keeps its identity in the session's config home");
+});
+
+// #3664 W6 S8: a session launched with --home spawns its serve in that home, not the launcher's default one.
+test("the serve a session launched with --home spawns uses that session's agent home", unix, async (t) => {
+	const { root } = homes(t);
+	const agentHome = join(root, "custom-home");
+	const env = { ...launcherEnv(root), GENTLE_PI_AGENT_HOME: agentHome, PI_CODING_AGENT_DIR: agentHome };
+	const { client, child, exited } = await spawnedServe(t, env, agentHome);
+	const started = await client.pairStart();
+	assert.deepEqual(started.ok && [started.host, started.port > 0], ["127.0.0.1", true]);
+	await client.close();
+	child.kill("SIGTERM");
+	assert.equal(await exited, 0);
+	// A custom home keeps the shared config home, as the session itself does.
+	assert.ok(existsSync(intercomTlsDir(join(root, ".pi", "gentle-ai"))), "the daemon keeps its identity in the shared config home");
+	assert.ok(!existsSync(join(root, ".gentle-shell")), "nothing is created in the launcher's default home");
 });
 
 test("serve refuses a missing or bad --bind with exit 2 and a busy port with exit 1, one line each", unix, async (t) => {

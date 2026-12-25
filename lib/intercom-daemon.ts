@@ -11,7 +11,7 @@ import { isIP } from "node:net";
 import { join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { runtimeSocketDirectory } from "./agents-session-transport.ts";
-import { startIntercomBridge, type IntercomPairingDecision, type IntercomPairingEndpoint } from "./intercom-bridge.ts";
+import { INTERCOM_PAIRING_NONCE_BYTES, startIntercomBridge, type IntercomPairingDecision, type IntercomPairingEndpoint } from "./intercom-bridge.ts";
 import { startIntercomLocalIpc, type IntercomLocalPairing } from "./intercom-local-ipc.ts";
 import { hashSecret, normalizePairingCode, ServeAuth } from "./serve-auth.ts";
 import { loadOrCreateServeTls, PairProofs } from "./serve-tls.ts";
@@ -26,6 +26,8 @@ export interface IntercomDaemonOptions {
 	socketPath?: string;
 	/** Started by a session (D1): the daemon reports `idle` once no session has been connected for `graceMs`. */
 	whileSessions?: { graceMs: number };
+	/** This machine's name, answered to a pairing's redeem so the other machine can suggest it (S15); none without it. */
+	name?: string;
 }
 
 export interface IntercomDaemon {
@@ -36,7 +38,7 @@ export interface IntercomDaemon {
 	readonly auth: ServeAuth;
 	/** Pairing another machine with a code and three words; its secrets reach only the caller's return values. */
 	readonly pairing: IntercomPairings;
-	/** With `whileSessions`: settles once no session has been connected for the grace period; the caller then closes. */
+	/** With `whileSessions`: settles once no session has been connected for the grace period, or a session asked it to stop (S13); the caller then closes. */
 	idle?: Promise<void>;
 	close(): Promise<void>;
 }
@@ -76,19 +78,23 @@ const PAIRING_WORDS = [
 ] as const;
 
 /**
- * The three words both screens show: SHA-256 over a fixed label, the normalized code
- * and the receiving machine's certificate fingerprint (base64url), one word per byte.
- * A machine in between with another certificate yields other words.
+ * The three words both screens show: SHA-256 over a fixed label, the normalized code,
+ * the receiving machine's certificate fingerprint (base64url) and both machines' fresh
+ * nonces (A's, then B's), one word per byte. A committed to its nonce in the redeem
+ * before it saw B's, and B chose its own before A revealed: a machine in between with
+ * another certificate yields other words and cannot search offline for a certificate
+ * or nonce that yields the same ones.
  */
-export function intercomPairingWords(code: string, fingerprint: string): string[] {
-	const digest = createHash("sha256").update("gentle-shell/intercom-pairing-words/v1\0").update(normalizePairingCode(code)).update("\0").update(fingerprint).digest();
+export function intercomPairingWords(code: string, fingerprint: string, nonceA: Buffer, nonceB: Buffer): string[] {
+	const digest = createHash("sha256").update("gentle-shell/intercom-pairing-words/v1\0").update(normalizePairingCode(code)).update("\0").update(fingerprint).update("\0").update(nonceA).update(nonceB).digest();
 	return [digest[0]!, digest[1]!, digest[2]!].map((byte) => PAIRING_WORDS[byte]!);
 }
 
 /**
- * `waiting` for the other machine to redeem the code, `confirming` once it has (the
- * credential is pending), then one end: `active` once both owners confirmed, `rejected`
- * by either owner, `expired`, `burned` after too many failed redeems, or
+ * `waiting` for the other machine to redeem the code and reveal its nonce, `confirming`
+ * once it has (the credential is pending and the words are known), then one end:
+ * `active` once both owners confirmed, `rejected` by either owner (or a reveal that
+ * did not match), `expired`, `burned` after too many failed redeems, or
  * `too_many_devices` when this machine could hold no more credentials.
  */
 export type IntercomPairingState = "waiting" | "confirming" | "active" | "rejected" | "expired" | "burned" | "too_many_devices";
@@ -128,6 +134,12 @@ interface Pairing {
 	deviceId?: string;
 	/** sha256 of the pending credential, so the holder hears how the pairing ended. */
 	tokenHash?: Buffer;
+	/** The holder's commitment (sha256) to its nonce, sent with the redeem. */
+	commitment?: Buffer;
+	/** This machine's fresh nonce, answered to the redeem. */
+	nonceB?: Buffer;
+	/** The holder's nonce once revealed and matching its commitment: only then are there words to compare. */
+	nonceA?: Buffer;
 	requester?: string;
 	ownerConfirmed: boolean;
 	holderConfirmed: boolean;
@@ -140,7 +152,7 @@ interface Pairing {
  * failure limit, and the pair proof for `fingerprint`. Reaching the rate limit burns
  * every waiting code. Expiry is checked on every use and by a timer.
  */
-export function createIntercomPairings(options: { auth: () => ServeAuth; fingerprint: string; now?: () => number }): IntercomPairings {
+export function createIntercomPairings(options: { auth: () => ServeAuth; fingerprint: string; now?: () => number; name?: string }): IntercomPairings {
 	const now = options.now ?? Date.now;
 	const proofs = new PairProofs(options.fingerprint, now);
 	const pairings = new Map<string, Pairing>();
@@ -172,17 +184,18 @@ export function createIntercomPairings(options: { auth: () => ServeAuth; fingerp
 		return found;
 	};
 	const decisionOf = (state: IntercomPairingState): IntercomPairingDecision => (state === "active" || state === "rejected" || state === "too_many_devices" ? state : "expired");
+	// Until the holder revealed its nonce there are no words: the owner still sees the pairing waiting.
 	const view = (pairing: Pairing): IntercomPairingStatus => ({
 		id: pairing.id,
-		state: pairing.state,
+		state: pairing.state === "confirming" && pairing.nonceA === undefined ? "waiting" : pairing.state,
 		expiresAt: pairing.expiresAt,
-		...(pairing.requester === undefined ? {} : { requester: pairing.requester, words: intercomPairingWords(pairing.code, options.fingerprint) }),
+		...(pairing.requester === undefined || pairing.nonceA === undefined || pairing.nonceB === undefined ? {} : { requester: pairing.requester, words: intercomPairingWords(pairing.code, options.fingerprint, pairing.nonceA, pairing.nonceB) }),
 	});
 	const owned = (id: string) => { sweep(); return pairings.get(id); };
 	const endpoint: IntercomPairingEndpoint = {
 		waiting: () => waiting().length > 0,
 		proofs: (nonce) => (proofs.allow() ? proofs.proofs(waiting().map((pairing) => pairing.code), nonce) : undefined),
-		redeem: (code, name) => {
+		redeem: (code, name, commitment) => {
 			sweep();
 			const auth = options.auth();
 			const redeemed = auth.redeem(code, name, { pending: true });
@@ -201,11 +214,30 @@ export function createIntercomPairings(options: { auth: () => ServeAuth; fingerp
 			pairing.deviceId = redeemed.device.id;
 			pairing.tokenHash = hashSecret(redeemed.token);
 			pairing.requester = redeemed.device.name;
-			return { token: redeemed.token };
+			pairing.commitment = commitment;
+			pairing.nonceB = randomBytes(INTERCOM_PAIRING_NONCE_BYTES);
+			return { token: redeemed.token, nonce: pairing.nonceB, ...(options.name === undefined ? {} : { name: options.name }) };
+		},
+		reveal: (token) => {
+			const pairing = byToken(token);
+			if (!pairing) return undefined;
+			return (nonce) => {
+				sweep();
+				// One reveal, matching the commitment sent with the redeem; any other reveal ends the pairing.
+				const matches = nonce !== undefined && pairing.commitment !== undefined && timingSafeEqual(createHash("sha256").update(nonce).digest(), pairing.commitment);
+				if (pairing.state === "confirming" && pairing.nonceA === undefined && matches) {
+					pairing.nonceA = nonce;
+					return "revealed";
+				}
+				end(pairing, "rejected");
+				return decisionOf(pairing.state);
+			};
 		},
 		confirm: (token) => {
 			const pairing = byToken(token);
 			if (!pairing) return undefined;
+			// A confirm before the reveal confirms words nobody saw: the pairing ends.
+			if (pairing.state === "confirming" && pairing.nonceA === undefined) end(pairing, "rejected");
 			// Already ended (rejected by the owner, expired): the holder hears how.
 			if (pairing.state !== "confirming") return Promise.resolve(decisionOf(pairing.state));
 			pairing.holderConfirmed = true;
@@ -224,7 +256,11 @@ export function createIntercomPairings(options: { auth: () => ServeAuth; fingerp
 		start() {
 			sweep();
 			for (const [id, pairing] of pairings) if (!open(pairing) && now() >= pairing.expiresAt) pairings.delete(id);
-			const minted = options.auth().mintPairingCode(["intercom"]);
+			const auth = options.auth();
+			const minted = auth.mintPairingCode(["intercom"]);
+			// serve-auth keeps a bounded number of live codes and drops the oldest: its pairing can no longer be redeemed.
+			const live = new Set(auth.livePairingCodes());
+			for (const pairing of pairings.values()) if (pairing.state === "waiting" && !live.has(pairing.code)) end(pairing, "expired");
 			const pairing: Pairing = {
 				id: randomUUID(), code: normalizePairingCode(minted.code), expiresAt: minted.expiresAt, state: "waiting",
 				ownerConfirmed: false, holderConfirmed: false, waiters: [],
@@ -238,8 +274,8 @@ export function createIntercomPairings(options: { auth: () => ServeAuth; fingerp
 		confirm(id) {
 			const pairing = owned(id);
 			if (!pairing) return undefined;
-			// Before the other machine redeemed there are no words to compare: nothing to confirm yet.
-			if (pairing.state === "confirming") {
+			// Before the other machine redeemed and revealed its nonce there are no words to compare: nothing to confirm yet.
+			if (pairing.state === "confirming" && pairing.nonceA !== undefined) {
 				pairing.ownerConfirmed = true;
 				settle(pairing);
 			}
@@ -315,11 +351,11 @@ export async function startIntercomDaemon(options: IntercomDaemonOptions): Promi
 		if (idle && !closed && count === 0) idleTimer = setTimeout(idle.resolve, options.whileSessions!.graceMs);
 	};
 	connections(0);
-	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, pairing: () => localPairing, onConnections: connections })
+	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, pairing: () => localPairing, onConnections: connections, ...(idle ? { stop: idle.resolve } : {}) })
 		.catch((error: unknown) => { clearTimeout(idleTimer); throw error; });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
-		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint });
+		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint, name: options.name });
 		const bridge = await startIntercomBridge({
 			host: options.host,
 			port: options.port,

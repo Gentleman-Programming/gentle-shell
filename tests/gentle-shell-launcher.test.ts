@@ -302,6 +302,27 @@ test("parseLauncherArgs treats setup as a plain passthrough token once a pi subc
 	assert.deepEqual(parsed.passthrough, ["install", "setup"]);
 });
 
+// --- intercom subcommand (#3664 W6 S6, S8) --------------------------------
+//
+// Like setup, intercom accepts the home selectors ahead of it, so the serve a
+// session spawns runs in that session's home. Without a selector it parses as before.
+
+test("parseLauncherArgs parses intercom without a selector exactly as before", () => {
+	assert.deepEqual(parseLauncherArgs(["intercom", "serve", "--bind", "127.0.0.1:0", "--while-sessions"]), {
+		link: false, isolated: false, home: undefined, packageRoot: undefined, help: false, version: false,
+		command: "intercom", commandArgs: ["serve", "--bind", "127.0.0.1:0", "--while-sessions"], passthrough: [], piSubcommand: undefined, error: undefined,
+	});
+});
+
+test("parseLauncherArgs recognises intercom after a home selector and keeps the selector", () => {
+	const custom = parseLauncherArgs(["--home", "/custom/path", "intercom", "serve", "--bind", "127.0.0.1:0"]);
+	assert.deepEqual([custom.command, custom.home, custom.commandArgs, custom.passthrough], ["intercom", "/custom/path", ["serve", "--bind", "127.0.0.1:0"], []]);
+	const isolated = parseLauncherArgs(["--isolated", "intercom", "peers", "--json"]);
+	assert.deepEqual([isolated.command, isolated.isolated, isolated.commandArgs], ["intercom", true, ["peers", "--json"]]);
+	const linked = parseLauncherArgs(["--link", "intercom", "devices"]);
+	assert.deepEqual([linked.command, linked.link, linked.commandArgs], ["intercom", true, ["devices"]]);
+});
+
 // --- pi subcommand passthrough (install/remove/uninstall/update/list/config/auth) ---
 
 test("parseLauncherArgs recognises install as a pi subcommand and keeps it in passthrough", () => {

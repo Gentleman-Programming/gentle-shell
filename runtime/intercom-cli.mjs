@@ -312,7 +312,7 @@ function serveArgs(args          ) {
  */
 async function serve({ host, port, json, whileSessions }                              , io               )                {
 	const daemon = await startIntercomDaemon({
-		agentHome: resolveGentlePiAgentHome(io.env), configHome: gentlePiConfigHome(io.env), host, port,
+		agentHome: resolveGentlePiAgentHome(io.env), configHome: gentlePiConfigHome(io.env), host, port, name: intercomMachineName(),
 		...(whileSessions ? { whileSessions: { graceMs: INTERCOM_WHILE_SESSIONS_GRACE_MS } } : {}),
 	});
 	const stopped = new Promise      ((resolve) => {

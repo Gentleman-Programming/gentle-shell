@@ -19,6 +19,7 @@ import {
 import gentleAgents, { type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
 import { intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
 import { INTERCOM_INBOX_LABEL } from "../lib/intercom-inbox-read.ts";
+import { connectIntercomLocal } from "../lib/intercom-local-ipc.ts";
 import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { listRemoteIntercomActivations } from "../lib/intercom-remote-list.ts";
 import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
@@ -494,9 +495,9 @@ test("remote admission is passive on an idle and streaming Pi host until a local
 // #3664 T14 / H-D: a session opted in with /gentle:intercom is reachable through
 // the real per-host daemon. A turn the user starts says only how many messages
 // wait; their text reaches the model only as the result of intercom_read.
-async function linkedHost(t: TestContext) {
+async function linkedHost(t: TestContext, ui?: Partial<ExtensionUIContext>) {
 	const notes: string[] = [];
-	const host = await createHost(t, undefined, notes);
+	const host = await createHost(t, undefined, notes, { ui });
 	const configHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-intercom-config-")));
 	const socket = await intercomDaemonSocket(host.agentDir);
 	const daemon = await startIntercomDaemon({ agentHome: host.agentDir, configHome, host: "127.0.0.1", port: 0 });
@@ -768,7 +769,7 @@ test("opting in and reading while permission prompts are off warns the user and 
 // intercom_pair tool) shows a code and then three words in dialogs; A's `/gentle:intercom link <host:port>` takes
 // the code in a hidden field and shows the same words. Only a non-secret outcome reaches a note or the model: the
 // code, the words and the credential stay in the dialogs and A's peers file.
-type PairScript = { words?: "match" | "differ"; inputs?: string[]; cancelCode?: boolean; device?: string };
+type PairScript = { words?: "match" | "differ"; inputs?: string[]; cancelCode?: boolean; device?: string; changeAddress?: boolean };
 function pairUi(script: PairScript) {
 	const notes: string[] = [];
 	const titles: string[] = [];
@@ -784,6 +785,14 @@ function pairUi(script: PairScript) {
 			const shownCode = /\b([0-9A-Z]{4}-[0-9A-Z]{4})\b/.exec(title)?.[1];
 			if (shownCode) {
 				shown.resolve({ code: shownCode, address: /\/gentle:intercom link (\S+)/.exec(title)?.[1] ?? "" });
+				// The first code screen moves the serve; any later one is cancelled.
+				if (script.changeAddress) {
+					script.changeAddress = false;
+					script.cancelCode = true;
+					const another = options.find((option) => option === "Serve on another address");
+					assert.ok(another, `the code screen offers another address: ${options.join(" | ")}`);
+					return another;
+				}
 				if (script.cancelCode) return options[0];
 				return new Promise<string | undefined>((resolve) => {
 					cancelWaiting = () => resolve(options[0]);
@@ -983,8 +992,197 @@ test("B with no daemon serving: pair asks for the address, refuses a bad one, st
 	await b.session.prompt("/gentle:intercom pair");
 	assert.deepEqual(served, ["127.0.0.1:47123"]);
 	assert.match(bUi.titles[0] ?? "", /^Intercom is not serving on this machine/);
+	assert.match(bUi.titles[0] ?? "", /; if the other machine is not on your tailnet, type this machine's LAN address/, "S13: the prompt names the LAN address for a machine off the tailnet");
 	assert.ok(daemon, "the daemon started");
 	assert.equal((await bUi.codeShown).address, `127.0.0.1:${daemon!.port}`);
 	assert.equal(bUi.notes.at(-1), "Pairing cancelled; nothing was saved.");
 	assert.equal(daemon!.pairing.endpoint.waiting(), false, "the cancelled code is gone");
+});
+
+// #3664 W6 T14 S13: the code screen says where this machine serves, and the owner can move a serve a session started.
+test("B with a serve already running: the code screen shows where it serves, and another address stops that serve and starts one there (S13)", { timeout: BOUND_MS * 6 }, async (t) => {
+	const bUi = pairUi({ inputs: ["127.0.0.1:47124"], changeAddress: true });
+	const served: string[] = [];
+	const configHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-intercom-config-")));
+	const daemons: Array<Awaited<ReturnType<typeof startIntercomDaemon>>> = [];
+	let agentDir = "";
+	// What `gentle-shell intercom serve --while-sessions` does: serve until idle, then close.
+	const startServe = async () => {
+		const started = await startIntercomDaemon({ agentHome: agentDir, configHome, host: "127.0.0.1", port: 0, whileSessions: { graceMs: 60_000 } });
+		daemons.push(started);
+		void started.idle?.then(() => started.close());
+		return started;
+	};
+	const b = await createHost(t, undefined, bUi.notes, { ui: bUi.ui, deps: { intercomTailnet: async () => undefined, intercomServe: (address: string) => { served.push(address); void startServe(); } } });
+	agentDir = b.agentDir;
+	const socket = await intercomDaemonSocket(b.agentDir);
+	t.after(async () => {
+		for (const daemon of daemons) await daemon.close();
+		rmSync(configHome, { recursive: true, force: true });
+		rmSync(dirname(socket), { recursive: true, force: true });
+	});
+	const first = await startServe();
+	let firstStopped = false;
+	void first.idle?.then(() => { firstStopped = true; });
+
+	await b.session.prompt("/gentle:intercom pair");
+	const screens = bUi.titles.filter((title) => title.startsWith("Pairing code: "));
+	assert.equal(screens.length, 2, bUi.titles.join("\n---\n"));
+	assert.match(screens[0]!, new RegExp(`\\n\\nServing on 127\\.0\\.0\\.1:${first.port}\\. On the other machine run /gentle:intercom link 127\\.0\\.0\\.1:${first.port} `));
+	const asked = bUi.titles.find((title) => title.startsWith("Address to serve on instead of"));
+	assert.equal(asked, `Address to serve on instead of 127.0.0.1:${first.port}, as host:port; if the other machine is not on your tailnet, type this machine's LAN address`);
+	assert.equal(firstStopped, true, "the serve a session started stopped through its own path");
+	assert.deepEqual(served, ["127.0.0.1:47124"], "a new serve started on the typed address");
+	assert.equal(daemons.length, 2);
+	assert.match(screens[1]!, new RegExp(`\\n\\nServing on 127\\.0\\.0\\.1:${daemons[1]!.port}\\. `));
+	assert.equal(bUi.notes.at(-1), "Pairing cancelled; nothing was saved.");
+	assert.equal(first.pairing.endpoint.waiting(), false, "the first code is gone");
+	assert.equal(daemons[1]!.pairing.endpoint.waiting(), false, "the second, cancelled code is gone");
+});
+
+test("B whose serve its owner started: another address is refused, that serve keeps serving and nothing starts (S13)", { timeout: BOUND_MS * 6 }, async (t) => {
+	const { b, bUi, daemon } = await pairingHosts(t, { inputs: ["127.0.0.1:47125"], changeAddress: true }, {});
+	await b.session.prompt("/gentle:intercom pair");
+	assert.equal(bUi.notes.at(-1), "Intercom could not move to 127.0.0.1:47125: this intercom daemon was not started by a session; stop `gentle-shell intercom serve` where it runs.");
+	assert.equal(daemon.pairing.endpoint.waiting(), false, "the shown code is gone");
+	const owner = await connectIntercomLocal(await intercomDaemonSocket(b.agentDir));
+	assert.equal((await owner.pairStart()).ok, true, "the owner's serve still serves");
+	await owner.close();
+});
+
+// #3664 W6 T14 S12: the agent may ask to turn the intercom on, but only the user's Yes in a dialog does it.
+const ON_TITLE = "Let linked machines reach this session as Backend?";
+function confirmUi(answer: boolean) {
+	const asked: string[] = [];
+	const ui: Partial<ExtensionUIContext> = { confirm: async (title) => { asked.push(title); return answer; } };
+	return { ui, asked };
+}
+
+test("intercom_pair role on opens a confirmation; Yes turns the intercom on as /gentle:intercom on does, and the model gets only the outcome (S12)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const dialog = confirmUi(true);
+	const { host, notes, listed, toolOn } = await linkedHost(t, dialog.ui);
+	host.setPermissionMode("yolo");
+	callTool(host, "intercom_pair", { role: "on", alias: "Backend" });
+	await host.session.prompt("let my laptop reach this session");
+	assert.deepEqual(dialog.asked, [ON_TITLE]);
+	assert.match(toolResult(host, "intercom_pair") ?? "", /^Intercom on as Backend \(activation [0-9a-f-]{36}\)\. Linked machines can list and message this session; /);
+	assert.equal(toolOn(), true, "intercom_read is active, as after the command");
+	const [activation, ...others] = await listed();
+	assert.deepEqual([activation?.alias, others], ["Backend", []]);
+	assert.deepEqual(notes.filter((note) => note.startsWith("Permission prompts are off")), ["Permission prompts are off in this session (yolo): messages from linked machines are untrusted text, and a model that acts without asking can be steered by them. Switch to Normal before reading them, or read them with care."]);
+
+	// Already on: no second dialog, the session says so and stays as it was.
+	callTool(host, "intercom_pair", { role: "on", alias: "Other" });
+	await host.session.prompt("again");
+	assert.deepEqual(dialog.asked, [ON_TITLE]);
+	assert.equal(toolResult(host, "intercom_pair"), "Intercom is already on as Backend; run /gentle:intercom off first.");
+
+	// Off needs no dialog.
+	callTool(host, "intercom_pair", { role: "off" });
+	await host.session.prompt("stop being reachable");
+	assert.equal(toolResult(host, "intercom_pair"), "Intercom off: linked machines no longer see this session, and unread messages were discarded.");
+	assert.deepEqual(dialog.asked, [ON_TITLE]);
+	assert.equal(toolOn(), false);
+	assert.deepEqual(await listed(), []);
+});
+
+test("intercom_pair role on: No, a bad alias, or no UI leaves the intercom off (S12)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const dialog = confirmUi(false);
+	const { host, listed, toolOn } = await linkedHost(t, dialog.ui);
+	callTool(host, "intercom_pair", { role: "on", alias: "Backend" });
+	await host.session.prompt("let my laptop reach this session");
+	assert.deepEqual(dialog.asked, [ON_TITLE]);
+	assert.equal(toolResult(host, "intercom_pair"), "The user declined; intercom stays off for this session.");
+	assert.equal(toolOn(), false);
+	assert.deepEqual(await listed(), []);
+
+	for (const [alias, error] of [
+		[undefined, "alias must be non-blank text of at most 32 characters"],
+		["Back\nend", "alias must not contain control, bidi or line separator characters"],
+		["-dash", "alias must start with a letter or digit and contain only letters, digits, spaces, dots, underscores and dashes"],
+	] as const) {
+		callTool(host, "intercom_pair", alias === undefined ? { role: "on" } : { role: "on", alias });
+		await host.session.prompt("on");
+		assert.equal(toolResult(host, "intercom_pair"), `Intercom stays off: ${error}.`);
+	}
+	assert.deepEqual(dialog.asked, [ON_TITLE], "a bad alias opens no dialog");
+	assert.deepEqual(await listed(), []);
+
+	const headless = await createHost(t);
+	callTool(headless, "intercom_pair", { role: "on", alias: "Backend" });
+	await headless.session.prompt("on");
+	assert.equal(toolResult(headless, "intercom_pair"), "Turning the intercom on needs the user's confirmation: ask them to run /gentle:intercom on Backend in this session.");
+	assert.equal(headless.session.getActiveToolNames().includes("intercom_read"), false);
+});
+
+// #3664 W6 T15 S14: `on` with no daemon starts one as pairing does: the same address prompt (Tailscale default, LAN
+// hint) and a serve --while-sessions in this session's home; the agent's ask still needs the user's Yes first.
+const NOT_SERVING = "Intercom is not serving on this machine. Address to serve on, as host:port (Enter for 100.64.0.1:8443, this machine's Tailscale address); if the other machine is not on your tailnet, type this machine's LAN address";
+async function hostWithoutDaemon(t: TestContext, script: { inputs: Array<string | undefined>; confirms?: boolean[] }) {
+	const notes: string[] = [];
+	const asked: string[] = [];
+	const served: string[] = [];
+	const daemons: Array<Awaited<ReturnType<typeof startIntercomDaemon>>> = [];
+	const configHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-intercom-config-")));
+	let agentDir = "";
+	const ui: Partial<ExtensionUIContext> = {
+		input: async (title) => { asked.push(title); return script.inputs.shift(); },
+		confirm: async (title) => { asked.push(title); return script.confirms?.shift() ?? false; },
+	};
+	const host = await createHost(t, undefined, notes, { ui, deps: { intercomTailnet: async () => ({ self: "100.64.0.1", peers: [] }), intercomServe: (address: string) => {
+		served.push(address);
+		// The real one spawns `serve --bind <address> --while-sessions` in this session's home; here the daemon binds an ephemeral loopback port.
+		void startIntercomDaemon({ agentHome: agentDir, configHome, host: "127.0.0.1", port: 0, whileSessions: { graceMs: 60_000 } }).then((started) => { daemons.push(started); });
+	} } });
+	agentDir = host.agentDir;
+	const socket = await intercomDaemonSocket(host.agentDir);
+	t.after(async () => {
+		for (const daemon of daemons) await daemon.close();
+		rmSync(configHome, { recursive: true, force: true });
+		rmSync(dirname(socket), { recursive: true, force: true });
+	});
+	const toolOn = () => host.session.getActiveToolNames().includes("intercom_read");
+	return { host, notes, asked, served, daemons, toolOn };
+}
+
+test("/gentle:intercom on with no daemon asks for the address as pairing does, starts serve there, and turns on (S14)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, notes, asked, served, daemons, toolOn } = await hostWithoutDaemon(t, { inputs: [""] });
+	host.setPermissionMode("yolo");
+	await host.session.prompt("/gentle:intercom on Backend");
+	assert.deepEqual(asked, [NOT_SERVING]);
+	assert.deepEqual(served, ["100.64.0.1:8443"], "Enter keeps the Tailscale address");
+	assert.equal(daemons.length, 1);
+	assert.match(notes.find((note) => note.startsWith("Intercom on")) ?? notes.join("\n"), /^Intercom on as Backend \(activation [0-9a-f-]{36}\)\. /);
+	assert.equal(toolOn(), true);
+	assert.equal(notes.filter((note) => note.startsWith("Permission prompts are off in this session (yolo)")).length, 1, "the YOLO warning stays");
+});
+
+test("/gentle:intercom on with no daemon: a cancelled address prompt or a refused alias starts nothing and stays off (S14)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, notes, asked, served, toolOn } = await hostWithoutDaemon(t, { inputs: [undefined] });
+	await host.session.prompt("/gentle:intercom on Backend");
+	assert.deepEqual(asked, [NOT_SERVING]);
+	assert.equal(notes.at(-1), "Intercom stays off: no address to serve on was given.");
+	await host.session.prompt("/gentle:intercom on -dash");
+	assert.deepEqual(asked, [NOT_SERVING], "an alias the daemon would refuse asks for no address");
+	assert.deepEqual(served, []);
+	assert.equal(toolOn(), false);
+	await host.session.prompt("/gentle:intercom status");
+	assert.equal(notes.at(-1), "Intercom is off. Run /gentle:intercom on <alias> to let linked machines reach this session.");
+});
+
+test("intercom_pair role on with no daemon: No starts nothing; Yes then asks for the address and starts serve (S14)", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, asked, served, daemons, toolOn } = await hostWithoutDaemon(t, { inputs: ["127.0.0.1:47131"], confirms: [false, true] });
+	callTool(host, "intercom_pair", { role: "on", alias: "Backend" });
+	await host.session.prompt("let my laptop reach this session");
+	assert.equal(toolResult(host, "intercom_pair"), "The user declined; intercom stays off for this session.");
+	assert.deepEqual(asked, [ON_TITLE], "no address prompt without the user's Yes");
+	assert.deepEqual(served, []);
+
+	callTool(host, "intercom_pair", { role: "on", alias: "Backend" });
+	await host.session.prompt("again");
+	assert.deepEqual(asked, [ON_TITLE, ON_TITLE, NOT_SERVING], "the Yes comes before the address prompt");
+	assert.deepEqual(served, ["127.0.0.1:47131"]);
+	assert.equal(daemons.length, 1);
+	assert.match(toolResult(host, "intercom_pair") ?? "", /^Intercom on as Backend \(activation [0-9a-f-]{36}\)\. /);
+	assert.equal(toolOn(), true);
 });

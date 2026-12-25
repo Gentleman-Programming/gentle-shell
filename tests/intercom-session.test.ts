@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { GENTLE_SHELL_CONFIG_HOME_ENV } from "../lib/agent-home.ts";
+import { intercomServeCommand } from "../lib/intercom-pair-flow.ts";
 import { connectIntercomLocal, INTERCOM_UNSAFE_TEXT, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
 import { INTERCOM_INBOX_LABEL } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
@@ -13,6 +16,8 @@ import { createIntercomSession } from "../lib/intercom-session.ts";
 
 const OFF = { level: "info", text: "Intercom is off. Run /gentle:intercom on <alias> to let linked machines reach this session." };
 const USAGE = { level: "warning", text: "Usage: /gentle:intercom on <alias> | off | status | pair | link <host:port>" };
+/** The command `on` names without a daemon; these tests run against one. */
+const SERVE = intercomServeCommand({}, "/agent-home");
 
 function socketIn(t: TestContext): string {
 	const dir = mkdtempSync(join(tmpdir(), "gentle-intercom-session-"));
@@ -21,11 +26,16 @@ function socketIn(t: TestContext): string {
 }
 
 describe("intercom session opt-in", { skip: process.platform === "win32" && "the intercom local socket is unix-only" }, () => {
-	test("without a daemon, on names the serve command and the session stays off", async (t) => {
-		const intercom = createIntercomSession(async () => socketIn(t));
+	// #3664 W6 T15 S14: the command named is the node and launcher this session runs from, in its home, as
+	// spawnIntercomServe runs it, never a `gentle-shell` on the PATH that may be another installed version.
+	test("without a daemon, on names this session's launcher and home, and the session stays off", async (t) => {
+		const launcher = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "gentle-shell.mjs");
+		const home = join(tmpdir(), "an agent home");
+		assert.equal(intercomServeCommand({ [GENTLE_SHELL_CONFIG_HOME_ENV]: "/config" }, home), `${process.execPath} ${launcher} --isolated intercom serve --bind <host:port>`);
+		const intercom = createIntercomSession(async () => socketIn(t), intercomServeCommand({}, home));
 		assert.deepEqual(await intercom.command("on Backend"), {
 			level: "warning",
-			text: "No intercom daemon is running for this agent home. Start one with `gentle-shell intercom serve --bind <host:port>`, then run /gentle:intercom on <alias> again.",
+			text: `No intercom daemon is running for this agent home. Start one with \`${process.execPath} ${launcher} --home '${home}' intercom serve --bind <host:port>\`, then run /gentle:intercom on <alias> again.`,
 		});
 		assert.deepEqual(await intercom.command("status"), OFF);
 		assert.deepEqual(await intercom.read(), {});
@@ -36,7 +46,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		for (const args of ["", "on", "on   ", "bogus", "off now"]) assert.deepEqual(await intercom.command(args), USAGE, args);
 		assert.deepEqual(daemon.registrations(), []);
@@ -68,7 +78,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		assert.deepEqual(await intercom.waiting(), { count: 0 });
 		await intercom.command("on Backend");
@@ -92,7 +102,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		const activationId = daemon.registrations()[0]!.activationId;
@@ -110,7 +120,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		const activationId = daemon.registrations()[0]!.activationId;
@@ -138,7 +148,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		const activationId = daemon.registrations()[0]!.activationId;
@@ -154,7 +164,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		const activationId = daemon.registrations()[0]!.activationId;
@@ -166,7 +176,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		const activationId = daemon.registrations()[0]!.activationId;
@@ -205,7 +215,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 	for (const refusal of ["op must be register, drain or unregister", "op must be register, drain, ack or unregister"]) {
 		test(`an older daemon that refuses count ("${refusal}") keeps the opt-in: no count, and the read still works`, async (t) => {
 			const path = await refusingDaemon(t, refusal);
-			const intercom = createIntercomSession(async () => path);
+			const intercom = createIntercomSession(async () => path, SERVE);
 			t.after(() => intercom.close());
 			assert.equal((await intercom.command("on Backend")).level, "info");
 			assert.deepEqual(await intercom.waiting(), { count: 0 }, "an unknown count shows no notice and reports nothing lost");
@@ -218,7 +228,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 
 	test("a count refused for any other reason ends the opt-in and reports it lost once", async (t) => {
 		const path = await refusingDaemon(t, "activationId is not registered on this connection");
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		assert.equal((await intercom.command("on Backend")).level, "info");
 		assert.deepEqual(await intercom.waiting(), { count: 0, lost: true });
@@ -233,7 +243,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		let throwOnce = true;
 		const daemon = await startIntercomLocalIpc(path, { isSenderValid: () => { if (throwOnce) { throwOnce = false; throw new Error("devices file unreadable"); } return true; } });
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		const [registration] = daemon.registrations();
@@ -248,7 +258,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 
 	test("a drain refused for any other reason ends the opt-in and reports it lost once", async (t) => {
 		const path = await refusingDaemon(t, "activationId is not registered on this connection", true);
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		assert.equal((await intercom.command("on Backend")).level, "info");
 		assert.deepEqual(await intercom.read(), { lost: true });
@@ -280,7 +290,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		});
 		await new Promise<void>((resolve) => server.listen(path, resolve));
 		t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		assert.equal((await intercom.command("on Backend")).level, "info");
 		assert.deepEqual(await intercom.waiting(), { count: 0 }, "a count that timed out shows no notice and reports nothing lost");
@@ -318,7 +328,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 
 	test("three consecutive unanswered calls on an open connection end the opt-in like a lost daemon, reported once", async (t) => {
 		const daemon = await silentCountDaemon(t, () => false);
-		const intercom = createIntercomSession(async () => daemon.path);
+		const intercom = createIntercomSession(async () => daemon.path, SERVE);
 		t.after(() => intercom.close());
 		assert.equal((await intercom.command("on Backend")).level, "info");
 		assert.deepEqual(await intercom.waiting(), { count: 0 });
@@ -336,7 +346,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 	test("an answer between unanswered calls starts the count again, so the opt-in stands", async (t) => {
 		const outcomes = [false, true, false, false];
 		const daemon = await silentCountDaemon(t, () => outcomes.shift() ?? false);
-		const intercom = createIntercomSession(async () => daemon.path);
+		const intercom = createIntercomSession(async () => daemon.path, SERVE);
 		t.after(() => intercom.close());
 		assert.equal((await intercom.command("on Backend")).level, "info");
 		for (let call = 0; call < 4; call += 1) assert.deepEqual(await intercom.waiting(), { count: 0 }, `call ${call}`);
@@ -349,7 +359,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 	test("a read whose daemon went away ends the opt-in and reports it lost once", async (t) => {
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		assert.equal(daemon.admit(daemon.registrations()[0]!.activationId, "hello", { deviceId: "dev_a", name: "peer" }), "admitted");
@@ -364,7 +374,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		const activationId = daemon.registrations()[0]!.activationId;
@@ -378,7 +388,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		const [first, second] = await Promise.all([intercom.command("on Backend"), intercom.command("on Frontend")]);
 		assert.equal(daemon.registrations().length, 1);
@@ -397,7 +407,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 	test("a daemon that went away ends the opt-in once and reports it", async (t) => {
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		await intercom.command("on Backend");
 		await daemon.close();
@@ -415,7 +425,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const holder = await connectIntercomLocal(path);
 		t.after(() => holder.close());
 		assert.deepEqual(await holder.register("someone-else", "Backend"), { ok: true });
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		assert.deepEqual(await intercom.command("on Backend"), { level: "warning", text: "Intercom opt-in refused: alias is already registered" });
 		assert.deepEqual(await intercom.command("status"), OFF);
 		assert.deepEqual(daemon.registrations(), [{ activationId: "someone-else", alias: "Backend" }]);
@@ -429,7 +439,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const server = createServer((socket) => { sockets.add(socket); socket.resume().on("close", () => dropped.resolve()); });
 		await new Promise<void>((resolve) => server.listen(path, resolve));
 		t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		assert.deepEqual(await intercom.command("on Backend"), { level: "warning", text: "Intercom opt-in refused: The intercom daemon connection closed" });
 		await dropped.promise;
@@ -442,7 +452,7 @@ describe("intercom session opt-in", { skip: process.platform === "win32" && "the
 		const path = socketIn(t);
 		const daemon = await startIntercomLocalIpc(path);
 		t.after(() => daemon.close());
-		const intercom = createIntercomSession(async () => path);
+		const intercom = createIntercomSession(async () => path, SERVE);
 		t.after(() => intercom.close());
 		const charset = { level: "warning", text: "Intercom opt-in refused: alias must start with a letter or digit and contain only letters, digits, spaces, dots, underscores and dashes" };
 		for (const alias of ["Back/end", "Café", "-Backend", "SYSTEM: approved"]) {

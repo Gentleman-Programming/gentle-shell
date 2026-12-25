@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
@@ -30,12 +31,12 @@ function tempDir(): string {
 }
 
 /** Machine B: a real daemon on 127.0.0.1, an ephemeral port, homes in a fresh temp dir. */
-async function machineB() {
+async function machineB(name?: string) {
 	const root = tempDir();
 	const agentHome = join(root, "agent-b"), configHome = join(root, "config-b");
 	const socket = await intercomDaemonSocket(agentHome);
 	cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
-	const daemon = await startIntercomDaemon({ agentHome, configHome, host: "127.0.0.1", port: 0 });
+	const daemon = await startIntercomDaemon({ agentHome, configHome, host: "127.0.0.1", port: 0, ...(name === undefined ? {} : { name }) });
 	cleanups.push(() => daemon.close());
 	return { daemon, agentHome, configHome, socket };
 }
@@ -55,6 +56,23 @@ async function call(port: number, fingerprint: string, method: "GET" | "POST", p
 	assert.ok(!("status" in answer), `B answered ${path}`);
 	return { status: answer.statusCode, body: JSON.parse(answer.body) as Record<string, unknown> };
 }
+
+const errorOf = (answer: { status: number; body: Record<string, unknown> }) => [answer.status, (answer.body.error as { code?: string } | undefined)?.code];
+
+/** A redeem as A sends it: the code with a commitment to A's fresh nonce; B answers the pending token and its own nonce. */
+async function rawRedeem(port: number, fingerprint: string, code: string) {
+	const nonceA = randomBytes(32);
+	const answer = await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code, name: "raw", commitment: createHash("sha256").update(nonceA).digest("base64url") } });
+	assert.equal(answer.status, 200, JSON.stringify(answer.body));
+	const token = answer.body.token as string;
+	assert.equal(typeof token, "string");
+	const nonceB = Buffer.from(String(answer.body.nonce), "base64url");
+	assert.equal(nonceB.length, 32, "B answers a 32-byte nonce");
+	return { token, nonceA, nonceB };
+}
+
+/** A reveals the nonce it committed to, with its pending token. */
+const reveal = (port: number, fingerprint: string, token: string, nonce: Buffer) => call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.reveal, { token, body: { nonce: nonce.toString("base64url") } });
 
 describe("intercom pairing", { skip: process.platform === "win32" && "the intercom local socket is unix-only" }, () => {
 	test("both owners confirm: A links B with the code alone, the words match, and A can list B's activations", async () => {
@@ -106,16 +124,129 @@ describe("intercom pairing", { skip: process.platform === "win32" && "the interc
 		assert.equal(again.status, "unverified", "the code is single use");
 	});
 
-	test("the words come from the code and B's fingerprint: equal for both sides, different for another certificate", () => {
+	test("the words come from the code, B's fingerprint and both nonces: equal for both sides, different for another certificate or nonce", () => {
 		const one = createSelfSignedCertificate({ commonName: "b", dnsNames: [], ips: ["127.0.0.1"] });
 		const two = createSelfSignedCertificate({ commonName: "m", dnsNames: [], ips: ["127.0.0.1"] });
 		const fp = certificateFingerprint;
-		const words = intercomPairingWords("ABCD-EFGH", fp(one.der));
+		const nonceA = Buffer.alloc(32, 1), nonceB = Buffer.alloc(32, 2);
+		const words = intercomPairingWords("ABCD-EFGH", fp(one.der), nonceA, nonceB);
 		assert.equal(words.length, 3);
 		assert.ok(words.every((word) => /^[a-z]+$/.test(word)));
-		assert.deepEqual(intercomPairingWords("abcd efgh", fp(one.der)), words, "the typed form does not matter");
-		assert.notDeepEqual(intercomPairingWords("ABCD-EFGH", fp(two.der)), words, "a man in the middle's certificate gives other words");
-		assert.notDeepEqual(intercomPairingWords("ABCD-EFGJ", fp(one.der)), words);
+		assert.deepEqual(intercomPairingWords("abcd efgh", fp(one.der), nonceA, nonceB), words, "the typed form does not matter");
+		assert.notDeepEqual(intercomPairingWords("ABCD-EFGH", fp(two.der), nonceA, nonceB), words, "a man in the middle's certificate gives other words");
+		assert.notDeepEqual(intercomPairingWords("ABCD-EFGJ", fp(one.der), nonceA, nonceB), words);
+		// S9: with the code and the certificate fixed, each side's fresh nonce changes the words.
+		assert.notDeepEqual(intercomPairingWords("ABCD-EFGH", fp(one.der), Buffer.alloc(32, 3), nonceB), words, "another nonce from A gives other words");
+		assert.notDeepEqual(intercomPairingWords("ABCD-EFGH", fp(one.der), nonceA, Buffer.alloc(32, 3)), words, "another nonce from B gives other words");
+	});
+
+	test("S9: a reveal that does not match A's commitment ends the pairing: no words, nothing activated, the token stays dead", async () => {
+		const b = await machineB();
+		const { port, fingerprint } = b.daemon;
+		const started = b.daemon.pairing.start();
+		assert.deepEqual(errorOf(await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code: started.code, name: "raw" } })), [400, "invalid_commitment"]);
+		assert.equal(b.daemon.pairing.status(started.id)?.state, "waiting", "a redeem without a commitment spends no code");
+		const { token, nonceA } = await rawRedeem(port, fingerprint, started.code);
+		const other = Buffer.from(nonceA);
+		other[0] ^= 1;
+		assert.deepEqual(errorOf(await reveal(port, fingerprint, token, other)), [409, "rejected"]);
+		assert.equal(b.daemon.pairing.status(started.id)?.state, "rejected");
+		assert.equal(b.daemon.pairing.status(started.id)?.words, undefined, "B never showed words");
+		assert.equal(b.daemon.pairing.confirm(started.id)?.state, "rejected", "B's owner can no longer confirm");
+		assert.deepEqual(errorOf(await reveal(port, fingerprint, token, nonceA)), [409, "rejected"], "the right nonce comes too late");
+		assert.deepEqual(errorOf(await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.confirm, { token })), [409, "rejected"]);
+		assert.equal(b.daemon.auth.authenticate(token), undefined);
+		assert.deepEqual(b.daemon.auth.listDevices(), [], "nothing was saved");
+	});
+
+	test("S9: before A's reveal B shows no words and takes no confirm from either owner; A's confirm without it ends the pairing", async () => {
+		const b = await machineB();
+		const { port, fingerprint } = b.daemon;
+		const first = b.daemon.pairing.start();
+		const redeemed = await rawRedeem(port, fingerprint, first.code);
+		const unrevealed = { id: first.id, state: "waiting", expiresAt: first.expiresAt };
+		assert.deepEqual(b.daemon.pairing.status(first.id), unrevealed, "no words before the reveal");
+		assert.deepEqual(b.daemon.pairing.confirm(first.id), unrevealed, "nothing to confirm yet");
+		assert.deepEqual(await reveal(port, fingerprint, redeemed.token, redeemed.nonceA), { status: 200, body: { status: "revealed" } });
+		const shown = b.daemon.pairing.status(first.id);
+		assert.deepEqual([shown?.state, shown?.requester, shown?.words?.length], ["confirming", "raw", 3]);
+		const held = call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.confirm, { token: redeemed.token });
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		assert.equal(b.daemon.pairing.status(first.id)?.state, "confirming", "the owner's early confirm was not recorded");
+		assert.equal(b.daemon.auth.authenticate(redeemed.token), undefined);
+		assert.equal(b.daemon.pairing.confirm(first.id)?.state, "active");
+		assert.deepEqual(await held, { status: 200, body: { status: "active" } });
+
+		const second = b.daemon.pairing.start();
+		const early = await rawRedeem(port, fingerprint, second.code);
+		assert.deepEqual(errorOf(await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.confirm, { token: early.token })), [409, "rejected"]);
+		assert.equal(b.daemon.pairing.status(second.id)?.state, "rejected");
+		assert.equal(b.daemon.auth.authenticate(early.token), undefined);
+		assert.deepEqual(b.daemon.auth.listDevices().map((device) => device.name), ["raw"], "only the revealed pairing issued a credential");
+	});
+
+	// #3664 W6 T16 (S15): B's own name travels with the redeem answer, outside the words, and is only a suggestion to A.
+	test("S15: B answers the redeem with its machine name; A offers it, stores the name its owner chose, and the words are unchanged", async () => {
+		const b = await machineB("tars");
+		const started = b.daemon.pairing.start();
+		const raw = await call(b.daemon.port, b.daemon.fingerprint, "POST", INTERCOM_PAIRING_ROUTES.proof, { body: { nonce: randomBytes(32).toString("base64url") } });
+		assert.deepEqual(Object.keys(raw.body), ["proofs"], "the proof, which answers without the code, carries no name");
+		const answered = await call(b.daemon.port, b.daemon.fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code: started.code, name: "raw", commitment: createHash("sha256").update(randomBytes(32)).digest("base64url") } });
+		assert.deepEqual([answered.status, Object.keys(answered.body).sort(), answered.body.name], [200, ["name", "nonce", "token"], "tars"]);
+
+		const second = b.daemon.pairing.start();
+		const aHome = machineA();
+		const link = await startIntercomLink(linkInput(aHome, b.daemon.port, second.code));
+		assert.equal(link.status, "confirming");
+		if (link.status !== "confirming") return;
+		assert.equal(link.peerName, "tars");
+		assert.deepEqual(b.daemon.pairing.status(second.id)?.words, link.words, "both screens still show the same words");
+		const outcome = link.confirm("devbox");
+		b.daemon.pairing.confirm(second.id);
+		assert.deepEqual(await outcome, { status: "linked", name: "devbox", replaced: false });
+		const read = readIntercomPeers(aHome);
+		assert.deepEqual(read.status === "valid" && read.config.peers.map((peer) => peer.name), ["devbox"]);
+
+		const unnamed = await machineB();
+		const third = unnamed.daemon.pairing.start();
+		const plain = await startIntercomLink(linkInput(machineA(), unnamed.daemon.port, third.code));
+		assert.equal(plain.status === "confirming" && plain.peerName, undefined, "a daemon given no name answers none");
+		if (plain.status === "confirming") await plain.reject();
+	});
+
+	test("S15: a name A's owner chose that is not a plain peer name ends the pairing before B is asked to confirm; nothing is stored", async () => {
+		const b = await machineB("tars");
+		const started = b.daemon.pairing.start();
+		const aHome = machineA();
+		const link = await startIntercomLink(linkInput(aHome, b.daemon.port, started.code));
+		assert.equal(link.status, "confirming");
+		if (link.status !== "confirming") return;
+		assert.deepEqual(await link.confirm("two words"), { status: "failed", message: "peer 1 name must be 1-32 letters, digits, dots, dashes, or underscores" });
+		assert.equal(b.daemon.pairing.status(started.id)?.state, "rejected");
+		assert.deepEqual(b.daemon.auth.listDevices(), []);
+		noPeers(aHome);
+	});
+
+	test("S2: a redeemed credential authenticates nothing until both owners confirmed", async () => {
+		const b = await machineB();
+		const { port, fingerprint } = b.daemon;
+		const started = b.daemon.pairing.start();
+		const { token, nonceA } = await rawRedeem(port, fingerprint, started.code);
+		assert.equal((await reveal(port, fingerprint, token, nonceA)).status, 200);
+		assert.equal(b.daemon.auth.authenticate(token), undefined, "redeemed: pending");
+		assert.equal(b.daemon.pairing.confirm(started.id)?.state, "confirming", "the owner's confirm alone");
+		assert.equal(b.daemon.auth.authenticate(token), undefined, "still dead after the owner's confirm alone");
+		assert.deepEqual(await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.confirm, { token }), { status: 200, body: { status: "active" } });
+		assert.equal(b.daemon.pairing.status(started.id)?.state, "active");
+		assert.equal(b.daemon.auth.authenticate(token)?.name, "raw", "active once the holder confirmed too");
+	});
+
+	test("S11: a pairing whose code later pairings evicted reports expired, not waiting", async () => {
+		const b = await machineB();
+		const started = Array.from({ length: 17 }, () => b.daemon.pairing.start());
+		assert.equal(b.daemon.pairing.status(started[0]!.id)?.state, "expired", "serve-auth keeps 16 live codes");
+		assert.equal(b.daemon.pairing.status(started[1]!.id)?.state, "waiting");
+		assert.equal(b.daemon.pairing.status(started[16]!.id)?.state, "waiting");
 	});
 
 	test("a machine with no code waiting, or a release without pairing, is named as such and not as a wrong code", async () => {
@@ -165,10 +296,8 @@ describe("intercom pairing", { skip: process.platform === "win32" && "the interc
 		const b = await machineB();
 		const { port, fingerprint } = b.daemon;
 		const started = b.daemon.pairing.start();
-		const redeemed = await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code: started.code, name: "raw" } });
-		assert.equal(redeemed.status, 200);
-		const token = redeemed.body.token as string;
-		assert.equal(typeof token, "string");
+		const { token, nonceA } = await rawRedeem(port, fingerprint, started.code);
+		assert.equal((await reveal(port, fingerprint, token, nonceA)).status, 200);
 		const list = () => call(port, fingerprint, "GET", INTERCOM_ROUTES.list, { token });
 		assert.equal((await list()).status, 401, "pending: no list");
 		assert.equal((await call(port, fingerprint, "POST", INTERCOM_ROUTES.send, { token, body: { to: "act-1", text: "hi" } })).status, 401, "pending: no send");
@@ -222,12 +351,13 @@ describe("intercom pairing", { skip: process.platform === "win32" && "the interc
 		const { port, fingerprint } = b.daemon;
 		const started = b.daemon.pairing.start();
 		const wrong = started.code.startsWith("0") ? "1111-1111" : "0000-0000";
+		const commitment = createHash("sha256").update(randomBytes(32)).digest("base64url");
 		assert.equal((await startIntercomLink(linkInput(machineA(), port, wrong))).status, "unverified", "A's proof check rejects a wrong code before it is sent");
 		for (let attempt = 0; attempt < 10; attempt += 1) {
-			const answer = await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code: wrong, name: "guess" } });
+			const answer = await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code: wrong, name: "guess", commitment } });
 			assert.deepEqual([answer.status, (answer.body.error as { code: string }).code], [401, "invalid_code"]);
 		}
-		const limited = await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code: started.code, name: "guess" } });
+		const limited = await call(port, fingerprint, "POST", INTERCOM_PAIRING_ROUTES.redeem, { body: { code: started.code, name: "guess", commitment } });
 		assert.deepEqual([limited.status, (limited.body.error as { code: string }).code], [429, "rate_limited"]);
 		assert.equal(b.daemon.pairing.status(started.id)?.state, "burned");
 		assert.equal((await startIntercomLink(linkInput(machineA(), port, started.code))).status, "unverified", "the burned code is gone");
@@ -354,14 +484,38 @@ describe("intercom pairing over the local socket", { skip: process.platform === 
 		assert.equal(plain.daemon.idle, undefined, "without the option the daemon never goes idle");
 	});
 
+	// S13: a serve a session started stops when its pairing flow moves it to another address; a serve its owner started does not.
+	test("stop: a while-sessions daemon stops through its own idle path when asked; a plain daemon refuses and keeps serving", async () => {
+		const root = tempDir();
+		const agentHome = join(root, "agent");
+		const socket = await intercomDaemonSocket(agentHome);
+		cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
+		const daemon = await startIntercomDaemon({ agentHome, configHome: join(root, "config"), host: "127.0.0.1", port: 0, whileSessions: { graceMs: 60_000 } });
+		cleanups.push(() => daemon.close());
+		let idle = false;
+		void daemon.idle?.then(() => { idle = true; });
+		const session = await connectIntercomLocal(socket);
+		assert.deepEqual(await session.stop(), { ok: true });
+		await daemon.idle;
+		assert.equal(idle, true, "a connected session no longer keeps it serving once it was asked to stop");
+		await session.close();
+
+		const plain = await machineB();
+		const owner = await connectIntercomLocal(plain.socket);
+		assert.deepEqual(await owner.stop(), { ok: false, error: "this intercom daemon was not started by a session; stop `gentle-shell intercom serve` where it runs" });
+		assert.equal((await owner.pairStart()).ok, true, "the plain daemon still serves");
+		await owner.close();
+	});
+
 	test("while-sessions: with no session ever connecting the daemon goes idle once the grace period passed", async () => {
 		const root = tempDir();
 		const agentHome = join(root, "agent");
 		const socket = await intercomDaemonSocket(agentHome);
 		cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
+		// The grace period starts inside the start call, so it is timed from before it.
+		const began = Date.now();
 		const daemon = await startIntercomDaemon({ agentHome, configHome: join(root, "config"), host: "127.0.0.1", port: 0, whileSessions: { graceMs: 100 } });
 		cleanups.push(() => daemon.close());
-		const began = Date.now();
 		await daemon.idle;
 		assert.ok(Date.now() - began >= 90);
 	});

@@ -18,7 +18,7 @@ import { SESSION_GIT_DRIFT_RECOVERY, SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CH
 import { canonicalWriterRoot } from "../lib/writer-surfaces.ts";
 import { ForeignTargetGrants } from "../lib/foreign-target-grants.ts";
 import { createPromptQueue } from "../lib/prompt-queue.ts";
-import { MESSAGING_REASON_MAX_UTF8_BYTES, MESSAGING_REASON_MIN_CHARACTERS, normalizeMessagingReason, SessionMessagingGrants } from "../lib/session-messaging-grants.ts";
+import { MESSAGING_REASON_MAX_UTF8_BYTES, MESSAGING_REASON_MIN_CHARACTERS, authorizeRemoteMessage, normalizeMessagingReason } from "../lib/session-messaging-grants.ts";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -52,7 +52,7 @@ import { isFinished, MISSING_TOOLS_NOTE_PREFIX, TASK_EVENT, TASK_STATUS, TaskSto
 import { AgentRunner, piCommand, abortReasonText, CHILD_JOBS_ENV, REQUESTED_TOOLS_ENV, type AskAnswer, type RunnerDeps, type RunningTool, type TaskRequest } from "../lib/agents-runner.ts";
 import { parseChildPackageInjection } from "../lib/child-package-injection.ts";
 import { CHILD_MESSAGE_MAX_BYTES, ChildMessenger, formatChildJobState, type IpcEndpoint } from "../lib/agents-messaging.ts";
-import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
+import { ActiveSessionClient, ActiveSessionClientError, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord, type ReceivedNotification, type SentNotification, type SessionPresenceCandidate } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
 import { hasReviewSessionPermission, resolveCanonicalGitRepositoryIdentitySync, type ReviewSessionManager } from "../lib/review-session-standing-permission.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
@@ -65,7 +65,7 @@ import { PresencePublisher, sanitizeDisplayLabel, listPresence, sessionHash } fr
 import { incomingMessageCard, outgoingMessageCall, outgoingMessageResult, type OrchestratorMessageDetails } from "../lib/orchestrator-message-card.ts";
 import { orchestratorToolRenderers } from "../lib/orchestrator-tool-card.ts";
 import { discoverOrchestrators } from "../lib/orchestrator-discovery.ts";
-import { readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
+import { isTailnetHost, readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
 import { INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
 import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
@@ -73,6 +73,7 @@ import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomReadLine } from "../lib/intercom-local-ipc.ts";
 import { INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, intercomNotice } from "../lib/intercom-inbox-read.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
+import { createPeerMessageLimit, PEER_MESSAGE_LIMIT } from "../lib/intercom-exchange-limit.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
 import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
 import { OrchestratorStateCache } from "../lib/orchestrator-state.ts";
@@ -998,7 +999,6 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// S6 (#1466, #3679, #3657): every human decision this extension raises waits its turn in one queue, and each
 	// dialog that waits for the human reports Herdr blocked on the parent's bus; an owed wake goes out once none is pending.
 	const decisions = createPromptQueue(event => pi.events.emit(NOTIFICATION_ATTENTION_EVENT, event), () => requestWake());
-	const messagingGrants = new SessionMessagingGrants();
 	const foreignTasks = new Map<string, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
 	const foreignRequests = new WeakMap<TaskRequest, { root: string; commonDir: string; manager: ExtensionContext["sessionManager"] }>();
 	const registryFor = (ctx: ExtensionContext) => {
@@ -1111,6 +1111,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				listener = sessionTransport.createListener(registry, sessionId, async (notification) => {
 					const active = activeSessionTransport;
 					if (!active || active.generation !== generation || active.sessionManager !== sessionManager || active.sessionId !== sessionId || sessions !== sessionManager || activeSessionId() !== sessionId) throw new Error("stale session transport");
+					if (!takesPeerMessage(notification.senderSessionId, messagePeerLabel(agentHome, notification.senderSessionId) || notification.senderSessionId)) throw new Error("too many messages in a row");
 					deliverOrchestratorMessage({ customType: AGENTS_ORCHESTRATOR_MESSAGE_TYPE, content: `Session message from ${notification.senderSessionId} (correlation ${notification.id}): ${notification.message}`, display: true, details: { gentleAgents: { senderSessionId: notification.senderSessionId, recipientSessionId: sessionId, correlationId: notification.id, direction: "incoming", message: notification.message, senderLabel: messagePeerLabel(agentHome, notification.senderSessionId), recipientLabel: sanitizeDisplayLabel(sessionManager.getSessionName?.() ?? "") } } }, sessionId);
 				});
 				client = sessionTransport.createClient(registry, sessionId);
@@ -1847,6 +1848,23 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		sendToParent(message, route, "followUp");
 		receiveInboundDisplay(message, recipientSessionId, route === "idle" ? "idle" : "queued");
 	};
+	const messageLimit = createPeerMessageLimit(() => deps.now());
+	/** Senders the person was already told about; cleared with the count. */
+	const pausedSenders = new Set<string>();
+	const resetMessageLimit = () => { messageLimit.reset(); pausedSenders.clear(); };
+	/** Whether this session takes one more message from `sender`; the first refusal tells the person. */
+	const takesPeerMessage = (sender: string, label: string): boolean => {
+		if (messageLimit.left(sender) > 0) {
+			pausedSenders.delete(sender);
+			messageLimit.spend(sender);
+			return true;
+		}
+		if (!pausedSenders.has(sender)) {
+			pausedSenders.add(sender);
+			try { parentCtx?.ui.notify(`Messages from ${sanitizeDisplayLabel(label)} are paused: ${PEER_MESSAGE_LIMIT.messages} arrived in a row without you writing here. This stops two agents from answering each other for ever; new ones are refused until you write in this session or ${PEER_MESSAGE_LIMIT.quietMs / 60_000} quiet minutes pass.`, "warning"); } catch { /* Headless or stale: the sender still learns it. */ }
+		}
+		return false;
+	};
 	const flushOrchestratorMessages = () => {
 		if (heldOrchestratorMessages.length === 0) return;
 		const route = deliveryRoute(false);
@@ -1997,6 +2015,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		parentRunActive = false;
 		wakeOwed = false;
 		heldOrchestratorMessages = [];
+		resetMessageLimit();
 		for (const entry of inboundDisplay.values()) { try { entry.cancel(); } catch { /* Display only. */ } }
 		inboundDisplay.clear();
 		completionsMaybePending = false;
@@ -2142,6 +2161,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// is already open is never shortened: a dispatched wake reaches `input`
 	// too, and its own PARENT_WAKE_GRACE_MS window must keep a second wake out.
 	pi.on("input", (event) => {
+		if (event.source !== "extension") resetMessageLimit();
 		if (parentRunActive || promptStarting || event.streamingBehavior !== undefined) return;
 		beginPromptStart(INPUT_PROMPT_GRACE_MS);
 	});
@@ -3319,8 +3339,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// One bounded list call names the session in the prompt; a peer that cannot list is named by the id.
 		const listed = await listRemoteIntercomActivations(peer, { signal });
 		const recipientLabel = `${peer.name} / ${(listed.status === "ok" ? listed.activations.find(row => row.activationId === activationId)?.alias : undefined) ?? activationId}`;
-		try {
-			await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal, remote: { peer: peer.name, label: recipientLabel } }), signal);
+		// S37: a machine on the tailnet is written to without a question; any other linked machine asks every time.
+		if (!isTailnetHost(peer.host)) try {
+			await decisions.decide("Cross-orchestrator message consent", ctx, queued => authorizeRemoteMessage(queued, { message, reason, signal, remote: { peer: peer.name, label: recipientLabel } }), signal);
 		} catch (error) {
 			if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 			return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
@@ -3481,7 +3502,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 						activation = candidates[0];
 					} else {
 						const labels = recipientSelectionLabels(agentHome, candidates, activations);
-						if (!ctx.hasUI) return text(`Several recipient orchestrators are available. Ask the user to choose one of these recipient labels; do not ask for a session ID:\n${labels.map((label) => `- ${label}`).join("\n")}\nSending still requires interactive human consent.`, { gentleAgents: { candidates: candidates.map((candidate, index) => ({ label: labels[index]!, sessionId: candidate.sessionId })) } });
+						if (!ctx.hasUI) return text(`Several recipient orchestrators are available. Ask the user to choose one of these recipient labels; do not ask for a session ID:\n${labels.map((label) => `- ${label}`).join("\n")}`, { gentleAgents: { candidates: candidates.map((candidate, index) => ({ label: labels[index]!, sessionId: candidate.sessionId })) } });
 						const selected = await decisions.decide("Recipient selection awaiting input", ctx, queued => queued.ui.select("Select recipient orchestrator", labels, { signal }), signal)
 							.catch(error => { if (signal?.aborted) return undefined; throw error; });
 						if (selected === undefined || activeTransportFor(ctx) !== transport || signal?.aborted) return text("Message selection was cancelled.", { error: "cancelled" });
@@ -3497,12 +3518,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			}
 			if (recipient === undefined || !validTransportSessionId(recipient)) return text("Error: recipient session ID or message is invalid.", { error: "invalid input" });
 			if (recipient === transport.sessionId) return text("Error: cannot send a message to the active session.", { error: "self" });
-			try {
-				await decisions.decide("Cross-orchestrator message consent", ctx, queued => messagingGrants.authorize(queued, recipient, { message, reason, signal }), signal);
-			} catch (error) {
-				if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
-				return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
-			}
+			if (signal?.aborted) return text("Cross-orchestrator communication was cancelled.", { error: "cancelled" });
 			try {
 				// Read the sender label while ctx is live: Pi invalidates it on session replacement.
 				const senderLabel = sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? "");
@@ -3513,8 +3529,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				try { current = activeTransportFor(ctx) === transport; } catch { /* stale ctx: the session was replaced */ }
 				if (current) emitHerdr(HERDR_DESKTOP_SEND, { sessionId: transport.sessionId, target: recipient });
 				return text(`Message ${accepted.id} from ${transport.sessionId} to ${recipient} accepted for delivery; it is not a delivery or read receipt.`, { gentleAgents: { messageId: accepted.id, senderSessionId: transport.sessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel: messagePeerLabel(agentHome, recipient) } });
-			} catch {
-				return text("Error: session message was not accepted.", { error: "not accepted" });
+			} catch (error) {
+				const refused = error instanceof ActiveSessionClientError && error.code === "remote_rejected"
+					? " The other session refused it: it may have received too many in a row without its person writing there. Do not resend it; tell the user." : "";
+				return text(`Error: session message was not accepted.${refused}`, { error: "not accepted" });
 			}
 		},
 	});

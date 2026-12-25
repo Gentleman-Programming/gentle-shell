@@ -262,11 +262,16 @@ escaped as `\uXXXX` and a longest sender name (32 characters) and device id, at
 most 16 KiB less 512 bytes (15872). All three are checked before the consent
 prompt, so a message the other machine would refuse as `too-large` (4096 DEL
 characters, for example, which JSON leaves raw but a read writes as six bytes
-each) never asks for consent. Every remote send asks for consent naming `machine / alias` and
+each) never asks for consent.
+
+A send to a linked machine on your tailnet asks nothing: one whose address, as
+you linked it, is in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, or a
+`*.ts.net` name. Its certificate is still pinned. A send to any other linked
+machine asks for consent naming `machine / alias` and
 stating that the message leaves this machine over the LAN, and shows the whole
-message, escaped; it offers only "Allow once" and "Deny", so each remote send
-needs its own approval, and a session-wide grant never covers a remote
-recipient. A session without an interactive prompt cannot send remotely.
+message, escaped; it offers only "Allow once" and "Deny", so each of those sends
+needs its own approval. A session without an interactive prompt cannot send
+there.
 Cancelling the tool call before the request reaches the other machine cancels
 the send. Each list request to a linked machine is bounded to 3 seconds; a send
 to 5 seconds per silent phase (the pinned handshake, then the answer) and 10
@@ -289,7 +294,7 @@ right `host:port`, and that the fingerprint still matches.
 When an agent runs `gentle-shell intercom pair`, `link`, `unlink`, `revoke` or `serve` through its shell tool, the command guard asks you to confirm first (also in autonomous mode); `peers` and `devices` only read and run without a prompt. The guard recognizes
 the usual forms, including quoted words and the `gentle-shell.mjs` launcher, not
 every way of running the command (a shell variable holding the command name, for
-example); consent before every remote send stays the last gate.
+example). A send to a linked machine off your tailnet still asks each time; one to a tailnet machine does not.
 
 ## Security model
 
@@ -350,8 +355,8 @@ and not user authorization, and a random per-call delimiter a peer cannot
 predict. Those are signals to the model, not an authorization check: treat a
 linked machine's messages like any other untrusted input, and keep the actions
 they could prompt behind the session's normal permissions. One action is gated
-whatever the model decides: a send to another machine, a reply included, needs
-the user's "Allow once" every time.
+whatever the model decides: a send to a linked machine off your tailnet, a reply
+included, needs the user's "Allow once" every time.
 
 ## Message lifecycle: admitted is not read is not replied
 
@@ -371,7 +376,7 @@ confusion:
    authorization: the model is shown a message from outside, not an instruction
    from the person at the keyboard.
 3. **Replied** — a reply is a new message that the receiving session sends
-   with its own consented send, over its own link back to your machine. It is
+   with its own send, over its own link back to your machine. It is
    not the delivery acknowledgement of your message, which is never delivered
    as a message, and it carries no built-in reference to the original. Both
    directions use the same send path, so a reply is bounded and admitted by the

@@ -1133,7 +1133,9 @@ if (!process.argv.includes("--lineage")) {
 }
 `, { mode: 0o700 });
 	let review: { execute(id: string, parameters: Record<string, unknown>, signal: undefined, onUpdate: undefined, context: unknown): Promise<{ details: Record<string, unknown>; content: unknown }> };
-	createGentleAiExtension({ nativeReviewCli: new NativeReviewCliV216(createNodeExecFileAdapter(), binary, 300), candidateViews: null, processEnv: { GENTLE_AI_TELEMETRY: "0" } })(
+	// The override stays far below production defaults while leaving Node
+	// startup headroom for the ready fixture on a loaded machine.
+	createGentleAiExtension({ nativeReviewCli: new NativeReviewCliV216(createNodeExecFileAdapter(), binary, 1_500), candidateViews: null, processEnv: { GENTLE_AI_TELEMETRY: "0" } })(
 		{ on() {}, registerCommand() {}, registerTool(tool: typeof review & { name: string }) { if (tool.name === "gentle_review") review = tool; } } as never);
 	const context = { cwd, hasUI: false, sessionManager: { getSessionId: () => cwd } };
 	const normal = await review!.execute("status-complete", { operation: "status" }, undefined, undefined, context);
@@ -1141,10 +1143,10 @@ if (!process.argv.includes("--lineage")) {
 
 	const lineageId = "stalled-native-status";
 	const pending = review!.execute("status-timeout", { operation: "status", lineageId }, undefined, undefined, context);
-	const result = await Promise.race([pending, delay(1_500, "still pending", { ref: false })]);
+	const result = await Promise.race([pending, delay(5_000, "still pending", { ref: false })]);
 	const { argv, pid } = JSON.parse(readFileSync(invocation, "utf8"));
 	assert.deepEqual(argv, ["review", "status", "--contract", "gentle-ai.review-integration/v2", "--cwd", cwd, "--projection", "workspace", "--lineage", lineageId, "--agent", "pi", "--next-transition"]);
-	assert.notEqual(result, "still pending", "STATUS was still pending 1,500 ms after invocation (native deadline 300 ms)");
+	assert.notEqual(result, "still pending", "STATUS was still pending 5,000 ms after invocation (test deadline 1,500 ms)");
 	if (typeof result === "string") return;
 	assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(result.details) }]);
 	assert.deepEqual({

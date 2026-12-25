@@ -145,12 +145,23 @@ export interface DesktopFeedQuestionOption {
 	description: string | null;
 }
 
+/** What the agent said about its question; null for each part it did not give. */
+export interface DesktopFeedQuestionContext {
+	happening: string | null;
+	done: string | null;
+	risk: string | null;
+	recommendation: string | null;
+	ifUnanswered: string | null;
+}
+
 export interface DesktopFeedQuestion {
 	question: string;
 	header: string | null;
 	options: DesktopFeedQuestionOption[];
 	multi: boolean;
 	custom: boolean;
+	/** Null when the agent gave none, and for dialogs and blockers. */
+	context: DesktopFeedQuestionContext | null;
 }
 
 export interface DesktopFeedPendingQuestion {
@@ -164,6 +175,7 @@ export interface DesktopFeedPendingQuestion {
 	options: DesktopFeedQuestionOption[];
 	multi: boolean;
 	custom: boolean;
+	context: DesktopFeedQuestionContext | null;
 	/** Every question of a questionnaire (one entry for a single choice). */
 	questions: DesktopFeedQuestion[];
 	/** The pi dialog kind for `prompt` (select, confirm, input, editor, custom). */
@@ -417,6 +429,14 @@ function questionOptions(value: unknown): DesktopFeedQuestionOption[] {
 	});
 }
 
+function questionContext(value: unknown): DesktopFeedQuestionContext | null {
+	const data = record(value);
+	// Control characters go first, so a text of only those and spaces is blank.
+	const text = (part: unknown) => optionalText(clipText(part, Infinity).trim());
+	const context = { happening: text(data.happening), done: text(data.done), risk: text(data.risk), recommendation: text(data.recommendation), ifUnanswered: text(data.ifUnanswered) };
+	return Object.values(context).some((part) => part !== null) ? context : null;
+}
+
 /**
  * The open question an ask tool call shows, from its call arguments, or
  * undefined for any other tool. The toolCallId is kept so T7 can answer it.
@@ -427,17 +447,17 @@ export function pendingQuestionFromTool(toolName: string, toolCallId: string, ar
 	let questions: DesktopFeedQuestion[];
 	if (toolName === "ask_user_choice") {
 		kind = "choice";
-		questions = [{ question: clipText(input.question, DESKTOP_FEED_LIMITS.question), header: null, options: questionOptions(input.options), multi: false, custom: input.allowCustomResponse === true }];
+		questions = [{ question: clipText(input.question, DESKTOP_FEED_LIMITS.question), header: null, options: questionOptions(input.options), multi: false, custom: input.allowCustomResponse === true, context: questionContext(input.context) }];
 	} else if (toolName === "ask_user_question") {
 		kind = "questionnaire";
 		const raw = Array.isArray(input.questions) ? input.questions.slice(0, DESKTOP_FEED_LIMITS.questions) : [];
 		// The questionnaire view always offers its free-text row ("Type something.").
 		questions = raw.map((entry) => {
 			const data = record(entry);
-			return { question: clipText(data.question, DESKTOP_FEED_LIMITS.question), header: optionalText(data.header), options: questionOptions(data.options), multi: data.multiSelect === true, custom: true };
+			return { question: clipText(data.question, DESKTOP_FEED_LIMITS.question), header: optionalText(data.header), options: questionOptions(data.options), multi: data.multiSelect === true, custom: true, context: questionContext(data.context) };
 		});
 	} else return undefined;
-	const first = questions[0] ?? { question: "", header: null, options: [], multi: false, custom: false };
+	const first = questions[0] ?? { question: "", header: null, options: [], multi: false, custom: false, context: null };
 	const desktop = !terminalOnly && questions.length === 1 && !first.multi && first.options.length > 0;
 	return { kind, tool: toolName, toolCallId: clipText(toolCallId), ...first, questions, promptKind: null, terminalOnly: !desktop, openedAt: new Date(now).toISOString() };
 }
@@ -449,14 +469,14 @@ export function pendingDialog(dialog: OpenDialog): DesktopFeedPendingQuestion {
 	const options = dialog.options.slice(0, DESKTOP_FEED_LIMITS.options).map((label) => ({ label: clipText(label), description: null }));
 	const kind = dialog.kind === "consent" ? "consent" : "prompt";
 	const promptKind = dialog.kind === "consent" ? null : dialog.kind;
-	return { kind, tool: null, toolCallId: dialog.id, question, header, options, multi: false, custom: dialog.custom, questions: [{ question, header, options, multi: false, custom: dialog.custom }], promptKind, terminalOnly: false, openedAt: new Date(dialog.openedAt).toISOString() };
+	return { kind, tool: null, toolCallId: dialog.id, question, header, options, multi: false, custom: dialog.custom, context: null, questions: [{ question, header, options, multi: false, custom: dialog.custom, context: null }], promptKind, terminalOnly: false, openedAt: new Date(dialog.openedAt).toISOString() };
 }
 
 /** A pi extension dialog (select/confirm/input/editor) or a content-free blocker (consent, guarded command). */
 export function pendingPrompt(kind: "prompt" | "consent", title: string | undefined, promptKind: string | undefined, now: number): DesktopFeedPendingQuestion {
 	const question = clipText(title ?? "", DESKTOP_FEED_LIMITS.question);
 	const custom = promptKind === "input" || promptKind === "editor";
-	return { kind, tool: null, toolCallId: null, question, header: null, options: [], multi: false, custom, questions: [{ question, header: null, options: [], multi: false, custom }], promptKind: promptKind ?? null, terminalOnly: true, openedAt: new Date(now).toISOString() };
+	return { kind, tool: null, toolCallId: null, question, header: null, options: [], multi: false, custom, context: null, questions: [{ question, header: null, options: [], multi: false, custom, context: null }], promptKind: promptKind ?? null, terminalOnly: true, openedAt: new Date(now).toISOString() };
 }
 
 // ---- Snapshot builder ----

@@ -6,6 +6,7 @@ import { captureChoiceAnswer } from "../lib/auto-permission-answers.ts";
 import { publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { NativeChoiceList } from "../lib/native-choice-list.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
+import { QuestionContextSchema } from "../lib/questionnaire/schema.ts";
 import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
 
 const CHOICE_TOOL_NAME = "ask_user_choice";
@@ -31,6 +32,7 @@ const ChoiceParamsSchema = Type.Object(
 		allowCustomResponse: Type.Optional(Type.Boolean({
 			description: "Defaults to true: shows a \"Type your answer\" free-text entry. Set false for provider-owned consent prompts, maintenance authorizations, or any exact opaque-token decision.",
 		})),
+		context: Type.Optional(QuestionContextSchema),
 	},
 	{ additionalProperties: false },
 );
@@ -239,6 +241,7 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 			"Ordinary contextual approval of an action the human already understands needs no ask_user_choice call and stays valid as text, never as a provider-owned consent answer.",
 			"ask_user_choice shows a \"Type your answer\" free-text entry by default, so keep two to four concrete options and never add an Other option.",
 			"Pass allowCustomResponse: false to ask_user_choice for provider-owned consent prompts, maintenance authorizations, or any decision that requires an exact opaque token.",
+			"When you know it, add ask_user_choice context, for a person who answers without opening the session: happening (what is going on), done (what was already done), risk (what can go wrong), recommendation (what you would choose and why) and ifUnanswered (what happens without an answer). Write one short plain sentence per field you actually know, omit the rest and never guess; the question and its options must still make sense without it, because the terminal does not show it.",
 		],
 		parameters: ChoiceParamsSchema,
 		executionMode: "sequential",

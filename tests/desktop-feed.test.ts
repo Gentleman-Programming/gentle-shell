@@ -13,6 +13,7 @@ import {
 	DESKTOP_FEED_BUILTIN_COMMANDS,
 	DESKTOP_FEED_LIMITS,
 	DESKTOP_FEED_SCHEMA,
+	pendingQuestionFromTool,
 	type DesktopFeedInput,
 	type DesktopFeedSnapshot,
 	type DesktopFeedTimers,
@@ -589,8 +590,8 @@ test("S2/S5: an open ask_user_choice appears with its toolCallId and clears when
 	const open = h.read();
 	assert.deepEqual(open.pendingQuestion, {
 		kind: "choice", tool: "ask_user_choice", toolCallId: "call-9", question: "Which layout?", header: null,
-		options: [{ label: "A", description: "Inspector" }, { label: "B", description: "Rail" }], multi: false, custom: true,
-		questions: [{ question: "Which layout?", header: null, options: [{ label: "A", description: "Inspector" }, { label: "B", description: "Rail" }], multi: false, custom: true }],
+		options: [{ label: "A", description: "Inspector" }, { label: "B", description: "Rail" }], multi: false, custom: true, context: null,
+		questions: [{ question: "Which layout?", header: null, options: [{ label: "A", description: "Inspector" }, { label: "B", description: "Rail" }], multi: false, custom: true, context: null }],
 		promptKind: null, terminalOnly: false, openedAt: "2026-11-14T12:00:00.000Z",
 	});
 	assert.equal(open.activity.state, "blocked");
@@ -619,7 +620,7 @@ test("S2/S5: questionnaires, extension dialogs and content-free consent prompts 
 	h.fire("tool_execution_end", { toolCallId: "q1", toolName: "ask_user_question", isError: false, result: {} }, h.ctx);
 	h.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "Allow review?" }, h.ctx);
 	h.clock.run();
-	assert.deepEqual({ ...h.read().pendingQuestion!, questions: undefined }, { kind: "prompt", tool: null, toolCallId: null, question: "Allow review?", header: null, options: [], multi: false, custom: false, questions: undefined, promptKind: "confirm", terminalOnly: true, openedAt: "2026-11-14T12:00:00.000Z" });
+	assert.deepEqual({ ...h.read().pendingQuestion!, questions: undefined }, { kind: "prompt", tool: null, toolCallId: null, question: "Allow review?", header: null, options: [], multi: false, custom: false, context: null, questions: undefined, promptKind: "confirm", terminalOnly: true, openedAt: "2026-11-14T12:00:00.000Z" });
 	h.fire("ui_prompt_end", { type: "ui_prompt_end", reason: "ui_prompt", kind: "confirm" }, h.ctx);
 	h.bus.emit("herdr:blocked", { active: true, label: "Review authorization awaiting input" });
 	h.clock.run();
@@ -629,6 +630,49 @@ test("S2/S5: questionnaires, extension dialogs and content-free consent prompts 
 	h.bus.emit("herdr:blocked", { active: false });
 	h.clock.run();
 	assert.equal(h.read().pendingQuestion, null);
+});
+
+const EMPTY_CONTEXT = { happening: null, done: null, risk: null, recommendation: null, ifUnanswered: null };
+
+test("an open ask_user_choice carries the context the agent gave, never an option value", async (t) => {
+	const h = feedHarness(t);
+	await h.start();
+	const context = { happening: "  The deploy is paused.\n", done: "Tests pass.", risk: "x".repeat(2000), recommendation: "Deploy now.", ifUnanswered: "It stays paused.", value: "secret-extra" };
+	h.fire("tool_execution_start", { toolCallId: "c1", toolName: "ask_user_choice", args: { question: "Deploy?", options: [{ label: "Yes", description: "Now", value: "secret-token-a" }, { label: "No", description: "Later", value: "secret-token-b" }], context } }, h.ctx);
+	h.clock.run();
+	const pending = h.read().pendingQuestion!;
+	const expected = { happening: "The deploy is paused.", done: "Tests pass.", risk: `${"x".repeat(DESKTOP_FEED_LIMITS.text - 1)}…`, recommendation: "Deploy now.", ifUnanswered: "It stays paused." };
+	assert.deepEqual(pending.questions[0]!.context, expected);
+	assert.deepEqual(pending.context, expected, "the flattened first question carries it too");
+	assert.ok(!readFileSync(h.file, "utf8").includes("secret-"), "option values and undeclared keys never reach the snapshot");
+	assert.equal(h.read().schema, "gentle-shell.desktop-feed/v1");
+});
+
+test("each question of a questionnaire carries its own context", async (t) => {
+	const h = feedHarness(t);
+	await h.start();
+	const options = [{ label: "A", description: "a" }, { label: "B", description: "b" }];
+	h.fire("tool_execution_start", { toolCallId: "q1", toolName: "ask_user_question", args: { questions: [
+		{ question: "One?", header: "One", options },
+		{ question: "Two?", header: "Two", options, context: { risk: "Data loss." } },
+	] } }, h.ctx);
+	h.clock.run();
+	const pending = h.read().pendingQuestion!;
+	assert.equal(pending.context, null);
+	assert.deepEqual(pending.questions.map((q) => q.context), [null, { ...EMPTY_CONTEXT, risk: "Data loss." }]);
+});
+
+test("a question context is always strings or null, whatever the arguments held", () => {
+	const contextOf = (context: unknown) => {
+		const choice = pendingQuestionFromTool("ask_user_choice", "c", { question: "Q?", options: [], context }, 0)!;
+		const questionnaire = pendingQuestionFromTool("ask_user_question", "q", { questions: [{ question: "Q?", header: "Q", options: [], context }] }, 0)!;
+		assert.deepEqual(choice.questions[0]!.context, questionnaire.questions[0]!.context);
+		return choice.questions[0]!.context;
+	};
+	for (const nothing of [undefined, null, "text", 7, ["a"], {}, { happening: "" }, { done: " \n\t " }, { risk: "\u0001 \u0007" }, { happening: 1, done: { a: 1 }, risk: ["x"], recommendation: null, ifUnanswered: true }]) {
+		assert.equal(contextOf(nothing), null, JSON.stringify(nothing));
+	}
+	assert.deepEqual(contextOf({ happening: 1, done: " kept ", risk: "  " }), { ...EMPTY_CONTEXT, done: "kept" });
 });
 
 // ---- Commands (T10, S9: the desktop palette and the composer's "/" menu) ----

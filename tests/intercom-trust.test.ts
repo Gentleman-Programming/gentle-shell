@@ -129,6 +129,27 @@ describe("trusted messages in the daemon", { skip: process.platform === "win32" 
 		assert.deepEqual(rest.ok && rest.messages.map((message) => message.text), ["other 1", "other 2"], "the untrusted ones keep waiting, in order");
 	});
 
+	test("a batch held from one sender never hides another trusted sender's messages, and both are still handed over", async (t) => {
+		const { m, client, tars, other, settled, take, texts } = await served(t);
+		m.json("trust", "tars"); m.json("trust", "other");
+		await tars.send("tars 1"); await tars.send("tars 2"); await other.send("other 1");
+		const first = await take(tars.id, 1);
+		await client.ack("act-1", first.batch!);
+		const held = await take(other.id, 1);
+		assert.deepEqual(held.messages.map((message) => message.text), ["other 1"]);
+		const second = await take(tars.id, 1);
+		assert.deepEqual(second.messages.map((message) => message.text), ["tars 2"], "while other's batch awaits its ack");
+		assert.equal(await settled(), 2, "both held batches still count");
+		m.json("untrust", "other");
+		assert.deepEqual(await texts(other.id), []);
+		assert.deepEqual((await take(tars.id, 1)).messages, second.messages, "a held sender losing its trust blocks nobody");
+		await client.ack("act-1", second.batch!);
+		const rest = await client.drain("act-1", { max: 8, maxBytes: 16_000 });
+		assert.deepEqual(rest.ok && rest.messages.map((message) => message.text), ["other 1"], "it waits for intercom_read");
+		assert.deepEqual(await client.ack("act-1", held.batch!), { ok: true });
+		assert.equal(await settled(), 0);
+	});
+
 	test("a batch held for intercom_read is never handed over as trusted", async (t) => {
 		const { m, client, tars, other, texts } = await served(t);
 		m.json("trust", "tars");

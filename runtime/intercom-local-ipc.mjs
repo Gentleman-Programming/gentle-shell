@@ -165,7 +165,7 @@ export async function startIntercomLocalIpc(path        , options               
 	const senderValid = (fromId        )                      => { try { return options.isSenderValid?.(fromId) ?? true; } catch { return undefined; } };
 	const counted = (fromId        ) => senderValid(fromId) !== false;
 	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order.
-	// `held` is the drained batch awaiting its ack, outside the inbox.
+	// `held` are the drained batches awaiting their ack, outside the inbox: one for each trusted sender, so none hides another's.
 	const senderTrusted = (fromId        )          => { try { return options.isSenderTrusted?.(fromId) === true; } catch { return false; } };
 
 	const entries = new Map               ();
@@ -174,17 +174,22 @@ export async function startIntercomLocalIpc(path        , options               
 	const release = (socket        ) => {
 		for (const [id, entry] of entries) if (entry.owner === socket) { entry.inbox.close(); entries.delete(id); }
 	};
+	/** Messages of still authorized senders, held or queued, without those of the batch being handed over. */
+	const waiting = (entry       , handed                        ) => entry.held.reduce((sum, batch) => batch === handed ? sum : sum + batch.messages.filter((message) => counted(message.fromId)).length, 0)
+		+ entry.senders.filter((sender) => counted(sender.deviceId)).length;
 	// With `from`, only that sender's messages, and only while the person trusts it at this very moment.
 	const drain = (entry       , activationId        , limit                     , from         )                     => {
-		if (from !== undefined && (!senderTrusted(from) || entry.held?.messages.some((message) => message.fromId !== from))) return { ok: true, messages: [] };
+		if (from !== undefined && !senderTrusted(from)) return { ok: true, messages: [] };
 		// Every sender is checked before anything moves, so a check that throws leaves the held batch and the queue as they were.
-		const heldValid = entry.held?.messages.map((message) => senderValid(message.fromId)) ?? [];
-		const keepHeld = heldValid.includes(true);
-		const keptQueued = keepHeld ? [] : entry.senders.map((sender) => senderValid(sender.deviceId));
-		if (heldValid.includes(undefined) || keptQueued.includes(undefined)) return refuse(INTERCOM_SENDER_CHECK_FAILED);
-		if (entry.held && keepHeld) entry.held.messages = entry.held.messages.filter((_, i) => heldValid[i]);
-		else {
-			entry.held = undefined;
+		const checked = entry.held.filter(({ messages }) => from === undefined || messages.every(({ fromId }) => fromId === from))
+			.map((held) => ({ held, valid: held.messages.map((message) => senderValid(message.fromId)) }));
+		const own = checked.find(({ valid }) => valid.includes(true));
+		const keptQueued = own ? [] : entry.senders.map((sender) => senderValid(sender.deviceId));
+		if (checked.some(({ valid }) => valid.includes(undefined)) || keptQueued.includes(undefined)) return refuse(INTERCOM_SENDER_CHECK_FAILED);
+		for (const { held, valid } of checked) held.messages = held.messages.filter((_, i) => valid[i]);
+		entry.held = entry.held.filter(({ messages }) => messages.length > 0);
+		let batch = own?.held;
+		if (!batch) {
 			const senders = entry.senders.splice(0);
 			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text })).filter((_, i) => keptQueued[i]);
 			const wanted = from === undefined ? messages : messages.filter((message) => message.fromId === from);
@@ -201,11 +206,11 @@ export async function startIntercomLocalIpc(path        , options               
 				if (held.length === taken && entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from });
 				else held.push(message);
 			}
-			if (held.length > 0) entry.held = { batch: randomUUID(), messages: held };
+			if (held.length > 0) entry.held.push(batch = { batch: randomUUID(), messages: held });
 		}
 		// Counted like the drain that would take them: a revoked sender's messages are not waiting; a check that throws counts them.
-		const remaining = limit ? { remaining: entry.senders.filter((sender) => counted(sender.deviceId)).length } : {};
-		return entry.held ? { ok: true, batch: entry.held.batch, messages: entry.held.messages, ...remaining } : { ok: true, messages: [], ...remaining };
+		const remaining = limit ? { remaining: waiting(entry, batch) } : {};
+		return batch ? { ok: true, batch: batch.batch, messages: batch.messages, ...remaining } : { ok: true, messages: [], ...remaining };
 	};
 	const handle = (socket        , request         )                                                                => {
 		const entry = entries.get(request.activationId);
@@ -215,18 +220,18 @@ export async function startIntercomLocalIpc(path        , options               
 			if (entries.size >= INTERCOM_LOCAL_LIMITS.registrations) {
 				return refuse(`the intercom daemon already holds the maximum of ${INTERCOM_LOCAL_LIMITS.registrations} registrations`);
 			}
-			entries.set(request.activationId, { alias: request.alias, wake: request.wake, owner: socket, inbox: createPassiveIntercomInbox(request.activationId), senders: [] });
+			entries.set(request.activationId, { alias: request.alias, wake: request.wake, owner: socket, inbox: createPassiveIntercomInbox(request.activationId), senders: [], held: [] });
 			return { ok: true };
 		}
 		if (entry?.owner !== socket) return refuse("activationId is not registered on this connection");
 		if (request.op === "drain") return drain(entry, request.activationId, request.limit, request.from);
 		if (request.op === "count") {
-			const held = entry.held?.messages.filter((message) => counted(message.fromId)).length ?? 0;
-			return { ok: true, count: held + entry.senders.filter((sender) => counted(sender.deviceId)).length };
+			return { ok: true, count: waiting(entry) };
 		}
 		if (request.op === "ack") {
-			if (entry.held?.batch !== request.batch) return refuse("that batch is not awaiting an ack");
-			entry.held = undefined;
+			const acked = entry.held.findIndex(({ batch }) => batch === request.batch);
+			if (acked < 0) return refuse("that batch is not awaiting an ack");
+			entry.held.splice(acked, 1);
 			return { ok: true };
 		}
 		entry.inbox.close();

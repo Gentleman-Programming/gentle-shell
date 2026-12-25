@@ -49,10 +49,14 @@ commands.
 1. On **B**, the machine to link to, run `/gentle:intercom pair`. If no intercom
    daemon serves on B, it asks for the address to serve on, as `host:port`, and
    starts `gentle-shell intercom serve --bind <host:port> --while-sessions`.
+   On Tailscale, pressing Enter keeps B's tailnet address and port 8443 (see
+   [Finding the other machine](#finding-the-other-machine)).
    That daemon stops by itself once no session has been connected to it for five
    minutes. B then shows a single-use code, valid for 10 minutes, and the
    command to run on A.
-2. On **A**, run `/gentle:intercom link <host:port>` with B's address. A asks
+2. On **A**, run `/gentle:intercom link <host:port>` with B's address. On
+   Tailscale, `/gentle:intercom link` alone lists the devices of your tailnet to
+   pick B from, and asks only for B's port (Enter keeps 8443). A asks
    which name to store B under, then takes the code in a hidden field. Each
    character shows as a dot.
 3. A checks that B holds this code for the certificate it presented. A wrong
@@ -68,6 +72,34 @@ commands.
 On B, run `/gentle:intercom on <alias>` so A can reach that session. To link the
 other direction, repeat with the roles swapped. The manual steps below still
 work unchanged, for scripts and for advanced setups.
+
+### Finding the other machine
+
+On Tailscale, nobody types an address. Both flows run
+`tailscale status --json` (directly, not through a shell, and for at most three
+seconds). If the `tailscale` command is not on the `PATH`, fails, takes longer,
+or Tailscale is stopped or logged out, the flows ask for `host:port` as on any
+other network.
+
+- B offers its own tailnet IPv4 address with port 8443 as the address to serve
+  on. Type another `host:port` to override it.
+- A lists the online devices of its own tailnet that have an IPv4 address,
+  as name, tailnet address and MagicDNS name, plus **Type an address**. It never
+  lists offline devices or nodes of another tailnet that are only allowed to
+  connect to yours (those that `tailscale status` itself hides). After you pick B,
+  A asks for the port shown on B's pairing screen.
+
+The list is everything your tailnet shows to this machine, not only your own
+devices. In a tailnet you share with colleagues, their machines appear too, and
+so does a device someone else shared into your tailnet. A device on the list is
+only an address. Picking the wrong one links nothing: A checks that the machine
+it reached holds B's code for its certificate before it sends the code, so any
+other device fails as *unverified*, nothing is saved, and B's code stays
+unspent. Linking still needs the code and the three matching words on both
+screens.
+
+On a plain LAN there is no list of machines, and no UDP discovery (see
+[Limitations](#limitations)). Type B's address, as shown on its pairing screen.
 
 ## Linking two machines
 
@@ -446,12 +478,13 @@ worse than not sending.
 ## Limitations
 
 - **LAN only.** There is no relay, no NAT traversal, and no internet path. Both
-  machines have to reach each other directly, on an address you configure.
+  machines have to reach each other directly, on an address you configure. A
+  Tailscale tailnet counts: its addresses are reached like LAN ones.
 - **No UDP discovery, by design.** A discovery responder answers any client on
   the subnet without authentication and reveals hostname, port, and TLS
   fingerprint; rate limits reduce how often it answers, not what it exposes.
   Intercom mode therefore has no UDP listener at all, and the peer address is
-  something you type. Identity is verified out-of-band instead of trusted from
+  something you type, or pick from your own tailnet's devices. Identity is verified out-of-band instead of trusted from
   discovery, and discovery would not have removed the reachable TCP identity
   surface anyway.
 - **No relay and no store-and-forward.** A message is delivered to a live

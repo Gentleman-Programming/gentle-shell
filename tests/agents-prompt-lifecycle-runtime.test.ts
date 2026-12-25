@@ -768,7 +768,7 @@ test("opting in and reading while permission prompts are off warns the user and 
 // intercom_pair tool) shows a code and then three words in dialogs; A's `/gentle:intercom link <host:port>` takes
 // the code in a hidden field and shows the same words. Only a non-secret outcome reaches a note or the model: the
 // code, the words and the credential stay in the dialogs and A's peers file.
-type PairScript = { words?: "match" | "differ"; inputs?: string[]; cancelCode?: boolean };
+type PairScript = { words?: "match" | "differ"; inputs?: string[]; cancelCode?: boolean; device?: string };
 function pairUi(script: PairScript) {
 	const notes: string[] = [];
 	const titles: string[] = [];
@@ -791,6 +791,7 @@ function pairUi(script: PairScript) {
 					opts?.signal?.addEventListener("abort", () => resolve(undefined));
 				});
 			}
+			if (script.device && title.startsWith("Machine to link")) return options.find((option) => option.startsWith(`${script.device}  `));
 			const match = /\n\s*([a-z]+) · ([a-z]+) · ([a-z]+)\n/.exec(title);
 			assert.ok(match, `a words dialog: ${title}`);
 			words = match.slice(1);
@@ -811,10 +812,10 @@ function pairUi(script: PairScript) {
 }
 
 /** B, a session whose machine runs a real daemon on loopback, and A, a session on a machine with no peers yet. */
-async function pairingHosts(t: TestContext, bScript: PairScript, aScript: PairScript) {
+async function pairingHosts(t: TestContext, bScript: PairScript, aScript: PairScript, aDeps?: Partial<AgentsDeps>) {
 	const bUi = pairUi(bScript), aUi = pairUi(aScript);
 	const b = await createHost(t, undefined, bUi.notes, { ui: bUi.ui });
-	const a = await createHost(t, undefined, aUi.notes, { ui: aUi.ui });
+	const a = await createHost(t, undefined, aUi.notes, { ui: aUi.ui, deps: aDeps });
 	const configHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-intercom-config-")));
 	const socket = await intercomDaemonSocket(b.agentDir);
 	const daemon = await startIntercomDaemon({ agentHome: b.agentDir, configHome, host: "127.0.0.1", port: 0 });
@@ -925,6 +926,27 @@ test("the intercom_pair tool opens the same dialogs and returns only the outcome
 	assertNoSecrets([a, b], { code, words: aUi.words(), token: peer!.token });
 });
 
+// #3664 W6 T2b (S2, D3): on Tailscale A links without typing B's address: it picks B among its own tailnet's
+// devices and gives only the port; B's pair proof still decides, as for a typed address.
+test("A on Tailscale: /gentle:intercom link with no address lists the tailnet's devices and links the one picked", { timeout: BOUND_MS * 6 }, async (t) => {
+	const aScript: PairScript = { words: "match", inputs: [], device: "workbox" };
+	let read = 0;
+	const intercomTailnet = async () => { read += 1; return { self: "100.64.0.1", peers: [{ name: "nas", ipv4: "100.64.0.9" }, { name: "workbox", dnsName: "workbox.tail1234.ts.net", ipv4: "127.0.0.1" }] }; };
+	const { a, b, aUi, bUi, daemon } = await pairingHosts(t, { words: "match" }, aScript, { intercomTailnet });
+	aScript.inputs!.push(String(daemon.port), "");
+	const paired = b.session.prompt("/gentle:intercom pair");
+	const { code } = await bUi.codeShown;
+	aUi.setCode(code);
+	await a.session.prompt("/gentle:intercom link");
+	await paired;
+	assert.equal(read, 1);
+	assert.match(aUi.titles[0] ?? "", /^Machine to link, from your Tailscale devices/);
+	assert.equal(aUi.notes.at(-1), "Linked to workbox.");
+	const [peer] = linkedPeer(a.agentDir);
+	assert.deepEqual({ ...peer, token: "" }, { name: "workbox", host: "127.0.0.1", port: daemon.port, tlsFingerprint: daemon.fingerprint, token: "" });
+	assertNoSecrets([a, b], { code, words: aUi.words(), token: peer!.token });
+});
+
 test("without a UI the intercom_pair tool refuses for both roles and opens nothing", { timeout: BOUND_MS * 4 }, async (t) => {
 	const host = await createHost(t);
 	const REFUSED = "Pairing needs an interactive session: ask the user to run /gentle:intercom pair (this machine shows a code) or /gentle:intercom link <host:port> (this machine takes the other machine's code) there.";
@@ -943,7 +965,7 @@ test("B with no daemon serving: pair asks for the address, refuses a bad one, st
 	const configHome = realpathSync(mkdtempSync(join(tmpdir(), "gentle-intercom-config-")));
 	let daemon: Awaited<ReturnType<typeof startIntercomDaemon>> | undefined;
 	let agentDir = "";
-	const b = await createHost(t, undefined, bUi.notes, { ui: bUi.ui, deps: { intercomServe: (address: string) => {
+	const b = await createHost(t, undefined, bUi.notes, { ui: bUi.ui, deps: { intercomTailnet: async () => undefined, intercomServe: (address: string) => {
 		served.push(address);
 		// The real one spawns `gentle-shell intercom serve --bind <address> --while-sessions`; here the daemon binds an ephemeral port.
 		void startIntercomDaemon({ agentHome: agentDir, configHome, host: "127.0.0.1", port: 0, whileSessions: { graceMs: 60_000 } }).then((started) => { daemon = started; });

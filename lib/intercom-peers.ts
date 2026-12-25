@@ -195,6 +195,11 @@ export function readIntercomPeers(agentHome: string): IntercomPeersRead {
 	}
 }
 
+/** Validates a config exactly as `writeIntercomPeers` does, without writing; throws `IntercomPeersError`. */
+export function validateIntercomPeers(config: IntercomPeersConfig): void {
+	normalizeConfig(config);
+}
+
 /**
  * Validates the config first, then atomically replaces the owner-only (0600) file.
  * A rejected config leaves any stored file untouched.

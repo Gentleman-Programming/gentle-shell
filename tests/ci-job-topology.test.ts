@@ -50,3 +50,17 @@ test("verify gates two test shards that run every other check once", () => {
 		assert.match(conditions[0] ?? "", /^matrix\.shard == [12]$/, `${command} runs in exactly one shard`);
 	}
 });
+
+test("review-repository-windows gates two Windows parts that run every suite once", () => {
+	assertGate("review-repository-windows", "review-repository-windows-parts");
+	const parts = job("review-repository-windows-parts");
+	assert.match(parts, /^    runs-on: windows-latest$/m);
+	assert.match(parts, /^        part: \[authority, recovery\]$/m);
+	const suites = {
+		authority: ["review-repository", "windows-inventory", "review-candidate-view", "review-candidate-windows-boundary", "review-candidate-windows-probe", "native-review-consent"],
+		recovery: ["verifier-preparation", "review-controller-native-recovery"],
+	};
+	for (const [part, names] of Object.entries(suites)) {
+		for (const name of names) assert.deepEqual(stepConditions(parts, `tests/${name}.test.ts`), [`matrix.part == '${part}'`], name);
+	}
+});

@@ -317,8 +317,14 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  review-repository-windows:
+  # Two runners instead of more concurrency in one: Git is already slow on them.
+  review-repository-windows-parts:
+    name: review repository windows (${{ matrix.part }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [authority, recovery]
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -340,14 +346,17 @@ jobs:
           GENTLE_PI_SKIP_GENTLE_AI_INSTALL: "1"
 
       - name: Run Windows Git authority probe
+        if: matrix.part == 'authority'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/review-repository.test.ts
 
       - name: Run Windows inventory tests
+        if: matrix.part == 'authority'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/windows-inventory.test.ts
 
       - name: Run Windows candidate view regression
+        if: matrix.part == 'authority'
         shell: pwsh
         env:
           GENTLE_PI_CANDIDATE_GIT_TIMEOUT_MS: "60000"
@@ -362,6 +371,7 @@ jobs:
       # These files skip off Windows, so this job is their only real-ACL run;
       # any skip here means a real-ACL check silently stopped running.
       - name: Run Windows ACL boundary tests
+        if: matrix.part == 'authority'
         shell: pwsh
         run: |
           $output = & pnpm exec node --experimental-strip-types --test --test-reporter=tap tests/review-candidate-windows-boundary.test.ts tests/review-candidate-windows-probe.test.ts 2>&1
@@ -375,18 +385,31 @@ jobs:
           if ([int]$tests.Groups[1].Value -ne [int]$passes.Groups[1].Value) { throw "Windows ACL boundary tests did not all run and pass on Windows" }
 
       - name: Run Windows native consent boundary
+        if: matrix.part == 'authority'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/native-review-consent.test.ts
 
       - name: Run Windows verifier preparation
+        if: matrix.part == 'recovery'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/verifier-preparation.test.ts
 
       # os.tmpdir() is an 8.3 short path on the runner, so the #3482 lineage
       # tests compare two spellings of one root only here.
       - name: Run Windows review lineage recovery
+        if: matrix.part == 'recovery'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/review-controller-native-recovery.test.ts
+
+  # Required check on main, with the same rule as `verify`.
+  review-repository-windows:
+    if: always()
+    needs: review-repository-windows-parts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every part to succeed
+        run: test "${{ needs.review-repository-windows-parts.result }}" = success
 
   # The installer suites import only Node built-ins and repository files, so no
   # dependency installation is needed.

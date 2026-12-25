@@ -62,6 +62,9 @@ commands.
 3. A checks that B holds this code for the certificate it presented. A wrong
    code, or another machine in between, stops here as *unverified*, before the
    code is sent. If the check passes, both screens show the same three words.
+   If B has no code waiting, or runs a release without this pairing (5.5.0 or
+   earlier), A says so and saves nothing. Start a new pairing on B, or update B
+   or use the manual steps below.
 4. Compare the words and choose **Yes** on both machines. A stores the link only
    after both owners confirmed. If either owner chooses **No**, or the code
    expires, nothing is saved on either side.

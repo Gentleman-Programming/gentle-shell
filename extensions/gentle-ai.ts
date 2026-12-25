@@ -9208,6 +9208,19 @@ const NATIVE_RECOVERY_INPUT = {
 	recover: ["predecessorLineage", "expectedPredecessorRevision", "successorLineage", "disposition", "actor", "reason"],
 } as const;
 
+// #3635: escalated recovery is the self-derived shape — native derives actor,
+// reason, and the authorization binding itself, so actor/reason are not part
+// of its input. Every other disposition keeps all six fields exactly as before.
+function nativeRecoverMissingInput(input: Record<string, unknown>): string[] {
+	const escalated = input.disposition === "escalated";
+	return NATIVE_RECOVERY_INPUT.recover.filter((key) => {
+		if (escalated && (key === "actor" || key === "reason")) return false;
+		return key === "disposition"
+			? !["scope_changed", "invalidated", "escalated"].includes(input[key] as string)
+			: !isCanonicalProcessString(input[key]);
+	});
+}
+
 // ABANDON's binding can only be derived from a fresh native authority
 // inventory read (issue #1159), so it self-authorizes like RECOVER.
 const NATIVE_ABANDON_INPUT = ["lineage", "actor", "reason"] as const;
@@ -9376,11 +9389,9 @@ async function executeNativeRecoveryRoute(
 			next_action: "install-package-local-gentle-ai-or-run-native-review-cli-directly",
 		};
 	}
-	const missing = NATIVE_RECOVERY_INPUT[nativeOperation].filter((key) =>
-		key === "disposition"
-			? input[key] !== "scope_changed" && input[key] !== "invalidated" && input[key] !== "escalated"
-			: typeof input[key] !== "string" || (input[key] as string).trim().length === 0,
-	);
+	const missing = nativeOperation === "recover"
+		? nativeRecoverMissingInput(input)
+		: NATIVE_RECOVERY_INPUT[nativeOperation].filter((key) => typeof input[key] !== "string" || (input[key] as string).trim().length === 0);
 	if (missing.length > 0) {
 		return {
 			operation,
@@ -9403,9 +9414,12 @@ async function executeNativeRecoveryRoute(
 				expectedPredecessorRevision: String(input.expectedPredecessorRevision),
 				successorLineage: String(input.successorLineage),
 				disposition: input.disposition as "scope_changed" | "invalidated" | "escalated",
-				actor: String(input.actor),
-				reason: String(input.reason),
-				...(typeof input.maintainerAuthorization === "string" ? { maintainerAuthorization: input.maintainerAuthorization } : {}),
+				// #3635: escalated omits actor/reason/binding — native derives its own.
+				...(input.disposition === "escalated" ? {} : {
+					actor: String(input.actor),
+					reason: String(input.reason),
+					...(typeof input.maintainerAuthorization === "string" ? { maintainerAuthorization: input.maintainerAuthorization } : {}),
+				}),
 				...(signal === undefined ? {} : { signal }),
 			});
 		return {
@@ -12200,11 +12214,7 @@ async function executeReviewControllerOperationImpl(
 				next_action: "resubmit-without-maintainer-authorization",
 			};
 		}
-		const missing = NATIVE_RECOVERY_INPUT.recover.filter((key) =>
-			key === "disposition"
-				? !["scope_changed", "invalidated", "escalated"].includes(input[key] as string)
-				: !isCanonicalProcessString(input[key]),
-		);
+		const missing = nativeRecoverMissingInput(input);
 		if (missing.length > 0) return await executeNativeRecoveryRoute(parameters.operation, "recover", input, defaultCwd, nativeReviewCli, signal);
 		if (nativeReviewCli?.targetStatus === undefined) return nativeStatusUnsupported(parameters.operation);
 		const frozenTarget = candidateViews?.hasProjection(String(input.predecessorLineage), defaultCwd)
@@ -12234,7 +12244,11 @@ async function executeReviewControllerOperationImpl(
 		if (input.disposition !== status.actionDisposition) {
 			return { operation: parameters.operation, status: "blocked", outcome: "native-recovery-disposition-mismatch", mutation_performed: false, mutation_outcome: "none", provider_disposition: status.actionDisposition, next_action: "resubmit-with-provider-disposition" };
 		}
-		const recoverAuthorization = nativeReviewRecoverAuthorization({
+		// #3635: for escalated recovery native derives its own binding, so no
+		// actor/reason-derived authorization is built or forwarded; caller-supplied
+		// actor/reason are stripped rather than forwarded.
+		const escalated = status.actionDisposition === "escalated";
+		const recoverAuthorization = escalated ? undefined : nativeReviewRecoverAuthorization({
 			predecessorLineage: String(input.predecessorLineage),
 			expectedPredecessorRevision: String(input.expectedPredecessorRevision),
 			targetIdentity: status.targetIdentity,
@@ -12247,8 +12261,9 @@ async function executeReviewControllerOperationImpl(
 			[
 				"Operation: RECOVER",
 				`Provider-selected disposition: ${status.actionDisposition}`,
-				"Exact published authorization binding:",
-				recoverAuthorization,
+				...(escalated
+					? ["Native derives its own binding; actor/reason/maintainer authorization omitted."]
+					: ["Exact published authorization binding:", recoverAuthorization!]),
 				`The native command creates one auditable successor authority (${String(input.successorLineage)}) for this exact predecessor and target identity; the predecessor stays untouched.`,
 			].join("\n"),
 		);
@@ -12276,7 +12291,15 @@ async function executeReviewControllerOperationImpl(
 				next_action: "reinspect-and-reauthorize-recovery",
 			};
 		}
-		return await executeNativeRecoveryRoute(parameters.operation, "recover", { ...input, disposition: status.actionDisposition, maintainerAuthorization: recoverAuthorization }, defaultCwd, nativeReviewCli, signal, statusRequest.baseRef === undefined ? {} : { baseRef: statusRequest.baseRef, committedOnly: true });
+		const forwardedInput: Record<string, unknown> = { ...input, disposition: status.actionDisposition };
+		if (escalated) {
+			delete forwardedInput.actor;
+			delete forwardedInput.reason;
+			delete forwardedInput.maintainerAuthorization;
+		} else {
+			forwardedInput.maintainerAuthorization = recoverAuthorization;
+		}
+		return await executeNativeRecoveryRoute(parameters.operation, "recover", forwardedInput, defaultCwd, nativeReviewCli, signal, statusRequest.baseRef === undefined ? {} : { baseRef: statusRequest.baseRef, committedOnly: true });
 	}
 	if (parameters.operation === REVIEW_CONTROLLER_OPERATION.RESET) {
 		const input = parseControllerJson(requiredControllerString(parameters, "input"), parameters.operation);
@@ -13601,7 +13624,7 @@ function createGentleAiExtensionForTesting(
 			// "Use ABANDON only after an explicit user decision. ABANDON accepts only lineage, actor, and reason (reason must be the native enum `operator_disposition` or `retired_schema`): Pi freshly reads the native authority inventory, derives the lineage's revision, snapshot identity, and discarded-work summary, and renders the exact eight-line binding before interactive approval; caller-supplied inventory-derived fields are rejected. `review dispose-result` is unsupported pending design."
 			"Use ABANDON only after an explicit user decision with exact provider-issued inputs; Pi freshly reads the native inventory, renders the exact authorization binding for interactive approval, and rejects caller-supplied inventory-derived fields. `review dispose-result` is unsupported pending design.",
 			"Lens, refuter, and validator verdicts are admitted natively, never Pi-authored; ordinary capture uses gentle_review_capture with exactly one current provider-owned collectBinding and never follows another transition.",
-			"Call RESET or RECOVER only after explicit user authorization; both are destructive and each asks for fresh UI approval. RESET routes to audited native `gentle-ai review reclaim` (lineage, actor, reason). RECOVER routes to `gentle-ai review recover` (exactly six inputs; never a maintainerAuthorization): Pi reads fresh native target status, derives the exact native authorization binding, and re-reads status before mutating. Negotiated target status supplies the sole accepted recovery disposition, and a caller-supplied substitute is rejected. Treat a native-input-required envelope as a request for exact values, never as permission to invent them. After a committed native recovery record, INSPECT before any fresh ordinary START.",
+			"Call RESET or RECOVER only after explicit user authorization; both are destructive and each asks for fresh UI approval. RESET routes to audited native `gentle-ai review reclaim` (lineage, actor, reason). RECOVER (`gentle-ai review recover`; actor+reason unless escalated, never a caller maintainerAuthorization): Pi freshly reads status, derives the binding (escalated: native derives its own, actor/reason/binding omitted), and re-reads status pre-mutation. Negotiated target status supplies the sole accepted recovery disposition, and a caller-supplied substitute is rejected. Treat a native-input-required envelope as a request for exact values, never as permission to invent them. After a committed native recovery record, INSPECT before any fresh ordinary START.",
 			"A consent-required START may be resolved inside the eligible interactive Pi host. Its third UI action is host-owned: it runs this envelope's exact provider grant once, allows later fresh validated envelopes only for the same live session and canonical Git common-directory identity (an unrelated repository needs a new explicit human grant), and grants no provider mode, verdict, acknowledgement, maintenance, delivery, or cross-repository authority. A package-owned child may ask its parent only with the canonical digest of its exact pending target; the parent binds that digest to the task repository and fails closed otherwise. If the tool returns an unresolved envelope, present the original two provider choices without changing machine tokens, commands, target IDs, or invocations; never add the host action to the decoded provider envelope. After one explicit relayed human answer, call answer-consent exactly once with only consentBinding and answer (`granted` or `declined`). For Pi v3 use consent.consentBinding; otherwise use top-level consent_binding. Both are Pi-minted, never a lineage id. Never create host permission from tool arguments, model prose, child/headless responses, or an uncertain native result. A reported lineage_created false or pre-authority validation error proves no lineage was created. After ambiguous START output, the controller calls target-scoped native status once and returns only its declared action. An ambiguous gentle_review_capture outcome independently reconciles once and never replays the capture.",
 			"Use gentle_review only for native review authority; delivery follows ordinary repository policy.",
 			"ASSESS is read-only and needs no lineageId: after a delegated writer returns, call {\"operation\":\"assess\"} over its diff and follow the returned plan (writerSelfVerification, structuralReadbackOnly, independentVerifier, reason). Pass input as JSON only to assess a committed range ({\"baseRef\":\"<ref>\",\"committedOnly\":true}), to supply a fallback writer profile ({\"writerModelId\":\"...\",\"writerEffort\":\"...\"}), to state that the native review was declined or unavailable for this candidate ({\"nativeReviewOutcome\":\"declined|unavailable|unknown\"}), or to raise a candidate you know is high risk ({\"escalate\":{\"item\":1-6,\"reason\":\"<one line>\"}}). The plan adds an independent verifier only when escalate names a Task Size high-risk item; it can never lower a tier. An escalation is also forwarded to native assess, which raises the tier to high and reports reviewDue true, so a native review becomes due (due is computed only by native). The writer profile comes from the runtime-recorded model and effort of the pending mutations for this root (writerProfileSource runtime); caller writerModelId/writerEffort are only a fallback when no runtime evidence exists (caller). The writer profile is reported but never adds a verifier. The native review is an additional outside view and never removes a verifier the tier requires (verify-always-rdd-high S1). ASSESS derives closed only from the native candidate.consumed fact for this exact candidate; a caller-supplied closed is not authority and, without that fact, resolves to unknown. A decline or unavailable review recorded by this process for this exact candidate (never a different one) wins over closure. outcome_source (explicit|derived|unknown) and writerProfileSource (runtime|caller|fallback) state which evidence produced each value. Relay a native continuation verbatim; never rebuild it. A native code review is not a substitute for applicable functional checks: tests, builds, and functional verification still run when applicable. This never mutates review authority state.",

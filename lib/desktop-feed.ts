@@ -472,8 +472,9 @@ function herdrIdentity(env: NodeJS.ProcessEnv): DesktopFeedIdentity["herdr"] {
 const UNSUPPORTED_NOTE = providerNote("");
 
 // The usage panel's own words for a provider without windows (lib/shell-usage.ts
-// renderUsagePanel): a settled empty refresh, a pending fetch or response, or a
-// provider with no subscription usage at all.
+// renderUsagePanel): a failed refresh, a pending fetch or response (including a
+// registered source's nothing-to-show-yet `undefined` resolution), or a provider
+// with no subscription usage at all.
 function usageNote(entry: DesktopUsageEntry): string | null {
 	if ((entry.limits ?? []).length > 0) return null;
 	if (entry.status === "failed") return USAGE_FETCH_FAILED_NOTE;

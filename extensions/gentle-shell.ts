@@ -135,7 +135,7 @@ import {
 	type DoubleEscCancelPolicy,
 	type DoubleEscCancelResolution,
 } from "../lib/double-esc-cancel-policy.ts";
-import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_QUOTA_URL, parseCodexUsage, parseNanQuota, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
+import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, fetchUsageFromSource, NAN_PROVIDER, NAN_QUOTA_URL, parseCodexUsage, parseNanQuota, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type SourceUsageOutcome, type UsageSource } from "../lib/shell-usage.ts";
 import {
 	DESKTOP_USAGE_SERVICE_CHANNEL,
 	DESKTOP_USAGE_SERVICE_SCHEMA,
@@ -2023,18 +2023,6 @@ export async function fetchNanUsage(apiKey: string | undefined, fetchFn: typeof 
 	}
 }
 
-// A registered source is foreign code running inside a fire-and-forget
-// refresh: it must degrade exactly like the built-in fetchers above, never
-// throw past this call, and never leave an unhandled rejection behind.
-async function fetchFromSource(source: UsageSource, apiKey: string | undefined, fetchFn: typeof fetch, now: number): Promise<ProviderUsage | undefined> {
-	try {
-		const result = await source.fetch(apiKey, fetchFn, now);
-		return result === undefined ? undefined : parseProviderUsage(result, source.provider);
-	} catch {
-		return undefined;
-	}
-}
-
 // Fire-and-forget Changes refreshes are tracked so tests can wait for them
 // instead of guessing a delay.
 const backgroundChangeRefreshes = new Set<Promise<void>>();
@@ -2093,6 +2081,8 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 	// Actual failures, per provider: a refresh that settled without a snapshot.
 	// In-flight fetches are never in here, so they cannot read as failed; a
 	// successful refresh (or a snapshot otherwise recorded) clears the provider.
+	// A registered source's literal `undefined` ("nothing to show yet") is not
+	// a failure: it records no snapshot and clears an earlier failure.
 	const usageFailures = new Set<string>();
 	// Monotonic per-provider generation: each dispatched refresh takes the next
 	// number, and only the newest one for a provider may mutate its state. Two
@@ -2178,21 +2168,23 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				signal: callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal,
 			});
 		};
-		const work = (async () => {
+		const work = (async (): Promise<SourceUsageOutcome> => {
 			const apiKey = await ctx.modelRegistry.getApiKeyForProvider(provider).catch(() => undefined);
 			// The window may have expired while the credential was resolving: an
 			// aborted provider must not start its fetch at all.
-			if (controller.signal.aborted) return undefined;
-			return source
-				? fetchFromSource(source, apiKey, boundedFetch, deps.now())
-				: provider === NAN_PROVIDER
-					? fetchNanUsage(apiKey, boundedFetch, deps.now())
-					: fetchCodexUsage(apiKey, boundedFetch, deps.now());
+			if (controller.signal.aborted) return { kind: "failed" };
+			if (source) return fetchUsageFromSource(source, apiKey, boundedFetch, deps.now());
+			// Built-in fetchers have no "nothing to show yet" answer: an undefined
+			// settled value from them stays a failure, exactly as before.
+			const builtin = provider === NAN_PROVIDER
+				? await fetchNanUsage(apiKey, boundedFetch, deps.now())
+				: await fetchCodexUsage(apiKey, boundedFetch, deps.now());
+			return builtin ? { kind: "usage", usage: builtin } : { kind: "failed" };
 		})();
 		// The race's loser still runs to completion in the background: guard it so
 		// its rejection (a foreign source escaping its own catch) can never
 		// surface as unhandled, and clear the timer so nothing dangles.
-		const guarded = work.catch(() => undefined);
+		const guarded = work.catch((): SourceUsageOutcome => ({ kind: "failed" }));
 		const settled = await Promise.race([guarded, expired]);
 		clearTimeout(timer);
 		// Discard before any state mutation: a generation mismatch means a newer
@@ -2202,12 +2194,20 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 		// provider failed after its replacement succeeded.
 		if (usageGenerations.get(provider) !== generation) return false;
 		if (source && usageSources.get(provider) !== source) return false;
-		if (settled === "timeout" || !settled) {
+		if (settled === "timeout" || settled.kind === "failed") {
 			usageFailures.add(provider);
 			notifyUsageSettled();
 			return false;
 		}
-		usage.record(settled);
+		if (settled.kind === "empty") {
+			// "Nothing to show yet": record no snapshot, clear an earlier
+			// failure, and settle-notify so the panel and the desktop owner
+			// read repaint with the pending note instead of "fetch failed".
+			usageFailures.delete(provider);
+			notifyUsageSettled();
+			return false;
+		}
+		usage.record(settled.usage);
 		usageFailures.delete(provider);
 		notifyUsageSettled();
 		return true;

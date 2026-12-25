@@ -22,7 +22,7 @@ import {
 	type DesktopUsageService,
 } from "../lib/desktop-rpc-usage.ts";
 import { DesktopUsageBridge, discoverDesktopUsageService } from "../lib/desktop-usage-service.ts";
-import { parseAnthropicHeaders, parseCodexUsage, parseNanQuota, type ProviderUsage } from "../lib/shell-usage.ts";
+import { parseAnthropicHeaders, parseCodexUsage, parseNanQuota, USAGE_SOURCE_EVENT, USAGE_SOURCE_SCHEMA, type ProviderUsage } from "../lib/shell-usage.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
 const NOW = 1_788_600_000_000;
@@ -610,6 +610,25 @@ test("the real owner service delivers Claude 5h/7d windows from response headers
 		handler({ status: 200, headers: { "anthropic-ratelimit-unified-5h-utilization": "0.5" } }, ctx);
 	}
 	assert.equal(recorded.length, 1);
+});
+
+test("the real owner reports not-failed for a registered source that resolves undefined (nothing to show yet)", async (t) => {
+	const { pi, ctx } = gentleShellHarness(t);
+	(ctx.model as { provider: string }).provider = "acme-cloud";
+	pi.events.emit(USAGE_SOURCE_EVENT, {
+		schema: USAGE_SOURCE_SCHEMA,
+		provider: "acme-cloud",
+		pendingNote: "usage arrives with the first response",
+		fetch: async () => undefined,
+	});
+	const service = await discoverDesktopUsageService(pi, ctx);
+	assert.ok(service);
+	const read = await service.refresh("acme-cloud");
+	assert.equal(read.providers.length, 1);
+	assert.equal(read.providers[0].provider, "acme-cloud");
+	assert.equal(read.providers[0].failed, false, "a literal undefined is nothing to show yet, never a failure");
+	assert.equal(read.providers[0].snapshot, undefined, "nothing was recorded");
+	service.dispose();
 });
 
 test("the real owner answers an out-of-scope refresh without attempting a fetch", async (t) => {

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
+import { installPackageAssets } from "../lib/agent-assets.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { DESKTOP_RPC_SCHEMA } from "../lib/desktop-rpc.ts";
 import {
@@ -93,7 +94,7 @@ test("the Desktop transport advertises get_status once and no new event", async 
 	await commands.get("gentle:desktop")!.handler(JSON.stringify({ schema: DESKTOP_RPC_SCHEMA, requestId: "cap", method: "capabilities", params: {} }), host);
 	const data = JSON.parse(widgets.at(-1)!).data;
 	assert.equal(data.methods.filter((method: string) => method === "get_status").length, 1);
-	assert.deepEqual(data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 });
 
 // ---- Contract over a fake owner ----
@@ -194,4 +195,13 @@ test("the real gentle-ai owner answers the same facts /gentle:status prints, pat
 	assert.equal(data.severity, "warning");
 	assert.equal(JSON.stringify(data).includes(root.replaceAll("\\", "\\\\")), false);
 	assert.equal(JSON.stringify(data).includes("--force"), false);
+
+	installPackageAssets(cwd, false, ["delegation", "review"]);
+	writeFileSync(join(agentHome, "gentle-ai", "managed-assets.json"), "{");
+	const broken = await bridge.handle("get_status", {});
+	assert.ok(broken?.ok);
+	const status = broken.data as unknown as DesktopPackageStatus;
+	assert.equal(status.severity, "warning");
+	assert.equal(status.assets.delegation.freshness, "unverified");
+	assert.equal(status.assets.review.userOverrides, 0);
 });

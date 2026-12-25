@@ -1,10 +1,11 @@
 "use strict";
 // Voice dictation worker (S1-S3). lib/voice-session.ts runs this file as its own
 // Node process, so capture callbacks, the blocking recognizer load and the decode
-// never run inside Gentle AI. It speaks JSON lines: stdin receives one `start`
+// never run inside Gentle AI. It speaks JSON lines: stdin receives a `start`
 // request, then `stop` or `cancel`; stdout carries `recording`, `transcribing`,
 // and one final `result` or `error`. Errors carry a closed code only, never a
-// message, path or native error text.
+// message, path or native error text. Desktop sends `start-desktop` per take;
+// only a successful take leaves a recognizer waiting for the next request.
 //
 // Capture starts as soon as the runtime files pass validation and node-cpal is
 // loaded, so the first words are recorded. The model digests are then verified
@@ -43,6 +44,12 @@ const MAX_TEXT = 16 * 1024;
 const TARGET_RATE = 16000;
 // Less than a tenth of a second of audio is treated as no audio at all.
 const MIN_SECONDS = 0.1;
+const DESKTOP_SILENCE_SECONDS = 10;
+const QUIET_RMS = 0.005; // About -46 dBFS on normalized mono audio.
+// Live partial cadence: a new partial only after this much new audio, and
+// never while a previous decode is still running.
+const PARTIAL_INTERVAL_MS = 1500;
+const PARTIAL_MIN_NEW_SECONDS = 1.2;
 const SAFE_SEGMENT = /^[A-Za-z0-9@_][A-Za-z0-9._@+-]*$/;
 // Integer formats are scaled to [-1, 1]; unsigned formats are centred first.
 const SAMPLE_FORMATS = {
@@ -74,8 +81,12 @@ const isSafeRelative = (value) => typeof value === "string" && value.split("/").
 const isInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 
 function parseStart(message) {
-	if (!hasExactKeys(message, ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"])) fail("invalid-request");
-	if (message.schema !== SCHEMA || message.type !== "start" || !TARGETS.includes(message.target)) fail("invalid-request");
+	const baseKeys = ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"];
+	for (const key of ["partials", "stopOnSilence"]) {
+		if (typeof message?.[key] === "boolean") baseKeys.push(key);
+	}
+	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
+	if (message.schema !== SCHEMA || !["start", "start-desktop"].includes(message.type) || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
 	const { runtime, model } = message;
 	if (!hasExactKeys(runtime, ["root", "files"]) || !hasExactKeys(model, ["root", "files"])) fail("invalid-request");
@@ -168,10 +179,32 @@ function chooseInputConfig(convenience, deviceId) {
 	return { sampleRate: defaults.sampleRate, channels: defaults.channels, sampleFormat };
 }
 
-// Collects interleaved device frames as mono samples at the device rate, up to
-// a fixed number of samples. Returns false once the limit is reached.
+// Measure energy in 20 ms windows across device callbacks. Count captured
+// samples, not wall time: a slow partial decode is not a pause in speech.
+class DesktopSilence {
+	constructor(sampleRate) {
+		this.limit = sampleRate * DESKTOP_SILENCE_SECONDS;
+		this.windowSize = Math.round(sampleRate / 50);
+		this.quiet = 0;
+		this.count = 0;
+		this.energy = 0;
+	}
+
+	push(sample) {
+		this.energy += sample * sample;
+		this.count++;
+		if (this.count < this.windowSize && this.quiet + this.count < this.limit) return false;
+		this.quiet = this.energy < this.count * QUIET_RMS ** 2 ? this.quiet + this.count : 0;
+		this.count = 0;
+		this.energy = 0;
+		return this.quiet >= this.limit;
+	}
+}
+
+// Collects interleaved device frames as mono samples at the device rate.
 class MonoRecorder {
-	constructor(config, maxSamples) {
+	constructor(config, maxSamples, stopOnSilence) {
+		if (stopOnSilence) this.silence = new DesktopSilence(config.sampleRate);
 		this.config = config;
 		this.format = SAMPLE_FORMATS[config.sampleFormat];
 		this.maxSamples = maxSamples;
@@ -189,10 +222,15 @@ class MonoRecorder {
 			for (let channel = 0; channel < channels; channel++) sum += (Number(data[frame * channels + channel]) - offset) / scale;
 			const value = sum / channels;
 			mono[frame] = Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
+			if (this.silence?.push(mono[frame])) {
+				this.chunks.push(mono.subarray(0, frame + 1));
+				this.length += frame + 1;
+				return this.length === this.maxSamples ? "limit" : "silence";
+			}
 		}
 		this.chunks.push(mono);
 		this.length += frames;
-		return this.length < this.maxSamples;
+		return this.length === this.maxSamples ? "limit" : undefined;
 	}
 
 	samples() {
@@ -203,6 +241,17 @@ class MonoRecorder {
 			at += chunk.length;
 		}
 		this.chunks = [];
+		return all;
+	}
+
+	// Non-destructive read for live partial decodes: capture keeps growing.
+	snapshot() {
+		const all = new Float32Array(this.length);
+		let at = 0;
+		for (const chunk of this.chunks) {
+			all.set(chunk, at);
+			at += chunk.length;
+		}
 		return all;
 	}
 }
@@ -232,7 +281,8 @@ function resample(input, fromRate) {
 }
 
 class WorkerSession {
-	constructor(io, exit) {
+	constructor(io, exit, warm) {
+		this.warm = warm;
 		this.io = io;
 		this.exit = exit;
 		this.state = "waiting";
@@ -243,7 +293,15 @@ class WorkerSession {
 		this.modelVerified = undefined;
 		this.verification = new AbortController();
 		this.truncated = false;
+		// Live partials (S3): chunked re-decode of the accumulated audio while
+		// recording, only when the parent asked for them.
+		this.partials = false;
+		this.recognizer = undefined;
+		this.partialTimer = undefined;
+		this.partialBusy = false;
+		this.lastPartialSamples = 0;
 	}
+
 
 	send(message) {
 		this.io.write(`${JSON.stringify({ schema: SCHEMA, ...message })}\n`);
@@ -253,20 +311,34 @@ class WorkerSession {
 	async end(final) {
 		if (this.state === "ended") return;
 		this.state = "ended";
+		if (this.partialTimer) clearTimeout(this.partialTimer);
 		this.verification.abort();
 		await this.closeStream();
+		this.recorder = undefined;
 		if (final) this.send(final);
-		this.exit(final?.type === "error" ? 1 : 0);
+		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text) {
+			this.exit(0, { request: this.request, recognizer: this.recognizer });
+		} else {
+			this.exit(final?.type === "error" ? 1 : 0);
+		}
 	}
 
 	async closeStream() {
 		const stream = this.stream;
 		this.stream = undefined;
-		if (stream) await Promise.resolve(stream.close()).catch(() => {});
+		if (!stream) return;
+		try {
+			await stream.close();
+		} catch {
+			// Never park a worker whose device may still be open.
+			if (this.state === "transcribing" && this.request.type === "start-desktop") fail("capture");
+		}
 	}
 
 	async handle(message) {
-		if (this.state === "waiting") return this.begin(parseStart(message));
+		if (this.state === "waiting" && !(this.warm && ["stop", "cancel"].includes(message?.type))) {
+			return this.begin(parseStart(message));
+		}
 		if (!hasExactKeys(message, ["schema", "type"]) || message.schema !== SCHEMA) fail("invalid-request");
 		if (message.type === "cancel") return this.end(undefined);
 		if (message.type === "stop") {
@@ -294,7 +366,17 @@ class WorkerSession {
 		// A cancel can arrive during any await; each step re-checks before going on.
 		await validateRuntime(request.runtime, io.uid, usePulse ? [PULSE_ENTRY, pulseNative(request.target)] : []);
 		if (this.state !== "loading") return;
+		if (this.warm) {
+			const previous = this.warm.request;
+			if (request.type !== previous.type || request.numThreads !== previous.numThreads ||
+				JSON.stringify(request.runtime) !== JSON.stringify(previous.runtime) ||
+				JSON.stringify(request.model) !== JSON.stringify(previous.model)) fail("invalid-request");
+			// Both decode paths still await this take's model verification.
+			this.recognizer = this.warm.recognizer;
+			this.warm = undefined;
+		}
 		this.request = request;
+		this.partials = request.partials === true;
 		let cpal;
 		try {
 			cpal = io.loadModule(this.fromRuntime(captureEntry));
@@ -360,7 +442,8 @@ class WorkerSession {
 		} catch (error) {
 			throw error instanceof WorkerFailure ? error : new WorkerFailure("unsupported-input");
 		}
-		this.recorder = new MonoRecorder(config, Math.ceil((config.sampleRate * maxRecordingMs) / 1000));
+		const maxSamples = Math.ceil((config.sampleRate * maxRecordingMs) / 1000);
+		this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence);
 		try {
 			// The native layer holds the stream weakly; this session keeps it alive.
 			this.stream = await convenience.createInputStream({
@@ -374,7 +457,9 @@ class WorkerSession {
 					void this.fail(new WorkerFailure("capture"));
 				},
 				autoStart: true,
-				queueCapacityBuffers: 64,
+				// Partial decodes block this loop briefly; a deeper queue keeps
+				// capture from overrunning while a partial is decoding.
+				queueCapacityBuffers: this.partials ? 512 : 64,
 			});
 		} catch {
 			fail("capture");
@@ -383,18 +468,58 @@ class WorkerSession {
 		this.state = "recording";
 		this.send({ type: "recording" });
 		this.verifyModel();
+		if (this.partials) {
+			this.modelVerified.then(() => this.schedulePartial()).catch(() => {});
+		}
+	}
+
+	// Live partials: once the model verified, re-decode the accumulated audio
+	// every cadence window and report the text so far. A partial failure is
+	// dropped: the final decode is the one that reports errors.
+	schedulePartial() {
+		if (this.state !== "recording" || !this.partials) return;
+		this.partialTimer = setTimeout(() => void this.runPartial(), PARTIAL_INTERVAL_MS);
+	}
+
+	async runPartial() {
+		if (this.state !== "recording" || !this.partials) return;
+		const { sampleRate } = this.recorder.config;
+		const captured = this.recorder.snapshot();
+		if (captured.length - this.lastPartialSamples < sampleRate * PARTIAL_MIN_NEW_SECONDS) return this.schedulePartial();
+		this.partialBusy = true;
+		try {
+			await this.modelVerified;
+			if (this.state !== "recording") return;
+			this.recognizer ??= this.loadRecognizer();
+			const samples = resample(captured, sampleRate);
+			const stream = this.recognizer.createStream();
+			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
+			this.recognizer.decode(stream);
+			const text = this.recognizer.getResult(stream)?.text;
+			this.lastPartialSamples = captured.length;
+			if (this.state === "recording" && typeof text === "string" && text.trim()) {
+				this.send({ type: "partial", text: text.trim().slice(0, MAX_TEXT) });
+			}
+		} catch {
+			// A partial is best effort; the final decode owns error reporting.
+		} finally {
+			this.partialBusy = false;
+		}
+		this.schedulePartial();
 	}
 
 	onData(data) {
 		if (this.state !== "recording" || !ArrayBuffer.isView(data)) return;
-		if (!this.recorder.append(data)) {
-			this.truncated = true;
+		const reason = this.recorder.append(data);
+		if (reason) {
+			this.truncated = reason === "limit";
 			void this.transcribe().catch((error) => this.fail(error));
 		}
 	}
 
 	async transcribe() {
 		this.state = "transcribing";
+		if (this.partialTimer) clearTimeout(this.partialTimer);
 		this.send({ type: "transcribing" });
 		await this.closeStream();
 		if (this.state !== "transcribing") return;
@@ -406,7 +531,7 @@ class WorkerSession {
 		const captured = this.recorder.samples();
 		if (captured.length < sampleRate * MIN_SECONDS) fail("empty-audio");
 		const samples = resample(captured, sampleRate);
-		const recognizer = this.loadRecognizer();
+		const recognizer = (this.recognizer ??= this.loadRecognizer());
 		let text;
 		try {
 			const stream = recognizer.createStream();
@@ -426,7 +551,7 @@ class WorkerSession {
 	}
 }
 
-// Runs one dictation session. `io` supplies stdin, stdout, exit, the module
+// Runs one worker process. `io` supplies stdin, stdout, exit, the module
 // loader, an optional file reader (`openRead`, fs.createReadStream by default)
 // and the process facts, so tests can drive the worker in-process with
 // fake modules; the real entry point below passes Node's own.
@@ -434,17 +559,23 @@ class WorkerSession {
 function runVoiceWorker(io) {
 	return new Promise((resolve) => {
 		let buffered = "";
-		const session = new WorkerSession(io, (code) => {
+		const finish = (code, warm) => {
+			if (warm) {
+				session = new WorkerSession(io, finish, warm);
+				return;
+			}
 			io.input.removeListener("data", onData);
 			io.input.removeListener("end", onEnd);
 			io.exit(code);
 			resolve();
-		});
+		};
+		let session = new WorkerSession(io, finish);
 		// Messages are handled as they arrive, not queued: a cancel must reach the
 		// session while it is still validating or loading.
 		const dispatch = (handler) => {
+			const current = session;
 			try {
-				void Promise.resolve(handler()).catch((error) => session.fail(error));
+				void Promise.resolve(handler()).catch((error) => current.fail(error));
 			} catch (error) {
 				void session.fail(error);
 			}

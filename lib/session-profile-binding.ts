@@ -16,6 +16,8 @@
 // (gentle-shell#1558). The store therefore lives on `globalThis` behind a
 // `Symbol.for` key, which every evaluation of this module in one process
 // resolves to the same symbol and therefore the same shared Map.
+import { isDeepStrictEqual } from "node:util";
+import type { FallbackChain } from "./model-fallback-store.ts";
 import type { AgentModelConfig } from "./model-routing-authority.ts";
 import type { SessionProfileOrigin, SessionProfileStartupState } from "./session-profile-persistence.ts";
 
@@ -29,12 +31,18 @@ export interface SessionProfileBinding {
 	readonly origin: SessionProfileOrigin;
 	readonly modelProfiles: AgentModelConfig;
 	readonly startup?: SessionProfileStartupState;
+	/** B1 (gentle-shell#3840): an edited private copy; the name is provenance, the copy is the authority. */
+	readonly snapshot?: true;
+	/** Digest of the source definition at snapshot time; notice evidence only, never routing. */
+	readonly sourceDigest?: string;
 }
 
 /** Record provenance for one binding; omitted fields keep today's explicit choice. */
 export interface SessionProfileBindingProvenance {
 	origin?: SessionProfileOrigin;
 	startup?: SessionProfileStartupState;
+	snapshot?: true;
+	sourceDigest?: string;
 }
 
 const bindingsRegistryKey = Symbol.for("gentle-pi:session-profile-bindings");
@@ -44,6 +52,26 @@ function bindingsBySession(): Map<string, SessionProfileBinding> {
 	const holder = globalThis as { [bindingsRegistryKey]?: Map<string, SessionProfileBinding> };
 	(holder[bindingsRegistryKey] ??= new Map());
 	return holder[bindingsRegistryKey]!;
+}
+
+// Only an observed selection or own startup can supply this process-local
+// snapshot. Never reconstruct destinations from a replayed profile name.
+// Key by the private binding object so clears and replacements drop it.
+type ReviewerFallbacks = Readonly<Record<string, FallbackChain>>;
+const reviewerRegistryKey = Symbol.for("gentle-pi:session-reviewer-fallbacks");
+function reviewerSnapshots(): WeakMap<SessionProfileBinding, ReviewerFallbacks> {
+	const holder = globalThis as { [reviewerRegistryKey]?: WeakMap<SessionProfileBinding, ReviewerFallbacks> };
+	return holder[reviewerRegistryKey] ??= new WeakMap();
+}
+
+export function snapshotReviewerFallbacks(sessionId: string, chains: ReviewerFallbacks): void {
+	const binding = bindingsBySession().get(sessionId);
+	if (binding) reviewerSnapshots().set(binding, structuredClone(chains));
+}
+
+export function readSessionReviewerFallbacks(sessionId: string | undefined): ReviewerFallbacks | undefined {
+	const binding = sessionId && bindingsBySession().get(sessionId);
+	return binding ? structuredClone(reviewerSnapshots().get(binding)) : undefined;
 }
 
 // Sessions whose newest record says they started without a profile
@@ -87,8 +115,14 @@ function cloneProfiles(profiles: AgentModelConfig): AgentModelConfig {
 }
 
 function cloneBinding(binding: SessionProfileBinding): SessionProfileBinding {
-	const { startup } = binding;
-	const copy = { name: binding.name, origin: binding.origin, modelProfiles: cloneProfiles(binding.modelProfiles) };
+	const { startup, snapshot, sourceDigest } = binding;
+	const copy = {
+		name: binding.name,
+		origin: binding.origin,
+		modelProfiles: cloneProfiles(binding.modelProfiles),
+		...(snapshot === true ? { snapshot } : {}),
+		...(sourceDigest === undefined ? {} : { sourceDigest }),
+	};
 	if (startup === undefined) return copy;
 	return { ...copy, startup: startup === "none" ? startup : { ...startup, modelProfiles: cloneProfiles(startup.modelProfiles) } };
 }
@@ -105,9 +139,19 @@ export function bindSessionProfile(
 	modelProfiles: AgentModelConfig,
 	provenance: SessionProfileBindingProvenance = {},
 ): void {
-	const { origin = "user", startup } = provenance;
+	const { origin = "user", startup, snapshot, sourceDigest } = provenance;
 	startupNoneSessions().delete(sessionId);
-	bindingsBySession().set(sessionId, cloneBinding({ name, origin, modelProfiles, ...(startup === undefined ? {} : { startup }) }));
+	const previous = bindingsBySession().get(sessionId);
+	const next = cloneBinding({
+		name,
+		origin,
+		modelProfiles,
+		...(startup === undefined ? {} : { startup }),
+		...(snapshot === true ? { snapshot } : {}),
+		...(sourceDigest === undefined ? {} : { sourceDigest }),
+	});
+	// Authority reads republish the same detached record before every launch.
+	if (!previous || !isDeepStrictEqual(previous, next)) bindingsBySession().set(sessionId, next);
 	notifyBindingChange(sessionId);
 }
 

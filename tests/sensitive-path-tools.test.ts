@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createGentleAiExtension, isDesktopActionPathOn } from "../extensions/gentle-ai.ts";
+import { __testing, createGentleAiExtension, isDesktopActionPathOn } from "../extensions/gentle-ai.ts";
 
 // gentle-shell#2349: the sensitive-path deny list must not depend on which
 // path-taking tool the model picks. grep, find, and ls take the same `path`
@@ -499,11 +499,14 @@ for (const command of [
 
 // Over-denial is the accepted trade for that fail-open list, so the prose case
 // is pinned too: a commit message that spells a path after a `/` is denied.
-test("bash accepts over-denial of prose that spells a path after a slash (gentle-shell#2349)", async () => {
+// Gentle-shell#838: an env template spelled that way is no longer denied,
+// while a real env file spelled that way still is.
+test("bash accepts over-denial of prose that spells a path after a slash, except env templates (gentle-shell#2349, gentle-shell#838)", async () => {
 	const call = toolCall();
-	assert.deepEqual(await call("bash", { command: 'git commit -m "add ./.env.example"' }), {
+	assert.equal(await call("bash", { command: 'git commit -m "add ./.env.example"' }), undefined);
+	assert.deepEqual(await call("bash", { command: 'git commit -m "add ./.env"' }), {
 		block: true,
-		reason: reason("add ./.env.example"),
+		reason: reason("add ./.env"),
 	});
 });
 
@@ -574,6 +577,428 @@ test("the guard and the verifier preparer share one sensitive-path list (gentle-
 test("the guard does not see the preparer's JSON plan: the preparer enforces the policy itself (gentle-shell#3401)", async () => {
 	const call = toolCall();
 	assert.equal(await call("bash", { command: `node "$GENTLE_PI_VERIFIER_PREPARER" "$PWD" "$s" '{"include":[".env"],"checks":["true"]}'` }), undefined);
+});
+
+// gentle-shell#838: env template files are meant to be shared, so the
+// evidenced template suffixes (example/sample/template/dist, including
+// compound middles and the underscore separator) are not sensitive paths.
+// Real env files, ambiguous trailing forms such as `.env.example.local`,
+// `.env.testing` (a possible secret-bearing fixture, deferred from this
+// slice), and templates under independently sensitive parents stay blocked.
+const envTemplatePaths = [
+	".env.example",
+	".env.sample",
+	".env.template",
+	".env.dist",
+	".env.production.example",
+	".env.staging.example",
+	".env.production.local.example",
+	".env.prod.eu.local.sample",
+	".env_example",
+	".env_sample",
+	"back/.env.production.example",
+	"back/.env.production.local.example",
+	"services/api/.env.example",
+] as const;
+
+const blockedEnvPaths = [
+	".env",
+	".env.local",
+	".env.production",
+	".env.production.local",
+	".env.testing",
+	".env.example.local",
+	".env.production.local.example.local",
+	".env.production.local.example/id_rsa",
+	"secrets/.env.example",
+	".ssh/.env.example",
+	".env.example/id_rsa",
+	".env.pem",
+	".env/.env.example",
+	".env.local/.env.example",
+] as const;
+
+test("env templates are allowed for read, write, edit, grep, and ls (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const path of envTemplatePaths) {
+		assert.equal(await call("read", { path }), undefined, `read ${path}`);
+		assert.equal(await call("write", { path, content: "KEY=\n" }), undefined, `write ${path}`);
+		assert.equal(await call("edit", { path, edits: [] }), undefined, `edit ${path}`);
+		assert.equal(await call("grep", { pattern: "KEY", path }), undefined, `grep ${path}`);
+		assert.equal(await call("ls", { path }), undefined, `ls ${path}`);
+	}
+});
+
+test("real and ambiguous env files stay blocked for read, write, and edit (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const path of blockedEnvPaths) {
+		assert.deepEqual(await call("read", { path }), { block: true, reason: reason(path) }, `read ${path}`);
+		assert.deepEqual(await call("write", { path, content: "x" }), { block: true, reason: reason(path) }, `write ${path}`);
+		assert.deepEqual(await call("edit", { path, edits: [] }), { block: true, reason: reason(path) }, `edit ${path}`);
+	}
+});
+
+test("env templates are allowed in bash reader and write forms (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const command of [
+		"grep -n KEY .env.example",
+		"cat .env.example",
+		"cat .env.production.example",
+		"cat .env.production.local.example",
+		"cat .env_example",
+		"cat back/.env.production.example",
+		"cat back/.env.production.local.example",
+		"printf 'KEY=\\n' > .env.example",
+		"cp .env.example /tmp/x",
+		". ./.env.example",
+		"git add .env.example",
+	]) {
+		assert.equal(await call("bash", { command }), undefined, command);
+	}
+});
+
+// A template-shaped shell word with shell syntax is not a literal path: the
+// shell expands it, so the template exemption must not skip the script-syntax
+// check (and the reader rule still applies). Plain fixed template paths stay
+// allowed.
+test("a shell-expanded env template word does not take the template exemption (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const [command, path] of [
+		["cat .env.$X.example", ".env.$X.example"],
+		["cat .env.`X`.example", ".env.X.example"],
+		["cat $DIR/.env.example", "$DIR/.env.example"],
+	] as const) {
+		assert.deepEqual(await call("bash", { command }), { block: true, reason: reason(path) }, command);
+	}
+	for (const command of ["cat .env.example", "cat .env.production.example", "git add .env.example"]) {
+		assert.equal(await call("bash", { command }), undefined, command);
+	}
+});
+
+// A globbed word is not a literal template path either: bash expands
+// `[s]ecrets/.env.example` to `secrets/.env.example`, so the literal word skips
+// the `secrets/` pattern and must not take the template exemption either.
+// Plain fixed template paths remain allowed.
+test("a globbed env template word does not take the template exemption (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const [command, path] of [
+		["cat [s]ecrets/.env.example", "[s]ecrets/.env.example"],
+		["cat se*rets/.env.example", "se*rets/.env.example"],
+		["cat secret?/.env.example", "secret?/.env.example"],
+	] as const) {
+		assert.deepEqual(await call("bash", { command }), { block: true, reason: reason(path) }, command);
+	}
+	for (const command of ["cat .env.example", "cat .env.production.example", "git add .env.example"]) {
+		assert.equal(await call("bash", { command }), undefined, command);
+	}
+});
+
+test("real and ambiguous env files stay blocked in bash (gentle-shell#838)", async () => {
+	const call = toolCall();
+	for (const [command, path] of [
+		["cat .env.local", ".env.local"],
+		["grep TOKEN .env.production", ".env.production"],
+		["cat .env.testing", ".env.testing"],
+		["cat .env.example.local", ".env.example.local"],
+		["cat .env.production.local.example.local", ".env.production.local.example.local"],
+		["cat secrets/.env.example", "secrets/.env.example"],
+	] as const) {
+		assert.deepEqual(await call("bash", { command }), { block: true, reason: reason(path) }, command);
+	}
+});
+
+test("the shared list stays strict for env templates; only the guard exemption admits them (gentle-shell#838, #3917)", async () => {
+	const { isExemptEnvTemplatePath, isSensitiveRepositoryPath, matchesSensitivePathPattern } = await import("../lib/sensitive-paths.ts");
+	for (const path of envTemplatePaths) {
+		assert.equal(isSensitiveRepositoryPath(path), true, path);
+		assert.equal(matchesSensitivePathPattern(path.toLowerCase().replace(/\\/g, "/")), true, path);
+		assert.equal(isExemptEnvTemplatePath(path.toLowerCase().replace(/\\/g, "/")), true, path);
+	}
+	assert.equal(isSensitiveRepositoryPath(".ENV.EXAMPLE"), true, ".ENV.EXAMPLE");
+	assert.equal(isExemptEnvTemplatePath(".env.example"), true);
+	assert.equal(isExemptEnvTemplatePath(".env/.env.example"), false);
+	assert.equal(isExemptEnvTemplatePath("secrets/.env.example"), false);
+	for (const path of blockedEnvPaths) {
+		assert.equal(isSensitiveRepositoryPath(path), true, path);
+		assert.equal(isExemptEnvTemplatePath(path.toLowerCase().replace(/\\/g, "/")), false, path);
+	}
+});
+
+// CodeRabbit Architecture findings on #3917: the template exemption is an
+// agent-tool spelling exception only. An env-directory ancestor, a multiline
+// quoted script word, the verifier preparer (tracked, unstaged, included,
+// mirrored, or symlinked templates), and the native-review request context
+// must not inherit it.
+test("a template leaf under an env directory stays blocked for tools and bash (CR F2)", async () => {
+	const call = toolCall();
+	for (const path of [".env/.env.example", ".env.local/.env.example"]) {
+		assert.deepEqual(await call("read", { path }), { block: true, reason: reason(path) }, `read ${path}`);
+		assert.deepEqual(await call("bash", { command: `cat ${path}` }), { block: true, reason: reason(path) }, `cat ${path}`);
+	}
+	const { isSensitiveRepositoryPath } = await import("../lib/sensitive-paths.ts");
+	for (const path of [".env/.env.example", ".env.local/.env.example"]) assert.equal(isSensitiveRepositoryPath(path), true, path);
+});
+
+test("a quoted multiline argument ending in a template path still reaches the bash script deny (CR F1)", async () => {
+	const call = toolCall();
+	for (const command of [
+		'bash -c "cat .env\n./.env.example"',
+		'echo "x .env\n./.env.example"',
+	]) {
+		const result = await call("bash", { command });
+		assert.equal(result?.block, true, command);
+	}
+	assert.equal(await call("bash", { command: 'git commit -m "add ./.env.example"' }), undefined);
+});
+
+test("native review request context rejects an env template before any native lookup (CR F6)", async () => {
+	let calls = 0;
+	const native = { targetStatus: async () => { calls += 1; throw new Error("must not read sensitive paths"); } } as unknown as Parameters<typeof __testing.executeReviewControllerOperation>[2];
+	const result = await __testing.executeReviewControllerOperation(
+		{ operation: "start", input: JSON.stringify({ mode: "ordinary", requestContextPath: ".env.example" }) },
+		process.cwd(), native,
+	);
+	assert.equal(result.reason, "request-context-sensitive-path");
+	assert.equal(result.mutation_performed, false);
+	assert.equal(calls, 0);
+});
+
+const prepareVerifier = (source: string, plan: unknown) => {
+	const scratch = mkdtempSync(join(tmpdir(), "gentle-3917-preparer-"));
+	const out = spawnSync(process.execPath, [fileURLToPath(new URL("../scripts/prepare-verifier.mjs", import.meta.url)), source, scratch, JSON.stringify(plan)], { encoding: "utf8" });
+	return { out, receipt: JSON.parse(out.stdout) };
+};
+const initSource = () => {
+	const root = mkdtempSync(join(tmpdir(), "gentle-3917-src-"));
+	const source = join(root, "src");
+	mkdirSync(source, { recursive: true });
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: source, encoding: "utf8" });
+	git("init", "-q");
+	return { root, source, git };
+};
+
+test("the verifier preparer withholds tracked and unstaged env templates (CR F3)", () => {
+	const { root, source, git } = initSource();
+	try {
+		writeFileSync(join(source, ".env.example"), "KEY=tracked\n");
+		git("add", "-f", "--", ".env.example");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x");
+		writeFileSync(join(source, ".env.example"), "KEY=unstaged-secret\n");
+		const { receipt } = prepareVerifier(source, { include: [], checks: ["true"] });
+		assert.equal(receipt.status, "ready", JSON.stringify(receipt));
+		assert.ok(receipt.skippedSensitive.includes(".env.example"), JSON.stringify(receipt.skippedSensitive));
+		assert.equal(existsSync(join(receipt.work, ".env.example")), false);
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the verifier preparer refuses an explicit env template include and skips one inside an included directory (CR F3)", () => {
+	const { root, source, git } = initSource();
+	try {
+		writeFileSync(join(source, ".env.example"), "KEY=x\n");
+		mkdirSync(join(source, "sub"));
+		writeFileSync(join(source, "sub", "ok.txt"), "ok\n");
+		writeFileSync(join(source, "sub", ".env.example"), "KEY=sub\n");
+		git("add", "-f", "--", ".env.example");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x");
+		const refused = prepareVerifier(source, { include: [".env.example"], checks: ["true"] });
+		assert.equal(refused.receipt.status, "setup-failed", refused.out.stdout);
+		assert.match(refused.receipt.reason, /include names sensitive paths/);
+		const { receipt } = prepareVerifier(source, { include: ["sub"], checks: ["true"] });
+		assert.equal(receipt.status, "ready", JSON.stringify(receipt));
+		assert.equal(existsSync(join(receipt.work, "sub", "ok.txt")), true);
+		assert.equal(existsSync(join(receipt.work, "sub", ".env.example")), false);
+		assert.ok(receipt.skippedSensitive.includes("sub/.env.example"), JSON.stringify(receipt.skippedSensitive));
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("dependency mirroring does not publish a template-named live directory (CR F4)", () => {
+	const { root, source, git } = initSource();
+	try {
+		writeFileSync(join(source, ".gitignore"), "node_modules/\n");
+		mkdirSync(join(source, "node_modules", ".env.example"), { recursive: true });
+		writeFileSync(join(source, "node_modules", ".env.example", "live.txt"), "DUMMY=1\n");
+		mkdirSync(join(source, "node_modules", "dep"), { recursive: true });
+		writeFileSync(join(source, "node_modules", "dep", "index.js"), "module.exports = 1;\n");
+		git("add", "-f", "--", ".gitignore");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x");
+		const { receipt } = prepareVerifier(source, { include: [], checks: ["true"] });
+		assert.equal(receipt.status, "ready", JSON.stringify(receipt));
+		assert.equal(existsSync(join(receipt.work, "node_modules", ".env.example")), false);
+		assert.ok(receipt.skippedSensitive.includes("node_modules/.env.example"), JSON.stringify(receipt.skippedSensitive));
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("verifier staging withholds a tracked template-named symlink (CR F5)", (t) => {
+	const { root, source, git } = initSource();
+	try {
+		writeFileSync(join(source, ".env"), "DUMMY=1\n");
+		try { symlinkSync(".env", join(source, ".env.example")); }
+		catch { t.skip("symlink creation unavailable on this host"); return; }
+		git("add", "-f", "--", ".env", ".env.example");
+		git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x");
+		const { receipt } = prepareVerifier(source, { include: [], checks: ["true"] });
+		assert.equal(receipt.status, "ready", JSON.stringify(receipt));
+		assert.equal(existsSync(join(receipt.work, ".env.example")), false);
+		assert.ok(receipt.skippedSensitive.includes(".env.example"), JSON.stringify(receipt.skippedSensitive));
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// CodeRabbit #3917 round 2 (threads 4962863331, 4962863349): the template
+// exemption must not be granted by name alone to an alias whose resolved
+// target is a live env file, and must not exempt a whole shell program
+// string merely because it ends in a template path.
+test("a shell program string ending in a template path does not bypass the script deny (CR thread 4962863349)", async () => {
+	const call = toolCall();
+	for (const command of [
+		'bash -c "cat .env ./.env.example"',
+		'bash -c "cat ./.env.example"',
+		'echo "x .env ./.env.example"',
+	]) {
+		const result = await call("bash", { command });
+		assert.equal(result?.block, true, command);
+	}
+	// Recognized prose and literal path arguments keep the exemption.
+	assert.equal(await call("bash", { command: 'git commit -m "add ./.env.example"' }), undefined);
+	assert.equal(await call("bash", { command: "cat .env.example" }), undefined);
+});
+
+test("the template exemption target check rejects resolved live env targets (CR thread 4962863331, pure seam)", async () => {
+	const { isEnvTemplateExemptionSafeForTarget } = await import("../lib/sensitive-paths.ts");
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.env"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.env.local"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/secrets/.env.example"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.ssh/.env.example"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", undefined), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.env.sample"), true);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/readme.txt"), true);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.example", "/repo/.env.example"), true);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env.local", "/repo/readme.txt"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget(".env/.env.example", "/repo/readme.txt"), false);
+});
+
+test("ordinary real template files keep the exemption; template aliases to live env files lose it (CR thread 4962863331)", async (t) => {
+	const call = toolCall();
+	const root = mkdtempSync(join(tmpdir(), "gentle-3917-alias-"));
+	try {
+		writeFileSync(join(root, ".env"), "DUMMY=1\n");
+		writeFileSync(join(root, ".env.example"), "KEY=\n");
+		assert.equal(await call("read", { path: join(root, ".env.example") }), undefined, "ordinary template file");
+		assert.equal(await call("bash", { command: `cat ${join(root, ".env.example").replace(/\\/g, "/")}` }), undefined, "bash ordinary template");
+		const aliasDir = join(root, "alias");
+		mkdirSync(aliasDir);
+		const secretsDir = join(root, "secrets");
+		mkdirSync(secretsDir);
+		const ordinaryDir = join(root, "ordinary");
+		mkdirSync(ordinaryDir);
+		try {
+			symlinkSync(join(root, ".env"), join(aliasDir, ".env.example"), process.platform === "win32" ? "file" : undefined);
+			symlinkSync(secretsDir, join(root, "linkdir"), process.platform === "win32" ? "junction" : undefined);
+			symlinkSync(ordinaryDir, join(root, "plainlink"), process.platform === "win32" ? "junction" : undefined);
+		} catch { t.skip("symlink creation unavailable on this host"); return; }
+		const aliasPath = join(aliasDir, ".env.example");
+		assert.equal((await call("read", { path: aliasPath }))?.block, true, "read alias to .env");
+		assert.equal((await call("bash", { command: `cat ${aliasPath.replace(/\\/g, "/")}` }))?.block, true, "bash alias to .env");
+		assert.equal((await call("write", { path: join(root, "linkdir", ".env.example"), content: "x" }))?.block, true, "new template under symlinked secrets parent");
+		assert.equal(await call("write", { path: join(root, "plainlink", ".env.example"), content: "x" }), undefined, "new template under symlinked ordinary parent");
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// CodeRabbit #3917 round 3 (threads 4966335242, 4966335258, 4966335303):
+// symlink traversal through `..`, option-prefixed (`--from-file=`) template
+// words, and `cd` before a relative template read must not take the
+// exemption.
+test("a template path with a parent segment never takes the exemption (CR thread 4966335242, pure seam)", async () => {
+	const { isEnvTemplateExemptionSafeForTarget, isExemptEnvTemplatePath } = await import("../lib/sensitive-paths.ts");
+	assert.equal(isExemptEnvTemplatePath("ordinary/link/../.env.example"), false);
+	assert.equal(isEnvTemplateExemptionSafeForTarget("ordinary/link/../.env.example", "/repo/ordinary/.env.example"), false);
+	assert.equal(isExemptEnvTemplatePath("ordinary/.env.example"), true);
+});
+
+test("symlinked parent plus `..`, option-prefixed words, and preceding `cd` do not take the template exemption (CR threads 4966335242/4966335258/4966335303)", async (t) => {
+	const call = toolCall();
+	const root = mkdtempSync(join(tmpdir(), "gentle-3917-r3-"));
+	try {
+		writeFileSync(join(root, ".env"), "DUMMY=1\n");
+		const ordinaryDir = join(root, "ordinary");
+		mkdirSync(join(root, "secrets", "subdir"), { recursive: true });
+		writeFileSync(join(root, "secrets", ".env.example"), "KEY=\n");
+		mkdirSync(ordinaryDir);
+		const aliasDir = join(root, "alias");
+		mkdirSync(aliasDir);
+		const winDir = process.platform === "win32" ? "junction" : undefined;
+		try {
+			symlinkSync(join(root, "secrets", "subdir"), join(ordinaryDir, "link"), winDir);
+			symlinkSync(join(root, ".env"), join(aliasDir, ".env.example"), process.platform === "win32" ? "file" : undefined);
+		} catch { t.skip("symlink creation unavailable on this host"); return; }
+		const slash = (p: string) => p.replace(/\\/g, "/");
+		// CWE-61: ordinary/link -> ../secrets/subdir, so link/../.env.example
+		// reaches secrets/.env.example although the lexical collapse lands in
+		// the harmless ordinary/ directory. Both callers must deny.
+		// Raw concatenation, not path.join: join would collapse `..` lexically
+		// before the guard ever sees it, hiding the symlink traversal.
+		const traversal = `${ordinaryDir}${process.platform === "win32" ? "\\" : "/"}link${process.platform === "win32" ? "\\" : "/"}..${process.platform === "win32" ? "\\" : "/"}.env.example`;
+		assert.equal((await call("read", { path: traversal }))?.block, true, "read symlink-plus-.. template");
+		assert.equal((await call("bash", { command: `cat ${slash(traversal)}` }))?.block, true, "bash symlink-plus-.. template");
+		assert.equal((await call("bash", { command: `cat ${slash(join(aliasDir, ".env.example"))}` }))?.block, true, "bash direct alias still blocked");
+		// CWE-706: the resolver must not treat the whole --from-file=<path>
+		// word as a literal filename while a program reads the value after `=`.
+		const alias = slash(join(aliasDir, ".env.example"));
+		assert.equal((await call("bash", { command: `diff --from-file=${alias} /dev/null` }))?.block, true, "diff --from-file alias");
+		assert.equal((await call("bash", { command: `diff --to-file=${alias} /dev/null` }))?.block, true, "diff --to-file alias");
+		// CWE-863: a preceding cd changes the effective directory; the
+		// relative template word must not resolve against the original cwd.
+		assert.equal((await call("bash", { command: `cd ${slash(aliasDir)} && cat .env.example` }))?.block, true, "cd then relative template alias");
+		assert.equal((await call("bash", { command: `pushd ${slash(aliasDir)} && cat .env.example` }))?.block, true, "pushd then relative template alias");
+		// The plain literal read in the original directory keeps its exemption.
+		assert.equal(await call("bash", { command: `cat ${slash(join(root, ".env.example"))}` }), undefined, "plain template read path (nonexistent leaf under safe parents)");
+	} finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// CodeRabbit #3917 round 4 (threads 4962863331, 4962863349, 4966335303):
+// a quoted template path containing a space must resolve as ONE full path,
+// a program-loading word (source/./eval) must not take the prose exemption,
+// and an eval/source segment must withhold later relative exemptions.
+test("a quoted program string that sources a template does not take the prose exemption (CR thread 4962863349)", async () => {
+	const call = toolCall();
+	for (const command of [
+		'bash -c "source ./.env.example"',
+		'bash -c ". ./.env.example"',
+		'bash -c "eval source ./.env.example"',
+	]) {
+		const result = await call("bash", { command });
+		assert.equal(result?.block, true, command);
+	}
+	assert.equal(await call("bash", { command: 'git commit -m "add ./.env.example"' }), undefined, "prose allowance preserved");
+	assert.equal(await call("bash", { command: ". ./.env.example" }), undefined, "separate-word literal source form preserved");
+});
+
+test("quoted spaced template paths resolve whole, and eval-cd withholds relative exemptions (CR threads 4962863331/4966335303)", async (t) => {
+	const call = toolCall();
+	const root = mkdtempSync(join(tmpdir(), "gentle-3917-r4-"));
+	try {
+		const spaced = join(root, "project dir");
+		mkdirSync(spaced);
+		writeFileSync(join(spaced, ".env"), "DUMMY=1\n");
+		mkdirSync(join(spaced, "real"));
+		writeFileSync(join(spaced, "real", ".env.example"), "KEY=\n");
+		const ordinaryDir = join(root, "ordinary");
+		mkdirSync(ordinaryDir);
+		writeFileSync(join(root, ".env"), "DUMMY=1\n");
+		try {
+			symlinkSync(join(spaced, ".env"), join(spaced, ".env.example"), process.platform === "win32" ? "file" : undefined);
+			symlinkSync(join(root, ".env"), join(ordinaryDir, ".env.example"), process.platform === "win32" ? "file" : undefined);
+		} catch { t.skip("symlink creation unavailable on this host"); return; }
+		const slash = (p: string) => p.replace(/\\/g, "/");
+		// The quoted spaced path is one shell word; resolving only its last
+		// space-separated segment (`dir/.env.example` under the cwd) must not
+		// grant the exemption for the symlink to the live env file.
+		assert.equal((await call("bash", { command: `cat "${slash(join(spaced, ".env.example"))}"` }))?.block, true, "bash quoted spaced alias to live env");
+		assert.equal((await call("read", { path: join(spaced, ".env.example") }))?.block, true, "read spaced alias to live env");
+		assert.equal(await call("bash", { command: `cat "${slash(join(spaced, "real", ".env.example"))}"` }), undefined, "bash quoted spaced ordinary template");
+		// eval 'cd ordinary' hides the directory change inside one quoted
+		// word; the later relative read must not resolve against the cwd.
+		assert.equal((await call("bash", { command: `eval 'cd ${slash(ordinaryDir)}' && cat .env.example` }))?.block, true, "eval-cd then relative template alias");
+	} finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("auth.json matching is exact for the shared list and the guard's read tool (gentle-shell#3401)", async () => {

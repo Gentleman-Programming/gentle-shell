@@ -1,4 +1,4 @@
-import { isEnvFilePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
+import { isEnvFilePath, isEnvTemplateExemptionSafeForTarget, isExemptEnvTemplatePath, matchesSensitivePathPattern, SSH_DIRECTORY_PATTERN } from "../lib/sensitive-paths.ts";
 import { emptyFallbacksFile, fallbacksFilePath, followProfileRename, readFallbacksFile, setChain, writeFallbacksFile, type FallbackStep, type FallbackChain } from "../lib/model-fallback-store.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { PROFILE_TIER_EVENT, supportsOpenAIFast } from "../lib/openai-fast-tier.ts";
@@ -67,7 +67,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { PROVIDER_REVIEW_ROLES, builtinAgentDirectories, discoverAgents, loadAgentsConfig, unmatchedProfileKeys } from "../lib/agents-config.ts";
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
 	ExtensionAPI,
@@ -2573,6 +2573,50 @@ function isSensitivePath(value: string, env: NodeJS.ProcessEnv = process.env, cw
 	return matchesSensitivePathPattern(normalized) || isDesktopActionPath(value, env, cwd);
 }
 
+// The agent file tools get the env-template exemption (gentle-shell#838): a
+// literal template leaf is meant to be shared. isSensitivePath above stays
+// strict for the native-review request-context intake, a different audience
+// that must not inherit the exception (gentle-shell#3917).
+//
+// The exemption is never granted by name alone (CR thread 4962863331):
+// `.env.example` may be a symlink to `.env`, and a new template file may sit
+// under a symlinked parent. resolvePolicyTarget normalizes the longest
+// existing prefix through realpath (the leaf itself when it exists, the
+// existing parents when creating a new file) and rejoins the not-yet-existing
+// remainder; an unresolvable dangling link fails closed. The pure decision
+// is isEnvTemplateExemptionSafeForTarget in the shared list.
+function resolvePolicyTarget(value: string, cwd?: string): string | undefined {
+	const expanded = value.replace(/^~(?=[/\\]|$)/, homedir());
+	// Fail closed on any parent segment (CR thread 4966335242, CWE-61):
+	// resolve() below would collapse `..` lexically before symlinks are
+	// followed, so ordinary/link/../.env.example (link -> ../secrets/subdir)
+	// would look like the harmless ordinary/.env.example while the
+	// filesystem reaches secrets/.env.example.
+	if (expanded.split(/[/\\]/).includes("..")) return undefined;
+	let prefix = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd ?? process.cwd(), expanded);
+	const remainder: string[] = [];
+	for (;;) {
+		try { lstatSync(prefix); break; }
+		catch {
+			const parent = dirname(prefix);
+			if (parent === prefix) return undefined;
+			remainder.unshift(basename(prefix));
+			prefix = parent;
+		}
+	}
+	try {
+		const realPrefix = realpathSync(prefix);
+		return normalizePolicyPath(remainder.length > 0 ? join(realPrefix, ...remainder) : realPrefix);
+	} catch { return undefined; }
+}
+
+function isAgentToolSensitivePath(value: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): boolean {
+	if (isDesktopActionPath(value, env, cwd)) return true;
+	const normalized = normalizePolicyPath(value);
+	return matchesSensitivePathPattern(normalized) &&
+		!isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(value, cwd));
+}
+
 // A shell word can carry a path after `=`: `--target-directory=$HOME/...` or
 // `VAR=~/...` (quotes are already stripped by shellCommandWords). Only the
 // desktop guard reads these values; the pattern list keeps its word-level reach.
@@ -2652,7 +2696,9 @@ function hasWritableEngramTool(pi: ExtensionAPI): boolean {
 //     before it, so the inner read stays allowed.
 // Over-denial is accepted where it protects the deny: a word that matches is
 // denied even inside a heredoc body, and prose that spells a path after a `/`
-// such as `git commit -m "add ./.env.example"` is denied too.
+// such as `git commit -m "add ./.env"` is denied too (a literal env template
+// word such as `.env.example` is exempted for the agent tools by
+// isExemptEnvTemplatePath, gentle-shell#838; the shared list stays strict).
 //
 // A program may load a secret file the agent never reads (odd/tasks/
 // sensitive-path-program-arguments.md S1): `docker compose --env-file .env`,
@@ -2788,12 +2834,84 @@ function shellCommandSegments(command: string): string[][] {
 	return segments;
 }
 
+// Commands that execute their argument as code (CR thread 4962863349):
+// sourcing or evaluating a template file runs its contents, so a quoted
+// program string starting with one must not take the prose exemption.
+const PROGRAM_LOADING_COMMANDS = new Set(["source", ".", "eval", "exec", "bash", "sh", "zsh", "dash", "ksh", "fish"]);
+
+// The bash template exemption covers literal path arguments and recognized
+// prose arguments only (CR thread 4962863349): a whole shell program string
+// such as `cat .env ./.env.example` also ends in a template path, but its
+// spaces are program syntax, so the script deny must still fire. Recognized
+// prose (`git commit -m "add ./.env.example"`) is a template-final word whose
+// preceding tokens are plain words — no exposing command, no sensitive
+// path, and no program-loading command among them. Either form still needs
+// a safe resolved target (CR thread 4962863331); `word !== path` means
+// backticks were dropped, so the spelling is shell syntax, never exempt.
+function isExemptBashTemplateWord(word: string, path: string, cwd?: string, directoryMayHaveChanged = false): boolean {
+	if (word !== path) return false;
+	const normalized = normalizePolicyPath(path);
+	if (!isExemptEnvTemplatePath(normalized)) return false;
+	const rawTokens = word.split(/\s+/).filter(Boolean);
+	// Option-prefixed words (`--from-file=./.env.example`, CR thread
+	// 4966335258, CWE-706) never take the exemption: programs read the value
+	// after `=`, while the resolver would treat the whole word as one literal
+	// filename and check a target nobody reads.
+	if ((rawTokens.at(-1) as string).includes("=")) return false;
+	// A relative template word after an earlier cd/pushd/popd segment
+	// resolves against a different directory than the guard's cwd
+	// (CR thread 4966335303, CWE-863): withhold the exemption rather than
+	// track each shell's directory semantics. Absolute paths are unaffected.
+	const targetToken = rawTokens.at(-1) as string;
+	if (directoryMayHaveChanged && !targetToken.startsWith("~") && !isAbsolute(targetToken)) return false;
+	if (rawTokens.length <= 1) {
+		return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(word, cwd));
+	}
+	const tokens = normalized.split(/\s+/).filter(Boolean);
+	const last = tokens.at(-1) as string;
+	if (!isExemptEnvTemplatePath(last)) return false;
+	if (tokens.slice(0, -1).some((token) => EXPOSING_COMMANDS.has(commandName(token)) || PROGRAM_LOADING_COMMANDS.has(commandName(token)) || matchesSensitivePathPattern(token))) return false;
+	// A quoted literal path may itself contain a space (`"project dir/.env.example"`
+	// is ONE shell word): the whole word must also resolve to a safe target,
+	// or only its final space-separated segment would be validated while a
+	// symlink at the real spaced path goes unchecked (CR thread 4962863331).
+	return isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(word, cwd)) &&
+		isEnvTemplateExemptionSafeForTarget(normalized, resolvePolicyTarget(targetToken, cwd));
+}
+
+// A segment may change the shell's directory — directly (cd/pushd/popd as
+// the effective command, after assignments and wrappers such as `builtin`),
+// by loading code (source/./eval and other program-loading commands execute
+// arbitrary file or argument code), or through a quoted code argument whose
+// first word changes directory (`eval 'cd ordinary'`, CR thread 4966335303)
+// — makes later relative template resolutions unreliable: fail closed by
+// withholding relative exemptions for the rest of the line.
+const DIRECTORY_CHANGING_COMMANDS = new Set(["cd", "pushd", "popd"]);
+const COMMAND_WRAPPER_WORDS = new Set(["sudo", "command", "builtin", "env", "time", "nohup"]);
+function segmentMayChangeDirectory(words: string[]): boolean {
+	let effectiveSeen = false;
+	for (const word of words) {
+		if (/[\s;|&]/.test(word)) {
+			const subtokens = word.split(/[\s;|&()<>]+/).filter(Boolean);
+			if (subtokens.some((token) => DIRECTORY_CHANGING_COMMANDS.has(commandName(token)) || PROGRAM_LOADING_COMMANDS.has(commandName(token)))) return true;
+		}
+		if (effectiveSeen) continue;
+		if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) continue;
+		const name = commandName(word);
+		if (COMMAND_WRAPPER_WORDS.has(name)) continue;
+		effectiveSeen = true;
+		if (DIRECTORY_CHANGING_COMMANDS.has(name) || PROGRAM_LOADING_COMMANDS.has(name)) return true;
+	}
+	return false;
+}
+
 function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = process.env, cwd?: string): string | undefined {
 	const segments = shellCommandSegments(command);
 	const names = commandLineNames(command);
 	const exposed = names.some((name) => EXPOSING_COMMANDS.has(name));
 	const sourced = names.some((name) => name === "." || name === "source");
 	const namesSshWriter = names.some((name) => SSH_WRITER_COMMANDS.has(name));
+	let directoryMayHaveChanged = false;
 	for (const words of segments) {
 		const isSshSegment = commandName(words[0] as string) === "ssh";
 		for (const [index, word] of words.entries()) {
@@ -2803,7 +2921,15 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			// backtick is a substitution, so such a word is a script, not a path.
 			const path = word.replaceAll("`", "");
 			const normalized = normalizePolicyPath(path);
-			if (!matchesSensitivePathPattern(normalized)) continue;
+			// Backticks are dropped for the reported path and pattern check, so a
+			// backticked template word would look literal in `normalized`; check the
+			// raw word too so shell syntax still reaches the script deny below.
+			if (!matchesSensitivePathPattern(normalized) &&
+				!matchesSensitivePathPattern(normalizePolicyPath(word))) continue;
+			// A literal template word (or recognized prose ending in one) takes
+			// the agent-tool exemption with a safe resolved target; program
+			// strings and backticked spellings still reach the script deny below.
+			if (isExemptBashTemplateWord(word, path, cwd, directoryMayHaveChanged)) continue;
 			const inCommandPosition = index === 0;
 			const isScript = SHELL_SCRIPT_SYNTAX.test(word.replace(LEADING_VARIABLE_REFERENCE, ""));
 			const sourcesNonEnvFile = sourced && !isEnvFilePath(normalized);
@@ -2813,6 +2939,7 @@ function findSensitiveCommandPath(command: string, env: NodeJS.ProcessEnv = proc
 			const isSshWrite = namesSshWriter && SSH_DIRECTORY_PATTERN.test(normalized) && !isSshIdentity;
 			if (inCommandPosition || exposed || isScript || sourcesNonEnvFile || isSshWrite) return path;
 		}
+		if (segmentMayChangeDirectory(words)) directoryMayHaveChanged = true;
 	}
 	return undefined;
 }
@@ -2831,7 +2958,7 @@ function evaluateSensitivePathTool(
 	cwd?: string,
 ): ToolCallEventResult | undefined {
 	const sensitivePath = PATH_GUARDED_TOOL_NAMES.has(toolName)
-		? collectPathInputs(input).find((path) => isSensitivePath(path, env, cwd))
+		? collectPathInputs(input).find((path) => isAgentToolSensitivePath(path, env, cwd))
 		: undefined;
 	if (sensitivePath !== undefined) return sensitivePathBlock(sensitivePath);
 	if (!SHELL_COMMAND_TOOLS.has(toolName)) return undefined;

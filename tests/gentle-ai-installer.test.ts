@@ -432,6 +432,12 @@ test("Windows source installation resolves one validated Go executable and seals
 			GOOS: "linux",
 			GOARCH: "386",
 			PATH: "C:\\attacker",
+			HTTPS_PROXY: "http://proxy-upper.example:3128",
+			HTTP_PROXY: "http://proxy-upper-http.example:3128",
+			NO_PROXY: "localhost,proxy.golang.org",
+			https_proxy: "http://proxy-lower.example:3128",
+			http_proxy: "http://proxy-lower-http.example:3128",
+			no_proxy: "localhost,example.com",
 			UNRELATED_SECRET: "must-not-reach-go",
 		},
 	});
@@ -456,8 +462,39 @@ test("Windows source installation resolves one validated Go executable and seals
 		assert.equal(call.options.env?.GOPROXY, "https://proxy.golang.org");
 		assert.equal(call.options.env?.GOOS, "windows");
 		assert.equal(call.options.env?.GOARCH, "amd64");
+		// Only the six proxy names cross the seal (#3645); every other parent
+		// variable stays out, and the pinned GOPROXY/GOSUMDB above still decide
+		// which module is fetched and whether its checksum matches.
+		assert.equal(call.options.env?.HTTPS_PROXY, "http://proxy-upper.example:3128");
+		assert.equal(call.options.env?.HTTP_PROXY, "http://proxy-upper-http.example:3128");
+		assert.equal(call.options.env?.NO_PROXY, "localhost,proxy.golang.org");
+		assert.equal(call.options.env?.https_proxy, "http://proxy-lower.example:3128");
+		assert.equal(call.options.env?.http_proxy, "http://proxy-lower-http.example:3128");
+		assert.equal(call.options.env?.no_proxy, "localhost,example.com");
 		assert.equal(call.options.env?.UNRELATED_SECRET, undefined);
 		assert.doesNotMatch(call.options.env?.PATH ?? "", /attacker/i);
+	}
+});
+
+test("Windows source installation leaves proxy variables absent when the parent env has none", async () => {
+	const packageRoot = await mkdtemp(join(tmpdir(), "gentle-pi-installer-no-proxy-"));
+	const fixture = await hardenedWindowsGoFixture(packageRoot);
+	await installGentleAi({
+		packageRoot,
+		platform: "win32",
+		arch: "x64",
+		execFile: fixture.run,
+		resolveGoExecutable: fixture.resolveGoExecutable,
+		env: { UNRELATED_SECRET: "must-not-reach-go" },
+	});
+	const goCalls = fixture.calls.filter((call) => call.file === fixture.goPath);
+	assert.ok(goCalls.length > 0);
+	for (const call of goCalls) {
+		for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"]) {
+			assert.equal(call.options.env?.[name], undefined, `${name} stays absent`);
+		}
+		assert.equal(call.options.env?.GOPROXY, "https://proxy.golang.org");
+		assert.equal(call.options.env?.UNRELATED_SECRET, undefined);
 	}
 });
 

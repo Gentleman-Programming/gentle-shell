@@ -358,10 +358,23 @@ export function isGentleAiWindowsGoVersionSupported(goVersion) {
 
 function expectedGoArchitecture(architecture) { return architecture === "x64" ? "amd64" : "arm64"; }
 
-function sealedGoEnvironment(goPath, buildDirectory, architecture) {
+// Exactly the six proxy names a Go download honours cross the seal (#3645):
+// behind a mandatory proxy the pinned module cannot be fetched otherwise.
+// Nothing else from the parent environment does, and the pins below
+// (GOPROXY, GOSUMDB, and the pinned module checksum verified afterwards)
+// still decide what is built, so a proxy can route the traffic but cannot
+// substitute the module.
+const GO_PROXY_ENV_NAMES = ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"];
+
+function sealedGoEnvironment(goPath, buildDirectory, architecture, parentEnv = process.env) {
 	const goDirectory = dirname(goPath);
 	const tempDirectory = join(buildDirectory, "tmp");
+	const proxyEnv = {};
+	for (const name of GO_PROXY_ENV_NAMES) {
+		if (parentEnv?.[name] !== undefined) proxyEnv[name] = parentEnv[name];
+	}
 	return {
+		...proxyEnv,
 		GOENV: "off", GOFLAGS: "", GOWORK: "off", GOTOOLCHAIN: "local", GOSUMDB: "sum.golang.org",
 		GONOSUMDB: "", GOPRIVATE: "", GONOPROXY: "", GOINSECURE: "", GOPROXY: "https://proxy.golang.org",
 		GOOS: "windows", GOARCH: expectedGoArchitecture(architecture), CGO_ENABLED: "0",
@@ -694,7 +707,7 @@ async function installWindowsGentleAiFromGoSumdb(options, packageRoot, architect
 			buildDirectory = await mkdtemp(join(options.temporaryDirectory ?? tmpdir(), "gai-"));
 			await chmod(buildDirectory, 0o700);
 			const goPath = await resolveWindowsGoExecutable(options);
-			const environment = sealedGoEnvironment(goPath, buildDirectory, architecture);
+			const environment = sealedGoEnvironment(goPath, buildDirectory, architecture, options.env ?? process.env);
 			for (const directory of [environment.GOBIN, environment.GOPATH, environment.GOMODCACHE, environment.GOCACHE, environment.TEMP]) await mkdir(directory, { recursive: true, mode: 0o700 });
 			await recoverInterruptedPublication(runtimeRoot, (directory) => existingWindowsSourceBundleMatches(directory, execute, goPath, environment, architecture), options);
 			const existing = versionBundlePath(runtimeRoot);

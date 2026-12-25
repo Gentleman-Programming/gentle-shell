@@ -3,7 +3,7 @@ import { DynamicBorder } from "@earendil-works/pi-coding-agent";
 import { Container, Input, isKeyRelease, matchesKey, Text, type KeybindingsManager, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { captureChoiceAnswer } from "../lib/auto-permission-answers.ts";
-import { publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
+import { allowsCustomResponse, publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { NativeChoiceList } from "../lib/native-choice-list.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { QuestionContextSchema } from "../lib/questionnaire/schema.ts";
@@ -59,11 +59,6 @@ type ChoiceResult = ChoiceSelection | { customResponse: string };
 /** Visible label of the free-text entry, shared by the TUI list and the RPC dialog. */
 const CUSTOM_RESPONSE_LABEL = "Type your answer";
 const CUSTOM_RESPONSE_PLACEHOLDER = "Type your answer";
-
-/** Free text is the default; only an explicit `allowCustomResponse: false` closes the choice. */
-function allowsCustomResponse(params: Pick<ChoiceParams, "allowCustomResponse">): boolean {
-	return params.allowCustomResponse !== false;
-}
 
 class CustomResponseEditor extends Container {
 	private readonly input = new Input({ prompt: "> ", placeholder: CUSTOM_RESPONSE_PLACEHOLDER });
@@ -214,7 +209,7 @@ async function askThroughDialogs(
 	params: ChoiceParams,
 ): Promise<ChoiceResult | undefined> {
 	const labels = params.options.map((choiceOption) => choiceOption.label);
-	const offerCustom = allowsCustomResponse(params) && !labels.includes(CUSTOM_RESPONSE_LABEL);
+	const offerCustom = allowsCustomResponse(params.allowCustomResponse) && !labels.includes(CUSTOM_RESPONSE_LABEL);
 	const dialogOptions = offerCustom ? [...labels, CUSTOM_RESPONSE_LABEL] : labels;
 	const picked = await ctx.ui.select(params.question, dialogOptions);
 	if (picked === undefined) return undefined;
@@ -280,7 +275,7 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 				description: option.description,
 			}));
 			const customItemId = "choice-custom-response";
-			if (allowsCustomResponse(params)) {
+			if (allowsCustomResponse(params.allowCustomResponse)) {
 				items.push({ id: customItemId, label: CUSTOM_RESPONSE_LABEL, description: "Answer in your own words" });
 			}
 			let selection: ChoiceResult | undefined;

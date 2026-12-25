@@ -16,6 +16,7 @@ import type { SessionStats } from "./shell-stats.ts";
 import type { DesktopJobEntry } from "./desktop-rpc-jobs.ts";
 import type { DesktopAgentEntry } from "./desktop-rpc-agents.ts";
 import type { DesktopUsageEntry } from "./desktop-rpc-usage.ts";
+import { allowsCustomResponse } from "./desktop-feed-answers.ts";
 import type { OpenDialog } from "./desktop-feed-dialogs.ts";
 import { oddPhaseLabel, type OddPhase } from "./odd-phase.ts";
 import { profileRoutingRows, readProfileOrchestrator, type OrchestratorMode } from "./agent-profiles.ts";
@@ -447,7 +448,7 @@ export function pendingQuestionFromTool(toolName: string, toolCallId: string, ar
 	let questions: DesktopFeedQuestion[];
 	if (toolName === "ask_user_choice") {
 		kind = "choice";
-		questions = [{ question: clipText(input.question, DESKTOP_FEED_LIMITS.question), header: null, options: questionOptions(input.options), multi: false, custom: input.allowCustomResponse === true, context: questionContext(input.context) }];
+		questions = [{ question: clipText(input.question, DESKTOP_FEED_LIMITS.question), header: null, options: questionOptions(input.options), multi: false, custom: allowsCustomResponse(input.allowCustomResponse), context: questionContext(input.context) }];
 	} else if (toolName === "ask_user_question") {
 		kind = "questionnaire";
 		const raw = Array.isArray(input.questions) ? input.questions.slice(0, DESKTOP_FEED_LIMITS.questions) : [];

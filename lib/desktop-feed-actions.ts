@@ -50,6 +50,7 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
 import { clipText, DESKTOP_FEED_BUILTIN_COMMANDS, type DesktopFeedTimers } from "./desktop-feed.ts";
+import { allowsCustomResponse } from "./desktop-feed-answers.ts";
 import { desktopFeedFile, desktopFeedName, desktopFeedProcessGone } from "./desktop-feed-store.ts";
 import { isPermissionMode } from "./permission-mode-policy.ts";
 
@@ -202,7 +203,7 @@ export function questionShape(toolName: string, toolCallId: string, args: unknow
 	const input = record(args) ?? {};
 	if (toolName === "ask_user_choice") {
 		const options = Array.isArray(input.options) ? input.options.length : 0;
-		return { toolCallId, tool: toolName, options, custom: input.allowCustomResponse === true, questions: 1, multi: false };
+		return { toolCallId, tool: toolName, options, custom: allowsCustomResponse(input.allowCustomResponse), questions: 1, multi: false };
 	}
 	if (toolName === "ask_user_question") {
 		const questions = Array.isArray(input.questions) ? input.questions : [];

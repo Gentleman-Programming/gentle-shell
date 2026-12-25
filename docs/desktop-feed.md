@@ -106,6 +106,10 @@ gone or that were not updated for a day. The folder is created `0700` and files
 content; `question` is its title or label). Ask tool questions carry `tool` and
 `toolCallId`, the flattened first `question`, `header`, `options`
 (`label`, `description`), `multi`, `custom`, `context`, and every question in `questions`.
+`custom` says whether the question takes the person's own words (`text` in
+`answer_question`): always for `ask_user_question`, and for `ask_user_choice` unless
+the call passes `allowCustomResponse: false`; a text is then refused with
+`invalid_action`.
 Opaque answer tokens (`ask_user_choice` option values) are never written.
 
 `context` is what the agent said about that question, so a person can answer it without

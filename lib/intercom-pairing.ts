@@ -157,6 +157,8 @@ export async function startIntercomLink(input: IntercomLinkInput): Promise<Inter
 	const proof = await post(INTERCOM_PAIRING_ROUTES.proof, { nonce: nonce.toString("base64url") });
 	if ("status" in proof) return proof;
 	if (proof.statusCode === 429) return { status: "refused", message: `${name} is refusing pairing proofs for now; try again in a minute` };
+	// A machine where no code waits and a release without pairing give the same 401: name both causes.
+	if (proof.statusCode === 401) return { status: "unverified", message: `${name} has no pairing code waiting: the code was used or expired, or its gentle-shell is too old to pair this way. Start a new pairing there, or update it or link manually` };
 	const proofs = proof.statusCode === 200 ? parse(proof.body).proofs : undefined;
 	if (!Array.isArray(proofs) || !(await verifyPairProof({ code, fingerprint, nonce, proofs }))) return unverified(name);
 

@@ -91,6 +91,9 @@ session unreachable. Subagent sessions do not get the tool.
    Each machine adds a fresh random value to them, and A commits to its own
    before it sees B's, so a machine in between that knows the code still gets
    other words.
+   If B has no code waiting, or runs a release without this pairing (5.5.0 or
+   earlier), A says so and saves nothing. Start a new pairing on B, or update B
+   or use the manual steps below.
 4. Compare the words and choose **Yes** on both machines. A stores the link only
    after both owners confirmed. If either owner chooses **No**, or the code
    expires, nothing is saved on either side.

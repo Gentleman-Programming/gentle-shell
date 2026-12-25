@@ -3,7 +3,7 @@ import type { NativeReviewModeSource } from "./native-review-cli.ts";
 
 /** The owner supplies the live UI; consumers cannot provide a context or a mode setter. */
 export interface RddModeControl {
-	read(): Promise<{ effective: "on" | "off"; source: NativeReviewModeSource } | undefined>;
+	read(): Promise<{ effective: "on" | "off"; source: NativeReviewModeSource; consentPolicy?: { preset: string; source: "clone" | "global" | "default" } } | undefined>;
 	open(): Promise<void>;
 }
 

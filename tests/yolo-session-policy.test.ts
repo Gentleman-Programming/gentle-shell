@@ -76,7 +76,7 @@ const MODE_CHOICES = [
 	"normal — standard permission prompts",
 	"auto — independent checks; extra model calls",
 	"yolo — scoped work; destructive actions ask",
-	"super-yolo — no permission prompts; private paths blocked; consent remains",
+	"super-yolo — no permission prompts; private paths blocked; consent remains (review consent: /gentle:rdd)",
 ];
 const STALE = "YOLO unchanged — the session changed while the menu was open.";
 const INVALID_SELECTION = "YOLO unchanged — invalid menu selection.";

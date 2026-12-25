@@ -431,6 +431,10 @@ export class AutoPermissionRuntime {
   if ((event.toolName==="write" || event.toolName==="edit") && typeof args.path==="string") {
    try {
     const target=canonicalizeTarget(args.path,ctx.cwd,event.toolName),home=canonical(this.configHome);
+    // The clone-local review consent policy file (a distinctive name directly under gentle-pi) and the consent latch
+    // directory live under .git and decide who answers review consent: human-owned. The comparison ignores case so a
+    // different-case spelling cannot slip past on macOS; lookalike names such as review-consent-docs do not match.
+    if(/[\\/]gentle-pi[\\/]review-consent-policy\.json$|[\\/]gentle-pi[\\/]review-consent(?:[\\/]|$)/i.test(target))return true;
     // Keep policy aliases and containing directories protected, including project restrictions.
     if([resolve(this.configHome,"permission-mode.json"),resolve(this.configHome,"runtime-guardrails.json"),
      resolve(projectHome,"runtime-guardrails.json")].some(path=>within(canonical(path),target)))return true;
@@ -445,8 +449,10 @@ export class AutoPermissionRuntime {
    } catch { return true; }
   }
   if (["bash","bash_background","monitor"].includes(event.toolName) && typeof args.command==="string") {
-   // Best-effort shell recognition supplements classification, not OS containment.
-   return args.command.includes(this.configHome) || /(?:permission-mode|runtime-guardrails)\.json/.test(args.command);
+   // Best-effort shell recognition supplements classification, not OS containment. The distinctive store name covers
+   // a `cd` into the store directory before the redirect, and the comparison ignores case; lookalike names such as
+   // review-consent-docs are not policy.
+   return args.command.includes(this.configHome) || /(?:permission-mode|runtime-guardrails|review-consent-policy)\.json|gentle-pi[\\/]review-consent(?:[\\/]|$)/i.test(args.command);
   }
   return false;
  }

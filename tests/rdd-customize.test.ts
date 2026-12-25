@@ -7,9 +7,19 @@ import { createEventBus, type ExtensionAPI, type ExtensionContext } from "@earen
 import { visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createGentleAiExtension, __testing } from "../extensions/gentle-ai.ts";
 import gentleShell from "../extensions/gentle-shell.ts";
+import { writeReviewConsentPolicy } from "../lib/review-consent-policy.ts";
 import type { NativeReviewCli, NativeReviewModeRequest, NativeReviewModeResult } from "../lib/native-review-cli.ts";
 
-const OPTIONS = ["Enable RDD for this repository", "Disable RDD for this repository", "Enable RDD machine-wide", "Disable RDD machine-wide"];
+const CONSENT_OPTIONS = [
+	"Review consent: ask every time (manual) for this repository",
+	"Review consent: auto-approve medium risk (risk-based) for this repository",
+	"Review consent: auto-approve medium and high risk (unattended) for this repository",
+	"Review consent: use the machine-wide setting for this repository",
+	"Review consent: ask every time (manual) machine-wide",
+	"Review consent: auto-approve medium risk (risk-based) machine-wide",
+	"Review consent: auto-approve medium and high risk (unattended) machine-wide",
+];
+const OPTIONS = ["Enable RDD for this repository", "Disable RDD for this repository", "Enable RDD machine-wide", "Disable RDD machine-wide", ...CONSENT_OPTIONS];
 type View = { focus(label: string): boolean; render(width: number): string[]; handleInput(data: string): void; handleMouse(event: TuiMouseEvent): unknown; invalidate(): void };
 type Mode = "" | "on" | "off";
 
@@ -153,6 +163,14 @@ test("opening, highlighting, navigation, rendering and Escape show truthful stat
 	assert.deepEqual(h.prompts, []); assert.deepEqual(h.writes, []); assert.deepEqual(h.state(), before);
 	card.close(); await card.result;
 	assert.deepEqual(h.prompts, []); assert.deepEqual(h.writes, []); assert.deepEqual(h.state(), before);
+});
+
+test("the card names a configured review consent policy and its source, and stays unchanged when none is configured", async t => {
+	const h = fixture(t); await h.start();
+	writeReviewConsentPolicy("global", tmpdir(), "unattended");
+	const card = await h.open();
+	await focusRdd(h, card.view, /RDD: on \(decided by default\) · review consent: unattended \(decided by global\) · checked on open/);
+	card.close(); await card.result;
 });
 
 test("explicit application hands off to the owner selector and reopening refreshes effective mode and source", async t => {

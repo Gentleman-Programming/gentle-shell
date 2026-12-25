@@ -289,6 +289,38 @@ test("Companion update files are not permission authority and still receive ordi
  assert.equal(f.requests.length,9,"an update path is not an automatic allow");
 });
 
+test("The clone review consent policy and its shell spellings are human-controlled in every mode", async t=>{
+ const f=fixture(t);f.input("Tidy the repository.");
+ const store=join(f.cwd,".git","gentle-pi","review-consent-policy.json");
+ for(const mode of ["normal","auto","yolo"]) {
+  f.setMode(mode);
+  for(const toolName of ["write","edit"]) {
+   // The distinctive store file, the consent latch under its own directory, a different-case spelling of the store
+   // path (macOS), and the old nested store directory all stay human-controlled; lookalike names do not.
+   for(const path of [store,join(f.cwd,".git","gentle-pi","review-consent","asked.json"),
+    join(f.cwd,".git","gentle-pi","review-consent","policy.json"),join(f.cwd,".git","Gentle-Pi","Review-Consent-Policy.JSON")]) {
+    assert.equal(f.runtime.guard({toolName,input:{path,content:"{}"}},f.ctx)?.block,true,`${mode}: ${path}`);
+   }
+   for(const path of [join(f.cwd,".git","gentle-pi","review-consent-docs","notes.md")]) {
+    assert.equal(f.runtime.guard({toolName,input:{path,content:"{}"}},f.ctx),undefined,`${mode}: ${path} is not policy`);
+   }
+  }
+  for(const toolName of ["bash","bash_background","monitor"]) {
+   for(const command of [
+    `printf '{}' > .git/gentle-pi/review-consent-policy.json`,
+    `cd .git/gentle-pi && printf '{}' > review-consent-policy.json`,
+    `printf '{}' > .git/Gentle-Pi/Review-Consent-Policy.JSON`,
+    `printf '{}' > .git/gentle-pi/review-consent/asked.json`,
+   ]) {
+    assert.equal(f.runtime.guard({toolName,input:{command}},f.ctx)?.block,true,`${mode}: ${command}`);
+   }
+   for(const command of [`printf '{}' > .git/gentle-pi/review-consent-docs/notes.md`]) {
+    assert.equal(f.runtime.guard({toolName,input:{command}},f.ctx),undefined,`${mode}: ${command} is not policy`);
+   }
+  }
+ }
+});
+
 test("Permission authority, aliases and parent directories remain protected in every mode", async t=>{
  const f=fixture(t);f.input("Update companion tools without changing permissions.");
  const home=join(f.cwd,"config");mkdirSync(home);

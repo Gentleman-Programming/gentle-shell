@@ -45,8 +45,8 @@ export const INTERCOM_SENDER_CHECK_FAILED = "the sender check failed; the messag
 export type IntercomRegistration = { activationId: string; alias: string };
 
 export type IntercomLocalAnswer = { ok: true } | { ok: false; error: string };
-/** One drained message: the sender's device name and id as the bridge authenticated them, the text, and the bridge's id for it (none from an older daemon). */
-export type IntercomLocalMessage = { from: string; fromId: string; text: string; id?: string };
+/** One drained message: the sender's device name and id as the bridge authenticated them, the text, the bridge's id for it (none from an older daemon), and the recipient that answers it, when the daemon knows one. */
+export type IntercomLocalMessage = { from: string; fromId: string; text: string; id?: string; replyTo?: string };
 /**
  * `batch` names a non-empty drain, held until `ack(batch)`; until then every drain returns it again, minus revoked senders.
  * `remaining` answers a capped drain: how many messages stay queued behind it.
@@ -65,7 +65,7 @@ export interface IntercomLocalIpc {
 	 * Routes a bridge delivery to the registered inbox; an unregistered activation is inactive, a delivery without a sender
 	 * invalid, one whose read line passes INTERCOM_READ_BUDGET_BYTES too large.
 	 */
-	admit(activationId: string, message: unknown, from: IntercomSender, messageId?: string): IntercomAdmission;
+	admit(activationId: string, message: unknown, from: IntercomSender, messageId?: string, replyTo?: string): IntercomAdmission;
 	close(): Promise<void>;
 }
 
@@ -86,10 +86,10 @@ const validSender = (from: unknown): from is IntercomSender => typeof from === "
 	&& typeof (from as IntercomSender).deviceId === "string" && (from as IntercomSender).deviceId !== ""
 	&& typeof (from as IntercomSender).name === "string" && (from as IntercomSender).name !== "";
 /**
- * A message as `intercom_read` shows it: the JSON line `{from, fromId, text}` with every character INTERCOM_UNSAFE_TEXT
+ * A message as `intercom_read` shows it: the JSON line `{from, fromId, text}`, plus `replyTo` when it has one, with every character INTERCOM_UNSAFE_TEXT
  * matches written as `\uXXXX` (JSON.stringify leaves DEL, C1, format and separator characters raw), so none reaches a model raw.
  */
-export const intercomReadLine = (message: IntercomLocalMessage) => JSON.stringify({ from: message.from, fromId: message.fromId, text: message.text })
+export const intercomReadLine = (message: IntercomLocalMessage) => JSON.stringify({ from: message.from, fromId: message.fromId, text: message.text, replyTo: message.replyTo })
 	.replace(UNSAFE_EVERYWHERE, (char) => Array.from({ length: char.length }, (_, index) => `\\u${char.charCodeAt(index).toString(16).padStart(4, "0")}`).join(""));
 const readLineBytes = (message: IntercomLocalMessage) => Buffer.byteLength(intercomReadLine(message));
 
@@ -167,7 +167,7 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 	// The inbox owns validity and capacity; `senders` runs beside it, one per admitted message, in the same order.
 	// `held` are the drained batches awaiting their ack, outside the inbox: one for each trusted sender, so none hides another's.
 	const senderTrusted = (fromId: string): boolean => { try { return options.isSenderTrusted?.(fromId) === true; } catch { return false; } };
-	type Entry = { alias: string; wake: boolean; owner: Socket; inbox: ReturnType<typeof createPassiveIntercomInbox>; senders: (IntercomSender & { messageId?: string })[]; held: { batch: string; messages: IntercomLocalMessage[] }[] };
+	type Entry = { alias: string; wake: boolean; owner: Socket; inbox: ReturnType<typeof createPassiveIntercomInbox>; senders: (IntercomSender & { messageId?: string; replyTo?: string })[]; held: { batch: string; messages: IntercomLocalMessage[] }[] };
 	const entries = new Map<string, Entry>();
 	const connections = new Set<Socket>();
 
@@ -191,7 +191,7 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 		let batch = own?.held;
 		if (!batch) {
 			const senders = entry.senders.splice(0);
-			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text, id: senders[i].messageId })).filter((_, i) => keptQueued[i]);
+			const messages = entry.inbox.drainLocal().map((text, i) => ({ from: senders[i].name, fromId: senders[i].deviceId, text, id: senders[i].messageId, replyTo: senders[i].replyTo })).filter((_, i) => keptQueued[i]);
 			const wanted = from === undefined ? messages : messages.filter((message) => message.fromId === from);
 			let taken = limit ? 0 : wanted.length, bytes = 0;
 			while (limit && taken < wanted.length && taken < limit.max && (taken === 0 || bytes + readLineBytes(wanted[taken]) <= limit.maxBytes)) {
@@ -203,7 +203,7 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 			// just emptied and each text passed it before, so it is admitted again; were it not, the message and every one
 			// after it join the held batch rather than being lost, and `remaining` still counts only what is queued.
 			for (const message of messages.filter((message) => !takenMessages.has(message))) {
-				if (held.length === taken && entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from, messageId: message.id });
+				if (held.length === taken && entry.inbox.admit(activationId, message.text) === "admitted") entry.senders.push({ deviceId: message.fromId, name: message.from, messageId: message.id, replyTo: message.replyTo });
 				else held.push(message);
 			}
 			if (held.length > 0) entry.held.push(batch = { batch: randomUUID(), messages: held });
@@ -277,15 +277,15 @@ export async function startIntercomLocalIpc(path: string, options: IntercomLocal
 	await chmod(path, 0o600).catch(async (error: unknown) => { await close(); throw error; });
 	return {
 		registrations: () => [...entries].map(([activationId, entry]) => ({ activationId, alias: entry.alias })),
-		admit: (activationId, message, from, messageId) => {
+		admit: (activationId, message, from, messageId, replyTo) => {
 			const entry = entries.get(activationId);
 			if (!entry) return "inactive";
 			if (!validSender(from)) return "invalid-message";
 			// Escaping can grow a 4096-byte text about sixfold: refused here, no single read passes the budget.
-			if (typeof message === "string" && readLineBytes({ from: from.name, fromId: from.deviceId, text: message }) > INTERCOM_READ_BUDGET_BYTES) return "too-large";
+			if (typeof message === "string" && readLineBytes({ from: from.name, fromId: from.deviceId, text: message, replyTo }) > INTERCOM_READ_BUDGET_BYTES) return "too-large";
 			const status = entry.inbox.admit(activationId, message);
 			if (status === "admitted") {
-				entry.senders.push({ deviceId: from.deviceId, name: from.name, messageId });
+				entry.senders.push({ deviceId: from.deviceId, name: from.name, messageId, replyTo });
 				if (entry.wake && senderTrusted(from.deviceId)) entry.owner.write(`${JSON.stringify({ trusted: { from: from.name, fromId: from.deviceId } })}\n`);
 			}
 			return status;

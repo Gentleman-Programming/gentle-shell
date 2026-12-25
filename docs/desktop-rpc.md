@@ -1751,6 +1751,7 @@ A message to or from a [linked machine](intercom-peers.md) travels in the same P
 | `machine` | The other machine's name here: on the sending end, the name it is linked by; on the receiving end, the name its credential was paired with (`pair --for`). |
 | `direction` | `outgoing` or `incoming`. |
 | `deviceId` | Receiving end only: the id of the credential it came with. |
+| `replyTo` | Receiving end only: the recipient `orchestrator_send_message` takes to answer the session that wrote it, `<linked name>/<activationId>`. Absent when that session is not reachable or the machine it is on cannot be told for sure. |
 | `readLater` | Receiving end only, `true` when the agent read a message that had been waiting. Absent otherwise. |
 
 The text is `details.gentleAgents.message`, beside `remote`. It is remote text: show it as plain text.
@@ -1811,7 +1812,8 @@ Use `remote.messageId` to match: the outer `messageId` is never `null`, but it i
           "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",
           "machine": "A",
           "direction": "incoming",
-          "deviceId": "dev_a1b0fe739d9b47a1"
+          "deviceId": "dev_a1b0fe739d9b47a1",
+          "replyTo": "A/5b0c1f0e-3f0a-4c59-9d53-0f6a3c1f2b77"
         }
       }
     }
@@ -1841,6 +1843,7 @@ Use `remote.messageId` to match: the outer `messageId` is never `null`, but it i
               "machine": "A",
               "direction": "incoming",
               "deviceId": "dev_a1b0fe739d9b47a1",
+              "replyTo": "A/5b0c1f0e-3f0a-4c59-9d53-0f6a3c1f2b77",
               "readLater": true
             }
           }

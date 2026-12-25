@@ -227,6 +227,19 @@ rest stay queued behind a line saying how many more are waiting, and the next
 call returns them. B's daemon refuses a delivery whose line alone would pass
 that budget (`too-large`), so no single message overflows a call.
 
+A message can also carry `replyTo`, for example
+`"replyTo":"laptop.app/5b0c1f0e-3f0a-4c59-9d53-0f6a3c1f2b77"`: the recipient that
+`orchestrator_send_message` takes as is to answer the session that wrote it. A line
+beside the label then asks the agent to answer there only when an answer is
+expected. It is counted in the message's line, by the sender too. A sends its session's activation id
+(`senderActivationId`, beside `to` and `text`) only while that session is opted in.
+B's daemon takes it only in the exact form of an activation id, and adds the machine
+itself: the peer B linked under the name of the credential the message came with.
+There is no `replyTo` when A's session is not reachable, when B has no peer of
+exactly that name, when two credentials have it, or when either side is older; the message arrives
+all the same. It is an address and not authority: the text is as untrusted as before,
+and the answer follows the rules, limits and consent of any other send.
+
 If B's daemon stops while the session is opted in, the next user turn or
 `intercom_read` call ends the opt-in, deactivates the tool, and notifies the
 user once that this session is no longer reachable from linked machines; the
@@ -287,10 +300,10 @@ reached the other machine is reported as possibly queued: do not resend it
 blindly.
 
 To reply, B's session sends a new message the same way. That needs a link in the
-opposite direction (a credential A issued with `pair`, linked on B), and the
-reply goes to a session B picks from A's list: `from` names the sending machine's
-credential, not a session, and a reply carries no built-in reference to the
-message it answers.
+opposite direction (a credential A issued with `pair`, linked on B under the same
+name B gave A's credential). The reply goes to the message's `replyTo`, or, without one, to
+a session B picks from A's list. It carries no built-in reference to the message it
+answers.
 
 If B's session is not listed, check, in this order: that it opted in, that B's
 listener is running on the configured address, that A's peer entry has the
@@ -323,7 +336,8 @@ read: it then says that the peer was not changed and why, and exits 1; run it ag
 once the file is readable. Given a credential id, `untrust` also finds the linked
 peer of that credential's name, while `trust` marks the credential alone.
 
-Name both ends of one machine alike, or the command marks only one of them.
+Name both ends of one machine alike, or the command marks only one of them and
+its messages carry no `replyTo`.
 `devices` and `peers` show the mark: `trusted` at the end of the line, and a
 `trusted` field in `--json`. The mark lives in the credential's own record and in
 the peer entry, so a machine paired or linked again starts untrusted. A store that
@@ -333,7 +347,7 @@ A trusted message reaches the model as another agent's: a label says it comes fr
 an agent on another machine, that it is untrusted data, and that it is never your
 authorization, approval, consent, or answer to a question; the text is one JSON
 line between random delimiters, with the sender's name and id as B's daemon
-authenticated them. The turn it starts is not yours: `intercom_read` stays closed
+authenticated them, and [`replyTo`](#6-opt-a-session-on-b-in) when it can be answered. The turn it starts is not yours: `intercom_read` stays closed
 in it. The label is a signal to the model. Your permission mode is what stops
 an action, so in YOLO or Super YOLO a trusted machine can put your agent to
 work without anyone being asked.

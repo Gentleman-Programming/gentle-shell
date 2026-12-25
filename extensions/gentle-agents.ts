@@ -67,7 +67,7 @@ import { orchestratorToolRenderers } from "../lib/orchestrator-tool-card.ts";
 import { discoverOrchestrators } from "../lib/orchestrator-discovery.ts";
 import { isTailnetHost, readIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
 import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
-import { INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
+import { formatRemoteRecipient, INTERCOM_LIMITS } from "../lib/intercom-bridge.ts";
 import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomReadLine, type IntercomLocalMessage } from "../lib/intercom-local-ipc.ts";
@@ -1877,7 +1877,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	/** What the app draws of a message from another machine, nested as `sendToLinkedSession` nests its own end (S35). */
 	const remoteMessageDetails = (message: IntercomLocalMessage, activationId: string) => ({
 		direction: "incoming", message: message.text, senderLabel: `agent on ${sanitizeDisplayLabel(message.from)}`,
-		remote: { messageId: message.id ?? null, activationId, machine: message.from, direction: "incoming", deviceId: message.fromId },
+		remote: { messageId: message.id ?? null, activationId, machine: message.from, direction: "incoming", deviceId: message.fromId, ...(message.replyTo === undefined ? {} : { replyTo: message.replyTo }) },
 	});
 	let takingTrusted = false;
 	const takeTrustedMessages = async () => {
@@ -3381,9 +3381,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 	const sendToLinkedSession = async (ctx: ExtensionContext, senderSessionId: string, peer: IntercomPeer, recipient: string, activationId: string, message: string, reason: string, signal: AbortSignal | undefined) => {
 		if (Buffer.byteLength(message, "utf8") > INTERCOM_MESSAGE_MAX_BYTES) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_MESSAGE_MAX_BYTES} UTF-8 bytes.`, { error: "too-large" });
-		if (intercomSendBody(activationId, message) === undefined) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LIMITS.bodyBytes} bytes once escaped as JSON.`, { error: "too-large" });
+		// The peer can answer this session only while linked machines reach it.
+		if (await intercom.dropped()) intercomLost(ctx);
+		const ownActivation = () => intercom.state().activationId ?? undefined;
+		const replyActivation = ownActivation();
+		if (intercomSendBody(activationId, message, replyActivation) === undefined) return text(`Error: a message to a session on another machine must be at most ${INTERCOM_LIMITS.bodyBytes} bytes once escaped as JSON.`, { error: "too-large" });
 		// The receiving daemon refuses a message whose read line passes one read, so that is refused here, before consent.
-		if (Buffer.byteLength(intercomReadLine({ from: INTERCOM_LONGEST_SENDER.name, fromId: INTERCOM_LONGEST_SENDER.deviceId, text: message })) > INTERCOM_READ_BUDGET_BYTES) {
+		if (Buffer.byteLength(intercomReadLine({ from: INTERCOM_LONGEST_SENDER.name, fromId: INTERCOM_LONGEST_SENDER.deviceId, text: message, replyTo: replyActivation && formatRemoteRecipient(INTERCOM_LONGEST_SENDER.name, replyActivation) })) > INTERCOM_READ_BUDGET_BYTES) {
 			return text(`Error: a message to a session on another machine must fit one read on the other side (at most ${INTERCOM_READ_BUDGET_BYTES} bytes once invisible and control characters are escaped).`, { error: "too-large" });
 		}
 		// One bounded list call names the session in the prompt; a peer that cannot list is named by the id.
@@ -3397,7 +3401,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			return text(`Error: ${error instanceof Error ? error.message : String(error)}`, { error: "denied" });
 		}
 		const senderLabel = sanitizeDisplayLabel(ctx.sessionManager.getSessionName?.() ?? "");
-		const sent = await sendRemoteIntercomMessage({ peer, to: activationId, text: message, signal });
+		const sent = await sendRemoteIntercomMessage({ peer, to: activationId, text: message, senderActivationId: ownActivation(), signal });
 		if (sent.status === "admitted") {
 			const messageId = sent.messageId ?? randomUUID();
 			return text(`Message ${messageId} from ${senderSessionId} to ${recipient} accepted for queueing in ${peer.name}'s passive inbox; the remote session reads it on its own turn.`, { gentleAgents: { messageId, senderSessionId, recipientSessionId: recipient, state: "accepted", message, reason, senderLabel, recipientLabel, remote: { messageId: sent.messageId, activationId, machine: peer.name, direction: "outgoing" } } });

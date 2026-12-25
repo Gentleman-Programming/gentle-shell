@@ -216,6 +216,9 @@ async function fetchLiveModelIds(options
 	}
 }
 
+/** Marker appended to a model name when the catalog was not confirmed for the active key. */
+export const NAN_UNVERIFIED_SUFFIX = " (unverified)";
+
 function cloneCatalog(models                               )                       {
 	return models.map(cloneModel);
 }
@@ -276,7 +279,7 @@ export function createNanProviderConfig(options                     = {})       
 			},
 		} },
 		getModels: () => config.getModels().map((model) => ({
-			...cloneModel(model), provider: NAN_PROVIDER_ID,
+			...cloneModel(model), name: config.verified() ? model.name : `${model.name}${NAN_UNVERIFIED_SUFFIX}`, provider: NAN_PROVIDER_ID,
 			baseUrl: NAN_PROVIDER_BASE_URL, api: "openai-completions"         ,
 		})),
 		refreshModels: (context) => config.refreshModels(context),
@@ -308,15 +311,19 @@ function withoutRejectedOutputLimit                                             
 function createCatalogConfig(options                     = {})
 
 
+
+
   {
 	let catalog = cloneCatalog(OFFLINE_MODELS);
 	let catalogKey                    ;
+	let verified = false;
 	let credentialRevision = 0;
 	const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
 	return {
 		// One source of truth lets Pi snapshot the new catalog inside publish.update.
 		getModels: () => cloneCatalog(catalog),
+		verified: () => verified,
 		refreshModels: async (context                      ) => {
 			const apiKey = context.credential?.type === "api_key" ? context.credential.key : undefined;
 			if (apiKey !== catalogKey) {
@@ -324,6 +331,7 @@ function createCatalogConfig(options                     = {})
 				catalogKey = apiKey;
 				credentialRevision++;
 				catalog = cloneCatalog(OFFLINE_MODELS);
+				verified = false;
 			}
 			const revision = credentialRevision;
 			if (!context.allowNetwork || context.signal.aborted || typeof fetchImpl !== "function") {
@@ -341,7 +349,7 @@ function createCatalogConfig(options                     = {})
 			}
 
 			await context.publish({ update: () => {
-				if (revision === credentialRevision && !context.signal.aborted) catalog = knownChatModels(ids);
+				if (revision === credentialRevision && !context.signal.aborted) { catalog = knownChatModels(ids); verified = true; }
 			} });
 		},
 	};

@@ -206,6 +206,8 @@ interface ProcessLike {
 
 interface Pending {
 	resolve(value: Record<string, unknown>): void;
+	/** The command that produced this reply, so a startup reply is applied synchronously. */
+	command?: string;
 }
 
 interface PendingQuery {
@@ -246,6 +248,15 @@ interface LiveTask {
 	loginOnly?: true;
 	/** Models this run already used or tried, so a chain never loops. */
 	triedModels?: Set<string>;
+	/** True once a usable startup identity landed: a concrete model ref, or the explicit model:null known-default. Failed/model-less replies never set it. */
+	startupModelResolved?: boolean;
+	/** Unusable startup get_state replies seen; bounded by MAX_STARTUP_STATE_ATTEMPTS. */
+	startupStateFailures?: number;
+	/** Startup identity attempts exhausted without establishing who the inherited model is. */
+	startupIdentityExhausted?: boolean;
+	/** A fallback switch deferred until the startup identity arrives; see fallBack. */
+	fallbackDeferred?: boolean;
+	fallbackDeferredInitial?: boolean;
 	observations?: ChildObservationBuffer;
 	observationGuard?: () => boolean;
 	observationPreparation?: () => boolean;
@@ -295,6 +306,8 @@ const FILE_MODE = 0o600;
 // UTF-8 bytes, not characters: argv size is what kills the child on macOS.
 export const MAX_INLINE_INSTRUCTIONS_BYTES = 1000;
 const MAX_TRANSPORT_PREFIX_CHARS = 64;
+/** Bounded startup get_state identity attempts (initial send plus retries) before an inherited model is declared unidentifiable. */
+const MAX_STARTUP_STATE_ATTEMPTS = 3;
 const CHILD_MARKER = "GENTLE_PI_AGENTS_CHILD";
 const IPC_MARKER = "GENTLE_PI_AGENTS_OWNED_IPC";
 /** Forwarded to the child only when a declared `bash_background` admitted its policy (#2266). */
@@ -1392,7 +1405,7 @@ export class AgentRunner {
 			live.stderrTail = tail.length > STDERR_TAIL_MAX ? tail.slice(-STDERR_TAIL_MAX) : tail;
 		});
 		void this.send(id, { type: "get_state" }).then((response) => {
-			const data = response.data as { sessionFile?: unknown; model?: { provider?: unknown; id?: unknown } | null; thinkingLevel?: unknown } | undefined;
+			const data = response.data as { sessionFile?: unknown; thinkingLevel?: unknown } | undefined;
 			if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return;
 			const switching = !!live.triedModels?.size;
 			const resolved: Partial<TaskRecord> = {};
@@ -1401,10 +1414,6 @@ export class AgentRunner {
 			if (switching) {
 				if (resolved.sessionPath) this.store.update(id, { sessionPath: resolved.sessionPath });
 				return;
-			}
-			if (data.model === null) resolved.model = "default";
-			else if (typeof data.model?.provider === "string" && data.model.provider && typeof data.model.id === "string" && data.model.id) {
-				resolved.model = formatModelRef({ provider: data.model.provider, id: data.model.id });
 			}
 			if (typeof data.thinkingLevel === "string" && ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(data.thinkingLevel)) resolved.thinking = data.thinkingLevel;
 			this.store.update(id, resolved);
@@ -1416,6 +1425,30 @@ export class AgentRunner {
 			}
 			if (!live.terminal && this.live.get(id) === live && this.canAdvanceLastStep(id, ["starting", "pi ready"])) this.store.update(id, { lastStep: "prompt accepted" });
 		});
+	}
+
+	// The received startup model lands as its reply arrives, before a later event in
+	// the same stdout chunk (such as the terminal error that selects a fallback) can
+	// read the record; the rest of the launch reply still applies in its microtask.
+	// Returns true only when the reply established an identity: a concrete model
+	// ref, or the explicit model:null known-default. A failed or model-less reply
+	// establishes nothing and returns false, so callers never mistake it for a
+	// genuine no-model report.
+	private applyStartupModel(id: string, live: LiveTask, response: Record<string, unknown>): boolean {
+		const data = response.data as { model?: { provider?: unknown; id?: unknown } | null } | undefined;
+		if (response.success !== true || live.terminal || this.live.get(id) !== live || !data) return false;
+		// Once a fallback switch has begun, the startup model is stale: the
+		// record already names the switched model, and reverting it would
+		// reselect the tried primary. Mirrors the switching guard in the
+		// asynchronously applied get_state reply below.
+		if (live.triedModels?.size) return false;
+		let model: string | undefined;
+		if (data.model === null) model = "default";
+		else if (typeof data.model?.provider === "string" && data.model.provider && typeof data.model.id === "string" && data.model.id) {
+			model = formatModelRef({ provider: data.model.provider, id: data.model.id });
+		}
+		if (model !== undefined) this.store.update(id, { model });
+		return model !== undefined;
 	}
 
 	// A late get_state/prompt reply must never overwrite a stage that a child
@@ -1498,6 +1531,21 @@ export class AgentRunner {
 		const current = task?.model && task.model !== "default" ? task.model : request.model ? formatModelRef(request.model) : undefined;
 		if (live.loginOnly && !current?.startsWith("antigravity/")) return false;
 		const tried = (live.triedModels ??= new Set());
+		// An inherited model whose get_state reply has not arrived yet is
+		// unidentified: entering the chain on the placeholder could select the
+		// first chain entry, which may be the very model that just failed, and
+		// nothing would record that model as tried or cooled down. Defer the
+		// switch until the reply lands (receive retries it then; the stall
+		// watchdog bounds the wait if the reply never comes).
+		if (current === undefined && !live.startupModelResolved) {
+			// Identity attempts exhausted without ever establishing the inherited
+			// model: settling failed beats guessing a chain entry that may be the
+			// very model that just failed.
+			if (live.startupIdentityExhausted) return false;
+			live.fallbackDeferred = true;
+			live.fallbackDeferredInitial = initial;
+			return true;
+		}
 		if (current) {
 			tried.add(current);
 			if (live.loginOnly) cooldown.markLogin(current, now, request.parentSessionId);
@@ -1506,7 +1554,14 @@ export class AgentRunner {
 		// The next selectable step: one with a provider, untried and not cooling down.
 		const next = () => {
 			for (;;) {
-				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried, sessionId: request.parentSessionId });
+				// An unresolved current here is the established known-default (the startup
+				// model reported model:null), never an unidentified inherited model: those
+				// defer above or exhaust to failure. It must not reach
+				// pickModel as "inherit and usable": with an empty tried set that returns a
+				// non-fallback pick and settlement would fail the task without trying the
+				// chain. The sentinel marks the unknown current as already tried, so
+				// pickModel walks the chain for its first untried, available step.
+				const pick = pickModel(current, chain, { cooldown, now: this.deps.now(), tried: current === undefined ? new Set([...tried, ""]) : tried, sessionId: request.parentSessionId });
 				if (!pick?.fallback || !pick.model) return undefined;
 				tried.add(pick.model);
 				if (parseModelRef(pick.model)?.provider) return pick;
@@ -1572,7 +1627,7 @@ export class AgentRunner {
 		live.nextId += 1;
 		const requestId = `r${live.nextId}`;
 		return new Promise((resolve) => {
-			live.pending.set(requestId, { resolve });
+			live.pending.set(requestId, { resolve, command: typeof command.type === "string" ? command.type : undefined });
 			this.write(live, { id: requestId, ...command });
 		});
 	}
@@ -1743,6 +1798,38 @@ export class AgentRunner {
 			const pending = typeof raw.id === "string" ? live.pending.get(raw.id) : undefined;
 			if (pending) {
 				live.pending.delete(raw.id as string);
+				if (pending.command === "get_state") {
+					if (this.applyStartupModel(id, live, raw)) {
+						live.startupModelResolved = true;
+						if (live.fallbackDeferred) {
+							live.fallbackDeferred = false;
+							const deferredInitial = live.fallbackDeferredInitial === true;
+							live.fallbackDeferredInitial = false;
+							if (!this.fallBack(id, request, live, deferredInitial)) {
+								const failed = this.store.get(id);
+								this.settleOrDrain(id, TASK_STATUS.FAILED, failed?.error ?? "assistant settled without a final report", live);
+							}
+						}
+					} else if (!live.startupModelResolved && !live.startupIdentityExhausted && !request.model) {
+						// Inherited model, unusable reply: identity is still unknown, so a
+						// deferred recovery must not be released onto the chain. Retry the
+						// state read a bounded number of times; on exhaustion settle the
+						// deferred recovery failed (fallBack itself refuses exhausted
+						// identities, so no chain entry is ever guessed blind).
+						live.startupStateFailures = (live.startupStateFailures ?? 0) + 1;
+						if (live.startupStateFailures < MAX_STARTUP_STATE_ATTEMPTS) {
+							void this.send(id, { type: "get_state" });
+						} else {
+							live.startupIdentityExhausted = true;
+							if (live.fallbackDeferred) {
+								live.fallbackDeferred = false;
+								live.fallbackDeferredInitial = false;
+								const failed = this.store.get(id);
+								this.settleOrDrain(id, TASK_STATUS.FAILED, failed?.error ?? "assistant settled without a final report", live);
+							}
+						}
+					}
+				}
 				pending.resolve(raw);
 			}
 			return;

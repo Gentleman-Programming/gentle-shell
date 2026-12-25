@@ -3494,6 +3494,150 @@ test("a subagent that runs out of quota switches its child to the next model in 
 	assert.equal(done.result, "done on the fallback");
 });
 
+test("an inherited-model child settled in the same chunk as its get_state reply still attempts the configured fallback", async () => {
+	const fallbacks: Array<{ from: string; to: string; category: string }> = [];
+	const h = harness({ state: { model: { provider: "fb-inherited", id: "primary" } }, hold: (command) => command.type === "get_state", onFallback: (_task, change) => { fallbacks.push({ from: change.from, to: change.to, category: change.category }); } });
+	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "fb-inherited/primary" }, { model: "fb-next/second" }] }));
+	await tick();
+	assert.equal(h.store.get(task.id)?.model, "default", "the held get_state reply has not been applied yet");
+	const child = h.children[0]!;
+	const getState = child.written.find((command) => command.type === "get_state");
+	assert.ok(getState, "get_state was sent at launch");
+	const chunk = [
+		{ type: "response", id: getState.id, command: "get_state", success: true, data: { sessionFile: "/sessions/child.jsonl", model: { provider: "fb-inherited", id: "primary" } } },
+		{ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "402 insufficient_balance: credits exhausted" }] },
+		{ type: "agent_settled" },
+	].map((value) => JSON.stringify(value)).join("\n") + "\n";
+	(child.child.stdout as PassThrough).write(chunk);
+	for (let i = 0; i < 6; i++) await tick();
+	assert.notEqual(h.store.get(task.id)?.status, TASK_STATUS.FAILED, "the task is still alive for the fallback");
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model").map((command) => [command.provider, command.modelId]), [["fb-next", "second"]], "the eligible quota failure attempts the next configured model instead of reselecting the inherited primary");
+	assert.deepEqual(fallbacks, [{ from: "fb-inherited/primary", to: "fb-next/second", category: "quota" }]);
+	assert.equal(h.store.get(task.id)?.model, "fb-next/second");
+	const cooled = harness({ state: {} });
+	const cooledTask = cooled.runner.run(request({ model: { provider: "fb-inherited", id: "primary" }, fallbacks: [{ model: "fb-next/second" }] }));
+	await tick();
+	const cooledArgs = cooled.spawnOptions[0]!.args;
+	assert.equal(cooledArgs[cooledArgs.indexOf("--model") + 1], "fb-next/second:high", "the exhausted inherited primary is cooling down for later launches");
+	cooled.runner.cancel(cooledTask.id);
+	await tick();
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done on the fallback" }], stopReason: "stop" }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "done on the fallback");
+});
+
+test("an inherited-model child whose get_state reports no model still walks the chain through the unresolved sentinel", async () => {
+	const h = harness({ state: { model: null }, hold: (command) => command.type === "get_state" });
+	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "fb-nomodel/first" }, { model: "fb-nomodel/second" }] }));
+	await tick();
+	const child = h.children[0]!;
+	const getState = child.written.find((command) => command.type === "get_state");
+	assert.ok(getState, "get_state was sent at launch");
+	const chunk = [
+		{ type: "response", id: getState.id, command: "get_state", success: true, data: { sessionFile: "/sessions/child.jsonl", model: null } },
+		{ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "402 insufficient_balance: credits exhausted" }] },
+		{ type: "agent_settled" },
+	].map((value) => JSON.stringify(value)).join("\n") + "\n";
+	(child.child.stdout as PassThrough).write(chunk);
+	for (let i = 0; i < 6; i++) await tick();
+	assert.notEqual(h.store.get(task.id)?.status, TASK_STATUS.FAILED, "the task is still alive for the fallback");
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model").map((command) => [command.provider, command.modelId]), [["fb-nomodel", "first"]], "with no reported model, the sentinel picks the first chain step");
+	assert.equal(h.store.get(task.id)?.model, "fb-nomodel/first");
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done on the fallback" }], stopReason: "stop" }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "done on the fallback");
+});
+
+test("a late get_state reply after a fallback switch does not overwrite the switched model", async () => {
+	const h = harness({ state: {}, hold: (command) => command.type === "get_state" });
+	const task = h.runner.run(request({ model: { provider: "late-a", id: "one" }, fallbacks: [{ model: "late-b/two" }] }));
+	await tick();
+	const child = h.children[0]!;
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "402 insufficient_balance: credits exhausted" }] });
+	child.emit({ type: "agent_settled" });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.equal(h.store.get(task.id)?.model, "late-b/two", "the quota failure switched to the fallback before the held get_state reply arrived");
+	const getState = child.written.find((command) => command.type === "get_state");
+	assert.ok(getState, "get_state was sent at launch");
+	child.emit({ type: "response", id: getState.id, command: "get_state", success: true, data: { sessionFile: "/sessions/child.jsonl", model: { provider: "late-a", id: "one" }, thinkingLevel: "low" } });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.equal(h.store.get(task.id)?.model, "late-b/two", "a late startup reply must not revert the switched model");
+	assert.equal(h.store.get(task.id)?.thinking, "high", "a late startup reply must not revert the switched thinking level");
+	assert.equal(h.store.get(task.id)?.sessionPath, "/sessions/child.jsonl", "the session path from the late reply still lands");
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done on the fallback" }], stopReason: "stop" }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "done on the fallback");
+});
+
+test("an inherited-model failure before the get_state identity arrives does not recover onto that same model", async () => {
+	const h = harness({ state: {}, hold: (command) => command.type === "get_state" });
+	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "cr-inh/primary" }, { model: "cr-next/second" }] }));
+	await tick();
+	const child = h.children[0]!;
+	const getState = child.written.find((command) => command.type === "get_state");
+	assert.ok(getState, "get_state was sent at launch");
+	// The inherited model fails (quota) before its get_state identity has arrived,
+	// and the profile chain's first entry is that same inherited model.
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "402 insufficient_balance: credits exhausted" }] });
+	child.emit({ type: "agent_settled" });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model"), [], "no recovery switch may be selected before the failed model's identity is known");
+	assert.notEqual(h.store.get(task.id)?.status, TASK_STATUS.FAILED, "the task waits for the startup identity instead of settling failed");
+	child.emit({ type: "response", id: getState.id, command: "get_state", success: true, data: { sessionFile: "/sessions/child.jsonl", model: { provider: "cr-inh", id: "primary" } } });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model").map((command) => [command.provider, command.modelId]), [["cr-next", "second"]], "once identified, the failed inherited model is excluded and the next chain entry is selected");
+	assert.equal(h.store.get(task.id)?.model, "cr-next/second");
+	assert.equal(h.store.get(task.id)?.fallbackFrom, "cr-inh/primary");
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "done on the fallback" }], stopReason: "stop" }] });
+	child.emit({ type: "agent_settled" });
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED);
+	assert.equal(done.result, "done on the fallback");
+	// The failed inherited model was recorded as tried and cooled down, so a later
+	// launch pinned to it starts on the next entry instead of retrying it.
+	const cooled = harness({ state: {} });
+	const cooledTask = cooled.runner.run(request({ model: { provider: "cr-inh", id: "primary" }, fallbacks: [{ model: "cr-next/second" }] }));
+	await tick();
+	const cooledArgs = cooled.spawnOptions[0]!.args;
+	assert.equal(cooledArgs[cooledArgs.indexOf("--model") + 1], "cr-next/second:high", "the identified failed model cools down for later launches");
+	cooled.runner.cancel(cooledTask.id);
+	await tick();
+});
+
+test("a failed get_state reply does not resolve the inherited identity or recover onto the inherited model", async () => {
+	const h = harness({ state: {}, hold: (command) => command.type === "get_state" });
+	const task = h.runner.run(request({ model: undefined, fallbacks: [{ model: "cr2-inh/primary" }, { model: "cr2-next/second" }] }));
+	await tick();
+	const child = h.children[0]!;
+	const getStates = () => child.written.filter((command) => command.type === "get_state");
+	// Quota failure settles before any identity arrives; the first chain entry is
+	// the inherited model itself, so recovery must never select it blind.
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "402 insufficient_balance: credits exhausted" }] });
+	child.emit({ type: "agent_settled" });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.deepEqual(child.written.filter((command) => command.type === "set_model"), [], "no switch is selected before the inherited identity is known");
+	// Every get_state reply fails: identity never establishes, retries are bounded,
+	// and the deferred recovery settles failed instead of guessing the chain head.
+	for (let attempt = 0; attempt < 6; attempt++) {
+		const reply = getStates().at(-1);
+		assert.ok(reply, "a get_state attempt is in flight");
+		child.emit({ type: "response", id: reply.id, command: "get_state", success: false, error: "state unavailable" });
+		for (let i = 0; i < 6; i++) await tick();
+		assert.deepEqual(child.written.filter((command) => command.type === "set_model"), [], "a failed get_state reply must not release recovery onto the chain head");
+		if (h.store.get(task.id)?.status === "failed") break;
+	}
+	const done = await h.runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.FAILED, "retry exhaustion settles the deferred recovery failed");
+	assert.match(done.error ?? "", /quota/, "the original terminal error is preserved");
+	assert.equal(getStates().length, 3, "identity attempts are bounded (initial send plus two retries)");
+});
+
 test("errors another model would repeat, or an exhausted chain, fail the subagent as before", async () => {
 	const context = harness({ state: {} });
 	const contextTask = context.runner.run(request({ model: { provider: "fb-d", id: "one" }, fallbacks: [{ model: "fb-e/two" }] }));

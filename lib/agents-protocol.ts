@@ -240,7 +240,12 @@ const ERROR_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 // (quota and context errors often arrive as 429 or 400).
 const ERROR_KEYWORDS: ReadonlyArray<readonly [TerminalErrorCategory, RegExp]> = [
 	[TERMINAL_ERROR_CATEGORY.CONTEXT_LENGTH, /context.?length|context.?window|maximum context|prompt is too long|too many tokens/i],
-	[TERMINAL_ERROR_CATEGORY.QUOTA, /quota|billing|out of budget|usage.?limit|credit balance/i],
+	[TERMINAL_ERROR_CATEGORY.QUOTA, /quota|billing|out of budget|usage.?limit|credit balance|insufficient.?balance|monthly.?cap.?reached|used this period'?s credits/i],
+	// Login prose is deliberately not a generic AUTH keyword: main added a
+	// bridge-specific exact-match (ANTIGRAVITY_LOGIN_ERROR -> auth + loginOnly,
+	// provider/session scoped) that generic login text would preempt, losing
+	// loginOnly and structured-diagnostic precedence. The PR's #3868 case is
+	// that exact string, so it still classifies AUTH through that path.
 	[TERMINAL_ERROR_CATEGORY.AUTH, /unauthori[sz]ed|forbidden|authenticat|api.?key|permission.?denied/i],
 	[TERMINAL_ERROR_CATEGORY.RATE_LIMIT, /rate.?limit|too many requests/i],
 	[TERMINAL_ERROR_CATEGORY.TIMEOUT, /time.?out|timed out|deadline exceeded/i],

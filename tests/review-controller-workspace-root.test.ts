@@ -903,6 +903,86 @@ test("workspaceRoot fails closed before any native call for invalid target paths
 	assert.equal(nativeCalls, 0);
 });
 
+test("blank workspaceRoot falls back to session cwd or remembered lineage root (#1648)", async (t) => {
+	const sessionCwd = repository(t);
+	const worktree = addWorktree(t, sessionCwd, "feat-blank-root");
+	const worktreeRoot = realpathSync(worktree);
+	const binding = providerRoleBinding("blank-root-lineage");
+	const observedCwds: string[] = [];
+	const native = fakeNative({
+		targetStatus: async (request) => {
+			observedCwds.push(request.cwd);
+			return { ...targetStatusFixture({ lineageId: request.lineageId }), nextTransition: { kind: "collect", reasonCode: "provider_role_required", collect: { inputs: [binding] } } } as unknown as ReviewStatusV3;
+		},
+		assess: async (request) => {
+			observedCwds.push(request.cwd);
+			throw new Error("fixture assess stop");
+		},
+		captureProviderRole: async () => ({
+			schema: "gentle-ai.review-last-event-closure/v1",
+			operation: "review/capture-validation",
+			lineageId: "blank-root-lineage",
+			state: "approved",
+			storeRevision: `sha256:${"a".repeat(64)}`,
+		}),
+	});
+	const { controller } = runtime(native);
+
+	for (const blank of ["", "   "]) {
+		for (const params of [
+			__testing.parseReviewControllerParameters({ operation: "inspect", workspaceRoot: blank }),
+			__testing.parseReviewControllerParameters({ operation: "assess", workspaceRoot: blank }),
+			__testing.parseReviewControllerParameters({ operation: "status", workspaceRoot: blank }),
+			__testing.parseReviewControllerParameters({ operation: "select-intended-untracked", selectionBinding: "b1", intendedUntracked: [], workspaceRoot: blank }),
+			__testing.parseReviewCaptureParameters({ lineageId: "l1", collectBinding: "{}", workspaceRoot: blank }),
+			__testing.parseReviewCaptureGroupParameters({ lineageId: "l1", collectBindings: ["{}"], workspaceRoot: blank }),
+		]) {
+			assert.equal("workspaceRoot" in params, false);
+		}
+		for (const operation of ["inspect", "assess", "status"] as const) {
+			const res = await controller.execute(`blank-${operation}`, { operation, workspaceRoot: blank }, undefined, undefined, context(sessionCwd));
+			assert.equal("workspace_root" in (res.details as Record<string, unknown>), false);
+		}
+		const ack = await controller.execute(
+			"blank-ack",
+			{ operation: "acknowledge-approved", lineageId: "blank-root-lineage", transition: "x", workspaceRoot: blank },
+			undefined,
+			undefined,
+			context(sessionCwd),
+		);
+		const ackDetails = ack.details as { next_action?: string };
+		assert.equal(ackDetails.next_action?.includes("workspaceRoot"), false);
+		const captured = await __testing.executeReviewCaptureOperation(
+			{ lineageId: "blank-root-lineage", workspaceRoot: blank, collectBinding: JSON.stringify(binding) },
+			sessionCwd,
+			native,
+		);
+		assert.equal(captured.outcome, "native-last-event-closure");
+	}
+	assert.equal(observedCwds.length >= 8, true);
+	assert.equal(observedCwds.every((cwd) => cwd === sessionCwd), true);
+
+	const candidateViews = new CandidateViewRegistry();
+	const view = candidateViews.create({ contributorRoot: worktreeRoot });
+	candidateViews.bindCurrent({ token: view.token, lineageId: "remembered-blank-root", selectedLenses: ["review-reliability"] });
+	const boundStatus = await __testing.executeReviewControllerOperation(
+		{ operation: "status", lineageId: "remembered-blank-root", workspaceRoot: "" },
+		sessionCwd,
+		native,
+		undefined,
+		candidateViews,
+	);
+	assert.equal(boundStatus.workspace_root, worktreeRoot);
+	candidateViews.cleanupTerminal("remembered-blank-root", "approved", worktreeRoot);
+
+	for (const bad of [null, 123]) {
+		assert.throws(
+			() => __testing.parseReviewControllerParameters({ operation: "inspect", workspaceRoot: bad }),
+			/must be a string/,
+		);
+	}
+});
+
 function providerRoleBinding(lineageId: string) {
 	return {
 		name: "provider_targeted_validator",

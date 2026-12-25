@@ -552,6 +552,21 @@ most 32 opted-in sessions. Past those bounds a message is rejected as
 no per-peer rate limit beyond those bounds. A session's calls to its own daemon
 fail after 2 seconds without an answer.
 
+Large messages (in progress, #3664 F1): on the wire, a message over 4096 bytes
+travels as a manifest, `POST /api/intercom/manifests` with `{to, messageId,
+totalParts, totalBytes, sha256}`, then its numbered parts, `POST
+/api/intercom/parts` with `{messageId, index, data}`: every part but the last
+carries exactly 48 KiB, base64. The receiving bridge refuses a manifest over its
+per-message cap (1 MiB by default, `413 too_large`) or past 2 incomplete
+messages per sender and 8 in total (`409 busy`) before any part travels; drops
+a duplicate part (`200 duplicate`) and an out-of-range or wrong-length one (`400
+invalid_part`); and hands the text to the same admission as a send only once
+every part arrived and the sha256 of the assembled bytes matches (`422
+checksum_mismatch` otherwise). An incomplete message is dropped with its parts
+2 minutes after its manifest (a later part answers `410 unknown_message`).
+The inbox still admits at most 4096 bytes per message, and no session sends
+larger ones yet.
+
 A session's alias is 1 to 32 characters: letters, digits, spaces, dots,
 underscores and dashes, starting with a letter or digit (`Backend`,
 `Front end 2`). Opting in with any other alias is refused. The charset rules out

@@ -47,11 +47,13 @@ export class DesktopIntercomSessionBridge {
 		if (!action) return { ok: false, error: INVALID };
 		if (!context) return { ok: false, error: UNAVAILABLE };
 		try {
+			// Each request brings its own context object; the session is its manager.
+			const session = context.sessionManager;
 			let pending: Promise<DesktopIntercomResult> | undefined;
 			this.pi.events.emit(DESKTOP_INTERCOM_SESSION_CHANNEL, { context, action, respond: (result) => { pending ??= result; } } satisfies DesktopIntercomRequest);
 			const result = await pending;
 			// A session replaced meanwhile: its answer says nothing about the one now attached.
-			if (!result || this.host !== context) return { ok: false, error: UNAVAILABLE };
+			if (!result || this.host?.sessionManager !== session) return { ok: false, error: UNAVAILABLE };
 			if ("state" in result) return { ok: true, data: { ...result.state } };
 			return { ok: false, error: { code: result.noDaemon ? "intercom_daemon_unavailable" : "session_intercom_refused", message: result.refused } };
 		} catch {

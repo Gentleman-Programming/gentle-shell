@@ -945,6 +945,10 @@ test("session_intercom does what /gentle:intercom does for the app, and nothing 
 	assert.equal(toolOn(), true);
 	assert.deepEqual([await call({ action: "on", alias: "Backend" }), await call({ action: "state" })], [on, on], "asking again changes nothing");
 	assert.deepEqual(await call({ action: "on", alias: "Other" }), { ok: false, error: { code: "session_intercom_refused", message: "Intercom is already on as Backend; run /gentle:intercom off first." } });
+	const during = async (other: typeof context) => { const asked = call({ action: "state" }); bridge.attach(other); return asked; };
+	assert.deepEqual(await during(host.session.extensionRunner.createContext()), on, "another request of this session arrived meanwhile");
+	assert.equal((await during({ ...context, sessionManager: {} } as never) as { error: { code: string } }).error.code, "session_intercom_unavailable", "the session was replaced meanwhile");
+	bridge.attach(context);
 	assert.deepEqual([await call({ action: "off" }), await call({ action: "off" }), await listed(), toolOn()], [OFF, OFF, [], false]);
 	host.setPermissionMode("yolo");
 	await call({ action: "on", alias: "Backend" });

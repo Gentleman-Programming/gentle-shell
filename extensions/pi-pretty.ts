@@ -7,9 +7,8 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { registerHooks } from "node:module";
-import { pathToFileURL } from "node:url";
 import { bundledGentlePiAgentHome } from "../lib/agent-home.ts";
 import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
 import { keepNativeWorkingRow, shellEnabled } from "../lib/shell-bar.ts";
@@ -23,25 +22,32 @@ type PiPrettyExtension = (pi: unknown, deps?: unknown) => unknown;
 
 let piPrettyExtensionPromise: Promise<PiPrettyExtension> | undefined;
 
+// Reuse is optional: a file that cannot be read is just not a match.
+function fileIdentity(path: string | URL): string | undefined {
+	try {
+		const { dev, ino } = statSync(path, { bigint: true });
+		return `${dev}:${ino}`;
+	} catch {
+		return undefined;
+	}
+}
+
 // Native imports inside pi-pretty bypass Pi's extension aliases. Reuse the
-// running CLI's bundle only for pi-pretty's own copy of that exact SDK.
+// running CLI's bundle only for pi-pretty's own copy of that exact SDK. The CLI
+// is matched as a file, because argv keeps the link Pi was started from.
 function prettySdkHook() {
-	if (process.platform !== "win32" || !process.argv[1]) return;
 	const mode = process.argv.indexOf("--mode", 2);
 	if (mode < 0 || !isInteractiveRpcHost(process.argv[mode + 1] ?? "")) return;
-	const cli = pathToFileURL(process.argv[1]);
-	if (!cli.pathname.endsWith("/@earendil-works/pi-coding-agent/dist/bundle/cli.js")) return;
-	const bundle = new URL("./index.js", cli);
-	if (!existsSync(bundle)) return;
-	const sdk = new URL("../index.js", cli).href;
+	const running = process.argv[1] && fileIdentity(process.argv[1]);
+	if (!running) return;
 	const prettyDir = new URL(".", import.meta.resolve("@heyhuynhgiabuu/pi-pretty")).href;
 	return registerHooks({
 		resolve(specifier, context, next) {
 			const resolved = next(specifier, context);
-			if (specifier === "@earendil-works/pi-coding-agent" && resolved.url === sdk && context.parentURL?.startsWith(prettyDir)) {
-				return next(bundle.href, context);
-			}
-			return resolved;
+			if (specifier !== "@earendil-works/pi-coding-agent" || !context.parentURL?.startsWith(prettyDir)) return resolved;
+			const bundle = new URL("./bundle/index.js", resolved.url);
+			if (fileIdentity(new URL("./cli.js", bundle)) !== running || !existsSync(bundle)) return resolved;
+			return next(bundle.href, context);
 		},
 	});
 }

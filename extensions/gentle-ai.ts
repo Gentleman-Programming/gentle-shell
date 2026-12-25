@@ -163,6 +163,7 @@ import { createSessionProfileIntegration, hasPendingSessionProfileSelection, rea
 import { publishSessionProfileOutcome, readSessionProfileAuthority, requireSessionProfileAuthority } from "../lib/session-profile-authority.ts";
 import { createSessionProfileStartupBind, isSessionProfileFamilyEntry, type SessionProfileStartupState } from "../lib/session-profile-persistence.ts";
 import type { SessionProfileAppendOutcome, SessionProfileAttachment } from "../lib/session-profile-append-controller.ts";
+import { isSessionOwnStart } from "../lib/session-own-start.ts";
 import { freezeSessionProfileAtOwnStart, presentsEditedSnapshot, profileFollowEnabled, readFrozenDefaultOrchestrator, readSessionProfileOwnStartup, resolveInheritedProfile, resolveSessionProfile, sessionProfileLabel, sessionProfileModelProfiles, sessionProfileRoutingAt, setFrozenDefaultOrchestrator } from "../lib/session-profile-freeze.ts";
 import {
 	applyOrchestratorSettings,
@@ -8357,27 +8358,6 @@ async function handleProfilesClear(ctx: ExtensionContext): Promise<void> {
 	// only a still-active command reports the missing attachment.
 	if (selected === undefined && isCommandContextActive(ctx))
 		ctx.ui.notify("el Gentleman cannot clear the session profile: the current session attachment is unavailable. Nothing was changed.", "warning");
-}
-
-/**
- * Whether this `session_start` is the session's own start (gentle-shell#2742,
- * section 3). Pi has no new-session flag: "startup" also opens an existing
- * session file, and a reload or resume restarts a session that already began.
- * Before `session_start`, Pi records the model and thinking level of a session
- * without a conversation, a new one included, so an own start holds at most
- * that one pair. A profile record, any other entry, or an earlier pair means
- * the session started before, and its startup state stays unknown.
- */
-function isSessionOwnStart(event: { reason: string }, manager: ExtensionContext["sessionManager"]): boolean {
-	if (event.reason !== "startup" && event.reason !== "new") return false;
-	const seen = new Set<string>();
-	for (const entry of manager.getEntries()) {
-		// Pi can record the CLI session name before emitting session_start.
-		if (entry.type === "session_info") continue;
-		if ((entry.type !== "model_change" && entry.type !== "thinking_level_change") || seen.has(entry.type)) return false;
-		seen.add(entry.type);
-	}
-	return true;
 }
 
 /**

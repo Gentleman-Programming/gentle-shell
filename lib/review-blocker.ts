@@ -38,7 +38,7 @@ export function withReviewBlocker(result: Record<string, unknown>): Record<strin
 	if (nativeAction !== "stop" && transition.kind !== "stop" && (result.outcome === "native-status-unsupported" || result.outcome === "request-context-unsupported" || failure.kind === "relay-unavailable" || failure.kind === "handshake-refused" || result.outcome === "pi-host-relay-handshake-refused" || result.outcome === "pi-host-relay-unavailable" || result.outcome === "pi-host-relay-transport-unavailable")) {
 		return diagnose("provider-capability", "user", "Check the package-selected native provider, its supported capabilities and the host handshake; reload the host after a supported installation change. Escalate only if the required capability is still unavailable.");
 	}
-	if (result.outcome === "native-status-package-binary-missing" || native.code === "managed_assets_outdated") {
+	if (result.outcome === "native-status-package-binary-missing" || result.outcome === "review-contract-unavailable" || native.code === "managed_assets_outdated") {
 		return diagnose("configuration", "user", "Use the returned installation or managed-asset remediation. Keep any provider stop and authorization requirements in force.");
 	}
 	if (["reviewer-config-invalid", "reviewer-model-not-found", "reviewer-thinking-invalid"].includes(String(failure.kind))) {

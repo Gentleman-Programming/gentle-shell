@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 const root = new URL("../", import.meta.url);
@@ -62,5 +62,17 @@ test("review-repository-windows gates two Windows parts that run every suite onc
 	};
 	for (const [part, names] of Object.entries(suites)) {
 		for (const name of names) assert.deepEqual(stepConditions(parts, `tests/${name}.test.ts`), [`matrix.part == '${part}'`], name);
+	}
+});
+
+test("agent runtime runs on Windows only, because pnpm test selects its suites on Ubuntu", () => {
+	const runtime = job("agent-runtime");
+	assert.match(runtime, /^    name: agent runtime \(\$\{\{ matrix\.os \}\}\)$/m);
+	assert.match(runtime, /^        os: \[windows-latest\]$/m);
+	const suites = /AGENT_RUNTIME_TESTS: >-\n((?: {4}.+\n)+)/.exec(workflow)?.[1].trim().split(/\s+/) ?? [];
+	assert.ok(suites.length > 0);
+	for (const suite of suites) {
+		assert.match(suite, /^tests\/[^/]+\.test\.ts$/, `${suite} matches the glob of pnpm test`);
+		assert.ok(existsSync(new URL(suite, root)), suite);
 	}
 });

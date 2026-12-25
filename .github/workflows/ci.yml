@@ -13,7 +13,8 @@ concurrency:
 permissions:
   contents: read
 
-# Suites that run on the three systems: macOS runs them in its single job.
+# Suites that run on the three systems: macOS runs them in its single job, and
+# Ubuntu runs the agent runtime ones with the rest of `pnpm test`.
 env:
   AGENT_RUNTIME_TESTS: >-
     tests/review-host-relay-bounds.test.ts tests/reviewer-profile-fallback.test.ts
@@ -40,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4

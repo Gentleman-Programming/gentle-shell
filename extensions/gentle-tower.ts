@@ -52,7 +52,6 @@ const ACTION_LABEL: Record<TowerSessionAction["type"], string> = { message: "del
 export interface RunGentleAiDeps {
 	env?: NodeJS.ProcessEnv;
 	resolveBinary?: () => string;
-	isolationEnv?: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
 	execFile?: (
 		file: string,
 		args: readonly string[],
@@ -71,7 +70,7 @@ export function runGentleAi(args: string[], cwd: string, deps: RunGentleAiDeps =
 			return;
 		}
 		const env: NodeJS.ProcessEnv = {
-			...(deps.isolationEnv ?? gentleAiIsolationEnv)(deps.env ?? process.env),
+			...gentleAiIsolationEnv(deps.env ?? process.env),
 			GENTLE_AI_NO_SELF_UPDATE: "1",
 		};
 		const run = deps.execFile ?? execFile;

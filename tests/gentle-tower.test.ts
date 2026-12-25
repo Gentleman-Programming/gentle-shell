@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createTowerPublisher, runGentleAi } from "../extensions/gentle-tower.ts";
+import { GENTLE_SHELL_CONFIG_HOME_ENV } from "../lib/gentle-shell-bundled.ts";
 import { readTowerSnapshots } from "../lib/tower-hub.ts";
 import { TODO_PROGRESS_EVENT } from "../lib/shell-todo.ts";
 import { startTowerServer } from "../lib/tower-server.ts";
@@ -579,11 +580,14 @@ test("a raise is decided on the action's own read, even when an earlier late wri
 
 test("runGentleAi resolves the pinned binary, isolates env with no self-update, and hides the Windows console", async () => {
 	const calls: Array<{ file: string; args: readonly string[]; options: Record<string, unknown> }> = [];
-	const baseEnv: NodeJS.ProcessEnv = { PATH: "/usr/bin", CUSTOM_FLAG: "yes" };
+	const baseEnv: NodeJS.ProcessEnv = {
+		PATH: "/usr/bin",
+		CUSTOM_FLAG: "yes",
+		[GENTLE_SHELL_CONFIG_HOME_ENV]: "/os-home/.gentle-shell/gentle-ai",
+	};
 	const out = await runGentleAi(["review", "mode", "status", "--json"], "/work/repo", {
 		env: baseEnv,
 		resolveBinary: () => "/pkg/.gentle-ai/v5.4.0/gentle-ai",
-		isolationEnv: (env) => ({ ...env, GENTLE_AI_HOME: "/prefix/gentle-ai" }),
 		execFile: (file, args, options, cb) => {
 			calls.push({ file, args, options: options as Record<string, unknown> });
 			cb(null, '{"status":{"effective":"on"}}');
@@ -596,10 +600,12 @@ test("runGentleAi resolves the pinned binary, isolates env with no self-update, 
 	assert.equal(calls[0].options.cwd, "/work/repo");
 	assert.equal(calls[0].options.windowsHide, true);
 	const passedEnv = calls[0].options.env as NodeJS.ProcessEnv;
-	assert.equal(passedEnv.GENTLE_AI_HOME, "/prefix/gentle-ai");
+	assert.equal(passedEnv.GENTLE_AI_PI_CONFIG_DIR, "/os-home/.gentle-shell/gentle-ai");
+	assert.equal(passedEnv.GENTLE_PI_CONFIG_HOME, "/os-home/.gentle-shell");
 	assert.equal(passedEnv.GENTLE_AI_NO_SELF_UPDATE, "1");
 	assert.equal(passedEnv.CUSTOM_FLAG, "yes");
 	assert.equal(baseEnv.GENTLE_AI_NO_SELF_UPDATE, undefined, "caller env is not mutated");
+	assert.equal(baseEnv.GENTLE_AI_PI_CONFIG_DIR, undefined, "caller env is not mutated");
 });
 
 test("runGentleAi rejects without spawning when binary resolution fails", async () => {

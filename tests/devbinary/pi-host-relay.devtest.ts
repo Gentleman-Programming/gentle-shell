@@ -467,10 +467,8 @@ test("dev-binary: committed-range START preserves selected untracked content wit
 	const selector = { baseRef, committedOnly: true };
 	const inspected = record((await controller.execute("selected-range-inspect", { operation: "inspect", untrackedScope: "select", intendedUntracked: ["selected.txt"], input: JSON.stringify(selector) }, undefined, undefined, context)).details, "selected inspect");
 	assert.equal(inspected.status, "ready");
-	const prompted = record((await controller.execute("selected-range-start", { operation: "start", input: JSON.stringify({ mode: "ordinary", ...selector }) }, undefined, undefined, context)).details, "selected start");
-	assert.equal(prompted.outcome, "native-review-consent-required", JSON.stringify(prompted));
+	const started = record((await controller.execute("selected-range-start", { operation: "start", input: JSON.stringify({ mode: "ordinary", ...selector }) }, undefined, undefined, context)).details, "selected start");
 	assert.ok(calls.some(call => call.arguments[0] === "review" && call.arguments[1] === "start"), "real native START must run after the candidate identity check");
-	const started = record((await controller.execute("selected-range-consent", { operation: "answer-consent", input: JSON.stringify({ consentBinding: prompted.consent_binding, answer: "granted" }) }, undefined, undefined, context)).details, "selected consent");
 	assert.equal(record(started.result, "selected native START").action, "created");
 	const lineage = stringValue(record(started.result, "selected native START").lineage_id, "selected lineage");
 	const status = await native.targetStatus({ cwd, agent: "pi", lineageId: lineage, ...selector });
@@ -508,10 +506,7 @@ test("dev-binary: a garbage reviewer result is refused at admission as a proven 
 	const nativeCalls: NativeProcessCall[] = [];
 	const native = devNativeCli(RELAY_DEV_BINARY!, environment, nativeCalls);
 	const { controller, capture } = reviewToolsForNative(native);
-	const prompted = record((await controller.execute("refused-start", { operation: "start", input: JSON.stringify({ mode: "ordinary" }) }, undefined, undefined, sessionContext(cwd))).details, "refused start consent");
-	assert.equal(prompted.outcome, "native-review-consent-required");
-	const consentBinding = stringValue(prompted.consent_binding, "refused consent binding");
-	const started = record((await controller.execute("refused-answer-consent", { operation: "answer-consent", input: JSON.stringify({ consentBinding, answer: "granted" }) }, undefined, undefined, sessionContext(cwd))).details, "refused granted start");
+	const started = record((await controller.execute("refused-start", { operation: "start", input: JSON.stringify({ mode: "ordinary" }) }, undefined, undefined, sessionContext(cwd))).details, "refused granted start");
 	const lineage = stringValue(record(started.result, "refused start result").lineage_id, "refused lineage");
 
 	const status = record((await controller.execute("refused-status", { operation: "status", lineageId: lineage }, undefined, undefined, sessionContext(cwd))).details, "refused STATUS");
@@ -586,9 +581,7 @@ test("dev-binary: Pi returns a terminal single-lens escalation from the real com
 	const { controller, capture } = reviewToolsForNative(devNativeCli(binary, environment, calls));
 	const context = sessionContext(cwd), selector = { baseRef, committedOnly: true };
 	await controller.execute("escalation-inspect", { operation: "inspect", workspaceRoot: cwd }, undefined, undefined, context);
-	const prompted = record((await controller.execute("escalation-start", { operation: "start", workspaceRoot: cwd, input: JSON.stringify({ mode: "ordinary", ...selector }) }, undefined, undefined, context)).details, "escalation start");
-	assert.equal(prompted.outcome, "native-review-consent-required");
-	const started = record((await controller.execute("escalation-consent", { operation: "answer-consent", input: JSON.stringify({ consentBinding: prompted.consent_binding, answer: "granted" }) }, undefined, undefined, context)).details, "escalation consent");
+	const started = record((await controller.execute("escalation-start", { operation: "start", workspaceRoot: cwd, input: JSON.stringify({ mode: "ordinary", ...selector }) }, undefined, undefined, context)).details, "escalation start");
 	const lineage = stringValue(record(started.result, "escalation start result").lineage_id, "escalation lineage");
 	const statusParameters = { operation: "status", lineageId: lineage, workspaceRoot: cwd, input: JSON.stringify(selector) };
 	const before = record((await controller.execute("escalation-status", statusParameters, undefined, undefined, context)).details, "escalation status");
@@ -651,9 +644,7 @@ test("dev-binary: Pi preserves targeted-validator rejection evidence in an escal
 	const context = sessionContext(cwd);
 	const control = async (id: string, params: unknown) => record((await controller.execute(id, params, undefined, undefined, context)).details, id);
 	await control("rejection-inspect", { operation: "inspect", workspaceRoot: cwd, input: JSON.stringify(selector) });
-	const prompted = await control("rejection-start", { operation: "start", workspaceRoot: cwd, input: JSON.stringify({ mode: "ordinary", ...selector }) });
-	assert.equal(prompted.outcome, "native-review-consent-required");
-	const started = await control("rejection-consent", { operation: "answer-consent", input: JSON.stringify({ consentBinding: prompted.consent_binding, answer: "granted" }) });
+	const started = await control("rejection-start", { operation: "start", workspaceRoot: cwd, input: JSON.stringify({ mode: "ordinary", ...selector }) });
 	const lineage = stringValue(record(started.result, "rejection start result").lineage_id, "rejection lineage");
 	const statusParameters = { operation: "status", workspaceRoot: cwd, lineageId: lineage, input: JSON.stringify(selector) };
 	const reviewer = fauxReviewerFor((subjectHash) => JSON.stringify({
@@ -882,19 +873,9 @@ test("dev-binary: Pi controller keeps an explicit B root and selected-untracked 
 	assert.equal(record(inspected.details, "combined inspect").workspace_root, canonicalB, "the A-session controller must expose B's canonical root");
 
 	const selectionBoundCallOffset = nativeCalls.length;
-	const startedPrompt = await controller.execute(
+	const started = await controller.execute(
 		"combined-start-target-b",
 		{ operation: "start", workspaceRoot: nestedTarget, input: JSON.stringify({ mode: "ordinary", ...selection }) },
-		undefined,
-		undefined,
-		sessionContext(sessionA),
-	);
-	const prompted = record(startedPrompt.details, "combined start consent");
-	assert.equal(prompted.outcome, "native-review-consent-required");
-	const consentBinding = stringValue(prompted.consent_binding, "combined consent binding");
-	const started = await controller.execute(
-		"combined-answer-consent",
-		{ operation: "answer-consent", workspaceRoot: nestedTarget, input: JSON.stringify({ consentBinding, answer: "granted" }) },
 		undefined,
 		undefined,
 		sessionContext(sessionA),

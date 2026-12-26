@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
-import { Duplex, type Readable, type Writable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
 import { fileURLToPath } from "node:url";
 import { withoutInteractiveHost } from "./rpc-host.ts";
@@ -17,7 +17,6 @@ import { resolveBackgroundSubagentsPolicy } from "./background-subagents-policy.
 import { childPackageExtensionArgs } from "./child-package-injection.ts";
 import { isExactMcpId, piTruncationSuffix, AGENT_MODE, formatModelRef, parseModelRef, type AgentDefinition, type AgentMode, type ModelRef } from "./agents-config.ts";
 import { CHILD_MESSAGE_MAX_BYTES, CHILD_QUERY_MAX_INFLIGHT, CHILD_QUERY_TIMEOUT_ERROR, CHILD_QUERY_TIMEOUT_MS, parseChildFrame, parseChildJobState, validChildMessage, validChildQueryId } from "./agents-messaging.ts";
-import { ParentStandingReviewPermissionBroker } from "./review-session-standing-permission-ipc.ts";
 import { isFinished, MISSING_TOOLS_NOTE_PREFIX, normalizeRpcEvent, redactedLine, redactedTail, ToolArgumentProgress, TASK_EVENT, TASK_STATUS, THREAD_ITEM, taskLabel, type AgentEndEvent, type AskRequest, type ChildResponseObservation, type TaskRecord, type TaskStore, type TerminalErrorCategory } from "./agents-protocol.ts";
 import { WriterSurfaceRegistry, writerSurfaceConflictMessage } from "./writer-surfaces.ts";
 import { holdSubagentScratch, releaseSubagentScratch, SUBAGENT_SCRATCH_PREFIX } from "./session-scratch.ts";
@@ -48,7 +47,7 @@ export interface SpawnOptions {
 	env: NodeJS.ProcessEnv;
 	detached?: boolean;
 	windowsHide?: boolean;
-	stdio?: Array<"pipe" | "ignore" | "inherit" | "ipc" | "overlapped">;
+	stdio?: Array<"pipe" | "ignore" | "inherit" | "ipc">;
 }
 
 export type Spawn = (command: string, args: string[], options: SpawnOptions) => ChildLike;
@@ -192,9 +191,6 @@ export interface TaskRequest {
 	 * Omission preserves the explicit opt-in producer API, not policy authority.
 	 */
 	canCollectResponseObservations?: () => boolean;
-	// This closure stays only in the parent process. Its presence creates an
-	// inherited fd, never an environment boolean or model-visible permission.
-	authorizeParentStandingReviewPermission?: (repositoryIdentity: string) => boolean;
 }
 
 interface ProcessLike {
@@ -272,7 +268,6 @@ interface LiveTask {
 	drain?: { status: TaskRecord["status"]; error: string | null; cancel: () => void };
 	quarantined: boolean;
 	nextId: number;
-	permissionBroker?: ParentStandingReviewPermissionBroker;
 	ipcClosed: boolean;
 	acknowledgedIpcIds: Set<string>;
 	acknowledgedIpcOrder: string[];
@@ -1178,8 +1173,6 @@ export class AgentRunner {
 			return;
 		}
 		const detached = this.processControl.platform !== "win32";
-		const hasParentPermissionChannel = request.authorizeParentStandingReviewPermission !== undefined;
-		const permissionChannelStdio = this.processControl.platform === "win32" ? "overlapped" : "pipe";
 		// Subagent children are always headless: strip the desktop app's
 		// interactive-host signal even if it leaked into `request.env`, so a
 		// child spawned from an interactive RPC host never mistakes itself for
@@ -1188,7 +1181,6 @@ export class AgentRunner {
 			...request.env,
 			[CHILD_MARKER]: "1",
 			[IPC_MARKER]: `${this.deps.now()}-${Math.random().toString(36).slice(2)}`,
-			...(hasParentPermissionChannel ? { GENTLE_PI_AGENTS_PARENT_PERMISSION_FD: "3" } : {}),
 		});
 		// Do not forward stale legacy child selection or authorization.
 		delete env.GENTLE_PI_SDD_REMEDIATION_PLAN;
@@ -1279,7 +1271,7 @@ export class AgentRunner {
 				env,
 				detached,
 				windowsHide: true,
-				stdio: hasParentPermissionChannel ? ["pipe", "pipe", "pipe", permissionChannelStdio, "ipc"] : ["pipe", "pipe", "pipe", "ipc"],
+				stdio: ["pipe", "pipe", "pipe", "ipc"],
 			});
 		} catch (error) {
 			for (const dir of [instructionsTransportDir, scratchDir]) {
@@ -1306,13 +1298,6 @@ export class AgentRunner {
 			if (!request.prepareResponseObservations) this.checkObservationGrant(live);
 		}
 		this.live.set(id, live);
-		const permissionPipe = child.stdio?.[3];
-		if (hasParentPermissionChannel && permissionPipe instanceof Duplex) {
-			live.permissionBroker = new ParentStandingReviewPermissionBroker(
-				{ readable: permissionPipe, writable: permissionPipe },
-				(repositoryIdentity) => this.live.get(id) === live && !live.terminal && request.authorizeParentStandingReviewPermission?.(repositoryIdentity) === true,
-			);
-		}
 		this.store.update(id, { status: TASK_STATUS.RUNNING, startedAt: this.deps.now(), lastStep: "starting" });
 		if (missing.length) {
 			this.store.apply(id, { type: TASK_EVENT.NOTE, text: MISSING_TOOLS_NOTE_PREFIX + " " + missing.join(", ") }, this.deps.now());
@@ -1908,7 +1893,6 @@ export class AgentRunner {
 		live.terminal = { status, error };
 		live.mutationStarts.clear();
 		live.inFlightTools.clear();
-		live.permissionBroker?.close();
 		this.closeIpc(live);
 		live.cancelStall();
 		const current = this.store.get(id);
@@ -1942,7 +1926,6 @@ export class AgentRunner {
 		live.mutationStarts.clear();
 		live.inFlightTools.clear();
 		live.cleanupDeadlineAt = this.deps.now() + GROUP_CONFIRM_DEADLINE_MS;
-		live.permissionBroker?.close();
 		this.closeIpc(live);
 		live.cancelStall();
 		if (abort) void this.send(id, { type: "abort" });
@@ -2013,7 +1996,6 @@ export class AgentRunner {
 
 	/** `exitProven` is true only in completeExit, after the child's exit was observed or its group is gone. */
 	private cleanupLive(live: LiveTask, exitProven = false): void {
-		live.permissionBroker?.close();
 		this.closeIpc(live);
 		live.cancelStall();
 		live.cancelVerdict();

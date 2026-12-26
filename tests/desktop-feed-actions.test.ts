@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createDesktopFeedExtension, type DesktopFeedOptions } from "../extensions/gentle-desktop-feed.ts";
+import askUserChoice from "../extensions/ask-user-choice.ts";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
 import {
 	answerKeys,
@@ -21,7 +22,7 @@ import {
 import type { DesktopFeedSnapshot, DesktopFeedTimers } from "../lib/desktop-feed.ts";
 import { DESKTOP_FEED_BUILTIN_COMMANDS } from "../lib/desktop-feed.ts";
 import { desktopFeedFile } from "../lib/desktop-feed-store.ts";
-import { publishChoiceAnswerHandle, publishQuestionnaireAnswerHandle } from "../lib/desktop-feed-answers.ts";
+import { askAnswerHandle, publishChoiceAnswerHandle, publishQuestionnaireAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { DESKTOP_AGENTS_SERVICE_CHANNEL, DESKTOP_AGENTS_SERVICE_SCHEMA } from "../lib/desktop-rpc-agents.ts";
 import { DESKTOP_JOBS_SERVICE_CHANNEL, DESKTOP_JOBS_SERVICE_SCHEMA, type DesktopJobEntry } from "../lib/desktop-rpc-jobs.ts";
 import { DESKTOP_RPC_SCHEMA, type DesktopRpcOutcome } from "../lib/desktop-rpc.ts";
@@ -424,7 +425,7 @@ test("S5: multi-question, multi-select and consent prompts are answered in the t
 	assert.equal("error" in answerKeys(select, { option: 0 }), true);
 	const single = questionShape("ask_user_question", "q", { questions: [{ question: "a", options: [{ label: "1" }, { label: "2" }] }] })!;
 	assert.deepEqual(answerKeys(single, { option: 1 }), { keys: ["up", "up", "up", "down", "enter"] });
-	const noCustom = questionShape("ask_user_choice", "c", { question: "a", options: [{ label: "1" }, { label: "2" }] })!;
+	const noCustom = questionShape("ask_user_choice", "c", { question: "a", options: [{ label: "1" }, { label: "2" }], allowCustomResponse: false })!;
 	assert.equal("error" in answerKeys(noCustom, { text: "x" }), true, "free text only where the list offers it");
 	assert.equal(questionShape("bash", "b", {}), undefined);
 });
@@ -569,13 +570,117 @@ test("S10: answer_question via session answers through the ask tool's handle; th
 	assert.deepEqual(h.result("a1").data, { toolCallId: "call-1", answered: true });
 	h.drop("a2.json", h.action("a2", "answer_question", { toolCallId: "call-1", option: 0 }));
 	await h.deliver();
-	assert.deepEqual(h.result("a2").data, { toolCallId: "call-1", keys: ["up", "up", "enter"] }, "keys, as before");
+	assert.deepEqual(h.result("a2").data, { toolCallId: "call-1", keys: ["up", "up", "up", "enter"] }, "the same option, counting the free-text row the list shows");
 	assert.equal(finished.length, 1, "the key path never answers by itself");
 	h.fire("tool_execution_end", { toolCallId: "call-1", toolName: "ask_user_choice", isError: false, result: {} }, h.ctx);
 	h.drop("a3.json", h.action("a3", "answer_question", { toolCallId: "call-1", option: 0, via: "session" }));
 	await h.deliver();
 	assert.equal(h.result("a3").error.code, "question_mismatch");
 	assert.equal(finished.length, 1);
+});
+
+// ---- ask_user_choice in the person's own words: the feed, the inbox and the real tool agree ----
+
+const CHOICE = { question: "Which?", options: [{ label: "A", description: "a", value: "tok-a" }, { label: "B", description: "b", value: "tok-b" }] };
+
+/** The real ask_user_choice with its real TUI list open; `type` is the terminal's keyboard. */
+async function openChoice(id: string, params: Record<string, unknown>) {
+	let tool: any;
+	let component: any;
+	askUserChoice({ registerTool(definition: unknown) { tool = definition; }, on() {}, events: { emit() {}, on: () => () => {} } } as unknown as ExtensionAPI);
+	const plain = (_color: string, text: string) => text;
+	const ctx = {
+		mode: "tui", hasUI: true, cwd: "/w",
+		sessionManager: { getBranch: () => [], getSessionId: () => "sess-1", getEntries: () => [] },
+		ui: { custom: (factory: any) => new Promise((resolve) => { component = factory({ requestRender() {}, terminal: { rows: 30 } }, { fg: plain, bg: plain, bold: (text: string) => text }, undefined, resolve); }) },
+	};
+	const outcome: { result?: any } = {};
+	void tool.execute(id, params, undefined, undefined, ctx).then((result: unknown) => { outcome.result = result; });
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	return { outcome, type(...inputs: string[]) { for (const input of inputs) component.handleInput(input); } };
+}
+
+for (const allowCustomResponse of [undefined, true]) {
+	test(`ask_user_choice with allowCustomResponse ${allowCustomResponse ?? "omitted"}: a desktop text is the tool's result as if typed in the terminal`, async (t) => {
+		const h = harness(t);
+		await h.start();
+		const params = { ...CHOICE, ...(allowCustomResponse === undefined ? {} : { allowCustomResponse }) };
+		const text = "  neither, use C ";
+		const terminal = await openChoice("own-terminal", params);
+		terminal.type("\x1b[B", "\x1b[B", "\r", ...text, "\r");
+		await settle();
+		assert.equal(terminal.outcome.result.details.customResponse, text);
+
+		const desktop = await openChoice("own-1", params);
+		h.fire("tool_execution_start", { toolCallId: "own-1", toolName: "ask_user_choice", args: params }, h.ctx);
+		h.drop("w1.json", h.action("w1", "answer_question", { toolCallId: "own-1", text }));
+		await h.deliver();
+		assert.equal(h.snapshot().pendingQuestion?.custom, true);
+		assert.deepEqual(h.result("w1").data, { toolCallId: "own-1", keys: ["up", "up", "up", "down", "down", "enter"], text }, "the key path reaches the free-text row");
+		assert.equal(desktop.outcome.result, undefined);
+		h.drop("w2.json", h.action("w2", "answer_question", { toolCallId: "own-1", text, via: "session" }));
+		await h.deliver();
+		assert.deepEqual(h.result("w2").data, { toolCallId: "own-1", answered: true });
+		assert.deepEqual(desktop.outcome.result, terminal.outcome.result);
+	});
+}
+
+test("ask_user_choice with allowCustomResponse false refuses a desktop text on every path, answers nothing, and still takes an option", async (t) => {
+	const h = harness(t);
+	await h.start();
+	const params = { ...CHOICE, allowCustomResponse: false };
+	const choice = await openChoice("closed-1", params);
+	h.fire("tool_execution_start", { toolCallId: "closed-1", toolName: "ask_user_choice", args: params }, h.ctx);
+	h.drop("n1.json", h.action("n1", "answer_question", { toolCallId: "closed-1", text: "tok-a" }));
+	h.drop("n2.json", h.action("n2", "answer_question", { toolCallId: "closed-1", text: "tok-a", via: "session" }));
+	await h.deliver();
+	assert.equal(h.snapshot().pendingQuestion?.custom, false);
+	for (const id of ["n1", "n2"]) assert.deepEqual([h.result(id).ok, h.result(id).error], [false, { code: "invalid_action", message: "This question takes no typed answer" }]);
+	assert.equal(askAnswerHandle("closed-1")!.answer({ text: "tok-a" }), false, "the tool's own handle refuses it too");
+	await settle();
+	assert.equal(choice.outcome.result, undefined, "nothing was answered");
+	h.drop("n3.json", h.action("n3", "answer_question", { toolCallId: "closed-1", option: 1, via: "session" }));
+	await h.deliver();
+	assert.deepEqual(choice.outcome.result.details, { question: "Which?", options: CHOICE.options, selection: { value: "tok-b", label: "B", index: 2 } });
+});
+
+test("ask_user_choice: the feed reads the call before pi validates it, so a value pi coerces to false stays closed", async (t) => {
+	const h = harness(t);
+	await h.start();
+	// pi turns "false" and 0 into false, and drops null as an omitted property.
+	const cases = [["false", false], [0, false], ["no", false], [null, true]] as const;
+	for (const [index, [allowCustomResponse, open]] of cases.entries()) {
+		const id = `raw-${index}`;
+		h.fire("tool_execution_start", { toolCallId: id, toolName: "ask_user_choice", args: { ...CHOICE, allowCustomResponse } }, h.ctx);
+		h.drop(`${id}.json`, h.action(id, "answer_question", { toolCallId: id, text: "mine" }));
+		await h.deliver();
+		assert.deepEqual([h.snapshot().pendingQuestion?.custom, h.result(id).ok], [open, open], JSON.stringify(allowCustomResponse));
+		h.fire("tool_execution_end", { toolCallId: id, toolName: "ask_user_choice", isError: false, result: {} }, h.ctx);
+	}
+});
+
+test("ask_user_choice: a text never reaches a choice already answered or cancelled", async (t) => {
+	const h = harness(t);
+	await h.start();
+	for (const [id, keys, field] of [["done-1", ["\r"], "selection"], ["done-2", ["\x1b"], "cancelled"]] as const) {
+		const choice = await openChoice(id, CHOICE);
+		const handle = askAnswerHandle(id)!;
+		h.fire("tool_execution_start", { toolCallId: id, toolName: "ask_user_choice", args: CHOICE }, h.ctx);
+		choice.type(...keys);
+		await settle();
+		const before = structuredClone(choice.outcome.result);
+		assert.ok(before.details[field]);
+		h.drop(`${id}-a.json`, h.action(`${id}-a`, "answer_question", { toolCallId: id, text: "late", via: "session" }));
+		await h.deliver();
+		assert.equal(h.result(`${id}-a`).error.code, "answer_in_terminal", "the finished list has no handle");
+		assert.equal(handle.answer({ text: "late" }), false, "a handle kept from before is spent");
+		h.fire("tool_execution_end", { toolCallId: id, toolName: "ask_user_choice", isError: false, result: {} }, h.ctx);
+		h.drop(`${id}-b.json`, h.action(`${id}-b`, "answer_question", { toolCallId: id, text: "late" }));
+		h.drop(`${id}-c.json`, h.action(`${id}-c`, "answer_question", { toolCallId: id, text: "late", via: "session" }));
+		await h.deliver();
+		for (const late of ["b", "c"]) assert.equal(h.result(`${id}-${late}`).error.code, "question_mismatch");
+		assert.deepEqual(choice.outcome.result, before);
+	}
 });
 
 // ---- T11 regressions (verifier, S10) ----
@@ -630,7 +735,7 @@ test("S10/S3: via session answers a relayed consent; never another call id or a 
 	await h.start();
 	const answered: unknown[] = [];
 	// A consent relayed by its own tokens.
-	const consent = { question: "Allow review?", options: [{ label: "Yes", description: "", value: "granted" }, { label: "No", description: "", value: "declined" }] };
+	const consent = { question: "Allow review?", options: [{ label: "Yes", description: "", value: "granted" }, { label: "No", description: "", value: "declined" }], allowCustomResponse: false };
 	h.fire("tool_execution_start", { toolCallId: "call-c", toolName: "ask_user_choice", args: consent }, h.ctx);
 	publishChoiceAnswerHandle("call-c", consent, (result) => answered.push(result), () => false);
 	h.drop("v1.json", h.action("v1", "answer_question", { toolCallId: "call-c", option: 0, via: "session" }));

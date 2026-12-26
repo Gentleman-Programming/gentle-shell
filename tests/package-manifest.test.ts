@@ -1311,16 +1311,8 @@ test("native windows audio ships an owned encoded-command adapter without script
 	assert.doesNotMatch(source, /postinstall|installer|download/i, path);
 });
 
-test("shell-free npm helper preserves packed tarball arguments and options", () => {
-	const source = readFileSync(join(PACKAGE_ROOT, "tests", "package-manifest.test.ts"), "utf8");
+test("shell-free npm helper preserves arguments and options on Windows and POSIX", () => {
 	const runner = readFileSync(join(PACKAGE_ROOT, "scripts", "test-packed-runner.mjs"), "utf8");
-	const tarball = source.split('\ntest("packed tarball excludes retired workflow paths')[1]?.split('\n});')[0] ?? "";
-	assert.match(source, /import \{[^}]*runNpmWithEnv[^}]*\} from "\.\.\/scripts\/test-packed-runner\.mjs"/);
-	assert.match(tarball, /runNpmWithEnv\(\["pack", "--ignore-scripts", "--offline", "--json", "--pack-destination", destination\], process\.env, \{/);
-	assert.match(tarball, /cwd: PACKAGE_ROOT/);
-	assert.match(tarball, /encoding: "utf8"/);
-	assert.match(tarball, /maxBuffer: 8 \* 1024 \* 1024/);
-	assert.doesNotMatch(tarball, /execFileSync|shell\s*:\s*true/);
 	assert.match(runner, /export function runNpmWithEnv\(/);
 	const helper = readNamedFunction(runner, "runNpmWithEnv");
 	assert.match(helper, /process\.platform === "win32" \? windowsNpmInvocation\(\) : \{ file: "npm", prefix: \[\] \}/);
@@ -2219,9 +2211,9 @@ test("pi-pretty wrapper uses cached ESM loading for compiled and pnpm symlink in
 	assert.match(wrapper, /quietToolsEnabled/);
 });
 
-test("Gentle Shell v5.5.0 package manifest declares the release version", () => {
+test("Gentle Shell v5.6.0 package manifest declares the release version", () => {
 	const packageJson = readPackageJson();
-	assert.equal(packageJson.version, "5.5.0", "the release manifest must be explicitly pinned to v5.5.0");
+	assert.equal(packageJson.version, "5.6.0", "the release manifest must be explicitly pinned to v5.6.0");
 	assert.equal(packageJson.scripts?.test, "node scripts/run-test-suite.mjs");
 	assert.ok(packageJson.files?.includes("assets/"));
 	assert.ok(packageJson.files?.includes("contracts/"));

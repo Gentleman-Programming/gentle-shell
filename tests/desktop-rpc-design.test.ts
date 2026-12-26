@@ -6,7 +6,7 @@ import { test } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
 import gentleDesign from "../extensions/gentle-design.ts";
-import { DESKTOP_RPC_SCHEMA, DESKTOP_RPC_WIDGET, DesktopRpcRouter, type DesktopRpcDomain } from "../lib/desktop-rpc.ts";
+import { DESKTOP_RPC_SCHEMA, DesktopRpcRouter, type DesktopRpcDomain } from "../lib/desktop-rpc.ts";
 import {
 	DESKTOP_DESIGN_EVENT,
 	DESKTOP_DESIGN_EVENTS,
@@ -595,78 +595,7 @@ test("the real gentle-design owner service answers stopped canvas state and desi
 	service.dispose();
 });
 
-// ---- Transport: capabilities and owner absence ----
-
-test("the Desktop transport advertises the design method and event", async (t) => {
-	const previous = process.env[INTERACTIVE_HOST_ENV];
-	process.env[INTERACTIVE_HOST_ENV] = "1";
-	t.after(() => {
-		if (previous === undefined) delete process.env[INTERACTIVE_HOST_ENV];
-		else process.env[INTERACTIVE_HOST_ENV] = previous;
-	});
-	const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
-	const events = new Map<string, (event: unknown, ctx: any) => void>();
-	const pi = {
-		registerCommand(name: string, command: any) { commands.set(name, command); },
-		on(name: string, handler: any) { events.set(name, handler); },
-	} as unknown as ExtensionAPI;
-	const telemetryRoot = mkdtempSync(join(tmpdir(), "gs-telemetry-state-"));
-	t.after(() => rmSync(telemetryRoot, { recursive: true, force: true }));
-	desktopRpc(pi, { telemetryStateDirectory: () => telemetryRoot, watch: () => () => {} });
-	const widgets: Array<{ key: string; lines: string[] }> = [];
-	const ctx = { mode: "rpc", ui: { setWidget(key: string, lines: string[]) { widgets.push({ key, lines }); } } };
-	events.get("session_start")?.({}, ctx);
-	await commands.get("gentle:desktop")!.handler(
-		JSON.stringify({ schema: DESKTOP_RPC_SCHEMA, requestId: "cap-1", method: "capabilities", params: {} }),
-		ctx,
-	);
-	assert.equal(widgets[0].key, DESKTOP_RPC_WIDGET);
-	const response = JSON.parse(widgets[0].lines[0]);
-	assert.deepEqual(response.data.methods, [
-		"capabilities",
-		"get_snapshot",
-		"get_config",
-		"set_config",
-		"get_permission_mode",
-		"set_permission_mode",
-		"get_subscription_usage",
-		"refresh_subscription_usage",
-		"get_design_canvas",
-		"list_jobs",
-		"cancel_job",
-		"get_job_output",
-		"voice_status",
-		"voice_install",
-		"voice_start",
-		"voice_stop",
-		"voice_cancel",
-		"apply_profile",
-		"save_profile",
-		"list_subagents",
-		"cancel_subagent",
-		"get_subagent_thread",
-		"list_sessions",
-		"switch_session",
-		"get_changes",
-		"get_change_diff",
-		"get_review_mode",
-		"set_review_mode",
-		"get_usage_stats",
-		"get_update_status",
-		"list_agent_definitions",
-		"get_status",
-		"get_background_subagents",
-		"set_background_subagents",
-		"get_profile_binding",
-		"clear_profile_binding",
-		"get_auth_status",
-		"reload_credentials",
-		"get_telemetry",
-		"set_telemetry",
-		"session_intercom",
-	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
-});
+// ---- Transport: owner absence ----
 
 test("get_design_canvas answers design_unavailable through the transport without an owner extension", async (t) => {
 	const previous = process.env[INTERACTIVE_HOST_ENV];

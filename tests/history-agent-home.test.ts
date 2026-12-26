@@ -5,8 +5,10 @@ import os from "node:os";
 import path from "node:path";
 
 // S9: in a bundled install the store, its legacy files and the transcript
-// scan follow the agent home Pi runs with (PI_CODING_AGENT_DIR). Everywhere
-// else they stay under ~/.pi/agent, where existing histories live.
+// scan follow the agent home Pi runs with (PI_CODING_AGENT_DIR). #3771: an
+// explicitly host-set agent home gets the same treatment outside a bundled
+// install. With neither set they stay under ~/.pi/agent, where existing
+// histories live.
 
 // The OS home is a temporary folder before the extension is imported, so even
 // a resolver that ignores PI_CODING_AGENT_DIR (or reads the OS home at import)
@@ -57,13 +59,25 @@ function holds(store: string, prompt: string): boolean {
     .some((file) => fs.readFileSync(file, "utf8").includes(prompt));
 }
 
-test("outside a bundled install prompt history stays under ~/.pi/agent, whatever agent home Pi runs with", async (t) => {
+test("outside a bundled install an explicitly host-set agent home receives prompt history (#3771)", async (t) => {
   const agentHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-history-agent-home-"));
   t.after(() => fs.rmSync(agentHome, { recursive: true, force: true }));
   // The isolated launcher's home, and a prefix variable this package is not installed in.
   await load({ PI_CODING_AGENT_DIR: agentHome, GENTLE_SHELL_PREFIX: agentHome })("isolated home prompt");
-  assert.ok(holds(path.join(osHome, ".pi", "agent", "history"), "isolated home prompt"));
-  assert.equal(fs.existsSync(path.join(agentHome, "history")), false);
+  assert.ok(holds(path.join(agentHome, "history"), "isolated home prompt"));
+  assert.equal(holds(path.join(osHome, ".pi", "agent", "history"), "isolated home prompt"), false);
+  // Neither variable set: the store stays under ~/.pi/agent, unchanged.
+  await load({})("default home prompt");
+  assert.ok(holds(path.join(osHome, ".pi", "agent", "history"), "default home prompt"));
+});
+
+// A tilde-spelled host home expands under the OS home instead of writing
+// under <cwd>/~/... (#3910).
+test("a tilde host-set agent home receives prompt history under the OS home (#3910)", async () => {
+  await load({ PI_CODING_AGENT_DIR: "~/custom-agent-history" })("tilde pi prompt");
+  assert.ok(holds(path.join(osHome, "custom-agent-history", "history"), "tilde pi prompt"));
+  await load({ GENTLE_PI_AGENT_HOME: "~/custom-host-history" })("tilde host prompt");
+  assert.ok(holds(path.join(osHome, "custom-host-history", "history"), "tilde host prompt"));
 });
 
 test("in a bundled install prompt history lives under the agent home Pi runs with", async (t) => {

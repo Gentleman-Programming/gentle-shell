@@ -586,59 +586,6 @@ function desktopHarness(t: test.TestContext) {
 	return { commands, events, ctx, widgets };
 }
 
-test("the Desktop transport advertises the jobs methods and event", (t) => {
-	const app = desktopHarness(t);
-	app.commands.get("gentle:desktop")!.handler(
-		JSON.stringify({ schema: DESKTOP_RPC_SCHEMA, requestId: "cap-1", method: "capabilities", params: {} }),
-		app.ctx,
-	);
-	const response = JSON.parse(app.widgets[0]!.lines[0]!);
-	assert.deepEqual(response.data.methods, [
-		"capabilities",
-		"get_snapshot",
-		"get_config",
-		"set_config",
-		"get_permission_mode",
-		"set_permission_mode",
-		"get_subscription_usage",
-		"refresh_subscription_usage",
-		"get_design_canvas",
-		"list_jobs",
-		"cancel_job",
-		"get_job_output",
-		"voice_status",
-		"voice_install",
-		"voice_start",
-		"voice_stop",
-		"voice_cancel",
-		"apply_profile",
-		"save_profile",
-		"list_subagents",
-		"cancel_subagent",
-		"get_subagent_thread",
-		"list_sessions",
-		"switch_session",
-		"get_changes",
-		"get_change_diff",
-		"get_review_mode",
-		"set_review_mode",
-		"get_usage_stats",
-		"get_update_status",
-		"list_agent_definitions",
-		"get_status",
-		"get_background_subagents",
-		"set_background_subagents",
-		"get_profile_binding",
-		"clear_profile_binding",
-		"get_auth_status",
-		"reload_credentials",
-		"get_telemetry",
-		"set_telemetry",
-		"session_intercom",
-	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
-});
-
 test("list_jobs answers jobs_unavailable through the transport without an owner extension", async (t) => {
 	const app = desktopHarness(t);
 	await app.commands.get("gentle:desktop")!.handler(

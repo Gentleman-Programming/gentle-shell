@@ -414,3 +414,44 @@ test("the concurrency bound follows the host, never the host's core count alone"
 	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "0" }, 32), UNIT_TEST_CONCURRENCY_CEILING, "zero is not a bound");
 	assert.equal(unitTestConcurrency({ GENTLE_SHELL_TEST_CONCURRENCY: "many" }, 32), UNIT_TEST_CONCURRENCY_CEILING, "junk is not a bound");
 });
+
+// CI splits `pnpm test` in two jobs. Each shard runs in a scratch package whose
+// tests and later stages record themselves, so the record is what really ran.
+test("the shards together run every test file and every later stage exactly once", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "gentle-pi-run-test-suite-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const log = join(dir, "ran.log");
+	const record = (name: string) => `require("node:fs").appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(`${name}\n`)});`;
+	const files = ["a", "b", "c", "d", "e"];
+	mkdirSync(join(dir, "tests"));
+	for (const file of files) writeFileSync(join(dir, "tests", `${file}.test.ts`), record(file));
+	for (const stage of ["contract", "harness"]) writeFileSync(join(dir, `${stage}.cjs`), record(stage));
+	writeFileSync(join(dir, "package.json"), JSON.stringify({
+		scripts: { test: `node "${runnerPath}"`, "check:provider-contract": "node contract.cjs", "test:harness": "node harness.cjs" },
+	}));
+	// Inherited, it would make the inner `node --test` skip every file.
+	const { NODE_TEST_CONTEXT: _, ...env } = process.env;
+	const run = (args: string) => {
+		writeFileSync(log, "");
+		const { status, stdout, stderr } = spawnSync(`pnpm test ${args}`, { cwd: dir, env, shell: true, encoding: "utf8" });
+		return { status, output: stdout + stderr, ran: readFileSync(log, "utf8").split("\n").filter(Boolean).sort() };
+	};
+	const everything = [...files, "contract", "harness"].sort();
+
+	const whole = run("");
+	assert.equal(whole.status, 0, whole.output);
+	assert.deepEqual(whole.ran, everything, "without a shard nothing changes");
+
+	const [first, second] = [run("--shard=1/2"), run("--shard=2/2")];
+	assert.equal(first.status, 0, first.output);
+	assert.equal(second.status, 0, second.output);
+	assert.deepEqual([...first.ran, ...second.ran].sort(), everything);
+	assert.ok(first.ran.includes("contract") && first.ran.includes("harness"), "the first shard owns the later stages");
+	assert.ok(first.ran.includes("a") && second.ran.length > 0, "both shards run test files");
+
+	for (const invalid of ["--shard=3/2", "--shard=0/2", "--shard=x"]) {
+		const rejected = run(invalid);
+		assert.notEqual(rejected.status, 0, invalid);
+		assert.deepEqual(rejected.ran, [], `${invalid} runs nothing`);
+	}
+});

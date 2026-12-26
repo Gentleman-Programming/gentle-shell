@@ -641,6 +641,14 @@ test("production process adapter rejects cmd, nonzero exits and excess output", 
 	assert.equal(windowsProcessCheck(process.execPath, ["--version"], process.env), process.version);
 });
 
+// Runs the production process check with a 3 s deadline instead of its own, which it
+// prints first. Only this fixture process is patched; production has no such switch.
+function shortDeadline(root: string) {
+	const preload = join(root, "short-deadline.mjs");
+	writeFileSync(preload, `import cp from 'node:child_process';\nimport { syncBuiltinESMExports } from 'node:module';\nconst { spawnSync } = cp;\ncp.spawnSync = (command, args, options) => {\nconsole.log(\`deadline=\${options.timeout} signal=\${options.killSignal}\`);\nreturn spawnSync(command, args, { ...options, timeout: options.timeout && 3000 });\n};\nsyncBuiltinESMExports();\n`);
+	return ["--import", pathToFileURL(preload).href];
+}
+
 test("production direct-child deadline rejects valid output followed by hang (Linux process evidence only)", { skip: process.platform === "win32" ? "Windows needs independent native outer-guard lane" : false }, async () => {
 	const f = fixture();
 	try {
@@ -649,15 +657,16 @@ test("production direct-child deadline rejects valid output followed by hang (Li
 		writeFileSync(probe, `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.on('SIGTERM', () => {}); console.log('v24.21.0'); setInterval(() => {}, 1000);`);
 		const moduleUrl = pathToFileURL(join(process.cwd(), "scripts/installer-windows.mjs")).href;
 		const runner = join(f.root, "runner.mjs");
-		writeFileSync(runner, `import { windowsProcessCheck } from ${JSON.stringify(moduleUrl)}; try { windowsProcessCheck(process.execPath, [${JSON.stringify(probe)}], process.env); process.exitCode = 2; } catch { console.log('rejected'); }`);
-		const child = spawn(process.execPath, [runner], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+		writeFileSync(runner, `import { windowsProcessCheck } from ${JSON.stringify(moduleUrl)}; try { windowsProcessCheck(process.execPath, [${JSON.stringify(probe)}], process.env); process.exitCode = 2; } catch (error) { console.log('rejected: ' + error.message + ' ' + error.cause.error.code); }`);
+		const child = spawn(process.execPath, [...shortDeadline(f.root), runner], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
 		let guarded = false;
 		const killGroup = () => { if (child.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } } };
 		const timer = setTimeout(() => { guarded = true; killGroup(); }, 18000);
 		let output = ""; child.stdout.on("data", (bytes: Buffer) => { output += bytes.toString(); }); child.stderr.resume();
 		try {
 			const code = await new Promise<number | null>((resolveChild, reject) => { child.once("error", reject); child.once("close", resolveChild); });
-			assert.equal(guarded, false); assert.equal(code, 0); assert.match(output, /rejected/);
+			assert.equal(guarded, false); assert.equal(code, 0);
+			assert.equal(output, "deadline=15000 signal=SIGKILL\nrejected: Windows prerequisite process failed ETIMEDOUT\n", "the production process deadline is 15 s");
 			const pid = Number(readFileSync(pidFile, "utf8"));
 			assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 		} finally { clearTimeout(timer); killGroup(); }

@@ -998,18 +998,30 @@ function assertProbeReaped(path: string) {
 	assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "owned probe must be reaped before the parent returns");
 }
 
+// Runs the production process check with a 3 s deadline instead of its own, which it
+// prints first. Only this fixture process is patched; production has no such switch.
+function shortDeadline(root: string) {
+	const preload = join(root, "short-deadline.mjs");
+	writeFileSync(preload, `import cp from 'node:child_process';\nimport { syncBuiltinESMExports } from 'node:module';\nconst { spawnSync } = cp;\ncp.spawnSync = (command, args, options) => {\nconsole.log(\`deadline=\${options.timeout} signal=\${options.killSignal}\`);\nreturn spawnSync(command, args, { ...options, timeout: options.timeout && 3000 });\n};\nsyncBuiltinESMExports();\n`);
+	return ["--import", pathToFileURL(preload).href];
+}
+
 posixTest("production shell deadline rejects TERM-ignored acquired Node and cleans owned tooling", async () => {
 	const f = fixture();
 	try {
 		f.addPnpm(); f.wizard();
 		writeFileSync(join(f.home, "unrelated.txt"), "preserve");
 		const { probe, pid } = termIgnoringProbe(f.root, "v24.21.0");
+		// The watchdog finds sleep on PATH: record the 10 s production deadline, wait 3 s.
+		const deadline = join(f.root, "deadline");
+		f.executable("sleep", `if [ "$1" = 10 ]; then printf 10 > '${deadline}'; set -- 3; fi\nexec '${systemUtility("sleep")}' "$@"`);
 		const result = await guardedFixture("/bin/sh", [join(f.bundle, "scripts/bootstrap.sh")], {
 			PATH: f.bin, HOME: f.home, NODE_PROBE_SCRIPT: probe, PROBE_PID: pid,
 		}, 13000);
 		assert.equal(result.guardKilled, false, `shell required outer SIGKILL after ${result.elapsed}ms`);
 		assert.equal(result.status, 1);
 		assert.equal(result.signal, null);
+		assert.equal(readFileSync(deadline, "utf8"), "10", "the production probe deadline is 10 s");
 		assert.match(result.stderr, /Acquired Node cannot execute/);
 		assert.doesNotMatch(result.stdout, /wizard-child/);
 		assertProbeReaped(pid);
@@ -1021,7 +1033,7 @@ posixTest("production shell deadline rejects TERM-ignored acquired Node and clea
 function productionPnpmRunner(root: string, home: string, bin: string) {
 	const runner = join(root, "production-pnpm-runner.mjs");
 	// Inject only verified-byte transport/digest, not the production process adapter.
-	writeFileSync(runner, `import { artifactFor, ensurePnpm } from ${JSON.stringify(pathToFileURL(helper).href)};\ntry {\nawait ensurePnpm({ tools: ${JSON.stringify(home)}, env: { PATH: ${JSON.stringify(bin)}, PROBE_PID: process.env.PROBE_PID }, nodeVersion: '24.21.0', adapters: {\ndownload: async () => Buffer.from('verified fixture'),\ndigest: () => Buffer.from(artifactFor('pnpm').integrity.slice(7), 'base64'),\n} });\nconsole.log('unexpected acquisition success');\n} catch { console.error('acquisition rejected'); process.exitCode = 1; }\n`);
+	writeFileSync(runner, `import { artifactFor, ensurePnpm } from ${JSON.stringify(pathToFileURL(helper).href)};\ntry {\nawait ensurePnpm({ tools: ${JSON.stringify(home)}, env: { PATH: ${JSON.stringify(bin)}, PROBE_PID: process.env.PROBE_PID }, nodeVersion: '24.21.0', adapters: {\ndownload: async () => Buffer.from('verified fixture'),\ndigest: () => Buffer.from(artifactFor('pnpm').integrity.slice(7), 'base64'),\n} });\nconsole.log('unexpected acquisition success');\n} catch (error) { console.error('acquisition rejected: ' + error.message); process.exitCode = 1; }\n`);
 	return runner;
 }
 posixTest("production Node process deadline rejects TERM-ignored tar and cleans owned staging", async () => {
@@ -1030,12 +1042,12 @@ posixTest("production Node process deadline rejects TERM-ignored tar and cleans 
 		writeFileSync(join(f.home, "unrelated.txt"), "preserve");
 		const { probe, pid } = termIgnoringProbe(f.root, "package/");
 		f.executable("tar", `exec '${node}' '${probe}'`);
-		const result = await guardedFixture(node, [productionPnpmRunner(f.root, f.home, f.bin)], { PROBE_PID: pid }, 18000);
+		const result = await guardedFixture(node, [...shortDeadline(f.root), productionPnpmRunner(f.root, f.home, f.bin)], { PROBE_PID: pid }, 18000);
 		assert.equal(result.guardKilled, false, `Node process check required outer SIGKILL after ${result.elapsed}ms`);
 		assert.equal(result.status, 1);
 		assert.equal(result.signal, null);
-		assert.match(result.stderr, /acquisition rejected/);
-		assert.doesNotMatch(result.stdout, /unexpected acquisition success/);
+		assert.equal(result.stdout, "deadline=15000 signal=SIGKILL\n", "the production process deadline is 15 s");
+		assert.match(result.stderr, /acquisition rejected: pnpm verified acquisition failed; no installation completed/);
 		assertProbeReaped(pid);
 		assert.deepEqual(readdirSync(f.home), ["unrelated.txt"]);
 		assert.equal(readFileSync(join(f.home, "unrelated.txt"), "utf8"), "preserve");

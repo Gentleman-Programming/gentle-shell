@@ -26,7 +26,7 @@ let piPrettyExtensionPromise: Promise<PiPrettyExtension> | undefined;
 // Native imports inside pi-pretty bypass Pi's extension aliases. Reuse the
 // running CLI's bundle only for pi-pretty's own copy of that exact SDK.
 function prettySdkHook() {
-	if (process.platform !== "win32" || !process.argv[1]) return;
+	if (!process.argv[1]) return;
 	const mode = process.argv.indexOf("--mode", 2);
 	if (mode < 0 || !isInteractiveRpcHost(process.argv[mode + 1] ?? "")) return;
 	const cli = pathToFileURL(process.argv[1]);

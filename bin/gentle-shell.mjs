@@ -39,6 +39,7 @@ import {
 	describeVersionJson,
 	discoverLooseExtensionEntries,
 	findGentlePiDeclaration,
+	findOnPath,
 	forceJsonFieldIfAbsentInOriginal,
 	helpText,
 	homeSelectorFlags,
@@ -157,23 +158,6 @@ function resolveBundledCli() {
 		throw new Error("Unsupported adjacent Pi CLI path");
 	}
 	return { path: cliPath, version: metadata.version };
-}
-
-function findOnPath(name) {
-	const dirs = (process.env.PATH || "").split(delimiter).filter((entry) => entry.length > 0);
-	const extensions = process.platform === "win32" ? (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD").split(";") : [""];
-	for (const dir of dirs) {
-		for (const extension of extensions) {
-			const candidate = join(dir, `${name}${extension}`);
-			try {
-				accessSync(candidate, fsConstants.X_OK);
-				return candidate;
-			} catch {
-				// keep scanning
-			}
-		}
-	}
-	return undefined;
 }
 
 function signalExitCode(signal) {
@@ -1872,20 +1856,10 @@ async function maybeAutoProvisionHome(home, runtime, { homeHadContentBeforeBoots
 }
 
 // The adapters `upgrade` and `self-uninstall` run npm and pnpm with: { fs, which, run, invocation? }.
+// Shared with get_update_status, which decides the owner with the same adapters (#3863).
 async function packageManagerAdapters() {
-	const { hostAdapters } = await import("../scripts/installer-probes.mjs");
-	const { upgradeInvocation } = await import("../scripts/installer-runner.mjs");
-	const { run, fs: probeFs } = hostAdapters();
-	// Windows: npm and pnpm are .cmd shims; run what they run, never through cmd.exe.
-	const invocation = upgradeInvocation({ platform: process.platform, env: process.env, run, fs: probeFs });
-	return {
-		fs: await import("node:fs/promises"),
-		which: async (name) => findOnPath(name) ?? null,
-		...(invocation ? { invocation } : {}),
-		// stderrTail: a caller that asks for it, such as a failed `update` install, gets the bounded stderr.
-		run: (command, argv, options = {}) => run(command, argv, { env: options.env ?? process.env, cwd: options.cwd, deadlineMs: options.deadlineMs ?? 20 * 60_000,
-			...(options.stderrTail === undefined ? {} : { stderrTail: options.stderrTail }) }),
-	};
+	const { packageManagerAdapters: adapters } = await import("../scripts/main-channel.mjs");
+	return adapters();
 }
 
 // `gentle-shell upgrade`: runs before any Pi runtime check, since it may replace this package.

@@ -263,7 +263,7 @@ test("the provider-defect-report skill does NOT reference the rc.3 canon", () =>
 
 test("the skill owns the complete provider defect handoff", () => {
 	assert.match(SKILL, /Both continue choices execute that exact captured decline invocation exactly once/);
-	assert.ok(SKILL.includes("If the review already started for this candidate, there is no decline: a decline only answers a START that has not run. Both continue choices then run no decline and leave that review open; say so before the user chooses, and continue only work that does not depend on it."));
+	assert.ok(SKILL.includes("If the review already started for this candidate, or its START was already answered, there is no decline, whatever the steps above say. Both continue choices then run no decline, never answer again, and leave that review as it is; say so before the user chooses, and continue only work that does not depend on it."));
 });
 
 test("the complete delegation handoff invokes `gentle-ai review mode disable` exactly once", () => {

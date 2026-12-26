@@ -22,7 +22,7 @@ import {
 	type DesktopUsageService,
 } from "../lib/desktop-rpc-usage.ts";
 import { DesktopUsageBridge, discoverDesktopUsageService } from "../lib/desktop-usage-service.ts";
-import { parseAnthropicHeaders, parseCodexUsage, parseNanQuota, type ProviderUsage } from "../lib/shell-usage.ts";
+import { NAN_TOKEN_NOTE, parseAnthropicHeaders, parseCodexUsage, parseNanUsage, type ProviderUsage } from "../lib/shell-usage.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 
 const NOW = 1_788_600_000_000;
@@ -36,11 +36,26 @@ function codexSnapshot(fetchedAt = NOW, plan = "pro"): ProviderUsage {
 	);
 }
 
+// GET /v1/usage report: `credits` is the billing-period balance and
+// `totals.by_model` covers the requested dates only.
+function nanReport() {
+	return {
+		object: "usage.report",
+		start_date: "2026-09-01",
+		end_date: "2026-09-05",
+		totals: { by_model: [{ model: "glm5.3", credits: 500 }] },
+		credits: {
+			period_start: "2026-08-21T00:00:00.000Z",
+			period_end: "2026-10-01T00:00:00.000Z",
+			allowance: 3_000,
+			used: 820,
+			remaining: 2_180,
+		},
+	};
+}
+
 function nanSnapshot(fetchedAt = NOW): ProviderUsage {
-	return parseNanQuota({
-		periodEnd: "2026-10-01T00:00:00.000Z",
-		models: [{ model: "glm5.3", cap: 3_000_000_000, fullCap: 3_000_000_000, tokensUsed: 820_000_000 }],
-	}, fetchedAt);
+	return parseNanUsage(nanReport(), fetchedAt);
 }
 
 function anthropicSnapshot(fetchedAt = NOW): ProviderUsage {
@@ -151,8 +166,26 @@ test("projectUsageEntry keeps only safe fields and the plan only when already pu
 	);
 
 	const nan = projectUsageEntry("nan", "ok", nanSnapshot());
-	assert.equal(nan.limits?.[0].windows[0].used, 820_000_000, "NaN's raw allowance numbers are safe and kept");
+	assert.equal(nan.limits?.[0].name, "credits", "the shared balance is the first limit");
+	assert.equal(nan.limits?.[0].windows[0].used, 820, "NaN's raw allowance numbers are safe and kept");
+	assert.equal(nan.limits?.[0].windows[0].budget, 3_000, "the credits window carries the allowance");
+	assert.equal("scope" in (nan.limits?.[0] ?? {}), false, "the internal scope marker never crosses the wire for NaN either");
 	assert.equal(JSON.stringify(codex).includes("example.com"), false);
+});
+
+test("projectUsageEntry carries the snapshot notes the credit meter and its caveats live in", () => {
+	const nan = projectUsageEntry("nan", "ok", nanSnapshot());
+	assert.deepEqual(nan.notes, nanSnapshot().notes, "the desktop RPC carries the same caveats the TUI panel prints");
+	assert.match(nan.notes?.[0] ?? "", /^credits · 820 \/ 3,000 used \(27\.3%\)$/);
+	// A token-billed account reports no windows at all: the note is the only
+	// thing that says why there is no percentage.
+	const token = projectUsageEntry(
+		"nan",
+		"ok",
+		parseNanUsage({ ...nanReport(), credits: null }, NOW),
+	);
+	assert.deepEqual(token.limits, []);
+	assert.deepEqual(token.notes, [NAN_TOKEN_NOTE]);
 });
 
 test("parseUsageProviderParam accepts empty or exactly one provider and rejects the rest", () => {

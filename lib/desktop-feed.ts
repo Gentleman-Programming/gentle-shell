@@ -48,6 +48,7 @@ export const DESKTOP_FEED_LIMITS = {
 	models: 20,
 	usageLimits: 10,
 	usageWindows: 4,
+	usageNotes: 4,
 	/** Providers the usage panel lists: the session's own, then its subagent routes. */
 	usageProviders: 8,
 	/** Saved profiles listed, and routing roles listed per profile. */
@@ -197,7 +198,9 @@ export interface DesktopFeedUsageEntry {
 	fetchedAt: number | null;
 	/** What the TUI panel says for a provider with no windows (null when it has some). */
 	note: string | null;
-	limits: Array<{ name: string; limitReached: boolean; windows: Array<{ label: string; usedPercent: number; windowSeconds: number; resetAt: number | null }> }>;
+	/** The owner's caveats for the meter, as the TUI panel prints them; absent when there are none. */
+	notes?: string[];
+	limits: Array<{ name: string; limitReached: boolean; windows: Array<{ label: string; usedPercent: number; windowSeconds: number; resetAt: number | null; used?: number; budget?: number }> }>;
 }
 
 export interface DesktopFeedProfileRoute {
@@ -502,11 +505,13 @@ function usageNote(entry: DesktopUsageEntry): string | null {
 		return note === UNSUPPORTED_NOTE ? providerNote(CODEX_PROVIDER) : note;
 	}
 	if (entry.status === "unavailable") return UNSUPPORTED_NOTE;
-	return null;
+	// A reading with no windows — NaN's token-billed account, a missing or zero
+	// allowance — still explains itself: the owner's first caveat is the note.
+	return optionalText(entry.notes?.[0]);
 }
 
 function usageEntry(entry: DesktopUsageEntry): DesktopFeedUsageEntry {
-	return {
+	const entryWire: DesktopFeedUsageEntry = {
 		provider: clipText(entry.provider),
 		status: clipText(entry.status),
 		plan: optionalText(entry.plan),
@@ -515,14 +520,24 @@ function usageEntry(entry: DesktopUsageEntry): DesktopFeedUsageEntry {
 		limits: (entry.limits ?? []).slice(0, DESKTOP_FEED_LIMITS.usageLimits).map((limit) => ({
 			name: clipText(limit.name),
 			limitReached: limit.limitReached === true,
-			windows: limit.windows.slice(0, DESKTOP_FEED_LIMITS.usageWindows).map((window) => ({
-				label: clipText(window.label),
-				usedPercent: finite(window.usedPercent),
-				windowSeconds: finite(window.windowSeconds),
-				resetAt: finiteOrNull(window.resetAt),
-			})),
+			windows: limit.windows.slice(0, DESKTOP_FEED_LIMITS.usageWindows).map((window) => {
+				const projected: DesktopFeedUsageEntry["limits"][number]["windows"][number] = {
+					label: clipText(window.label),
+					usedPercent: finite(window.usedPercent),
+					windowSeconds: finite(window.windowSeconds),
+					resetAt: finiteOrNull(window.resetAt),
+				};
+				if (typeof window.used === "number" && Number.isFinite(window.used)) projected.used = window.used;
+				if (typeof window.budget === "number" && Number.isFinite(window.budget)) projected.budget = window.budget;
+				return projected;
+			}),
 		})),
 	};
+	// Only a provider that reports caveats (NaN) carries them: every other
+	// provider's wire entry stays exactly as it was.
+	const notes = (entry.notes ?? []).slice(0, DESKTOP_FEED_LIMITS.usageNotes).map((note) => clipText(note));
+	if (notes.length > 0) entryWire.notes = notes;
+	return entryWire;
 }
 
 function usageSection(active: DesktopUsageEntry | undefined, scope: readonly DesktopUsageEntry[] | undefined): DesktopFeedSnapshot["usage"] {

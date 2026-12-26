@@ -135,7 +135,7 @@ import {
 	type DoubleEscCancelPolicy,
 	type DoubleEscCancelResolution,
 } from "../lib/double-esc-cancel-policy.ts";
-import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_QUOTA_URL, parseCodexUsage, parseNanQuota, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
+import { accountIdFromToken, CODEX_PROVIDER, CODEX_USAGE_URL, NAN_PROVIDER, NAN_USAGE_URL, parseCodexUsage, parseNanUsage, parseProviderUsage, parseUsageHeaders, parseUsageSource, usageScopeProviders, UsageSourceRegistry, UsageStore, USAGE_SOURCE_EVENT, type ProviderUsage, type UsageSource } from "../lib/shell-usage.ts";
 import {
 	DESKTOP_USAGE_SERVICE_CHANNEL,
 	DESKTOP_USAGE_SERVICE_SCHEMA,
@@ -2003,21 +2003,28 @@ export async function fetchCodexUsage(token: string | undefined, fetchFn: typeof
 	}
 }
 
-// The NaN Cloud quota endpoint is the one the official dashboard reads with the
-// same API key pi already holds. The key travels in the header only: the request
-// refuses redirects so it cannot be replayed to another origin, asks for no
-// stored copy, and nothing here logs, renders, or persists it.
+// NaN's published GET /v1/usage, read with the same API key pi already holds.
+// `totals` covers the whole requested window even with `limit=1`, so one small
+// page carries the credit ledger and the per-model totals. The key travels in
+// the header only: the request refuses redirects so it cannot be replayed to
+// another origin, asks for no stored copy, and nothing here logs, renders, or
+// persists it.
 export async function fetchNanUsage(apiKey: string | undefined, fetchFn: typeof fetch, now: number): Promise<ProviderUsage | undefined> {
 	if (!apiKey) return undefined;
 	try {
-		const response = await fetchFn(NAN_QUOTA_URL, {
+		const end = new Date(now).toISOString().slice(0, 10);
+		const start = `${end.slice(0, 7)}-01`;
+		const response = await fetchFn(`${NAN_USAGE_URL}?start_date=${start}&end_date=${end}&limit=1`, {
 			redirect: "error",
 			cache: "no-store",
 			headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json", "User-Agent": "gentle-pi" },
 		});
 		if (!response.ok) return undefined;
-		const parsed = parseNanQuota(await response.json(), now);
-		return parsed.limits.length > 0 ? parsed : undefined;
+		const parsed = parseNanUsage(await response.json(), now);
+		// A snapshot with notes still explains why no meter can be drawn (token
+		// plan, missing allowance). A malformed report has neither and stays out,
+		// so the last valid snapshot survives.
+		return parsed.limits.length > 0 || parsed.notes?.length ? parsed : undefined;
 	} catch {
 		return undefined;
 	}

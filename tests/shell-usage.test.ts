@@ -3,11 +3,15 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import {
 	accountIdFromToken,
+	allowanceGroupsSupported,
 	formatReset,
-	NAN_QUOTA_NOTE,
+	groupUsageLimits,
+	NAN_MODEL_WINDOW_NOTE,
+	NAN_TOKEN_NOTE,
+	NAN_UNAVAILABLE_NOTE,
 	parseAnthropicHeaders,
 	parseCodexHeaders,
-	parseNanQuota,
+	parseNanUsage,
 	parseProviderUsage,
 	parseUsageHeaders,
 	parseCodexUsage,
@@ -23,7 +27,6 @@ import {
 	windowLabel,
 	type ProviderUsage,
 	type UsageSource,
-	type UsageWindow,
 } from "../lib/shell-usage.ts";
 
 // Subscription usage: what each connected provider says about its windows.
@@ -206,77 +209,62 @@ test("renderUsagePanel puts the active provider first and explains missing data"
 	assert.deepEqual(renderUsagePanel([], plainTheme, 100, NOW, { provider: "openai-codex" }), ["✿ openai-codex · no usage yet · r to fetch"]);
 });
 
-// NaN Cloud quota: per-model allowances for the billing period, plus the
-// rolling window the model reports. Percentages are tokensUsed over cap, the
-// same ratio the dashboard draws. The payload shape was read off the official
-// dashboard bundle, not a published schema, so every field stays optional.
-const NAN_QUOTA = {
-	periodEnd: "2026-10-01T00:00:00.000Z",
-	models: [
-		{
-			model: "glm5.3",
-			cap: 3_000_000_000,
-			fullCap: 3_000_000_000,
-			tokensUsed: 820_000_000,
-			windowHours: 4,
-			windowTokens: 400_000_000,
-			windowTokensUsed: 120_000_000,
-			windowResetsAt: 1_788_620_161,
-			email: "someone@example.com",
-		},
-		{ model: "deepseek-v4-flash", cap: 1_500_000_000, tokensUsed: 150_000_000 },
-		{ model: "qwen3.8-flash", cap: 0, tokensUsed: 10 },
-	],
+// NaN's published GET /v1/usage report: `credits` is `UsageCredits | null`
+// and `totals.by_model` covers the requested dates, not the billing period.
+const NAN_USAGE_REPORT = {
+	object: "usage.report",
+	start_date: "2026-09-01",
+	end_date: "2026-09-05",
+	data: [],
+	totals: {
+		by_model: [
+			{ model: "glm5.3", credits: 500 },
+			{ model: "deepseek-v4-flash", credits: 320 },
+		],
+	},
+	credits: {
+		period_start: "2026-08-21T00:00:00.000Z",
+		period_end: "2026-10-01T00:00:00.000Z",
+		allowance: 3_000,
+		used: 820,
+		remaining: 2_180,
+		pack_credits: 0,
+		pack_expires_at: null,
+		frozen: false,
+	},
 };
 
-// The billing-period window carries no label: the model id in front of it names
-// the allowance, and the reset text says what the window is. Only a sub-window
-// on top (a rolling `4h`) needs a name, so `windowText` spells the unlabeled one
-// out for the assertions below.
-function windowText(window: UsageWindow): string {
-	return `${window.label === "" ? "period" : window.label}:${window.usedPercent}`;
-}
-
-test("parseNanQuota maps each model allowance and its rolling window", () => {
-	const usage = parseNanQuota(NAN_QUOTA, NOW);
-	assert.equal(usage.provider, "nan");
-	assert.equal(usage.plan, undefined);
-	assert.equal(usage.fetchedAt, NOW);
-	assert.deepEqual(usage.limits.map((limit) => limit.name), ["glm5.3", "deepseek-v4-flash"]);
-
-	const [glm, deepseek] = usage.limits;
-	assert.deepEqual(glm.windows.map((window) => window.label), ["", "4h"]);
-	assert.equal(glm.windows[0].usedPercent, (820_000_000 / 3_000_000_000) * 100);
-	assert.equal(glm.windows[0].windowSeconds, 2_212_800);
-	assert.equal(glm.windows[0].resetAt, 1_790_812_800_000);
-	assert.equal(glm.windows[1].usedPercent, 30);
-	assert.equal(glm.windows[1].windowSeconds, 14_400);
-	assert.equal(glm.windows[1].resetAt, 1_788_620_161_000);
-	assert.equal(glm.limitReached, false);
-	assert.deepEqual(deepseek.windows.map(windowText), ["period:10"]);
-	assert.equal(JSON.stringify(usage).includes("example.com"), false, "the quota parser must not keep unrelated account fields");
+test("parseNanUsage degrades to no meter instead of throwing on malformed /v1/usage reports", () => {
+	// Nothing in a network payload is trusted: a report without a readable
+	// `credits` field is not a snapshot at all, so the last valid one survives.
+	for (const payload of [undefined, null, 7, "usage", [], {}, { credits: [] }, { credits: "nope" }, { credits: 3_000 }, { credits: { allowance: "3,000", used: 820 } }, { credits: { allowance: Number.NaN, used: 820 } }]) {
+		const usage = parseNanUsage(payload, NOW);
+		assert.deepEqual(usage.limits, [], `payload: ${JSON.stringify(payload)}`);
+		assert.equal(usage.notes, undefined, `no readable credits is no snapshot: ${JSON.stringify(payload)}`);
+		assert.equal(usage.provider, "nan");
+		assert.equal(usage.fetchedAt, NOW);
+	}
+	// A readable but incomplete credit reading marks itself unavailable; it
+	// never invents a percentage from partial data.
+	for (const credits of [{ allowance: 3_000, used: "820" }, { allowance: 3_000, used: Number.POSITIVE_INFINITY }, { allowance: 3_000, used: -1 }]) {
+		const usage = parseNanUsage({ ...NAN_USAGE_REPORT, credits }, NOW);
+		assert.deepEqual(usage.limits, [], JSON.stringify(credits));
+		assert.deepEqual(usage.notes, [NAN_UNAVAILABLE_NOTE], JSON.stringify(credits));
+	}
 });
 
-test("parseNanQuota falls back to the top-level period end and defaults the window budget", () => {
-	const topLevel = parseNanQuota({ periodEnd: 1_790_812_800, models: [{ model: "glm5.3", cap: 3_000_000_000, tokensUsed: 0 }] }, NOW);
-	assert.equal(topLevel.limits[0].windows[0].resetAt, 1_790_812_800_000);
-
-	const defaulted = parseNanQuota({ models: [{ model: "glm5.3", cap: 3_000_000_000, tokensUsed: 0, windowTokensUsed: 100_000_000 }] }, NOW);
-	assert.deepEqual(defaulted.limits[0].windows.map(windowText), ["period:0", "4h:25"]);
-
-	const overCap = parseNanQuota({ models: [{ model: "glm5.3", cap: 3_000_000_000, tokensUsed: 3_000_000_000, windowHours: 12, windowTokensUsed: 60_000_000 }] }, NOW);
-	assert.deepEqual(overCap.limits[0].windows.map(windowText), ["period:100", "12h:15"]);
-	assert.equal(overCap.limits[0].limitReached, true);
-});
-
-test("parseNanQuota degrades to no data instead of throwing", () => {
-	assert.deepEqual(parseNanQuota({}, NOW).limits, []);
-	assert.deepEqual(parseNanQuota(undefined, NOW).limits, []);
-	assert.deepEqual(parseNanQuota({ models: "nope" }, NOW).limits, []);
-	assert.deepEqual(parseNanQuota({ models: [null, "glm5.3", 7] }, NOW).limits, []);
-	assert.deepEqual(parseNanQuota({ models: [{ model: "glm5.3", cap: "3000000000", tokensUsed: 1 }] }, NOW).limits, []);
-	assert.deepEqual(parseNanQuota({ models: [{ model: "glm5.3", cap: 3_000_000_000 }] }, NOW).limits, []);
-	assert.deepEqual(parseNanQuota({ models: [{ model: "", cap: 3_000_000_000, tokensUsed: 1 }] }, NOW).limits, []);
+test("parseNanUsage ignores unreadable by_model rows and undocumented credit fields", () => {
+	const usage = parseNanUsage({
+		...NAN_USAGE_REPORT,
+		credits: { ...NAN_USAGE_REPORT.credits, model_limits: [{ model: "glm5.3", cap: 1_000_000 }] },
+		totals: { by_model: [null, "glm5.3", 7, [], { model: "" }, { model: "glm5.3", credits: "500" }, { model: "qwen3.8-flash", credits: 100 }] },
+	}, NOW);
+	assert.deepEqual(usage.limits.map((limit) => limit.name), ["credits", "qwen3.8-flash"]);
+	assert.equal(usage.limits[1].windows[0].usedPercent, (100 / 3_000) * 100);
+	assert.equal(JSON.stringify(usage).includes("model_limits"), false, "an undocumented extension is never recorded");
+	const malformedTotals = parseNanUsage({ ...NAN_USAGE_REPORT, totals: { by_model: "none" } }, NOW);
+	assert.deepEqual(malformedTotals.limits.map((limit) => limit.name), ["credits"]);
+	assert.equal(malformedTotals.notes?.includes(NAN_MODEL_WINDOW_NOTE), false, "no per-model window note without rows");
 });
 
 test("nan is a supported usage provider with its own pending note", () => {
@@ -409,108 +397,26 @@ test("parseProviderUsage rejects malformed inputs outright", () => {
 	assert.deepEqual(parseProviderUsage({ provider: "acme-cloud", plan: undefined, fetchedAt: 0, limits: [] }, "acme-cloud"), { provider: "acme-cloud", plan: undefined, fetchedAt: 0, limits: [] });
 });
 
-test("renderUsagePanel lists each NaN model allowance with its reset on the same row", () => {
-	const usage = parseNanQuota(NAN_QUOTA, NOW);
-	const lines = renderUsagePanel([usage], plainTheme, 80, NOW, { provider: "nan" });
-	for (const line of lines) assert.ok(visibleWidth(line) <= 80, `too wide: ${line}`);
-	assert.match(lines[0], /^✿ nan · updated just now$/);
-	assert.match(lines[1], /^ {2}glm5\.3 +[▰▱]{16} +27% · resets in \d+d \d+h$/);
-	// The rolling window a model reports is a row of its own, with its own reset.
-	assert.match(lines[2], /^ {2}glm5\.3 4h +[▰▱]{16} +30% · resets in \d+h \d+m$/);
-	assert.match(lines[3], /^ {2}deepseek-v4-flash +[▰▱]{16} +10% · resets in \d+d \d+h$/);
-	assert.equal(lines.some((line) => line.includes("total")), false, "an aggregate row only costs space");
-});
-
-// The server picks the order of the per-model allowances, so drawing the first
-// one showed DeepSeek's meter inside a GLM session. The bar follows the model
-// the session actually uses, and shows nothing when that model holds no
-// allowance of its own: NaN's caps are per-model quota, never an account total.
-test("renderUsageBar prefers the active model allowance over the payload order", () => {
-	const usage = parseNanQuota(NAN_QUOTA, NOW);
-	assert.equal(renderUsageBar(usage, plainTheme, "deepseek-v4-flash"), "deepseek-v4-flash ▰▱▱▱▱▱▱▱ 10%");
-	assert.equal(renderUsageBar(usage, plainTheme, "glm5.3"), "glm5.3 ▰▰▱▱▱▱▱▱ 27% · 4h 30%");
-	assert.equal(renderUsageBar(usage, plainTheme), "glm5.3 ▰▰▱▱▱▱▱▱ 27% · 4h 30%", "without an active model the first limit still wins");
-	assert.equal(renderUsageBar(usage, plainTheme, "gemma4"), undefined, "an unmetered model reports no data, never another model or an account total");
-	assert.equal(renderUsageBar(usage, plainTheme, "qwen3.8-flash"), undefined, "a model the payload skips holds no allowance either");
-});
-
-test("renderUsageBar falls back to the active model's family, never the account total", () => {
-	const usage = parseNanQuota({
-		periodEnd: "2026-10-01T00:00:00.000Z",
-		models: [
-			{ model: "glm5.3-flash", cap: 2_000_000_000, tokensUsed: 200_000_000 },
-			{ model: "deepseek-v4-flash", cap: 4_000_000_000, tokensUsed: 200_000_000 },
-		],
-	}, NOW);
-	// The session model holds no allowance of its own and its family has exactly
-	// one member: the family is still a closer name for the meter than the whole
-	// account, so the ladder visits it before the account rung.
-	assert.match(renderUsageBar(usage, plainTheme, "glm5.3-turbo") ?? "", /^glm total ▰▱▱▱▱▱▱▱ 10%$/);
-	assert.equal(renderUsageBar(usage, plainTheme, "gemma4"), undefined, "no member of the family means no NaN quota to show");
-});
-
-test("a single metered allowance still takes the family name", () => {
-	const usage = parseNanQuota({
-		periodEnd: "2026-10-01T00:00:00.000Z",
-		models: [
-			{ model: "glm5.3-flash", cap: 2_000_000_000, tokensUsed: 400_000_000 },
-			{ model: "gemma4", cap: 0 },
-		],
-	}, NOW);
-	// One metered model is still a payload that carries raw allowances, so the bar
-	// names the allowance the session draws from instead of listing whichever
-	// model the payload happened to report.
-	assert.deepEqual(usage.limits.map((limit) => limit.name), ["glm5.3-flash"]);
-	assert.equal(renderUsageBar(usage, plainTheme, "glm5.3-flash"), "glm5.3-flash ▰▰▱▱▱▱▱▱ 20%");
-	assert.match(renderUsageBar(usage, plainTheme, "glm5.4") ?? "", /^glm total ▰▰▱▱▱▱▱▱ 20%$/);
-	assert.equal(renderUsageBar(usage, plainTheme, "gemma4"), undefined);
-});
-
-// The live quota payload, as NaN's dashboard backend returns it after the move
-// to a shared credit pool (dates filled in). It still lists a retired model
-// (glm5.2) next to the maintained chat catalog.
-const NAN_LIVE_QUOTA = {
-	periodStart: "2026-09-01T00:00:00.000Z",
-	models: [
-		{ model: "deepseek-v4-flash", tokensUsed: 150_025_722, cap: 3_000_000_000, remaining: 2_849_974_278, updatedAt: "2026-09-05T10:00:00.000Z", periodEnd: "2026-10-01T00:00:00.000Z", extraTokens: 0, extraUsable: true },
-		{ model: "glm5.3-flash", tokensUsed: 19_605_670, cap: 3_000_000_000, remaining: 2_980_394_330, updatedAt: "2026-09-05T10:00:00.000Z", periodEnd: "2026-10-01T00:00:00.000Z", extraTokens: 0, extraUsable: true },
-		{ model: "glm5.3", tokensUsed: 278_203_384, cap: 3_000_000_000, remaining: 2_721_796_616, updatedAt: "2026-09-05T10:00:00.000Z", periodEnd: "2026-10-01T00:00:00.000Z", fullWindowTokens: 400_000_000, windowHours: 4, extraTokens: 0, extraUsable: true },
-		{ model: "glm5.2", tokensUsed: 0, cap: 3_000_000_000, remaining: 3_000_000_000, periodEnd: "2026-10-01T00:00:00.000Z", fullWindowTokens: 400_000_000, windowHours: 4, extraTokens: 0, extraUsable: false },
-		{ model: "qwen3.8-flash", tokensUsed: 0, cap: 500_000_000, remaining: 500_000_000, periodEnd: "2026-10-01T00:00:00.000Z", extraTokens: 0, extraUsable: true },
-		{ model: "mimo-v2.6-flash", tokensUsed: 0, cap: 1_000_000_000, remaining: 1_000_000_000, periodEnd: "2026-10-01T00:00:00.000Z", extraTokens: 0, extraUsable: true },
-	],
-};
-
-test("parseNanQuota hides quota entries for models outside the maintained NaN chat catalog", () => {
-	const usage = parseNanQuota(NAN_LIVE_QUOTA, NOW);
-	assert.deepEqual(usage.limits.map((limit) => limit.name), ["deepseek-v4-flash", "glm5.3-flash", "glm5.3", "qwen3.8-flash", "mimo-v2.6-flash"]);
+test("renderUsagePanel renders NaN's notes as dim lines after the meter rows", () => {
+	const usage = parseNanUsage(NAN_USAGE_REPORT, NOW);
+	assert.ok(usage.notes && usage.notes.length > 0);
 	const lines = renderUsagePanel([usage], plainTheme, 100, NOW, { provider: "nan" });
-	assert.equal(lines.some((line) => line.includes("glm5.2")), false, "a retired model never reaches the panel");
-	// A retired model's unreadable usage is not drift in a model we still show.
-	const retiredDrift = parseNanQuota({ models: [{ model: "glm5.2", cap: 3_000_000_000 }, { model: "glm5.3", cap: 3_000_000_000, tokensUsed: 0 }] }, NOW);
-	assert.deepEqual(retiredDrift.limits.map((limit) => limit.name), ["glm5.3"]);
+	for (const line of lines) assert.ok(visibleWidth(line) <= 100, `too wide: ${line}`);
+	assert.match(lines[0], /^✿ nan$/, "no freshness claim from the local fetch time");
+	assert.match(lines[1], /^ {2}credits +[▰▱]{16} +27% · resets in \d+d \d+h$/, "the shared balance and its period_end reset share a row");
+	assert.equal(lines.some((line) => line.includes("total")), false, "an aggregate row only costs space");
+	const tagged = renderUsagePanel([usage], taggedTheme, 100, NOW, { provider: "nan" });
+	const noteLines = tagged.filter((line) => line.startsWith("  <dim>"));
+	assert.equal(noteLines.length, usage.notes.length, "every note becomes one dim line");
+	for (const note of usage.notes) assert.ok(noteLines.includes(`  <dim>${note}</dim>`), `note rendered: ${note}`);
+	assert.ok(tagged.indexOf(noteLines[0]) > tagged.findIndex((line) => /[▰▱]/.test(line)), "the notes sit under the rows");
 });
 
-test("the NaN panel says its figures are per-model token quota, not the credit balance", () => {
-	const lines = renderUsagePanel([parseNanQuota(NAN_LIVE_QUOTA, NOW)], plainTheme, 100, NOW, { provider: "nan" });
-	assert.equal(NAN_QUOTA_NOTE, "per-model token quota · not your credit balance");
-	assert.ok(lines.some((line) => line === `  ${NAN_QUOTA_NOTE}`), "the note sits under NaN's rows");
-	assert.equal(lines.some((line) => line.includes("total")), false);
-});
-
-test("the NaN bar shows the active model's own quota and never an account aggregate", () => {
-	const usage = parseNanQuota(NAN_LIVE_QUOTA, NOW);
-	assert.equal(renderUsageBar(usage, plainTheme, "glm5.3"), "glm5.3 ▰▱▱▱▱▱▱▱ 9%");
-	assert.equal(renderUsageBar(usage, plainTheme, "deepseek-v4-flash"), "deepseek-v4-flash ▱▱▱▱▱▱▱▱ 5%");
-	assert.equal(renderUsageBar(usage, plainTheme, "gemma4"), undefined, "a model without a quota of its own shows no data, not a cross-model total");
-	assert.equal(renderUsageBar(usage, plainTheme, "kimi-k3.1-pro"), undefined);
-});
-
-test("Codex and Anthropic panels carry no NaN quota note", () => {
+test("Codex and Anthropic panels carry no NaN caveats", () => {
 	const claude = parseAnthropicHeaders({ "anthropic-ratelimit-unified-5h-utilization": "0.2" }, NOW);
 	assert.ok(claude);
 	const lines = renderUsagePanel([parseCodexUsage(CODEX_PAYLOAD, NOW), claude], plainTheme, 100, NOW, { provider: "openai-codex" });
-	assert.equal(lines.some((line) => line.includes(NAN_QUOTA_NOTE) || line.includes("credit")), false);
+	assert.equal(lines.some((line) => [NAN_UNAVAILABLE_NOTE, NAN_TOKEN_NOTE, NAN_MODEL_WINDOW_NOTE, "credit"].some((note) => line.includes(note))), false);
 	assert.equal(renderUsageBar(claude, plainTheme, "claude-opus-5-5"), "claude 5h ▰▰▱▱▱▱▱▱ 20%");
 });
 
@@ -518,102 +424,34 @@ test("renderUsageBar leaves providers without raw allowances on their first limi
 	assert.equal(renderUsageBar(parseCodexUsage(CODEX_PAYLOAD, NOW), plainTheme, "gpt-5.2-codex"), "codex week ▰▰▰▱▱▱▱▱ 40%");
 });
 
-test("parseNanQuota weights the period window by the effective allowance", () => {
-	const usage = parseNanQuota({
-		periodEnd: "2026-10-01T00:00:00.000Z",
-		models: [
-			{ model: "glm5.3-flash", cap: 1_500_000_000, fullCap: 2_000_000_000, tokensUsed: 200_000_000 },
-			{ model: "glm5.3", cap: 0, fullCap: 3_000_000_000, tokensUsed: 300_000_000 },
-		],
-	}, NOW);
-	// The dashboard divides by the full-period allowance, not by the prorated cap
-	// the current period reports, so the percentages keep matching it.
-	assert.deepEqual(usage.limits.map((limit) => limit.name), ["glm5.3-flash", "glm5.3"]);
-	const [prorated, noPeriodCap] = usage.limits;
-	assert.equal(prorated.windows[0].budget, 2_000_000_000, "fullCap is the denominator when it is positive");
-	assert.equal(prorated.windows[0].usedPercent, 10);
-	assert.equal(noPeriodCap.windows[0].budget, 3_000_000_000, "a period cap prorated to zero still reports a metered model");
-	assert.equal(noPeriodCap.windows[0].usedPercent, 10);
-	assert.equal(noPeriodCap.limitReached, false);
-});
-
-test("parseNanQuota refuses a payload that hides a metered model's usage", () => {
-	// A sibling with a metered allowance whose usage cannot be read is drift, not
-	// a model to skip: a partial snapshot would understate every aggregate it
-	// feeds, so the read fails whole and the last valid snapshot survives.
-	const drifted = parseNanQuota({
-		periodEnd: "2026-10-01T00:00:00.000Z",
-		models: [
-			{ model: "glm5.3", cap: 3_000_000_000, tokensUsed: 820_000_000 },
-			{ model: "deepseek-v4-flash", cap: 2_000_000_000 },
-		],
-	}, NOW);
-	assert.deepEqual(drifted.limits, []);
-	// No allowance at all is not drift: the dashboard draws nothing for these
-	// models either, and today's real payload carries them.
-	const unmetered = parseNanQuota({
-		models: [
-			{ model: "glm5.3", cap: 3_000_000_000, tokensUsed: 820_000_000 },
-			{ model: "gemma4", cap: 0 },
-			{ model: "qwen3.8-flash", tokensUsed: 10 },
-		],
-	}, NOW);
-	assert.deepEqual(unmetered.limits.map((limit) => limit.name), ["glm5.3"]);
-	assert.deepEqual(parseNanQuota({ models: "none" }, NOW).limits, []);
-});
-
-test("parseNanQuota keeps the raw numbers the aggregates are weighted by", () => {
-	const [glm] = parseNanQuota(NAN_QUOTA, NOW).limits;
-	assert.equal(glm.windows[0].used, 820_000_000);
-	assert.equal(glm.windows[0].budget, 3_000_000_000);
+test("parseNanUsage keeps the raw credit numbers, and Codex still reports none", () => {
+	const [credits] = parseNanUsage(NAN_USAGE_REPORT, NOW).limits;
+	assert.equal(credits.name, "credits");
+	assert.equal(credits.scope, "provider");
+	assert.equal(credits.windows[0].used, 820);
+	assert.equal(credits.windows[0].budget, 3_000);
 	const [codex] = parseCodexUsage(CODEX_PAYLOAD, NOW).limits[0].windows;
 	assert.equal(codex.used, undefined, "only NaN reports raw allowance numbers, which is what gates the aggregates");
 	assert.equal(codex.budget, undefined);
 });
 
-// Grouping is a presentation decision: the panel adds the account total and one
-// row per family with more than one metered model, and each of those rows is an
-// ordinary limit block, the shape Codex already uses for its extra limits.
-const GROUPED_NAN_QUOTA = {
-	periodEnd: "2026-10-01T00:00:00.000Z",
-	models: [
-		{ model: "glm5.3-flash", cap: 2_000_000_000, tokensUsed: 200_000_000 },
-		{ model: "glm5.3", cap: 3_000_000_000, tokensUsed: 0, periodEnd: "2026-10-17T05:53:20.000Z" },
-		{ model: "qwen3.8-flash", cap: 3_000_000_000, tokensUsed: 0, periodEnd: "2026-10-17T05:53:20.000Z" },
-		{ model: "deepseek-v4-flash", cap: 3_000_000_000, tokensUsed: 300_000_000 },
-	],
-};
-
-function panelNames(lines: string[]): string[] {
-	return lines.filter(isMeterRow).map((line) => line.trim().replace(/\s*[▰▱].*$/, ""));
-}
-
-// A meter row carries the row name and its gauge on one line; the reset, when the
-// window reports one, is the line underneath.
-function isMeterRow(line: string): boolean {
-	return /[▰▱]/.test(line);
-}
-
-// A row carries its own reset on the same line when the window reports one.
-function panelResets(lines: string[]): string[] {
-	return lines.filter(isMeterRow).map((line) => /resets in .*$/.exec(line)?.[0] ?? "").filter((reset) => reset.length > 0);
-}
-
-function panelPercents(lines: string[]): number[] {
-	return lines.filter(isMeterRow).map((line) => Number.parseInt(line.trim().match(/(\d+)%/)![1] ?? "", 10));
-}
-
-test("renderUsagePanel orders the NaN allowances by family and prints no totals", () => {
-	const lines = renderUsagePanel([parseNanQuota(GROUPED_NAN_QUOTA, NOW)], plainTheme, 80, NOW, { provider: "nan" }).map((line) => line.trimEnd());
-	assert.deepEqual(panelNames(lines), ["deepseek-v4-flash", "glm5.3-flash", "glm5.3", "qwen3.8-flash"]);
-	// 300M of 3B for DeepSeek first, then the GLM family by its own allowance.
-	assert.deepEqual(panelPercents(lines), [10, 10, 0, 0]);
-	// Every row keeps its own reset, inline: one line per window, never two.
-	const resets = panelResets(lines);
-	assert.equal(resets.length, 4);
-	assert.equal(resets[0], resets[1], "the two models on the 2026-10-01 period share their date");
-	assert.equal(resets[2], resets[3], "the two models on the 2026-10-17 period share theirs");
-	assert.notEqual(resets[1], resets[2], "each row carries its own window's reset, not its family's");
+test("groupUsageLimits keeps the credit balance first and orders NaN's per-model rows by family and consumption", () => {
+	// The payload reports the biggest consumer last and the two glm rows apart:
+	// the panel still prints one family per block, most used first (docs/gentle-shell.md).
+	const usage = parseNanUsage({
+		...NAN_USAGE_REPORT,
+		totals: { by_model: [{ model: "glm5.3", credits: 10 }, { model: "deepseek-v4-flash", credits: 600 }, { model: "glm5.3-flash", credits: 200 }] },
+	}, NOW);
+	assert.equal(allowanceGroupsSupported(usage.limits), false, "percentage-only windows are not allowances");
+	assert.deepEqual(groupUsageLimits(usage.limits).map((limit) => limit.name), ["credits", "deepseek-v4-flash", "glm5.3-flash", "glm5.3"]);
+	const lines = renderUsagePanel([usage], plainTheme, 90, NOW, { provider: "nan" });
+	assert.deepEqual(
+		lines.slice(2, 5).map((line) => line.trim().split(/\s+/)[0]),
+		["deepseek-v4-flash", "glm5.3-flash", "glm5.3"],
+		"the shared balance leads and the per-model rows keep the documented order",
+	);
+	const codex = parseCodexUsage(CODEX_PAYLOAD, NOW);
+	assert.deepEqual(groupUsageLimits(codex.limits).map((limit) => limit.name), ["codex", "codex_spark"], "Codex's grouping is untouched");
 });
 
 test("renderUsagePanel leaves providers without raw allowances ungrouped", () => {
@@ -631,6 +469,15 @@ test("UsageStore keeps the latest snapshot per provider and lists them in order"
 	store.record(second);
 	assert.equal(store.get("openai-codex"), second);
 	assert.deepEqual(store.all().map((usage) => usage.provider), ["openai-codex", "anthropic"]);
+});
+
+test("UsageStore keeps a NaN credit snapshot with its notes under the nan key", () => {
+	const store = new UsageStore();
+	const usage = parseNanUsage(NAN_USAGE_REPORT, NOW);
+	store.record(usage);
+	assert.equal(store.get("nan"), usage);
+	assert.deepEqual(store.get("nan")?.notes, usage.notes, "the credit caveats survive recording");
+	assert.deepEqual(store.all().map((snapshot) => snapshot.provider), ["nan"]);
 });
 
 test("parseAnthropicHeaders turns the unified utilization fractions into 5h and weekly windows", () => {
@@ -688,10 +535,11 @@ function scopePanel(usages: ProviderUsage[], providers: string[], failed: string
 
 test("renderUsagePanel draws the targeted scope in scope order with no-data and failed-fetch notes", () => {
 	const codex = parseCodexUsage(CODEX_PAYLOAD, NOW);
-	const nan = parseNanQuota(NAN_QUOTA, NOW);
+	const nan = parseNanUsage(NAN_USAGE_REPORT, NOW);
 	const lines = scopePanel([nan, codex], ["openai-codex", "nan", "acme-cloud"], ["acme-cloud"]);
 	assert.match(lines[0], /^✿ openai-codex · pro/);
-	assert.match(lines.find((line) => line.startsWith("nan")) ?? "", /^nan · /, "a targeted provider with data renders like any other");
+	assert.match(lines.find((line) => line.startsWith("nan")) ?? "", /^nan$/, "NaN's headline claims no freshness from the local fetch time");
+	assert.ok(lines.some((line) => line.includes("credits") && /[▰▱]/.test(line)), "a targeted provider with data still renders its rows");
 	assert.match(lines.find((line) => line.startsWith("acme-cloud")) ?? "", /^acme-cloud · fetch failed · r to retry$/);
 });
 
@@ -715,10 +563,10 @@ test("renderUsagePanel keeps a headers-only targeted provider pending, never a f
 
 test("renderUsagePanel never presents a provider outside the current scope after a profile switch", () => {
 	const codex = parseCodexUsage(CODEX_PAYLOAD, NOW);
-	const nan = parseNanQuota(NAN_QUOTA, NOW);
+	const nan = parseNanUsage(NAN_USAGE_REPORT, NOW);
 	const lines = scopePanel([nan, codex], ["openai-codex"]);
 	assert.ok(lines.some((line) => line.startsWith("✿ openai-codex · pro")));
-	assert.equal(lines.some((line) => line.startsWith("nan ·")), false, "the previous profile's provider is not current scope");
+	assert.equal(lines.some((line) => line === "nan" || line.startsWith("nan ·")), false, "the previous profile's provider is not current scope");
 });
 
 test("renderUsagePanel renders the failure note beside a retained snapshot, and only after a real failure", () => {

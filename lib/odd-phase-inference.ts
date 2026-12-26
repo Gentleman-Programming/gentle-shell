@@ -22,6 +22,11 @@ const TOOL_PHASES: Readonly<Record<string, OddPhase>> = {
 	gentle_review_scope: "checking",
 	gentle_review_capture: "checking",
 	gentle_review_capture_group: "checking",
+	// Native Gentle Graph tools (gentle-shell#3706); the MCP proxy prefix is stripped first.
+	graph_guide: "exploring",
+	graph_inspect: "exploring",
+	graph_impact: "exploring",
+	graph_guard_diff: "checking",
 };
 
 const DELEGATED_PHASES: Readonly<Record<string, OddPhase>> = {

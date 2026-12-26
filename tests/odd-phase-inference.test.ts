@@ -203,6 +203,19 @@ test("unknown or malformed delegation arguments never infer from task prose", ()
 	}
 });
 
+// gentle-shell#3706: the native Gentle Graph tools label the working phase like the CodeGraph MCP tools do.
+test("native Gentle Graph tools infer the ODD phase", () => {
+	for (const tool of ["graph_guide", "graph_inspect", "graph_impact"]) {
+		assert.equal(inferOddPhase(tool, {}), "exploring", tool);
+		assert.equal(inferOddPhase(`mcp__gentle-graph__${tool}`, {}), "exploring", `${tool} through an MCP proxy`);
+	}
+	assert.equal(inferOddPhase("graph_guard_diff", {}), "checking");
+	assert.equal(inferOddPhase("mcp__gentle-graph__graph_guard_diff", {}), "checking");
+	for (const tool of ["graph", "graph_unknown", "graph_guide_extra"]) assert.equal(inferOddPhase(tool, {}), undefined, tool);
+	assert.equal(inferOddPhase("mcp__codegraph__codegraph_query", {}), "exploring", "CodeGraph keeps its mapping");
+	assert.equal(inferOddPhase("mcp__codegraph__codegraph_explore", {}), "exploring");
+});
+
 test("MCP-prefixed tool names are normalized before mapping", () => {
 	assert.equal(inferOddPhase("mcp__custom-tools__read", { path: "a.ts" }), "exploring");
 	assert.equal(inferOddPhase("mcp__custom-tools__edit", { path: "a.ts" }), "implementing");

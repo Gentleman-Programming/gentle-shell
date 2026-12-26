@@ -8,6 +8,7 @@ import test from "node:test";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 // The generated module is the published contract hosts import, not lib/.
 import { getProviderConfigs } from "../runtime/provider-configs.mjs";
+import { createNanProviderConfig } from "../runtime/nan-provider.mjs";
 
 function withRuntime(run: (runtime: ModelRuntime, authPath: string) => Promise<void>) {
 	return async () => {
@@ -145,3 +146,65 @@ test("an empty NaN key is rejected and nothing is stored", withRuntime(async (ru
 	} catch {}
 	assert.equal(stored.nan, undefined);
 }));
+
+// The published runtime module carries the same injection seam as lib/. These cases pin
+// that the generated artifact — not only its TypeScript source — keeps the host contract.
+
+function publishedResponse(body: unknown): Response {
+	return { ok: true, json: async () => body } as unknown as Response;
+}
+
+function refreshContext(apiKey: string | undefined) {
+	return {
+		credential: apiKey === undefined ? undefined : { type: "api_key", key: apiKey },
+		allowNetwork: true,
+		signal: new AbortController().signal,
+		async publish(publication: { update?: () => void }) {
+			publication.update?.();
+			return true;
+		},
+	};
+}
+
+test("the published provider module keeps the discovery seam, and a live catalog replaces the fallback", async () => {
+	const provider = createNanProviderConfig({
+		fetchImpl: async () => publishedResponse({ data: [{ id: "glm5.3" }, { id: "retired-model" }] }),
+	});
+	assert.ok(provider.getModels().length > 1, "the documented baseline is the starting catalog");
+
+	await provider.refreshModels(refreshContext("published-key") as never);
+
+	assert.deepEqual(provider.getModels().map((model) => model.id), ["glm5.3"], "only the ids the catalog maintains survive");
+});
+
+test("through the published module a live empty catalog is authoritative and a new credential restores the baseline", async () => {
+	let body: unknown = { data: [] };
+	const provider = createNanProviderConfig({ fetchImpl: async () => publishedResponse(body) });
+
+	await provider.refreshModels(refreshContext("published-key") as never);
+	assert.deepEqual(provider.getModels(), [], "an empty live catalog is authoritative, not a reason to fall back");
+
+	body = { data: [{ id: "glm5.3" }] };
+	await provider.refreshModels({
+		...refreshContext("another-key"),
+		allowNetwork: false,
+		async publish() {
+			throw new Error("an offline refresh must not publish");
+		},
+	} as never);
+	assert.ok(provider.getModels().length > 1, "a different credential resets to the documented baseline");
+});
+
+test("the published module resolves NAN_API_KEY when no credential is stored", async () => {
+	const provider = createNanProviderConfig();
+	const resolved = await provider.auth.apiKey.resolve({
+		ctx: {
+			async env(name: string) {
+				assert.equal(name, "NAN_API_KEY");
+				return " env-key ";
+			},
+		},
+		signal: new AbortController().signal,
+	} as never);
+	assert.deepEqual(resolved, { auth: { apiKey: "env-key" }, source: "NAN_API_KEY" });
+});

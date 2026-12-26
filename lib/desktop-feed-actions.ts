@@ -9,8 +9,7 @@
 // owner's own rules still decide. Questions are never answered here: the
 // session only checks that the question the desktop shows is the one open and
 // tells it which keys the real TUI list takes; the keys are pressed in the
-// terminal like a person would; a review consent the agent relays through an
-// ask tool is answered the same way (odd/tasks/remote-dialog-answers.md S3).
+// terminal like a person would.
 // `abort_turn` (T10) is the TUI's
 // Esc Esc: the session's own abort, and only while its agent works.
 //
@@ -18,19 +17,19 @@
 // can type into, so two more paths go through the inbox, with the same
 // authority as its editor: `send_prompt` hands the text to pi as if typed and
 // submitted (steering while the agent works, as Enter does in the TUI), never
-// while a question, prompt or consent is open, and only for plain text, prompt
+// while a question or prompt is open, and only for plain text, prompt
 // templates and skills: pi's built-in commands, extension commands (TUI code
 // with their own authority, /gentle:mode among them) and `!` shell lines stay
 // in that session's terminal. `answer_question { via: "session" }` answers an
 // ask tool question through the tool's own handle (lib/desktop-feed-answers.ts)
-// under the same rules as the key path, and every open extension dialog and the
-// TUI review consent through lib/desktop-feed-dialogs.ts (remote-dialog-answers).
+// under the same rules as the key path, and every open extension dialog through
+// lib/desktop-feed-dialogs.ts (remote-dialog-answers).
 //
 // Any process of the same user can write the inbox, the agent's own tools
 // included (the guard in extensions/gentle-ai.ts denies the folder to the
 // agent's file and shell tools, but a shell can always spell a path some other
-// way, and a detached process outlives the turn). Answers to questions, dialogs
-// and consent take that trust, by the owner's choice (remote-dialog-answers L6):
+// way, and a detached process outlives the turn). Answers to questions and dialogs
+// take that trust, by the owner's choice (remote-dialog-answers L6):
 // a misbehaving agent that gets past the guard could answer its own dialog.
 // A permission ESCALATION is refused when its file was written while the
 // agent, a background job or a subagent of this session could act, or within

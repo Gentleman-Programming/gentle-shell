@@ -2951,7 +2951,7 @@ test("worktree attribution containment respects Windows path boundaries", () => 
 	assert.equal(containsResolvedPath(candidate, win32.resolve("C:\\fixture", "project-sibling", "file.ts"), win32), false, "a sibling prefix is excluded");
 });
 
-test("default Node spawn adapter distinguishes IPC-only and permission-capable canonical Git children", async () => {
+test("default Node spawn adapter launches task, background and canonical Git children alike", async () => {
 	const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
 	const originalSpawn = childProcess.spawn;
 	type CapturedSpawnOptions = { cwd: string; env: NodeJS.ProcessEnv; shell?: boolean; windowsHide?: boolean; detached?: boolean; stdio?: string[] };
@@ -2995,30 +2995,28 @@ test("default Node spawn adapter distinguishes IPC-only and permission-capable c
 		const background = await launch("background", { PATH: "/bin", FIXTURE: "background" });
 		await background.result;
 		await tick();
-		const permission = await launch("task", { PATH: "/bin", FIXTURE: "permission" }, canonicalGitCwd);
+		const repository = await launch("task", { PATH: "/bin", FIXTURE: "repository" }, canonicalGitCwd);
 		await tick();
-		children[2]!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "permission complete" }] }] });
+		children[2]!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "repository complete" }] }] });
 		children[2]!.emit({ type: "agent_settled" });
-		await permission.result;
+		await repository.result;
 
 		const args = ["--host-flag", "--mode", "rpc", "--session-dir", join(home, ".pi", "agent", "gentle-agents", "sessions"), ...childContextExtensionPaths().flatMap((path) => ["--extension", path]), "--model", "openai-codex/gpt-5.6-terra:low", "--tools", "read,grep,subagent_parent_message", "--append-system-prompt", "You map things."];
-		assert.equal(captured.length, 3, "the extension reaches Node's spawn boundary for IPC-only and permission-channel launches");
-		const permissionChannelStdio = process.platform === "win32" ? "overlapped" : "pipe";
-		for (const [index, fixture] of ["task", "background", "permission"].entries()) {
-			const permissionChannel = index === 2;
+		assert.equal(captured.length, 3, "the extension reaches Node's spawn boundary for every launch");
+		for (const [index, fixture] of ["task", "background", "repository"].entries()) {
 			const ownedIpc = captured[index]?.options.env.GENTLE_PI_AGENTS_OWNED_IPC;
 			assert.match(ownedIpc ?? "", /^\d+-[a-z0-9]+$/, "the child receives an opaque owned-IPC marker");
 			assert.equal(captured[index]?.command, "/fixture/pi");
 			assert.deepEqual(captured[index]?.args, args);
-			assert.equal(captured[index]?.options.cwd, permissionChannel ? canonicalGitCwd : nonGitCwd);
+			assert.equal(captured[index]?.options.cwd, fixture === "repository" ? canonicalGitCwd : nonGitCwd);
 			const scratch = captured[index]?.options.env.TMPDIR;
 			assert.match(scratch ?? "", /[\\/]ga[A-Za-z0-9]{6}$/, "each child receives its own TMPDIR");
 			const scratchEnv = process.platform === "win32" ? { TMPDIR: scratch, TMP: scratch, TEMP: scratch } : { TMPDIR: scratch };
-			assert.deepEqual(captured[index]?.options.env, { PATH: "/bin", FIXTURE: fixture, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_OWNED_IPC: ownedIpc, ...(permissionChannel ? { GENTLE_PI_AGENTS_PARENT_PERMISSION_FD: "3" } : {}), [REQUESTED_TOOLS_ENV]: "read,grep,subagent_parent_message", GENTLE_PI_PATH_CONSENT_PARENT_ASKS: "1", ...scratchEnv });
+			assert.deepEqual(captured[index]?.options.env, { PATH: "/bin", FIXTURE: fixture, GENTLE_PI_CONFIG_HOME: process.env.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_CHILD: "1", GENTLE_PI_AGENTS_OWNED_IPC: ownedIpc, [REQUESTED_TOOLS_ENV]: "read,grep,subagent_parent_message", GENTLE_PI_PATH_CONSENT_PARENT_ASKS: "1", ...scratchEnv });
 			assert.equal(captured[index]?.options.shell, undefined, "the adapter does not invoke a shell");
 			assert.equal(captured[index]?.options.windowsHide, true, "the adapter always hides a Windows console");
 			assert.equal(captured[index]?.options.detached, process.platform !== "win32", "the adapter forwards the runner's platform selection");
-			assert.deepEqual(captured[index]?.options.stdio, permissionChannel ? ["pipe", "pipe", "pipe", permissionChannelStdio, "ipc"] : ["pipe", "pipe", "pipe", "ipc"], permissionChannel ? "canonical repository children retain an fd3 permission channel and receive messaging IPC at fd4" : "IPC-only children have no inherited permission fd");
+			assert.deepEqual(captured[index]?.options.stdio, ["pipe", "pipe", "pipe", "ipc"]);
 		}
 		await Promise.all(shutdown.map((close) => close()));
 		assert.deepEqual(children[1]?.killed, ["SIGTERM"], "session shutdown cleans up an active background child");
@@ -3191,7 +3189,6 @@ test("foreign clone tool requires consent before queueing and never enters paren
 		const result = await pending;
 		await tick();
 		assert.deepEqual(spawned, [foreign]);
-		assert.equal((runnerRun.mock.calls[0]?.arguments[0] as { authorizeParentStandingReviewPermission?: unknown }).authorizeParentStandingReviewPermission, undefined, "foreign child must not receive parent review permission channel");
 		// The parent session froze "no profile" (no pin, no global active), so the
 		// foreign launch keeps the foreign repository's own pin (gentle-shell#1064
 		// 3b-ii). Dropping `foreignRepository` from the launch wiring breaks this.
@@ -3230,7 +3227,6 @@ test("foreign clone tool requires consent before queueing and never enters paren
 		assert.equal((queued.details.gentleAgents as { cwd: string }).cwd, foreign);
 		assert.equal(runtime.children.length, 3, "later launches wait in the runner queue");
 		await run.execute("same-clone", { agent: "explore", task: "Map parent", workspace_root: parent, mode: "background" }, undefined, undefined, ctx);
-		assert.equal(typeof (runnerRun.mock.calls.at(-1)?.arguments[0] as { authorizeParentStandingReviewPermission?: unknown }).authorizeParentStandingReviewPermission, "function", "same-clone child retains parent review permission channel");
 		// #3612 S3: the repository the human approved reaches later children for reads and writes.
 		assert.deepEqual(JSON.parse((runnerRun.mock.calls.at(-1)?.arguments[0] as TaskRequest).env.GENTLE_PI_PATH_CONSENT_ROOTS ?? "null"), [foreign]);
 		const { ctx: successor } = fakeContext();

@@ -160,7 +160,7 @@ test("explicit application hands off to the owner selector and reopening refresh
 	const card = await h.open(); await focusRdd(h, card.view, /RDD: on \(decided by default\)/);
 	h.setSelect(async () => OPTIONS[1]);
 	card.view.handleInput("\r"); await card.result;
-	assert.deepEqual(h.prompts, [{ title: "Receipt-driven development: on (decided by default)", options: OPTIONS }]);
+	assert.deepEqual(h.prompts, [{ title: "Receipt-driven development: on (decided by default)\nOn: due reviews run without asking and use models.", options: OPTIONS }]);
 	assert.deepEqual(h.writes, [{ cwd: h.ctx.cwd, operation: "disable" }]);
 	assert.deepEqual(h.notices.at(-1), { message: "receipt-driven development: off (decided by clone_local)", type: "info" });
 	const again = await h.open(); await focusRdd(h, again.view, /RDD: off \(decided by clone_local\)/);
@@ -179,7 +179,7 @@ test("pointer hover and press are inert; a click hands off the explicitly named 
 	assert.deepEqual(h.prompts, []); assert.deepEqual(h.writes, []);
 	h.setSelect(async () => OPTIONS[3]);
 	card.view.handleMouse({ ...event, type: "click", button: "left" }); await card.result;
-	assert.deepEqual(h.prompts, [{ title: "Receipt-driven development: on (decided by default)", options: OPTIONS }]);
+	assert.deepEqual(h.prompts, [{ title: "Receipt-driven development: on (decided by default)\nOn: due reviews run without asking and use models.", options: OPTIONS }]);
 	assert.deepEqual(h.writes, [{ cwd: h.ctx.cwd, operation: "disable", scope: "global" }]);
 	assert.deepEqual(h.notices.at(-1), { message: "receipt-driven development: off (decided by global)", type: "info" });
 });
@@ -188,7 +188,7 @@ test("owner cancellation after explicit application leaves mode and write count 
 	const h = fixture(t, { global: "off" }); await h.start();
 	const card = await h.open(); await focusRdd(h, card.view, /RDD: off \(decided by global\)/);
 	const before = h.state(); card.view.handleInput(" "); await card.result;
-	assert.deepEqual(h.prompts, [{ title: "Receipt-driven development: off (decided by global)", options: OPTIONS }]);
+	assert.deepEqual(h.prompts, [{ title: "Receipt-driven development: off (decided by global)\nOn: due reviews run without asking and use models.", options: OPTIONS }]);
 	assert.deepEqual(h.writes, []); assert.deepEqual(h.state(), before); assert.deepEqual(h.notices, []);
 });
 

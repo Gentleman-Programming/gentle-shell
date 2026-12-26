@@ -142,7 +142,7 @@ test("P4: the verifier-setup paragraph lives in the verification module, not the
 
 const RDD_ONLY = [
 	"When RDD is on and native assess returns a tier, that tier wins.",
-	"An eligible interactive Pi host may resolve `gentle-ai.review-integration.consent/v3` before the envelope reaches the model.",
+	"With RDD on, a due review runs without asking: never ask the user whether to review a candidate, and never start one they left without review.",
 	"The native review candidate is a work-unit commit or a PR slice, never a TODO checkbox and never the accumulated feature branch; native review runs only under the user-owned RDD switch.",
 ];
 

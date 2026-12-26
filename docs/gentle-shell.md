@@ -85,7 +85,7 @@ In fullscreen, visible click targets use the shared orange hover role (`warning`
 
 Moving to blank space inside a modal, keyboard navigation, resizing and disposal clear its hover. Native centered-overlay routing does not deliver motion outside the card, so the previous highlight can remain until the pointer returns or the view changes. Hover also depends on the terminal forwarding motion events; clicks remain usable when a multiplexer does not forward plain motion.
 
-In regular mode the terminal owns mouse input, so use the keyboard instead. Review-consent dialogs are not changed by these modal controls.
+In regular mode the terminal owns mouse input, so use the keyboard instead.
 
 ### Fullscreen layout
 

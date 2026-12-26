@@ -140,9 +140,9 @@ test("assumption challenge and task checks do not activate or duplicate native r
 		"native review runs at that work-unit commit or PR slice boundary",
 		"Never replace assessment with model judgment, task size or defect severity",
 		"`gentle_review` `{\"operation\":\"assess\"}`",
-		// P5b (C5): the injected contract governs how a review starts, runs, and gets consent; tracking keeps the
+		// P5b (C5): the injected contract governs how a review starts and runs; tracking keeps the
 		// commit-boundary rules mirrored from routing/pi.md, which the rendered prompt carries nowhere else.
-		"When RDD is enabled, the injected Gentle AI contract governs native review start, execution and consent; this module adds only assessment and commit boundaries.",
+		"When RDD is enabled, the injected Gentle AI contract governs native review; due reviews run unasked. This module adds only assessment and commit boundaries.",
 		"A not-due `passive` commit needs no review and the boundary advances; `under_budget` stays pending in the slice and never triggers review by itself.",
 		"lower the tier or infer low risk",
 		"When RDD is disabled, do not start or prompt for RDD",
@@ -192,7 +192,7 @@ test("ODD commits work units in reviewable slices and reviews the commit or PR s
 		'After each work-unit commit, assess it with `gentle_review` `{"operation":"assess"}` and `{"baseRef":"<last reviewed boundary>","committedOnly":true}`',
 		"start at the branch point; each reviewed boundary is the next base",
 		// S14: commit per reviewable slice; one commit may hold several tasks, so outcomes are recorded per commit.
-		"Record each commit's assessed tier, outcome (not due, granted, declined, unavailable) and `reviewDueReason`",
+		"Record each commit's assessed tier, outcome (not due, reviewed, user-skipped, unavailable) and `reviewDueReason`",
 		"Delivery follows work units",
 		"forecast authored changed lines (additions plus deletions, generated files excluded) from the task list",
 		"keep a running count from work-unit commits",

@@ -468,9 +468,7 @@ export function pendingDialog(dialog: OpenDialog): DesktopFeedPendingQuestion {
 	const question = clipText(dialog.title, DESKTOP_FEED_LIMITS.question);
 	const header = dialog.message ? clipText(dialog.message, DESKTOP_FEED_LIMITS.question) : null;
 	const options = dialog.options.slice(0, DESKTOP_FEED_LIMITS.options).map((label) => ({ label: clipText(label), description: null }));
-	const kind = dialog.kind === "consent" ? "consent" : "prompt";
-	const promptKind = dialog.kind === "consent" ? null : dialog.kind;
-	return { kind, tool: null, toolCallId: dialog.id, question, header, options, multi: false, custom: dialog.custom, context: null, questions: [{ question, header, options, multi: false, custom: dialog.custom, context: null }], promptKind, terminalOnly: false, openedAt: new Date(dialog.openedAt).toISOString() };
+	return { kind: "prompt", tool: null, toolCallId: dialog.id, question, header, options, multi: false, custom: dialog.custom, context: null, questions: [{ question, header, options, multi: false, custom: dialog.custom, context: null }], promptKind: dialog.kind, terminalOnly: false, openedAt: new Date(dialog.openedAt).toISOString() };
 }
 
 /** A pi extension dialog (select/confirm/input/editor) or a content-free blocker (consent, guarded command). */

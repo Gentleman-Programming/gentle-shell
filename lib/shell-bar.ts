@@ -256,7 +256,7 @@ export function renderShellStatusSections(model: ShellBarModel, theme: ShellBarT
 	const wrapped = (text: string, role: string) => wrapTextWithAnsi(text, Math.max(1, width - PANEL_ROW_INDENT)).map((line) => renderPanelRow(width, theme.fg(role, line)));
 	type Section = { key?: StatusSection; header?: string; rows: string[]; openChangesRow?: number };
 	const sections: Section[] = [];
-	const header = (key: StatusSection, title: string, count?: string, countRole?: string) => renderPanelHeader(theme, width, { title, count, countRole, open: !options.collapsed?.has(key), hovered: options.hovered === key });
+	const header = (key: StatusSection, title: string, count?: string) => renderPanelHeader(theme, width, { title, count, open: !options.collapsed?.has(key), hovered: options.hovered === key });
 	// Without the top title row (header below the input) the session name has no
 	// other home, so the rail keeps it.
 	if (options.session && model.sessionName) {
@@ -273,12 +273,11 @@ export function renderShellStatusSections(model: ShellBarModel, theme: ShellBarT
 		});
 	}
 	if (model.review && presentation?.visibility.rdd !== false) {
-		const needsYou = model.review.state === "consent";
 		sections.push({
 			key: "review",
-			header: header("review", "Review", needsYou ? "needs you" : undefined, "warning"),
+			header: header("review", "Review"),
 			rows: [
-				...wrapped(REVIEW_SIDEBAR_LABELS[model.review.state], needsYou ? "warning" : ROLE.VALUE),
+				...wrapped(REVIEW_SIDEBAR_LABELS[model.review.state], ROLE.VALUE),
 				// Unknown scope is an internal sentinel, not something the user acts on.
 				...(model.review.scope !== REVIEW_SCOPE_UNAVAILABLE ? wrapped(sanitizeStatus(model.review.scope), ROLE.LABEL) : []),
 			],

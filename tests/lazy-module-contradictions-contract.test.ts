@@ -43,7 +43,7 @@ test("C5: tracking drops what restated the injected review contract and keeps th
 	]) {
 		assert.ok(!tracking.includes(stale), `tracking still restates the injected review contract: ${stale}`);
 	}
-	assert.ok(tracking.includes("When RDD is enabled, the injected Gentle AI contract governs native review start, execution and consent; this module adds only assessment and commit boundaries."), "tracking must defer start, run, and consent to the injected contract");
+	assert.ok(tracking.includes("When RDD is enabled, the injected Gentle AI contract governs native review; due reviews run unasked. This module adds only assessment and commit boundaries."), "tracking must defer the review to the injected contract and say a due review runs unasked");
 	// Provider-owned boundary rules; tracking carries the slice assessment policy.
 	for (const rule of [
 		"A not-due `passive` commit needs no review and the boundary advances; `under_budget` stays pending in the slice and never triggers review by itself.",

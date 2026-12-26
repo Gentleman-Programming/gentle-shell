@@ -133,7 +133,7 @@ test("registered selector displays effective source and applies only explicit re
 	const f = fixture(t); const h = f.host(); await h.start();
 	h.select(async () => OPTIONS[1]);
 	await h.command("gentle:rdd");
-	assert.deepEqual(h.prompts, [{ title: "Receipt-driven development: on (decided by global)", options: OPTIONS }]);
+	assert.deepEqual(h.prompts, [{ title: "Receipt-driven development: on (decided by global)\nOn: due reviews run without asking and use models.", options: OPTIONS }]);
 	assert.deepEqual(h.notices.at(-1), report("off", "clone_local"));
 	assert.deepEqual(f.writes, [{ cwd: h.cwd, operation: "disable" }]);
 	h.select(async () => OPTIONS[0]);
@@ -160,14 +160,12 @@ test("machine-wide changes require the exact named menu choice and retain clone 
 	]);
 });
 
-test("RDD choices do not grant review consent or alter permission modes", async (t) => {
+test("RDD choices do not start a review or alter permission modes", async (t) => {
 	const f = fixture(t); const h = f.host(); await h.start();
 	await h.command("gentle:mode", "status"); const permission = h.notices.at(-1);
-	await h.command("gentle:review-session-permission", "status"); const consent = h.notices.at(-1);
 	h.select(async () => OPTIONS[3]); await h.command("gentle:rdd");
 	assert.deepEqual(h.notices.at(-1), report("off", "global"));
 	await h.command("gentle:mode", "status"); assert.deepEqual(h.notices.at(-1), permission);
-	await h.command("gentle:review-session-permission", "status"); assert.deepEqual(h.notices.at(-1), consent);
 	assert.equal(h.confirmations(), 0);
 	assert.deepEqual(f.writes, [{ cwd: h.cwd, operation: "disable", scope: "global" }]);
 	assert.deepEqual(f.assesses, []); assert.deepEqual(f.targets, []);

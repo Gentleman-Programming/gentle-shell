@@ -64,7 +64,6 @@ function harness(child: boolean, cwd: string) {
 		processEnv: { GENTLE_PI_AGENTS_CHILD: child ? "1" : "0", GENTLE_AI_TELEMETRY: "0" },
 		nativeReviewCli: nativeReviewCli as never,
 		candidateViews: candidateViews as never,
-		childStandingReviewPermissionClient: { requestAuthorization: async () => false, close() {} },
 	})(pi);
 	const sessionManager = { getSessionId: () => `session-${child ? "child" : "parent"}`, getCwd: () => cwd, getEntries: () => entries, getBranch: () => entries };
 	const ctx = {

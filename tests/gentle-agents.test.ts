@@ -6,6 +6,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pendingReviewMutation, pendingReviewMutationProfiles, REVIEW_REMINDER_RECEIPT } from "../lib/review-reminder-receipt.ts";
+import { overlayInputActive } from "../lib/overlay-input-gate.ts";
 import { SESSION_WORKTREE_ENTRY, SESSION_WORKTREE_CHANGED, resolveSessionWorktree } from "../lib/session-worktree-registry.ts";
 import { installSessionChangeCapture } from "../lib/session-change-capture.ts";
 import { SessionChanges, type SessionChangeEvidence } from "../lib/session-changes.ts";
@@ -5989,6 +5990,7 @@ test("the production overlay reads terminal rows at render time without a minimu
 	for (let attempt = 0; attempt < 40 && overlays.length === 0; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 25));
 	const overlay = overlays[0]!;
 	assert.deepEqual(customOptions[0], { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", margin: 0, anchor: "center" } });
+	assert.equal(overlayInputActive(), true, "the open agents overlay owns input so agent asks defer (gentle-shell#2995)");
 	assert.equal(overlay.render(80).length, 10, "the overlay uses the full terminal height");
 	rows = 5;
 	assert.equal(overlay.render(80).length, 5, "a live terminal resize changes the production frame budget");
@@ -5996,6 +5998,7 @@ test("the production overlay reads terminal rows at render time without a minimu
 	assert.equal(overlay.render(80).length, 1, "tiny terminals retain bounded controls rather than forced chrome");
 	overlay.handleInput("\x1b");
 	await opened;
+	assert.equal(overlayInputActive(), false, "closing the overlay releases the input gate");
 });
 
 
@@ -9301,6 +9304,7 @@ test("/gentle:jobs opens this session's jobs overlay, stops the selected job, an
 		assert.deepEqual(snapshots.at(-1)?.snapshot.jobs.map(({ id, label }) => ({ id, label })), [{ id: "job-1", label: "CI" }]);
 		const opened = commands.get("gentle:jobs")!.handler("", ctx);
 		await tick();
+		assert.equal(overlayInputActive(), true, "the open jobs overlay owns input so agent asks defer (gentle-shell#2995)");
 		const view = overlays.at(-1)!;
 		const screen = view.render(100).map(stripAnsi).join("\n");
 		assert.match(screen, /Jobs · 1 running · 0 finished/);
@@ -9316,6 +9320,7 @@ test("/gentle:jobs opens this session's jobs overlay, stops the selected job, an
 		assert.match(String(notices[0]!.message.content), /job-1 \("CI"\) was stopped by the user/);
 		view.handleInput("q");
 		await opened;
+		assert.equal(overlayInputActive(), false, "closing the jobs overlay releases the input gate");
 	} finally {
 		unsubscribe();
 		await fire("session_shutdown", ctx);

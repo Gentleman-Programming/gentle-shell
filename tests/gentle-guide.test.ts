@@ -103,11 +103,14 @@ function harness(options: { model?: boolean; env?: NodeJS.ProcessEnv } = {}) {
 			custom: (factory: (tui: unknown, theme: unknown, keys: unknown, done: (value: unknown) => void) => Overlay["component"], customOptions: { overlayOptions: Record<string, unknown> | (() => Record<string, unknown>) }) => {
 				let resolve!: (value: unknown) => void;
 				const settled = new Promise((done) => { resolve = done; });
-				// Pi reads overlay options once, when the overlay opens.
-				const placed = typeof customOptions.overlayOptions === "function" ? customOptions.overlayOptions() : customOptions.overlayOptions;
-				const overlay = { options: () => placed, settled } as Overlay;
+				const overlay = { settled } as Overlay;
 				overlay.done = resolve;
+				// Pi builds the component first, then reads overlay options for the mount
+				// (interactive-mode.js: `component = c` then `resolveOptions()`), so the
+				// guide's placement getter sees the TUI its factory assigned.
 				overlay.component = factory(tui, plainTheme, undefined, resolve);
+				const placed = typeof customOptions.overlayOptions === "function" ? customOptions.overlayOptions() : customOptions.overlayOptions;
+				overlay.options = () => placed;
 				overlays.push(overlay);
 				return settled;
 			},

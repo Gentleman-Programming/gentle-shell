@@ -4,6 +4,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { captureQuestionnaireAnswers } from "../lib/auto-permission-answers.ts";
 import { publishQuestionnaireAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
+import { overlayInputActive, waitForOverlayInputIdle } from "../lib/overlay-input-gate.ts";
 import { CUSTOM_ROW_LABEL, type QuestionData, type QuestionParams, QuestionParamsSchema } from "../lib/questionnaire/schema.ts";
 import {
 	QuestionnaireView,
@@ -15,6 +16,7 @@ import { isInteractiveRpcHost } from "../lib/rpc-host.ts";
 
 const QUESTION_TOOL_NAME = "ask_user_question";
 const ASK_USER_QUESTION_BLOCKED_EVENT = "gentle-pi:ask-user-question:blocked";
+const ASK_USER_QUESTION_STALLED_EVENT = "gentle-pi:ask-user-question:deferred-stalled";
 
 /** Maximum characters kept from a renderCall question summary. */
 const CALL_SUMMARY_LIMIT = 120;
@@ -318,6 +320,20 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
 			let selection: QuestionnaireResult | undefined;
 			try {
 				pi.events.emit(ASK_USER_QUESTION_BLOCKED_EVENT, { active: true });
+				// gentle-shell#2995: a docked question mounted under an open overlay menu
+				// takes focus invisibly and the first Escape silently cancels it. Wait
+				// until no capturing overlay owns input before docking. The idle path
+				// stays synchronous so an ordinary ask mounts in the same tick as before.
+				// Ownership is rechecked after every wake: an overlay that grabs input
+				// before the resumed waiter mounts defers again, and an abort that lands
+				// after the waiter resolved still throws here, before ctx.ui.custom runs.
+				while (overlayInputActive()) {
+					await waitForOverlayInputIdle(_signal, {
+						// gentle-shell#2995: a silently stuck deferral is diagnosable, reported once.
+						onStall: (stall) => pi.events.emit(ASK_USER_QUESTION_STALLED_EVENT, stall),
+					});
+					_signal?.throwIfAborted();
+				}
 				selection = await ctx.ui.custom<QuestionnaireResult>((tui, theme, keybindings, done) => {
 					let completed = false;
 					const complete = (result: QuestionnaireResult) => { if (!completed) { completed = true; done(result); } };

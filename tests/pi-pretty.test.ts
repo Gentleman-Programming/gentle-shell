@@ -142,7 +142,7 @@ test("in a bundled install pi-pretty gets the agent home and Pi's tool factories
 });
 
 // A fresh loader must not inherit the SDK imported by this test file.
-test("Windows Desktop RPC keeps pi-pretty without loading a second Pi SDK", { skip: process.platform !== "win32" }, (t) => {
+test("Desktop RPC keeps pi-pretty without loading a second Pi SDK", (t) => {
 	const cwd = mkdtempSync(join(tmpdir(), "pretty-rpc-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	const probe = String.raw`

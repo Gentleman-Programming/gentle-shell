@@ -7,6 +7,18 @@ the same information without attaching to the session. The packaged
 interactive top-level Gentle Shell sessions (the TUI or an interactive RPC host).
 Subagent children, plain Pi, and print/JSON runs publish nothing.
 
+In interactive RPC only, the native GPUI launcher can set
+`GENTLE_SHELL_GPUI_GIT_OWNER=1` alongside `GENTLE_SHELL_INTERACTIVE_HOST=1`.
+This suppresses the shell widget's background Git scans, not explicit Changes
+or diff reads. Neither signal is passed to subagents.
+
+When GPUI owns Git, the desktop feed also skips Git on its first flush and
+after settled turns unless `HERDR_ENV=1`. The feed still publishes the rest of
+the snapshot, but external readers (including Herdr watching from elsewhere)
+see `null` for `project.branch`, `project.dirty` and `changes` when scans are
+skipped. That means unknown, not a clean worktree. TUI sessions and interactive
+RPC sessions without GPUI ownership still scan as usual.
+
 ## Location
 
 ```
@@ -79,7 +91,7 @@ gone or that were not updated for a day. The folder is created `0700` and files
 | `permission` | `mode` (`normal`, `auto`, `yolo`, `super-yolo`), `defaultMode`, `yolo`, `detail` |
 | `statuses`, `integrations` | always `null` (pi exposes extension statuses only to the footer owner) |
 | `todo` | `items[]` (`id`, `title`, `state`, `note`), `progress` (`done`, `total`, `open`), `current`, `truncated` |
-| `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan. An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
+| `changes` | `files[]` (`path`, `status`, `added`, `deleted`), `summary`, `worktrees[]`, `truncated`; `null` before the first scan or when no changes are known and the inventory is incomplete (`project.dirty` is then also `null`). An untracked file's `added` is its line count (git's numstat never lists it); a binary file, a file over 1 MiB, an unreadable file or one past 200 untracked files per scan has `added` and `deleted` `null` (no count) |
 | `agents` | `items[]` (`id`, `name`, `role` = `null`, `state`, `step`, `model`, `thinking`, `spend`), `active`, `spend` |
 | `jobs` | `running[]` and `recent[]` (finished tail) with `startedAt`, `endedAt`, `exitCode`, `elapsedMs` at write time |
 | `review` | `state`, `label`, `scope` |
@@ -90,16 +102,29 @@ gone or that were not updated for a day. The folder is created `0700` and files
 
 `pendingQuestion.kind` is `choice` (`ask_user_choice`), `questionnaire`
 (`ask_user_question`), `prompt` (an extension dialog: `promptKind` is `select`,
-`confirm`, `input` or `editor`) or `consent` (review consent, or a blocker without
+`confirm`, `input` or `editor`) or `consent` (a blocker without
 content; `question` is its title or label). Ask tool questions carry `tool` and
 `toolCallId`, the flattened first `question`, `header`, `options`
-(`label`, `description`), `multi`, `custom`, and every question in `questions`.
+(`label`, `description`), `multi`, `custom`, `context`, and every question in `questions`.
+`custom` says whether the question takes the person's own words (`text` in
+`answer_question`): always for `ask_user_question`, and for `ask_user_choice` unless
+the call passes `allowCustomResponse: false`; a text is then refused with
+`invalid_action`.
 Opaque answer tokens (`ask_user_choice` option values) are never written.
 
-Every `confirm`, `select` and `input` an extension opens, and the TUI's review
-consent, is published while it is open with `toolCallId` `dialog-<n>` (its id for
+`context` is what the agent said about that question, so a person can answer it without
+opening the session: `happening` (what is going on), `done` (what was already done), `risk`
+(what can go wrong), `recommendation` and `ifUnanswered` (what happens without an answer).
+Each is trimmed text, or `null` when the agent did not give it; `context` itself is `null`
+when none is left, and always for dialogs and blockers. Show what comes and nothing in its
+place when it is `null`. Each entry of `questions` has its own, and the top-level one is the
+first question's, like the other flattened fields. The terminal does not show it. It is an
+added field, so the schema stays `v1`: an older app ignores it, and a newer app reading an
+older Gentle Shell finds no `context` key and treats it as `null`.
+
+Every `confirm`, `select` and `input` an extension opens is published while it is open with `toolCallId` `dialog-<n>` (its id for
 `answer_question`), its title as `question`, a confirm's message as `header`, its
-choices as `options` (a confirm: `Yes`, `No`; review consent: its three actions)
+choices as `options` (a confirm: `Yes`, `No`)
 and `custom: true` for an input; the newest open dialog is the one shown. The
 feed wraps the `ctx.ui` object every extension shares once per session
 (lib/desktop-feed-dialogs.ts): whichever side answers first, the terminal or the
@@ -111,8 +136,6 @@ or message over 2000): it stays in the terminal, so a client never confirms what
 `terminalOnly` is `true` when the desktop must not pick an answer: several
 questions or a multi-select question, an `editor`, and a blocker without content.
 The desktop then shows the options for reading only, with "Answer in Terminal".
-A review consent the agent relays through an ask tool is answered like any
-question.
 
 The inbox trusts any process of the owner's user, the agent's own tools included
 (the path guard in extensions/gentle-ai.ts is best effort), so a misbehaving
@@ -194,7 +217,7 @@ appears after the next session start or resource rediscovery.
 ## Privacy
 
 The snapshot holds workspace paths, the session file path, todo titles and notes,
-changed file names, and open question text. It never holds prompts, tool
+changed file names, and open question text with the context the agent gave. It never holds prompts, tool
 arguments other than an open question, tool output, or job commands. Do not
 expose the folder through a public server.
 

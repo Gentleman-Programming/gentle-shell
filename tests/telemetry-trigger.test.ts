@@ -253,7 +253,6 @@ test("activation: spawns the telemetry trigger exactly once for a primary sessio
 	const [call] = fake.calls;
 	assert.equal(call.options.env.GENTLE_PI_AGENTS_CHILD, "0");
 	assert.equal(call.options.env.HOME, fixtureEnvironment.HOME);
-	assert.equal(call.options.env.GENTLE_PI_AGENTS_PARENT_PERMISSION_FD, undefined);
 	assert.deepEqual(call.args, ["telemetry", "trigger", "--json"]);
 	assert.equal(call.options.cwd, fixtureCwd);
 	assert.equal(call.options.detached, true);

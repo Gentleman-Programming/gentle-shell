@@ -3,10 +3,11 @@ import { DynamicBorder } from "@earendil-works/pi-coding-agent";
 import { Container, Input, isKeyRelease, matchesKey, Text, type KeybindingsManager, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { captureChoiceAnswer } from "../lib/auto-permission-answers.ts";
-import { publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
+import { allowsCustomResponse, publishChoiceAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { NativeChoiceList } from "../lib/native-choice-list.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { overlayInputActive, waitForOverlayInputIdle } from "../lib/overlay-input-gate.ts";
+import { QuestionContextSchema } from "../lib/questionnaire/schema.ts";
 import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
 
 const CHOICE_TOOL_NAME = "ask_user_choice";
@@ -32,6 +33,7 @@ const ChoiceParamsSchema = Type.Object(
 		allowCustomResponse: Type.Optional(Type.Boolean({
 			description: "Defaults to true: shows a \"Type your answer\" free-text entry. Set false for provider-owned consent prompts, maintenance authorizations, or any exact opaque-token decision.",
 		})),
+		context: Type.Optional(QuestionContextSchema),
 	},
 	{ additionalProperties: false },
 );
@@ -58,11 +60,6 @@ type ChoiceResult = ChoiceSelection | { customResponse: string };
 /** Visible label of the free-text entry, shared by the TUI list and the RPC dialog. */
 const CUSTOM_RESPONSE_LABEL = "Type your answer";
 const CUSTOM_RESPONSE_PLACEHOLDER = "Type your answer";
-
-/** Free text is the default; only an explicit `allowCustomResponse: false` closes the choice. */
-function allowsCustomResponse(params: Pick<ChoiceParams, "allowCustomResponse">): boolean {
-	return params.allowCustomResponse !== false;
-}
 
 class CustomResponseEditor extends Container {
 	private readonly input = new Input({ prompt: "> ", placeholder: CUSTOM_RESPONSE_PLACEHOLDER });
@@ -213,7 +210,7 @@ async function askThroughDialogs(
 	params: ChoiceParams,
 ): Promise<ChoiceResult | undefined> {
 	const labels = params.options.map((choiceOption) => choiceOption.label);
-	const offerCustom = allowsCustomResponse(params) && !labels.includes(CUSTOM_RESPONSE_LABEL);
+	const offerCustom = allowsCustomResponse(params.allowCustomResponse) && !labels.includes(CUSTOM_RESPONSE_LABEL);
 	const dialogOptions = offerCustom ? [...labels, CUSTOM_RESPONSE_LABEL] : labels;
 	const picked = await ctx.ui.select(params.question, dialogOptions);
 	if (picked === undefined) return undefined;
@@ -240,6 +237,7 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 			"Ordinary contextual approval of an action the human already understands needs no ask_user_choice call and stays valid as text, never as a provider-owned consent answer.",
 			"ask_user_choice shows a \"Type your answer\" free-text entry by default, so keep two to four concrete options and never add an Other option.",
 			"Pass allowCustomResponse: false to ask_user_choice for provider-owned consent prompts, maintenance authorizations, or any decision that requires an exact opaque token.",
+			"When you know it, add ask_user_choice context, for a person who answers without opening the session: happening (what is going on), done (what was already done), risk (what can go wrong), recommendation (what you would choose and why) and ifUnanswered (what happens without an answer). Write one short plain sentence per field you actually know, omit the rest and never guess; the question and its options must still make sense without it, because the terminal does not show it.",
 		],
 		parameters: ChoiceParamsSchema,
 		executionMode: "sequential",
@@ -278,7 +276,7 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 				description: option.description,
 			}));
 			const customItemId = "choice-custom-response";
-			if (allowsCustomResponse(params)) {
+			if (allowsCustomResponse(params.allowCustomResponse)) {
 				items.push({ id: customItemId, label: CUSTOM_RESPONSE_LABEL, description: "Answer in your own words" });
 			}
 			let selection: ChoiceResult | undefined;

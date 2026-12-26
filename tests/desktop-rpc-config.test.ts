@@ -459,9 +459,6 @@ test("managed_assets projects only ownership-shaped keys and hashes", async (t) 
 			"C:/windows/system32/evil.md": hash,
 			"agents//empty-segment.md": hash,
 			"/leading.md": hash,
-			"agents/empty-hash.md": "",
-			"agents/not-a-hash.md": "not-a-sha256-digest",
-			"agents/short-hash.md": hash.slice(0, 63),
 		},
 	});
 
@@ -474,6 +471,16 @@ test("managed_assets projects only ownership-shaped keys and hashes", async (t) 
 		assert.equal(wire.includes(leaked), false, `a non-ownership entry never crosses the contract: ${leaked}`);
 	}
 	assert.equal(wire.includes(env.root), false);
+});
+
+test("managed_assets rejects corrupt hashes without projecting partial data", async t => {
+	const env = isolatedEnvironment(t);
+	for (const hash of ["", "not-a-sha256-digest", "b".repeat(63), false]) {
+		writeJson(join(env.agentHome, "gentle-ai", "managed-assets.json"), { schemaVersion: 1, assets: { "agents/bad.md": hash } });
+		const data = await readStore(bridgeFor(env), "managed_assets");
+		assert.equal(data.status, "invalid");
+		assert.equal(data.value, undefined);
+	}
 });
 
 test("managed_assets preserves a shipped legacy manifest without filtering valid entries", async (t) => {
@@ -1342,6 +1349,7 @@ test("capabilities advertise the wired config read and write surface", async (t)
 		"voice_stop",
 		"voice_cancel",
 		"apply_profile",
+		"save_profile",
 		"list_subagents",
 		"cancel_subagent",
 		"get_subagent_thread",
@@ -1363,6 +1371,7 @@ test("capabilities advertise the wired config read and write surface", async (t)
 		"reload_credentials",
 		"get_telemetry",
 		"set_telemetry",
+		"session_intercom",
 	]);
 	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 });

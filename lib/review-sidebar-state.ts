@@ -20,7 +20,6 @@ export const REVIEW_SIDEBAR_LABELS = {
 	unavailable: "Review unavailable",
 	unknown: "Status unknown",
 	ready: "Not reviewed yet",
-	consent: "Needs your consent",
 	forecast: "Preparing reviewers…",
 } as const;
 
@@ -53,15 +52,13 @@ export function reviewSidebarSnapshot(operation: string, details: unknown): Revi
 		data.outcome === "native-approved-acknowledgement-completed" &&
 		data.status === "closed" && data.authority === "burned") return snapshot("closed");
 	if (data.outcome === "consent-declined-this-candidate") return snapshot("declined");
-	if (data.outcome === "native-review-consent-required") return snapshot("consent");
 	if (data.native_failure || data.failure || data.reconciliation_failure) return snapshot("unavailable");
 	if (data.outcome === "reviewer-model-run-forecast") return snapshot("forecast");
 	// A terminal capture reports status=closed even when acknowledgement is still
 	// pending. Its explicit closure state, not that wrapper status, is evidence.
 	const capture = data.outcome === "native-last-event-closure" && closure.schema === "gentle-ai.review-last-event-closure/v1";
 	const status = typeof result.schema === "string" && /^gentle-ai\.review-integration\.status\/v[3-9]$/.test(result.schema);
-	// An inspect/status call can finish host-mediated consent and return an
-	// answer-consent result. Interpret the returned operation, not the input.
+	// A START the shell granted returns its answer-consent result. Interpret the returned operation, not the input.
 	const start = ["start", "answer-consent", "select-intended-untracked"].includes(String(data.operation)) &&
 		(result.action === "created" || result.action === "resumed" || result.action === "replayed");
 	if (!capture && !status && !start) return snapshot(data.status === "blocked" ? "unavailable" : "unknown");

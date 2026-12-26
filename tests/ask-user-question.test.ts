@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { validateToolArguments, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import { Container, stripTerminalSequences, Text, TuiAltScreen, visibleWidth, type Component, type Terminal } from "@earendil-works/pi-tui";
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import askUserQuestion, { askMultiSelect } from "../extensions/ask-user-question.ts";
@@ -183,7 +184,7 @@ test("ask_user_question opts out of the painted shell and pins the schema limits
 	assert.equal(questions?.minItems, 1);
 	assert.equal(questions?.maxItems, 4);
 	assert.equal(questions?.items?.additionalProperties, false);
-	assert.deepEqual(Object.keys(questions?.items?.properties ?? {}).sort(), ["header", "multiSelect", "options", "question"]);
+	assert.deepEqual(Object.keys(questions?.items?.properties ?? {}).sort(), ["context", "header", "multiSelect", "options", "question"]);
 });
 
 test("ask_user_question guides the model toward the supported contract", () => {
@@ -198,6 +199,35 @@ test("ask_user_question guides the model toward the supported contract", () => {
 	assert.match(guidelines, /Type something\./);
 	assert.match(guidelines, /Consent, maintenance authorizations and exact-token decisions use ask_user_choice, never this tool\./);
 	assert.doesNotMatch(guidelines, /must not be delegated to the user/);
+});
+
+const CONTEXT = { happening: "The deploy is paused.", done: "Tests pass.", risk: "x".repeat(5000), recommendation: "Deploy now.", ifUnanswered: "It stays paused." };
+
+test("ask_user_question accepts an optional context of optional strings per question, of any length", () => {
+	const { tool } = registerQuestionTool();
+	const validate = (context: unknown) => {
+		const args = { questions: [{ ...single()[0], context }] };
+		assert.deepEqual(validateToolArguments(tool as unknown as Tool, { type: "toolCall", id: "call", name: tool.name, arguments: args as ToolCall["arguments"] }), args);
+	};
+	for (const context of [CONTEXT, { risk: "Data loss." }, {}]) validate(context);
+	assert.throws(() => validate({ other: "x" }), /context/);
+	assert.match((tool.promptGuidelines ?? []).join(" "), /ask_user_question context.*happening.*done.*risk.*recommendation.*ifUnanswered.*omit.*never guess.*without it.*terminal does not show it/);
+});
+
+test("a context changes nothing in the ask_user_question terminal, dialogs, call row or result", async (t) => {
+	withInteractiveHostEnv(t);
+	const outcome = async (extra: Record<string, unknown>) => {
+		const { tool } = registerQuestionTool();
+		const params = { questions: [{ ...single()[0], ...extra }] };
+		const rendered = { value: "" };
+		const tui = await run(tool, params, tuiContext(["\r"], rendered));
+		const host = rpcHostContext([TYPE_SOMETHING], ["typed"]);
+		const rpc = await run(tool, params, host.ctx);
+		return { tui, rendered: rendered.value, rpc, selects: host.selectCalls, inputs: host.inputCalls, call: tool.renderCall(params, theme).render(200) };
+	};
+	const plain = await outcome({});
+	assert.match(plain.rendered, /Proceed\?/);
+	assert.deepEqual(await outcome({ context: CONTEXT }), plain);
 });
 
 test("ask_user_question rejects invalid parameters before mounting any UI", async () => {

@@ -28,8 +28,8 @@ export function unitTestConcurrency(env = process.env, parallelism = availablePa
 	return Math.max(1, Math.min(wanted, host));
 }
 
-export function unitTestStageCommand(concurrency = unitTestConcurrency()) {
-	return `node --experimental-strip-types --test --test-concurrency=${concurrency} tests/*.test.ts`;
+export function unitTestStageCommand(concurrency = unitTestConcurrency(), shard = undefined) {
+	return `node --experimental-strip-types --test --test-concurrency=${concurrency}${shard ? ` --test-shard=${shard}` : ""} tests/*.test.ts`;
 }
 
 export const DEFAULT_STAGES = Object.freeze([
@@ -37,6 +37,13 @@ export const DEFAULT_STAGES = Object.freeze([
 	{ name: "provider-contract", command: "pnpm run check:provider-contract" },
 	{ name: "runtime-harness", command: "pnpm run test:harness" },
 ]);
+
+// `pnpm test --shard=<index>/<total>` splits the unit tests between CI jobs with
+// Node's own sharding. The first shard also runs the later stages, once.
+function shardStages(index, total) {
+	const unitTests = { name: "unit-tests", command: unitTestStageCommand(undefined, `${index}/${total}`) };
+	return Number(index) === 1 ? [unitTests, ...DEFAULT_STAGES.slice(1)] : [unitTests];
+}
 
 export async function runStage(stage) {
 	let configHome;
@@ -130,7 +137,8 @@ function isDirectRun(argv1) {
 
 if (isDirectRun(process.argv[1])) {
 	try {
-		const stages = process.argv[2] ? readStagesFromJsonPath(process.argv[2]) : DEFAULT_STAGES;
+		const shard = /^--shard=(\d+)\/(\d+)$/.exec(process.argv[2] ?? "");
+		const stages = shard ? shardStages(shard[1], shard[2]) : process.argv[2] ? readStagesFromJsonPath(process.argv[2]) : DEFAULT_STAGES;
 		const results = await runTestSuite(stages);
 		process.exitCode = results.some((result) => result.code !== 0) ? 1 : 0;
 	} catch (error) {

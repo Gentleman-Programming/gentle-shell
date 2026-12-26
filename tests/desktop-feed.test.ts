@@ -13,6 +13,7 @@ import {
 	DESKTOP_FEED_BUILTIN_COMMANDS,
 	DESKTOP_FEED_LIMITS,
 	DESKTOP_FEED_SCHEMA,
+	pendingQuestionFromTool,
 	type DesktopFeedInput,
 	type DesktopFeedSnapshot,
 	type DesktopFeedTimers,
@@ -418,6 +419,89 @@ test("S8: the extension counts the lines of a session's untracked files", async 
 	assert.deepEqual(h.read().changes!.summary, { files: 2, added: 4, deleted: 0 });
 });
 
+for (const { mode, owner, scans } of [
+	{ mode: "rpc", owner: "1", scans: false },
+	{ mode: "rpc", owner: undefined, scans: true },
+	{ mode: "tui", owner: "1", scans: true },
+]) {
+	test(`GPUI Git ownership without Herdr: ${mode}, owner=${owner} ${scans ? "scans" : "skips Git"} on startup and settled turns`, async (t) => {
+		const calls: string[][] = [];
+		const h = feedHarness(t, {
+			rootExists: () => true,
+			git: () => async (args) => {
+				calls.push(args);
+				return { code: 0, stdout: args[0] === "symbolic-ref" ? "main\n" : args[0] === "status" ? " M file.ts\0" : "" };
+			},
+		}, { PI_PROGRAM_STATUS_APP: "gentle-shell", [INTERACTIVE_HOST_ENV]: "1", GENTLE_SHELL_GPUI_GIT_OWNER: owner });
+		const ctx = fakeCtx({ mode, cwd: h.agentDir });
+		ctx.entries.push({ type: "custom", customType: SESSION_WORKTREE_ENTRY, data: { sessionId: "sess-1", root: h.agentDir } });
+		t.after(() => h.fire("session_shutdown", {}, ctx));
+		await h.start(ctx);
+		const batches = [calls.splice(0)];
+		const snapshots = [h.read()];
+		for (const title of ["Build", "Ship"]) {
+			const gentleTodo = { tasks: [{ id: 1, title, status: "in_progress" }], nextId: 2, updatedTurn: batches.length };
+			h.fire("tool_execution_end", { toolName: "todo", result: { details: { gentleTodo } } }, ctx);
+			h.fire("agent_settled", {}, ctx);
+			await settle();
+			h.clock.run();
+			batches.push(calls.splice(0));
+			snapshots.push(h.read());
+		}
+		if (!scans) assert.deepEqual(batches, [[], [], []]);
+		assert.deepEqual(snapshots.map((s) => s.todo.current), [null, "Build", "Ship"]);
+		for (const [i, snapshot] of snapshots.entries()) {
+			assert.equal(snapshot.identity.sessionId, "sess-1");
+			assert.equal(snapshot.identity.pid, process.pid);
+			assert.ok(snapshot.commands.items.some((item) => item.name === "resume"));
+			assert.deepEqual(snapshot.context, { percent: 0.5, tokens: 1000, window: 200_000 });
+			assert.equal(snapshot.project.branch, scans ? "main" : null);
+			assert.equal(snapshot.project.dirty, scans ? 1 : null);
+			if (scans) {
+				assert.ok(batches[i].some(([cmd]) => cmd === "status"));
+				assert.equal(snapshot.changes?.files[0].path, "file.ts");
+			} else assert.equal(snapshot.changes, null);
+		}
+	});
+}
+
+test("GPUI-owned RPC keeps Herdr's file feed live and never publishes a failed status as clean", async (t) => {
+	let status = { code: 0, stdout: " M file.ts\0" };
+	let statuses = 0;
+	const h = feedHarness(t, {
+		rootExists: () => true,
+		git: () => async (args) => {
+			if (args[0] === "status") {
+				statuses++;
+				return status;
+			}
+			return { code: 0, stdout: args[0] === "symbolic-ref" ? "main\n" : "" };
+		},
+	}, { ...GENTLE_ENV, [INTERACTIVE_HOST_ENV]: "1", GENTLE_SHELL_GPUI_GIT_OWNER: "1" });
+	const ctx = fakeCtx({ mode: "rpc", cwd: h.agentDir });
+	ctx.entries.push({ type: "custom", customType: SESSION_WORKTREE_ENTRY, data: { sessionId: "sess-1", root: h.agentDir } });
+	t.after(() => h.fire("session_shutdown", {}, ctx));
+	await h.start(ctx);
+	assert.equal(statuses, 1);
+	assert.equal(h.read().changes?.files[0].path, "file.ts");
+	assert.equal(h.read().project.dirty, 1);
+	status = { code: 128, stdout: "" };
+	h.fire("agent_settled", {}, ctx);
+	await settle();
+	h.clock.run();
+	assert.equal(statuses, 2);
+	assert.equal(h.read().changes, null);
+	assert.equal(h.read().project.dirty, null);
+
+	status = { code: 0, stdout: "" };
+	h.fire("agent_settled", {}, ctx);
+	await settle();
+	h.clock.run();
+	assert.equal(statuses, 3);
+	assert.deepEqual(h.read().changes?.files, []);
+	assert.equal(h.read().project.dirty, 0);
+});
+
 // ---- Store and debounce ----
 
 test("S2: the store replaces the file atomically with a private file and leaves no temp file", (t) => {
@@ -486,13 +570,13 @@ test("S2: todo, review and attention events reach the snapshot", async (t) => {
 	const h = feedHarness(t);
 	await h.start();
 	h.fire("tool_execution_end", { toolCallId: "t1", toolName: "todo", isError: false, result: { details: { gentleTodo: { tasks: [{ id: 1, title: "Ship", status: "in_progress" }], nextId: 2, updatedTurn: 1 } } } }, h.ctx);
-	h.bus.emit(REVIEW_SIDEBAR_EVENT, { sessionId: "sess-1", snapshot: { state: "consent", scope: "a.ts" } });
+	h.bus.emit(REVIEW_SIDEBAR_EVENT, { sessionId: "sess-1", snapshot: { state: "forecast", scope: "a.ts" } });
 	h.bus.emit(REVIEW_SIDEBAR_EVENT, { sessionId: "other", snapshot: { state: "closed", scope: "b.ts" } });
 	h.clock.run();
 	const snapshot = h.read();
 	assert.deepEqual(snapshot.todo.items, [{ id: 1, title: "Ship", state: "in_progress", note: null }]);
 	assert.equal(snapshot.todo.current, "Ship");
-	assert.deepEqual(snapshot.review, { state: "consent", label: "Needs your consent", scope: "a.ts" });
+	assert.deepEqual(snapshot.review, { state: "forecast", label: "Preparing reviewers…", scope: "a.ts" });
 });
 
 // ---- Pending question ----
@@ -506,8 +590,8 @@ test("S2/S5: an open ask_user_choice appears with its toolCallId and clears when
 	const open = h.read();
 	assert.deepEqual(open.pendingQuestion, {
 		kind: "choice", tool: "ask_user_choice", toolCallId: "call-9", question: "Which layout?", header: null,
-		options: [{ label: "A", description: "Inspector" }, { label: "B", description: "Rail" }], multi: false, custom: true,
-		questions: [{ question: "Which layout?", header: null, options: [{ label: "A", description: "Inspector" }, { label: "B", description: "Rail" }], multi: false, custom: true }],
+		options: [{ label: "A", description: "Inspector" }, { label: "B", description: "Rail" }], multi: false, custom: true, context: null,
+		questions: [{ question: "Which layout?", header: null, options: [{ label: "A", description: "Inspector" }, { label: "B", description: "Rail" }], multi: false, custom: true, context: null }],
 		promptKind: null, terminalOnly: false, openedAt: "2026-11-14T12:00:00.000Z",
 	});
 	assert.equal(open.activity.state, "blocked");
@@ -536,7 +620,7 @@ test("S2/S5: questionnaires, extension dialogs and content-free consent prompts 
 	h.fire("tool_execution_end", { toolCallId: "q1", toolName: "ask_user_question", isError: false, result: {} }, h.ctx);
 	h.fire("ui_prompt_start", { type: "ui_prompt_start", reason: "ui_prompt", kind: "confirm", title: "Allow review?" }, h.ctx);
 	h.clock.run();
-	assert.deepEqual({ ...h.read().pendingQuestion!, questions: undefined }, { kind: "prompt", tool: null, toolCallId: null, question: "Allow review?", header: null, options: [], multi: false, custom: false, questions: undefined, promptKind: "confirm", terminalOnly: true, openedAt: "2026-11-14T12:00:00.000Z" });
+	assert.deepEqual({ ...h.read().pendingQuestion!, questions: undefined }, { kind: "prompt", tool: null, toolCallId: null, question: "Allow review?", header: null, options: [], multi: false, custom: false, context: null, questions: undefined, promptKind: "confirm", terminalOnly: true, openedAt: "2026-11-14T12:00:00.000Z" });
 	h.fire("ui_prompt_end", { type: "ui_prompt_end", reason: "ui_prompt", kind: "confirm" }, h.ctx);
 	h.bus.emit("herdr:blocked", { active: true, label: "Review authorization awaiting input" });
 	h.clock.run();
@@ -546,6 +630,49 @@ test("S2/S5: questionnaires, extension dialogs and content-free consent prompts 
 	h.bus.emit("herdr:blocked", { active: false });
 	h.clock.run();
 	assert.equal(h.read().pendingQuestion, null);
+});
+
+const EMPTY_CONTEXT = { happening: null, done: null, risk: null, recommendation: null, ifUnanswered: null };
+
+test("an open ask_user_choice carries the context the agent gave, never an option value", async (t) => {
+	const h = feedHarness(t);
+	await h.start();
+	const context = { happening: "  The deploy is paused.\n", done: "Tests pass.", risk: "x".repeat(2000), recommendation: "Deploy now.", ifUnanswered: "It stays paused.", value: "secret-extra" };
+	h.fire("tool_execution_start", { toolCallId: "c1", toolName: "ask_user_choice", args: { question: "Deploy?", options: [{ label: "Yes", description: "Now", value: "secret-token-a" }, { label: "No", description: "Later", value: "secret-token-b" }], context } }, h.ctx);
+	h.clock.run();
+	const pending = h.read().pendingQuestion!;
+	const expected = { happening: "The deploy is paused.", done: "Tests pass.", risk: `${"x".repeat(DESKTOP_FEED_LIMITS.text - 1)}…`, recommendation: "Deploy now.", ifUnanswered: "It stays paused." };
+	assert.deepEqual(pending.questions[0]!.context, expected);
+	assert.deepEqual(pending.context, expected, "the flattened first question carries it too");
+	assert.ok(!readFileSync(h.file, "utf8").includes("secret-"), "option values and undeclared keys never reach the snapshot");
+	assert.equal(h.read().schema, "gentle-shell.desktop-feed/v1");
+});
+
+test("each question of a questionnaire carries its own context", async (t) => {
+	const h = feedHarness(t);
+	await h.start();
+	const options = [{ label: "A", description: "a" }, { label: "B", description: "b" }];
+	h.fire("tool_execution_start", { toolCallId: "q1", toolName: "ask_user_question", args: { questions: [
+		{ question: "One?", header: "One", options },
+		{ question: "Two?", header: "Two", options, context: { risk: "Data loss." } },
+	] } }, h.ctx);
+	h.clock.run();
+	const pending = h.read().pendingQuestion!;
+	assert.equal(pending.context, null);
+	assert.deepEqual(pending.questions.map((q) => q.context), [null, { ...EMPTY_CONTEXT, risk: "Data loss." }]);
+});
+
+test("a question context is always strings or null, whatever the arguments held", () => {
+	const contextOf = (context: unknown) => {
+		const choice = pendingQuestionFromTool("ask_user_choice", "c", { question: "Q?", options: [], context }, 0)!;
+		const questionnaire = pendingQuestionFromTool("ask_user_question", "q", { questions: [{ question: "Q?", header: "Q", options: [], context }] }, 0)!;
+		assert.deepEqual(choice.questions[0]!.context, questionnaire.questions[0]!.context);
+		return choice.questions[0]!.context;
+	};
+	for (const nothing of [undefined, null, "text", 7, ["a"], {}, { happening: "" }, { done: " \n\t " }, { risk: "\u0001 \u0007" }, { happening: 1, done: { a: 1 }, risk: ["x"], recommendation: null, ifUnanswered: true }]) {
+		assert.equal(contextOf(nothing), null, JSON.stringify(nothing));
+	}
+	assert.deepEqual(contextOf({ happening: 1, done: " kept ", risk: "  " }), { ...EMPTY_CONTEXT, done: "kept" });
 });
 
 // ---- Commands (T10, S9: the desktop palette and the composer's "/" menu) ----
@@ -601,7 +728,6 @@ test("S4: `rpc` is true only for declared commands; undeclared extension command
 		commands: [
 			{ name: "gentle:status", description: "notify only", source: "extension" },
 			{ name: "gentle:persona", description: "select + notify", source: "extension" },
-			{ name: "gentle:review-session-permission", description: "RDD prompts", source: "extension" },
 			{ name: "gentle:panel", description: "ui.custom sheet", source: "extension" },
 			{ name: "gentle:customize", description: "refuses outside the TUI", source: "extension" },
 			{ name: "gentle:guide", description: "TUI only", source: "extension" },
@@ -613,7 +739,7 @@ test("S4: `rpc` is true only for declared commands; undeclared extension command
 	}));
 	const rpc = Object.fromEntries(snapshot.commands.items.filter((item) => item.source !== "builtin").map((item) => [item.name, item.rpc]));
 	assert.deepEqual(rpc, {
-		"gentle:status": true, "gentle:persona": true, "gentle:review-session-permission": true,
+		"gentle:status": true, "gentle:persona": true,
 		"gentle:panel": false, "gentle:customize": false, "gentle:guide": false, "third-party:thing": false, "gentle:status:2": false,
 		review: true, "skill:odd": true,
 	});

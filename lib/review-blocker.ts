@@ -1,8 +1,8 @@
-export const REVIEW_BLOCKER_GUIDANCE = "When blocker is present, explain its category, actor and next_step in the user's language. It describes only this review step: native continuations, stop/no-retry rules, consent and ordinary repository delivery policy remain authoritative. Do not infer a need to contact a remote maintainer from maintainerAuthorization alone.";
+export const REVIEW_BLOCKER_GUIDANCE = "When blocker is present, explain its category, actor and next_step in the user's language. It describes only this review step: native continuations, stop/no-retry rules, maintenance authorization and ordinary repository delivery policy remain authoritative. Do not infer a need to contact a remote maintainer from maintainerAuthorization alone.";
 
 /** Informational host diagnosis; native continuations and repository policy remain authoritative. */
 export interface ReviewBlocker {
-	category: "configuration" | "input" | "consent" | "continuation" | "stale-binding" | "provider-capability" | "provider-unavailable" | "admission-refused" | "generation-invalid" | "authority-unavailable" | "provider-stop" | "diagnosis-required";
+	category: "configuration" | "input" | "continuation" | "stale-binding" | "provider-capability" | "provider-unavailable" | "admission-refused" | "generation-invalid" | "authority-unavailable" | "provider-stop" | "diagnosis-required";
 	scope: "review-step";
 	actor: "user" | "caller" | "authorized-operator" | "unknown";
 	next_step: string;
@@ -38,7 +38,7 @@ export function withReviewBlocker(result: Record<string, unknown>): Record<strin
 	if (nativeAction !== "stop" && transition.kind !== "stop" && (result.outcome === "native-status-unsupported" || result.outcome === "request-context-unsupported" || failure.kind === "relay-unavailable" || failure.kind === "handshake-refused" || result.outcome === "pi-host-relay-handshake-refused" || result.outcome === "pi-host-relay-unavailable" || result.outcome === "pi-host-relay-transport-unavailable")) {
 		return diagnose("provider-capability", "user", "Check the package-selected native provider, its supported capabilities and the host handshake; reload the host after a supported installation change. Escalate only if the required capability is still unavailable.");
 	}
-	if (result.outcome === "native-status-package-binary-missing" || native.code === "managed_assets_outdated") {
+	if (result.outcome === "native-status-package-binary-missing" || result.outcome === "review-contract-unavailable" || native.code === "managed_assets_outdated") {
 		return diagnose("configuration", "user", "Use the returned installation or managed-asset remediation. Keep any provider stop and authorization requirements in force.");
 	}
 	if (["reviewer-config-invalid", "reviewer-model-not-found", "reviewer-thinking-invalid"].includes(String(failure.kind))) {
@@ -53,10 +53,13 @@ export function withReviewBlocker(result: Record<string, unknown>): Record<strin
 	if (["reviewer-tool-call-attempted", "reviewer-empty-output", "reviewer-output-too-large"].includes(String(failure.kind))) {
 		return diagnose("generation-invalid", "caller", "The completion did not satisfy the reviewer boundary. Follow the returned native continuation; do not substitute a result or assume another generation is authorized.");
 	}
-	if (result.outcome === "native-review-consent-required" || result.outcome === "reviewer-model-run-forecast" || result.outcome === "consent-binding-invalid") {
-		return diagnose("consent", "user", "Resolve the returned consent or model-run confirmation through the host using its current binding. This diagnostic grants no consent.");
+	if (result.outcome === "native-review-consent-required") {
+		return diagnose("provider-capability", "caller", "The provider returned a START consent envelope this host does not support, so no review started. Report the installed Gentle AI version; do not ask the user to approve the review.");
 	}
-	if (result.outcome === "consent-binding-stale" || (result.outcome === "intended-untracked-selection-binding-rejected" && ["binding-mismatch", "status-field-mismatch"].includes(String(result.reason)))) {
+	if (result.outcome === "reviewer-model-run-forecast") {
+		return diagnose("continuation", "caller", "Relay the forecast to the user as information, then continue with the same binding and its acknowledgement. It is not a question.");
+	}
+	if (result.outcome === "consent-binding-invalid" || result.outcome === "consent-binding-stale" || (result.outcome === "intended-untracked-selection-binding-rejected" && ["binding-mismatch", "status-field-mismatch"].includes(String(result.reason)))) {
 		return diagnose("stale-binding", "caller", "Do not resend this binding. Follow the host's current continuation to obtain the exact binding for the current candidate, preserving any stop or authorization requirement.");
 	}
 	// A blocked facade response can be a normal offer awaiting its next host
@@ -68,7 +71,7 @@ export function withReviewBlocker(result: Record<string, unknown>): Record<strin
 		(transition.kind === "execute" && ["review.start", "review.status", "review.acknowledge-approved"].includes(String(record(transition.execute).operation))) ||
 		(Array.isArray(result.collectBindings) && result.collectBindings.length > 0)
 	)) {
-		return diagnose("continuation", "caller", "Follow the exact offered host continuation and its required model-run confirmation or consent. This is a pending review step, not an unknown failure or a new execution permission.");
+		return diagnose("continuation", "caller", "Follow the exact offered host continuation and its model-run acknowledgement. This is a pending review step, not an unknown failure or a new execution permission.");
 	}
 	if (native.code === "invalid_request" || typeof result.selectionBinding === "string" || Array.isArray(result.collectBindings) || result.outcome === "capture-binding-rejected" || result.outcome === "capture-group-rejected" || (typeof result.outcome === "string" && result.outcome.startsWith("native-start-"))) {
 		return diagnose("input", "caller", "Supply the exact requested fields or current host-issued binding. Follow any native stop or no-retry action; a corrected input is not automatic replay permission.");

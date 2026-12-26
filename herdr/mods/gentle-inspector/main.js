@@ -9,8 +9,7 @@
 //
 // Actions (T7, ./actions.js): Stop (subagent) and Cancel (job) ask the session's owners, as the
 // desktop RPC does; View, Output, Open diff viewer and a change row open the TUI's own screens
-// (/gentle:agents, /gentle:jobs, /gentle:changes) in the Terminal; Start review / Skip show the
-// Terminal, where the review consent is answered by you; the RDD row runs
+// (/gentle:agents, /gentle:jobs, /gentle:changes) in the Terminal; the RDD row runs
 // `gentle-ai review mode enable|disable --scope global` after a confirmation that says it is
 // global (every repository), as you would in a shell.
 
@@ -43,7 +42,7 @@ const AGENT = {
 };
 // Review state → icon tone (REVIEW_SIDEBAR_LABELS in lib/review-sidebar-state.ts gives the words).
 const REVIEW_TONE = {
-  ready: "muted", consent: "warn", forecast: "info", reviewing: "info", in_review: "info", checking: "info",
+  ready: "muted", forecast: "info", reviewing: "info", in_review: "info", checking: "info",
   approved: "ok", closed: "ok", correction: "warn", declined: "muted", invalidated: "warn", unavailable: "muted", unknown: "muted",
 };
 const REVIEW_SHORT = { in_review: "in review", timed_out: "timed out" };
@@ -225,7 +224,7 @@ export default class GentleInspector extends View {
       todo: [todo?.total ? `${todo.done}/${todo.total}` : "0", blockedTodo ? "warn" : runningTodo ? "info" : null],
       agents: [agentsActive ? `${agentsActive} run` : String(f.agents?.spend?.runs ?? 0), agentsActive ? "info" : null],
       jobs: [jobsRunning ? `${jobsRunning} run` : String(f.jobs?.recent?.length ?? 0), jobsRunning ? "info" : null],
-      review: [review ? (REVIEW_SHORT[review] ?? review) : "none", review === "consent" ? "warn" : null],
+      review: [review ? (REVIEW_SHORT[review] ?? review) : "none", null],
       session: [`${f.stats?.turns ?? 0} turns`, null],
     };
   }
@@ -420,15 +419,9 @@ export default class GentleInspector extends View {
         .child(div().truncate().text_color(c.muted).child(r ? (r.scope ? `Candidate: ${r.scope}` : "No candidate yet") : "Nothing has asked for review in this session")));
     const rdd = this.rddRow(c);
     if (!r) return [head, v_flex().gap(10).child(box).child(rdd)];
-    const ask = r.state === "ready" || r.state === "consent";
-    // Review consent is yours, in the real prompt: both buttons show it in the Terminal.
-    const toPrompt = () => { if (this.address) showTerminal(this.address); else { this.error = "Answer the review consent in that session's terminal."; } };
     return [head, v_flex().gap(10).child(box)
       .child(this.kv(c, [["State", REVIEW_SHORT[r.state] ?? r.state]]))
-      .child(rdd)
-      .when(ask, (el) => el.child(h_flex().gap(6)
-        .child(btn(c, "review-start", "Start review", { primary: true, onClick: toPrompt }).tooltip("Answer the review consent in the Terminal"))
-        .child(btn(c, "review-skip", "Skip for this change", { onClick: toPrompt }).tooltip("Answer the review consent in the Terminal"))))];
+      .child(rdd)];
   }
 
   // The kv row "RDD  on · global" (01-inspector.html l.581); the value is the switch.

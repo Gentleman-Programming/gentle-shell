@@ -157,7 +157,6 @@ test("in Spanish the status lines of Send all (one or two), Resolve and Comment 
 	$(canvas, "gd-comment").dispatch("click");
 	assert.equal(status(), "Modo Comentar: haz clic en un elemento de una propuesta");
 
-	$(canvas, "gd-mode-collect").dispatch("change");
 	assert.equal($(canvas, "gd-popover-send").textContent, "Guardar");
 	choose(canvas, "English");
 	assert.equal($(canvas, "gd-popover-send").textContent, "Save");
@@ -165,6 +164,12 @@ test("in Spanish the status lines of Send all (one or two), Resolve and Comment 
 	assert.equal($(canvas, "gd-popover-send").textContent, "Guardar");
 	$(canvas, "gd-mode-send").dispatch("change");
 	assert.equal($(canvas, "gd-popover-send").textContent, "Enviar");
+	choose(canvas, "English");
+	assert.equal($(canvas, "gd-popover-send").textContent, "Send");
+	choose(canvas, "Español");
+	assert.equal($(canvas, "gd-popover-send").textContent, "Enviar");
+	$(canvas, "gd-mode-collect").dispatch("change");
+	assert.equal($(canvas, "gd-popover-send").textContent, "Guardar");
 });
 
 // ---- the comment box (canvas-popover.js, index.html)
@@ -191,14 +196,16 @@ test("the comment box in Spanish: its title, field, placeholder, screenshot cont
 	await bothWays(canvas, box, [
 		"Comment on", "01-a.html · nav.side", "Comment", "What should change?",
 		"Attach screenshot", "Or paste an image, or drop one here (PNG, JPEG, WebP or GIF, up to 5 MB)", "Attached screenshot", "Remove",
-		"Cancel", "Implement only this", "Build only this element in the project; the field is an optional note", "Send",
+		"Cancel", "Implement only this", "Build only this element in the project; the field is an optional note", "Save",
 		"Write a comment of 1 to 2000 characters.",
 	], [
 		"Comentar en", "01-a.html · nav.side", "Comentario", "¿Qué debería cambiar?",
 		"Adjuntar captura", "O pega una imagen, o suéltala aquí (PNG, JPEG, WebP o GIF, hasta 5 MB)", "Captura adjunta", "Quitar",
-		"Cancelar", "Implementar solo esto", "Construir solo este elemento en el proyecto; el campo es una nota opcional", "Enviar",
+		"Cancelar", "Implementar solo esto", "Construir solo este elemento en el proyecto; el campo es una nota opcional", "Guardar",
 		"Escribe un comentario de 1 a 2000 caracteres.",
 	]);
+	$(canvas, "gd-mode-send").dispatch("change");
+	await bothWays(canvas, () => $(canvas, "gd-popover-send").textContent, "Send", "Enviar");
 });
 
 test("a validation message already on screen is worded again when the language switches", async () => {
@@ -260,7 +267,7 @@ test("identical comment and Parts errors preserve display ownership across langu
 	assert.equal($(canvas, "gd-popover-text").value, content, "a failed part and both switches keep the user's field");
 	assert.equal(canvas.fetched.length, fetched + 2, "only the two submits fetch");
 	assert.deepEqual(canvas.posts, [
-		{ url: "/t/api/comments", body: { slug: "alpha", file: "01-a.html", selector: "nav.side", excerpt: "Home Tours", comment: content.trim(), mode: "send" } },
+		{ url: "/t/api/comments", body: { slug: "alpha", file: "01-a.html", selector: "nav.side", excerpt: "Home Tours", comment: content.trim(), mode: "collect" } },
 		{ url: "/t/api/designs/alpha/implement-part", body: { file: "01-a.html", selector: "nav.side", excerpt: "Home Tours", note: content.trim() } },
 	]);
 
@@ -287,8 +294,17 @@ test("the offline note of Implement only this is in the stored language from the
 	assert.equal(note(), "The canvas is not connected to a Pi session; open it with /gentle:design open");
 });
 
-test("in Spanish a comment is posted as written, with no word of the canvas in it, and the box says it was sent in Spanish", async () => {
-	const canvas = await loadLanguage({ "/t/api/comments": { __http: 202, ok: true } }, "es");
+test("in Spanish a comment is posted as written, with no word of the canvas in it, and the box says it was saved or sent in Spanish", async () => {
+	const canvas = await loadLanguage({ "/t/api/comments": { __http: 201, ok: true } }, "es");
+	pick(canvas);
+	$(canvas, "gd-popover-text").value = "  Hazlo más grande  ";
+	$(canvas, "gd-popover-form").dispatch("submit");
+	assert.equal($(canvas, "gd-popover-message").textContent, "Enviando…");
+	await settle();
+	assert.deepEqual(canvas.posts.at(-1), { url: "/t/api/comments", body: { slug: "alpha", file: "01-a.html", selector: "nav.side", excerpt: "Home Tours", comment: "Hazlo más grande", mode: "collect" } });
+	assert.deepEqual([$(canvas, "gd-popover-message").textContent, $(canvas, "gd-status").textContent], ["Guardado; usa Enviar todo para enviarlo", "Guardado; usa Enviar todo para enviarlo"]);
+	$(canvas, "gd-mode-send").dispatch("change");
+	canvas.replies["/t/api/comments"] = { __http: 202, ok: true };
 	pick(canvas);
 	$(canvas, "gd-popover-text").value = "  Hazlo más grande  ";
 	$(canvas, "gd-popover-form").dispatch("submit");

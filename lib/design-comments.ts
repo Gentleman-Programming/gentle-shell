@@ -128,6 +128,10 @@ export interface DesignCommentStore {
 	markSent(slug: string, ids: readonly string[]): Promise<StoredDesignComment[]>;
 	/** Replaces the text of an open comment, sent or not, and returns the text it had; `locked` when resolved, `not-found` for an unknown id. */
 	setText(slug: string, id: string, text: string): Promise<{ comment: StoredDesignComment; previous: string }>;
+	/** Removes a comment (open or resolved, sent or not) and unlinks its screenshot after saving; reports non-missing screenshot cleanup failures without losing the deletion; `not-found` for an unknown id. */
+	remove(slug: string, id: string): Promise<{ comment: StoredDesignComment; screenshotError?: { path: string; reason: string } }>;
+	/** Removes multiple comments in one atomic save and cleans up their screenshots; reports unknown ids and non-missing cleanup failures without losing the deletion. */
+	removeMany(slug: string, ids: readonly string[]): Promise<{ removed: StoredDesignComment[]; unknown: string[]; screenshotErrors: Array<{ id: string; path: string; reason: string }> }>;
 	listOpen(slug: string, file?: string): Promise<StoredDesignComment[]>;
 	/** The screenshot of comment `id`, or undefined when there is no such comment, it has none, or the file is gone. */
 	readScreenshot(slug: string, id: string): Promise<DesignScreenshot | undefined>;
@@ -375,6 +379,32 @@ export function createDesignCommentStore(designRoot: string, deps: DesignComment
 		return shots;
 	}
 
+	/** Unlinks one comment's screenshot if it is a regular file; tolerates missing files and reports other cleanup failures without leaking host paths. */
+	async function cleanupScreenshot(dir: string, slug: string, screenshot: string): Promise<{ path: string; reason: string } | undefined> {
+		const cleanupPath = `design/${slug}/${screenshot}`;
+		try {
+			const shots = await screenshotsDir(dir, slug, false);
+			if (!shots) return undefined;
+			const name = screenshot.slice(DESIGN_SCREENSHOTS_DIR.length + 1);
+			const target = join(shots, name);
+			const info = await lstat(target);
+			if (info.isFile()) {
+				await unlink(target);
+				return undefined;
+			}
+			return { path: cleanupPath, reason: "screenshot path is not a regular file" };
+		} catch (error) {
+			if (isMissing(error)) return undefined;
+			const code = (error as NodeJS.ErrnoException)?.code;
+			const reason = error instanceof DesignCommentsError
+				? error.message
+				: typeof code === "string" && code.length > 0
+					? code
+					: "unknown error";
+			return { path: cleanupPath, reason };
+		}
+	}
+
 	async function read(slug: string): Promise<DesignCommentsDocument> {
 		return load((await locate(slug)).path);
 	}
@@ -490,6 +520,50 @@ export function createDesignCommentStore(designRoot: string, deps: DesignComment
 				const previous = comment.comment;
 				comment.comment = text;
 				return { result: { comment, previous }, write: previous !== text };
+			});
+		},
+
+		async remove(slug, id) {
+			if (!isDesignCommentId(id)) throw new DesignCommentsError("not-found", `design/${slug} has no comment ${id}`);
+			const { dir, path } = await locate(slug);
+			return serializeDesignWrite(path, async () => {
+				const document = await load(path);
+				const index = document.comments.findIndex((candidate) => candidate.id === id);
+				if (index < 0) throw new DesignCommentsError("not-found", `design/${slug} has no comment ${id}`);
+				const [removed] = document.comments.splice(index, 1);
+				await save(dir, path, document);
+				const screenshotError = removed.screenshot ? await cleanupScreenshot(dir, slug, removed.screenshot) : undefined;
+				return screenshotError ? { comment: removed, screenshotError } : { comment: removed };
+			});
+		},
+
+		async removeMany(slug, ids) {
+			if (!Array.isArray(ids) || ids.length === 0 || ids.length > MAX_DESIGN_COMMENTS || ids.some((id) => !isDesignCommentId(id))) {
+				throw new DesignCommentsError("invalid-input", `ids must be a non-empty array of at most ${MAX_DESIGN_COMMENTS} comment ids`);
+			}
+			const { dir, path } = await locate(slug);
+			return serializeDesignWrite(path, async () => {
+				const document = await load(path);
+				const wanted = new Set(ids);
+				const kept: StoredDesignComment[] = [];
+				const removed: StoredDesignComment[] = [];
+				for (const comment of document.comments) {
+					if (wanted.has(comment.id)) removed.push(comment);
+					else kept.push(comment);
+				}
+				const found = new Set(removed.map((comment) => comment.id));
+				const unknown = [...wanted].filter((id) => !found.has(id));
+				if (removed.length > 0) {
+					document.comments = kept;
+					await save(dir, path, document);
+				}
+				const screenshotErrors: Array<{ id: string; path: string; reason: string }> = [];
+				for (const comment of removed) {
+					if (!comment.screenshot) continue;
+					const err = await cleanupScreenshot(dir, slug, comment.screenshot);
+					if (err) screenshotErrors.push({ id: comment.id, ...err });
+				}
+				return { removed, unknown, screenshotErrors };
 			});
 		},
 

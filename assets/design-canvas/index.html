@@ -57,10 +57,11 @@
 		<button type="button" id="gd-device" class="gd-device-button" aria-haspopup="menu" aria-expanded="false" aria-controls="gd-device-menu" aria-label="Preview size: Desktop" title="Open an artboard to choose its preview size" data-i18n-aria-label="previewDesktop" data-i18n-title="previewOff" disabled><svg class="gd-i gd-i-s" aria-hidden="true"><use id="gd-device-icon" href="#i-monitor"/></svg><span id="gd-device-name" data-i18n="desktop">Desktop</span><span id="gd-device-size" class="gd-device-size"></span></button>
 		<p id="gd-nav-mode" class="gd-nav-mode" role="status" aria-live="polite" data-i18n="navigating">Navigating</p>
 		<div class="gd-group" role="radiogroup" aria-label="When a comment is sent to the session" data-i18n-aria-label="sendMode">
+			<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-collect" value="collect" checked> <span data-i18n="collect">Collect</span></label>
 			<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-send" value="send"> <span data-i18n="sendNow">Send now</span></label>
-			<label class="gd-radio"><input type="radio" name="gd-send-mode" id="gd-mode-collect" value="collect"> <span data-i18n="collect">Collect</span></label>
 		</div>
 		<button type="button" id="gd-send-all" data-i18n="sendAll" disabled>Send all (0)</button>
+		<button type="button" id="gd-pins-toggle" class="gd-toggle" aria-pressed="true" title="Hide markers" data-i18n-title="markersHideTitle" data-i18n="markers">Markers</button>
 		<button type="button" id="gd-panel-toggle" class="gd-toggle" aria-pressed="true" aria-controls="gd-panel" aria-keyshortcuts="]" title="Comments panel (])" data-i18n-title="panelTitle" data-i18n="comments">Comments</button>
 		<p id="gd-status" class="gd-status" role="status" aria-live="polite"></p>
 	</header>
@@ -100,10 +101,24 @@
 				<button type="button" role="tab" id="gd-tab-quality" class="gd-tab" aria-selected="false" aria-controls="gd-quality" tabindex="-1"><span data-i18n="quality">Quality</span> <span id="gd-count-quality" class="gd-count"></span></button>
 			</div>
 			<div id="gd-tabpanel-comments" class="gd-tabpanel" role="tabpanel" aria-labelledby="gd-tab-comments">
-				<div class="gd-group gd-filter" role="group" aria-label="Show comments" data-i18n-aria-label="showComments">
-					<button type="button" id="gd-filter-open" aria-pressed="true" data-i18n="filterOpen">Open (0)</button>
-					<button type="button" id="gd-filter-resolved" aria-pressed="false" data-i18n="filterResolved">Resolved (0)</button>
+				<div class="gd-comments-bar">
+					<div class="gd-group gd-filter" role="group" aria-label="Show comments" data-i18n-aria-label="showComments">
+						<button type="button" id="gd-filter-open" aria-pressed="true" data-i18n="filterOpen">Open (0)</button>
+						<button type="button" id="gd-filter-resolved" aria-pressed="false" data-i18n="filterResolved">Resolved (0)</button>
+					</div>
+					<button type="button" id="gd-delete-all" class="gd-delete-all" data-i18n="deleteAll" disabled>Delete</button>
 				</div>
+				<div id="gd-delete-all-confirm" class="gd-delete-all-confirm" role="group" aria-label="Confirm deleting selected comments" data-i18n-aria-label="deleteAllConfirmAria" hidden>
+					<span id="gd-delete-all-question" class="gd-delete-all-question"></span>
+					<div class="gd-delete-all-confirm-actions">
+						<button type="button" id="gd-delete-all-yes" class="gd-danger" data-i18n="deleteAllConfirm">Delete</button>
+						<button type="button" id="gd-delete-all-no" data-i18n="deleteAllCancel">Cancel</button>
+					</div>
+				</div>
+				<label id="gd-select-all-row" class="gd-select-all-row" hidden>
+					<input type="checkbox" id="gd-select-all" aria-label="Select all comments" data-i18n-aria-label="selectAllAria">
+					<span data-i18n="selectAll">Select all</span>
+				</label>
 				<p id="gd-panel-empty" class="gd-panel-empty" data-i18n="panelEmpty">No comments yet. Turn on Comment mode and click an element.</p>
 				<ol id="gd-comment-list" class="gd-comment-list" aria-label="Comments" data-i18n-aria-label="comments"></ol>
 			</div>

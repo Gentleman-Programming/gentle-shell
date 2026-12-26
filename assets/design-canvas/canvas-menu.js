@@ -145,8 +145,8 @@ export function init(ctx) {
 		first.focus();
 	}
 
-	/** Closes the open menu; focus goes back to its button when it was inside the menu (or `refocus`). */
-	function closeMenu(refocus) {
+	/** Closes the open menu; focus goes back to its button when it was inside the menu (or `refocus`), unless `skipFocus` is set. */
+	function closeMenu(refocus, skipFocus = false) {
 		const open = state.menu;
 		if (!open) return;
 		store.setMenu(null);
@@ -154,15 +154,15 @@ export function init(ctx) {
 		open.root.hidden = true;
 		open.root.replaceChildren();
 		open.button.setAttribute("aria-expanded", "false");
-		if (refocus || inside) open.button.focus();
+		if (!skipFocus && (refocus || inside)) open.button.focus();
 	}
 
 	function chooseMenuItem(item) {
 		const open = state.menu;
 		const action = open && open.byItem.get(item);
 		if (!action || action.disabled) return;
-		// Back on the button first: the action then moves focus where it needs it (a dialog, a confirm step).
-		closeMenu(true);
+		// Back on the button first unless the action opts out (such as deleting the button's pin).
+		closeMenu(action.refocus !== false, action.refocus === false);
 		action.run(open.button);
 	}
 

@@ -468,6 +468,69 @@ test("a parts.json load that fails keeps the parts shown and says why in the sta
 	assert.equal($(canvas, "gd-status").classes.has("gd-error"), true);
 });
 
+test("a parts.json load that succeeds clears its own unreadable error, leaves unrelated statuses alone, and resets on design switch", async () => {
+	const canvas = await loadParts({ [PARTS_URL]: partsDoc(storedPart()) });
+	const status = $(canvas, "gd-status");
+
+	// Failed parts.json load shows unreadable error; subsequent successful refresh clears it.
+	canvas.replies[PARTS_URL] = { __http: 500, error: "internal", reason: "disk busy" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "parts.json" });
+	await settle();
+	assert.equal(status.textContent, "parts.json for alpha cannot be read: disk busy");
+	assert.equal(status.classes.has("gd-error"), true);
+
+	canvas.replies[PARTS_URL] = partsDoc(storedPart({ status: "in_progress", startedAt: todayAt(9, 48) }));
+	await canvas.serverEvent("change", { slug: "alpha", file: "parts.json" });
+	await settle();
+	assert.equal(status.textContent, "", "successful parts refresh clears its own unreadable error");
+	assert.equal(status.classes.has("gd-error"), false);
+	assert.deepEqual(items(canvas).map((item) => item.dataset.status), ["in_progress"]);
+
+	// Unrelated status (e.g. live reload disconnect) shown after a parts error is not cleared when parts.json recovers.
+	canvas.replies[PARTS_URL] = { __http: 500, error: "internal", reason: "disk busy 2" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "parts.json" });
+	await settle();
+	assert.equal(status.textContent, "parts.json for alpha cannot be read: disk busy 2");
+	await canvas.serverEvent("error", {});
+	assert.equal(status.textContent, "Live reload disconnected, retrying…");
+
+	canvas.replies[PARTS_URL] = partsDoc(storedPart());
+	await canvas.serverEvent("change", { slug: "alpha", file: "parts.json" });
+	await settle();
+	assert.equal(status.textContent, "Live reload disconnected, retrying…", "unrelated disconnect error is preserved");
+	assert.equal(status.classes.has("gd-error"), true);
+	await canvas.serverEvent("open", {});
+	assert.equal(status.textContent, "");
+
+	// Another unrelated non-error status (e.g. Comment mode) is also preserved when parts.json loads successfully.
+	canvas.replies[PARTS_URL] = { __http: 500, error: "internal", reason: "disk busy 3" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "parts.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "parts.json for alpha cannot be read: disk busy 3");
+	$(canvas, "gd-comment").dispatch("click");
+	const commentModeStatus = $(canvas, "gd-status").textContent;
+	assert.ok(commentModeStatus.length > 0);
+	canvas.replies[PARTS_URL] = partsDoc(storedPart());
+	await canvas.serverEvent("change", { slug: "alpha", file: "parts.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, commentModeStatus, "unrelated comment status is preserved");
+	$(canvas, "gd-comment").dispatch("click");
+
+	// Switching designs (clearParts) resets tracked unreadableText before loading the new design.
+	canvas.replies[PARTS_URL] = { __http: 500, error: "internal", reason: "disk busy 4" };
+	await canvas.serverEvent("change", { slug: "alpha", file: "parts.json" });
+	await settle();
+	assert.equal($(canvas, "gd-status").textContent, "parts.json for alpha cannot be read: disk busy 4");
+	const betaParts = deferred();
+	canvas.replies[BETA_PARTS_URL] = betaParts.promise;
+	await canvas.serverEvent("show", { slug: "beta" });
+	$(canvas, "gd-status").textContent = "parts.json for alpha cannot be read: disk busy 4";
+	betaParts.answer(partsDoc(storedPart({ id: "b1", file: "01-only.html" })));
+	await settle();
+	assert.deepEqual(items(canvas).map((item) => item.dataset.id), ["b1"]);
+	assert.equal($(canvas, "gd-status").textContent, "parts.json for alpha cannot be read: disk busy 4", "clearParts reset unreadableText so beta loadParts did not clear status");
+});
+
 test("Implement only this sends an element once while its request is in flight, even after the popover closes and the same element is picked again", async () => {
 	const flight = deferred();
 	const canvas = await loadParts({ [PART_URL]: flight.promise });

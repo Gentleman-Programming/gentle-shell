@@ -808,7 +808,7 @@ test("Ask the agent to fix opens the comment box on that element, prefilled with
 	const post = canvas.posts.at(-1)!;
 	assert.equal(post.url, "/t/api/comments");
 	const body = post.body as Record<string, unknown>;
-	assert.deepEqual([body.slug, body.file, body.selector, body.excerpt, body.mode, "viewport" in body], ["alpha", "01-a.html", "main > p.or", "or pay with card", "send", false]);
+	assert.deepEqual([body.slug, body.file, body.selector, body.excerpt, body.mode, "viewport" in body], ["alpha", "01-a.html", "main > p.or", "or pay with card", "collect", false]);
 	assert.match(String(body.comment), /Also check the hover state\.$/);
 });
 

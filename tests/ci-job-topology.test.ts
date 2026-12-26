@@ -34,7 +34,8 @@ function assertGate(id: string, parts: string) {
 	const result = `\${{ needs.${parts}.result }}`;
 	assert.ok(run?.includes(result), "the gate reads the result of its parts");
 	for (const [value, status] of [["success", 0], ["failure", 1], ["cancelled", 1], ["skipped", 1], ["", 1]] as const) {
-		assert.equal(spawnSync("bash", ["-e", "-c", run.replaceAll(result, value)]).status, status, `parts result "${value}"`);
+		const gateRun = spawnSync("bash", ["-e", "-c", run.replaceAll(result, value)]);
+		assert.equal(gateRun.status, status, `parts result "${value}"${gateRun.error ? `: ${gateRun.error.message}` : ""}`);
 	}
 }
 

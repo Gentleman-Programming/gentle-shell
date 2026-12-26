@@ -3,7 +3,7 @@ import { isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type EditorCom
 
 /**
  * Native text-selection engine for GentlePromptEditor: shift+home / shift+end
- * selection, alt+e / alt+a select-all, and replace-on-key (backspace / delete /
+ * selection, alt+a select-all, and replace-on-key (backspace / delete /
  * printable character) with reverse-video highlight and a bottom-rule hint.
  * Ported from @exopro/pi-select-del so the petal prompt owns the feature
  * natively — no factory composition, no cross-extension focus handoff.
@@ -12,8 +12,10 @@ import { isKeyRelease, matchesKey, truncateToWidth, visibleWidth, type EditorCom
  *   - shift+home — anchor at the cursor, move to line start (held presses at
  *     the edge keep the selection; only a zero-width span collapses)
  *   - shift+end — anchor at the cursor, move to line end
- *   - alt+e — select all; alt+a too when no extension shortcut claims it
- *     (Gentle Agents owns alt+a by default, gentle-shell#1565)
+ *   - alt+a — select all when no extension shortcut claims it (Gentle Agents
+ *     owns alt+a by default, gentle-shell#1565). alt+e is deliberately unbound:
+ *     on macOS Option+E is the acute-accent dead key, and selecting the draft
+ *     there let the composed vowel replace it (gentle-shell#3690)
  *   - a registered extension shortcut always wins over these selection chords,
  *     matching CustomEditor's own precedence
  *   - backspace / delete / printable character or bracketed paste over an
@@ -337,7 +339,7 @@ export class SelectionEngine {
 			this.selectToLineEdge(true);
 			return;
 		}
-		if (matchesKey(data, "alt+e") || matchesKey(data, "alt+a")) {
+		if (matchesKey(data, "alt+a")) {
 			this.selectAll();
 			return;
 		}
@@ -436,10 +438,10 @@ export class SelectionEngine {
 	/** Chords the engine itself consumes; extension shortcuts are probed first. */
 	private isSelectionChord(data: string): boolean {
 		return matchesKey(data, "shift+home") || matchesKey(data, "shift+end")
-			|| matchesKey(data, "alt+e") || matchesKey(data, "alt+a");
+			|| matchesKey(data, "alt+a");
 	}
 
-	/** Select the entire editor text (alt+e / alt+a). Cursor moves to the end of the last line. */
+	/** Select the entire editor text (alt+a). Cursor moves to the end of the last line. */
 	private selectAll(): void {
 		const lines = this.s.lines;
 		const lastLine = Math.max(0, lines.length - 1);

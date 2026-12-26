@@ -198,14 +198,30 @@ test("alt+a selects all; backspace replaces the whole text", () => {
 	assert.equal(cursorOf(editor).line, 0);
 });
 
-test("alt+e selects all; backspace replaces the whole text", () => {
+test("alt+a selects all; backspace replaces the whole text", () => {
 	const editor = makeEditor();
 	const engine = new SelectionEngine(editor);
 	const native = (d: string) => editor.handleInput(d);
 	editor.setText("abc\ndef");
-	engine.handleInput("\x1be", native);
+	engine.handleInput(ALT_A, native);
 	engine.handleInput(BACKSPACE, native);
 	assert.equal(editor.getText(), "");
+});
+
+// gentle-shell#3690: on macOS Option+E is the acute-accent dead key. Terminals
+// with Option as Meta (ESC e) or the kitty keyboard protocol (CSI 101;3u) report
+// it as alt+e; it must not select the draft, or the composed vowel replaces it.
+test("#3690: Option+E (alt+e) never selects, so a composed accent keeps the draft", () => {
+	for (const optionE of ["\x1be", "\x1b[101;3u", "\x1b[101;3:1u"]) {
+		const editor = makeEditor();
+		const engine = new SelectionEngine(editor);
+		const native = (d: string) => editor.handleInput(d);
+		editor.setText("Hola, la AI es");
+		engine.handleInput(optionE, native);
+		assert.equal(engine.selectionLength(), 0, `${JSON.stringify(optionE)} selects nothing`);
+		engine.handleInput("ú", native);
+		assert.equal(editor.getText(), "Hola, la AI esú", JSON.stringify(optionE));
+	}
 });
 
 // gentle-shell#1565: a registered extension shortcut owns its chord before
@@ -223,7 +239,7 @@ test("selection chords yield to a claiming shortcut and keep selecting otherwise
 	assert.deepEqual(forwarded, []);
 	engine.handleInput(BACKSPACE, native, shortcut);
 	assert.equal(editor.getText(), "ab", "a claimed chord must not select");
-	engine.handleInput("\x1be", native, shortcut);
+	engine.handleInput(SHIFT_HOME, native, shortcut);
 	engine.handleInput(BACKSPACE, native, shortcut);
 	assert.equal(editor.getText(), "", "an unclaimed chord still selects");
 });

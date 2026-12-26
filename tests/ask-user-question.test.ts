@@ -636,6 +636,63 @@ test("ask_user_question aborts while deferred without ever mounting", async () =
 	}
 });
 
+test("ask_user_question never mounts when an abort lands between the waiter resolving and the dock mount", async () => {
+	const { tool } = registerQuestionTool();
+	const release = beginOverlayInput();
+	try {
+		let mounted = false;
+		const controller = new AbortController();
+		const ctx = {
+			mode: "tui",
+			ui: { custom: async () => { mounted = true; return undefined; } },
+		};
+		const pending = tool.execute("call", { questions: single() }, controller.signal, undefined, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false);
+		release();
+		controller.abort();
+		await assert.rejects(pending);
+		assert.equal(mounted, false, "the abort outran the resumed waiter and must still stop the dock");
+	} finally {
+		release();
+	}
+});
+
+test("ask_user_question stays deferred when another overlay takes ownership while the waiter resumes", async () => {
+	const { tool } = registerQuestionTool();
+	const releaseFirst = beginOverlayInput();
+	let releaseSecond: (() => void) | undefined;
+	try {
+		let mounted = false;
+		const ctx = {
+			mode: "tui",
+			ui: {
+				custom: async (...args: unknown[]) => {
+					mounted = true;
+					const factory = args[0] as CustomFactory;
+					let result: unknown;
+					const component = factory({ requestRender() {} }, theme, {}, (value) => { result = value; });
+					component.handleInput?.("\r");
+					return result;
+				},
+			},
+		};
+		const pending = tool.execute("call", { questions: single() }, new AbortController().signal, undefined, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false);
+		releaseFirst();
+		releaseSecond = beginOverlayInput();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false, "a second overlay took input before the resumed waiter mounted, so it must wait again");
+		releaseSecond();
+		await pending;
+		assert.equal(mounted, true, "the dock mounts once the replacement overlay closes");
+	} finally {
+		releaseFirst();
+		releaseSecond?.();
+	}
+});
+
 for (const multiSelect of [false, true]) {
 	test(`ask_user_question dock clears hover on its border and preserves native ${multiSelect ? "multi" : "single"}-select`, async () => {
 		let input: ((data: string) => void) | undefined;

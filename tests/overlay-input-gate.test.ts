@@ -72,13 +72,21 @@ test("overlay input gate wait rejects when aborted mid-wait and leaves no waiter
 	}
 });
 
-/** Fake ui.custom: records the options it received and resolves when the test says so. */
+/**
+ * Fake ui.custom that mimics pi's mount order (interactive-mode.js): it runs
+ * the factory to create the component, then evaluates a function-form
+ * `options.overlayOptions` getter exactly once, records the options it
+ * received, and resolves when the test says so.
+ */
 function gatedCustomHarness() {
 	const calls: Array<{ options: unknown }> = [];
 	let finish: ((value: unknown) => void) | undefined;
 	let fail: ((error: Error) => void) | undefined;
 	const ui = {
-		custom: (_factory: unknown, options?: unknown) => {
+		custom: (customFactory: unknown, options?: unknown) => {
+			if (typeof customFactory === "function") (customFactory as () => unknown)();
+			const getter = (options as { overlayOptions?: unknown } | undefined)?.overlayOptions;
+			if (typeof getter === "function") getter();
 			calls.push({ options });
 			return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
 		},
@@ -161,28 +169,37 @@ test("showGatedOverlay passes non-overlay customs through without gating", async
 	assert.equal(await pending, "ok");
 });
 
-test("showGatedOverlay evaluates a function-form overlayOptions once and hands pi the resolved object", async () => {
+test("showGatedOverlay evaluates a function-form overlayOptions once, after the factory, and hands pi the resolved object", async () => {
 	let evaluations = 0;
+	let factoryRan = false;
 	const harness = gatedCustomHarness();
-	// pi evaluates a function-form getter when it mounts the overlay.
-	const ui = {
-		custom: (customFactory: unknown, options?: unknown) => {
-			const getter = (options as { overlayOptions?: unknown } | undefined)?.overlayOptions;
-			if (typeof getter === "function") { evaluations += 1; getter(); }
-			return harness.ui.custom(customFactory, options);
-		},
+	// Stand-in for the guide popover: its getter reads state its factory assigns
+	// (the popover reads its placement from session.tui), so an eager evaluation
+	// before the factory would break placement.
+	const componentFactory = () => {
+		factoryRan = true;
+		return {};
 	};
-	const pending = showGatedOverlay(ui as never, factory, {
+	const pending = showGatedOverlay(harness.ui as never, componentFactory as never, {
 		overlay: true,
-		overlayOptions: () => { evaluations += 1; return { anchor: "center" as const }; },
+		overlayOptions: () => {
+			evaluations += 1;
+			assert.equal(factoryRan, true, "pi resolves the getter only after its factory created the component");
+			return { anchor: "center" as const };
+		},
 	} as never);
 	await tick();
-	assert.equal(evaluations, 1, "the gate must not evaluate the getter a second time when pi mounts the overlay");
-	assert.deepEqual((harness.calls[0]?.options as { overlayOptions?: unknown }).overlayOptions, { anchor: "center" });
-	assert.equal(overlayInputActive(), true);
+	assert.equal(factoryRan, true);
+	assert.equal(evaluations, 1, "the getter runs exactly once, at pi's mount");
+	const received = harness.calls[0]?.options as { overlayOptions?: unknown } | undefined;
+	assert.equal(typeof received?.overlayOptions, "function", "pi receives a getter it can call, not a resolved object");
+	assert.equal(factoryRan, true, "the getter handed to pi runs after the factory, never before it");
+	assert.deepEqual((received.overlayOptions as () => unknown)(), { anchor: "center" }, "pi gets the resolved object from the wrapper");
+	assert.equal(evaluations, 1, "calling the wrapper again returns the memo without re-evaluating");
+	assert.equal(overlayInputActive(), true, "the gate is held while the overlay is open");
 	harness.resolve("done");
 	assert.equal(await pending, "done");
-	assert.equal(overlayInputActive(), false);
+	assert.equal(overlayInputActive(), false, "the gate releases once the promise settles");
 });
 
 test("an unbounded deferral reports one stall once it outlives the threshold", async () => {

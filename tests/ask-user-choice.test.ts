@@ -943,6 +943,55 @@ test("ask_user_choice aborts while deferred without ever mounting", async () => 
 	}
 });
 
+test("ask_user_choice never mounts when an abort lands between the waiter resolving and the dock mount", async () => {
+	const { tool } = registerChoiceTool();
+	const release = beginOverlayInput();
+	try {
+		let mounted = false;
+		const controller = new AbortController();
+		const ctx = {
+			mode: "tui",
+			ui: { custom: async () => { mounted = true; return undefined; } },
+		};
+		const pending = tool.execute("call", { question: "Proceed?", options }, controller.signal, undefined, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false);
+		release();
+		controller.abort();
+		await assert.rejects(pending);
+		assert.equal(mounted, false, "the abort outran the resumed waiter and must still stop the dock");
+	} finally {
+		release();
+	}
+});
+
+test("ask_user_choice stays deferred when another overlay takes ownership while the waiter resumes", async () => {
+	const { tool } = registerChoiceTool();
+	const releaseFirst = beginOverlayInput();
+	let releaseSecond: (() => void) | undefined;
+	try {
+		let mounted = false;
+		const ctx = {
+			mode: "tui",
+			ui: { custom: async () => { mounted = true; return { value: options[0].value, label: options[0].label, index: 0 }; } },
+		};
+		const pending = tool.execute("call", { question: "Proceed?", options }, new AbortController().signal, undefined, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false);
+		releaseFirst();
+		releaseSecond = beginOverlayInput();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(mounted, false, "a second overlay took input before the resumed waiter mounted, so it must wait again");
+		releaseSecond();
+		const result = await pending;
+		assert.equal(mounted, true, "the dock mounts once the replacement overlay closes");
+		assert.equal(result.details.cancelled, undefined);
+	} finally {
+		releaseFirst();
+		releaseSecond?.();
+	}
+});
+
 test("ask_user_choice RPC blank Type your answer input cancels like the TUI", async (t) => {
 	withInteractiveHostEnv(t);
 	const { tool } = registerChoiceTool();

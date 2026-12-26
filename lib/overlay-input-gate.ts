@@ -1,5 +1,5 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { Component, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
+import type { Component, KeybindingsManager, OverlayOptions, TUI } from "@earendil-works/pi-tui";
 
 /**
  * Input-ownership gate between fullscreen overlay menus and the agent ask tools
@@ -121,47 +121,68 @@ export type GatedOverlayFactory<T> = (
 	done: (result: T) => void,
 ) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>;
 
-interface ResolvedOverlayCall {
-	options: CustomOptions;
-	capturing: boolean;
-}
-
 /**
- * Decides whether a call gates and resolves a function-form `overlayOptions`
- * getter exactly once, handing pi the resolved object: a getter that mutates
- * state (the guide popover records its placement) must not run twice.
+ * Runs a capturing custom with the gate held for its lifetime, releasing on
+ * settle or on a synchronous throw from `ui.custom`.
  */
-function resolveOverlayCall(options: CustomOptions): ResolvedOverlayCall {
-	if (!options?.overlay) return { options, capturing: false };
-	const overlayOptions = options.overlayOptions;
-	if (typeof overlayOptions !== "function") {
-		return { options, capturing: overlayOptions?.nonCapturing !== true };
-	}
+function runGated<T>(ui: CustomUi, factory: GatedOverlayFactory<T>, options: CustomOptions): Promise<T> {
+	const release = beginOverlayInput();
+	let pending: Promise<T>;
 	try {
-		const resolved = overlayOptions();
-		return { options: { ...options, overlayOptions: resolved }, capturing: resolved?.nonCapturing !== true };
-	} catch {
-		// A failing dynamic getter still attempted an overlay; gate conservatively.
-		// pi evaluates the getter again and surfaces the failure from the mount.
-		return { options, capturing: true };
+		pending = ui.custom<T>(factory, options);
+	} catch (error) {
+		release();
+		throw error;
 	}
+// Release when the call settles without delaying the caller's promise by an
+	// extra microtask: a menu whose close clears state right after settling must
+	// see that state cleared before a later continuation runs.
+	void pending.then(release, release);
+	return pending;
 }
 
 /**
  * Drop-in `ctx.ui.custom` for overlay menus: identical call and result, plus a
  * gate registration for the lifetime of the custom call when the overlay
- * captures input. Non-overlay and non-capturing calls pass straight through.
+ * captures input. Non-overlay and statically non-capturing calls pass straight
+ * through.
+ *
+ * A function-form `overlayOptions` getter must not be evaluated here: pi
+ * resolves it at mount time, after its factory created the component
+ * (interactive-mode.js: `component = c` then `resolveOptions()`), and a getter
+ * that reads component state (the guide popover reads its placement from
+ * `session.tui`, which its factory assigns) breaks when run early. The gate
+ * therefore registers conservatively at call time and hands pi a memoizing
+ * wrapper that evaluates the original getter exactly once on pi's first call,
+ * releasing immediately when the resolved options turn out non-capturing.
  */
 export function showGatedOverlay<T>(ui: CustomUi, factory: GatedOverlayFactory<T>, options: CustomOptions): Promise<T> {
-	const resolved = resolveOverlayCall(options);
-	if (!resolved.capturing) return ui.custom<T>(factory, resolved.options);
-	const release = beginOverlayInput();
-	let pending: Promise<T>;
-	try {
-		pending = ui.custom<T>(factory, resolved.options);
-	} catch (error) {
-		release();
-		throw error;
+	if (!options?.overlay) return ui.custom<T>(factory, options);
+	const overlayOptions = options.overlayOptions;
+	if (typeof overlayOptions === "function") {
+		const release = beginOverlayInput();
+		let evaluated = false;
+		let resolved: OverlayOptions | undefined;
+		const wrapped = (): OverlayOptions => {
+			if (!evaluated) {
+				evaluated = true;
+				resolved = overlayOptions();
+				// A non-capturing result never steals focus: drop the conservative
+				// registration as soon as pi resolves it (release is idempotent).
+				if (resolved?.nonCapturing === true) release();
+			}
+			return resolved as OverlayOptions;
+		};
+		let pending: Promise<T>;
+		try {
+			pending = ui.custom<T>(factory, { ...options, overlayOptions: wrapped });
+		} catch (error) {
+			release();
+			throw error;
+		}
+		void pending.then(release, release);
+		return pending;
 	}
-	return pending.finally(release);
+	if (overlayOptions?.nonCapturing === true) return ui.custom<T>(factory, options);
+	return runGated(ui, factory, options);
 }

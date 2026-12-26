@@ -7,7 +7,7 @@ import { AutoPermissionClassifier } from "../lib/auto-permission-classifier.ts";
 import type { AutoPermissionRequest, AutoPermissionUsageReceipt } from "../lib/auto-permission-classifier.ts";
 
 const model: Model<Api> = { id: "local", provider: "fixture", api: "fixture", name: "Local",
-	baseUrl: "http://invalid.local", reasoning: true, input: ["text"], contextWindow: 32000, maxTokens: 1024,
+	baseUrl: "http://invalid.local", reasoning: true, input: ["text"], contextWindow: 32000, maxTokens: 8192,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 const message = (patch: Partial<AssistantMessage> = {}): AssistantMessage => ({ role: "assistant", api: "fixture",
 	provider: "fixture", model: "local", timestamp: 1, stopReason: "stop",
@@ -417,8 +417,7 @@ test("default API remains one bounded tool-free call; optional evidence alone en
 });
 
 test("adaptive-thinking models keep room for the verdict after their thinking under the shared output ceiling", async () => {
-	// Adaptive-thinking providers (Claude Opus 5.x) spend thinking and answer from one max_tokens ceiling;
-	// pi-ai adds no separate thinking budget for them, so a small ceiling ends in stopReason "length".
+	// Simulates a provider whose thinking and answer share one output ceiling.
 	const thinkingTokens = 1500, verdictTokens = 60;
 	const engine = new AutoPermissionClassifier({ streamSimple(_model, _context, options) {
 		const stream = createAssistantMessageEventStream();
@@ -432,6 +431,16 @@ test("adaptive-thinking models keep room for the verdict after their thinking un
 		model, isCurrent: () => true });
 	assert.equal(verdict.code, undefined, `expected a verdict, got ${verdict.code}`);
 	assert.equal(verdict.decision, "allow");
+});
+
+test("the verdict ceiling never asks a model for more output than its own cap", async () => {
+	for (const [maxTokens, expected] of [[4000, 4000], [0, 4096]] as const) {
+		const f = fixture();
+		const pending = f.run({ model: { ...model, maxTokens } });
+		assert.equal(f.calls[0].options?.maxTokens, expected, `model cap ${maxTokens}`);
+		f.calls[0].resolve(message());
+		assert.equal((await pending).decision, "allow");
+	}
 });
 
 test("deny and every rejected provider response retain on-time usage without duplicate callbacks", async () => {

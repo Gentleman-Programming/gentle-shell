@@ -215,7 +215,7 @@ test("only an exact envelope for this target and repository is answered; the pro
 		const raw = rawConsent();
 		const original = String(raw.target_identity);
 		raw.target_identity = target;
-		for (const choice of raw.choices as Array<Record<string, unknown>>) choice.invocation = String(choice.invocation).replace(original, target).replace(/--cwd \S+/, `--cwd ${repo}`);
+		for (const choice of raw.choices as Array<Record<string, unknown>>) choice.invocation = String(choice.invocation).replace(original, target).replace(/--cwd \S+/, () => `--cwd '${repo}'`);
 		return raw;
 	};
 	const { choices: _choices, ...withoutChoices } = envelope(TARGET, cwd);

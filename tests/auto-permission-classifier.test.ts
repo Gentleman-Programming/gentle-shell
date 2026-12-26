@@ -390,7 +390,7 @@ test("default API remains one bounded tool-free call; optional evidence alone en
 	assert.equal(call.context.messages[0].role, "user");
 	assert.equal(call.options?.toolChoice, "none");
 	assert.equal(call.options?.maxRetries, 0);
-	assert.equal(call.options?.maxTokens, 512);
+	assert.equal(call.options?.maxTokens, 4096);
 	assert.equal(call.options?.reasoning, "minimal");
 	assert.ok(call.options?.signal instanceof AbortSignal);
 	const payload = JSON.parse(call.context.messages[0].content as string);
@@ -414,6 +414,24 @@ test("default API remains one bounded tool-free call; optional evidence alone en
 	reply.usage.input = 999;
 	assert.equal(result.usage.input, 11, "accounting is detached");
 	assert.equal((result as any).authority, undefined, "no consent or authority fabrication");
+});
+
+test("adaptive-thinking models keep room for the verdict after their thinking under the shared output ceiling", async () => {
+	// Adaptive-thinking providers (Claude Opus 5.x) spend thinking and answer from one max_tokens ceiling;
+	// pi-ai adds no separate thinking budget for them, so a small ceiling ends in stopReason "length".
+	const thinkingTokens = 1500, verdictTokens = 60;
+	const engine = new AutoPermissionClassifier({ streamSimple(_model, _context, options) {
+		const stream = createAssistantMessageEventStream();
+		const fits = (options?.maxTokens ?? 0) >= thinkingTokens + verdictTokens;
+		stream.result = async () => fits ? message({ content: [{ type: "thinking", thinking: "Local test run within scope." },
+			...message().content] }) : message({ stopReason: "length", content: [{ type: "thinking", thinking: "Local test run" }] });
+		return stream;
+	} }, { deadlineMs: 1000 });
+	const verdict = await engine.run({ trustedMessages: ["Fix the local parser and run its tests."],
+		action: { toolName: "bash", input: { command: "node --test tests/parser.test.ts" } }, cwd: "/workspace",
+		model, isCurrent: () => true });
+	assert.equal(verdict.code, undefined, `expected a verdict, got ${verdict.code}`);
+	assert.equal(verdict.decision, "allow");
 });
 
 test("deny and every rejected provider response retain on-time usage without duplicate callbacks", async () => {

@@ -12,6 +12,7 @@ import { isInteractiveMode, isInteractiveRpcHost } from "../lib/rpc-host.ts";
 
 const CHOICE_TOOL_NAME = "ask_user_choice";
 const ASK_USER_CHOICE_BLOCKED_EVENT = "gentle-pi:ask-user-choice:blocked";
+const ASK_USER_CHOICE_STALLED_EVENT = "gentle-pi:ask-user-choice:deferred-stalled";
 
 const ChoiceOptionSchema = Type.Object(
 	{
@@ -286,7 +287,10 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 				// takes focus invisibly and the first Escape silently cancels it. Wait
 				// until no capturing overlay owns input before docking. The idle path
 				// stays synchronous so an ordinary ask mounts in the same tick as before.
-				if (overlayInputActive()) await waitForOverlayInputIdle(_signal);
+				if (overlayInputActive()) await waitForOverlayInputIdle(_signal, {
+					// gentle-shell#2995: a silently stuck deferral is diagnosable, reported once.
+					onStall: (stall) => pi.events.emit(ASK_USER_CHOICE_STALLED_EVENT, stall),
+				});
 				selection = await ctx.ui.custom<ChoiceResult | undefined>((tui, theme, keybindings, done) => {
 					const list = new NativeChoiceList(items, {
 						selectedPrefix: (text) => theme.fg("accent", text),

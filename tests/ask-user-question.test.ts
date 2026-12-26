@@ -4,7 +4,7 @@ import { validateToolArguments, type Tool, type ToolCall } from "@earendil-works
 import { Container, stripTerminalSequences, Text, TuiAltScreen, visibleWidth, type Component, type Terminal } from "@earendil-works/pi-tui";
 import { createChatViewport } from "../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/chat-viewport.js";
 import askUserQuestion, { askMultiSelect } from "../extensions/ask-user-question.ts";
-import { beginOverlayInput, overlayInputActive } from "../lib/overlay-input-gate.ts";
+import { beginOverlayInput, overlayInputActive, OVERLAY_WAIT_STALL_MS } from "../lib/overlay-input-gate.ts";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
 
 /** Plain theme fake: identity styling keeps rendered assertions readable. */
@@ -987,4 +987,29 @@ test("ask_user_question reports Pi blocked (kind=question) while the questionnai
 
 	assert.equal(customOptions?.blocked?.kind, "question");
 	assert.match(customOptions?.blocked?.message ?? "", /\S/);
+});
+
+test("ask_user_question reports a stalled deferral once the wait outlives the stall threshold", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { tool, emitted } = registerQuestionTool();
+	const release = beginOverlayInput();
+	try {
+		const ctx = {
+			mode: "tui",
+			ui: { custom: async () => undefined },
+		};
+		const pending = run(tool, { questions: single() }, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const stalled = () => emitted.filter((event) => event.channel === "gentle-pi:ask-user-question:deferred-stalled");
+		assert.equal(stalled().length, 0, "no stall report before the threshold");
+		t.mock.timers.tick(OVERLAY_WAIT_STALL_MS);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(stalled().length, 1, "a deferral that outlives the threshold is reported once");
+		assert.equal((stalled()[0]?.data as { overlays?: number }).overlays, 1);
+		release();
+		await pending;
+	} finally {
+		release();
+		t.mock.timers.reset();
+	}
 });

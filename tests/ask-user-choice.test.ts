@@ -3,7 +3,7 @@ import test from "node:test";
 import { validateToolArguments, type Tool, type ToolCall } from "@earendil-works/pi-ai";
 import { getKeybindings, KeybindingsManager, setKeybindings, stripTerminalSequences, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import askUserChoice from "../extensions/ask-user-choice.ts";
-import { beginOverlayInput, overlayInputActive } from "../lib/overlay-input-gate.ts";
+import { beginOverlayInput, overlayInputActive, OVERLAY_WAIT_STALL_MS } from "../lib/overlay-input-gate.ts";
 
 interface ChoiceResult {
 	content: Array<{ type: string; text: string }>;
@@ -950,5 +950,30 @@ test("ask_user_choice RPC blank Type your answer input cancels like the TUI", as
 		const { ctx } = rpcHostContext([TYPE_YOUR_ANSWER], [typed]);
 		const result = await tool.execute("call", { question: "Explain?", options }, new AbortController().signal, undefined, ctx);
 		assert.deepEqual(result.details, { question: "Explain?", options, cancelled: true });
+	}
+});
+
+test("ask_user_choice reports a stalled deferral once the wait outlives the stall threshold", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { tool, emittedEvents } = registerChoiceTool();
+	const release = beginOverlayInput();
+	try {
+		const ctx = {
+			mode: "tui",
+			ui: { custom: async () => ({ value: options[0].value, label: options[0].label, index: 0 }) },
+		};
+		const pending = tool.execute("call", { question: "Proceed?", options }, new AbortController().signal, undefined, ctx);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const stalled = () => emittedEvents().filter((event) => event.channel === "gentle-pi:ask-user-choice:deferred-stalled");
+		assert.equal(stalled().length, 0, "no stall report before the threshold");
+		t.mock.timers.tick(OVERLAY_WAIT_STALL_MS);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.equal(stalled().length, 1, "a deferral that outlives the threshold is reported once");
+		assert.equal((stalled()[0]?.data as { overlays?: number }).overlays, 1);
+		release();
+		await pending;
+	} finally {
+		release();
+		t.mock.timers.reset();
 	}
 });

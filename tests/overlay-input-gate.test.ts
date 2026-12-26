@@ -160,3 +160,64 @@ test("showGatedOverlay passes non-overlay customs through without gating", async
 	harness.resolve("ok");
 	assert.equal(await pending, "ok");
 });
+
+test("showGatedOverlay evaluates a function-form overlayOptions once and hands pi the resolved object", async () => {
+	let evaluations = 0;
+	const harness = gatedCustomHarness();
+	// pi evaluates a function-form getter when it mounts the overlay.
+	const ui = {
+		custom: (customFactory: unknown, options?: unknown) => {
+			const getter = (options as { overlayOptions?: unknown } | undefined)?.overlayOptions;
+			if (typeof getter === "function") { evaluations += 1; getter(); }
+			return harness.ui.custom(customFactory, options);
+		},
+	};
+	const pending = showGatedOverlay(ui as never, factory, {
+		overlay: true,
+		overlayOptions: () => { evaluations += 1; return { anchor: "center" as const }; },
+	} as never);
+	await tick();
+	assert.equal(evaluations, 1, "the gate must not evaluate the getter a second time when pi mounts the overlay");
+	assert.deepEqual((harness.calls[0]?.options as { overlayOptions?: unknown }).overlayOptions, { anchor: "center" });
+	assert.equal(overlayInputActive(), true);
+	harness.resolve("done");
+	assert.equal(await pending, "done");
+	assert.equal(overlayInputActive(), false);
+});
+
+test("an unbounded deferral reports one stall once it outlives the threshold", async () => {
+	const release = beginOverlayInput();
+	const stalls: Array<{ waitedMs: number; overlays: number }> = [];
+	try {
+		const waiting = waitForOverlayInputIdle(undefined, { stallAfterMs: 25, onStall: (stall) => stalls.push(stall) });
+		await new Promise<void>((resolve) => setTimeout(resolve, 80));
+		assert.equal(stalls.length, 1, "the stall is reported once, not on every tick");
+		assert.equal(stalls[0]?.overlays, 1, "the report names how many overlays still own input");
+		assert.ok((stalls[0]?.waitedMs ?? 0) >= 25, "the report carries the waited time");
+		release();
+		await waiting;
+		await new Promise<void>((resolve) => setTimeout(resolve, 60));
+		assert.equal(stalls.length, 1, "releasing clears the stall timer");
+	} finally {
+		release();
+	}
+});
+
+test("a deferral that settles or aborts before the threshold reports no stall", async () => {
+	const stalls: unknown[] = [];
+	const first = beginOverlayInput();
+	const waiting = waitForOverlayInputIdle(undefined, { stallAfterMs: 40, onStall: (stall) => stalls.push(stall) });
+	first();
+	await waiting;
+	const second = beginOverlayInput();
+	try {
+		const controller = new AbortController();
+		const aborted = waitForOverlayInputIdle(controller.signal, { stallAfterMs: 40, onStall: (stall) => stalls.push(stall) });
+		controller.abort();
+		await assert.rejects(aborted);
+		await new Promise<void>((resolve) => setTimeout(resolve, 70));
+		assert.equal(stalls.length, 0, "neither a settled nor an aborted wait keeps a stall timer alive");
+	} finally {
+		second();
+	}
+});

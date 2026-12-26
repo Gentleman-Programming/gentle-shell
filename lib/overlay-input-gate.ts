@@ -1,5 +1,5 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { Component, KeybindingsManager, OverlayOptions, TUI } from "@earendil-works/pi-tui";
+import type { Component, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
 
 /**
  * Input-ownership gate between fullscreen overlay menus and the agent ask tools
@@ -62,19 +62,34 @@ export function beginOverlayInput(): () => void {
 /**
  * Resolves when no capturing overlay owns input. With an abort signal, rejects
  * on abort (before or during the wait) so an aborted ask never docks later.
+ * A long deferral would be silent, so an optional stall report fires once when
+ * the wait outlives `stallAfterMs` (default OVERLAY_WAIT_STALL_MS): the caller
+ * learns how long the ask stayed queued and how many overlays still held input.
  */
-export function waitForOverlayInputIdle(signal?: AbortSignal): Promise<void> {
+export function waitForOverlayInputIdle(signal?: AbortSignal, options?: OverlayWaitOptions): Promise<void> {
 	const state = gate();
 	if (state.open === 0) return Promise.resolve();
 	const abortError = () => signal?.reason ?? new DOMException("Aborted", "AbortError");
 	if (signal?.aborted) return Promise.reject(abortError());
 	return new Promise<void>((resolve, reject) => {
+		const startedAt = Date.now();
+		let stallTimer: ReturnType<typeof setTimeout> | undefined;
 		const settle = () => { cleanup(); resolve(); };
 		const onAbort = () => { cleanup(); reject(abortError()); };
 		const cleanup = () => {
+			if (stallTimer !== undefined) clearTimeout(stallTimer);
+			stallTimer = undefined;
 			state.waiters.delete(settle);
 			signal?.removeEventListener("abort", onAbort);
 		};
+		const onStall = options?.onStall;
+		if (onStall) {
+			const stallAfterMs = options?.stallAfterMs ?? OVERLAY_WAIT_STALL_MS;
+			stallTimer = setTimeout(() => {
+				stallTimer = undefined;
+				onStall({ waitedMs: Date.now() - startedAt, overlays: state.open });
+			}, stallAfterMs);
+		}
 		state.waiters.add(settle);
 		signal?.addEventListener("abort", onAbort, { once: true });
 	});
@@ -82,6 +97,21 @@ export function waitForOverlayInputIdle(signal?: AbortSignal): Promise<void> {
 
 type CustomUi = ExtensionContext["ui"];
 type CustomOptions = NonNullable<Parameters<CustomUi["custom"]>[1]>;
+
+/** Default wait before a deferral is reported as stalled (ms). */
+export const OVERLAY_WAIT_STALL_MS = 10_000;
+
+/** How long a deferral waited, and how many overlays still owned input when it was reported. */
+export interface OverlayStallReport {
+	waitedMs: number;
+	overlays: number;
+}
+
+/** Telemetry for a deferral that outlives its threshold: fired once, never on every tick. */
+export interface OverlayWaitOptions {
+	stallAfterMs?: number;
+	onStall?: (stall: OverlayStallReport) => void;
+}
 
 /** The factory shape of `ctx.ui.custom`, kept identical so call sites pass through unchanged. */
 export type GatedOverlayFactory<T> = (
@@ -91,16 +121,30 @@ export type GatedOverlayFactory<T> = (
 	done: (result: T) => void,
 ) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>;
 
-function capturesInput(options: CustomOptions | undefined): boolean {
-	if (!options?.overlay) return false;
-	let overlayOptions: OverlayOptions | undefined;
+interface ResolvedOverlayCall {
+	options: CustomOptions;
+	capturing: boolean;
+}
+
+/**
+ * Decides whether a call gates and resolves a function-form `overlayOptions`
+ * getter exactly once, handing pi the resolved object: a getter that mutates
+ * state (the guide popover records its placement) must not run twice.
+ */
+function resolveOverlayCall(options: CustomOptions): ResolvedOverlayCall {
+	if (!options?.overlay) return { options, capturing: false };
+	const overlayOptions = options.overlayOptions;
+	if (typeof overlayOptions !== "function") {
+		return { options, capturing: overlayOptions?.nonCapturing !== true };
+	}
 	try {
-		overlayOptions = typeof options.overlayOptions === "function" ? options.overlayOptions() : options.overlayOptions;
+		const resolved = overlayOptions();
+		return { options: { ...options, overlayOptions: resolved }, capturing: resolved?.nonCapturing !== true };
 	} catch {
 		// A failing dynamic getter still attempted an overlay; gate conservatively.
-		return true;
+		// pi evaluates the getter again and surfaces the failure from the mount.
+		return { options, capturing: true };
 	}
-	return overlayOptions?.nonCapturing !== true;
 }
 
 /**
@@ -109,11 +153,12 @@ function capturesInput(options: CustomOptions | undefined): boolean {
  * captures input. Non-overlay and non-capturing calls pass straight through.
  */
 export function showGatedOverlay<T>(ui: CustomUi, factory: GatedOverlayFactory<T>, options: CustomOptions): Promise<T> {
-	if (!capturesInput(options)) return ui.custom<T>(factory, options);
+	const resolved = resolveOverlayCall(options);
+	if (!resolved.capturing) return ui.custom<T>(factory, resolved.options);
 	const release = beginOverlayInput();
 	let pending: Promise<T>;
 	try {
-		pending = ui.custom<T>(factory, options);
+		pending = ui.custom<T>(factory, resolved.options);
 	} catch (error) {
 		release();
 		throw error;

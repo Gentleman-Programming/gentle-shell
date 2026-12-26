@@ -9304,6 +9304,7 @@ test("/gentle:jobs opens this session's jobs overlay, stops the selected job, an
 		assert.deepEqual(snapshots.at(-1)?.snapshot.jobs.map(({ id, label }) => ({ id, label })), [{ id: "job-1", label: "CI" }]);
 		const opened = commands.get("gentle:jobs")!.handler("", ctx);
 		await tick();
+		assert.equal(overlayInputActive(), true, "the open jobs overlay owns input so agent asks defer (gentle-shell#2995)");
 		const view = overlays.at(-1)!;
 		const screen = view.render(100).map(stripAnsi).join("\n");
 		assert.match(screen, /Jobs · 1 running · 0 finished/);
@@ -9319,6 +9320,7 @@ test("/gentle:jobs opens this session's jobs overlay, stops the selected job, an
 		assert.match(String(notices[0]!.message.content), /job-1 \("CI"\) was stopped by the user/);
 		view.handleInput("q");
 		await opened;
+		assert.equal(overlayInputActive(), false, "closing the jobs overlay releases the input gate");
 	} finally {
 		unsubscribe();
 		await fire("session_shutdown", ctx);

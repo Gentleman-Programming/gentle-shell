@@ -131,9 +131,10 @@ test("fixed harness is independent of ambient background policy", () => {
 });
 
 const schemaDigests: Record<string, string> = {
-	// #3188: intentional structural change — state also accepts a JSON string
-	// (parsed and validated with the same rules as the object form).
-	orchestrator_session_id: "fdd8a6164daeab8625e2569345af0a8fe35a3407c9911823bca44333160e9c9d",
+	// #3488: drop uniqueItems from workDescriptorSchema tags/refs so OpenAI
+	// Responses / GitHub Copilot accept tool schemas; lib/orchestrator-work.ts
+	// still rejects duplicates at runtime.
+	orchestrator_session_id: "d261a9cf5cdf0306b63532c1afb98311499877411cafa0e4293c8e39e45ab49b",
 	orchestrator_list: "fe50d306a023bfaf20fddeb8696a3e62b84534b02efb6d699f9991b129a709fa",
 	// #3848: validate advisory work at execution, not during Pi argument parsing.
 	subagent_run: "48b5bc0b5e3e63264ad5b6308a73a0232ec33140a6f6c4c1ff7a72851fa7df80",
@@ -151,3 +152,30 @@ for (const tool of selected) {
 		assert.equal(digest, schemaDigests[tool.name]);
 	});
 }
+
+function findKeywordPaths(value: unknown, keyword: string, path = "$"): string[] {
+	if (Array.isArray(value)) return value.flatMap((entry, index) => findKeywordPaths(entry, keyword, `${path}[${index}]`));
+	if (value && typeof value === "object") {
+		const record = value as Record<string, unknown>;
+		const hits = Object.hasOwn(record, keyword) ? [path] : [];
+		return [...hits, ...Object.entries(record).flatMap(([key, entry]) => findKeywordPaths(entry, keyword, `${path}.${key}`))];
+	}
+	return [];
+}
+
+test("registered tool schemas omit uniqueItems while keeping work array bounds", () => {
+	const hits = [...tools.values()].flatMap(tool => findKeywordPaths(tool.parameters, "uniqueItems", tool.name));
+	assert.deepEqual(hits, []);
+	const session = tools.get("orchestrator_session_id")!.parameters as {
+		properties: { state: { anyOf: Array<{ properties?: { work?: { properties: { tags: Record<string, unknown>; refs: Record<string, unknown>; tasks: { additionalProperties: { properties: { tags: Record<string, unknown>; refs: Record<string, unknown> } } } } } } }> } };
+	};
+	const work = session.properties.state.anyOf[2].properties!.work!;
+	for (const props of [work.properties, work.properties.tasks.additionalProperties.properties]) {
+		assert.equal(props.tags.type, "array");
+		assert.equal(props.tags.maxItems, 8);
+		assert.deepEqual(props.tags.items, { type: "string", maxLength: 64 });
+		assert.equal(props.refs.type, "array");
+		assert.equal(props.refs.maxItems, 8);
+		assert.equal(props.refs.items && (props.refs.items as { type: string }).type, "object");
+	}
+});

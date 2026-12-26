@@ -53,7 +53,15 @@ export interface EditorInternals {
 	exitHistoryBrowsing(): void;
 	cancelAutocomplete(): void;
 	updateAutocomplete(): void;
-	buildVisualLineMap(width: number): Array<{ logicalLine: number; startCol: number; length: number }>;
+	/** Visual-row map: `getVisualLayout` since pi-tui 1.11, `buildVisualLineMap` before it. */
+	getVisualLayout?(width: number): { rows: VisualRow[] };
+	buildVisualLineMap?(width: number): VisualRow[];
+}
+
+interface VisualRow {
+	logicalLine: number;
+	startCol: number;
+	length: number;
 }
 
 const INTERNAL_PROBE_MEMBERS = {
@@ -74,7 +82,6 @@ const INTERNAL_PROBE_MEMBERS = {
 		"exitHistoryBrowsing",
 		"cancelAutocomplete",
 		"updateAutocomplete",
-		"buildVisualLineMap",
 	],
 } as const satisfies {
 	properties: readonly (keyof EditorInternals)[];
@@ -95,6 +102,10 @@ export function missingEditorInternals(target: object): string[] {
 	}
 	for (const name of INTERNAL_PROBE_MEMBERS.functions) {
 		if (typeof view[name] !== "function") missing.push(name);
+	}
+	// Either visual-row map is enough; report the current one when both are gone.
+	if (typeof view.getVisualLayout !== "function" && typeof view.buildVisualLineMap !== "function") {
+		missing.push("getVisualLayout");
 	}
 	return missing;
 }
@@ -495,7 +506,7 @@ export class SelectionEngine {
 		const [start, end] = range;
 		const contentWidth = Math.max(1, width - inset * 2 - internals.paddingX * 2);
 		const layoutWidth = internals.lastWidth || Math.max(1, contentWidth - (internals.paddingX ? 0 : 1));
-		const visual = internals.buildVisualLineMap(layoutWidth);
+		const visual = internals.getVisualLayout?.(layoutWidth).rows ?? internals.buildVisualLineMap!(layoutWidth);
 		for (let r = 0; r < internals.renderedVisibleLineCount; r++) {
 			const vr = visual[internals.scrollOffset + r];
 			if (!vr || vr.logicalLine < start.line || vr.logicalLine > end.line) continue;

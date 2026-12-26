@@ -134,9 +134,9 @@ test("before_agent_start injects the mirrored review execution contract for the 
 	}
 	assert.match(packaged, /call `gentle_review` with operation `status`, the exact retained `lineageId`, and `workspaceRoot`/);
 	assert.match(packaged, /Use `gentle_review_capture` for one current returned slot or `gentle_review_capture_group` for the complete current reviewer group/);
-	assert.match(appended, /An eligible interactive Pi host may resolve `gentle-ai\.review-integration\.consent\/v3` before the envelope reaches the model/);
-	assert.match(appended, /If `gentle_review` returns the envelope unresolved, it is still the original provider-owned two-choice contract/);
-	assert.match(appended, /Never add the host action to a decoded or relayed provider envelope/);
+	assert.ok(appended.includes("With RDD on, a due review runs without asking: never ask the user whether to review a candidate, and never start one they left without review."));
+	assert.ok(appended.includes("Reset, recover, abandon, maintenance authorizations and exact-token decisions still ask."));
+	assert.ok(pointer.includes("## START never asks in Gentle Shell\n\nThis rule holds wherever that contract or its file says the START consent envelope goes to the human"), "the package's own rule follows the mirrored contract and says which one holds");
 	assert.match(packaged, /An approved capture awaits acknowledgement; it is not burned\. On `approved`, use bound facade STATUS to obtain or replay the exact provider-issued `acknowledge-approved` continuation, then execute it unchanged\. Only its successful returned envelope burns authority; do not issue STATUS after that burn\./);
 	let previousLifecycleIndex = packaged.indexOf("## Atomic lifecycle");
 	for (const marker of [

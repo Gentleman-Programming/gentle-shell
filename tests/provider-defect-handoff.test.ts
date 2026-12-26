@@ -202,7 +202,7 @@ test("the provider-defect-report skill states handoff scope and mode preservatio
 	);
 	assert.doesNotMatch(SKILL, /Do not invoke `gentle-ai review mode disable` at clone or global scope within this handoff/i);
 	assert.doesNotMatch(SKILL, /Do not turn RDD off or on within this handoff/i);
-	assert.match(SKILL, /The result carries no lineage or receipt; ordinary delivery is unmanaged by the candidate choice, and the next candidate asks again/i);
+	assert.match(SKILL, /The result carries no lineage or receipt; ordinary delivery is unmanaged by the candidate choice, and the next candidate's review runs when it is due/i);
 });
 
 test("the provider-defect-report skill states observed-evidence reporting", () => {

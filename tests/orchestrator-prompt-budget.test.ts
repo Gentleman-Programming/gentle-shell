@@ -98,7 +98,7 @@ test("fixed primary host system assembly fits the byte budget", async t => {
 	const replacements: Array<[string, string]> = [
 		[getReadmePath(), "/fixture/pi/README.md"], [getDocsPath(), "/fixture/pi/docs"],
 		[getExamplesPath(), "/fixture/pi/examples"], [assets, "/fixture/assets"],
-		[join(root, "skills"), "/fixture/skills"], [fixture, "/fixture/cwd"],
+		[join(root, "skills"), "/fixture/skills"], [join(root, "contracts"), "/fixture/contracts"], [fixture, "/fixture/cwd"],
 		[dirname(dist), "/fixture/pi"],
 	];
 	let normalized = system;
@@ -107,7 +107,9 @@ test("fixed primary host system assembly fits the byte budget", async t => {
 	}
 	const bytes = Buffer.byteLength(normalized, "utf8");
 	t.diagnostic(`assembled system ${bytes} B; selected declarations ${declarationBytes} B`);
-	assert.ok(bytes <= 40000, `assembled system: ${bytes} B`);
+	// #2213: only the review contract's entry rule and a pointer stay resident; measured 38,967 -> 29,273 B: 40,000 -> 30,000 B,
+	// below what the whole contract would need.
+	assert.ok(bytes <= 30000, `assembled system: ${bytes} B`);
 });
 
 test("fixed harness is independent of ambient background policy", () => {
@@ -133,11 +135,19 @@ const schemaDigests: Record<string, string> = {
 	// (parsed and validated with the same rules as the object form).
 	orchestrator_session_id: "fdd8a6164daeab8625e2569345af0a8fe35a3407c9911823bca44333160e9c9d",
 	orchestrator_list: "fe50d306a023bfaf20fddeb8696a3e62b84534b02efb6d699f9991b129a709fa",
-	subagent_run: "02e15acc80fde692b0e7ceab434c248b733f33783b176606119969952cd16036",
+	// #3848: validate advisory work at execution, not during Pi argument parsing.
+	subagent_run: "48b5bc0b5e3e63264ad5b6308a73a0232ec33140a6f6c4c1ff7a72851fa7df80",
 };
 for (const tool of selected) {
 	test(`${tool.name} schema retains its non-description contract`, () => {
-		const digest = createHash("sha256").update(JSON.stringify(withoutDescriptions(tool.parameters))).digest("hex");
+		const schema = withoutDescriptions(tool.parameters) as { properties: Record<string, unknown> };
+		if (tool.name === "subagent_run") {
+			// Pin the additive field independently and retain the entire legacy contract.
+			const { allowed_edit_surfaces, ...legacy } = schema.properties;
+			assert.deepEqual(allowed_edit_surfaces, { type: "array", items: { type: "string" }, minItems: 1 });
+			schema.properties = legacy;
+		}
+		const digest = createHash("sha256").update(JSON.stringify(schema)).digest("hex");
 		assert.equal(digest, schemaDigests[tool.name]);
 	});
 }

@@ -89,6 +89,36 @@ function legacySettings(cwd: string): string {
 	return path;
 }
 
+for (const hasUI of [true, false]) {
+	test(`only the parent reports blocked startup and skipped model configuration (hasUI=${hasUI})`, async t => {
+		const { cwd, agentHome } = isolate(t);
+		const settings = legacySettings(cwd);
+		const before = readFileSync(settings, "utf8");
+		const dir = join(agentHome, "gentle-ai");
+		mkdirSync(dir);
+		const manifest = join(dir, "managed-assets.json");
+		writeFileSync(manifest, "{");
+		const notices: string[] = [];
+		const stderr: string[] = [];
+		t.mock.method(process.stderr, "write", (chunk: string) => { stderr.push(String(chunk)); return true; });
+		for (const child of [true, true, false]) {
+			const h = harness(child, cwd);
+			const ctx = { ...h.ctx, hasUI, ui: { ...h.ctx.ui, notify: (text: string) => notices.push(text) } };
+			await h.handlers.get("session_start")!({ reason: "startup" }, ctx);
+			const warnings = [...notices, ...stderr].filter(line => line.includes("managed-assets.json"));
+			assert.equal(warnings.length, child ? 0 : 1);
+			if (!child) {
+				assert.ok((hasUI ? notices : stderr).includes(warnings[0]));
+				assert.match(warnings[0], /model configuration was not applied/i);
+				assert.match(warnings[0], /restart the session/i);
+				assert.doesNotMatch(warnings[0], /retry/i);
+			}
+			assert.equal(readFileSync(settings, "utf8"), before);
+			assert.equal(readFileSync(manifest, "utf8"), "{");
+		}
+	});
+}
+
 test("child session_start keeps local resets but skips parent-owned startup work", async (t) => {
 	const { cwd, agentHome } = isolate(t);
 	const settingsPath = legacySettings(cwd);
@@ -261,4 +291,17 @@ test("child confirm-class guardrail commands ask the parent instead of running o
 	assert.equal(h.prompts.length, 1, JSON.stringify(h.prompts));
 	assert.equal(result?.block, true, "the declined confirmation blocks the command");
 	assert.doesNotMatch(result?.reason ?? "", /requires interactive confirmation/);
+});
+
+test("parent review preparation names /reload after git init replaces the session repository", async (t) => {
+	const { cwd: project } = isolate(t);
+	const cwd = join(project, "nested");
+	mkdirSync(cwd, { recursive: true });
+	execFileSync("git", ["init", "--quiet", project]);
+	const h = harness(false, cwd);
+	await h.handlers.get("session_start")!({ reason: "startup" }, h.ctx);
+	const startup = [...h.nativeAccesses];
+	execFileSync("git", ["init", "--quiet", cwd]);
+	await assert.rejects(h.tools.get("gentle_review")!.execute("drifted", { operation: "inspect" }, undefined, undefined, h.ctx as never), /\/reload/);
+	assert.deepEqual(h.nativeAccesses, startup, "the replaced repository still fails closed before negotiation");
 });

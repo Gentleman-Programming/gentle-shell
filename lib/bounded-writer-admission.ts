@@ -202,13 +202,52 @@ export function allowedEditSurfaces(...values: unknown[]): string[] | undefined 
 	return "paths" in parsed ? parsed.paths : undefined;
 }
 
+// Keep the hook, same-message check and executor on one interpretation. Validate
+// each element before rendering: no list marker, indentation or heading may
+// turn a supplied string into a different path or hide another entry.
+function dispatchSurfaces(record: Record<string, unknown>): { paths: string[] } | { problem: string } {
+	if (!Object.hasOwn(record, "allowed_edit_surfaces")) return parseAllowedEditSurfaces([record.task, record.context]);
+	if (typeof record.agent !== "string" || !isGenericBoundedWriter(record.agent)) {
+		return { problem: "allowed_edit_surfaces is only for worker and gentle-ai-worker." };
+	}
+	if ([record.task, record.context].some(value => typeof value === "string" && ALLOWED_EDIT_SURFACES_HEADING_LINE.test(value))) {
+		return { problem: "Use allowed_edit_surfaces or a Markdown surface section, not both." };
+	}
+	const entries = record.allowed_edit_surfaces;
+	if (!Array.isArray(entries) || !entries.length) return { problem: "allowed_edit_surfaces requires a non-empty array of paths." };
+	const paths = new Set<string>();
+	for (const [index, entry] of entries.entries()) {
+		const parsed = typeof entry === "string" ? surfaceEntry(entry) : undefined;
+		if (!parsed?.valid || (entry !== parsed.path && entry !== `\`${parsed.path}\``)) {
+			return { problem: `allowed_edit_surfaces[${index}] must be one narrow repository-relative path or glob without annotations; wrap paths with spaces in backticks.` };
+		}
+		paths.add(parsed.path);
+	}
+	return { paths: [...paths].sort() };
+}
+
+function appendSurfaces(task: string, paths: readonly string[]): string {
+	return `${task}\n\n## Allowed edit surfaces\n${paths.map(path => `\`${path}\``).join("\n")}\n`;
+}
+
+function structuredRejection(problem: string): string {
+	return `${problem} Fix only allowed_edit_surfaces (omit it if unsupported or a Markdown section exists), then relaunch with the rest of the task unchanged, never shortened or re-summarized. Derive paths from the task, not the user.`;
+}
+
+export function writerDispatchPrompt(record: Record<string, unknown>, task: string): string {
+	if (!Object.hasOwn(record, "allowed_edit_surfaces")) return task;
+	const parsed = dispatchSurfaces(record);
+	if ("problem" in parsed) throw new Error(structuredRejection(parsed.problem));
+	return appendSurfaces(task, parsed.paths);
+}
+
 export function rejectUnscopedBoundedWriterDispatch(input: unknown): { block: true; reason: string } | undefined {
 	if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
 	const record = input as Record<string, unknown>;
-	if (typeof record.agent !== "string" || !WRITER_NAMES.includes(record.agent)) return undefined;
-	const parsed = parseAllowedEditSurfaces([record.task, record.context]);
+	if (!Object.hasOwn(record, "allowed_edit_surfaces") && (typeof record.agent !== "string" || !WRITER_NAMES.includes(record.agent))) return undefined;
+	const parsed = dispatchSurfaces(record);
 	if ("paths" in parsed) return undefined;
-	return { block: true, reason: `${parsed.problem} ${WRITER_EDIT_SURFACE_REJECTION}` };
+	return { block: true, reason: Object.hasOwn(record, "allowed_edit_surfaces") ? structuredRejection(parsed.problem) : `${parsed.problem} ${WRITER_EDIT_SURFACE_REJECTION}` };
 }
 
 // Pain-point iteration S16: prompt rules alone did not stop small-task delegation (a two-feature request still
@@ -234,8 +273,9 @@ function parallelWriterBatch(calls: readonly MessageToolCall[] | undefined): boo
 		if (call.name !== "subagent_run" || !input || typeof input !== "object" || Array.isArray(input)) return false;
 		const record = input as Record<string, unknown>;
 		if (typeof record.agent !== "string" || !isGenericBoundedWriter(record.agent)) return false;
-		const surfaces = allowedEditSurfaces(record.task, record.context);
-		if (!surfaces) return false;
+		const parsed = dispatchSurfaces(record);
+		if ("problem" in parsed) return false;
+		const surfaces = parsed.paths;
 		if (claims.some(other => overlappingSurfaces(surfaces, other).length > 0)) return false;
 		claims.push(surfaces);
 	}
@@ -307,7 +347,7 @@ export function inheritAllowedEditSurfaces(agent: string, followUp: string, cont
 	if (!inherited) return followUp;
 	// Every inherited entry is backticked: some entries are admitted only when
 	// quoted, and quoting never changes a valid path (review R3-002).
-	return `${followUp}\n\n## Allowed edit surfaces\n${inherited.map(path => `\`${path}\``).join("\n")}\n`;
+	return appendSurfaces(followUp, inherited);
 }
 
 // Every agent admitted through the `## Allowed edit surfaces` guard, including

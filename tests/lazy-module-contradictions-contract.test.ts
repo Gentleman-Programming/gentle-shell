@@ -113,14 +113,16 @@ test("Duplicates: tracking keeps no restatement of step 3 or of the Phase report
 	}
 });
 
-test("C4: web and MCP routing follows declared tools and never assigns shell work to the explorer", () => {
+test("C4: web and MCP routing follows declared tools and keeps writes, test runs, state changes and remote commands away from the explorer", () => {
 	for (const text of [delegation, card]) {
 		assert.ok(!text.includes("shell, HTTP or MCP work"), "the card still forbids HTTP or MCP work to the explorer");
-		assert.ok(text.includes("never give a read-only explorer shell work"), "the shell restriction must stay");
+		assert.ok(!text.includes("never give a read-only explorer shell work"), "the card still forbids the shell the explorer declares");
+		assert.ok(text.includes("never give a read-only explorer work that writes, mutates state, runs tests or builds, or needs its shell to reach remote systems (`gh` included)"), "the read-only restriction must stay");
 		assert.ok(text.includes("Check the agent's declared `tools` in `subagent_list_agents` before launching"));
 	}
 	assert.match(explorer, /^ {2}- web_search$/m, "the explorer declares web tools");
-	assert.doesNotMatch(explorer, /^ {2}- bash$/m, "the explorer declares no shell");
+	assert.match(explorer, /^ {2}- bash$/m, "the explorer declares a shell");
+	assert.doesNotMatch(explorer, /^ {2}- (?:edit|write)$/m, "the explorer declares no write tool");
 });
 
 test("C11: the writer card omits `mode` like every other launch rule", () => {

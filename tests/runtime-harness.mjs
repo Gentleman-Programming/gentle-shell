@@ -1077,8 +1077,8 @@ async function run() {
 		assert.equal(existsSync(installedExplorePath), true);
 		assert.deepEqual(
 			readAgentDefinition(await readFile(installedExplorePath, "utf8")),
-			{ name: "gentle-ai-explore", tools: ["read", "grep", "find", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"] },
-			"isolated package installation must declare the explorer's local and direct web scope",
+			{ name: "gentle-ai-explore", tools: ["read", "grep", "find", "bash", "web_enable", "web_search", "source_check", "fetch_content", "get_search_content", "codemode"] },
+			"isolated package installation must declare the explorer's local, read-only shell and direct web scope",
 		);
 		const installedRiskSource = await readFile(
 			join(globalAgentHome, "agents", "review-risk.md"),

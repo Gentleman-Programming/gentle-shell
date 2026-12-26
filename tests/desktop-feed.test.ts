@@ -569,13 +569,13 @@ test("S2: todo, review and attention events reach the snapshot", async (t) => {
 	const h = feedHarness(t);
 	await h.start();
 	h.fire("tool_execution_end", { toolCallId: "t1", toolName: "todo", isError: false, result: { details: { gentleTodo: { tasks: [{ id: 1, title: "Ship", status: "in_progress" }], nextId: 2, updatedTurn: 1 } } } }, h.ctx);
-	h.bus.emit(REVIEW_SIDEBAR_EVENT, { sessionId: "sess-1", snapshot: { state: "consent", scope: "a.ts" } });
+	h.bus.emit(REVIEW_SIDEBAR_EVENT, { sessionId: "sess-1", snapshot: { state: "forecast", scope: "a.ts" } });
 	h.bus.emit(REVIEW_SIDEBAR_EVENT, { sessionId: "other", snapshot: { state: "closed", scope: "b.ts" } });
 	h.clock.run();
 	const snapshot = h.read();
 	assert.deepEqual(snapshot.todo.items, [{ id: 1, title: "Ship", state: "in_progress", note: null }]);
 	assert.equal(snapshot.todo.current, "Ship");
-	assert.deepEqual(snapshot.review, { state: "consent", label: "Needs your consent", scope: "a.ts" });
+	assert.deepEqual(snapshot.review, { state: "forecast", label: "Preparing reviewers…", scope: "a.ts" });
 });
 
 // ---- Pending question ----
@@ -684,7 +684,6 @@ test("S4: `rpc` is true only for declared commands; undeclared extension command
 		commands: [
 			{ name: "gentle:status", description: "notify only", source: "extension" },
 			{ name: "gentle:persona", description: "select + notify", source: "extension" },
-			{ name: "gentle:review-session-permission", description: "RDD prompts", source: "extension" },
 			{ name: "gentle:panel", description: "ui.custom sheet", source: "extension" },
 			{ name: "gentle:customize", description: "refuses outside the TUI", source: "extension" },
 			{ name: "gentle:guide", description: "TUI only", source: "extension" },
@@ -696,7 +695,7 @@ test("S4: `rpc` is true only for declared commands; undeclared extension command
 	}));
 	const rpc = Object.fromEntries(snapshot.commands.items.filter((item) => item.source !== "builtin").map((item) => [item.name, item.rpc]));
 	assert.deepEqual(rpc, {
-		"gentle:status": true, "gentle:persona": true, "gentle:review-session-permission": true,
+		"gentle:status": true, "gentle:persona": true,
 		"gentle:panel": false, "gentle:customize": false, "gentle:guide": false, "third-party:thing": false, "gentle:status:2": false,
 		review: true, "skill:odd": true,
 	});

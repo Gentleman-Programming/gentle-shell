@@ -6,8 +6,7 @@
 // the list exactly as a click or Enter in it would (the same result shape, once), so the tool,
 // its renderer and its answer capture see an ordinary answer. Which questions the desktop may
 // answer at all is still decided by lib/desktop-feed-actions.ts (no multi-question or
-// multi-select list); the handle only refuses what its list cannot take. A relayed review
-// consent is answered like any question (odd/tasks/remote-dialog-answers.md S3).
+// multi-select list); the handle only refuses what its list cannot take.
 
 /** One registry per process, whichever copy of this module an extension loaded. */
 const REGISTRY = Symbol.for("gentle-pi.desktop.ask-answer-handles/v1");

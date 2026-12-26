@@ -286,6 +286,7 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
 			"Keep each header a short chip of at most 16 characters and each option label at most 60 characters.",
 			"Add a preview to an option when the user needs to compare rich detail side-by-side with the options.",
 			"Set multiSelect when the choices are not mutually exclusive.",
+			"When you know it, add ask_user_question context to each question, for a person who answers without opening the session: happening (what is going on), done (what was already done), risk (what can go wrong), recommendation (what you would choose and why) and ifUnanswered (what happens without an answer). Write one short plain sentence per field you actually know, omit the rest and never guess; the question and its options must still make sense without it, because the terminal does not show it.",
 			"The free-text \"Type something.\" row is always available and is also how the user bails out into a normal conversation; never rely on it as a hidden escape hatch.",
 			"Consent, maintenance authorizations and exact-token decisions use ask_user_choice, never this tool.",
 		],

@@ -25,117 +25,35 @@ export function normalizeMessagingReason(value: unknown): string {
 	return reason;
 }
 
-/**
- * Supported decision tokens for cross-orchestrator communication consent.
- */
-export const MESSAGING_CONSENT_DECISIONS = {
-	ALLOW_ONCE: "Allow once",
-	ALLOW_SESSION: "Allow for this session",
-	DENY: "Deny",
-} as const;
+/** The only answers: a message to another machine is never allowed for a whole session. */
+const ALLOW_ONCE = "Allow once", DENY = "Deny";
 
-export type MessagingConsentDecision =
-	(typeof MESSAGING_CONSENT_DECISIONS)[keyof typeof MESSAGING_CONSENT_DECISIONS];
-
-/**
- * Options for requesting human authorization before outbound cross-session communication.
- */
-export interface MessagingConsentOptions {
-	/** Outbound message payload. */
+export interface RemoteMessageConsentOptions {
 	message: string;
 	/** Concrete caller-supplied reason explaining why this communication is needed. */
 	reason: string;
-	/** Optional abort signal for request cancellation. */
 	signal?: AbortSignal;
-	/** A session on a linked machine: consent covers this message only, and the prompt names the machine. */
-	remote?: { peer: string; label: string };
+	/** The linked machine and the session on it, as the prompt names them. */
+	remote: { peer: string; label: string };
 }
 
 /**
- * Ephemeral in-memory grant manager for cross-orchestrator communication.
- * Permissions are scoped strictly to the live session identity and session manager instance.
+ * Asks the user before one message goes to a linked machine that is neither trusted nor on the tailnet; everything else sends
+ * without a question. Fails closed without an interactive prompt, on an abort, and when the session changed meanwhile.
  */
-export class SessionMessagingGrants {
-	private readonly grants = new Map<string, Set<string>>();
-	private manager?: ExtensionContext["sessionManager"];
-	private sessionId?: string;
-
-	/**
-	 * Authorizes an outbound cross-orchestrator message to the given recipient.
-	 * Prompts the user interactively when no session-level grant exists, and fails closed otherwise.
-	 */
-	async authorize(
-		ctx: Pick<ExtensionContext, "sessionManager" | "hasUI" | "ui">,
-		recipient: string,
-		options: MessagingConsentOptions
-	): Promise<void> {
-		const message = options.message;
-		if (typeof message !== "string" || Buffer.byteLength(message, "utf8") > 8192) throw new Error("Cross-orchestrator message is invalid.");
-		const reason = normalizeMessagingReason(options.reason);
-		const signal = options.signal;
-		if (signal?.aborted) throw new Error("Cross-orchestrator message authorization aborted.");
-		const id = ctx.sessionManager.getSessionId();
-		if (!id) throw new Error("Cross-orchestrator communication requires an active session identity.");
-		if (this.manager !== ctx.sessionManager || this.sessionId !== id) {
-			this.grants.clear();
-			this.manager = ctx.sessionManager;
-			this.sessionId = id;
-		}
-		if (!ctx.hasUI || typeof ctx.ui?.select !== "function") {
-			throw new Error("Cross-orchestrator communication requires interactive human consent before sending.");
-		}
-		const remote = options.remote;
-		if (!remote && this.grants.get(id)?.has(recipient)) return;
-
-		// A remote message leaves this machine, so its consent shows all of it (at most 4096 bytes), escaped.
-		const messageLabel = !remote && message.length > 200
-			? `Message (${message.length} chars, preview): ${escapePreviewText(message.slice(0, 197))}...`
-			: `Message: ${escapePreviewText(message)}`;
-		const lan = remote ? `\nThis message leaves this machine over the LAN to ${escapePreviewText(remote.peer)}.` : "";
-		const title = `Authorize cross-orchestrator message to ${escapePreviewText(remote?.label ?? recipient)}?${lan}\nReason: ${escapePreviewText(reason)}\n${messageLabel}`;
-
-		const selected = await ctx.ui.select(
-			title,
-			remote
-				? [MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE, MESSAGING_CONSENT_DECISIONS.DENY]
-				: [
-					MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE,
-					MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION,
-					MESSAGING_CONSENT_DECISIONS.DENY,
-				],
-			{ signal }
-		);
-
-		if (signal?.aborted) throw new Error("Cross-orchestrator message authorization aborted.");
-		if (ctx.sessionManager !== this.manager || ctx.sessionManager.getSessionId() !== id) {
-			throw new Error("Session identity changed during authorization.");
-		}
-
-		if (selected === MESSAGING_CONSENT_DECISIONS.ALLOW_SESSION && !remote) {
-			const sessionGrants = this.grants.get(id) ?? new Set<string>();
-			sessionGrants.add(recipient);
-			this.grants.set(id, sessionGrants);
-			return;
-		}
-
-		if (selected === MESSAGING_CONSENT_DECISIONS.ALLOW_ONCE) {
-			return;
-		}
-
-		throw new Error("Cross-orchestrator communication denied by user.");
+export async function authorizeRemoteMessage(ctx: Pick<ExtensionContext, "sessionManager" | "hasUI" | "ui">, options: RemoteMessageConsentOptions): Promise<void> {
+	const { message, remote, signal } = options;
+	const reason = normalizeMessagingReason(options.reason);
+	if (signal?.aborted) throw new Error("Cross-orchestrator message authorization aborted.");
+	const manager = ctx.sessionManager, id = manager.getSessionId();
+	if (!id) throw new Error("Cross-orchestrator communication requires an active session identity.");
+	if (!ctx.hasUI || typeof ctx.ui?.select !== "function") {
+		throw new Error("Cross-orchestrator communication requires interactive human consent before sending.");
 	}
-
-	/**
-	 * Checks whether a live session-level grant exists for the target recipient in the current session.
-	 */
-	assertCurrent(ctx: Pick<ExtensionContext, "sessionManager">, recipient: string): boolean {
-		if (
-			ctx.sessionManager !== this.manager ||
-			!this.sessionId ||
-			ctx.sessionManager.getSessionId() !== this.sessionId
-		) {
-			return false;
-		}
-		return this.grants.get(this.sessionId)?.has(recipient) ?? false;
-	}
+	// The message leaves this machine, so its consent shows all of it (at most 4096 bytes), escaped.
+	const title = `Authorize cross-orchestrator message to ${escapePreviewText(remote.label)}?\nThis message leaves this machine over the LAN to ${escapePreviewText(remote.peer)}.\nReason: ${escapePreviewText(reason)}\nMessage: ${escapePreviewText(message)}`;
+	const selected = await ctx.ui.select(title, [ALLOW_ONCE, DENY], { signal });
+	if (signal?.aborted) throw new Error("Cross-orchestrator message authorization aborted.");
+	if (ctx.sessionManager !== manager || manager.getSessionId() !== id) throw new Error("Session identity changed during authorization.");
+	if (selected !== ALLOW_ONCE) throw new Error("Cross-orchestrator communication denied by user.");
 }

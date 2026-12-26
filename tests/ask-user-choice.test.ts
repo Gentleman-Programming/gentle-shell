@@ -237,7 +237,7 @@ test("ask_user_choice offers a Type your answer entry by default and closes it o
 
 	assert.equal(tool.name, "ask_user_choice");
 	assert.equal(tool.parameters.additionalProperties, false);
-	assert.deepEqual(Object.keys(tool.parameters.properties ?? {}).sort(), ["allowCustomResponse", "options", "question"]);
+	assert.deepEqual(Object.keys(tool.parameters.properties ?? {}).sort(), ["allowCustomResponse", "context", "options", "question"]);
 	assert.equal(tool.parameters.properties?.allowCustomResponse !== undefined, true);
 	assert.match(tool.description ?? "", /"Type your answer" free-text entry is shown unless allowCustomResponse is false/);
 	assert.doesNotMatch(tool.description ?? "", /only when allowCustomResponse is explicitly enabled/);
@@ -251,6 +251,39 @@ test("ask_user_choice offers a Type your answer entry by default and closes it o
 	assert.equal(optionsSchema?.maxItems, 4);
 	assert.equal(optionSchema?.additionalProperties, false);
 	assert.deepEqual(Object.keys(optionSchema?.properties ?? {}).sort(), ["description", "label", "value"]);
+});
+
+const CONTEXT = { happening: "The deploy is paused.", done: "Tests pass.", risk: "x".repeat(5000), recommendation: "Deploy now.", ifUnanswered: "It stays paused." };
+
+test("ask_user_choice accepts an optional context of optional strings, of any length", () => {
+	const { tool } = registerChoiceTool();
+	const choice = { question: "Proceed?", options };
+	for (const context of [CONTEXT, { risk: "Data loss." }, {}]) {
+		assert.deepEqual(validateChoice(tool, { ...choice, context }), { ...choice, context });
+	}
+	const valueless = { question: "Proceed?", options: options.map(({ label, description }) => ({ label, description })), context: CONTEXT };
+	assert.deepEqual((validateChoice(tool, valueless) as { context?: unknown }).context, CONTEXT, "filling the option values keeps the context");
+	assert.throws(() => validateChoice(tool, { ...choice, context: { other: "x" } }), /context/);
+	assert.match((tool.promptGuidelines ?? []).join(" "), /ask_user_choice context.*happening.*done.*risk.*recommendation.*ifUnanswered.*omit.*never guess.*without it.*terminal does not show it/);
+});
+
+test("a context changes nothing in the ask_user_choice terminal, dialogs, call row or result", async (t) => {
+	withInteractiveHostEnv(t);
+	const outcome = async (extra: Record<string, unknown>) => {
+		const { tool } = registerChoiceTool();
+		const params = { question: "Proceed?", options, ...extra };
+		const rendered = { value: "" };
+		const signal = new AbortController().signal;
+		const tui = await tool.execute("call", params, signal, undefined, tuiContext(["\r"], rendered));
+		const host = rpcHostContext([TYPE_YOUR_ANSWER], ["typed"]);
+		const rpc = await tool.execute("call", params, signal, undefined, host.ctx);
+		const { renderCall } = tool as unknown as { renderCall(args: unknown, theme: ChoiceTheme): { render(width: number): string[] } };
+		const call = renderCall(params, { fg: (_c, text) => text, bg: (_c, text) => text, bold: (text) => text }).render(200);
+		return { tui, rendered: rendered.value, rpc, selects: host.selectCalls, inputs: host.inputCalls, call };
+	};
+	const plain = await outcome({});
+	assert.match(plain.rendered, /Proceed\?/);
+	assert.deepEqual(await outcome({ context: CONTEXT }), plain);
 });
 
 test("ask_user_choice hover preserves the keyboard-selected opaque value", async () => {

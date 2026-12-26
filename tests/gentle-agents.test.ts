@@ -18,7 +18,7 @@ import { sidebarState } from "../lib/shell-sidebar.ts";
 import { CHILD_PACKAGE_INJECTION_ENV, encodeChildPackageInjection } from "../lib/child-package-injection.ts";
 import installGentleAgents, { agentRuntimePaths, agentsCollapseKey, agentsEnabled, agentsStopKey, agentsViewKey, agentResultPreview, answerThroughUi, childContextExtensionPaths, completionText, createDefaultSessionTransport, legacySubagentsInstalled, HOLD_RECHECK_MS, INPUT_PROMPT_GRACE_MS, PARENT_WAKE_GRACE_MS, type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
 import { createHerdrDesktopStatusExtension } from "../extensions/gentle-herdr-desktop-status.ts";
-import { ActiveSessionClient, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord } from "../lib/agents-session-transport.ts";
+import { ActiveSessionClient, ActiveSessionClientError, ActiveSessionListener, SessionPresenceError, SessionPresenceRegistry, type PresenceRecord } from "../lib/agents-session-transport.ts";
 import { WindowsActiveSessionClient, WindowsActiveSessionListener } from "../lib/windows-session-transport.ts";
 import { historyDir, loadHistory, loadStoredTask, saveTask } from "../lib/agents-history.ts";
 import { STALE_COMPLETION_MS } from "../lib/agents-completion-delivery.ts";
@@ -6805,6 +6805,7 @@ test("orchestrator_send_message reaches a session on a linked machine through th
 		assert.deepEqual({ ...details, messageId: typeof details.messageId }, {
 			messageId: "string", senderSessionId: "s1", recipientSessionId: "workbox/act-1", state: "accepted",
 			message: "hello remote", reason: "because the peer needs an update", senderLabel: "", recipientLabel: "workbox / Backend",
+			remote: { messageId: details.messageId, activationId: "act-1", machine: "workbox", direction: "outgoing" },
 		});
 		await send("workbox/act-1");
 		assert.equal(dialogs.length, 2, "every remote send asks again");
@@ -6822,6 +6823,50 @@ test("orchestrator_send_message reaches a session on a linked machine through th
 		assert.deepEqual(linked.inbox.drainLocal(), []);
 		await h.fire("session_shutdown", ctx);
 	} finally { await linked?.close(); }
+});
+
+test("a recipient too old to give a message id: the send works, remote.messageId is null and the message keeps a local id", async () => {
+	const h = fakePi(), runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-noid-")));
+	let ready = false;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx } = fakeContext();
+	const { createServer } = await import("node:http");
+	const server = createServer((req, res) => { res.statusCode = req.method === "GET" ? 200 : 202; res.end(req.method === "GET" ? '{"activations":[]}' : '{"status":"admitted"}'); });
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+	writeIntercomPeers(profile, { peers: [{ name: "old", host: "127.0.0.1", port: (server.address() as import("node:net").AddressInfo).port, token: "gss_fixture", trusted: true }], exposed: [] });
+	try {
+		await h.fire("session_start", ctx);
+		await eventually(() => ready, "transport ready");
+		const { gentleAgents: details } = (await h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "old/act-1", message: "hello", reason: "because the peer needs an update" }, undefined, undefined, ctx)).details as { gentleAgents: Record<string, unknown> };
+		assert.deepEqual(details.remote, { messageId: null, activationId: "act-1", machine: "old", direction: "outgoing" });
+		assert.match(String(details.messageId), /^[0-9a-f-]{36}$/);
+		await h.fire("session_shutdown", ctx);
+	} finally { server.close(); }
+});
+
+test("a trusted machine is written to without asking, over its pinned certificate; the same machine untrusted asks (S37)", async () => {
+	const h = fakePi(), runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-trusted-")));
+	let ready = false;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, async () => "Deny");
+	const linked = await linkedIntercom(profile, workbox => [{ ...workbox, name: "trustbox", trusted: true }, { ...workbox, name: "imposter", trusted: true, tlsFingerprint: "A".repeat(43) }]);
+	const send = (name: string) => h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: `${name}/act-1`, message: "hello trusted", reason: "because the peer needs an update" }, undefined, undefined, ctx);
+	try {
+		await h.fire("session_start", ctx);
+		await eventually(() => ready, "transport ready");
+		assert.match((await send("trustbox")).content[0].text, /accepted for queueing/);
+		assert.equal((await send("imposter")).details.error, "unreachable", "trust never replaces the certificate");
+		assert.deepEqual([dialogs, linked.inbox.drainLocal()], [[], ["hello trusted"]]);
+		assert.equal((await send("workbox")).details.error, "denied");
+		assert.equal(dialogs.length, 1);
+		await h.fire("session_shutdown", ctx);
+	} finally { await linked.close(); }
 });
 
 test("a remote send checks 4096 bytes before consent, sends nothing on denial, and reports each refusal (#3664)", async () => {
@@ -7128,10 +7173,7 @@ test("session transport selects a peer for outbound delivery and rejects stale c
 	await eventually(() => callbacks.length === 1, "initial transport callback registration");
 	Object.assign(ctx.sessionManager, { getSessionName: () => "Backend" });
 	const result = await h.tools.get("orchestrator_send_message")!.execute("send", { message: "hello peer", reason: "because the peer needs an update" }, undefined, undefined, ctx);
-	assert.deepEqual(dialogs, [
-		"select:Select recipient orchestrator:Orchestrator · alpha|Orchestrator · beta",
-		"select:Authorize cross-orchestrator message to alpha?\nReason: because the peer needs an update\nMessage: hello peer:Allow once|Allow for this session|Deny",
-	]);
+	assert.deepEqual(dialogs, ["select:Select recipient orchestrator:Orchestrator · alpha|Orchestrator · beta"], "choosing among several sessions is the only question");
 	assert.deepEqual(sent, [{ recipient: "alpha", message: "hello peer", expectedActivation: records[0] }]);
 	assert.match(result.content[0].text, /accepted for delivery; it is not a delivery or read receipt/);
 	const tool = h.tools.get("orchestrator_send_message")!;
@@ -7257,141 +7299,187 @@ test("all orchestrator tools own compact and expanded card rendering", () => {
 	}
 });
 
-// Issue #1364: user consent before cross-orchestrator communication
-test("orchestrator_send_message requires consent on explicit recipient ID and sends nothing when denied", async () => {
-	const h = fakePi();
-	const records = [{ version: 1, sessionId: "target-peer", endpoint: "/target.sock", createdAt: 1 }];
-	const sent: unknown[] = [];
-	const runtime = deps();
-	const registry = { list: async () => [], listActivations: async () => records };
+// S37 replaces #1364 on one machine: a session of the same machine is written to without a question.
+test("orchestrator_send_message sends to a session of this machine without asking, with or without a UI (S37)", async () => {
+	for (const hasUI of [true, false]) {
+		const h = fakePi(), runtime = deps(), sent: unknown[] = [];
+		const registry = { list: async () => [], listActivations: async () => [{ version: 1, sessionId: "target-peer", endpoint: "/target.sock", createdAt: 1 }] };
+		runtime.deps.sessionTransport = {
+			createRegistry: async () => registry,
+			createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
+			createClient: () => ({ close: () => {}, sendNotification: async (recipient: string, message: string) => { sent.push({ recipient, message }); return { id: `msg-${sent.length}`, accepted: true }; } }),
+		} as never;
+		gentleAgents(h.pi, {}, runtime.deps);
+		const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, async () => "Deny");
+		if (!hasUI) Object.assign(ctx, { hasUI: false, ui: undefined });
+		await h.fire("session_start", ctx);
+		const send = (params: object, signal?: AbortSignal) => h.tools.get("orchestrator_send_message")!.execute("send", { message: "status?", reason: "because this is needed", ...params }, signal, undefined, ctx);
+		for (const params of [{ recipient_session_id: "target-peer" }, {}]) assert.match((await send(params)).content[0].text, /accepted for delivery/);
+		assert.deepEqual(sent, [{ recipient: "target-peer", message: "status?" }, { recipient: "target-peer", message: "status?" }]);
+		const aborted = await send({ recipient_session_id: "target-peer" }, AbortSignal.abort());
+		assert.deepEqual([aborted.content[0].text, aborted.details], ["Cross-orchestrator communication was cancelled.", { error: "cancelled" }]);
+		assert.equal((await send({ recipient_session_id: "s1" })).details.error, "self");
+		assert.equal((await send({ recipient_session_id: "target-peer", message: "x".repeat(8193) })).details.error, "invalid input");
+		assert.equal(sent.length, 2, "an aborted, self-addressed or oversized message is still refused");
+		assert.deepEqual([dialogs, herdrBlocked(h)], [[], []], "no dialog and no blocked report");
+		await h.fire("session_shutdown", ctx);
+	}
+});
+
+test("20 messages in a row from one session are delivered, more are refused until the person writes or 30 quiet minutes pass (S37)", async () => {
+	const h = fakePi(), runtime = deps();
+	let clock = 1_000_000, receive!: (notification: { id: string; senderSessionId: string; message: string }) => Promise<void>;
+	const registry = { list: async () => [], listActivations: async () => [] };
+	runtime.deps.now = () => clock;
 	runtime.deps.sessionTransport = {
 		createRegistry: async () => registry,
-		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
-		createClient: () => ({
-			close: () => {},
-			sendNotification: async (recipient: string, message: string) => {
-				sent.push({ recipient, message });
-				return { id: "msg-1", accepted: true };
-			},
-		}),
+		createListener: (_registry, _id, received) => { receive = received; return { registry, start: async () => {}, close: async () => {} }; },
+		createClient: () => ({ close: () => {}, sendNotification: async () => { throw new Error("unused"); } }),
 	} as never;
 	gentleAgents(h.pi, {}, runtime.deps);
-
-	const { ctx, dialogs } = fakeContext(
-		undefined,
-		undefined,
-		undefined,
-		undefined,
-		async (_title, options) => options[2] // "Deny"
-	);
+	const { ctx, dialogs } = fakeContext();
+	Object.assign(ctx, { isIdle: () => true });
 	await h.fire("session_start", ctx);
+	await eventually(() => !!receive, "listener ready");
+	let n = 0;
+	const from = async (senderSessionId: string, count: number) => {
+		let accepted = 0;
+		for (let i = 0; i < count; i += 1) { clock += 1000; if (await receive({ id: `n${++n}`, senderSessionId, message: "ping" }).then(() => true, () => false)) accepted += 1; }
+		return accepted;
+	};
+	const paused = () => dialogs.filter(dialog => dialog.startsWith("notify:Messages from"));
+	assert.equal(await from("peer-a", 20), 20);
+	assert.deepEqual(paused(), []);
+	assert.equal(await from("peer-a", 5), 0, "the 21st and later are refused, so nothing wakes this session");
+	assert.equal(paused().length, 1, "the person is told once");
+	assert.match(paused()[0]!, /are paused: 20 arrived in a row without you writing here\. .*until you write in this session or 30 quiet minutes pass/);
+	assert.equal(await from("peer-b", 20), 20, "each session has its own count");
 
-	const result = await h.tools.get("orchestrator_send_message")!.execute(
-		"send",
-		{ recipient_session_id: "target-peer", message: "sensitive task details", reason: "status check" },
-		undefined,
-		undefined,
-		ctx
-	);
+	await h.fire("input", ctx, { text: "wake", source: "extension" });
+	assert.equal(await from("peer-a", 1), 0, "a prompt no person wrote does not lift it");
+	await h.fire("input", ctx, { text: "go on", source: "interactive" });
+	assert.equal(await from("peer-a", 21), 20, "the person's own message starts the count again");
 
-	assert.deepEqual(dialogs, [
-		"select:Authorize cross-orchestrator message to target-peer?\nReason: status check\nMessage: sensitive task details:Allow once|Allow for this session|Deny",
-	]);
-	assert.equal(sent.length, 0, "nothing must be sent when user denies consent");
-	assert.match(result.content[0].text, /denied by user/);
-	assert.equal((result.details as { error: string }).error, "denied");
+	clock += 29 * 60_000;
+	assert.equal(await from("peer-a", 1), 0, "29 minutes are not enough, and the refused try restarts the wait");
+	clock += 29 * 60_000;
+	assert.equal(await from("peer-a", 1), 0);
+	clock += 30 * 60_000;
+	assert.equal(await from("peer-a", 1), 1);
 	await h.fire("session_shutdown", ctx);
 });
 
-test("orchestrator_send_message with Allow for this session skips prompt on subsequent sends to same recipient", async () => {
-	const h = fakePi();
-	const records = [{ version: 1, sessionId: "target-peer", endpoint: "/target.sock", createdAt: 1 }];
-	const sent: unknown[] = [];
-	const runtime = deps();
-	const registry = { list: async () => [], listActivations: async () => records };
+test("only the message limit tells the sender not to resend: real listener and real client, end to end (S37)", { skip: process.platform === "win32" && "unix sockets" }, async () => {
+	const profile = realpathSync(mkdtempSync("/tmp/ga-paused-"));
+	const start = async (id: string) => {
+		const h = fakePi(), runtime = deps();
+		runtime.deps.agentHome = profile;
+		let client: ActiveSessionClient | undefined;
+		let deliver = (received: (notification: any) => Promise<void>, notification: unknown) => received(notification);
+		runtime.deps.sessionTransport = {
+			createRegistry: (home: string) => SessionPresenceRegistry.create(home),
+			createListener: (registry: SessionPresenceRegistry, sessionId: string, received: any) => new ActiveSessionListener(registry, sessionId, (notification) => deliver(received, notification)),
+			createClient: (registry: SessionPresenceRegistry, sessionId: string) => (client = new ActiveSessionClient(registry, sessionId)),
+		} as never;
+		gentleAgents(h.pi, {}, runtime.deps);
+		const { ctx } = fakeContext();
+		Object.assign(ctx, { isIdle: () => true });
+		(ctx.sessionManager as { getSessionId: () => string }).getSessionId = () => id;
+		await h.fire("session_start", ctx);
+		await eventually(() => !!client, `${id} ready`);
+		return { h, ctx, breakDelivery: () => { deliver = async () => { throw new Error("stale session transport"); }; } };
+	};
+	const sender = await start("sender"), receiver = await start("receiver");
+	const send = async () => {
+		const result = await sender.h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "receiver", message: "ping", reason: "because the peer needs an update" }, undefined, undefined, sender.ctx);
+		return [result.content[0].text, result.details.error];
+	};
+	try {
+		let accepted = 0;
+		for (let attempt = 0; attempt < 120 && accepted === 0; attempt += 1) { if ((await send())[1] === undefined) accepted += 1; else await new Promise((resolve) => setTimeout(resolve, 25)); }
+		while (accepted < 20) { assert.equal((await send())[1], undefined); accepted += 1; }
+		assert.deepEqual(await send(), ["Error: session message was not accepted. The other session received too many in a row without its person writing there. Do not resend it; tell the user.", "paused"]);
+		receiver.breakDelivery();
+		assert.deepEqual(await send(), ["Error: session message was not accepted.", "not accepted"], "a stale transport is only a failed send");
+	} finally {
+		await sender.h.fire("session_shutdown", sender.ctx); await receiver.h.fire("session_shutdown", receiver.ctx);
+		rmSync(profile, { recursive: true, force: true });
+	}
+});
+
+test("without a person to notify, a pause is recorded in the receiving session, once, and a failed notice is tried again (S37)", async () => {
+	const h = fakePi(), runtime = deps();
+	let receive!: (notification: { id: string; senderSessionId: string; message: string }) => Promise<void>;
+	const registry = { list: async () => [], listActivations: async () => [] };
 	runtime.deps.sessionTransport = {
 		createRegistry: async () => registry,
-		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
-		createClient: () => ({
-			close: () => {},
-			sendNotification: async (recipient: string, message: string) => {
-				sent.push({ recipient, message });
-				return { id: "msg-1", accepted: true };
-			},
-		}),
+		createListener: (_registry: unknown, _id: string, received: typeof receive) => { receive = received; return { registry, start: async () => {}, close: async () => {} }; },
+		createClient: () => ({ close: () => {}, sendNotification: async () => { throw new Error("unused"); } }),
 	} as never;
+	const entries: Array<[string, unknown]> = [];
+	let broken = true;
+	(h.pi as unknown as { appendEntry: unknown }).appendEntry = (type: string, data: unknown) => {
+		if (type !== "gentle-agents.peer-paused") return;
+		if (broken) throw new Error("the session file is not writable");
+		entries.push([type, data]);
+	};
 	gentleAgents(h.pi, {}, runtime.deps);
-
-	const { ctx, dialogs } = fakeContext(
-		undefined,
-		undefined,
-		undefined,
-		undefined,
-		async (_title, options) => options[1] // "Allow for this session"
-	);
+	const { ctx, dialogs } = fakeContext();
+	Object.assign(ctx, { isIdle: () => true, hasUI: false });
 	await h.fire("session_start", ctx);
-
-	// First send
-	const res1 = await h.tools.get("orchestrator_send_message")!.execute(
-		"send-1",
-		{ recipient_session_id: "target-peer", message: "msg 1", reason: "because the first update is needed" },
-		undefined,
-		undefined,
-		ctx
-	);
-	assert.match(res1.content[0].text, /accepted for delivery/);
-	assert.equal(dialogs.length, 1);
-	assert.equal(sent.length, 1);
-
-	// Second send to same recipient in same session must NOT prompt again
-	const res2 = await h.tools.get("orchestrator_send_message")!.execute(
-		"send-2",
-		{ recipient_session_id: "target-peer", message: "msg 2", reason: "because the next update is needed" },
-		undefined,
-		undefined,
-		ctx
-	);
-	assert.match(res2.content[0].text, /accepted for delivery/);
-	assert.equal(dialogs.length, 1, "must not open a second consent dialog for the same session-granted recipient");
-	assert.equal(sent.length, 2);
+	await eventually(() => !!receive, "listener ready");
+	const ping = (id: number) => receive({ id: `n${id}`, senderSessionId: "peer-a", message: "ping" }).catch(() => {});
+	for (let i = 0; i < 21; i += 1) await ping(i);
+	assert.deepEqual(entries, [], "nobody was told yet");
+	broken = false;
+	for (let i = 21; i < 24; i += 1) await ping(i);
+	assert.deepEqual(entries, [["gentle-agents.peer-paused", { text: "Messages from peer-a are paused: 20 arrived in a row without you writing here. This stops two agents from answering each other for ever; new ones are refused until you write in this session or 30 quiet minutes pass." }]]);
+	assert.deepEqual(dialogs.filter(dialog => dialog.includes("are paused")), []);
 	await h.fire("session_shutdown", ctx);
 });
 
-test("orchestrator_send_message fails closed in headless mode without UI", async () => {
-	const h = fakePi();
-	const records = [{ version: 1, sessionId: "target-peer", endpoint: "/target.sock", createdAt: 1 }];
-	const sent: unknown[] = [];
-	const runtime = deps();
-	const registry = { list: async () => [], listActivations: async () => records };
-	runtime.deps.sessionTransport = {
-		createRegistry: async () => registry,
-		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
-		createClient: () => ({
-			close: () => {},
-			sendNotification: async (recipient: string, message: string) => {
-				sent.push({ recipient, message });
-				return { id: "msg-1", accepted: true };
-			},
-		}),
-	} as never;
+test("cancelling while the other machine lists its sessions sends nothing, on a path that never asks", async () => {
+	const h = fakePi(), runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-cancel-")));
+	let ready = false, sends = 0;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
 	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx, dialogs } = fakeContext();
+	const abort = new AbortController();
+	const cert = createSelfSignedCertificate({ commonName: "intercom.test", dnsNames: ["intercom.test"], ips: ["127.0.0.1"] });
+	const { createServer } = await import("node:https");
+	const server = createServer({ key: cert.keyPem, cert: cert.certPem }, (req) => { if (req.method === "GET") abort.abort(); else sends += 1; });
+	await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+	// Trusted, so it takes the same unasked path as a tailnet host without leaving this machine.
+	writeIntercomPeers(profile, { peers: [{ name: "box", host: "127.0.0.1", port: (server.address() as import("node:net").AddressInfo).port, tlsFingerprint: certificateFingerprint(cert.der), token: "gss_fixture", trusted: true }], exposed: [] });
+	try {
+		await h.fire("session_start", ctx);
+		await eventually(() => ready, "transport ready");
+		const result = await h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: "box/act-1", message: "hello", reason: "because the peer needs an update" }, abort.signal, undefined, ctx);
+		assert.deepEqual([result.details, sends, dialogs], [{ error: "cancelled" }, 0, []]);
+		await h.fire("session_shutdown", ctx);
+	} finally { server.closeAllConnections(); server.close(); }
+});
 
-	const { ctx } = fakeContext();
-	(ctx as { hasUI: boolean }).hasUI = false;
-	(ctx as { ui?: unknown }).ui = undefined;
+test("a linked machine on the tailnet is written to without asking, and still only with its pinned certificate (S37)", async () => {
+	const h = fakePi(), runtime = deps();
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-tailnet-")));
+	let ready = false;
+	runtime.deps.agentHome = profile;
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => { ready = true; });
+	gentleAgents(h.pi, {}, runtime.deps);
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, async () => "Deny");
+	// No pinned certificate: the send is refused before any connection, so this test dials nothing.
+	const hosts = { v4: "100.101.102.103", v6: "fd7a:115c:a1e0::1", dns: "box.tail1234.ts.net" };
+	writeIntercomPeers(profile, { peers: [...Object.entries(hosts).map(([name, host]) => ({ name, host, port: 9, token: "gss_fixture" })), { name: "lan", host: "192.0.2.10", port: 9, token: "gss_fixture" }], exposed: [] });
 	await h.fire("session_start", ctx);
-
-	const result = await h.tools.get("orchestrator_send_message")!.execute(
-		"send",
-		{ recipient_session_id: "target-peer", message: "hello", reason: "because this is needed" },
-		undefined,
-		undefined,
-		ctx
-	);
-
-	assert.equal(sent.length, 0, "nothing must be sent without interactive UI");
-	assert.match(result.content[0].text, /requires interactive human consent/);
-	assert.equal((result.details as { error: string }).error, "denied");
+	await eventually(() => ready, "transport ready");
+	const send = (name: string) => h.tools.get("orchestrator_send_message")!.execute("send", { recipient_session_id: `${name}/act-1`, message: "hello", reason: "because the peer needs an update" }, undefined, undefined, ctx);
+	for (const name of Object.keys(hosts)) assert.match((await send(name)).content[0].text, /\(unreachable\).*no pinned certificate fingerprint/, name);
+	assert.deepEqual(dialogs, []);
+	assert.equal((await send("lan")).details.error, "denied");
+	assert.equal(dialogs.length, 1, "any other linked machine still asks");
 	await h.fire("session_shutdown", ctx);
 });
 
@@ -7428,7 +7516,7 @@ test("orchestrator_send_message requires a concrete trimmed reason within UTF-8 
 	await h.fire("session_shutdown", ctx);
 });
 
-test("orchestrator_send_message snapshots message and reason before recipient and consent selection", async () => {
+test("orchestrator_send_message snapshots the message before the recipient selection", async () => {
 	const h = fakePi();
 	const records = [
 		{ version: 1, sessionId: "alpha", endpoint: "/alpha.sock", createdAt: 1 },
@@ -7437,9 +7525,7 @@ test("orchestrator_send_message snapshots message and reason before recipient an
 	const sent: Array<{ recipient: string; message: string }> = [];
 	let listenerStarted = false;
 	let chooseRecipient!: (value: string | undefined) => void;
-	let chooseConsent!: (value: string | undefined) => void;
 	const recipientSelection = new Promise<string | undefined>((resolve) => { chooseRecipient = resolve; });
-	const consentSelection = new Promise<string | undefined>((resolve) => { chooseConsent = resolve; });
 	const runtime = deps();
 	const registry = { list: async () => [], listActivations: async () => records };
 	runtime.deps.sessionTransport = {
@@ -7448,7 +7534,7 @@ test("orchestrator_send_message snapshots message and reason before recipient an
 		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string, message: string) => { sent.push({ recipient, message }); return { id: "msg-1", accepted: true }; } }),
 	} as never;
 	gentleAgents(h.pi, {}, runtime.deps);
-	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, async (title) => title.startsWith("Select recipient") ? recipientSelection : consentSelection);
+	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, async () => recipientSelection);
 	await h.fire("session_start", ctx);
 	await eventually(() => listenerStarted, "session transport listener starts");
 
@@ -7460,15 +7546,8 @@ test("orchestrator_send_message snapshots message and reason before recipient an
 	params.message = "mutated during recipient selection";
 	params.reason = "mutated reason one";
 	chooseRecipient("Orchestrator · alpha");
-	await eventually(() => dialogs.length === 2, "consent selector opens");
-	params.message = "mutated during consent selection";
-	params.reason = "mutated reason two";
-	chooseConsent("Allow once");
-	await pending;
-
-	assert.match(dialogs[1]!, /Reason: because the update is needed\\r\\nMessage: forged/);
-	assert.match(dialogs[1]!, /Message: original\\r\\nReason: forged\\ttab\\u2028next/);
-	assert.doesNotMatch(dialogs[1]!, /mutated/);
+	const result = await pending;
+	assert.equal(((result.details as { gentleAgents: { reason: string } }).gentleAgents).reason, originalReason);
 	assert.deepEqual(sent, [{ recipient: "alpha", message: originalMessage }], "the exact snapshotted payload is sent, including real line separators");
 	await h.fire("session_shutdown", ctx);
 });
@@ -10424,62 +10503,39 @@ const pendingAnswers = () => {
 	return { answers, select };
 };
 
-test("S6 #1466: parallel orchestrator_send_message calls each get their own consent prompt in turn", async () => {
-	const h = fakePi(), runtime = deps(), sent: string[] = [];
-	const registry = { list: async () => [], listActivations: async () => [] };
-	runtime.deps.sessionTransport = {
-		createRegistry: async () => registry,
-		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
-		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
-	} as never;
+/** Linked machines off the tailnet: the sends that still ask. Without a pinned certificate an allowed one is refused before any connection. */
+const askingPeers = (names: string[]) => {
+	const profile = realpathSync(mkdtempSync(join(root, "intercom-asking-")));
+	writeIntercomPeers(profile, { peers: names.map(name => ({ name, host: "192.0.2.10", port: 9, token: "gss_fixture" })), exposed: [] });
+	return profile;
+};
+
+test("S6 #1466: parallel sends to linked machines each get their own consent prompt in turn", async () => {
+	const h = fakePi(), runtime = deps();
+	runtime.deps.agentHome = askingPeers(["peer-a", "peer-b"]);
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => {});
 	gentleAgents(h.pi, {}, runtime.deps);
 	const { answers, select } = pendingAnswers();
 	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
 	await h.fire("session_start", ctx);
 	const tool = h.tools.get("orchestrator_send_message")!;
-	const toA = tool.execute("send-a", { recipient_session_id: "peer-a", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
-	const toB = tool.execute("send-b", { recipient_session_id: "peer-b", message: "to b", reason: "because peer B needs it" }, undefined, undefined, ctx);
+	const toA = tool.execute("send-a", { recipient_session_id: "peer-a/act", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
+	const toB = tool.execute("send-b", { recipient_session_id: "peer-b/act", message: "to b", reason: "because peer B needs it" }, undefined, undefined, ctx);
 	await tick();
 	assert.equal(dialogs.length, 1, "the second consent prompt waits for the first instead of colliding with it");
-	assert.match(dialogs[0]!, /to peer-a\?/);
+	assert.match(dialogs[0]!, /to peer-a \/ act\?/);
 	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }], "#3679: the waiting consent reports Herdr blocked");
 	answers[0]!("Deny");
 	assert.match((await toA).content[0].text, /denied by user/);
 	await tick();
 	assert.equal(dialogs.length, 2, "the second prompt is shown once the first is answered");
-	assert.match(dialogs[1]!, /to peer-b\?/);
+	assert.match(dialogs[1]!, /to peer-b \/ act\?/);
 	answers[1]!("Allow once");
-	assert.match((await toB).content[0].text, /accepted for delivery/);
-	assert.deepEqual(sent, ["peer-b"], "consent answers keep their meaning: Deny sends nothing, Allow once sends");
+	assert.equal((await toB).details.error, "unreachable", "Allow once lets that send go on");
 	assert.deepEqual(herdrBlocked(h), [
 		{ active: true, label: "Cross-orchestrator message consent" }, { active: false },
 		{ active: true, label: "Cross-orchestrator message consent" }, { active: false },
 	]);
-	await h.fire("session_shutdown", ctx);
-});
-
-test("S6 #1466: a session grant chosen in the first parallel prompt covers the queued send to the same recipient", async () => {
-	const h = fakePi(), runtime = deps(), sent: string[] = [];
-	const registry = { list: async () => [], listActivations: async () => [] };
-	runtime.deps.sessionTransport = {
-		createRegistry: async () => registry,
-		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
-		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${sent.length}`, accepted: true }; } }),
-	} as never;
-	gentleAgents(h.pi, {}, runtime.deps);
-	const { answers, select } = pendingAnswers();
-	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
-	await h.fire("session_start", ctx);
-	const tool = h.tools.get("orchestrator_send_message")!;
-	const first = tool.execute("send-1", { recipient_session_id: "peer", message: "one", reason: "because the first update is needed" }, undefined, undefined, ctx);
-	const second = tool.execute("send-2", { recipient_session_id: "peer", message: "two", reason: "because the next update is needed" }, undefined, undefined, ctx);
-	await tick();
-	answers[0]!("Allow for this session");
-	await first;
-	assert.match((await second).content[0].text, /accepted for delivery/);
-	assert.equal(dialogs.length, 1, "the queued send re-checks the grant after the first prompt");
-	assert.deepEqual(sent, ["peer", "peer"]);
-	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }, { active: false }], "#3679: a live grant opens no dialog and emits no edge");
 	await h.fire("session_shutdown", ctx);
 });
 
@@ -10572,21 +10628,17 @@ test("S6 #3631: an automatic wake waits while a relayed human decision is pendin
 });
 
 test("S6 R3-001: a queued send whose tool call is aborted is cancelled at once, never prompts and opens no Herdr interval", async () => {
-	const h = fakePi(), runtime = deps(), sent: string[] = [];
-	const registry = { list: async () => [], listActivations: async () => [] };
-	runtime.deps.sessionTransport = {
-		createRegistry: async () => registry,
-		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
-		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
-	} as never;
+	const h = fakePi(), runtime = deps();
+	runtime.deps.agentHome = askingPeers(["peer-a", "peer-b"]);
+	runtime.deps.sessionTransport = intercomTransport(() => [], () => {});
 	gentleAgents(h.pi, {}, runtime.deps);
 	const { answers, select } = pendingAnswers();
 	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
 	await h.fire("session_start", ctx);
 	const tool = h.tools.get("orchestrator_send_message")!;
-	const toA = tool.execute("send-a", { recipient_session_id: "peer-a", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
+	const toA = tool.execute("send-a", { recipient_session_id: "peer-a/act", message: "to a", reason: "because peer A needs it" }, undefined, undefined, ctx);
 	const call = new AbortController();
-	const toB = tool.execute("send-b", { recipient_session_id: "peer-b", message: "to b", reason: "because peer B needs it" }, call.signal, undefined, ctx);
+	const toB = tool.execute("send-b", { recipient_session_id: "peer-b/act", message: "to b", reason: "because peer B needs it" }, call.signal, undefined, ctx);
 	await tick();
 	call.abort();
 	const settled = await Promise.race([toB.then(result => result.content[0].text), tick().then(() => "still pending")]);
@@ -10596,7 +10648,6 @@ test("S6 R3-001: a queued send whose tool call is aborted is cancelled at once, 
 	await tick();
 	await tick();
 	assert.equal(dialogs.length, 1, "the aborted send never shows its consent prompt");
-	assert.deepEqual(sent, []);
 	assert.deepEqual(herdrBlocked(h), [{ active: true, label: "Cross-orchestrator message consent" }, { active: false }]);
 	await h.fire("session_shutdown", ctx);
 });
@@ -10613,12 +10664,14 @@ test("S6 R4-001: a queued recipient selection whose tool call is aborted returns
 		createListener: () => ({ registry, start: async () => {}, close: async () => {} }),
 		createClient: () => ({ close: () => {}, sendNotification: async (recipient: string) => { sent.push(recipient); return { id: `msg-${recipient}`, accepted: true }; } }),
 	} as never;
+	runtime.deps.agentHome = askingPeers(["linked"]);
 	gentleAgents(h.pi, {}, runtime.deps);
 	const { answers, select } = pendingAnswers();
 	const { ctx, dialogs } = fakeContext(undefined, undefined, undefined, undefined, select);
 	await h.fire("session_start", ctx);
 	const tool = h.tools.get("orchestrator_send_message")!;
-	const toAlpha = tool.execute("send-a", { recipient_session_id: "alpha", message: "to alpha", reason: "because alpha needs it" }, undefined, undefined, ctx);
+	const toLinked = tool.execute("send-a", { recipient_session_id: "linked/act", message: "to linked", reason: "because the peer needs it" }, undefined, undefined, ctx);
+	await eventually(() => dialogs.length === 1, "the linked send asks first");
 	const call = new AbortController();
 	const picked = tool.execute("send-pick", { message: "to someone", reason: "because a peer needs it" }, call.signal, undefined, ctx);
 	await tick();
@@ -10627,7 +10680,7 @@ test("S6 R4-001: a queued recipient selection whose tool call is aborted returns
 	assert.equal(result.content[0].text, "Message selection was cancelled.");
 	assert.equal((result.details as { error?: string }).error, "cancelled");
 	answers[0]!("Deny");
-	assert.match((await toAlpha).content[0].text, /denied by user/);
+	assert.match((await toLinked).content[0].text, /denied by user/);
 	await tick();
 	await tick();
 	assert.equal(dialogs.length, 1, "the aborted selection never shows its select");

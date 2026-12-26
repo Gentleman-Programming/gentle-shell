@@ -5,6 +5,7 @@
 // session control, and it opens no UDP listener, so a peer is reached only at
 // the address the caller configured.
 
+import { randomUUID } from "node:crypto";
 
 import { isIPv4,                          } from "node:net";
 
@@ -34,6 +35,14 @@ export const INTERCOM_NAME_CHARS = 32;
 export function isIntercomActivationId(to         )               {
 	return typeof to === "string" && to.length > 0 && to.length <= INTERCOM_LIMITS.activationIdChars;
 }
+
+/** A session on a linked machine; `/` appears in neither a peer name nor a local session id. */
+export function formatRemoteRecipient(peer        , activationId        )         {
+	return `${peer}/${activationId}`;
+}
+
+/** The exact id a session registers (`randomUUID()`), the only shape a sender's own activation is taken in. */
+const SENDER_ACTIVATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 const DEFAULT_HOST = "127.0.0.1";
 
@@ -112,8 +121,11 @@ async function answer(req                 , res                , options        
 			throw new HttpError(400, "invalid_destination", "to must be an activation id");
 		}
 		// An answer outside ADMISSION_ANSWERS leaves `answer` undefined: the request handler turns that into a plain 500 `internal`.
-		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text, { deviceId: principal.deviceId, name: principal.name })];
-		if (answer.code === "admitted") return sendJson(res, answer.status, { status: answer.code });
+		const messageId = randomUUID();
+		// Any other value is left out, as an older bridge leaves out the whole field: the message still arrives.
+		const senderActivationId = typeof body.senderActivationId === "string" && SENDER_ACTIVATION_ID.test(body.senderActivationId) ? body.senderActivationId : undefined;
+		const answer = ADMISSION_ANSWERS[options.inbox.admit(body.to, body.text, { deviceId: principal.deviceId, name: principal.name }, messageId, senderActivationId)];
+		if (answer.code === "admitted") return sendJson(res, answer.status, { status: answer.code, messageId });
 		throw new HttpError(answer.status, answer.code, answer.message);
 	}
 	throw new HttpError(404, "not_found", "The intercom bridge serves only its list and send routes");

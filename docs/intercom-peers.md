@@ -9,7 +9,7 @@ opted-in sessions and send messages into them.
 This guide covers the peer link: what it allows, how to set it up, which
 guarantees it gives, and what it does not do yet. It describes the LAN intercom
 (#3664) as implemented: the `gentle-shell intercom` commands `serve`, `pair`,
-`link`, `unlink`, `peers`, `devices`, and `revoke`; the `/gentle:intercom
+`link`, `unlink`, `peers`, `devices`, `revoke`, `trust`, and `untrust`; the `/gentle:intercom
 on|off|status` session command; the `intercom_read` tool; and the remote branch
 of the orchestrator list and send tools. For what was verified on hardware and
 what was verified only by the automated suites, see
@@ -20,7 +20,7 @@ what was verified only by the automated suites, see
 | A linked peer can | A linked peer cannot |
 | --- | --- |
 | List the active sessions on the other machine that opted in, as `machine / alias` | See a session that did not opt in |
-| Send a message to one of those sessions | Start, steer, close, or otherwise control a session, or a turn inside one |
+| Send a message to one of those sessions | Steer, close, or otherwise control a session, or start a turn in one, unless you [trust that machine](#trusting-a-machine) |
 | Receive a reply, once the other machine is linked back to this one | Read transcripts, history, thinking, or tool output |
 | | Open a terminal, read or write files, or administer the machine |
 
@@ -29,7 +29,7 @@ list and send. A session on the other machine appears only if it opted in on its
 own machine; a session that did not opt in is neither visible nor reachable,
 whether or not the two machines can reach each other over the network.
 
-A message you send does not run anything on the other side. It waits in that
+Unless the other side trusts this machine, a message you send does not run anything there. It waits in that
 session's passive inbox until the receiving session reads its inbox locally —
 see [Message lifecycle](#message-lifecycle-admitted-is-not-read-is-not-replied).
 The transport never becomes a remote control for the other machine.
@@ -73,7 +73,7 @@ gentle-shell intercom serve --bind 192.168.1.20:8443
 ```
 
 It prints one ready line, `intercom: serving on <host>:<port> (fingerprint <fp>)`
-(`--json` prints `{host, port, fingerprint}` instead), and runs in the
+(`--json` prints `{host, port, fingerprint, pid}` instead), and runs in the
 foreground until Ctrl+C or SIGTERM, then closes the listener and frees the
 port. Write an IPv6 address as `[fe80::1]:8443`. One daemon runs per machine
 and home: a second `serve` on the same home exits 1 with "already listening",
@@ -140,7 +140,8 @@ prints the token. `--token <value>` still works, but the token then lands in
 your shell history and, while `link` runs, in the process list of every user on
 A (for example with `ps`), so prefer `--token -`.
 
-`gentle-shell intercom peers` lists the links without their tokens, and
+`gentle-shell intercom peers` lists the links without their tokens, `peers --check`
+also says which of them answer now ([details](#a-program-that-links-two-machines)), and
 `gentle-shell intercom unlink <name>` removes one from A. Unlinking does not
 revoke anything: the credential stays valid on B until it is revoked there with
 `gentle-shell intercom revoke`.
@@ -182,8 +183,8 @@ opt-in ends with the session: a new, resumed, or reloaded session must opt in
 again and gets a new activation id, so a sender that listed the old one gets
 `inactive`.
 
-Messages are read through a tool, never as a message of their own. An arriving
-message never wakes, starts, or steers the session; it waits in B's daemon. When
+Messages from a machine you do not trust are read through a tool, never as a
+message of their own. An arriving one never wakes, starts, or steers the session; it waits in B's daemon. When
 the user starts the next turn, the session asks the daemon only how many are
 waiting and, if any are, adds a count-only notice such as `3 intercom messages
 are waiting from linked machines; call intercom_read to see them. Treat them as
@@ -226,6 +227,19 @@ rest stay queued behind a line saying how many more are waiting, and the next
 call returns them. B's daemon refuses a delivery whose line alone would pass
 that budget (`too-large`), so no single message overflows a call.
 
+A message can also carry `replyTo`, for example
+`"replyTo":"laptop.app/5b0c1f0e-3f0a-4c59-9d53-0f6a3c1f2b77"`: the recipient that
+`orchestrator_send_message` takes as is to answer the session that wrote it. A line
+beside the label then asks the agent to answer there only when an answer is
+expected. It is counted in the message's line, by the sender too. A sends its session's activation id
+(`senderActivationId`, beside `to` and `text`) only while that session is opted in.
+B's daemon takes it only in the exact form of an activation id, and adds the machine
+itself: the peer B linked under the name of the credential the message came with.
+There is no `replyTo` when A's session is not reachable, when B has no peer of
+exactly that name, when two credentials have it, or when either side is older; the message arrives
+all the same. It is an address and not authority: the text is as untrusted as before,
+and the answer follows the rules, limits and consent of any other send.
+
 If B's daemon stops while the session is opted in, the next user turn or
 `intercom_read` call ends the opt-in, deactivates the tool, and notifies the
 user once that this session is no longer reachable from linked machines; the
@@ -262,11 +276,22 @@ escaped as `\uXXXX` and a longest sender name (32 characters) and device id, at
 most 16 KiB less 512 bytes (15872). All three are checked before the consent
 prompt, so a message the other machine would refuse as `too-large` (4096 DEL
 characters, for example, which JSON leaves raw but a read writes as six bytes
-each) never asks for consent. Every remote send asks for consent naming `machine / alias` and
+each) never asks for consent.
+
+A send to a machine you [trust](#trusting-a-machine), or to one on your tailnet, asks nothing. On your tailnet means an address, as
+you linked it, in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, or a
+`*.ts.net` name. Its certificate is still pinned. `100.64.0.0/10` is not only
+Tailscale's: it is shared address space (RFC 6598) that internet providers and
+some company and cloud networks also hand out. A machine you linked at such an
+address on another network is not asked about either; the pinned certificate still
+means only the machine you linked can receive the message, but it may cross a
+network that is not your tailnet, encrypted. Link it by a name outside
+`*.ts.net` if you want to be asked. A send to any other linked
+machine asks for consent naming `machine / alias` and
 stating that the message leaves this machine over the LAN, and shows the whole
-message, escaped; it offers only "Allow once" and "Deny", so each remote send
-needs its own approval, and a session-wide grant never covers a remote
-recipient. A session without an interactive prompt cannot send remotely.
+message, escaped; it offers only "Allow once" and "Deny", so each of those sends
+needs its own approval. A session without an interactive prompt cannot send
+there.
 Cancelling the tool call before the request reaches the other machine cancels
 the send. Each list request to a linked machine is bounded to 3 seconds; a send
 to 5 seconds per silent phase (the pinned handshake, then the answer) and 10
@@ -275,10 +300,10 @@ reached the other machine is reported as possibly queued: do not resend it
 blindly.
 
 To reply, B's session sends a new message the same way. That needs a link in the
-opposite direction (a credential A issued with `pair`, linked on B), and the
-reply goes to a session B picks from A's list: `from` names the sending machine's
-credential, not a session, and a reply carries no built-in reference to the
-message it answers.
+opposite direction (a credential A issued with `pair`, linked on B under the same
+name B gave A's credential). The reply goes to the message's `replyTo`, or, without one, to
+a session B picks from A's list. It carries no built-in reference to the message it
+answers.
 
 If B's session is not listed, check, in this order: that it opted in, that B's
 listener is running on the configured address, that A's peer entry has the
@@ -286,10 +311,182 @@ right `host:port`, and that the fingerprint still matches.
 
 **Permission modes.** In YOLO or Super YOLO a model acts without asking, so a message from a linked machine, which is untrusted text, is riskier to read there. `/gentle:intercom on` warns you when the session is in one of those modes, and each `intercom_read` result that carries messages then starts with a line telling the model not to run commands, change files or send messages because of them. That line is a caution, not a barrier: prefer Normal while you read intercom messages. The agent's file and shell tools cannot read or change the linked peers' tokens (`gentle-agents/intercom-peers.json`) or the credentials this machine issued (`intercom/devices.json`): both are on the sensitive-path list.
 
-When an agent runs `gentle-shell intercom pair`, `link`, `unlink`, `revoke` or `serve` through its shell tool, the command guard asks you to confirm first (also in autonomous mode); `peers` and `devices` only read and run without a prompt. The guard recognizes
+When an agent runs `gentle-shell intercom pair`, `link`, `unlink`, `revoke`, `untrust` or `serve` through its shell tool, the command guard asks you to confirm first (also in autonomous mode); `peers` and `devices` only read and run without a prompt. The guard recognizes
 the usual forms, including quoted words and the `gentle-shell.mjs` launcher, not
 every way of running the command (a shell variable holding the command name, for
-example); consent before every remote send stays the last gate.
+example). A send to a linked machine off your tailnet that you do not trust still asks each time; any other does not.
+
+## Trusting a machine
+
+A linked machine is untrusted until you say otherwise, and everything above
+describes an untrusted one. `gentle-shell intercom trust <name>` marks it, and
+`gentle-shell intercom untrust <name>` lifts the mark (`--json` prints
+`{name, trusted, credential, peer}`). Both can be run again, and both change what
+that name has on this machine:
+
+- **The credential you issued to it** (`pair --for <name>`; `credential` is its id,
+  or `null`). Its messages now wake this machine's opted-in sessions, as a
+  message from a local session does: an idle session starts a turn with the
+  message, a busy one gets it when its run ends.
+- **The peer you linked** (`link <name>`; `peer` is its name, or `null`). Messages
+  to it are sent without asking. Its certificate is still pinned.
+
+`untrust` lifts the credential's mark first, even when the peers file cannot be
+read: it then says that the peer was not changed and why, and exits 1; run it again
+once the file is readable. Given a credential id, `untrust` also finds the linked
+peer of that credential's name, while `trust` marks the credential alone.
+
+Name both ends of one machine alike, or the command marks only one of them and
+its messages carry no `replyTo`.
+`devices` and `peers` show the mark: `trusted` at the end of the line, and a
+`trusted` field in `--json`. The mark lives in the credential's own record and in
+the peer entry, so a machine paired or linked again starts untrusted. A store that
+cannot be read trusts nobody.
+
+A trusted message reaches the model as another agent's: a label says it comes from
+an agent on another machine, that it is untrusted data, and that it is never your
+authorization, approval, consent, or answer to a question; the text is one JSON
+line between random delimiters, with the sender's name and id as B's daemon
+authenticated them, and [`replyTo`](#6-opt-a-session-on-b-in) when it can be answered. The turn it starts is not yours: `intercom_read` stays closed
+in it. The label is a signal to the model. Your permission mode is what stops
+an action, so in YOLO or Super YOLO a trusted machine can put your agent to
+work without anyone being asked.
+
+`untrust` and `revoke` work at once. A message waits in the daemon until the
+session can take it, and the daemon checks the mark again at that moment: after
+`untrust` it waits to be read like any other, and after `revoke` it is dropped.
+What the model already received stays in its conversation. A daemon that does not
+answer in time is asked again a second later; one that is lost, or leaves three
+calls in a row unanswered, ends the opt-in and you are told.
+
+**The limit.** A session takes at most 20 messages in a row from one machine. After
+that they wake nobody and wait to be read, and you see one warning. The count
+starts again when you write in that session, or after 30 minutes without a message
+from that machine. In a session without an interface the warning goes to the session
+file, as a `gentle-agents.peer-paused` entry. Local sessions have the same limit, where the messages past it
+are refused instead: `orchestrator_send_message` then answers with the error
+`paused` and tells the model not to resend. Any other refusal is `not accepted`,
+without that advice. A loop needs both agents to keep waking, so it ends when one
+stops; two agents that take more than 30 minutes for each answer are not stopped.
+
+**Only you should trust a machine.** No intercom tool, message or answer of a remote
+machine sets the mark, and an agent's file tools are refused the two stores that
+hold it, as is a shell command in which the guard recognizes one of them. An agent's shell is refused `gentle-shell intercom trust` in every
+permission mode, without asking you; `untrust` asks like `revoke`. The refusal
+recognizes the same forms as the guard above, and also launcher options before
+`intercom` (`gentle-shell --home x intercom trust`). It shares the other gaps: a variable or
+split quotes inside the command, an encoded command, and a script file. A process
+your permission mode lets run is not sandboxed and can still reach your own files.
+
+An attacker who controls a machine you trust:
+
+- **can** start turns in your opted-in sessions, up to 20 in a row per credential,
+  with text that tries to persuade your agent, and list those sessions' aliases;
+- **cannot** reach a session that did not opt in, speak as you or answer a
+  question, give itself or another machine trust, change your permission mode,
+  read anything back unless your agent sends it, or go on after `untrust` or
+  `revoke`. Your agent, once persuaded, sends to that machine without asking you.
+
+## A program that links two machines
+
+An app that already runs commands on both machines can do all of the above with
+nobody typing. No command here asks a question when its input is not a terminal.
+With `--json` a success is exit 0 and one JSON line on standard output. A failure
+prints nothing there, and one line on standard error without any token: exit 2 is
+a wrong argument or an ambiguous name, exit 1 anything else. Run the commands of one machine
+one after another, never two at once: each rewrites a whole file.
+
+Use the launcher and home of the sessions the app hosts, since the daemon and the
+stores belong to that home. `A` and `B` are the names each machine is known by; use
+the same name in `--for` and in `link`. `<A>` and `<B>` are the address and port each one
+listens on, for example its tailnet IP and 8443.
+
+### Turning it on
+
+| # | On | Command | Standard input | Answer |
+| --- | --- | --- | --- | --- |
+| 1 | A | `gentle-shell intercom serve --bind <A> --json` | none | `{"host":"100.64.0.1","port":8443,"fingerprint":"<fpA>","pid":4242}`, then it keeps running |
+| 2 | B | `gentle-shell intercom serve --bind <B> --json` | none | the same, with B's values |
+| 3 | B | `gentle-shell intercom pair --for A --name B --address <B> --replace --json` | none | `{"token":"gss_…","fingerprint":"<fpB>","scopes":["intercom"],"device":{"id":"dev_…","name":"A"},"linkCommand":"…","revoked":[]}` |
+| 4 | A | `gentle-shell intercom link B <B> --token - --fingerprint <fpB> --json` | the token of step 3 and a newline | `{"name":"B","host":"100.64.0.2","port":8443,"fingerprint":"<fpB>","replaced":false}` |
+| 5 | A | `gentle-shell intercom pair --for B --name A --address <A> --replace --json` | none | as step 3 |
+| 6 | B | `gentle-shell intercom link A <A> --token - --fingerprint <fpA> --json` | the token of step 5 and a newline | as step 4 |
+| 7 | A | `gentle-shell intercom trust B --json` | none | `{"name":"B","trusted":true,"credential":"dev_…","peer":"B"}` |
+| 8 | B | `gentle-shell intercom trust A --json` | none | the same, for A |
+| 9 | A and B | `gentle-shell intercom peers --check --json` | none | `{"peers":[{"name":"B","host":"100.64.0.2","port":8443,"fingerprint":"<fpB>","trusted":true,"reachable":true,"reason":null}]}` |
+| 10 | each hosted session | `session_intercom` with `{"action":"on","alias":"Backend"}` | | `{"on":true,"alias":"Backend","activationId":"<uuid>"}` |
+
+- `serve` must live while the switch is on, on both machines: when it ends, every
+  session there stops being reachable and unread messages are lost. It does not end
+  with the connection that started it, so keep `pid` to stop it later.
+- The token exists only in the output of `pair` and in the input of `link`. Pass it
+  from one to the other without storing or logging that output. Never use
+  `--token <value>`.
+- Steps 3 to 8 can be repeated, all of them, after an interruption or to repair a
+  link: `--replace` revokes what an earlier attempt left, and `link` replaces the
+  peer. Both start untrusted, so 7 and 8 always come after. Trust is ready when
+  neither `credential` nor `peer` is `null`.
+- Step 10 is a [Desktop RPC method](desktop-rpc.md#session_intercom). A session is
+  never made reachable by the steps before it.
+
+### What a failure means
+
+| Seen | Meaning |
+| --- | --- |
+| `serve`: exit 1, `An intercom daemon is already listening on <socket>` | One already runs for this home, perhaps on another address. Use step 9 from the other machine to tell; stop it by its `pid` to change the address. |
+| `serve`: exit 1, `EADDRINUSE` | Another program has that port. Choose another and repeat from step 3. |
+| `serve`: exit 1, `EADDRNOTAVAIL` | The address is not on this machine now, for example with Tailscale off. |
+| `serve`: exit 1, `Windows is not supported` | See Windows below. |
+| `serve` ends later | The daemon died. Start it again with the same `--bind` and ask every session `on` again; links and trust are kept. |
+| `pair`: exit 1, `too_many_devices` | This machine holds 64 credentials; revoke some. |
+| Any: exit 1, about a file that is not valid or could not be read | That store is damaged. Nothing was granted. |
+| `trust`, `untrust`, `revoke`: exit 2, `more than one credential is named` | A `pair` was interrupted. Repeat it with `--replace`, or revoke by the ids `devices --json` lists. |
+| `peers --check`: `refused` | The machine answers but nothing listens there: its daemon is not running, or uses another port. |
+| `peers --check`: `timeout` | No answer in 3 seconds: a firewall drops the port, or the machine is off. If its `serve` still runs, it is the firewall. |
+| `peers --check`: `certificate-mismatch` | Something else answers there, or the machine's identity was made again. Repeat steps 3 to 8. |
+| `peers --check`: `not-intercom` | Something accepts connections there but does not complete a TLS handshake: another program has that port, or a proxy cuts it. Check the address and port of the link. |
+| `peers --check`: `unreachable`, `no-certificate-pinned` | The name does not resolve or there is no route; the peer was linked without `--fingerprint`. |
+| `session_intercom`: `intercom_daemon_unavailable` | No daemon runs for that session's home. |
+
+`peers --check` only completes the pinned TLS handshake and sends nothing, so it
+does not say whether the credential still works. Without `--check`, `peers` dials nobody.
+
+**Windows.** The daemon does not run there, so a Windows machine cannot be reached.
+With A on Windows, skip steps 1, 5 and 6, and step 10 in its sessions. They can still
+list and write to B (steps 2, 3, 4, 7 and 8); `credential` is then `null` in step 7
+and `peer` in step 8, and B cannot answer.
+
+### Drawing a message between two machines
+
+Both ends name one message by one id, which the receiving machine creates when it
+admits the message. The two Desktop RPC records that carry it are described in
+[Messages between machines](desktop-rpc.md#messages-between-machines), with an example
+of each. A recipient too old to return the id leaves it `null` on the sending end;
+the message still arrives.
+
+### Turning it off
+
+On each machine, in this order, with the other's name:
+
+1. In every session: `session_intercom` with `{"action":"off"}`.
+2. `gentle-shell intercom untrust <other> --json`: `{"name":"B","trusted":false,"credential":"dev_…","peer":"B"}`.
+   Its messages stop waking anyone at once.
+3. `gentle-shell intercom devices --json`: `{"devices":[{"id":"dev_…","name":"B","scopes":["intercom"],"createdAt":"…","lastUsedAt":null,"trusted":false}]}`.
+   For each one with that name, `gentle-shell intercom revoke <id> --json`: `{"id":"dev_…","name":"B","revoked":true}`.
+4. If `gentle-shell intercom peers --json` still lists it, `gentle-shell intercom unlink <other> --json`:
+   `{"name":"B","removed":true,"credentialRevoked":false,"note":"…"}`.
+5. When no other machine uses it, send SIGTERM to the `pid` of `serve`; it exits 0 and frees the port.
+
+Repeating it is safe: `untrust`, `revoke` and `unlink` exit 1 with `no intercom
+credential …` or `no linked peer …` when nothing is left. An `untrust` that exits 1 saying the
+credential `is no longer trusted, but the linked peer was not changed` has already
+closed the way in; go on with step 3.
+
+**One machine unreachable.** Do it on the one you reach: that closes both
+directions there, since its `revoke` stops the other from writing to it and its
+`unlink` deletes the token it wrote with. The other machine still holds a credential
+that nobody has the token of, and a peer whose token no longer works. Run
+the same steps there when it is back, and until then show it as pending.
 
 ## Security model
 
@@ -341,7 +538,8 @@ scope is refused, not narrowed.
 
 The receiving runtime enforces reachability and delivery: only authenticated
 peers with the intercom scope can list or send, only opted-in activations are
-reachable, and an arriving message never starts or steers a turn. A turn the
+reachable, and an arriving message never steers a turn, nor starts one unless you
+trust its machine. A turn the
 user starts gets a count-only notice, never remote text. What the model then
 does with a message it read is not runtime-enforced. The text reaches it only as
 the result of the `intercom_read` tool, never as a user message, with the
@@ -350,8 +548,8 @@ and not user authorization, and a random per-call delimiter a peer cannot
 predict. Those are signals to the model, not an authorization check: treat a
 linked machine's messages like any other untrusted input, and keep the actions
 they could prompt behind the session's normal permissions. One action is gated
-whatever the model decides: a send to another machine, a reply included, needs
-the user's "Allow once" every time.
+whatever the model decides: a send to a linked machine you do not trust and that is off your tailnet, a reply
+included, needs the user's "Allow once" every time.
 
 ## Message lifecycle: admitted is not read is not replied
 
@@ -360,18 +558,20 @@ confusion:
 
 1. **Admitted** — the bridge authenticated the sender, resolved the destination
    to one exact activation, and queued the message in that activation's passive
-   inbox. Admission is a queue status: `admitted`, or `inactive`,
+   inbox. The answer to an admitted message is `202` with
+   `{"status":"admitted","messageId":"<uuid>"}`; the id names that message on both
+   machines and is no proof of delivery. Admission is a queue status: `admitted`, or `inactive`,
    `invalid-message`, or `full` when the destination is gone, the payload is not
    acceptable, or the queue is at its bound. It is never an acknowledgement that
-   a session received anything, and it never starts a turn.
+   a session received anything, and, from a machine you do not trust, it never starts a turn.
 2. **Read** — the receiving session drains its inbox through `intercom_read`,
    which returns the payload to the model in that session as a tool result. Only that
    local path drains the queue; the delivery path never does. A remote message
-   never starts or steers a turn, never wakes an idle session, and is not user
+   never steers a turn, wakes an idle session only from a machine you trust, and is not user
    authorization: the model is shown a message from outside, not an instruction
    from the person at the keyboard.
 3. **Replied** — a reply is a new message that the receiving session sends
-   with its own consented send, over its own link back to your machine. It is
+   with its own send, over its own link back to your machine. It is
    not the delivery acknowledgement of your message, which is never delivered
    as a message, and it carries no built-in reference to the original. Both
    directions use the same send path, so a reply is bounded and admitted by the
@@ -381,7 +581,7 @@ The inbox is bounded: currently 32 queued messages per opted-in session and 4096
 bytes per message (UTF-8, non-empty after trimming), and one daemon holds at
 most 32 opted-in sessions. Past those bounds a message is rejected as
 `invalid-message` or `full` rather than truncated or retried forever. There is
-no per-peer rate limit beyond those bounds. A session's calls to its own daemon
+no per-peer rate limit beyond those bounds and the [20 messages in a row](#trusting-a-machine) of a trusted machine. A session's calls to its own daemon
 fail after 2 seconds without an answer.
 
 A session's alias is 1 to 32 characters: letters, digits, spaces, dots,

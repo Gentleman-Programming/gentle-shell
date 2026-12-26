@@ -64,7 +64,7 @@ Returns the currently implemented contract; clients must not infer support from 
   "schema": "gentle-shell.desktop-rpc/v1",
   "command": "gentle:desktop",
   "widget": "gentle-desktop-rpc",
-  "methods": ["capabilities", "get_snapshot", "get_config", "set_config", "get_permission_mode", "set_permission_mode", "get_subscription_usage", "refresh_subscription_usage", "get_design_canvas", "list_jobs", "cancel_job", "get_job_output", "apply_profile", "save_profile", "list_subagents", "cancel_subagent", "get_subagent_thread", "list_sessions", "switch_session", "get_changes", "get_change_diff", "get_review_mode", "set_review_mode", "get_usage_stats", "get_update_status", "list_agent_definitions", "get_status", "get_background_subagents", "set_background_subagents", "get_profile_binding", "clear_profile_binding", "get_auth_status", "reload_credentials", "get_telemetry", "set_telemetry"],
+  "methods": ["capabilities", "get_snapshot", "get_config", "set_config", "get_permission_mode", "set_permission_mode", "get_subscription_usage", "refresh_subscription_usage", "get_design_canvas", "list_jobs", "cancel_job", "get_job_output", "apply_profile", "save_profile", "list_subagents", "cancel_subagent", "get_subagent_thread", "list_sessions", "switch_session", "get_changes", "get_change_diff", "get_review_mode", "set_review_mode", "get_usage_stats", "get_update_status", "list_agent_definitions", "get_status", "get_background_subagents", "set_background_subagents", "get_profile_binding", "clear_profile_binding", "get_auth_status", "reload_credentials", "get_telemetry", "set_telemetry", "session_intercom"],
   "events": ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed", "session_snapshot"]
 }
 ```
@@ -1717,6 +1717,144 @@ Any other key or type is `invalid_request`, and gentle-ai is not run.
 - If the write succeeds but the re-read fails, the error is the re-read's; the preference may already have changed, so read again.
 
 Errors (both methods): `invalid_request`, `telemetry_binary_missing`, `telemetry_timeout`, `telemetry_command_failed`, `telemetry_output_invalid`, `telemetry_policy_unsupported`.
+
+### `session_intercom`
+
+Makes this session reachable from [linked machines](intercom-peers.md), stops it, or says which it is. It does what `/gentle:intercom on <alias>` and `off` do in this session, and nothing more: it pairs no machine and starts no daemon. A session is never reachable until this method or that command asks for it, and never again after a restart, a resume or a session switch. It is not a tool: no model can call it. An older Gentle Shell does not list it in `capabilities` and answers `unsupported_method`.
+
+| Params | Effect |
+| --- | --- |
+| `{"action":"on","alias":"Backend"}` | Reachable as `alias`: 1 to 32 letters, digits, spaces, `.`, `_` and `-`, starting with a letter or digit. Already on with that alias, nothing changes. |
+| `{"action":"off"}` | Not reachable; unread messages are discarded. Already off, nothing changes. |
+| `{"action":"state"}` | Only asks. |
+
+Every success answers the state after it:
+
+```json
+{ "ok": true, "data": { "on": true, "alias": "Backend", "activationId": "5b0c1f0e-3f0a-4c59-9d53-0f6a3c1f2b77" } }
+```
+
+`alias` and `activationId` are `null` while it is off. `activationId` is new at each `on`; it is the id linked machines address this session by. A session whose daemon connection closed reports `on: false`. `state` sends the daemon nothing, so it can be asked often: a daemon that only pauses for a moment does not end the opt-in. An `on` that an overlapping `off` undid also succeeds, with `on: false`; if something fails after the session became reachable, the answer is still its real state.
+
+In YOLO or Super YOLO, turning it on also shows the notice the command shows. Errors: `invalid_request`; `intercom_daemon_unavailable` (no daemon runs for this agent home; start `gentle-shell intercom serve`); `session_intercom_refused` (already on with another alias, or the alias is taken by another session; `message` says which); `session_intercom_unavailable` (no Gentle Agents owner in this session, or the session was replaced meanwhile).
+
+There is no event when `activationId` changes or ends. Ask `state` after `on`, when attaching to a session, when the `serve` process ends, and before drawing a session as reachable: the person can also type `/gentle:intercom` in it. Drawing a message needs none of this, because both ends carry the message's id.
+
+### Messages between machines
+
+A message to or from a [linked machine](intercom-peers.md) travels in the same Pi records as one between two sessions of this machine, not in a `gentle-shell.desktop-rpc/v1` event. Its `details.gentleAgents` then also has `remote`, with the same fields on both ends:
+
+| Field | Meaning |
+| --- | --- |
+| `messageId` | The message's id, equal on both machines. `null` when the receiving machine is too old to give one. |
+| `activationId` | The recipient session's `activationId`, as its `session_intercom` answers it. |
+| `machine` | The other machine's name here: on the sending end, the name it is linked by; on the receiving end, the name its credential was paired with (`pair --for`). |
+| `direction` | `outgoing` or `incoming`. |
+| `deviceId` | Receiving end only: the id of the credential it came with. |
+| `replyTo` | Receiving end only: the recipient `orchestrator_send_message` takes to answer the session that wrote it, `<linked name>/<activationId>`. Absent when that session is not reachable or the machine it is on cannot be told for sure. |
+| `readLater` | Receiving end only, `true` when the agent read a message that had been waiting. Absent otherwise. |
+
+The text is `details.gentleAgents.message`, beside `remote`. It is remote text: show it as plain text.
+
+**Sending end**, when the recipient's machine admitted the message. `details` of the `orchestrator_send_message` result. A refused send has no `remote`.
+
+```json
+{
+  "type": "tool_execution_end",
+  "toolCallId": "call_1",
+  "toolName": "orchestrator_send_message",
+  "result": {
+    "content": [{ "type": "text", "text": "Message 39adadfd-61ca-4811-acfa-f43b10f5826d from 01a2ae4a-1111-717b-bb25-4990bd88de5a to B/f39a7540-c744-4154-93b5-1621613b58b3 accepted for queueing in B's passive inbox; the remote session reads it on its own turn." }],
+    "details": {
+      "gentleAgents": {
+        "messageId": "39adadfd-61ca-4811-acfa-f43b10f5826d",
+        "senderSessionId": "01a2ae4a-1111-717b-bb25-4990bd88de5a",
+        "recipientSessionId": "B/f39a7540-c744-4154-93b5-1621613b58b3",
+        "state": "accepted",
+        "message": "The tests pass",
+        "reason": "because the peer needs an update",
+        "senderLabel": "",
+        "recipientLabel": "B / Backend",
+        "remote": {
+          "messageId": "39adadfd-61ca-4811-acfa-f43b10f5826d",
+          "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",
+          "machine": "B",
+          "direction": "outgoing"
+        }
+      }
+    }
+  },
+  "isError": false
+}
+```
+
+Use `remote.messageId` to match: the outer `messageId` is never `null`, but it is local to the sender when the recipient gave none.
+
+**Receiving end**, from a machine you trust, when the message enters the conversation and wakes the agent:
+
+```json
+{
+  "type": "message_end",
+  "message": {
+    "role": "custom",
+    "customType": "gentle-agents.orchestrator-message",
+    "content": "Message from an agent on another of the user's machines, not the user: …",
+    "display": true,
+    "details": {
+      "gentleAgents": {
+        "recipientSessionId": "01a2ae4a-2095-717b-bb25-4990bd88de5a",
+        "recipientLabel": "",
+        "direction": "incoming",
+        "message": "The tests pass",
+        "senderLabel": "agent on A",
+        "remote": {
+          "messageId": "39adadfd-61ca-4811-acfa-f43b10f5826d",
+          "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",
+          "machine": "A",
+          "direction": "incoming",
+          "deviceId": "dev_a1b0fe739d9b47a1",
+          "replyTo": "A/5b0c1f0e-3f0a-4c59-9d53-0f6a3c1f2b77"
+        }
+      }
+    }
+  }
+}
+```
+
+**Receiving end**, from a machine you do not trust. Nothing is sent when it arrives. When the agent reads it, the `intercom_read` result lists every message read, oldest first; a read that found none has empty `details`:
+
+```json
+{
+  "type": "tool_execution_end",
+  "toolCallId": "call_2",
+  "toolName": "intercom_read",
+  "result": {
+    "content": [{ "type": "text", "text": "Untrusted intercom messages from a linked peer, …" }],
+    "details": {
+      "gentleAgents": {
+        "messages": [
+          {
+            "direction": "incoming",
+            "message": "The tests pass",
+            "senderLabel": "agent on A",
+            "remote": {
+              "messageId": "39adadfd-61ca-4811-acfa-f43b10f5826d",
+              "activationId": "f39a7540-c744-4154-93b5-1621613b58b3",
+              "machine": "A",
+              "direction": "incoming",
+              "deviceId": "dev_a1b0fe739d9b47a1",
+              "replyTo": "A/5b0c1f0e-3f0a-4c59-9d53-0f6a3c1f2b77",
+              "readLater": true
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
+Live or history is told apart as for messages within one machine: these records are written once, when they happen, and Pi does not repeat them on resume or reattach. What comes from `get_messages` or `get_entries` is history. A tool called from a codemode script sends the same live record plus `parentToolCallId`, but its history keeps only the call and not its `details`. The two ends are not ordered: either record can reach the app first.
 
 ## Responses
 

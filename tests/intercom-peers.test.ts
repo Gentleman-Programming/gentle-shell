@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { intercomPeersPath, readIntercomPeers, writeIntercomPeers, type IntercomPeersConfig } from "../lib/intercom-peers.ts";
+import { intercomPeersPath, isTailnetHost, readIntercomPeers, writeIntercomPeers, type IntercomPeersConfig } from "../lib/intercom-peers.ts";
 
 // LAN intercom peer configuration: explicit machine aliases, the credential token
 // received from pairing, and the sessions that opted in. No network, no discovery.
@@ -186,4 +186,9 @@ test("a relative agent home is refused so peer tokens cannot land in a repositor
 	assert.throws(() => intercomPeersPath("relative/agent-home"), /absolute path/);
 	assert.throws(() => readIntercomPeers("relative/agent-home"), /absolute path/);
 	assert.throws(() => writeIntercomPeers("relative/agent-home", { peers: [WORKBOX], exposed: [] }), /absolute path/);
+});
+
+test("only tailnet addresses count as the tailnet (S37)", () => {
+	for (const host of ["100.64.0.0", "100.101.102.103", "100.127.255.255", "fd7a:115c:a1e0::1", "FD7A:115C:A1E0:ab12::1", "box.tail1234.ts.net", "Box.Tail1234.TS.net"]) assert.equal(isTailnetHost(host), true, host);
+	for (const host of ["100.63.255.255", "100.128.0.0", "192.168.1.20", "127.0.0.1", "::1", "fd7a:115c:a1e1::1", "workbox", "ts.net", "evilts.net", "box.ts.net.evil.com", "100.64.0.1.evil.com", ""]) assert.equal(isTailnetHost(host), false, host);
 });

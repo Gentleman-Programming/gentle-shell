@@ -132,7 +132,7 @@ Technical failures are not safety verdicts:
 | Context over budget | Narrow the current action or use manual permissions. Repeating the same oversized input does not help. |
 | Potentially sensitive evidence | The block names the class of context that held secret-shaped text (your recent messages, this action's input, the memory context, the working directory path, or a file Auto inspected), never the value. Remove it from context, use non-sensitive evidence or manual review; do not reveal credentials to secure approval. |
 | No live human request | Provide a specific instruction in the current branch. A transcript alone is not restored authorization. |
-| Invalid/truncated verdict | Retry later or use manual permissions. No action is authorized by a malformed reply. |
+| Invalid/truncated verdict | Retry later or use manual permissions. No action is authorized by a malformed reply. A verdict wrapped in a single <code>```</code> or <code>```json</code> fence is read normally; any other text around it is malformed. |
 
 Changing to manual permissions is always a human decision; Auto never changes mode to recover itself.
 

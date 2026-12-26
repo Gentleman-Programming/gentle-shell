@@ -312,11 +312,13 @@ function verdict(message: AssistantMessage): { decision: "allow" | "deny"; reaso
 	if (message.stopReason !== "stop") throw Error("provider-error");
 	const text = message.content.filter(c => c.type === "text").map(c => c.text).join("");
 	if (Buffer.byteLength(text) > OUTPUT_BYTES) throw Error("output-too-large");
-	// Exactly two string properties, no duplicate keys, trailing text, markdown or extra fields.
-	const match = /^\s*\{\s*"(decision|reason)"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"(decision|reason)"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}\s*$/.exec(text);
+	// Some models wrap the whole verdict in one Markdown fence; only that exact wrapper is removed.
+	const json = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/.exec(text)?.[1] ?? text;
+	// Exactly two string properties, no duplicate keys, trailing text or extra fields.
+	const match = /^\s*\{\s*"(decision|reason)"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"(decision|reason)"\s*:\s*"(?:[^"\\]|\\.)*"\s*\}\s*$/.exec(json);
 	if (!match || match[1] === match[2]) throw Error("invalid-output");
 	let parsed: { decision: "allow" | "deny"; reason: string };
-	try { parsed = JSON.parse(text); } catch { throw Error("invalid-output"); }
+	try { parsed = JSON.parse(json); } catch { throw Error("invalid-output"); }
 	if (!["allow", "deny"].includes(parsed.decision) || !parsed.reason.trim() || parsed.reason.length > 1024
 		|| /[\p{Cc}\p{Cf}\p{Cs}]/u.test(parsed.reason) || secretText.test(parsed.reason)) throw Error("invalid-output");
 	return parsed;

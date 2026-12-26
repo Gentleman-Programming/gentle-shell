@@ -1,4 +1,5 @@
 import {
+	BACK_ROW_LABEL,
 	CUSTOM_ROW_LABEL,
 	MAX_HEADER_LENGTH,
 	MAX_LABEL_LENGTH,
@@ -125,7 +126,7 @@ export function validateQuestionnaire(params: QuestionParams): QuestionnaireErro
 
 	for (const [questionIndex, question] of questions.entries()) {
 		for (const [optionIndex, option] of question.options.entries()) {
-			if (option.label === "Other" || option.label === CUSTOM_ROW_LABEL) {
+			if (option.label === "Other" || option.label === CUSTOM_ROW_LABEL || option.label === BACK_ROW_LABEL) {
 				return {
 					code: "reserved_label",
 					message: `Question ${questionIndex + 1} option ${optionIndex + 1} uses the reserved label "${option.label}".`,

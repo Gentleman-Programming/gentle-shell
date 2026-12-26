@@ -4,7 +4,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { captureQuestionnaireAnswers } from "../lib/auto-permission-answers.ts";
 import { publishQuestionnaireAnswerHandle } from "../lib/desktop-feed-answers.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
-import { CUSTOM_ROW_LABEL, type QuestionData, type QuestionParams, QuestionParamsSchema } from "../lib/questionnaire/schema.ts";
+import { BACK_ROW_LABEL, CUSTOM_ROW_LABEL, type QuestionData, type QuestionParams, QuestionParamsSchema } from "../lib/questionnaire/schema.ts";
 import {
 	QuestionnaireView,
 	type AnswerRow,
@@ -68,12 +68,20 @@ const MULTI_SELECT_DONE_LABEL = "Done";
 /** Placeholder of the RPC-dialog free-text input behind the CUSTOM_ROW_LABEL entry. */
 const CUSTOM_INPUT_PLACEHOLDER = "Type your answer";
 
-/** One toggle round's select prompt: `[x] label` / `[ ] label` plus Done and the free-text row. */
-function multiSelectRoundOptions(question: QuestionData, toggled: readonly boolean[]): string[] {
+/**
+ * What an RPC dialog resolves to when the user picks BACK_ROW_LABEL: step back
+ * to the previous question, dropping this one's partial state.
+ */
+const BACK = Symbol("back");
+type Back = typeof BACK;
+
+/** One toggle round's select prompt: `[x] label` / `[ ] label` plus Done, the free-text row and, when offered, Back. */
+function multiSelectRoundOptions(question: QuestionData, toggled: readonly boolean[], canGoBack: boolean): string[] {
 	return [
 		...question.options.map((choiceOption, index) => `${toggled[index] ? "[x]" : "[ ]"} ${choiceOption.label}`),
 		MULTI_SELECT_DONE_LABEL,
 		CUSTOM_ROW_LABEL,
+		...(canGoBack ? [BACK_ROW_LABEL] : []),
 	];
 }
 
@@ -133,18 +141,21 @@ function finishMultiSelect(question: QuestionData, toggled: readonly boolean[]):
  * rounds, bounded by `multiSelectRoundCap`. Returns `undefined` on
  * cancellation, when the cap is hit without an explicit Done, and when the
  * host returns an answer that matches none of the current round's options:
- * a partial toggle state must never commit silently in either case.
+ * a partial toggle state must never commit silently in either case. With
+ * `canGoBack`, every round also offers BACK_ROW_LABEL, which resolves to BACK.
  */
 export async function askMultiSelect(
 	ctx: Pick<ExtensionContext, "ui">,
 	question: QuestionData,
-): Promise<AnswerRow | undefined> {
+	canGoBack = false,
+): Promise<AnswerRow | Back | undefined> {
 	const toggled = question.options.map(() => false);
 	const roundCap = multiSelectRoundCap(question.options.length);
 	for (let round = 0; round < roundCap; round++) {
-		const roundOptions = multiSelectRoundOptions(question, toggled);
+		const roundOptions = multiSelectRoundOptions(question, toggled, canGoBack);
 		const picked = await ctx.ui.select(`${question.header}: ${question.question}`, roundOptions);
 		if (picked === undefined) return undefined;
+		if (canGoBack && picked === BACK_ROW_LABEL) return BACK;
 		const pickedIndex = roundOptions.indexOf(picked);
 		if (pickedIndex === question.options.length) return finishMultiSelect(question, toggled); // explicit Done
 		if (pickedIndex === question.options.length + 1) {
@@ -159,14 +170,20 @@ export async function askMultiSelect(
 	return undefined;
 }
 
-/** Resolves one single-select question through `ctx.ui.select`. Returns `undefined` on cancellation. */
+/**
+ * Resolves one single-select question through `ctx.ui.select`. Returns
+ * `undefined` on cancellation and, with `canGoBack`, BACK for BACK_ROW_LABEL.
+ */
 async function askSingleSelect(
 	ctx: Pick<ExtensionContext, "ui">,
 	question: QuestionData,
-): Promise<AnswerRow | undefined> {
+	canGoBack: boolean,
+): Promise<AnswerRow | Back | undefined> {
 	const labels = question.options.map((choiceOption) => choiceOption.label);
-	const picked = await ctx.ui.select(`${question.header}: ${question.question}`, [...labels, CUSTOM_ROW_LABEL]);
+	const back = canGoBack ? [BACK_ROW_LABEL] : [];
+	const picked = await ctx.ui.select(`${question.header}: ${question.question}`, [...labels, CUSTOM_ROW_LABEL, ...back]);
 	if (picked === undefined) return undefined;
+	if (canGoBack && picked === BACK_ROW_LABEL) return BACK;
 	if (picked === CUSTOM_ROW_LABEL) return askCustomAnswer(ctx, question);
 	const chosen = question.options.find((choiceOption) => choiceOption.label === picked);
 	return {
@@ -184,20 +201,29 @@ async function askSingleSelect(
  * exact TUI result shapes. A cancel on any question cancels the whole
  * questionnaire, matching the TUI Escape key. Every question also offers
  * the TUI's always-available free-text row (CUSTOM_ROW_LABEL) through
- * `ctx.ui.input`.
+ * `ctx.ui.input`. From the second question on, BACK_ROW_LABEL steps back to
+ * the previous question and asks it afresh, as Shift-Tab does in the TUI:
+ * nothing is committed until the last question is answered.
  */
 async function askThroughDialogs(
 	ctx: Pick<ExtensionContext, "ui">,
 	params: QuestionParams,
 ): Promise<QuestionnaireToolResult> {
 	const answers: AnswerRow[] = [];
-	for (let questionIndex = 0; questionIndex < params.questions.length; questionIndex++) {
+	for (let questionIndex = 0; questionIndex < params.questions.length; ) {
 		const question = params.questions[questionIndex]!;
+		const canGoBack = questionIndex > 0;
 		const answer = question.multiSelect
-			? await askMultiSelect(ctx, question)
-			: await askSingleSelect(ctx, question);
+			? await askMultiSelect(ctx, question, canGoBack)
+			: await askSingleSelect(ctx, question, canGoBack);
 		if (answer === undefined) return cancelledResult();
+		if (answer === BACK) {
+			answers.pop();
+			questionIndex -= 1;
+			continue;
+		}
 		answers.push({ ...answer, questionIndex });
+		questionIndex += 1;
 	}
 	return { content: [{ type: "text", text: answersText(answers) }], details: { answers } };
 }

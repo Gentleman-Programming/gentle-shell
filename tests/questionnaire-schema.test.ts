@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Value } from "typebox/value";
 import {
+	BACK_ROW_LABEL,
 	CUSTOM_ROW_LABEL,
 	MAX_HEADER_LENGTH,
 	MAX_LABEL_LENGTH,
@@ -179,6 +180,17 @@ function makeCases(): Case[] {
 				questionIndex: 0,
 				optionIndex: 0,
 				label: CUSTOM_ROW_LABEL,
+			},
+		},
+		{
+			name: "rejects the reserved back-row label",
+			input: params([question("Reserved?", [option(BACK_ROW_LABEL), option("B")])]),
+			expected: {
+				code: "reserved_label",
+				message: `Question 1 option 1 uses the reserved label "${BACK_ROW_LABEL}".`,
+				questionIndex: 0,
+				optionIndex: 0,
+				label: BACK_ROW_LABEL,
 			},
 		},
 		{

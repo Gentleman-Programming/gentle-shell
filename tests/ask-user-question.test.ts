@@ -478,6 +478,63 @@ test("ask_user_question cancels a questionnaire through RPC dialogs on a later q
 	assert.deepEqual(result.details, { cancelled: true });
 });
 
+/** The RPC dialogs' row that steps back to the previous question. */
+const BACK = "← Back";
+
+test("ask_user_question RPC dialogs step back to the previous question and replace its answer", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerQuestionTool();
+	const questions = [
+		{ question: "First?", header: "First", options: [option("Alpha"), option("Beta")] },
+		{ question: "Second?", header: "Second", options: [option("Gamma"), option("Delta")] },
+	];
+	const { ctx, selectCalls } = rpcHostContext(["Alpha", BACK, "Beta", "Gamma"]);
+
+	const result = await run(tool, { questions }, ctx);
+
+	assert.deepEqual(
+		selectCalls.map((call) => [call.title, call.options]),
+		[
+			["First: First?", ["Alpha", "Beta", TYPE_SOMETHING]],
+			["Second: Second?", ["Gamma", "Delta", TYPE_SOMETHING, BACK]],
+			["First: First?", ["Alpha", "Beta", TYPE_SOMETHING]],
+			["Second: Second?", ["Gamma", "Delta", TYPE_SOMETHING, BACK]],
+		],
+		"the first question has nowhere to go back to",
+	);
+	assert.equal(result.content[0]?.text, "1. First? — Beta\n2. Second? — Gamma");
+	assert.deepEqual(result.details.answers, [
+		{ questionIndex: 0, question: "First?", kind: "option", answer: "Beta" },
+		{ questionIndex: 1, question: "Second?", kind: "option", answer: "Gamma" },
+	]);
+});
+
+test("ask_user_question RPC multiSelect rounds offer Back and drop their toggles", async (t) => {
+	withInteractiveHostEnv(t);
+	const { tool } = registerQuestionTool();
+	const questions = [
+		{ question: "First?", header: "First", options: [option("Alpha"), option("Beta")] },
+		{ question: "Pick?", header: "Pick", options: [option("Gamma"), option("Delta")], multiSelect: true },
+	];
+	const { ctx, selectCalls } = rpcHostContext(["Alpha", "[ ] Gamma", BACK, "Beta", "[ ] Delta", "Done"]);
+
+	const result = await run(tool, { questions }, ctx);
+
+	assert.deepEqual(selectCalls[1]?.options, ["[ ] Gamma", "[ ] Delta", "Done", TYPE_SOMETHING, BACK]);
+	assert.deepEqual(selectCalls[2]?.options, ["[x] Gamma", "[ ] Delta", "Done", TYPE_SOMETHING, BACK]);
+	assert.deepEqual(selectCalls[4]?.options, ["[ ] Gamma", "[ ] Delta", "Done", TYPE_SOMETHING, BACK], "back again starts the question afresh");
+	assert.deepEqual(result.details.answers, [
+		{ questionIndex: 0, question: "First?", kind: "option", answer: "Beta" },
+		{ questionIndex: 1, question: "Pick?", kind: "multi", answer: null, selected: ["Delta"] },
+	]);
+});
+
+test("askMultiSelect offers no Back row unless its caller can step back", async () => {
+	const { ctx, selectCalls } = rpcHostContext(["Done"]);
+	await askMultiSelect(ctx as never, { question: "Pick?", header: "Pick", options: [option("Gamma"), option("Delta")], multiSelect: true } as never);
+	assert.deepEqual(selectCalls[0]?.options, ["[ ] Gamma", "[ ] Delta", "Done", TYPE_SOMETHING]);
+});
+
 test("ask_user_question commits a single-select answer end-to-end", async () => {
 	const { tool, emitted } = registerQuestionTool();
 	const rendered = { value: "" };

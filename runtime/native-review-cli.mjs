@@ -2120,17 +2120,20 @@ export class NativeReviewCliV216                            {
 	                 timeoutMs        ;
 	                 maxBufferBytes        ;
 	                 cleanupDirectory                                      ;
+	                 boundStatusTimeoutMs        ;
 	constructor(
 		adapter                 ,
 		executable                          = resolveGentleAiBinary,
-		timeoutMs = 30_000,
+		timeoutMs         ,
 		maxBufferBytes = resolveNativeReviewMaxBufferBytes(),
 		cleanupDirectory                                       = (directory) => rm(directory, { recursive: true, force: true }),
 	) {
 		if (typeof executable === "string" && (!isAbsolute(executable) || executable === "gentle-ai")) throw new TypeError("Native review requires an absolute package-local executable");
 		this.adapter = adapter;
 		this.executable = executable;
-		this.timeoutMs = timeoutMs;
+		this.timeoutMs = timeoutMs ?? 30_000;
+		// Leave headroom beyond the negotiated native facade's 120-second deadline.
+		this.boundStatusTimeoutMs = timeoutMs ?? 125_000;
 		this.maxBufferBytes = maxBufferBytes;
 		this.cleanupDirectory = cleanupDirectory;
 		this.plain = new NativeReviewPlainCli(adapter, executable, timeoutMs, maxBufferBytes, cleanupDirectory);
@@ -2164,10 +2167,11 @@ export class NativeReviewCliV216                            {
 		// produce its typed failure envelope like every other operation.
 		expectsBody = true,
 		boundSelection       ,
+		timeoutMs = this.timeoutMs,
 	)                               {
 		let result                ;
 		try {
-			result = await measureStatusAsync("adapter", () => this.adapter({ file: path, arguments: arguments_, cwd, timeoutMs: mutating ? undefined : this.timeoutMs, maxBufferBytes: this.maxBufferBytes, signal, ...(boundSelection === true ? { boundSelection } : {}) }));
+			result = await measureStatusAsync("adapter", () => this.adapter({ file: path, arguments: arguments_, cwd, timeoutMs: mutating ? undefined : timeoutMs, maxBufferBytes: this.maxBufferBytes, signal, ...(boundSelection === true ? { boundSelection } : {}) }));
 		} catch (error) {
 			if (error instanceof Error && error.name === "AbortError") throw nativeError(NATIVE_REVIEW_ERROR_CODE.CANCELLED, operation, mutating, "native process was cancelled");
 			throw nativeError(NATIVE_REVIEW_ERROR_CODE.UNAVAILABLE, operation, mutating, "native process could not start");
@@ -2343,10 +2347,11 @@ export class NativeReviewCliV216                            {
 	}
 
 	async targetStatus(request                           )                          {
-		return observeNativeStatus(this.timeoutMs, () => this.observedTargetStatus(request));
+		const timeoutMs = request.lineageId === undefined ? this.timeoutMs : this.boundStatusTimeoutMs;
+		return observeNativeStatus(timeoutMs, () => this.observedTargetStatus(request, timeoutMs));
 	}
 
-	        async observedTargetStatus(request                           )                          {
+	        async observedTargetStatus(request                           , timeoutMs        )                          {
 		// Validate locally before discovery; never probe support by sending an
 		// unknown flag or retrying the review without its requested intent.
 		const requestContextArguments = nativeRequestContextArguments(request);
@@ -2441,7 +2446,7 @@ export class NativeReviewCliV216                            {
 		const boundSelectionLineage = submitted === undefined && request.agent === "pi" && isCanonicalProcessString(request.lineageId) ? request.lineageId : undefined;
 		const observe = async (statusArguments                   )                          => {
 			const path = contextExecutable ?? measureStatusSync("resolution", () => this.executablePath(NATIVE_REVIEW_OPERATION.STATUS, false));
-			const execution = await this.invoke(NATIVE_REVIEW_OPERATION.STATUS, request.cwd, statusArguments, false, request.signal, path, [], true, boundSelectionLineage === undefined ? undefined : true);
+			const execution = await this.invoke(NATIVE_REVIEW_OPERATION.STATUS, request.cwd, statusArguments, false, request.signal, path, [], true, boundSelectionLineage === undefined ? undefined : true, timeoutMs);
 			measureStatusSync("decode", () => assertSupportedNextTransitionOperation(execution.body));
 			// gentle-ai#5698: stamp the executable this STATUS ran on, so a relayed withdraw hint runs the same pinned binary rather than whatever `gentle-ai` PATH resolves.
 			const status                 = { ...decode(NATIVE_REVIEW_OPERATION.STATUS, false, () => decodeReviewStatusV3(execution.body, { boundSelectionLineage })), executable: path };

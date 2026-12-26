@@ -611,6 +611,48 @@ test("unknown-capture reconciliation preserves agentless legacy callers and forw
 	assert.equal(launches, 0);
 });
 
+test("caller cancellation propagates through unknown-capture reconciliation STATUS", async () => {
+	const lineageId = "reconcile-cancellation";
+	const input = correctionPlanInput(lineageId);
+	const controller = new AbortController();
+	const seenSignals: Array<AbortSignal | undefined> = [];
+	let statusCalls = 0;
+	const native = {
+		targetStatus: async (request: { signal?: AbortSignal }) => {
+			statusCalls += 1;
+			seenSignals.push(request.signal);
+			if (statusCalls === 1) return status(lineageId, [input]);
+			return await new Promise<ReviewStatusV3>((_, reject) => {
+				const signal = request.signal;
+				if (signal === undefined) {
+					reject(new Error("reconciliation STATUS missing the caller abort signal"));
+					return;
+				}
+				if (signal.aborted) {
+					reject(signal.reason);
+					return;
+				}
+				signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+				controller.abort(new Error("cancelled during reconciliation"));
+			});
+		},
+		captureCorrectionPlan: async () => {
+			throw Object.assign(new Error("response lost"), { mutationOutcome: "unknown", nextAction: "review.status" });
+		},
+	} as unknown as NativeReviewCli;
+	const result = await __testing.executeReviewCaptureOperation(
+		{ lineageId, collectBinding: JSON.stringify(input), correctionLines: 2 },
+		process.cwd(),
+		native,
+		controller.signal,
+	);
+	assert.equal(seenSignals.length, 2);
+	assert.equal(seenSignals[0], controller.signal, "the initial STATUS carries the caller signal");
+	assert.equal(seenSignals[1], controller.signal, "the reconciliation STATUS carries the caller abort signal");
+	assert.equal(result.outcome, "native-capture-status-reconciliation-failed");
+	assert.ok(result.reconciliation_failure, "the cancelled reconciliation remains a reported failure");
+});
+
 test("unknown targeted-validator capture reconciliation requires current exact authority and target", async () => {
 	const lineageId = "targeted-validator-reconciliation";
 	const input = roleInput(lineageId, "review.capture-validation");

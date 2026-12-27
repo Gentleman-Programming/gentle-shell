@@ -44,6 +44,14 @@ You are the read-only explorer.
 Map files and return a compressed handoff.
 `;
 
+test("project profiles retain an inherited tier and allow a local override", () => {
+	const global = { model_profiles: { worker: { tier: "fast" } } };
+	for (const tier of [undefined, "standard"]) {
+		const config = parseAgentsConfig(global, { model_profiles: { worker: { effort: "high", tier } } });
+		assert.equal(config.modelProfiles.worker.tier, tier ?? "fast");
+	}
+});
+
 test("parseFrontmatter reads scalars, inline lists, and block lists, and keeps the body", () => {
 	const { data, body } = parseFrontmatter("---\nname: a\ntools: [read, grep]\nlist:\n  - one\n  - two\nquoted: \"x: y\"\n---\nBody here\n");
 	assert.deepEqual(data, { name: "a", tools: ["read", "grep"], list: ["one", "two"], quoted: "x: y" });

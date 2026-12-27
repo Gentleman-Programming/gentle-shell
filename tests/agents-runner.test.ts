@@ -3581,6 +3581,19 @@ test("the task record remembers the model a fallback moved away from", async () 
 	assert.equal(h.store.get(task.id)?.model, "fb-s/two");
 });
 
+test("a rejected fallback effort is not reported as applied", async () => {
+	const h = harness({ state: {}, reject: (command) => command.type === "set_thinking_level" });
+	const task = h.runner.run(request({ model: { provider: "tier-a", id: "one" }, thinking: "high", fallbacks: [{ model: "tier-b/two", thinking: "low" }] }));
+	await tick();
+	h.children[0].emit(quotaEnd);
+	h.children[0].emit({ type: "agent_settled" });
+	for (let i = 0; i < 6; i++) await tick();
+	assert.equal(h.store.get(task.id)?.model, "tier-b/two");
+	assert.equal(h.store.get(task.id)?.thinking, undefined);
+	assert.ok(h.store.thread(task.id).items.some(item => item.kind === THREAD_ITEM.NOTE && item.text.includes("effort was not confirmed")));
+	assert.equal(h.children[0].written.filter(command => command.type === "prompt").length, 2);
+});
+
 test("a fallback step without its own effort runs at the agent's configured effort", async () => {
 	const h = harness({ state: {} });
 	h.runner.run(request({ model: { provider: "fb-u", id: "one" }, thinking: "high", fallbacks: [{ model: "fb-v/two", thinking: "low" }, { model: "fb-w/three" }] }));

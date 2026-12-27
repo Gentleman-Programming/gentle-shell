@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import fsPromises, { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -29,7 +30,10 @@ test("Windows discovers local go.exe from PATH in order", { skip: process.platfo
 		return directory;
 	}
 
-	async function check(entries: string[], expected?: string) {
+	async function check(entries: string[], expected?: string, options: {
+		resolveGoExecutable?: () => string | Promise<string>;
+		cause?: Error;
+	} = {}) {
 		process.env.Path = entries.join(";");
 		const calls: [string, string[]][] = [];
 		await assert.rejects(installGentleAi({
@@ -37,11 +41,18 @@ test("Windows discovers local go.exe from PATH in order", { skip: process.platfo
 			temporaryDirectory: root,
 			platform: "win32",
 			arch: "x64",
+			resolveGoExecutable: options.resolveGoExecutable,
 			async execFile(file: string, args: string[]) {
 				calls.push([file, args]);
 				throw new Error("stop at Go version probe");
 			},
-		}), { name: "GentleAiInstallerError", code: GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE });
+		}), (error: unknown) => {
+			assert.ok(error instanceof Error && "code" in error);
+			assert.equal(error.name, "GentleAiInstallerError");
+			assert.equal(error.code, GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE);
+			if (options.cause !== undefined) assert.equal(error.cause, options.cause);
+			return true;
+		});
 		assert.deepEqual(calls, expected ? [[join(expected, "go.exe"), ["version"]]] : [], entries.join(";"));
 	}
 
@@ -70,4 +81,43 @@ test("Windows discovers local go.exe from PATH in order", { skip: process.platfo
 	if (/^[A-Za-z]:/.test(root)) {
 		await check([relative.slice(2), `${root.slice(0, 2)}relative`, spaced], spaced);
 	}
+
+	const cause = new Error("resolver failed");
+	await t.test("wraps a resolver throw without searching PATH", async () => {
+		await check([spaced], undefined, { resolveGoExecutable() { throw cause; }, cause });
+	});
+	await t.test("wraps a resolver rejection without searching PATH", async () => {
+		await check([spaced], undefined, { async resolveGoExecutable() { throw cause; }, cause });
+	});
+
+	await t.test("skips malformed quotes without hiding later PATH entries", async () => {
+		await check([`"${accented}`, spaced], spaced);
+		await check([`${accented}"`, spaced], spaced);
+		await check([`"${missing}`, `"${semicolon}"`, spaced], semicolon);
+	});
+
+	const blocked = await marker("blocked");
+	const blockedFile = join(blocked, "go.exe");
+	const originalLstat = fsPromises.lstat;
+	let failure: Error;
+	const mockedLstat = t.mock.method(fsPromises, "lstat", async (...args: Parameters<typeof originalLstat>) => {
+		if (args[0] === blockedFile) throw failure;
+		return originalLstat(...args);
+	});
+	try {
+		syncBuiltinESMExports();
+		for (const code of ["EPERM", "EACCES"]) {
+			failure = Object.assign(new Error(code), { code });
+			await t.test(`skips ${code} only during PATH discovery`, async () => {
+				await check([spaced], undefined, { resolveGoExecutable: () => blockedFile, cause: failure });
+				await check([blocked, spaced], spaced);
+			});
+		}
+		failure = Object.assign(new Error("I/O failure"), { code: "EIO" });
+		await check([blocked, spaced], undefined, { cause: failure });
+	} finally {
+		mockedLstat.mock.restore();
+		syncBuiltinESMExports();
+	}
+	await check([blocked, spaced], blocked);
 });

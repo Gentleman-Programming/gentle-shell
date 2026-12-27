@@ -375,15 +375,9 @@ function sealedGoEnvironment(goPath, buildDirectory, architecture) {
 async function runCommand(execute, file, arguments_, options) { return execute(file, arguments_, options); }
 
 function* windowsGoCandidates() {
-	const path = (process.env.PATH ?? "") + ";";
-	let start = 0, quoted = false;
-	for (let i = 0; i < path.length; i++) {
-		if (path[i] === '"') quoted = !quoted;
-		if (quoted || path[i] !== ";") continue;
-		let directory = path.slice(start, i).trim();
-		start = i + 1;
-		if (directory.startsWith('"') && directory.endsWith('"')) directory = directory.slice(1, -1);
-		if (directory.includes('"')) continue;
+	const path = process.env.PATH ?? "";
+	for (const [, quoted, unquoted] of path.matchAll(/(?:^|;)(?:\s*"([^"]*)"\s*|([^";]+))(?=;|$)/g)) {
+		const directory = quoted ?? unquoted.trim();
 		// Require a drive root or a UNC server and share. Exclude device namespaces.
 		if (!/^[A-Za-z]:[\\/]/.test(directory) && !/^[\\/]{2}(?![.?]{1,2}[\\/])[^\\/]+[\\/][^\\/]+/.test(directory)) continue;
 		yield join(directory, "go.exe");
@@ -392,17 +386,22 @@ function* windowsGoCandidates() {
 
 async function resolveWindowsGoExecutable(options) {
 	const searchPath = !options.resolveGoExecutable;
-	const candidates = searchPath ? windowsGoCandidates() : [await options.resolveGoExecutable()];
-	for (const candidate of candidates) {
-		if (typeof candidate !== "string" || !isAbsolute(candidate)) break;
-		try {
-			const details = await lstat(candidate);
+	try {
+		const candidates = searchPath ? windowsGoCandidates() : [await options.resolveGoExecutable()];
+		for (const candidate of candidates) {
+			if (typeof candidate !== "string" || !isAbsolute(candidate)) break;
+			let details;
+			try {
+				details = await lstat(candidate);
+			} catch (error) {
+				if (searchPath && ["ENOENT", "ENOTDIR", "EPERM", "EACCES"].includes(error?.code)) continue;
+				throw error;
+			}
 			if (!details.isFile() || details.isSymbolicLink()) throw new Error("not a regular non-symlink file");
 			return candidate;
-		} catch (error) {
-			if (searchPath && (error.code === "ENOENT" || error.code === "ENOTDIR")) continue;
-			throw new GentleAiInstallerError(GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE, "Windows source installation requires a regular non-symlink local Go executable.", error);
 		}
+	} catch (error) {
+		throw new GentleAiInstallerError(GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE, "Windows source installation requires a regular non-symlink local Go executable.", error);
 	}
 	throw new GentleAiInstallerError(GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE, "Windows source installation could not resolve an absolute local Go executable.");
 }

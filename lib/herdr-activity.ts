@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { parseChildPackageInjection } from "./child-package-injection.ts";
 import { HERDR_REPORTER_ENV } from "./gentle-shell-launcher.ts";
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -160,6 +161,34 @@ export function launcherAgentLabel(env: NodeJS.ProcessEnv): "gentle-shell" | "pi
  */
 export function herdrAgentLabel(): "pi" {
 	return "pi";
+}
+
+// Pi options `gentle-shell --isolated --session <x>` does not need repeated: they
+// only pick the conversation, are saved in it, or change how it is displayed.
+const REPRODUCED_FLAGS = new Set(["--continue", "-c", "--resume", "-r", "--verbose"]);
+const REPRODUCED_OPTIONS = new Set(["--session", "--session-id", "--fork", "--name", "-n", "--tui-mode", "--use-theme"]);
+
+/**
+ * Whether that command would open the conversation with the tools and resources
+ * this launch gave it. `argv` is what the launcher passed to Pi. Fails closed:
+ * any option not listed above (tool lists, extensions, skills, prompts, model,
+ * trust, unknown flags) counts as not reproduced.
+ */
+export function resumeReproducesLaunch(argv: readonly string[], env: NodeJS.ProcessEnv): boolean {
+	const injected = parseChildPackageInjection(env);
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--") return true; // Only prompts follow, and they are in the conversation.
+		if (!arg.startsWith("-") || REPRODUCED_FLAGS.has(arg)) continue;
+		// The launcher injects its own resources again on every launch.
+		if (arg === "--no-extensions" && injected?.noExtensions) continue;
+		const value = argv[++i];
+		if (value === undefined) return false;
+		if (REPRODUCED_OPTIONS.has(arg) || (arg === "--mode" && value === "text")) continue;
+		if (arg === "-e" && injected?.extensionPaths.includes(value)) continue;
+		return false;
+	}
+	return true;
 }
 
 export function metadataArgs(pane: string, summary: string | null, seq: number, agent = "pi"): string[] {

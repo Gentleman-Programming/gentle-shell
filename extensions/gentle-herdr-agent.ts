@@ -2,7 +2,7 @@ import net from "node:net";
 import { posix, win32 } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { HERDR_REPORTER_ENV } from "../lib/gentle-shell-launcher.ts";
-import { herdrAgentLabel, herdrDetected } from "../lib/herdr-activity.ts";
+import { herdrAgentLabel, herdrDetected, resumeReproducesLaunch } from "../lib/herdr-activity.ts";
 
 // Gentle Shell's own Herdr agent integration (gentle-shell#2705). Herdr's
 // managed Pi bridge cannot resume through the launcher, so the launcher stops
@@ -17,14 +17,16 @@ const SOURCE = "gentle-shell";
 // this reporter only for the isolated home, so the command names that home:
 // the saved default may be another one. GENTLE_SHELL_HOME moves the isolated
 // home and the restored shell may not have it, so such a launch gets no command.
+// Neither does a launch with options the command would drop, such as a tool
+// allowlist: the conversation must not come back with more than it was given.
 // Herdr rejects the whole report (`invalid_resume_argv`) when an argument holds
 // an apostrophe or a control character, so such a session gets none either.
 const RESUME_COMMAND = ["gentle-shell", "--isolated", "--session"];
 // eslint-disable-next-line no-control-regex
 const UNSAFE_RESUME_ARG = /['\u0000-\u001f\u007f-\u009f]/;
 
-function resumeArgv(session: string, env: NodeJS.ProcessEnv): string[] | undefined {
-	return env.GENTLE_SHELL_HOME || UNSAFE_RESUME_ARG.test(session) ? undefined : [...RESUME_COMMAND, session];
+function resumeArgv(session: string, reproducible: boolean): string[] | undefined {
+	return !reproducible || UNSAFE_RESUME_ARG.test(session) ? undefined : [...RESUME_COMMAND, session];
 }
 
 // Waits between attempts to release the pane; each attempt has its own socket retry.
@@ -35,6 +37,8 @@ type HerdrRequest = { id: string; method: string; params: Record<string, unknown
 
 interface HerdrAgentOptions {
 	env?: NodeJS.ProcessEnv;
+	/** Pi's own arguments, as the launcher passed them. */
+	argv?: readonly string[];
 	/** Resolves true only when Herdr accepted the request. */
 	send?: (request: HerdrRequest) => Promise<boolean>;
 	releaseRetryMs?: readonly number[];
@@ -85,6 +89,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		if (env[HERDR_REPORTER_ENV] !== "1" || env.GENTLE_PI_AGENTS_CHILD === "1" || !herdrDetected(env)) return;
 		const agent = herdrAgentLabel();
 		const paneId = env.HERDR_PANE_ID!;
+		const reproducible = !env.GENTLE_SHELL_HOME && resumeReproducesLaunch(options.argv ?? process.argv.slice(2), env);
 		const send = options.send ?? socketTransport(env);
 		let seq = Date.now() * 1000;
 		let sessionRef: Record<string, string | string[]> | undefined;
@@ -128,7 +133,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			const [key, session] = typeof file === "string" && (posix.isAbsolute(file) || win32.isAbsolute(file))
 				? ["agent_session_path", file]
 				: typeof id === "string" && id.length > 0 ? ["agent_session_id", id] : [undefined, undefined];
-			const argv = session === undefined ? undefined : resumeArgv(session, env);
+			const argv = session === undefined ? undefined : resumeArgv(session, reproducible);
 			sessionRef = key && session ? { [key]: session, ...(argv ? { resume_argv: argv } : {}) } : undefined;
 		};
 		// One report in flight, only the latest state queued behind it. Resolves

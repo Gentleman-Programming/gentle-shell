@@ -125,7 +125,11 @@ The result is the decoder result plus `entryIndex` and `lineNumber`, or
 `session-header-mismatch`, `duplicate-id`, `missing-header`,
 `selected-record-missing`, `selected-record-mismatch`, or
 `unserializable-source` (exported as `DiskProfileIndeterminateReason`).
-Reasons never carry record contents.
+Reasons never carry record contents. `source-changed` compares only what the
+profile result depends on: profile records whole, and every other entry by its
+`type`, `id`, `parentId` and `timestamp` (plus a compaction's `firstKeptEntryId`).
+Ordinary message content is never copied or compared, so large entries such as
+base64 images cost nothing here.
 
 Malformed JSON lines are skipped, matching Pi's session parser, so a file Pi
 opens never becomes permanently indeterminate here; `lineNumber` still counts

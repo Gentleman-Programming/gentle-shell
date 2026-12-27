@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
  hasSessionProfileCandidateMetadata,
  readSessionProfileDisk,
+ sessionProfileBranchView,
  type DiskProfileResult,
  type SessionProfileSource,
 } from "./session-profile-disk-reader.ts";
@@ -226,7 +227,7 @@ export function createSessionProfileAppendController(
    )
     throw new Error("profile-metadata");
   }
-  const branch = detached(raw) as Entry[];
+  const branch = detached(sessionProfileBranchView(raw)) as Entry[];
   if (
    branch.some(
     (entry) =>
@@ -529,14 +530,17 @@ export function createSessionProfileAppendController(
    )
     throw new Error("fork-source");
    const c = capture();
-   const selected = detached(view.getEntry(target.entryId)) as Entry & {
-    message?: { role?: string };
-   };
+   const rawSelected = view.getEntry(target.entryId) as
+    | { message?: { role?: string } }
+    | undefined;
+   const [selected] = detached(
+    sessionProfileBranchView([rawSelected]),
+   ) as Entry[];
    if (
     !selected ||
     selected.id !== target.entryId ||
     (target.position === "before" &&
-     (selected.type !== "message" || selected.message?.role !== "user"))
+     (selected.type !== "message" || rawSelected?.message?.role !== "user"))
    )
     throw new Error("fork-target");
    const leaf =
@@ -556,7 +560,7 @@ export function createSessionProfileAppendController(
     )
      throw new Error("fork-metadata");
    }
-   const path = detached(raw) as Entry[];
+   const path = detached(sessionProfileBranchView(raw)) as Entry[];
    if (
     (leaf !== null && path.at(-1)?.id !== leaf) ||
     path.some((e) => typeof e.id !== "string" || !e.id) ||
@@ -598,7 +602,9 @@ export function createSessionProfileAppendController(
      throw new Error("fork-preparation");
     const view = source as SessionProfileForkView;
     const path =
-     prepared.leaf === null ? [] : detached(view.getBranch(prepared.leaf));
+     prepared.leaf === null
+      ? []
+      : detached(sessionProfileBranchView(view.getBranch(prepared.leaf)));
     if (
      !isDeepStrictEqual(prepared.path, path) ||
      !stable(current) ||

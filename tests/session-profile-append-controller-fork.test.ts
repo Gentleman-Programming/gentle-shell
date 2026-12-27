@@ -456,3 +456,46 @@ test("empty destination cannot claim a prepared non-empty copied path", () => {
   state: { status: "indeterminate", reason: "append-not-corroborated" },
  });
 });
+
+for (const position of ["before", "at"] as const) {
+ test(`fork ${position} copies past a compaction without stringifying image content`, () => {
+  const f = fixture();
+  const data = "iVBORw0KGgo".repeat(20_000);
+  const appendImage = () =>
+   f.manager.appendMessage({
+    role: "user",
+    content: [{ type: "image", data, mimeType: "image/png" }],
+    timestamp: 1,
+   });
+  appendImage();
+  f.controller.bind("retained", {});
+  const label = f.manager.appendLabelChange(f.manager.getLeafId()!, "kept");
+  flush(f.manager);
+  // Pi rewrites a removed label's firstKeptEntryId in the copy.
+  const cut = f.manager.appendCompaction("summary", label, 1);
+  const entryId = position === "at" ? cut : appendImage();
+  const target = { entryId, position };
+  const original = JSON.stringify;
+  let longest = 0;
+  JSON.stringify = ((...args: Parameters<typeof original>) => {
+   const text = original(...args);
+   longest = Math.max(longest, text?.length ?? 0);
+   return text;
+  }) as typeof original;
+  try {
+   assert.equal(
+    f.controller.captureForkEvidence(target, f.manager).status,
+    "captured",
+   );
+  } finally {
+   JSON.stringify = original;
+  }
+  assert.ok(longest > 0);
+  assert.ok(longest < data.length, `stringified ${longest} characters`);
+  name(
+   fork(f.controller, f.manager, target, () => persistedCopy(f.manager, cut))
+    .outcome,
+   "retained",
+  );
+ });
+}

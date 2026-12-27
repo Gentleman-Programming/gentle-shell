@@ -73,6 +73,25 @@ function snapshot(value: unknown): unknown {
 		throw new TypeError("Unserializable source snapshot");
 	}
 }
+/**
+ * Entries worth copying or comparing: profile-family records whole, every other
+ * entry only as branch structure. Ordinary content has no profile meaning and
+ * can hold megabytes of base64 image data (gentle-shell#4096).
+ */
+export function sessionProfileBranchView(
+	entries: readonly unknown[],
+): unknown[] {
+	return entries.map((entry) => {
+		if (!record(entry) || isSessionProfileFamilyEntry(entry)) return entry;
+		const view: Record<string, unknown> = {};
+		for (const key of ["type", "id", "parentId", "timestamp"])
+			if (Object.hasOwn(entry, key)) view[key] = entry[key];
+		// A compaction's kept-entry link is branch structure too; forks rewrite it.
+		if (entry.type === "compaction" && Object.hasOwn(entry, "firstKeptEntryId"))
+			view.firstKeptEntryId = entry.firstKeptEntryId;
+		return view;
+	});
+}
 function unavailable(
 	reason: DiskProfileIndeterminateReason,
 	lineNumber?: number): DiskProfileResult {
@@ -107,7 +126,7 @@ export function readSessionProfileDisk(
 			)
 				return unavailable("invalid-candidate-metadata");
 		}
-		const branch = snapshot(rawBranch) as unknown[];
+		const branch = snapshot(sessionProfileBranchView(rawBranch)) as unknown[];
 		const failed = new Set(options.knownFailedEntryIds);
 		let entryIndex = -1;
 		for (let index = branch.length - 1; index >= 0; index--) {
@@ -129,13 +148,19 @@ export function readSessionProfileDisk(
 		if (
 			source.getSessionId() !== sessionId ||
 			source.getSessionFile() !== path ||
-			!isDeepStrictEqual(snapshot(source.getBranch()), branch)
+			!isDeepStrictEqual(
+				snapshot(sessionProfileBranchView(source.getBranch())),
+				branch,
+			)
 		)
 			return unavailable("source-changed");
-		const disk = new Map<
-			string,
-			{ value: Record<string, unknown>; lineNumber: number }
-		>();
+		const selected = branch[entryIndex] as Record<string, unknown> | undefined;
+		// Only the selected record is kept whole; other lines are validated and
+		// released one at a time.
+		let saved:
+			| { value: Record<string, unknown>; lineNumber: number }
+			| undefined;
+		const diskIds = new Set<string>();
 		let foundHeader = false;
 		const lines = text.split("\n");
 		for (let index = 0; index < lines.length; index++) {
@@ -158,14 +183,13 @@ export function readSessionProfileDisk(
 			}
 			if (!metadata(value) || value.type === "session")
 				return unavailable("invalid-record", lineNumber);
-			if (disk.has(value.id as string) || value.id === sessionId)
+			if (diskIds.has(value.id as string) || value.id === sessionId)
 				return unavailable("duplicate-id", lineNumber);
-			disk.set(value.id as string, { value, lineNumber });
+			diskIds.add(value.id as string);
+			if (value.id === selected?.id) saved = { value, lineNumber };
 		}
 		if (!foundHeader) return unavailable("missing-header");
-		if (entryIndex < 0) return { status: "absent" };
-		const selected = branch[entryIndex] as Record<string, unknown>;
-		const saved = disk.get(selected.id as string);
+		if (!selected) return { status: "absent" };
 		if (!saved) return unavailable("selected-record-missing");
 		if (!isDeepStrictEqual(selected, saved.value))
 			return unavailable("selected-record-mismatch", saved.lineNumber);

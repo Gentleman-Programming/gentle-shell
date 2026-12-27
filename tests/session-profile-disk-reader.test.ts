@@ -328,3 +328,32 @@ test("all origins, legacy routes and orchestrator are detached and preserved", (
 			});
 	}
 });
+
+// gentle-shell#4096: ordinary entries can carry megabytes of base64 image data.
+test("ordinary image content is never stringified and the selected record still resolves", (t) => {
+	const image = "iVBORw0KGgo".repeat(20_000);
+	const message = {
+		type: "message",
+		id: "image",
+		parentId: null,
+		timestamp: "fixture",
+		message: { role: "toolResult", content: [{ type: "image", data: image }] },
+	};
+	const f = fixture(t, [message, entry()]);
+	const original = JSON.stringify;
+	let longest = 0;
+	JSON.stringify = ((...args: Parameters<typeof original>) => {
+		const text = original(...args);
+		longest = Math.max(longest, text?.length ?? 0);
+		return text;
+	}) as typeof original;
+	let result: ReturnType<typeof f.read>;
+	try {
+		result = f.read();
+	} finally {
+		JSON.stringify = original;
+	}
+	assert.deepEqual(result, { status: "cleared", entryIndex: 1, lineNumber: 3 });
+	assert.ok(longest > 0);
+	assert.ok(longest < image.length, `stringified ${longest} characters`);
+});

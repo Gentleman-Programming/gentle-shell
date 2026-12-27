@@ -65,7 +65,7 @@ function startRequest(paths: Install, overrides: Record<string, unknown> = {}) {
 }
 
 interface FakeStream {
-	options: { config: { sampleRate: number; channels: number; sampleFormat: string }; onData(data: ArrayBufferView): void; onError(error: unknown): void; autoStart: boolean };
+	options: { config: { sampleRate: number; channels: number; sampleFormat: string }; onData(data: ArrayBufferView, info?: { frames: number; callbackTimeNs: bigint; captureTimeNs: bigint }): void; onError(error: unknown): void; autoStart: boolean };
 	closes: number;
 	close(): Promise<void>;
 }
@@ -919,6 +919,127 @@ for (const [phase, action] of [["load", "cancel"], ["decode", "cancel"], ["final
 		assert.equal(h.recognizers[0]!.decodes, phase === "load" ? 0 : 1, "no decode starts after the end");
 	});
 }
+
+// ---- Dropped audio is marked with an ellipsis ----
+
+// A buffer of the take between two times, in seconds, delivered with the time
+// it was captured; `lost` is how much audio was dropped before it so far.
+const buffer = (from: number, to: number, lost = 0) => {
+	const captureTimeNs = BigInt(Math.round((100 + from + lost) * 1e9));
+	const data = speech(from, to);
+	return [data, { frames: data.length, callbackTimeNs: captureTimeNs, captureTimeNs }] as const;
+};
+const range = (from: number, to: number) => `${Math.round(from * RATE)}-${Math.round(to * RATE) - 1}`;
+const overflow = () => cpalError("INPUT_OVERFLOW", "Input callback queue is full; audio data was dropped");
+
+test("dropped audio is marked where it is missing, even when the error arrives before older buffers", async (t) => {
+	const { h, partials, stop } = await segmented(t);
+	const { onData, onError } = h.streams[0]!.options;
+	onData(...buffer(0, 2));
+	onError(overflow());
+	onData(...buffer(2, 5));
+	onData(...buffer(5, 8, 1));
+	await h.waitFor(() => partials().length === 1, "a partial", 4000);
+	// The ranges also show that no decode holds audio from both sides.
+	const text = `${range(0, 5)}… ${range(5, 8)}`;
+	assert.deepEqual(partials(), [text]);
+	assert.deepEqual(await stop(), { schema: SCHEMA, type: "result", text, truncated: false });
+});
+
+test("the live text shows the marker when only quiet audio follows the drop", async (t) => {
+	const { h, partials, stop } = await segmented(t);
+	const { onData, onError } = h.streams[0]!.options;
+	onData(...buffer(0, 2));
+	await h.waitFor(() => partials().length === 1, "a partial before the drop", 4000);
+	onError(overflow());
+	const [, info] = buffer(2, 4, 1);
+	onData(speech(2, 4, [[2, 4]]), info);
+	await h.waitFor(() => partials().length === 2, "a partial with the marker", 4000);
+	assert.equal(partials()[1], `${range(0, 2)}… ${range(2, 4)}`);
+	await stop();
+});
+
+test("terminal dictation cuts a long segment before dropped audio and marks only the drop", async (t) => {
+	const { h, stop } = await segmented(t, {}, {});
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 12));
+	onData(...buffer(12, 14, 0.1));
+	const text = String((await stop()).text);
+	assert.match(text, new RegExp(`^0-\\d+ \\d+-${12 * RATE - 1}… ${range(12, 14)}$`));
+	cutsOf(text.replace("…", ""), 14);
+});
+
+test("consecutive drops with no text between them give one marker", async (t) => {
+	const { h, stop } = await segmented(t, {}, {});
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 2));
+	onData(...buffer(2, 2.05, 1));
+	onData(...buffer(2.05, 4, 2));
+	assert.equal((await stop()).text, `${range(0, 2)}… ${range(2.05, 4)}`);
+});
+
+test("the marker replaces the punctuation the model puts at the cut", async (t) => {
+	const { h, stop } = await segmented(t, { text: (samples) => (samples.length === RATE * 2 ? "La idea es." : "aparezca en la pantalla.") }, {});
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 2));
+	onData(...buffer(2, 5, 1));
+	assert.equal((await stop()).text, "La idea es… aparezca en la pantalla.");
+});
+
+for (const [name, code, jump] of [["a time jump without an overflow", "XRUN", 1], ["an overflow without a time jump", "INPUT_OVERFLOW", 0.09]] as const) {
+	test(`${name} marks nothing`, async (t) => {
+		const { h, stop } = await segmented(t, {}, {});
+		const { onData, onError } = h.streams[0]!.options;
+		onError(cpalError(code, "some audio was dropped"));
+		onData(...buffer(0, 2));
+		onData(...buffer(2, 4, jump));
+		assert.equal((await stop()).text, range(0, 4));
+	});
+}
+
+test("a take with dropped audio and no words is still empty", async (t) => {
+	const { h, stop } = await segmented(t, { text: "" }, {});
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 2));
+	onData(...buffer(2, 4, 1));
+	assert.equal((await stop()).text, "");
+	assert.equal(h.recognizers[0]!.decodes, 2, "each side is decoded on its own");
+});
+
+test("a segment that fails before dropped audio is decoded again and marked once", async (t) => {
+	let failures = 0;
+	let broken = true;
+	const { h, stop } = await segmented(t, { onDecode: () => {
+		if (!broken) return;
+		failures++;
+		throw new Error("boom");
+	} });
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 3));
+	onData(...buffer(3, 6, 1));
+	await h.waitFor(() => failures === 1, "a failed settle", 4000);
+	broken = false;
+	assert.equal((await stop()).text, `${range(0, 3)}… ${range(3, 6)}`);
+});
+
+test("the next warm take starts without the overflow of the previous one", async (t) => {
+	const { h, start, stop } = await segmented(t);
+	h.streams[0]!.options.onError(overflow());
+	h.streams[0]!.options.onData(...buffer(0, 2));
+	h.streams[0]!.options.onData(...buffer(2, 4, 1));
+	assert.equal((await stop()).text, `${range(0, 2)}… ${range(2, 4)}`);
+	h.send(start);
+	await h.waitFor(() => h.streams.length === 2 && h.types().at(-1) === "recording");
+	h.streams[1]!.options.onData(...buffer(0, 2));
+	h.streams[1]!.options.onData(...buffer(2, 4, 1));
+	assert.equal((await stop()).text, range(0, 4));
+	assert.equal(h.recognizers.length, 1);
+});
 
 test("Desktop exits instead of keeping a worker whose stream failed to close", async (t) => {
 	const h = harness(t);

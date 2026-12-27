@@ -15,7 +15,7 @@ const request = (overrides: Partial<TaskRequest> = {}): TaskRequest => ({ agent:
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const job = (id: string, running: number, pending: boolean) => ({ id, kind: "job", message: JSON.stringify({ running, pending }) });
 
-function harness(options: { cleanupTimeoutMs?: number; drainTimeoutMs?: number } = {}) {
+function harness(options: { cleanupTimeoutMs?: number; drainTimeoutMs?: number; toolStallTimeoutMs?: number } = {}) {
 	const children: FakeChild[] = [];
 	const timers: Array<{ fn: () => void; ms: number; cancelled: boolean }> = [];
 	const finishes: TaskRecord[] = [];
@@ -27,7 +27,7 @@ function harness(options: { cleanupTimeoutMs?: number; drainTimeoutMs?: number }
 		pi: { command: "pi", args: [] },
 	};
 	const store = new TaskStore();
-	const runner = new AgentRunner(store, { maxConcurrency: 2, stallTimeoutMs: 600_000, cleanupTimeoutMs: options.cleanupTimeoutMs ?? 3_000, drainTimeoutMs: options.drainTimeoutMs ?? 2_000 }, deps, {
+	const runner = new AgentRunner(store, { maxConcurrency: 2, stallTimeoutMs: 600_000, cleanupTimeoutMs: options.cleanupTimeoutMs ?? 3_000, drainTimeoutMs: options.toolStallTimeoutMs ? undefined : options.drainTimeoutMs ?? 2_000, toolStallTimeoutMs: options.toolStallTimeoutMs }, deps, {
 		askUser: async () => ({ cancelled: true }),
 		onFinish: (task) => finishes.push(task),
 		onNotification: (_task, message) => { notifications.push(message); },
@@ -48,6 +48,150 @@ async function drained(h: ReturnType<typeof harness>) {
 	await tick();
 	return { task, child };
 }
+
+const started = (child: FakeChild) => {
+	child.emit({ type: "tool_execution_start", toolName: "bash_background", toolCallId: "b1" });
+	child.emit({ type: "tool_execution_end", toolName: "bash_background", toolCallId: "b1", isError: false });
+};
+const clear = { id: "j4", kind: "job", message: '{"running":0,"pending":false,"settled":2}' };
+
+for (const first of ["ipc", "rpc"]) {
+	test(`#3947 waits for the notice turn's settlement and reports its result (${first} first)`, async () => {
+		const h = harness({ toolStallTimeoutMs: 1_800_000 });
+		const task = h.runner.run(request());
+		await tick();
+		const child = h.children[0];
+		started(child);
+		if (first === "ipc") child.message(job("j1", 1, true));
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		assert.equal(child.child.stdin.writableEnded, false);
+		assert.deepEqual(h.timers.filter(t => !t.cancelled).map(t => t.ms), [1_800_000]);
+		if (first === "rpc") child.message(job("j1", 1, true));
+		child.message(job("j2", 0, true));
+		if (first === "ipc") child.message(clear);
+		await tick();
+		assert.equal(child.child.stdin.writableEnded, false);
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "CI passed" }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		if (first === "rpc") {
+			assert.equal(child.child.stdin.writableEnded, false);
+			child.message(clear);
+		}
+		assert.equal(child.child.stdin.writableEnded, true);
+		child.exit(0);
+		await tick();
+		assert.equal(h.finishes.length, 1);
+		assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+		assert.equal(h.finishes[0].result, "CI passed");
+		assert.equal(h.store.get(task.id)?.error, null);
+	});
+}
+
+test("#3947 two notice turns share one deadline and only the final matching clear publishes a result", async () => {
+	const h = harness();
+	const task = h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	const settle = async (text: string) => {
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+	};
+	child.message(job("j1", 2, true));
+	await settle("waiting on two checks");
+	const deadline = h.pending(2_000)[0];
+	assert.ok(deadline);
+	child.message(job("j2", 1, true));
+	await settle("first check passed");
+	child.message({ id: "j3", kind: "job", message: '{"running":0,"pending":false,"settled":1}' });
+	await tick();
+	assert.equal(child.child.stdin.writableEnded, false);
+	assert.equal(h.store.get(task.id)?.result, null);
+	await settle("both checks passed");
+	assert.equal(h.created(2_000).length, 1);
+	assert.equal(h.pending(2_000)[0], deadline);
+	assert.equal(child.child.stdin.writableEnded, false);
+	assert.equal(h.store.get(task.id)?.result, null);
+	child.message({ id: "j4", kind: "job", message: '{"running":0,"pending":false,"settled":3}' });
+	assert.equal(deadline.cancelled, true);
+	assert.equal(child.child.stdin.writableEnded, true);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes.length, 1);
+	assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+	assert.equal(h.finishes[0].result, "both checks passed");
+});
+
+test("#3947 an interrupted notice turn cannot release the previous settlement", async () => {
+	const h = harness();
+	const { task, child } = await drained(h);
+	child.message(job("j2", 0, true));
+	child.emit({ type: "tool_execution_start", toolName: "read", toolCallId: "r1" });
+	await tick();
+	assert.equal(h.runner.interrupt(task.id, "report now"), "interrupted");
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] });
+	child.emit({ type: "agent_settled" });
+	child.message(clear);
+	await tick();
+	assert.equal(child.child.stdin.writableEnded, false);
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "updated" }] }] });
+	child.emit({ type: "agent_settled" });
+	child.message({ id: "j5", kind: "job", message: '{"running":0,"pending":false,"settled":3}' });
+	await tick();
+	assert.equal(child.child.stdin.writableEnded, true);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].result, "updated");
+});
+
+test("#3947 a notice settlement missing its report cannot reuse a waiting response", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	child.message(job("j2", 0, true));
+	child.message(clear);
+	child.emit({ type: "agent_settled" });
+	await tick();
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
+	assert.match(h.finishes[0].error!, /without a final report/);
+	assert.equal(h.finishes[0].result, null);
+});
+
+test("#3947 a failed notice turn cannot settle on an earlier success", async () => {
+	const h = harness();
+	const { child } = await drained(h);
+	child.message(job("j2", 0, true));
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", stopReason: "error", errorMessage: "notice failed" }] });
+	child.emit({ type: "agent_settled" });
+	await tick();
+	child.message(clear);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
+	assert.match(h.finishes[0].error!, /notice failed/);
+});
+
+test("#3947 a started job that exceeds the single deadline cannot report stale success", async () => {
+	const h = harness();
+	h.runner.run(request());
+	await tick();
+	const child = h.children[0];
+	started(child);
+	child.message(job("j1", 1, true));
+	child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "waiting" }] }] });
+	child.emit({ type: "agent_settled" });
+	await tick();
+	h.fire(2_000);
+	child.exit(0);
+	await tick();
+	assert.equal(h.finishes[0].status, TASK_STATUS.TIMED_OUT);
+	assert.match(h.finishes[0].error!, /background job/);
+	assert.equal(h.finishes[0].result, null);
+});
 
 test("P-B1 one bounded drain is armed, then the ordinary SIGTERM/SIGKILL timeline follows the drain expiry", async () => {
 	const h = harness();
@@ -73,8 +217,9 @@ test("P-B1 one bounded drain is armed, then the ordinary SIGTERM/SIGKILL timelin
 	child.exit(0);
 	await tick();
 	assert.equal(h.finishes.length, 1);
-	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.COMPLETED);
-	assert.equal(h.store.get(task.id)?.error, null);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.TIMED_OUT);
+	assert.match(h.store.get(task.id)?.error!, /background job/);
+	assert.equal(h.store.get(task.id)?.result, null);
 });
 
 test("P-B2 a report with nothing left ends the drain early, and only one finish follows", async () => {
@@ -154,14 +299,16 @@ test("P-B6 an invalid job report is refused and cannot open or end a drain", asy
 	}
 });
 
-test("P-B7 a child exit mid-drain settles once, with the status the settlement already produced", async () => {
+test("P-B7 a child exit mid-drain fails once without publishing the provisional report", async () => {
 	const h = harness();
 	const { task, child } = await drained(h);
 	assert.ok(h.pending(2_000).length === 1);
 	child.exit(0);
 	await tick();
 	assert.equal(h.finishes.length, 1, "exactly one finish");
-	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.COMPLETED);
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
+	assert.match(h.store.get(task.id)?.error!, /background job/);
+	assert.equal(h.store.get(task.id)?.result, null);
 	assert.equal(h.pending(2_000).length, 0, "no drain timer is left behind to fire later");
 	assert.equal(h.created(2_000).length, 1);
 	const after = h.timers.length;

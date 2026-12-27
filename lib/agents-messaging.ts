@@ -110,21 +110,27 @@ export interface ChildJobState {
 	running: number;
 	/* True while the child still considers itself pending, even with no running job. */
 	pending: boolean;
+	/** RPC agent_settled ordinal for a clear report, since IPC can overtake stdout. */
+	settled?: number;
 }
 
 /** Encodes the child-side job report; see `parseChildJobState`. */
 export function formatChildJobState(state: ChildJobState): string {
-	return JSON.stringify({ running: state.running, pending: state.pending });
+	return JSON.stringify({ running: state.running, pending: state.pending, settled: state.settled });
 }
 
 /** Decodes a job frame message; undefined for anything that is not the exact shape. */
 export function parseChildJobState(message: string): ChildJobState | undefined {
 	let value: unknown;
 	try { value = JSON.parse(message); } catch { return undefined; }
-	if (!record(value) || !exact(value, ["running", "pending"])) return undefined;
-	const { running, pending } = value as { running?: unknown; pending?: unknown };
+	if (!record(value) || !exact(value, ["running", "pending", "settled"])) return undefined;
+	const { running, pending, settled } = value;
 	if (typeof running !== "number" || !Number.isSafeInteger(running) || running < 0 || running > CHILD_JOB_MAX_RUNNING) return undefined;
 	if (typeof pending !== "boolean") return undefined;
+	if (settled !== undefined) {
+		if (running !== 0 || pending || typeof settled !== "number" || !Number.isSafeInteger(settled) || settled < 1) return undefined;
+		return { running, pending, settled };
+	}
 	return { running, pending };
 }
 

@@ -188,10 +188,17 @@ test("P-C child job reports go over the owned IPC and the notice stays in the ch
 		assert.deepEqual(wire.frames.at(-1), { id: "j2", kind: "job", message: '{"running":1,"pending":true}' });
 		jobs.runs[0]!.exit(0);
 		await new Promise((done) => setTimeout(done, 60));
-		assert.deepEqual(wire.frames.at(-1), { id: "j3", kind: "job", message: '{"running":0,"pending":false}' });
+		assert.deepEqual(wire.frames.at(-1), { id: "j3", kind: "job", message: '{"running":0,"pending":true}' });
 		const notice = pi.sent.at(-1)!;
 		assert.equal(notice.message.customType, "gentle-jobs.notice");
 		assert.deepEqual(notice.options, { deliverAs: "steer", triggerTurn: true });
+		await pi.fire("agent_start");
+		await pi.fire("message_start", { message: { ...notice.message, role: "custom" } });
+		assert.equal(wire.frames.length, 3, "consumption is not settlement");
+		await pi.tools.get("job_stop").execute("s1", { job_id: "job-1" }, undefined, undefined, ctx);
+		assert.deepEqual(wire.frames.at(-1), { id: "j4", kind: "job", message: '{"running":0,"pending":true}' });
+		await pi.fire("agent_settled", ctx);
+		assert.deepEqual(wire.frames.at(-1), { id: "j5", kind: "job", message: '{"running":0,"pending":false,"settled":2}' });
 		// Nothing was routed to the parent model: the IPC frames carry state only.
 		assert.equal(wire.frames.every((frame) => frame.kind === "job"), true);
 		assert.equal(JSON.stringify(wire.frames).includes("gentle-jobs.notice"), false);

@@ -148,9 +148,18 @@ export function herdrSetupHint(
 	];
 }
 
-/** The agent label this pane reports to Herdr: Gentle Shell's own, or Herdr's Pi bridge. */
-export function herdrAgentLabel(env: NodeJS.ProcessEnv): "gentle-shell" | "pi" {
+/** Who owns agent reporting: Gentle Shell's launcher, or Herdr's Pi bridge / plain Pi. */
+export function launcherAgentLabel(env: NodeJS.ProcessEnv): "gentle-shell" | "pi" {
 	return env[HERDR_REPORTER_ENV] === "1" ? "gentle-shell" : "pi";
+}
+
+/**
+ * The agent label every report to Herdr carries. Herdr drops a saved resume
+ * whose agent differs from the process it detects (`pi`), so Gentle Shell
+ * reports `pi` too. Return `launcherAgentLabel(env)` once herdrdev/herdr#5464 ships.
+ */
+export function herdrAgentLabel(): "pi" {
+	return "pi";
 }
 
 export function metadataArgs(pane: string, summary: string | null, seq: number, agent = "pi"): string[] {
@@ -164,7 +173,7 @@ export function metadataArgs(pane: string, summary: string | null, seq: number, 
 export function metadataTransport(env: NodeJS.ProcessEnv): (summary: string | null, seq: number) => Promise<void> {
 	return (summary, seq) => new Promise((resolve) => {
 		// No shell, bounded output/time, and failure never blocks Pi's handlers.
-		execFile(env.HERDR_BIN_PATH ?? "herdr", metadataArgs(env.HERDR_PANE_ID!, summary, seq, herdrAgentLabel(env)), {
+		execFile(env.HERDR_BIN_PATH ?? "herdr", metadataArgs(env.HERDR_PANE_ID!, summary, seq, herdrAgentLabel()), {
 			env, timeout: 1500, maxBuffer: 4096, windowsHide: true,
 		}, () => resolve());
 	});

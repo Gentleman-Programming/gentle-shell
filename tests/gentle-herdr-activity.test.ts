@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createHerdrActivityExtension } from "../extensions/gentle-herdr-activity.ts";
 import { oddPhaseRegistry } from "../lib/odd-phase.ts";
+import { createAgentStatusExtension } from "../extensions/gentle-agent-status.ts";
 import { herdrAgentLabel, metadataArgs } from "../lib/herdr-activity.ts";
 
 type Handler = (event: any, ctx: ExtensionContext) => void;
@@ -156,10 +157,25 @@ test("width changes reproject and long-to-short/no-task/idle clear both rows tog
 	h.fire("session_shutdown");
 });
 
-test("activity metadata follows the agent label that owns the pane", () => {
-	assert.equal(herdrAgentLabel({ GENTLE_SHELL_HERDR_REPORTER: "1" }), "gentle-shell");
-	assert.equal(herdrAgentLabel({}), "pi");
-	assert.equal(herdrAgentLabel({ GENTLE_SHELL_HERDR_REPORTER: "0" }), "pi");
+test("the status record keeps the launcher identity while Herdr sees pi", () => {
+	for (const [reporter, expected] of [["1", "gentle-shell"], ["0", "pi"], [undefined, "pi"]] as const) {
+		const written: string[] = [];
+		const handlers = new Map<string, Handler>();
+		createAgentStatusExtension({
+			env: { GENTLE_SHELL_HERDR_REPORTER: reporter }, gentlePiConfigHome: mkdtempSync(join(scratch, "status-")),
+			store: () => ({ write: (value) => { written.push(value.agent); return true; }, remove: () => {} }),
+			watch: () => () => {}, schedule: (flush) => { flush(); return () => {}; },
+		})({ on: (name: string, fn: Handler) => handlers.set(name, fn), events: { on: () => () => {} } } as unknown as ExtensionAPI);
+		const ctx = { cwd: "/workspace", mode: "tui", hasUI: true, isIdle: () => true,
+			sessionManager: { getSessionId: () => "root", getBranch: () => [] } } as unknown as ExtensionContext;
+		handlers.get("session_start")!({}, ctx);
+		handlers.get("session_shutdown")!({}, ctx);
+		assert.deepEqual(written, [expected], String(reporter));
+	}
+});
+
+test("activity metadata names the agent the pane reports to Herdr", () => {
+	assert.equal(herdrAgentLabel(), "pi");
 	assert.deepEqual(metadataArgs("pane", "◐ one", 7, "gentle-shell"), ["pane", "report-metadata", "pane", "--source", "gentle:activity",
 		"--agent", "gentle-shell", "--seq", "7", "--ttl-ms", "30000", "--token", "summary=◐ one", "--clear-token", "summary2"]);
 	assert.deepEqual(metadataArgs("pane", null, 8), ["pane", "report-metadata", "pane", "--source", "gentle:activity",

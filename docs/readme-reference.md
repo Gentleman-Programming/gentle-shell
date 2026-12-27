@@ -1387,6 +1387,8 @@ Explore, review and every other agent never receive it. A child launched by hand
 
 ### Model fallback chains
 
+In `.pi/subagents.json`, a project profile inherits the global agent's service tier only when it leaves the model unchanged (same provider and model ID). Set `tier` explicitly to `standard` or `fast` to select a tier for a different route. After a fallback, if Pi does not confirm the requested reasoning effort, the task records a note instead of displaying the request as applied.
+
 Each profile can give every agent an ordered list of fallback models, kept in `profile-fallbacks.json` next to `profiles.json` (older versions keep reading `profiles.json` and simply never fall back):
 
 ```json
@@ -1548,8 +1550,6 @@ Completion remains push-driven through `gentle-agents.result`. Retain the task I
 A failed subagent RPC handler reports `[AGENT_RPC_EVENT_FAILED]` with the processing stage and a known event type (otherwise `unknown`). Include those fields when reporting a failure. The diagnostic omits the original exception and payload.
 
 ### Background subagents policy
-
-Project model profiles inherit the global agent's service tier unless they explicitly set `tier` to `standard` or `fast`. After a model fallback, if Pi does not confirm the requested reasoning effort, the task records a note instead of displaying the request as applied.
 
 The background loop guard checks for eight identical cycles of one to four tool calls on tool completion. It stops rapid loops when the last eight cycle completions average less than 10 seconds apart. Otherwise, it stops polling after 15 minutes without a change in inputs or results, measured from the first unchanged observation. A changed result breaks the pattern. Fast polling can still look like a loop; there is no separate timer.
 

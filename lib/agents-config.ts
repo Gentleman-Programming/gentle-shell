@@ -357,7 +357,9 @@ function parseProfiles(value: unknown): Record<string, ModelProfile> {
 function mergeProfiles(base: Record<string, ModelProfile>, override: Record<string, ModelProfile>): Record<string, ModelProfile> {
 	const merged = { ...base };
 	for (const [name, profile] of Object.entries(override)) {
-		const tier = profile.tier ?? base[name]?.tier;
+		const previous = base[name]?.model;
+		const sameRoute = !profile.model || (profile.model.id === previous?.id && profile.model.provider === previous.provider);
+		const tier = profile.tier ?? (sameRoute ? base[name]?.tier : undefined);
 		merged[name] = { model: profile.model ?? base[name]?.model, thinking: profile.thinking ?? base[name]?.thinking, ...(tier ? { tier } : {}) };
 	}
 	return merged;

@@ -44,6 +44,17 @@ You are the read-only explorer.
 Map files and return a compressed handoff.
 `;
 
+test("project model switches never carry an inherited service tier to another route", () => {
+	const global = { model_profiles: { worker: { model: "openai/a", tier: "fast" } } };
+	const tierFor = (model: string, tier?: string) =>
+		parseAgentsConfig(global, { model_profiles: { worker: { model, tier } } }).modelProfiles.worker.tier;
+	assert.equal(tierFor("openai/a"), "fast");
+	assert.equal(tierFor("openai/b"), undefined);
+	assert.equal(tierFor("other/a"), undefined);
+	assert.equal(tierFor("a"), undefined);
+	assert.equal(tierFor("openai/b", "standard"), "standard");
+});
+
 test("project profiles retain an inherited tier and allow a local override", () => {
 	const global = { model_profiles: { worker: { tier: "fast" } } };
 	for (const tier of [undefined, "standard"]) {

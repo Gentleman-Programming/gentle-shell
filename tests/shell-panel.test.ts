@@ -112,7 +112,7 @@ test("the rail Status draws Changes, Review and Integrations with the agent prof
 		modelId: "model", effort: "high", contextPercent: 45, contextWindow: 1000,
 		costTotal: 1, subscription: false, usage: undefined,
 		changes: { files: 22, added: 802, deleted: 352 },
-		review: { state: "consent" as const, scope: "app.ts +2 files" },
+		review: { state: "reviewing" as const, scope: "app.ts +2 files" },
 		statuses: ["🧠 gentle-pi · ready", "💥 SUPER YOLO ON — no permission prompts; private paths stay blocked"],
 	};
 	const lines = renderShellSidebarBar(model, plain as never, 48, { density: "comfortable", visibility: { changes: true, rdd: true, agents: true, todo: true, usageCost: true, modelDetails: true, contextWarning: true, stats: false } }, "ctrl+shift+t todos · alt+u usage");
@@ -122,8 +122,8 @@ test("the rail Status draws Changes, Review and Integrations with the agent prof
 		edge("▾ CHANGES", "22 files", 48),
 		edge("  +802 −352", "/gentle:changes", 48),
 		"",
-		edge("▾ REVIEW", "needs you", 48),
-		"  Needs your consent",
+		"▾ REVIEW",
+		"  Reviewers running…",
 		"  app.ts +2 files",
 		"",
 		edge("▾ INTEGRATIONS", "2", 48),

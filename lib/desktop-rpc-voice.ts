@@ -127,6 +127,7 @@ export class DesktopVoiceBridge {
 	private generation = 0;
 	private takeSequence = 0;
 	private session: VoiceSession | undefined;
+	private warm: VoiceSession | undefined;
 	private stopping = false;
 	private pendingTranscript: DesktopVoiceTranscript | undefined;
 	private pendingPartial: string | undefined;
@@ -154,8 +155,9 @@ export class DesktopVoiceBridge {
 	/** Session start/shutdown: cancel any recording; a previous host is invalid. */
 	reset(): void {
 		this.generation += 1;
-		const session = this.session;
+		const session = this.session ?? this.warm;
 		this.session = undefined;
+		this.warm = undefined;
 		if (session) void session.cancel().catch(() => {});
 		this.host = undefined;
 		this.emit = undefined;
@@ -197,7 +199,7 @@ export class DesktopVoiceBridge {
 			installed,
 			installing: this.installTask !== undefined,
 			download: this.installProgress,
-			recording: state === "starting" || state === "recording",
+			recording: state === "recording",
 			transcribing: state === "transcribing",
 			error: this.lastError,
 		};
@@ -209,7 +211,9 @@ export class DesktopVoiceBridge {
 			.then(async () => {
 				const emit = this.emit;
 				if (!emit) return;
+				const generation = this.generation;
 				const status = await this.status();
+				if (generation !== this.generation) return;
 				const transcript = this.pendingTranscript;
 				const partial = this.pendingPartial;
 				const payload: DesktopVoiceUpdate = { ...status };
@@ -276,26 +280,33 @@ export class DesktopVoiceBridge {
 		if (this.session) return { ok: false, error: VOICE_ERRORS.already_recording };
 		const generation = this.generation;
 		const take = this.takeSequence;
+		if (this.pendingTranscript) await this.emitChain;
 		const { installed } = await this.status();
 		if (generation !== this.generation) return { ok: false, error: VOICE_UNAVAILABLE };
 		// Another start may have claimed the microphone during the install check.
 		if (take !== this.takeSequence) return { ok: false, error: VOICE_ERRORS.already_recording };
+		if (this.warm && (!installed || !this.warm.canResume(target))) {
+			void this.warm.cancel().catch(() => {});
+			this.warm = undefined;
+		}
 		if (!installed) return { ok: false, error: VOICE_ERRORS.not_installed };
 		const minutes = (this.options.maxRecordingMinutes ?? readVoiceMaxRecordingMinutes)({ env: this.options.env }) ?? DEFAULT_MAX_RECORDING_MINUTES;
 		let reachedRecording = false;
-		const session = (this.options.createSession ?? createVoiceSession)({
+		const session: VoiceSession = this.warm ?? (this.options.createSession ?? createVoiceSession)({
 			target,
 			voiceHome: this.options.voiceHome,
 			env: this.options.env,
 			maxRecordingMs: minutes * 60_000,
 			stopOnSilence: true,
 			onPartial: (text) => {
-				if (this.session !== session) return;
+				if (this.session !== session || this.stopping) return;
 				this.pendingPartial = text;
 				this.queueStatus();
 			},
 			onStateChange: (state) => {
 				if (this.session !== session) return;
+				// Warm takes reuse this callback, including its capture flag.
+				if (state === "starting") reachedRecording = false;
 				if (state === "recording") reachedRecording = true;
 				this.queueStatus();
 				// A failed startup also emits "finished". Let start() map its error.
@@ -303,24 +314,28 @@ export class DesktopVoiceBridge {
 			},
 		});
 		this.session = session;
+		this.warm = undefined;
 		this.takeSequence += 1;
 		this.stopping = false;
 		// start() can publish "starting" before the microphone opens.
 		this.lastError = null;
+		this.lastEmitted = undefined;
 		// The serial Desktop RPC channel must not wait for the microphone: the
 		// start settles in the background and its state travels in events.
-		void session.start().then(
+		void session.startDesktop(minutes * 60_000).then(
 			() => {
 				if (generation !== this.generation) {
 					if (this.session === session) this.session = undefined;
 					void session.cancel().catch(() => {});
 					return;
 				}
+				if (this.session !== session) return;
 				this.queueStatus();
 			},
 			(error) => {
 				if (this.session !== session) return;
 				this.session = undefined;
+				this.stopping = false;
 				this.lastError = startErrorCode(error);
 				this.queueStatus();
 			},
@@ -347,6 +362,7 @@ export class DesktopVoiceBridge {
 				this.stopping = false;
 				this.lastError = null;
 				this.pendingPartial = undefined;
+				this.warm = session;
 				this.pendingTranscript = { text: transcript.text, truncated: transcript.truncated };
 				this.queueStatus();
 			},
@@ -362,9 +378,11 @@ export class DesktopVoiceBridge {
 	}
 
 	private async cancel(): Promise<DesktopRpcOutcome> {
-		const session = this.session;
-		this.session = undefined;
+		this.generation += 1;
 		this.stopping = false;
+		const session = this.session ?? this.warm;
+		this.session = undefined;
+		this.warm = undefined;
 		this.pendingTranscript = undefined;
 		this.pendingPartial = undefined;
 		this.lastError = null;

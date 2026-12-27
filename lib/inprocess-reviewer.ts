@@ -22,13 +22,14 @@
 // role vectors. This file stays a pure completion, never invoked from here.
 
 import { randomUUID } from "node:crypto";
+import { STATUS_CODES } from "node:http";
 import type { Api, AssistantMessage, Context, Model, ProviderEnv, ProviderHeaders, SimpleStreamOptions, TextContent, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { completeSimple } from "@earendil-works/pi-ai/compat";
 import { SAFE_MODEL_ID_PATTERN, type ServiceTier } from "./model-routing-authority.ts";
 import { applyOpenAITier, supportsOpenAIFast } from "./openai-fast-tier.ts";
 import { pickModel, sharedCooldown } from "./model-fallback-policy.ts";
 import type { FallbackChain } from "./model-fallback-store.ts";
-import { assistantErrorCategory, TERMINAL_ERROR_CATEGORY, type TerminalErrorCategory, redactedLine } from "./agents-protocol.ts";
+import { assistantErrorCategory, assistantFailure, TERMINAL_ERROR_CATEGORY, type TerminalErrorCategory, redactedLine } from "./agents-protocol.ts";
 import { readReviewerStream, type ReviewerStream, type ReviewerProgressObserver } from "./reviewer-stream.ts";
 
 // ---------------------------------------------------------------------------
@@ -444,11 +445,42 @@ function confirmedRefusal(category: TerminalErrorCategory): boolean {
 		|| category === TERMINAL_ERROR_CATEGORY.RATE_LIMIT;
 }
 
+// A single signal can describe both a limit and a failed server. Only treat
+// numbers in status positions as HTTP errors, not e.g. "500 requests per day".
+const MAX_REFUSAL_SIGNAL = 4096;
+// Only a complete count of metered units can disambiguate "returned 5xx".
+// Unknown units and trailing diagnostics stay single-shot.
+const USAGE_COUNT_SUFFIX = /^\s+(?:requests?|tokens?|credits?|calls?|messages?|operations?)(?:\s+(?:per|in the last)\s+(?:\d+(?:\.\d+)?\s+)?(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?))?\.?\s*$/i;
+
+function conflictsWithRefusal(signal: unknown): boolean {
+	if (typeof signal !== "string") return false;
+	if (signal.length > MAX_REFUSAL_SIGNAL) return true;
+	const text = signal;
+	// Require status evidence, not a list of possible quota units. Some
+	// gateways substitute their own reason phrase (e.g. "502 Proxy Error").
+	for (const [, code, reason] of text.matchAll(/\(\s*(?!401\b|403\b|429\b)([45]\d\d)\b([^()]*)/g)) {
+		const phrase = reason.trim().toLowerCase();
+		const standard = STATUS_CODES[Number(code)]?.toLowerCase();
+		if (standard && phrase.startsWith(standard) && !/^\w/.test(phrase.slice(standard.length))) return true;
+		if (!phrase || phrase.startsWith(":") || /^proxy\s+(?:error|failure)\b/.test(phrase)
+			|| /^(?:error|failure)(?:\s*[:,;]|$)/.test(phrase)) return true;
+	}
+	const upstream = /\b(?:returned|received|upstream)\s+5\d\d\b/i.exec(text);
+	if (upstream && !USAGE_COUNT_SUFFIX.test(text.slice(upstream.index + upstream[0].length))) return true;
+	return /(?:^\s*|\b(?:status(?:[\s_-]*code)?|http(?:\/[\d.]+)?|response|error)["']?\s*[:=]?\s*["']?)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(text)
+		|| /unavailable|overloaded|server.?busy|(?:gateway|server|internal|transport).?(?:error|failure)|bad.?gateway|invalid.?request|bad request/i.test(text)
+		|| /\beof\b|end of (?:file|stream)|(?:incomplete|truncated|premature)(?: response| body| read| close| end)/i.test(text)
+		|| /time.?out|timed out|deadline exceeded|connection|connect.?error|stream.?reset|network|socket|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|other side closed/i.test(text);
+}
+
 function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | undefined {
 	if (!Array.isArray(assistant.content) || assistant.content.length || assistant.usage?.output || assistant.usage?.reasoning) return;
 	// The shared classifier chooses one category by priority. A quota hint
 	// must not hide an invalid request or a gateway failure in another field.
-	const codes = Array.isArray(assistant.diagnostics) ? assistant.diagnostics.slice(0, 8) : [];
+	// A partial scan cannot rule out contradictory evidence.
+	const codes = Array.isArray(assistant.diagnostics) ? assistant.diagnostics : [];
+	if (codes.length > 8) return;
+	if (conflictsWithRefusal(assistant.rawStopReason) || codes.some(diagnostic => conflictsWithRefusal(diagnostic?.error?.code))) return;
 	const signals = [
 		{ rawStopReason: assistant.rawStopReason },
 		...codes.map(diagnostic => ({ diagnostics: [diagnostic] })),
@@ -457,10 +489,18 @@ function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | 
 		const category = assistantErrorCategory({ stopReason: "error", ...signal });
 		if (category !== TERMINAL_ERROR_CATEGORY.UNAVAILABLE && !confirmedRefusal(category)) return;
 	}
-	const message = typeof assistant.errorMessage === "string" ? assistant.errorMessage.slice(0, 4096) : "";
-	if (/(?:^\s*|\(|\b(?:status(?:\s+code)?|http)\s*:?\s*)(?!401\b|403\b|429\b)[45]\d\d\b/i.test(message)) return;
-	if (/unavailable|invalid.?request|bad request|time.?out|timed out|deadline exceeded|connection|network|socket|fetch failed|ECONN|ENOTFOUND/i.test(message)) return;
-	const category = assistantErrorCategory(assistant);
+	const message = typeof assistant.errorMessage === "string" ? assistant.errorMessage : "";
+	if (message.length > MAX_REFUSAL_SIGNAL) return;
+	// Accept only a complete limit response. Extra text could describe a
+	// transport failure after the request was accepted (e.g. unexpected EOF).
+	if (/^(?:HTTP )?(?:429[: ]+|rate limit exceeded: )(?:too many|maximum) concurrent connections(?: reached)?\.?$/i.test(message)) {
+		return TERMINAL_ERROR_CATEGORY.RATE_LIMIT;
+	}
+	if (conflictsWithRefusal(message)) return;
+	// A bridge login hint alone cannot prove the prompt was refused.
+	const failure = assistantFailure(assistant);
+	if (failure?.loginOnly) return;
+	const category = failure?.errorCategory;
 	if (category === TERMINAL_ERROR_CATEGORY.UNAVAILABLE && /^five_hour limit\b/i.test(message)) return TERMINAL_ERROR_CATEGORY.QUOTA;
 	if (confirmedRefusal(category)) return category;
 }
@@ -468,30 +508,43 @@ function retryableRefusal(assistant: AssistantMessage): TerminalErrorCategory | 
 interface ReviewerChain {
 	deadline: ReturnType<typeof reviewerDeadline>;
 	tried: Set<string>;
+	skipped: Map<string, { model: string; reason: TerminalErrorCategory; resetAt: number }>;
 	retry?: TerminalErrorCategory;
 }
 
 /** Only the owner's explicit steps can replace the primary, under one deadline. */
 export async function runInProcessReviewer(request: InProcessReviewerRequest, deps: InProcessReviewerDeps): Promise<InProcessReviewerOutcome> {
 	if (!request.fallbacks?.length) return reviewerAttempt(request, deps);
-	const cooldown = sharedCooldown();
-	const chain: ReviewerChain = { deadline: reviewerDeadline(request), tried: new Set() };
+	const shared = sharedCooldown();
+	const chain: ReviewerChain = { deadline: reviewerDeadline(request), tried: new Set(), skipped: new Map() };
+	const cooldown = {
+		available(model: string, at: number) {
+			const limit = shared.activeLimit(model, at);
+			if (limit) chain.skipped.set(model, { model: model.slice(0, 512), ...limit });
+			else chain.skipped.delete(model);
+			return !limit;
+		},
+	};
 	const now = deps.now ?? Date.now;
 	let last: InProcessReviewerOutcome | undefined;
 	try {
 		for (;;) {
 			const pick = pickModel(request.selection, request.fallbacks, { cooldown, now: now(), tried: chain.tried });
-			if (!pick?.model) return last ?? refuse(INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
-				`All configured models for ${request.routingKey} are cooling down.`, { fallbackTried: [] });
-			chain.tried.add(pick.model);
+			if (!pick?.model) {
+				const fallbackSkipped = [...chain.skipped.values()];
+				if (last) return fallbackSkipped.length ? { ...last, evidence: { ...last.evidence, fallbackSkipped } } : last;
+				return refuse(INPROCESS_REVIEWER_FAILURE.PROVIDER_FAILED,
+					`All configured models for ${request.routingKey} are cooling down.`, { fallbackTried: [], fallbackSkipped });
+			}
 			chain.retry = undefined;
-			last = await reviewerAttempt(pick.fallback ? { ...request, selection: pick.model, thinking: pick.thinking } : request, deps, chain);
+			const skippedPrimary = !last && pick.fallback ? request.selection : undefined;
+			last = await reviewerAttempt(pick.fallback ? { ...request, selection: pick.model, thinking: pick.thinking } : request, deps, chain, skippedPrimary);
 			if (!chain.retry) return last;
 		}
 	} finally { chain.deadline.dispose(); }
 }
 
-async function reviewerAttempt(request: InProcessReviewerRequest, deps: InProcessReviewerDeps, chain?: ReviewerChain): Promise<InProcessReviewerOutcome> {
+async function reviewerAttempt(request: InProcessReviewerRequest, deps: InProcessReviewerDeps, chain?: ReviewerChain, skippedPrimary?: string): Promise<InProcessReviewerOutcome> {
 	const began = performance.now();
 	let phase: "configuration" | "auth" | "completion" = "configuration";
 	let resolvedModel: Model<Api> | undefined, resolvedAssistant: AssistantMessage | undefined;
@@ -504,6 +557,7 @@ async function reviewerAttempt(request: InProcessReviewerRequest, deps: InProces
 	const snapshot = (): Record<string, unknown> => {
 		const evidence: Record<string, unknown> = { phase };
 		if (chain) evidence.fallbackTried = [...chain.tried];
+		if (chain?.skipped.size) evidence.fallbackSkipped = [...chain.skipped.values()];
 		/** Omit unavailable or invalid measurements rather than inventing a duration. */
 		const duration = (key: string, value: number | undefined) => {
 			if (typeof value === "number" && Number.isFinite(value) && value >= 0) evidence[key] = value;
@@ -530,6 +584,12 @@ async function reviewerAttempt(request: InProcessReviewerRequest, deps: InProces
 		return { ...outcome, evidence: finalEvidence };
 	};
 	try {
+		// A usage block skips primary authentication and dispatch, not configuration validation.
+		if (skippedPrimary !== undefined) {
+			const primary = resolveInProcessReviewerModel({ selection: skippedPrimary, routingKey: request.routingKey }, deps.registry);
+			if (primary.kind === "refused") return finish(primary);
+		}
+		chain?.tried.add(request.selection);
 		const resolved = resolveInProcessReviewerModel(request, deps.registry);
 		if (resolved.kind === "refused") return finish(resolved);
 		const { model, provider, providerId } = resolved;

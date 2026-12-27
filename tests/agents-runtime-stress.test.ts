@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { AGENT_MODE } from "../lib/agents-config.ts";
+import { AGENT_MODE, parseAgentDefinition } from "../lib/agents-config.ts";
 import { TASK_STATUS, TaskStore } from "../lib/agents-protocol.ts";
 import { AgentRunner, type TaskRequest } from "../lib/agents-runner.ts";
 
@@ -43,6 +47,31 @@ function request(): TaskRequest {
 		sessionDir: tmpdir(), resumeSessionPath: undefined, env: { GENTLE_PI_BACKGROUND_SUBAGENTS: "on" },
 	};
 }
+
+// The fixture heats Wasm at EOF, not through Undici. Outside Windows x64
+// Node 24.18.0 this is only a shutdown smoke test, not evidence for the flag.
+test("a settled RPC child exits cleanly on immediate EOF during Wasm tier-up", { timeout: 30_000 }, async t => {
+	let child: ChildProcess | undefined;
+	let stderr = "";
+	const runner = new AgentRunner(new TaskStore(), { maxConcurrency: 1, stallTimeoutMs: 15_000 }, {
+		pi: { command: process.execPath, args: ["tests/fixtures/agents-wasm-rpc.mjs"] },
+		spawn(command, args, options) {
+			child = spawn(command, args, options);
+			child.stderr?.on("data", chunk => { stderr = (stderr + chunk).slice(-512); });
+			return child;
+		},
+		now: Date.now,
+		schedule: (fn, ms) => { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); },
+	}, { askUser: async () => ({ cancelled: true }) });
+	t.after(() => {
+		if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+	});
+	const task = runner.run(request());
+	const done = await runner.waitFor(task.id);
+	assert.equal(done.status, TASK_STATUS.COMPLETED, done.error ?? stderr);
+	assert.equal(done.result, "settled");
+	assert.equal(child?.exitCode, 0, stderr);
+});
 
 function harness(t: test.TestContext, concurrency: number, overflow = false) {
 	const store = new TaskStore();
@@ -116,5 +145,105 @@ for (const count of [1, 3, 5, 10]) {
 		}
 		await verifyClosed(count);
 		t.diagnostic(JSON.stringify({ count, ms: Math.round(performance.now() - start), hostPeakKiB: process.resourceUsage().maxRSS }));
+	});
+}
+
+// The standard suite uses an offline namesake. To exercise an installed gentle-engram
+// extension instead, set GENTLE_TEST_ENGRAM_EXTENSION to its trusted absolute index.ts.
+// Its HTTP endpoint is an isolated loopback fixture, not a real Engram database.
+// On Windows with gentle-engram 0.1.8, the child can hit UV_HANDLE_CLOSING at
+// shutdown even on the baseline, after the result and ledger checks pass.
+// Keep the exit assertion strict: the default CI fixture cannot detect that crash.
+const resourceNames = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
+for (const scenario of ["allowed", "removed", "exact only", "exact plus read", "exact plus all resources"]) {
+	const resources = scenario.startsWith("exact");
+	const granted = scenario === "allowed";
+	const explicit = scenario === "exact plus read" ? ["read_mcp_resource"]
+		: scenario === "exact plus all resources" ? resourceNames : [];
+	const title = resources ? "Pi RPC worker enforces MCP resource grants: " : "Pi RPC worker keeps MCP excluded with direct mem_save ";
+	test(title + scenario, { timeout: 45_000 }, async t => {
+		const cwd = mkdtempSync(join(tmpdir(), "worker-memory-"));
+		const ledger = join(cwd, "observations.jsonl");
+		const companion = resources ? undefined : process.env.GENTLE_TEST_ENGRAM_EXTENSION;
+		const extensionPaths = [resolve("tests/fixtures/agents-memory-provider.mjs")];
+		const env: NodeJS.ProcessEnv = {
+			SystemRoot: process.env.SystemRoot, PATH: process.env.PATH, HOME: cwd, USERPROFILE: cwd,
+			APPDATA: cwd, LOCALAPPDATA: cwd, TMPDIR: cwd, TEMP: cwd, TMP: cwd,
+			PI_CODING_AGENT_DIR: join(cwd, "profile"), PI_OFFLINE: "1", PI_NO_LOCAL_LLM: "1",
+			ENGRAM_BIN: join(cwd, "no-engram"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(cwd, "no-git-config"),
+		};
+		let child: ChildProcess | undefined;
+		let stderr = "";
+		let server: Server | undefined;
+		t.after(async () => {
+			if (child && child.exitCode === null && child.signalCode === null) {
+				const exit = once(child, "exit");
+				child.kill("SIGKILL");
+				await exit;
+			}
+			server?.close();
+			rmSync(cwd, { recursive: true, force: true });
+		});
+		if (companion) {
+			assert.ok(isAbsolute(companion) && existsSync(companion));
+			server = createServer(async (req, res) => {
+				let body = "";
+				for await (const chunk of req) body += chunk;
+				const save = req.method === "POST" && req.url === "/observations";
+				if (save) appendFileSync(ledger, body + "\n");
+				res.writeHead(200, { "Content-Type": "application/json" });
+				res.end(JSON.stringify(save ? { id: 1, status: "offline-receipt" } : { ok: true, project: "fixture", cwd }));
+			});
+			server.listen(0, "127.0.0.1");
+			await once(server, "listening");
+			const address = server.address();
+			assert.ok(address && typeof address !== "string");
+			env.ENGRAM_URL = "http://127.0.0.1:" + address.port;
+			env.FIXTURE_COMPANION = "1";
+			extensionPaths.unshift(companion);
+		}
+		const file = resolve("assets/agents/gentle-ai-worker.md");
+		const agent = parseAgentDefinition(readFileSync(file, "utf8"), file, "global");
+		assert.ok("tools" in agent);
+		if (!granted) agent.tools = agent.tools.filter(name => name !== "mem_save");
+		if (resources) {
+			env.FIXTURE_RESOURCES = "1";
+			agent.tools.push("mcp__fixture__mem_save", ...explicit);
+		}
+		const cli = fileURLToPath(new URL("./cli.js", import.meta.resolve("@earendil-works/pi-coding-agent")));
+		const runner = new AgentRunner(new TaskStore(), { maxConcurrency: 1, stallTimeoutMs: 30_000 }, {
+			pi: { command: process.execPath, args: [cli] }, now: Date.now,
+			schedule: (fn, ms) => { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); },
+			spawn(command, args, options) {
+				child = spawn(command, args, options);
+				child.stderr?.on("data", chunk => { stderr = (stderr + chunk).slice(-512); });
+				return child;
+			},
+		}, { askUser: async () => ({ cancelled: true }) });
+		const task = runner.run({
+			agent, cwd, env, extensionPaths, noExtensions: true, mcpTools: ["mcp__fixture__mem_save"],
+			sessionDir: join(cwd, "sessions"), parentSessionId: "fixture", mode: AGENT_MODE.TASK,
+			model: { provider: "offline-memory", id: "fixture" }, prompt: "Execute only the offline memory probe.",
+			label: undefined, context: undefined, resumeSessionPath: undefined, thinking: undefined,
+		});
+		const done = await runner.waitFor(task.id);
+		assert.equal(done.status, TASK_STATUS.COMPLETED, done.error ?? stderr);
+		if (resources) {
+			assert.deepEqual(JSON.parse(done.result!), {
+				nested: true, registered: explicit, attempted: resourceNames, succeeded: explicit,
+			});
+			const writes = existsSync(ledger)
+				? readFileSync(ledger, "utf8").trim().split("\n").map(row => JSON.parse(row).name) : [];
+			assert.deepEqual(writes.sort(), [...explicit].sort());
+		} else {
+			assert.deepEqual(JSON.parse(done.result!), { attempted: true, receipt: granted, direct: granted, nested: false, registered: [] });
+			if (granted) {
+				const rows = readFileSync(ledger, "utf8").trim().split("\n");
+				assert.equal(rows.length, 1);
+				assert.equal(JSON.parse(rows[0]!).content, "worker-marker");
+			} else assert.equal(existsSync(ledger), false);
+		}
+		// A settled task can otherwise mask a crashing RPC child.
+		assert.equal(child?.exitCode, 0, stderr);
 	});
 }

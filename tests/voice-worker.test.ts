@@ -614,3 +614,54 @@ test("a failing partial decode keeps the session alive until the final decode", 
 	await h.done;
 	assert.deepEqual(h.messages[h.messages.length - 1], { schema: SCHEMA, type: "error", code: "decode" });
 });
+
+test("Desktop exits instead of keeping a worker whose stream failed to close", async (t) => {
+	const h = harness(t);
+	h.send(startRequest(h.paths, { type: "start-desktop", partials: true }));
+	await h.waitFor(() => h.types().includes("recording"));
+	h.streams[0]!.options.onData(interleaved(6000, 2, () => 1000));
+	h.streams[0]!.close = async () => { throw new Error("private device detail"); };
+	h.send({ schema: SCHEMA, type: "stop" });
+	await h.done;
+	assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "error", code: "capture" });
+	assert.equal(h.exitCode(), 1);
+});
+
+test("a warm Desktop worker still rejects a changed model before decoding again", async (t) => {
+	const h = harness(t);
+	const start = startRequest(h.paths, { type: "start-desktop", partials: true });
+	h.send(start);
+	await h.waitFor(() => h.types().includes("recording"));
+	h.streams[0]!.options.onData(interleaved(6000, 2, () => 1000));
+	h.send({ schema: SCHEMA, type: "stop" });
+	await h.waitFor(() => h.types().includes("result"));
+	const tokens = join(h.paths.modelRoot, "tokens.txt");
+	writeFileSync(tokens, Buffer.alloc(readFileSync(tokens).length));
+	h.send(start);
+	await h.done;
+	assert.equal(h.messages.at(-1)!.code, "model-invalid");
+	assert.deepEqual(h.streams.map(stream => stream.closes), [1, 1]);
+	assert.equal(h.recognizers[0]!.decodes, 1);
+});
+
+test("Desktop opens each take separately but constructs one recognizer", async (t) => {
+	const h = harness(t);
+	const start = startRequest(h.paths, { type: "start-desktop", partials: true });
+	for (const i of [0, 1]) {
+		h.send(start);
+		await h.waitFor(() => h.types().filter(type => type === "recording").length === i + 1);
+		if (i) {
+			h.streams[0]!.options.onData(interleaved(6000, 2, () => 900));
+			h.streams[0]!.options.onError({ code: "late" });
+		}
+		h.streams[i]!.options.onData(interleaved(6000, 2, () => 1000 + i));
+		h.send({ schema: SCHEMA, type: "stop" });
+		await h.waitFor(() => h.types().filter(type => type === "result").length === i + 1);
+		assert.deepEqual(h.streams.map(stream => stream.closes), Array(i + 1).fill(1));
+	}
+	assert.equal(h.recognizers.length, 1);
+	assert.deepEqual(h.recognizers[0]!.waves.map(w => [w.samples.length, w.samples[0]]), [[2000, 1000 / 32768], [2000, 1001 / 32768]]);
+	h.input.emit("end");
+	await h.done;
+	assert.equal(h.exitCode(), 0);
+});

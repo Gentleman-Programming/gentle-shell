@@ -998,18 +998,30 @@ function assertProbeReaped(path: string) {
 	assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "owned probe must be reaped before the parent returns");
 }
 
+// Runs the production process check with a 3 s deadline instead of its own, which it
+// prints first. Only this fixture process is patched; production has no such switch.
+function shortDeadline(root: string) {
+	const preload = join(root, "short-deadline.mjs");
+	writeFileSync(preload, `import cp from 'node:child_process';\nimport { syncBuiltinESMExports } from 'node:module';\nconst { spawnSync } = cp;\ncp.spawnSync = (command, args, options) => {\nconsole.log(\`deadline=\${options.timeout} signal=\${options.killSignal}\`);\nreturn spawnSync(command, args, { ...options, timeout: options.timeout && 3000 });\n};\nsyncBuiltinESMExports();\n`);
+	return ["--import", pathToFileURL(preload).href];
+}
+
 posixTest("production shell deadline rejects TERM-ignored acquired Node and cleans owned tooling", async () => {
 	const f = fixture();
 	try {
 		f.addPnpm(); f.wizard();
 		writeFileSync(join(f.home, "unrelated.txt"), "preserve");
 		const { probe, pid } = termIgnoringProbe(f.root, "v24.21.0");
+		// The watchdog finds sleep on PATH: record the 10 s production deadline, wait 3 s.
+		const deadline = join(f.root, "deadline");
+		f.executable("sleep", `if [ "$1" = 10 ]; then printf 10 > '${deadline}'; set -- 3; fi\nexec '${systemUtility("sleep")}' "$@"`);
 		const result = await guardedFixture("/bin/sh", [join(f.bundle, "scripts/bootstrap.sh")], {
 			PATH: f.bin, HOME: f.home, NODE_PROBE_SCRIPT: probe, PROBE_PID: pid,
 		}, 13000);
 		assert.equal(result.guardKilled, false, `shell required outer SIGKILL after ${result.elapsed}ms`);
 		assert.equal(result.status, 1);
 		assert.equal(result.signal, null);
+		assert.equal(readFileSync(deadline, "utf8"), "10", "the production probe deadline is 10 s");
 		assert.match(result.stderr, /Acquired Node cannot execute/);
 		assert.doesNotMatch(result.stdout, /wizard-child/);
 		assertProbeReaped(pid);
@@ -1021,7 +1033,7 @@ posixTest("production shell deadline rejects TERM-ignored acquired Node and clea
 function productionPnpmRunner(root: string, home: string, bin: string) {
 	const runner = join(root, "production-pnpm-runner.mjs");
 	// Inject only verified-byte transport/digest, not the production process adapter.
-	writeFileSync(runner, `import { artifactFor, ensurePnpm } from ${JSON.stringify(pathToFileURL(helper).href)};\ntry {\nawait ensurePnpm({ tools: ${JSON.stringify(home)}, env: { PATH: ${JSON.stringify(bin)}, PROBE_PID: process.env.PROBE_PID }, nodeVersion: '24.21.0', adapters: {\ndownload: async () => Buffer.from('verified fixture'),\ndigest: () => Buffer.from(artifactFor('pnpm').integrity.slice(7), 'base64'),\n} });\nconsole.log('unexpected acquisition success');\n} catch { console.error('acquisition rejected'); process.exitCode = 1; }\n`);
+	writeFileSync(runner, `import { artifactFor, ensurePnpm } from ${JSON.stringify(pathToFileURL(helper).href)};\ntry {\nawait ensurePnpm({ tools: ${JSON.stringify(home)}, env: { PATH: ${JSON.stringify(bin)}, PROBE_PID: process.env.PROBE_PID }, nodeVersion: '24.21.0', adapters: {\ndownload: async () => Buffer.from('verified fixture'),\ndigest: () => Buffer.from(artifactFor('pnpm').integrity.slice(7), 'base64'),\n} });\nconsole.log('unexpected acquisition success');\n} catch (error) { console.error('acquisition rejected: ' + error.message); process.exitCode = 1; }\n`);
 	return runner;
 }
 posixTest("production Node process deadline rejects TERM-ignored tar and cleans owned staging", async () => {
@@ -1030,12 +1042,12 @@ posixTest("production Node process deadline rejects TERM-ignored tar and cleans 
 		writeFileSync(join(f.home, "unrelated.txt"), "preserve");
 		const { probe, pid } = termIgnoringProbe(f.root, "package/");
 		f.executable("tar", `exec '${node}' '${probe}'`);
-		const result = await guardedFixture(node, [productionPnpmRunner(f.root, f.home, f.bin)], { PROBE_PID: pid }, 18000);
+		const result = await guardedFixture(node, [...shortDeadline(f.root), productionPnpmRunner(f.root, f.home, f.bin)], { PROBE_PID: pid }, 18000);
 		assert.equal(result.guardKilled, false, `Node process check required outer SIGKILL after ${result.elapsed}ms`);
 		assert.equal(result.status, 1);
 		assert.equal(result.signal, null);
-		assert.match(result.stderr, /acquisition rejected/);
-		assert.doesNotMatch(result.stdout, /unexpected acquisition success/);
+		assert.equal(result.stdout, "deadline=15000 signal=SIGKILL\n", "the production process deadline is 15 s");
+		assert.match(result.stderr, /acquisition rejected: pnpm verified acquisition failed; no installation completed/);
 		assertProbeReaped(pid);
 		assert.deepEqual(readdirSync(f.home), ["unrelated.txt"]);
 		assert.equal(readFileSync(join(f.home, "unrelated.txt"), "utf8"), "preserve");
@@ -1095,19 +1107,19 @@ test("Go has no descriptor for other targets", () => {
 // The Engram release the bundled install ships (S9), from its checksums.txt and
 // the GitHub asset digests; every archive was downloaded and re-hashed.
 const engramPins = {
-	"darwin-arm64": ["darwin_arm64.tar.gz", "f96e08db8f47ca49ebc034eba30e468db81eb56df98f9bf21a73366b510695e4", 8001813],
-	"darwin-x64": ["darwin_amd64.tar.gz", "d35623443a5d85e8f78338cda5d0bb73b2f7ec6217a57e4abb71904a3e0d6287", 8488340],
-	"linux-x64": ["linux_amd64.tar.gz", "8db9d5db1c1574b8b830aac4ffbe86c024014aed6b9a3f0406ac3361a152cdf0", 8365851],
-	"linux-arm64": ["linux_arm64.tar.gz", "cdbbcb68d3e842d3e52e27edccef55e6fe98ce3cdbc90cd79894323b029efb50", 7712574],
-	"win32-x64": ["windows_amd64.zip", "515a716ce966202058d4b9f310626fde72583cfc64ccefbf0dcc81456260089c", 8582764],
-	"win32-arm64": ["windows_arm64.zip", "01e4f5dab2f941cf810d1373e7c6998c014499bee9c2d5783e34da94c70ac7f2", 7780232],
+	"darwin-arm64": ["darwin_arm64.tar.gz", "15a48f57596e7b31d409c7e0f4a73e442ee88eee18bb8b16eae26a5c6dd15ee0", 8270830],
+	"darwin-x64": ["darwin_amd64.tar.gz", "ac3e29c2f44c7d3304b4cad306ec41876373b3cd2298941fc1cb9b7b82a18e2d", 8784398],
+	"linux-x64": ["linux_amd64.tar.gz", "aaea383d0c99e7c134718c79326c748891672d1387b6e42c1e429ed00aa3eb98", 8677102],
+	"linux-arm64": ["linux_arm64.tar.gz", "dd22b881e94f06285081b69ee9ea4d9f3a4655d23353b3879de614cbf1b2c68a", 7988948],
+	"win32-x64": ["windows_amd64.zip", "0501c0cb652da3db99ce29ca4064651641e1b8e58473f7aaab95bdf1bcad9765", 8955396],
+	"win32-arm64": ["windows_arm64.zip", "71b8eaa68209bb8023eb363833645e6a8acd1bbde0571f77971cffd2d151af2d", 8111708],
 } as const;
 test("fixed Engram descriptors are the GitHub release archives and checksums, and nothing else", () => {
 	for (const [target, [suffix, sha256, size]] of Object.entries(engramPins)) {
 		const [platform, arch] = target.split("-");
 		const artifact = artifactFor("engram", platform, arch);
-		assert.equal(artifact.version, "3.7.2");
-		assert.equal(artifact.url, `https://github.com/Gentleman-Programming/engram/releases/download/v3.7.2/engram_3.7.2_${suffix}`);
+		assert.equal(artifact.version, "3.9.0");
+		assert.equal(artifact.url, `https://github.com/Gentleman-Programming/engram/releases/download/v3.9.0/engram_3.9.0_${suffix}`);
 		assert.equal(artifact.integrity, `sha256-${sha256}`);
 		assert.deepEqual([artifact.size, artifact.maxBytes], [size, size]);
 		// GitHub serves release assets from its asset hosts.

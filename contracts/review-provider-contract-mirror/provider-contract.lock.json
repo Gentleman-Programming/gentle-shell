@@ -1,15 +1,16 @@
 {
   "schema": "gentle-pi.review-provider-contract-mirror-lock/v1",
   "acquisition": "field-test-local",
-  "contract_semver": "1.7.0",
+  "contract_semver": "1.8.0",
   "source": {
-    "kind": "tree"
+    "kind": "archive",
+    "archive_sha256": "540e986d42866f12a63e40ca33731f5fe88cbf16f1d655991e64b021e8a319f6"
   },
-  "tree_sha256": "1f7e6cf9d1e66fb37e81f7dd8d08472357cf141c369357345c6bc6f68d004192",
+  "tree_sha256": "0330b14a6d783d198f785ae82b82605f218870cb004f14319db24a302210db07",
   "entries": {
     "README.md": "3a655c2f19aee02636da062f0cae7a189b7e5f691c8ba8010f2ed50e5d8e8d70",
-    "manifest.json": "881d583551d8ebf67ca6cb268e02f5bd24913788a3373a75c38da45e6fd89530",
-    "orchestration/pi.md": "b3b8499808ff5b8964c2b89f4e6550a7a62fd7f8fb36d68a27f26d2aa52fe78c",
+    "manifest.json": "ea2da709a4d15c1d788cd789acbf2cd474ac7ef0c85fb74d9cf9b4d552740adc",
+    "orchestration/pi.md": "c3da02920ad49c6e6d06045af8a0856003e6f95db91f0b8652ffb7cd30a1e3dc",
     "routing/pi.md": "9e38df86c6733672c5b07e3cf6727da254395c8c5d43c1c742d9eae305fc7be4",
     "schemas/lens.schema.json": "fb4b03ef18925c0ad9e804ecea50c30037fa9cb947a7e45ffa8fe0d6693177ab",
     "schemas/refuter.schema.json": "36f8267c6c3f04600b8f1cb77df70d90858611af822cc81922efd6b3502fb646",
@@ -19,8 +20,8 @@
     "vectors/targeted-validator.json": "7b5a5165e3a913863fb98d2ba5387811860c21333b5c37e6ed3b4e0d121cf2fa"
   },
   "generated": {
-    "generated/provider-capabilities.baseline.json": "d23b31c02d49c7034fd54867ebe5b45f208673c07656870fa6223870380df502",
-    "generated/provider-roles.baseline.json": "a5008bca26ca1b30444ccbdad1e88589e22f0ab7e1dade531ddf54adbcd72a64"
+    "generated/provider-capabilities.baseline.json": "5da9814606e8dc8ed7021bc111d30f85770aab63acb0c9c271f38adf794c8ff0",
+    "generated/provider-roles.baseline.json": "ef5451cc63e515fe2cbe8e2c34b27e4ac0b5856f22ce4234f9f2c9686a5e9e52"
   },
   "runtimes": [
     "claude-code",

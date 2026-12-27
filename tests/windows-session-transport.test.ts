@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { Socket } from "node:net";
 import test from "node:test";
 import { FIXED_WINDOWS_POWERSHELL, WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionTransportHost, isWindowsSessionBootstrapDiagnosticCode, parseWindowsHostFrame, parseWindowsHostNotification } from "../lib/windows-session-transport.ts";
-import { SessionPresenceError, type PresenceRecord } from "../lib/agents-session-transport.ts";
+import { ActiveSessionClientError, encodeAckFrame, SessionPresenceError, type PresenceRecord } from "../lib/agents-session-transport.ts";
 
 class FakeTransportChild extends EventEmitter {
 	stdin = Object.assign(new EventEmitter(), { writable: true, endCalls: 0, write: (line: string, callback: (error?: Error) => void) => { this.lines.push(line); callback(); return true; }, end: () => { this.stdin.endCalls++; } });
@@ -973,5 +973,15 @@ test("Windows bootstrap stderr listeners do not accumulate across repeated host 
 		assert.equal(child.stderr.listenerCount("data"), 0);
 		assert.equal(child.stderr.listenerCount("error"), 0);
 		assert.equal(child.stdout.listenerCount("data"), 0);
+	}
+});
+
+test("the Windows client reads a busy ack as a paused sender and any other refusal as a rejection", async () => {
+	for (const [error, code] of [["busy", "remote_paused"], ["rejected", "remote_rejected"], ["timeout", "remote_rejected"]] as const) {
+		const socket = new Socket();
+		(socket as unknown as { write: () => boolean }).write = () => { setImmediate(() => { socket.emit("data", encodeAckFrame({ version: 1, kind: "ack", id: "ack-1", accepted: false, error })); socket.emit("end"); }); return true; };
+		const registry = { resolve: async () => ({ version: 1, sessionId: "recipient", endpoint: "fake", createdAt: 1 }) };
+		const client = new WindowsActiveSessionClient(registry as never, "sender", { connect: () => { setImmediate(() => socket.emit("connect")); return socket; } });
+		await assert.rejects(client.sendNotification("recipient", "hello", { id: "ack-1" }), (failure: unknown) => failure instanceof ActiveSessionClientError && failure.code === code, error);
 	}
 });

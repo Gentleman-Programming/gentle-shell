@@ -11,7 +11,7 @@ import { VOICE_TARGETS, type VoiceModelManifest, type VoiceNpmPackage, type Voic
 import { installVoiceModel, installVoiceRuntime, voiceComponentPath, type VoiceFetch } from "../lib/voice-install.ts";
 import { createVoiceSession, VOICE_WORKER_SCHEMA, VoiceSessionError, type VoiceSessionOptions, type VoiceSessionState, type VoiceWorkerSpawnOptions } from "../lib/voice-session.ts";
 
-// The voice session (S1-S3) owns one worker process per dictation. Most tests
+// A voice session owns one worker, reusable only by Desktop. Most tests
 // replace the process with a scripted fake; the last ones run the real
 // scripts/voice-worker.cjs against fake capture and recognizer modules that the
 // real installer placed in an owned scratch voice home. No native module,
@@ -446,6 +446,51 @@ test("the real worker process records and transcribes through fake installed mod
 	await cancelled.cancel();
 	assert.equal(cancelled.state, "finished");
 	await rejectsWith(cancelled.stop(), "cancelled");
+});
+
+test("the real Desktop worker resumes after a recording limit and cancels the next take", { skip: !hostTarget }, async (t) => {
+	const fixture = await installFixture(t, hostTarget!);
+	let finished!: () => void;
+	const limited = new Promise<void>(resolve => { finished = resolve; });
+	const session = createVoiceSession({
+		target: fixture.target,
+		voiceHome: fixture.voiceHome,
+		manifests: fixture.manifests,
+		onStateChange: state => { if (state === "finished") finished(); },
+	});
+	t.after(() => session.dispose());
+	await session.startDesktop(1000);
+	await limited;
+	assert.deepEqual(await session.stop(), { text: "fake transcript", truncated: true });
+	await session.startDesktop(120000);
+	await session.cancel();
+	await rejectsWith(session.stop(), "cancelled");
+	assert.equal(session.canResume(fixture.target), false);
+});
+
+test("Desktop reuses one child across takes, refreshes the limit and disposes the idle worker", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const partials: string[] = [];
+	const run = scripted(fixture, { onPartial: text => partials.push(text) });
+	for (const i of [0, 1]) {
+		const limit = (i + 1) * 1000;
+		const starting = run.session.startDesktop(limit);
+		await run.until(() => run.worker()?.received.length === 2 * i + 1);
+		const worker = run.worker();
+		assert.equal(worker.received.at(-1)!.type, "start-desktop");
+		assert.equal(worker.received.at(-1)!.maxRecordingMs, limit);
+		worker.say({ type: "recording" });
+		await starting;
+		worker.say({ type: "partial", text: String(i) });
+		const stopping = run.session.stop();
+		worker.say({ type: "result", text: String(i), truncated: false });
+		assert.deepEqual(await stopping, { text: String(i), truncated: false });
+		assert.equal(run.session.canResume(fixture.target), true);
+	}
+	assert.deepEqual(partials, ["0", "1"]);
+	assert.equal(run.launches.length, 1);
+	await run.session.dispose();
+	assert.equal(run.worker().exited, true);
 });
 
 // ---- Live partials (S3) ----

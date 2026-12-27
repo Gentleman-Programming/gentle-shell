@@ -20,7 +20,7 @@ function destination(sentence: string) {
 	// A labeled path may contain spaces even when the author omitted quotes.
 	const unquoted = value.split(/[,;]/, 1)[0].trim().replace(/\.$/, "");
 	const path = nativeRootSpelling(quoted?.[2] ?? unquoted);
-	if (isAbsolute(path)) return { path, root: !!(root || name) };
+	if (isAbsolute(path)) return { path, root: !!(root || name), quoted: !!quoted };
 }
 
 export function requireDelegationSelector(cwd: string, resolveWorktree: WorktreeResolver, ...instructions: (string | undefined)[]): void {
@@ -35,6 +35,8 @@ export function requireDelegationSelector(cwd: string, resolveWorktree: Worktree
 			parent ??= resolveWorktree(cwd, cwd)?.root ?? cwd;
 			const delta = relative(parent, target.path);
 			if (!delta) continue;
+			// Without quotes, what follows the parent's own path is prose or shell.
+			if (!target.quoted && /^[\\/]?\s/.test(target.path.slice(parent.length)) && !relative(parent, target.path.slice(0, parent.length))) continue;
 			// A subdirectory may be local unless explicitly named as another root.
 			if (target.root || delta === ".." || delta.startsWith(`..${sep}`) || isAbsolute(delta)) {
 				throw new Error("The task names a different workspace. Set workspace_root for a linked worktree or repository_root for an independent repository (interactive consent required).");

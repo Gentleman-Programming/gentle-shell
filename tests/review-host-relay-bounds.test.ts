@@ -15,8 +15,12 @@ test("the installed Pi contract explains how to acknowledge a bound reviewer for
 	const root = join(import.meta.dirname, "..", PROVIDER_CONTRACT_MIRROR_ROOT);
 	const lock = JSON.parse(readFileSync(join(root, PROVIDER_CONTRACT_LOCK_FILE), "utf8"));
 	const pi = readFileSync(join(root, `v${lock.contract_semver}`, "bundle", "orchestration", "pi.md"), "utf8");
-	assert.match(pi, /reviewerRunAcknowledged: true.*reviewerForecastId.*cost_forecast\.forecast_id/);
-	assert.match(pi, /omit `reviewerForecastId` when no ID is issued/);
+	const guidance = pi.replace(/\s+/g, " ");
+	assert.ok(guidance.includes(
+		"then resubmit the same exact binding with `reviewerRunAcknowledged: true`. " +
+		"If issued, set `reviewerForecastId` to the current `cost_forecast.forecast_id`; " +
+		"omit `reviewerForecastId` when no ID is issued.",
+	), "Pi must acknowledge the same binding, relay the current forecast ID only if issued, and omit it otherwise");
 });
 
 // The relay's first argument is "review": use that as the Node entrypoint

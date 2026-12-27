@@ -1,18 +1,20 @@
 "use strict";
 // Voice dictation worker (S1-S3). lib/voice-session.ts runs this file as its own
-// Node process, so capture callbacks, the blocking recognizer load and the decode
-// never run inside Gentle AI. It speaks JSON lines: stdin receives a `start`
+// Node process, so capture callbacks, the recognizer load and the decode never
+// run inside Gentle AI. It speaks JSON lines: stdin receives a `start`
 // request, then `stop` or `cancel`; stdout carries `recording`, `transcribing`,
 // and one final `result` or `error`. Errors carry a closed code only, never a
 // message, path or native error text. Desktop sends `start-desktop` per take;
-// only a successful take leaves a recognizer waiting for the next request.
+// only a successful take leaves a recognizer waiting for the next request, and
+// only when its microphone closed: otherwise the worker exits after the result.
 //
 // Capture starts as soon as the runtime files pass validation and node-cpal is
 // loaded, so the first words are recorded. The model digests are then verified
 // while recording, by streamed hashing that never blocks capture for long.
-// sherpa-onnx and the model are loaded only after every digest matched and stop
-// arrived; their synchronous load would stall capture callbacks. A mismatch
-// found while recording ends the session with model-invalid at once.
+// sherpa-onnx and the model are loaded only after every digest matched. Their
+// load and every decode are asynchronous, because this thread also receives the
+// capture callbacks: blocking it drops audio. A mismatch found while recording
+// ends the session with model-invalid at once.
 //
 // The optional native packages are loaded only after the files they come from
 // pass validation, and only from the roots in the start request, which the
@@ -50,6 +52,15 @@ const QUIET_RMS = 0.005; // About -46 dBFS on normalized mono audio.
 // never while a previous decode is still running.
 const PARTIAL_INTERVAL_MS = 1500;
 const PARTIAL_MIN_NEW_SECONDS = 1.2;
+// No decode gets more audio than this. Longer audio is cut at its quietest
+// moment, searched from the minimum on, and each segment is decoded only once.
+const SEGMENT_SECONDS = 10;
+const SEGMENT_MIN_SECONDS = 5;
+const CUT_WINDOW_SECONDS = 0.2;
+// Shown where capture dropped audio: after an overflow, a buffer captured this
+// much later than the previous one ended starts after a gap.
+const GAP_MARK = "…";
+const GAP_NS = 100_000_000n;
 const SAFE_SEGMENT = /^[A-Za-z0-9@_][A-Za-z0-9._@+-]*$/;
 // Integer formats are scaled to [-1, 1]; unsigned formats are centred first.
 const SAMPLE_FORMATS = {
@@ -201,7 +212,18 @@ class DesktopSilence {
 	}
 }
 
-// Collects interleaved device frames as mono samples at the device rate.
+// True when every 20 ms window is quiet, so one short word is never averaged away.
+function isQuiet(samples, sampleRate) {
+	const size = Math.round(sampleRate / 50);
+	for (let from = 0; from < samples.length; from += size) {
+		const window = samples.subarray(from, from + size);
+		if (window.reduce((energy, sample) => energy + sample * sample, 0) >= window.length * QUIET_RMS ** 2) return false;
+	}
+	return true;
+}
+
+// Collects interleaved device frames as mono samples at the device rate, and
+// holds them until their text is settled. `length` counts every captured sample.
 class MonoRecorder {
 	constructor(config, maxSamples, stopOnSilence) {
 		if (stopOnSilence) this.silence = new DesktopSilence(config.sampleRate);
@@ -210,10 +232,21 @@ class MonoRecorder {
 		this.maxSamples = maxSamples;
 		this.chunks = [];
 		this.length = 0;
+		this.released = 0;
+		// Set once this take reported dropped audio. The report can overtake
+		// buffers captured earlier, so capture times tell where audio is missing.
+		this.overflowed = false;
+		this.capturedUntil = undefined;
+		// Positions, in captured samples, that dropped audio precedes.
+		this.gaps = [];
 	}
 
-	append(data) {
-		const { channels } = this.config;
+	append(data, captureTime) {
+		const { channels, sampleRate } = this.config;
+		if (typeof captureTime === "bigint") {
+			if (this.overflowed && this.capturedUntil !== undefined && captureTime - this.capturedUntil >= GAP_NS) this.gaps.push(this.length);
+			this.capturedUntil = captureTime + BigInt(Math.round((data.length / channels / sampleRate) * 1e9));
+		}
 		const { offset, scale } = this.format;
 		const frames = Math.min(Math.floor(data.length / channels), this.maxSamples - this.length);
 		const mono = new Float32Array(frames);
@@ -233,26 +266,59 @@ class MonoRecorder {
 		return this.length === this.maxSamples ? "limit" : undefined;
 	}
 
-	samples() {
-		const all = new Float32Array(this.length);
-		let at = 0;
-		for (const chunk of this.chunks) {
-			all.set(chunk, at);
-			at += chunk.length;
-		}
-		this.chunks = [];
-		return all;
+	get pending() {
+		return this.length - this.released;
 	}
 
-	// Non-destructive read for live partial decodes: capture keeps growing.
-	snapshot() {
-		const all = new Float32Array(this.length);
+	// Copies the first `count` unsettled samples.
+	read(count) {
+		const part = new Float32Array(count);
 		let at = 0;
 		for (const chunk of this.chunks) {
-			all.set(chunk, at);
-			at += chunk.length;
+			if (at === count) break;
+			const piece = chunk.subarray(0, count - at);
+			part.set(piece, at);
+			at += piece.length;
 		}
-		return all;
+		return part;
+	}
+
+	// Drops the first `count` unsettled samples; true when that reaches a gap.
+	release(count) {
+		this.released += count;
+		let whole = 0;
+		while (count >= this.chunks[whole]?.length) count -= this.chunks[whole++].length;
+		this.chunks.splice(0, whole);
+		if (count > 0) this.chunks[0] = this.chunks[0].subarray(count);
+		if (this.released !== this.gaps[0]) return false;
+		this.gaps.shift();
+		return true;
+	}
+
+	// The next segment to settle: up to the next gap or, when that is too long,
+	// cut at the centre of its quietest window. Undefined while everything
+	// unsettled fits in one decode.
+	nextSegment() {
+		const { sampleRate } = this.config;
+		const count = (this.gaps[0] ?? this.length) - this.released;
+		if (count <= sampleRate * SEGMENT_SECONDS) return this.gaps.length > 0 ? this.read(count) : undefined;
+		const audio = this.read(sampleRate * SEGMENT_SECONDS);
+		const width = Math.round(sampleRate * CUT_WINDOW_SECONDS);
+		const first = sampleRate * SEGMENT_MIN_SECONDS;
+		let energy = 0;
+		let quietest = Infinity;
+		let cut = 0;
+		for (let end = first; end < audio.length; end++) {
+			energy += audio[end] ** 2;
+			const start = end - width + 1;
+			if (start < first) continue;
+			if (energy < quietest) {
+				quietest = energy;
+				cut = start + Math.floor(width / 2);
+			}
+			energy -= audio[start] ** 2;
+		}
+		return audio.slice(0, cut);
 	}
 }
 
@@ -287,19 +353,24 @@ class WorkerSession {
 		this.exit = exit;
 		this.state = "waiting";
 		this.stream = undefined;
+		// Set once closing the stream failed, so its device may still be open.
+		this.closeFailed = false;
 		this.recorder = undefined;
 		this.request = undefined;
 		// Settles once every model digest matched; rejects with model-invalid.
 		this.modelVerified = undefined;
 		this.verification = new AbortController();
 		this.truncated = false;
-		// Live partials (S3): chunked re-decode of the accumulated audio while
-		// recording, only when the parent asked for them.
+		// Live partials (S3): decoding while recording, only when the parent
+		// asked for them.
 		this.partials = false;
 		this.recognizer = undefined;
 		this.partialTimer = undefined;
-		this.partialBusy = false;
+		// The live pass in flight, if any; never rejects.
+		this.livePass = undefined;
 		this.lastPartialSamples = 0;
+		// Final text of the segments already decoded and released.
+		this.settledText = "";
 	}
 
 
@@ -316,7 +387,8 @@ class WorkerSession {
 		await this.closeStream();
 		this.recorder = undefined;
 		if (final) this.send(final);
-		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text) {
+		// Never park a worker whose device may still be open: exiting releases it.
+		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text && !this.closeFailed) {
 			this.exit(0, { request: this.request, recognizer: this.recognizer });
 		} else {
 			this.exit(final?.type === "error" ? 1 : 0);
@@ -330,8 +402,9 @@ class WorkerSession {
 		try {
 			await stream.close();
 		} catch {
-			// Never park a worker whose device may still be open.
-			if (this.state === "transcribing" && this.request.type === "start-desktop") fail("capture");
+			// Some devices cannot pause and always reject. The captured audio is
+			// complete all the same, so the take goes on.
+			this.closeFailed = true;
 		}
 	}
 
@@ -402,7 +475,7 @@ class WorkerSession {
 	}
 
 	// Loads sherpa-onnx and the recognizer; only called once the model verified.
-	loadRecognizer() {
+	async loadRecognizer() {
 		const { request } = this;
 		const fromModel = (role) => path.join(request.model.root, request.model.files[role].name);
 		let asr;
@@ -412,7 +485,7 @@ class WorkerSession {
 			fail("runtime-load");
 		}
 		try {
-			return new asr.OfflineRecognizer({
+			return await asr.OfflineRecognizer.createAsync({
 				featConfig: { sampleRate: TARGET_RATE, featureDim: 80 },
 				modelConfig: {
 					transducer: { encoder: fromModel("encoder"), decoder: fromModel("decoder"), joiner: fromModel("joiner") },
@@ -443,22 +516,24 @@ class WorkerSession {
 			throw error instanceof WorkerFailure ? error : new WorkerFailure("unsupported-input");
 		}
 		const maxSamples = Math.ceil((config.sampleRate * maxRecordingMs) / 1000);
-		this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence);
+		const recorder = (this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence));
 		try {
 			// The native layer holds the stream weakly; this session keeps it alive.
 			this.stream = await convenience.createInputStream({
 				deviceId: device.deviceId,
 				config,
-				onData: (data) => this.onData(data),
-				// A buffer underrun or overrun drops some audio but the stream keeps
-				// running; WASAPI reports one at start on some devices.
+				onData: (data, info) => this.onData(data, info),
+				// A buffer underrun or overrun, or a full callback queue, drops some
+				// audio but the stream keeps running; WASAPI reports an XRUN at start
+				// on some devices.
 				onError: (error) => {
-					if (isRecord(error) && error.code === "XRUN") return;
+					if (error?.code === "INPUT_OVERFLOW") recorder.overflowed = true;
+					if (isRecord(error) && ["XRUN", "INPUT_OVERFLOW"].includes(error.code)) return;
 					void this.fail(new WorkerFailure("capture"));
 				},
 				autoStart: true,
-				// Partial decodes block this loop briefly; a deeper queue keeps
-				// capture from overrunning while a partial is decoding.
+				// Preparing live audio still takes this loop a few milliseconds, more on
+				// a loaded machine; a deeper queue keeps capture from overrunning.
 				queueCapacityBuffers: this.partials ? 512 : 64,
 			});
 		} catch {
@@ -473,44 +548,96 @@ class WorkerSession {
 		}
 	}
 
-	// Live partials: once the model verified, re-decode the accumulated audio
-	// every cadence window and report the text so far. A partial failure is
-	// dropped: the final decode is the one that reports errors.
-	schedulePartial() {
+	// Decodes at most one segment of audio. Only called once the model verified,
+	// and never while another load or decode is in flight.
+	async decode(captured) {
+		const { sampleRate } = this.recorder.config;
+		// Only a gap leaves a piece this short.
+		if (captured.length < sampleRate * MIN_SECONDS) return "";
+		const samples = resample(captured, sampleRate);
+		this.recognizer ??= await this.loadRecognizer();
+		// The session ended during the load: start no work nobody waits for.
+		if (this.state === "ended") fail("decode");
+		let text;
+		try {
+			const stream = this.recognizer.createStream();
+			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
+			text = (await this.recognizer.decodeAsync(stream))?.text;
+		} catch {
+			fail("decode");
+		}
+		if (typeof text !== "string") fail("decode");
+		return text.trim();
+	}
+
+	// Decodes the next due segment for good; false when none is due. A failure
+	// leaves its audio unsettled. Capture may grow meanwhile, and stop may
+	// arrive: the segment counts all the same.
+	async settleSegment() {
+		const { recorder } = this;
+		const segment = recorder.nextSegment();
+		if (!segment) return false;
+		const text = await this.decode(segment);
+		if (this.state === "ended") return false;
+		this.settledText = this.withSettled(text);
+		// One mark per gap, in place of the punctuation the model put at the cut.
+		if (recorder.release(segment.length)) {
+			this.settledText = this.settledText.replace(/[.,;:…]+$/, "") + GAP_MARK;
+			// The mark is new text to show, even if only quiet follows.
+			this.lastPartialSamples = Math.min(this.lastPartialSamples, recorder.released - 1);
+		}
+		return true;
+	}
+
+	withSettled(text) {
+		return `${this.settledText} ${text}`.trim().slice(0, MAX_TEXT);
+	}
+
+	// Live partials: once the model verified, every pass either settles one due
+	// segment or reports the settled text plus the unsettled audio's. A failure
+	// here is dropped: the final decode retries that audio and reports errors.
+	schedulePartial(delay = PARTIAL_INTERVAL_MS) {
 		if (this.state !== "recording" || !this.partials) return;
-		this.partialTimer = setTimeout(() => void this.runPartial(), PARTIAL_INTERVAL_MS);
+		this.partialTimer = setTimeout(() => {
+			this.livePass = this.runPartial();
+		}, delay);
 	}
 
 	async runPartial() {
-		if (this.state !== "recording" || !this.partials) return;
-		const { sampleRate } = this.recorder.config;
-		const captured = this.recorder.snapshot();
-		if (captured.length - this.lastPartialSamples < sampleRate * PARTIAL_MIN_NEW_SECONDS) return this.schedulePartial();
-		this.partialBusy = true;
+		const started = performance.now();
+		let settled = false;
 		try {
-			await this.modelVerified;
-			if (this.state !== "recording") return;
-			this.recognizer ??= this.loadRecognizer();
-			const samples = resample(captured, sampleRate);
-			const stream = this.recognizer.createStream();
-			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
-			this.recognizer.decode(stream);
-			const text = this.recognizer.getResult(stream)?.text;
-			this.lastPartialSamples = captured.length;
-			if (this.state === "recording" && typeof text === "string" && text.trim()) {
-				this.send({ type: "partial", text: text.trim().slice(0, MAX_TEXT) });
-			}
+			settled = await this.settleSegment();
+			if (!settled && this.state === "recording") await this.sendPartial();
 		} catch {
-			// A partial is best effort; the final decode owns error reporting.
-		} finally {
-			this.partialBusy = false;
+			// Live work is best effort; the final decode owns error reporting.
 		}
-		this.schedulePartial();
+		// After a slow partial, wait as long as it took, so a loaded machine gets
+		// less live work.
+		this.schedulePartial(settled ? 0 : Math.max(PARTIAL_INTERVAL_MS, performance.now() - started));
 	}
 
-	onData(data) {
+	async sendPartial() {
+		const { recorder } = this;
+		const { sampleRate } = recorder.config;
+		// Capture keeps growing during the decode; this partial covers up to here.
+		const captured = recorder.length;
+		if (captured - this.lastPartialSamples < sampleRate * PARTIAL_MIN_NEW_SECONDS) return;
+		const samples = recorder.read(recorder.pending);
+		// Audio settled since the last partial has text to show, even if quiet followed.
+		const seen = this.lastPartialSamples - recorder.released;
+		if (seen >= 0 && isQuiet(samples.subarray(seen), sampleRate)) return;
+		this.recognizer ??= await this.loadRecognizer();
+		if (this.state !== "recording") return;
+		const text = this.withSettled(await this.decode(samples));
+		if (this.state !== "recording") return;
+		this.lastPartialSamples = captured;
+		if (text) this.send({ type: "partial", text });
+	}
+
+	onData(data, info) {
 		if (this.state !== "recording" || !ArrayBuffer.isView(data)) return;
-		const reason = this.recorder.append(data);
+		const reason = this.recorder.append(data, info?.captureTimeNs);
 		if (reason) {
 			this.truncated = reason === "limit";
 			void this.transcribe().catch((error) => this.fail(error));
@@ -527,22 +654,18 @@ class WorkerSession {
 		if (!this.modelVerified) fail("model-invalid");
 		await this.modelVerified;
 		if (this.state !== "transcribing") return;
-		const { sampleRate } = this.recorder.config;
-		const captured = this.recorder.samples();
-		if (captured.length < sampleRate * MIN_SECONDS) fail("empty-audio");
-		const samples = resample(captured, sampleRate);
-		const recognizer = (this.recognizer ??= this.loadRecognizer());
-		let text;
-		try {
-			const stream = recognizer.createStream();
-			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
-			recognizer.decode(stream);
-			text = recognizer.getResult(stream)?.text;
-		} catch {
-			fail("decode");
-		}
-		if (typeof text !== "string") fail("decode");
-		await this.end({ type: "result", text: text.trim().slice(0, MAX_TEXT), truncated: this.truncated });
+		const { recorder } = this;
+		if (recorder.length < recorder.config.sampleRate * MIN_SECONDS) fail("empty-audio");
+		// At most one load or decode at a time: let the live one finish first. A
+		// segment it settles is not decoded again, and one it fails is still due.
+		await this.livePass;
+		if (this.state !== "transcribing") return;
+		while (await this.settleSegment());
+		if (this.state !== "transcribing") return;
+		const text = this.withSettled(await this.decode(recorder.read(recorder.pending)));
+		// Dropped audio without a single word around it is still no speech.
+		const wordless = recorder.overflowed && text === GAP_MARK;
+		await this.end({ type: "result", text: wordless ? "" : text, truncated: this.truncated });
 	}
 
 	fail(error) {

@@ -166,8 +166,8 @@ export const guidance = Object.freeze({
 	}),
 	// A migration whose old global gentle-pi could not be removed: the install stays.
 	removeGlobalFailed: "The old global gentle-pi could not be removed, so a terminal may still find it first. Remove it with the command below.",
-	// A failed install, main-channel or update step whose detail shows GitHub's anonymous API limit.
-	githubRateLimit: "GitHub's limit for anonymous API requests was reached on this network, so the installation could not finish. Wait up to an hour, then run the installer again.",
+	// A failed install, main-channel or update step whose detail shows GitHub's anonymous request limit.
+	githubRateLimit: "GitHub's limit for anonymous requests was reached on this network, so the installation could not finish. Wait up to an hour, then run the installer again.",
 	// A failed shell-setup whose detail shows GitHub's anonymous API limit.
 	setupRateLimit: "`gentle-shell setup` could not finish because GitHub's limit for anonymous API requests was reached on this network. Wait up to an hour, then run the installer again.",
 	// A failed acquire-go whose detail names a Go folder the installer did not publish.
@@ -194,8 +194,9 @@ const goConflict = (detail) => detail.startsWith("Conflicting Go destination: ")
 // libuv reports a CreateProcess refusal it has no code for, such as a Windows code integrity block
 // (Smart App Control, event 3077), as spawn UNKNOWN.
 const codeIntegrityBlocked = (detail) => /\bspawn UNKNOWN\b/.test(detail);
-// The main channel's typed error when GitHub refused the latest main commit with HTTP 403.
-const githubLimited = (detail) => rateLimited(detail) || (/\bmain-commit-unavailable\b/.test(detail) && /\bHTTP 403\b/.test(detail));
+// The main channel's typed error when GitHub limited the latest main commit's lookup (HTTP 429). That lookup
+// goes through git, not the API, so an HTTP 403 there is not the API quota and waiting would not help.
+const githubLimited = (detail) => rateLimited(detail) || (/\bmain-commit-unavailable\b/.test(detail) && /\bHTTP 429\b/.test(detail));
 // Fixed steps whose sanitized last error line may reach the browser.
 // The bundled steps send a detail only for a migration (its error message); a new install's send none.
 const bundledDetail = Object.fromEntries(["claim-prefix", "copy-npm-settings", "install-runtime", "activate-version", "write-launcher", "verify-launcher", "bundled-path"]

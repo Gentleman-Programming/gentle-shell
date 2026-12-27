@@ -1770,7 +1770,8 @@ test("job_stop does not report a stopped runner or release child drain while can
 		assert.match(toolText(pending), /stop requested.*runner has not ended/i);
 		assert.equal((pending.details.gentleJobs as { status: string }).status, "stopping");
 		release.resolve({ exitCode: 0 });
-		await eventually(() => frames.at(-1)?.message === JSON.stringify({ running: 0, pending: false }), "release drain after the runner ends");
+		await eventually(() => frames.length === 3, "release drain after the runner ends");
+		assert.deepEqual(frames.at(-1), { id: "j3", kind: "job", message: JSON.stringify({ running: 0, pending: false, settled: 1 }) }, "a requested stop needs no notice turn");
 		assert.equal(child.sent.length, 0);
 	} finally { release.resolve({ exitCode: 0 }); await jobIo(); jobs.cleanup(); }
 });
@@ -1786,11 +1787,17 @@ test("a child reports its background job state to the parent and delivers the ex
 		assert.deepEqual(frames.at(-1), { id: "j2", kind: "job", message: JSON.stringify({ running: 1, pending: true }) }, "settlement reports the still-running job");
 		jobs.runs[0]!.exit(0);
 		await eventually(() => child.sent.some((entry) => entry.message.customType === "gentle-jobs.notice"), "the child delivers its own job exit notice");
-		assert.deepEqual(frames.at(-1), { id: "j3", kind: "job", message: JSON.stringify({ running: 0, pending: false }) }, "the settlement report clears the running count");
+		assert.deepEqual(frames.at(-1), { id: "j3", kind: "job", message: JSON.stringify({ running: 0, pending: true }) }, "exit clears the running count but leaves the notice pending");
 		const notice = child.sent.find((entry) => entry.message.customType === "gentle-jobs.notice")!;
 		assert.deepEqual(notice.options, { deliverAs: "steer", triggerTurn: true });
 		assert.equal(notice.message.display, true);
 		assert.match(String(notice.message.content), /Background job job-1/);
+		await child.fire("agent_start", ctx);
+		await child.fire("message_start", ctx, { message: { ...notice.message, role: "custom" } });
+		assert.equal(frames.length, 3, "the notice turn has not settled yet");
+		await child.fire("agent_settled", ctx);
+		assert.deepEqual(frames.at(-1), { id: "j4", kind: "job", message: JSON.stringify({ running: 0, pending: false, settled: 2 }) });
+		assert.equal(child.sent.length, 1);
 	} finally { jobs.cleanup(); }
 });
 

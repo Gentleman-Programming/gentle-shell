@@ -29,7 +29,7 @@ const GO_COMMAND_TIMEOUT_MS = 120_000;
 // build on a cold module cache measured about 232 s (#400), so the 120 s
 // probe bound killed a healthy build; fifteen minutes leaves close to a 4x
 // margin for slower disks and real-time scanners while still bounding a hung
-// toolchain. The `go version` and `where.exe` probes keep the 120 s bound.
+// toolchain. The `go version` probe keeps the 120 s bound.
 const GO_INSTALL_TIMEOUT_MS = 15 * 60_000;
 const GO_COMMAND_MAX_BUFFER = 1024 * 1024;
 const WINDOWS_SYSTEM_ROOT = "C:\\Windows";
@@ -374,25 +374,37 @@ function sealedGoEnvironment(goPath, buildDirectory, architecture) {
 
 async function runCommand(execute, file, arguments_, options) { return execute(file, arguments_, options); }
 
+function* windowsGoCandidates() {
+	const path = (process.env.PATH ?? "") + ";";
+	let start = 0, quoted = false;
+	for (let i = 0; i < path.length; i++) {
+		if (path[i] === '"') quoted = !quoted;
+		if (quoted || path[i] !== ";") continue;
+		let directory = path.slice(start, i).trim();
+		start = i + 1;
+		if (directory.startsWith('"') && directory.endsWith('"')) directory = directory.slice(1, -1);
+		if (directory.includes('"')) continue;
+		// Require a drive root or a UNC server and share. Exclude device namespaces.
+		if (!/^[A-Za-z]:[\\/]/.test(directory) && !/^[\\/]{2}(?![.?]{1,2}[\\/])[^\\/]+[\\/][^\\/]+/.test(directory)) continue;
+		yield join(directory, "go.exe");
+	}
+}
+
 async function resolveWindowsGoExecutable(options) {
-	let resolved;
-	if (options.resolveGoExecutable) resolved = await options.resolveGoExecutable();
-	else {
+	const searchPath = !options.resolveGoExecutable;
+	const candidates = searchPath ? windowsGoCandidates() : [await options.resolveGoExecutable()];
+	for (const candidate of candidates) {
+		if (typeof candidate !== "string" || !isAbsolute(candidate)) break;
 		try {
-			const result = await execFileAsync(join(WINDOWS_SYSTEM_ROOT, "System32", "where.exe"), ["go.exe"], { shell: false, windowsHide: true, timeout: GO_COMMAND_TIMEOUT_MS, maxBuffer: GO_COMMAND_MAX_BUFFER });
-			resolved = commandOutput(result).split(/\r?\n/).find((value) => isAbsolute(value));
+			const details = await lstat(candidate);
+			if (!details.isFile() || details.isSymbolicLink()) throw new Error("not a regular non-symlink file");
+			return candidate;
 		} catch (error) {
-			throw new GentleAiInstallerError(GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE, `Windows source installation requires local Go ${GENTLE_AI_WINDOWS_MINIMUM_GO_VERSION} or newer; install Go and retry (automatic Go toolchain download is disabled).`, error);
+			if (searchPath && (error.code === "ENOENT" || error.code === "ENOTDIR")) continue;
+			throw new GentleAiInstallerError(GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE, "Windows source installation requires a regular non-symlink local Go executable.", error);
 		}
 	}
-	if (typeof resolved !== "string" || !isAbsolute(resolved)) throw new GentleAiInstallerError(GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE, "Windows source installation could not resolve an absolute local Go executable.");
-	try {
-		const details = await lstat(resolved);
-		if (!details.isFile() || details.isSymbolicLink()) throw new Error("not a regular non-symlink file");
-	} catch (error) {
-		throw new GentleAiInstallerError(GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE, "Windows source installation requires a regular non-symlink local Go executable.", error);
-	}
-	return resolved;
+	throw new GentleAiInstallerError(GENTLE_AI_GO_TOOLCHAIN_UNAVAILABLE_CODE, "Windows source installation could not resolve an absolute local Go executable.");
 }
 
 async function assertGoToolchain(execute, goPath, environment, cwd) {

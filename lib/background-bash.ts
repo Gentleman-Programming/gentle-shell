@@ -103,7 +103,12 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 			const run = spawner.run(own, () => local.exec(command, directory, { onData: (data) => sink(data), signal: own.signal, timeout: timed ? undefined : timeout, env }));
 			run.then(
 				(result) => { settle(); resolve(result); },
-				(error: unknown) => { settle(); reject(timedOut && !turn?.aborted ? new Error(`timeout:${timeout}`) : error); },
+				(error: unknown) => {
+					settle();
+					if (timedOut && !turn?.aborted) return reject(new Error(`timeout:${timeout}`));
+					shellExit = undefined; // It explains a timeout only, not the abort of a call still ending after one.
+					reject(error);
+				},
 			);
 
 			untrack = options.track(ctx, () => {
@@ -128,6 +133,7 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 					try {
 						if (!kept && failure) throw failure;
 						for await (const data of kept ?? (fullOutputPath ? createReadStream(fullOutputPath) : [Buffer.from(shown)])) write(data as Buffer);
+						if (!kept && !fullOutputPath) throw new Error("only the end shown above could be kept");
 					} catch (error) { write(Buffer.from(`\n[Output from before the move is missing here: ${reasonOf(error)}]\n`)); }
 					for (const data of later) write(data);
 					sink = write;

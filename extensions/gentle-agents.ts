@@ -3161,6 +3161,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.source !== "builtin") return;
 			settings = SettingsManager.inMemory(pi.getSettings());
 		} catch { return; /* A host that cannot answer keeps its own bash. */ }
+		// With a tool list, registering a tool turns every listed one back on.
+		const active = pi.getActiveTools();
 		pi.registerTool(createReleasableBash(ctx.cwd, {
 			shellPath: settings.getShellPath(), commandPrefix: settings.getShellCommandPrefix(), now: deps.now,
 			track: (callCtx, release) => {
@@ -3176,6 +3178,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				return job;
 			},
 		}));
+		if (pi.getActiveTools().length !== active.length) pi.setActiveTools(active);
 	};
 
 	const launch = async (ctx: ExtensionContext, request: TaskRequest, signal?: AbortSignal, publishWork?: (id: string) => void, wait?: TaskWait): Promise<ToolText> => {

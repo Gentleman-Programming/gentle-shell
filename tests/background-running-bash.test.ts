@@ -58,7 +58,7 @@ socket.setEncoding("utf8").on("data", (data) => {
 socket.on("error", () => process.exit(9)).on("close", () => process.exit(9));
 `);
 // Keeps the inherited stdout busy after its shell has exited, which waits for the file it writes.
-writeFileSync(join(root, "chatter.mjs"), "import { writeFileSync } from 'node:fs'; console.log('chatter'); const timer = setInterval(() => console.log('chatter'), 10); writeFileSync(process.argv[2], ''); setTimeout(() => clearInterval(timer), 4500);");
+writeFileSync(join(root, "chatter.mjs"), "import { writeFileSync } from 'node:fs'; console.log('chatter'); const timer = setInterval(() => console.log('chatter'), 10); writeFileSync(process.argv[2], ''); setTimeout(() => clearInterval(timer), 8000);");
 
 const probes = new Map<string, Socket>();
 const connections: string[] = [];
@@ -111,7 +111,7 @@ function probe() {
 interface Result { content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean; structuredContent?: Record<string, unknown> }
 const textOf = (content: unknown): string => typeof content === "string" ? content : (content as Result["content"]).map((part) => part.text ?? "").join("\n");
 
-interface HostOptions { mode?: "rpc" | "print" | "json"; env?: Record<string, string>; overrides?: Partial<AgentsDeps>; settings?: Record<string, unknown>; extensions?: InlineExtension[]; firstRun?: boolean }
+interface HostOptions { mode?: "rpc" | "print" | "json"; env?: Record<string, string>; overrides?: Partial<AgentsDeps>; settings?: Record<string, unknown>; extensions?: InlineExtension[]; firstRun?: boolean; tools?: string[] }
 
 async function host(t: TestContext, options: HostOptions = {}) {
 	const faux = fauxProvider({ provider: "scripted" });
@@ -140,7 +140,7 @@ async function host(t: TestContext, options: HostOptions = {}) {
 	const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false }, ...options.settings });
 	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, extensionFactories: [agents, ...(options.extensions ?? [])] });
 	await resourceLoader.reload();
-	const { session } = await createAgentSession({ cwd, agentDir, modelRuntime, model: faux.getModel(), resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(cwd) });
+	const { session } = await createAgentSession({ cwd, agentDir, modelRuntime, model: faux.getModel(), resourceLoader, settingsManager, sessionManager: SessionManager.inMemory(cwd), ...(options.tools ? { tools: options.tools } : {}) });
 	const notices: string[] = [];
 	const exits: string[] = [];
 	session.subscribe((event) => {
@@ -262,6 +262,27 @@ test("a log that could not get the earlier output says so before the later outpu
 	await until("the exit notice", () => h.exits.length > 0);
 	assert.match(readFileSync(log, "utf8"), /^\n\[Output from before the move is missing here: ENOENT[^\n]*\]\nafter\n$/);
 	assert.match(h.exits[0]!, /Output from before the move is missing here/);
+});
+
+test("a log whose earlier output Pi could not save says that it is incomplete", async (t) => {
+	const h = await host(t);
+	const job = probe();
+	let unsaved = false;
+	const temp = Object.fromEntries(["TMPDIR", "TEMP", "TMP"].map((name) => [name, process.env[name]]));
+	const restore = () => { for (const [name, value] of Object.entries(temp)) if (value === undefined) delete process.env[name]; else process.env[name] = value; };
+	t.after(restore);
+	const call = h.bash({ command: job.command }, { onUpdate: (partial) => { unsaved ||= (partial.details as { fullOutputError?: string } | undefined)?.fullOutputError !== undefined; } });
+	await job.started();
+	for (const name of Object.keys(temp)) process.env[name] = join(root, "no-such-folder");
+	job.print(`${"x".repeat(200_000)}\nlast before\n`);
+	await until("Pi could not save the output", () => unsaved);
+	restore();
+	await h.toBackground();
+	const { log } = releasedJob(await call.result);
+	job.print("after\n");
+	job.exit(0);
+	await until("the exit notice", () => h.exits.length > 0);
+	assert.match(readFileSync(log, "utf8"), /last before\n[^]*\n\[Output from before the move is missing here: [^\n]*\]\nafter\n$/);
 });
 
 test("job_stop ends the released command's process tree and sends no exit notice", async (t) => {
@@ -440,13 +461,26 @@ test("an abort that arrives before the release keeps the call", async (t) => {
 test("a timeout that arrives before the release keeps the call", async (t) => {
 	const h = await host(t);
 	const job = probe();
-	const call = h.bash({ command: job.command, timeout: 2 });
+	const call = h.bash({ command: job.command, timeout: 5 });
 	await job.started();
 	await job.ended();
 	await h.toBackground();
 	assert.deepEqual(h.notices, [NOTHING]);
-	await assert.rejects(call.result, /^Error: Command timed out after 2 seconds$/);
+	await assert.rejects(call.result, /^Error: Command timed out after 5 seconds$/);
 	assert.equal(await h.jobs(), "No background jobs in this session.");
+});
+
+test("a command released before its shell has started loses its timeout too", async (t) => {
+	const h = await host(t);
+	const job = probe();
+	const call = h.bash({ command: job.command, timeout: 2 });
+	await h.toBackground();
+	releasedJob(await call.result);
+	await job.started();
+	await new Promise((done) => setTimeout(done, 2500));
+	assert.equal(job.alive(), true, "past the timeout it was called with");
+	job.exit(0);
+	await until("the exit notice", () => h.exits.length === 1);
 });
 
 test("a bash called from codemode is not released and does not count as moved", async (t) => {
@@ -559,6 +593,15 @@ test("a bash another extension registers when the session starts, after this one
 	assert.equal(textOf((await h.bash({ command: "printf mine" }).result).content), "the late bash");
 });
 
+test("tools an extension turned off before the first run stay off in a session with a tool list", async (t) => {
+	const narrow = (pi: ExtensionAPI) => { pi.on("session_start", () => pi.setActiveTools(["read"])); };
+	const options = { extensions: [narrow], tools: ["read", "bash", "edit", "write"] };
+	const own = await host(t, { ...options, mode: "print" });
+	const releasable = await host(t, options);
+	assert.deepEqual(own.session.getActiveToolNames(), ["read"]);
+	assert.deepEqual(releasable.session.getActiveToolNames(), ["read"]);
+});
+
 test("the model is told exactly what Pi's own bash tells it", async (t) => {
 	const own = await host(t, { mode: "print" });
 	const releasable = await host(t);
@@ -577,10 +620,11 @@ test("an unreleased bash gives the same result as Pi's own", async (t) => {
 	const releasable = await host(t, { settings });
 	assert.notEqual(releasable.source(), "builtin", "the releasable bash is in place");
 	const node = `"${slashed(process.execPath)}"`;
-	const observe = async (h: typeof own, params: { command: string; timeout?: number }, abort: boolean) => {
+	const observe = async (h: typeof own, params: { command: string; timeout?: number }, abort: boolean | number) => {
 		const turn = new AbortController();
 		const updates: string[] = [];
-		const call = h.bash(params, { signal: turn.signal, onUpdate: (partial) => { updates.push(textOf(partial.content)); if (abort && updates.at(-1)!.includes("ready")) turn.abort(); } });
+		const call = h.bash(params, { signal: turn.signal, onUpdate: (partial) => { updates.push(textOf(partial.content)); if (abort === true && updates.at(-1)!.includes("ready")) turn.abort(); } });
+		if (typeof abort === "number") setTimeout(() => turn.abort(), abort);
 		const outcome = await call.result.then((result) => ({ result }), (error: Error) => ({ error: error.message }));
 		// Only what differs between two runs of one command is masked.
 		return JSON.parse(JSON.stringify({ outcome, first: updates[0], last: updates.at(-1) })
@@ -592,7 +636,7 @@ test("an unreleased bash gives the same result as Pi's own", async (t) => {
 	};
 	const chattering = slashed(join(root, "chattering"));
 	const hang = `${node} -e "process.stdout.write('ready'); setInterval(() => {}, 1000)"`;
-	const cases: Array<{ name: string; command: string; timeout?: number; abort?: boolean; expect: RegExp }> = [
+	const cases: Array<{ name: string; command: string; timeout?: number; abort?: boolean | number; expect: RegExp }> = [
 		{ name: "success", command: "printf 'out\\n'; printf 'more'", expect: /"text":"prefix out\\nmore"/ },
 		{ name: "no output", command: ":", expect: /"text":"prefix "/ },
 		{ name: "failure", command: "printf 'bad' >&2; exit 7", expect: /Command exited with code 7.*"exit_code":7.*"isError":true/ },
@@ -600,7 +644,9 @@ test("an unreleased bash gives the same result as Pi's own", async (t) => {
 		{ name: "truncation", command: `${node} -e "for (let i = 0; i < 2500; i++) console.log('line ' + i)"`, expect: /Showing lines \d+-2500 of 2500\. Full output: FILE/ },
 		{ name: "a timeout it beats", command: "printf quick", timeout: 30, expect: /"text":"prefix quick"/ },
 		{ name: "timeout", command: hang, timeout: 5, expect: /ready\\n\\nCommand timed out after 5 seconds"/ },
-		{ name: "timeout after the shell exited", command: `rm -f "${chattering}"; ${node} "${slashed(join(root, "chatter.mjs"))}" "${chattering}" & until [ -e "${chattering}" ]; do sleep 0.02; done; exit 5`, timeout: 4, expect: /timed out after 4 seconds\. The shell exited with code 5 after N seconds, but background processes/ },
+		{ name: "timeout after the shell exited", command: `rm -f "${chattering}"; ${node} "${slashed(join(root, "chatter.mjs"))}" "${chattering}" & until [ -e "${chattering}" ]; do sleep 0.02; done; exit 5`, timeout: 6, expect: /timed out after 6 seconds\. The shell exited with code 5 after N seconds, but background processes/ },
+		// Windows cannot end the background process once its shell is gone, so there the abort comes while the timed-out call still waits.
+		{ name: "abort after the timeout", command: `rm -f "${chattering}"; ${node} "${slashed(join(root, "chatter.mjs"))}" "${chattering}" & until [ -e "${chattering}" ]; do sleep 0.02; done`, timeout: 6, abort: 7000, expect: process.platform === "win32" ? /Command aborted"/ : /timed out after 6 seconds/ },
 		{ name: "invalid timeout", command: "printf never", timeout: -1, expect: /Invalid timeout: must be a finite number of seconds/ },
 		{ name: "abort", command: hang, abort: true, expect: /ready\\n\\nCommand aborted"/ },
 	];

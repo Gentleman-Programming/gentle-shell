@@ -1228,6 +1228,8 @@ If Git appears in the same directory during initial confirmation, the parent ask
 
 Tasks launched by confirmation retain a workspace fingerprint in task history. Continuing them requires the same parent session and workspace identity. If either changes, start a fresh task instead. The fingerprint does not grant access to a new repository.
 
+Finish confirmed continuations before downgrading. If an older version reconciles an interrupted continuation, it can discard the resume reference for that task ID even after you upgrade again. Use a retained predecessor from the same session and workspace if available, or start a fresh task.
+
 ## Subagent tool overlay
 
 Subagent tool allowlists ship inside the package-owned agent files, but a user or extension can add or remove tools without editing those files — the same way model routing is kept outside the agent definition. The overlay is applied at load and never written back to the agent file, so the file stays package-owned and keeps receiving upgrades.

@@ -3166,6 +3166,9 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		const result = await dispatch(reference);
 		assert.equal((result.details.gentleAgents as { cwd: string }).cwd, root);
 		assert.equal(runtime.children.length, 1);
+		const parallel = "Run in parallel, repo: /otro para comparar";
+		assert.equal(((await dispatch(parallel)).details.gentleAgents as { cwd: string }).cwd, root);
+		await assert.rejects(dispatch(parallel + "; cwd: /elsewhere"), /workspace_root/);
 		for (const flag of ["r", "b", "f", "color=red"]) {
 			const quoted = `Explain "example, cwd: /elsewhere; flag ${flag}" and "ok"`;
 			const accepted = await dispatch(quoted);
@@ -3229,6 +3232,8 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		const example = 'Explain the text "example, cwd: /elsewhere" without changing directories.';
 		await assert.rejects(dispatch('Explain "' + '\\"'.repeat(8192) + '; cwd: /elsewhere'), /workspace_root/);
 		await assert.rejects(dispatch("r'a ".repeat(8192) + "; cwd: /elsewhere"), /workspace_root/);
+		const reset = "r'a ".repeat(64) + "; explain 'example, cwd: /elsewhere' here";
+		assert.equal(((await dispatch(reset)).details.gentleAgents as { cwd: string }).cwd, root);
 		const comma = 'Explain ", cwd: /elsewhere" without changing directories.';
 		assert.equal(((await dispatch(comma)).details.gentleAgents as { cwd: string }).cwd, root);
 		await assert.rejects(dispatch(comma + " cwd: /elsewhere"), /workspace_root/);

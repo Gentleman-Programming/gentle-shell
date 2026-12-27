@@ -56,6 +56,10 @@ const PARTIAL_MIN_NEW_SECONDS = 1.2;
 const SEGMENT_SECONDS = 10;
 const SEGMENT_MIN_SECONDS = 5;
 const CUT_WINDOW_SECONDS = 0.2;
+// Shown where capture dropped audio: after an overflow, a buffer captured this
+// much later than the previous one ended starts after a gap.
+const GAP_MARK = "…";
+const GAP_NS = 100_000_000n;
 const SAFE_SEGMENT = /^[A-Za-z0-9@_][A-Za-z0-9._@+-]*$/;
 // Integer formats are scaled to [-1, 1]; unsigned formats are centred first.
 const SAMPLE_FORMATS = {
@@ -228,10 +232,20 @@ class MonoRecorder {
 		this.chunks = [];
 		this.length = 0;
 		this.released = 0;
+		// Set once this take reported dropped audio. The report can overtake
+		// buffers captured earlier, so capture times tell where audio is missing.
+		this.overflowed = false;
+		this.capturedUntil = undefined;
+		// Positions, in captured samples, that dropped audio precedes.
+		this.gaps = [];
 	}
 
-	append(data) {
-		const { channels } = this.config;
+	append(data, captureTime) {
+		const { channels, sampleRate } = this.config;
+		if (typeof captureTime === "bigint") {
+			if (this.overflowed && this.capturedUntil !== undefined && captureTime - this.capturedUntil >= GAP_NS) this.gaps.push(this.length);
+			this.capturedUntil = captureTime + BigInt(Math.round((data.length / channels / sampleRate) * 1e9));
+		}
 		const { offset, scale } = this.format;
 		const frames = Math.min(Math.floor(data.length / channels), this.maxSamples - this.length);
 		const mono = new Float32Array(frames);
@@ -268,20 +282,25 @@ class MonoRecorder {
 		return part;
 	}
 
-	// Drops the first `count` unsettled samples.
+	// Drops the first `count` unsettled samples; true when that reaches a gap.
 	release(count) {
 		this.released += count;
 		let whole = 0;
 		while (count >= this.chunks[whole]?.length) count -= this.chunks[whole++].length;
 		this.chunks.splice(0, whole);
 		if (count > 0) this.chunks[0] = this.chunks[0].subarray(count);
+		if (this.released !== this.gaps[0]) return false;
+		this.gaps.shift();
+		return true;
 	}
 
-	// The next segment to settle, cut at the centre of its quietest window, or
-	// undefined while everything unsettled fits in one decode.
+	// The next segment to settle: up to the next gap or, when that is too long,
+	// cut at the centre of its quietest window. Undefined while everything
+	// unsettled fits in one decode.
 	nextSegment() {
 		const { sampleRate } = this.config;
-		if (this.pending <= sampleRate * SEGMENT_SECONDS) return undefined;
+		const count = (this.gaps[0] ?? this.length) - this.released;
+		if (count <= sampleRate * SEGMENT_SECONDS) return this.gaps.length > 0 ? this.read(count) : undefined;
 		const audio = this.read(sampleRate * SEGMENT_SECONDS);
 		const width = Math.round(sampleRate * CUT_WINDOW_SECONDS);
 		const first = sampleRate * SEGMENT_MIN_SECONDS;
@@ -492,17 +511,18 @@ class WorkerSession {
 			throw error instanceof WorkerFailure ? error : new WorkerFailure("unsupported-input");
 		}
 		const maxSamples = Math.ceil((config.sampleRate * maxRecordingMs) / 1000);
-		this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence);
+		const recorder = (this.recorder = new MonoRecorder(config, maxSamples, this.request.stopOnSilence));
 		try {
 			// The native layer holds the stream weakly; this session keeps it alive.
 			this.stream = await convenience.createInputStream({
 				deviceId: device.deviceId,
 				config,
-				onData: (data) => this.onData(data),
+				onData: (data, info) => this.onData(data, info),
 				// A buffer underrun or overrun, or a full callback queue, drops some
 				// audio but the stream keeps running; WASAPI reports an XRUN at start
 				// on some devices.
 				onError: (error) => {
+					if (error?.code === "INPUT_OVERFLOW") recorder.overflowed = true;
 					if (isRecord(error) && ["XRUN", "INPUT_OVERFLOW"].includes(error.code)) return;
 					void this.fail(new WorkerFailure("capture"));
 				},
@@ -526,7 +546,10 @@ class WorkerSession {
 	// Decodes at most one segment of audio. Only called once the model verified,
 	// and never while another load or decode is in flight.
 	async decode(captured) {
-		const samples = resample(captured, this.recorder.config.sampleRate);
+		const { sampleRate } = this.recorder.config;
+		// Only a gap leaves a piece this short.
+		if (captured.length < sampleRate * MIN_SECONDS) return "";
+		const samples = resample(captured, sampleRate);
 		this.recognizer ??= await this.loadRecognizer();
 		// The session ended during the load: start no work nobody waits for.
 		if (this.state === "ended") fail("decode");
@@ -552,7 +575,8 @@ class WorkerSession {
 		const text = await this.decode(segment);
 		if (this.state === "ended") return false;
 		this.settledText = this.withSettled(text);
-		recorder.release(segment.length);
+		// One mark per gap, in place of the punctuation the model put at the cut.
+		if (recorder.release(segment.length)) this.settledText = this.settledText.replace(/[.,;:…]+$/, "") + GAP_MARK;
 		return true;
 	}
 
@@ -602,9 +626,9 @@ class WorkerSession {
 		if (text) this.send({ type: "partial", text });
 	}
 
-	onData(data) {
+	onData(data, info) {
 		if (this.state !== "recording" || !ArrayBuffer.isView(data)) return;
-		const reason = this.recorder.append(data);
+		const reason = this.recorder.append(data, info?.captureTimeNs);
 		if (reason) {
 			this.truncated = reason === "limit";
 			void this.transcribe().catch((error) => this.fail(error));
@@ -630,7 +654,9 @@ class WorkerSession {
 		while (await this.settleSegment());
 		if (this.state !== "transcribing") return;
 		const text = this.withSettled(await this.decode(recorder.read(recorder.pending)));
-		await this.end({ type: "result", text, truncated: this.truncated });
+		// Dropped audio without a single word around it is still no speech.
+		const wordless = recorder.overflowed && text === GAP_MARK;
+		await this.end({ type: "result", text: wordless ? "" : text, truncated: this.truncated });
 	}
 
 	fail(error) {

@@ -274,6 +274,11 @@ submits the text or touches the editor; the caller decides what to do with it.
   recording, so stopping decodes only the rest; the terminal decodes them all
   after stopping. A segment that fails while recording is decoded again at the
   end. Quiet audio is never dropped from the transcript.
+- **Dropped audio.** If the computer is too busy and capture loses audio,
+  dictation continues and the text shows `…` where 100 ms or more are missing,
+  as in `La idea es… aparezca en la pantalla`. Audio from both sides is never
+  decoded together. A loss at the very end of a recording cannot be placed, so
+  it is not marked.
 - **Errors.** The worker reports a fixed code only, and the session turns it
   into a fixed message. Native error text, file paths and environment values
   are never included, and the worker's stderr is discarded.

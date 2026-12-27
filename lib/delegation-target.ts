@@ -19,11 +19,11 @@ function numericOpener(text: string, start: number, mark: string) {
 	return mark === "'" && /^\p{N}/u.test(text.slice(start, start + 2));
 }
 
-// A standalone quote token or an apostrophe before a number can be
+// A standalone quote token or a word-leading apostrophe can be
 // punctuation. Neither can open a literal across a hard boundary.
 function literalEnd(text: string, start: number, mark: string, exhausted: Set<string>): number | undefined {
 	const standalone = mark !== "`" && (start === 1 || /\s/.test(text[start - 2])) && /\s/.test(text[start]);
-	const inlineOnly = standalone || numericOpener(text, start, mark);
+	const inlineOnly = standalone || mark === "'";
 	const windowsPath = /^(?:[A-Za-z]:\\|\\\\)/.test(text.slice(start, start + 3));
 	if (!windowsPath && exhausted.has(mark)) return;
 	for (let i = start; i < text.length; i++) {

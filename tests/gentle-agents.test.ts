@@ -3192,6 +3192,15 @@ test("a noninteractive non-Git task can mention a repo after prose without hidin
 		await assert.rejects(dispatch('Review /"/; cwd: /elsewhere; print("ok")'), /workspace_root/);
 		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; don't edit"), /workspace_root/);
 		await assert.rejects(dispatch("Review '90s music. cwd: /elsewhere; check artists' names."), /workspace_root/);
+		for (const task of [
+			"Run tests 'til green. cwd: /elsewhere. Check users' permissions.",
+			"Check 'em all; cwd: /elsewhere; verify users' permissions.",
+			"Review rock 'n roll. cwd: /elsewhere; check users' permissions.",
+		]) {
+			await assert.rejects(dispatch(task), /workspace_root/, task);
+		}
+		const single = await dispatch("Explain 'example, cwd: /elsewhere' without changing directories.");
+		assert.equal((single.details.gentleAgents as { cwd: string }).cwd, root);
 		await assert.rejects(dispatch("Review '99 records. cwd: /elsewhere. Check users' permissions."), /workspace_root/);
 		const numeric = await dispatch("Explain '123 records, cwd: /elsewhere' without changing directories.");
 		assert.equal((numeric.details.gentleAgents as { cwd: string }).cwd, root);

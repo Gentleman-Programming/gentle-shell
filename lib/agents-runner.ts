@@ -1584,7 +1584,9 @@ export class AgentRunner {
 			const updated = this.store.get(id);
 			try { if (updated) this.hooks.onFallback?.(updated, { from: current ?? "default", to, category: category! }); }
 			catch { /* A notice failure must not stop the switch. */ }
-			const replay = !live.continuationOnly && (initial || !request.resumeSessionPath);
+			// A credential preflight rejection never recorded the assignment, even
+			// if steered. Recheck for work that arrived while switching models.
+			const replay = initial ? !live.sawRunEvent : !live.continuationOnly && !request.resumeSessionPath;
 			const message = replay ? promptText(request) : fallbackContinuePrompt(current, to, category!);
 			const resumed = await this.send(id, { type: "prompt", message });
 			if (initial && resumed.success === false) return this.rejectInitialPrompt(id, request, live, resumed.error);

@@ -3500,6 +3500,9 @@ for (const [name, event] of [
 	["tool arguments", { type: "message_update", assistantMessageEvent: { type: "toolcall_start" } }],
 	["prior output", { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Done" }] } }],
 	["resumed session", undefined],
+	["steering", { type: "steer" }],
+	["invalid JSON", { type: "raw", line: "{bad}\n" }],
+	["primitive RPC input", { type: "raw", line: "42\n" }],
 	["unknown history", { type: "agent_end", messages: [{ role: "unknown" }, ...quotaEnd.messages] }],
 	["tool snapshot", { type: "agent_end", messages: [{ ...quotaEnd.messages[0], content: [{ type: "toolCall", name: "write" }] }] }],
 ] as const) {
@@ -3512,7 +3515,9 @@ for (const [name, event] of [
 		}));
 		await tick();
 		const child = h.children[0];
-		if (event) child.emit(event);
+		if (event?.type === "steer") assert.equal(h.runner.steer(task.id, "Inspect only src/"), true);
+		else if (event?.type === "raw") (child.child.stdout as PassThrough).write(event.line);
+		else if (event) child.emit(event);
 		for (let attempt = 0; attempt < 2; attempt++) {
 			if (attempt || event?.type !== "agent_end") child.emit(quotaEnd);
 			child.emit({ type: "agent_settled" });
@@ -3884,6 +3889,32 @@ test("S18: runner exposes the packaged probe runner only to the verifier", async
 		await tick();
 	}
 });
+
+for (const timing of ["before rejection", "during switch", "tool during switch"]) {
+	test(`preflight fallback preserves the unrecorded assignment unless work starts: ${timing}`, async () => {
+		const h = harness({ state: {}, hold: command => command.type === "prompt" || command.type === "set_model" });
+		const task = h.runner.run(request({
+			model: { provider: "preflight", id: timing.replaceAll(" ", "-") },
+			fallbacks: [{ model: "backup/preflight" }], context: "Inspect only src/",
+		}));
+		await tick();
+		const child = h.children[0];
+		const first = child.written.find(c => c.type === "prompt")!;
+		if (timing === "before rejection") assert.equal(h.runner.steer(task.id, "Report findings"), true);
+		child.emit({ type: "response", command: "prompt", id: first.id, success: false, error: "No API key found for preflight." });
+		await tick();
+		const change = child.written.find(c => c.type === "set_model")!;
+		if (timing === "during switch") assert.equal(h.runner.steer(task.id, "Report findings"), true);
+		if (timing === "tool during switch") child.emit({ type: "tool_execution_start", toolCallId: "w", toolName: "write", args: {} });
+		child.emit({ type: "response", command: "set_model", id: change.id, success: true });
+		await tick(); await tick();
+		const prompts = child.written.filter(c => c.type === "prompt");
+		assert.equal(prompts.length, 2);
+		if (timing === "tool during switch") assert.match(String(prompts[1].message), /continue/i);
+		else assert.equal(prompts[1].message, "Map the repo\n\n## Context\nInspect only src/");
+		h.runner.cancel(task.id);
+	});
+}
 
 test("missing credentials before the first turn retry the original prompt only on configured models", async () => {
 	const h = harness({ state: {}, hold: command => command.type === "prompt" });

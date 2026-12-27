@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -356,4 +357,114 @@ test("ordinary image content is never stringified and the selected record still 
 	assert.deepEqual(result, { status: "cleared", entryIndex: 1, lineNumber: 3 });
 	assert.ok(longest > 0);
 	assert.ok(longest < image.length, `stringified ${longest} characters`);
+});
+
+test("the session file is read in small pieces and always closed", (t) => {
+	const message = (id: string) => ({
+		type: "message",
+		id,
+		parentId: null,
+		timestamp: "fixture",
+		message: { role: "toolResult", content: "x".repeat(500_000) },
+	});
+	const branch = [message("a"), message("b"), entry(), message("c")];
+	const f = fixture(t, branch);
+	const { readFileSync: readWhole, readSync, openSync, closeSync } = fs;
+	const open = new Set<number>();
+	let largest = 0;
+	fs.readFileSync = (() => {
+		throw new Error("whole-file read");
+	}) as typeof fs.readFileSync;
+	fs.readSync = ((...args: [number, Buffer, number, number, null]) => {
+		const bytes = readSync(...args);
+		largest = Math.max(largest, bytes);
+		return bytes;
+	}) as typeof fs.readSync;
+	fs.openSync = ((...args: Parameters<typeof openSync>) => {
+		const fd = openSync(...args);
+		open.add(fd);
+		return fd;
+	}) as typeof openSync;
+	fs.closeSync = (fd: number) => {
+		closeSync(fd);
+		open.delete(fd);
+	};
+	syncBuiltinESMExports();
+	let complete: ReturnType<typeof f.read>, rejected: ReturnType<typeof f.read>;
+	try {
+		complete = f.read();
+		// Stops at the header, with most of the file unread.
+		f.source.getSessionId = () => "other";
+		rejected = f.read();
+	} finally {
+		Object.assign(fs, { readFileSync: readWhole, readSync, openSync, closeSync });
+		syncBuiltinESMExports();
+	}
+	assert.deepEqual(complete, { status: "cleared", entryIndex: 2, lineNumber: 4 });
+	assert.deepEqual(rejected, {
+		status: "indeterminate",
+		reason: "session-header-mismatch",
+		lineNumber: 1,
+	});
+	assert.ok(largest > 0 && largest <= 65_536, `read ${largest} bytes at once`);
+	assert.equal(open.size, 0);
+});
+
+test("a record split anywhere between two file pieces reads back exactly", (t) => {
+	const selected = { ...entry(), note: "\u4e2d\u6587\u{1f600}\u00e9" };
+	const record = Buffer.from(JSON.stringify(selected));
+	const start = record.indexOf("\u4e2d");
+	const prefix = Buffer.byteLength(`${JSON.stringify(header)}\n`);
+	for (let split = start - 1; split <= record.length + 1; split++) {
+		// A malformed filler line moves the record across the 64 KiB boundary.
+		const filler = "x".repeat(65_536 - prefix - 1 - split);
+		const f = fixture(t, [selected], [header, filler, selected]);
+		assert.deepEqual(f.read(), {
+			status: "cleared",
+			entryIndex: 0,
+			lineNumber: 3,
+		});
+		// The last line needs no newline.
+		writeFileSync(f.path, readFileSync(f.path).subarray(0, -1));
+		assert.equal(f.read().lineNumber, 3);
+	}
+});
+
+test("lines supplied one at a time are corroborated; a failure between them is unreadable", (t) => {
+	const f = fixture(t, [entry()]);
+	const lines = readFileSync(f.path, "utf8").split("\n");
+	assert.deepEqual(readSessionProfileDisk(f.source, { readFile: () => lines }), {
+		status: "cleared",
+		entryIndex: 0,
+		lineNumber: 2,
+	});
+	assert.deepEqual(
+		readSessionProfileDisk(f.source, {
+			readFile: function* () {
+				yield lines[0];
+				throw new Error("private");
+			},
+		}),
+		{ status: "indeterminate", reason: "unreadable-file" },
+	);
+	rmSync(f.path);
+	mkdirSync(f.path);
+	assert.deepEqual(f.read(), {
+		status: "indeterminate",
+		reason: "unreadable-file",
+	});
+});
+
+test("a source change during the read outranks what the file says", (t) => {
+	const branch = [entry()];
+	const f = fixture(t, branch);
+	assert.deepEqual(
+		readSessionProfileDisk(f.source, {
+			readFile: () => {
+				branch.push(entry("changed"));
+				return "null";
+			},
+		}),
+		{ status: "indeterminate", reason: "source-changed" },
+	);
 });

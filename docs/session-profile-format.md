@@ -125,11 +125,18 @@ The result is the decoder result plus `entryIndex` and `lineNumber`, or
 `session-header-mismatch`, `duplicate-id`, `missing-header`,
 `selected-record-missing`, `selected-record-mismatch`, or
 `unserializable-source` (exported as `DiskProfileIndeterminateReason`).
-Reasons never carry record contents. `source-changed` compares only what the
-profile result depends on: profile records whole, and every other entry by its
-`type`, `id`, `parentId` and `timestamp` (plus a compaction's `firstKeptEntryId`).
-Ordinary message content is never copied or compared, so large entries such as
-base64 images cost nothing here.
+Reasons never carry record contents.
+
+The file is read line by line; only the entry ids, for the duplicate check, and
+the selected record are kept. The active branch is never copied. It is captured
+once before the read as a chain with one short text per entry: a profile record
+whole, any other entry as its `type`, `id`, `parentId` and `timestamp` (plus a
+compaction's `firstKeptEntryId`). The chain is taken again after the read, and
+any difference is `source-changed`. Ordinary message content is never read, so a
+change inside it is not a source change, and large entries such as base64 images
+cost only the line being parsed. The append controller compares against its own
+capture through `corroborateSessionProfile` instead of having the reader take a
+second one, and fork evidence carries the same chain.
 
 Malformed JSON lines are skipped, matching Pi's session parser, so a file Pi
 opens never becomes permanently indeterminate here; `lineNumber` still counts

@@ -499,3 +499,46 @@ for (const position of ["before", "at"] as const) {
   );
  });
 }
+
+for (const changed of ["type", "timestamp", "firstKeptEntryId"] as const) {
+ test(`copied ordinary ${changed} mutation fails closed`, () => {
+  const f = fixture();
+  flush(f.manager);
+  f.controller.bind("trusted", {});
+  const cut = f.manager.appendCompaction("summary", f.manager.getLeafId()!, 1);
+  const forked = fork(
+   f.controller,
+   f.manager,
+   { entryId: cut, position: "at" },
+   () => {
+    const copy = persistedCopy(f.manager, cut);
+    (copy.getEntry(cut) as unknown as Record<string, unknown>)[changed] = "changed";
+    return copy;
+   },
+  );
+  assert.equal(forked.captured.status, "captured");
+  assert.deepEqual(forked.outcome, {
+   status: "indeterminate",
+   state: { status: "indeterminate", reason: "ambiguous-append" },
+  });
+ });
+}
+test("a prepared path changed before detach gives no handoff", () => {
+ const f = fixture();
+ flush(f.manager);
+ f.controller.bind("trusted", {});
+ const captured = f.controller.captureForkEvidence(
+  { entryId: f.manager.getLeafId()!, position: "at" },
+  f.manager,
+ );
+ assert.ok(captured.status === "captured");
+ (f.manager.getBranch()[0] as { timestamp: string }).timestamp = "changed";
+ assert.equal(
+  f.controller.detach({
+   reason: "fork",
+   targetSessionFile: "child.jsonl",
+   preparation: captured.evidence,
+  }),
+  undefined,
+ );
+});

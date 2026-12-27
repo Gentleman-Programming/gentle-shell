@@ -1,9 +1,10 @@
 // Observable selected-record authority only, not conversation durability.
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import {
 	isSessionProfileFamilyEntry,
 	readSessionProfileEntry,
+	type SessionProfileEntry,
 	type SessionProfileReadResult,
 } from "./session-profile-persistence.ts";
 
@@ -34,7 +35,9 @@ export type DiskProfileResult =
 	| (SessionProfileReadResult & { entryIndex?: number; lineNumber?: number });
 
 export interface DiskProfileOptions {
-	readFile?: (path: string) => string;
+	/** The file's text, or its lines one at a time. Defaults to reading line by
+	 * line, so a session of any size costs one line of memory. */
+	readFile?: (path: string) => string | Iterable<string>;
 	/** Trusted caller evidence ONLY: exclude known failed appends, never arbitrary
 	 * invalid/future entries. This reader owns no quarantine or append controller.
 	 * Failed IDs remain excluded even if they subsequently appear on disk. */
@@ -64,33 +67,105 @@ function metadata(value: Record<string, unknown>): boolean {
 function typeString(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0;
 }
-function snapshot(value: unknown): unknown {
-	// Same undefined omission/toJSON behavior as Pi's JSONL serialization. Throws
-	// on cycles/BigInt; decoded copies cannot retain mutable memory references.
+/**
+ * What the branch said at one moment: enough to detect a change and to verify a
+ * fork, without the conversation. Ordinary entries have no profile meaning and
+ * can hold megabytes of base64 image data (gentle-shell#4096), so their content
+ * is never read; only the small profile-family records are copied.
+ */
+export type SessionProfileChain = {
+	/** One JSON text per entry: a profile record whole, any other entry as its
+	 * type, id, parentId and timestamp (plus a compaction's firstKeptEntryId).
+	 * Texts are immutable, so later changes to the live entries cannot reach them. */
+	links: string[];
+	ids: unknown[];
+	/** Detached profile-family records, oldest first, with their branch index. */
+	records: { index: number; entry: Record<string, unknown> }[];
+};
+/** Throws on an unserializable profile record; callers fail closed. */
+export function readSessionProfileChain(
+	branch: readonly unknown[],
+): SessionProfileChain {
+	const chain: SessionProfileChain = { links: [], ids: [], records: [] };
+	for (const [index, live] of branch.entries()) {
+		let link = "null",
+			id: unknown;
+		if (isSessionProfileFamilyEntry(live)) {
+			// Same undefined omission/toJSON behavior as Pi's JSONL serialization.
+			link = JSON.stringify(live);
+			const entry: unknown = JSON.parse(link);
+			if (record(entry)) {
+				id = entry.id;
+				if (isSessionProfileFamilyEntry(entry))
+					chain.records.push({ index, entry });
+			}
+		} else if (record(live)) {
+			const structure: Record<string, unknown> = {};
+			for (const key of ["type", "id", "parentId", "timestamp"])
+				if (Object.hasOwn(live, key)) structure[key] = live[key];
+			// A compaction's kept-entry link is structure too; forks rewrite it.
+			if (live.type === "compaction" && Object.hasOwn(live, "firstKeptEntryId"))
+				structure.firstKeptEntryId = live.firstKeptEntryId;
+			link = JSON.stringify(structure);
+			id = structure.id;
+		}
+		chain.links.push(link);
+		chain.ids.push(id);
+	}
+	return chain;
+}
+/** Whether `links` starts with every link of `start`, in order. */
+export function startsWithLinks(
+	links: readonly string[],
+	start: readonly string[],
+): boolean {
+	return (
+		links.length >= start.length &&
+		start.every((link, index) => link === links[index])
+	);
+}
+export function sameLinks(a: readonly string[], b: readonly string[]): boolean {
+	return a.length === b.length && startsWithLinks(a, b);
+}
+
+/** Lines of a UTF-8 file, holding only the current one. */
+function* readLines(path: string): Generator<string> {
+	const fd = openSync(path, "r");
 	try {
-		return JSON.parse(JSON.stringify(value));
-	} catch {
-		throw new TypeError("Unserializable source snapshot");
+		const buffer = Buffer.allocUnsafe(64 * 1024);
+		// Bytes, not text: a newline byte never occurs inside a UTF-8 character.
+		let pending: Buffer[] = [];
+		for (;;) {
+			const size = readSync(fd, buffer, 0, buffer.length, null);
+			if (size === 0) break;
+			const chunk = buffer.subarray(0, size);
+			let start = 0;
+			for (
+				let end = chunk.indexOf(10);
+				end !== -1;
+				end = chunk.indexOf(10, start)
+			) {
+				pending.push(chunk.subarray(start, end));
+				const line = Buffer.concat(pending).toString("utf8");
+				pending = [];
+				start = end + 1;
+				yield line;
+			}
+			// The buffer is reused, so the unfinished line is copied out of it.
+			if (start < size) pending.push(Buffer.from(chunk.subarray(start)));
+		}
+		yield Buffer.concat(pending).toString("utf8");
+	} finally {
+		closeSync(fd);
 	}
 }
-/**
- * Entries worth copying or comparing: profile-family records whole, every other
- * entry only as branch structure. Ordinary content has no profile meaning and
- * can hold megabytes of base64 image data (gentle-shell#4096).
- */
-export function sessionProfileBranchView(
-	entries: readonly unknown[],
-): unknown[] {
-	return entries.map((entry) => {
-		if (!record(entry) || isSessionProfileFamilyEntry(entry)) return entry;
-		const view: Record<string, unknown> = {};
-		for (const key of ["type", "id", "parentId", "timestamp"])
-			if (Object.hasOwn(entry, key)) view[key] = entry[key];
-		// A compaction's kept-entry link is branch structure too; forks rewrite it.
-		if (entry.type === "compaction" && Object.hasOwn(entry, "firstKeptEntryId"))
-			view.firstKeptEntryId = entry.firstKeptEntryId;
-		return view;
-	});
+/** The lines a `readFile` option supplies, or the file's own. */
+export function sessionProfileLines(
+	path: string,
+	readFile: DiskProfileOptions["readFile"] = readLines,
+): Iterable<string> {
+	const content = readFile(path);
+	return typeof content === "string" ? content.split("\n") : content;
 }
 function unavailable(
 	reason: DiskProfileIndeterminateReason,
@@ -98,6 +173,66 @@ function unavailable(
 	return lineNumber === undefined
 		? { status: "indeterminate", reason }
 		: { status: "indeterminate", reason, lineNumber };
+}
+
+/**
+ * Compare one captured branch with the session file, line by line, keeping only
+ * the ids (for the duplicate check) and the selected record. The caller detects
+ * a source that changed meanwhile: nothing here reads the live branch.
+ */
+export function corroborateSessionProfile(
+	sessionId: string,
+	path: string | undefined,
+	chain: SessionProfileChain,
+	options: DiskProfileOptions = {},
+): DiskProfileResult {
+	if (!typeString(path)) return unavailable("missing-source");
+	const selected = chain.records.findLast(
+		({ entry }) => !options.knownFailedEntryIds?.has(entry.id as string),
+	);
+	let saved: { value: Record<string, unknown>; lineNumber: number } | undefined;
+	const diskIds = new Set<unknown>();
+	let foundHeader = false;
+	let lineNumber = 0;
+	try {
+		for (const line of sessionProfileLines(path, options.readFile)) {
+			lineNumber++;
+			if (!line.trim()) continue;
+			let value: unknown;
+			try {
+				value = JSON.parse(line);
+			} catch {
+				// Pi's session parser skips malformed lines, so a file Pi opens must
+				// not become permanently indeterminate here.
+				continue;
+			}
+			if (!record(value)) return unavailable("invalid-record", lineNumber);
+			if (!foundHeader) {
+				if (value.type !== "session" || value.id !== sessionId)
+					return unavailable("session-header-mismatch", lineNumber);
+				foundHeader = true;
+				continue;
+			}
+			if (!metadata(value) || value.type === "session")
+				return unavailable("invalid-record", lineNumber);
+			if (diskIds.has(value.id) || value.id === sessionId)
+				return unavailable("duplicate-id", lineNumber);
+			diskIds.add(value.id);
+			if (value.id === selected?.entry.id) saved = { value, lineNumber };
+		}
+	} catch {
+		// Only opening or reading the file can throw above.
+		return unavailable("unreadable-file");
+	}
+	if (!foundHeader) return unavailable("missing-header");
+	if (!selected) return { status: "absent" };
+	if (!saved) return unavailable("selected-record-missing");
+	if (!isDeepStrictEqual(selected.entry, saved.value))
+		return unavailable("selected-record-mismatch", saved.lineNumber);
+	const semantic = readSessionProfileEntry(
+		selected.entry as unknown as SessionProfileEntry,
+	);
+	return { ...semantic, entryIndex: selected.index, lineNumber: saved.lineNumber };
 }
 
 /**
@@ -126,79 +261,17 @@ export function readSessionProfileDisk(
 			)
 				return unavailable("invalid-candidate-metadata");
 		}
-		const branch = snapshot(sessionProfileBranchView(rawBranch)) as unknown[];
-		const failed = new Set(options.knownFailedEntryIds);
-		let entryIndex = -1;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const candidate = branch[index];
-			if (
-				isSessionProfileFamilyEntry(candidate) &&
-				!failed.has((candidate as { id?: unknown }).id as string)
-			) {
-				entryIndex = index;
-				break;
-			}
-		}
-		let text: string;
-		try {
-			text = (options.readFile ?? ((file) => readFileSync(file, "utf8")))(path);
-		} catch {
-			return unavailable("unreadable-file");
-		}
+		const chain = readSessionProfileChain(rawBranch);
+		const result = corroborateSessionProfile(sessionId, path, chain, options);
+		if (result.status === "indeterminate" && result.reason === "unreadable-file")
+			return result;
 		if (
 			source.getSessionId() !== sessionId ||
 			source.getSessionFile() !== path ||
-			!isDeepStrictEqual(
-				snapshot(sessionProfileBranchView(source.getBranch())),
-				branch,
-			)
+			!sameLinks(readSessionProfileChain(source.getBranch()).links, chain.links)
 		)
 			return unavailable("source-changed");
-		const selected = branch[entryIndex] as Record<string, unknown> | undefined;
-		// Only the selected record is kept whole; other lines are validated and
-		// released one at a time.
-		let saved:
-			| { value: Record<string, unknown>; lineNumber: number }
-			| undefined;
-		const diskIds = new Set<string>();
-		let foundHeader = false;
-		const lines = text.split("\n");
-		for (let index = 0; index < lines.length; index++) {
-			if (!lines[index].trim()) continue;
-			const lineNumber = index + 1;
-			let value: unknown;
-			try {
-				value = JSON.parse(lines[index]);
-			} catch {
-				// Pi's session parser skips malformed lines, so a file Pi opens must
-				// not become permanently indeterminate here.
-				continue;
-			}
-			if (!record(value)) return unavailable("invalid-record", lineNumber);
-			if (!foundHeader) {
-				if (value.type !== "session" || value.id !== sessionId)
-					return unavailable("session-header-mismatch", lineNumber);
-				foundHeader = true;
-				continue;
-			}
-			if (!metadata(value) || value.type === "session")
-				return unavailable("invalid-record", lineNumber);
-			if (diskIds.has(value.id as string) || value.id === sessionId)
-				return unavailable("duplicate-id", lineNumber);
-			diskIds.add(value.id as string);
-			if (value.id === selected?.id) saved = { value, lineNumber };
-		}
-		if (!foundHeader) return unavailable("missing-header");
-		if (!selected) return { status: "absent" };
-		if (!saved) return unavailable("selected-record-missing");
-		if (!isDeepStrictEqual(selected, saved.value))
-			return unavailable("selected-record-mismatch", saved.lineNumber);
-		const semantic = readSessionProfileEntry({
-			type: selected.type as string,
-			customType: selected.customType as string,
-			data: selected.data,
-		});
-		return { ...semantic, entryIndex, lineNumber: saved.lineNumber };
+		return result;
 	} catch {
 		// Never expose exception messages or record contents (including getters).
 		return unavailable("unserializable-source");

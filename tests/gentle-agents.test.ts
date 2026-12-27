@@ -5913,13 +5913,17 @@ test("AgentsView production footer uses rendered bounds and invalidates them bef
 test("a task that finishes live stays visible as history, in both scopes, and its result also resolves after a restart", async () => {
 	const { pi, tools, fire, commands, shortcuts } = fakePi();
 	const harness = deps();
+	// Keep both sessions on the same profile, isolated from other fixtures' history pruning.
+	const profile = liveProfile("finished-history");
+	copyFileSync(join(home, ".pi", "agent", "agents", "explore.md"), join(profile, "agents", "explore.md"));
+	harness.deps.agentHome = profile;
 	gentleAgents(pi, {}, harness.deps);
 	const { ctx, overlays } = fakeContext();
 	await fire("session_start", ctx);
 	const started = await tools.get("subagent_run")!.execute("c1", { agent: "explore", task: "Persist me", mode: "background" }, undefined, undefined, ctx);
 	const id = (started.details.gentleAgents as { taskId: string }).taskId;
 	await tick();
-	const tasksDir = join(home, ".pi", "agent", "gentle-agents", "tasks");
+	const tasksDir = historyDir(home, profile);
 	let stored = await loadHistory(tasksDir);
 	for (let attempt = 0; attempt < 40 && !stored.some((entry) => entry.task.id === id); attempt += 1) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
@@ -5940,7 +5944,7 @@ test("a task that finishes live stays visible as history, in both scopes, and it
 	// A completely different session still resolves it by id on demand, with
 	// nothing restored in advance.
 	const fresh = fakePi();
-	gentleAgents(fresh.pi, {}, deps().deps);
+	gentleAgents(fresh.pi, {}, { ...deps().deps, agentHome: profile });
 	const again = fakeContext();
 	await fresh.fire("session_start", again.ctx);
 	assert.equal((await fresh.tools.get("subagent_result")!.execute("c2", { task_id: id }, undefined, undefined, again.ctx)).content[0].text, "Kept.");

@@ -66,6 +66,7 @@ function fork(
  target: SessionProfileForkTarget,
  copy: (prepared: boolean) => SessionManager,
  options: SessionProfileAppendOptions = {},
+ crossing: (handoff: object) => void = () => {},
 ) {
  const captured = parent.captureForkEvidence(target, manager);
  const previousSessionFile = manager.getSessionFile();
@@ -78,6 +79,7 @@ function fork(
    captured.status === "captured" ? captured.evidence : undefined,
  });
  if (inPlace) child = copy(captured.status === "captured");
+ if (handoff) crossing(handoff);
  let appends = 0;
  const append = (type: string, data: unknown) => {
   appends++;
@@ -541,4 +543,70 @@ test("a prepared path changed before detach gives no handoff", () => {
   }),
   undefined,
  );
+});
+
+// A live update can leave the previous controller, which stored the copied path
+// as whole entries instead of links, on the source side of a fork.
+function asWholeEntries(path: readonly unknown[]) {
+ return (handoff: object) => {
+  const store = Reflect.get(
+   globalThis,
+   Symbol.for("gentle-pi.session-profile.fork-evidence"),
+  ) as { version: number; transfers: WeakMap<object, Record<string, unknown>> };
+  assert.equal(store.version, 1);
+  const { links, ...transfer } = store.transfers.get(handoff)!;
+  assert.ok(links);
+  store.transfers.set(handoff, {
+   ...transfer,
+   path: JSON.parse(JSON.stringify(path)),
+  });
+ };
+}
+for (const changed of [false, true]) {
+ test(`a transfer of whole entries from the previous controller ${changed ? "still rejects a changed copy" : "keeps the copied profile"}`, () => {
+  const f = fixture();
+  flush(f.manager);
+  f.controller.bind("trusted", {});
+  const cut = f.manager.appendCompaction("summary", f.manager.getLeafId()!, 1);
+  const forked = fork(
+   f.controller,
+   f.manager,
+   { entryId: cut, position: "at" },
+   () => {
+    const copy = persistedCopy(f.manager, cut);
+    if (changed) copy.getEntry(cut)!.timestamp = "changed";
+    return copy;
+   },
+   {},
+   asWholeEntries(f.manager.getBranch(cut)),
+  );
+  if (changed)
+   assert.deepEqual(forked.outcome, {
+    status: "indeterminate",
+    state: { status: "indeterminate", reason: "ambiguous-append" },
+   });
+  else {
+   assert.equal(forked.outcome.status, "persisted");
+   name(forked.outcome, "trusted");
+  }
+ });
+}
+test("a transfer of whole entries from the previous controller keeps its failure quarantine", () => {
+ const f = fixture();
+ flush(f.manager);
+ f.controller.bind("trusted", {});
+ f.failing(true);
+ f.controller.bind("known-failed", {});
+ f.failing(false);
+ const cut = f.manager.getLeafId()!;
+ const forked = fork(
+  f.controller,
+  f.manager,
+  { entryId: cut, position: "at" },
+  () => persistedCopy(f.manager, cut),
+  {},
+  asWholeEntries(f.manager.getBranch(cut)),
+ );
+ assert.equal(forked.outcome.status, "persisted");
+ name(forked.outcome, "trusted");
 });

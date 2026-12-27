@@ -142,7 +142,14 @@ type ForkSnapshot = {
  untrusted: Set<string>;
  ambiguous: boolean;
 };
-type ForkTransfer = ForkSnapshot & { targetFile?: string; consumed: boolean };
+type ForkTransfer = Omit<ForkSnapshot, "links"> & {
+ targetFile?: string;
+ consumed: boolean;
+ links?: string[];
+ /** The copied path as whole entries: what a controller from before links
+  * stored. After a live update it can still be the source of a fork. */
+ path?: unknown[];
+};
 type ForkStore = {
  version: 1;
  preparations: WeakMap<object, ForkSnapshot>;
@@ -278,7 +285,11 @@ export function createSessionProfileAppendController(
    knownFailedEntryIds: s.failed,
    *readFile(file) {
     try {
-     yield* sessionProfileLines(file, readFile);
+     for (const line of sessionProfileLines(file, readFile)) {
+      // A file that gave a line exists, even if a later read throws ENOENT.
+      s.established = true;
+      yield line;
+     }
     } catch (error) {
      missing = (error as NodeJS.ErrnoException)?.code === "ENOENT";
      throw error;
@@ -649,7 +660,10 @@ export function createSessionProfileAppendController(
    (c.file === undefined && view !== evidence.source)
   )
    throw new Error("fork-destination");
-  const path = evidence.links.map(linkEntry);
+  // With neither field this throws, and attach marks the destination ambiguous.
+  const links =
+   evidence.links ?? readSessionProfileChain(evidence.path!).links;
+  const path = links.map(linkEntry);
   const expected = path.filter((e) => e.type !== "label");
   // The source cut may itself be a removed label. Its destination boundary is
   // the last retained record, not an original label ID or a recreated label.

@@ -136,7 +136,9 @@ any difference is `source-changed`. Ordinary message content is never read, so a
 change inside it is not a source change, and large entries such as base64 images
 cost only the line being parsed. The append controller compares against its own
 capture through `corroborateSessionProfile` instead of having the reader take a
-second one, and fork evidence carries the same chain.
+second one, and fork evidence carries the same chain. After a live update, evidence
+from a controller that still stored whole entries is read as a chain too; the
+opposite direction, after a live rollback, leaves the fork ambiguous.
 
 Malformed JSON lines are skipped, matching Pi's session parser, so a file Pi
 opens never becomes permanently indeterminate here; `lineNumber` still counts

@@ -993,3 +993,26 @@ test("a file read line by line still marks the session file as established", () 
   state: { status: "indeterminate", reason: "append-not-corroborated" },
  });
 });
+test("a session file lost after its first line is established, one missing from the start is not", () => {
+ for (const lines of [0, 1]) {
+  const f = fixture();
+  let reads = 0;
+  const candidate = createSessionProfileAppendController(f.source, f.append, {
+   readFile: function* () {
+    if (reads++ === 0 && lines === 1)
+     yield JSON.stringify({ type: "session", id: "session" });
+    throw Object.assign(new Error("missing"), { code: "ENOENT" });
+   },
+  });
+  const result = candidate.bind("new", {});
+  assert.equal(reads, 2);
+  if (lines === 0) {
+   assert.equal(result.status, "not-persisted");
+   bound(result, "new");
+  } else
+   assert.deepEqual(result, {
+    status: "indeterminate",
+    state: { status: "indeterminate", reason: "append-not-corroborated" },
+   });
+ }
+});

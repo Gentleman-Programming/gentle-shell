@@ -201,6 +201,7 @@ test("#3947 a failed notice turn cannot settle on an earlier success", async () 
 	await tick();
 	assert.equal(h.finishes[0].status, TASK_STATUS.FAILED);
 	assert.match(h.finishes[0].error!, /notice failed/);
+	assert.match(h.finishes[0].error!, /remaining background jobs.*output not collected/);
 });
 
 test("#3947 a started job that exceeds the single deadline cannot report stale success", async () => {

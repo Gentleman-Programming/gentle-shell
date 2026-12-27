@@ -1563,6 +1563,8 @@ When a child ends its turn to wait, the runner keeps the child alive through log
 
 Deadline expiry marks the task timed out; premature child exit marks it failed. Both report `output not collected`: job IPC frames carry only state, not the child's command, log, or output tail.
 
+If the assistant fails or aborts without a fallback while job settlement is pending, the task fails immediately and shutdown requests cancellation of remaining jobs instead of waiting for another notice turn. A continuation cannot reattach to those jobs. Check for effects before retrying.
+
 ```text
 /gentle:background-subagents           Report the effective policy, the deciding source, and the resolved capability.
 /gentle:background-subagents enable    Write "on" to the global file.

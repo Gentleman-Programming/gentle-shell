@@ -1885,8 +1885,12 @@ export class AgentRunner {
 
 	private settleOrDrain(id: string, status: TaskRecord["status"], error: string | null, live: LiveTask): void {
 		if (live.terminal) return;
-		if (this.jobsCleared(live) || live.runFailed) {
+		if (this.jobsCleared(live)) {
 			this.settleOrderly(id, status, error);
+			return;
+		}
+		if (live.runFailed) {
+			this.settleOrderly(id, TASK_STATUS.FAILED, `${error ?? "assistant run failed"}; shutting down remaining background jobs; output not collected`);
 			return;
 		}
 		// Update the provisional outcome without extending the original deadline.

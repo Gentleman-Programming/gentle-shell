@@ -81,6 +81,7 @@ export interface AgentsConfig {
 	verifyBudgetMs: number;
 	maxConcurrency: number;
 	historyMaxTasks: number;
+	projectHistoryMaxTasks?: number;
 	/** UTF-8 bytes of a child report delivered into the parent's context (`report_max_bytes`); subagent_result always returns the full text. */
 	reportMaxBytes: number;
 }
@@ -383,7 +384,8 @@ export function parseAgentsConfig(global: RawConfig, project: RawConfig): Agents
 		toolStallTimeoutMs: Math.max(positiveInteger(merged.tool_stall_timeout_ms, DEFAULT_TOOL_STALL_TIMEOUT_MS), stallTimeoutMs),
 		verifyBudgetMs: positiveInteger(merged.verify_budget_minutes, DEFAULT_VERIFY_BUDGET_MINUTES) * 60_000,
 		maxConcurrency: positiveInteger(merged.max_concurrency, DEFAULT_MAX_CONCURRENCY),
-		historyMaxTasks: positiveInteger(merged.history_max_tasks, DEFAULT_HISTORY_MAX_TASKS),
+		historyMaxTasks: positiveInteger(global?.history_max_tasks, DEFAULT_HISTORY_MAX_TASKS),
+		projectHistoryMaxTasks: positiveInteger(project?.history_max_tasks, 0) || undefined,
 		reportMaxBytes: positiveInteger(merged.report_max_bytes, DEFAULT_REPORT_MAX_BYTES),
 	};
 }

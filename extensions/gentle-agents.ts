@@ -1229,7 +1229,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// is then trimmed to the configured size. Failures never reach the TUI.
 	const persist = (task: TaskRecord) => {
 		void saveTask(tasksDir, task, store.thread(task.id))
-			.then(() => pruneHistory(tasksDir, loadAgentsConfig({ cwd: task.cwd, home: deps.home, agentHome }).historyMaxTasks))
+			.then(() => {
+				const config = loadAgentsConfig({ cwd: task.cwd, home: deps.home, agentHome });
+				return pruneHistory(tasksDir, config.historyMaxTasks, config.projectHistoryMaxTasks === undefined
+					? undefined : { cwd: task.cwd, maxTasks: config.projectHistoryMaxTasks });
+			})
 			.catch(() => {});
 	};
 

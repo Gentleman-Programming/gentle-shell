@@ -44,6 +44,12 @@ You are the read-only explorer.
 Map files and return a compressed handoff.
 `;
 
+test("project retention is independent of the global history cap", () => {
+	const config = parseAgentsConfig({ history_max_tasks: 20 }, { history_max_tasks: 1 });
+	assert.equal(config.historyMaxTasks, 20);
+	assert.equal(config.projectHistoryMaxTasks, 1);
+});
+
 test("parseFrontmatter reads scalars, inline lists, and block lists, and keeps the body", () => {
 	const { data, body } = parseFrontmatter("---\nname: a\ntools: [read, grep]\nlist:\n  - one\n  - two\nquoted: \"x: y\"\n---\nBody here\n");
 	assert.deepEqual(data, { name: "a", tools: ["read", "grep"], list: ["one", "two"], quoted: "x: y" });

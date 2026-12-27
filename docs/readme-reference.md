@@ -1549,6 +1549,8 @@ A failed subagent RPC handler reports `[AGENT_RPC_EVENT_FAILED]` with the proces
 
 ### Background subagents policy
 
+The profile's `subagents.json` sets `history_max_tasks` across projects (default 200). A project's `.pi/subagents.json` can further limit completed tasks for its own working directory, not reduce or raise the shared cap. Active tasks and protected remediation records do not count toward either limit.
+
 The background loop guard checks for eight identical cycles of one to four tool calls on tool completion. It stops rapid loops when the last eight cycle completions average less than 10 seconds apart. Otherwise, it stops polling after 15 minutes without a change in inputs or results, measured from the first unchanged observation. A changed result breaks the pattern. Fast polling can still look like a loop; there is no separate timer.
 
 Background delegation requires a live interactive/RPC parent and is rejected in the single-shot modes `pi -p` and `pi --mode json`, even when the policy is on. Use task mode for bounded single-shot work.

@@ -100,10 +100,16 @@ export async function loadHistory(dir: string): Promise<StoredTask[]> {
 }
 
 // Keep the newest `maxTasks` files; the rest go. Returns how many were removed.
-export async function pruneHistory(dir: string, maxTasks: number): Promise<number> {
+export async function pruneHistory(dir: string, maxTasks: number, project?: { cwd: string; maxTasks: number }): Promise<number> {
 	const stored = await loadHistory(dir);
-	// Preserve historical remediation payloads and any active in-flight tasks.
-	const extra = stored.filter(({ task }) => task.sddRemediation === undefined && isFinished(task.status)).slice(Math.max(0, maxTasks));
+	// Apply the narrower quota first so discarded local tasks never displace another project's history.
+	let local = 0;
+	let retained = 0;
+	const extra = stored.filter(({ task }) => {
+		if (task.sddRemediation !== undefined || !isFinished(task.status)) return false;
+		if (project && task.cwd === project.cwd && ++local > project.maxTasks) return true;
+		return ++retained > maxTasks;
+	});
 	await Promise.all(extra.map((entry) => rm(fileFor(dir, entry.task.id), { force: true })));
 	return extra.length;
 }

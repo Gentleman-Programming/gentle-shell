@@ -5915,6 +5915,100 @@ test("AgentsView production footer uses rendered bounds and invalidates them bef
 	}
 });
 
+async function historyRun(name: string, save: typeof saveTask, child = fakeChild()) {
+	const h = fakePi(), { ctx, dialogs } = fakeContext();
+	const profile = liveProfile(name);
+	gentleAgents(h.pi, {}, { ...deps().deps, agentHome: profile, spawn: () => child.child, saveTask: save });
+	await h.fire("session_start", ctx);
+	const started = await h.tools.get("subagent_run")!.execute("run", { agent: "local", task: "Save", mode: "background" }, undefined, undefined, ctx);
+	const id = (started.details.gentleAgents as { taskId: string }).taskId;
+	await tick();
+	const finish = async () => {
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Saved." }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+	};
+	return { ...h, ctx, id, dialogs, finish, dir: historyDir(home, profile) };
+}
+
+test("history shutdown waits for an already completed result and a terminal save scheduled during cancellation", async () => {
+	for (const completed of [true, false]) {
+		const gate = Promise.withResolvers<void>();
+		const child = fakeChild({ exitOnKill: completed });
+		const h = await historyRun(`history-drain-${completed}`, async (dir, task, thread) => {
+			if (task.status === TASK_STATUS.COMPLETED || task.status === TASK_STATUS.CANCELLED) await gate.promise;
+			await saveTask(dir, task, thread);
+		}, child);
+		if (completed) await h.finish();
+		let closed = false;
+		const closing = h.fire("session_shutdown", h.ctx).then(() => { closed = true; });
+		await tick();
+		if (!completed) child.exit(0);
+		await tick();
+		assert.equal(closed, false);
+		gate.resolve();
+		await closing;
+		const stored = await loadStoredTask(h.dir, h.id);
+		assert.equal(stored?.task.status, completed ? TASK_STATUS.COMPLETED : TASK_STATUS.CANCELLED);
+		if (completed) assert.equal(stored?.task.result, "Saved.");
+	}
+});
+
+test("history shutdown warns on a stalled write and stops waiting", { timeout: 5000 }, async () => {
+	const h = await historyRun("history-stalled", () => new Promise<void>(() => {}));
+	await h.finish();
+	await h.fire("session_shutdown", h.ctx);
+	assert.ok(h.dialogs.some(note => /task history.*timed out/i.test(note)));
+});
+
+test("history save failures warn without disclosing errors or losing the live result", async () => {
+	const h = await historyRun("history-failed", async (dir, task, thread) => {
+		if (task.status === TASK_STATUS.COMPLETED) throw { secret: "private error" };
+		await saveTask(dir, task, thread);
+	});
+	await h.finish();
+	assert.ok(h.dialogs.some(note => /could not save task history/i.test(note)));
+	assert.doesNotMatch(h.dialogs.join(" "), /private error/);
+	const result = await h.tools.get("subagent_result")!.execute("result", { task_id: h.id }, undefined, undefined, h.ctx);
+	assert.equal(result.content[0].text, "Saved.");
+	await h.fire("session_shutdown", h.ctx);
+});
+
+test("history save failures from an earlier session never notify the replacement", async () => {
+	const gate = Promise.withResolvers<void>();
+	const h = await historyRun("history-stale", async () => { await gate.promise; throw new Error("private error"); });
+	await h.finish();
+	const other = fakeContext();
+	other.ctx.sessionManager.getSessionId = () => "replacement";
+	await h.fire("session_start", other.ctx, { reason: "new" });
+	gate.resolve();
+	await tick();
+	assert.doesNotMatch([...h.dialogs, ...other.dialogs].join(" "), /task history|private error/i);
+	await h.fire("session_shutdown", other.ctx);
+});
+
+test("history shutdown retains cancellation writes when another session starts before child exit", async () => {
+	const gate = Promise.withResolvers<void>();
+	const child = fakeChild({ exitOnKill: false });
+	const h = await historyRun("history-overlap", async (dir, task, thread) => {
+		if (task.status === TASK_STATUS.CANCELLED) await gate.promise;
+		await saveTask(dir, task, thread);
+	}, child);
+	let closed = false;
+	const closing = h.fire("session_shutdown", h.ctx).then(() => { closed = true; });
+	await tick();
+	const other = fakeContext();
+	other.ctx.sessionManager.getSessionId = () => "replacement";
+	await h.fire("session_start", other.ctx, { reason: "new" });
+	child.exit(0);
+	await tick();
+	assert.equal(closed, false);
+	gate.resolve();
+	await closing;
+	assert.equal((await loadStoredTask(h.dir, h.id))?.task.status, TASK_STATUS.CANCELLED);
+	await h.fire("session_shutdown", other.ctx);
+});
+
 test("a task that finishes live stays visible as history, in both scopes, and its result also resolves after a restart", async () => {
 	const { pi, tools, fire, commands, shortcuts } = fakePi();
 	const harness = deps();

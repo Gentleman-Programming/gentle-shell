@@ -218,6 +218,7 @@ const CONTROLLED_ENGINEERING_AGENT_ROLES: Partial<Record<string, ControlledEngin
 };
 
 export interface AgentsDeps extends RunnerDeps {
+	saveTask?: typeof saveTask;
 	home: string;
 	agentHome?: string;
 	childIpc?: IpcEndpoint;
@@ -1225,11 +1226,38 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}, expiry);
 	};
 
-	// A finished task goes to disk once, after its child is gone; the history
-	// is then trimmed to the configured size. Failures never reach the TUI.
+	// Keep the warning and pending writes local to one activation, including
+	// during shutdown when the live session manager has already detached.
+	type HistorySession = { id: string; warned: boolean; writes: Set<Promise<boolean>> };
+	let historySession: HistorySession | undefined;
+	const closingTasks = new Map<string, HistorySession>();
+	const warnHistory = (owner: HistorySession | undefined, message: string) => {
+		if (!owner || owner !== historySession || owner.warned) return;
+		owner.warned = true;
+		try { ui?.notify(message, "warning"); } catch { /* A closing UI cannot block persistence. */ }
+	};
+	const writeHistory = (task: TaskRecord, thread: StoredTask["thread"]) => {
+		const owner = closingTasks.get(task.id) ?? (historySession?.id === task.parentSessionId ? historySession : undefined);
+		const write = (async () => {
+			try {
+				await (deps.saveTask ?? saveTask)(tasksDir, task, thread);
+				return true;
+			} catch {
+				warnHistory(owner, "Could not save task history. Results may be unavailable after restart.");
+				return false;
+			}
+		})();
+		owner?.writes.add(write);
+		void write.then(() => owner?.writes.delete(write));
+		return write;
+	};
+
+	// Pruning is independent maintenance, not part of the shutdown barrier.
 	const persist = (task: TaskRecord) => {
-		void saveTask(tasksDir, task, store.thread(task.id))
-			.then(() => pruneHistory(tasksDir, loadAgentsConfig({ cwd: task.cwd, home: deps.home, agentHome }).historyMaxTasks))
+		const write = writeHistory(task, store.thread(task.id));
+		closingTasks.delete(task.id);
+		void write
+			.then((saved) => saved ? pruneHistory(tasksDir, loadAgentsConfig({ cwd: task.cwd, home: deps.home, agentHome }).historyMaxTasks) : undefined)
 			.catch(() => {});
 	};
 
@@ -1241,7 +1269,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const persistLaunch = (id: string) => {
 		const task = store.get(id);
 		if (!task || isFinished(task.status)) return;
-		void saveTask(tasksDir, task, store.thread(id)).catch(() => {});
+		void writeHistory(task, store.thread(id));
 	};
 
 	// A background result used to be handed straight to the host as a followUp
@@ -2479,7 +2507,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			lastStep: "interrupted",
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
-		try { await saveTask(tasksDir, reconciledTask, stored.thread); } catch { /* best effort */ }
+		await writeHistory(reconciledTask, stored.thread);
 		return { task: reconciledTask, thread: stored.thread };
 	};
 
@@ -4030,6 +4058,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	pi.on("session_start", async (event, ctx) => {
 		shuttingDown = false;
+		historySession = { id: ctx.sessionManager.getSessionId() ?? "", warned: false, writes: new Set() };
 		// A new, resumed, or reloaded session opts in again and gets a new activation.
 		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
 		void intercom.close();
@@ -4119,8 +4148,28 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	pi.on("agent_start", (_event, ctx) => rearmSessionTransport(ctx));
 	pi.on("turn_end", (_event, ctx) => rearmSessionTransport(ctx));
+	const drainHistory = async (owner: HistorySession | undefined, ids: string[]) => {
+		if (!owner || (!ids.length && !owner.writes.size)) return;
+		// onFinish queues the terminal write before waitFor resolves. Give
+		// child exit and all writes one shared deadline, not one per task.
+		const drained = Promise.allSettled(ids.map(id => runner.waitFor(id)))
+			.then(() => Promise.all(owner.writes));
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<void>(resolve => {
+			timer = setTimeout(() => {
+				warnHistory(owner, "Saving task history timed out. Results may be unavailable after restart.");
+				resolve();
+			}, 2000);
+		});
+		try { await Promise.race([drained, deadline]); }
+		finally { clearTimeout(timer); }
+	};
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
+		const owner = historySession;
+		const ids = [...ownedTaskIds].filter(id => store.get(id)?.parentSessionId === owner?.id);
+		// A replacement session may start before these children exit.
+		if (owner) for (const id of ids) closingTasks.set(id, owner);
 		// Bounded: the client gives an unanswered close the daemon call timeout, then drops the connection.
 		const intercomClosed = intercom.close();
 		syncIntercomTool();
@@ -4163,7 +4212,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		worktreeManager = undefined;
 		const stopped = shutdownSessionTransport();
 		runner.cancelAll("cancelled: parent session shut down");
-		await Promise.all([stopped, intercomClosed]);
+		try { await Promise.all([stopped, intercomClosed, drainHistory(owner, ids)]); }
+		finally { if (historySession === owner) historySession = undefined; }
 		// The default log directory goes with the session once every log is
 		// closed, but a process that ignores its stop must not hang shutdown.
 		await waitForJobStop(jobsStopped, deps.schedule);

@@ -1218,6 +1218,18 @@ Config shape (per agent):
 
 Legacy string entries are still accepted and treated as `model`-only config.
 
+A bare `repo:` or `repository:` label with an unquoted absolute path followed by additional words may be a reference or a path containing spaces. An ambiguous label after a comma in ordinary prose is treated as a reference; explicit destinations in later clauses are still checked. If a standalone label differs from the current root, an interactive parent asks before treating it as a reference and running here. The parent rechecks the effective workspace root and confirmed directory before launch, including after a queue wait. Without confirmation, the launch requires an explicit selector. Quote paths containing spaces when indicating a destination. Use `workspace_root` for a linked worktree or `repository_root` for another repository; prose never grants access.
+
+Workspace directives are checked at the start of a line and after a comma, a semicolon, or `.`, `!`, `?` followed by whitespace. Complete quoted examples protect their internal separators. Single quotes (which can also be apostrophes) and standalone double quotes (surrounded by spaces or at line start before a space) can quote a comma-separated example, but cannot span a semicolon or sentence boundary. For multi-sentence examples, use backticks or double quotes with no leading space inside. Put actual destinations on their own line, outside examples. These rules do not split a quoted destination path.
+
+If the confirmed directory is still outside Git, only agents explicitly limited to `read`, `grep`, `find` and/or `ls` can use this confirmation. This excludes default tool sets, shell access, CodeMode and custom tools, including the bundled explorer with CodeMode. An ambiguous label cannot start writer repository preparation. Remove the label to use the normal local launch, or select an existing Git workspace. The parent does not grant access to a repository discovered later.
+
+If Git appears in the same directory during initial confirmation, the parent asks separately before using that repository. A different root or a change in directory or Git metadata identity requires a retry. Older versions can read results saved with workspace confirmation but cannot continue those tasks because they cannot validate the binding.
+
+Tasks launched by confirmation retain a workspace fingerprint in task history. Continuing them requires the same parent session and workspace identity. If either changes, start a fresh task instead. The fingerprint does not grant access to a new repository.
+
+Finish confirmed continuations before downgrading. If an older version reconciles an interrupted continuation, it can discard the resume reference for that task ID even after you upgrade again. Use a retained predecessor from the same session and workspace if available, or start a fresh task.
+
 ## Subagent tool overlay
 
 Subagent tool allowlists ship inside the package-owned agent files, but a user or extension can add or remove tools without editing those files — the same way model routing is kept outside the agent definition. The overlay is applied at load and never written back to the agent file, so the file stays package-owned and keeps receiving upgrades.

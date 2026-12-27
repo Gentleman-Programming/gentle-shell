@@ -576,7 +576,11 @@ class WorkerSession {
 		if (this.state === "ended") return false;
 		this.settledText = this.withSettled(text);
 		// One mark per gap, in place of the punctuation the model put at the cut.
-		if (recorder.release(segment.length)) this.settledText = this.settledText.replace(/[.,;:…]+$/, "") + GAP_MARK;
+		if (recorder.release(segment.length)) {
+			this.settledText = this.settledText.replace(/[.,;:…]+$/, "") + GAP_MARK;
+			// The mark is new text to show, even if only quiet follows.
+			this.lastPartialSamples = Math.min(this.lastPartialSamples, recorder.released - 1);
+		}
 		return true;
 	}
 

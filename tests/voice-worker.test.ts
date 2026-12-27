@@ -946,6 +946,19 @@ test("dropped audio is marked where it is missing, even when the error arrives b
 	assert.deepEqual(await stop(), { schema: SCHEMA, type: "result", text, truncated: false });
 });
 
+test("the live text shows the marker when only quiet audio follows the drop", async (t) => {
+	const { h, partials, stop } = await segmented(t);
+	const { onData, onError } = h.streams[0]!.options;
+	onData(...buffer(0, 2));
+	await h.waitFor(() => partials().length === 1, "a partial before the drop", 4000);
+	onError(overflow());
+	const [, info] = buffer(2, 4, 1);
+	onData(speech(2, 4, [[2, 4]]), info);
+	await h.waitFor(() => partials().length === 2, "a partial with the marker", 4000);
+	assert.equal(partials()[1], `${range(0, 2)}… ${range(2, 4)}`);
+	await stop();
+});
+
 test("terminal dictation cuts a long segment before dropped audio and marks only the drop", async (t) => {
 	const { h, stop } = await segmented(t, {}, {});
 	const { onData, onError } = h.streams[0]!.options;

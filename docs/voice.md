@@ -249,8 +249,11 @@ submits the text or touches the editor; the caller decides what to do with it.
 - **Desktop.** `startDesktop()` loads the recognizer on the first live or final
   decode. After a successful take, the worker keeps the recognizer in memory
   for the next take, not the recording buffer or an open microphone. Each take
-  opens a new stream and closes it before final decoding. Cancellation, failure
-  or session reset releases the worker. Short takes may still wait for verification.
+  opens a new stream and closes it before final decoding. If closing fails, as on
+  Linux devices that cannot pause, the take still delivers its transcript, but
+  the worker then exits to release the device and the next take uses a new one.
+  Cancellation, failure or session reset releases the worker. Short takes may
+  still wait for verification.
 - **Terminal.** `start()` uses a new worker for each recording. It resolves once
   the microphone opens. `stop()` waits for exit and returns `{ text, truncated }`.
   On both paths, `cancel()` (or `dispose()`) discards late results. A worker that

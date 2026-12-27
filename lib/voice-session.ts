@@ -212,7 +212,9 @@ function unref(handle: ReturnType<typeof setTimeout>): ReturnType<typeof setTime
 
 // start() remains single use. Desktop owns the session until cancel/reset:
 // a successful take finishes without closing the child, but never keeps
-// capture open. A failure, cancellation or disposal waits for process close.
+// capture open. A child that could not close its microphone exits by itself
+// after its result; a take that reaches it on its way out gets a new child.
+// A failure, cancellation or disposal waits for process close.
 export class VoiceSession {
 	private readonly options: VoiceSessionOptions;
 	private currentState: VoiceSessionState = "idle";
@@ -222,6 +224,9 @@ export class VoiceSession {
 	private finished = deferred<void>();
 	private lines = 0;
 	private readonly closed = deferred<void>();
+	// Only while a new take waits on the previous take's child: resolves when that
+	// child exits normally without answering.
+	private retired: Deferred<void> | undefined;
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private exitTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -252,6 +257,7 @@ export class VoiceSession {
 		if (type === "start-desktop" && this.canResume(this.options.target)) {
 			this.recording = deferred<void>();
 			this.finished = deferred<void>();
+			this.retired = deferred<void>();
 		} else if (this.currentState !== "idle") {
 			throw fail("invalid-state");
 		}
@@ -260,10 +266,17 @@ export class VoiceSession {
 		this.setState("starting");
 		try {
 			const launch = await this.prepare();
-			if (this.outcome) throw this.outcomeError();
-			if (!this.child) this.launch(launch.root, type);
-			this.arm(this.options.startTimeoutMs ?? VOICE_SESSION_DEFAULTS.startTimeoutMs);
-			this.send({ ...launch.request, type });
+			const request = () => {
+				if (this.outcome) throw this.outcomeError();
+				if (!this.child) this.launch(launch.root, type);
+				this.arm(this.options.startTimeoutMs ?? VOICE_SESSION_DEFAULTS.startTimeoutMs);
+				this.send({ ...launch.request, type });
+			};
+			request();
+			if (this.retired) {
+				await Promise.race([this.recording.promise, this.finished.promise, this.retired.promise]);
+				if (!this.child) request();
+			}
 		} catch (error) {
 			this.outcome ??= { error: error instanceof VoiceSessionError ? error : fail("not-installed") };
 			if (this.child) {
@@ -378,6 +391,7 @@ export class VoiceSession {
 			env: childEnv(this.options.env ?? process.env),
 		});
 		this.child = child;
+		this.retired = undefined;
 		let buffered = "";
 		// Pipe chunks can end inside a multibyte character; the decoder holds the
 		// partial bytes until the rest arrives.
@@ -403,12 +417,14 @@ export class VoiceSession {
 		child.once("error", () => {
 			/* Node emits close after spawn errors; keep waiting */
 		});
-		child.once("close", () => {
+		child.once("close", (code) => {
 			child.stdout?.removeListener("data", onStdout);
 			child.stderr?.removeListener("data", onStderr);
 			this.clearTimers();
-			this.outcome ??= { error: fail("worker-exited") };
 			this.child = undefined;
+			// Not a crash: startTake() launches a new child for the waiting take.
+			if (this.retired && this.currentState === "starting" && code === 0 && !this.outcome) return this.retired.resolve();
+			this.outcome ??= { error: fail("worker-exited") };
 			this.setState("finished");
 			this.finished.resolve();
 			this.closed.resolve();

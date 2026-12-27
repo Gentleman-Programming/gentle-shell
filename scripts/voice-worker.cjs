@@ -5,7 +5,8 @@
 // request, then `stop` or `cancel`; stdout carries `recording`, `transcribing`,
 // and one final `result` or `error`. Errors carry a closed code only, never a
 // message, path or native error text. Desktop sends `start-desktop` per take;
-// only a successful take leaves a recognizer waiting for the next request.
+// only a successful take leaves a recognizer waiting for the next request, and
+// only when its microphone closed: otherwise the worker exits after the result.
 //
 // Capture starts as soon as the runtime files pass validation and node-cpal is
 // loaded, so the first words are recorded. The model digests are then verified
@@ -352,6 +353,8 @@ class WorkerSession {
 		this.exit = exit;
 		this.state = "waiting";
 		this.stream = undefined;
+		// Set once closing the stream failed, so its device may still be open.
+		this.closeFailed = false;
 		this.recorder = undefined;
 		this.request = undefined;
 		// Settles once every model digest matched; rejects with model-invalid.
@@ -384,7 +387,8 @@ class WorkerSession {
 		await this.closeStream();
 		this.recorder = undefined;
 		if (final) this.send(final);
-		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text) {
+		// Never park a worker whose device may still be open: exiting releases it.
+		if (this.request?.type === "start-desktop" && final?.type === "result" && final.text && !this.closeFailed) {
 			this.exit(0, { request: this.request, recognizer: this.recognizer });
 		} else {
 			this.exit(final?.type === "error" ? 1 : 0);
@@ -398,8 +402,9 @@ class WorkerSession {
 		try {
 			await stream.close();
 		} catch {
-			// Never park a worker whose device may still be open.
-			if (this.state === "transcribing" && this.request.type === "start-desktop") fail("capture");
+			// Some devices cannot pause and always reject. The captured audio is
+			// complete all the same, so the take goes on.
+			this.closeFailed = true;
 		}
 	}
 

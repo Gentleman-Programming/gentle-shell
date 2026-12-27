@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { parseChildPackageInjection } from "./child-package-injection.ts";
-import { HERDR_INSTALLED_PACKAGE_ENV, HERDR_REPORTER_ENV } from "./gentle-shell-launcher.ts";
+import { HERDR_REPRODUCIBLE_ENV, HERDR_REPORTER_ENV } from "./gentle-shell-launcher.ts";
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
@@ -173,10 +173,10 @@ const REPRODUCED_OPTIONS = new Set(["--session", "--session-id", "--fork", "--na
  * this launch gave it. `argv` is what the launcher passed to Pi. Fails closed:
  * any option not listed above (tool lists, extensions, skills, prompts, model,
  * trust, unknown flags) counts as not reproduced, and so does a launch the
- * launcher did not mark as loading the installed package (`--package-root`).
+ * launcher did not mark (`--package-root`, or a variable such as GENTLE_SHELL_PI).
  */
 export function resumeReproducesLaunch(argv: readonly string[], env: NodeJS.ProcessEnv): boolean {
-	if (env[HERDR_INSTALLED_PACKAGE_ENV] !== "1") return false;
+	if (env[HERDR_REPRODUCIBLE_ENV] !== "1") return false;
 	const injected = parseChildPackageInjection(env);
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];

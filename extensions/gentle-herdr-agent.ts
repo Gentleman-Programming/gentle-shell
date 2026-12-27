@@ -15,10 +15,9 @@ const SOURCE = "gentle-shell";
 // Herdr restores a pane held by a custom source only from the `resume_argv` it
 // reported; without one the pane reopens as a plain shell. The launcher enables
 // this reporter only for the isolated home, so the command names that home:
-// the saved default may be another one. GENTLE_SHELL_HOME moves the isolated
-// home and the restored shell may not have it, so such a launch gets no command.
-// Neither does a launch with options the command would drop, such as a tool
-// allowlist: the conversation must not come back with more than it was given.
+// the saved default may be another one. A launch with options the command would
+// drop, such as a tool allowlist, or variables the restored shell may not have
+// gets no command: the conversation must not come back with more than it was given.
 // Herdr rejects the whole report (`invalid_resume_argv`) when an argument holds
 // an apostrophe or a control character, so such a session gets none either.
 const RESUME_COMMAND = ["gentle-shell", "--isolated", "--session"];
@@ -89,7 +88,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		if (env[HERDR_REPORTER_ENV] !== "1" || env.GENTLE_PI_AGENTS_CHILD === "1" || !herdrDetected(env)) return;
 		const agent = herdrAgentLabel();
 		const paneId = env.HERDR_PANE_ID!;
-		const reproducible = !env.GENTLE_SHELL_HOME && resumeReproducesLaunch(options.argv ?? process.argv.slice(2), env);
+		const reproducible = resumeReproducesLaunch(options.argv ?? process.argv.slice(2), env);
 		const send = options.send ?? socketTransport(env);
 		let seq = Date.now() * 1000;
 		let sessionRef: Record<string, string | string[]> | undefined;

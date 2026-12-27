@@ -268,9 +268,20 @@ export const USER_PI_HOME_ENV = "GENTLE_SHELL_USER_PI_HOME";
 // Set by bin/gentle-shell.mjs only when Gentle Shell, not Herdr's Pi bridge,
 // owns the pane's Herdr agent reports (extensions/gentle-herdr-agent.ts).
 export const HERDR_REPORTER_ENV = "GENTLE_SHELL_HERDR_REPORTER";
-// Set with it only when Pi loads the installed package. A restore command would
-// load that one, so without this (--package-root) the reporter sends none.
-export const HERDR_INSTALLED_PACKAGE_ENV = "GENTLE_SHELL_HERDR_INSTALLED_PACKAGE";
+// Set with it only when `gentle-shell --isolated`, typed in a new shell, would
+// pick the same package, Pi, home and settings; without it the reporter sends
+// Herdr no restore command.
+export const HERDR_REPRODUCIBLE_ENV = "GENTLE_SHELL_HERDR_REPRODUCIBLE";
+
+// Variables that change what a launch picks. The restored shell may not have
+// them, and nothing here can tell a permanent one from one typed for this launch.
+const LAUNCH_OVERRIDE_ENVS = ["GENTLE_SHELL_HOME", "PI_PACKAGE_DIR", "PI_CODING_AGENT_SESSION_DIR", "PI_OFFLINE", "NODE_OPTIONS"] as const;
+// A bundled launch ignores these two.
+const STANDALONE_OVERRIDE_ENVS = ["GENTLE_SHELL_PI", "GENTLE_PI_CONFIG_HOME"] as const;
+
+export function hasLaunchOverride(env: Record<string, string | undefined>, bundled: boolean): boolean {
+	return [...LAUNCH_OVERRIDE_ENVS, ...(bundled ? [] : STANDALONE_OVERRIDE_ENVS)].some((name) => Boolean(env[name]));
+}
 
 export function userPiHome(env: Record<string, string | undefined>, homedir: string): string {
 	return env[USER_PI_HOME_ENV] || linkDir(env, homedir);

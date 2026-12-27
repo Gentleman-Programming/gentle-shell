@@ -21,7 +21,7 @@ function harness(overrides: NodeJS.ProcessEnv = {}, argv: string[] = []) {
 		argv,
 		env: {
 			HERDR_ENV: "1", HERDR_PANE_ID: "pane-1", HERDR_SOCKET_PATH: "/herdr.sock",
-			GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: "1", ...overrides,
+			GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_REPRODUCIBLE: "1", ...overrides,
 		},
 		send: async (request) => { requests.push(request as Request); return reply(request as Request); },
 	})({
@@ -261,16 +261,6 @@ test("Gentle Shell Herdr reporter sends release, state, session when a state rep
 	]);
 });
 
-test("Gentle Shell Herdr reporter saves no resume command when GENTLE_SHELL_HOME moved the isolated home", async () => {
-	// The restored shell may not have the variable, and the command would then open another home.
-	const h = harness({ GENTLE_SHELL_HOME: "/elsewhere/agent" });
-	await h.fire("session_start", { reason: "startup" });
-	await settle(); await settle();
-	assert.deepEqual(h.requests.map(({ method, params }) => [method, "resume_argv" in params]), [
-		["pane.release_agent", false], ["pane.report_agent", false], ["pane.report_agent_session", false],
-	]);
-});
-
 test("Gentle Shell Herdr reporter saves a resume command only for a launch that command reproduces", async () => {
 	const launch = (typed: string[], takeOver = false) => {
 		const { command: _command, args, env } = buildPiInvocation({
@@ -305,10 +295,10 @@ test("Gentle Shell Herdr reporter saves a resume command only for a launch that 
 	}
 });
 
-test("Gentle Shell Herdr reporter saves no resume command unless the launcher says the installed package is loaded", async () => {
-	// The command would load the installed package instead of the one --package-root chose.
+test("Gentle Shell Herdr reporter saves no resume command unless the launcher marks the launch reproducible", async () => {
+	// The launcher withholds the mark when the command would pick another package, Pi, home or settings.
 	for (const value of [undefined, "", "0"]) {
-		const h = harness({ GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: value });
+		const h = harness({ GENTLE_SHELL_HERDR_REPRODUCIBLE: value });
 		await h.fire("session_start", { reason: "startup" });
 		await settle(); await settle();
 		assert.deepEqual(h.requests.map(({ method, params }) => [method, "resume_argv" in params]), [
@@ -435,7 +425,7 @@ test("Gentle Shell Herdr transport does not repeat an unanswered report after sh
 		});
 		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 		try {
-			createHerdrAgentExtension({ argv: [], env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: socketPath, GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: "1" } })(
+			createHerdrAgentExtension({ argv: [], env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: socketPath, GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_REPRODUCIBLE: "1" } })(
 				{ on: (name: string, fn: Handler) => handlers.set(name, fn), events: { on: () => () => {} } } as unknown as ExtensionAPI);
 			await handlers.get("session_start")!({ reason: "startup" }, ctx);
 			await done;
@@ -483,7 +473,7 @@ test("Gentle Shell Herdr transport counts a session report as delivered only whe
 	};
 	try {
 		const handlers = new Map<string, Handler>();
-		createHerdrAgentExtension({ env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: socketPath, GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: "1" } })(
+		createHerdrAgentExtension({ env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: socketPath, GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_REPRODUCIBLE: "1" } })(
 			{ on: (name: string, fn: Handler) => handlers.set(name, fn), events: { on: () => () => {} } } as unknown as ExtensionAPI);
 		const ctx = sessionCtx("/sessions/root.jsonl");
 		await handlers.get("session_start")!({ reason: "startup" }, ctx);
@@ -526,7 +516,7 @@ test("Gentle Shell Herdr reporter keeps only the latest queued state while a rep
 	let release: (() => void) | undefined;
 	const handlers = new Map<string, Handler>();
 	createHerdrAgentExtension({
-		env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: "/s", GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: "1" },
+		env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: "/s", GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_REPRODUCIBLE: "1" },
 		send: (request) => {
 			requests.push(request as Request);
 			return (request as Request).method === "pane.report_agent" && requests.length === 1

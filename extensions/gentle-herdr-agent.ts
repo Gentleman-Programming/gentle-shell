@@ -13,15 +13,18 @@ import { herdrAgentLabel, herdrDetected } from "../lib/herdr-activity.ts";
 // agent differs from the detected process.
 const SOURCE = "gentle-shell";
 // Herdr restores a pane held by a custom source only from the `resume_argv` it
-// reported; without one the pane reopens as a plain shell. Herdr rejects the whole report (`invalid_resume_argv`) when an
-// argument holds an apostrophe or a control character, so such a session is
-// reported without one.
-const RESUME_COMMAND = "gentle-shell";
+// reported; without one the pane reopens as a plain shell. The launcher enables
+// this reporter only for the isolated home, so the command names that home:
+// the saved default may be another one. GENTLE_SHELL_HOME moves the isolated
+// home and the restored shell may not have it, so such a launch gets no command.
+// Herdr rejects the whole report (`invalid_resume_argv`) when an argument holds
+// an apostrophe or a control character, so such a session gets none either.
+const RESUME_COMMAND = ["gentle-shell", "--isolated", "--session"];
 // eslint-disable-next-line no-control-regex
 const UNSAFE_RESUME_ARG = /['\u0000-\u001f\u007f-\u009f]/;
 
-function resumeArgv(session: string): string[] | undefined {
-	return UNSAFE_RESUME_ARG.test(session) ? undefined : [RESUME_COMMAND, "--session", session];
+function resumeArgv(session: string, env: NodeJS.ProcessEnv): string[] | undefined {
+	return env.GENTLE_SHELL_HOME || UNSAFE_RESUME_ARG.test(session) ? undefined : [...RESUME_COMMAND, session];
 }
 
 type AgentState = "working" | "blocked" | "idle";
@@ -29,33 +32,47 @@ type HerdrRequest = { id: string; method: string; params: Record<string, unknown
 
 interface HerdrAgentOptions {
 	env?: NodeJS.ProcessEnv;
-	send?: (request: HerdrRequest) => Promise<void>;
+	/** Resolves true only when Herdr accepted the request. */
+	send?: (request: HerdrRequest) => Promise<boolean>;
+}
+
+function acceptedReply(line: string): boolean {
+	try {
+		return (JSON.parse(line) as { result?: { type?: unknown } } | null)?.result?.type === "ok";
+	} catch {
+		return false;
+	}
 }
 
 /** Same socket framing and retry budget as Herdr's bridge; failures never block Pi. */
-function socketTransport(env: NodeJS.ProcessEnv): (request: HerdrRequest) => Promise<void> {
+function socketTransport(env: NodeJS.ProcessEnv): (request: HerdrRequest) => Promise<boolean> {
 	const socketPath = env.HERDR_SOCKET_PATH!;
 	const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\${socketPath}` : socketPath;
-	const attempt = (request: HerdrRequest, timeoutMs: number) => new Promise<boolean>((resolve) => {
+	// Resolves undefined when Herdr gave no answer; only that is worth a retry.
+	const attempt = (request: HerdrRequest, timeoutMs: number) => new Promise<boolean | undefined>((resolve) => {
 		let done = false;
+		let reply = "";
 		const socket = net.createConnection(endpoint);
-		const finish = (delivered: boolean) => {
+		const finish = (accepted?: boolean) => {
 			if (done) return;
 			done = true;
 			clearTimeout(timeout);
 			socket.destroy();
-			resolve(delivered);
+			resolve(accepted);
 		};
-		socket.on("error", () => finish(false));
+		socket.setEncoding("utf8");
+		socket.on("error", () => finish());
 		socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
-		socket.on("data", () => finish(true));
-		socket.on("end", () => finish(false));
-		const timeout = setTimeout(() => finish(false), timeoutMs);
+		socket.on("data", (chunk: string) => {
+			reply += chunk;
+			const end = reply.indexOf("\n");
+			if (end >= 0) finish(acceptedReply(reply.slice(0, end)));
+		});
+		socket.on("end", () => finish());
+		const timeout = setTimeout(() => finish(), timeoutMs);
 		timeout.unref?.();
 	});
-	return async (request) => {
-		if (!(await attempt(request, 500))) await attempt(request, 1500);
-	};
+	return async (request) => (await attempt(request, 500)) ?? (await attempt(request, 1500)) ?? false;
 }
 
 export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
@@ -67,7 +84,11 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		const send = options.send ?? socketTransport(env);
 		let seq = Date.now() * 1000;
 		let sessionRef: Record<string, string | string[]> | undefined;
+		// The session Herdr accepted, and the one whose report is still on its way.
 		let reportedSession: string | undefined;
+		let pendingSession: string | undefined;
+		let sessionStartSource: string | undefined;
+		let resumeCleared = false;
 		let rootSession = false;
 		let agentActive = false;
 		let blockedCount = 0;
@@ -75,17 +96,21 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		let last: { state: AgentState; message?: string } | undefined;
 		let queued: { state: AgentState; message?: string } | undefined;
 		let inFlight = false;
-		const request = (method: string, params: Record<string, unknown>): HerdrRequest => ({
+		const request = (method: string, params: Record<string, unknown>, session = sessionRef): HerdrRequest => ({
 			id: `${SOURCE}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
 			method,
-			params: { pane_id: paneId, source: SOURCE, agent, ...params, ...sessionRef },
+			params: { pane_id: paneId, source: SOURCE, agent, ...params, ...session },
 		});
 
 		// Every report goes out in call order, so the first state report always
 		// reaches Herdr before a session report: Herdr accepts session and resume
 		// reports only from the source that already holds the pane.
-		let tail: Promise<void> = Promise.resolve();
-		const post = (payload: HerdrRequest) => (tail = tail.then(() => send(payload)).catch(() => {}));
+		let tail: Promise<unknown> = Promise.resolve();
+		const post = (payload: HerdrRequest): Promise<boolean> => {
+			const accepted = tail.then(() => send(payload)).catch(() => false);
+			tail = accepted;
+			return accepted;
+		};
 
 		// Prefer the session file, as Herdr's bridge does; fall back to the id.
 		const updateSessionRef = (ctx: ExtensionContext) => {
@@ -96,15 +121,39 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			const [key, session] = typeof file === "string" && (posix.isAbsolute(file) || win32.isAbsolute(file))
 				? ["agent_session_path", file]
 				: typeof id === "string" && id.length > 0 ? ["agent_session_id", id] : [undefined, undefined];
-			const argv = session === undefined ? undefined : resumeArgv(session);
+			const argv = session === undefined ? undefined : resumeArgv(session, env);
 			sessionRef = key && session ? { [key]: session, ...(argv ? { resume_argv: argv } : {}) } : undefined;
 		};
-		// Only a new session (or a new session_start) is re-reported.
-		const reportSession = (force: boolean, sessionStartSource?: string) => {
-			const current = sessionRef ? JSON.stringify(sessionRef) : undefined;
-			if (!current || (!force && current === reportedSession)) return Promise.resolve();
-			reportedSession = current;
-			return post(request("pane.report_agent_session", { seq: ++seq, session_start_source: sessionStartSource }));
+		const sessionKey = () => sessionRef ? JSON.stringify(sessionRef) : undefined;
+		const reportSession = async () => {
+			const current = sessionKey();
+			if (!current) return;
+			pendingSession = current;
+			const accepted = await post(request("pane.report_agent_session", { seq: ++seq, session_start_source: sessionStartSource }));
+			// A newer report settles these itself.
+			if (pendingSession !== current) return;
+			pendingSession = undefined;
+			reportedSession = accepted ? current : undefined;
+			if (accepted) sessionStartSource = undefined;
+		};
+		// Herdr keeps the last `resume_argv` when a report omits it, so a session
+		// without a command would reopen an earlier conversation. Only a release
+		// clears it; the state report that follows takes the pane back. Pi reloads
+		// this extension on /resume, so a fresh instance releases too.
+		const clearResume = async () => {
+			resumeCleared = true;
+			if (!(await post(request("pane.release_agent", { seq: ++seq }, {})))) resumeCleared = false;
+		};
+		// Release (when needed), state, session: the order Herdr requires. Only a
+		// new session, a new session_start or an undelivered report is sent again.
+		const publishSession = (force: boolean) => {
+			const clear = !sessionRef?.resume_argv && !resumeCleared;
+			const report = force || clear || sessionKey() !== (pendingSession ?? reportedSession);
+			if (sessionRef?.resume_argv) resumeCleared = false;
+			if (clear) void clearResume();
+			publish(report);
+			// Never holds up the session start or the turn.
+			if (report) void reportSession();
 		};
 		// One report in flight, only the latest state queued behind it.
 		const drain = async () => {
@@ -150,16 +199,14 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			updateSessionRef(ctx);
 			// A reload can replace this extension mid-run without another agent_start.
 			agentActive = ctx.isIdle?.() === false;
-			publish(true);
-			// Queued behind the state report; never holds up the session start.
-			void reportSession(true, (event as { reason?: string } | undefined)?.reason);
+			sessionStartSource = (event as { reason?: string } | undefined)?.reason;
+			publishSession(true);
 		});
 		pi.on("agent_start", (_event, ctx) => {
 			if (!rootSession) return;
 			updateSessionRef(ctx);
-			void reportSession(false);
 			agentActive = true;
-			publish();
+			publishSession(false);
 		});
 		pi.on("agent_settled", (_event, ctx) => {
 			if (!rootSession || ctx.isIdle?.() !== true) return;

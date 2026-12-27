@@ -28,6 +28,7 @@ import {
 	decodeReviewStartV3,
 	type ReviewStatusV3,
 } from "../lib/review-integration-v2.ts";
+import { breakReviewContract, REVIEW_CONTRACT_BREAKAGES } from "./support/broken-review-contract.ts";
 
 // Coordination tests use fixture authority; real Windows ACL coverage lives
 // in review-candidate-view.test.ts, in a separate test process.
@@ -40,7 +41,7 @@ before(() => {
 after(() => setWindowsAclAuthorityForTesting());
 
 test("coordination suites isolate Windows ACL authority with teardown", () => {
-	for (const file of ["native-review-parity", "review-controller-native-routing", "review-session-standing-permission-controller"]) {
+	for (const file of ["native-review-parity", "review-controller-native-routing"]) {
 		const source = readFileSync(new URL(`./${file}.test.ts`, import.meta.url), "utf8");
 		assert.match(source, /import \{ setWindowsAclAuthorityForTesting \} from/, file);
 		assert.match(source, /after\(\(\) => setWindowsAclAuthorityForTesting\(\)\)/, file);
@@ -283,15 +284,9 @@ async function executeController(runtime: ParityRuntime, operation: unknown, cwd
 	return response.details as Record<string, unknown>;
 }
 
-function consentNative(cwd: string, agent: "claude-code" | "pi" = "claude-code"): { native: NativeReviewCli; starts: { count: number }; answers: string[]; consent: ReturnType<typeof decodeReviewConsentV3> } {
+function consentNative(cwd: string): { native: NativeReviewCli; starts: { count: number }; answers: string[]; consent: ReturnType<typeof decodeReviewConsentV3> } {
 	const raw = captured("consent-v3.captured.json") as Record<string, unknown>;
-	if (agent === "pi") {
-		raw.agent = agent;
-		for (const choice of raw.choices as Array<Record<string, unknown>>) {
-			choice.invocation = String(choice.invocation).replace(" --consent ", " --agent pi --consent ");
-		}
-	}
-	const consent = decodeReviewConsentV3(raw, agent);
+	const consent = decodeReviewConsentV3(raw);
 	const starts = { count: 0 };
 	const answers: string[] = [];
 	return {
@@ -344,12 +339,6 @@ async function beginConsent(runtime: ParityRuntime, cwd: string, sessionId = "pa
 	const blocked = await executeController(runtime, { operation: "start", input: JSON.stringify({ mode: "ordinary" }) }, cwd, sessionId);
 	assert.equal(blocked.outcome, "native-review-consent-required");
 	assert.equal(typeof blocked.consent_binding, "string");
-	const consent = blocked.consent as Record<string, unknown>;
-	if (consent.schema === "gentle-ai.review-integration.consent/v3" && consent.agent === "pi") {
-		assert.equal(consent.consentBinding, blocked.consent_binding);
-	} else {
-		assert.equal(Object.hasOwn(consent, "consentBinding"), false, "other native envelopes remain exact");
-	}
 	return blocked;
 }
 
@@ -392,6 +381,34 @@ test("synthetic default-ON status reaches review consent without changing RDD mo
 	assert.ok(operations.length > 0);
 	assert.ok(operations.every((operation) => operation === "status"), "automation must only read RDD mode");
 	assert.deepEqual(fixture.answers, [], "default ON does not grant candidate consent");
+});
+
+// gentle-shell#2213: the prompt only points at the packaged contract, so without it no review may start.
+for (const how of REVIEW_CONTRACT_BREAKAGES) {
+	test(`native START never runs when the packaged review contract is ${how}`, async (t) => {
+		const cwd = repository(t);
+		const fixture = consentNative(cwd);
+		const runtime = parityRuntime(fixture.native);
+		breakReviewContract(t, how);
+		const refused = await executeController(runtime, { operation: "start", input: JSON.stringify({ mode: "ordinary" }) }, cwd);
+		assert.equal(fixture.starts.count, 0, "native START must not run");
+		assert.equal(refused.outcome, "review-contract-unavailable");
+		assert.equal(refused.lineage_created, false);
+		assert.match(String(refused.reason), /Reinstall gentle-pi/);
+		assert.deepEqual([(refused.blocker as Record<string, unknown>).category, (refused.blocker as Record<string, unknown>).actor], ["configuration", "user"]);
+	});
+}
+
+test("a consent pending when the contract disappears cannot be granted, and can still be declined", async (t) => {
+	const cwd = repository(t);
+	const fixture = consentNative(cwd);
+	const runtime = parityRuntime(fixture.native);
+	const { consent_binding: binding } = await beginConsent(runtime, cwd);
+	breakReviewContract(t, "missing");
+	const refused = await answerConsent(runtime, cwd, binding, "granted");
+	assert.equal(refused.outcome, "review-contract-unavailable");
+	assert.deepEqual(fixture.answers, [], "a grant creates the lineage, so it must not reach the provider");
+	assert.equal((await answerConsent(runtime, cwd, binding, "declined")).outcome, "consent-declined-this-candidate");
 });
 
 test("review-mode gate retains every off-source continuation and fails closed on native errors", async () => {
@@ -453,7 +470,7 @@ test("public gentle:review-mode handler reports current operations, global-off w
 test("public consent relay allows any active session to resolve a live binding, is one-shot, and is candidate-scoped", async (t) => {
 	const cwd = repository(t);
 	const sharedRegistry = new PendingReviewConsentRegistry();
-	const fixture = consentNative(cwd, "pi");
+	const fixture = consentNative(cwd);
 	const first = parityRuntime(fixture.native, { pendingReviewConsentRegistry: sharedRegistry });
 	const second = parityRuntime(fixture.native, { pendingReviewConsentRegistry: sharedRegistry });
 	const sameSession = await beginConsent(first, cwd, "same-session");
@@ -463,13 +480,8 @@ test("public consent relay allows any active session to resolve a live binding, 
 	// gentle-pi#455: a binding is answerable by whichever active Pi session
 	// presents it, not only the session whose START created it.
 	const blockedA = await beginConsent(first, cwd, "session-a");
-	const { consentBinding, ...nativeEnvelope } = blockedA.consent as Record<string, unknown>;
-	assert.deepEqual(nativeEnvelope, fixture.consent.raw, "the public copy preserves every native field");
-	assert.notEqual(blockedA.consent, fixture.consent.raw, "the Pi annotation must not mutate the native object");
-	assert.equal(Object.hasOwn(fixture.consent.raw, "consentBinding"), false);
-	assert.doesNotThrow(() => decodeReviewConsentV3(fixture.consent.raw));
-	assert.throws(() => decodeReviewConsentV3(blockedA.consent), /consentBinding/, "the annotated copy is not a native envelope");
-	const declinedFromOtherSession = await answerConsent(second, cwd, consentBinding, "declined", "session-b");
+	assert.deepEqual(blockedA.consent, fixture.consent.raw, "the envelope is returned exactly");
+	const declinedFromOtherSession = await answerConsent(second, cwd, blockedA.consent_binding, "declined", "session-b");
 	assert.equal(declinedFromOtherSession.operation, "answer-consent");
 	assert.equal(declinedFromOtherSession.outcome, "consent-declined-this-candidate");
 	assert.deepEqual(fixture.answers, ["declined", "declined"]);
@@ -824,14 +836,3 @@ test("native START maps only provider facts and omits absent evidence", async (t
 	assert.equal(rendered.next_transition, nextTransition);
 });
 
-test("candidate consent completion writes no persistent asked latch", async (t) => {
-	const cwd = repository(t);
-	const fixture = consentNative(cwd);
-	const runtime = parityRuntime(fixture.native);
-	const blocked = await beginConsent(runtime, cwd);
-	const completed = await answerConsent(runtime, cwd, blocked.consent_binding, "granted");
-	assert.equal((completed.result as { lineage_id?: string }).lineage_id, "consent-lineage");
-	assert.deepEqual(fixture.answers, ["granted"]);
-	const commonDir = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, encoding: "utf8" }).trim();
-	assert.equal(existsSync(join(commonDir, "gentle-pi", "review-consent", "asked.json")), false);
-});

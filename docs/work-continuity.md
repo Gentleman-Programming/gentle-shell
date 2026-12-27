@@ -29,7 +29,7 @@ This guidance changes no runtime quota detection, provider selection, or native 
 
 ## Current bounded checks
 
-On the earlier Windows workspace, with existing dependencies and no installation, network, provider, or model calls, the bounded verification run recorded these results against the then-current contract 1.4.0 mirror. The current field-test mirror is contract 1.7.0 and `node scripts/check-provider-contract.mjs` validates its bytes:
+On the earlier Windows workspace, with existing dependencies and no installation, network, provider, or model calls, the bounded verification run recorded these results against the then-current contract 1.4.0 mirror. The current field-test mirror is contract 1.8.0 and `node scripts/check-provider-contract.mjs` validates its bytes:
 
 | Command | Result |
 | --- | --- |

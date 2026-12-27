@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { createServer as createTlsServer } from "node:tls";
 import { tmpdir } from "node:os";
@@ -110,7 +111,7 @@ test("a send to a linked peer is admitted to its passive inbox and reads back on
 	const result = await sendRemoteIntercomMessage({ peer: linkedPeer(bridge, token(["intercom"])), to: ACTIVATION, text });
 
 	// The acknowledgement is a queue status, never the remote session's reply.
-	assert.deepEqual(result, { status: "admitted" });
+	assert.match(String(expectStatus(result, "admitted").messageId), /^[0-9a-f-]{36}$/, "the id the peer gave the message");
 
 	await sendRemoteIntercomMessage({ peer: linkedPeer(bridge, token(["intercom"])), to: ACTIVATION, text: "second" });
 	const batch = drainIntercomInboxForPrompt(inbox);
@@ -174,7 +175,7 @@ test("a loopback peer without a pinned fingerprint is reached over plain HTTP", 
 	const { bridge, inbox, token } = await fixture({ tls: false });
 	const peer: IntercomPeer = { name: PEER_NAME, host: "127.0.0.1", port: bridge.port, token: token(["intercom"]) };
 
-	assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "plain local" }), { status: "admitted" });
+	expectStatus(await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "plain local" }), "admitted");
 	assert.deepEqual(inbox.drainLocal(), ["plain local"]);
 });
 
@@ -222,7 +223,7 @@ test("the bridge's answers map to their own statuses instead of a reply", async 
 	assert.deepEqual(inbox.drainLocal(), []);
 
 	const queued = Array.from({ length: 32 }, (_, index) => `queued ${index}`);
-	for (const text of queued) assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text }), { status: "admitted" });
+	for (const text of queued) expectStatus(await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text }), "admitted");
 	assert.equal(expectStatus(await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "overflow" }), "full").status, "full");
 	assert.deepEqual(inbox.drainLocal(), queued, "a refused send leaves the queue untouched");
 });
@@ -331,4 +332,14 @@ test("a peer that keeps trickling an answer is cut off by the total deadline", {
 	assert.ok(Date.now() - started < 1500, "the inactivity timeout alone never fires while bytes keep arriving");
 	assert.match(result.message, /in time/);
 	assert.equal(result.possiblyQueued, true);
+});
+
+test("a peer that returns no message id, or one that is not an id, still admits: the id is null", async (t) => {
+	for (const [body, messageId] of [['{"status":"admitted"}', null], ["", null], ["[]", null], ["null", null], ['{"messageId":7}', null], ['{"messageId":"has spaces\\n"}', null], [`{"messageId":"${"x".repeat(65)}"}`, null], ['{"messageId":"id-1"}', "id-1"]] as const) {
+		const server = createHttpServer((_req, res) => { res.statusCode = 202; res.end(body); });
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		t.after(() => server.close());
+		const peer = { name: PEER_NAME, host: "127.0.0.1", port: (server.address() as AddressInfo).port, token: "gss_fixture" };
+		assert.deepEqual(await sendRemoteIntercomMessage({ peer, to: ACTIVATION, text: "x" }), { status: "admitted", messageId }, body);
+	}
 });

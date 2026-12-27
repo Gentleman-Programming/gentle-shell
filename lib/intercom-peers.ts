@@ -10,7 +10,7 @@
 
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { isIPv6 } from "node:net";
+import { BlockList, isIP, isIPv6 } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { INTERCOM_NAME_CHARS } from "./intercom-bridge.ts";
 
@@ -22,6 +22,8 @@ export interface IntercomPeer {
 	tlsFingerprint?: string;
 	/** Opaque pairing credential. Stored, never printed. */
 	token: string;
+	/** The person trusts this machine (S36): a message to it asks nothing. `link` writes a new entry, so it starts without it. */
+	trusted?: true;
 }
 
 export interface IntercomExposedSession {
@@ -64,6 +66,16 @@ const UNSAFE_SECRET_CHAR = /[\s\u0000-\u001f\u007f]/;
 // percent-encoding or IPv6 zone ID either). `:` is allowed only inside an IPv6 literal,
 // stored unbracketed because the socket connect that consumes `host` resolves `[::1]` as a name.
 const UNSAFE_HOST_CHAR = /[\s/\\@\[\]?#<>^|%\u0000-\u001f\u007f]/;
+
+const TAILNET = new BlockList();
+TAILNET.addSubnet("100.64.0.0", 10, "ipv4");
+TAILNET.addSubnet("fd7a:115c:a1e0::", 48, "ipv6");
+
+/** Whether a linked peer's `host` is a Tailscale address or MagicDNS name, so a message to it asks nothing. The pinned certificate still decides who answers there. */
+export function isTailnetHost(host: string): boolean {
+	const family = isIP(host);
+	return family === 0 ? /^(?:[a-z0-9-]+\.)+ts\.net$/i.test(host) : TAILNET.check(host, family === 6 ? "ipv6" : "ipv4");
+}
 
 export function intercomPeersPath(agentHome: string): string {
 	if (typeof agentHome !== "string" || agentHome.includes("\0") || !isAbsolute(agentHome)) {
@@ -136,6 +148,7 @@ function normalizeConfig(value: unknown): IntercomPeersConfig {
 			token: token(entry.token, `peer "${peerName}" token`),
 		};
 		if (entry.tlsFingerprint !== undefined) peer.tlsFingerprint = tlsFingerprint(entry.tlsFingerprint, `peer "${peerName}" TLS fingerprint`);
+		if (entry.trusted === true) peer.trusted = true;
 		peers.push(peer);
 	}
 

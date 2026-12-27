@@ -67,7 +67,7 @@ test("RDD maps explicit native evidence conservatively without parsing opaque bi
 	}
 	assert.notEqual(reviewSidebarSnapshot("gentle_review_capture", burned).state, "closed");
 	assert.equal(reviewSidebarSnapshot("answer-consent", { outcome: "consent-declined-this-candidate" }).state, "declined");
-	assert.equal(reviewSidebarSnapshot("start", { outcome: "native-review-consent-required" }).state, "consent");
+	assert.equal(reviewSidebarSnapshot("start", { status: "blocked", outcome: "native-review-consent-required" }).state, "unavailable");
 	assert.deepEqual(reviewSidebarSnapshot("inspect", {
 		operation: "answer-consent", result: { action: "created", state: "reviewing" },
 		actor_binding: { candidate_paths: ["lib/app.ts"] },
@@ -367,7 +367,6 @@ test("RDD labels say what is happening and who acts", () => {
 		in_review: "Review in progress",
 		forecast: "Preparing reviewers…",
 		ready: "Not reviewed yet",
-		consent: "Needs your consent",
 		correction: "Fixing findings…",
 		approved: "Approved · finalizing…",
 		closed: "✓ Approved",

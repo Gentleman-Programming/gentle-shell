@@ -5,8 +5,7 @@
 // it is open, with an id, its title, message and choices; `answerDialog` answers it
 // exactly as the terminal would and dismisses the terminal dialog through its signal.
 // The first answer wins, from either side; a closed dialog is never answered again.
-// A dialog that is not one of those three (a custom component, such as review
-// consent) registers itself with `registerDialog` and its own answer handler.
+// A custom component registers itself with `registerDialog` and its own answer handler.
 
 import { DESKTOP_FEED_LIMITS } from "./desktop-feed.ts";
 
@@ -14,7 +13,7 @@ import { DESKTOP_FEED_LIMITS } from "./desktop-feed.ts";
 const REGISTRY = Symbol.for("gentle-pi.desktop.dialogs/v1");
 const WRAPPED = Symbol.for("gentle-pi.desktop.dialogs.wrapped/v1");
 
-export type DialogKind = "confirm" | "select" | "input" | "consent";
+export type DialogKind = "confirm" | "select" | "input";
 export interface DialogPick { option?: number; text?: string }
 
 export interface OpenDialog {

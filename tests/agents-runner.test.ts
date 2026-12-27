@@ -3464,11 +3464,77 @@ for (const configured of [true, false]) {
 	});
 }
 
-test("a subagent that runs out of quota switches its child to the next model in place and continues", async () => {
+for (const retained of [false, true]) {
+	test(`pre-work fallback replays the full assignment (retained user: ${retained})`, async () => {
+		const h = harness({ state: {} });
+		const task = h.runner.run(request({
+			model: { provider: "fresh", id: String(retained) }, fallbacks: [{ model: "backup/fresh" }],
+			prompt: "Map the repo", context: "Inspect only src/",
+		}));
+		await tick();
+		const child = h.children[0];
+		const original = "Map the repo\n\n## Context\nInspect only src/";
+		const user = { role: "user", content: [{ type: "text", text: original }] };
+		const failure = retained ? quotaEnd.messages[0] : { ...quotaEnd.messages[0], content: [{ type: "text", text: "" }] };
+		child.emit({ type: "agent_start" });
+		child.emit({ type: "turn_start" });
+		if (retained) {
+			child.emit({ type: "queue_update", steering: [], followUp: [] });
+			child.emit({ type: "message_start", message: user });
+			child.emit({ type: "message_end", message: user });
+		}
+		child.emit({ type: "message_start", message: failure });
+		child.emit({ type: "message_end", message: failure });
+		child.emit({ type: "turn_end", message: failure, toolResults: [] });
+		child.emit({ type: "agent_end", messages: retained ? [user, failure] : [failure] });
+		child.emit({ type: "agent_settled" });
+		await tick(); await tick(); await tick();
+		assert.deepEqual(child.written.filter(c => c.type === "prompt").map(c => c.message), [original, original]);
+		assert.equal(h.store.get(task.id)?.model, "backup/fresh");
+		h.runner.cancel(task.id);
+	});
+}
+
+for (const [name, event] of [
+	["stream", { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Started" } }],
+	["tool arguments", { type: "message_update", assistantMessageEvent: { type: "toolcall_start" } }],
+	["prior output", { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Done" }] } }],
+	["resumed session", undefined],
+	["unknown history", { type: "agent_end", messages: [{ role: "unknown" }, ...quotaEnd.messages] }],
+	["tool snapshot", { type: "agent_end", messages: [{ ...quotaEnd.messages[0], content: [{ type: "toolCall", name: "write" }] }] }],
+] as const) {
+	test(`fallback only continues after ${name}, even on another refusal`, async () => {
+		const h = harness({ state: {} });
+		const task = h.runner.run(request({
+			model: { provider: "partial", id: name.replaceAll(" ", "-") },
+			fallbacks: [{ model: "second/" + name.replaceAll(" ", "-") }, { model: "third/final" }],
+			resumeSessionPath: event ? undefined : "/sessions/previous.jsonl",
+		}));
+		await tick();
+		const child = h.children[0];
+		if (event) child.emit(event);
+		for (let attempt = 0; attempt < 2; attempt++) {
+			if (attempt || event?.type !== "agent_end") child.emit(quotaEnd);
+			child.emit({ type: "agent_settled" });
+			await tick(); await tick(); await tick();
+		}
+		const prompts = child.written.filter(c => c.type === "prompt");
+		assert.equal(prompts.length, 3);
+		for (const prompt of prompts.slice(1)) {
+			assert.match(String(prompt.message), /continue/i);
+			assert.doesNotMatch(String(prompt.message), /Map the repo/);
+		}
+		h.runner.cancel(task.id);
+	});
+}
+
+test("a subagent that runs out of quota after a tool switches its child to the next model in place and continues", async () => {
 	const fallbacks: Array<{ task: string; from: string; to: string; category: string }> = [];
 	const h = harness({ state: { model: { provider: "fb-a", id: "primary" } }, onFallback: (task, change) => { fallbacks.push({ task: task.id, ...change }); } });
 	const task = h.runner.run(request({ model: { provider: "fb-a", id: "primary" }, thinking: "high", fallbacks: [{ model: "fb-b/second", thinking: "medium" }, { model: "fb-c/third" }] }));
 	await tick();
+	h.children[0].emit({ type: "tool_execution_start", toolCallId: "w", toolName: "write", args: {} });
+	h.children[0].emit({ type: "tool_execution_end", toolCallId: "w", isError: false, result: { content: [] } });
 	h.children[0].emit(quotaEnd);
 	h.children[0].emit({ type: "agent_settled" });
 	await tick(); await tick(); await tick();

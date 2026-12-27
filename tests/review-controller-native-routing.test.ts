@@ -3310,6 +3310,47 @@ test("ordinary START keeps default and explicit base selection fail-closed befor
 	assert.equal(targetCalls, 0);
 });
 
+test("caller cancellation propagates through ordinary START failure reconciliation STATUS", async (t) => {
+	const cwd = repository(t);
+	const controller = new AbortController();
+	const seenSignals: Array<AbortSignal | undefined> = [];
+	let statusCalls = 0;
+	const native = {
+		targetStatus: async (request: { signal?: AbortSignal }) => {
+			statusCalls += 1;
+			seenSignals.push(request.signal);
+			if (statusCalls === 1) return startStatus(cwd);
+			return await new Promise<ReviewStatusV3>((_, reject) => {
+				const signal = request.signal;
+				if (signal === undefined) {
+					reject(new Error("reconciliation STATUS missing the caller abort signal"));
+					return;
+				}
+				if (signal.aborted) {
+					reject(signal.reason);
+					return;
+				}
+				signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+				controller.abort(new Error("cancelled during reconciliation"));
+			});
+		},
+		start: async () => {
+			throw Object.assign(new Error("response lost"), { mutationOutcome: "unknown", nextAction: "review.status" });
+		},
+	} as unknown as NativeReviewCli;
+	const result = await __testing.executeReviewControllerOperation(
+		{ operation: "start", input: JSON.stringify({ mode: "ordinary" }) },
+		cwd,
+		native,
+		controller.signal,
+	);
+	assert.equal(seenSignals.length, 2);
+	assert.equal(seenSignals[0], controller.signal, "the initial STATUS carries the caller signal");
+	assert.equal(seenSignals[1], controller.signal, "the reconciliation STATUS carries the caller abort signal");
+	assert.equal(result.outcome, "native-mutation-status-reconciliation-failed");
+	assert.ok(result.reconciliation_failure, "the cancelled reconciliation remains a reported failure");
+});
+
 test("START and consent ambiguity reconciliation register their returned committed collect route", async (t) => {
 	const cwd = repository(t), baseRef = execFileSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).trim();
 	const lineageId = "reconciled-collect", input = correctionPlanInput(lineageId), unknown = () => { throw new NativeReviewCliError(NATIVE_REVIEW_ERROR_CODE.NON_ZERO, "review/start", true, true, "unknown mutation"); };

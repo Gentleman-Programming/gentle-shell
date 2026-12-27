@@ -12521,6 +12521,7 @@ async function executeReviewControllerOperationImpl(
 			return await reconcileNativeMutationFailure(parameters.operation, error, nativeReviewCli, {
 				cwd: pending.authorityCwd,
 				...(pending.candidateView.committedOnly ? { baseRef: nativeCommittedRangeSelector(pending.candidateView), committedOnly: true } : {}),
+				...(signal === undefined ? {} : { signal }),
 				projection: "workspace",
 			}, retainedUntrackedSelections);
 		}
@@ -12873,6 +12874,7 @@ async function executeReviewControllerOperationImpl(
 					...(canonicalBaseRef === undefined ? {} : { baseRef: candidateView?.baseCommit ?? canonicalBaseRef, committedOnly: true }),
 					...(providerBaseTree === undefined ? {} : { baseRef: providerBaseTree, committedOnly: true }),
 					...(untrackedSelection.untrackedScope === undefined ? {} : untrackedSelection),
+					...(signal === undefined ? {} : { signal }),
 					projection: "workspace",
 				}, retainedUntrackedSelections);
 			}

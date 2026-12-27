@@ -182,6 +182,8 @@ test("P-C child job reports go over the owned IPC and the notice stays in the ch
 	const wire = ownedIpc();
 	try {
 		gentleAgents(pi.api, childEnv({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }), { childIpc: wire.ipc, jobShell: jobs.shell, jobOutputDir: () => jobs.dir, now: () => 1_000 });
+		await pi.fire("agent_settled", ctx);
+		assert.equal(wire.frames.length, 0, "idle fallback attempts produce no stale job reports");
 		await pi.tools.get("bash_background").execute("b1", { command: "gh run watch 7 --exit-status", label: "CI" }, undefined, undefined, ctx);
 		assert.deepEqual(wire.frames.at(-1), { id: "j1", kind: "job", message: '{"running":1,"pending":true}' });
 		await pi.fire("agent_settled", ctx);
@@ -198,7 +200,7 @@ test("P-C child job reports go over the owned IPC and the notice stays in the ch
 		await pi.tools.get("job_stop").execute("s1", { job_id: "job-1" }, undefined, undefined, ctx);
 		assert.deepEqual(wire.frames.at(-1), { id: "j4", kind: "job", message: '{"running":0,"pending":true}' });
 		await pi.fire("agent_settled", ctx);
-		assert.deepEqual(wire.frames.at(-1), { id: "j5", kind: "job", message: '{"running":0,"pending":false,"settled":2}' });
+		assert.deepEqual(wire.frames.at(-1), { id: "j5", kind: "job", message: '{"running":0,"pending":false,"settled":3}' });
 		// Nothing was routed to the parent model: the IPC frames carry state only.
 		assert.equal(wire.frames.every((frame) => frame.kind === "job"), true);
 		assert.equal(JSON.stringify(wire.frames).includes("gentle-jobs.notice"), false);

@@ -501,7 +501,11 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 		if (id) notices.delete(id);
 	});
 	pi.on("agent_start", () => { activeRun = true; });
-	pi.on("agent_settled", () => { activeRun = false; settled++; reportJobs(); });
+	// Don't seed a stale idle frame on a failed attempt. Once a job is
+	// attempted, every settlement needs a matching report, even on error.
+	let attempted = false;
+	pi.on("tool_execution_start", ({ toolName }) => { if (toolName === "bash_background") attempted = true; });
+	pi.on("agent_settled", () => { activeRun = false; settled++; if (attempted || nextFrame) reportJobs(); });
 	pi.on("session_shutdown", async () => {
 		await waitForJobStop(jobs.stopAll(), overrides.schedule);
 		if (!outputDir) return;

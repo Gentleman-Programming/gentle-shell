@@ -90,23 +90,25 @@ for (const first of ["ipc", "rpc"]) {
 	});
 }
 
-for (const pending of [false, true]) {
-	test(`#4120 a stale clear after fallback cannot ${pending ? "release an IPC-only job" : "create a phantom drain"}`, async () => {
+for (const ordering of ["idle", "early", "late"]) {
+	test(`#4120 fallback respects IPC-only job ordering: ${ordering}`, async () => {
+		const pending = ordering !== "idle";
 		const h = harness();
-		const task = h.runner.run(request({ model: { provider: "drain", id: pending ? "busy" : "idle" }, fallbacks: [{ model: "backup/second" }] }));
+		const task = h.runner.run(request({ model: { provider: "drain", id: ordering }, fallbacks: [{ model: "backup/second" }] }));
 		await tick();
 		const child = h.children[0];
 		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "429 insufficient_quota: monthly usage limit reached" }] });
 		child.emit({ type: "agent_settled" });
 		await tick();
 		assert.equal(h.store.get(task.id)?.model, "backup/second");
-		if (pending) child.message(job("j1", 1, true));
-		child.message({ id: "j2", kind: "job", message: '{"running":0,"pending":false,"settled":1}' });
+		if (ordering === "early") child.message(job("j1", 1, true));
+		if (pending) child.message({ id: "j2", kind: "job", message: '{"running":0,"pending":false,"settled":1}' });
 		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "fallback result" }] }] });
 		child.emit({ type: "agent_settled" });
 		await tick();
 		assert.equal(h.created(2_000).length, pending ? 1 : 0);
 		assert.equal(child.child.stdin.writableEnded, !pending);
+		if (ordering === "late") child.message(job("j3", 1, true));
 		if (pending) child.message(clear);
 		assert.equal(child.child.stdin.writableEnded, true);
 		child.exit(0);
@@ -330,12 +332,13 @@ test("P-B7 a child exit mid-drain fails once without publishing the provisional 
 	const h = harness();
 	const { task, child } = await drained(h);
 	assert.ok(h.pending(2_000).length === 1);
+	child.child.stderr.emit("data", "child diagnostic");
 	child.exit(0);
 	await tick();
 	assert.equal(h.finishes.length, 1, "exactly one finish");
 	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
 	assert.match(h.store.get(task.id)?.error!, /background job/);
-	assert.equal(h.store.get(task.id)?.error, "pi exited with code 0 before background job settlement; output not collected");
+	assert.equal(h.store.get(task.id)?.error, "pi exited with code 0 before background job settlement; output not collected; stderr: child diagnostic");
 	assert.equal(h.store.get(task.id)?.result, null);
 	assert.equal(h.pending(2_000).length, 0, "no drain timer is left behind to fire later");
 	assert.equal(h.created(2_000).length, 1);

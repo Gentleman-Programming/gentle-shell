@@ -29,7 +29,8 @@ function resumeArgv(session: string, reproducible: boolean): string[] | undefine
 	return !reproducible || UNSAFE_RESUME_ARG.test(session) ? undefined : [...RESUME_COMMAND, session];
 }
 
-// Waits between attempts to release the pane; each attempt has its own socket retry.
+// Waits between attempts to release the pane, the last one repeating; each
+// attempt has its own socket retry.
 const RELEASE_RETRY_MS = [1_000, 5_000, 15_000, 30_000];
 
 type AgentState = "working" | "blocked" | "idle";
@@ -41,7 +42,6 @@ interface HerdrAgentOptions {
 	argv?: readonly string[];
 	/** Resolves true only when Herdr accepted the request. */
 	send?: (request: HerdrRequest) => Promise<boolean>;
-	releaseRetryMs?: readonly number[];
 }
 
 function acceptedReply(line: string): boolean {
@@ -100,6 +100,8 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		let resumeCleared = false;
 		// Raised by each handoff and by shutdown, so an older handoff stops.
 		let handoff = 0;
+		// True until Herdr accepts the release this session needs; holds state reports.
+		let clearing = false;
 		let retryTimer: ReturnType<typeof setTimeout> | undefined;
 		let rootSession = false;
 		let agentActive = false;
@@ -139,7 +141,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		// One report in flight, only the latest state queued behind it. Resolves
 		// once no state is left to send.
 		const drain = async () => {
-			while (queued) {
+			while (queued && !clearing) {
 				const next = queued;
 				queued = undefined;
 				// seq is taken at send time so it rises in the order Herdr receives reports.
@@ -153,7 +155,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			if (force || next.state !== last?.state || next.message !== last?.message) {
 				last = next;
 				queued = next;
-				draining ??= drain();
+				if (!clearing) draining ??= drain();
 			}
 			return draining ?? Promise.resolve();
 		};
@@ -163,18 +165,18 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		// without a command would reopen an earlier conversation. Only a release
 		// clears it; the state report that follows takes the pane back. Pi reloads
 		// this extension on /resume, so a fresh instance releases too.
+		// Retries until Herdr accepts it; false once a newer handoff or shutdown took over.
 		const clearResume = async (current: number): Promise<boolean> => {
-			const delays = options.releaseRetryMs ?? RELEASE_RETRY_MS;
-			for (let attempt = 0; current === handoff; attempt++) {
+			for (let attempt = 0; ; attempt++) {
 				const accepted = await post(request("pane.release_agent", { seq: ++seq }, {}));
-				if (accepted || attempt >= delays.length) return accepted;
-				if (current !== handoff) break;
+				if (current !== handoff) return false;
+				if (accepted) return true;
+				// Cancelling clears the timer, which leaves this wait unresolved for good.
 				await new Promise<void>((resolve) => {
-					retryTimer = setTimeout(resolve, delays[attempt]);
+					retryTimer = setTimeout(resolve, RELEASE_RETRY_MS[Math.min(attempt, RELEASE_RETRY_MS.length - 1)]);
 					retryTimer.unref?.();
 				});
 			}
-			return false;
 		};
 		const stopHandoff = () => {
 			clearTimeout(retryTimer);
@@ -186,17 +188,11 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			const key = sessionKey();
 			pendingSession = key;
 			if (sessionRef?.resume_argv) resumeCleared = false;
-			else if (!resumeCleared) {
-				const cleared = await clearResume(current);
-				if (current !== handoff) return;
-				resumeCleared = cleared;
-				if (!cleared) {
-					// Out of attempts: still show the state; the next turn tries again.
-					pendingSession = undefined;
-					reportedSession = undefined;
-					void publish(true);
-					return;
-				}
+			clearing = !sessionRef?.resume_argv && !resumeCleared;
+			if (clearing) {
+				if (!(await clearResume(current))) return;
+				resumeCleared = true;
+				clearing = false;
 			}
 			await publish(true);
 			if (current !== handoff) return;

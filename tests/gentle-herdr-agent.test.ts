@@ -11,14 +11,13 @@ import { buildPiInvocation, parseLauncherArgs } from "../lib/gentle-shell-launch
 type Handler = (event: any, ctx: ExtensionContext) => unknown;
 type Request = { id: string; method: string; params: Record<string, unknown> };
 
-function harness(overrides: NodeJS.ProcessEnv = {}, releaseRetryMs: number[] = [], argv: string[] = []) {
+function harness(overrides: NodeJS.ProcessEnv = {}, argv: string[] = []) {
 	const handlers = new Map<string, Handler>();
 	const events = new Map<string, (data: any) => void>();
 	const requests: Request[] = [];
 	let idle = true;
 	let reply: (request: Request) => boolean | Promise<boolean> = () => true;
 	createHerdrAgentExtension({
-		releaseRetryMs,
 		argv,
 		env: {
 			HERDR_ENV: "1", HERDR_PANE_ID: "pane-1", HERDR_SOCKET_PATH: "/herdr.sock",
@@ -153,41 +152,76 @@ test("Gentle Shell Herdr reporter clears the saved resume command when the path 
 	}
 });
 
-test("Gentle Shell Herdr reporter retries a failed release before the state and session reports, without an agent turn", async (t) => {
+test("Gentle Shell Herdr reporter retries a failed release at a capped delay and holds every report until Herdr accepts it", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
-	const h = harness({}, [5, 5]);
-	let failures = 2;
-	h.setReply(({ method }) => method !== "pane.release_agent" || failures-- <= 0);
-	await h.fire("session_start", { reason: "resume" }, sessionCtx("/sessions/it's.jsonl"));
-	await advance(t, 5);
-	await advance(t, 5);
-	assert.deepEqual(h.requests.map(({ method, params }) => [method, params.session_start_source]), [
-		["pane.release_agent", undefined], ["pane.release_agent", undefined], ["pane.release_agent", undefined],
-		["pane.report_agent", undefined], ["pane.report_agent_session", "resume"],
+	const h = harness();
+	const unsafe = sessionCtx("/sessions/it's.jsonl");
+	const methods = () => h.requests.map(({ method }) => method);
+	h.setReply(({ method }) => method !== "pane.release_agent");
+	await h.fire("session_start", { reason: "resume" }, unsafe);
+	let releases = 1;
+	// 1, 5, 15 and 30 s, then every 30 s for as long as it takes.
+	for (const delay of [1_000, 5_000, 15_000, 30_000, 30_000, 30_000, 30_000]) {
+		await advance(t, delay - 1);
+		assert.equal(h.requests.length, releases, `before ${delay}`);
+		await advance(t, 1);
+		assert.equal(h.requests.length, ++releases, `after ${delay}`);
+	}
+	// State changes meanwhile are held, and an agent turn starts no second retry.
+	await h.fire("agent_start", {}, unsafe);
+	h.emit("herdr:blocked", { active: true, label: "Waiting for a choice" });
+	await settle();
+	assert.deepEqual([...new Set(methods())], ["pane.release_agent"]);
+	assert.equal(h.requests.length, releases);
+	h.setReply(() => true);
+	h.requests.length = 0;
+	await advance(t, 30_000);
+	await settle();
+	// Only the latest state goes out, after the accepted release.
+	assert.deepEqual(h.requests.map(({ method, params }) => [method, params.state, params.message, params.session_start_source]), [
+		["pane.release_agent", undefined, undefined, undefined],
+		["pane.report_agent", "blocked", "Waiting for a choice", undefined],
+		["pane.report_agent_session", undefined, undefined, "resume"],
 	]);
 	const seqs = h.requests.map((request) => request.params.seq as number);
 	assert.deepEqual([...new Set(seqs)].sort((a, b) => a - b), seqs);
+	// Done: no timer is left, and later states go out as usual.
+	h.requests.length = 0;
+	await advance(t, 60_000);
+	assert.deepEqual(methods(), []);
+	h.emit("herdr:blocked", { active: false });
+	await settle();
+	assert.deepEqual(h.requests.map(({ params }) => params.state), ["working"]);
 });
 
-test("Gentle Shell Herdr reporter stops retrying a release after the last attempt, on a new session and on shutdown", async (t) => {
+test("Gentle Shell Herdr reporter holds a state queued behind an in-flight one when the release fails", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const h = harness();
+	let answer: (() => void) | undefined;
+	let refuse = true;
+	h.setReply(({ method }) => method === "pane.report_agent" && !answer
+		? new Promise<boolean>((resolve) => { answer = () => resolve(true); }) : method !== "pane.release_agent" || !refuse);
+	await h.fire("session_start", { reason: "startup" });
+	await settle();
+	h.emit("herdr:blocked", { active: true, label: "x" });
+	await h.fire("session_start", { reason: "resume" }, sessionCtx("/sessions/it's.jsonl"));
+	answer?.();
+	await settle(); await settle();
+	assert.deepEqual(h.requests.map(({ method }) => method), ["pane.report_agent", "pane.release_agent"]);
+	refuse = false;
+	await advance(t, 1_000);
+	await settle();
+	assert.deepEqual(h.requests.slice(2).map(({ method, params }) => [method, params.state]), [
+		["pane.release_agent", undefined], ["pane.report_agent", "blocked"], ["pane.report_agent_session", undefined],
+	]);
+});
+
+test("Gentle Shell Herdr reporter stops retrying a release on a new session and on shutdown", async (t) => {
 	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const refuse = ({ method }: Request) => method !== "pane.release_agent";
 	const methods = (h: ReturnType<typeof harness>) => h.requests.map(({ method }) => method);
 	const unsafe = sessionCtx("/sessions/it's.jsonl");
-	// Bounded: the state still shows, the session waits for the next turn, which tries again.
-	const h = harness({}, [5]);
-	h.setReply(refuse);
-	await h.fire("session_start", { reason: "resume" }, unsafe);
-	await advance(t, 60_000);
-	await advance(t, 60_000);
-	assert.deepEqual(methods(h), ["pane.release_agent", "pane.release_agent", "pane.report_agent"]);
-	h.setReply(() => true);
-	h.requests.length = 0;
-	await h.fire("agent_start", {}, unsafe);
-	await settle(); await settle();
-	assert.deepEqual(methods(h), ["pane.release_agent", "pane.report_agent", "pane.report_agent_session"]);
-
-	const moved = harness({}, [20]);
+	const moved = harness();
 	moved.setReply(refuse);
 	await moved.fire("session_start", { reason: "resume" }, unsafe);
 	await settle();
@@ -196,7 +230,7 @@ test("Gentle Shell Herdr reporter stops retrying a release after the last attemp
 	await advance(t, 60_000);
 	assert.deepEqual(methods(moved), ["pane.release_agent", "pane.report_agent", "pane.report_agent_session"]);
 
-	const closed = harness({}, [20]);
+	const closed = harness();
 	closed.setReply(refuse);
 	await closed.fire("session_start", { reason: "resume" }, unsafe);
 	await settle();
@@ -245,7 +279,7 @@ test("Gentle Shell Herdr reporter saves a resume command only for a launch that 
 			packageRoot: "/pkg", declaration: undefined, takeOver, otherPackagePaths: ["/other"], looseExtensionEntries: ["/loose.ts"],
 			passthrough: parseLauncherArgs(typed).passthrough, baseEnv: {}, homedir: "/home/u", cwd: "/work",
 		});
-		return harness(env as NodeJS.ProcessEnv, [], args);
+		return harness(env as NodeJS.ProcessEnv, args);
 	};
 	const report = async (h: ReturnType<typeof harness>) => {
 		await h.fire("session_start", { reason: "startup" });

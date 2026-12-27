@@ -705,7 +705,7 @@ Gentle Shell reports no command when it could not bring the same conversation ba
 - `GENTLE_SHELL_HOME` is set: the restored shell may not have it and would open another home.
 - The session path has an apostrophe or a control character: Herdr rejects the whole report.
 
-Herdr keeps the previous command when a report omits `resume_argv`, so in these cases Gentle Shell first releases the pane (`pane.release_agent`). Once Herdr accepts the release, the saved command is gone, the state and session reports follow, and a restart reopens the pane as a plain shell. A failed release is retried a few times; when every attempt fails, the session is not reported, the previous command may still be saved, and the next agent turn tries again.
+Herdr keeps the previous command when a report omits `resume_argv`, so in these cases Gentle Shell first releases the pane (`pane.release_agent`). Once Herdr accepts the release, the saved command is gone, the state and session reports follow, and a restart reopens the pane as a plain shell. A failed release is retried after 1, 5, 15 and 30 seconds and then every 30 seconds, until Herdr accepts it, the session changes, or Gentle Shell exits. Until then the previous command may still be saved, and state and session reports are held; only the latest state is sent afterwards.
 
 Panes that Herdr's managed bridge reports, including an isolated home that already contains it, get none of this: Herdr restores them as plain `pi`.
 

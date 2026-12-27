@@ -834,8 +834,6 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const stopStatusNotifications = publishTaskStatusChanges(store, pi.events, () => performance.now());
 	pi.on("session_shutdown", () => { stopStatusNotifications(); });
 	const restoredTaskIds = new Set<string>();
-	// The latest resumed-session history restoration; list_tasks waits for it.
-	let sessionRestoration: Promise<void> = Promise.resolve();
 	const tasksDir = historyDir(deps.home, agentHome);
 	let ui: ExtensionContext["ui"] | undefined;
 	// The session that owns the Agents widget, so a click on an agent row opens its /gentle:agents view.
@@ -1228,7 +1226,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 
 	// Keep the warning and pending writes local to one activation, including
 	// during shutdown when the live session manager has already detached.
-	type HistorySession = { id: string; warned: boolean; writes: Set<Promise<boolean>> };
+	type HistorySession = { id: string; warned: boolean; writes: Set<Promise<boolean>>; restoration?: Promise<void> };
 	let historySession: HistorySession | undefined;
 	const closingTasks = new Map<string, HistorySession>();
 	const warnHistory = (owner: HistorySession | undefined, message: string) => {
@@ -1236,8 +1234,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		owner.warned = true;
 		try { ui?.notify(message, "warning"); } catch { /* A closing UI cannot block persistence. */ }
 	};
-	const writeHistory = (task: TaskRecord, thread: StoredTask["thread"]) => {
-		const owner = closingTasks.get(task.id) ?? (historySession?.id === task.parentSessionId ? historySession : undefined);
+	const writeHistory = (task: TaskRecord, thread: StoredTask["thread"], restoring?: HistorySession) => {
+		const owner = restoring ?? closingTasks.get(task.id) ?? (historySession?.id === task.parentSessionId ? historySession : undefined);
 		const write = (async () => {
 			try {
 				await (deps.saveTask ?? saveTask)(tasksDir, task, thread);
@@ -2498,7 +2496,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// when the parent process was abruptly terminated (kill -9, host reboot,
 	// OOM). When loaded into a new process where it has no live runner, it is
 	// reconciled into a terminal failed state and updated on disk (#1741).
-	const reconcileStored = async (stored: StoredTask): Promise<StoredTask> => {
+	const reconcileStored = async (stored: StoredTask, restoring?: HistorySession): Promise<StoredTask> => {
 		if (isFinished(stored.task.status)) return stored;
 		const reconciledTask: TaskRecord = {
 			...stored.task,
@@ -2507,7 +2505,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			lastStep: "interrupted",
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
-		await writeHistory(reconciledTask, stored.thread);
+		await writeHistory(reconciledTask, stored.thread, restoring);
 		return { task: reconciledTask, thread: stored.thread };
 	};
 
@@ -2544,7 +2542,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// restoredTaskIds like any other disk restoration, so it stays
 	// non-cancellable (ownedTaskIds never gained the id either way) and is
 	// skipped if the id is somehow already live.
-	const restoreSessionHistory = async (ctx: ExtensionContext, sessionId: string): Promise<void> => {
+	const restoreSessionHistory = async (ctx: ExtensionContext, owner: HistorySession): Promise<void> => {
+		const sessionId = owner.id;
 		let history: Awaited<ReturnType<typeof loadHistory>>;
 		try {
 			history = await loadHistory(tasksDir);
@@ -2560,8 +2559,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			// An in-flight record has no live runner here, so it is reconciled
 			// before the widget or store can show it as still running (#1741).
 			const own = history.filter(({ task }) => task.parentSessionId === sessionId && !store.get(task.id));
-			const reconciled = await Promise.all(own.map(reconcileStored));
-			if (ctx.sessionManager.getSessionId() !== sessionId) return;
+			const reconciled = await Promise.all(own.map(stored => reconcileStored(stored, owner)));
+			if (historySession !== owner || ctx.sessionManager.getSessionId() !== sessionId) return;
 			for (const { task, thread } of reconciled) {
 				if (store.restore(task, thread)) restoredTaskIds.add(task.id);
 			}
@@ -3811,7 +3810,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	tool("list_tasks", "List the subagent tasks of this session, newest first.", { properties: {} }, async (_params, ctx) => {
-		await sessionRestoration;
+		await historySession?.restoration;
 		const sessionId = ctx.sessionManager.getSessionId() ?? "";
 		const tasks = store.list(sessionId);
 		for (const task of tasks) {
@@ -4058,7 +4057,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	pi.on("session_start", async (event, ctx) => {
 		shuttingDown = false;
-		historySession = { id: ctx.sessionManager.getSessionId() ?? "", warned: false, writes: new Set() };
+		const owner: HistorySession = { id: ctx.sessionManager.getSessionId() ?? "", warned: false, writes: new Set() };
+		historySession = owner;
 		// A new, resumed, or reloaded session opts in again and gets a new activation.
 		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
 		void intercom.close();
@@ -4106,7 +4106,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// resolveTask path for anything else.
 		const sessionId = ctx.sessionManager.getSessionId();
 		const preexisting = event.reason === "resume" || (event.reason === "startup" && !isSessionOwnStart(event, ctx.sessionManager));
-		if (preexisting && sessionId) sessionRestoration = restoreSessionHistory(ctx, sessionId);
+		if (preexisting && sessionId && historySession === owner) owner.restoration = restoreSessionHistory(ctx, owner);
 		try {
 			presence = startPresence(ctx.sessionManager);
 			resetActivityPublish();
@@ -4149,10 +4149,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("agent_start", (_event, ctx) => rearmSessionTransport(ctx));
 	pi.on("turn_end", (_event, ctx) => rearmSessionTransport(ctx));
 	const drainHistory = async (owner: HistorySession | undefined, ids: string[]) => {
-		if (!owner || (!ids.length && !owner.writes.size)) return;
-		// onFinish queues the terminal write before waitFor resolves. Give
-		// child exit and all writes one shared deadline, not one per task.
-		const drained = Promise.allSettled(ids.map(id => runner.waitFor(id)))
+		if (!owner || (!ids.length && !owner.writes.size && !owner.restoration)) return;
+		// onFinish queues the terminal write before waitFor resolves. Terminal
+		// state does not prove process exit: a quarantined writer may retain claims.
+		// Share one deadline with reconciliation, which can also enqueue writes.
+		const drained = Promise.allSettled([owner.restoration, ...ids.map(id => runner.waitFor(id))])
 			.then(() => Promise.all(owner.writes));
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const deadline = new Promise<void>(resolve => {
@@ -4168,7 +4169,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		shuttingDown = true;
 		const owner = historySession;
 		const ids = [...ownedTaskIds].filter(id => store.get(id)?.parentSessionId === owner?.id);
-		// A replacement session may start before these children exit.
+		// A replacement session may start before these tasks reach terminal state.
 		if (owner) for (const id of ids) closingTasks.set(id, owner);
 		// Bounded: the client gives an unanswered close the daemon call timeout, then drops the connection.
 		const intercomClosed = intercom.close();
@@ -4190,6 +4191,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// Jobs never outlive their session: a stopped job sends no notice.
 		monitors.cancelAll();
 		const jobsStopped = jobs.stopAll();
+		const closingJobDir = jobOutputDir;
+		jobOutputDir = undefined;
 		jobNotices.length = 0;
 		refreshJobStatus();
 		activeAgentRuns = 0;
@@ -4217,10 +4220,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// The default log directory goes with the session once every log is
 		// closed, but a process that ignores its stop must not hang shutdown.
 		await waitForJobStop(jobsStopped, deps.schedule);
-		if (jobOutputDir) {
-			const dir = jobOutputDir;
-			jobOutputDir = undefined;
-			try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* A leftover temp directory is harmless. */ }
+		if (closingJobDir) {
+			try { rmSync(closingJobDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* A leftover temp directory is harmless. */ }
 		}
 	});
 }

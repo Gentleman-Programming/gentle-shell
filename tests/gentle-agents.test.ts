@@ -5915,10 +5915,10 @@ test("AgentsView production footer uses rendered bounds and invalidates them bef
 	}
 });
 
-async function historyRun(name: string, save: typeof saveTask, child = fakeChild()) {
+async function historyRun(name: string, save: typeof saveTask, child = fakeChild(), jobShell?: AgentsDeps["jobShell"]) {
 	const h = fakePi(), { ctx, dialogs } = fakeContext();
 	const profile = liveProfile(name);
-	gentleAgents(h.pi, {}, { ...deps().deps, agentHome: profile, spawn: () => child.child, saveTask: save });
+	gentleAgents(h.pi, {}, { ...deps().deps, agentHome: profile, spawn: () => child.child, saveTask: save, jobShell });
 	await h.fire("session_start", ctx);
 	const started = await h.tools.get("subagent_run")!.execute("run", { agent: "local", task: "Save", mode: "background" }, undefined, undefined, ctx);
 	const id = (started.details.gentleAgents as { taskId: string }).taskId;
@@ -5951,6 +5951,59 @@ test("history shutdown waits for an already completed result and a terminal save
 		const stored = await loadStoredTask(h.dir, h.id);
 		assert.equal(stored?.task.status, completed ? TASK_STATUS.COMPLETED : TASK_STATUS.CANCELLED);
 		if (completed) assert.equal(stored?.task.result, "Saved.");
+	}
+});
+
+test("history shutdown includes reconciliation still reading the resumed session", async () => {
+	const h = fakePi(), { ctx } = fakeContext();
+	const profile = liveProfile("history-resume-shutdown");
+	const dir = historyDir(home, profile);
+	const interrupted: TaskRecord = { id: "resume-close", agent: "local", mode: "background", prompt: "p", label: "p", cwd, parentSessionId: "s1", status: TASK_STATUS.RUNNING, createdAt: 1, startedAt: 1, endedAt: null, model: "m", thinking: undefined, sessionPath: null, error: null, result: null, lastStep: "working", lastActivityAt: 1, turns: 0, toolCalls: 0, tokens: 0, cost: 0 };
+	await saveTask(dir, interrupted, emptyThread());
+	const gate = Promise.withResolvers<void>();
+	const saving = Promise.withResolvers<void>();
+	gentleAgents(h.pi, {}, { ...deps().deps, agentHome: profile, saveTask: async (...args) => {
+		saving.resolve();
+		await gate.promise;
+		await saveTask(...args);
+	} });
+	await h.fire("session_start", ctx, { reason: "resume" });
+	let closed = false;
+	const closing = h.fire("session_shutdown", ctx).then(() => { closed = true; });
+	await saving.promise;
+	const premature = closed;
+	gate.resolve();
+	await closing;
+	assert.equal(premature, false);
+	assert.equal((await loadStoredTask(dir, interrupted.id))?.task.status, TASK_STATUS.FAILED);
+});
+
+test("history shutdown only removes the closing session's job log directory", async () => {
+	const gate = Promise.withResolvers<void>();
+	const jobs = fakeJobShell();
+	const h = await historyRun("history-job-overlap", () => gate.promise, fakeChild(), jobs.shell);
+	const other = fakeContext();
+	other.ctx.sessionManager.getSessionId = () => "replacement";
+	const startJob = async (ctx: typeof h.ctx) => {
+		const result = await h.tools.get("bash_background")!.execute("job", { command: "sleep 100" }, undefined, undefined, ctx);
+		return dirname(/Output: (.+)$/m.exec(toolText(result))![1]!);
+	};
+	try {
+		const oldDir = await startJob(h.ctx);
+		await h.finish();
+		const closing = h.fire("session_shutdown", h.ctx);
+		await tick();
+		await h.fire("session_start", other.ctx, { reason: "new" });
+		const newDir = await startJob(other.ctx);
+		gate.resolve();
+		await closing;
+		assert.notEqual(oldDir, newDir);
+		assert.equal(existsSync(oldDir), false);
+		assert.equal(existsSync(newDir), true);
+	} finally {
+		gate.resolve();
+		await h.fire("session_shutdown", other.ctx);
+		jobs.cleanup();
 	}
 });
 

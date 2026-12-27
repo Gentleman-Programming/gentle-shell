@@ -5978,6 +5978,40 @@ test("history shutdown includes reconciliation still reading the resumed session
 	assert.equal((await loadStoredTask(dir, interrupted.id))?.task.status, TASK_STATUS.FAILED);
 });
 
+test("history shutdown tracks disk-only reconciliation and starts the job deadline concurrently", async () => {
+	const gate = Promise.withResolvers<void>();
+	const saving = Promise.withResolvers<void>();
+	const profile = liveProfile("history-on-demand");
+	const dir = historyDir(home, profile);
+	const h = fakePi(), { ctx } = fakeContext();
+	const timers: number[] = [];
+	gentleAgents(h.pi, {}, { ...deps().deps, agentHome: profile,
+		schedule: (_fn, ms) => { timers.push(ms); return () => {}; },
+		saveTask: async (path, task, thread) => {
+			saving.resolve();
+			await gate.promise;
+			await saveTask(path, task, thread);
+		},
+	});
+	await h.fire("session_start", ctx);
+	const task: TaskRecord = { id: "disk-only", agent: "explore", mode: "background", prompt: "p", label: "p", cwd, parentSessionId: ctx.sessionManager.getSessionId()!, status: TASK_STATUS.RUNNING, createdAt: 1, startedAt: 1, endedAt: null, model: "m", thinking: undefined, sessionPath: null, error: null, result: null, lastStep: "working", lastActivityAt: 1, turns: 0, toolCalls: 0, tokens: 0, cost: 0 };
+	await saveTask(dir, task, emptyThread());
+	const status = h.tools.get("subagent_status")!.execute("s1", { task_id: task.id }, undefined, undefined, ctx);
+	await saving.promise;
+	timers.length = 0;
+	let closed = false;
+	const closing = h.fire("session_shutdown", ctx).then(() => { closed = true; });
+	await tick();
+	try {
+		assert.ok(timers.includes(2000), "job deadline starts before history finishes");
+		assert.equal(closed, false);
+	} finally {
+		gate.resolve();
+		await Promise.all([closing, status]);
+	}
+	assert.equal((await loadStoredTask(dir, task.id))?.task.status, TASK_STATUS.FAILED);
+});
+
 test("history shutdown only removes the closing session's job log directory", async () => {
 	const gate = Promise.withResolvers<void>();
 	const jobs = fakeJobShell();

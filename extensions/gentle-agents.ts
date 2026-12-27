@@ -2497,7 +2497,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// when the parent process was abruptly terminated (kill -9, host reboot,
 	// OOM). When loaded into a new process where it has no live runner, it is
 	// reconciled into a terminal failed state and updated on disk (#1741).
-	const reconcileStored = async (stored: StoredTask, restoring?: HistorySession): Promise<StoredTask> => {
+	const reconcileStored = async (stored: StoredTask, restoring: HistorySession | undefined): Promise<StoredTask> => {
 		if (isFinished(stored.task.status)) return stored;
 		const reconciledTask: TaskRecord = {
 			...stored.task,
@@ -2514,12 +2514,14 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const resolveTask = async (id: string): Promise<TaskRecord | undefined> => {
 		const live = store.get(id);
 		if (live && !restoredTaskIds.has(id)) return live;
+		const owner = historySession;
 		const stored = await loadStoredTask(tasksDir, id);
-		if (stored) {
+		if (stored && owner === historySession && !shuttingDown) {
 			if (!isFinished(stored.task.status) && stored.task.parentSessionId !== activeSessionId()) {
 				return undefined;
 			}
-			const reconciled = await reconcileStored(stored);
+			const reconciled = await reconcileStored(stored, owner);
+			if (owner !== historySession) return undefined;
 			restoredTaskIds.add(reconciled.task.id);
 			store.restore(reconciled.task, reconciled.thread);
 			store.update(reconciled.task.id, reconciled.task);
@@ -4215,11 +4217,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		worktreeManager = undefined;
 		const stopped = shutdownSessionTransport();
 		runner.cancelAll("cancelled: parent session shut down");
-		try { await Promise.all([stopped, intercomClosed, drainHistory(owner, ids)]); }
+		try { await Promise.all([stopped, intercomClosed, drainHistory(owner, ids), waitForJobStop(jobsStopped, deps.schedule)]); }
 		finally { if (historySession === owner) historySession = undefined; }
 		// The default log directory goes with the session once every log is
 		// closed, but a process that ignores its stop must not hang shutdown.
-		await waitForJobStop(jobsStopped, deps.schedule);
 		if (closingJobDir) {
 			try { rmSync(closingJobDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* A leftover temp directory is harmless. */ }
 		}

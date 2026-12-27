@@ -205,6 +205,34 @@ test("P-C child job reports go over the owned IPC and the notice stays in the ch
 	} finally { jobs.cleanup(); }
 });
 
+test("#4120 settlement during log closure keeps the pending job until its notice is consumed", async () => {
+	const pi = fakePi();
+	const jobs = fakeJobShell();
+	const wire = ownedIpc();
+	const delivered = Promise.withResolvers<void>();
+	const send = pi.api.sendMessage;
+	pi.api.sendMessage = (message: unknown, options: unknown) => {
+		send(message, options);
+		delivered.resolve();
+	};
+	try {
+		gentleAgents(pi.api, childEnv({ GENTLE_PI_AGENTS_CHILD_JOBS: "1" }), { childIpc: wire.ipc, jobShell: jobs.shell, jobOutputDir: () => jobs.dir });
+		await pi.tools.get("bash_background").execute("b1", { command: "private-command" }, undefined, undefined, ctx);
+		jobs.runs[0]!.exit(0);
+		// Run the executor's completion microtask, but not the log's I/O callback.
+		await Promise.resolve();
+		await pi.fire("agent_settled", ctx);
+		assert.equal(pi.sent.length, 0);
+		assert.deepEqual(wire.frames.at(-1), { id: "j2", kind: "job", message: '{"running":0,"pending":true}' });
+		await delivered.promise;
+		assert.deepEqual(wire.frames.at(-1), { id: "j3", kind: "job", message: '{"running":0,"pending":true}' });
+		await pi.fire("message_start", { message: { ...pi.sent[0]!.message, role: "custom" } });
+		await pi.fire("agent_settled", ctx);
+		assert.deepEqual(wire.frames.at(-1), { id: "j4", kind: "job", message: '{"running":0,"pending":false,"settled":2}' });
+		assert.doesNotMatch(JSON.stringify(wire.frames), /private-command/);
+	} finally { await pi.fire("session_shutdown", ctx); jobs.cleanup(); }
+});
+
 test("P-C a child job_list only sees its own session's jobs", async () => {
 	const pi = fakePi();
 	const jobs = fakeJobShell();

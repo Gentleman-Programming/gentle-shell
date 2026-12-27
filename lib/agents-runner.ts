@@ -269,6 +269,7 @@ interface LiveTask {
 	/** The child's last reported background-job state, if any (#2266). */
 	childJobState?: ChildJobState;
 	jobStarted?: boolean;
+	jobReported?: boolean;
 	settlements?: number;
 	runFailed?: boolean;
 	/** One bounded post-settlement drain while the child's background jobs finish (#2266). */
@@ -1609,6 +1610,7 @@ export class AgentRunner {
 			}
 			// Ack before the report can open a drain that closes IPC.
 			this.acknowledge(live, parsed.frame.id, true);
+			if (state.running || state.pending) live.jobReported = true;
 			live.childJobState = state;
 			if (live.drain && live.drain.settled === live.settlements && this.jobsCleared(live)) this.beginSettle(id, live);
 			return;
@@ -1878,6 +1880,9 @@ export class AgentRunner {
 		const state = live.childJobState;
 		if (!state) return !live.jobStarted;
 		if (state.running || state.pending) return false;
+		// Idle children report clear on every settlement, including failed
+		// attempts. An old idle report alone is not evidence of a job.
+		if (!live.jobStarted && !live.jobReported && state.settled !== undefined && state.settled < (live.settlements ?? 0)) return true;
 		// A clear can overtake stdout. Match it to the corresponding RPC
 		// settlement, never an earlier "waiting" response.
 		return state.settled === undefined ? !live.jobStarted : state.settled === live.settlements;
@@ -1894,7 +1899,7 @@ export class AgentRunner {
 		const cancel = live.drain?.cancel ?? this.deps.schedule(() => {
 			if (!live.drain || this.live.get(id) !== live) return;
 			this.store.update(id, { result: null });
-			this.settleOrderly(id, TASK_STATUS.TIMED_OUT, "background job or its notice turn did not finish before the deadline");
+			this.settleOrderly(id, TASK_STATUS.TIMED_OUT, "background job or its notice turn did not finish before the deadline; output not collected");
 		}, budget);
 		const task = this.store.get(id);
 		live.drain = { settled: live.settlements ?? 0, status, error, cancel, result: task?.result ?? null };
@@ -2068,7 +2073,7 @@ export class AgentRunner {
 		const exitDesc = formatChildExit(code, signal);
 		if (live.drain) {
 			this.store.update(id, { result: null });
-			this.settleOrderly(id, TASK_STATUS.FAILED, `pi exited with ${exitDesc} before background job settlement${this.stderrSuffix(live)}`);
+			this.settleOrderly(id, TASK_STATUS.FAILED, `pi exited with ${exitDesc} before background job settlement; output not collected`);
 		}
 		if (this.groupExists(live)) {
 			if (!live.terminal) this.requestStop(id, TASK_STATUS.FAILED, `pi exited with ${exitDesc} before agent_settled${this.stderrSuffix(live)}`);

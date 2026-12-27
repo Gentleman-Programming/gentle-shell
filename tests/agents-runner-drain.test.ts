@@ -90,6 +90,32 @@ for (const first of ["ipc", "rpc"]) {
 	});
 }
 
+for (const pending of [false, true]) {
+	test(`#4120 a stale clear after fallback cannot ${pending ? "release an IPC-only job" : "create a phantom drain"}`, async () => {
+		const h = harness();
+		const task = h.runner.run(request({ model: { provider: "drain", id: pending ? "busy" : "idle" }, fallbacks: [{ model: "backup/second" }] }));
+		await tick();
+		const child = h.children[0];
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "429 insufficient_quota: monthly usage limit reached" }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		assert.equal(h.store.get(task.id)?.model, "backup/second");
+		if (pending) child.message(job("j1", 1, true));
+		child.message({ id: "j2", kind: "job", message: '{"running":0,"pending":false,"settled":1}' });
+		child.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "fallback result" }] }] });
+		child.emit({ type: "agent_settled" });
+		await tick();
+		assert.equal(h.created(2_000).length, pending ? 1 : 0);
+		assert.equal(child.child.stdin.writableEnded, !pending);
+		if (pending) child.message(clear);
+		assert.equal(child.child.stdin.writableEnded, true);
+		child.exit(0);
+		await tick();
+		assert.equal(h.finishes[0].status, TASK_STATUS.COMPLETED);
+		assert.equal(h.finishes[0].result, "fallback result");
+	});
+}
+
 test("#3947 two notice turns share one deadline and only the final matching clear publishes a result", async () => {
 	const h = harness();
 	const task = h.runner.run(request());
@@ -190,6 +216,7 @@ test("#3947 a started job that exceeds the single deadline cannot report stale s
 	await tick();
 	assert.equal(h.finishes[0].status, TASK_STATUS.TIMED_OUT);
 	assert.match(h.finishes[0].error!, /background job/);
+	assert.match(h.finishes[0].error!, /output not collected/);
 	assert.equal(h.finishes[0].result, null);
 });
 
@@ -308,6 +335,7 @@ test("P-B7 a child exit mid-drain fails once without publishing the provisional 
 	assert.equal(h.finishes.length, 1, "exactly one finish");
 	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.FAILED);
 	assert.match(h.store.get(task.id)?.error!, /background job/);
+	assert.equal(h.store.get(task.id)?.error, "pi exited with code 0 before background job settlement; output not collected");
 	assert.equal(h.store.get(task.id)?.result, null);
 	assert.equal(h.pending(2_000).length, 0, "no drain timer is left behind to fire later");
 	assert.equal(h.created(2_000).length, 1);

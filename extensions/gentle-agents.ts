@@ -472,7 +472,9 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 	const notices = new Set<string>();
 	const reportJobs = (): void => {
 		const running = jobs.running();
-		const pending = running > 0 || notices.size > 0 || activeRun || settled === 0;
+		// The executor marks the job exited before closing its log. The registry
+		// owns that gap until onSettled hands the exit over to the notice set.
+		const pending = jobs.pending() > 0 || notices.size > 0 || activeRun || settled === 0;
 		try { ipc.send({ id: `j${++nextFrame}`, kind: "job", message: formatChildJobState({ running, pending, settled: pending ? undefined : settled }) }); }
 		catch { /* The runner bounds the wait even if this report is lost. */ }
 	};

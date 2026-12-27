@@ -1228,14 +1228,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// during shutdown when the live session manager has already detached.
 	type HistorySession = { id: string; warned: boolean; writes: Set<Promise<boolean>>; restoration?: Promise<void> };
 	let historySession: HistorySession | undefined;
-	const closingTasks = new Map<string, HistorySession>();
+	// A reopened session can share its ID, never its outstanding writes.
+	const historyOwners = new Map<string, HistorySession>();
 	const warnHistory = (owner: HistorySession | undefined, message: string) => {
 		if (!owner || owner !== historySession || owner.warned) return;
 		owner.warned = true;
 		try { ui?.notify(message, "warning"); } catch { /* A closing UI cannot block persistence. */ }
 	};
 	const writeHistory = (task: TaskRecord, thread: StoredTask["thread"], restoring?: HistorySession) => {
-		const owner = restoring ?? closingTasks.get(task.id) ?? (historySession?.id === task.parentSessionId ? historySession : undefined);
+		const owner = restoring ?? historyOwners.get(task.id);
 		const write = (async () => {
 			try {
 				await (deps.saveTask ?? saveTask)(tasksDir, task, thread);
@@ -1253,7 +1254,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// Pruning is independent maintenance, not part of the shutdown barrier.
 	const persist = (task: TaskRecord) => {
 		const write = writeHistory(task, store.thread(task.id));
-		closingTasks.delete(task.id);
+		historyOwners.delete(task.id);
 		void write
 			.then((saved) => saved ? pruneHistory(tasksDir, loadAgentsConfig({ cwd: task.cwd, home: deps.home, agentHome }).historyMaxTasks) : undefined)
 			.catch(() => {});
@@ -3160,6 +3161,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const foreignRequest = foreignRequests.get(request);
 		if (launched && foreignRequest) foreignTasks.set(task.id, foreignRequest);
 		ownedTaskIds.add(task.id);
+		if (historySession && historySession.id === task.parentSessionId && !isFinished(task.status)) historyOwners.set(task.id, historySession);
 		persistLaunch(task.id);
 		publishWork?.(task.id);
 		publishActivityPrompt(); // Admission's summary notification precedes runtime ownership.
@@ -4168,9 +4170,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
 		const owner = historySession;
-		const ids = [...ownedTaskIds].filter(id => store.get(id)?.parentSessionId === owner?.id);
-		// A replacement session may start before these tasks reach terminal state.
-		if (owner) for (const id of ids) closingTasks.set(id, owner);
+		const ids = owner ? [...ownedTaskIds].filter(id => historyOwners.get(id) === owner) : [];
 		// Bounded: the client gives an unanswered close the daemon call timeout, then drops the connection.
 		const intercomClosed = intercom.close();
 		syncIntercomTool();

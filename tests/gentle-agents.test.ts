@@ -6015,12 +6015,14 @@ test("history shutdown warns on a stalled write and stops waiting", { timeout: 5
 });
 
 test("history save failures warn without disclosing errors or losing the live result", async () => {
-	const h = await historyRun("history-failed", async (dir, task, thread) => {
-		if (task.status === TASK_STATUS.COMPLETED) throw { secret: "private error" };
-		await saveTask(dir, task, thread);
+	let failures = 0;
+	const h = await historyRun("history-failed", async () => {
+		failures++;
+		throw { secret: "private error" };
 	});
 	await h.finish();
-	assert.ok(h.dialogs.some(note => /could not save task history/i.test(note)));
+	assert.ok(failures >= 2);
+	assert.equal(h.dialogs.filter(note => /could not save task history/i.test(note)).length, 1);
 	assert.doesNotMatch(h.dialogs.join(" "), /private error/);
 	const result = await h.tools.get("subagent_result")!.execute("result", { task_id: h.id }, undefined, undefined, h.ctx);
 	assert.equal(result.content[0].text, "Saved.");
@@ -6038,6 +6040,50 @@ test("history save failures from an earlier session never notify the replacement
 	await tick();
 	assert.doesNotMatch([...h.dialogs, ...other.dialogs].join(" "), /task history|private error/i);
 	await h.fire("session_shutdown", other.ctx);
+});
+
+test("history save failures after a same-ID restart never notify the new activation", async () => {
+	const h = await historyRun("history-restart", async (_dir, task) => {
+		if (task.status === TASK_STATUS.COMPLETED) throw new Error("old write");
+	});
+	const other = fakeContext();
+	other.ctx.sessionManager.getSessionId = () => h.ctx.sessionManager.getSessionId();
+	await h.fire("session_start", other.ctx, { reason: "new" });
+	await h.finish();
+	assert.doesNotMatch(other.dialogs.join(" "), /task history/i);
+	await h.fire("session_shutdown", other.ctx);
+});
+
+test("history shutdown keeps the original owner when the same session reopens and closes", async () => {
+	const gate = Promise.withResolvers<void>();
+	const saving = Promise.withResolvers<void>();
+	const child = fakeChild({ exitOnKill: false });
+	const h = await historyRun("history-reopen", async (_dir, task) => {
+		if (task.status === TASK_STATUS.CANCELLED) {
+			saving.resolve();
+			await gate.promise;
+			throw new Error("old write");
+		}
+	}, child);
+	let closed = false;
+	const closing = h.fire("session_shutdown", h.ctx).then(() => { closed = true; });
+	await tick();
+	const other = fakeContext();
+	other.ctx.sessionManager.getSessionId = () => h.ctx.sessionManager.getSessionId();
+	await h.fire("session_start", other.ctx, { reason: "new" });
+	const replacement = h.fire("session_shutdown", other.ctx);
+	await tick();
+	child.exit(0);
+	await saving.promise;
+	await replacement;
+	try {
+		assert.equal(closed, false);
+		assert.doesNotMatch(other.dialogs.join(" "), /task history/i);
+	} finally {
+		gate.resolve();
+		await Promise.all([closing, replacement]);
+	}
+	assert.doesNotMatch(other.dialogs.join(" "), /task history/i);
 });
 
 test("history shutdown retains cancellation writes when another session starts before child exit", async () => {

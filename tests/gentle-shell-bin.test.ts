@@ -2197,6 +2197,57 @@ test("Windows setup runs the temporary pi when the resolved Pi path has non-ASCI
 	assert.doesNotMatch(piOutput, /MODULE_NOT_FOUND|Germ/);
 });
 
+// The temporary setup sidecar used to spawn a .cmd/.bat runtime with
+// `shell: true` and no quotes. A path such as `Ricard Germà\pi tools\pi.cmd`
+// then failed with "is not recognized as an internal or external command".
+test("Windows setup runs a .cmd Pi runtime whose folder has a space and a non-ASCII letter", { skip: process.platform !== "win32" }, (t) => {
+	const f = fixture(t);
+	const runtimeDir = join(f.root, "Ricard Germà", "pi tools");
+	mkdirSync(runtimeDir, { recursive: true });
+	const piScript = join(runtimeDir, "pi-runtime.mjs");
+	writeFileSync(piScript, [
+		"import { writeFileSync } from 'node:fs';",
+		"const args = process.argv.slice(2);",
+		"if (args.includes('--version')) { console.log('1.2.0'); process.exit(0); }",
+		`writeFileSync(${JSON.stringify(join(f.root, "pi-args.json"))}, JSON.stringify(args));`,
+		"process.exit(0);",
+		"",
+	].join("\n"));
+	const piCmd = join(runtimeDir, "pi.cmd");
+	writeFileSync(piCmd, `@echo off\r\n"${process.execPath}" "%~dp0pi-runtime.mjs" %*\r\nexit /b %errorlevel%\r\n`);
+	const probe = join(f.root, "pi-from-gentle-ai.json");
+	const gentleAiScript = join(f.root, "fake-gentle-ai.mjs");
+	writeFileSync(gentleAiScript, [
+		"#!/usr/bin/env node",
+		"import { spawnSync } from 'node:child_process';",
+		"import { writeFileSync } from 'node:fs';",
+		"const version = spawnSync('pi --version', { encoding: 'utf8', shell: true });",
+		"const spaced = spawnSync('pi install \"npm:foo bar\"', { encoding: 'utf8', shell: true });",
+		`writeFileSync(${JSON.stringify(probe)}, JSON.stringify({ versionStatus: version.status, versionStdout: version.stdout, versionStderr: version.stderr, spacedStatus: spaced.status, spacedStderr: spaced.stderr }));`,
+		"process.exit(0);",
+		"",
+	].join("\n"));
+	const env = {
+		HOME: f.home, USERPROFILE: f.home, GENTLE_SHELL_HOME: f.gentleShellHome,
+		PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
+		PATHEXT: process.env.PATHEXT, TEMP: process.env.TEMP, TMP: process.env.TMP,
+		GENTLE_SHELL_NO_AUTO_SETUP: "1",
+		GENTLE_SHELL_PI: piCmd,
+		GENTLE_SHELL_GENTLE_AI_BIN: setupMCPExecutable(gentleAiScript), GENTLE_SHELL_GENTLE_AI_PIN: "3.6.0",
+		ComSpec: process.env.ComSpec, SystemRoot: process.env.SystemRoot,
+	};
+	const result = run(env, ["setup"]);
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(existsSync(probe), true, `setup never ran pi: ${result.stderr}`);
+	const seen = JSON.parse(readFileSync(probe, "utf8"));
+	const piOutput = `${seen.versionStdout ?? ""}\n${seen.versionStderr ?? ""}\n${seen.spacedStderr ?? ""}`;
+	assert.equal(seen.versionStatus, 0, piOutput);
+	assert.match(seen.versionStdout, /1\.2\.0/);
+	assert.equal(seen.spacedStatus, 0, piOutput);
+	assert.doesNotMatch(piOutput, /is not recognized as an internal or external command|MODULE_NOT_FOUND|Germ/);
+	assert.deepEqual(JSON.parse(readFileSync(join(f.root, "pi-args.json"), "utf8")), ["install", "npm:foo bar"]);
+});
+
 test("setup without a usable temp folder runs as before, without the temporary pi", { skip: process.platform === "win32" }, (t) => {
 	const f = fixture(t);
 	const gentleAiScript = join(f.root, "fake-gentle-ai.mjs");

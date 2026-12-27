@@ -7,7 +7,8 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { startIntercomBridge, type IntercomActivation } from "../lib/intercom-bridge.ts";
 import type { IntercomPeer } from "../lib/intercom-peers.ts";
-import { formatRemoteRecipient, listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
+import { formatRemoteRecipient } from "../lib/intercom-bridge.ts";
+import { listLinkedSessions, listRemoteIntercomActivations, parseRemoteRecipient } from "../lib/intercom-remote-list.ts";
 import { ServeAuth, type ServeScope } from "../lib/serve-auth.ts";
 import { certificateFingerprint, createSelfSignedCertificate } from "../lib/serve-tls.ts";
 

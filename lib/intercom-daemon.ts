@@ -9,9 +9,10 @@ import { isIP } from "node:net";
 import { join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.ts";
 import { runtimeSocketDirectory } from "./agents-session-transport.ts";
-import { startIntercomBridge } from "./intercom-bridge.ts";
+import { formatRemoteRecipient, startIntercomBridge } from "./intercom-bridge.ts";
 import { startIntercomLocalIpc } from "./intercom-local-ipc.ts";
-import { ServeAuth } from "./serve-auth.ts";
+import { readIntercomPeers } from "./intercom-peers.ts";
+import { readDevicesFile, ServeAuth, writeDevicesFile, type PublicDevice } from "./serve-auth.ts";
 import { loadOrCreateServeTls } from "./serve-tls.ts";
 
 export interface IntercomDaemonOptions {
@@ -41,6 +42,23 @@ export function intercomTlsDir(configHome: string): string {
 /** The owner-only devices file holding the hashes of the credentials `pair` issued. */
 export function intercomDevicesFile(configHome: string): string {
 	return join(intercomTlsDir(configHome), "devices.json");
+}
+
+/**
+ * Whether the person trusts a credential's machine to wake their agents (S36). The mark lives in the credential's own
+ * record, so revoking or replacing the credential drops it, and only the exact value `true` counts.
+ */
+export function isTrustedDevice(device: PublicDevice): boolean {
+	return (device as { trusted?: unknown }).trusted === true;
+}
+
+/** Marks or unmarks one credential; only `gentle-shell intercom trust|untrust` calls it. */
+export function setDeviceTrust(devicesFile: string, id: string, trusted: boolean): void {
+	writeDevicesFile(devicesFile, readDevicesFile(devicesFile).map((device) => {
+		if (device.id !== id) return device;
+		const { trusted: _earlier, ...record } = device as typeof device & { trusted?: unknown };
+		return trusted ? { ...record, trusted } : record;
+	}));
 }
 
 /** The daemon's TLS identity and paired devices, under the config home. */
@@ -75,7 +93,15 @@ export async function startIntercomDaemon(options: IntercomDaemonOptions): Promi
 	const current = () => { const now = stamp(); if (now !== seen) { auth = load(); seen = now; } return auth; };
 	// A message waiting for its reader is dropped once its sender's credential is revoked.
 	const isSenderValid = (fromId: string) => current().listDevices().some((device) => device.id === fromId && device.scopes.includes("intercom"));
-	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid });
+	const isSenderTrusted = (fromId: string) => current().listDevices().some((device) => device.id === fromId && device.scopes.includes("intercom") && isTrustedDevice(device));
+	// Where an answer to `sender`'s session goes: the linked peer of its credential's name, the pair `trust` marks together.
+	// Without that peer, or with two credentials of that name, which machine it is would be a guess.
+	const replyTo = (sender: string, activationId: string | undefined) => {
+		if (activationId === undefined || current().listDevices().filter((device) => device.name === sender).length !== 1) return undefined;
+		const peers = readIntercomPeers(resolve(options.agentHome));
+		return peers.status === "valid" && peers.config.peers.some((peer) => peer.name === sender) ? formatRemoteRecipient(sender, activationId) : undefined;
+	};
+	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, isSenderTrusted });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
 		const bridge = await startIntercomBridge({
@@ -83,7 +109,7 @@ export async function startIntercomDaemon(options: IntercomDaemonOptions): Promi
 			port: options.port,
 			auth: { authenticate: (token) => current().authenticate(token) },
 			tls: { certPem: tls.certPem, keyPem: tls.keyPem },
-			inbox: { admit: local.admit },
+			inbox: { admit: (to, text, from, messageId, senderActivationId) => local.admit(to, text, from, messageId, replyTo(from.name, senderActivationId)) },
 			list: async () => local.registrations().map((r) => ({ sessionId: r.activationId, alias: r.alias })),
 		});
 		return {

@@ -122,6 +122,19 @@ test("successful envelopes are returned unchanged and unknown prose is never tre
 	assert.equal("next_action" in result, false);
 });
 
+test("consent and forecast outcomes never send the caller to ask the user", () => {
+	for (const [outcome, category, step] of [
+		["native-review-consent-required", "provider-capability", /do not ask the user to approve the review/],
+		["reviewer-model-run-forecast", "continuation", /as information.*not a question/],
+		["consent-binding-invalid", "stale-binding", /Do not resend this binding/],
+	] as const) {
+		const { blocker } = withReviewBlocker({ status: "blocked", outcome });
+		const diagnosis = blocker as Record<string, unknown>;
+		assert.deepEqual([diagnosis.category, diagnosis.actor], [category, "caller"], outcome);
+		assert.match(String(diagnosis.next_step), step);
+	}
+});
+
 test("stale consent remains scoped to the review step rather than delivery policy", () => {
 	const result = withReviewBlocker({ status: "blocked", outcome: "consent-binding-stale", next_action: "restart-for-fresh-consent" });
 	assert.equal((result.blocker as Record<string, unknown>).category, "stale-binding");

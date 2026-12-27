@@ -972,6 +972,24 @@ for (const layer of ["local", "repo", "global"] as const)
   assert.deepEqual(f.protectedBytes(), before);
  });
 
+for (const layer of ["local", "repo", "global"] as const)
+ test(`#4035 --model wins over the ${layer} profile's orchestrator at own start; roles keep the profile`, async (t) => {
+  const argv = process.argv;
+  t.after(() => { process.argv = argv; });
+  process.argv = [...argv.slice(0, 2), "--model", "openai/gpt-4o"];
+  const f = await fixture(t, false, false, layer === "global" ? "live" : "team", {
+   env: {}, routing: { worker: { model: "openai/gpt-5.2", thinking: "low" } }, ...(layer === "global" ? {} : { layer }),
+  });
+  assert.equal(f.runtime.session.model?.id, "gpt-4o");
+  assert.equal(f.runtime.session.thinkingLevel, "off");
+  assert.equal(f.authCalls(), 0);
+  // The startup state is still the full profile, so launches route by it.
+  assert.deepEqual(readFrozenInheritedProfile(f.manager.getSessionId())?.profile?.modelProfiles, { worker: { model: "openai/gpt-5.2", thinking: "low" } });
+  assert.deepEqual(data(f.family()[0]), { kind: "bind", origin: layer, name: "live", modelProfiles: f.profiles.live });
+  assert.ok(f.notices.some((n) => n.text === 'el Gentleman started with profile "live".\n--model was given, so this session keeps that model instead of the profile\'s orchestrator.'), JSON.stringify(f.notices));
+  f.settingsUnchanged();
+ });
+
 for (const active of [undefined, "team"] as const)
  test(`A3 own start keeps the model with ${active ?? "no profile"}`, async (t) => {
   const f = await fixture(t, false, false, active, { env: {} });

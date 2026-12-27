@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import nodeTest, { type TestContext } from "node:test";
 const test = process.platform === "win32" ? nodeTest.skip : nodeTest;
-import { ActiveSessionClient, ActiveSessionClientError, ActiveSessionListener, FrameDecoder, MAX_FRAME_BYTES, SessionPresenceError, SessionPresenceRegistry, TransportProtocolError, encodeAckFrame, encodeNotificationFrame, isSafeRuntimeParent, type PresenceRecord, type ReceivedNotification } from "../lib/agents-session-transport.ts";
+import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveSessionListener, FrameDecoder, MAX_FRAME_BYTES, SessionPresenceError, SessionPresenceRegistry, TransportProtocolError, encodeAckFrame, encodeNotificationFrame, isSafeRuntimeParent, type PresenceRecord, type ReceivedNotification } from "../lib/agents-session-transport.ts";
 
 async function registry(t: TestContext, beforeCandidateOpen?: () => Promise<void>) {
 	const home = await mkdtemp(join(tmpdir(), "g-"));
@@ -628,6 +628,25 @@ test("client enforces bounded deadlines, aborts awaiting ack, and rejects hostil
 	for (const [id, reply, code] of [["wrong", encodeAckFrame({ version: 1, kind: "ack", id: "other", accepted: true }), "invalid_ack"], ["malformed", Buffer.from("{\n"), "invalid_ack"], ["trailing", Buffer.concat([encodeAckFrame({ version: 1, kind: "ack", id: "trailing", accepted: true }), Buffer.from("x")]), "invalid_ack"], ["drop", undefined, "invalid_ack"], ["negative", encodeAckFrame({ version: 1, kind: "ack", id: "negative", accepted: false, error: "rejected" }), "remote_rejected"]] as const) {
 		await raw(t, transport, id, reply); await clientRejected(new ActiveSessionClient(transport, "sender").sendNotification(id, "x", { id }), code);
 	}
+});
+
+test("a listener whose callback pauses the sender answers busy, an ack older clients already read as a rejection; any other failure stays rejected", async (t) => {
+	const transport = await registry(t);
+	let calls = 0;
+	const listener = new ActiveSessionListener(transport, "recipient", async ({ message }) => { calls += 1; throw message === "burst" ? new PeerPausedError() : new Error("stale session transport"); });
+	await listener.start();
+	t.after(() => listener.close());
+	const client = new ActiveSessionClient(transport, "sender");
+	await clientRejected(client.sendNotification("recipient", "burst"), "remote_paused");
+	await clientRejected(client.sendNotification("recipient", "stale"), "remote_rejected");
+	assert.equal(calls, 2, "nothing is sent again by itself");
+	const socket = createConnection(listener.record!.endpoint);
+	const chunks: Buffer[] = [];
+	socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+	socket.write(encodeNotificationFrame({ version: 1, kind: "notification", id: "wire", senderSessionId: "sender", recipientSessionId: "recipient", message: "burst" }));
+	await once(socket, "end");
+	// The v1 ack fields and error names from before this code: such a client checks `accepted`, never the name.
+	assert.equal(Buffer.concat(chunks).toString(), `{"version":1,"kind":"ack","id":"wire","accepted":false,"error":"busy"}\n`);
 });
 
 test("client removes only definitively stale presence and leaves timeout or replacement records", async (t) => {

@@ -599,7 +599,7 @@ test("an unreleased bash gives the same result as Pi's own", async (t) => {
 		{ name: "session environment", command: "printf '%s|%s|%s' \"$PI_SESSION_ID\" \"$PI_PROVIDER\" \"$PI_MODEL\"", expect: /SESSION\|scripted\|/ },
 		{ name: "truncation", command: `${node} -e "for (let i = 0; i < 2500; i++) console.log('line ' + i)"`, expect: /Showing lines \d+-2500 of 2500\. Full output: FILE/ },
 		{ name: "a timeout it beats", command: "printf quick", timeout: 30, expect: /"text":"prefix quick"/ },
-		{ name: "timeout", command: hang, timeout: 1, expect: /ready\\n\\nCommand timed out after 1 seconds"/ },
+		{ name: "timeout", command: hang, timeout: 5, expect: /ready\\n\\nCommand timed out after 5 seconds"/ },
 		{ name: "timeout after the shell exited", command: `rm -f "${chattering}"; ${node} "${slashed(join(root, "chatter.mjs"))}" "${chattering}" & until [ -e "${chattering}" ]; do sleep 0.02; done; exit 5`, timeout: 4, expect: /timed out after 4 seconds\. The shell exited with code 5 after N seconds, but background processes/ },
 		{ name: "invalid timeout", command: "printf never", timeout: -1, expect: /Invalid timeout: must be a finite number of seconds/ },
 		{ name: "abort", command: hang, abort: true, expect: /ready\\n\\nCommand aborted"/ },
@@ -654,7 +654,7 @@ test("a queued steer is read at the step after the release, and a queued follow-
 });
 
 test("a timeout a tool_call hook adds applies until the release", async (t) => {
-	const h = await host(t, { extensions: [(pi) => { pi.on("tool_call", (event) => { if (event.toolName === "bash") (event.input as { timeout?: number }).timeout = 2; }); }] });
+	const h = await host(t, { extensions: [(pi) => { pi.on("tool_call", (event) => { if (event.toolName === "bash") (event.input as { timeout?: number }).timeout = 8; }); }] });
 	const job = probe();
 	h.reply(bashCall(job.command));
 	const turn = h.session.prompt("released");
@@ -663,7 +663,7 @@ test("a timeout a tool_call hook adds applies until the release", async (t) => {
 	await turn;
 	h.reply(bashCall(probe().command));
 	await h.session.prompt("timed out");
-	assert.match(h.requests.at(-1)!, /Command timed out after 2 seconds/);
+	assert.match(h.requests.at(-1)!, /Command timed out after 8 seconds/);
 	assert.equal(job.alive(), true, "past its own injected timeout");
 	job.exit(0);
 	await until("the exit notice", () => h.exits.length === 1);

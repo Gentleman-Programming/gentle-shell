@@ -29,9 +29,9 @@ function resumeArgv(session: string, reproducible: boolean): string[] | undefine
 	return !reproducible || UNSAFE_RESUME_ARG.test(session) ? undefined : [...RESUME_COMMAND, session];
 }
 
-// Waits between attempts to release the pane, the last one repeating; each
-// attempt has its own socket retry.
-const RELEASE_RETRY_MS = [1_000, 5_000, 15_000, 30_000];
+// Waits between attempts to deliver a release or a session report, the last one
+// repeating; each attempt has its own socket retry.
+const RETRY_MS = [1_000, 5_000, 15_000, 30_000];
 
 type AgentState = "working" | "blocked" | "idle";
 type HerdrRequest = { id: string; method: string; params: Record<string, unknown> };
@@ -41,7 +41,7 @@ interface HerdrAgentOptions {
 	/** Pi's own arguments, as the launcher passed them. */
 	argv?: readonly string[];
 	/** Resolves true only when Herdr accepted the request. */
-	send?: (request: HerdrRequest) => Promise<boolean>;
+	send?: (request: HerdrRequest, active: () => boolean) => Promise<boolean>;
 }
 
 function acceptedReply(line: string): boolean {
@@ -53,7 +53,7 @@ function acceptedReply(line: string): boolean {
 }
 
 /** Same socket framing and retry budget as Herdr's bridge; failures never block Pi. */
-function socketTransport(env: NodeJS.ProcessEnv): (request: HerdrRequest) => Promise<boolean> {
+function socketTransport(env: NodeJS.ProcessEnv): (request: HerdrRequest, active: () => boolean) => Promise<boolean> {
 	const socketPath = env.HERDR_SOCKET_PATH!;
 	const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\${socketPath}` : socketPath;
 	// Resolves undefined when Herdr gave no answer; only that is worth a retry.
@@ -80,7 +80,7 @@ function socketTransport(env: NodeJS.ProcessEnv): (request: HerdrRequest) => Pro
 		const timeout = setTimeout(() => finish(), timeoutMs);
 		timeout.unref?.();
 	});
-	return async (request) => (await attempt(request, 500)) ?? (await attempt(request, 1500)) ?? false;
+	return async (request, active) => (await attempt(request, 500)) ?? (active() ? await attempt(request, 1500) : false) ?? false;
 }
 
 export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
@@ -102,6 +102,10 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		let handoff = 0;
 		// True until Herdr accepts the release this session needs; holds state reports.
 		let clearing = false;
+		// Pi replaces this instance on /resume: once shut down it sends nothing
+		// more, or a late report would bring the old session's command back.
+		let closed = false;
+		const active = () => !closed;
 		let retryTimer: ReturnType<typeof setTimeout> | undefined;
 		let rootSession = false;
 		let agentActive = false;
@@ -121,7 +125,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		// reports only from the source that already holds the pane.
 		let tail: Promise<unknown> = Promise.resolve();
 		const post = (payload: HerdrRequest): Promise<boolean> => {
-			const accepted = tail.then(() => send(payload)).catch(() => false);
+			const accepted = tail.then(() => active() && send(payload, active)).catch(() => false);
 			tail = accepted;
 			return accepted;
 		};
@@ -160,6 +164,11 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			return draining ?? Promise.resolve();
 		};
 
+		// Cancelling clears the timer, which leaves this wait unresolved for good.
+		const retryWait = (attempt: number) => new Promise<void>((resolve) => {
+			retryTimer = setTimeout(resolve, RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]);
+			retryTimer.unref?.();
+		});
 		const sessionKey = () => sessionRef ? JSON.stringify(sessionRef) : "";
 		// Herdr keeps the last `resume_argv` when a report omits it, so a session
 		// without a command would reopen an earlier conversation. Only a release
@@ -171,11 +180,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 				const accepted = await post(request("pane.release_agent", { seq: ++seq }, {}));
 				if (current !== handoff) return false;
 				if (accepted) return true;
-				// Cancelling clears the timer, which leaves this wait unresolved for good.
-				await new Promise<void>((resolve) => {
-					retryTimer = setTimeout(resolve, RELEASE_RETRY_MS[Math.min(attempt, RELEASE_RETRY_MS.length - 1)]);
-					retryTimer.unref?.();
-				});
+				await retryWait(attempt);
 			}
 		};
 		const stopHandoff = () => {
@@ -194,14 +199,25 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 				resumeCleared = true;
 				clearing = false;
 			}
-			await publish(true);
-			if (current !== handoff) return;
-			const accepted = !sessionRef
-				|| await post(request("pane.report_agent_session", { seq: ++seq, session_start_source: sessionStartSource }));
-			if (current !== handoff) return;
-			pendingSession = undefined;
-			reportedSession = accepted ? key : undefined;
-			if (accepted) sessionStartSource = undefined;
+			// An unaccepted session report leaves the previous command saved, so it is
+			// retried without waiting for a turn. The state goes first each time: Herdr
+			// refuses the session when it missed the state that takes the pane.
+			for (let attempt = 0; ; attempt++) {
+				pendingSession = key;
+				await publish(true);
+				if (current !== handoff) return;
+				const accepted = !sessionRef
+					|| await post(request("pane.report_agent_session", { seq: ++seq, session_start_source: sessionStartSource }));
+				if (current !== handoff) return;
+				pendingSession = undefined;
+				reportedSession = accepted ? key : undefined;
+				if (accepted) {
+					sessionStartSource = undefined;
+					return;
+				}
+				// A turn in the meantime starts a new handoff, which cancels this one.
+				await retryWait(attempt);
+			}
 		};
 		// Only a new session, a new session_start or an undelivered report starts a
 		// handoff. It never holds up the session start or the turn.
@@ -226,6 +242,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			// TUI only: RPC still reports hasUI, so mode is the reliable gate.
 			if (ctx.mode !== "tui") return;
 			rootSession = true;
+			closed = false;
 			updateSessionRef(ctx);
 			// A reload can replace this extension mid-run without another agent_start.
 			agentActive = ctx.isIdle?.() === false;
@@ -238,7 +255,11 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			agentActive = true;
 			publishSession(false);
 		});
-		pi.on("session_shutdown", () => { stopHandoff(); });
+		pi.on("session_shutdown", () => {
+			closed = true;
+			queued = undefined;
+			stopHandoff();
+		});
 		pi.on("agent_settled", (_event, ctx) => {
 			if (!rootSession || ctx.isIdle?.() !== true) return;
 			agentActive = false;

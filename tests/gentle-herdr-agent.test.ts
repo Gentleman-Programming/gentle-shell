@@ -21,7 +21,7 @@ function harness(overrides: NodeJS.ProcessEnv = {}, argv: string[] = []) {
 		argv,
 		env: {
 			HERDR_ENV: "1", HERDR_PANE_ID: "pane-1", HERDR_SOCKET_PATH: "/herdr.sock",
-			GENTLE_SHELL_HERDR_REPORTER: "1", ...overrides,
+			GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: "1", ...overrides,
 		},
 		send: async (request) => { requests.push(request as Request); return reply(request as Request); },
 	})({
@@ -305,6 +305,18 @@ test("Gentle Shell Herdr reporter saves a resume command only for a launch that 
 	}
 });
 
+test("Gentle Shell Herdr reporter saves no resume command unless the launcher says the installed package is loaded", async () => {
+	// The command would load the installed package instead of the one --package-root chose.
+	for (const value of [undefined, "", "0"]) {
+		const h = harness({ GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: value });
+		await h.fire("session_start", { reason: "startup" });
+		await settle(); await settle();
+		assert.deepEqual(h.requests.map(({ method, params }) => [method, "resume_argv" in params]), [
+			["pane.release_agent", false], ["pane.report_agent", false], ["pane.report_agent_session", false],
+		], String(value));
+	}
+});
+
 test("Gentle Shell Herdr reporter resends a session report Herdr did not accept", async () => {
 	const h = harness();
 	h.setReply(({ method }) => method !== "pane.report_agent_session");
@@ -323,6 +335,120 @@ test("Gentle Shell Herdr reporter resends a session report Herdr did not accept"
 	await h.fire("agent_start");
 	await settle();
 	assert.deepEqual(h.requests, []);
+});
+
+test("Gentle Shell Herdr reporter keeps retrying an unaccepted session report while the pane is idle", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const h = harness();
+	await h.fire("session_start", { reason: "startup" }, sessionCtx("/sessions/first.jsonl"));
+	await settle(); await settle();
+	h.requests.length = 0;
+	// Neither report with the replacement command gets through.
+	h.setReply(() => false);
+	await h.fire("session_start", { reason: "resume" }, sessionCtx("/sessions/second.jsonl"));
+	await settle();
+	const pair = ["pane.report_agent", "pane.report_agent_session"];
+	const expected = [...pair];
+	for (const delay of [1_000, 5_000, 15_000, 30_000, 30_000, 30_000]) {
+		await advance(t, delay - 1);
+		assert.deepEqual(h.requests.map(({ method }) => method), expected, `before ${delay}`);
+		await advance(t, 1);
+		await settle();
+		expected.push(...pair);
+		assert.deepEqual(h.requests.map(({ method }) => method), expected, `after ${delay}`);
+	}
+	h.setReply(() => true);
+	h.requests.length = 0;
+	await advance(t, 30_000);
+	await settle();
+	assert.deepEqual(h.requests.map(({ method, params }) => [method, params.session_start_source, params.resume_argv]), [
+		["pane.report_agent", undefined, resumeFor("/sessions/second.jsonl")],
+		["pane.report_agent_session", "resume", resumeFor("/sessions/second.jsonl")],
+	]);
+	// Accepted: no timer is left.
+	h.requests.length = 0;
+	await advance(t, 60_000);
+	assert.deepEqual(h.requests, []);
+});
+
+test("Gentle Shell Herdr reporter stops retrying a session report on a new session and on shutdown", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	for (const next of ["session_start", "session_shutdown"]) {
+		const h = harness();
+		h.setReply(() => false);
+		await h.fire("session_start", { reason: "resume" }, sessionCtx("/sessions/first.jsonl"));
+		await settle(); await settle();
+		h.setReply(() => true);
+		h.requests.length = 0;
+		await h.fire(next, { reason: "resume" }, sessionCtx("/sessions/second.jsonl"));
+		await advance(t, 60_000);
+		await advance(t, 60_000);
+		assert.deepEqual(h.requests.map(({ params }) => params.agent_session_path),
+			next === "session_start" ? ["/sessions/second.jsonl", "/sessions/second.jsonl"] : [], next);
+	}
+});
+
+test("Gentle Shell Herdr reporter sends nothing queued once its session shut down", async () => {
+	// Pi replaces the reporter on /resume; a late report would bring the old command back.
+	const h = harness();
+	let answer: (() => void) | undefined;
+	h.setReply(() => new Promise<boolean>((resolve) => { answer = () => resolve(true); }));
+	await h.fire("session_start", { reason: "startup" });
+	await settle();
+	h.emit("herdr:blocked", { active: true, label: "x" }); // Queued behind the first state.
+	await h.fire("session_shutdown", { reason: "resume" });
+	h.emit("herdr:blocked", { active: false });
+	answer?.();
+	await settle(); await settle();
+	assert.deepEqual(h.requests.map(({ params }) => params.state), ["idle"]);
+
+	// The same for a report already handed to the send queue.
+	const posted = harness();
+	const answers: Array<() => void> = [];
+	posted.setReply(() => new Promise<boolean>((resolve) => { answers.push(() => resolve(true)); }));
+	await posted.fire("session_start", { reason: "startup" });
+	await settle();
+	await posted.fire("session_start", { reason: "resume" }, sessionCtx("/sessions/it's.jsonl")); // Release waits for the state.
+	await posted.fire("session_shutdown", { reason: "resume" });
+	answers.shift()?.();
+	await settle(); await settle();
+	assert.deepEqual(posted.requests.map(({ method }) => method), ["pane.report_agent"]);
+});
+
+test("Gentle Shell Herdr transport does not repeat an unanswered report after shutdown", { skip: process.platform === "win32" }, async () => {
+	const dir = mkdtempSync(join(tmpdir(), "herdr-agent-"));
+	const socketPath = join(dir, "h.sock");
+	const handlers = new Map<string, Handler>();
+	const ctx = sessionCtx("/sessions/root.jsonl");
+	for (const shutdown of [false, true]) {
+		let connections = 0;
+		let closed: () => void = () => {};
+		const done = new Promise<void>((resolve) => { closed = resolve; });
+		const server = net.createServer((socket) => {
+			socket.on("error", () => {});
+			connections += 1;
+			socket.once("data", async () => {
+				if (shutdown) await handlers.get("session_shutdown")!({ reason: "resume" }, ctx);
+				socket.destroy();
+				if (shutdown || connections === 2) closed();
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+		try {
+			createHerdrAgentExtension({ argv: [], env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: socketPath, GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: "1" } })(
+				{ on: (name: string, fn: Handler) => handlers.set(name, fn), events: { on: () => () => {} } } as unknown as ExtensionAPI);
+			await handlers.get("session_start")!({ reason: "startup" }, ctx);
+			await done;
+			if (shutdown) {
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				assert.equal(connections, 1);
+			}
+			await handlers.get("session_shutdown")!({ reason: "quit" }, ctx);
+		} finally {
+			await new Promise((resolve) => server.close(resolve));
+		}
+	}
+	rmSync(dir, { recursive: true, force: true });
 });
 
 test("Gentle Shell Herdr transport counts a session report as delivered only when Herdr answers ok", { skip: process.platform === "win32" }, async () => {
@@ -357,7 +483,7 @@ test("Gentle Shell Herdr transport counts a session report as delivered only whe
 	};
 	try {
 		const handlers = new Map<string, Handler>();
-		createHerdrAgentExtension({ env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: socketPath, GENTLE_SHELL_HERDR_REPORTER: "1" } })(
+		createHerdrAgentExtension({ env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: socketPath, GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: "1" } })(
 			{ on: (name: string, fn: Handler) => handlers.set(name, fn), events: { on: () => () => {} } } as unknown as ExtensionAPI);
 		const ctx = sessionCtx("/sessions/root.jsonl");
 		await handlers.get("session_start")!({ reason: "startup" }, ctx);
@@ -400,7 +526,7 @@ test("Gentle Shell Herdr reporter keeps only the latest queued state while a rep
 	let release: (() => void) | undefined;
 	const handlers = new Map<string, Handler>();
 	createHerdrAgentExtension({
-		env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: "/s", GENTLE_SHELL_HERDR_REPORTER: "1" },
+		env: { HERDR_ENV: "1", HERDR_PANE_ID: "p", HERDR_SOCKET_PATH: "/s", GENTLE_SHELL_HERDR_REPORTER: "1", GENTLE_SHELL_HERDR_INSTALLED_PACKAGE: "1" },
 		send: (request) => {
 			requests.push(request as Request);
 			return (request as Request).method === "pane.report_agent" && requests.length === 1

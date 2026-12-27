@@ -69,6 +69,7 @@ import {
 	shellQuote,
 	standaloneConfigHome,
 	userPiHome,
+	HERDR_INSTALLED_PACKAGE_ENV,
 	HERDR_REPORTER_ENV,
 } from "../runtime/gentle-shell-launcher.mjs";
 import { formatImportPiReport, importPi } from "../runtime/gentle-shell-import-pi.mjs";
@@ -2601,6 +2602,8 @@ async function main() {
 	// A nested launch must not inherit a stale reporter handoff.
 	if (herdr.reporter) invocation.env[HERDR_REPORTER_ENV] = "1";
 	else delete invocation.env[HERDR_REPORTER_ENV];
+	if (herdr.reporter && safeRealpath(effectivePackageRoot) === safeRealpath(packageRoot)) invocation.env[HERDR_INSTALLED_PACKAGE_ENV] = "1";
+	else delete invocation.env[HERDR_INSTALLED_PACKAGE_ENV];
 
 	const resumeHandoff = args.piSubcommand === undefined ? createResumeHandoff() : undefined;
 	const childEnv = resumeHandoff ? { ...invocation.env, [RESUME_HANDOFF_ENV]: resumeHandoff.path } : invocation.env;

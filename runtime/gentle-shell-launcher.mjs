@@ -269,6 +269,9 @@ export const USER_PI_HOME_ENV = "GENTLE_SHELL_USER_PI_HOME";
 // Set by bin/gentle-shell.mjs only when Gentle Shell, not Herdr's Pi bridge,
 // owns the pane's Herdr agent reports (extensions/gentle-herdr-agent.ts).
 export const HERDR_REPORTER_ENV = "GENTLE_SHELL_HERDR_REPORTER";
+// Set with it only when Pi loads the installed package. A restore command would
+// load that one, so without this (--package-root) the reporter sends none.
+export const HERDR_INSTALLED_PACKAGE_ENV = "GENTLE_SHELL_HERDR_INSTALLED_PACKAGE";
 
 export function userPiHome(env                                    , homedir        )         {
 	return env[USER_PI_HOME_ENV] || linkDir(env, homedir);

@@ -1041,16 +1041,43 @@ test("the next warm take starts without the overflow of the previous one", async
 	assert.equal(h.recognizers.length, 1);
 });
 
-test("Desktop exits instead of keeping a worker whose stream failed to close", async (t) => {
+for (const [type, error] of [
+	["start-desktop", Object.assign(new Error("Device does not support pausing"), { code: "UNSUPPORTED_OPERATION" })],
+	["start-desktop", new Error("private device detail")],
+	["start", new Error("private device detail")],
+] as const) {
+	test(`${type} delivers the take, then exits, when its stream failed to close: ${error.message}`, async (t) => {
+		const late = () => h.streams[0]!.options.onData(interleaved(6000, 2, () => 1000));
+		const h = harness(t, { onLoad: late });
+		h.send(startRequest(h.paths, { type }));
+		await h.waitFor(() => h.types().includes("recording"));
+		h.streams[0]!.options.onData(interleaved(6000, 2, () => 1000));
+		// The device keeps delivering audio around the failed close.
+		h.streams[0]!.close = async () => {
+			late();
+			throw error;
+		};
+		h.send({ schema: SCHEMA, type: "stop" });
+		await h.waitFor(() => h.exitCode() !== undefined, "the worker to exit");
+		assert.deepEqual(h.messages, [
+			{ schema: SCHEMA, type: "recording" },
+			{ schema: SCHEMA, type: "transcribing" },
+			{ schema: SCHEMA, type: "result", text: "hello world", truncated: false },
+		]);
+		assert.equal(h.exitCode(), 0);
+		assert.deepEqual(h.recognizers[0]!.waves.map((wave) => wave.samples.length), [2000], "late audio is not transcribed");
+	});
+}
+
+test("cancelling Desktop stays silent when the stream fails to close", async (t) => {
 	const h = harness(t);
-	h.send(startRequest(h.paths, { type: "start-desktop", partials: true }));
+	h.send(startRequest(h.paths, { type: "start-desktop" }));
 	await h.waitFor(() => h.types().includes("recording"));
-	h.streams[0]!.options.onData(interleaved(6000, 2, () => 1000));
 	h.streams[0]!.close = async () => { throw new Error("private device detail"); };
-	h.send({ schema: SCHEMA, type: "stop" });
+	h.send({ schema: SCHEMA, type: "cancel" });
 	await h.done;
-	assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "error", code: "capture" });
-	assert.equal(h.exitCode(), 1);
+	assert.deepEqual(h.types(), ["recording"]);
+	assert.equal(h.exitCode(), 0);
 });
 
 test("a warm Desktop worker still rejects a changed model before decoding again", async (t) => {

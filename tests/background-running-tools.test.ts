@@ -10,6 +10,7 @@ import gentleAgents, { type AgentsDeps } from "../extensions/gentle-agents.ts";
 import { historyDir, saveTask } from "../lib/agents-history.ts";
 import { emptyThread } from "../lib/agents-protocol.ts";
 import { AgentRunner } from "../lib/agents-runner.ts";
+import { PATH_CONSENT_TITLE } from "../lib/path-consent-fence.ts";
 import { extensionCommandWorksOverRpc } from "../lib/desktop-command-rpc.ts";
 import { resolveSessionWorktree } from "../lib/session-worktree-registry.ts";
 import { fakeChild, type FakeChild } from "./agents-fake-child.ts";
@@ -88,15 +89,15 @@ async function session(t: TestContext, options: { mode?: string; overrides?: Par
 	// The parent is mid-turn, as it is whenever a tool call waits.
 	state.idle = false;
 	await fire("agent_start");
-	const call = (name: string, params: Record<string, unknown>, signal?: AbortSignal) => {
-		const entry = { returned: false, result: tools.get(`subagent_${name}`)!.execute(name, params, signal, undefined, ctx) };
+	const call = (name: string, params: Record<string, unknown>, signal?: AbortSignal, id = name) => {
+		const entry = { returned: false, result: tools.get(`subagent_${name}`)!.execute(id, params, signal, undefined, ctx) };
 		void entry.result.then(() => { entry.returned = true; }, () => { entry.returned = true; });
 		return entry;
 	};
 	return {
 		sent, notices, children, state, call, fire,
 		of: (type: string) => sent.filter((message) => message.customType === type),
-		run: (params: Record<string, unknown> = {}, signal?: AbortSignal) => call("run", { agent: "explore", task: "Map files", mode: "task", ...params }, signal),
+		run: (params: Record<string, unknown> = {}, signal?: AbortSignal, id?: string) => call("run", { agent: "explore", task: "Map files", mode: "task", ...params }, signal, id),
 		toBackground: async () => { await commands.get(COMMAND)!("", ctx); },
 		spawned: (count: number) => until(() => children.length === count && children[count - 1]!.written.some((command) => command.type === "prompt"), `child ${count} started`),
 		finish: (child: FakeChild, answer: string) => {
@@ -335,13 +336,35 @@ test("a command that arrives after the task was cancelled does not claim it keep
 	assert.deepEqual(h.of(RESULT), []);
 });
 
+test("a second command on a call still being prepared says again that it will move", async (t) => {
+	const h = await session(t);
+	const waiting = h.run();
+	await Promise.all([h.toBackground(), h.toBackground()]);
+	const later = "1 tool call is still starting and will move to the background once it would wait.";
+	assert.deepEqual(h.notices, [later, later]);
+	assertReleased(await waiting.result);
+});
+
+test("a call made from a codemode script keeps waiting, so the script never takes the notice for a report", async (t) => {
+	const h = await session(t);
+	const nested = h.run({}, undefined, "script/1");
+	await h.spawned(1);
+	await h.toBackground();
+	assert.deepEqual(h.notices, [NOTHING]);
+	assert.equal(nested.returned, false);
+	h.finish(h.children[0]!, "the report");
+	assert.match((await nested.result).content[0]!.text, /the report$/);
+	await h.boundary();
+	assert.deepEqual(h.of(RESULT), []);
+});
+
 test("a released child's ordinary questions are dismissed like a background one's, so it never waits for nobody", async (t) => {
 	let asked = 0;
 	const h = await session(t, { confirm: async () => { asked += 1; return true; } });
 	const waiting = h.run();
 	await h.spawned(1);
-	const ask = async (id: string) => {
-		h.children[0]!.emit({ type: "extension_ui_request", id, method: "confirm", title: "Delete?" });
+	const ask = async (id: string, title = "Delete?") => {
+		h.children[0]!.emit({ type: "extension_ui_request", id, method: "confirm", title });
 		const answered = () => h.children[0]!.written.find((command) => command.type === "extension_ui_response" && command.id === id);
 		await until(() => answered() !== undefined, `question ${id} was answered`);
 		return answered()!;
@@ -352,6 +375,8 @@ test("a released child's ordinary questions are dismissed like a background one'
 	assertReleased(await waiting.result);
 	assert.equal((await ask("after")).cancelled, true);
 	assert.equal(asked, 1, "the human was not asked again");
+	assert.equal((await ask("path", PATH_CONSENT_TITLE)).confirmed, true, "an outside path is still the human's to allow");
+	assert.equal(asked, 2);
 });
 
 test("a question still in line behind another when its child is released is never shown", async (t) => {
@@ -364,9 +389,11 @@ test("a question still in line behind another when its child is released is neve
 	await until(() => shown.length === 1, "the first question was shown");
 	await h.toBackground();
 	(await Promise.all(batch.map((entry) => entry.result))).forEach(assertReleased);
-	first.resolve(true);
 	const answerOf = (index: number) => h.children[index]!.written.find((command) => command.type === "extension_ui_response");
-	await until(() => answerOf(0) !== undefined && answerOf(1) !== undefined, "both were answered");
+	await until(() => answerOf(1) !== undefined, "the one in line was dismissed without waiting for the first");
+	assert.equal(answerOf(0), undefined);
+	first.resolve(true);
+	await until(() => answerOf(0) !== undefined, "the first was answered");
 	assert.equal(answerOf(0)!.confirmed, true, "the one on screen stays the human's to answer");
 	assert.equal(answerOf(1)!.cancelled, true);
 	assert.equal(shown.length, 1);

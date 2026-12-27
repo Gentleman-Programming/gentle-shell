@@ -2233,15 +2233,22 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		beginPromptStart(INPUT_PROMPT_GRACE_MS);
 	});
 
+	// Subagent dialogs waiting behind another one, not shown yet.
+	const dialogsInLine = new Set<{ taskId: string; dismiss(): void }>();
 	const runner = new AgentRunner(store, loadAgentsConfig({ cwd: process.cwd(), home: deps.home, agentHome }), deps, {
 		// R4-001: a child that becomes terminal dismisses its shown dialog or skips its queued one.
-		// One released to the background while its dialog was in line skips it too.
+		// One released to the background while its dialog is in line skips it at once too.
 		askUser: (taskId, ask, raw) => {
 			const childEnded = new AbortController();
 			const current = store.get(taskId);
 			if (!current || isFinished(current.status)) childEnded.abort();
 			const unsubscribe = childEnded.signal.aborted ? () => {} : store.subscribe(taskId, task => { if (isFinished(task.status)) childEnded.abort(); });
-			return decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => runner.asksHuman(taskId, ask) ? answerThroughUi(queued.ui, ask, raw, childEnded.signal) : Promise.resolve({ cancelled: true }), childEnded.signal).finally(unsubscribe);
+			const inLine = { taskId, dismiss: () => { if (!runner.asksHuman(taskId, ask)) childEnded.abort(); } };
+			dialogsInLine.add(inLine);
+			return decisions.decide("Subagent dialog awaiting input", { get ui() { return ui; } }, queued => {
+				dialogsInLine.delete(inLine);
+				return answerThroughUi(queued.ui, ask, raw, childEnded.signal);
+			}, childEnded.signal).finally(() => { dialogsInLine.delete(inLine); unsubscribe(); });
 		},
 		onNotification: (task, message) => {
 			if (activeSessionId() !== task.parentSessionId || isFinished(task.status)) return false;
@@ -3112,10 +3119,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// `mode` is set while only the continued task's record tells it, and `background`
 	// once the call launched one, which keeps following the turn's signal.
 	interface TaskWait { requested: boolean; mode?: Promise<string | undefined>; background?: boolean; release?: () => boolean; unlink(): void }
+	// Pi's id for a call another tool made, such as codemode: `<parent id>/<n>`. Its
+	// script would take the released call's notice for the subagent's report.
+	const NESTED_CALL_ID = /\/\d+$/;
 	// The call gets its own signal, which follows the turn's until the release: a
 	// queued child reads it again before it starts.
-	const releasable = async (ctx: ExtensionContext, mode: unknown, turn: AbortSignal | undefined, execute: (signal: AbortSignal | undefined, wait?: TaskWait) => Promise<ToolText>): Promise<ToolText> => {
-		if (mode === AGENT_MODE.BACKGROUND) return execute(turn);
+	const releasable = async (ctx: ExtensionContext, callId: string, mode: unknown, turn: AbortSignal | undefined, execute: (signal: AbortSignal | undefined, wait?: TaskWait) => Promise<ToolText>): Promise<ToolText> => {
+		if (mode === AGENT_MODE.BACKGROUND || NESTED_CALL_ID.test(callId)) return execute(turn);
 		const own = new AbortController();
 		const follow = (): void => own.abort(turn?.reason);
 		if (turn?.aborted) follow();
@@ -3125,7 +3135,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			sessionId: ctx.sessionManager.getSessionId() ?? "",
 			release: (): Release | Promise<Release> => {
 				if (wait.release) return wait.release();
-				if (wait.requested || own.signal.aborted) return false;
+				if (own.signal.aborted) return false;
 				wait.requested = true;
 				// A continuation that turns out to be background never waits: it has nothing to release.
 				return wait.mode?.then((known) => known === AGENT_MODE.BACKGROUND ? false : "later") ?? "later";
@@ -3236,6 +3246,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					if (signal?.aborted || runner.stopping(task.id) || yieldedTaskIds.has(task.id) || isFinished((store.get(task.id) ?? task).status)) return false;
 					yieldedTaskIds.add(task.id);
 					runner.release(task.id);
+					for (const dialog of [...dialogsInLine]) if (dialog.taskId === task.id) dialog.dismiss();
 					wait.unlink();
 					resolve("released");
 					return true;
@@ -3266,7 +3277,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		}
 	};
 
-	const tool = (name: string, description: string, parameters: Record<string, unknown>, execute: (params: Record<string, unknown>, ctx: ExtensionContext, signal?: AbortSignal) => Promise<ToolText>) => {
+	const tool = (name: string, description: string, parameters: Record<string, unknown>, execute: (params: Record<string, unknown>, ctx: ExtensionContext, signal: AbortSignal | undefined, callId: string) => Promise<ToolText>) => {
 		const heading = ACTION_HEADING[name] ?? `agent ${name.replace(/_/g, " ")}`;
 		const glyph = ACTION_GLYPH[name] ?? AGENTS_GLYPH;
 		// The agent chip: the call shows who it works with, and what that child
@@ -3415,8 +3426,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				// the separate call still reads its live task and shared state.
 				return options.isPartial === false ? cachedCard(render) : { render, invalidate() {} };
 			},
-			async execute(_id, params, signal, _onUpdate, ctx) {
-				return execute(params as Record<string, unknown>, ctx, signal);
+			async execute(id, params, signal, _onUpdate, ctx) {
+				return execute(params as Record<string, unknown>, ctx, signal, id);
 			},
 		});
 	};
@@ -3783,7 +3794,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				mode: { type: "string", enum: ["task", "background"], description: "Default: agent mode, then policy on: interactive/RPC background; off or print/JSON: configured default. Print/JSON reject background." },
 			},
 		},
-		async (params, ctx, turnSignal) => {
+		async (params, ctx, turnSignal, callId) => {
 			requireSessionProfileAuthority(ctx.sessionManager);
 			let workWarning: string | undefined;
 			const work = (() => {
@@ -3823,7 +3834,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const publication: { status: "recorded" | "unavailable" } = { status: "unavailable" };
 			const current = () => ctx.sessionManager === manager && manager.getSessionId() === sessionId && !!activeTransportFor(ctx);
 			const prompt = writerDispatchPrompt(params, params.task);
-			const result = await releasable(ctx, mode, turnSignal, async (signal, wait) => launch(ctx, await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
+			const result = await releasable(ctx, callId, mode, turnSignal, async (signal, wait) => launch(ctx, await buildRequest(ctx, agent, prompt, typeof params.label === "string" ? params.label : undefined, typeof params.context === "string" ? params.context : undefined, mode, undefined, workspaceRoot, signal, repositoryRoot), signal, work ? id => {
 				try {
 					if (!current()) return;
 					const state = stateCache.get(manager)?.state ?? {};
@@ -3922,7 +3933,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		"continue",
 		"Resume a finished subagent task in its own session with a follow-up prompt.",
 		{ required: ["task_id", "prompt"], properties: { task_id: { type: "string" }, prompt: { type: "string" }, label: { type: "string", description: "Three to six words naming the follow-up." }, mode: { type: "string", enum: ["task", "background"] } } },
-		(params, ctx, turnSignal) => releasable(ctx, params.mode, turnSignal, async (signal, wait) => {
+		(params, ctx, turnSignal, callId) => releasable(ctx, callId, params.mode, turnSignal, async (signal, wait) => {
 			requireSessionProfileAuthority(ctx.sessionManager);
 			if (Object.hasOwn(params, "sdd_change") || Object.hasOwn(params, "remediation") || Object.hasOwn(params, "research_selection")) return text("Error: retired SDD delegation is not supported.", { error: "retired SDD delegation" });
 			const lookup = resolveTask(String(params.task_id));

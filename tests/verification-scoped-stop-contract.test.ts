@@ -15,10 +15,10 @@ test("S3/S6: verification stops are scoped partial reports, never the generic te
 	assert.match(setup, /If setup still fails or lacks prerequisites, stop verifying/);
 	assert.match(setup, /exact unrun checks as unverified/);
 	assert.match(setup, /never repair helpers more or auto-relaunch for it/);
-	const correction = lineStarting("5. **One correction**");
-	assert.match(correction, /Blockers still open after that leave the unit `status: partial`, naming any genuine human decision/);
+	const correction = lineStarting("5. **Correction bounds**");
+	assert.match(correction, /Stop only for a genuine human decision, an explicit limit, or the same blocker back with no new hypothesis: leave the unit `status: partial`/);
 	assert.match(correction, /independent authorized work continues/);
-	assert.match(correction, /A second correction runs automatically only when the recheck shows the same blocker still failing; a new finding never earns one/);
+	assert.match(correction, /Repeat unasked, for new or remaining blockers, while a round closes one or tries a new cause/);
 });
 
 // odd/tasks/verifier-shared-preparation.md S15 (#3027), policy half: an explicit user request after a confirmed
@@ -29,8 +29,8 @@ test("S15: after a confirmed transient provider failure only an explicit user re
 	assert.ok(docs.includes("an unavailable verifier is not retried automatically. After a confirmed transient provider failure, once no child is active or uncertain, an explicit user request allows one new attempt on the same candidate that keeps the original failure and still-valid passed checks and reruns only missing verification."));
 });
 
-test("S6: worker, setup, recheck, native, and user budgets stay separate and changed state never resets them", () => {
-	assert.match(verification, /Worker progress is separate from explicit setup, recheck, native and user limits; changed state earns a fresh check, not a reset\./);
+test("S6: worker, setup, native, and user limits stay separate and changed state never resets them", () => {
+	assert.match(verification, /Worker progress is separate from explicit setup, native and user limits; changed state earns a fresh check, not a reset\./);
 });
 
 test("S3/S6: the settle reminder asks for the verifier or an honest missing-proof report", () => {

@@ -40,7 +40,7 @@ test("Fast request handling publishes no integration status or response observer
 });
 
 for (const route of [native, legacy]) {
- for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+ for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]) {
   test(`${route.provider}/${id} rewrites only an explicit profile tier`, () => {
    const h = harness({ ...route, id });
    const payload = { input: "hello", service_tier: "flex" };

@@ -70,7 +70,7 @@ test("profile UI saves Fast for both providers and independent roles", () => {
 });
 
 for (const [provider, api] of [["openai", "openai-responses"], ["openai-codex", "openai-codex-responses"]]) {
- for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+ for (const id of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]) {
   test(`/gentle:profiles can select and save Fast for ${provider}/${id}`, async (t) => {
    const root = mkdtempSync(join(tmpdir(), "profile-fast-editor-"));
    const previous = process.env.GENTLE_PI_CONFIG_HOME;

@@ -50,6 +50,7 @@ import { DesktopBackgroundSubagentsBridge } from "../lib/desktop-background-suba
 import { DESKTOP_PROFILE_BINDING_EVENTS, DESKTOP_PROFILE_BINDING_METHODS, DesktopProfileBindingBridge } from "../lib/desktop-rpc-profile-binding.ts";
 import { DESKTOP_AUTH_EVENTS, DESKTOP_AUTH_METHODS } from "../lib/desktop-rpc-auth.ts";
 import { DesktopAuthBridge } from "../lib/desktop-auth-service.ts";
+import { DESKTOP_INTERCOM_SESSION_METHODS, DesktopIntercomSessionBridge } from "../lib/desktop-intercom-session.ts";
 import { DESKTOP_VAULT_EVENTS, DESKTOP_VAULT_METHODS, DesktopVaultBridge } from "../lib/desktop-rpc-vault.ts";
 import { createDesktopActivityTimeline } from "../lib/desktop-feed-actions.ts";
 import { desktopSessionBusy } from "../lib/desktop-activity.ts";
@@ -146,6 +147,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	const auth = new DesktopAuthBridge();
 	const profileBinding = new DesktopProfileBindingBridge(pi);
 	const backgroundSubagents = new DesktopBackgroundSubagentsBridge(pi);
+	const intercomSession = new DesktopIntercomSessionBridge(pi);
 	const agentDefinitions = new DesktopAgentDefinitionsBridge(options.agentDefinitionsLocation === undefined ? {} : { location: options.agentDefinitionsLocation });
 	// The vault's two escalating calls are refused while the session is busy, on
 	// the activity timeline and 2 s quiet window the desktop feed uses for
@@ -216,6 +218,8 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			if (authOutcome !== undefined) return authOutcome;
 			const backgroundOutcome = await backgroundSubagents.handle(method, params, backgroundGeneration);
 			if (backgroundOutcome !== undefined) return backgroundOutcome;
+			const intercomOutcome = await intercomSession.handle(method, params);
+			if (intercomOutcome !== undefined) return intercomOutcome;
 			const telemetryOutcome = await telemetry.handle(method, params);
 			if (telemetryOutcome !== undefined) return telemetryOutcome;
 			return updates.handle(method, params);
@@ -223,7 +227,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 	};
 	const events = [...DESKTOP_CONFIG_EVENTS, DESKTOP_PERMISSION_EVENT, ...DESKTOP_USAGE_EVENTS, ...DESKTOP_DESIGN_EVENTS, ...DESKTOP_JOBS_EVENTS, ...DESKTOP_VOICE_EVENTS, ...DESKTOP_PROFILES_EVENTS, ...DESKTOP_AGENTS_EVENTS, ...DESKTOP_SESSIONS_EVENTS, ...DESKTOP_CHANGES_EVENTS, ...DESKTOP_REVIEW_EVENTS, ...DESKTOP_STATS_EVENTS, ...DESKTOP_UPDATES_EVENTS, ...DESKTOP_AGENT_DEFINITIONS_EVENTS, ...DESKTOP_STATUS_EVENTS, ...DESKTOP_BACKGROUND_SUBAGENTS_EVENTS, ...DESKTOP_PROFILE_BINDING_EVENTS, ...DESKTOP_AUTH_EVENTS];
 	const router = new DesktopRpcRouter(
-		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_VOICE_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS, ...DESKTOP_TELEMETRY_METHODS, ...DESKTOP_VAULT_METHODS],
+		["capabilities", "get_snapshot", ...DESKTOP_CONFIG_METHODS, ...DESKTOP_PERMISSION_METHODS, ...DESKTOP_USAGE_METHODS, ...DESKTOP_DESIGN_METHODS, ...DESKTOP_JOBS_METHODS, ...DESKTOP_VOICE_METHODS, ...DESKTOP_PROFILES_METHODS, ...DESKTOP_AGENTS_METHODS, ...DESKTOP_SESSIONS_METHODS, ...DESKTOP_CHANGES_METHODS, ...DESKTOP_REVIEW_METHODS, ...DESKTOP_STATS_METHODS, ...DESKTOP_UPDATES_METHODS, ...DESKTOP_AGENT_DEFINITIONS_METHODS, ...DESKTOP_STATUS_METHODS, ...DESKTOP_BACKGROUND_SUBAGENTS_METHODS, ...DESKTOP_PROFILE_BINDING_METHODS, ...DESKTOP_AUTH_METHODS, ...DESKTOP_TELEMETRY_METHODS, ...DESKTOP_INTERCOM_SESSION_METHODS, ...DESKTOP_VAULT_METHODS],
 		// `session_snapshot` is advertised only while the feed owner seam is wired.
 		// `telemetry_changed` likewise: only while its state-directory watcher is open.
 		() => [...events, ...(telemetry.wired ? DESKTOP_TELEMETRY_EVENTS : []), ...DESKTOP_VAULT_EVENTS, ...(sessions.wired ? DESKTOP_SESSION_EVENTS : [])],
@@ -257,6 +261,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		backgroundSubagents.reset();
 		profileBinding.reset();
 		auth.reset();
+		intercomSession.reset();
 		telemetry.reset();
 		vault.reset();
 		activity = createDesktopActivityTimeline();
@@ -374,6 +379,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 		backgroundSubagents.reset();
 		profileBinding.reset();
 		auth.reset();
+		intercomSession.reset();
 		telemetry.reset();
 		vault.reset();
 		work.ctx = undefined;
@@ -412,6 +418,7 @@ export default function desktopRpc(pi: ExtensionAPI, options: DesktopRpcExtensio
 			backgroundSubagents.attach(ctx);
 			profileBinding.attach(ctx);
 			auth.attach(ctx);
+			intercomSession.attach(ctx);
 			vault.attach(ctx);
 			work.ctx = ctx;
 			dispatchingRequestId = desktopRequestId(args);

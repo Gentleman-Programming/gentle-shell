@@ -81,6 +81,8 @@ export interface AgentEndEvent {
 	diagnostic?: string;
 	/** Present only when outcome is "error". */
 	errorCategory?: TerminalErrorCategory;
+	/** A local bridge login failure must not cool the model for other sessions. */
+	loginOnly?: true;
 	/** The provider's error text, sanitized to one bounded line; only with outcome "error" (#3027). */
 	detail?: string;
 }
@@ -266,19 +268,28 @@ function diagnosticCodes(diagnostics: unknown): string[] {
 	});
 }
 
+// Older RPC envelopes may omit the provider. Only the bridge's full diagnostic
+// is a fallback signal in that case, never arbitrary login-related prose.
+const ANTIGRAVITY_LOGIN_ERROR = "Antigravity login missing or expired. Run `agy acp --login` in a terminal, then retry this turn.";
+type ErrorSignals = { provider?: unknown; errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown };
+
+type TerminalFailure = { errorCategory: TerminalErrorCategory; loginOnly?: true };
+
 /** Scans bounded structured signals; the scanned text itself is never retained. */
-function terminalErrorCategory(message: { errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown }): TerminalErrorCategory {
+function terminalFailure(message: ErrorSignals): TerminalFailure {
 	const signals = [
 		typeof message.errorMessage === "string" ? message.errorMessage.slice(0, ERROR_SCAN_MAX) : "",
 		typeof message.rawStopReason === "string" && ERROR_IDENTIFIER.test(message.rawStopReason) ? message.rawStopReason : "",
 		...diagnosticCodes(message.diagnostics),
 	].filter((signal) => signal.length > 0);
-	for (const [category, pattern] of ERROR_KEYWORDS) if (signals.some((signal) => pattern.test(signal))) return category;
+	for (const [category, pattern] of ERROR_KEYWORDS) if (signals.some((signal) => pattern.test(signal))) return { errorCategory: category };
 	for (const signal of signals) {
 		const status = HTTP_STATUS.exec(signal)?.[1];
-		if (status) return statusCategory(Number(status));
+		if (status) return { errorCategory: statusCategory(Number(status)) };
 	}
-	return TERMINAL_ERROR_CATEGORY.UNAVAILABLE;
+	if ((message.provider === undefined || message.provider === "antigravity")
+		&& message.errorMessage === ANTIGRAVITY_LOGIN_ERROR) return { errorCategory: TERMINAL_ERROR_CATEGORY.AUTH, loginOnly: true };
+	return { errorCategory: TERMINAL_ERROR_CATEGORY.UNAVAILABLE };
 }
 
 const ERROR_DETAIL_MAX = 300;
@@ -328,25 +339,30 @@ function terminalErrorDetail(errorMessage: unknown): string | undefined {
 	return text.length === 0 ? undefined : text;
 }
 
+export function assistantFailure(message: (ErrorSignals & { stopReason?: unknown }) | undefined): TerminalFailure | undefined {
+	return message && clean(message.stopReason).toLowerCase() === "error" ? terminalFailure(message) : undefined;
+}
+
 /** The closed error category of a failed assistant message; undefined unless it stopped with an error. */
-export function assistantErrorCategory(message: { stopReason?: unknown; errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown } | undefined): TerminalErrorCategory | undefined {
-	return message && clean(message.stopReason).toLowerCase() === "error" ? terminalErrorCategory(message) : undefined;
+export function assistantErrorCategory(message: (ErrorSignals & { stopReason?: unknown }) | undefined): TerminalErrorCategory | undefined {
+	return assistantFailure(message)?.errorCategory;
 }
 
 function terminalAssistant(messages: unknown): Omit<AgentEndEvent, "type"> {
 	if (!Array.isArray(messages)) return { text: "", outcome: "empty", diagnostic: "assistant returned no final report" };
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
-		const message = messages[index] as { role?: string; content?: unknown; stopReason?: unknown; errorMessage?: unknown; rawStopReason?: unknown; diagnostics?: unknown };
+		const message = messages[index] as ErrorSignals & { role?: string; content?: unknown; stopReason?: unknown };
 		if (message?.role !== "assistant") continue;
 		const stopReason = clean(message.stopReason).toLowerCase();
 		// Never an unbounded provider payload: a closed category plus, when the
 		// provider said why, one sanitized bounded line of its text (#3027).
 		if (stopReason === "error") {
-			const errorCategory = terminalErrorCategory(message);
+			const failure = terminalFailure(message);
+			const { errorCategory } = failure;
 			const detail = terminalErrorDetail(message.errorMessage);
 			return detail === undefined
-				? { text: "", outcome: "error", diagnostic: `assistant reported an error (${errorCategory})`, errorCategory }
-				: { text: "", outcome: "error", diagnostic: `assistant reported an error (${errorCategory}): ${detail}`, errorCategory, detail };
+				? { text: "", outcome: "error", diagnostic: `assistant reported an error (${errorCategory})`, ...failure }
+				: { text: "", outcome: "error", diagnostic: `assistant reported an error (${errorCategory}): ${detail}`, ...failure, detail };
 		}
 		if (stopReason === "aborted") return { text: "", outcome: "aborted", diagnostic: "assistant aborted" };
 		const text = contentText(message.content);

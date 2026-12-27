@@ -626,9 +626,9 @@ test("the real owner answers an out-of-scope refresh without attempting a fetch"
 	service.dispose();
 });
 
-// ---- Transport: capabilities advertise only the wired usage surface ----
+// ---- Transport: the complete capabilities, for every domain ----
 
-test("the Desktop transport advertises the usage methods and rate_limit event", async (t) => {
+test("the Desktop transport advertises exactly the complete list of methods and events", async (t) => {
 	const previous = process.env[INTERACTIVE_HOST_ENV];
 	process.env[INTERACTIVE_HOST_ENV] = "1";
 	t.after(() => {
@@ -672,6 +672,7 @@ test("the Desktop transport advertises the usage methods and rate_limit event", 
 		"voice_stop",
 		"voice_cancel",
 		"apply_profile",
+		"save_profile",
 		"list_subagents",
 		"cancel_subagent",
 		"get_subagent_thread",
@@ -693,6 +694,7 @@ test("the Desktop transport advertises the usage methods and rate_limit event", 
 		"reload_credentials",
 		"get_telemetry",
 		"set_telemetry",
+		"session_intercom",
 		"get_vault_state",
 		"unlock_vault",
 		"set_vault_grant",

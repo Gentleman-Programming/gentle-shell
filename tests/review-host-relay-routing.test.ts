@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { __testing, createGentleAiExtension } from "../extensions/gentle-ai.ts";
 import { CandidateViewRegistry } from "../lib/review-candidate-view.ts";
 import { localProfilePinPath, repoProfileDeclarationPath, writeProfilePinSync } from "../lib/agent-profile-pin.ts";
@@ -848,9 +848,18 @@ test("a near-deadline relay timeout leaves the exact public reviewer binding reo
 // slot unachievable, built through the production decoder so the routing
 // tests exercise the same typed shape the extension consumes.
 function unachievableStopStatus(lineageId: string, lens: ReviewArtifactSubjectV2["lens"], order: number, reason = "relay_transport_bound_exceeded"): ReviewStatusV3 {
+	const rawTransition = unachievableStopTransition(lineageId, lens, order, reason);
+	return {
+		...finalizeStatus(lineageId),
+		nextTransition: decodeReviewNextTransitionV3(rawTransition),
+		raw: { schema: "gentle-ai.review-integration.status/v5", action: "stop", lineage_id: lineageId, target_identity: SHA, next_transition: rawTransition },
+	} as unknown as ReviewStatusV3;
+}
+
+function unachievableStopTransition(lineageId: string, lens: ReviewArtifactSubjectV2["lens"], order: number, reason = "relay_transport_bound_exceeded") {
 	const subjectHash = `sha256:${String(order).repeat(64)}`;
 	const repositoryContext = `rctx1_${"e".repeat(64)}`;
-	const rawTransition = {
+	return {
 		kind: "stop",
 		reason_code: "unachievable_lens_slot",
 		unachievable_lens_slots: [
@@ -875,11 +884,6 @@ function unachievableStopStatus(lineageId: string, lens: ReviewArtifactSubjectV2
 			},
 		],
 	};
-	return {
-		...finalizeStatus(lineageId),
-		nextTransition: decodeReviewNextTransitionV3(rawTransition),
-		raw: { schema: "gentle-ai.review-integration.status/v5", action: "stop", lineage_id: lineageId, target_identity: SHA, next_transition: rawTransition },
-	} as unknown as ReviewStatusV3;
 }
 
 // gentle-pi#638: generic admission rejections describe the submitted reviewer
@@ -930,6 +934,49 @@ test("an unachievable stop renders the withdraw hint only for the requested line
 	const unmatched = (await __testing.executeReviewControllerOperation({ operation: "status", lineageId: "relay-lineage" }, cwd, unmatchedHarness.native)) as Record<string, unknown>;
 	assert.equal(unmatched.hint, undefined, "no hint when no slot matches the requested lineage");
 	assert.equal(unmatched.requested_lineage_id, "relay-lineage");
+});
+
+// gentle-ai#5698: the provider renders withdraw.command with the bare canonical
+// `gentle-ai`, so relaying it verbatim lets PATH pick a different binary than
+// the pinned one that owns the lineage. The hint runs the executable that
+// produced this STATUS, with the validated withdraw tokens in order, quoted
+// like the managed_assets_outdated continuation; the raw result keeps the
+// provider's command unchanged.
+async function unachievableStopThroughNativeExecutable(t: TestContext, binaryDirectory: string) {
+	const cwd = repository(t);
+	const stop = statusV9(JSON.parse(readFileSync(new URL("./fixtures/devbinary/status-v5-capture-result-submission.captured.json", import.meta.url), "utf8")));
+	const lineageId: string = stop.authority.lineage_id;
+	const transition = unachievableStopTransition(lineageId, "review-risk", 0);
+	stop.action = "stop";
+	stop.next_transition = transition;
+	const directory = join(cwd, ".git", binaryDirectory);
+	mkdirSync(directory, { recursive: true });
+	const binary = join(directory, "gentle-ai");
+	writeFileSync(binary, "fake native provider (argv captured by the ExecFileAdapter)");
+	const adapter: ExecFileAdapter = async ({ arguments: args }) => {
+		const reply = (body: unknown) => ({ stdout: JSON.stringify(body), stderr: "", exitCode: 0, signal: null, timedOut: false, outputLimitExceeded: false });
+		if (args[1] === "mode") return reply({ schema: "gentle-ai.review-mode/v1", operation: "status", scope: "both", status: { schema: "gentle-ai.rdd-mode-status/v1", global: "on", clone_local: "", effective: "on", source: "global", revision: SHA } });
+		assert.deepEqual(args.slice(0, 2), ["review", "status"]);
+		return reply(stop);
+	};
+	const result = (await __testing.executeReviewControllerOperation({ operation: "status", lineageId }, cwd, new NativeReviewCliV216(adapter, binary))) as Record<string, unknown>;
+	const slot = transition.unachievable_lens_slots[0]!;
+	return { result, binary, tokens: slot.withdraw.arguments.map((argument) => argument.token).join(" "), command: slot.withdraw.command };
+}
+
+test("an unachievable stop anchors the withdraw hint to the executable that produced the STATUS", async (t) => {
+	const { result, binary, tokens, command } = await unachievableStopThroughNativeExecutable(t, "pinned");
+	assert.match(binary, /^[A-Za-z0-9/._+=@:,-]+$/, "precondition: the fixture path needs no quoting");
+	assert.notEqual(binary, "gentle-ai");
+	assert.equal(result.hint, `run ${binary} review capture-unachievable ${tokens}`);
+	const raw = result.result as { next_transition: { unachievable_lens_slots: { withdraw: { command: string } }[] } };
+	assert.equal(raw.next_transition.unachievable_lens_slots[0]!.withdraw.command, command, "the raw result keeps the provider's canonical command");
+	assert.ok(command.startsWith("gentle-ai review capture-unachievable "));
+});
+
+test("an unachievable stop quotes an executable path that contains a space", async (t) => {
+	const { result, binary, tokens } = await unachievableStopThroughNativeExecutable(t, "pinned bin");
+	assert.equal(result.hint, `run '${binary}' review capture-unachievable ${tokens}`);
 });
 
 test("a non-timeout transport failure keeps its generic continuation and now carries its measurements", async (t) => {

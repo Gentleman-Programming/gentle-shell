@@ -17,7 +17,7 @@ import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
 import { discoverDesktopProfilesService } from "./desktop-rpc-profiles.ts";
 import { observeSessionProfileBindings } from "./session-profile-binding.ts";
 import { resolveSessionProfile, type SessionProfileResolution } from "./session-profile-freeze.ts";
-import { resolveSessionWorktree, type WorktreeIdentity, type WorktreeResolver } from "./session-worktree-registry.ts";
+import { resolveSessionWorktree, type WorktreeResolver } from "./session-worktree-registry.ts";
 
 export const DESKTOP_PROFILE_BINDING_METHODS = ["get_profile_binding", "clear_profile_binding"] as const;
 export const DESKTOP_PROFILE_BINDING_EVENT = "profile_binding_changed";
@@ -63,10 +63,9 @@ export interface ProfileBindingReaderOptions {
 /** Reads one session's binding with the same inputs the Desktop feed uses. */
 export function readDesktopProfileBinding(cwd: string, sessionId: string, options: ProfileBindingReaderOptions = {}): DesktopProfileBinding {
 	const env = options.env ?? process.env;
-	let identity: WorktreeIdentity | undefined;
-	try { identity = (options.resolveWorktree ?? resolveSessionWorktree)(cwd, cwd); } catch { identity = undefined; }
+	const resolveWorktree = options.resolveWorktree ?? resolveSessionWorktree;
 	const configHome = options.configHome ?? gentlePiConfigHome(env);
-	return projectProfileBinding(resolveSessionProfile({ sessionId, cwd, configHome, resolveWorktree: () => identity, env }));
+	return projectProfileBinding(resolveSessionProfile({ sessionId, cwd, configHome, resolveWorktree, env }));
 }
 
 type Emit = (event: string, data: Record<string, unknown>) => void;

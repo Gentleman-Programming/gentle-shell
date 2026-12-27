@@ -199,7 +199,7 @@ moment, also while the chat still reads the session shown before.
 | **Todo** | Read only: tasks, states, the current one and what it waits for. |
 | **Agents** | **View** opens `/gentle:agents` in the Terminal; **Stop** stops that subagent. |
 | **Jobs** | **Cancel** stops a running job; **Output** (on a failed job) opens `/gentle:jobs` in the Terminal. |
-| **Review** | **Start review** and **Skip for this change** show the Terminal, where you answer the review consent. The **RDD** row turns receipt-driven review on or off **for every repository**, after a dialog that says so. |
+| **Review** | The review's state and candidate. The **RDD** row turns receipt-driven review on or off **for every repository**, after a dialog that says so; while it is on, due reviews run without asking and use models. |
 | **Session** | Read only: stats, cost by model, integrations. |
 
 A refusal or notice under the panel belongs to the session it came from: it is cleared when
@@ -273,15 +273,15 @@ there (**Answer in Terminal**, or it switches to the Terminal itself).
 
 For a **TUI** session (it runs in another terminal) the desktop has no Terminal to switch to.
 From the chat you can send messages (queued as a steer while the agent works, as Enter does in the
-TUI), prompt templates and skills, answer a single-choice question, stop the agent, and change the
+TUI), prompt templates and skills, answer a single-choice question, an extension dialog, stop the agent, and change the
 permission mode. Everything else in the table below, plus pi's own commands (`/new`, `/model`, …),
 extension commands (`/gentle:mode`, `/gentle:agents`, …), `!` shell lines and attachments, is done in
 that session's own terminal: "Open that session's terminal to run /commands."
 
 | Stays in the Terminal | Why |
 |---|---|
-| **Consent**: review consent, and any provider consent or maintenance authorization the agent relays as a question | Consent must come from you at the session itself. A click elsewhere, or a file another process could write, is not proof of that. |
-| Questions with several parts or several picks, and extension prompts (select, confirm, input, editor) | The desktop can only answer a single-choice list safely, by pressing the same keys you would. |
+| Questions with several parts or several picks, and `editor` prompts | The desktop can only answer a single-choice list, or an extension's confirm, select or input. |
+| A dialog or consent too long for the feed (more than 10 choices, or a choice or text it would clip) | You would confirm something the desktop cannot show you whole. |
 | Interactive pickers and panels (`/gentle:profiles`, `/gentle:customize`, `/model`, `/gentle:agents`, …) | They are TUI screens; the desktop sends the command and shows the Terminal instead of redrawing them. |
 | Vim prompt editing | It is a mode of the TUI's editor. The chat composer is a plain native text field. |
 | Voice dictation (`/gentle:voice`) | It pastes into the TUI's draft. |
@@ -312,7 +312,7 @@ session's terminal, through the session's own owners:
   desktop. The action file's time decides, and a file stamped up to 2 s before the activity also
   counts as written during it, because file clocks lag (Linux's coarse clock, 2 s FAT stamps).
 - Lowering the mode, stopping and cancelling are always accepted.
-- **Consent is never answered from the desktop.**
+- **Consent and extension dialogs are answered from the desktop.** The answer goes through the session (`answer_question` with `via: "session"`, [desktop-feed.md](desktop-feed.md)), whose inbox trusts any process of your user: an agent that gets past the folder guard could answer its own dialog. Whichever side answers first, the desktop or the Terminal, wins.
 
 The session's desktop folder is private (`0700`/`0600`) and the agent's own file and shell tools
 are denied it. For the file formats and every refusal code, see

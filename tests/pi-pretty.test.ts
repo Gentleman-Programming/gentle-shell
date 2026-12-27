@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import pretty from "../extensions/pi-pretty.ts";
 import { setBundledInstallForTesting } from "../lib/gentle-shell-bundled.ts";
 
@@ -70,17 +75,48 @@ test("delegated children never load upstream pi-pretty", async () => {
 	assert.equal(result, undefined);
 });
 
-// S9: outside a bundled install Pi's deps reach pi-pretty unchanged, so its
-// FFF store stays where it always was ($HOME/.pi/agent, or none without HOME).
+// S9/#3771: outside a bundled install with no explicit agent home, Pi's deps
+// reach pi-pretty unchanged, so its FFF store stays where it always was
+// ($HOME/.pi/agent, or none without HOME).
 test("outside a bundled install pi-pretty gets Pi's deps unchanged", async () => {
 	const given = { TextComponent: "text" };
-	for (const env of [{}, { PI_CODING_AGENT_DIR: "/agent-home" }, { PI_CODING_AGENT_DIR: "/agent-home", GENTLE_PI_SHELL: "0" }, { GENTLE_SHELL_PREFIX: "/not-ours" }]) {
+	for (const env of [{}, { GENTLE_SHELL_PREFIX: "/not-ours" }, { PI_CODING_AGENT_DIR: "" }]) {
 		for (const deps of [undefined, given]) {
 			let received: unknown = "unset";
 			await pretty({ on() {} }, deps, async (_api: unknown, forwarded: unknown) => { received = forwarded; }, env);
 			assert.equal(received, deps, JSON.stringify(env));
 		}
 	}
+});
+
+// #3771: an explicitly host-set agent home reaches pi-pretty as deps.sdk
+// outside a bundled install too, so its FFF store follows that home instead
+// of $HOME/.pi/agent. GENTLE_PI_AGENT_HOME wins over PI_CODING_AGENT_DIR,
+// as in the launcher/resolver precedence.
+test("outside a bundled install an explicitly host-set agent home reaches pi-pretty as deps.sdk (#3771)", async () => {
+	const given = { TextComponent: "text" };
+	const cases = [
+		{ env: { PI_CODING_AGENT_DIR: "/agent-home" }, home: "/agent-home" },
+		{ env: { PI_CODING_AGENT_DIR: "/agent-home", GENTLE_PI_SHELL: "0" }, home: "/agent-home" },
+		{ env: { GENTLE_PI_AGENT_HOME: "/host-agent" }, home: "/host-agent" },
+		{ env: { GENTLE_PI_AGENT_HOME: "/host-agent", PI_CODING_AGENT_DIR: "/agent-home" }, home: "/host-agent" },
+		// A tilde-spelled host home expands under the OS home (#3910).
+		{ env: { PI_CODING_AGENT_DIR: "~/custom-agent" }, home: join(homedir(), "custom-agent") },
+		{ env: { GENTLE_PI_AGENT_HOME: "~/host-agent" }, home: join(homedir(), "host-agent") },
+	];
+	for (const { env, home } of cases) {
+		for (const deps of [undefined, given]) {
+			let received: any = "unset";
+			await pretty({ on() {} }, deps, async (_api: unknown, forwarded: unknown) => { received = forwarded; }, env);
+			assert.equal(received.sdk.getAgentDir(), home, JSON.stringify(env));
+			assert.equal(received.TextComponent, deps === given ? "text" : undefined, "the host's other deps are kept");
+		}
+	}
+	// A host that already passes its own sdk keeps it.
+	const sdk = { getAgentDir: () => "/host" };
+	let kept: any;
+	await pretty({ on() {} }, { sdk }, async (_api: unknown, deps: unknown) => { kept = deps; }, { PI_CODING_AGENT_DIR: "/agent-home" });
+	assert.equal(kept.sdk, sdk);
 });
 
 // In a bundled install the FFF store follows the agent home. The testing
@@ -103,4 +139,50 @@ test("in a bundled install pi-pretty gets the agent home and Pi's tool factories
 	let kept: any;
 	await pretty({ on() {} }, { sdk }, async (_api: unknown, deps: unknown) => { kept = deps; }, bundledEnv);
 	assert.equal(kept.sdk, sdk);
+});
+
+// A fresh loader must not inherit the SDK imported by this test file.
+test("Windows Desktop RPC keeps pi-pretty without loading a second Pi SDK", { skip: process.platform !== "win32" }, (t) => {
+	const cwd = mkdtempSync(join(tmpdir(), "pretty-rpc-"));
+	t.after(() => rmSync(cwd, { recursive: true, force: true }));
+	const probe = String.raw`
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+const [sdk, extension] = process.argv.slice(1);
+process.argv = [process.execPath, fileURLToPath(new URL("./bundle/cli.js", sdk)), "--mode", "rpc"];
+const { DefaultResourceLoader, SettingsManager } = await import(new URL("./bundle/index.js", sdk));
+let duplicate = false;
+const observer = registerHooks({ load(url, context, next) {
+	if (url === sdk) duplicate = true;
+	return next(url, context);
+} });
+const loader = new DefaultResourceLoader({
+	cwd: process.cwd(), agentDir: process.env.PI_CODING_AGENT_DIR,
+	settingsManager: SettingsManager.inMemory({ packages: [] }),
+	noExtensions: true, additionalExtensionPaths: [extension],
+	noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+});
+await loader.reload();
+observer.deregister();
+const { extensions, errors } = loader.getExtensions();
+assert.deepEqual(errors, []);
+assert.equal(extensions.length, 1);
+const pretty = extensions[0];
+assert.deepEqual([...pretty.tools.keys()].sort(), ["bash", "find", "grep", "ls", "read"]);
+assert.deepEqual([...pretty.commands.keys()].sort(), ["fff-health", "fff-rescan"]);
+assert.deepEqual([...pretty.flags.keys()].sort(), ["pretty-fff-home-scan", "pretty-fff-root-scan"]);
+const path = join(process.cwd(), "sample.txt");
+writeFileSync(path, "example");
+const result = await pretty.tools.get("read").definition.execute("check", { path });
+assert.deepEqual(result.content, [{ type: "text", text: "example" }]);
+assert.equal(duplicate, false, "pi-pretty loaded the unbundled SDK again");
+`;
+	execFileSync(process.execPath, ["--input-type=module", "--eval", probe,
+		import.meta.resolve("@earendil-works/pi-coding-agent"), fileURLToPath(new URL("../extensions/pi-pretty.ts", import.meta.url))], {
+		cwd, env: { HOME: cwd, USERPROFILE: cwd, TEMP: cwd, TMP: cwd, PI_CODING_AGENT_DIR: join(cwd, "agent"),
+			PI_OFFLINE: "1", GENTLE_SHELL_INTERACTIVE_HOST: "1", GENTLE_PI_QUIET_TOOLS: "0", PRETTY_ENABLE_TOOLS: "ls" },
+	});
 });

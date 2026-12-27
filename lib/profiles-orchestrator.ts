@@ -183,17 +183,23 @@ function writeFileAtomically(path: string, text: string): void {
 	} catch (error) {
 		failures.push(error);
 	}
+	let renamed = false;
 	if (failures.length === 0) {
 		try {
 			renameSync(temporary, path);
+			renamed = true;
 		} catch (error) {
 			failures.push(error);
 		}
 	}
-	try {
-		unlinkSync(temporary);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(error);
+	// After the rename the write is committed and the temporary path is gone:
+	// a cleanup error there must never report the committed write as failed.
+	if (!renamed) {
+		try {
+			unlinkSync(temporary);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(error);
+		}
 	}
 	if (failures.length > 0) throw failures[0];
 }

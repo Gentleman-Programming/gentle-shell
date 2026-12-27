@@ -186,7 +186,9 @@ const MODULE_BUDGETS: Record<string, number> = {
 	// authorized, so uncommitted work stays verifiable (8,943 -> 9,004 B).
 	// #3526 seam check under the suite-cost threshold, #3400 user-requested correction past the cap, #3027 explicit
 	// attempt after a transient provider failure (9,004 -> 9,695 B).
-	"orchestrator-verification.md": 9_846, // +151 B: S21 launch preflight sentence
+	// +151 B: S21 launch preflight sentence (9,846 B).
+	// gentle-shell#4049: the correction rule stops on lack of progress instead of a round count (9,846 -> 10,105 B).
+	"orchestrator-verification.md": 10_105,
 	// Writer-rule fix (size threshold, one behavior per unit) and C3 (writer prompts name the helpers and
 	// invariants to reuse): 4,500 -> 5,300 B.
 	// Pain-point iteration S10 (C7): writer handoffs keep test scratch outside the worktree (5,300 -> 5,500 B).
@@ -267,8 +269,8 @@ test("S11: the default delegation pointer resolves to the lean card and the refe
 // Focused on the two claims that carry the fix, not on the exact wording around them.
 test("delegation reports a capability gap instead of substituting inline work for a fired trigger", () => {
 	assert.match(delegation, /declared `tools` in `subagent_list_agents` before launching/);
-	// P5b (C4): the explorer declares web and MCP tools; only shell work is outside a read-only explorer.
-	assert.match(delegation, /never give a read-only explorer shell work/);
+	// #1269: the explorer declares a shell for inspection; work that changes something stays outside it.
+	assert.match(delegation, /never give a read-only explorer work that writes, mutates state, runs tests or builds, or needs its shell to reach remote systems/);
 	assert.doesNotMatch(delegation, /HTTP or MCP work/);
 	assert.match(delegation, /report the capability gap; a fired trigger is never replaced by inline work/);
 	assert.equal(delegation.split("report the capability gap").length - 1, 1);

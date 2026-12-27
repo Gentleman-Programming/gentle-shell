@@ -10,13 +10,14 @@ import { createHerdrAgentExtension } from "../extensions/gentle-herdr-agent.ts";
 type Handler = (event: any, ctx: ExtensionContext) => unknown;
 type Request = { id: string; method: string; params: Record<string, unknown> };
 
-function harness(overrides: NodeJS.ProcessEnv = {}) {
+function harness(overrides: NodeJS.ProcessEnv = {}, releaseRetryMs: number[] = []) {
 	const handlers = new Map<string, Handler>();
 	const events = new Map<string, (data: any) => void>();
 	const requests: Request[] = [];
 	let idle = true;
-	let reply: (request: Request) => boolean = () => true;
+	let reply: (request: Request) => boolean | Promise<boolean> = () => true;
 	createHerdrAgentExtension({
+		releaseRetryMs,
 		env: {
 			HERDR_ENV: "1", HERDR_PANE_ID: "pane-1", HERDR_SOCKET_PATH: "/herdr.sock",
 			GENTLE_SHELL_HERDR_REPORTER: "1", ...overrides,
@@ -33,13 +34,14 @@ function harness(overrides: NodeJS.ProcessEnv = {}) {
 	return {
 		requests, handlers, events,
 		setIdle: (value: boolean) => { idle = value; },
-		setReply: (value: (request: Request) => boolean) => { reply = value; },
+		setReply: (value: (request: Request) => boolean | Promise<boolean>) => { reply = value; },
 		fire: async (name: string, event: unknown = {}, context = ctx()) => { await handlers.get(name)?.(event, context); },
 		emit: (name: string, data: unknown) => events.get(name)?.(data),
 		ctx,
 	};
 }
 
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const summary = (requests: Request[]) => requests.map(({ method, params }) => [method, params.source, params.agent, params.state, params.message]);
 
@@ -148,6 +150,74 @@ test("Gentle Shell Herdr reporter clears the saved resume command when the path 
 	}
 });
 
+test("Gentle Shell Herdr reporter retries a failed release before the state and session reports, without an agent turn", async () => {
+	const h = harness({}, [5, 5]);
+	let failures = 2;
+	h.setReply(({ method }) => method !== "pane.release_agent" || failures-- <= 0);
+	await h.fire("session_start", { reason: "resume" }, sessionCtx("/sessions/it's.jsonl"));
+	await pause(60);
+	assert.deepEqual(h.requests.map(({ method, params }) => [method, params.session_start_source]), [
+		["pane.release_agent", undefined], ["pane.release_agent", undefined], ["pane.release_agent", undefined],
+		["pane.report_agent", undefined], ["pane.report_agent_session", "resume"],
+	]);
+	const seqs = h.requests.map((request) => request.params.seq as number);
+	assert.deepEqual([...new Set(seqs)].sort((a, b) => a - b), seqs);
+});
+
+test("Gentle Shell Herdr reporter stops retrying a release after the last attempt, on a new session and on shutdown", async () => {
+	const refuse = ({ method }: Request) => method !== "pane.release_agent";
+	const methods = (h: ReturnType<typeof harness>) => h.requests.map(({ method }) => method);
+	const unsafe = sessionCtx("/sessions/it's.jsonl");
+	// Bounded: the state still shows, the session waits for the next turn, which tries again.
+	const h = harness({}, [5]);
+	h.setReply(refuse);
+	await h.fire("session_start", { reason: "resume" }, unsafe);
+	await pause(60);
+	assert.deepEqual(methods(h), ["pane.release_agent", "pane.release_agent", "pane.report_agent"]);
+	h.setReply(() => true);
+	h.requests.length = 0;
+	await h.fire("agent_start", {}, unsafe);
+	await pause(20);
+	assert.deepEqual(methods(h), ["pane.release_agent", "pane.report_agent", "pane.report_agent_session"]);
+
+	const moved = harness({}, [20]);
+	moved.setReply(refuse);
+	await moved.fire("session_start", { reason: "resume" }, unsafe);
+	await settle();
+	await moved.fire("session_start", { reason: "resume" }, sessionCtx("/sessions/safe.jsonl"));
+	await pause(60);
+	assert.deepEqual(methods(moved), ["pane.release_agent", "pane.report_agent", "pane.report_agent_session"]);
+
+	const closed = harness({}, [20]);
+	closed.setReply(refuse);
+	await closed.fire("session_start", { reason: "resume" }, unsafe);
+	await settle();
+	await closed.fire("session_shutdown", { reason: "quit" }, unsafe);
+	await pause(60);
+	assert.deepEqual(methods(closed), ["pane.release_agent"]);
+});
+
+test("Gentle Shell Herdr reporter sends release, state, session when a state report is in flight", async () => {
+	const h = harness();
+	let answer: (() => void) | undefined;
+	h.setReply(({ method }) => method === "pane.report_agent" && !answer
+		? new Promise<boolean>((resolve) => { answer = () => resolve(true); }) : true);
+	await h.fire("session_start", { reason: "startup" });
+	await settle();
+	await h.fire("session_start", { reason: "resume" }, sessionCtx("/sessions/it's.jsonl"));
+	await settle();
+	assert.deepEqual(h.requests.map(({ method }) => method), ["pane.report_agent"]);
+	h.requests.length = 0;
+	answer?.();
+	await settle(); await settle();
+	const sent = h.requests.map(({ method, params }) => [method, params.agent_session_path]);
+	assert.deepEqual(sent.slice(sent.findIndex(([method]) => method === "pane.release_agent")), [
+		["pane.release_agent", undefined],
+		["pane.report_agent", "/sessions/it's.jsonl"],
+		["pane.report_agent_session", "/sessions/it's.jsonl"],
+	]);
+});
+
 test("Gentle Shell Herdr reporter saves no resume command when GENTLE_SHELL_HOME moved the isolated home", async () => {
 	// The restored shell may not have the variable, and the command would then open another home.
 	const h = harness({ GENTLE_SHELL_HOME: "/elsewhere/agent" });
@@ -185,8 +255,13 @@ test("Gentle Shell Herdr transport counts a session report as delivered only whe
 	let accept = false;
 	const server = net.createServer((socket) => {
 		socket.on("error", () => {});
-		socket.once("data", (data) => {
-			const { id, method } = JSON.parse(String(data)) as Request;
+		let line = "";
+		socket.setEncoding("utf8");
+		socket.on("data", (chunk: string) => {
+			if (line.includes("\n")) return;
+			line += chunk;
+			if (!line.includes("\n")) return;
+			const { id, method } = JSON.parse(line.slice(0, line.indexOf("\n"))) as Request;
 			received.push(method);
 			const ok = accept || method !== "pane.report_agent_session";
 			socket.end(`${JSON.stringify(ok ? { id, result: { type: "ok" } } : { id, error: { code: "resume_not_accepted", message: "no" } })}\n`);

@@ -27,6 +27,9 @@ function resumeArgv(session: string, env: NodeJS.ProcessEnv): string[] | undefin
 	return env.GENTLE_SHELL_HOME || UNSAFE_RESUME_ARG.test(session) ? undefined : [...RESUME_COMMAND, session];
 }
 
+// Waits between attempts to release the pane; each attempt has its own socket retry.
+const RELEASE_RETRY_MS = [1_000, 5_000, 15_000, 30_000];
+
 type AgentState = "working" | "blocked" | "idle";
 type HerdrRequest = { id: string; method: string; params: Record<string, unknown> };
 
@@ -34,6 +37,7 @@ interface HerdrAgentOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Resolves true only when Herdr accepted the request. */
 	send?: (request: HerdrRequest) => Promise<boolean>;
+	releaseRetryMs?: readonly number[];
 }
 
 function acceptedReply(line: string): boolean {
@@ -89,13 +93,16 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 		let pendingSession: string | undefined;
 		let sessionStartSource: string | undefined;
 		let resumeCleared = false;
+		// Raised by each handoff and by shutdown, so an older handoff stops.
+		let handoff = 0;
+		let retryTimer: ReturnType<typeof setTimeout> | undefined;
 		let rootSession = false;
 		let agentActive = false;
 		let blockedCount = 0;
 		let blockedMessage: string | undefined;
 		let last: { state: AgentState; message?: string } | undefined;
 		let queued: { state: AgentState; message?: string } | undefined;
-		let inFlight = false;
+		let draining: Promise<void> | undefined;
 		const request = (method: string, params: Record<string, unknown>, session = sessionRef): HerdrRequest => ({
 			id: `${SOURCE}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
 			method,
@@ -124,60 +131,82 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			const argv = session === undefined ? undefined : resumeArgv(session, env);
 			sessionRef = key && session ? { [key]: session, ...(argv ? { resume_argv: argv } : {}) } : undefined;
 		};
-		const sessionKey = () => sessionRef ? JSON.stringify(sessionRef) : undefined;
-		const reportSession = async () => {
-			const current = sessionKey();
-			if (!current) return;
-			pendingSession = current;
-			const accepted = await post(request("pane.report_agent_session", { seq: ++seq, session_start_source: sessionStartSource }));
-			// A newer report settles these itself.
-			if (pendingSession !== current) return;
-			pendingSession = undefined;
-			reportedSession = accepted ? current : undefined;
-			if (accepted) sessionStartSource = undefined;
+		// One report in flight, only the latest state queued behind it. Resolves
+		// once no state is left to send.
+		const drain = async () => {
+			while (queued) {
+				const next = queued;
+				queued = undefined;
+				// seq is taken at send time so it rises in the order Herdr receives reports.
+				await post(request("pane.report_agent", { state: next.state, message: next.message, seq: ++seq }));
+			}
+			draining = undefined;
 		};
+		const publish = (force = false): Promise<void> => {
+			const next = blockedCount > 0 ? { state: "blocked" as const, message: blockedMessage }
+				: { state: agentActive ? "working" as const : "idle" as const, message: undefined };
+			if (force || next.state !== last?.state || next.message !== last?.message) {
+				last = next;
+				queued = next;
+				draining ??= drain();
+			}
+			return draining ?? Promise.resolve();
+		};
+
+		const sessionKey = () => sessionRef ? JSON.stringify(sessionRef) : "";
 		// Herdr keeps the last `resume_argv` when a report omits it, so a session
 		// without a command would reopen an earlier conversation. Only a release
 		// clears it; the state report that follows takes the pane back. Pi reloads
 		// this extension on /resume, so a fresh instance releases too.
-		const clearResume = async () => {
-			resumeCleared = true;
-			if (!(await post(request("pane.release_agent", { seq: ++seq }, {})))) resumeCleared = false;
-		};
-		// Release (when needed), state, session: the order Herdr requires. Only a
-		// new session, a new session_start or an undelivered report is sent again.
-		const publishSession = (force: boolean) => {
-			const clear = !sessionRef?.resume_argv && !resumeCleared;
-			const report = force || clear || sessionKey() !== (pendingSession ?? reportedSession);
-			if (sessionRef?.resume_argv) resumeCleared = false;
-			if (clear) void clearResume();
-			publish(report);
-			// Never holds up the session start or the turn.
-			if (report) void reportSession();
-		};
-		// One report in flight, only the latest state queued behind it.
-		const drain = async () => {
-			if (inFlight) return;
-			inFlight = true;
-			try {
-				while (queued) {
-					const next = queued;
-					queued = undefined;
-					// seq is taken at send time so it rises in the order Herdr receives reports.
-					await post(request("pane.report_agent", { state: next.state, message: next.message, seq: ++seq }));
-				}
-			} finally {
-				inFlight = false;
-				if (queued) void drain();
+		const clearResume = async (current: number): Promise<boolean> => {
+			const delays = options.releaseRetryMs ?? RELEASE_RETRY_MS;
+			for (let attempt = 0; current === handoff; attempt++) {
+				const accepted = await post(request("pane.release_agent", { seq: ++seq }, {}));
+				if (accepted || attempt >= delays.length) return accepted;
+				if (current !== handoff) break;
+				await new Promise<void>((resolve) => {
+					retryTimer = setTimeout(resolve, delays[attempt]);
+					retryTimer.unref?.();
+				});
 			}
+			return false;
 		};
-		const publish = (force = false) => {
-			const next = blockedCount > 0 ? { state: "blocked" as const, message: blockedMessage }
-				: { state: agentActive ? "working" as const : "idle" as const, message: undefined };
-			if (!force && next.state === last?.state && next.message === last?.message) return;
-			last = next;
-			queued = next;
-			void drain();
+		const stopHandoff = () => {
+			clearTimeout(retryTimer);
+			return ++handoff;
+		};
+		// Release (when needed), state, session: the order Herdr requires.
+		const handOff = async () => {
+			const current = stopHandoff();
+			const key = sessionKey();
+			pendingSession = key;
+			if (sessionRef?.resume_argv) resumeCleared = false;
+			else if (!resumeCleared) {
+				const cleared = await clearResume(current);
+				if (current !== handoff) return;
+				resumeCleared = cleared;
+				if (!cleared) {
+					// Out of attempts: still show the state; the next turn tries again.
+					pendingSession = undefined;
+					reportedSession = undefined;
+					void publish(true);
+					return;
+				}
+			}
+			await publish(true);
+			if (current !== handoff) return;
+			const accepted = !sessionRef
+				|| await post(request("pane.report_agent_session", { seq: ++seq, session_start_source: sessionStartSource }));
+			if (current !== handoff) return;
+			pendingSession = undefined;
+			reportedSession = accepted ? key : undefined;
+			if (accepted) sessionStartSource = undefined;
+		};
+		// Only a new session, a new session_start or an undelivered report starts a
+		// handoff. It never holds up the session start or the turn.
+		const publishSession = (force: boolean) => {
+			if (force || sessionKey() !== (pendingSession ?? reportedSession)) void handOff();
+			else void publish();
 		};
 
 		pi.events.on("herdr:blocked", (data: unknown) => {
@@ -208,6 +237,7 @@ export function createHerdrAgentExtension(options: HerdrAgentOptions = {}) {
 			agentActive = true;
 			publishSession(false);
 		});
+		pi.on("session_shutdown", () => { stopHandoff(); });
 		pi.on("agent_settled", (_event, ctx) => {
 			if (!rootSession || ctx.isIdle?.() !== true) return;
 			agentActive = false;

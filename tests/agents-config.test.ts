@@ -67,6 +67,18 @@ test("an inherited tier follows the effective route, not a changed project defau
 	assert.equal(resolveAgentProfile(worker, parseAgentsConfig(global, { ...project, model_profiles: { worker: { tier: "fast" } } })).tier, "fast");
 });
 
+test("a project definition cannot redirect a model-less global tier", () => {
+	const worker = parseAgentDefinition("---\nname: worker\nmodel: openai/b\n---\nbody", "/x/worker.md", "project");
+	assert.ok(!("error" in worker));
+	const global = { default_model: "openai/a", model_profiles: { worker: { tier: "fast" } } };
+	for (const default_model of ["openai/a", "openai/b"]) {
+		const config = parseAgentsConfig(global, { default_model, model_profiles: { worker: { effort: "high" } } });
+		assert.equal(resolveAgentProfile(worker, config).tier, undefined);
+		assert.equal(resolveAgentProfile({ ...worker, model: undefined }, config).tier, undefined);
+	}
+	assert.equal(resolveAgentProfile(worker, parseAgentsConfig(global, { model_profiles: { worker: { tier: "fast" } } })).tier, "fast");
+});
+
 test("project profiles retain an inherited tier and allow a local override", () => {
 	const global = { model_profiles: { worker: { tier: "fast" } } };
 	for (const tier of [undefined, "standard"]) {

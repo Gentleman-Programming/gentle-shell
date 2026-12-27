@@ -68,8 +68,8 @@ export interface ModelProfile {
 	model: ModelRef | undefined;
 	thinking: ThinkingLevel | undefined;
 	tier?: ServiceTier;
-	/** A changed default cannot inherit this tier, but an unchanged agent definition can. */
-	definitionTier?: ServiceTier;
+	/** Model-less global tiers cannot authorize a project-defined route. */
+	globalTierScope?: "definition" | "definition-or-default";
 }
 
 export interface AgentsConfig {
@@ -377,11 +377,10 @@ export function parseAgentsConfig(global: RawConfig, project: RawConfig): Agents
 	const defaultModel = parseModelRef(merged.default_model);
 	const projectProfiles = parseProfiles(project?.model_profiles);
 	const modelProfiles = mergeProfiles(parseProfiles(global?.model_profiles), projectProfiles);
-	if (defaultModel?.id !== globalDefault?.id || defaultModel?.provider !== globalDefault?.provider) {
-		for (const [name, profile] of Object.entries(modelProfiles)) {
-			if (!profile.model && profile.tier && !projectProfiles[name]?.tier) {
-				modelProfiles[name] = { model: undefined, thinking: profile.thinking, definitionTier: profile.tier };
-			}
+	const defaultChanged = defaultModel?.id !== globalDefault?.id || defaultModel?.provider !== globalDefault?.provider;
+	for (const [name, profile] of Object.entries(modelProfiles)) {
+		if (!profile.model && profile.tier && !projectProfiles[name]?.tier) {
+			profile.globalTierScope = defaultChanged ? "definition" : "definition-or-default";
 		}
 	}
 	const stallTimeoutMs = positiveInteger(merged.stall_timeout_ms, DEFAULT_STALL_TIMEOUT_MS);
@@ -562,7 +561,10 @@ export function resolveAgentProfile(agent: AgentDefinition, config: AgentsConfig
 		[agent.thinking, PROFILE_SOURCE.DEFINITION],
 		[config.defaultThinking, PROFILE_SOURCE.DEFAULT],
 	]);
-	const tier = profile?.tier ?? (modelSource === PROFILE_SOURCE.DEFINITION ? profile?.definitionTier : undefined);
+	const scope = profile?.globalTierScope;
+	const allowed = !scope || (agent.scope === AGENT_SCOPE.GLOBAL &&
+		(scope === "definition-or-default" || modelSource === PROFILE_SOURCE.DEFINITION));
+	const tier = allowed ? profile?.tier : undefined;
 	return { model, thinking, ...(tier === undefined ? {} : { tier }), source: { model: modelSource, thinking: thinkingSource } };
 }
 

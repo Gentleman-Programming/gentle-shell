@@ -111,7 +111,7 @@ function destination(sentence: string) {
 	const path = nativeRootSpelling(quoted?.[2] ?? unquoted);
 	return {
 		quotedEnd: quoted ? sentence.length - value.length + quoted[0].length : 0,
-		target: isAbsolute(path) ? { path, ambiguous, root: !!(root || name) } : undefined,
+		target: isAbsolute(path) ? { path, ambiguous, quoted: !!quoted, root: !!(root || name) } : undefined,
 	};
 }
 
@@ -126,6 +126,8 @@ export function requireDelegationSelector(cwd: string, resolveWorktree: Worktree
 			parent ??= resolveWorktree(cwd, cwd)?.root ?? cwd;
 			const delta = relative(parent, target.path);
 			if (!delta) continue;
+			// Without quotes, what follows the parent's own path is prose or shell.
+			if (!target.quoted && /^[\\/]?\s/.test(target.path.slice(parent.length)) && !relative(parent, target.path.slice(0, parent.length))) continue;
 			if (target.ambiguous) {
 				ambiguous = true;
 				continue;

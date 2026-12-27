@@ -2144,6 +2144,59 @@ test("setup gives Gentle AI a `pi` on its PATH that runs the same Pi gentle-shel
 	assert.deepEqual(readdirSync(temp), []);
 });
 
+// #3974: cmd.exe reads the temporary setup pi.cmd in the OEM code page. A
+// UTF-8 path such as `Ricard Germà\...\cli.js` then becomes `Germ├á\...`,
+// Node reports MODULE_NOT_FOUND, and `pi install` fails. Force CP850 in the
+// child that runs `pi`, because a parent console on CP65001 would otherwise
+// hide the mismatch.
+test("Windows setup runs the temporary pi when the resolved Pi path has non-ASCII characters", { skip: process.platform !== "win32" }, (t) => {
+	const f = fixture(t);
+	const root = join(f.root, "Ricard Germà", "standalone");
+	mkdirSync(join(root, "bin"), { recursive: true });
+	writeFileSync(join(root, "bin", "gentle-shell.mjs"), readFileSync(binPath));
+	writeFileSync(join(root, "package.json"), readFileSync(join(packageRoot, "package.json")));
+	for (const dir of ["runtime", "scripts"]) symlinkSync(join(packageRoot, dir), join(root, dir), "junction");
+	const peer = join(root, "node_modules", "@earendil-works", "pi-coding-agent");
+	mkdirSync(join(peer, "dist", "bundle"), { recursive: true });
+	writeFileSync(join(peer, "dist", "index.js"), "");
+	writeFileSync(join(peer, "package.json"), JSON.stringify({
+		name: "@earendil-works/pi-coding-agent", type: "module", version: "1.2.0",
+		exports: { ".": { import: "./dist/index.js" } }, bin: { pi: "dist/bundle/cli.js" },
+	}));
+	writePiScript(join(peer, "dist", "bundle", "cli.js"), "1.2.0");
+	const probe = join(f.root, "pi-from-gentle-ai.json");
+	const gentleAiScript = join(f.root, "fake-gentle-ai.mjs");
+	writeFileSync(gentleAiScript, [
+		"#!/usr/bin/env node",
+		"import { spawnSync } from 'node:child_process';",
+		"import { writeFileSync } from 'node:fs';",
+		"const comspec = process.env.ComSpec || 'cmd.exe';",
+		"const pi = spawnSync(comspec, ['/d', '/s', '/c', 'chcp 850>nul && pi --version'], { encoding: 'utf8' });",
+		`writeFileSync(${JSON.stringify(probe)}, JSON.stringify({ status: pi.status, error: pi.error?.code ?? null, stdout: pi.stdout, stderr: pi.stderr }));`,
+		"process.exit(0);",
+		"",
+	].join("\n"));
+	// Windows cannot spawn a .mjs stub directly (EFTYPE); wrap it the same way
+	// the other setup tests wrap GENTLE_SHELL_GENTLE_AI_BIN.
+	const env = {
+		HOME: f.home, USERPROFILE: f.home, GENTLE_SHELL_HOME: f.gentleShellHome,
+		PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
+		PATHEXT: process.env.PATHEXT, TEMP: process.env.TEMP, TMP: process.env.TMP,
+		GENTLE_SHELL_NO_AUTO_SETUP: "1",
+		GENTLE_SHELL_GENTLE_AI_BIN: setupMCPExecutable(gentleAiScript), GENTLE_SHELL_GENTLE_AI_PIN: "3.6.0",
+		ComSpec: process.env.ComSpec, SystemRoot: process.env.SystemRoot,
+	};
+	const result = spawnSync(process.execPath, [join(root, "bin", "gentle-shell.mjs"), "setup"], { env, encoding: "utf8" });
+	assert.equal(result.status, 0, result.stderr);
+	assert.equal(existsSync(probe), true, `setup never ran pi: ${result.stderr}`);
+	const seen = JSON.parse(readFileSync(probe, "utf8"));
+	const piOutput = `${seen.stdout ?? ""}\n${seen.stderr ?? ""}`;
+	assert.equal(seen.status, 0, piOutput);
+	assert.equal(seen.error, null, piOutput);
+	assert.match(seen.stdout, /1\.2\.0/);
+	assert.doesNotMatch(piOutput, /MODULE_NOT_FOUND|Germ/);
+});
+
 test("setup without a usable temp folder runs as before, without the temporary pi", { skip: process.platform === "win32" }, (t) => {
 	const f = fixture(t);
 	const gentleAiScript = join(f.root, "fake-gentle-ai.mjs");

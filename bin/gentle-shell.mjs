@@ -995,6 +995,9 @@ function buildSetupEnv(home, runtime, piLauncherDir) {
 		PI_CODING_AGENT_DIR: home.dir,
 		GENTLE_PI_AGENT_HOME: home.dir,
 		PATH: [...(piLauncherDir ? [piLauncherDir] : []), dirname(runtime.command), process.env.PATH ?? ""].join(delimiter),
+		// The Windows setup `pi.cmd` is ASCII-only (#3974) and starts this Node
+		// through the environment, which keeps a non-ASCII install path intact.
+		...(piLauncherDir && process.platform === "win32" ? { GENTLE_SHELL_SETUP_NODE: process.execPath } : {}),
 	};
 	// #2201: the isolated home's own config folder, given to Gentle AI the
 	// bundled way (gentleAiIsolationEnv); never an outer session's marker.
@@ -1021,11 +1024,24 @@ function writeSetupPiLauncher(runtime) {
 		return null;
 	}
 	if (process.platform === "win32") {
-		// Batch expands % even inside quotes; double it so a path stays literal.
-		const quote = (value) => `"${value.replaceAll("%", "%%")}"`;
-		// A batch runtime needs `call`, or control never returns for `exit /b`.
-		const call = /\.(?:cmd|bat)$/i.test(runtime.command) ? "call " : "";
-		writeFileSync(join(dir, "pi.cmd"), `@echo off\r\n${call}${[runtime.command, ...runtime.args].map(quote).join(" ")} %*\r\nexit /b %errorlevel%\r\n`);
+		// cmd.exe reads .cmd files in the OEM code page, so a UTF-8 path with
+		// non-ASCII characters (#3974) would be misread. Keep pi.cmd ASCII-only
+		// and let a Node sidecar, whose source Node reads as UTF-8, spawn the
+		// resolved runtime. GENTLE_SHELL_SETUP_NODE is set by buildSetupEnv.
+		writeFileSync(join(dir, "pi-runtime.mjs"), [
+			'import { spawnSync } from "node:child_process";',
+			`const spec = ${JSON.stringify({ command: runtime.command, args: runtime.args })};`,
+			"const extra = process.argv.slice(2);",
+			"const batch = /\\.(?:cmd|bat)$/i.test(spec.command);",
+			'const result = spawnSync(spec.command, [...spec.args, ...extra], { stdio: "inherit", shell: batch });',
+			"if (result.error) {",
+			"	console.error(result.error.message);",
+			"	process.exit(1);",
+			"}",
+			"process.exit(result.status ?? 1);",
+			"",
+		].join("\n"));
+		writeFileSync(join(dir, "pi.cmd"), `@echo off\r\n"%GENTLE_SHELL_SETUP_NODE%" "%~dp0pi-runtime.mjs" %*\r\nexit /b %errorlevel%\r\n`);
 	} else {
 		const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 		writeFileSync(join(dir, "pi"), `#!/bin/sh\nexec ${[runtime.command, ...runtime.args].map(quote).join(" ")} "$@"\n`, { mode: 0o700 });

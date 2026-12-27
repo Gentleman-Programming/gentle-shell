@@ -127,6 +127,8 @@ test("a ref advertisement without a trustworthy main fails closed and names the 
 		["cut inside a line", answer(complete.slice(0, -10)), 200],
 		["cut between lines, after main", answer(complete.slice(0, -4)), 200],
 		["cut after the service header", answer(`${pkt("# service=git-upload-pack\n")}0000`), 200],
+		["main instead of the service header", answer(`${pkt(`${SHELL_SHA} refs/heads/main\n`)}00000000`), 200],
+		["main before the ref section", answer(`${pkt("# service=git-upload-pack\n")}${pkt(`${OTHER_SHA} refs/heads/main\n`)}0000${pkt(`${SHELL_SHA} refs/heads/main\n`)}0000`), 200],
 		["empty", answer(""), 200],
 		["not pkt-lines", answer(`<html>${SHELL_SHA} refs/heads/main</html>`), 200],
 		["invalid line length", answer(complete.replace(/0000$/, "00030000")), 200],

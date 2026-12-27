@@ -84,29 +84,28 @@ export async function writeChannel(ctx, state, fs) {
 	await fs.rename(`${path}.tmp`, path);
 }
 
+/** How git smart HTTP opens a ref advertisement: the service line, then a flush. */
+const REFS_HEADER = "001e# service=git-upload-pack\n0000";
+
 /** The commit of refs/heads/main in a git smart HTTP ref advertisement, or null when the body
- * is not complete or does not name it. It is made of pkt-lines, each led by its length in hex:
- * the service line, a flush (0000), one `<sha> <ref>` per ref, and a final flush. */
+ * is not complete or does not name it. After the header come pkt-lines, each led by its length
+ * in hex: one `<sha> <ref>` per ref, and a final flush (0000). */
 function advertisedMain(bytes) {
+	if (bytes.toString("latin1", 0, REFS_HEADER.length) !== REFS_HEADER) return null;
 	let sha = null;
-	let flushes = 0;
-	let offset = 0;
-	while (offset < bytes.length && flushes < 2) {
+	let offset = REFS_HEADER.length;
+	while (offset < bytes.length) {
 		const header = bytes.toString("latin1", offset, offset + 4);
 		if (!/^[0-9a-f]{4}$/.test(header)) return null;
 		const length = Number.parseInt(header, 16);
-		if (length === 0) {
-			flushes += 1;
-			offset += 4;
-			continue;
-		}
+		if (length === 0) return offset + 4 === bytes.length ? sha : null;
 		if (length < 4 || offset + length > bytes.length) return null;
 		// The first ref carries the server's capabilities after a NUL.
 		const [ref] = bytes.toString("latin1", offset + 4, offset + length).split("\0", 1);
 		sha ??= /^([0-9a-f]{40}) refs\/heads\/main\n?$/.exec(ref)?.[1] ?? null;
 		offset += length;
 	}
-	return flushes === 2 && offset === bytes.length ? sha : null;
+	return null;
 }
 
 /** Latest commit of `main` as an exact SHA, read as `git ls-remote` does: unlike

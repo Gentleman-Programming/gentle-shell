@@ -68,6 +68,8 @@ export interface ModelProfile {
 	model: ModelRef | undefined;
 	thinking: ThinkingLevel | undefined;
 	tier?: ServiceTier;
+	/** A changed default cannot inherit this tier, but an unchanged agent definition can. */
+	definitionTier?: ServiceTier;
 }
 
 export interface AgentsConfig {
@@ -371,12 +373,23 @@ export function parseAgentsConfig(global: RawConfig, project: RawConfig): Agents
 	const merged: Record<string, unknown> = { ...(global ?? {}), ...(project ?? {}) };
 	const thinking = parseThinking(merged.default_effort ?? merged.default_thinking_level ?? merged.default_thinking);
 	const mode = parseMode(merged.default_mode);
+	const globalDefault = parseModelRef(global?.default_model);
+	const defaultModel = parseModelRef(merged.default_model);
+	const projectProfiles = parseProfiles(project?.model_profiles);
+	const modelProfiles = mergeProfiles(parseProfiles(global?.model_profiles), projectProfiles);
+	if (defaultModel?.id !== globalDefault?.id || defaultModel?.provider !== globalDefault?.provider) {
+		for (const [name, profile] of Object.entries(modelProfiles)) {
+			if (!profile.model && profile.tier && !projectProfiles[name]?.tier) {
+				modelProfiles[name] = { model: undefined, thinking: profile.thinking, definitionTier: profile.tier };
+			}
+		}
+	}
 	const stallTimeoutMs = positiveInteger(merged.stall_timeout_ms, DEFAULT_STALL_TIMEOUT_MS);
 	return {
-		defaultModel: parseModelRef(merged.default_model),
+		defaultModel,
 		defaultThinking: thinking !== undefined && THINKING_LEVELS.includes(thinking) ? (thinking as ThinkingLevel) : undefined,
 		defaultMode: mode !== undefined && AGENT_MODES.includes(mode) ? (mode as AgentMode) : AGENT_MODE.TASK,
-		modelProfiles: mergeProfiles(parseProfiles(global?.model_profiles), parseProfiles(project?.model_profiles)),
+		modelProfiles,
 		// `timeout_ms` remains accepted as an inert legacy key so existing JSON
 		// files load normally; only silence is bounded by `stall_timeout_ms`.
 		stallTimeoutMs,
@@ -549,7 +562,8 @@ export function resolveAgentProfile(agent: AgentDefinition, config: AgentsConfig
 		[agent.thinking, PROFILE_SOURCE.DEFINITION],
 		[config.defaultThinking, PROFILE_SOURCE.DEFAULT],
 	]);
-	return { model, thinking, ...(profile?.tier === undefined ? {} : { tier: profile.tier }), source: { model: modelSource, thinking: thinkingSource } };
+	const tier = profile?.tier ?? (modelSource === PROFILE_SOURCE.DEFINITION ? profile?.definitionTier : undefined);
+	return { model, thinking, ...(tier === undefined ? {} : { tier }), source: { model: modelSource, thinking: thinkingSource } };
 }
 
 export function formatModelRef(model: ModelRef | undefined): string {

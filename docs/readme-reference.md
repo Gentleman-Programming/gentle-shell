@@ -1387,7 +1387,7 @@ Explore, review and every other agent never receive it. A child launched by hand
 
 ### Model fallback chains
 
-In `.pi/subagents.json`, a project profile inherits the global agent's service tier only when it leaves the model unchanged (same provider and model ID). Set `tier` explicitly to `standard` or `fast` to select a tier for a different route. After a fallback, if Pi does not confirm the requested reasoning effort, the task records a note instead of displaying the request as applied.
+In `.pi/subagents.json`, changing the profile model drops the inherited tier unless the provider and model ID match the global profile. Changing `default_model` also drops an inherited tier when the agent relies on that default, not when its definition or profile pins the model. Set `tier` explicitly to `standard` or `fast` for [supported OpenAI routes](fast-mode.md). After a fallback, if Pi does not confirm the requested reasoning effort, the task records a note instead of displaying the request as applied.
 
 Each profile can give every agent an ordered list of fallback models, kept in `profile-fallbacks.json` next to `profiles.json` (older versions keep reading `profiles.json` and simply never fall back):
 

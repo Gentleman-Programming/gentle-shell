@@ -105,6 +105,7 @@ export default function gentleDesign(pi: ExtensionAPI, deps: GentleDesignDeps = 
 				schema: DESKTOP_DESIGN_SERVICE_SCHEMA,
 				read: () => (disposed ? Promise.resolve({ running: false, slug: null, connectedClients: 0 }) : canvas.state()),
 				url: () => (disposed ? undefined : canvas.url()),
+				tailnetUrl: () => (disposed ? undefined : canvas.tailnetUrl?.()),
 				listDesigns: () => (disposed || typeof ctx.cwd !== "string" ? [] : listDesigns(ctx.cwd)),
 				observe: (options, onTransition) => {
 					if (disposed) return () => {};
@@ -132,6 +133,8 @@ export default function gentleDesign(pi: ExtensionAPI, deps: GentleDesignDeps = 
 	const open = async (ctx: ExtensionContext, slug?: string) => {
 		const notice = await canvas.open(ctx.cwd, slug);
 		ctx.ui.notify(notice.message, notice.level);
+		const share = canvas.tailnetUrl?.();
+		if (notice.url && share && ctx.hasUI && ctx.mode !== "rpc") ctx.ui.notify(`Tailnet design canvas: ${share}`, "info");
 	};
 
 	const skillLoaded = () => pi.getCommands().some((command) => command.name === `skill:${DESIGN_SKILL_NAME}`);
@@ -200,6 +203,10 @@ export default function gentleDesign(pi: ExtensionAPI, deps: GentleDesignDeps = 
 			// Comments from a canvas the tool opened are queued while this run is busy.
 			latest = ctx;
 			const result = await runDesignTool(ctx.cwd, params as DesignToolParams, canvas);
+			if ((params as DesignToolParams).action === "open" && ctx.hasUI && ctx.mode !== "rpc") {
+				const share = canvas.tailnetUrl?.();
+				if (share) ctx.ui.notify(`Tailnet design canvas: ${share}`, "info");
+			}
 			return { content: result.texts.map((text) => ({ type: "text" as const, text })), details: result.details };
 		},
 	});

@@ -6,6 +6,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { extname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DESIGN_CANVAS_ASSETS } from "./design-canvas-assets.ts";
+import { discoverDesignTailnet } from "./design-tailnet.ts";
 import { DESIGN_COMMENTS_FILE, DESIGN_COMMENT_LIMITS, DESIGN_SCREENSHOT_TYPES, DesignCommentsError, MAX_DESIGN_SCREENSHOT_BYTES, createDesignCommentStore, describeViewport, isDesignCommentId, truncateUtf16, viewportProblem, type DesignViewport, type StoredDesignComment } from "./design-comments.ts";
 import { DESIGN_FEATURE_PATH, DesignHandoffsError, createDesignHandoffStore, sendDesignHandoff, type DesignHandoffDelivery } from "./design-handoffs.ts";
 import { readSystemTokens } from "./design-system-tokens.ts";
@@ -131,6 +132,7 @@ export type DesignCanvasServerOptions = {
 
 export type DesignCanvasServer = {
 	url: string;
+	tailnetUrl?: string;
 	port: number;
 	token: string;
 	close(): Promise<void>;
@@ -554,8 +556,8 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 
 	let port = 0;
 	let origin = "";
-	/** This server's own origins; a canvas may be opened through either Host name. */
-	let ownOrigins = new Set<string>();
+	let tailnetOrigin: string | undefined;
+	let tailnetServer: ReturnType<typeof createServer> | undefined;
 	let closing: Promise<void> | undefined;
 	let watcher: FSWatcher | undefined;
 	let watchFailure: string | undefined;
@@ -563,7 +565,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 	const pending = new Map<string, NodeJS.Timeout>();
 	let heartbeat: NodeJS.Timeout | undefined;
 
-	const server = createServer({ maxHeaderSize: 16 * 1024, requireHostHeader: false }, (req, res) => {
+	const serve = (req: IncomingMessage, res: ServerResponse) => {
 		handle(req, res).catch((error: unknown) => {
 			if (res.headersSent) return void res.destroy();
 			if (error instanceof HttpError) {
@@ -572,7 +574,8 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 			}
 			reply(res, 500, { error: "internal" });
 		});
-	});
+	};
+	const server = createServer({ maxHeaderSize: 16 * 1024, requireHostHeader: false }, serve);
 	server.headersTimeout = 10_000;
 	server.requestTimeout = 30_000;
 	server.keepAliveTimeout = 5_000;
@@ -651,7 +654,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 			"connect-src 'none'",
 			"base-uri 'none'",
 			"form-action 'none'",
-			`frame-ancestors http://${HOST}:${port} http://localhost:${port}`,
+			`frame-ancestors http://${HOST}:${port} http://localhost:${port}${tailnetOrigin && `http://${host}` === tailnetOrigin ? ` ${tailnetOrigin}` : ""}`,
 		].join("; ");
 	}
 
@@ -994,7 +997,9 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 
 	async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		const host = req.headers.host;
-		if (host !== `${HOST}:${port}` && host !== `localhost:${port}`) return reply(res, 421, { error: "misdirected" });
+		const local = req.socket.localAddress === HOST;
+		if (local ? (host !== `${HOST}:${port}` && host !== `localhost:${port}`) : (!tailnetOrigin || host !== tailnetOrigin.slice(7))) return reply(res, 421, { error: "misdirected" });
+		const allowedOrigin = (value: string) => local ? (value === origin || value === `http://localhost:${port}`) : value === tailnetOrigin;
 		const raw = String(req.url ?? "");
 		if (!raw.startsWith("/")) return reply(res, 404, { error: "not-found" });
 		const mark = raw.indexOf("?");
@@ -1010,7 +1015,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 		if (!(method === "POST" && post) && !(method === "GET" && get)) return reply(res, 405, { error: "method-not-allowed" }, { Allow: [get ? "GET" : "", post ? "POST" : ""].filter(Boolean).join(", ") });
 		if (method === "POST" && post) {
 			// Every write needs this server's exact Origin and a JSON body, so no other page can forge one.
-			if (!ownOrigins.has(String(req.headers.origin))) return reply(res, 403, { error: "forbidden" });
+			if (!allowedOrigin(String(req.headers.origin))) return reply(res, 403, { error: "forbidden" });
 			if (mediaType(req) !== "application/json") return reply(res, 415, { error: "unsupported-media-type" });
 			return post(req, res);
 		}
@@ -1018,7 +1023,7 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 		// Sandboxed artboards fetch their own subresources with `Origin: null`.
 		const requestOrigin = req.headers.origin;
 		const artboardSubresource = rest[0] === "files" || (rest.length === 1 && rest[0] === SYSTEM_FILE) || (rest.length === 2 && rest[0] === "assets" && rest[1] === "inspector.js");
-		const trusted = requestOrigin === undefined || ownOrigins.has(requestOrigin) || (requestOrigin === "null" && artboardSubresource);
+		const trusted = requestOrigin === undefined || allowedOrigin(requestOrigin) || (requestOrigin === "null" && artboardSubresource);
 		if (!trusted) return reply(res, 403, { error: "forbidden" });
 		return get!(req, res);
 	}
@@ -1135,7 +1140,25 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 	}
 	port = address.port;
 	origin = `http://${HOST}:${port}`;
-	ownOrigins = new Set([origin, `http://localhost:${port}`]);
+	const tailnet = await discoverDesignTailnet().catch(() => undefined);
+	if (tailnet) {
+		const remote = createServer({ maxHeaderSize: 16 * 1024, requireHostHeader: false }, (req, res) => {
+			if (!req.socket.remoteAddress || !tailnet.peers.has(req.socket.remoteAddress)) return reply(res, 403, { error: "forbidden" });
+			serve(req, res);
+		});
+		remote.headersTimeout = 10_000;
+		remote.requestTimeout = 30_000;
+		remote.keepAliveTimeout = 5_000;
+		const bound = await new Promise<boolean>((resolve) => {
+			remote.once("error", () => resolve(false));
+			try { remote.listen(0, tailnet.address, () => resolve(true)); } catch { resolve(false); }
+		});
+		const remoteAddress = bound ? remote.address() : undefined;
+		if (remoteAddress && typeof remoteAddress !== "string" && remoteAddress.address === tailnet.address) {
+			tailnetServer = remote;
+			tailnetOrigin = `http://${tailnet.address}:${remoteAddress.port}`;
+		} else if (bound) remote.close();
+	}
 	await ensureWatcher();
 
 	function close(): Promise<void> {
@@ -1147,8 +1170,11 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 			watcher = undefined;
 			for (const client of clients) client.destroy();
 			clients.clear();
-			server.close(() => resolve());
+			let remaining = tailnetServer ? 2 : 1;
+			const closed = () => { if (--remaining === 0) resolve(); };
+			server.close(closed);
 			server.closeAllConnections();
+			if (tailnetServer) { tailnetServer.close(closed); tailnetServer.closeAllConnections(); }
 		});
 		return closing;
 	}
@@ -1161,5 +1187,6 @@ export async function startDesignCanvasServer(options: DesignCanvasServerOptions
 	}
 
 	const url = `${origin}${base}${options.initialSlug ? `d/${options.initialSlug}/` : ""}`;
-	return { url, port, token, close, connectedClients: () => clients.size, show };
+	const tailnetUrl = tailnetOrigin ? `${tailnetOrigin}${base}${options.initialSlug ? `d/${options.initialSlug}/` : ""}` : undefined;
+	return { url, ...(tailnetUrl ? { tailnetUrl } : {}), port, token, close, connectedClients: () => clients.size, show };
 }

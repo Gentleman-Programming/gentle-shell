@@ -56,6 +56,8 @@ export interface DesktopDesignCanvasData extends DesktopDesignOwnerState {
 	designs: DesktopDesignEntry[];
 	/** The tokenized canvas URL; present only after `includeUrl: true` and trust. */
 	url?: string;
+	/** Tokenized tailnet URL, only for trusted explicit reads. */
+	tailnetUrl?: string;
 }
 
 /**
@@ -68,6 +70,7 @@ export interface DesktopDesignService {
 	read(): Promise<DesktopDesignOwnerState>;
 	/** The tokenized URL the running canvas last showed, or undefined. A capability. */
 	url(): string | undefined;
+	tailnetUrl?(): string | undefined;
 	listDesigns(): DesktopDesignEntry[];
 	/** Subscribe to actual open/refresh/stop transitions. `includeUrl` adds the URL. */
 	observe(options: { includeUrl?: boolean }, onTransition: (transition: DesktopDesignOwnerTransition) => void): () => void;

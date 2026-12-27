@@ -345,6 +345,8 @@ export interface DesignCanvas {
 	stop(): Promise<boolean>;
 	/** The URL the running canvas last showed; undefined when none is running. */
 	url(): string | undefined;
+	/** The optional tailnet capability for the currently shown design. */
+	tailnetUrl?(): string | undefined;
 	/** The running canvas's sanitized state (never the URL); stopped when none is running. */
 	state(): Promise<DesignCanvasState>;
 	/** Subscribe to actual open/refresh/stop transitions (sanitized, never the URL). */
@@ -365,7 +367,7 @@ export function createDesignCanvas(deliver: (message: DesignSessionContent) => D
 	const startServer = deps.startServer ?? startDesignCanvasServer;
 	const openBrowser = deps.openBrowser ?? ((url: string) => openInBrowser(url));
 	const browserDisabled = () => (deps.env ?? process.env)[DESIGN_OPEN_BROWSER_ENV] === "0";
-	let running: { root: string; server: Promise<DesignCanvasServer>; url?: string; slug: string | null } | undefined;
+	let running: { root: string; server: Promise<DesignCanvasServer>; url?: string; tailnetUrl?: string; slug: string | null } | undefined;
 	const observers = new Set<(transition: DesignCanvasTransition) => void>();
 
 	function emitTransition(transition: DesignCanvasTransition): void {
@@ -447,6 +449,7 @@ export function createDesignCanvas(deliver: (message: DesignSessionContent) => D
 		const url = canvasUrl(server, slug);
 		if (running) {
 			running.url = url;
+			running.tailnetUrl = server.tailnetUrl ? new URL(new URL(url).pathname, server.tailnetUrl).href : undefined;
 			running.slug = slug;
 		}
 		if (reused && server.connectedClients() > 0 && server.show(slug) > 0) {
@@ -479,7 +482,7 @@ The system browser was not opened (${DESIGN_OPEN_BROWSER_ENV}=0).`, level: "info
 		return () => observers.delete(onTransition);
 	}
 
-	return { open, stop, url: () => running?.url, state, observe };
+	return { open, stop, url: () => running?.url, tailnetUrl: () => running?.tailnetUrl, state, observe };
 }
 
 export const DESIGN_COMMENTS_TOOL_NAME = "gentle_design_comments";

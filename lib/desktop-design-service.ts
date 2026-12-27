@@ -209,7 +209,12 @@ export class DesktopDesignBridge {
 
 		const wantUrl = includeUrl && this.trustedHost(host);
 		let url: string | undefined;
+		let tailnetUrl: string | undefined;
 		if (wantUrl) {
+			try {
+				const candidate = service.tailnetUrl?.();
+				tailnetUrl = typeof candidate === "string" && candidate.length > 0 ? candidate : undefined;
+			} catch { /* omit a failing capability */ }
 			try {
 				const candidate = service.url();
 				// The tokenized URL is a capability: a non-string value is dropped
@@ -227,6 +232,7 @@ export class DesktopDesignBridge {
 				connectedClients: state.connectedClients,
 				designs,
 				...(url === undefined ? {} : { url }),
+				...(tailnetUrl === undefined ? {} : { tailnetUrl }),
 			} as unknown as Record<string, unknown>,
 		};
 	}

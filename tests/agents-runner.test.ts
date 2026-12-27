@@ -2799,6 +2799,146 @@ test("a confirmed-gone group completes the exit and frees its slot without an ob
 	assert.equal(store.get(second.id)?.status, TASK_STATUS.RUNNING, "the freed slot starts queued work");
 });
 
+for (const [timeout, minutes] of [[3_500, 59], [60, 30], [undefined, 30]] as const) {
+	test(`a silent bash called with ${timeout === undefined ? "no timeout" : `a timeout of ${timeout} s`} is not stopped before it`, async () => {
+		const h = harness({ stallTimeoutMs: 4 * 60_000, toolStallTimeoutMs: 30 * 60_000 });
+		const task = h.runner.run(request());
+		await tick();
+		h.children[0]!.emit({ type: "tool_execution_start", toolCallId: "build", toolName: "bash", args: { command: "cargo test | tail", timeout } });
+		await tick();
+		const armed = h.timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms);
+		const stall = h.timers.find((timer) => !timer.cancelled && Math.round(timer.ms / 60_000) === minutes);
+		assert.ok(stall, `armed: ${armed.join(", ")}`);
+		assert.ok(stall.ms >= (timeout ?? 0) * 1000, "the command's own timeout comes first");
+		stall.fn();
+		await tick();
+		assert.equal(h.store.get(task.id)?.status, TASK_STATUS.TIMED_OUT);
+		assert.match(h.store.get(task.id)?.error ?? "", new RegExp(`^stalled for ${minutes} min with tool "bash" still running`));
+	});
+}
+
+test("a long timeout of a bash that already ended does not lengthen the next silence", async () => {
+	const h = harness({ stallTimeoutMs: 4 * 60_000, toolStallTimeoutMs: 30 * 60_000 });
+	h.runner.run(request());
+	await tick();
+	h.children[0]!.emit({ type: "tool_execution_start", toolCallId: "build", toolName: "bash", args: { command: "cargo test", timeout: 3_500 } });
+	h.children[0]!.emit({ type: "tool_execution_end", toolCallId: "build", isError: false, result: { content: [] } });
+	await tick();
+	assert.equal(Math.max(...h.timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms)), 4 * 60_000);
+});
+
+const HOUR_MS = 60 * 60_000;
+
+async function shellStallHarness(toolStallTimeoutMs = HOUR_MS / 2) {
+	const h = harness({ stallTimeoutMs: 4 * 60_000, toolStallTimeoutMs });
+	h.runner.run(request());
+	await tick();
+	return {
+		start: (timeout: unknown, toolName = "bash") =>
+			h.children[0]!.emit({ type: "tool_execution_start", toolCallId: "build", toolName, args: { command: "cargo test", timeout } }),
+		update: (text?: string) =>
+			h.children[0]!.emit({ type: "tool_execution_update", toolCallId: "build", toolName: "bash", partialResult: { content: text === undefined ? [] : [{ type: "text", text }] } }),
+		emit: (event: Record<string, unknown>) => h.children[0]!.emit(event),
+		advance: h.advance,
+		assertArmed: async (expected: number) => {
+			await tick();
+			const armed = Math.max(...h.timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms));
+			assert.ok(Math.abs(armed - expected) < 100, `armed ${armed}, expected about ${expected}`);
+		},
+	};
+}
+
+test("a shell timeout sent as text counts as the number Pi turns it into", async () => {
+	const h = await shellStallHarness();
+	h.start("3600");
+	await h.assertArmed(HOUR_MS + 30_000);
+});
+
+test("a shell timeout that is not a positive number leaves the tool limit alone", async () => {
+	for (const timeout of ["soon", "", null, 0, -5]) {
+		const h = await shellStallHarness();
+		h.start(timeout);
+		await h.assertArmed(HOUR_MS / 2);
+	}
+});
+
+test("a shell timeout counts from the command's first update, not from the wait for permission before it", async () => {
+	const h = await shellStallHarness();
+	h.start(3_600);
+	await h.assertArmed(HOUR_MS + 30_000);
+	h.advance(10 * 60_000);
+	h.update();
+	await h.assertArmed(HOUR_MS + 30_000);
+});
+
+test("later output of a shell command does not grant its timeout again", async () => {
+	const h = await shellStallHarness();
+	h.start(3_600);
+	h.update();
+	h.advance(20 * 60_000);
+	h.update("compiling");
+	await h.assertArmed(40 * 60_000 + 30_000);
+});
+
+test("a shell timeout counts when another tool of the same step started first", async () => {
+	const h = await shellStallHarness();
+	h.emit({ type: "tool_execution_start", toolCallId: "read", toolName: "read", args: { path: "a" } });
+	h.start(3_600);
+	await h.assertArmed(HOUR_MS + 30_000);
+});
+
+test("the timeout argument lengthens the watchdog for powershell, not for a tool with other units", async () => {
+	for (const [toolName, expected] of [["powershell", HOUR_MS + 30_000], ["mcp__ci__wait", HOUR_MS / 2]] as const) {
+		const h = await shellStallHarness();
+		h.start(3_600, toolName);
+		await h.assertArmed(expected);
+	}
+});
+
+test("a shell timeout counts up to 4 hours, or up to the tool limit when that is longer", async () => {
+	for (const [toolLimit, timeout, expected] of [
+		[HOUR_MS / 2, 4 * 3_600, 4 * HOUR_MS + 30_000],
+		[HOUR_MS / 2, 600_000, 4 * HOUR_MS + 30_000],
+		[6 * HOUR_MS, 5 * 3_600, 6 * HOUR_MS],
+		[6 * HOUR_MS, 600_000, 6 * HOUR_MS + 30_000],
+	] as const) {
+		const h = await shellStallHarness(toolLimit);
+		h.start(timeout);
+		await h.assertArmed(expected);
+		h.update();
+		await h.assertArmed(expected);
+	}
+});
+
+test("a tool limit longer than a timer can take does not fire at once", async () => {
+	const h = await shellStallHarness(Number.MAX_SAFE_INTEGER);
+	h.start(undefined);
+	await h.assertArmed(2_147_483_647);
+});
+
+test("a finished task keeps its result when Windows takes seconds to report the exit of its child", async () => {
+	const h = harness({ exitOnKill: false, pid: 42, cleanupTimeoutMs: 5_000, process: { platform: "win32", kill: () => {} } });
+	const task = h.runner.run(request());
+	await tick();
+	h.children[0]!.emit({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Done" }] }] });
+	h.children[0]!.emit({ type: "agent_settled" });
+	await tick();
+	h.advance(5_000);
+	await tick();
+	h.advance(250);
+	await tick();
+	h.advance(8_000);
+	await tick();
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.RUNNING, "still waiting for the exit");
+	h.children[0]!.exit(1);
+	h.advance(25);
+	await tick();
+	assert.equal(h.store.get(task.id)?.status, TASK_STATUS.COMPLETED);
+	assert.equal(h.store.get(task.id)?.result, "Done");
+	assert.equal(h.store.get(task.id)?.error, null);
+	assert.equal(h.finishes.length, 1);
+});
+
 test("an unprobeable process group quarantines at its deadline and still records the run", async () => {
 	// On win32 the child is not detached, so there is no process group to probe and
 	// an observed exit is the only confirmation available. With no exit event the
@@ -2827,7 +2967,7 @@ test("an unprobeable process group quarantines at its deadline and still records
 	const grace = timers.find((timer) => timer.ms === 250);
 	assert.ok(grace, "termination grace is scheduled");
 	grace.fn();
-	now = 5_000;
+	now = 20_000;
 	const check = timers.filter((timer) => timer.ms === 25).at(-1);
 	assert.ok(check, "an unprobeable group must keep polling instead of stopping silently");
 	check.fn();
@@ -3225,7 +3365,7 @@ test("a quarantined child keeps its TMPDIR, since a descendant may still use it"
 	await tick();
 	runner.cancel(task.id);
 	timers.find((timer) => timer.ms === 250)!.fn();
-	now = 5_000;
+	now = 20_000;
 	timers.filter((timer) => timer.ms === 25).at(-1)!.fn();
 	await tick();
 	assert.match(store.get(task.id)?.error ?? "", /capacity quarantined/);
@@ -3379,7 +3519,7 @@ test("advisories S2: session shutdown keeps a running or quarantined subagent's 
 	await tick();
 	runner.cancel(quarantined.id);
 	timers.find((timer) => timer.ms === 250)!.fn();
-	now = 5_000;
+	now = 20_000;
 	timers.filter((timer) => timer.ms === 25).at(-1)!.fn();
 	await tick();
 	assert.match(store.get(quarantined.id)?.error ?? "", /capacity quarantined/);

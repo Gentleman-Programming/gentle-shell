@@ -227,6 +227,10 @@ export interface RunningTool {
 	command: string;
 	/** The last lines of its partial output, redacted: at most 5 lines and 600 characters. */
 	tail: string;
+	/** The `timeout` a shell command was called with, at most `MAX_TOOL_DEADLINE_MS` or the tool limit; cleared once the command runs. */
+	timeoutMs?: number;
+	/** When that timeout ends; the stall watchdog never fires before it. */
+	deadline?: number;
 }
 
 interface LiveTask {
@@ -266,6 +270,8 @@ interface LiveTask {
 	/** The identity of scratchDir when it was created, so a replaced directory is never reported as it (#3357). */
 	scratchIdentity?: { realPath: string; dev: number; ino: number };
 	cleanupDeadlineAt: number | undefined;
+	/** When an exit no process group can confirm is given up on; set by the first check. */
+	exitDeadlineAt?: number;
 	/** The child's last reported background-job state, if any (#2266). */
 	childJobState?: { running: number; pending: boolean };
 	/** One bounded post-settlement drain while the child's background jobs finish (#2266). */
@@ -317,6 +323,9 @@ const DEFAULT_TOOLS: readonly string[] = [];
 const TERMINATION_GRACE_MS = 250;
 const GROUP_CONFIRM_MS = 25;
 const GROUP_CONFIRM_DEADLINE_MS = 1_000;
+// Without a process group to probe (Windows) only the child's exit event tells,
+// and a loaded machine can take seconds to end a killed process and report it.
+const EXIT_CONFIRM_DEADLINE_MS = 15_000;
 const QUARANTINE_PROBE_MS = 1_000;
 export const DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
 // One bounded drain window for a child's own background jobs at settlement (#2266).
@@ -342,6 +351,14 @@ const CLOSED_QUERY_TASKS = 64;
 // A child waiting on its query is not stalled: the watchdog waits for the
 // query's own deadline plus this margin, then the normal budget returns.
 export const QUERY_STALL_MARGIN_MS = 5_000;
+/** Pi's shell tools, whose `timeout` argument is in seconds. */
+const TIMED_SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "powershell"]);
+/** Time a shell command gets past its own timeout to end and report it. */
+const TOOL_DEADLINE_MARGIN_MS = 30_000;
+/** The most of a shell timeout the watchdog waits for, unless the tool limit is longer: one given in milliseconds by mistake would last days. */
+const MAX_TOOL_DEADLINE_MS = 4 * 60 * 60_000;
+/** The longest delay a timer takes; a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /** What a late answer to a closed query became; see `AgentRunner.replyLate`. */
 export type LateReply = "delivered" | "not running" | "too large";
@@ -1431,7 +1448,8 @@ export class AgentRunner {
 
 	// An idle child is bounded by the silence budget; a child whose announced
 	// tool call is still running is live work and bounded by the longer tool
-	// ceiling. These are renewable silence budgets, not total duration limits.
+	// ceiling, or by the capped timeout of its shell command when that is longer.
+	// These are renewable silence budgets, not total duration limits.
 	// A finished tool call returns the task to idle silence.
 	private armStall(id: string, live: LiveTask): void {
 		live.cancelStall();
@@ -1440,8 +1458,10 @@ export class AgentRunner {
 		const now = this.deps.now();
 		let queryWait = 0;
 		for (const query of live.queries.values()) queryWait = Math.max(queryWait, query.deadline - now + QUERY_STALL_MARGIN_MS);
-		const budget = Math.max(base, queryWait);
-		live.stallCoversQuery = budget > base;
+		let toolWait = 0;
+		for (const { deadline } of live.inFlightTools.values()) if (deadline !== undefined) toolWait = Math.max(toolWait, deadline - now + TOOL_DEADLINE_MARGIN_MS);
+		const budget = Math.min(Math.max(base, queryWait, toolWait), MAX_TIMER_MS);
+		live.stallCoversQuery = queryWait > Math.max(base, toolWait);
 		live.cancelStall = this.deps.schedule(() => {
 			const lastStep = this.store.get(id)?.lastStep ?? "starting";
 			const minutes = Math.round(budget / 60_000);
@@ -1783,11 +1803,23 @@ export class AgentRunner {
 			rpc.stage = "dispatch";
 			if (event.type === TASK_EVENT.TOOL_UPDATE) {
 				const running = live.inFlightTools.get(event.callId);
-				if (running) running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
+				if (running) {
+					running.tail = redactedTail(event.output, RUNNING_TAIL_LINES, RUNNING_TAIL_MAX);
+					// Pi sends a shell command's first update as it starts, after any wait for permission.
+					if (running.timeoutMs !== undefined) {
+						running.deadline = this.deps.now() + running.timeoutMs;
+						running.timeoutMs = undefined;
+					}
+				}
 			}
 			if (event.type === TASK_EVENT.TOOL_START && event.callId) {
 				const shown = typeof event.args.command === "string" ? event.args.command : JSON.stringify(event.args);
-				const tool = { name: event.name, startedAt: this.deps.now(), command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "" };
+				const startedAt = this.deps.now();
+				// Pi also accepts the number as text.
+				const timeout = TIMED_SHELL_TOOLS.has(event.name) ? Number(event.args.timeout) : 0;
+				const timeoutMs = Math.min(timeout * 1000, Math.max(this.limits.toolStallTimeoutMs ?? 0, MAX_TOOL_DEADLINE_MS));
+				const tool: RunningTool = { name: event.name, startedAt, command: redactedLine(shown, RUNNING_COMMAND_MAX), tail: "",
+					...(timeoutMs > 0 ? { timeoutMs, deadline: startedAt + timeoutMs } : {}) };
 				live.inFlightTools.set(event.callId, tool);
 				live.toolCycles?.start(tool, event.name, event.args);
 				live.mutationStarts.delete(event.callId);
@@ -1996,11 +2028,12 @@ export class AgentRunner {
 		// With no process group to probe, an observed exit is the only confirmation
 		// available. Wait for it within the deadline, then quarantine instead of
 		// completing on an assumption, and never return without either.
-		if (this.deps.now() >= (live.cleanupDeadlineAt ?? 0)) {
+		live.exitDeadlineAt ??= this.deps.now() + EXIT_CONFIRM_DEADLINE_MS;
+		if (this.deps.now() >= live.exitDeadlineAt) {
 			live.cancelGrace();
 			live.quarantined = true;
 			this.cleanupLive(live);
-			this.finish(id, TASK_STATUS.FAILED, `child exit unconfirmed after ${GROUP_CONFIRM_DEADLINE_MS}ms; capacity quarantined`, live);
+			this.finish(id, TASK_STATUS.FAILED, `child exit unconfirmed after ${EXIT_CONFIRM_DEADLINE_MS}ms; capacity quarantined`, live);
 			return;
 		}
 		live.cancelGrace = this.deps.schedule(() => this.confirmGroupExit(id, live), GROUP_CONFIRM_MS);

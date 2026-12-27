@@ -1584,7 +1584,7 @@ Because the project file outranks the global one, `enable` still writes the glob
 
 A `mode: "task"` call makes the parent wait, so a message you queue meanwhile is read only after the subagent finishes. Run `/gentle:to-background` while it waits: every waiting `subagent_run` and `subagent_continue` call of this session returns at once, a call still being prepared returns as soon as it would wait, and the turn goes on to its next step, where the queued message is read. Nothing is cancelled or restarted.
 
-A moved task behaves like a background one from then on: its result is delivered once when it finishes, its questions arrive as messages, and stopping the turn no longer cancels it (`subagent_cancel` does). The command changes nothing and says so when no call is waiting, and it refuses in `pi -p` and `pi --mode json`, where the session ends before a later result could arrive. It works from RPC clients.
+A moved task behaves like a background one from then on: its result is delivered once when it finishes, its questions to the parent agent arrive as messages, and stopping the turn no longer cancels it (`subagent_cancel` does). Its own dialogs, such as a confirmation, are dismissed unanswered from then on, except one already on screen and the request to read or write outside the worktree. A call made from a `codemode` script keeps waiting. The command changes nothing and says so when no call is waiting, and it refuses in `pi -p` and `pi --mode json`, where the session ends before a later result could arrive. It works from RPC clients.
 
 ### Oversized subagent responses
 

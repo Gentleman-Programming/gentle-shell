@@ -22,8 +22,8 @@ const hostTarget = VOICE_TARGETS.find((target) => target === `${process.platform
 
 const FAKE_ASR = `exports.OfflineRecognizer = class {
 	createStream() { const stream = { samples: 0, acceptWaveform: (wave) => { stream.samples += wave.samples.length; } }; return stream; }
-	decode() {}
-	getResult(stream) { return { text: stream.samples > 0 ? " fake transcript " : "" }; }
+	static async createAsync() { return new this(); }
+	async decodeAsync(stream) { return { text: stream.samples > 0 ? " fake transcript " : "" }; }
 };
 `;
 const FAKE_CPAL = `exports.convenience = {

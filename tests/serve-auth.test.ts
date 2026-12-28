@@ -87,6 +87,25 @@ test("revoking a device stops its token, kills its tickets and notifies listener
 	assert.equal(auth.revoke(paired.device.id), false);
 });
 
+// #3664 W6 T12 (S10): the intercom daemon activates a pending device after the CLI may have changed the file.
+test("activating a pending device reads the file again and adds only that device: a revocation made since stays, and no use time is written", () => {
+	const { devicesFile } = setup();
+	const auth = new ServeAuth({ devicesFile, adminToken: "gsa_daemon", limits: { lastUsedPersistMs: Number.POSITIVE_INFINITY } });
+	const kept = auth.redeem(auth.mintPairingCode(["intercom"]).code, "kept");
+	const gone = auth.redeem(auth.mintPairingCode(["intercom"]).code, "gone");
+	assert.ok("token" in kept && "token" in gone);
+	assert.equal(auth.authenticate(kept.token)?.name, "kept", "a use stamps lastUsedAt in memory only");
+	const pending = auth.redeem(auth.mintPairingCode(["intercom"]).code, "new", { pending: true });
+	assert.ok("token" in pending);
+	assert.equal(new ServeAuth({ devicesFile, adminToken: "cli" }).revoke(gone.device.id), true, "the CLI revokes while the pairing is pending");
+	assert.equal(auth.activatePending(pending.device.id), "activated");
+	const stored = readDevicesFile(devicesFile);
+	assert.deepEqual(stored.map((device) => device.name), ["kept", "new"], "the revoked device stays revoked, the new one is present");
+	assert.equal(stored.some((device) => "lastUsedAt" in device), false, "no use time is persisted");
+	assert.equal(auth.authenticate(gone.token), undefined);
+	assert.equal(auth.authenticate(pending.token)?.name, "new");
+});
+
 test("stream tickets are single use, bound to one session and short lived", () => {
 	let clock = 0;
 	const { auth } = setup(() => clock);

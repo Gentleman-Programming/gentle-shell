@@ -6075,7 +6075,7 @@ test("a task that finishes before its launch save settles ends terminal on disk 
 	assert.equal(stored?.task.result, "done");
 });
 
-for (const scenario of ["completed", "replaced", "write-failed", "missing", "read-only", "verify-read", "confirm-read", "retry-read", "advanced"] as const) {
+for (const scenario of ["completed", "replaced", "write-failed", "missing", "read-only", "verify-read", "confirm-read", "retry-read", "advanced", "advanced-on-retry"] as const) {
 	test(`history reconciliation cannot overwrite a stale snapshot: ${scenario}`, async (t) => {
 		const { pi, fire, tools } = fakePi();
 		const profile = liveProfile(`history-race-${scenario}`);
@@ -6108,7 +6108,7 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing", "rea
 		const read = fs.readFile;
 		let readFailures = 0;
 		let confirmed = false;
-		const retryable = scenario === "read-only" || scenario.endsWith("-read");
+		const retryable = scenario === "read-only" || scenario === "advanced-on-retry" || scenario.endsWith("-read");
 		const outage = t.mock.method(fs, "readFile", async (...args: Parameters<typeof read>) => {
 			if (args[0] === target && store) {
 				if (scenario === "verify-read" || (intercepted && scenario === "confirm-read") || (confirmed && scenario === "retry-read")) {
@@ -6173,7 +6173,17 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing", "rea
 				assert.doesNotMatch(toolText(list), /recovery pending/i);
 				assert.equal(store.get(running.id)?.result, "final");
 			}
-			if (retryable) {
+			if (scenario === "advanced-on-retry") {
+				await saveTask(dir, running, thread);
+				const retry = await tools.get("subagent_list_tasks")!.execute("retry", {}, undefined, undefined, ctx);
+				assert.match(toolText(retry), /recovery pending/i);
+				assert.equal((await loadStoredTask(dir, running.id))?.task.status, TASK_STATUS.RUNNING);
+				assert.equal(store.get(running.id), undefined);
+				await saveTask(dir, done, thread);
+				const status = await tools.get("subagent_status")!.execute("status", { task_id: running.id }, undefined, undefined, ctx);
+				assert.doesNotMatch(toolText(status), /recovery pending/i);
+				assert.equal(store.get(running.id)?.result, "final");
+			} else if (retryable) {
 				const retry = await tools.get("subagent_list_tasks")!.execute("retry", {}, undefined, undefined, ctx);
 				assert.match(toolText(retry), /interrupted/);
 				assert.doesNotMatch(toolText(retry), /recovery pending/i);

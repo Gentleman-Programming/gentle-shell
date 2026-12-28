@@ -836,7 +836,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// The latest resumed-session history restoration; list_tasks waits for it.
 	let sessionRestoration: Promise<void> = Promise.resolve();
 	let historyActivation = 0;
-	const pendingRecovery = new Map<string, { createdAt: number; advanced: boolean }>();
+	// Keep only a digest during an outage, not the full thread of every task.
+	const recoveryDigest = (entry: StoredTask) => createHash("sha256").update(JSON.stringify(entry)).digest("hex");
+	const pendingRecovery = new Map<string, { createdAt: number; advanced: boolean; digest: string }>();
 	const recoveryNotice = (id: string) => pendingRecovery.get(id)?.advanced
 		? `Task ${id}: history recovery pending. Another writer updated the task. Check again for its final result.`
 		: `Task ${id}: history recovery pending. Check storage access and retry subagent_list_tasks or subagent_status.`;
@@ -2490,8 +2492,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			if (result !== "pending" && result !== "advanced") return result;
 			if (owns()) {
 				const first = pendingRecovery.size === 0;
-				const advanced = result === "advanced" || pendingRecovery.get(stored.task.id)?.advanced === true;
-				pendingRecovery.set(stored.task.id, { createdAt: stored.task.createdAt, advanced });
+				const previous = pendingRecovery.get(stored.task.id);
+				const digest = recoveryDigest(stored);
+				const advanced = result === "advanced" || !!previous && (previous.advanced || previous.digest !== digest);
+				pendingRecovery.set(stored.task.id, { createdAt: stored.task.createdAt, advanced, digest: previous?.digest ?? digest });
 				if (first) ui?.notify(recoveryNotice(stored.task.id), "warning");
 			}
 			return undefined;
@@ -2516,6 +2520,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (stored) {
 			if (stored.task.id !== id) return undefined;
 			// Progress proves another writer may still be alive. Observe only.
+			if (pending && !pending.advanced && !isFinished(stored.task.status) && pending.digest !== recoveryDigest(stored)) {
+				pending.advanced = true;
+			}
 			if (!isFinished(stored.task.status) && (pending?.advanced || stored.task.parentSessionId !== activeSessionId())) {
 				return undefined;
 			}

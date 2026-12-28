@@ -71,11 +71,23 @@ export async function reconcileInterrupted(dir: string, snapshot: StoredTask, in
 	const target = fileFor(dir, snapshot.task.id);
 	return enqueue(target, async () => {
 		if (!owns()) return undefined;
-		const current = await loadStoredTask(dir, snapshot.task.id);
-		if (!current || !owns() || current.task.id !== snapshot.task.id || current.task.parentSessionId !== snapshot.task.parentSessionId) return undefined;
+		const readCurrent = async () => {
+			const record = await loadStoredTask(dir, snapshot.task.id);
+			return record && owns() && record.task.id === snapshot.task.id &&
+				record.task.parentSessionId === snapshot.task.parentSessionId && record.task.createdAt === snapshot.task.createdAt
+				? record : undefined;
+		};
+		const current = await readCurrent();
+		if (!current) return undefined;
 		if (isFinished(current.task.status)) return current;
 		if (!isDeepStrictEqual(current, snapshot)) return undefined;
-		await writeTask(dir, target, interrupted, snapshot.thread, owns);
+		try {
+			await writeTask(dir, target, interrupted, snapshot.thread, owns);
+		} catch {
+			// Never publish a synthetic failure that did not reach disk.
+			const latest = await readCurrent();
+			return latest && isFinished(latest.task.status) ? latest : undefined;
+		}
 		return owns() ? { task: interrupted, thread: snapshot.thread } : undefined;
 	});
 }
@@ -87,15 +99,15 @@ async function writeTask(dir: string, target: string, task: TaskRecord, thread: 
 	// without exposing a continuation they cannot validate.
 	const stored = task.confirmedWorkspace === undefined ? { task, thread }
 		: { task: { ...task, sessionPath: null }, thread, confirmedSessionPath: task.sessionPath };
-	await writeFile(temp, JSON.stringify(stored), "utf8");
-	// A stale activation may have lost ownership while writing the temp file.
-	let publish = !owns;
+	let published = false;
 	try {
-		if (owns) publish = owns();
+		await writeFile(temp, JSON.stringify(stored), "utf8");
+		if (owns && !owns()) return;
+		await rename(temp, target);
+		published = true;
 	} finally {
-		if (!publish) await rm(temp, { force: true });
+		if (!published) await rm(temp, { force: true }).catch(() => {});
 	}
-	if (publish) await rename(temp, target);
 }
 
 export async function loadStoredTask(dir: string, id: string): Promise<StoredTask | undefined> {

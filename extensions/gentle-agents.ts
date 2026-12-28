@@ -2481,7 +2481,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
 		try { return await reconcileInterrupted(tasksDir, stored, reconciledTask, owns); }
-		catch { return owns() ? { task: reconciledTask, thread: stored.thread } : undefined; }
+		catch { return undefined; }
 	};
 
 	// Tasks from earlier sessions come back from disk on demand.

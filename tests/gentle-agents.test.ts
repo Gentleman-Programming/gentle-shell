@@ -6075,7 +6075,7 @@ test("a task that finishes before its launch save settles ends terminal on disk 
 	assert.equal(stored?.task.result, "done");
 });
 
-for (const scenario of ["completed", "replaced"] as const) {
+for (const scenario of ["completed", "replaced", "write-failed", "missing"] as const) {
 	test(`history reconciliation cannot overwrite a stale snapshot: ${scenario}`, async (t) => {
 		const { pi, fire, tools } = fakePi();
 		const profile = liveProfile(`history-race-${scenario}`);
@@ -6098,27 +6098,52 @@ for (const scenario of ["completed", "replaced"] as const) {
 		gentleAgents(pi, {}, { ...deps().deps, agentHome: profile });
 		const { ctx } = fakeContext();
 		ctx.sessionManager.getSessionId = () => running.parentSessionId;
-		await fire("session_start", ctx, { reason: "resume" });
 		const active = scenario === "replaced" ? fakeContext().ctx : ctx;
-		if (active !== ctx) {
-			active.sessionManager.getSessionId = () => running.parentSessionId;
-			await fire("session_start", active, { reason: "new" });
+		active.sessionManager.getSessionId = () => running.parentSessionId;
+		const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+		const write = fs.writeFile;
+		const target = join(dir, "race.json");
+		let intercepted = false;
+		const fault = t.mock.method(fs, "writeFile", async (...args: Parameters<typeof write>) => {
+			if (scenario === "completed" || !String(args[0]).startsWith(`${target}.`)) return write(...args);
+			// The reconciliation owns the queue now. Change the activation before
+			// rename or simulate a separate process updating the file during I/O.
+			await write(...args);
+			if (scenario === "replaced") {
+				await fire("session_start", active, { reason: "new" });
+				intercepted = true;
+				return;
+			}
+			if (scenario === "missing") rmSync(target);
+			else writeFileSync(target, JSON.stringify({ task: done, thread }));
+			intercepted = true;
+			throw new Error("interrupted write");
+		});
+		syncBuiltinESMExports();
+		try {
+			await fire("session_start", ctx, { reason: "resume" });
+			await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx);
+			await completion;
+		} finally {
+			fault.mock.restore();
+			syncBuiltinESMExports();
 		}
-		await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, active);
-		await completion;
 		const disk = await loadStoredTask(dir, running.id);
-		if (scenario === "completed") {
-			assert.ok(completion);
+		assert.ok(store, "store captured");
+		assert.deepEqual(readdirSync(dir).filter(name => name.endsWith(".tmp")), []);
+		if (scenario === "completed") assert.ok(completion);
+		else assert.ok(intercepted, "reconciliation reached the queued write");
+		if (scenario === "completed" || scenario === "write-failed") {
 			assert.equal(disk?.task.status, TASK_STATUS.COMPLETED);
 			assert.equal(disk?.task.result, "final");
 			assert.equal(disk?.task.endedAt, 10);
 			assert.equal(disk?.task.error, null);
 			assert.deepEqual(disk?.thread.items, thread.items);
-			assert.equal(store?.get(running.id)?.result, "final");
-			assert.deepEqual(store?.thread(running.id).items, thread.items);
+			assert.equal(store.get(running.id)?.result, "final");
+			assert.deepEqual(store.thread(running.id).items, thread.items);
 		} else {
-			assert.equal(disk?.task.status, TASK_STATUS.RUNNING);
-			assert.equal(store?.get(running.id), undefined);
+			assert.equal(disk?.task.status, scenario === "missing" ? undefined : TASK_STATUS.RUNNING);
+			assert.equal(store.get(running.id), undefined);
 		}
 		await fire("session_shutdown", active);
 	});

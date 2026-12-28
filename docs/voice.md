@@ -63,9 +63,11 @@ between partial transcripts. Loud background noise can restart the countdown,
 and very quiet speech can count as silence.
 
 No voice method blocks the serial Desktop RPC channel on capture or decode.
-While recording, the worker re-decodes the accumulated audio every few seconds
-and each text so far travels as a one-shot `partial` in `voice_update` (the
-start request enables it; the TUI never does, so its behavior is unchanged).
+While recording, the worker settles the text of finished segments (see
+[Dictation session](#dictation-session)) and re-decodes only the audio after
+them every few seconds. Each text so far travels as a one-shot `partial` in
+`voice_update` (the start request enables it; the TUI never does). Partials
+pause while you are quiet and slow down when decoding is slow.
 The `voice_update` event carries the same fields as `voice_status` plus the
 one-shot `transcript` and `partial`: install progress (throttled), recording
 state changes, the recording-limit auto-stop (which delivers its transcript
@@ -95,7 +97,8 @@ limit stays at 2 minutes without changing the push-to-talk toggle. The same
 limit applies to **Start dictation** and holding Space. Changes apply when the
 next recording starts. Toggling push-to-talk keeps a valid recording limit.
 
-Longer recordings use more memory; the transcription timeout is unchanged.
+Longer terminal recordings use more memory; Desktop releases audio as its text
+settles. The transcription timeout is unchanged.
 Ten minutes is the supported setting ceiling, not a verified capture or
 transcription duration on real hardware.
 
@@ -240,13 +243,17 @@ submits the text or touches the editor; the caller decides what to do with it.
 - **Order.** So that the first words are recorded, the worker validates the
   runtime files, loads node-cpal and opens the microphone, then reports
   `recording` and verifies the model digests while recording, reading each
-  file in chunks so capture keeps running. Both live and final decoding wait
+  file in chunks so capture keeps running. The model load and every decode run
+  in the background for the same reason, one at a time. Both live and final decoding wait
   for verification. A mismatch closes capture and reports an invalid model.
 - **Desktop.** `startDesktop()` loads the recognizer on the first live or final
   decode. After a successful take, the worker keeps the recognizer in memory
   for the next take, not the recording buffer or an open microphone. Each take
-  opens a new stream and closes it before final decoding. Cancellation, failure
-  or session reset releases the worker. Short takes may still wait for verification.
+  opens a new stream and closes it before final decoding. If closing fails, as on
+  Linux devices that cannot pause, the take still delivers its transcript, but
+  the worker then exits to release the device and the next take uses a new one.
+  Cancellation, failure or session reset releases the worker. Short takes may
+  still wait for verification.
 - **Terminal.** `start()` uses a new worker for each recording. It resolves once
   the microphone opens. `stop()` waits for exit and returns `{ text, truncated }`.
   On both paths, `cancel()` (or `dispose()`) discards late results. A worker that
@@ -264,6 +271,17 @@ submits the text or touches the editor; the caller decides what to do with it.
   16 kHz in JavaScript (averaging when downsampling, linear interpolation when
   upsampling). No SoX or FFmpeg is used. Less than 0.1 seconds of audio is
   reported as empty, and a blank transcript as no speech.
+- **Segments.** No decode gets more than 10 seconds of audio. Longer audio is cut
+  at its quietest 200 ms between 5 and 10 seconds into the segment, and the
+  transcript joins the segment texts. Desktop decodes finished segments while
+  recording, so stopping decodes only the rest; the terminal decodes them all
+  after stopping. A segment that fails while recording is decoded again at the
+  end. Quiet audio is never dropped from the transcript.
+- **Dropped audio.** If the computer is too busy and capture loses audio,
+  dictation continues and the text shows `…` where 100 ms or more are missing,
+  as in `La idea es… aparezca en la pantalla`. Audio from both sides is never
+  decoded together. A loss at the very end of a recording cannot be placed, so
+  it is not marked.
 - **Errors.** The worker reports a fixed code only, and the session turns it
   into a fixed message. Native error text, file paths and environment values
   are never included, and the worker's stderr is discarded.

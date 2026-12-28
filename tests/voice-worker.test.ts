@@ -65,7 +65,7 @@ function startRequest(paths: Install, overrides: Record<string, unknown> = {}) {
 }
 
 interface FakeStream {
-	options: { config: { sampleRate: number; channels: number; sampleFormat: string }; onData(data: ArrayBufferView): void; onError(error: unknown): void; autoStart: boolean };
+	options: { config: { sampleRate: number; channels: number; sampleFormat: string }; onData(data: ArrayBufferView, info?: { frames: number; callbackTimeNs: bigint; captureTimeNs: bigint }): void; onError(error: unknown): void; autoStart: boolean };
 	closes: number;
 	close(): Promise<void>;
 }
@@ -77,17 +77,34 @@ interface FakeOptions {
 	loadError?: string;
 	recognizerError?: string;
 	decodeError?: string;
-	text?: string;
+	/** Run inside every load and decode, which stay pending until they settle. */
+	onLoad?: () => void | Promise<void>;
+	onDecode?: () => void | Promise<void>;
+	/** A function answers from the samples of the decoded wave. */
+	text?: string | ((samples: Float32Array) => string);
 }
 
 function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string, unknown> = {}) {
 	const paths = install(t);
 	const input = new EventEmitter();
+	// A failed assertion must not leave the session rescheduling partials.
+	t.after(() => input.emit("end"));
 	const messages: Array<Record<string, unknown>> = [];
 	const raw: string[] = [];
 	const loaded: string[] = [];
 	const streams: FakeStream[] = [];
 	const recognizers: Array<{ config: any; waves: Array<{ sampleRate: number; samples: Float32Array }>; decodes: number }> = [];
+	// Native work in flight: the worker may never have two loads or decodes at once.
+	const native = { inFlight: 0, most: 0 };
+	const asNative = async <T>(work: () => Promise<T>) => {
+		native.most = Math.max(native.most, ++native.inFlight);
+		try {
+			return await work();
+		} finally {
+			native.inFlight--;
+		}
+	};
+	t.after(() => assert.ok(native.most <= 1, `${native.most} native calls in flight at once`));
 	let exitCode: number | undefined;
 	const convenience = {
 		getDefaultInputDevice: () => ("device" in fake ? fake.device : { deviceId: "default-input" }),
@@ -104,21 +121,41 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 		waves: Array<{ sampleRate: number; samples: Float32Array }> = [];
 		decodes = 0;
 		constructor(config: unknown) {
-			if (fake.recognizerError) throw new Error(fake.recognizerError);
 			this.config = config;
 			recognizers.push(this);
 		}
 		createStream() {
-			return { acceptWaveform: (wave: { sampleRate: number; samples: Float32Array }) => this.waves.push(wave) };
+			const stream = {
+				samples: new Float32Array() as Float32Array,
+				acceptWaveform: (wave: { sampleRate: number; samples: Float32Array }) => {
+					this.waves.push(wave);
+					stream.samples = wave.samples;
+				},
+			};
+			return stream;
 		}
-		decode() {
-			this.decodes++;
-			if (fake.decodeError) throw new Error(fake.decodeError);
-		}
-		getResult() {
-			return { text: fake.text ?? "  hello world  " };
+		decodeAsync(stream: { samples: Float32Array }) {
+			return asNative(async () => {
+				this.decodes++;
+				await fake.onDecode?.();
+				await new Promise((resolve) => setImmediate(resolve));
+				if (fake.decodeError) throw new Error(fake.decodeError);
+				const { text } = fake;
+				return { text: typeof text === "function" ? text(stream.samples) : (text ?? "  hello world  ") };
+			});
 		}
 	}
+	// Only the non-blocking API exists here: the blocking one would stall capture.
+	const sherpa = {
+		OfflineRecognizer: {
+			createAsync: (config: unknown) => asNative(async () => {
+				await fake.onLoad?.();
+				await new Promise((resolve) => setImmediate(resolve));
+				if (fake.recognizerError) throw new Error(fake.recognizerError);
+				return new OfflineRecognizer(config);
+			}),
+		},
+	};
 	const done: Promise<void> = runVoiceWorker({
 		input,
 		write: (line: string) => {
@@ -131,7 +168,7 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 		loadModule: (file: string) => {
 			loaded.push(file);
 			if (fake.loadError) throw new Error(fake.loadError);
-			if (file === join(paths.runtimeRoot, ...SHERPA_ENTRY.split("/"))) return { OfflineRecognizer };
+			if (file === join(paths.runtimeRoot, ...SHERPA_ENTRY.split("/"))) return sherpa;
 			if ([CPAL_ENTRY, PULSE_ENTRY].some((entry) => file === join(paths.runtimeRoot, ...entry.split("/")))) return { convenience };
 			throw new Error(`unexpected module ${file}`);
 		},
@@ -142,12 +179,12 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 		...io,
 	});
 	const send = (message: unknown) => input.emit("data", `${typeof message === "string" ? message : JSON.stringify(message)}\n`);
-	const waitFor = async (predicate: () => boolean, label = "condition") => {
-		for (let i = 0; i < 500 && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
+	const waitFor = async (predicate: () => boolean, label = "condition", attempts = 500) => {
+		for (let i = 0; i < attempts && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 2));
 		assert.ok(predicate(), `timed out waiting for ${label}; messages: ${JSON.stringify(messages)}`);
 	};
 	const types = () => messages.map((message) => message.type);
-	return { paths, input, messages, raw, loaded, streams, recognizers, done, send, waitFor, types, exitCode: () => exitCode };
+	return { paths, input, messages, raw, loaded, streams, recognizers, native, done, send, waitFor, types, exitCode: () => exitCode };
 }
 
 const interleaved = (frames: number, channels: number, value: (frame: number, channel: number) => number) => {
@@ -349,24 +386,30 @@ test("reports a missing microphone, an unusable format and empty audio", async (
 // node-cpal reports stream errors as CpalError objects with a string code.
 const cpalError = (code: string, message: string) => Object.assign(new Error(message), { code });
 
-test("a buffer underrun or overrun keeps capturing and the dictation is still transcribed", async (t) => {
-	const worker = harness(t);
-	worker.send(startRequest(worker.paths));
-	await worker.waitFor(() => worker.types().includes("recording"));
-	const [stream] = worker.streams;
-	// WASAPI reports one before the first buffer on some devices; others may report one between buffers.
-	stream!.options.onError(cpalError("XRUN", "A buffer underrun or overrun occurred."));
-	stream!.options.onData(interleaved(4800, 2, () => 16384));
-	stream!.options.onError(cpalError("XRUN", "A buffer underrun or overrun occurred."));
-	stream!.options.onData(interleaved(4800, 2, () => 16384));
-	worker.send({ schema: SCHEMA, type: "stop" });
-	await worker.done;
-	assert.deepEqual(worker.types(), ["recording", "transcribing", "result"]);
-	assert.equal(worker.messages.at(-1)!.text, "hello world");
-	assert.equal(worker.recognizers[0]!.waves[0]!.samples.length, 3200);
-	assert.equal(stream!.closes, 1);
-	assert.equal(worker.exitCode(), 0);
-});
+for (const [name, code, message] of [
+	["a buffer underrun or overrun", "XRUN", "A buffer underrun or overrun occurred."],
+	["a full capture queue", "INPUT_OVERFLOW", "Input callback queue is full; audio data was dropped"],
+] as const) {
+	test(`${name} keeps capturing and the dictation is still transcribed`, async (t) => {
+		const worker = harness(t);
+		worker.send(startRequest(worker.paths));
+		await worker.waitFor(() => worker.types().includes("recording"));
+		const [stream] = worker.streams;
+		// WASAPI reports an XRUN before the first buffer on some devices; others may report one between buffers.
+		stream!.options.onError(cpalError(code, message));
+		stream!.options.onData(interleaved(4800, 2, () => 16384));
+		stream!.options.onError(cpalError(code, message));
+		stream!.options.onData(interleaved(4800, 2, () => 16384));
+		assert.equal(stream!.closes, 0, "capture stays open");
+		worker.send({ schema: SCHEMA, type: "stop" });
+		await worker.done;
+		assert.deepEqual(worker.types(), ["recording", "transcribing", "result"]);
+		assert.equal(worker.messages.at(-1)!.text, "hello world");
+		assert.equal(worker.recognizers[0]!.waves[0]!.samples.length, 3200);
+		assert.equal(stream!.closes, 1);
+		assert.equal(worker.exitCode(), 0);
+	});
+}
 
 test("any other stream error ends the session with capture", async (t) => {
 	for (const error of [cpalError("DEVICE_NOT_AVAILABLE", "The requested audio device is not available."), cpalError("OTHER", "backend failure"), new Error("no code"), undefined]) {
@@ -552,8 +595,9 @@ test("Desktop restarts the silence interval on speech and stops mid-buffer", asy
 	assert.equal(stream.closes, 1);
 	await h.done;
 	assert.deepEqual(h.types(), ["recording", "transcribing", "result"]);
-	assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "result", text: "hello world", truncated: false });
-	const samples = h.recognizers[0]!.waves[0]!.samples;
+	// Twenty seconds are decoded in three segments, which together hold all the audio.
+	assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "result", text: "hello world hello world hello world", truncated: false });
+	const samples = h.recognizers[0]!.waves.flatMap((wave) => [...wave.samples]);
 	assert.equal(samples[rate * 9], Math.fround(0.1));
 	assert.equal(samples.length, rate * 20);
 	assert.equal(samples.at(-1), 0);
@@ -615,16 +659,425 @@ test("a failing partial decode keeps the session alive until the final decode", 
 	assert.deepEqual(h.messages[h.messages.length - 1], { schema: SCHEMA, type: "error", code: "decode" });
 });
 
-test("Desktop exits instead of keeping a worker whose stream failed to close", async (t) => {
-	const h = harness(t);
-	h.send(startRequest(h.paths, { type: "start-desktop", partials: true }));
+// ---- Segmented decoding: every sample decoded once for the final text ----
+
+const RATE = 16000;
+const SPEECH = { defaults: { sampleRate: RATE, channels: 1, sampleFormat: "f32" }, formats: ["f32"] };
+
+// Audio between two times of a take, in seconds. Every sample encodes its own
+// index in the take, at a quiet level inside the gaps, so a decoded wave shows
+// exactly which samples it holds.
+const speech = (from: number, to: number, gaps: Array<[number, number]> = []) =>
+	Float32Array.from({ length: Math.round((to - from) * RATE) }, (_, at) => {
+		const index = Math.round(from * RATE) + at;
+		return gaps.some(([start, end]) => index >= start * RATE && index < end * RATE) ? index / 2 ** 30 : 0.25 + index / 2 ** 21;
+	});
+const span = (samples: Float32Array) => {
+	const index = (sample: number) => (sample >= 0.25 ? (sample - 0.25) * 2 ** 21 : sample * 2 ** 30);
+	const [first, last] = [index(samples[0]!), index(samples.at(-1)!)];
+	assert.equal(last - first + 1, samples.length, "a wave is contiguous audio");
+	return `${first}-${last}`;
+};
+// Checks that the segments behind a text are at most ten seconds each and cover
+// the take once, without gaps or overlap; returns where it was cut, in seconds.
+const cutsOf = (text: unknown, seconds: number) => {
+	const spans = String(text).split(" ").map((part) => part.split("-").map(Number) as [number, number]);
+	let next = 0;
+	for (const [first, last] of spans) {
+		assert.equal(first, next, `contiguous segments: ${text}`);
+		assert.ok(last - first + 1 <= RATE * 10, `segments of at most ten seconds: ${text}`);
+		next = last + 1;
+	}
+	assert.equal(next, seconds * RATE, `every sample is covered: ${text}`);
+	return spans.slice(1).map(([first]) => first / RATE);
+};
+const assertCutInside = (cuts: number[], gaps: Array<[number, number]>) => {
+	assert.equal(cuts.length, gaps.length, `cuts: ${cuts}`);
+	for (const [i, [start, end]] of gaps.entries()) assert.ok(cuts[i]! > start && cuts[i]! < end, `cut ${cuts[i]} inside ${start}-${end}`);
+};
+const GAPS: Array<[number, number]> = [[7, 7.4], [14, 14.4], [21, 21.4]];
+
+async function segmented(t: test.TestContext, fake: FakeOptions = {}, overrides: Record<string, unknown> = { type: "start-desktop", partials: true }) {
+	const h = harness(t, { ...SPEECH, text: span, ...fake });
+	const start = startRequest(h.paths, overrides);
+	h.send(start);
 	await h.waitFor(() => h.types().includes("recording"));
-	h.streams[0]!.options.onData(interleaved(6000, 2, () => 1000));
-	h.streams[0]!.close = async () => { throw new Error("private device detail"); };
-	h.send({ schema: SCHEMA, type: "stop" });
+	const partials = () => h.messages.filter((message) => message.type === "partial").map((message) => message.text);
+	const stop = async () => {
+		h.send({ schema: SCHEMA, type: "stop" });
+		await h.waitFor(() => ["result", "error"].includes(String(h.types().at(-1))), "the final message");
+		return h.messages.at(-1)!;
+	};
+	return { h, start, partials, stop };
+}
+
+test("a take without partials is decoded at stop in segments cut in the quiet gaps", async (t) => {
+	const { h, stop } = await segmented(t, {}, {});
+	h.streams[0]!.options.onData(speech(0, 25, GAPS));
+	const result = await stop();
+	assertCutInside(cutsOf(result.text, 25), GAPS);
+	assert.equal(result.truncated, false);
+	assert.equal(h.recognizers[0]!.waves.length, 4);
 	await h.done;
-	assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "error", code: "capture" });
-	assert.equal(h.exitCode(), 1);
+	assert.equal(h.exitCode(), 0);
+});
+
+test("a long live take settles one segment per event loop turn and stop decodes only the rest", async (t) => {
+	let turns = 0;
+	const seen: number[] = [];
+	const { h, partials, stop } = await segmented(t, { onDecode: () => {
+		seen.push(turns);
+		setImmediate(() => turns++);
+	} });
+	const { onData } = h.streams[0]!.options;
+	onData(speech(0, 5, GAPS));
+	await h.waitFor(() => partials().length === 1, "the first partial", 4000);
+	assert.deepEqual(cutsOf(partials()[0], 5), []);
+	onData(speech(5, 25, GAPS));
+	await h.waitFor(() => partials().length === 2, "a partial that caught up", 4000);
+	assertCutInside(cutsOf(partials()[1], 25), GAPS);
+	assert.equal(new Set(seen).size, seen.length, "the event loop runs between decodes");
+	onData(speech(25, 26));
+
+	const { waves } = h.recognizers[0]!;
+	const before = waves.length;
+	const result = await stop();
+	const cuts = cutsOf(result.text, 26);
+	assertCutInside(cuts, GAPS);
+	assert.deepEqual(waves.slice(before).map((wave) => wave.samples.length), [Math.round((26 - cuts.at(-1)!) * RATE)], "settled audio is not decoded again");
+	assert.ok(waves.every((wave) => wave.samples.length <= RATE * 10));
+});
+
+test("a segment that fails to settle while recording is decoded again at stop", async (t) => {
+	let failures = 0;
+	let broken = true;
+	const { h, partials, stop } = await segmented(t, { onDecode: () => {
+		if (!broken) return;
+		failures++;
+		throw new Error("boom");
+	} });
+	h.streams[0]!.options.onData(speech(0, 12, [GAPS[0]!]));
+	await h.waitFor(() => failures === 1, "a failed settle", 4000);
+	assert.deepEqual(h.types(), ["recording"]);
+	broken = false;
+	const result = await stop();
+	assertCutInside(cutsOf(result.text, 12), [GAPS[0]!]);
+	assert.deepEqual(partials(), []);
+});
+
+test("quiet audio adds no partial decode but still reaches the final text", async (t) => {
+	const { h, partials, stop } = await segmented(t);
+	const { onData } = h.streams[0]!.options;
+	onData(speech(0, 3));
+	await h.waitFor(() => partials().length === 1, "the first partial", 4000);
+	onData(speech(3, 6, [[3, 6]]));
+	await new Promise((resolve) => setTimeout(resolve, 3200));
+	assert.equal(h.recognizers[0]!.decodes, 1);
+	onData(speech(6, 8));
+	await h.waitFor(() => partials().length === 2, "a partial once speech resumes", 4000);
+	assert.deepEqual(cutsOf(partials()[1], 8), []);
+	onData(speech(8, 9, [[8, 9]]));
+	assert.deepEqual(cutsOf((await stop()).text, 9), []);
+});
+
+test("a slow partial decode delays the next one by as long as it took", async (t) => {
+	const slowMs = 2200;
+	const started: number[] = [];
+	const { h, partials } = await segmented(t, { onDecode: async () => {
+		started.push(performance.now());
+		if (started.length === 1) await new Promise((resolve) => setTimeout(resolve, slowMs));
+	} });
+	h.streams[0]!.options.onData(speech(0, 3));
+	await h.waitFor(() => partials().length === 1, "the slow partial", 4000);
+	h.streams[0]!.options.onData(speech(3, 6));
+	await h.waitFor(() => partials().length === 2, "the next partial", 4000);
+	assert.ok(started[1]! - started[0]! >= slowMs * 2 - 5, `waited ${started[1]! - started[0]! - slowMs} ms`);
+});
+
+test("a warm Desktop worker starts its next take without the settled text or audio", async (t) => {
+	const { h, start, partials, stop } = await segmented(t);
+	h.streams[0]!.options.onData(speech(0, 12, GAPS));
+	await h.waitFor(() => partials().length === 1, "a partial after settling", 4000);
+	assertCutInside(cutsOf((await stop()).text, 12), [GAPS[0]!]);
+	h.send(start);
+	await h.waitFor(() => h.streams.length === 2 && h.types().at(-1) === "recording");
+	h.streams[1]!.options.onData(speech(0, 4));
+	await h.waitFor(() => partials().length === 2, "a partial of the second take", 4000);
+	assert.deepEqual(cutsOf(partials()[1], 4), []);
+	assert.deepEqual(cutsOf((await stop()).text, 4), []);
+	assert.equal(h.recognizers.length, 1);
+});
+
+// ---- Capture keeps running while a load or decode is in flight ----
+
+// Holds native calls until the test releases or fails them.
+function held() {
+	const calls: Array<{ resolve(): void; reject(error: Error): void }> = [];
+	let open = false;
+	const hook = () => (open ? undefined : new Promise<void>((resolve, reject) => calls.push({ resolve, reject })));
+	const release = () => {
+		open = true;
+		for (const call of calls) call.resolve();
+	};
+	return { calls, hook, release };
+}
+
+test("audio captured during a pending partial is kept and reported by the next one", async (t) => {
+	const decode = held();
+	const { h, partials, stop } = await segmented(t, { onDecode: decode.hook });
+	h.streams[0]!.options.onData(speech(0, 3));
+	await h.waitFor(() => decode.calls.length === 1, "a pending partial", 4000);
+	h.streams[0]!.options.onData(speech(3, 6));
+	decode.release();
+	await h.waitFor(() => partials().length === 2, "a partial with the newer audio", 4000);
+	assert.deepEqual(partials().map((text, i) => cutsOf(text, [3, 6][i]!)), [[], []]);
+	assert.deepEqual(cutsOf((await stop()).text, 6), []);
+});
+
+test("audio captured during a pending settle is kept and reaches the final text", async (t) => {
+	const decode = held();
+	const { h, partials, stop } = await segmented(t, { onDecode: decode.hook });
+	h.streams[0]!.options.onData(speech(0, 12, GAPS));
+	await h.waitFor(() => decode.calls.length === 1, "a pending settle", 4000);
+	h.streams[0]!.options.onData(speech(12, 16, GAPS));
+	decode.release();
+	await h.waitFor(() => partials().length === 1, "a partial after the settle", 4000);
+	assertCutInside(cutsOf(partials()[0], 16), [GAPS[0]!]);
+	assertCutInside(cutsOf((await stop()).text, 16), [GAPS[0]!]);
+});
+
+for (const outcome of ["completes", "fails"]) {
+	test(`stop waits for a pending settle that ${outcome} and its audio is transcribed once`, async (t) => {
+		const decode = held();
+		const { h, stop } = await segmented(t, { onDecode: decode.hook });
+		h.streams[0]!.options.onData(speech(0, 12, GAPS));
+		await h.waitFor(() => decode.calls.length === 1, "a pending settle", 4000);
+		const stopped = stop();
+		await settle();
+		assert.deepEqual(h.types(), ["recording", "transcribing"]);
+		assert.equal(h.streams[0]!.closes, 1, "the microphone closes without waiting");
+		assert.equal(decode.calls.length, 1, "no second decode while one is in flight");
+		if (outcome === "fails") decode.calls[0]!.reject(new Error("boom"));
+		decode.release();
+		assertCutInside(cutsOf((await stopped).text, 12), [GAPS[0]!]);
+		assert.equal(h.recognizers[0]!.decodes, outcome === "fails" ? 3 : 2);
+	});
+}
+
+test("stop during a pending partial drops it, and the next take waits for the native work to end", async (t) => {
+	const decode = held();
+	const { h, start, partials, stop } = await segmented(t, { onDecode: decode.hook });
+	h.streams[0]!.options.onData(speech(0, 3));
+	await h.waitFor(() => decode.calls.length === 1, "a pending partial", 4000);
+	const stopped = stop();
+	await settle();
+	assert.deepEqual(h.types(), ["recording", "transcribing"], "no result, so no next take, while work is in flight");
+	assert.equal(decode.calls.length, 1);
+	decode.release();
+	assert.deepEqual(cutsOf((await stopped).text, 3), []);
+	assert.equal(h.native.inFlight, 0);
+	assert.deepEqual(partials(), []);
+	h.send(start);
+	await h.waitFor(() => h.streams.length === 2 && h.types().at(-1) === "recording");
+	h.streams[1]!.options.onData(speech(0, 2));
+	assert.deepEqual(cutsOf((await stop()).text, 2), []);
+	assert.equal(h.recognizers.length, 1);
+});
+
+test("stop during a pending load skips the partial and transcribes with that recognizer", async (t) => {
+	const load = held();
+	const { h, partials, stop } = await segmented(t, { onLoad: load.hook });
+	h.streams[0]!.options.onData(speech(0, 3));
+	await h.waitFor(() => load.calls.length === 1, "a pending load", 4000);
+	const stopped = stop();
+	await settle();
+	load.release();
+	assert.deepEqual(cutsOf((await stopped).text, 3), []);
+	assert.deepEqual(partials(), []);
+	assert.deepEqual(h.recognizers.map((recognizer) => recognizer.decodes), [1]);
+});
+
+for (const [phase, action] of [["load", "cancel"], ["decode", "cancel"], ["final decode", "cancel"], ["decode", "stdin close"], ["load", "capture error"]] as const) {
+	test(`${action} during a pending ${phase} closes capture at once and ignores the late result`, async (t) => {
+		const work = held();
+		const { h } = await segmented(t, phase === "load" ? { onLoad: work.hook } : { onDecode: work.hook });
+		// Twelve seconds have a segment to settle, three only a partial.
+		h.streams[0]!.options.onData(speech(0, action === "capture error" ? 12 : 3));
+		if (phase === "final decode") h.send({ schema: SCHEMA, type: "stop" });
+		await h.waitFor(() => work.calls.length === 1, `a pending ${phase}`, 4000);
+		if (action === "cancel") h.send({ schema: SCHEMA, type: "cancel" });
+		else if (action === "stdin close") h.input.emit("end");
+		else h.streams[0]!.options.onError(cpalError("DEVICE_NOT_AVAILABLE", "gone"));
+		await h.done;
+		assert.equal(h.native.inFlight, 1, "ended without waiting for the native work");
+		assert.equal(h.streams[0]!.closes, 1);
+		work.release();
+		await settle();
+		const expected = [{ schema: SCHEMA, type: "recording" }, ...(phase === "final decode" ? [{ schema: SCHEMA, type: "transcribing" }] : []), ...(action === "capture error" ? [{ schema: SCHEMA, type: "error", code: "capture" }] : [])];
+		assert.deepEqual(h.messages, expected);
+		assert.equal(h.exitCode(), action === "capture error" ? 1 : 0);
+		assert.equal(h.recognizers[0]!.decodes, phase === "load" ? 0 : 1, "no decode starts after the end");
+	});
+}
+
+// ---- Dropped audio is marked with an ellipsis ----
+
+// A buffer of the take between two times, in seconds, delivered with the time
+// it was captured; `lost` is how much audio was dropped before it so far.
+const buffer = (from: number, to: number, lost = 0) => {
+	const captureTimeNs = BigInt(Math.round((100 + from + lost) * 1e9));
+	const data = speech(from, to);
+	return [data, { frames: data.length, callbackTimeNs: captureTimeNs, captureTimeNs }] as const;
+};
+const range = (from: number, to: number) => `${Math.round(from * RATE)}-${Math.round(to * RATE) - 1}`;
+const overflow = () => cpalError("INPUT_OVERFLOW", "Input callback queue is full; audio data was dropped");
+
+test("dropped audio is marked where it is missing, even when the error arrives before older buffers", async (t) => {
+	const { h, partials, stop } = await segmented(t);
+	const { onData, onError } = h.streams[0]!.options;
+	onData(...buffer(0, 2));
+	onError(overflow());
+	onData(...buffer(2, 5));
+	onData(...buffer(5, 8, 1));
+	await h.waitFor(() => partials().length === 1, "a partial", 4000);
+	// The ranges also show that no decode holds audio from both sides.
+	const text = `${range(0, 5)}… ${range(5, 8)}`;
+	assert.deepEqual(partials(), [text]);
+	assert.deepEqual(await stop(), { schema: SCHEMA, type: "result", text, truncated: false });
+});
+
+test("the live text shows the marker when only quiet audio follows the drop", async (t) => {
+	const { h, partials, stop } = await segmented(t);
+	const { onData, onError } = h.streams[0]!.options;
+	onData(...buffer(0, 2));
+	await h.waitFor(() => partials().length === 1, "a partial before the drop", 4000);
+	onError(overflow());
+	const [, info] = buffer(2, 4, 1);
+	onData(speech(2, 4, [[2, 4]]), info);
+	await h.waitFor(() => partials().length === 2, "a partial with the marker", 4000);
+	assert.equal(partials()[1], `${range(0, 2)}… ${range(2, 4)}`);
+	await stop();
+});
+
+test("terminal dictation cuts a long segment before dropped audio and marks only the drop", async (t) => {
+	const { h, stop } = await segmented(t, {}, {});
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 12));
+	onData(...buffer(12, 14, 0.1));
+	const text = String((await stop()).text);
+	assert.match(text, new RegExp(`^0-\\d+ \\d+-${12 * RATE - 1}… ${range(12, 14)}$`));
+	cutsOf(text.replace("…", ""), 14);
+});
+
+test("consecutive drops with no text between them give one marker", async (t) => {
+	const { h, stop } = await segmented(t, {}, {});
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 2));
+	onData(...buffer(2, 2.05, 1));
+	onData(...buffer(2.05, 4, 2));
+	assert.equal((await stop()).text, `${range(0, 2)}… ${range(2.05, 4)}`);
+});
+
+test("the marker replaces the punctuation the model puts at the cut", async (t) => {
+	const { h, stop } = await segmented(t, { text: (samples) => (samples.length === RATE * 2 ? "La idea es." : "aparezca en la pantalla.") }, {});
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 2));
+	onData(...buffer(2, 5, 1));
+	assert.equal((await stop()).text, "La idea es… aparezca en la pantalla.");
+});
+
+for (const [name, code, jump] of [["a time jump without an overflow", "XRUN", 1], ["an overflow without a time jump", "INPUT_OVERFLOW", 0.09]] as const) {
+	test(`${name} marks nothing`, async (t) => {
+		const { h, stop } = await segmented(t, {}, {});
+		const { onData, onError } = h.streams[0]!.options;
+		onError(cpalError(code, "some audio was dropped"));
+		onData(...buffer(0, 2));
+		onData(...buffer(2, 4, jump));
+		assert.equal((await stop()).text, range(0, 4));
+	});
+}
+
+test("a take with dropped audio and no words is still empty", async (t) => {
+	const { h, stop } = await segmented(t, { text: "" }, {});
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 2));
+	onData(...buffer(2, 4, 1));
+	assert.equal((await stop()).text, "");
+	assert.equal(h.recognizers[0]!.decodes, 2, "each side is decoded on its own");
+});
+
+test("a segment that fails before dropped audio is decoded again and marked once", async (t) => {
+	let failures = 0;
+	let broken = true;
+	const { h, stop } = await segmented(t, { onDecode: () => {
+		if (!broken) return;
+		failures++;
+		throw new Error("boom");
+	} });
+	const { onData, onError } = h.streams[0]!.options;
+	onError(overflow());
+	onData(...buffer(0, 3));
+	onData(...buffer(3, 6, 1));
+	await h.waitFor(() => failures === 1, "a failed settle", 4000);
+	broken = false;
+	assert.equal((await stop()).text, `${range(0, 3)}… ${range(3, 6)}`);
+});
+
+test("the next warm take starts without the overflow of the previous one", async (t) => {
+	const { h, start, stop } = await segmented(t);
+	h.streams[0]!.options.onError(overflow());
+	h.streams[0]!.options.onData(...buffer(0, 2));
+	h.streams[0]!.options.onData(...buffer(2, 4, 1));
+	assert.equal((await stop()).text, `${range(0, 2)}… ${range(2, 4)}`);
+	h.send(start);
+	await h.waitFor(() => h.streams.length === 2 && h.types().at(-1) === "recording");
+	h.streams[1]!.options.onData(...buffer(0, 2));
+	h.streams[1]!.options.onData(...buffer(2, 4, 1));
+	assert.equal((await stop()).text, range(0, 4));
+	assert.equal(h.recognizers.length, 1);
+});
+
+for (const [type, error] of [
+	["start-desktop", Object.assign(new Error("Device does not support pausing"), { code: "UNSUPPORTED_OPERATION" })],
+	["start-desktop", new Error("private device detail")],
+	["start", new Error("private device detail")],
+] as const) {
+	test(`${type} delivers the take, then exits, when its stream failed to close: ${error.message}`, async (t) => {
+		const late = () => h.streams[0]!.options.onData(interleaved(6000, 2, () => 1000));
+		const h = harness(t, { onLoad: late });
+		h.send(startRequest(h.paths, { type }));
+		await h.waitFor(() => h.types().includes("recording"));
+		h.streams[0]!.options.onData(interleaved(6000, 2, () => 1000));
+		// The device keeps delivering audio around the failed close.
+		h.streams[0]!.close = async () => {
+			late();
+			throw error;
+		};
+		h.send({ schema: SCHEMA, type: "stop" });
+		await h.waitFor(() => h.exitCode() !== undefined, "the worker to exit");
+		assert.deepEqual(h.messages, [
+			{ schema: SCHEMA, type: "recording" },
+			{ schema: SCHEMA, type: "transcribing" },
+			{ schema: SCHEMA, type: "result", text: "hello world", truncated: false },
+		]);
+		assert.equal(h.exitCode(), 0);
+		assert.deepEqual(h.recognizers[0]!.waves.map((wave) => wave.samples.length), [2000], "late audio is not transcribed");
+	});
+}
+
+test("cancelling Desktop stays silent when the stream fails to close", async (t) => {
+	const h = harness(t);
+	h.send(startRequest(h.paths, { type: "start-desktop" }));
+	await h.waitFor(() => h.types().includes("recording"));
+	h.streams[0]!.close = async () => { throw new Error("private device detail"); };
+	h.send({ schema: SCHEMA, type: "cancel" });
+	await h.done;
+	assert.deepEqual(h.types(), ["recording"]);
+	assert.equal(h.exitCode(), 0);
 });
 
 test("a warm Desktop worker still rejects a changed model before decoding again", async (t) => {

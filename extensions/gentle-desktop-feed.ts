@@ -240,7 +240,7 @@ export function createDesktopFeedExtension(options: DesktopFeedOptions = {}) {
 			const dialog = dialogs[dialogs.length - 1];
 			if (dialog) return pendingDialog(dialog);
 			if (session.uiPrompt) return session.uiPrompt;
-			// A blocker with no content of its own (review consent, a guarded command):
+			// A blocker with no content of its own (a review authorization, a guarded command):
 			// the desktop shows its label and answers through the terminal (T7).
 			if (session.blocked > 0 && session.blockedLabel) return pendingPrompt("consent", session.blockedLabel, undefined, session.blockedAt);
 			return undefined;

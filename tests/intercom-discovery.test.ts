@@ -86,12 +86,12 @@ test("reading tailscale: a missing binary, a failing one or one that hangs past 
 });
 
 /** Machine B (or an impostor): a real daemon on 127.0.0.1 with its own TLS identity, and a pairing waiting. */
-async function daemonWithPairing() {
+async function daemonWithPairing(name?: string) {
 	const root = tempDir();
 	const agentHome = join(root, "agent"), configHome = join(root, "config");
 	const socket = await intercomDaemonSocket(agentHome);
 	cleanups.push(() => rmSync(dirname(socket), { recursive: true, force: true }));
-	const daemon = await startIntercomDaemon({ agentHome, configHome, host: "127.0.0.1", port: 0 });
+	const daemon = await startIntercomDaemon({ agentHome, configHome, host: "127.0.0.1", port: 0, ...(name === undefined ? {} : { name }) });
 	cleanups.push(() => daemon.close());
 	const pairing = daemon.pairing.start();
 	return { daemon, pairing };
@@ -181,7 +181,6 @@ test("A given an address does not read Tailscale; a dismissed device list or por
 	const given = scriptedUi({ inputs: [undefined] });
 	assert.equal((await runIntercomLinkFlow({ agentHome: join(tempDir(), "agent-a"), ui: given.ui, address: "127.0.0.1:1", tailnet: counted })).status, "cancelled");
 	assert.equal(read, 0);
-	assert.equal(given.titles[0], "Name for 127.0.0.1:1 on this machine (Enter for peer-127-0-0-1) | Enter keeps peer-127-0-0-1");
 	for (const script of [{ pick: () => undefined }, { pick: (options: string[]) => options[0], inputs: [undefined] }]) {
 		const { ui } = scriptedUi(script);
 		assert.equal((await runIntercomLinkFlow({ agentHome: join(tempDir(), "agent-a"), ui, tailnet: counted })).status, "cancelled");
@@ -196,12 +195,59 @@ test("A cannot reach B's address: the failure keeps its prefix, hints at serving
 	const port = (free.address() as { port: number }).port;
 	await new Promise<void>((resolve) => free.close(() => resolve()));
 	const agentHome = join(tempDir(), "agent-a");
-	const { ui } = scriptedUi({ inputs: ["workbox"], code: "ABCD-EFGH" });
+	const { ui, titles } = scriptedUi({ inputs: ["workbox"], code: "ABCD-EFGH" });
 	assert.deepEqual(await runIntercomLinkFlow({ agentHome, ui, address: `127.0.0.1:${port}` }), {
 		status: "failed",
-		text: `Pairing failed: workbox could not be reached; check that it is serving intercom and that its firewall and, on Tailscale, the tailnet ACL allow TCP port ${port}.`,
+		text: `Pairing failed: peer-127-0-0-1 could not be reached; check that it is serving intercom and that its firewall and, on Tailscale, the tailnet ACL allow TCP port ${port}.`,
 	});
 	assert.deepEqual(readIntercomPeers(agentHome), { status: "missing" });
+	assert.deepEqual(titles, [], "B's name comes with its answer, so the name is asked only once B answered");
+});
+
+// #3664 W6 T16 (S15): B answers the redeem with its own machine name, and A's name prompt offers it instead of a
+// name made from the address; the owner may still type another.
+test("A's name prompt defaults to the name B sends, and the owner may still type another", async () => {
+	for (const [typed, stored] of [["", "tars"], [" devbox ", "devbox"]] as const) {
+		const b = await daemonWithPairing("tars");
+		const agentHome = join(tempDir(), "agent-a");
+		const { ui, titles } = scriptedUi({ inputs: [typed], code: b.pairing.code, onWords: () => b.daemon.pairing.confirm(b.pairing.id) });
+		assert.deepEqual(await runIntercomLinkFlow({ agentHome, ui, address: `127.0.0.1:${b.daemon.port}` }), { status: "linked", text: `Linked to ${stored}.` });
+		assert.equal(titles[0], `Name for 127.0.0.1:${b.daemon.port} on this machine (Enter for tars) | Enter keeps tars`);
+		assert.match(titles[1]!, new RegExp(`^Do these words match the screen of ${stored}\\?`));
+		const read = readIntercomPeers(agentHome);
+		assert.deepEqual(read.status === "valid" && read.config.peers.map((peer) => [peer.name, peer.tlsFingerprint]), [[stored, b.daemon.fingerprint]]);
+	}
+});
+
+// #3664 W6 T16 (S15): the name crosses the network, so A takes it only when it is a plain peer name.
+test("a name B sends that is not a plain peer name is ignored: A offers the name it offered before", async () => {
+	for (const hostile of ["../etc", "tars\u001b[31m", "tars\u202e", "\u200btars", "two words", "n".repeat(33), "", 42]) {
+		const b = await daemonWithPairing(hostile as string);
+		const agentHome = join(tempDir(), "agent-a");
+		const { ui, titles } = scriptedUi({ inputs: [""], code: b.pairing.code, onWords: () => b.daemon.pairing.confirm(b.pairing.id) });
+		assert.deepEqual(await runIntercomLinkFlow({ agentHome, ui, address: `127.0.0.1:${b.daemon.port}` }), { status: "linked", text: "Linked to peer-127-0-0-1." }, JSON.stringify(hostile));
+		assert.equal(titles[0], "Name for 127.0.0.1:" + b.daemon.port + " on this machine (Enter for peer-127-0-0-1) | Enter keeps peer-127-0-0-1");
+		const read = readIntercomPeers(agentHome);
+		assert.deepEqual(read.status === "valid" && read.config.peers.map((peer) => peer.name), ["peer-127-0-0-1"]);
+	}
+});
+
+// #3664 W6 T16: the name is asked once B answered; a name that is not a plain peer name is asked again, and a dismissed
+// prompt ends the pairing on both machines with nothing saved.
+test("A asks again for a name that is not a plain peer name, and a dismissed name prompt rejects the pairing", async () => {
+	const b = await daemonWithPairing("tars");
+	const agentHome = join(tempDir(), "agent-a");
+	const { ui, titles } = scriptedUi({ inputs: ["two words", "devbox"], code: b.pairing.code, onWords: () => b.daemon.pairing.confirm(b.pairing.id) });
+	assert.deepEqual(await runIntercomLinkFlow({ agentHome, ui, address: `127.0.0.1:${b.daemon.port}` }), { status: "linked", text: "Linked to devbox." });
+	assert.equal(titles[1], `Use 1-32 letters, digits, dots, dashes, or underscores. Name for 127.0.0.1:${b.daemon.port} on this machine (Enter for tars) | Enter keeps tars`);
+
+	const again = await daemonWithPairing("tars");
+	const other = join(tempDir(), "agent-a");
+	const dismissed = scriptedUi({ inputs: [undefined], code: again.pairing.code });
+	assert.deepEqual(await runIntercomLinkFlow({ agentHome: other, ui: dismissed.ui, address: `127.0.0.1:${again.daemon.port}` }), { status: "cancelled", text: "Pairing cancelled; nothing was saved." });
+	assert.deepEqual(readIntercomPeers(other), { status: "missing" });
+	assert.equal(again.daemon.pairing.status(again.pairing.id)?.state, "rejected", "B hears that A ended the pairing");
+	assert.deepEqual(again.daemon.auth.listDevices(), []);
 });
 
 /** B with no daemon yet: `serve` records the address and starts a real daemon on loopback, as the spawned one would. */

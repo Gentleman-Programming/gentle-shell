@@ -19,12 +19,12 @@ import {
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import gentleAgents, { type AgentsDeps, type SessionTransportFactory } from "../extensions/gentle-agents.ts";
-import { runIntercom } from "../lib/intercom-cli.ts";
+import { intercomMachineName, runIntercom } from "../lib/intercom-cli.ts";
 import desktopRpc from "../extensions/gentle-desktop-rpc.ts";
 import { DESKTOP_RPC_COMMAND, DESKTOP_RPC_SCHEMA } from "../lib/desktop-rpc.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { DesktopIntercomSessionBridge } from "../lib/desktop-intercom-session.ts";
-import { intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
+import { intercomDaemonSocket, intercomDevicesFile, setDeviceTrust, startIntercomDaemon } from "../lib/intercom-daemon.ts";
 import { INTERCOM_INBOX_LABEL, INTERCOM_REPLY_HINT, INTERCOM_TRUSTED_LABEL } from "../lib/intercom-inbox-read.ts";
 import { connectIntercomLocal, INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomReadLine } from "../lib/intercom-local-ipc.ts";
 import { readIntercomPeers, writeIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
@@ -1020,6 +1020,20 @@ test("B with no daemon serving: pair asks for the address, refuses a bad one, st
 	assert.equal(daemon!.pairing.endpoint.waiting(), false, "the cancelled code is gone");
 });
 
+test("B is told that a machine linking again replaces the credential it holds, before confirming and after", { timeout: BOUND_MS * 6 }, async (t) => {
+	const { a, b, aUi, bUi, daemon } = await pairingHosts(t, { words: "match" }, { words: "match", inputs: ["workbox"] });
+	const earlier = daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, intercomMachineName());
+	assert.ok(!("error" in earlier));
+	const paired = b.session.prompt("/gentle:intercom pair");
+	const { code, address } = await bUi.codeShown;
+	aUi.setCode(code);
+	await a.session.prompt(`/gentle:intercom link ${address}`);
+	await paired;
+	assert.ok(bUi.titles.some((title) => title.startsWith(`${intercomMachineName()} wants to link to this machine. This replaces the credential it already holds here. Do these words match its screen?`)), bUi.titles.join("\n---\n"));
+	assert.equal(bUi.notes.at(-1), `Linked with ${intercomMachineName()}. The credential it held before was revoked; if you trusted it, trust it again. Run /gentle:intercom on <alias> so it can reach this session.`);
+	assert.deepEqual(daemon.auth.listDevices().map((device) => [device.name, device.id === earlier.device.id]), [[intercomMachineName(), false]]);
+});
+
 // #3664 W6 T14 S13: the code screen says where this machine serves, and the owner can move a serve a session started.
 test("B with a serve already running: the code screen shows where it serves, and another address stops that serve and starts one there (S13)", { timeout: BOUND_MS * 6 }, async (t) => {
 	const bUi = pairUi({ inputs: ["127.0.0.1:47124"], changeAddress: true });
@@ -1163,7 +1177,7 @@ async function hostWithoutDaemon(t: TestContext, script: { inputs: Array<string 
 		rmSync(dirname(socket), { recursive: true, force: true });
 	});
 	const toolOn = () => host.session.getActiveToolNames().includes("intercom_read");
-	return { host, notes, asked, served, daemons, toolOn };
+	return { host, notes, asked, served, daemons, configHome, toolOn };
 }
 
 test("/gentle:intercom on with no daemon asks for the address as pairing does, starts serve there, and turns on (S14)", { timeout: BOUND_MS * 4 }, async (t) => {
@@ -1176,6 +1190,22 @@ test("/gentle:intercom on with no daemon asks for the address as pairing does, s
 	assert.match(notes.find((note) => note.startsWith("Intercom on")) ?? notes.join("\n"), /^Intercom on as Backend \(activation [0-9a-f-]{36}\)\. /);
 	assert.equal(toolOn(), true);
 	assert.equal(notes.filter((note) => note.startsWith("Permission prompts are off in this session (yolo)")).length, 1, "the YOLO warning stays");
+});
+
+test("a trusted machine wakes a session whose own on started the serve", { timeout: BOUND_MS * 4 }, async (t) => {
+	const { host, daemons, configHome } = await hostWithoutDaemon(t, { inputs: [""] });
+	await host.session.prompt("/gentle:intercom on Backend");
+	const [daemon] = daemons;
+	const held = daemon!.auth.redeem(daemon!.auth.mintPairingCode(["intercom"]).code, "peer");
+	assert.ok(!("error" in held));
+	setDeviceTrust(intercomDevicesFile(configHome), held.device.id, true);
+	const peer = { name: "workbox", host: "127.0.0.1", port: daemon!.port, tlsFingerprint: daemon!.fingerprint, token: held.token };
+	const listed = await listRemoteIntercomActivations(peer);
+	assert.ok(listed.status === "ok");
+	host.reply(fauxAssistantMessage("seen"));
+	assert.equal((await sendRemoteIntercomMessage({ peer, to: listed.activations[0]!.activationId, text: "wake up" })).status, "admitted");
+	await host.until("the trusted message", () => incoming(host).length === 1 && host.session.isIdle);
+	assert.match(incoming(host)[0]!.content, /wake up/);
 });
 
 test("/gentle:intercom on with no daemon: a cancelled address prompt or a refused alias starts nothing and stays off (S14)", { timeout: BOUND_MS * 4 }, async (t) => {

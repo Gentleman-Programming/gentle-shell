@@ -7,9 +7,8 @@ import { PANEL_ROW_INDENT, renderPanelHeader, renderPanelRow, type PanelSummary 
 import { effectiveKey, type KeymapBindings } from "./keymaps.ts";
 
 // Gentle Todo: the task list the model keeps while it works. Everything here
-// is pure. The state lives in the session branch (every tool result carries
-// the full snapshot), and staleness is how many turns passed since the last
-// write while tasks are still open.
+// is pure. Mutations append state snapshots to the session branch, and
+// staleness is how many turns passed since the last write while tasks are open.
 
 export const TODO_STATUS = {
 	PENDING: "pending",
@@ -91,6 +90,7 @@ export interface TodoRenderOptions {
 
 /** Tool results carry the snapshot under this key; the old rpiv-todo shape is read too. */
 export const TODO_DETAILS_KEY = "gentleTodo";
+export const TODO_SNAPSHOT_ENTRY = "gentle-todo-snapshot-v1";
 export const TODO_TOOL_NAME = "todo";
 export const TODO_GLYPH = "❀";
 /** Emitted on pi.events after each successful todo write; gentle-agents publishes it as session progress. */
@@ -119,6 +119,9 @@ const STATUS_ALIASES: Record<string, TodoStatus> = {
 };
 const STATUS_LIST = "pending, in_progress, blocked, done, or dropped";
 const BLOCKED_NEEDS_NOTE = "blocked needs a note naming what it waits for";
+const ID_SPACE_EXHAUSTED = "task ID space exhausted";
+// The last safe task ID may be used. Its successor is a sentinel, not a task ID.
+const EXHAUSTED_NEXT_ID = Number.MAX_SAFE_INTEGER + 1;
 const STATUS_GLYPH: Record<TodoStatus, string> = { [TODO_STATUS.PENDING]: "○", [TODO_STATUS.IN_PROGRESS]: "◐", [TODO_STATUS.BLOCKED]: "⊘", [TODO_STATUS.DONE]: "✓", [TODO_STATUS.DROPPED]: "✕" };
 const STATUS_ROLE: Record<TodoStatus, string> = { [TODO_STATUS.PENDING]: "text", [TODO_STATUS.IN_PROGRESS]: "accent", [TODO_STATUS.BLOCKED]: "text", [TODO_STATUS.DONE]: "dim", [TODO_STATUS.DROPPED]: "dim" };
 const GLYPH_ROLE: Record<TodoStatus, string> = { [TODO_STATUS.PENDING]: "muted", [TODO_STATUS.IN_PROGRESS]: "accent", [TODO_STATUS.BLOCKED]: "warning", [TODO_STATUS.DONE]: "success", [TODO_STATUS.DROPPED]: "muted" };
@@ -144,7 +147,7 @@ function parseStatus(value: unknown): TodoStatus | undefined {
 	if (typeof value !== "string") return undefined;
 	const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
 	if ((Object.values(TODO_STATUS) as string[]).includes(normalized)) return normalized as TodoStatus;
-	return STATUS_ALIASES[normalized];
+	return Object.hasOwn(STATUS_ALIASES, normalized) ? STATUS_ALIASES[normalized] : undefined;
 }
 
 function countStatus(state: TodoState, status: TodoStatus): number {
@@ -192,7 +195,8 @@ function write(state: TodoState, inputs: TodoTaskInput[], turn: number): TodoRes
 	let nextId = state.nextId;
 	for (const input of inputs) {
 		const keepId = typeof input.id === "number" && Number.isInteger(input.id) && input.id > 0 && !tasks.some((task) => task.id === input.id);
-		const id = keepId ? (input.id as number) : nextId++;
+		const id = keepId ? (input.id as number) : nextId;
+		if (!Number.isSafeInteger(id)) return { state, text: `Error: ${ID_SPACE_EXHAUSTED}`, error: ID_SPACE_EXHAUSTED };
 		nextId = Math.max(nextId, id + 1);
 		const built = buildTask(input, id);
 		if (typeof built === "string") return { state, text: `Error: ${built}`, error: built };
@@ -224,6 +228,7 @@ export function applyTodo(state: TodoState, params: TodoParams, turn: number): T
 		case TODO_ACTION.WRITE:
 			return write(state, Array.isArray(params.tasks) ? params.tasks : [], turn);
 		case TODO_ACTION.ADD: {
+			if (!Number.isSafeInteger(state.nextId)) return { state, text: `Error: ${ID_SPACE_EXHAUSTED}`, error: ID_SPACE_EXHAUSTED };
 			const built = buildTask({ title: params.title, status: params.status, note: params.note }, state.nextId);
 			if (typeof built === "string") return { state, text: `Error: ${built}`, error: built };
 			const next = { tasks: [...state.tasks, built], nextId: state.nextId + 1, updatedTurn: turn };
@@ -244,6 +249,8 @@ export function applyTodo(state: TodoState, params: TodoParams, turn: number): T
 
 interface ReplayEntry {
 	type?: string;
+	customType?: string;
+	data?: unknown;
 	message?: { role?: string; toolName?: string; isError?: boolean; details?: unknown };
 }
 
@@ -264,11 +271,33 @@ function fromRpiv(details: { tasks?: RpivTask[]; nextId?: number }): TodoState {
 	return { tasks, nextId: typeof details.nextId === "number" ? details.nextId : tasks.reduce((max, task) => Math.max(max, task.id), 0) + 1, updatedTurn: null };
 }
 
-// The last successful `todo` result on the branch is the state: ours carries
-// the snapshot under `gentleTodo`; rpiv-todo carried `tasks` + `nextId` at the top.
+function validatedTodoSnapshot(data: unknown): TodoState | undefined {
+	if (!data || typeof data !== "object") return;
+	const { tasks, nextId, updatedTurn } = data as Partial<TodoState>;
+	if (!Array.isArray(tasks) || typeof nextId !== "number" || !Number.isInteger(nextId) || nextId < 1 || nextId > EXHAUSTED_NEXT_ID) return;
+	if (updatedTurn !== null && (typeof updatedTurn !== "number" || !Number.isSafeInteger(updatedTurn) || updatedTurn < 0)) return;
+	const ids = new Set<number>();
+	const statuses = new Set<unknown>(Object.values(TODO_STATUS));
+	const result: TodoTask[] = [];
+	for (const task of tasks) {
+		if (!task || typeof task !== "object" || !Number.isSafeInteger(task.id) || task.id < 1 || task.id >= nextId || ids.has(task.id)) return;
+		if (typeof task.title !== "string" || !statuses.has(task.status) || (task.note !== undefined && typeof task.note !== "string")) return;
+		const built = buildTask(task, task.id);
+		if (typeof built === "string" || built.title !== task.title || built.note !== task.note) return;
+		ids.add(task.id);
+		result.push(built);
+	}
+	return { tasks: result, nextId, updatedTurn };
+}
+
+// Replay durable branch snapshots and the older native and rpiv tool results in branch order.
 export function replayTodo(entries: readonly unknown[]): TodoState {
 	let state = emptyTodo();
 	for (const entry of entries as ReplayEntry[]) {
+		if (entry?.type === "custom" && entry.customType === TODO_SNAPSHOT_ENTRY) {
+			state = validatedTodoSnapshot(entry.data) ?? state;
+			continue;
+		}
 		const message = entry?.message;
 		if (entry?.type !== "message" || message?.role !== "toolResult" || message.toolName !== TODO_TOOL_NAME || message.isError === true) continue;
 		const details = message.details as Record<string, unknown> | undefined;

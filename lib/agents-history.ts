@@ -72,13 +72,15 @@ export async function reconcileInterrupted(dir: string, snapshot: StoredTask, in
 	return enqueue(target, async () => {
 		if (!owns()) return undefined;
 		const readCurrent = async () => {
-			const record = await loadStoredTask(dir, snapshot.task.id);
-			return record && owns() && record.task.id === snapshot.task.id &&
+			const record = await readRecoveryTask(dir, snapshot.task.id);
+			if (!owns()) return undefined;
+			if (record === "unreadable") return "pending" as const;
+			return record && record.task.id === snapshot.task.id &&
 				record.task.parentSessionId === snapshot.task.parentSessionId && record.task.createdAt === snapshot.task.createdAt
 				? record : undefined;
 		};
 		const current = await readCurrent();
-		if (!current) return undefined;
+		if (!current || current === "pending") return current;
 		if (isFinished(current.task.status)) return current;
 		if (!isDeepStrictEqual(current, snapshot)) return undefined;
 		try {
@@ -86,6 +88,7 @@ export async function reconcileInterrupted(dir: string, snapshot: StoredTask, in
 		} catch {
 			// Never publish a synthetic failure that did not reach disk.
 			const latest = await readCurrent();
+			if (latest === "pending") return latest;
 			if (latest && isFinished(latest.task.status)) return latest;
 			return isDeepStrictEqual(latest, snapshot) ? "pending" : undefined;
 		}
@@ -111,13 +114,19 @@ async function writeTask(dir: string, target: string, task: TaskRecord, thread: 
 	}
 }
 
-export async function loadStoredTask(dir: string, id: string): Promise<StoredTask | undefined> {
+// Recovery must distinguish a removed file from a temporary loss of access.
+export async function readRecoveryTask(dir: string, id: string): Promise<StoredTask | "unreadable" | undefined> {
 	if (!SAFE_ID.test(id)) return undefined;
 	try {
-		return parseStored(await readFile(fileFor(dir, id), "utf8"));
-	} catch {
-		return undefined;
+		return parseStored(await readFile(fileFor(dir, id), "utf8")) ?? "unreadable";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException)?.code === "ENOENT" ? undefined : "unreadable";
 	}
+}
+
+export async function loadStoredTask(dir: string, id: string): Promise<StoredTask | undefined> {
+	const record = await readRecoveryTask(dir, id);
+	return record === "unreadable" ? undefined : record;
 }
 
 async function listFiles(dir: string): Promise<string[]> {

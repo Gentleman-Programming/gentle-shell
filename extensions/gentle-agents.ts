@@ -56,7 +56,7 @@ import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveS
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { isSessionOwnStart } from "../lib/session-own-start.ts";
-import { historyDir, loadHistory, loadStoredTask, pruneHistory, reconcileInterrupted, saveTask, type StoredTask } from "../lib/agents-history.ts";
+import { historyDir, loadHistory, readRecoveryTask, pruneHistory, reconcileInterrupted, saveTask, type StoredTask } from "../lib/agents-history.ts";
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
 import type { AgentsView } from "../lib/agents-view.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
@@ -836,7 +836,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// The latest resumed-session history restoration; list_tasks waits for it.
 	let sessionRestoration: Promise<void> = Promise.resolve();
 	let historyActivation = 0;
-	const pendingRecovery = new Set<string>();
+	const pendingRecovery = new Map<string, number>();
 	const recoveryNotice = (id: string) => `Task ${id}: history recovery pending. Check storage access and retry subagent_list_tasks or subagent_status.`;
 	const tasksDir = historyDir(deps.home, agentHome);
 	let ui: ExtensionContext["ui"] | undefined;
@@ -2486,7 +2486,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			const result = await reconcileInterrupted(tasksDir, stored, reconciledTask, owns);
 			if (result !== "pending") return result;
 			if (owns() && !pendingRecovery.has(stored.task.id)) {
-				pendingRecovery.add(stored.task.id);
+				pendingRecovery.set(stored.task.id, stored.task.createdAt);
 				if (pendingRecovery.size === 1) ui?.notify(recoveryNotice(stored.task.id), "warning");
 			}
 			return undefined;
@@ -2500,9 +2500,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		if (live && !restoredTaskIds.has(id)) return live;
 		const activation = historyActivation;
 		const owns = () => activation === historyActivation && !ownedTaskIds.has(id);
-		const stored = await loadStoredTask(tasksDir, id);
+		const stored = await readRecoveryTask(tasksDir, id);
 		if (!owns()) return undefined;
-		if (pendingRecovery.has(id) && (!stored || stored.task.id !== id || stored.task.parentSessionId !== activeSessionId())) {
+		if (stored === "unreadable") return live;
+		const pendingSince = pendingRecovery.get(id);
+		if (pendingSince !== undefined && (!stored || stored.task.id !== id || stored.task.parentSessionId !== activeSessionId() || stored.task.createdAt !== pendingSince)) {
 			pendingRecovery.delete(id);
 			return undefined;
 		}
@@ -3812,7 +3814,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const activation = historyActivation;
 		await sessionRestoration;
 		const sessionId = ctx.sessionManager.getSessionId() ?? "";
-		for (const id of [...pendingRecovery]) {
+		for (const id of [...pendingRecovery.keys()]) {
 			if (activation !== historyActivation || ctx.sessionManager !== sessions) break;
 			await resolveTask(id);
 		}
@@ -3825,7 +3827,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const reconciledTasks = store.list(sessionId);
 		const lines = reconciledTasks.map((task) => describeTask(task, liveTaskLines(task, false)));
 		if (activation === historyActivation && ctx.sessionManager === sessions) {
-			for (const id of pendingRecovery) lines.push(recoveryNotice(id));
+			for (const id of pendingRecovery.keys()) lines.push(recoveryNotice(id));
 		}
 		return text(lines.length ? lines.join("\n") : "No subagent tasks in this session.");
 	});

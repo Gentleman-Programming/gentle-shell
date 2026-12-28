@@ -6075,7 +6075,7 @@ test("a task that finishes before its launch save settles ends terminal on disk 
 	assert.equal(stored?.task.result, "done");
 });
 
-for (const scenario of ["completed", "replaced", "write-failed", "missing", "read-only"] as const) {
+for (const scenario of ["completed", "replaced", "write-failed", "missing", "read-only", "verify-read", "confirm-read", "retry-read"] as const) {
 	test(`history reconciliation cannot overwrite a stale snapshot: ${scenario}`, async (t) => {
 		const { pi, fire, tools } = fakePi();
 		const profile = liveProfile(`history-race-${scenario}`);
@@ -6104,6 +6104,20 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing", "rea
 		const write = fs.writeFile;
 		const target = join(dir, "race.json");
 		let intercepted = false;
+		const read = fs.readFile;
+		let readFailures = 0;
+		let confirmed = false;
+		const retryable = scenario === "read-only" || scenario.endsWith("-read");
+		const outage = t.mock.method(fs, "readFile", async (...args: Parameters<typeof read>) => {
+			if (args[0] === target && store) {
+				if (scenario === "verify-read" || (intercepted && scenario === "confirm-read") || (confirmed && scenario === "retry-read")) {
+					readFailures++;
+					throw Object.assign(new Error("temporary read failure"), { code: "EIO" });
+				}
+				if (intercepted) confirmed = true;
+			}
+			return read(...args);
+		});
 		const fault = t.mock.method(fs, "writeFile", async (...args: Parameters<typeof write>) => {
 			if (scenario === "completed" || !String(args[0]).startsWith(`${target}.`)) return write(...args);
 			// The reconciliation owns the queue now. Change the activation before
@@ -6123,7 +6137,7 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing", "rea
 		try {
 			await fire("session_start", ctx, { reason: "resume" });
 			const list = await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx);
-			if (scenario === "read-only") {
+			if (retryable) {
 				assert.match(toolText(list), /race.*recovery pending/i);
 				const status = await tools.get("subagent_status")!.execute("status", { task_id: running.id }, undefined, undefined, ctx);
 				assert.match(toolText(status), /recovery pending/i);
@@ -6131,13 +6145,15 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing", "rea
 			await completion;
 		} finally {
 			fault.mock.restore();
+			outage.mock.restore();
 			syncBuiltinESMExports();
 		}
 		const disk = await loadStoredTask(dir, running.id);
 		assert.ok(store, "store captured");
 		assert.deepEqual(readdirSync(dir).filter(name => name.endsWith(".tmp")), []);
 		if (scenario === "completed") assert.ok(completion);
-		else assert.ok(intercepted, "reconciliation reached the queued write");
+		else if (scenario !== "verify-read") assert.ok(intercepted, "reconciliation reached the queued write");
+		if (scenario.endsWith("-read")) assert.ok(readFailures > 0, "read fault reached");
 		if (scenario === "completed" || scenario === "write-failed") {
 			assert.equal(disk?.task.status, TASK_STATUS.COMPLETED);
 			assert.equal(disk?.task.result, "final");
@@ -6149,7 +6165,7 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing", "rea
 		} else {
 			assert.equal(disk?.task.status, scenario === "missing" ? undefined : TASK_STATUS.RUNNING);
 			assert.equal(store.get(running.id), undefined);
-			if (scenario === "read-only") {
+			if (retryable) {
 				const retry = await tools.get("subagent_list_tasks")!.execute("retry", {}, undefined, undefined, ctx);
 				assert.match(toolText(retry), /interrupted/);
 				assert.doesNotMatch(toolText(retry), /recovery pending/i);

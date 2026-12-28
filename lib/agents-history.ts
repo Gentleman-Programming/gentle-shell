@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { emptyThread, isFinished, type TaskRecord, type TaskThread } from "./agents-protocol.ts";
 
 // Gentle Agents history: one JSON file per finished task, written by the
@@ -50,22 +51,36 @@ function parseStored(text: string): StoredTask | undefined {
 // stale launch record land after the terminal one (#1741).
 const pendingWrites = new Map<string, Promise<void>>();
 
-export function saveTask(dir: string, task: TaskRecord, thread: TaskThread): Promise<void> {
-	let target: string;
-	try {
-		target = fileFor(dir, task.id);
-	} catch (error) {
-		return Promise.reject(error);
-	}
+function enqueue<T>(target: string, operation: () => Promise<T>): Promise<T> {
 	const previous = pendingWrites.get(target) ?? Promise.resolve();
-	const write = previous.catch(() => {}).then(() => writeTask(dir, target, task, thread));
-	const settled = write.catch(() => {});
+	const write = previous.then(operation);
+	const settled = write.then(() => {}, () => {});
 	pendingWrites.set(target, settled);
 	void settled.then(() => { if (pendingWrites.get(target) === settled) pendingWrites.delete(target); });
 	return write;
 }
 
-async function writeTask(dir: string, target: string, task: TaskRecord, thread: TaskThread): Promise<void> {
+export async function saveTask(dir: string, task: TaskRecord, thread: TaskThread): Promise<void> {
+	const target = fileFor(dir, task.id);
+	return enqueue(target, () => writeTask(dir, target, task, thread));
+}
+
+// Check inside the same process-local queue as launch and completion saves.
+// A later read outside the queue could still miss an already queued completion.
+export async function reconcileInterrupted(dir: string, snapshot: StoredTask, interrupted: TaskRecord, owns: () => boolean): Promise<StoredTask | undefined> {
+	const target = fileFor(dir, snapshot.task.id);
+	return enqueue(target, async () => {
+		if (!owns()) return undefined;
+		const current = await loadStoredTask(dir, snapshot.task.id);
+		if (!current || !owns() || current.task.id !== snapshot.task.id || current.task.parentSessionId !== snapshot.task.parentSessionId) return undefined;
+		if (isFinished(current.task.status)) return current;
+		if (!isDeepStrictEqual(current, snapshot)) return undefined;
+		await writeTask(dir, target, interrupted, snapshot.thread, owns);
+		return owns() ? { task: interrupted, thread: snapshot.thread } : undefined;
+	});
+}
+
+async function writeTask(dir: string, target: string, task: TaskRecord, thread: TaskThread, owns?: () => boolean): Promise<void> {
 	await mkdir(dir, { recursive: true });
 	const temp = `${target}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
 	// Older readers ignore workspace bindings. Keep their result view usable
@@ -73,7 +88,14 @@ async function writeTask(dir: string, target: string, task: TaskRecord, thread: 
 	const stored = task.confirmedWorkspace === undefined ? { task, thread }
 		: { task: { ...task, sessionPath: null }, thread, confirmedSessionPath: task.sessionPath };
 	await writeFile(temp, JSON.stringify(stored), "utf8");
-	await rename(temp, target);
+	// A stale activation may have lost ownership while writing the temp file.
+	let publish = !owns;
+	try {
+		if (owns) publish = owns();
+	} finally {
+		if (!publish) await rm(temp, { force: true });
+	}
+	if (publish) await rename(temp, target);
 }
 
 export async function loadStoredTask(dir: string, id: string): Promise<StoredTask | undefined> {

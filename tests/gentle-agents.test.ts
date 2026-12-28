@@ -6075,6 +6075,55 @@ test("a task that finishes before its launch save settles ends terminal on disk 
 	assert.equal(stored?.task.result, "done");
 });
 
+for (const scenario of ["completed", "replaced"] as const) {
+	test(`history reconciliation cannot overwrite a stale snapshot: ${scenario}`, async (t) => {
+		const { pi, fire, tools } = fakePi();
+		const profile = liveProfile(`history-race-${scenario}`);
+		const dir = historyDir(home, profile);
+		const running: TaskRecord = { id: "race", agent: "explore", mode: "background", prompt: "p", label: "p", cwd, parentSessionId: "owner", status: TASK_STATUS.RUNNING, createdAt: 1, startedAt: 1, endedAt: null, model: "m", thinking: undefined, sessionPath: null, error: null, result: null, lastStep: "working", lastActivityAt: 1, turns: 0, toolCalls: 0, tokens: 0, cost: 0 };
+		await saveTask(dir, running, emptyThread());
+		const done = { ...running, status: TASK_STATUS.COMPLETED, endedAt: 10, result: "final" };
+		const thread = applyTaskEvent(emptyThread(), { type: TASK_EVENT.TEXT, text: "final" });
+		let store: TaskStore | undefined;
+		let completion: Promise<void> | undefined;
+		const get = TaskStore.prototype.get;
+		t.mock.method(TaskStore.prototype, "get", function (this: TaskStore, id: string) {
+			// Resume has read the running snapshot and is checking for live tasks.
+			if (id === running.id && !store) {
+				store = this;
+				if (scenario === "completed") completion = saveTask(dir, done, thread);
+			}
+			return get.call(this, id);
+		});
+		gentleAgents(pi, {}, { ...deps().deps, agentHome: profile });
+		const { ctx } = fakeContext();
+		ctx.sessionManager.getSessionId = () => running.parentSessionId;
+		await fire("session_start", ctx, { reason: "resume" });
+		const active = scenario === "replaced" ? fakeContext().ctx : ctx;
+		if (active !== ctx) {
+			active.sessionManager.getSessionId = () => running.parentSessionId;
+			await fire("session_start", active, { reason: "new" });
+		}
+		await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, active);
+		await completion;
+		const disk = await loadStoredTask(dir, running.id);
+		if (scenario === "completed") {
+			assert.ok(completion);
+			assert.equal(disk?.task.status, TASK_STATUS.COMPLETED);
+			assert.equal(disk?.task.result, "final");
+			assert.equal(disk?.task.endedAt, 10);
+			assert.equal(disk?.task.error, null);
+			assert.deepEqual(disk?.thread.items, thread.items);
+			assert.equal(store?.get(running.id)?.result, "final");
+			assert.deepEqual(store?.thread(running.id).items, thread.items);
+		} else {
+			assert.equal(disk?.task.status, TASK_STATUS.RUNNING);
+			assert.equal(store?.get(running.id), undefined);
+		}
+		await fire("session_shutdown", active);
+	});
+}
+
 test("a resumed session reconciles an interrupted task before publishing restored history (#1741)", async (t) => {
 	const { pi, fire } = fakePi();
 	const harness = deps();

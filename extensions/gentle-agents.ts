@@ -56,7 +56,7 @@ import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveS
 import { WindowsActiveSessionClient, WindowsActiveSessionListener, WindowsSessionPresenceRegistry, WindowsSessionRegistryPhaseSequence, isWindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticCode, type WindowsSessionBootstrapDiagnosticObserver, type WindowsSessionRegistryPhaseObserver } from "../lib/windows-session-transport.ts";
 import { inheritedUnsafeGitEnvironmentKeys } from "../lib/review-repository.ts";
 import { isSessionOwnStart } from "../lib/session-own-start.ts";
-import { historyDir, loadHistory, loadStoredTask, pruneHistory, saveTask, type StoredTask } from "../lib/agents-history.ts";
+import { historyDir, loadHistory, loadStoredTask, pruneHistory, reconcileInterrupted, saveTask, type StoredTask } from "../lib/agents-history.ts";
 import { sessionToMarkdown } from "../lib/agents-transcript.ts";
 import type { AgentsView } from "../lib/agents-view.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
@@ -835,6 +835,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const restoredTaskIds = new Set<string>();
 	// The latest resumed-session history restoration; list_tasks waits for it.
 	let sessionRestoration: Promise<void> = Promise.resolve();
+	let historyActivation = 0;
 	const tasksDir = historyDir(deps.home, agentHome);
 	let ui: ExtensionContext["ui"] | undefined;
 	// The session that owns the Agents widget, so a click on an agent row opens its /gentle:agents view.
@@ -2470,7 +2471,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// when the parent process was abruptly terminated (kill -9, host reboot,
 	// OOM). When loaded into a new process where it has no live runner, it is
 	// reconciled into a terminal failed state and updated on disk (#1741).
-	const reconcileStored = async (stored: StoredTask): Promise<StoredTask> => {
+	const reconcileStored = async (stored: StoredTask, owns: () => boolean): Promise<StoredTask | undefined> => {
 		if (isFinished(stored.task.status)) return stored;
 		const reconciledTask: TaskRecord = {
 			...stored.task,
@@ -2479,20 +2480,25 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			lastStep: "interrupted",
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
-		try { await saveTask(tasksDir, reconciledTask, stored.thread); } catch { /* best effort */ }
-		return { task: reconciledTask, thread: stored.thread };
+		try { return await reconcileInterrupted(tasksDir, stored, reconciledTask, owns); }
+		catch { return owns() ? { task: reconciledTask, thread: stored.thread } : undefined; }
 	};
 
 	// Tasks from earlier sessions come back from disk on demand.
 	const resolveTask = async (id: string): Promise<TaskRecord | undefined> => {
 		const live = store.get(id);
 		if (live && !restoredTaskIds.has(id)) return live;
+		const activation = historyActivation;
+		const owns = () => activation === historyActivation && !ownedTaskIds.has(id);
 		const stored = await loadStoredTask(tasksDir, id);
+		if (!owns()) return undefined;
 		if (stored) {
+			if (stored.task.id !== id) return undefined;
 			if (!isFinished(stored.task.status) && stored.task.parentSessionId !== activeSessionId()) {
 				return undefined;
 			}
-			const reconciled = await reconcileStored(stored);
+			const reconciled = await reconcileStored(stored, () => owns() && stored.task.parentSessionId === activeSessionId());
+			if (!reconciled || !owns()) return undefined;
 			restoredTaskIds.add(reconciled.task.id);
 			store.restore(reconciled.task, reconciled.thread);
 			store.update(reconciled.task.id, reconciled.task);
@@ -2517,6 +2523,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// non-cancellable (ownedTaskIds never gained the id either way) and is
 	// skipped if the id is somehow already live.
 	const restoreSessionHistory = async (ctx: ExtensionContext, sessionId: string): Promise<void> => {
+		const activation = historyActivation;
+		const current = () => activation === historyActivation && ctx.sessionManager.getSessionId() === sessionId;
 		let history: Awaited<ReturnType<typeof loadHistory>>;
 		try {
 			history = await loadHistory(tasksDir);
@@ -2528,13 +2536,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		try {
 			// The session may have moved on while disk was read; a stale restore
 			// must never land in the wrong session's store.
-			if (ctx.sessionManager.getSessionId() !== sessionId) return;
+			if (!current()) return;
 			// An in-flight record has no live runner here, so it is reconciled
 			// before the widget or store can show it as still running (#1741).
 			const own = history.filter(({ task }) => task.parentSessionId === sessionId && !store.get(task.id));
-			const reconciled = await Promise.all(own.map(reconcileStored));
-			if (ctx.sessionManager.getSessionId() !== sessionId) return;
-			for (const { task, thread } of reconciled) {
+			const reconciled = await Promise.all(own.map(entry => reconcileStored(entry, () => current() && !store.get(entry.task.id))));
+			if (!current()) return;
+			for (const entry of reconciled) {
+				if (!entry) continue;
+				const { task, thread } = entry;
 				if (store.restore(task, thread)) restoredTaskIds.add(task.id);
 			}
 		} catch { /* Partial history is acceptable; the live session keeps running. */ }
@@ -4029,6 +4039,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		publishActivityPrompt();
 	});
 	pi.on("session_start", async (event, ctx) => {
+		const activation = ++historyActivation;
 		shuttingDown = false;
 		// A new, resumed, or reloaded session opts in again and gets a new activation.
 		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
@@ -4061,7 +4072,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// Row clicks open synchronously, so load the view before exposing the TUI widget.
 		if (ctx.hasUI && ctx.mode === "tui" && !agentsView) {
 			agentsView = await import("../lib/agents-view.ts");
-			if (shuttingDown || worktrees !== registry) return;
+			if (activation !== historyActivation || shuttingDown || worktrees !== registry) return;
 		}
 		showWidget(ctx);
 		emitHerdrTasks(activeSessionId());
@@ -4121,6 +4132,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("turn_end", (_event, ctx) => rearmSessionTransport(ctx));
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
+		historyActivation++;
 		// Bounded: the client gives an unanswered close the daemon call timeout, then drops the connection.
 		const intercomClosed = intercom.close();
 		syncIntercomTool();

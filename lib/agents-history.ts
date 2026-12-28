@@ -67,7 +67,7 @@ export async function saveTask(dir: string, task: TaskRecord, thread: TaskThread
 
 // Check inside the same process-local queue as launch and completion saves.
 // A later read outside the queue could still miss an already queued completion.
-export async function reconcileInterrupted(dir: string, snapshot: StoredTask, interrupted: TaskRecord, owns: () => boolean): Promise<StoredTask | "pending" | undefined> {
+export async function reconcileInterrupted(dir: string, snapshot: StoredTask, interrupted: TaskRecord, owns: () => boolean): Promise<StoredTask | "pending" | "advanced" | undefined> {
 	const target = fileFor(dir, snapshot.task.id);
 	return enqueue(target, async () => {
 		if (!owns()) return undefined;
@@ -82,7 +82,7 @@ export async function reconcileInterrupted(dir: string, snapshot: StoredTask, in
 		const current = await readCurrent();
 		if (!current || current === "pending") return current;
 		if (isFinished(current.task.status)) return current;
-		if (!isDeepStrictEqual(current, snapshot)) return undefined;
+		if (!isDeepStrictEqual(current, snapshot)) return "advanced";
 		try {
 			await writeTask(dir, target, interrupted, snapshot.thread, owns);
 		} catch {
@@ -90,7 +90,8 @@ export async function reconcileInterrupted(dir: string, snapshot: StoredTask, in
 			const latest = await readCurrent();
 			if (latest === "pending") return latest;
 			if (latest && isFinished(latest.task.status)) return latest;
-			return isDeepStrictEqual(latest, snapshot) ? "pending" : undefined;
+			if (!latest) return undefined;
+			return isDeepStrictEqual(latest, snapshot) ? "pending" : "advanced";
 		}
 		return owns() ? { task: interrupted, thread: snapshot.thread } : undefined;
 	});

@@ -110,7 +110,7 @@ test("reconciliation skips a newer running snapshot and its thread", async () =>
 	const write = saveTask(folder, running, progress);
 	const result = await reconcileInterrupted(folder, snapshot, { ...running, status: TASK_STATUS.FAILED }, () => true);
 	await write;
-	assert.equal(result, undefined);
+	assert.equal(result, "advanced");
 	const disk = await loadStoredTask(folder, running.id);
 	assert.equal(disk?.task.status, TASK_STATUS.RUNNING);
 	assert.deepEqual(disk?.thread.items, progress.items);

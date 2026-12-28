@@ -836,8 +836,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// The latest resumed-session history restoration; list_tasks waits for it.
 	let sessionRestoration: Promise<void> = Promise.resolve();
 	let historyActivation = 0;
-	const pendingRecovery = new Map<string, number>();
-	const recoveryNotice = (id: string) => `Task ${id}: history recovery pending. Check storage access and retry subagent_list_tasks or subagent_status.`;
+	const pendingRecovery = new Map<string, { createdAt: number; advanced: boolean }>();
+	const recoveryNotice = (id: string) => pendingRecovery.get(id)?.advanced
+		? `Task ${id}: history recovery pending. Another writer updated the task. Check again for its final result.`
+		: `Task ${id}: history recovery pending. Check storage access and retry subagent_list_tasks or subagent_status.`;
+	const unreadableHistory = () => text("Error: cannot read task history. Check storage access and retry by ID.", { error: "history unavailable" });
 	const tasksDir = historyDir(deps.home, agentHome);
 	let ui: ExtensionContext["ui"] | undefined;
 	// The session that owns the Agents widget, so a click on an agent row opens its /gentle:agents view.
@@ -2484,10 +2487,12 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		};
 		try {
 			const result = await reconcileInterrupted(tasksDir, stored, reconciledTask, owns);
-			if (result !== "pending") return result;
-			if (owns() && !pendingRecovery.has(stored.task.id)) {
-				pendingRecovery.set(stored.task.id, stored.task.createdAt);
-				if (pendingRecovery.size === 1) ui?.notify(recoveryNotice(stored.task.id), "warning");
+			if (result !== "pending" && result !== "advanced") return result;
+			if (owns()) {
+				const first = pendingRecovery.size === 0;
+				const advanced = result === "advanced" || pendingRecovery.get(stored.task.id)?.advanced === true;
+				pendingRecovery.set(stored.task.id, { createdAt: stored.task.createdAt, advanced });
+				if (first) ui?.notify(recoveryNotice(stored.task.id), "warning");
 			}
 			return undefined;
 		}
@@ -2495,22 +2500,23 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	};
 
 	// Tasks from earlier sessions come back from disk on demand.
-	const resolveTask = async (id: string): Promise<TaskRecord | undefined> => {
+	const resolveTask = async (id: string): Promise<TaskRecord | "unreadable" | undefined> => {
 		const live = store.get(id);
 		if (live && !restoredTaskIds.has(id)) return live;
 		const activation = historyActivation;
 		const owns = () => activation === historyActivation && !ownedTaskIds.has(id);
 		const stored = await readRecoveryTask(tasksDir, id);
 		if (!owns()) return undefined;
-		if (stored === "unreadable") return live;
-		const pendingSince = pendingRecovery.get(id);
-		if (pendingSince !== undefined && (!stored || stored.task.id !== id || stored.task.parentSessionId !== activeSessionId() || stored.task.createdAt !== pendingSince)) {
+		const pending = pendingRecovery.get(id);
+		if (stored === "unreadable") return pending ? undefined : live ?? "unreadable";
+		if (pending && (!stored || stored.task.id !== id || stored.task.parentSessionId !== activeSessionId() || stored.task.createdAt !== pending.createdAt)) {
 			pendingRecovery.delete(id);
 			return undefined;
 		}
 		if (stored) {
 			if (stored.task.id !== id) return undefined;
-			if (!isFinished(stored.task.status) && stored.task.parentSessionId !== activeSessionId()) {
+			// Progress proves another writer may still be alive. Observe only.
+			if (!isFinished(stored.task.status) && (pending?.advanced || stored.task.parentSessionId !== activeSessionId())) {
 				return undefined;
 			}
 			const reconciled = await reconcileStored(stored, () => owns() && stored.task.parentSessionId === activeSessionId());
@@ -3795,11 +3801,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 
 	tool("status", "Report the status of one subagent task.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
 		const task = await resolveTask(String(params.task_id));
+		if (task === "unreadable") return unreadableHistory();
 		return task ? text(describeTask(task, liveTaskLines(task, true)), taskDetails(task)) : unknownTask(params.task_id, ctx);
 	});
 
 	tool("result", "Return the final answer of a finished subagent task, or its current state if it is still running.", { required: ["task_id"], properties: { task_id: { type: "string" } } }, async (params, ctx) => {
 		const task = await resolveTask(String(params.task_id));
+		if (task === "unreadable") return unreadableHistory();
 		if (!task) return unknownTask(params.task_id, ctx);
 		// The parent just pulled a finished result; its pending completion must
 		// never be replayed on top of it.
@@ -3873,6 +3881,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			requireSessionProfileAuthority(ctx.sessionManager);
 			if (Object.hasOwn(params, "sdd_change") || Object.hasOwn(params, "remediation") || Object.hasOwn(params, "research_selection")) return text("Error: retired SDD delegation is not supported.", { error: "retired SDD delegation" });
 			const previous = await resolveTask(String(params.task_id));
+			if (previous === "unreadable") return unreadableHistory();
 			if (!previous) return unknownTask(params.task_id, ctx);
 			if (retiredSddAgent(previous.agent)) return text("Error: retired SDD agents cannot be continued.", { error: "retired SDD delegation" });
 			if (!isFinished(previous.status) || !previous.sessionPath) return text(`Error: task ${previous.id} cannot be continued yet (${previous.status}).`, { error: "not continuable" });

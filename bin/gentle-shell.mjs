@@ -995,9 +995,9 @@ function buildSetupEnv(home, runtime, piLauncherDir) {
 		PI_CODING_AGENT_DIR: home.dir,
 		GENTLE_PI_AGENT_HOME: home.dir,
 		PATH: [...(piLauncherDir ? [piLauncherDir] : []), dirname(runtime.command), process.env.PATH ?? ""].join(delimiter),
-		// The Windows setup `pi.cmd` is ASCII-only (#3974) and starts this Node
-		// through the environment, which keeps a non-ASCII install path intact.
-		...(piLauncherDir && process.platform === "win32" ? { GENTLE_SHELL_SETUP_NODE: process.execPath } : {}),
+		// The Windows setup `pi.cmd` is ASCII-only (#3974). Runtime paths live
+		// in the Unicode environment so a non-ASCII install path stays intact.
+		...(piLauncherDir && process.platform === "win32" ? windowsSetupLauncherEnv(runtime) : {}),
 	};
 	// #2201: the isolated home's own config folder, given to Gentle AI the
 	// bundled way (gentleAiIsolationEnv); never an outer session's marker.
@@ -1026,32 +1026,34 @@ function writeSetupPiLauncher(runtime) {
 	if (process.platform === "win32") {
 		// cmd.exe reads .cmd files in the OEM code page, so a UTF-8 path with
 		// non-ASCII characters (#3974) would be misread. Keep pi.cmd ASCII-only
-		// and let a Node sidecar, whose source Node reads as UTF-8, spawn the
-		// resolved runtime. GENTLE_SHELL_SETUP_NODE is set by buildSetupEnv.
-		writeFileSync(join(dir, "pi-runtime.mjs"), [
-			'import { spawnSync } from "node:child_process";',
-			`const spec = ${JSON.stringify({ command: runtime.command, args: runtime.args })};`,
-			"const extra = process.argv.slice(2);",
-			"const batch = /\\.(?:cmd|bat)$/i.test(spec.command);",
-			"// Pass a .cmd/.bat runtime as its own argv entry to cmd.exe. shell:true",
-			"// joins the path into one command line, so a space splits it, and % in",
-			"// the path is expanded. `call` returns after a batch file exits.",
-			"const result = batch",
-			'	? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/c", "call", spec.command, ...spec.args, ...extra], { stdio: "inherit" })',
-			'	: spawnSync(spec.command, [...spec.args, ...extra], { stdio: "inherit" });',
-			"if (result.error) {",
-			"	console.error(result.error.message);",
-			"	process.exit(1);",
-			"}",
-			"process.exit(result.status ?? 1);",
-			"",
-		].join("\n"));
-		writeFileSync(join(dir, "pi.cmd"), `@echo off\r\n"%GENTLE_SHELL_SETUP_NODE%" "%~dp0pi-runtime.mjs" %*\r\nexit /b %errorlevel%\r\n`);
+		// and take the runtime and entry paths from setup-only variables.
+		// Quotes keep `&` and spaces intact. A .cmd/.bat runtime still needs
+		// `call`, which parses `%` a second time, so those paths store `%%`.
+		const batch = /\.(?:cmd|bat)$/i.test(runtime.command);
+		const call = batch ? "call " : "";
+		const entry = runtime.args
+			.map((_, index) => (index === 0 ? ' "%GENTLE_SHELL_SETUP_ENTRY%"' : ` "%GENTLE_SHELL_SETUP_ARG${index}%"`))
+			.join("");
+		writeFileSync(
+			join(dir, "pi.cmd"),
+			`@echo off\r\nsetlocal DisableDelayedExpansion\r\n${call}"%GENTLE_SHELL_SETUP_RUNTIME%"${entry} %*\r\nexit /b %errorlevel%\r\n`,
+		);
 	} else {
 		const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 		writeFileSync(join(dir, "pi"), `#!/bin/sh\nexec ${[runtime.command, ...runtime.args].map(quote).join(" ")} "$@"\n`, { mode: 0o700 });
 	}
 	return dir;
+}
+
+function windowsSetupLauncherEnv(runtime) {
+	const batch = /\.(?:cmd|bat)$/i.test(runtime.command);
+	const env = {
+		GENTLE_SHELL_SETUP_RUNTIME: batch ? runtime.command.replaceAll("%", "%%") : runtime.command,
+	};
+	runtime.args.forEach((arg, index) => {
+		env[index === 0 ? "GENTLE_SHELL_SETUP_ENTRY" : `GENTLE_SHELL_SETUP_ARG${index}`] = arg;
+	});
+	return env;
 }
 
 // The shared Pi persona file gentle-ai writes on every install, regardless

@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { GENTLE_SHELL_CONFIG_HOME_ENV } from "./agent-home.ts";
 import { INTERCOM_NAME_CHARS } from "./intercom-bridge.ts";
 import { checkedAddress, intercomMachineName, showAddress } from "./intercom-cli.ts";
 import type { IntercomPairingStatus } from "./intercom-daemon.ts";
@@ -59,9 +60,14 @@ const LOST = outcome("failed", "The intercom daemon stopped answering; the pairi
 const wordsBlock = (words: string[]) => `\n\n    ${words.join(" · ")}\n\n`;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Starts this machine's daemon the way a session does (D1): detached, quiet, stopping once no session uses it. */
-export function spawnIntercomServe(address: string, env: NodeJS.ProcessEnv): ChildProcess {
-	const child = spawn(process.execPath, [LAUNCHER, "intercom", "serve", "--bind", address, "--while-sessions"], { detached: true, stdio: "ignore", env, windowsHide: true });
+/**
+ * Starts this machine's daemon the way a session does (D1): detached, quiet, stopping once no session uses it.
+ * It runs in the session's own home: only an isolated session has a config home marker, and `--isolated`
+ * gives that home its config home next to it; any other session's home is passed as `--home`.
+ */
+export function spawnIntercomServe(address: string, env: NodeJS.ProcessEnv, agentHome: string): ChildProcess {
+	const home = env[GENTLE_SHELL_CONFIG_HOME_ENV] ? ["--isolated"] : ["--home", agentHome];
+	const child = spawn(process.execPath, [LAUNCHER, ...home, "intercom", "serve", "--bind", address, "--while-sessions"], { detached: true, stdio: "ignore", env, windowsHide: true });
 	child.on("error", () => {});
 	child.unref();
 	return child;
@@ -84,7 +90,9 @@ async function daemonClient(socketPath: string, ui: IntercomPairUi, serve: (addr
 	if (running) return running;
 	const self = (await tailnet?.())?.self;
 	const offered = self === undefined ? undefined : showAddress(self, INTERCOM_DEFAULT_PORT);
-	const typed = (await ui.input("Intercom is not serving on this machine. Address to serve on, as host:port", offered ? `Enter keeps ${offered}, this machine's Tailscale address` : "this machine's Tailscale or LAN address and a free port"))?.trim();
+	// The title names the default too: Pi's input dialog does not show the placeholder.
+	const kept = offered ? `${offered}, this machine's Tailscale address` : undefined;
+	const typed = (await ui.input(`Intercom is not serving on this machine. Address to serve on, as host:port${kept ? ` (Enter for ${kept})` : ""}`, kept ? `Enter keeps ${kept}` : "this machine's Tailscale or LAN address and a free port"))?.trim();
 	if (typed === undefined || (typed === "" && offered === undefined)) return CANCELLED;
 	const chosen = typed || offered!;
 	const address = parseAddress(chosen);
@@ -230,7 +238,8 @@ async function tailnetAddress(ui: IntercomPairUi, tailnet: IntercomTailnetReader
 	if (choice === undefined) return "cancelled";
 	const device = devices[labels.indexOf(choice)];
 	if (!device) return undefined;
-	const port = await ui.input(`Intercom port on ${device.name}, shown on its pairing screen`, `Enter keeps ${INTERCOM_DEFAULT_PORT}`);
+	// Each title names its default or hint too: Pi's input dialog does not show the placeholder.
+	const port = await ui.input(`Intercom port on ${device.name}, shown on its pairing screen (Enter for ${INTERCOM_DEFAULT_PORT})`, `Enter keeps ${INTERCOM_DEFAULT_PORT}`);
 	if (port === undefined) return "cancelled";
 	return { address: `${device.ipv4}:${port.trim() || INTERCOM_DEFAULT_PORT}`, name: device.name };
 }
@@ -240,12 +249,12 @@ export async function runIntercomLinkFlow(input: { agentHome: string; ui: Interc
 	const { ui } = input;
 	const found = input.address === undefined ? await tailnetAddress(ui, input.tailnet) : undefined;
 	if (found === "cancelled") return CANCELLED;
-	const typed = (found?.address ?? input.address ?? await ui.input("Address of the machine to link, as host:port", "shown on its pairing screen"))?.trim();
+	const typed = (found?.address ?? input.address ?? await ui.input("Address of the machine to link, as host:port, shown on its pairing screen", "shown on its pairing screen"))?.trim();
 	if (!typed) return CANCELLED;
 	const address = parseAddress(typed);
 	if ("error" in address) return outcome("failed", address.error);
 	const suggested = suggestedName(found?.name ?? address.host);
-	const named = await ui.input(`Name for ${typed} on this machine`, `Enter keeps ${suggested}`);
+	const named = await ui.input(`Name for ${typed} on this machine (Enter for ${suggested})`, `Enter keeps ${suggested}`);
 	if (named === undefined) return CANCELLED;
 	const name = named.trim() || suggested;
 	const code = await ui.custom<string | undefined>((tui, theme, _keybindings, done) => new MaskedCodeInput(theme, done, () => tui.requestRender()), { blocked: { kind: "question", message: "Pairing code awaiting input" } });

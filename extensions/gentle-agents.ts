@@ -836,12 +836,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// The latest resumed-session history restoration; list_tasks waits for it.
 	let sessionRestoration: Promise<void> = Promise.resolve();
 	let historyActivation = 0;
-	// Keep only a digest during an outage, not the full thread of every task.
-	const recoveryDigest = (entry: StoredTask) => createHash("sha256").update(JSON.stringify(entry)).digest("hex");
-	const pendingRecovery = new Map<string, { createdAt: number; advanced: boolean; digest: string }>();
-	const recoveryNotice = (id: string) => pendingRecovery.get(id)?.advanced
-		? `Task ${id}: history recovery pending. Another writer updated the task. Check again for its final result.`
-		: `Task ${id}: history recovery pending. Check storage access and retry subagent_list_tasks or subagent_status.`;
+	const pendingRecovery = new Map<string, number>();
+	const recoveryNotice = (id: string) => `Task ${id}: history recovery pending. Check again for a final result. If the writer stopped, check storage access and resume the session to retry recovery.`;
 	const unreadableHistory = () => text("Error: cannot read task history. Check storage access and retry by ID.", { error: "history unavailable" });
 	const tasksDir = historyDir(deps.home, agentHome);
 	let ui: ExtensionContext["ui"] | undefined;
@@ -2488,14 +2484,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
 		try {
-			const result = await reconcileInterrupted(tasksDir, stored, reconciledTask, owns);
+			const result = await reconcileInterrupted(tasksDir, stored, reconciledTask, () => owns() && !pendingRecovery.has(stored.task.id));
 			if (result !== "pending" && result !== "advanced") return result;
 			if (owns()) {
 				const first = pendingRecovery.size === 0;
-				const previous = pendingRecovery.get(stored.task.id);
-				const digest = recoveryDigest(stored);
-				const advanced = result === "advanced" || !!previous && (previous.advanced || previous.digest !== digest);
-				pendingRecovery.set(stored.task.id, { createdAt: stored.task.createdAt, advanced, digest: previous?.digest ?? digest });
+				pendingRecovery.set(stored.task.id, stored.task.createdAt);
 				if (first) ui?.notify(recoveryNotice(stored.task.id), "warning");
 			}
 			return undefined;
@@ -2512,18 +2505,16 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const stored = await readRecoveryTask(tasksDir, id);
 		if (!owns()) return undefined;
 		const pending = pendingRecovery.get(id);
-		if (stored === "unreadable") return pending ? undefined : live ?? "unreadable";
-		if (pending && (!stored || stored.task.id !== id || stored.task.parentSessionId !== activeSessionId() || stored.task.createdAt !== pending.createdAt)) {
+		if (stored === "unreadable") return pending !== undefined ? undefined : live ?? "unreadable";
+		if (pending !== undefined && (!stored || stored.task.id !== id || stored.task.parentSessionId !== activeSessionId() || stored.task.createdAt !== pending)) {
 			pendingRecovery.delete(id);
 			return undefined;
 		}
 		if (stored) {
 			if (stored.task.id !== id) return undefined;
-			// Progress proves another writer may still be alive. Observe only.
-			if (pending && !pending.advanced && !isFinished(stored.task.status) && pending.digest !== recoveryDigest(stored)) {
-				pending.advanced = true;
-			}
-			if (!isFinished(stored.task.status) && (pending?.advanced || stored.task.parentSessionId !== activeSessionId())) {
+			// Even unchanged history cannot prove a different writer has stopped.
+			// A pending lookup may observe completion, never author an interruption.
+			if (!isFinished(stored.task.status) && (pending !== undefined || stored.task.parentSessionId !== activeSessionId())) {
 				return undefined;
 			}
 			const reconciled = await reconcileStored(stored, () => owns() && stored.task.parentSessionId === activeSessionId());

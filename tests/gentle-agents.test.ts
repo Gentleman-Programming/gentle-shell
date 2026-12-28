@@ -6184,6 +6184,14 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing", "rea
 				assert.doesNotMatch(toolText(status), /recovery pending/i);
 				assert.equal(store.get(running.id)?.result, "final");
 			} else if (retryable) {
+				// Even an unchanged file can still belong to an independent writer.
+				const check = await tools.get("subagent_list_tasks")!.execute("check", {}, undefined, undefined, ctx);
+				assert.match(toolText(check), /recovery pending/i);
+				const status = await tools.get("subagent_status")!.execute("check-id", { task_id: running.id }, undefined, undefined, ctx);
+				assert.match(toolText(status), /recovery pending/i);
+				assert.equal((await loadStoredTask(dir, running.id))?.task.status, TASK_STATUS.RUNNING);
+				assert.equal(store.get(running.id), undefined);
+				await fire("session_start", ctx, { reason: "resume" });
 				const retry = await tools.get("subagent_list_tasks")!.execute("retry", {}, undefined, undefined, ctx);
 				assert.match(toolText(retry), /interrupted/);
 				assert.doesNotMatch(toolText(retry), /recovery pending/i);

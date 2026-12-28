@@ -10,7 +10,7 @@ import { createDesktopFeedStore, desktopFeedFile } from "../lib/desktop-feed-sto
 import { DESKTOP_AGENTS_SERVICE_CHANNEL, DESKTOP_AGENTS_SERVICE_SCHEMA, type DesktopAgentEntry } from "../lib/desktop-rpc-agents.ts";
 import { DESKTOP_JOBS_SERVICE_CHANNEL, DESKTOP_JOBS_SERVICE_SCHEMA, type DesktopJobEntry } from "../lib/desktop-rpc-jobs.ts";
 
-// S15 (odd/tasks/herdr-desktop.md, xabilarra's report): a session whose turn ended while its
+// S15: a session whose turn ended while its
 // background subagents or jobs still run is never "idle". The snapshot says how much live work
 // the session has (the same running count the header's Agents shows) and the words every
 // desktop region shows: "Working · 2 agents" while the turn runs, "Waiting on 2 agents" after

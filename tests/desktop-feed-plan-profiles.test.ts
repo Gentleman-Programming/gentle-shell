@@ -17,7 +17,7 @@ import { DESKTOP_RPC_SCHEMA } from "../lib/desktop-rpc.ts";
 import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import type { ProviderUsage } from "../lib/shell-usage.ts";
 
-// S12 (odd/tasks/herdr-desktop.md): the desktop shows the subscription plan
+// S12: the desktop shows the subscription plan
 // (name and every usage window, as the TUI usage panel does) and the model
 // profiles (list, active, per-agent models), and switches profile through the
 // same owner as /gentle:profiles. Every value comes from the TUI's own owners.

@@ -76,6 +76,8 @@ import { DESKTOP_INTERCOM_SESSION_CHANNEL, type DesktopIntercomRequest, type Des
 import { createPeerMessageLimit, PEER_MESSAGE_LIMIT } from "../lib/intercom-exchange-limit.ts";
 import { askedServeClient, intercomServeCommand, runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome, type IntercomTailnetReader } from "../lib/intercom-pair-flow.ts";
 import { readIntercomTailnet } from "../lib/intercom-tailscale.ts";
+import { createIntercomDesktop, respondDesktopIntercomService } from "../lib/intercom-desktop.ts";
+import { DESKTOP_INTERCOM_SERVICE_CHANNEL } from "../lib/desktop-rpc-intercom.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
 import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
 import { OrchestratorStateCache } from "../lib/orchestrator-state.ts";
@@ -3990,6 +3992,17 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const result = await runIntercomPairFlow({ socketPath: await intercomDaemonSocket(agentHome), ui: ctx.ui, serve: intercomServe, tailnet: intercomTailnet });
 		return result.status === "linked" && !intercom.isOn() ? { ...result, text: `${result.text} Run /gentle:intercom on <alias> so it can reach this session.` } : result;
 	};
+	// Desktop pairing owner (#3664 W6 T3): the same core, one Desktop RPC call at a time. Its open pairing and waiting
+	// link end with the session; the code and words go only to the Desktop widget channel.
+	const desktopIntercom = createIntercomDesktop({
+		agentHome,
+		socketPath: () => intercomDaemonSocket(agentHome),
+		serve: intercomServe,
+		tailnet: intercomTailnet,
+		optIn: () => ({ on: intercom.isOn(), alias: intercom.state().alias ?? undefined }),
+		peers: linkedPeers,
+	});
+	const unsubscribeDesktopIntercomService = pi.events.on(DESKTOP_INTERCOM_SERVICE_CHANNEL, (payload: unknown) => respondDesktopIntercomService(payload, desktopIntercom));
 	const runIntercomCommand = async (args: string, ctx: ExtensionContext, start?: IntercomServeStart) => {
 		const wasOn = intercom.isOn();
 		const result = await intercom.command(args, start);
@@ -4097,6 +4110,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		// A new, resumed, or reloaded session opts in again and gets a new activation.
 		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
 		void intercom.close();
+		void desktopIntercom.close();
 		syncIntercomTool();
 		// gentle-shell#1064 slice 3b-ii: a parent session that has no explicit
 		// profile binding freezes `p → P → G` now. This handler is parent-only (a
@@ -4187,14 +4201,16 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		shuttingDown = true;
 		// Bounded: the client gives an unanswered close the daemon call timeout, then drops the connection.
 		const intercomClosed = intercom.close();
+		const desktopIntercomClosed = desktopIntercom.close();
 		syncIntercomTool();
 		stopAgentsStatusNotifications();
 		stopAgentsProgressNotifications();
-		// Both Desktop owner services leave the bus with the session, so a
+		// The Desktop owner services leave the bus with the session, so a
 		// replaced runtime is never discovered through a stale owner.
 		unsubscribeDesktopIntercom();
 		unsubscribeDesktopJobsService();
 		unsubscribeDesktopAgentsService();
+		unsubscribeDesktopIntercomService();
 		unsubscribeHerdrTasks();
 		herdrQueries.clear();
 		completions.dropAll();
@@ -4227,7 +4243,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		worktreeManager = undefined;
 		const stopped = shutdownSessionTransport();
 		runner.cancelAll("cancelled: parent session shut down");
-		await Promise.all([stopped, intercomClosed]);
+		await Promise.all([stopped, intercomClosed, desktopIntercomClosed]);
 		// The default log directory goes with the session once every log is
 		// closed, but a process that ignores its stop must not hang shutdown.
 		await waitForJobStop(jobsStopped, deps.schedule);

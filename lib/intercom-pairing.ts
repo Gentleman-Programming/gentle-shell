@@ -59,7 +59,10 @@ export interface IntercomPendingLink {
 	 * default) if both confirmed. A name the peers file would refuse ends the pairing before B is asked, as `reject` does.
 	 */
 	confirm(name?: string): Promise<IntercomLinkOutcome>;
-	/** This machine's owner declines: B discards the pending credential (or lets it lapse if B cannot be reached). */
+	/**
+	 * This machine's owner declines: B discards the pending credential (or lets it lapse if B cannot be reached).
+	 * During a `confirm` still waiting for B, that confirm then stores nothing.
+	 */
 	reject(): Promise<void>;
 }
 
@@ -183,11 +186,15 @@ export async function startIntercomLink(input: IntercomLinkInput): Promise<Inter
 		return { status: "refused", message: `${name} did not accept the pairing` };
 	}
 
+	// Held until a decision; `cancelled` once this machine's owner rejected, so a confirm still waiting stores nothing.
 	let token: string | undefined = issued;
+	let confirming = false, cancelled = false;
 	const reject = async () => {
 		const held = token;
-		token = undefined;
-		if (held !== undefined) await post(INTERCOM_PAIRING_ROUTES.reject, undefined, {}, held);
+		if (held === undefined || cancelled) return;
+		cancelled = true;
+		if (!confirming) token = undefined;
+		await post(INTERCOM_PAIRING_ROUTES.reject, undefined, {}, held);
 	};
 	return {
 		status: "confirming",
@@ -196,7 +203,7 @@ export async function startIntercomLink(input: IntercomLinkInput): Promise<Inter
 		...(peerName === undefined ? {} : { peerName }),
 		async confirm(chosen = name) {
 			const held = token;
-			if (held === undefined) return { status: "failed", message: "this link was already confirmed or rejected" };
+			if (held === undefined || confirming) return { status: "failed", message: "this link was already confirmed or rejected" };
 			// Checked before B is asked, so B never activates a credential this machine then cannot store.
 			const before = config(agentHome);
 			const refused = "message" in before ? before.message : nameProblem(before, chosen, host, port);
@@ -204,9 +211,11 @@ export async function startIntercomLink(input: IntercomLinkInput): Promise<Inter
 				await reject();
 				return { status: "failed", message: refused };
 			}
-			token = undefined;
+			confirming = true;
 			const waitMs = INTERCOM_PAIRING_TTL_MS + CONFIRM_GRACE_MS;
 			const answer = await post(INTERCOM_PAIRING_ROUTES.confirm, undefined, { timeoutMs: waitMs, deadlineMs: waitMs }, held);
+			token = undefined;
+			if (cancelled) return { status: "rejected" };
 			if ("status" in answer) return answer;
 			if (answer.statusCode !== 200 || parse(answer.body).status !== "active") {
 				const reason = errorCode(answer.body);

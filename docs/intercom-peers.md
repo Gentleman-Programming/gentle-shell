@@ -157,9 +157,23 @@ A working `tailscale ping` does not prove the port is open: it checks the
 tunnel, not whether the policy and the firewall admit TCP to the serve port.
 When the port is blocked, or B is not serving, A stops with `Pairing failed:
 <name> could not be reached; check that it is serving intercom and that its
-firewall and, on Tailscale, the tailnet ACL allow TCP port <port>.` On a plain LAN
+firewall and, on Tailscale, the tailnet ACL allow TCP port <port>.`, and the
+desktop app gets `intercom_link_unreachable` with the same text. On a plain LAN
 only the host firewall applies (see
 [step 1 of the manual steps](#1-decide-the-address-b-will-listen-on)).
+
+### Pair from the desktop app
+
+The desktop app runs the same pairing through
+[Desktop RPC](desktop-rpc.md#intercom-pairing), with its own screens instead of
+the dialogs: `intercom_pair_start`, `intercom_pair_status` and
+`intercom_pair_decide` on B, and `intercom_link_start` and
+`intercom_link_decide` on A. `intercom_status` lists the linked peers and, on
+Tailscale, your tailnet's devices. The pairing core, the daemon started on B,
+the 10-minute single-use code, the pair proof and the three words are the same
+as above. The code and the words reach only the desktop app's screen, never the
+model or the session. A session has at most one pairing and one link in
+progress, and both end when the session ends.
 
 ## Linking two machines
 
@@ -300,7 +314,7 @@ fingerprint shows up only at the first list or send. A changed address on B does
 not replace its certificate, because peers pin the fingerprint, not the names.
 The vendored TLS helpers also contain a fingerprint probe (`peekFingerprint`)
 and a scrypt/HMAC pairing proof; the `pair` and `link` commands use neither.
-Pairing from a session uses both: A reads the certificate B
+Pairing from a session or the desktop app uses both: A reads the certificate B
 presents and checks B's pair proof for the code against it, so nobody types or
 carries a fingerprint there.
 
@@ -808,7 +822,7 @@ HTTP helpers it uses were vendored into this repository so the bridge is
 self-contained: `lib/serve-auth.ts` (device pairing, scoped tokens), `lib/serve-tls.ts`
 (self-signed identity, fingerprint pinning, fingerprint probe, pairing proof, of
 which the intercom uses the identity and the pinning, plus the probe and the
-proof when pairing from a session), and `lib/serve-http.ts`
+proof when pairing from a session or the desktop app), and `lib/serve-http.ts`
 (bodies, JSON responses, SSE, scope checks). Original code and authorship are
 **Ismael Osuna**'s; the vendoring commit keeps that authorship
 (`d28e93358`), and the pairing/TLS/HTTP behavior described above is his design.

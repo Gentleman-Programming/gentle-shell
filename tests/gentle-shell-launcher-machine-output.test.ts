@@ -163,7 +163,8 @@ test("helpText keeps its previous setup and version lines", () => {
 
 test("helpText lists the intercom commands, serve included", () => {
 	const text = helpText();
-	assert.ok(text.includes("       gentle-shell intercom serve --bind <host:port> [--json]"));
+	assert.ok(text.includes("       gentle-shell intercom serve --bind <host:port> [--while-sessions] [--json]"));
+	assert.match(text, /--while-sessions \(how a session starts it\) stops it once no session has\n\s+been connected to it for five minutes\./);
 	assert.ok(text.includes("       gentle-shell intercom pair [--for <holder-name> [--replace]] [--name <this-machine>] [--address <host:port>] [--json]"));
 	assert.ok(text.includes("       gentle-shell intercom link <name> <host:port> --token - --fingerprint <fp> [--json]"));
 	assert.match(text, /a name\n\s+already in use is refused, and --replace issues a new one, then revokes the\n\s+live credential of that name\./);

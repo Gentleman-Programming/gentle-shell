@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import test, { after, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import gentleAgents, { type AgentsDeps } from "../extensions/gentle-agents.ts";
-import { historyDir, saveTask } from "../lib/agents-history.ts";
+import { historyDir, loadStoredTask, saveTask } from "../lib/agents-history.ts";
 import { emptyThread } from "../lib/agents-protocol.ts";
 import { AgentRunner } from "../lib/agents-runner.ts";
 import { PATH_CONSENT_TITLE } from "../lib/path-consent-fence.ts";
@@ -31,9 +31,14 @@ after(() => rmSync(root, REMOVAL));
 const home = join(root, "home");
 const cwd = join(root, "project");
 const configHome = join(root, "config");
-for (const dir of [join(home, ".pi", "agent", "agents"), cwd, configHome]) mkdirSync(dir, { recursive: true });
-writeFileSync(join(home, ".pi", "agent", "agents", "explore.md"), "---\ndescription: maps things\ntools: [read]\n---\nYou map things.");
-writeFileSync(join(home, ".pi", "agent", "subagents.json"), JSON.stringify({ max_concurrency: SLOTS }));
+for (const dir of [cwd, configHome]) mkdirSync(dir, { recursive: true });
+function fillHome(path: string): string {
+	mkdirSync(join(path, ".pi", "agent", "agents"), { recursive: true });
+	writeFileSync(join(path, ".pi", "agent", "agents", "explore.md"), "---\ndescription: maps things\ntools: [read]\n---\nYou map things.");
+	writeFileSync(join(path, ".pi", "agent", "subagents.json"), JSON.stringify({ max_concurrency: SLOTS }));
+	return path;
+}
+fillHome(home);
 
 interface Result { content: Array<{ text: string }>; details: { gentleAgents?: { taskId: string; requestId?: string } }; terminate?: boolean }
 type Tool = { name: string; execute(id: string, params: unknown, signal: AbortSignal | undefined, onUpdate: undefined, ctx: ExtensionContext): Promise<Result> };
@@ -83,7 +88,11 @@ async function session(t: TestContext, options: { mode?: string; overrides?: Par
 		},
 		...options.overrides,
 	});
-	const fire = async (event: string) => { for (const handler of handlers.get(event) ?? []) await handler({}, ctx); };
+	const fire = async (event: string, payload: unknown = {}) => {
+		const results: unknown[] = [];
+		for (const handler of handlers.get(event) ?? []) results.push(await handler(payload, ctx));
+		return results;
+	};
 	await fire("session_start");
 	t.after(() => fire("session_shutdown"));
 	// The parent is mid-turn, as it is whenever a tool call waits.
@@ -98,6 +107,9 @@ async function session(t: TestContext, options: { mode?: string; overrides?: Par
 		sent, notices, children, state, call, fire,
 		of: (type: string) => sent.filter((message) => message.customType === type),
 		run: (params: Record<string, unknown> = {}, signal?: AbortSignal, id?: string) => call("run", { agent: "explore", task: "Map files", mode: "task", ...params }, signal, id),
+		status: async (id: string) => (await call("status", { task_id: id }).result).content[0]!.text.split("\n")[0]!,
+		// What the session answers when Pi is about to let the prompt cache expire.
+		warming: async () => (await fire("cache_warming_decision", { warmCost: 0.01, missCost: 0.1, continuationProbability: 0.15, action: "stop" }))[0],
 		toBackground: async () => { await commands.get(COMMAND)!("", ctx); },
 		spawned: (count: number) => until(() => children.length === count && children[count - 1]!.written.some((command) => command.type === "prompt"), `child ${count} started`),
 		finish: (child: FakeChild, answer: string) => {
@@ -247,6 +259,8 @@ test("a command that arrives as the task finishes delivers the result exactly on
 	await inline.boundary();
 	assert.deepEqual(inline.of(RESULT), []);
 	assert.deepEqual(inline.notices, [NOTHING]);
+	const kept = taskIdOf(await waiting.result);
+	assert.ok((await inline.status(kept)).startsWith(`${kept} · explore · completed · task · `));
 	late.mock.restore();
 
 	// Released first: the task finishes before the call has returned.
@@ -256,10 +270,57 @@ test("a command that arrives as the task finishes delivers the result exactly on
 	const command = wake.toBackground();
 	wake.finish(wake.children[0]!, "mapped");
 	await command;
-	assertReleased(await released.result);
+	const moved = assertReleased(await released.result);
 	await wake.boundary();
 	assert.equal(wake.of(RESULT).length, 1);
+	assert.ok((await wake.status(moved)).startsWith(`${moved} · explore · completed · background · `));
+	assert.equal(await wake.warming(), undefined);
 });
+
+// Waits for the task file, which is written in the background. On Windows a file
+// being read cannot be replaced and the write is lost, so this pauses before each
+// read, and its callers use a home of their own that no earlier test still reads.
+async function storedAs(home: string, id: string, check: (task: { mode: string; status: string }) => boolean, what: string): Promise<void> {
+	for (let turn = 0; turn < 40; turn += 1) {
+		await new Promise((done) => setTimeout(done, 50));
+		const stored = await loadStoredTask(historyDir(home), id);
+		if (stored && check(stored.task)) return;
+	}
+	assert.fail(`never stored: ${what}`);
+}
+
+for (const queued of [false, true]) {
+	const status = queued ? "queued" : "running";
+	test(`a task moved while ${status} is recorded as a background one and keeps the prompt cache warm until it finishes`, async (t) => {
+		const own = fillHome(mkdtempSync(join(root, "home-")));
+		const h = await session(t, { overrides: { home: own } });
+		const busy = queued ? SLOTS : 0;
+		// Calls made from a script fill the slots: they stay in task mode, so they never warm the cache.
+		for (let slot = 0; slot < busy; slot += 1) h.run({}, undefined, `script/${slot}`);
+		if (queued) await h.spawned(busy);
+		const waiting = h.run();
+		if (queued) await h.boundary();
+		else await h.spawned(1);
+		assert.equal(await h.warming(), undefined, "a waiting call is not background work");
+		await h.toBackground();
+		const result = await waiting.result;
+		const id = assertReleased(result);
+		assert.deepEqual(await h.warming(), { action: "warm" });
+		assert.equal((result.details.gentleAgents as { mode?: string }).mode, "background");
+		const line = `${id} · explore · ${status} · background · `;
+		assert.ok((await h.status(id)).startsWith(line));
+		assert.ok((await h.call("list_tasks", {}).result).content[0]!.text.includes(line));
+		await storedAs(own, id, (task) => task.mode === "background" && task.status === status, "the move, before the task finishes");
+		if (queued) h.finish(h.children[0]!, "slot free");
+		await h.spawned(busy + 1);
+		assert.ok((await h.status(id)).startsWith(`${id} · explore · running · background · `));
+		assert.deepEqual(await h.warming(), { action: "warm" });
+		h.finish(h.children[busy]!, "mapped");
+		await h.boundary();
+		assert.equal(await h.warming(), undefined);
+		assert.equal(h.of(RESULT).length, 1);
+	});
+}
 
 test("without the command task mode waits for the answer, aborting cancels, and background returns at once", async (t) => {
 	const h = await session(t);
@@ -399,6 +460,26 @@ test("a question still in line behind another when its child is released is neve
 	assert.equal(shown.length, 1);
 });
 
+test("an outside-path confirmation in line behind another when its child is released is still shown", async (t) => {
+	const shown: string[] = [];
+	const first = Promise.withResolvers<boolean>();
+	const h = await session(t, { confirm: async (title) => { shown.push(title); return shown.length === 1 ? first.promise : true; } });
+	const batch = [h.run(), h.run()];
+	await h.spawned(2);
+	["Delete?", PATH_CONSENT_TITLE].forEach((title, index) => h.children[index]!.emit({ type: "extension_ui_request", id: `q${index}`, method: "confirm", title }));
+	await until(() => shown.length === 1, "the first question was shown");
+	await h.boundary();
+	await h.toBackground();
+	(await Promise.all(batch.map((entry) => entry.result))).forEach(assertReleased);
+	const answer = () => h.children[1]!.written.find((command) => command.type === "extension_ui_response");
+	await h.boundary();
+	assert.equal(answer(), undefined, "it keeps its place in line");
+	first.resolve(true);
+	await until(() => answer() !== undefined, "the human answered it");
+	assert.equal(answer()!.confirmed, true);
+	assert.equal(shown.length, 2);
+});
+
 test("a call that ends without starting its task leaves nothing listening to the turn", async (t) => {
 	const h = await session(t);
 	const turn = new AbortController();
@@ -522,6 +603,80 @@ for (const restored of [false, true]) {
 		assert.equal(h.of(RESULT).filter((message) => message.content.includes("second answer")).length, 1);
 	});
 }
+
+for (const restored of [false, true]) {
+	test(`continuing a moved task ${restored ? "read back from disk" : "of this session"} without a mode follows it to the background`, async (t) => {
+		const own = fillHome(mkdtempSync(join(root, "home-")));
+		const first = await session(t, { overrides: { home: own } });
+		const waiting = first.run();
+		await first.spawned(1);
+		await first.toBackground();
+		const id = assertReleased(await waiting.result);
+		first.finish(first.children[0]!, "first answer");
+		await first.boundary();
+		await storedAs(own, id, (task) => task.status === "completed", "the finished task");
+		const h = restored ? await session(t, { overrides: { home: own } }) : first;
+		const started = h.children.length;
+		h.notices.length = 0;
+		const continued = h.call("continue", { task_id: id, prompt: "Go on" });
+		await h.toBackground();
+		assert.deepEqual(h.notices, [NOTHING]);
+		assert.match((await continued.result).content[0]!.text, /^Started explore in the background as task /);
+		await h.spawned(started + 1);
+
+		const asked = h.call("continue", { task_id: id, prompt: "Go on", mode: "task" });
+		await h.spawned(started + 2);
+		await h.boundary();
+		assert.equal(asked.returned, false, "an explicit task mode still waits");
+		h.finish(h.children[started + 1]!, "second answer");
+		assert.match((await asked.result).content[0]!.text, /second answer$/);
+	});
+}
+
+for (const mode of [undefined, "task"]) {
+	const how = mode ? "in explicit task mode" : "without a mode";
+	test(`a continuation ${how} that cannot start is never announced as moving`, async (t) => {
+		const h = await session(t);
+		const running = h.run({}, undefined, "script/1");
+		await h.spawned(1);
+		const id = (await h.call("list_tasks", {}).result).content[0]!.text.split(" ")[0]!;
+		const lost = `no-session-${mode ?? "default"}`;
+		await saveTask(historyDir(home), {
+			id: lost, agent: "explore", mode: "task", prompt: "Map files", label: "Map files", cwd, parentSessionId: "s1", status: "failed", createdAt: 1, startedAt: 1, endedAt: 2,
+			model: "", thinking: undefined, sessionPath: null, error: "stopped", result: null, lastStep: "failed", lastActivityAt: 2, turns: 0, toolCalls: 0, tokens: 0, cost: 0,
+		}, emptyThread());
+		for (const [task_id, error] of [["gone", /no task gone/], [id, /cannot be continued yet \(running\)/], [lost, /cannot be continued yet \(failed\)/]] as const) {
+			h.notices.length = 0;
+			const continued = h.call("continue", { task_id, prompt: "Go on", ...(mode && { mode }) });
+			await h.toBackground();
+			assert.deepEqual(h.notices, [NOTHING], task_id);
+			assert.match((await continued.result).content[0]!.text, error);
+		}
+		assert.equal(running.returned, false);
+		assert.equal(h.children.length, 1);
+	});
+}
+
+test("continuing a background task in explicit task mode is announced and released as soon as it would wait", async (t) => {
+	const h = await session(t);
+	const run = h.run({ mode: "background" });
+	await h.spawned(1);
+	h.finish(h.children[0]!, "first answer");
+	await h.boundary();
+	const continued = h.call("continue", { task_id: taskIdOf(await run.result), prompt: "Go on", mode: "task" });
+	await h.toBackground();
+	assert.deepEqual(h.notices, ["1 tool call is still starting and will move to the background once it would wait."]);
+	assertReleased(await continued.result);
+});
+
+test("the command works in RPC mode", async (t) => {
+	const h = await session(t, { mode: "rpc" });
+	const waiting = h.run();
+	await h.spawned(1);
+	await h.toBackground();
+	assert.deepEqual(h.notices, ["Moved 1 tool call to the background."]);
+	assertReleased(await waiting.result);
+});
 
 test("with nothing to release the command says so in one notice", async (t) => {
 	const h = await session(t);

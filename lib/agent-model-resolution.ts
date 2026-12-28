@@ -28,12 +28,11 @@ export interface AgentHomeSelection {
 
 /** The agent home Gentle Agents discovers definitions and `subagents.json` from. */
 export function resolveAgentHomeDirectory(selection: AgentHomeSelection): string {
-	const selectedHome = selection.agentHome ?? (selection.homeOverridden ? join(selection.home, ".pi", "agent") : resolveGentlePiAgentHome(selection.env));
-	// Expand environment tildes like Pi, but leave explicit path APIs literal.
-	const environmentHome = selection.agentHome === undefined && !selection.homeOverridden;
-	const expandedHome = environmentHome && selectedHome === "~" ? selection.home
-		: environmentHome && (selectedHome.startsWith("~/") || (process.platform === "win32" && selectedHome.startsWith("~\\"))) ? join(selection.home, selectedHome.slice(2)) : selectedHome;
-	return resolve(expandedHome);
+	// Environment tildes expand inside resolveGentlePiAgentHome against this
+	// caller's home; an explicit agentHome stays literal and a home override
+	// ignores the environment entirely.
+	const selectedHome = selection.agentHome ?? (selection.homeOverridden ? join(selection.home, ".pi", "agent") : resolveGentlePiAgentHome(selection.env, selection.home));
+	return resolve(selectedHome);
 }
 
 export interface AgentProfileScope {

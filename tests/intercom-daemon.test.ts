@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, linkSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,9 +9,9 @@ import { after, describe, test } from "node:test";
 import { INTERCOM_ROUTES } from "../lib/intercom-bridge.ts";
 import { runIntercom } from "../lib/intercom-cli.ts";
 import { intercomDaemonPaths, intercomDaemonSocket, startIntercomDaemon } from "../lib/intercom-daemon.ts";
-import { connectIntercomLocal, INTERCOM_ALIAS, IntercomCallTimeout, type IntercomLocalClient, INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
-import type { IntercomPeer } from "../lib/intercom-peers.ts";
-import { sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
+import { connectIntercomLocal, INTERCOM_ALIAS, IntercomCallTimeout, type IntercomLocalClient, type IntercomLocalMessage, INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, INTERCOM_UNSAFE_TEXT, intercomReadLine, startIntercomLocalIpc } from "../lib/intercom-local-ipc.ts";
+import { intercomPeersPath, writeIntercomPeers, type IntercomPeer } from "../lib/intercom-peers.ts";
+import { requestPeer, sendRemoteIntercomMessage } from "../lib/intercom-remote-send.ts";
 import { createIntercomSession } from "../lib/intercom-session.ts";
 import { ServeAuth } from "../lib/serve-auth.ts";
 import { connectPinned } from "../lib/serve-tls.ts";
@@ -99,6 +100,12 @@ function raw(socket: string, text: string): Promise<unknown[]> {
 	return promise;
 }
 
+/** Drained messages without the id the bridge gave each one, which must be there. */
+const withoutIds = (messages: readonly IntercomLocalMessage[]) => messages.map(({ id, ...message }) => {
+	assert.match(String(id), /^[0-9a-f-]{36}$/);
+	return message;
+});
+
 describe("intercom daemon", { skip: process.platform === "win32" && "the intercom local socket is unix-only" }, () => {
 	test("lists only registered activations and admits a remote send that one local drain reads once", async () => {
 		const { peer, peerId, client } = await fixture();
@@ -108,7 +115,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.equal(await send(peer, "act-1", "hello"), "admitted");
 		const read = await client.drain("act-1");
 		assert.ok(read.ok && read.batch);
-		assert.deepEqual(read, { ok: true, batch: read.batch, messages: [{ from: "peer", fromId: peerId, text: "hello" }] });
+		assert.deepEqual(withoutIds(read.messages), [{ from: "peer", fromId: peerId, text: "hello" }]);
 		assert.deepEqual(await client.ack("act-1", read.batch), { ok: true });
 		assert.deepEqual(await client.drain("act-1"), { ok: true, messages: [] });
 		assert.equal(await send(peer, "act-unregistered"), "inactive");
@@ -123,7 +130,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 			assert.ok(drained.ok && drained.batch);
 			assert.deepEqual(await client.ack("act-1", drained.batch), { ok: true });
 			const { batch: _batch, ...rest } = drained;
-			return rest;
+			return { ...rest, messages: withoutIds(rest.messages) };
 		};
 		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
 		for (const text of ["one", "two", "three", "four", "five"]) assert.equal(await send(peer, "act-1", text), "admitted");
@@ -149,7 +156,7 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		assert.deepEqual(await (await connect(socket)).count("act-1"), notMine);
 		const drained = await client.drain("act-1");
 		assert.ok(drained.ok && drained.batch);
-		assert.deepEqual(drained.messages, ["one", "two"].map((text) => ({ from: "peer", fromId: peerId, text })));
+		assert.deepEqual(withoutIds(drained.messages), ["one", "two"].map((text) => ({ from: "peer", fromId: peerId, text })));
 		// Until its ack, the batch still waits: a read that failed gets it again.
 		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
 		assert.deepEqual(await client.ack("act-1", drained.batch), { ok: true });
@@ -204,16 +211,70 @@ describe("intercom daemon", { skip: process.platform === "win32" && "the interco
 		for (const [sender, text] of [[peer, "a"], [laptop, "b"]] as const) assert.equal(await send(sender, "act-1", text), "admitted");
 		const first = await client.drain("act-1");
 		assert.ok(first.ok && first.batch);
-		assert.deepEqual(first.messages, [fromPeer("a"), { from: "laptop", fromId: paired.device.id, text: "b" }]);
+		assert.deepEqual(withoutIds(first.messages), [fromPeer("a"), { from: "laptop", fromId: paired.device.id, text: "b" }]);
 		for (const [sender, text] of [[laptop, "c"], [peer, "d"]] as const) assert.equal(await send(sender, "act-1", text), "admitted");
 		assert.equal(cli.revoke(paired.device.id), true);
 		// The count leaves out the revoked sender too: "a" held, "d" queued.
 		assert.deepEqual(await client.count("act-1"), { ok: true, count: 2 });
-		assert.deepEqual(await client.drain("act-1"), { ok: true, batch: first.batch, messages: [fromPeer("a")] });
+		assert.deepEqual(await client.drain("act-1"), { ok: true, batch: first.batch, messages: [first.messages[0]] });
 		assert.deepEqual(await client.ack("act-1", first.batch), { ok: true });
 		const second = await client.drain("act-1");
 		assert.ok(second.ok && second.batch);
-		assert.deepEqual(second.messages, [fromPeer("d")]);
+		assert.deepEqual(withoutIds(second.messages), [fromPeer("d")]);
+	});
+
+	test("replyTo names the sender's session on the machine its credential was issued to, chosen here; when that is not sure, there is none", async () => {
+		const { daemon, agentHome, peer, client } = await fixture();
+		assert.deepEqual(await client.register("act-1", "Backend"), { ok: true });
+		const id = randomUUID(), good = { senderActivationId: id };
+		const link = (...names: string[]) => writeIntercomPeers(agentHome, { peers: names.map((name) => ({ ...peer, name })), exposed: [] });
+		/** What a session drains after one POST with `fields` beside `to` and `text`: always admitted. */
+		const replyTo = async (fields: object) => {
+			const answer = await requestPeer(peer, { method: "POST", path: INTERCOM_ROUTES.send, body: JSON.stringify({ to: "act-1", text: "hello", ...fields }), timeoutMs: 2000, deadlineMs: 2000, answerBytes: 8192 });
+			assert.equal((answer as { statusCode: number }).statusCode, 202, JSON.stringify(fields));
+			const read = await client.drain("act-1");
+			assert.ok(read.ok && read.batch);
+			assert.deepEqual(await client.ack("act-1", read.batch), { ok: true });
+			assert.deepEqual([read.messages[0]!.from, read.messages[0]!.text], ["peer", "hello"]);
+			return read.messages[0]!.replyTo;
+		};
+		assert.equal(await replyTo(good), undefined, "no link at all");
+		link("other", "Peer");
+		assert.equal(await replyTo(good), undefined, "no link of the credential's name");
+		link("other", "peer");
+		assert.equal(await replyTo(good), `peer/${id}`);
+		assert.equal(await replyTo({}), undefined, "an older sender, or one that is not reachable");
+		assert.equal(await replyTo({ replyTo: `other/${id}`, from: "other", machine: "other", ...good }), `peer/${id}`, "the machine never comes from the message");
+		for (const bad of [null, 7, {}, [id], "", "act-1", `other/${id}`, `${id}\n`, ` ${id}`, id.toUpperCase().replace(/^./, "A"), id.repeat(100)]) assert.equal(await replyTo({ senderActivationId: bad }), undefined, JSON.stringify(bad));
+
+		// A drain that takes one message keeps the address of the one it leaves behind.
+		for (const text of ["one", "two"]) assert.equal((await sendRemoteIntercomMessage({ peer, to: "act-1", text, ...good })).status, "admitted");
+		for (const text of ["one", "two"]) {
+			const read = await client.drain("act-1", { max: 1, maxBytes: 1024 });
+			assert.ok(read.ok && read.batch);
+			assert.deepEqual([read.messages[0]!.text, read.messages[0]!.replyTo], [text, `peer/${id}`]);
+			assert.deepEqual(await client.ack("act-1", read.batch), { ok: true });
+		}
+
+		assert.ok("token" in daemon.auth.redeem(daemon.auth.mintPairingCode(["intercom"]).code, "peer"));
+		assert.equal(await replyTo(good), undefined, "two credentials have that name");
+		writeFileSync(intercomPeersPath(agentHome), "{");
+		assert.equal(await replyTo(good), undefined, "a peers file that cannot be read");
+	});
+
+	test("a read line counts its replyTo against the read budget", async () => {
+		const path = join(tempDir(), "local.sock");
+		const local = await startIntercomLocalIpc(path);
+		cleanups.push(() => local.close());
+		assert.deepEqual(await (await connect(path)).register("act-1", "Backend"), { ok: true });
+		const from = { deviceId: "dev_1", name: "peer" }, replyTo = `peer/${randomUUID()}`;
+		const line = (text: string, address?: string) => Buffer.byteLength(intercomReadLine({ from: from.name, fromId: from.deviceId, text, replyTo: address }));
+		const spare = INTERCOM_READ_BUDGET_BYTES - line("", replyTo);
+		const fits = "\u007f".repeat(Math.floor(spare / 6)) + "a".repeat(spare % 6);
+		assert.equal(line(fits, replyTo), INTERCOM_READ_BUDGET_BYTES);
+		assert.equal(local.admit("act-1", fits, from, "id-1", replyTo), "admitted");
+		assert.equal(local.admit("act-1", `${fits}a`, from, "id-2", replyTo), "too-large");
+		assert.equal(local.admit("act-1", `${fits}a`, from, "id-3"), "admitted");
 	});
 
 	test("authenticated lists and sends never rewrite the paired devices file", async () => {

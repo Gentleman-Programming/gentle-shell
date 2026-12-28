@@ -12,9 +12,10 @@ import { isIP } from "node:net";
 import { join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.mjs";
 import { runtimeSocketDirectory } from "./agents-session-transport.mjs";
-import { startIntercomBridge,                                                            } from "./intercom-bridge.mjs";
+import { formatRemoteRecipient, startIntercomBridge,                                                            } from "./intercom-bridge.mjs";
 import { startIntercomLocalIpc,                           } from "./intercom-local-ipc.mjs";
-import { hashSecret, normalizePairingCode, ServeAuth } from "./serve-auth.mjs";
+import { readIntercomPeers } from "./intercom-peers.mjs";
+import { hashSecret, normalizePairingCode, readDevicesFile, ServeAuth, writeDevicesFile,                   } from "./serve-auth.mjs";
 import { loadOrCreateServeTls, PairProofs } from "./serve-tls.mjs";
 
 
@@ -271,6 +272,23 @@ export function intercomDevicesFile(configHome        )         {
 	return join(intercomTlsDir(configHome), "devices.json");
 }
 
+/**
+ * Whether the person trusts a credential's machine to wake their agents (S36). The mark lives in the credential's own
+ * record, so revoking or replacing the credential drops it, and only the exact value `true` counts.
+ */
+export function isTrustedDevice(device              )          {
+	return (device                         ).trusted === true;
+}
+
+/** Marks or unmarks one credential; only `gentle-shell intercom trust|untrust` calls it. */
+export function setDeviceTrust(devicesFile        , id        , trusted         )       {
+	writeDevicesFile(devicesFile, readDevicesFile(devicesFile).map((device) => {
+		if (device.id !== id) return device;
+		const { trusted: _earlier, ...record } = device                                         ;
+		return trusted ? { ...record, trusted } : record;
+	}));
+}
+
 /** The daemon's TLS identity and paired devices, under the config home. */
 export function intercomDaemonPaths(configHome         = gentlePiConfigHome()) {
 	return { serveDir: intercomTlsDir(configHome), devicesFile: intercomDevicesFile(configHome) };
@@ -305,6 +323,14 @@ export async function startIntercomDaemon(options                       )       
 	const current = () => { const now = stamp(); if (now !== seen) { auth.reloadDevices(); seen = now; } return auth; };
 	// A message waiting for its reader is dropped once its sender's credential is revoked.
 	const isSenderValid = (fromId        ) => current().listDevices().some((device) => device.id === fromId && device.scopes.includes("intercom"));
+	const isSenderTrusted = (fromId        ) => current().listDevices().some((device) => device.id === fromId && device.scopes.includes("intercom") && isTrustedDevice(device));
+	// Where an answer to `sender`'s session goes: the linked peer of its credential's name, the pair `trust` marks together.
+	// Without that peer, or with two credentials of that name, which machine it is would be a guess.
+	const replyTo = (sender        , activationId                    ) => {
+		if (activationId === undefined || current().listDevices().filter((device) => device.name === sender).length !== 1) return undefined;
+		const peers = readIntercomPeers(resolve(options.agentHome));
+		return peers.status === "valid" && peers.config.peers.some((peer) => peer.name === sender) ? formatRemoteRecipient(sender, activationId) : undefined;
+	};
 	// Set once the bridge listens: until then a session's pairing request is refused.
 	let localPairing                                  ;
 	// `whileSessions`: the grace period restarts whenever the last session connection goes, and stops while one is open.
@@ -316,7 +342,7 @@ export async function startIntercomDaemon(options                       )       
 		if (idle && !closed && count === 0) idleTimer = setTimeout(idle.resolve, options.whileSessions .graceMs);
 	};
 	connections(0);
-	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, pairing: () => localPairing, onConnections: connections })
+	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, isSenderTrusted, pairing: () => localPairing, onConnections: connections })
 		.catch((error         ) => { clearTimeout(idleTimer); throw error; });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
@@ -326,7 +352,7 @@ export async function startIntercomDaemon(options                       )       
 			port: options.port,
 			auth: { authenticate: (token) => current().authenticate(token) },
 			tls: { certPem: tls.certPem, keyPem: tls.keyPem },
-			inbox: { admit: local.admit },
+			inbox: { admit: (to, text, from, messageId, senderActivationId) => local.admit(to, text, from, messageId, replyTo(from.name, senderActivationId)) },
 			list: async () => local.registrations().map((r) => ({ sessionId: r.activationId, alias: r.alias })),
 			pairing: pairing.endpoint,
 		});

@@ -108,12 +108,12 @@ test("S1: wrapping twice registers each dialog once; changes are announced", asy
 test("S3: a registered dialog (a custom component) is answered through its own handler", () => {
 	clear();
 	const picks: number[] = [];
-	const handle = registerDialog({ kind: "consent", title: "Review?", message: null, options: ["Allow", "Decline", "Allow for this session"], custom: false }, (pick) => {
+	const handle = registerDialog({ kind: "select", title: "Which one?", message: null, options: ["First", "Second", "Third"], custom: false }, (pick) => {
 		if (pick.option === undefined) return false;
 		picks.push(pick.option);
 		return true;
 	});
-	assert.equal(openDialogs()[0]!.kind, "consent");
+	assert.equal(openDialogs()[0]!.kind, "select");
 	assert.equal(answerDialog(handle.id, { option: 2 }), "answered");
 	assert.deepEqual(picks, [2]);
 	assert.deepEqual(openDialogs(), [], "an answered dialog is closed");

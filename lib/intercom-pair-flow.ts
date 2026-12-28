@@ -11,6 +11,7 @@
 // serve on, and A picks B from the online devices of its own tailnet; the pair proof
 // still decides whether the device picked is the machine that shows the code.
 // B's code screen says where it serves; the owner may move a serve a session started to another address (S13).
+// A asks which name to store B under once B answered, offering the name B sent when it is a plain one (S15).
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { isIP } from "node:net";
@@ -49,6 +50,8 @@ const ANOTHER_ADDRESS = "Serve on another address";
 /** Every address prompt says it (S13): the Tailscale address offered is no use to a machine outside the tailnet. */
 const LAN_HINT = "if the other machine is not on your tailnet, type this machine's LAN address";
 const ADDRESS_PLACEHOLDER = "this machine's Tailscale or LAN address and a free port";
+/** Said again before the name prompt when the name typed is not a plain one. */
+const NAME_RULE = "Use 1-32 letters, digits, dots, dashes, or underscores. ";
 /** How often B asks its daemon whether the other machine redeemed or decided. */
 const POLL_MS = 500;
 /** How long B waits for a daemon it started to answer on the local socket. */
@@ -173,7 +176,7 @@ async function shownWhile<T>(dialog: (signal: AbortSignal) => Promise<T>, status
 
 function ended(status: IntercomPairingStatus | undefined, requester: string): IntercomPairOutcome {
 	if (status === undefined) return LOST;
-	if (status.state === "active") return outcome("linked", `Linked with ${requester}.`);
+	if (status.state === "active") return outcome("linked", `Linked with ${requester}.${status.replaces ? " The credential it held before was revoked; if you trusted it, trust it again." : ""}`);
 	if (status.state === "rejected") return REJECTED_THERE;
 	if (status.state === "burned") return outcome("failed", "Too many wrong pairing codes were tried, so the code was burned and nothing was saved. Start a new pairing.");
 	if (status.state === "too_many_devices") return outcome("failed", "This machine holds too many intercom credentials; revoke one with `gentle-shell intercom revoke` and pair again.");
@@ -220,7 +223,7 @@ async function pairOn(client: IntercomLocalClient, input: PairFlowInput): Promis
 		const requester = PLAIN_NAME.test(redeemed.status?.requester ?? "") ? redeemed.status!.requester! : "the other machine";
 		if (redeemed.status?.state !== "confirming") return ended(redeemed.status, requester);
 		const decided = await shownWhile(
-			(signal) => ui.select(`${requester} wants to link to this machine. Do these words match its screen?${wordsBlock(redeemed.status!.words ?? [])}Choose No if they differ or you did not start this pairing.`, [MATCH, DIFFER], { signal }),
+			(signal) => ui.select(`${requester} wants to link to this machine.${redeemed.status!.replaces ? " This replaces the credential it already holds here." : ""} Do these words match its screen?${wordsBlock(redeemed.status!.words ?? [])}Choose No if they differ or you did not start this pairing.`, [MATCH, DIFFER], { signal }),
 			status, (now) => now.state === "confirming");
 		if ("status" in decided) return ended(decided.status, requester);
 		if (decided.answer !== MATCH) {
@@ -303,7 +306,10 @@ async function tailnetAddress(ui: IntercomPairUi, tailnet: IntercomTailnetReader
 	return { address: `${device.ipv4}:${port.trim() || INTERCOM_DEFAULT_PORT}`, name: device.name };
 }
 
-/** A: takes B's code in a hidden field, shows the words, and stores B once both owners confirmed. */
+/**
+ * A: takes B's code in a hidden field, asks which name to store B under (Enter keeps the name B sent, or else one made from
+ * its address or device), shows the words, and stores B once both owners confirmed.
+ */
 export async function runIntercomLinkFlow(input: { agentHome: string; ui: IntercomPairUi; address?: string; tailnet?: IntercomTailnetReader }): Promise<IntercomPairOutcome> {
 	const { ui } = input;
 	const found = input.address === undefined ? await tailnetAddress(ui, input.tailnet) : undefined;
@@ -313,21 +319,28 @@ export async function runIntercomLinkFlow(input: { agentHome: string; ui: Interc
 	const address = parseAddress(typed);
 	if ("error" in address) return outcome("failed", address.error);
 	const suggested = suggestedName(found?.name ?? address.host);
-	const named = await ui.input(`Name for ${typed} on this machine (Enter for ${suggested})`, `Enter keeps ${suggested}`);
-	if (named === undefined) return CANCELLED;
-	const name = named.trim() || suggested;
 	const code = await ui.custom<string | undefined>((tui, theme, _keybindings, done) => new MaskedCodeInput(theme, done, () => tui.requestRender()), { blocked: { kind: "question", message: "Pairing code awaiting input" } });
 	if (!code?.trim()) return CANCELLED;
-	const link = await startIntercomLink({ agentHome: input.agentHome, name, host: address.host, port: address.port, code: code.trim(), holder: intercomMachineName() });
+	const link = await startIntercomLink({ agentHome: input.agentHome, name: suggested, host: address.host, port: address.port, code: code.trim(), holder: intercomMachineName() });
 	if (link.status === "unverified") return outcome("unverified", `Pairing unverified: ${link.message}.`);
 	if (link.status !== "confirming") return outcome("failed", `Pairing failed: ${link.message}.`);
+	const offered = link.peerName ?? suggested;
+	let name: string | undefined;
+	for (let rule = ""; name === undefined; rule = NAME_RULE) {
+		const named = await ui.input(`${rule}Name for ${typed} on this machine (Enter for ${offered})`, `Enter keeps ${offered}`);
+		if (named === undefined) {
+			await link.reject();
+			return CANCELLED;
+		}
+		if (PLAIN_NAME.test(named.trim() || offered)) name = named.trim() || offered;
+	}
 	const answer = await ui.select(`Do these words match the screen of ${name}?${wordsBlock(link.words)}Choose No if they differ.`, [MATCH, DIFFER]);
 	if (answer !== MATCH) {
 		await link.reject();
 		return REJECTED_HERE;
 	}
 	ui.notify(`Waiting for the owner of ${name} to confirm…`, "info");
-	const done = await link.confirm();
+	const done = await link.confirm(name);
 	if (done.status === "linked") return outcome("linked", `Linked to ${name}${done.replaced ? " (it replaced the earlier link of that name)" : ""}.`);
 	if (done.status === "rejected") return REJECTED_THERE;
 	if (done.status === "expired") return EXPIRED;

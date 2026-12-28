@@ -37,6 +37,22 @@ const OptionSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+/**
+ * What a person needs to answer without opening the session. Shared by both ask
+ * tools and published by the desktop feed; the terminal never shows it. No
+ * maxLength: a long text must not invalidate the question (the feed clips it).
+ */
+export const QuestionContextSchema = Type.Object(
+	{
+		happening: Type.Optional(Type.String({ description: "What is going on" })),
+		done: Type.Optional(Type.String({ description: "What was already done" })),
+		risk: Type.Optional(Type.String({ description: "What can go wrong" })),
+		recommendation: Type.Optional(Type.String({ description: "What you recommend and why" })),
+		ifUnanswered: Type.Optional(Type.String({ description: "What happens without an answer" })),
+	},
+	{ additionalProperties: false, description: "Context for a person answering outside the terminal; only what you know" },
+);
+
 const QuestionSchema = Type.Object(
 	{
 		question: Type.String({ description: "The full question text" }),
@@ -53,6 +69,7 @@ const QuestionSchema = Type.Object(
 			default: false,
 			description: "Allow selecting more than one option for this question",
 		})),
+		context: Type.Optional(QuestionContextSchema),
 	},
 	{ additionalProperties: false },
 );

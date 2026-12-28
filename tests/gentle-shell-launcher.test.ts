@@ -1245,16 +1245,6 @@ test("otherPackageInjections keeps comparing raw strings when no realpath resolv
 	assert.deepEqual(result.paths, [resolve("/agent", "link-other"), join("/agent", "npm", "node_modules", "some-other")]);
 });
 
-test("otherPackageInjections defaults to including every declared package when isDirectory is not provided (existing callers keep pure string resolution)", () => {
-	const result = otherPackageInjections({
-		settingsText: '{"packages":["npm:some-other","npm:gentle-pi"]}',
-		agentDir: "/agent",
-		skip: { kind: "npm" },
-	});
-	assert.deepEqual(result.paths, [join("/agent", "npm", "node_modules", "some-other")]);
-	assert.deepEqual(result.warnings, []);
-});
-
 // --- buildPiInvocation -------------------------------------------------------
 
 test("package injection relies on Pi's -e resource discovery in isolated and takeover modes", () => {

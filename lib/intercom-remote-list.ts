@@ -2,7 +2,7 @@
 // same pinned connection as a send, and the `<peer>/<activationId>` recipient that the
 // orchestrator tools use for a session on that peer. No discovery and no retry.
 
-import { INTERCOM_LIMITS, INTERCOM_ROUTES } from "./intercom-bridge.ts";
+import { formatRemoteRecipient, INTERCOM_LIMITS, INTERCOM_ROUTES } from "./intercom-bridge.ts";
 import { INTERCOM_ALIAS, INTERCOM_LOCAL_LIMITS } from "./intercom-local-ipc.ts";
 import type { IntercomPeer } from "./intercom-peers.ts";
 import { requestPeer, unreachable, type PeerUnreachable } from "./intercom-remote-send.ts";
@@ -79,11 +79,7 @@ export async function listLinkedSessions(peers: readonly IntercomPeer[]): Promis
 	});
 }
 
-/** A session on a linked machine; `/` appears in neither a peer name nor a local session id. */
-export function formatRemoteRecipient(peer: string, activationId: string): string {
-	return `${peer}/${activationId}`;
-}
-
+/** Reads what `formatRemoteRecipient` writes. */
 export function parseRemoteRecipient(value: string): { peer: string; activationId: string } | undefined {
 	const slash = value.indexOf("/");
 	return slash < 0 ? undefined : { peer: value.slice(0, slash), activationId: value.slice(slash + 1) };

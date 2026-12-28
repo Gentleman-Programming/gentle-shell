@@ -12,6 +12,26 @@ const root = mkdtempSync(join(tmpdir(), "gentle-agents-history-"));
 after(() => rmSync(root, { recursive: true, force: true }));
 const dir = join(root, "tasks");
 
+test("confirmed history keeps results readable but withholds continuation from older readers", async () => {
+	const folder = join(root, "confirmed");
+	const record = { ...task("bound", 1), sessionPath: "/child", confirmedWorkspace: "a".repeat(64) };
+	await saveTask(folder, record, emptyThread());
+	const file = join(folder, "bound.json");
+	const raw = JSON.parse(readFileSync(file, "utf8"));
+	assert.equal(raw.task.sessionPath, null);
+	assert.equal(raw.task.result, "ok");
+	assert.equal((await loadStoredTask(folder, record.id))?.task.sessionPath, "/child");
+	assert.equal((await loadHistory(folder))[0].task.confirmedWorkspace, record.confirmedWorkspace);
+	assert.equal((await loadHistory(folder))[0].task.sessionPath, "/child");
+	for (const invalid of ["", "bad", undefined]) {
+		raw.task.confirmedWorkspace = invalid;
+		writeFileSync(file, JSON.stringify(raw));
+		const restored = await loadStoredTask(folder, record.id);
+		assert.equal(restored?.task.sessionPath, null);
+		assert.equal(restored?.task.result, "ok");
+	}
+});
+
 function task(id: string, createdAt: number): TaskRecord {
 	return { id, agent: "explore", mode: "task", prompt: "p", label: "p", cwd: "/r", parentSessionId: "s", status: TASK_STATUS.COMPLETED, createdAt, startedAt: createdAt, endedAt: createdAt + 5, model: "m", thinking: undefined, sessionPath: null, error: null, result: "ok", lastStep: "done", lastActivityAt: createdAt, turns: 1, toolCalls: 0, tokens: 10, cost: 0.01 };
 }

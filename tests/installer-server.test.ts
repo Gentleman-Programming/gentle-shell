@@ -1097,8 +1097,8 @@ test("a failed setup passes only its bounded detail through, with rate-limit gui
 		}
 	}
 	// The install, main-channel and update steps pass their detail through; GitHub's anonymous
-	// API limit (a main commit GitHub refused with HTTP 403) gets the rate-limit guidance.
-	const mainLimited = "main-commit-unavailable: GitHub did not return the latest main commit of Gentleman-Programming/gentle-shell (HTTP 403)";
+	// request limit (for a main commit, HTTP 429: git is outside the API quota) gets the rate-limit guidance.
+	const mainLimited = "main-commit-unavailable: GitHub did not return the latest main commit of Gentleman-Programming/gentle-shell (HTTP 429)";
 	for (const [step, detail, expected] of [
 		["install-global", ".../gentle-pi postinstall:   root cause Error: go: open ~/x: The directory name is invalid.", guidance.failed["install-global"]],
 		["install-global", rateLimited, guidance.githubRateLimit],
@@ -1107,8 +1107,8 @@ test("a failed setup passes only its bounded detail through, with rate-limit gui
 		["install-version", ".../node_modules/gentle-pi postinstall: caused by Error: spawn UNKNOWN (code UNKNOWN)", guidance.codeIntegrityBlocked],
 		["install-version", "ERR_PNPM_FETCH_401 GET https://npm.acme.dev/x: Unauthorized", guidance.failed["install-version"]],
 		["install-shell-main", mainLimited, guidance.githubRateLimit],
-		["install-shell-main", "main-commit-unavailable: GitHub did not return the latest main commit of Gentleman-Programming/gentle-shell (HTTP 500)", guidance.failed["install-shell-main"]],
-		["build-gentle-ai-main", "main-commit-unavailable: GitHub did not return the latest main commit of Gentleman-Programming/gentle-ai (HTTP 403)", guidance.githubRateLimit],
+		["install-shell-main", "main-commit-unavailable: GitHub did not return the latest main commit of Gentleman-Programming/gentle-shell (HTTP 403)", guidance.failed["install-shell-main"]],
+		["build-gentle-ai-main", "main-commit-unavailable: GitHub did not return the latest main commit of Gentleman-Programming/gentle-ai (HTTP 429)", guidance.githubRateLimit],
 		["build-gentle-ai-main", "golang.org/x/sys/cpu: fork/exec ~/asm.exe: The directory name is invalid.", guidance.failed["build-gentle-ai-main"]],
 		["update-shell", mainLimited, guidance.githubRateLimit],
 		["update-shell", "tar: Error is not recoverable: exiting now", guidance.failed["update-shell"]],
@@ -1128,6 +1128,7 @@ test("a failed setup passes only its bounded detail through, with rate-limit gui
 	}
 	assert.match(guidance.githubRateLimit, /GitHub/);
 	assert.match(guidance.githubRateLimit, /hour/);
+	assert.doesNotMatch(guidance.githubRateLimit, /API/);
 	assert.doesNotMatch(guidance.githubRateLimit, /gentle-shell setup|token|credential|password|log in|sign in/i);
 	assert.match(guidance.codeIntegrityBlocked, /Smart App Control/);
 	assert.match(guidance.codeIntegrityBlocked, /WSL/);

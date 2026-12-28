@@ -15,6 +15,13 @@ const posixOnly = { skip: process.platform === "win32" };
 type Call = { command: string; argv: string[] };
 type Invocation = { command: string; prefix: string[] } | null;
 
+/** GitHub's git ref advertisement whose main is `sha`: pkt-lines, each led by its length in hex. */
+function refs(sha: string) {
+	const pkt = (line: string) => (line.length + 4).toString(16).padStart(4, "0") + line;
+	const body = `${pkt("# service=git-upload-pack\n")}0000${pkt(`${sha} HEAD\0symref=HEAD:refs/heads/main\n`)}${pkt(`${sha} refs/heads/main\n`)}0000`;
+	return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(body).buffer };
+}
+
 /** A sandboxed home with a pnpm- or npm-owned package root and fake network/processes.
  * `which` finds `<bin>/<name><suffix>`; `invocation`, when given, is the host's adapter. */
 function world({ owner = "pnpm", latest = "4.1.0", commits = { ai: AI_SHA, shell: SHELL_SHA }, tools = ["go", "pnpm", "npm"], platform = "darwin",
@@ -38,8 +45,8 @@ function world({ owner = "pnpm", latest = "4.1.0", commits = { ai: AI_SHA, shell
 	const fetch = async (url: string) => {
 		fetches.push(url);
 		if (url === "https://registry.npmjs.org/gentle-pi/latest") return { ok: latest !== "", status: latest ? 200 : 503, json: async () => ({ version: latest }) };
-		if (url.endsWith("/gentle-ai/commits/main")) return { ok: true, status: 200, text: async () => commits.ai };
-		if (url.endsWith("/gentle-shell/commits/main")) return { ok: true, status: 200, text: async () => commits.shell };
+		if (url === "https://github.com/Gentleman-Programming/gentle-ai.git/info/refs?service=git-upload-pack") return refs(commits.ai);
+		if (url === "https://github.com/Gentleman-Programming/gentle-shell.git/info/refs?service=git-upload-pack") return refs(commits.shell);
 		if (url.startsWith("https://codeload.github.com/")) return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode("src").buffer };
 		throw new Error(`unexpected fetch ${url}`);
 	};

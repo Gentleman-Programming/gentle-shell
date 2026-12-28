@@ -634,7 +634,7 @@ export class ActiveSessionListener {
 		} catch { settle({ version: 1, kind: "ack", id: incoming.id, accepted: false, error: "timeout" }); return; }
 		void Promise.resolve().then(() => this.onNotification(payload)).then(
 			() => { cancel(); settle({ version: 1, kind: "ack", id: incoming.id, accepted: true }); },
-			() => { cancel(); settle({ version: 1, kind: "ack", id: incoming.id, accepted: false, error: "rejected" }); },
+			(error         ) => { cancel(); settle({ version: 1, kind: "ack", id: incoming.id, accepted: false, error: error instanceof PeerPausedError ? "busy" : "rejected" }); },
 		);
 	}
 
@@ -663,6 +663,9 @@ export class ActiveSessionListener {
 		return this.cleanupPromise;
 	}
 }
+
+/** A listener callback throws this when the sender wrote too many messages in a row: acked `busy`, read by the sender's client as `remote_paused`. */
+export class PeerPausedError extends Error {}
 
 
 
@@ -790,7 +793,7 @@ export class ActiveSessionClient {
 			try {
 				const ack = decoder.finish();
 				if (ack.kind !== "ack" || ack.id !== id) pending.settle(clientError("invalid_ack"));
-				else if (!ack.accepted) pending.settle(clientError("remote_rejected"));
+				else if (!ack.accepted) pending.settle(clientError(ack.error === "busy" ? "remote_paused" : "remote_rejected"));
 				else pending.settle(undefined, Object.freeze({ id, accepted: true }));
 			} catch { pending.settle(clientError("invalid_ack")); }
 		};

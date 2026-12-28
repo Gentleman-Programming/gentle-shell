@@ -335,7 +335,7 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
 						requestRender: () => tui.requestRender(),
 						mouseObserver: view.createMouseObserver(() => tui.requestRender()),
 					});
-					// Gentle Shell Desktop answers a session outside Herdr app through the view's own completion.
+					// A desktop client answers through the view's own completion.
 					publishQuestionnaireAnswerHandle(_toolCallId, params.questions, complete, () => completed);
 					container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
 					container.addChild(view);

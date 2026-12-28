@@ -30,7 +30,7 @@ import { INTERACTIVE_HOST_ENV } from "../lib/rpc-host.ts";
 import { NOTIFICATION_ATTENTION_EVENT } from "../lib/notification-events.ts";
 import { registerYoloSessionPolicy } from "../lib/yolo-session-policy.ts";
 
-// T7 (odd/tasks/herdr-desktop.md, S2/S5): the desktop's actions reach a live
+// T7: the desktop's actions reach a live
 // Gentle Shell session through a private per-session inbox, and every action
 // goes through the same owner the desktop RPC already uses — never around it.
 
@@ -507,7 +507,7 @@ test("S2: desktop RPC set_permission_mode answers are byte-identical with the fe
 	assert.equal(without.length, 5, "two answers with their events and one refusal");
 });
 
-// ---- T11: sessions outside Herdr app (S10) ----
+// ---- T11: sessions whose terminal the desktop does not own ----
 
 test("S10: send_prompt types the text into the session through pi, steering while the agent works", async (t) => {
 	const h = harness(t);
@@ -861,7 +861,7 @@ test("S10 (V9): a held prompt is dropped with a clear error when the session end
 	h.fire("session_shutdown", { reason: "quit" }, h.ctx);
 	h.clock.run();
 	assert.deepEqual([h.sent, h.refused], [[], []]);
-	assert.deepEqual(h.ctx.notices, ["Gentle Shell Desktop: a prompt sent during compaction was not delivered (the session ended)."]);
+	assert.deepEqual(h.ctx.notices, ["Desktop client: a prompt sent during compaction was not delivered (the session ended)."]);
 	assert.equal(h.clock.armed, 0);
 });
 

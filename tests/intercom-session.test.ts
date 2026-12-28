@@ -12,7 +12,7 @@ import { createIntercomSession } from "../lib/intercom-session.ts";
 // daemon's real local socket. Turn-time reads run in the Pi lifecycle tests.
 
 const OFF = { level: "info", text: "Intercom is off. Run /gentle:intercom on <alias> to let linked machines reach this session." };
-const USAGE = { level: "warning", text: "Usage: /gentle:intercom on <alias> | off | status" };
+const USAGE = { level: "warning", text: "Usage: /gentle:intercom on <alias> | off | status | pair | link <host:port>" };
 
 function socketIn(t: TestContext): string {
 	const dir = mkdtempSync(join(tmpdir(), "gentle-intercom-session-"));

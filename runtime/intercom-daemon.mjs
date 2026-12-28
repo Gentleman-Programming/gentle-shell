@@ -3,7 +3,8 @@
 // Pi sessions register with it over the owner-only local socket. The bridge lists
 // exactly the live registrations and routes each delivery to the registered
 // inbox. Credentials are minted by the CLI's pairing, or by a pairing the owner
-// runs here (`pairing`), which issues one only once both machines' owners confirm.
+// runs here (`pairing`, also reachable from a session over the local socket),
+// which issues one only once both machines' owners confirm.
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
@@ -12,7 +13,7 @@ import { join, resolve } from "node:path";
 import { gentlePiConfigHome } from "./agent-home.mjs";
 import { runtimeSocketDirectory } from "./agents-session-transport.mjs";
 import { formatRemoteRecipient, startIntercomBridge,                                                            } from "./intercom-bridge.mjs";
-import { startIntercomLocalIpc } from "./intercom-local-ipc.mjs";
+import { startIntercomLocalIpc,                           } from "./intercom-local-ipc.mjs";
 import { readIntercomPeers } from "./intercom-peers.mjs";
 import { hashSecret, normalizePairingCode, readDevicesFile, ServeAuth, writeDevicesFile,                   } from "./serve-auth.mjs";
 import { loadOrCreateServeTls, PairProofs } from "./serve-tls.mjs";
@@ -37,6 +38,13 @@ import { loadOrCreateServeTls, PairProofs } from "./serve-tls.mjs";
 
 
 
+
+
+
+
+
+/** How long a daemon a session started keeps serving with no session connected (`serve --while-sessions`). */
+export const INTERCOM_WHILE_SESSIONS_GRACE_MS = 5 * 60_000;
 
 /** How long a pairing code, and the pairing it starts, lives (S5: 10 minutes, as the desktop app's phone pairing). */
 export const INTERCOM_PAIRING_TTL_MS = 10 * 60_000;
@@ -85,6 +93,8 @@ export function intercomPairingWords(code        , fingerprint        )         
  * by either owner, `expired`, `burned` after too many failed redeems, or
  * `too_many_devices` when this machine could hold no more credentials.
  */
+
+
 
 
 
@@ -243,6 +253,10 @@ export function createIntercomPairings(options                                  
 			end(pairing, "rejected");
 			return view(pairing);
 		},
+		expire(id) {
+			const pairing = owned(id);
+			if (pairing) end(pairing, "expired");
+		},
 		endpoint,
 		close() { for (const pairing of pairings.values()) end(pairing, "expired"); },
 	};
@@ -317,7 +331,19 @@ export async function startIntercomDaemon(options                       )       
 		const peers = readIntercomPeers(resolve(options.agentHome));
 		return peers.status === "valid" && peers.config.peers.some((peer) => peer.name === sender) ? formatRemoteRecipient(sender, activationId) : undefined;
 	};
-	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, isSenderTrusted });
+	// Set once the bridge listens: until then a session's pairing request is refused.
+	let localPairing                                  ;
+	// `whileSessions`: the grace period restarts whenever the last session connection goes, and stops while one is open.
+	let idleTimer                                           ;
+	let closed = false;
+	const idle = options.whileSessions && Promise.withResolvers      ();
+	const connections = (count        ) => {
+		clearTimeout(idleTimer);
+		if (idle && !closed && count === 0) idleTimer = setTimeout(idle.resolve, options.whileSessions .graceMs);
+	};
+	connections(0);
+	const local = await startIntercomLocalIpc(options.socketPath ?? await intercomDaemonSocket(options.agentHome), { isSenderValid, isSenderTrusted, pairing: () => localPairing, onConnections: connections })
+		.catch((error         ) => { clearTimeout(idleTimer); throw error; });
 	try {
 		const tls = loadOrCreateServeTls(paths.serveDir, { commonName: "gentle-shell intercom", dnsNames: ["localhost"], ips: isIP(options.host) ? [options.host] : [] });
 		const pairing = createIntercomPairings({ auth: current, fingerprint: tls.fingerprint });
@@ -330,14 +356,18 @@ export async function startIntercomDaemon(options                       )       
 			list: async () => local.registrations().map((r) => ({ sessionId: r.activationId, alias: r.alias })),
 			pairing: pairing.endpoint,
 		});
+		localPairing = { start: () => ({ ...pairing.start(), host: options.host, port: bridge.port }), status: pairing.status, confirm: pairing.confirm, reject: pairing.reject, expire: pairing.expire };
 		return {
 			port: bridge.port,
 			fingerprint: tls.fingerprint,
 			get auth() { return current(); },
 			pairing,
-			close: async () => { pairing.close(); await Promise.all([bridge.close(), local.close()]); },
+			...(idle ? { idle: idle.promise } : {}),
+			close: async () => { closed = true; clearTimeout(idleTimer); pairing.close(); await Promise.all([bridge.close(), local.close()]); },
 		};
 	} catch (error) {
+		closed = true;
+		clearTimeout(idleTimer);
 		await local.close();
 		throw error;
 	}

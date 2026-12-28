@@ -1,0 +1,232 @@
+// Pairing two machines from their sessions (#3664 W6 T2a; S1, S5, D1). On B, the
+// machine being linked to, `runIntercomPairFlow` makes sure the daemon serves (it
+// starts `gentle-shell intercom serve --while-sessions` on the address the owner
+// types when none answers), starts a pairing over the local socket, shows the code
+// and then the three words, and asks the owner to confirm or reject. On A,
+// `runIntercomLinkFlow` takes B's code in a hidden field, shows the same words and
+// stores the peer once both owners confirmed. The code, the words and the
+// credential stay in the dialogs and the peers file: each flow answers only with an
+// outcome whose text names none of them, so it may reach a note or a model.
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { isIP } from "node:net";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { Key, matchesKey, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { INTERCOM_NAME_CHARS } from "./intercom-bridge.ts";
+import { checkedAddress, intercomMachineName, showAddress } from "./intercom-cli.ts";
+import type { IntercomPairingStatus } from "./intercom-daemon.ts";
+import { connectIntercomLocal, type IntercomLocalClient } from "./intercom-local-ipc.ts";
+import { startIntercomLink } from "./intercom-pairing.ts";
+
+export type IntercomPairUi = Pick<ExtensionUIContext, "select" | "input" | "custom" | "notify">;
+
+/** How a pairing ended. `text` names no code, word or credential. */
+export interface IntercomPairOutcome {
+	status: "linked" | "rejected" | "expired" | "unverified" | "cancelled" | "failed";
+	text: string;
+}
+
+// lib/ and its generated runtime/ copy both sit one level under the package root (as tower-open launches it).
+const LAUNCHER = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "gentle-shell.mjs");
+const MATCH = "Yes, they match: link";
+const DIFFER = "No, they differ: reject";
+const CANCEL = "Cancel pairing";
+/** How often B asks its daemon whether the other machine redeemed or decided. */
+const POLL_MS = 500;
+/** How long B waits for a daemon it started to answer on the local socket. */
+const READY_MS = 10_000;
+/** A name the other machine chose is shown only when it is a plain credential name. */
+const PLAIN_NAME = new RegExp(`^[A-Za-z0-9][A-Za-z0-9._-]{0,${INTERCOM_NAME_CHARS - 1}}$`);
+
+const outcome = (status: IntercomPairOutcome["status"], text: string): IntercomPairOutcome => ({ status, text });
+const CANCELLED = outcome("cancelled", "Pairing cancelled; nothing was saved.");
+const REJECTED_HERE = outcome("rejected", "Pairing rejected; nothing was saved.");
+const REJECTED_THERE = outcome("rejected", "The other machine rejected the pairing; nothing was saved.");
+const EXPIRED = outcome("expired", "The pairing expired; nothing was saved.");
+const LOST = outcome("failed", "The intercom daemon stopped answering; the pairing ended and nothing was saved.");
+const wordsBlock = (words: string[]) => `\n\n    ${words.join(" · ")}\n\n`;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Starts this machine's daemon the way a session does (D1): detached, quiet, stopping once no session uses it. */
+export function spawnIntercomServe(address: string, env: NodeJS.ProcessEnv): ChildProcess {
+	const child = spawn(process.execPath, [LAUNCHER, "intercom", "serve", "--bind", address, "--while-sessions"], { detached: true, stdio: "ignore", env, windowsHide: true });
+	child.on("error", () => {});
+	child.unref();
+	return child;
+}
+
+function parseAddress(address: string): { host: string; port: number } | { error: string } {
+	try {
+		return checkedAddress(address, "the address", 1);
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+}
+
+/** The daemon's local socket, starting the daemon on the address the owner types when none answers. */
+async function daemonClient(socketPath: string, ui: IntercomPairUi, serve: (address: string) => void): Promise<IntercomLocalClient | IntercomPairOutcome> {
+	const running = await connectIntercomLocal(socketPath).catch(() => undefined);
+	if (running) return running;
+	const typed = (await ui.input("Intercom is not serving on this machine. Address to serve on, as host:port", "this machine's Tailscale or LAN address and a free port"))?.trim();
+	if (!typed) return CANCELLED;
+	const address = parseAddress(typed);
+	if ("error" in address) return outcome("failed", address.error);
+	serve(typed);
+	for (const deadline = Date.now() + READY_MS; ;) {
+		const client = await connectIntercomLocal(socketPath).catch(() => undefined);
+		if (client) return client;
+		if (Date.now() >= deadline) return outcome("failed", `Intercom did not start serving on ${typed}. Check that the address is this machine's and the port is free; \`gentle-shell intercom serve --bind ${typed}\` shows why.`);
+		await sleep(100);
+	}
+}
+
+/**
+ * Shows a dialog while the pairing stays as `open` says; once it changes (or the daemon stops answering) the dialog
+ * is dismissed and the new status returned. An answer given first is returned instead.
+ */
+async function shownWhile<T>(dialog: (signal: AbortSignal) => Promise<T>, status: () => Promise<IntercomPairingStatus | undefined>, open: (status: IntercomPairingStatus) => boolean): Promise<{ answer: T } | { status: IntercomPairingStatus | undefined }> {
+	const controller = new AbortController();
+	const shown = dialog(controller.signal).then((answer) => ({ answer }));
+	for (;;) {
+		const answered = await Promise.race([shown, sleep(POLL_MS).then(() => undefined)]);
+		if (answered) return answered;
+		const now = await status();
+		if (now === undefined || !open(now)) {
+			controller.abort();
+			await shown;
+			return { status: now };
+		}
+	}
+}
+
+function ended(status: IntercomPairingStatus | undefined, requester: string): IntercomPairOutcome {
+	if (status === undefined) return LOST;
+	if (status.state === "active") return outcome("linked", `Linked with ${requester}.`);
+	if (status.state === "rejected") return REJECTED_THERE;
+	if (status.state === "burned") return outcome("failed", "Too many wrong pairing codes were tried, so the code was burned and nothing was saved. Start a new pairing.");
+	if (status.state === "too_many_devices") return outcome("failed", "This machine holds too many intercom credentials; revoke one with `gentle-shell intercom revoke` and pair again.");
+	return EXPIRED;
+}
+
+/** B: shows a code, then the words once the other machine redeemed it, and asks its owner to confirm or reject. */
+export async function runIntercomPairFlow(input: { socketPath: string; ui: IntercomPairUi; serve: (address: string) => void }): Promise<IntercomPairOutcome> {
+	const { ui } = input;
+	const client = await daemonClient(input.socketPath, ui, input.serve);
+	if (!("pairStart" in client)) return client;
+	try {
+		const started = await client.pairStart().catch((error: Error) => ({ ok: false as const, error: error.message }));
+		if ("error" in started) {
+			return outcome("failed", started.error.startsWith("op must be ")
+				? "The intercom daemon running here is too old to pair from a session; restart it and try again."
+				: `Pairing could not start: ${started.error}.`);
+		}
+		const id = started.pairing;
+		const status = () => client.pairStatus(id).then((answer) => (answer.ok ? answer.status : undefined), () => undefined);
+		const reject = () => client.pairReject(id).catch(() => undefined);
+		const address = started.host === "0.0.0.0" || started.host === "::" ? `<this machine's address>:${started.port}` : showAddress(started.host, started.port);
+		const until = new Date(started.expiresAt).toTimeString().slice(0, 5);
+		const redeemed = await shownWhile(
+			(signal) => ui.select(`Pairing code: ${started.code}\n\nOn the other machine run /gentle:intercom link ${address} and type this code there. It works once, until ${until}.\nWaiting for the other machine…`, [CANCEL], { signal }),
+			status, (now) => now.state === "waiting");
+		if ("answer" in redeemed) {
+			await reject();
+			return CANCELLED;
+		}
+		const requester = PLAIN_NAME.test(redeemed.status?.requester ?? "") ? redeemed.status!.requester! : "the other machine";
+		if (redeemed.status?.state !== "confirming") return ended(redeemed.status, requester);
+		const decided = await shownWhile(
+			(signal) => ui.select(`${requester} wants to link to this machine. Do these words match its screen?${wordsBlock(redeemed.status!.words ?? [])}Choose No if they differ or you did not start this pairing.`, [MATCH, DIFFER], { signal }),
+			status, (now) => now.state === "confirming");
+		if ("status" in decided) return ended(decided.status, requester);
+		if (decided.answer !== MATCH) {
+			await reject();
+			return REJECTED_HERE;
+		}
+		let now = await client.pairConfirm(id).then((answer) => (answer.ok ? answer.status : undefined), () => undefined);
+		if (now?.state === "confirming") ui.notify(`Waiting for the owner of ${requester} to confirm…`, "info");
+		while (now?.state === "confirming") {
+			await sleep(POLL_MS);
+			now = await status();
+		}
+		return ended(now, requester);
+	} finally {
+		// A pairing still open ends as expired with the connection that started it.
+		await client.close();
+	}
+}
+
+type Theme = { fg(color: string, text: string): string };
+
+/** A hidden one-line field: each typed character shows as a dot. */
+class MaskedCodeInput implements Component {
+	private value = "";
+	private finished = false;
+	private readonly theme: Theme;
+	private readonly done: (code: string | undefined) => void;
+	private readonly requestRender: () => void;
+	constructor(theme: Theme, done: (code: string | undefined) => void, requestRender: () => void) {
+		this.theme = theme;
+		this.done = done;
+		this.requestRender = requestRender;
+	}
+	render(width: number): string[] {
+		return [
+			this.theme.fg("accent", "Pairing code from the other machine's screen (hidden as you type)"),
+			`> ${"•".repeat(this.value.length)}`,
+			this.theme.fg("dim", "Enter to continue · Esc to cancel"),
+		].map((line) => truncateToWidth(line, width));
+	}
+	handleInput(data: string): void {
+		if (this.finished) return;
+		if (matchesKey(data, Key.enter) || matchesKey(data, Key.escape)) {
+			this.finished = true;
+			return this.done(matchesKey(data, Key.enter) ? this.value : undefined);
+		}
+		if (matchesKey(data, Key.backspace)) this.value = this.value.slice(0, -1);
+		else {
+			// A paste arrives in one chunk, between bracketed-paste markers.
+			const typed = data.replace(/\x1b\[20[01]~/g, "");
+			if (!/^[\x20-\x7e]+$/.test(typed)) return;
+			this.value = (this.value + typed).slice(0, INTERCOM_NAME_CHARS);
+		}
+		this.requestRender();
+	}
+	invalidate(): void {}
+}
+
+/** The name A stores B under when its owner keeps the suggestion. */
+function suggestedName(host: string): string {
+	if (isIP(host)) return `peer-${host.replace(/[^A-Za-z0-9]+/g, "-")}`.slice(0, INTERCOM_NAME_CHARS).replace(/-+$/, "");
+	return host.split(".")[0]!.replace(/[^A-Za-z0-9._-]/g, "").slice(0, INTERCOM_NAME_CHARS) || "peer";
+}
+
+/** A: takes B's code in a hidden field, shows the words, and stores B once both owners confirmed. */
+export async function runIntercomLinkFlow(input: { agentHome: string; ui: IntercomPairUi; address?: string }): Promise<IntercomPairOutcome> {
+	const { ui } = input;
+	const typed = (input.address ?? await ui.input("Address of the machine to link, as host:port", "shown on its pairing screen"))?.trim();
+	if (!typed) return CANCELLED;
+	const address = parseAddress(typed);
+	if ("error" in address) return outcome("failed", address.error);
+	const suggested = suggestedName(address.host);
+	const named = await ui.input(`Name for ${typed} on this machine`, `Enter keeps ${suggested}`);
+	if (named === undefined) return CANCELLED;
+	const name = named.trim() || suggested;
+	const code = await ui.custom<string | undefined>((tui, theme, _keybindings, done) => new MaskedCodeInput(theme, done, () => tui.requestRender()), { blocked: { kind: "question", message: "Pairing code awaiting input" } });
+	if (!code?.trim()) return CANCELLED;
+	const link = await startIntercomLink({ agentHome: input.agentHome, name, host: address.host, port: address.port, code: code.trim(), holder: intercomMachineName() });
+	if (link.status === "unverified") return outcome("unverified", `Pairing unverified: ${link.message}.`);
+	if (link.status !== "confirming") return outcome("failed", `Pairing failed: ${link.message}.`);
+	const answer = await ui.select(`Do these words match the screen of ${name}?${wordsBlock(link.words)}Choose No if they differ.`, [MATCH, DIFFER]);
+	if (answer !== MATCH) {
+		await link.reject();
+		return REJECTED_HERE;
+	}
+	ui.notify(`Waiting for the owner of ${name} to confirm…`, "info");
+	const done = await link.confirm();
+	if (done.status === "linked") return outcome("linked", `Linked to ${name}${done.replaced ? " (it replaced the earlier link of that name)" : ""}.`);
+	if (done.status === "rejected") return REJECTED_THERE;
+	if (done.status === "expired") return EXPIRED;
+	return outcome("failed", `Pairing failed: ${done.message}.`);
+}

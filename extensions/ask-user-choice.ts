@@ -320,7 +320,7 @@ export default function askUserChoice(pi: ExtensionAPI): void {
 						}
 					};
 					list.onCancel = () => finish(undefined);
-					// Gentle Shell Desktop answers a session outside Herdr app through this list's own finish.
+					// A desktop client answers through this list's own finish.
 					publishChoiceAnswerHandle(_toolCallId, params, finish, () => completed);
 					container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
 					container.addChild(new Text(theme.fg("accent", theme.bold(params.question)), 1, 0));

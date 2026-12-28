@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,6 +16,7 @@ import {
 	desktopActionOutboxDir,
 	questionShape,
 	sweepDesktopActionOrphans,
+	watchDesktopActionInbox,
 	type DesktopActionOwners,
 } from "../lib/desktop-feed-actions.ts";
 import type { DesktopFeedSnapshot, DesktopFeedTimers } from "../lib/desktop-feed.ts";
@@ -142,6 +144,89 @@ test("S2: the outbox never writes through a symlink", async (t) => {
 	await h.deliver();
 	assert.deepEqual(readdirSync(elsewhere), []);
 });
+
+test("S2: the inbox watcher reports a new action and closes itself when its folder is removed", { timeout: 10_000 }, async (t) => {
+	// On Windows a removed watched folder keeps reporting events forever, which
+	// burns a core and keeps the process alive.
+	const root = mkdtempSync(join(tmpdir(), "desktop-inbox-watch-"));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const dir = join(root, "inbox");
+	mkdirSync(dir);
+	let changes = 0;
+	const close = watchDesktopActionInbox(dir, () => { changes += 1; });
+	t.after(close);
+	const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+	writeFileSync(join(dir, "a.json"), "{}\n");
+	for (let index = 0; index < 100 && changes === 0; index += 1) await delay(20);
+	assert.ok(changes > 0, "a new action file is reported");
+
+	rmSync(dir, { recursive: true, force: true });
+	await delay(500);
+	const afterRemoval = changes;
+	await delay(300);
+	assert.ok(changes - afterRemoval <= 1, "a removed folder is only checked now and then");
+	close();
+});
+
+for (const recreated of [false, true]) {
+	test(`S2: the inbox watcher is closed by the next event once its folder is ${recreated ? "removed and made again" : "removed"}`, (t) => {
+		const root = mkdtempSync(join(tmpdir(), "desktop-inbox-watch-"));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const dir = join(root, "inbox");
+		mkdirSync(dir);
+		let event!: () => void;
+		let closed = 0;
+		let changes = 0;
+		t.mock.method(fs, "watch", ((_dir: string, _options: unknown, listener: () => void) => {
+			event = listener;
+			return { on() {}, close() { closed += 1; } };
+		}) as never);
+		syncBuiltinESMExports();
+		t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+		watchDesktopActionInbox(dir, () => { changes += 1; });
+		event();
+		assert.deepEqual([changes, closed], [1, 0], "a live folder is reported");
+		// Moved aside, the old folder keeps its file number, so the new one gets another.
+		renameSync(dir, join(root, "old"));
+		if (recreated) mkdirSync(dir);
+		event();
+		assert.deepEqual([changes, closed], [1, 1]);
+	});
+}
+
+for (const cause of ["removed folder", "watch error"] as const) {
+	test(`S2: after a ${cause} the inbox is still read when its folder is there`, (t) => {
+		const root = mkdtempSync(join(tmpdir(), "desktop-inbox-watch-"));
+		t.after(() => rmSync(root, { recursive: true, force: true }));
+		const dir = join(root, "inbox");
+		mkdirSync(dir);
+		let event!: () => void;
+		let error!: () => void;
+		let closed = 0;
+		let changes = 0;
+		t.mock.method(fs, "watch", ((_dir: string, _options: unknown, listener: () => void) => {
+			event = listener;
+			return { on(_name: "error", handler: () => void) { error = handler; }, close() { closed += 1; } };
+		}) as never);
+		syncBuiltinESMExports();
+		t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		const close = watchDesktopActionInbox(dir, () => { changes += 1; });
+		t.mock.timers.tick(5_000);
+		assert.equal(changes, 0, "a watched folder is not polled");
+		if (cause === "removed folder") {
+			rmSync(dir, { recursive: true });
+			event();
+			mkdirSync(dir);
+		} else error();
+		assert.deepEqual([changes, closed], [0, 1]);
+		t.mock.timers.tick(1_000);
+		assert.equal(changes, 1, "the folder is read again");
+		close();
+		t.mock.timers.tick(5_000);
+		assert.equal(changes, 1, "closing stops the reads");
+	});
+}
 
 test("S2: a symlinked inbox refuses to start and its target is untouched", async (t) => {
 	const h = inboxHarness(t);

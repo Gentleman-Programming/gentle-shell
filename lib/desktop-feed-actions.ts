@@ -460,12 +460,37 @@ export interface DesktopActionInbox {
 	close(): void;
 }
 
-/** fs.watch on the inbox folder; a failed watch leaves only the start scan. */
+const LOST_WATCH_POLL_MS = 1_000;
+
+/**
+ * fs.watch on the inbox folder; a watch that cannot start leaves only the start
+ * scan. When the folder itself is removed, Windows keeps reporting events for it
+ * forever and never reaches `error`, so the watcher closes on the next event. A
+ * folder made again at the same path is another one, which that watcher does not
+ * see: once it is lost, the path is read every second instead.
+ */
 export function watchDesktopActionInbox(dir: string, onChange: () => void): () => void {
 	try {
-		const watcher = fs.watch(dir, { persistent: false }, () => onChange());
-		watcher.on("error", () => { try { watcher.close(); } catch { /* already closed */ } });
-		return () => { try { watcher.close(); } catch { /* already closed */ } };
+		let poll: ReturnType<typeof setInterval> | undefined;
+		const close = () => { try { watcher.close(); } catch { /* already closed */ } };
+		const lost = () => {
+			close();
+			poll ??= setInterval(onChange, LOST_WATCH_POLL_MS);
+			poll.unref?.();
+		};
+		const identity = () => {
+			try {
+				const info = fs.statSync(dir, { bigint: true });
+				return `${info.dev}:${info.ino}`;
+			} catch { return undefined; } // Gone, or still being removed (EPERM on Windows).
+		};
+		const watched = identity();
+		const watcher = fs.watch(dir, { persistent: false }, () => {
+			if (watched === undefined || identity() !== watched) { lost(); return; }
+			onChange();
+		});
+		watcher.on("error", lost);
+		return () => { close(); clearInterval(poll); };
 	} catch {
 		return () => {};
 	}

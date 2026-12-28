@@ -13,7 +13,7 @@ import { createSessionStatsFold } from "../lib/desktop-feed-stats.ts";
 import { SESSION_WORKTREE_ENTRY } from "../lib/session-worktree-registry.ts";
 import { collectSessionStats } from "../lib/shell-stats.ts";
 
-// S13 (odd/tasks/herdr-desktop.md): the publisher's latency and resource use.
+// S13: the publisher's latency and resource use.
 // Urgent state (questions, permission mode, idle/working/blocked, held prompts)
 // is published within 50 ms; everything else coalesces to one write per second
 // while the session is busy; a quiet session writes nothing; every flush stays

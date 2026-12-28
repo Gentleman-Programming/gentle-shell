@@ -186,7 +186,7 @@ export const intercomPairStartFailed = (error: string) => outcome("failed", erro
 /** How B's pairing ended, from its last status (undefined: the daemon stopped answering). */
 export function ended(status: IntercomPairingStatus | undefined, requester: string): IntercomPairOutcome {
 	if (status === undefined) return LOST;
-	if (status.state === "active") return outcome("linked", `Linked with ${requester}.`);
+	if (status.state === "active") return outcome("linked", `Linked with ${requester}.${status.replaces ? " The credential it held before was revoked; if you trusted it, trust it again." : ""}`);
 	if (status.state === "rejected") return REJECTED_THERE;
 	if (status.state === "burned") return outcome("failed", "Too many wrong pairing codes were tried, so the code was burned and nothing was saved. Start a new pairing.");
 	if (status.state === "too_many_devices") return outcome("failed", "This machine holds too many intercom credentials; revoke one with `gentle-shell intercom revoke` and pair again.");
@@ -229,7 +229,7 @@ async function pairOn(client: IntercomLocalClient, input: PairFlowInput): Promis
 		const requester = intercomRequester(redeemed.status) ?? "the other machine";
 		if (redeemed.status?.state !== "confirming") return ended(redeemed.status, requester);
 		const decided = await shownWhile(
-			(signal) => ui.select(`${requester} wants to link to this machine. Do these words match its screen?${wordsBlock(redeemed.status!.words ?? [])}Choose No if they differ or you did not start this pairing.`, [MATCH, DIFFER], { signal }),
+			(signal) => ui.select(`${requester} wants to link to this machine.${redeemed.status!.replaces ? " This replaces the credential it already holds here." : ""} Do these words match its screen?${wordsBlock(redeemed.status!.words ?? [])}Choose No if they differ or you did not start this pairing.`, [MATCH, DIFFER], { signal }),
 			status, (now) => now.state === "confirming");
 		if ("status" in decided) return ended(decided.status, requester);
 		if (decided.answer !== MATCH) {

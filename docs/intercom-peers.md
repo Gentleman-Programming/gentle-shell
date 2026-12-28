@@ -96,7 +96,10 @@ session unreachable. Subagent sessions do not get the tool.
    or use the manual steps below.
 4. Compare the words and choose **Yes** on both machines. A stores the link only
    after both owners confirmed. If either owner chooses **No**, or the code
-   expires, nothing is saved on either side.
+   expires, nothing is saved on either side. If A already held a credential of
+   the same name on B, B's screen says so, and the earlier one is revoked once
+   both confirmed, as `pair --replace` does. A machine linked again starts
+   untrusted: run `gentle-shell intercom trust <name>` again.
 
 On B, run `/gentle:intercom on <alias>` so A can reach that session. To link the
 other direction, repeat with the roles swapped. The manual steps below still

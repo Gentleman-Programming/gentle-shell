@@ -124,6 +124,36 @@ describe("intercom pairing", { skip: process.platform === "win32" && "the interc
 		assert.equal(again.status, "unverified", "the code is single use");
 	});
 
+	test("pairing the same machine again revokes the credential it held, as pair --replace does, so trust by its name works; a rejected one revokes nothing", async () => {
+		const b = await machineB();
+		const aHome = machineA();
+		const pair = async (decide: "confirm" | "reject") => {
+			const started = b.daemon.pairing.start();
+			const link = await startIntercomLink(linkInput(aHome, b.daemon.port, started.code));
+			assert.ok(link.status === "confirming", link.status);
+			const replaces = b.daemon.pairing.status(started.id)?.replaces;
+			const outcome = decide === "confirm" ? link.confirm() : undefined;
+			b.daemon.pairing[decide](started.id);
+			await (outcome ?? link.reject());
+			return { replaces, ended: b.daemon.pairing.status(started.id) };
+		};
+		assert.equal((await pair("confirm")).replaces, undefined, "nothing to replace the first time");
+		const [first] = b.daemon.auth.listDevices();
+		const other = b.daemon.auth.redeem(b.daemon.auth.mintPairingCode(["intercom"]).code, "desk");
+		assert.ok(!("error" in other));
+
+		assert.equal((await pair("reject")).replaces, true, "B's owner is told before deciding");
+		assert.deepEqual(b.daemon.auth.listDevices().map((d) => d.id), [first!.id, other.device.id], "a rejected pairing revokes nothing");
+
+		const again = await pair("confirm");
+		assert.deepEqual([again.replaces, again.ended?.state], [true, "active"]);
+		const devices = b.daemon.auth.listDevices();
+		assert.deepEqual(devices.map((d) => d.name), ["desk", "laptop"]);
+		assert.ok(devices.every((d) => d.id !== first!.id));
+		const [peer] = (readIntercomPeers(aHome) as { config: { peers: IntercomPeer[] } }).config.peers;
+		assert.equal((await listRemoteIntercomActivations(peer!)).status, "ok", "the new credential works");
+	});
+
 	test("the words come from the code, B's fingerprint and both nonces: equal for both sides, different for another certificate or nonce", () => {
 		const one = createSelfSignedCertificate({ commonName: "b", dnsNames: [], ips: ["127.0.0.1"] });
 		const two = createSelfSignedCertificate({ commonName: "m", dnsNames: [], ips: ["127.0.0.1"] });

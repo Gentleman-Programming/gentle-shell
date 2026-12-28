@@ -149,6 +149,9 @@ export function intercomPairingWords(code        , fingerprint        , nonceA  
 
 
 
+
+
+
 /**
  * The pairings this machine's owner runs, over `auth`'s codes, pending devices and
  * failure limit, and the pair proof for `fingerprint`. Reaching the rate limit burns
@@ -173,7 +176,11 @@ export function createIntercomPairings(options                                  
 	// Both owners confirmed: only now does the pending credential authenticate.
 	const settle = (pairing         ) => {
 		if (pairing.state !== "confirming" || !pairing.ownerConfirmed || !pairing.holderConfirmed || pairing.deviceId === undefined) return;
-		const issued = options.auth().activatePending(pairing.deviceId);
+		const auth = options.auth();
+		const issued = auth.activatePending(pairing.deviceId);
+		// One live credential per holder name, as `pair --replace` keeps: `trust` and the reply address go by name.
+		// The new one exists before the old ones go.
+		if (issued === "activated") for (const device of auth.listDevices()) if (device.name === pairing.requester && device.id !== pairing.deviceId) auth.revoke(device.id);
 		end(pairing, issued === "activated" ? "active" : issued === "too_many_devices" ? "too_many_devices" : "expired");
 	};
 	// Every redeemed pairing's hash is compared, so the time taken does not depend on which one matched.
@@ -191,7 +198,7 @@ export function createIntercomPairings(options                                  
 		id: pairing.id,
 		state: pairing.state === "confirming" && pairing.nonceA === undefined ? "waiting" : pairing.state,
 		expiresAt: pairing.expiresAt,
-		...(pairing.requester === undefined || pairing.nonceA === undefined || pairing.nonceB === undefined ? {} : { requester: pairing.requester, words: intercomPairingWords(pairing.code, options.fingerprint, pairing.nonceA, pairing.nonceB) }),
+		...(pairing.requester === undefined || pairing.nonceA === undefined || pairing.nonceB === undefined ? {} : { requester: pairing.requester, words: intercomPairingWords(pairing.code, options.fingerprint, pairing.nonceA, pairing.nonceB), ...(pairing.replaces ? { replaces: true          } : {}) }),
 	});
 	const owned = (id        ) => { sweep(); return pairings.get(id); };
 	const endpoint                          = {
@@ -216,6 +223,7 @@ export function createIntercomPairings(options                                  
 			pairing.deviceId = redeemed.device.id;
 			pairing.tokenHash = hashSecret(redeemed.token);
 			pairing.requester = redeemed.device.name;
+			if (auth.listDevices().some((device) => device.name === redeemed.device.name)) pairing.replaces = true;
 			pairing.commitment = commitment;
 			pairing.nonceB = randomBytes(INTERCOM_PAIRING_NONCE_BYTES);
 			return { token: redeemed.token, nonce: pairing.nonceB, ...(options.name === undefined ? {} : { name: options.name }) };

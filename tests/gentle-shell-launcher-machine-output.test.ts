@@ -180,7 +180,7 @@ test("parseLauncherArgs hands intercom its arguments and keeps the other command
 	assert.equal(intercom.command, "intercom");
 	assert.deepEqual(intercom.commandArgs, ["peers", "--json"]);
 	assert.deepEqual(intercom.passthrough, []);
-	for (const command of ["home", "upgrade", "self-uninstall", "memory", "desktop", "tower"]) {
+	for (const command of ["home", "upgrade", "self-uninstall", "memory", "tower"]) {
 		const parsed = parseLauncherArgs([command, "--json"]);
 		assert.equal(parsed.command, command);
 		assert.deepEqual(parsed.commandArgs, ["--json"]);

@@ -27,9 +27,10 @@ export function worktreeGitEnvironment(env: NodeJS.ProcessEnv = process.env): No
 	return Object.fromEntries(Object.entries(env).filter(([key]) => !key.toUpperCase().startsWith("GIT_")));
 }
 
-// Match Pi's ordinary path spelling; Git, not the argument, establishes identity.
+// Match Pi's ordinary path spelling (Pi 1.11+ treats a leading "@" literally);
+// Git, not the argument, establishes identity.
 function canonicalDirectory(path: string, cwd: string): string {
-	let spelling = path.replace(/^@/, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+	let spelling = path.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
 	if (spelling === "~" || spelling.startsWith("~/")) spelling = homedir() + spelling.slice(1);
 	const canonical = realpathSync(resolve(cwd, spelling));
 	return statSync(canonical).isDirectory() ? canonical : dirname(canonical);

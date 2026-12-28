@@ -51,7 +51,7 @@ export function installSessionChangeCapture(pi: ExtensionAPI, env: NodeJS.Proces
 		if (!["write", "edit"].includes(event.toolName) || typeof input.path !== "string" || pending.size >= 32) return;
 		const sessionId = ctx.sessionManager.getSessionId();
 		try {
-			let spelling = input.path.replace(/^@/, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
+			let spelling = input.path.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
 			if (spelling === "~" || spelling.startsWith("~/")) spelling = homedir() + spelling.slice(1);
 			const path = resolve(ctx.cwd, spelling);
 			try { if ((await lstat(path)).isSymbolicLink()) return; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return; }

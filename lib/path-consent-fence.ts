@@ -9,9 +9,10 @@ export function isWithinPath(root: string, target: string): boolean {
 }
 
 // Match Pi's file tool spelling (dist/core/tools/path-utils.js). The SDK does
-// not export these path helpers. POSIX backslashes and whitespace are literal.
+// not export these path helpers. Pi 1.11+ treats a leading "@" literally;
+// POSIX backslashes and whitespace are literal.
 function normalizeToolPath(raw: string): string {
-	let path = raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ").replace(/^@/, "");
+	let path = raw.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
 	if (process.platform === "win32" && path.startsWith("/") && !path.startsWith("//") && !path.includes("\\")) {
 		const drive = path.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
 		if (drive) path = `${drive[1].toUpperCase()}:\\${drive[2]?.replaceAll("/", "\\") ?? ""}`;

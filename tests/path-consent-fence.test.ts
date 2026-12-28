@@ -8,7 +8,7 @@ import { runToolCall, type RunToolCallOptions } from "@earendil-works/pi-agent-c
 import { SessionManager, type ExtensionAPI, type ExtensionContext, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createGentleAiExtension } from "../extensions/gentle-ai.ts";
-import { isTempTarget, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_TARGETS_ENV } from "../lib/path-consent-fence.ts";
+import { canonicalizeTarget, isTempTarget, PATH_CONSENT_PARENT_ASKS_ENV, PATH_CONSENT_ROOTS_ENV, PATH_CONSENT_TARGETS_ENV } from "../lib/path-consent-fence.ts";
 import type { PermissionMode } from "../lib/permission-mode-policy.ts";
 import { SESSION_WORKTREE_ENTRY, SessionWorktreeRegistry, worktreeGitEnvironment } from "../lib/session-worktree-registry.ts";
 import { PARENT_SUPER_YOLO_ENV } from "../lib/yolo-session-policy.ts";
@@ -678,4 +678,19 @@ test("a symlink in the parent session scratch resolves to its real target", { sk
 	writeFileSync(real, "fixture");
 	symlinkSync(real, join(f.parent, "link.md"));
 	assert.deepEqual(await f.call("write", { path: join(f.parent, "link.md"), content: "fixture" }), headless(real));
+});
+
+test("canonicalizeTarget keeps a leading @ literal and preserves ordinary relative paths (#4130)", t => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "path-consent-literal-at-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	mkdirSync(join(dir, "sub"));
+	writeFileSync(join(dir, "sample"), "plain");
+	writeFileSync(join(dir, "@sample"), "at");
+	writeFileSync(join(dir, "sub", "file.txt"), "nested");
+	assert.equal(canonicalizeTarget("@sample", dir, "write"), join(dir, "@sample"));
+	assert.equal(canonicalizeTarget("@sample", dir, "read"), join(dir, "@sample"));
+	assert.equal(canonicalizeTarget("sample", dir, "write"), join(dir, "sample"));
+	assert.equal(canonicalizeTarget("./sample", dir, "write"), join(dir, "sample"));
+	assert.equal(canonicalizeTarget("./@sample", dir, "write"), join(dir, "@sample"));
+	assert.equal(canonicalizeTarget("sub/file.txt", dir, "write"), join(dir, "sub", "file.txt"));
 });

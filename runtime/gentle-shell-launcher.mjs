@@ -166,6 +166,12 @@ export function parseLauncherArgs(argv          )                     {
 			commandArgs = argv.slice(i + 1);
 			break;
 		}
+		// `intercom` too, so the serve a session spawns runs in that session's home.
+		if (arg === "intercom" && command === undefined && passthrough.length === 0) {
+			command = "intercom";
+			commandArgs = argv.slice(i + 1);
+			break;
+		}
 		if (passthrough.length === 0 && isPiSubcommand(arg)) {
 			piSubcommand = arg;
 		}
@@ -1562,6 +1568,7 @@ export function helpText()         {
 		"                   cancels one by id or name, at once, also for a running daemon.",
 		"                   'trust' lets a machine's messages wake this machine's agents and sends to it",
 		"                   without asking; 'untrust' lifts it at once. Linking again starts untrusted.",
+		"                   Accepts a home selector (--link, --isolated, --home <dir>) before it.",
 		"                   --json prints one JSON line instead, for programs.",
 		"",
 		"Managing packages:",

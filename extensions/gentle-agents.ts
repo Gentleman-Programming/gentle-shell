@@ -3982,7 +3982,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const intercomPairing = async (ctx: ExtensionContext, role: "pair" | "link", address?: string): Promise<IntercomPairOutcome> => {
 		const tailnet = deps.intercomTailnet ?? (() => readIntercomTailnet());
 		if (role === "link") return runIntercomLinkFlow({ agentHome, ui: ctx.ui, address, tailnet });
-		const serve = deps.intercomServe ?? ((at: string) => spawnIntercomServe(at, deps.env));
+		const serve = deps.intercomServe ?? ((at: string) => spawnIntercomServe(at, deps.env, agentHome));
 		const result = await runIntercomPairFlow({ socketPath: await intercomDaemonSocket(agentHome), ui: ctx.ui, serve, tailnet });
 		return result.status === "linked" && !intercom.isOn() ? { ...result, text: `${result.text} Run /gentle:intercom on <alias> so it can reach this session.` } : result;
 	};

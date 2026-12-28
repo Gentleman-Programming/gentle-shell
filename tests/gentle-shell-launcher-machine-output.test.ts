@@ -174,6 +174,7 @@ test("helpText lists the intercom commands, serve included", () => {
 	assert.match(text, /\n  intercom +Link this machine/);
 	assert.match(text, /\n {19}'serve' runs this machine's intercom daemon on --bind until Ctrl\+C/);
 	assert.match(text, /'devices' lists the credentials this machine issued \(never tokens\); 'revoke'/);
+	assert.match(text, /\n {19}Accepts a home selector \(--link, --isolated, --home <dir>\) before it\.\n {19}--json prints one JSON line instead, for programs\.\n/);
 });
 
 test("parseLauncherArgs hands intercom its arguments and keeps the other commands as before", () => {
@@ -188,7 +189,9 @@ test("parseLauncherArgs hands intercom its arguments and keeps the other command
 	}
 	assert.equal(parseLauncherArgs(["--isolated", "setup", "--check"]).command, "setup");
 	assert.deepEqual(parseLauncherArgs(["--", "intercom"]).passthrough, ["intercom"], "after -- it stays a Pi argument");
-	assert.equal(parseLauncherArgs(["--link", "intercom"]).command, undefined, "only argv[0] is the command");
+	// #3664 W6 S8: like setup, intercom takes the home selectors ahead of it; after a Pi argument it stays one.
+	assert.equal(parseLauncherArgs(["--link", "intercom"]).command, "intercom", "a home selector may come first");
+	assert.deepEqual(parseLauncherArgs(["--link", "install", "intercom"]).passthrough, ["install", "intercom"], "after a Pi argument it stays one");
 });
 
 test("describeVersion text stays the same three lines", () => {

@@ -703,7 +703,7 @@ test("S9: the snapshot lists the session's slash commands: pi's built-ins first,
 });
 
 test("S4: `terminal` keeps its Herdr meaning for every command after `rpc` is added", () => {
-	// Herdr (gentle-chat, gentle-palette) types every command into the TUI and reads `terminal`
+	// A terminal client types every command into the TUI and reads `terminal`
 	// to decide whether to show the Terminal afterwards: these values must not move.
 	const builtinTerminal: Record<string, boolean> = {
 		new: false, resume: true, fork: true, clone: false, tree: true, compact: true, name: false, export: true,

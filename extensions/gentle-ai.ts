@@ -2474,7 +2474,7 @@ function normalizePolicyPath(value: string): string {
 	return value.trim().replace(/^~(?=[/\\]|$)/, homedir()).replace(/\\/g, "/").toLowerCase();
 }
 
-// Gentle Shell Desktop (odd/tasks/herdr-desktop.md T7): the inbox, outbox and
+// Desktop feed: the inbox, outbox and
 // snapshots under `<agentDir>/desktop/` are the human's channel into a live
 // session; the agent never writes an action there. Only the real folders are
 // guarded, never a project folder that happens to be named `agent/desktop`:
@@ -6937,13 +6937,17 @@ async function runProfilesPanelAction(
 				if (orchestrator?.model === undefined && current()) live.events?.emit(PROFILE_TIER_EVENT, { sessionId, tier: undefined });
 				if (current()) {
 					const persistence = outcome.status === "persisted" ? "persisted in this session" : "not yet persisted; active only until detach or disk corroboration";
+					// The snapshot replaces every inherited route, so an empty one is said out loud (gentle-shell#2304).
+					const routesNote = Object.keys(snapshot.modelProfiles).some((name) => !isProfileOrchestratorKey(name))
+						? ""
+						: " This profile sets no agent models: each agent uses the model in its own definition, or else the default model.";
 					report.status = edited
-						? `This session now uses an edited snapshot of "${snapshot.name}" (${persistence}). The saved ${report.workflowSaved ? "routing" : "profile"} was not changed.${liveNote.replace(/\n/g, " ")}`
-						: `This session now uses "${snapshot.name}" (${persistence}). Nothing shared was written.${liveNote.replace(/\n/g, " ")}`;
+						? `This session now uses an edited snapshot of "${snapshot.name}" (${persistence}). The saved ${report.workflowSaved ? "routing" : "profile"} was not changed.${routesNote}${liveNote.replace(/\n/g, " ")}`
+						: `This session now uses "${snapshot.name}" (${persistence}). Nothing shared was written.${routesNote}${liveNote.replace(/\n/g, " ")}`;
 					ctx.ui.notify(
 						edited
-							? `el Gentleman bound an edited snapshot of "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's edited copy. The saved ${report.workflowSaved ? "routing" : "profile"} and shared defaults were not written: Save keeps edits in "${snapshot.name}", Make default writes shared routing.${liveNote}`
-							: `el Gentleman bound profile "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's routing snapshot. Shared defaults were not written: the global routing, pins, and materialized stores are untouched. Make default writes them.${liveNote}`,
+							? `el Gentleman bound an edited snapshot of "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's edited copy. The saved ${report.workflowSaved ? "routing" : "profile"} and shared defaults were not written: Save keeps edits in "${snapshot.name}", Make default writes shared routing.${routesNote}${liveNote}`
+							: `el Gentleman bound profile "${snapshot.name}" to this session — its tab shows ◉; ${persistence}. Subagents and reviewers use this session's routing snapshot. Shared defaults were not written: the global routing, pins, and materialized stores are untouched. Make default writes them.${routesNote}${liveNote}`,
 						"info",
 					);
 				}

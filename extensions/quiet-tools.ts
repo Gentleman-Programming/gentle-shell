@@ -779,6 +779,24 @@ function registerQuietTool(pi: ExtensionAPI, toolName: RegisteredToolName, resol
 	});
 }
 
+type ResultRenderer = Pick<ToolDefinition<any, any, any>, "renderResult">;
+
+/** Pi's own bash card, except that a command moved to the background is not drawn as one that finished. */
+function withMovedResult(native: ResultRenderer | undefined): ResultRenderer | undefined {
+	const renderResult = native?.renderResult;
+	if (!renderResult) return native;
+	return {
+		...native,
+		renderResult(result, options, theme, context) {
+			const id = context?.isError ? undefined : movedJobId(result);
+			if (!id) return renderResult.call(native, result, options, theme, context);
+			// Pi stops the card's clock while it draws a final result.
+			renderResult.call(native, result, options, theme, { ...context, lastComponent: undefined });
+			return new Text(options.expanded ? safeText(extractTextContent(sanitizedResult(result))) : theme.fg("warning", movedJobText(id)), 0, 0);
+		},
+	};
+}
+
 export default function quietTools(
 	pi: ExtensionAPI,
 	resolveOverride: GentleAiDevBinaryOverrideResolver = () => resolveGentleAiDevBinaryOverride(),
@@ -823,7 +841,9 @@ export default function quietTools(
 	const host = pi as typeof pi & { registerToolRenderer?: (resolver: (toolName: string, next: () => unknown) => unknown) => void };
 	if (typeof host.registerToolRenderer === "function") {
 		host.registerToolRenderer((toolName, next) =>
-			toolName === "bash" && cardContent() === CARD_CONTENT.MINIMAL ? createQuietToolRenderer("bash", resolveOverride, () => elapsedTiming) : next());
+			toolName !== "bash" ? next()
+				: cardContent() === CARD_CONTENT.MINIMAL ? createQuietToolRenderer("bash", resolveOverride, () => elapsedTiming)
+				: withMovedResult(next() as ResultRenderer | undefined));
 	}
 	return registerCompactCodemode(pi);
 }

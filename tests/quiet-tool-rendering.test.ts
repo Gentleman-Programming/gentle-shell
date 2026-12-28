@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { initTheme, keyHint } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, initTheme, keyHint } from "@earendil-works/pi-coding-agent";
 import { imageFallback, visibleWidth } from "@earendil-works/pi-tui";
 import { cardBody, cardHint, cardTitle, cardTone } from "./gentle-card-text.ts";
 import { CARD_STYLE, cardStyle, setCardStyle } from "../lib/shell-card.ts";
@@ -1719,6 +1719,27 @@ test("the card of a moved command says in one line that it runs in the backgroun
 	const ordinary = piToolRow(bash, args, textResult("done"), context(), 100, statusTheme).join("\n");
 	assert.match(ordinary, /<success>╭/);
 	assert.doesNotMatch(ordinary, /<warning>|background/);
+});
+
+test("with the default Card content, Pi's own bash card does not show a moved command as finished", (t) => {
+	useCardContent(t, CARD_CONTENT.DEFAULT);
+	const { pi } = createPi();
+	let resolve!: (toolName: string, next: () => unknown) => any;
+	Object.assign(pi, { getSettings: () => ({}), registerToolRenderer: (resolver: typeof resolve) => { resolve = resolver; } });
+	withEnv({ GENTLE_PI_QUIET_TOOLS: undefined }, () => productionQuietTools(pi as any, () => undefined));
+	const native = createBashToolDefinition("/repo");
+	const bash = resolve("bash", () => native);
+	const args = { command: "npm run build" };
+	const draw = (tool: any, result: ReturnType<typeof textResult>, expanded: boolean, state: Record<string, unknown> = {}) => tool.renderResult(result, { expanded, isPartial: false }, passthroughTheme,
+		routineRenderContext({ args, executionStarted: true, isPartial: false, expanded, durationMs: 5000, state })).render(100).map(stripAnsi).join("\n");
+	const state: Record<string, unknown> = { startedAt: 1, interval: setInterval(() => {}, 60_000) };
+	t.after(() => clearInterval(state.interval as NodeJS.Timeout | undefined));
+	assert.equal(draw(bash, movedResult(), false, state).trim(), "running in the background as job-7");
+	assert.equal(state.interval, undefined, "Pi's clock stops");
+	assert.match(draw(bash, movedResult(), true), /Stop it with job_stop\./);
+	assert.doesNotMatch(draw(bash, movedResult(), true), /Took/);
+	assert.equal(draw(bash, textResult("done"), false), draw(native, textResult("done"), false), "an ordinary command keeps Pi's card");
+	assert.equal(resolve("bash", () => undefined), undefined);
 });
 
 test("a moved Gentle AI command keeps no end time, and an ordinary one still does", () => {

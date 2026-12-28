@@ -1,4 +1,4 @@
-import { assistantErrorCategory } from "./agents-protocol.ts";
+import { assistantFailure } from "./agents-protocol.ts";
 import { fallbackContinuePrompt, type FallbackChange } from "./model-fallback-notice.ts";
 import { pickModel, shouldFallBack, type ModelCooldown } from "./model-fallback-policy.ts";
 import type { FallbackChain } from "./model-fallback-store.ts";
@@ -12,6 +12,7 @@ import type { ThinkingLevel } from "./model-routing-authority.ts";
 // succeeds or the user aborts, so a chain is walked at most once.
 
 export interface OrchestratorFallbackDeps {
+	sessionId?: string;
 	chain(): FallbackChain;
 	/** `provider/id` of the session model, undefined when unknown. */
 	current(): string | undefined;
@@ -41,23 +42,26 @@ export function createOrchestratorFallback(deps: OrchestratorFallbackDeps) {
 				return false;
 			}
 			const last = [...messages].reverse().find((message) => (message as AssistantLike)?.role === "assistant") as AssistantLike | undefined;
-			const category = assistantErrorCategory(last);
-			if (category === undefined) {
+			const failure = assistantFailure(last);
+			if (!failure) {
 				// Success or an abort ends the episode.
 				tried.clear();
 				return false;
 			}
+			const category = failure.errorCategory;
 			const chain = deps.chain();
 			if (!chain.length || !shouldFallBack(category)) return false;
 			const now = deps.now();
 			const current = deps.current();
+			if (failure.loginOnly && !current?.startsWith("antigravity/")) return false;
 			if (tried.size === 0) episodeThinking = deps.thinking();
 			if (current) {
 				tried.add(current);
-				deps.cooldown.mark(current, category, now);
+				if (failure.loginOnly) deps.cooldown.markLogin(current, now, deps.sessionId);
+				else deps.cooldown.mark(current, category, now);
 			}
 			for (;;) {
-				const pick = pickModel(current, chain, { cooldown: deps.cooldown, now, tried });
+				const pick = pickModel(current, chain, { cooldown: deps.cooldown, now, tried, sessionId: deps.sessionId });
 				if (!pick?.fallback || !pick.model) return false;
 				tried.add(pick.model);
 				if (!deps.available(pick.model)) continue;

@@ -3470,7 +3470,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 			rows.push({
 				category,
 				label: () => rddSnapshot ? `RDD: ${rddSnapshot.effective} (decided by ${rddSnapshot.source}) · checked on open` : `RDD: ${rddLoading ? "checking" : "unavailable"}`,
-				preview: () => ({ title: "RDD selector", sample: "Enter for fresh status and repository or explicitly machine-wide choices; review consent unchanged." }),
+				preview: () => ({ title: "RDD selector", sample: "Enter for fresh status and repository or explicitly machine-wide choices. On: due reviews run without asking and use models." }),
 				action: () => {
 					if (closed || !currentRddSession()) return;
 					if (!rddControl || !rddSnapshot) {
@@ -3514,7 +3514,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				category,
 				label: () => `YOLO: ${value} · session only`,
 				choice: explicitChoice("YOLO", value, () => yoloDisplay === value),
-				preview: () => ({ title: `YOLO: ${yoloDisplay} · session only`, sample: "ordinary scoped commits/push/PR · destructive confirmations remain · review consent unchanged · reset on reload" }),
+				preview: () => ({ title: `YOLO: ${yoloDisplay} · session only`, sample: "ordinary scoped commits/push/PR · destructive confirmations remain · RDD unchanged · reset on reload" }),
 				action: async () => {
 					if (closed) return;
 					if (!adapter || yoloDisplay === YOLO_DISPLAY.unavailable) {

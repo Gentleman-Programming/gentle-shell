@@ -241,7 +241,7 @@ test("QuestionParamsSchema pins the questionnaire parameter shape", () => {
 	assert.equal(questions?.maxItems, MAX_QUESTIONS);
 	assert.equal(questionSchema?.additionalProperties, false);
 	assert.deepEqual([...(questionSchema?.required ?? [])].sort(), ["header", "options", "question"]);
-	assert.deepEqual(Object.keys(questionProperties).sort(), ["header", "multiSelect", "options", "question"]);
+	assert.deepEqual(Object.keys(questionProperties).sort(), ["context", "header", "multiSelect", "options", "question"]);
 });
 
 test("schema rejects malformed questionnaire parameters", () => {

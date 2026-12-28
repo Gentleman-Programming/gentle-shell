@@ -170,7 +170,7 @@ test("S10: ask_user_choice registers a handle that picks an option or a typed an
 
 test("S10: the choice handle takes text only where the list offers Other…", () => {
 	const finished: unknown[] = [];
-	const closed = { question: "Which?", options: [{ label: "A", description: "", value: "a" }, { label: "B", description: "", value: "b" }] };
+	const closed = { question: "Which?", options: [{ label: "A", description: "", value: "a" }, { label: "B", description: "", value: "b" }], allowCustomResponse: false };
 	publishChoiceAnswerHandle("lib-call-2", closed, (result) => finished.push(result), () => false);
 	assert.equal(askAnswerHandle("lib-call-2")!.answer({ text: "mine" }), false);
 	publishChoiceAnswerHandle("lib-call-3", { ...closed, allowCustomResponse: true }, (result) => finished.push(result), () => false);

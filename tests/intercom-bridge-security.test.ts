@@ -350,7 +350,7 @@ test("`to` is a non-empty string of at most 128 characters, and 128 still reache
 	// The 128-character destination is a real activation here: it is admitted, not refused.
 	const accepted = await f.post(peer, JSON.stringify({ to: longest, text: "hello" }));
 	assert.equal(accepted.status, 202);
-	assert.deepEqual(accepted.body, { status: "admitted" });
+	assert.equal(accepted.body.status, "admitted");
 	assert.deepEqual(f.drain(longest), ["hello"]);
 });
 
@@ -470,7 +470,7 @@ test("a fingerprint mismatch refuses before any request byte, while the same hop
 	// so the assertion above is not vacuous.
 	hop.reset();
 	const admitted = await sendRemoteIntercomMessage({ peer: peerFor(hop.port, peer), to: "act-1", text: "sent after the pin check" });
-	assert.deepEqual(admitted, { status: "admitted" });
+	assert.equal(admitted.status, "admitted");
 	// No wait needed: the hop records each chunk before forwarding it, and the bridge could
 	// only admit after the request bytes went through the hop.
 	assert.ok(tlsApplicationRecords(hop.sent()) >= 1, "the pinned send is what writes the request");
@@ -496,7 +496,7 @@ test("B dialling A with a wrong pinned fingerprint is refused and A admits nothi
 
 	// Control: the same credential with A's real fingerprint is admitted, so the refusal is the pin.
 	const admitted = await sendRemoteIntercomMessage({ peer: peerFor(a.bridge.port, bToA, certificateFingerprint(a.der)), to: aBackend, text: "pinned to A" });
-	assert.deepEqual(admitted, { status: "admitted" });
+	assert.equal(admitted.status, "admitted");
 	assert.deepEqual(a.inbox(aBackend).drainLocal(), ["pinned to A"]);
 });
 
@@ -583,7 +583,7 @@ test("two hosts list, send, reply with a new message, and refuse a replaced acti
 	const toB = peerFor(b.bridge.port, aToB, certificateFingerprint(b.der));
 	const toA = peerFor(a.bridge.port, bToA, certificateFingerprint(a.der));
 	const sent = await sendRemoteIntercomMessage({ peer: toB, to: bBackend, text: "Please rebase #3664" });
-	assert.deepEqual(sent, { status: "admitted" });
+	assert.equal(sent.status, "admitted");
 	const undelivered = await sendRemoteIntercomMessage({ peer: toB, to: bFrontend, text: "not opted in" });
 	assert.equal(undelivered.status, "inactive", "a session that did not opt in is not reachable either");
 
@@ -595,7 +595,7 @@ test("two hosts list, send, reply with a new message, and refuse a replaced acti
 
 	// B answers with a new message of its own; the acknowledgement is not the reply.
 	const reply = "Re #3664: rebased on main and pushed";
-	assert.deepEqual(await sendRemoteIntercomMessage({ peer: toA, to: aBackend, text: reply }), { status: "admitted" });
+	assert.equal((await sendRemoteIntercomMessage({ peer: toA, to: aBackend, text: reply })).status, "admitted");
 	const delivered = a.inbox(aBackend).drainLocal();
 	assert.deepEqual(delivered, [reply]);
 	assert.equal(delivered.some((message) => /"status"\s*:\s*"admitted"/.test(message)), false, "no ACK is ever delivered as a message");

@@ -28,7 +28,33 @@ export function shouldFallBack(category: TerminalErrorCategory | undefined): boo
 const providerOf = (model: string) => (model.includes("/") ? model.slice(0, model.indexOf("/")) : undefined);
 
 export class ModelCooldown {
+	// A local bridge login is not evidence about other sessions' credentials.
+	private readonly logins = new Map<string, Map<string, number>>();
+	markLogin(model: string, now: number, sessionId?: string): void {
+		if (!sessionId) return;
+		for (const [id, models] of this.logins) {
+			for (const [key, until] of models) if (until <= now) models.delete(key);
+			if (!models.size) this.logins.delete(id);
+		}
+		const models = this.logins.get(sessionId) ?? new Map<string, number>();
+		models.set(model, now + COOLDOWN_MS.exhausted);
+		this.logins.set(sessionId, models);
+	}
 	private readonly until = new Map<string, number>();
+	// A later transport failure can outlast a real limit. Keep its reset independent.
+	private readonly limits = new Map<string, { reason: TerminalErrorCategory; resetAt: number }>();
+	private recordLimit(model: string, reason: TerminalErrorCategory, resetAt: number): void {
+		if (resetAt >= (this.limits.get(model)?.resetAt ?? 0)) this.limits.set(model, { reason, resetAt });
+	}
+	activeLimit(model: string, now: number) {
+		const limit = this.limits.get(model);
+		const provider = providerOf(model);
+		const resetAt = provider === undefined ? undefined : this.providers.get(provider);
+		if (resetAt !== undefined && resetAt > now && (!limit || resetAt >= limit.resetAt)) {
+			return { reason: TERMINAL_ERROR_CATEGORY.QUOTA, resetAt };
+		}
+		return limit && limit.resetAt > now ? { ...limit } : undefined;
+	}
 	private readonly why = new Map<string, TerminalErrorCategory>();
 	/** Providers whose subscription window is full, until it resets. */
 	private readonly providers = new Map<string, number>();
@@ -49,27 +75,36 @@ export class ModelCooldown {
 	mark(model: string, category: TerminalErrorCategory, now: number): void {
 		if (!shouldFallBack(category)) return;
 		const until = now + (EXHAUSTED.has(category) ? COOLDOWN_MS.exhausted : COOLDOWN_MS.transient);
+		if (EXHAUSTED.has(category) || category === TERMINAL_ERROR_CATEGORY.RATE_LIMIT) this.recordLimit(model, category, until);
 		if (until >= (this.until.get(model) ?? 0)) this.why.set(model, category);
 		this.until.set(model, Math.max(this.until.get(model) ?? 0, until));
 	}
 	/** A model whose own usage limit is spent waits until that limit resets. */
 	markModelUntil(model: string, until: number): void {
+		this.recordLimit(model, TERMINAL_ERROR_CATEGORY.QUOTA, until);
 		if (until <= (this.until.get(model) ?? 0)) return;
 		this.until.set(model, until);
 		this.why.set(model, TERMINAL_ERROR_CATEGORY.QUOTA);
 	}
+	private loginBlocked(model: string, now: number, sessionId?: string): boolean {
+		const until = sessionId ? this.logins.get(sessionId)?.get(model) : undefined;
+		return until !== undefined && now < until;
+	}
 	/** Why a model is cooling down, while it is. */
-	reason(model: string, now: number): TerminalErrorCategory | undefined {
+	reason(model: string, now: number, sessionId?: string): TerminalErrorCategory | undefined {
+		if (this.loginBlocked(model, now, sessionId)) return TERMINAL_ERROR_CATEGORY.AUTH;
 		if (this.available(model, now)) return undefined;
 		return this.why.get(model) ?? TERMINAL_ERROR_CATEGORY.QUOTA;
 	}
-	available(model: string, now: number): boolean {
+	available(model: string, now: number, sessionId?: string): boolean {
+		if (this.loginBlocked(model, now, sessionId)) return false;
 		if (this.providerWaits(model, now)) return false;
 		const until = this.until.get(model);
 		if (until === undefined) return true;
 		if (now < until) return false;
 		this.until.delete(model);
 		this.why.delete(model);
+		this.limits.delete(model);
 		return true;
 	}
 }
@@ -139,8 +174,8 @@ export type ModelPick = { model: string | undefined; thinking?: ThinkingLevel; f
  * else the first chain step neither tried in this run nor cooling down.
  * Undefined when nothing is left. An undefined primary means "inherit".
  */
-export function pickModel(primary: string | undefined, chain: FallbackChain, state: { cooldown: ModelCooldown; now: number; tried?: ReadonlySet<string> }): ModelPick | undefined {
-	const usable = (model: string) => !state.tried?.has(model) && state.cooldown.available(model, state.now);
+export function pickModel(primary: string | undefined, chain: FallbackChain, state: { cooldown: Pick<ModelCooldown, "available">; now: number; tried?: ReadonlySet<string>; sessionId?: string }): ModelPick | undefined {
+	const usable = (model: string) => !state.tried?.has(model) && state.cooldown.available(model, state.now, state.sessionId);
 	if (primary === undefined ? !state.tried?.size : usable(primary)) return { model: primary, fallback: false };
 	for (const step of chain) {
 		if (step.model === primary || !usable(step.model)) continue;

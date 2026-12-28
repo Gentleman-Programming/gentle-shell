@@ -60,7 +60,7 @@ test("T11.5: verify distinguishes unit exclusions from unmet spec items", () => 
 		"met, unmet, not implemented, or out of scope",
 		"assess only its requirements and affected interactions",
 		"unrelated future work must not block that unit",
-		"the parent resolves every in-scope unmet item before closing, with one correction batch and one recheck limited to the reported blockers",
+		"the parent resolves every in-scope unmet item before closing, correcting and rechecking while there is progress",
 	], "verdict item");
 	assert.ok(verify.includes("verdict per `S#`"), "the feature-document verdict per S# must stay");
 });

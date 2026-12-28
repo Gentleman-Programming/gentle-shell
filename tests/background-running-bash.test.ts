@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { hasSubscribers } from "node:diagnostics_channel";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { after, before, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type AssistantMessage, type FauxResponseFactory } from "@earendil-works/pi-ai";
 import {
@@ -23,6 +24,7 @@ import gentleAgents, { type AgentsDeps } from "../extensions/gentle-agents.ts";
 import { createSessionScratchExtension } from "../extensions/session-scratch.ts";
 import { MAX_RUNNING_JOBS } from "../lib/background-jobs.ts";
 import { commitSliceToolResult } from "../lib/commit-slice-signal.ts";
+import { JOBS_SIDEBAR_EVENT } from "../lib/jobs-sidebar-state.ts";
 
 // `/gentle:to-background` on a running `bash`. A real Pi session with a
 // scripted model runs real commands: each
@@ -33,7 +35,7 @@ const COMMAND = "/gentle:to-background";
 const NOTICE = "gentle-jobs.notice";
 const NOTHING = "Nothing to move: no tool call is waiting that can go to the background.";
 const MOVED_ONE = "Moved 1 tool call to the background.";
-const LIMIT = `1 bash command stays in the foreground: ${MAX_RUNNING_JOBS} background jobs are already running. Stop one, for example from /gentle:jobs, and run /gentle:to-background again to move it.`;
+const LIMIT = `1 bash command stays in the foreground: ${MAX_RUNNING_JOBS} background jobs are already running. Stop one and run /gentle:to-background again to move it.`;
 const BOUND_MS = 10_000;
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "to-bg-bash-")));
@@ -111,7 +113,7 @@ function probe() {
 interface Result { content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean; structuredContent?: Record<string, unknown> }
 const textOf = (content: unknown): string => typeof content === "string" ? content : (content as Result["content"]).map((part) => part.text ?? "").join("\n");
 
-interface HostOptions { mode?: "rpc" | "print" | "json"; env?: Record<string, string>; overrides?: Partial<AgentsDeps>; settings?: Record<string, unknown>; extensions?: InlineExtension[]; firstRun?: boolean; tools?: string[] }
+interface HostOptions { mode?: "tui" | "rpc" | "print" | "json"; env?: Record<string, string>; overrides?: Partial<AgentsDeps>; settings?: Record<string, unknown>; extensions?: InlineExtension[]; firstRun?: boolean; tools?: string[] }
 
 async function host(t: TestContext, options: HostOptions = {}) {
 	const faux = fauxProvider({ provider: "scripted" });
@@ -256,10 +258,15 @@ test("a log that could not get the earlier output says so before the later outpu
 	await until("Pi keeps the output in a file only", () => kept !== undefined && existsSync(kept));
 	rmSync(kept!);
 	await h.toBackground();
-	const { log } = releasedJob(await call.result);
+	const result = await call.result;
+	const { id, log } = releasedJob(result);
+	assert.match(textOf(result.content), /^Output, without part of what was printed before the move \(ENOENT[^\n]*\): /m);
+	assert.doesNotMatch(textOf(result.content), /everything printed so far/);
 	job.print("after\n");
 	job.exit(0);
 	await until("the exit notice", () => h.exits.length > 0);
+	assert.match(h.exits[0]!, /^Incomplete output \(ENOENT[^\n]*\): [^\n]*job-1\.log \(read it/m);
+	assert.match(await h.jobs(), new RegExp(`^${id} · .*job-1\\.log \\(incomplete: ENOENT`));
 	assert.match(readFileSync(log, "utf8"), /^\n\[Output from before the move is missing here: ENOENT[^\n]*\]\nafter\n$/);
 	assert.match(h.exits[0]!, /Output from before the move is missing here/);
 });
@@ -278,11 +285,175 @@ test("a log whose earlier output Pi could not save says that it is incomplete", 
 	await until("Pi could not save the output", () => unsaved);
 	restore();
 	await h.toBackground();
-	const { log } = releasedJob(await call.result);
+	const result = await call.result;
+	const { log } = releasedJob(result);
+	assert.match(textOf(result.content), /^Output, without part of what was printed before the move \(only the end could be kept\): /m);
 	job.print("after\n");
 	job.exit(0);
 	await until("the exit notice", () => h.exits.length > 0);
+	assert.match(h.exits[0]!, /^Incomplete output \(only the end could be kept\): /m);
 	assert.match(readFileSync(log, "utf8"), /last before\n[^]*\n\[Output from before the move is missing here: [^\n]*\]\nafter\n$/);
+});
+
+test("a command whose log cannot be opened stays in the foreground with its output, and moves once it can", async (t) => {
+	const logs = join(root, "missing-logs");
+	const h = await host(t, { overrides: { jobOutputDir: () => logs } });
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	job.print("early\n");
+	await until("the output is shown", () => call.shown.includes("early"));
+	await h.toBackground();
+	assert.equal(h.notices.length, 1);
+	assert.match(h.notices[0]!, /^1 bash command stays in the foreground: ENOENT: no such file or directory, open '[^']*'$/);
+	assert.equal(call.returned, false);
+	assert.equal(await h.jobs(), "No background jobs in this session.");
+	mkdirSync(logs);
+	await h.toBackground();
+	const { log } = releasedJob(await call.result);
+	job.exit(0);
+	await until("the exit notice", () => h.exits.length > 0);
+	assert.equal(readFileSync(log, "utf8"), "early\n");
+});
+
+test("a command that stayed because its log cannot be opened returns its whole output", async (t) => {
+	const h = await host(t, { overrides: { jobOutputDir: () => join(root, "no-such-logs") } });
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	job.print("early\n");
+	await until("the output is shown", () => call.shown.includes("early"));
+	await h.toBackground();
+	job.print("late\n");
+	job.exit(0);
+	assert.equal(textOf((await call.result).content), "early\nlate\n");
+	assert.deepEqual(h.exits, []);
+});
+
+test("a log folder removed during the session is made again for the next jobs", async (t) => {
+	const h = await host(t);
+	const started = async () => /^Output: (.+)$/m.exec(textOf((await h.run("bash_background", { command: "echo one" }).result).content))![1]!;
+	const first = await started();
+	await until("the first exit", () => h.exits.length === 1);
+	rmSync(dirname(first), { recursive: true, maxRetries: 20, retryDelay: 50 });
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	job.print("early\n");
+	await until("the output is shown", () => call.shown.includes("early"));
+	await h.toBackground();
+	const { log } = releasedJob(await call.result);
+	job.exit(0);
+	await until("the moved command's exit", () => h.exits.length === 2);
+	assert.equal(readFileSync(log, "utf8"), "early\n");
+	const next = await started();
+	assert.equal(dirname(next), dirname(log), "one folder again");
+	await until("the last exit", () => h.exits.length === 3);
+	assert.equal(readFileSync(next, "utf8"), "one\n");
+	await h.shutdown();
+	assert.equal(existsSync(dirname(log)), false, "the new folder goes with the session");
+});
+
+test("a moved command whose log cannot be written says that the log is incomplete", async (t) => {
+	const h = await host(t);
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	job.print("early\n");
+	await until("the output is shown", () => call.shown.includes("early"));
+	const full = (...args: unknown[]) => { (args.at(-1) as (error: Error) => void)(new Error("ENOSPC: no space left on device, write")); };
+	const mocks = [t.mock.method(fs, "write", full as never), t.mock.method(fs, "writev", full as never)];
+	await h.toBackground();
+	const { id } = releasedJob(await call.result);
+	await until("the write", () => mocks.some((mock) => mock.mock.callCount() > 0));
+	for (const mock of mocks) mock.mock.restore();
+	job.print("late\n");
+	job.exit(0);
+	await until("the exit notice", () => h.exits.length > 0);
+	assert.match(h.exits[0]!, /Last output:\nearly\nlate\nIncomplete output \(ENOSPC: no space left on device, write\): /);
+	assert.match(await h.jobs(), new RegExp(`^${id} · exited 0 · .*\\(incomplete: ENOSPC`));
+});
+
+test("output just past the limit only by its BOM is not called missing", async (t) => {
+	const h = await host(t);
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	job.print(`\uFEFF${"y".repeat(51_198)}`);
+	await until("the output is shown", () => call.shown.length >= 51_198);
+	await h.toBackground();
+	const result = await call.result;
+	const { log } = releasedJob(result);
+	assert.match(textOf(result.content), /^Output, including everything printed so far: /m);
+	job.exit(0);
+	await until("the exit notice", () => h.exits.length > 0);
+	assert.equal(readFileSync(log, "utf8"), "y".repeat(51_198));
+	assert.match(h.exits[0]!, /^Full output: /m);
+});
+
+test("output and an exit that arrive while the earlier output is copied keep their place", async (t) => {
+	const h = await host(t);
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	const before = `${"x".repeat(99)}\n`.repeat(200_000);
+	job.print(`${before}ready\n`);
+	await until("the output is shown", () => call.shown.includes("ready"));
+	await h.toBackground();
+	job.print("after\n");
+	job.exit(5);
+	const { log } = releasedJob(await call.result);
+	await until("the exit notice", () => h.exits.length > 0);
+	const text = readFileSync(log, "utf8");
+	assert.equal(text.length, before.length + "ready\nafter\n".length);
+	assert.ok(text.endsWith("x\nready\nafter\n"), text.slice(-40));
+	assert.match(h.exits[0]!, /exited with code 5[^]*ready\nafter\n/);
+});
+
+test("a move publishes the running job at once", async (t) => {
+	const published: string[][] = [];
+	const watch = (pi: ExtensionAPI) => { pi.events.on(JOBS_SIDEBAR_EVENT, (value) => {
+		published.push((value as { snapshot: { jobs: Array<{ id: string; status?: string }> } }).snapshot.jobs.map((entry) => `${entry.id} ${entry.status ?? "running"}`));
+	}); };
+	const h = await host(t, { extensions: [watch] });
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	await h.toBackground();
+	releasedJob(await call.result);
+	assert.deepEqual(published.at(-1), ["job-1 running"]);
+	job.exit(0);
+	await until("the exit notice", () => h.exits.length > 0);
+});
+
+test("a moved command's time counts from its start", async (t) => {
+	let passed = 0;
+	const h = await host(t, { overrides: { now: () => Date.now() + passed } });
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	passed = 3_600_000;
+	await h.toBackground();
+	releasedJob(await call.result);
+	assert.match(await h.jobs(), /^job-1 · running · .* · 1h 0m · /);
+	job.exit(0);
+	await until("the exit notice", () => h.exits.length > 0);
+	assert.match(h.exits[0]!, /exited with code 0 after 1h 0m\./);
+});
+
+test("job_stop is named only in a session that has it", async (t) => {
+	for (const [tools, named] of [[undefined, true], [["read", "bash"], false]] as const) {
+		const h = await host(t, tools ? { tools: [...tools] } : {});
+		const job = probe();
+		const call = h.bash({ command: job.command });
+		await job.started();
+		await h.toBackground();
+		const result = await call.result;
+		releasedJob(result);
+		assert.equal(textOf(result.content).includes("Stop it with job_stop."), named);
+		job.exit(0);
+		await until("the exit notice", () => h.exits.length > 0);
+	}
 });
 
 test("job_stop ends the released command's process tree and sends no exit notice", async (t) => {
@@ -357,6 +528,18 @@ test("with every job slot taken the command is neither moved nor lost", async (t
 	job.print("finished here");
 	job.exit(0);
 	assert.equal(textOf((await call.result).content), "finished here");
+});
+
+test("at the job limit a TUI session is pointed to /gentle:jobs, which opens only there", async (t) => {
+	const h = await host(t, { mode: "tui", overrides: { jobShell: () => ({ operations: { exec: (_command, _cwd, { signal }) => new Promise((_done, fail) => signal!.addEventListener("abort", () => fail(new Error("aborted")))) } }) } });
+	for (let slot = 0; slot < MAX_RUNNING_JOBS; slot += 1) await h.run("bash_background", { command: `slot ${slot}` }).result;
+	const job = probe();
+	const call = h.bash({ command: job.command });
+	await job.started();
+	await h.toBackground();
+	assert.equal(h.notices.at(-1), LIMIT.replace("Stop one and", "Stop one, for example from /gentle:jobs, and"));
+	job.exit(0);
+	await call.result;
 });
 
 test("a command refused at the job limit moves once a job was stopped, and the rest stay", async (t) => {
@@ -481,6 +664,24 @@ test("a command released before its shell has started loses its timeout too", as
 	assert.equal(job.alive(), true, "past the timeout it was called with");
 	job.exit(0);
 	await until("the exit notice", () => h.exits.length === 1);
+});
+
+test("a stall before the shell starts does not use up the timeout", async (t) => {
+	const h = await host(t);
+	const call = h.bash({ command: "printf ran", timeout: 3 });
+	const end = performance.now() + 3300;
+	while (performance.now() < end);
+	assert.equal(textOf((await call.result).content), "ran");
+});
+
+test("a command whose shell cannot start fails like Pi's own, with a timeout too", async (t) => {
+	const shellPath = join(root, "not-a-shell");
+	writeFileSync(shellPath, "not a program");
+	const outcome = async (h: Awaited<ReturnType<typeof host>>) => h.bash({ command: "printf x", timeout: 600 }).result.then(() => "ran", (error: Error) => error.message);
+	const theirs = await outcome(await host(t, { mode: "print", settings: { shellPath } }));
+	assert.match(theirs, /spawn/);
+	assert.equal(await outcome(await host(t, { settings: { shellPath } })), theirs);
+	assert.equal(hasSubscribers("child_process"), false, "nothing keeps waiting for the spawn");
 });
 
 test("a bash called from codemode is not released and does not count as moved", async (t) => {
@@ -648,6 +849,7 @@ test("an unreleased bash gives the same result as Pi's own", async (t) => {
 		// Windows cannot end the background process once its shell is gone, so there the abort comes while the timed-out call still waits.
 		{ name: "abort after the timeout", command: `rm -f "${chattering}"; ${node} "${slashed(join(root, "chatter.mjs"))}" "${chattering}" & until [ -e "${chattering}" ]; do sleep 0.02; done`, timeout: 6, abort: 7000, expect: process.platform === "win32" ? /Command aborted"/ : /timed out after 6 seconds/ },
 		{ name: "invalid timeout", command: "printf never", timeout: -1, expect: /Invalid timeout: must be a finite number of seconds/ },
+		{ name: "timeout above the timer limit", command: "printf never", timeout: 3_600_000, expect: /Invalid timeout: maximum is 2147483\.647 seconds/ },
 		{ name: "abort", command: hang, abort: true, expect: /ready\\n\\nCommand aborted"/ },
 	];
 	for (const { name, command, timeout, abort = false, expect } of cases) {

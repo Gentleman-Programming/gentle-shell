@@ -459,6 +459,9 @@ function registerChildMessaging(pi: ExtensionAPI, ipc: IpcEndpoint): void {
 	});
 }
 
+/** The session's folder for job logs: made for its first job, and again if it was removed meanwhile. */
+const jobLogDir = (dir: string | undefined): string => dir !== undefined && existsSync(dir) ? dir : mkdtempSync(join(os.tmpdir(), "gentle-jobs-"));
+
 // gentle-shell#2266: a child admitted for background jobs registers the tools
 // against its own private registry and reports its job state back over owned
 // IPC, so the runner can drain one bounded window at settlement instead of
@@ -475,7 +478,7 @@ function registerChildBackgroundJobs(pi: ExtensionAPI, env: NodeJS.ProcessEnv, o
 		catch { /* A lost report only costs the drain, never the job. */ }
 	};
 	const jobs = createJobRegistry({
-		outputDir: overrides.jobOutputDir ?? (() => (outputDir ??= mkdtempSync(join(os.tmpdir(), "gentle-jobs-")))),
+		outputDir: overrides.jobOutputDir ?? (() => (outputDir = jobLogDir(outputDir))),
 		now,
 		shell: overrides.jobShell ?? ((cwd) => {
 			const settings = SettingsManager.create(cwd, agentHome);
@@ -1352,7 +1355,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// final refresh must not notify Desktop consumers (the channel is closing).
 	let shuttingDown = false;
 	const jobs = createJobRegistry({
-		outputDir: deps.jobOutputDir ?? (() => (jobOutputDir ??= mkdtempSync(join(os.tmpdir(), "gentle-jobs-")))),
+		outputDir: deps.jobOutputDir ?? (() => (jobOutputDir = jobLogDir(jobOutputDir))),
 		now: deps.now,
 		shell: deps.jobShell ?? ((cwd) => {
 			const settings = SettingsManager.create(cwd, agentHome);
@@ -3172,12 +3175,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				return () => foregroundCalls.delete(call);
 			},
 			startJob: (callCtx, request) => {
-				if (jobs.running() >= MAX_RUNNING_JOBS) throw new Error(`${MAX_RUNNING_JOBS} background jobs are already running. Stop one, for example from /${JOBS_COMMAND_NAME}, and run /${TO_BACKGROUND_COMMAND_NAME} again to move it.`);
+				if (jobs.running() >= MAX_RUNNING_JOBS) throw new Error(`${MAX_RUNNING_JOBS} background jobs are already running. Stop one${callCtx.mode === "tui" ? `, for example from /${JOBS_COMMAND_NAME},` : ""} and run /${TO_BACKGROUND_COMMAND_NAME} again to move it.`);
 				const job = jobs.start({ ...request, ownerSessionId: callCtx.sessionManager.getSessionId() ?? "" });
 				refreshJobStatus();
 				requestRender();
 				return job;
 			},
+			canStopJobs: () => pi.getActiveTools().includes("job_stop"),
 		}));
 		if (pi.getActiveTools().length !== active.length) pi.setActiveTools(active);
 	};

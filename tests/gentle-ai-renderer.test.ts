@@ -142,6 +142,30 @@ test("a call card stamps its duration from first sight to terminal freeze", () =
 	assert.match(frozenResult[frozenResult.length - 1], / 30s ╯$/, "a late re-render never grows the duration");
 });
 
+test("a moved call says that it runs in the background and freezes no duration", async () => {
+	const rowState: Record<string, unknown> = {};
+	const context = { state: rowState, argsComplete: true, executionStarted: true, isPartial: false };
+	const tagged = { fg: (color: string, text: string) => `<${color}>${text}</${color}>` };
+	const call = (theme: typeof plainTheme, now: number) => renderGentleAiLifecycleCall("review start", theme, context as never, undefined, now).render(100).map(stripAnsi);
+	const result = (theme: typeof plainTheme, expanded = false) => renderGentleAiResult({ content: [{ type: "text", text: "The user moved this command\nto the background." }], details: { gentleJobs: { jobId: "job-3" } } } as never, { expanded }, theme, context as never).render(100).map(stripAnsi);
+	renderGentleAiLifecycleCall("review start", plainTheme, { ...context, executionStarted: false, isPartial: true } as never, undefined, 1_000);
+	// Pi draws the call before the result that tells it was moved, then draws both again.
+	call(plainTheme, 31_000);
+	result(plainTheme);
+	await new Promise((resolve) => queueMicrotask(() => resolve(undefined)));
+	const rows = [...call(plainTheme, 40_000), ...result(plainTheme)];
+	assert.match(rows[0]!, /^╭─ 🌹 rdd in background · start ─+ .*to expand ╮$/);
+	assert.match(rows[1]!, /^│ running in the background as job-3 +│$/);
+	assert.match(rows[2]!, /^╰─+╯$/, "no duration on the closing rule");
+	assert.equal(rows.length, 3);
+	assert.equal(stateEndedAt(rowState), undefined);
+	assert.equal(statePendingTimer(rowState), undefined);
+	const painted = [...call(tagged, 40_000), ...result(tagged)].join("\n");
+	assert.match(painted, /<warning>╭/);
+	assert.doesNotMatch(painted, /<success>/);
+	assert.match(result(plainTheme, true).join("\n"), /The user moved this command[^]*to the background\./);
+});
+
 test("a replayed call shows its persisted duration; one without a start stays honest", () => {
 	const persistedRow: Record<string, unknown> = { gentleAiRender: { startedAt: 1_000, endedAt: 31_000, finished: true } };
 	const persisted = renderGentleAiLifecycleCall("review status", plainTheme, { state: persistedRow, executionStarted: false } as never, undefined, 90_000);

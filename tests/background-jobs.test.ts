@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createLocalBashOperations } from "@earendil-works/pi-coding-agent";
+import { jobNoticeText } from "../lib/background-jobs-tools.ts";
 import { createJobRegistry, createOutputTail, MAX_RUNNING_JOBS, MAX_TAIL_LINE_CHARS, TAIL_LINES, type JobExecOperations, type JobRecord } from "../lib/background-jobs.ts";
 
 // Background jobs run a shell command while the parent keeps working or stays
@@ -183,6 +184,44 @@ test("stop aborts a running job and sends no exit notice; stopping again or an u
 		assert.equal(registry.get("job-1")?.status, "stopped");
 		assert.equal(registry.stop("job-1")?.status, "stopped");
 		assert.equal(registry.stop("job-404"), undefined);
+	} finally { cleanup(); }
+});
+
+test("a job that takes over a command needs its log, while a started one runs without", async () => {
+	const { dir, fake, settled, registry, cleanup } = setup();
+	cleanup();
+	const adopt = { startedAt: 0, exec: () => assert.fail("a refused job takes nothing over") };
+	assert.throws(() => registry.start({ command: "x", cwd: "/repo", ownerSessionId: "s1", adopt }), /ENOENT/);
+	assert.deepEqual([registry.list(), registry.running(), registry.pending()], [[], 0, 0]);
+	const job = registry.start({ command: "x", cwd: "/repo", ownerSessionId: "s1" });
+	fake.runs[0]!.onData(Buffer.from("out\n"));
+	fake.runs[0]!.resolve(0);
+	await settle();
+	assert.equal(settled[0], job);
+	assert.deepEqual([job.status, job.tail, fs.existsSync(dir)], ["exited", ["out"], false]);
+	assert.match(jobNoticeText(job), /^Full output: /m);
+});
+
+test("a log that stops taking writes is reported for a command taken over, and its file is closed", async (t) => {
+	const { settled, registry, cleanup } = setup();
+	try {
+		const closed = t.mock.method(fs, "close");
+		const full = (...args: unknown[]) => { (args.at(-1) as (error: Error) => void)(new Error("ENOSPC: no space left on device, write")); };
+		for (const failing of [false, true]) {
+			const mocks = failing ? [t.mock.method(fs, "write", full as never), t.mock.method(fs, "writev", full as never)] : [];
+			let exit!: () => void;
+			const job = registry.start({ command: "x", cwd: "/repo", ownerSessionId: "s1", adopt: { startedAt: 0, exec: ({ onData }) => {
+				onData(Buffer.from("kept in the tail\n"));
+				return new Promise((done) => { exit = () => done({ exitCode: 0 }); });
+			} } });
+			exit();
+			await settle();
+			for (const mock of mocks) mock.mock.restore();
+			assert.equal(settled.at(-1), job);
+			assert.deepEqual(job.tail, ["kept in the tail"]);
+			assert.match(jobNoticeText(job), failing ? /^Incomplete output \(ENOSPC: no space left on device, write\): .*job-2\.log \(read it/m : /^Full output: .*job-1\.log \(read it/m);
+		}
+		assert.equal(closed.mock.callCount(), 2);
 	} finally { cleanup(); }
 });
 

@@ -33,6 +33,8 @@ export interface ReleasableBashOptions {
 	track(ctx: ExtensionContext, release: () => boolean | { refused: string }): () => void;
 	/** Registers the running command as a job; throws when it cannot. */
 	startJob(ctx: ExtensionContext, request: Omit<JobStartRequest, "ownerSessionId">): JobRecord;
+	/** Whether the session has job_stop. */
+	canStopJobs(): boolean;
 }
 
 export function createReleasableBash(cwd: string, options: ReleasableBashOptions) {
@@ -42,7 +44,7 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 
 	const execute: typeof native.execute = async (id, params, signal, onUpdate, ctx) => {
 		if (NESTED_CALL_ID.test(id)) return native.execute(id, params, signal, onUpdate, ctx);
-		let moved: { job: JobRecord; drain(fullOutputPath: string | undefined, shown: string, failure: unknown): Promise<void> } | undefined;
+		let moved: { job: JobRecord; kept: Buffer[] | undefined; drain(fullOutputPath: string | undefined, shown: string, missing: unknown): Promise<void> } | undefined;
 		let untrack: (() => void) | undefined;
 		let shellExit: string | undefined;
 
@@ -64,15 +66,15 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 			};
 
 			// Pi's timer cannot be cancelled, so a valid timeout is kept here, from the
-			// spawn on as Pi does. The shell's own exit is noted because Pi reports it
-			// when only background processes were left at the deadline.
+			// spawn on as Pi does; a shell that cannot start fails at once. The shell's own
+			// exit is noted because Pi reports it when only background processes were left
+			// at the deadline.
 			const timed = timeout !== undefined && timeout > 0 && timeout <= MAX_TIMEOUT_SECONDS;
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			let timedOut = false;
 			let exited: string | undefined;
 			const arm = () => {
-				clearTimeout(timer);
-				if (!timed || moved || own.signal.aborted) return;
+				if (moved || own.signal.aborted) return;
 				timer = setTimeout(() => {
 					timedOut = true;
 					shellExit = exited;
@@ -91,7 +93,6 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 				});
 			};
 			if (timed) subscribe(CHILD_PROCESS_CHANNEL, onSpawn);
-			arm();
 
 			let settled = false;
 			const settle = () => {
@@ -129,12 +130,14 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 				turn?.removeEventListener("abort", follow);
 				const later: Buffer[] = [];
 				sink = (data) => { later.push(data); };
-				moved = { job, drain: async (fullOutputPath, shown, failure) => {
+				moved = { job, kept, drain: async (fullOutputPath, shown, missing) => {
 					try {
-						if (!kept && failure) throw failure;
 						for await (const data of kept ?? (fullOutputPath ? createReadStream(fullOutputPath) : [Buffer.from(shown)])) write(data as Buffer);
-						if (!kept && !fullOutputPath) throw new Error("only the end shown above could be kept");
-					} catch (error) { write(Buffer.from(`\n[Output from before the move is missing here: ${reasonOf(error)}]\n`)); }
+						if (missing) throw missing;
+					} catch (error) {
+						job.logIncomplete ??= reasonOf(error);
+						write(Buffer.from(`\n[Output from before the move is missing here: ${reasonOf(error)}]\n`));
+					}
 					for (const data of later) write(data);
 					sink = write;
 					drained();
@@ -158,8 +161,12 @@ export function createReleasableBash(cwd: string, options: ReleasableBashOptions
 		}
 		if (!moved) return result!;
 		const shown = result?.content[0];
-		void moved.drain(result?.details?.fullOutputPath, shown?.type === "text" ? shown.text : "", failure);
-		return { content: [{ type: "text", text: movedToBackgroundText(moved.job) }], details: jobDetails(moved.job) as BashToolDetails };
+		const fullOutputPath = result?.details?.fullOutputPath;
+		// Without a file, what Pi shows is everything unless Pi cut it.
+		const missing = moved.kept ? undefined : failure ?? (result?.details?.truncation && !fullOutputPath ? new Error("only the end could be kept") : undefined);
+		if (missing) moved.job.logIncomplete ??= reasonOf(missing);
+		void moved.drain(fullOutputPath, shown?.type === "text" ? shown.text : "", missing);
+		return { content: [{ type: "text", text: movedToBackgroundText(moved.job, options.canStopJobs()) }], details: jobDetails(moved.job) as BashToolDetails };
 	};
 	return { ...native, execute };
 }

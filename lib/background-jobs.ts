@@ -12,7 +12,7 @@
 // (`createLocalBashOperations`), so the configured shell, the command
 // transport, process groups, and process-tree kill match native Bash.
 
-import { createWriteStream } from "node:fs";
+import { createWriteStream, openSync } from "node:fs";
 import { join } from "node:path";
 
 /** The background sibling of Pi's native `bash` tool. */
@@ -113,6 +113,8 @@ export interface JobRecord {
 	readonly cwd: string;
 	readonly ownerSessionId: string;
 	readonly outputPath: string;
+	/** Taken-over command only: why part of its output is not in the log. */
+	logIncomplete?: string;
 	readonly startedAt: number;
 	status: JobStatus;
 	exitCode?: number | null;
@@ -196,8 +198,10 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 			status: "running",
 			tail: [],
 		};
-		const output = createWriteStream(job.outputPath);
-		output.on("error", () => { /* A lost log must not crash the session; the tail survives. */ });
+		// A command taken over already has output that only the log can keep, so it needs one: this throws without it.
+		const output = createWriteStream(job.outputPath, request.adopt ? { fd: openSync(job.outputPath, "w") } : undefined);
+		const noteLogError = () => { if (request.adopt && output.errored) job.logIncomplete ??= output.errored.message; };
+		output.on("error", noteLogError); // A lost log must not crash the session; the tail survives.
 		const tail = createOutputTail();
 		// Streaming decode keeps a multibyte character split across chunks intact.
 		const decoder = new TextDecoder("utf-8");
@@ -242,6 +246,7 @@ export function createJobRegistry(deps: JobRegistryDeps) {
 			}
 			aborts.delete(id);
 			await new Promise<void>((resolve) => output.end(resolve));
+			noteLogError(); // The error event of a last failed write can come later than this.
 		};
 		const run = exec({ onData, signal: abort.signal }).then(
 			({ exitCode }) => finish(() => {

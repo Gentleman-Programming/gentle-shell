@@ -7,7 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { formatIntercomRead } from "./intercom-inbox-read.ts";
-import { connectIntercomLocal, IntercomCallTimeout, INTERCOM_READ_BUDGET_BYTES, INTERCOM_SENDER_CHECK_FAILED, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient, type IntercomLocalMessage, type IntercomTrustedSignal } from "./intercom-local-ipc.ts";
+import { connectIntercomLocal, IntercomCallTimeout, intercomAliasError, INTERCOM_READ_BUDGET_BYTES, INTERCOM_SENDER_CHECK_FAILED, type IntercomDrainLimit, type IntercomLocalAnswer, type IntercomLocalClient, type IntercomLocalMessage, type IntercomTrustedSignal } from "./intercom-local-ipc.ts";
 
 /** One read takes at most 8 messages within the daemon's read budget, which leaves room for the label and delimiters. The rest waits. */
 export const INTERCOM_BATCH_LIMIT: IntercomDrainLimit = { max: 8, maxBytes: INTERCOM_READ_BUDGET_BYTES };
@@ -19,10 +19,15 @@ export const INTERCOM_UNANSWERED_LIMIT = 3;
 export type IntercomCommandResult = { level: "info" | "warning"; text: string; noDaemon?: true };
 /** Whether this session is reachable, under which alias, and the activation id linked machines address it by. */
 export type IntercomSessionState = { on: boolean; alias: string | null; activationId: string | null };
+/** Starts a daemon for `on` when none answers (S14): its connected client, or why the session stays off. */
+export type IntercomServeStart = () => Promise<IntercomLocalClient | IntercomCommandResult>;
 
 export interface IntercomSession {
-	/** Runs `/gentle:intercom <args>`; overlapping calls run one after another. */
-	command(args: string): Promise<IntercomCommandResult>;
+	/**
+	 * Runs `/gentle:intercom <args>`; overlapping calls run one after another. When `on` finds no daemon, `start` (if given)
+	 * starts one for an alias the daemon accepts; without it, `on` names the serve command.
+	 */
+	command(args: string, start?: IntercomServeStart): Promise<IntercomCommandResult>;
 	isOn(): boolean;
 	state(): IntercomSessionState;
 	/** Ends an opt-in whose daemon connection closed, and says so once. It asks the daemon nothing, so a daemon that only pauses loses nothing. */
@@ -52,7 +57,6 @@ export interface IntercomSession {
 }
 
 const USAGE: IntercomCommandResult = { level: "warning", text: "Usage: /gentle:intercom on <alias> | off | status | pair | link <host:port>" };
-const NO_DAEMON = "No intercom daemon is running for this agent home. Start one with `gentle-shell intercom serve --bind <host:port>`, then run /gentle:intercom on <alias> again.";
 const CANCELLED: IntercomCommandResult = { level: "warning", text: "Intercom opt-in cancelled: this session changed while it was starting." };
 /** A daemon from before `count` refuses it with its op list ("op must be register, drain[, ack] or unregister"). */
 const countUnknown = (error: string) => error.startsWith("op must be ") && !/\bcount\b/.test(error);
@@ -69,12 +73,14 @@ function serial() {
 	};
 }
 
-export function createIntercomSession(socketPath: () => Promise<string>, options: { onTrusted?(signal: IntercomTrustedSignal): void } = {}): IntercomSession {
+/** `serveCommand` is the command `on` names when no daemon runs: the launcher this session runs from (intercomServeCommand). */
+export function createIntercomSession(socketPath: () => Promise<string>, serveCommand: string, options: { onTrusted?(signal: IntercomTrustedSignal): void } = {}): IntercomSession {
 	// `unanswered` counts the calls in a row this opt-in's daemon left unanswered; any answer resets it.
 	let current: { client: IntercomLocalClient; activationId: string; alias: string; unanswered: number } | undefined;
 	// A close (a session change) moves this on, so an opt-in started before it never takes effect.
 	let generation = 0;
 	const commands = serial();
+	const noDaemon: IntercomCommandResult = { level: "warning", text: `No intercom daemon is running for this agent home. Start one with \`${serveCommand}\`, then run /gentle:intercom on <alias> again.`, noDaemon: true };
 	// Two reads at once would both get the batch held for its ack.
 	const reads = serial();
 	const end = async () => {
@@ -83,11 +89,19 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 		await ended?.client.close();
 	};
 	const close = () => { generation += 1; return end(); };
-	const on = async (alias: string, started: number): Promise<IntercomCommandResult> => {
+	const on = async (alias: string, started: number, start?: IntercomServeStart): Promise<IntercomCommandResult> => {
 		if (current) return { level: "warning", text: `Intercom is already on as ${current.alias}; run /gentle:intercom off first.` };
 		if (started !== generation) return CANCELLED;
 		let client: IntercomLocalClient;
-		try { client = await connectIntercomLocal(await socketPath(), { onTrusted: (signal) => { if (current?.client === client) options.onTrusted?.(signal); } }); } catch { return { level: "warning", text: NO_DAEMON, noDaemon: true }; }
+		const connect = async () => connectIntercomLocal(await socketPath(), { onTrusted: (signal) => { if (current?.client === client) options.onTrusted?.(signal); } });
+		try { client = await connect(); } catch {
+			// No daemon is started for an alias it would refuse.
+			const served = start && intercomAliasError(alias) === undefined ? await start() : undefined;
+			if (served === undefined) return noDaemon;
+			if ("level" in served) return served;
+			// The client that saw the daemon start does not listen for trusted messages.
+			try { client = await connect(); } catch { return noDaemon; } finally { await served.close(); }
+		}
 		const activationId = randomUUID();
 		const answer: IntercomLocalAnswer = await client.register(activationId, alias, options.onTrusted !== undefined).catch((error: Error) => ({ ok: false, error: error.message }));
 		if (answer.ok === false || started !== generation) {
@@ -97,9 +111,9 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 		current = { client, activationId, alias, unanswered: 0 };
 		return { level: "info", text: `Intercom on as ${alias} (activation ${activationId}). Linked machines can list and message this session; your next turn says how many are waiting, and intercom_read shows them.` };
 	};
-	const run = async (args: string, started: number): Promise<IntercomCommandResult> => {
+	const run = async (args: string, started: number, start?: IntercomServeStart): Promise<IntercomCommandResult> => {
 		const [, verb = "", rest = ""] = /^(\S*)\s*(.*)$/s.exec(args.trim()) ?? [];
-		if (verb === "on" && rest !== "") return on(rest, started);
+		if (verb === "on" && rest !== "") return on(rest, started, start);
 		if (verb === "off" && rest === "") {
 			if (!current) return { level: "info", text: "Intercom is already off." };
 			await end();
@@ -145,9 +159,9 @@ export function createIntercomSession(socketPath: () => Promise<string>, options
 			await end();
 			return true;
 		},
-		command(args) {
+		command(args, start) {
 			const started = generation;
-			return commands(() => run(args, started));
+			return commands(() => run(args, started, start));
 		},
 		async waiting() {
 			// A daemon from before `count` refuses it: the count is unknown, the opt-in stands.

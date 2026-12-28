@@ -258,7 +258,7 @@ This installs the current npm release from the `latest` dist-tag. For a reproduc
 
 ### Source checkout
 
-This checkout declares `gentle-pi` `5.6.0` in [`package.json`](../package.json), with a package-local Gentle AI `v5.4.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
+This checkout declares `gentle-pi` `5.6.1` in [`package.json`](../package.json), with a package-local Gentle AI `v5.4.0` pin. Checkout metadata alone is not proof of npm publication; verify the registry version and its release workflow.
 
 ### Pi compatibility
 
@@ -1582,9 +1582,9 @@ Because the project file outranks the global one, `enable` still writes the glob
 
 #### Moving a waiting subagent or command to the background
 
-A `mode: "task"` call or a running `bash` command makes the parent wait, so a message you queue meanwhile is read only after it finishes. Run `/gentle:to-background` while it waits: every waiting `subagent_run` and `subagent_continue` call and every running `bash` command of this session returns at once, a subagent call still being prepared returns as soon as it would wait, and the turn goes on to its next step, where the queued message is read. Nothing is cancelled or restarted.
+A `mode: "task"` call or a running `bash` command makes the parent wait, so a message you queue meanwhile is read only after it finishes. Run `/gentle:to-background` while it waits: every waiting `subagent_run` and `subagent_continue` call and every running `bash` command of this session returns at once, a subagent call still being prepared returns as soon as it would wait, and the turn goes on to its next step, where the queued message is read, once any other tool call of the same step has finished. Nothing is cancelled or restarted.
 
-A moved task behaves like a background one from then on: its result is delivered once when it finishes, its questions to the parent agent arrive as messages, and stopping the turn no longer cancels it (`subagent_cancel` does). Its own dialogs, such as a confirmation, are dismissed unanswered from then on, except one already on screen and the request to read or write outside the worktree. It gets no background cache warming.
+A moved task behaves like a background one from then on: its result is delivered once when it finishes, its questions to the parent agent arrive as messages, and stopping the turn no longer cancels it (`subagent_cancel` does). Its recorded mode becomes `background`, so `subagent_status` and `subagent_list_tasks` show it that way, and a `subagent_continue` of it without a `mode` also runs in the background; pass `mode: "task"` to wait for that one. Its own dialogs, such as a confirmation, are dismissed unanswered from then on, except one already on screen and the request to read or write outside the worktree.
 
 A moved `bash` command becomes a background job: `job_list` shows it, its log holds the output from the start (or a line saying that the earlier output is missing, when it could not be copied), `job_stop` stops it, and its exit notice arrives once. Its `timeout` and stopping the turn no longer end it; ending the session does. A clone or worktree it creates is not recorded by `/gentle:scratch`, as with `bash_background`. A `bash` or subagent call made from a `codemode` script, a `bash` that another extension provides (as pi-pretty does with `GENTLE_PI_QUIET_TOOLS=0`), and a command that would exceed the limit of 25 running jobs stay in the foreground, and so does a `powershell` call. When a running command cannot become a job, the notice says why; at the job limit, stop a job and run the command again. An extension that brings its own `bash` has to register it before the session's first message: a later one is ignored if that extension loads after Gentle Agents.
 

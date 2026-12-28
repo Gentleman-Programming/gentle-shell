@@ -249,8 +249,11 @@ submits the text or touches the editor; the caller decides what to do with it.
 - **Desktop.** `startDesktop()` loads the recognizer on the first live or final
   decode. After a successful take, the worker keeps the recognizer in memory
   for the next take, not the recording buffer or an open microphone. Each take
-  opens a new stream and closes it before final decoding. Cancellation, failure
-  or session reset releases the worker. Short takes may still wait for verification.
+  opens a new stream and closes it before final decoding. If closing fails, as on
+  Linux devices that cannot pause, the take still delivers its transcript, but
+  the worker then exits to release the device and the next take uses a new one.
+  Cancellation, failure or session reset releases the worker. Short takes may
+  still wait for verification.
 - **Terminal.** `start()` uses a new worker for each recording. It resolves once
   the microphone opens. `stop()` waits for exit and returns `{ text, truncated }`.
   On both paths, `cancel()` (or `dispose()`) discards late results. A worker that
@@ -274,6 +277,11 @@ submits the text or touches the editor; the caller decides what to do with it.
   recording, so stopping decodes only the rest; the terminal decodes them all
   after stopping. A segment that fails while recording is decoded again at the
   end. Quiet audio is never dropped from the transcript.
+- **Dropped audio.** If the computer is too busy and capture loses audio,
+  dictation continues and the text shows `…` where 100 ms or more are missing,
+  as in `La idea es… aparezca en la pantalla`. Audio from both sides is never
+  decoded together. A loss at the very end of a recording cannot be placed, so
+  it is not marked.
 - **Errors.** The worker reports a fixed code only, and the session turns it
   into a fixed message. Native error text, file paths and environment values
   are never included, and the worker's stderr is discarded.

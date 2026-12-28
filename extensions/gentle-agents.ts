@@ -3116,9 +3116,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	const foregroundCalls = new Set<{ sessionId: string; release(): Release | Promise<Release> }>();
 	// `launch` sets `release` when its wait starts; a command that came earlier
 	// leaves `requested`. `unlink` stops the turn's abort from reaching the call.
-	// `mode` is set while only the continued task's record tells it, and `background`
-	// once the call launched one, which keeps following the turn's signal.
-	interface TaskWait { requested: boolean; mode?: Promise<string | undefined>; background?: boolean; release?: () => boolean; unlink(): void }
+	// `waits` is set while only the continued task's record tells whether the call can
+	// start and wait, and `background` once it launched a background task, which keeps
+	// following the turn's signal.
+	interface TaskWait { requested: boolean; waits?: Promise<boolean>; background?: boolean; release?: () => boolean; unlink(): void }
 	// Pi's id for a call another tool made, such as codemode: `<parent id>/<n>`. Its
 	// script would take the released call's notice for the subagent's report.
 	const NESTED_CALL_ID = /\/\d+$/;
@@ -3137,8 +3138,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 				if (wait.release) return wait.release();
 				if (own.signal.aborted) return false;
 				wait.requested = true;
-				// A continuation that turns out to be background never waits: it has nothing to release.
-				return wait.mode?.then((known) => known === AGENT_MODE.BACKGROUND ? false : "later") ?? "later";
+				// A continuation that turns out to be background, or that cannot start, never waits: it has nothing to release.
+				return wait.waits?.then((waits) => waits ? "later" : false) ?? "later";
 			},
 		};
 		foregroundCalls.add(call);
@@ -3249,6 +3250,9 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 					if (signal?.aborted || runner.stopping(task.id) || yieldedTaskIds.has(task.id) || isFinished((store.get(task.id) ?? task).status)) return false;
 					yieldedTaskIds.add(task.id);
 					runner.release(task.id);
+					// From here on every reader of the record sees a background task, also after a crash.
+					store.update(task.id, { mode: AGENT_MODE.BACKGROUND });
+					persistLaunch(task.id);
 					for (const dialog of [...dialogsInLine]) if (dialog.taskId === task.id) dialog.dismiss();
 					wait.unlink();
 					resolve("released");
@@ -3940,7 +3944,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			requireSessionProfileAuthority(ctx.sessionManager);
 			if (Object.hasOwn(params, "sdd_change") || Object.hasOwn(params, "remediation") || Object.hasOwn(params, "research_selection")) return text("Error: retired SDD delegation is not supported.", { error: "retired SDD delegation" });
 			const lookup = resolveTask(String(params.task_id));
-			if (wait && params.mode === undefined) wait.mode = lookup.then((task) => task?.mode, () => undefined);
+			if (wait) wait.waits = lookup.then((task) => !!task?.sessionPath && isFinished(task.status) && (params.mode ?? task.mode) !== AGENT_MODE.BACKGROUND, () => false);
 			const previous = await lookup;
 			if (!previous) return unknownTask(params.task_id, ctx);
 			if (retiredSddAgent(previous.agent)) return text("Error: retired SDD agents cannot be continued.", { error: "retired SDD delegation" });
@@ -4004,7 +4008,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		},
 	});
 	pi.registerCommand(TO_BACKGROUND_COMMAND_NAME, {
-		description: "Move the subagent calls and bash commands this turn is waiting on to the background: the turn goes on, nothing is cancelled, and each result arrives when it is ready.",
+		description: "Move the subagent calls and bash commands this turn is waiting on to the background: the turn goes on once its other tool calls finish, nothing is cancelled, and each result arrives when it is ready.",
 		handler: async (_args, ctx) => {
 			if (isSingleShotMode(ctx.mode)) {
 				ctx.ui.notify("Tool calls cannot move to the background in print or JSON mode: the session ends before it could receive the result.", "warning");

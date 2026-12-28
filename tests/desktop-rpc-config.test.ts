@@ -1372,8 +1372,12 @@ test("capabilities advertise the wired config read and write surface", async (t)
 		"get_telemetry",
 		"set_telemetry",
 		"session_intercom",
+		"get_vault_state",
+		"unlock_vault",
+		"set_vault_grant",
+		"lock_vault",
 	]);
-	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
+	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed", "vault_state_changed", "vault_passphrase_requested"]);
 });
 
 test("get_config answers through the transport with no physical path in the response", async (t) => {

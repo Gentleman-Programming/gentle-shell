@@ -315,3 +315,19 @@ test("real Theme and existing component obey narrow dimensions with invisible co
 	open.close(); await open.result;
 });
 
+
+// odd/tasks/engram-vault.md S3: Customize opens the same vault panel as
+// /gentle:vault once its own card has closed, never a second implementation.
+test("the Vault row hands off to the /gentle:vault panel after the card closes", async t => {
+	const h = fixture(t);
+	const open = await h.open();
+	const view = h.view();
+	assert.ok(view.focus("Vault: locked · open the switches (/gentle:vault)"));
+	view.render(140);
+	view.handleInput("\r");
+	await settle(() => h.view() !== view);
+	assert.match(h.view().render(80).join("\n"), /Unlock the Engram vault/);
+	h.view().handleInput("\x1b");
+	await open.result;
+	assert.ok(h.notices.includes("The vault stays locked."));
+});

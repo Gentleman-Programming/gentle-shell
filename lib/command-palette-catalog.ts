@@ -37,6 +37,7 @@ export const COMMAND_PALETTE_CATALOG: readonly CommandPaletteCatalogGroup[] = [
 		items: [
 			{ command: "gentle:guide", label: "Guided tour of Gentle Shell" },
 			{ command: "gentle:yolo", label: "🚀 YOLO 🔥 session permission" },
+			{ command: "gentle:vault", label: "Engram vault · per-session switches" },
 			{ command: "gentle:changes", label: "Browse changes" },
 			{ command: "gentle:agents", label: "Subagents" },
 			{ command: "gentle:jobs", label: "Background jobs" },

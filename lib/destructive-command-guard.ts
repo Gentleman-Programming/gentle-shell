@@ -55,6 +55,7 @@ const WRAPPER_VALUE_OPTIONS: Record<string, readonly string[]> = {
 	sudo: ["-u", "-g", "-h", "-p", "-C", "-D", "--user", "--group", "--host", "--prompt", "--chdir"],
 	timeout: ["-s", "--signal", "-k", "--kill-after"],
 	xargs: ["-n", "-I", "-P", "--max-args", "--replace", "--max-procs"],
+	nice: ["-n", "--adjustment"],
 };
 const WRAPPERS = ["env", "sudo", "command", "exec", "nohup", "timeout", "xargs"];
 // gentle-pi#2285: unquoted reserved words that open a compound body or a
@@ -62,7 +63,7 @@ const WRAPPERS = ["env", "sudo", "command", "exec", "nohup", "timeout", "xargs"]
 const RESERVED_WORDS = new Set(["then", "else", "elif", "do", "{", "!", "if", "while", "until"]);
 
 /** Index of the executable token after reserved words, assignments and familiar wrappers. */
-export function headCursor(segment: readonly Token[], onAssignment?: (token: Token) => void, onWrapper?: (name: string) => void): number {
+export function headCursor(segment: readonly Token[], onAssignment?: (token: Token) => void, onWrapper?: (name: string) => void, wrappers: readonly string[] = WRAPPERS): number {
 	let cursor = 0;
 	while (cursor < segment.length && segment[cursor].raw === segment[cursor].value && RESERVED_WORDS.has(segment[cursor].value)) cursor++;
 	while (cursor < segment.length) {
@@ -73,7 +74,7 @@ export function headCursor(segment: readonly Token[], onAssignment?: (token: Tok
 			continue;
 		}
 		const name = executable(value);
-		if (!WRAPPERS.includes(name)) break;
+		if (!wrappers.includes(name)) break;
 		onWrapper?.(name);
 		cursor++;
 		while (cursor < segment.length && segment[cursor].value.startsWith("-")) {
@@ -373,4 +374,27 @@ export function recognizeDestructiveCommands(command: string, depth = 0): Destru
 		matches.push(...recognizeDestructiveCommands(body, depth + 1).map((match) => ({ ...match, triggerIndex: index })));
 	}
 	return matches;
+}
+
+/**
+ * The word in command position of every shell segment, including backtick
+ * bodies, after reserved words, assignments and the familiar wrappers plus
+ * `extraWrappers`. Quotes are removed; the word is not otherwise normalized.
+ * Lexical like the rest of this file: no `sh -c`, variables or interpreters.
+ */
+export function commandPositionWords(command: string, extraWrappers: readonly string[] = [], depth = 0): string[] {
+	if (depth > 4) return [];
+	const wrappers = [...WRAPPERS, ...extraWrappers];
+	const tokens = tokenize(command);
+	const words: string[] = [];
+	let start = 0;
+	for (let end = 0; end <= tokens.length; end++) {
+		if (end < tokens.length && !tokens[end].operator) continue;
+		const segment = tokens.slice(start, end);
+		const head = segment[headCursor(segment, undefined, undefined, wrappers)];
+		if (head) words.push(head.value);
+		start = end + 1;
+	}
+	for (const { body } of backtickBodies(command)) words.push(...commandPositionWords(body, extraWrappers, depth + 1));
+	return words;
 }

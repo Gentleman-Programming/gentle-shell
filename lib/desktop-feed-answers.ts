@@ -1,5 +1,4 @@
-// Gentle Shell Desktop answers for sessions outside Herdr app (odd/tasks/herdr-desktop.md
-// T11, S10). The ask tools (extensions/ask-user-choice.ts, ask-user-question.ts) register one
+// Desktop feed answers through the session itself. The ask tools (extensions/ask-user-choice.ts, ask-user-question.ts) register one
 // handle per open TUI list, by tool call id, in a process-wide registry (not on the event bus:
 // the tools' bus traffic stays exactly as it was); the desktop feed looks the open question's
 // handle up and, for an `answer_question { via: "session" }` action, answers through it. The handle finishes

@@ -1,7 +1,7 @@
-// Gentle Shell Desktop feed (odd/tasks/herdr-desktop.md T4, S2): the pure half
+// Desktop feed: the pure half
 // of the per-session snapshot publisher. Every live Gentle Shell session writes
-// one bounded JSON document describing what its TUI shows, so the Herdr app
-// mods (S5, S7) can render the same information out of process.
+// one bounded JSON document describing what its TUI shows, so external
+// clients can render the same information out of process.
 //
 // Everything here is pure: the extension (extensions/gentle-desktop-feed.ts)
 // collects raw state from the existing owners and hands it to

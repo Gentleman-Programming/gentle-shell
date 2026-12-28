@@ -24,7 +24,7 @@ import { DESKTOP_JOBS_SERVICE_CHANNEL, DESKTOP_JOBS_SERVICE_SCHEMA } from "../li
 import { NativeChoiceList } from "../lib/native-choice-list.ts";
 import { QuestionnaireView, type QuestionnaireResult } from "../lib/questionnaire/questionnaire-view.ts";
 
-// T7 verifier findings (odd/tasks/herdr-desktop.md L15): the inbox refuses
+// T7 verifier findings: the inbox refuses
 // what is not a private regular file and never reprocesses it, the outbox never
 // writes through a link, the sweep never removes a live session's folders, a
 // permission escalation dropped while the agent (or its jobs and subagents)
@@ -435,7 +435,7 @@ test("S2: an escalation from an idle session runs through the owner once", async
 	assert.deepEqual(h.setModes, ["super-yolo"]);
 	assert.equal(h.snapshot().permission!.mode, "super-yolo");
 	assert.equal(h.prompts.length, 1, "the human confirmed it in the session UI");
-	assert.match(h.prompts[0]!, /Gentle Shell Desktop/);
+	assert.match(h.prompts[0]!, /A desktop client asks/);
 	assert.match(h.prompts[0]!, /super-yolo/);
 	const lower = await h.act("set_permission_mode", { mode: "normal" });
 	assert.equal(lower.ok, true);

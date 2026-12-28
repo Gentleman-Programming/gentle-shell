@@ -505,6 +505,20 @@ test("U3 Enter composes append, exact publication and existing live controls wit
  assert.equal(f.authCalls(), 1, "empty profile does not switch model");
 });
 
+test("Use in this session says when the profile sets no agent models (#2304)", async (t) => {
+ const f = await fixture(t);
+ const note = /This profile sets no agent models: each agent uses the model in its own definition, or else the default model\./;
+ for (const name of ["empty", "live"] as const) {
+  await f.enter(name);
+  assert.equal(f.binding()?.name, name);
+  assert.equal(f.notices.at(-1)?.severity, "info");
+  assert.match(f.notices.at(-1)?.text ?? "", note);
+ }
+ await f.enter("team");
+ assert.equal(f.binding()?.name, "team");
+ assert.doesNotMatch(f.notices.at(-1)?.text ?? "", note);
+});
+
 for (const failure of ["before-append", "EISDIR"] as const)
  test(`U3 failed Enter ${failure} adopts nothing and applies no live effects`, async (t) => {
   const f = await fixture(t);

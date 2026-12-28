@@ -17,7 +17,7 @@ import {
 } from "../lib/desktop-feed-answers.ts";
 import type { DesktopRpcOutcome } from "../lib/desktop-rpc.ts";
 
-// T11 (odd/tasks/herdr-desktop.md, S10): a session that runs outside Herdr app
+// T11: a session whose terminal the desktop does not own
 // takes the desktop's prompts and answers through its own inbox, with the same
 // authority as its terminal: text goes in as if typed in its editor; slash
 // commands that are TUI code (pi built-ins, extension commands) and `!` shell

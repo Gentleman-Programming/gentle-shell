@@ -222,7 +222,7 @@ describe("trusted messages in the daemon", { skip: process.platform === "win32" 
 		}));
 		await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 		t.after(() => server.close());
-		const session = createIntercomSession(async () => socketPath, { onTrusted: () => {} });
+		const session = createIntercomSession(async () => socketPath, "gentle-shell intercom serve", { onTrusted: () => {} });
 		await session.command("on Backend");
 		answering = false;
 		const take = () => session.take("dev_a", 1, () => true);
@@ -240,7 +240,7 @@ describe("trusted messages in the daemon", { skip: process.platform === "win32" 
 		await client.unregister("act-1");
 
 		let woken = 0;
-		const session = createIntercomSession(async () => socketPath, { onTrusted: () => { woken += 1; } });
+		const session = createIntercomSession(async () => socketPath, "gentle-shell intercom serve", { onTrusted: () => { woken += 1; } });
 		await session.command("on Backend");
 		await session.command("off");
 		assert.equal(await session.take(tars.id, 8, () => { throw new Error("nothing to hand over"); }), "none");

@@ -71,10 +71,10 @@ import { INTERCOM_MESSAGE_MAX_BYTES, intercomSendBody, sendRemoteIntercomMessage
 import { intercomDaemonSocket } from "../lib/intercom-daemon.ts";
 import { INTERCOM_LONGEST_SENDER, INTERCOM_READ_BUDGET_BYTES, intercomAliasError, intercomReadLine, type IntercomLocalMessage } from "../lib/intercom-local-ipc.ts";
 import { formatIntercomRead, INTERCOM_INBOX_LABEL, INTERCOM_NOTICE_CUSTOM_TYPE, INTERCOM_TRUSTED_LABEL, intercomNotice } from "../lib/intercom-inbox-read.ts";
-import { createIntercomSession } from "../lib/intercom-session.ts";
+import { createIntercomSession, type IntercomServeStart } from "../lib/intercom-session.ts";
 import { DESKTOP_INTERCOM_SESSION_CHANNEL, type DesktopIntercomRequest, type DesktopIntercomResult } from "../lib/desktop-intercom-session.ts";
 import { createPeerMessageLimit, PEER_MESSAGE_LIMIT } from "../lib/intercom-exchange-limit.ts";
-import { runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome, type IntercomTailnetReader } from "../lib/intercom-pair-flow.ts";
+import { askedServeClient, intercomServeCommand, runIntercomLinkFlow, runIntercomPairFlow, spawnIntercomServe, type IntercomPairOutcome, type IntercomTailnetReader } from "../lib/intercom-pair-flow.ts";
 import { readIntercomTailnet } from "../lib/intercom-tailscale.ts";
 import { consultPublishedMetadata, unavailableMetadata, type MetadataReceipt } from "../lib/orchestrator-consultation.ts";
 import { HelperCostPermission } from "../lib/orchestrator-helper-consent.ts";
@@ -3912,7 +3912,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// how many wait; their text reaches the model only as the result of
 	// intercom_read, a tool active only while this session is opted in. A wake, a
 	// fallback resume, or another extension's prompt is told nothing, and reads nothing.
-	const intercom = createIntercomSession(() => intercomDaemonSocket(agentHome), {
+	const intercom = createIntercomSession(() => intercomDaemonSocket(agentHome), intercomServeCommand(deps.env, agentHome), {
 		onTrusted: ({ from, fromId }) => { trustedWaiting.set(fromId, from); flushTrustedMessages(); },
 	});
 	// Read from the real active list, so `--tools` or a resumed session cannot leave the tool active while off.
@@ -3986,16 +3986,22 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const result = await runIntercomPairFlow({ socketPath: await intercomDaemonSocket(agentHome), ui: ctx.ui, serve: intercomServe, tailnet: intercomTailnet });
 		return result.status === "linked" && !intercom.isOn() ? { ...result, text: `${result.text} Run /gentle:intercom on <alias> so it can reach this session.` } : result;
 	};
-	const runIntercomCommand = async (args: string, ctx: ExtensionContext) => {
+	const runIntercomCommand = async (args: string, ctx: ExtensionContext, start?: IntercomServeStart) => {
 		const wasOn = intercom.isOn();
-		const result = await intercom.command(args);
+		const result = await intercom.command(args, start);
 		syncIntercomTool();
 		const mode = !wasOn && intercom.isOn() ? await promptsOffMode(ctx) : undefined;
 		return { result, warning: mode === undefined ? undefined : `Permission prompts are off in this session (${mode}): messages from linked machines are untrusted text, and a model that acts without asking can be steered by them. Switch to Normal before reading them, or read them with care.` };
 	};
 	/** `/gentle:intercom on|off|status` as the command runs it: the tool follows the opt-in, and turning on in YOLO or Super YOLO warns the user. */
 	const intercomCommand = async (ctx: ExtensionContext, args: string) => {
-		const { result, warning } = await runIntercomCommand(args, ctx);
+		// S14: `on` with no daemon starts one as pairing does, with the same address prompt and a serve in this session's home.
+		const start = ctx.hasUI ? async () => {
+			const served = await askedServeClient(await intercomDaemonSocket(agentHome), ctx.ui, intercomServe, intercomTailnet);
+			if ("pairStart" in served) return served;
+			return served.status === "cancelled" ? { level: "info" as const, text: "Intercom stays off: no address to serve on was given." } : { level: "warning" as const, text: `Intercom stays off: ${served.text}` };
+		} : undefined;
+		const { result, warning } = await runIntercomCommand(args, ctx, start);
 		ctx.ui.notify(result.text, result.level);
 		if (warning) ctx.ui.notify(warning, "warning");
 		return result;

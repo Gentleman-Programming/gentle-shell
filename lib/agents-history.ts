@@ -67,7 +67,7 @@ export async function saveTask(dir: string, task: TaskRecord, thread: TaskThread
 
 // Check inside the same process-local queue as launch and completion saves.
 // A later read outside the queue could still miss an already queued completion.
-export async function reconcileInterrupted(dir: string, snapshot: StoredTask, interrupted: TaskRecord, owns: () => boolean): Promise<StoredTask | undefined> {
+export async function reconcileInterrupted(dir: string, snapshot: StoredTask, interrupted: TaskRecord, owns: () => boolean): Promise<StoredTask | "pending" | undefined> {
 	const target = fileFor(dir, snapshot.task.id);
 	return enqueue(target, async () => {
 		if (!owns()) return undefined;
@@ -86,7 +86,8 @@ export async function reconcileInterrupted(dir: string, snapshot: StoredTask, in
 		} catch {
 			// Never publish a synthetic failure that did not reach disk.
 			const latest = await readCurrent();
-			return latest && isFinished(latest.task.status) ? latest : undefined;
+			if (latest && isFinished(latest.task.status)) return latest;
+			return isDeepStrictEqual(latest, snapshot) ? "pending" : undefined;
 		}
 		return owns() ? { task: interrupted, thread: snapshot.thread } : undefined;
 	});

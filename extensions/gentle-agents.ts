@@ -836,6 +836,8 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// The latest resumed-session history restoration; list_tasks waits for it.
 	let sessionRestoration: Promise<void> = Promise.resolve();
 	let historyActivation = 0;
+	const pendingRecovery = new Set<string>();
+	const recoveryNotice = (id: string) => `Task ${id}: history recovery pending. Check storage access and retry subagent_list_tasks or subagent_status.`;
 	const tasksDir = historyDir(deps.home, agentHome);
 	let ui: ExtensionContext["ui"] | undefined;
 	// The session that owns the Agents widget, so a click on an agent row opens its /gentle:agents view.
@@ -2480,7 +2482,15 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			lastStep: "interrupted",
 			endedAt: stored.task.endedAt ?? deps.now(),
 		};
-		try { return await reconcileInterrupted(tasksDir, stored, reconciledTask, owns); }
+		try {
+			const result = await reconcileInterrupted(tasksDir, stored, reconciledTask, owns);
+			if (result !== "pending") return result;
+			if (owns() && !pendingRecovery.has(stored.task.id)) {
+				pendingRecovery.add(stored.task.id);
+				if (pendingRecovery.size === 1) ui?.notify(recoveryNotice(stored.task.id), "warning");
+			}
+			return undefined;
+		}
 		catch { return undefined; }
 	};
 
@@ -2492,6 +2502,10 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 		const owns = () => activation === historyActivation && !ownedTaskIds.has(id);
 		const stored = await loadStoredTask(tasksDir, id);
 		if (!owns()) return undefined;
+		if (pendingRecovery.has(id) && (!stored || stored.task.id !== id || stored.task.parentSessionId !== activeSessionId())) {
+			pendingRecovery.delete(id);
+			return undefined;
+		}
 		if (stored) {
 			if (stored.task.id !== id) return undefined;
 			if (!isFinished(stored.task.status) && stored.task.parentSessionId !== activeSessionId()) {
@@ -2499,6 +2513,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			}
 			const reconciled = await reconcileStored(stored, () => owns() && stored.task.parentSessionId === activeSessionId());
 			if (!reconciled || !owns()) return undefined;
+			pendingRecovery.delete(id);
 			restoredTaskIds.add(reconciled.task.id);
 			store.restore(reconciled.task, reconciled.thread);
 			store.update(reconciled.task.id, reconciled.task);
@@ -2510,6 +2525,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	// A guessed id ("1") leads back to real ids instead of a dead end, so the
 	// parent retries the same call rather than re-summarizing it (gentle-shell#1713).
 	const unknownTask = (id: unknown, ctx: ExtensionContext | undefined) => {
+		if (pendingRecovery.has(String(id)) && ctx?.sessionManager === sessions) return text(recoveryNotice(String(id)), { error: "history recovery pending" });
 		const recent = [...store.list(ctx?.sessionManager?.getSessionId() ?? "")].sort((a, b) => b.createdAt - a.createdAt).slice(0, 5);
 		const hint = recent.length ? ` Recent task ids: ${recent.map((task) => `${task.id} (${task.agent})`).join(", ")}.` : "";
 		return text(`Error: no task ${String(id)}.${hint}`, { error: "unknown task" });
@@ -3793,8 +3809,13 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 
 	tool("list_tasks", "List the subagent tasks of this session, newest first.", { properties: {} }, async (_params, ctx) => {
+		const activation = historyActivation;
 		await sessionRestoration;
 		const sessionId = ctx.sessionManager.getSessionId() ?? "";
+		for (const id of [...pendingRecovery]) {
+			if (activation !== historyActivation || ctx.sessionManager !== sessions) break;
+			await resolveTask(id);
+		}
 		const tasks = store.list(sessionId);
 		for (const task of tasks) {
 			if (!isFinished(task.status) && restoredTaskIds.has(task.id)) {
@@ -3802,7 +3823,11 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 			}
 		}
 		const reconciledTasks = store.list(sessionId);
-		return text(reconciledTasks.length === 0 ? "No subagent tasks in this session." : reconciledTasks.map((task) => describeTask(task, liveTaskLines(task, false))).join("\n"));
+		const lines = reconciledTasks.map((task) => describeTask(task, liveTaskLines(task, false)));
+		if (activation === historyActivation && ctx.sessionManager === sessions) {
+			for (const id of pendingRecovery) lines.push(recoveryNotice(id));
+		}
+		return text(lines.length ? lines.join("\n") : "No subagent tasks in this session.");
 	});
 
 	tool("reply", "Reply once to a child query; a late reply arrives as a message.", { required: ["task_id", "request_id", "message"], properties: { task_id: { type: "string" }, request_id: { type: "string" }, message: { type: "string" } } }, async (params, ctx) => {
@@ -4040,6 +4065,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	});
 	pi.on("session_start", async (event, ctx) => {
 		const activation = ++historyActivation;
+		pendingRecovery.clear();
 		shuttingDown = false;
 		// A new, resumed, or reloaded session opts in again and gets a new activation.
 		// Not awaited: the opt-in ends at once and the daemon drops it as the connection closes.
@@ -4133,6 +4159,7 @@ export default function gentleAgents(pi: ExtensionAPI, env: NodeJS.ProcessEnv = 
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
 		historyActivation++;
+		pendingRecovery.clear();
 		// Bounded: the client gives an unanswered close the daemon call timeout, then drops the connection.
 		const intercomClosed = intercom.close();
 		syncIntercomTool();

@@ -6075,7 +6075,7 @@ test("a task that finishes before its launch save settles ends terminal on disk 
 	assert.equal(stored?.task.result, "done");
 });
 
-for (const scenario of ["completed", "replaced", "write-failed", "missing"] as const) {
+for (const scenario of ["completed", "replaced", "write-failed", "missing", "read-only"] as const) {
 	test(`history reconciliation cannot overwrite a stale snapshot: ${scenario}`, async (t) => {
 		const { pi, fire, tools } = fakePi();
 		const profile = liveProfile(`history-race-${scenario}`);
@@ -6115,14 +6115,19 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing"] as c
 				return;
 			}
 			if (scenario === "missing") rmSync(target);
-			else writeFileSync(target, JSON.stringify({ task: done, thread }));
+			else if (scenario === "write-failed") writeFileSync(target, JSON.stringify({ task: done, thread }));
 			intercepted = true;
 			throw new Error("interrupted write");
 		});
 		syncBuiltinESMExports();
 		try {
 			await fire("session_start", ctx, { reason: "resume" });
-			await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx);
+			const list = await tools.get("subagent_list_tasks")!.execute("list", {}, undefined, undefined, ctx);
+			if (scenario === "read-only") {
+				assert.match(toolText(list), /race.*recovery pending/i);
+				const status = await tools.get("subagent_status")!.execute("status", { task_id: running.id }, undefined, undefined, ctx);
+				assert.match(toolText(status), /recovery pending/i);
+			}
 			await completion;
 		} finally {
 			fault.mock.restore();
@@ -6144,6 +6149,12 @@ for (const scenario of ["completed", "replaced", "write-failed", "missing"] as c
 		} else {
 			assert.equal(disk?.task.status, scenario === "missing" ? undefined : TASK_STATUS.RUNNING);
 			assert.equal(store.get(running.id), undefined);
+			if (scenario === "read-only") {
+				const retry = await tools.get("subagent_list_tasks")!.execute("retry", {}, undefined, undefined, ctx);
+				assert.match(toolText(retry), /interrupted/);
+				assert.doesNotMatch(toolText(retry), /recovery pending/i);
+				assert.equal((await loadStoredTask(dir, running.id))?.task.status, TASK_STATUS.FAILED);
+			}
 		}
 		await fire("session_shutdown", active);
 	});

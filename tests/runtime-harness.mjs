@@ -216,7 +216,6 @@ const ownedFixtureRoots = [];
 const previousFixtureEnvironment = new Map([
 	"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR",
 	"GENTLE_PI_CONFIG_HOME", "GENTLE_PI_AGENT_HOME", "GENTLE_PI_TEST_ASSETS_DIR",
-	"GENTLE_PI_AGENTS_PARENT_PERMISSION_FD",
 ].map((key) => [key, process.env[key]]));
 
 async function loadExtensions(pi, fixtureDependencies) {
@@ -242,9 +241,6 @@ async function run() {
 	process.env.USERPROFILE = globalAgentHome;
 	process.env.XDG_CONFIG_HOME = join(globalAgentHome, "xdg");
 	process.env.PI_CODING_AGENT_DIR = join(globalAgentHome, "pi");
-	// Discovery still exercises the default exports under the actual worker
-	// role, but must never acquire the worker's parent-permission channel.
-	delete process.env.GENTLE_PI_AGENTS_PARENT_PERMISSION_FD;
 	const fixtureDependencies = {
 		nativeReviewCli: {},
 		processEnv: {

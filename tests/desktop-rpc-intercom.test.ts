@@ -193,7 +193,7 @@ describe("Desktop RPC intercom pairing", { skip: process.platform === "win32" &&
 		const one = machine(t);
 		const capabilities = data(await one.call("capabilities"));
 		for (const method of METHODS) assert.equal(capabilities.methods.filter((name: string) => name === method).length, 1, method);
-		assert.deepEqual(capabilities.methods.slice(-METHODS.length), METHODS);
+		assert.deepEqual(capabilities.methods.filter((name: string) => name.startsWith("intercom_")), METHODS);
 		assert.equal(capabilities.events.some((name: string) => name.startsWith("intercom")), false);
 		for (const method of METHODS) assert.equal(one.agentsTools.has(method), false, `${method} is no agent tool`);
 	});

@@ -59,7 +59,7 @@ it lets the window close.
 Current requirements come from `package.json` and
 [`gentle-ai-installer.mjs`](../scripts/gentle-ai-installer.mjs): Node `^22.19.0 || >=23.6.0`
 (22.19.0 or a later 22.x release, or 23.6.0 or newer; 23.0–23.5 are not
-supported), Pi ≥1.2.0, pnpm acquisition 11.1.1, Gentle Shell package 5.5.0 and package-local
+supported), Pi ≥1.2.0, pnpm acquisition 11.1.1, Gentle Shell package 5.6.1 and package-local
 Gentle AI 5.4.0. Windows native source builds require Go ≥1.25.10 when the
 required usable native binary is missing. A reusable binary does not require Go.
 When a build needs Go and the user's Go is missing, older or unchecked, the installer uses
@@ -533,8 +533,9 @@ Mutating and verification steps, returning `failed` with `failedStep` and the
    output line as `root cause Error: …`, so that line is the one selected. A main
    step or the update takes it only from a `MainChannelError`: its message, then
    the failed `go install` or extraction's stderr tail kept as its cause (for
-   example `main-commit-unavailable: … (HTTP 403)` when GitHub refuses the latest
-   commit). Any other error's text is never kept.
+   example `main-commit-unavailable: … (HTTP 429)` when GitHub limits the lookup of
+   the latest commit, which reads the repository's git refs, not the GitHub
+   API). Any other error's text is never kept.
 6. `persist-path`, only when `$PNPM_HOME/bin` was not on the user's own PATH:
    `pnpm setup`, then the outcome is `terminal-action-required` with
    `action: "open-new-terminal"`. A child environment never proves that a fresh
@@ -1056,8 +1057,8 @@ together with `403`), the guidance becomes `guidance.setupRateLimit`: GitHub's
 anonymous API limit was reached on this network, wait up to an hour and run the
 installer again. For `install-global`, `install-shell-main`, `build-gentle-ai-main`
 and `update-shell`, the same match, or `main-commit-unavailable` together with
-`HTTP 403`, selects `guidance.githubRateLimit`, the same advice without naming
-`gentle-shell setup`. No token or credential is ever requested. For `persist-path`,
+`HTTP 429`, selects `guidance.githubRateLimit`, the same advice without naming
+`gentle-shell setup` or the API. No token or credential is ever requested. For `persist-path`,
 a detail with `ERR_PNPM_UNKNOWN_SHELL` or `ERR_PNPM_UNSUPPORTED_SHELL` selects
 `guidance.persistPathShell`: open a regular terminal and run the installer
 again, or add `$PNPM_HOME/bin` to PATH manually. For `acquire-go`, a detail

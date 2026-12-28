@@ -31,8 +31,13 @@ function isRecord(value: unknown): value is TaskRecord {
 
 function parseStored(text: string): StoredTask | undefined {
 	try {
-		const parsed = JSON.parse(text) as Partial<StoredTask>;
+		const parsed = JSON.parse(text) as Partial<StoredTask> & { confirmedSessionPath?: unknown };
 		if (!isRecord(parsed.task)) return undefined;
+		if (parsed.confirmedSessionPath !== undefined) {
+			const binding = parsed.task.confirmedWorkspace;
+			parsed.task.sessionPath = typeof binding === "string" && /^[a-f0-9]{64}$/.test(binding)
+				&& typeof parsed.confirmedSessionPath === "string" ? parsed.confirmedSessionPath : null;
+		}
 		const thread = parsed.thread && Array.isArray(parsed.thread.items) ? parsed.thread : emptyThread();
 		return { task: parsed.task, thread: { ...emptyThread(), ...thread } };
 	} catch {
@@ -63,7 +68,11 @@ export function saveTask(dir: string, task: TaskRecord, thread: TaskThread): Pro
 async function writeTask(dir: string, target: string, task: TaskRecord, thread: TaskThread): Promise<void> {
 	await mkdir(dir, { recursive: true });
 	const temp = `${target}.${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`;
-	await writeFile(temp, JSON.stringify({ task, thread }), "utf8");
+	// Older readers ignore workspace bindings. Keep their result view usable
+	// without exposing a continuation they cannot validate.
+	const stored = task.confirmedWorkspace === undefined ? { task, thread }
+		: { task: { ...task, sessionPath: null }, thread, confirmedSessionPath: task.sessionPath };
+	await writeFile(temp, JSON.stringify(stored), "utf8");
 	await rename(temp, target);
 }
 

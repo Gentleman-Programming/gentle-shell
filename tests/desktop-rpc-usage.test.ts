@@ -626,9 +626,9 @@ test("the real owner answers an out-of-scope refresh without attempting a fetch"
 	service.dispose();
 });
 
-// ---- Transport: capabilities advertise only the wired usage surface ----
+// ---- Transport: the complete capabilities, for every domain ----
 
-test("the Desktop transport advertises the usage methods and rate_limit event", async (t) => {
+test("the Desktop transport advertises exactly the complete list of methods and events", async (t) => {
 	const previous = process.env[INTERACTIVE_HOST_ENV];
 	process.env[INTERACTIVE_HOST_ENV] = "1";
 	t.after(() => {
@@ -700,6 +700,7 @@ test("the Desktop transport advertises the usage methods and rate_limit event", 
 		"intercom_pair_decide",
 		"intercom_link_start",
 		"intercom_link_decide",
+		"session_intercom",
 	]);
 	assert.deepEqual(response.data.events, ["config_changed", "permission_mode_changed", "rate_limit", "design_canvas", "jobs_update", "voice_update", "profile_applied", "agents_update", "review_mode_changed", "profile_binding_changed", "telemetry_changed"]);
 });

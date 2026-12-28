@@ -13,7 +13,8 @@ concurrency:
 permissions:
   contents: read
 
-# Suites that run on the three systems: macOS runs them in its single job.
+# Suites that run on the three systems: macOS runs them in its single job, and
+# Ubuntu runs the agent runtime ones with the rest of `pnpm test`.
 env:
   AGENT_RUNTIME_TESTS: >-
     tests/review-host-relay-bounds.test.ts tests/reviewer-profile-fallback.test.ts
@@ -40,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -72,8 +73,13 @@ jobs:
           node --experimental-strip-types --test
           ${{ env.AGENT_RUNTIME_TESTS }}
 
-  verify:
+  verify-shards:
+    name: verify shard (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -93,21 +99,36 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Run tests
-        run: pnpm test
+        run: pnpm test --shard=${{ matrix.shard }}/2
         env:
           GENTLE_PI_REQUIRE_NATIVE_BINARY: "1"
 
       - name: Type check
+        if: matrix.shard == 1
         run: pnpm run typecheck
 
       - name: Verify generated runtime modules
+        if: matrix.shard == 2
         run: pnpm run check:runtime-modules
 
       - name: Verify package contents
+        if: matrix.shard == 2
         run: node scripts/verify-package-files.mjs
 
       - name: Verify packed installation
+        if: matrix.shard == 2
         run: pnpm run test:packed-package
+
+  # Required check on main. A skipped required check counts as passing, so this
+  # gate always runs and accepts only the success of every shard.
+  verify:
+    if: always()
+    needs: verify-shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every part to succeed
+        run: test "${{ needs.verify-shards.result }}" = success
 
   # Every macOS check runs in this one job. GitHub is short of macOS runners and
   # an organization gets five at a time, so one job per suite left pull requests
@@ -297,8 +318,14 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-  review-repository-windows:
+  # Two runners instead of more concurrency in one: Git is already slow on them.
+  review-repository-windows-parts:
+    name: review repository windows (${{ matrix.part }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [authority, recovery]
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -320,14 +347,17 @@ jobs:
           GENTLE_PI_SKIP_GENTLE_AI_INSTALL: "1"
 
       - name: Run Windows Git authority probe
+        if: matrix.part == 'authority'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/review-repository.test.ts
 
       - name: Run Windows inventory tests
+        if: matrix.part == 'authority'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/windows-inventory.test.ts
 
       - name: Run Windows candidate view regression
+        if: matrix.part == 'authority'
         shell: pwsh
         env:
           GENTLE_PI_CANDIDATE_GIT_TIMEOUT_MS: "60000"
@@ -342,6 +372,7 @@ jobs:
       # These files skip off Windows, so this job is their only real-ACL run;
       # any skip here means a real-ACL check silently stopped running.
       - name: Run Windows ACL boundary tests
+        if: matrix.part == 'authority'
         shell: pwsh
         run: |
           $output = & pnpm exec node --experimental-strip-types --test --test-reporter=tap tests/review-candidate-windows-boundary.test.ts tests/review-candidate-windows-probe.test.ts 2>&1
@@ -355,18 +386,31 @@ jobs:
           if ([int]$tests.Groups[1].Value -ne [int]$passes.Groups[1].Value) { throw "Windows ACL boundary tests did not all run and pass on Windows" }
 
       - name: Run Windows native consent boundary
+        if: matrix.part == 'authority'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/native-review-consent.test.ts
 
       - name: Run Windows verifier preparation
+        if: matrix.part == 'recovery'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/verifier-preparation.test.ts
 
       # os.tmpdir() is an 8.3 short path on the runner, so the #3482 lineage
       # tests compare two spellings of one root only here.
       - name: Run Windows review lineage recovery
+        if: matrix.part == 'recovery'
         shell: pwsh
         run: pnpm exec node --experimental-strip-types --test tests/review-controller-native-recovery.test.ts
+
+  # Required check on main, with the same rule as `verify`.
+  review-repository-windows:
+    if: always()
+    needs: review-repository-windows-parts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every part to succeed
+        run: test "${{ needs.review-repository-windows-parts.result }}" = success
 
   # The installer suites import only Node built-ins and repository files, so no
   # dependency installation is needed.

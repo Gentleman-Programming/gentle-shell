@@ -1,5 +1,5 @@
-// Gentle Shell Desktop actions (odd/tasks/herdr-desktop.md T7, S2/S5): the
-// Herdr app mods ask a live session to act by dropping one small JSON file in
+// Desktop feed actions: external
+// clients ask a live session to act by dropping one small JSON file in
 // the session's private inbox, `<agentDir>/desktop/inbox/<session>/<id>.json`;
 // the session answers in `<agentDir>/desktop/outbox/<session>/<id>.json`.
 //
@@ -13,8 +13,8 @@
 // `abort_turn` (T10) is the TUI's
 // Esc Esc: the session's own abort, and only while its agent works.
 //
-// T11 (S10): a session that runs outside Herdr app has no terminal the desktop
-// can type into, so two more paths go through the inbox, with the same
+// T11 (S10): a session whose terminal the desktop does not own cannot
+// be typed into, so two more paths go through the inbox, with the same
 // authority as its editor: `send_prompt` hands the text to pi as if typed and
 // submitted (steering while the agent works, as Enter does in the TUI), never
 // while a question or prompt is open, and only for plain text, prompt
@@ -628,7 +628,7 @@ export function createDesktopActionInbox(options: DesktopActionInboxOptions): De
 		finally { if (temporary) { try { fs.unlinkSync(temporary); } catch { /* best effort */ } } }
 	};
 
-	// The mod removes each answer it read; anything left is pruned by age and count.
+	// The client may remove each answer it read; anything left is pruned by age and count.
 	const prune = () => {
 		// File times are the real clock's.
 		const now = Date.now();

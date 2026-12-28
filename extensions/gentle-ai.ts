@@ -2474,7 +2474,7 @@ function normalizePolicyPath(value: string): string {
 	return value.trim().replace(/^~(?=[/\\]|$)/, homedir()).replace(/\\/g, "/").toLowerCase();
 }
 
-// Gentle Shell Desktop (odd/tasks/herdr-desktop.md T7): the inbox, outbox and
+// Desktop feed: the inbox, outbox and
 // snapshots under `<agentDir>/desktop/` are the human's channel into a live
 // session; the agent never writes an action there. Only the real folders are
 // guarded, never a project folder that happens to be named `agent/desktop`:

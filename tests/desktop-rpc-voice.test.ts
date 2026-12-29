@@ -99,6 +99,7 @@ interface Fixture {
 	setInstalled(value: boolean): void;
 	installGate: ReturnType<typeof deferred<void>>;
 	failInstall: { value: boolean };
+	statusReads(): number;
 }
 
 function makeFixture(options: {
@@ -112,6 +113,7 @@ function makeFixture(options: {
 	modelCleanup?: Promise<void>;
 } = {}): Fixture {
 	let installed = options.installed ?? false;
+	let statusReads = 0;
 	const emitted: Array<{ event: string; data: Record<string, unknown> }> = [];
 	const sessions: FakeSession[] = [];
 	const installCalls: string[] = [];
@@ -129,6 +131,7 @@ function makeFixture(options: {
 			return session as unknown as VoiceSession;
 		},
 		readStatus: async () => {
+			statusReads++;
 			if (options.beforeRead) await options.beforeRead();
 			return {
 				voiceHome: "/voice",
@@ -154,7 +157,7 @@ function makeFixture(options: {
 	});
 	bridge.attach({} as ExtensionContext);
 	bridge.wire((event, data) => emitted.push({ event, data }));
-	return { bridge, emitted, sessions, installCalls, setInstalled: (value) => { installed = value; }, installGate, failInstall };
+	return { bridge, emitted, sessions, installCalls, setInstalled: (value) => { installed = value; }, installGate, failInstall, statusReads: () => statusReads };
 }
 
 function okData(outcome: DesktopRpcOutcome | undefined): Record<string, unknown> {
@@ -645,6 +648,26 @@ test("live partials travel one-shot in voice_update and clear on stop", async ()
 	await settle();
 	assert.equal((await statusOf(fixture)).recording, false);
 	assert.equal(updates(fixture).at(-1)!.partial, undefined);
+});
+
+test("the voice level travels one-shot while recording, without reading the install again", async () => {
+	const fixture = makeFixture({ installed: true });
+	await call(fixture, "voice_start");
+	await settle();
+	const reads = fixture.statusReads();
+	const { onLevel } = fixture.sessions[0]!.options;
+	onLevel?.(6);
+	await settle();
+	onLevel?.(0);
+	await settle();
+	assert.deepEqual(updates(fixture).flatMap((update) => update.level ?? []), [6, 0]);
+	assert.ok(updates(fixture).every((update) => update.installed));
+	assert.equal(fixture.statusReads(), reads);
+	await call(fixture, "voice_stop");
+	onLevel?.(9);
+	await settle();
+	assert.equal(updates(fixture).at(-1)!.level, undefined);
+	fixture.bridge.reset();
 });
 
 test("concurrent starts and a cancelled final cannot clobber the next take", async () => {

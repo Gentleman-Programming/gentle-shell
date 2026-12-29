@@ -30,9 +30,9 @@ export const VOICE_SESSION_DEFAULTS = {
 } as const;
 
 const MAX_LINE = 64 * 1024;
-// Live partials (S3) can emit one line per cadence window for the whole
-// recording, far past the old handful of protocol messages.
-const MAX_LINES = 1024;
+// In the longest recording, ten minutes, live partials (S3) arrive at most
+// every 300 ms and voice levels every 100 ms: 8000 lines.
+const MAX_LINES = 10_000;
 const MAX_TEXT = 16 * 1024;
 const RECORDING_MARGIN_MS = 10_000;
 
@@ -128,6 +128,9 @@ export interface VoiceSessionOptions {
 	// Live partials (S3): when set, the worker re-decodes while recording and
 	// each text so far arrives here. The TUI leaves it unset: no partials.
 	onPartial?: (text: string) => void;
+	// How loud the speech is, from 0 (none) to 10, each time it changes. Sent
+	// along with partials.
+	onLevel?: (level: number) => void;
 	// The pinned manifests are the default; overriding them selects other
 	// installed components under the same voice home, as the installer allows.
 	manifests?: { model?: VoiceModelManifest; runtime?: VoiceRuntimeManifest };
@@ -136,11 +139,11 @@ export interface VoiceSessionOptions {
 	nodeVersion?: string;
 }
 
-type WorkerMessage = { type: "recording" } | { type: "transcribing" } | { type: "partial"; text: string } | { type: "result"; text: string; truncated: boolean } | { type: "error"; code: WorkerErrorCode };
+type WorkerMessage = { type: "recording" } | { type: "transcribing" } | { type: "partial"; text: string } | { type: "level"; level: number } | { type: "result"; text: string; truncated: boolean } | { type: "error"; code: WorkerErrorCode };
 
 const hasExactKeys = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 
-// Accepts only the four known messages with exactly their fields.
+// Accepts only the known messages with exactly their fields.
 function parseWorkerLine(line: string): WorkerMessage | undefined {
 	let value: unknown;
 	try {
@@ -158,6 +161,9 @@ function parseWorkerLine(line: string): WorkerMessage | undefined {
 		case "partial":
 			if (!hasExactKeys(record, ["schema", "type", "text"]) || typeof record.text !== "string" || record.text.length > MAX_TEXT) return undefined;
 			return { type: "partial", text: record.text };
+		case "level":
+			if (!hasExactKeys(record, ["schema", "type", "level"]) || !Number.isInteger(record.level) || (record.level as number) < 0 || (record.level as number) > 10) return undefined;
+			return { type: "level", level: record.level as number };
 		case "result":
 			if (!hasExactKeys(record, ["schema", "type", "text", "truncated"]) || typeof record.text !== "string" || record.text.length > MAX_TEXT || typeof record.truncated !== "boolean") return undefined;
 			return { type: "result", text: record.text, truncated: record.truncated };
@@ -449,6 +455,9 @@ export class VoiceSession {
 				// Live text so far; only meaningful while recording. Without a
 				// callback (the TUI) partials are dropped, never an error.
 				if (this.currentState === "recording") this.options.onPartial?.(message.text);
+				return;
+			case "level":
+				if (this.currentState === "recording") this.options.onLevel?.(message.level);
 				return;
 			case "result":
 				if (this.currentState !== "transcribing") return this.abort("protocol");

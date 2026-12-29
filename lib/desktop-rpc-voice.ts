@@ -48,6 +48,8 @@ export interface DesktopVoiceUpdate extends DesktopVoiceStatus {
 	transcript?: DesktopVoiceTranscript;
 	/** Live text so far while recording (S3); one-shot per event, like transcript. */
 	partial?: string;
+	/** How loud the speech is while recording, 0 (none) to 10; one-shot per event. */
+	level?: number;
 }
 
 export const INVALID_VOICE_PARAMS = { code: "invalid_request", message: "Invalid voice parameters" } as const;
@@ -131,6 +133,7 @@ export class DesktopVoiceBridge {
 	private stopping = false;
 	private pendingTranscript: DesktopVoiceTranscript | undefined;
 	private pendingPartial: string | undefined;
+	private pendingLevel: number | undefined;
 	private installTask: Promise<void> | undefined;
 	private installProgress: DesktopVoiceDownload | null = null;
 	private lastError: string | null = null;
@@ -189,8 +192,10 @@ export class DesktopVoiceBridge {
 
 	private async status(): Promise<DesktopVoiceStatus> {
 		const target = this.target();
-		let installed = false;
-		if (target) {
+		// A dictation only starts on a verified install, so its events, several a
+		// second, do not read it again.
+		let installed = this.session !== undefined;
+		if (target && !installed) {
 			const read = await (this.options.readStatus ?? readVoiceStatus)({ voiceHome: this.options.voiceHome, env: this.options.env, target });
 			installed = read.model.state === "installed" && read.runtime?.state === "installed";
 		}
@@ -219,12 +224,14 @@ export class DesktopVoiceBridge {
 				const payload: DesktopVoiceUpdate = { ...status };
 				if (transcript) payload.transcript = transcript;
 				if (partial !== undefined) payload.partial = partial;
+				if (this.pendingLevel !== undefined && status.recording) payload.level = this.pendingLevel;
 				const key = JSON.stringify(payload);
 				if (key === this.lastEmitted) return;
 				this.lastEmitted = key;
 				// The transcript and the live partial cross exactly once, with this event.
 				this.pendingTranscript = undefined;
 				this.pendingPartial = undefined;
+				this.pendingLevel = undefined;
 				emit(DESKTOP_VOICE_EVENT, payload as unknown as Record<string, unknown>);
 			})
 			.catch(() => {});
@@ -303,10 +310,18 @@ export class DesktopVoiceBridge {
 				this.pendingPartial = text;
 				this.queueStatus();
 			},
+			onLevel: (level) => {
+				if (this.session !== session || this.stopping) return;
+				this.pendingLevel = level;
+				this.queueStatus();
+			},
 			onStateChange: (state) => {
 				if (this.session !== session) return;
 				// Warm takes reuse this callback, including its capture flag.
-				if (state === "starting") reachedRecording = false;
+				if (state === "starting") {
+					reachedRecording = false;
+					this.pendingLevel = undefined;
+				}
 				if (state === "recording") reachedRecording = true;
 				this.queueStatus();
 				// A failed startup also emits "finished". Let start() map its error.

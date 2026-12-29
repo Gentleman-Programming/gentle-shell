@@ -89,7 +89,9 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 	const input = new EventEmitter();
 	// A failed assertion must not leave the session rescheduling partials.
 	t.after(() => input.emit("end"));
+	// Voice levels arrive between any other messages, so they are kept apart.
 	const messages: Array<Record<string, unknown>> = [];
+	const levels: number[] = [];
 	const raw: string[] = [];
 	const loaded: string[] = [];
 	const streams: FakeStream[] = [];
@@ -160,7 +162,9 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 		input,
 		write: (line: string) => {
 			raw.push(line);
-			messages.push(JSON.parse(line));
+			const message = JSON.parse(line);
+			if (message.type === "level") levels.push(message.level);
+			else messages.push(message);
 		},
 		exit: (code: number) => {
 			exitCode = code;
@@ -184,7 +188,7 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 		assert.ok(predicate(), `timed out waiting for ${label}; messages: ${JSON.stringify(messages)}`);
 	};
 	const types = () => messages.map((message) => message.type);
-	return { paths, input, messages, raw, loaded, streams, recognizers, native, done, send, waitFor, types, exitCode: () => exitCode };
+	return { paths, input, messages, levels, raw, loaded, streams, recognizers, native, done, send, waitFor, types, exitCode: () => exitCode };
 }
 
 const interleaved = (frames: number, channels: number, value: (frame: number, channel: number) => number) => {
@@ -561,19 +565,19 @@ test("the recording limit during verification transcribes once the model is veri
 	assert.deepEqual(worker.messages.at(-1), { schema: SCHEMA, type: "result", text: "hello world", truncated: true });
 });
 
-for (const cap of [10_000, 120_000]) {
-	test(`Desktop stops after ten seconds of initial silence (limit: ${cap} ms)`, async (t) => {
+for (const cap of [15_000, 120_000]) {
+	test(`Desktop stops after fifteen seconds of initial silence (limit: ${cap} ms)`, async (t) => {
 		const h = harness(t, { text: "" });
 		h.send(startRequest(h.paths, { stopOnSilence: true, partials: true, maxRecordingMs: cap }));
 		await h.waitFor(() => h.types().includes("recording"));
 		const stream = h.streams[0]!;
-		stream.options.onData(new Int16Array((48000 * 10 - 1) * 2).fill(12));
+		stream.options.onData(new Int16Array((48000 * 15 - 1) * 2).fill(12));
 		assert.equal(stream.closes, 0);
 		stream.options.onData(new Int16Array(2));
 		assert.equal(stream.closes, 1);
 		await h.done;
 		assert.deepEqual(h.types(), ["recording", "transcribing", "result"]);
-		assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "result", text: "", truncated: cap === 10_000 });
+		assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "result", text: "", truncated: cap === 15_000 });
 		assert.equal(h.exitCode(), 0);
 	});
 }
@@ -584,32 +588,32 @@ test("Desktop restarts the silence interval on speech and stops mid-buffer", asy
 	h.send(startRequest(h.paths, { stopOnSilence: true }));
 	await h.waitFor(() => h.types().includes("recording"));
 	const stream = h.streams[0]!;
-	const audio = new Float32Array(rate * 20 - 1);
+	const audio = new Float32Array(rate * 25 - 1);
 	audio.fill(0.1, rate * 9, rate * 10);
 	stream.options.onData(audio.subarray(0, rate * 9 + 37));
 	stream.options.onData(audio.subarray(rate * 9 + 37));
 	assert.equal(stream.closes, 0);
-	// The first sample completes ten quiet seconds. Ignore the loud tail and late callbacks.
+	// The first sample completes fifteen quiet seconds. Ignore the loud tail and late callbacks.
 	stream.options.onData(new Float32Array(512).fill(0.2, 1));
 	stream.options.onData(new Float32Array(512).fill(0.2));
 	assert.equal(stream.closes, 1);
 	await h.done;
 	assert.deepEqual(h.types(), ["recording", "transcribing", "result"]);
-	// Twenty seconds are decoded in three segments, which together hold all the audio.
-	assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "result", text: "hello world hello world hello world", truncated: false });
+	// Twenty-five seconds are decoded in four segments, which together hold all the audio.
+	assert.deepEqual(h.messages.at(-1), { schema: SCHEMA, type: "result", text: "hello world hello world hello world hello world", truncated: false });
 	const samples = h.recognizers[0]!.waves.flatMap((wave) => [...wave.samples]);
 	assert.equal(samples[rate * 9], Math.fround(0.1));
-	assert.equal(samples.length, rate * 20);
+	assert.equal(samples.length, rate * 25);
 	assert.equal(samples.at(-1), 0);
 	assert.equal(h.exitCode(), 0);
 });
 
-test("terminal recording with partials stays open through ten seconds of silence", async (t) => {
+test("terminal recording with partials stays open through fifteen seconds of silence", async (t) => {
 	const h = harness(t, { text: "" });
 	h.send(startRequest(h.paths, { partials: true }));
 	await h.waitFor(() => h.types().includes("recording"));
 	const stream = h.streams[0]!;
-	stream.options.onData(new Int16Array(48000 * 10 * 2));
+	stream.options.onData(new Int16Array(48000 * 15 * 2));
 	assert.deepEqual(h.types(), ["recording"]);
 	assert.equal(stream.closes, 0);
 	h.send({ schema: SCHEMA, type: "stop" });
@@ -806,6 +810,71 @@ test("a warm Desktop worker starts its next take without the settled text or aud
 	assert.deepEqual(cutsOf(partials()[1], 4), []);
 	assert.deepEqual(cutsOf((await stop()).text, 4), []);
 	assert.equal(h.recognizers.length, 1);
+});
+
+// ---- Voice level, room noise and the pace of the live text ----
+
+const level = (seconds: number, value: number) => new Float32Array(Math.round(RATE * seconds)).fill(value);
+
+test("ordinary room noise is silence from the start, even after a muted warm-up", async (t) => {
+	const { h } = await segmented(t, { text: "" }, { type: "start-desktop", stopOnSilence: true });
+	const { onData } = h.streams[0]!.options;
+	onData(level(0.2, 0));
+	onData(level(14.7, 0.006));
+	assert.equal(h.streams[0]!.closes, 0);
+	onData(level(0.2, 0.006));
+	assert.equal(h.streams[0]!.closes, 1);
+	await h.done;
+});
+
+test("quiet speech does not end a Desktop recording", async (t) => {
+	const { h } = await segmented(t, {}, { type: "start-desktop", stopOnSilence: true });
+	for (let i = 0; i < 17; i++) for (const part of [level(0.9, 0.004), level(0.1, 0)]) h.streams[0]!.options.onData(part);
+	assert.equal(h.streams[0]!.closes, 0);
+	h.send({ schema: SCHEMA, type: "cancel" });
+	await h.done;
+});
+
+test("live text follows speech closely", async (t) => {
+	const { h, partials } = await segmented(t);
+	const began = performance.now();
+	for (let i = 1; i <= 3; i++) {
+		h.streams[0]!.options.onData(speech((i - 1) / 2, i / 2));
+		await h.waitFor(() => partials().length === i, `partial ${i}`, 2000);
+	}
+	assert.ok(performance.now() - began < 2000, "three updates used to take 4.5 seconds");
+	h.send({ schema: SCHEMA, type: "cancel" });
+	await h.done;
+});
+
+test("live text leaves out the closing punctuation the final text keeps", async (t) => {
+	const { h, partials, stop } = await segmented(t, { text: "It costs 3.5 dollars." });
+	h.streams[0]!.options.onData(speech(0, 3));
+	await h.waitFor(() => partials().length === 1, "a partial", 4000);
+	assert.deepEqual(partials(), ["It costs 3.5 dollars"]);
+	assert.equal((await stop()).text, "It costs 3.5 dollars.");
+});
+
+test("the voice level follows speech, rests at zero in silence and only reports changes", async (t) => {
+	const { h } = await segmented(t);
+	const { onData } = h.streams[0]!.options;
+	onData(level(1, 0.0005));
+	assert.deepEqual(h.levels, [], "a silent room reports nothing");
+	for (const value of [0.02, 0.2, 0]) for (let i = 0; i < 10; i++) onData(level(0.1, value));
+	const [quiet, loud, rest, ...more] = h.levels;
+	assert.ok(quiet! > 0 && quiet! < loud! && loud! <= 10, String(h.levels));
+	assert.equal(rest, 0);
+	assert.deepEqual(more, []);
+	h.send({ schema: SCHEMA, type: "cancel" });
+	await h.done;
+});
+
+test("terminal dictation reports no voice level", async (t) => {
+	const { h } = await segmented(t, {}, {});
+	h.streams[0]!.options.onData(level(1, 0.2));
+	assert.deepEqual(h.levels, []);
+	h.send({ schema: SCHEMA, type: "cancel" });
+	await h.done;
 });
 
 // ---- Capture keeps running while a load or decode is in flight ----

@@ -46,12 +46,22 @@ const MAX_TEXT = 16 * 1024;
 const TARGET_RATE = 16000;
 // Less than a tenth of a second of audio is treated as no audio at all.
 const MIN_SECONDS = 0.1;
-const DESKTOP_SILENCE_SECONDS = 10;
-const QUIET_RMS = 0.005; // About -46 dBFS on normalized mono audio.
+const DESKTOP_SILENCE_SECONDS = 15;
+// Speech is anything above twice the background level, which is followed down at
+// once and up by a quarter per second, and never below this floor (-56 dBFS).
+const MIN_SPEECH_RMS = 0.0015;
+// The background assumed until the microphone shows a lower one (-46 dBFS).
+const START_NOISE_RMS = 0.005;
+const NOISE_RISE_PER_WINDOW = 1.005;
+const WINDOWS_PER_SECOND = 50;
+// The voice level the app draws, from 0 (no speech) to 10, over 100 ms.
+const LEVEL_WINDOWS = WINDOWS_PER_SECOND / 10;
+// Speech runs from about -50 dBFS to -15 dBFS.
+const voiceLevel = (rms) => (rms > 0 ? Math.max(1, Math.min(10, Math.round((20 * Math.log10(rms) + 50) / 3.5))) : 0);
 // Live partial cadence: a new partial only after this much new audio, and
 // never while a previous decode is still running.
-const PARTIAL_INTERVAL_MS = 1500;
-const PARTIAL_MIN_NEW_SECONDS = 1.2;
+const PARTIAL_INTERVAL_MS = 300;
+const PARTIAL_MIN_NEW_SECONDS = 0.3;
 // No decode gets more audio than this. Longer audio is cut at its quietest
 // moment, searched from the minimum on, and each segment is decoded only once.
 const SEGMENT_SECONDS = 10;
@@ -190,43 +200,59 @@ function chooseInputConfig(convenience, deviceId) {
 	return { sampleRate: defaults.sampleRate, channels: defaults.channels, sampleFormat };
 }
 
-// Measure energy in 20 ms windows across device callbacks. Count captured
+// Follows the voice in 20 ms windows across device callbacks. Count captured
 // samples, not wall time: a slow partial decode is not a pause in speech.
-class DesktopSilence {
+class VoiceMeter {
 	constructor(sampleRate) {
-		this.limit = sampleRate * DESKTOP_SILENCE_SECONDS;
-		this.windowSize = Math.round(sampleRate / 50);
+		this.silenceLimit = sampleRate * DESKTOP_SILENCE_SECONDS;
+		this.windowSize = Math.round(sampleRate / WINDOWS_PER_SECOND);
+		this.noise = START_NOISE_RMS;
+		this.live = false;
+		this.at = 0;
+		// Captured samples up to the last speech heard.
+		this.speechEnd = 0;
 		this.quiet = 0;
 		this.count = 0;
 		this.energy = 0;
+		this.level = 0;
+		this.loudest = 0;
+		this.levelWindows = 0;
 	}
 
+	// Returns true once the recording has been silent for the whole limit.
 	push(sample) {
 		this.energy += sample * sample;
+		this.at++;
 		this.count++;
-		if (this.count < this.windowSize && this.quiet + this.count < this.limit) return false;
-		this.quiet = this.energy < this.count * QUIET_RMS ** 2 ? this.quiet + this.count : 0;
+		if (this.count < this.windowSize && this.quiet + this.count !== this.silenceLimit) return false;
+		const rms = Math.sqrt(this.energy / this.count);
+		const speech = rms > Math.max(MIN_SPEECH_RMS, this.noise * 2);
+		// Devices can deliver zeros while they open; they say nothing of the room.
+		this.live ||= rms > 0;
+		if (rms >= this.noise) this.noise = Math.min(rms, Math.max(this.noise, MIN_SPEECH_RMS / 2) * NOISE_RISE_PER_WINDOW);
+		else if (this.live) this.noise = rms;
+		this.quiet = speech ? 0 : this.quiet + this.count;
+		if (speech) {
+			this.speechEnd = this.at;
+			this.loudest = Math.max(this.loudest, rms);
+		}
+		if (++this.levelWindows === LEVEL_WINDOWS) {
+			this.level = voiceLevel(this.loudest);
+			this.loudest = 0;
+			this.levelWindows = 0;
+		}
 		this.count = 0;
 		this.energy = 0;
-		return this.quiet >= this.limit;
+		return this.quiet >= this.silenceLimit;
 	}
-}
-
-// True when every 20 ms window is quiet, so one short word is never averaged away.
-function isQuiet(samples, sampleRate) {
-	const size = Math.round(sampleRate / 50);
-	for (let from = 0; from < samples.length; from += size) {
-		const window = samples.subarray(from, from + size);
-		if (window.reduce((energy, sample) => energy + sample * sample, 0) >= window.length * QUIET_RMS ** 2) return false;
-	}
-	return true;
 }
 
 // Collects interleaved device frames as mono samples at the device rate, and
 // holds them until their text is settled. `length` counts every captured sample.
 class MonoRecorder {
 	constructor(config, maxSamples, stopOnSilence) {
-		if (stopOnSilence) this.silence = new DesktopSilence(config.sampleRate);
+		this.stopOnSilence = stopOnSilence;
+		this.voice = new VoiceMeter(config.sampleRate);
 		this.config = config;
 		this.format = SAMPLE_FORMATS[config.sampleFormat];
 		this.maxSamples = maxSamples;
@@ -255,7 +281,7 @@ class MonoRecorder {
 			for (let channel = 0; channel < channels; channel++) sum += (Number(data[frame * channels + channel]) - offset) / scale;
 			const value = sum / channels;
 			mono[frame] = Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
-			if (this.silence?.push(mono[frame])) {
+			if (this.voice.push(mono[frame]) && this.stopOnSilence) {
 				this.chunks.push(mono.subarray(0, frame + 1));
 				this.length += frame + 1;
 				return this.length === this.maxSamples ? "limit" : "silence";
@@ -369,6 +395,7 @@ class WorkerSession {
 		// The live pass in flight, if any; never rejects.
 		this.livePass = undefined;
 		this.lastPartialSamples = 0;
+		this.lastLevel = 0;
 		// Final text of the segments already decoded and released.
 		this.settledText = "";
 	}
@@ -623,14 +650,16 @@ class WorkerSession {
 		// Capture keeps growing during the decode; this partial covers up to here.
 		const captured = recorder.length;
 		if (captured - this.lastPartialSamples < sampleRate * PARTIAL_MIN_NEW_SECONDS) return;
-		const samples = recorder.read(recorder.pending);
 		// Audio settled since the last partial has text to show, even if quiet followed.
-		const seen = this.lastPartialSamples - recorder.released;
-		if (seen >= 0 && isQuiet(samples.subarray(seen), sampleRate)) return;
+		if (this.lastPartialSamples >= recorder.released && recorder.voice.speechEnd <= this.lastPartialSamples) return;
+		const samples = recorder.read(recorder.pending);
 		this.recognizer ??= await this.loadRecognizer();
 		if (this.state !== "recording") return;
-		const text = this.withSettled(await this.decode(samples));
+		// The recognizer ends every decode as if the sentence were finished, so the
+		// text still open is shown without its closing punctuation.
+		const open = (await this.decode(samples)).replace(/[\s.,;:!?…]+$/u, "");
 		if (this.state !== "recording") return;
+		const text = this.withSettled(open);
 		this.lastPartialSamples = captured;
 		if (text) this.send({ type: "partial", text });
 	}
@@ -641,6 +670,12 @@ class WorkerSession {
 		if (reason) {
 			this.truncated = reason === "limit";
 			void this.transcribe().catch((error) => this.fail(error));
+			return;
+		}
+		const { level } = this.recorder.voice;
+		if (this.partials && level !== this.lastLevel) {
+			this.lastLevel = level;
+			this.send({ type: "level", level });
 		}
 	}
 

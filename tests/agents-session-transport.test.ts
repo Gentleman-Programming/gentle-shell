@@ -8,7 +8,7 @@ import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import nodeTest, { type TestContext } from "node:test";
 const test = process.platform === "win32" ? nodeTest.skip : nodeTest;
-import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveSessionListener, FrameDecoder, MAX_FRAME_BYTES, SessionPresenceError, SessionPresenceRegistry, TransportProtocolError, encodeAckFrame, encodeNotificationFrame, isSafeRuntimeParent, runtimeParentCandidates, runtimeSocketDirectory, selectRuntimeParent, type PresenceRecord, type ReceivedNotification } from "../lib/agents-session-transport.ts";
+import { ActiveSessionClient, ActiveSessionClientError, PeerPausedError, ActiveSessionListener, FrameDecoder, MAX_FRAME_BYTES, SessionPresenceError, SessionPresenceRegistry, TransportProtocolError, encodeAckFrame, encodeNotificationFrame, feasibleProfileHashLength, isSafeRuntimeAncestor, isSafeRuntimeParent, runtimeParentCandidates, runtimeSocketDirectory, selectRuntimeParent, type PresenceRecord, type ReceivedNotification } from "../lib/agents-session-transport.ts";
 
 async function registry(t: TestContext, beforeCandidateOpen?: () => Promise<void>) {
 	const home = await mkdtemp(join(tmpdir(), "g-"));
@@ -60,6 +60,28 @@ test("accepts only private-owned or sticky world-writable runtime parents", () =
 	assert.equal(isSafeRuntimeParent(parent(0o1777, foreign, false)), false, "non-directory parent is unsafe");
 });
 
+test("accepts only non-replaceable runtime ancestors", () => {
+	const current = process.getuid!(), foreign = current === 1 ? 2 : 1;
+	const ancestor = (mode: number, uid: number, directory = true, symlink = false) => ({ mode, uid, isDirectory: () => directory, isSymbolicLink: () => symlink });
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o700, current), "linux"), true, "private owned ancestor is safe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o755, current), "linux"), true, "non-writable-by-others owned ancestor is safe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o755, 0), "linux"), true, "root-owned 0755 ancestor is safe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o1777, 0), "linux"), true, "root-owned sticky ancestor is safe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o1777, current), "linux"), true, "current-user sticky ancestor is safe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o1770, current), "linux"), true, "current-user sticky group-writable ancestor is safe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o777, current), "linux"), false, "non-sticky world-writable owned ancestor is unsafe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o777, 0), "linux"), false, "non-sticky world-writable root ancestor is unsafe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o770, current), "linux"), false, "non-sticky group-writable owned ancestor is unsafe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o775, 0), "linux"), false, "non-sticky group-writable root ancestor is unsafe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o755, foreign), "linux"), false, "foreign-owned ancestor is unsafe on Linux");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o1777, foreign), "linux"), false, "foreign-owned sticky ancestor is unsafe on Linux");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o771, 1000), "android"), true, "Android AID_SYSTEM 0771 ancestor (/data, /data/data) is safe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o777, 1000), "android"), false, "Android AID_SYSTEM non-sticky world-writable ancestor is unsafe");
+	if (current !== 1000) assert.equal(isSafeRuntimeAncestor(ancestor(0o771, 1000), "linux"), false, "non-root uid 1000 0771 ancestor is rejected outside Android");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o755, 0, true, true), "linux"), false, "symlinked ancestor is unsafe");
+	assert.equal(isSafeRuntimeAncestor(ancestor(0o755, 0, false), "linux"), false, "non-directory ancestor is unsafe");
+});
+
 const parentFixture = async (t: TestContext, root = tmpdir()) => {
 	const base = await realpath(await mkdtemp(join(root, "g-p-")));
 	const dirs = [base];
@@ -77,15 +99,29 @@ const parentFixture = async (t: TestContext, root = tmpdir()) => {
 	return { base, child };
 };
 
-test("builds deduplicated absolute runtime parent candidates with /tmp preferred", () => {
+test("builds deduplicated absolute runtime parent candidates with /tmp preferred and session scratch unwrapped", () => {
 	assert.deepEqual(runtimeParentCandidates({}, "/tmp"), ["/tmp"]);
 	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "/data/data/com.termux/files/usr/tmp" }, "/data/data/com.termux/files/usr/tmp"), ["/tmp", "/data/data/com.termux/files/usr/tmp"]);
+	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "/data/data/com.termux/files/usr/tmp/gp1234Ab" }, "/data/data/com.termux/files/usr/tmp/gp1234Ab"), ["/tmp", "/data/data/com.termux/files/usr/tmp"]);
+	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "/data/data/com.termux/files/usr/tmp/gp1234Ab/ga5678Cd/" }, "/data/data/com.termux/files/usr/tmp/gp1234Ab/ga5678Cd"), ["/tmp", "/data/data/com.termux/files/usr/tmp"]);
+	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "/tmp/gp1234Ab" }, "/tmp/gp1234Ab"), ["/tmp"]);
+	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "/gp1234Ab" }, "/gp1234Ab"), ["/tmp", "/gp1234Ab"]);
 	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "/custom/tmp" }, "/var/tmp"), ["/tmp", "/custom/tmp", "/var/tmp"]);
 	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "/tmp/" }, "/tmp"), ["/tmp"]);
 	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "/custom/tmp/" }, "/custom/tmp"), ["/tmp", "/custom/tmp"]);
 	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "relative/tmp" }, "/var/tmp"), ["/tmp", "/var/tmp"]);
 	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "" }, "also/relative"), ["/tmp"]);
 	assert.deepEqual(runtimeParentCandidates({ TMPDIR: "./tmp" }, "./fallback"), ["/tmp"]);
+});
+
+test("computes exact profile hash lengths across desktop, Termux, and floor boundaries", () => {
+	assert.equal(feasibleProfileHashLength("/tmp/gentle-pi-1000"), 32, "Linux /tmp fits the full 32-char hash");
+	assert.equal(feasibleProfileHashLength("/private/tmp/gentle-pi-501"), 32, "macOS /private/tmp fits the full 32-char hash");
+	assert.equal(feasibleProfileHashLength("/data/data/com.termux/files/usr/tmp/gentle-pi-10234"), 20, "Termux 35-byte $PREFIX/tmp with 5-digit UID truncates to 20 chars");
+	const exactFloorUserRoot = `/${"u".repeat(54)}`;
+	assert.equal(Buffer.byteLength(exactFloorUserRoot), 55);
+	assert.equal(feasibleProfileHashLength(exactFloorUserRoot), 16, "exact 16-char floor fits 100 bytes");
+	assert.equal(feasibleProfileHashLength(`${exactFloorUserRoot}x`), undefined, "one byte past the 16-char floor is rejected");
 });
 
 test("falls back to the next safe runtime parent when earlier candidates are unsafe or missing", async (t) => {
@@ -105,53 +141,81 @@ test("falls back to the next safe runtime parent when earlier candidates are uns
 	const profile = join(base, "profile");
 	const sockets = await runtimeSocketDirectory(profile, [worldWritable, hostSafe]);
 	t.after(() => rm(sockets, { recursive: true, force: true }));
+	const currentUid = String(process.getuid!());
+	const expectedUserRoot = join(hostSafe, `gentle-pi-${currentUid}`);
+	const expectedHashLength = feasibleProfileHashLength(expectedUserRoot);
+	assert.ok(expectedHashLength !== undefined && expectedHashLength >= 16, "selected host parent fits at least the 16-char hash floor");
 	assert.equal(sockets.startsWith(`${hostSafe}/`), true, "runtimeSocketDirectory uses the selected fallback parent");
 	assert.equal(await mode(sockets), 0o700, "profile socket directory stays private 0700");
-	assert.equal(basename(sockets).length, 32, "short parent keeps the full 32-char profile hash");
-	assert.equal(basename(sockets), createHash("sha256").update(profile).digest("hex").slice(0, 32), "short parent keeps the exact desktop profile hash");
+	assert.equal(basename(sockets).length, expectedHashLength, "selected fallback parent keeps the longest profile hash that fits");
+	assert.equal(basename(sockets), createHash("sha256").update(profile).digest("hex").slice(0, expectedHashLength), "selected fallback parent uses a prefix of the profile SHA-256 hash");
+});
+
+test("rejects fallback runtime parents nested under non-sticky shared-writable ancestors", async (t) => {
+	const { base, child } = await parentFixture(t);
+	const unsafeWorld = await child("anc-777", 0o777);
+	const nestedWorld = join(unsafeWorld, "safe-700");
+	await mkdir(nestedWorld);
+	await chmod(nestedWorld, 0o700);
+	const unsafeGroup = await child("anc-770", 0o770);
+	const nestedGroup = join(unsafeGroup, "safe-700");
+	await mkdir(nestedGroup);
+	await chmod(nestedGroup, 0o700);
+	const linkToNested = join(base, "link-nested");
+	await symlink(nestedWorld, linkToNested);
+	const stickyAnc = await child("anc-1777", 0o1777);
+	const nestedSticky = join(stickyAnc, "safe-700");
+	await mkdir(nestedSticky);
+	await chmod(nestedSticky, 0o700);
+	assert.equal(await selectRuntimeParent([nestedWorld, nestedGroup, linkToNested, nestedSticky]), await realpath(nestedSticky), "rejects candidates under non-sticky 0777/0770 ancestors and accepts sticky ancestor");
+	await rejected(selectRuntimeParent([nestedWorld]), "unsafe_path", nestedWorld);
+	await rejected(selectRuntimeParent([nestedGroup]), "unsafe_path", nestedGroup);
+	await rejected(selectRuntimeParent([linkToNested]), "unsafe_path", linkToNested);
+	await rejected(runtimeSocketDirectory(join(base, "profile"), [nestedWorld, nestedGroup]), "unsafe_path", nestedWorld);
 });
 
 test("truncates the profile hash to fit a Termux-length parent while preserving desktop paths", async (t) => {
-	// Anchor under /tmp directly (this file is POSIX-only) so ambient long TMPDIR
-	// values cannot push the synthetic 36-byte $PREFIX/tmp fixture past 36 bytes.
-	const { base, child } = await parentFixture(t, "/tmp");
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
 	const unsafe = await child("u", 0o777);
 	const pad = 36 - Buffer.byteLength(base) - 1;
-	assert.ok(pad > 0, "fixture root under /tmp leaves room to construct an exact 36-byte parent");
-	const termuxParent = await child("t".repeat(pad), 0o700);
-	assert.equal(Buffer.byteLength(termuxParent), 36, "synthetic Termux parent is exactly 36 bytes");
+	const termuxParent = pad > 0 ? await child("t".repeat(pad), 0o700) : writableRoot;
+	if (pad > 0) assert.equal(Buffer.byteLength(termuxParent), 36, "synthetic Termux parent is exactly 36 bytes");
 	const profile = join(base, "termux-profile");
 	const sockets = await runtimeSocketDirectory(profile, [unsafe, termuxParent]);
+	if (pad <= 0) t.after(() => rm(sockets, { recursive: true, force: true }));
 	const currentUid = String(process.getuid!());
 	const expectedUserRoot = join(termuxParent, `gentle-pi-${currentUid}`);
-	const expectedHashLength = 100 - (Buffer.byteLength(expectedUserRoot) + 1 + 1 + 27);
+	const expectedHashLength = feasibleProfileHashLength(expectedUserRoot);
+	assert.ok(expectedHashLength !== undefined && expectedHashLength >= 16, "selected parent fits at least the 16-char hash floor");
+	if (pad > 0) assert.ok(expectedHashLength < 32, "Termux-length parent truncates within [16, 32)");
 	assert.equal(sockets.startsWith(`${termuxParent}/`), true, "sockets dir is created under the Termux-length parent");
 	assert.equal(await mode(expectedUserRoot), 0o700, "user root under Termux-length parent is private 0700");
 	assert.equal(await mode(sockets), 0o700, "profile socket directory under Termux-length parent is private 0700");
-	assert.ok(expectedHashLength >= 16 && expectedHashLength < 32, "Termux-length parent truncates within [16, 32)");
 	assert.equal(basename(sockets).length, expectedHashLength, "profile segment is truncated to the exact longest fit");
 	assert.equal(basename(sockets), createHash("sha256").update(profile).digest("hex").slice(0, expectedHashLength), "truncated profile segment is a prefix of the profile SHA-256 hash");
 	assert.ok(Buffer.byteLength(join(sockets, `${"a".repeat(22)}.sock`)) <= 100, "full socket endpoint stays within the 100-byte bound");
 });
 
 test("skips safe parents that cannot fit the 16-char hash floor without creating directories, and keeps privateDirectory failures hard", async (t) => {
-	// Anchor under /tmp directly (POSIX-only) so boundary lengths are exact
-	// regardless of the ambient TMPDIR length.
-	const { base, child } = await parentFixture(t, "/tmp");
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
 	const currentUid = String(process.getuid!());
 	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
 	const exactFloorPad = maxFeasibleParentBytes - Buffer.byteLength(base) - 1;
-	assert.ok(exactFloorPad > 0, "fixture root under /tmp can construct exact floor-boundary parents");
-	const exactFloor = await child("f".repeat(exactFloorPad), 0o700);
-	const tooLongOneByte = await child("l".repeat(exactFloorPad + 1), 0o700);
-	const shortSafe = await child("s", 0o700);
 	const profile = join(base, "boundary-profile");
 
-	const floorSockets = await runtimeSocketDirectory(profile, [exactFloor]);
-	assert.equal(basename(floorSockets).length, 16, "parent at the exact 16-char floor succeeds with a 16-char hash");
-	assert.equal(Buffer.byteLength(join(floorSockets, `${"a".repeat(22)}.sock`)), 100, "exact-floor endpoint hits the 100-byte bound exactly");
+	if (exactFloorPad > 0) {
+		const exactFloor = await child("f".repeat(exactFloorPad), 0o700);
+		const floorSockets = await runtimeSocketDirectory(profile, [exactFloor]);
+		assert.equal(basename(floorSockets).length, 16, "parent at the exact 16-char floor succeeds with a 16-char hash");
+		assert.equal(Buffer.byteLength(join(floorSockets, `${"a".repeat(22)}.sock`)), 100, "exact-floor endpoint hits the 100-byte bound exactly");
+	}
 
+	const tooLongOneByte = await child("l".repeat(Math.max(1, exactFloorPad + 1)), 0o700);
+	const shortSafe = exactFloorPad > 0 ? await child("s", 0o700) : writableRoot;
 	const fallbackSockets = await runtimeSocketDirectory(profile, [tooLongOneByte, shortSafe]);
+	if (exactFloorPad <= 0) t.after(() => rm(fallbackSockets, { recursive: true, force: true }));
 	assert.equal(fallbackSockets.startsWith(`${shortSafe}/`), true, "falls through past a too-long safe parent to the next feasible safe parent");
 	assert.equal(await mode(fallbackSockets), 0o700);
 	assert.deepEqual(await readdir(tooLongOneByte), [], "infeasible parent is skipped before creating gentle-pi-<uid>");
@@ -159,13 +223,97 @@ test("skips safe parents that cannot fit the 16-char hash floor without creating
 	await rejected(runtimeSocketDirectory(profile, [tooLongOneByte]), "unsafe_path", tooLongOneByte);
 	assert.deepEqual(await readdir(tooLongOneByte), [], "rejected infeasible parent has no leftover directories");
 
-	const badRootParent = await child("b", 0o700);
-	const unusedFallback = await child("n", 0o700);
-	const badUserRoot = join(badRootParent, `gentle-pi-${currentUid}`);
-	await mkdir(badUserRoot, { mode: 0o755 });
-	await chmod(badUserRoot, 0o755);
-	await rejected(runtimeSocketDirectory(profile, [badRootParent, unusedFallback]), "unsafe_path", badRootParent);
-	assert.deepEqual(await readdir(unusedFallback), [], "privateDirectory validation failure stays hard and does not fall back");
+	if (Buffer.byteLength(join(base, "b")) <= maxFeasibleParentBytes) {
+		const badRootParent = await child("b", 0o700);
+		const unusedFallback = await child("n", 0o700);
+		const badUserRoot = join(badRootParent, `gentle-pi-${currentUid}`);
+		await mkdir(badUserRoot, { mode: 0o755 });
+		await chmod(badUserRoot, 0o755);
+		await rejected(runtimeSocketDirectory(profile, [badRootParent, unusedFallback]), "unsafe_path", badRootParent);
+		assert.deepEqual(await readdir(unusedFallback), [], "privateDirectory validation failure stays hard and does not fall back");
+	}
+});
+
+test("unwraps session and subagent scratch TMPDIRs so Termux sessions share one feasible socket directory", async (t) => {
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
+	const home = join(base, "profile-home");
+	await mkdir(join(home, "gentle-agents"), { recursive: true, mode: 0o755 });
+	const unsafe = await child("u", 0o777);
+	const pad = 36 - Buffer.byteLength(base) - 1;
+	const sharedTmp = pad > 0 ? await child("t".repeat(pad), 0o700) : writableRoot;
+	const scratchA = join(sharedTmp, "gp1111Aa");
+	const scratchB = join(sharedTmp, "gp2222Bb");
+	const subagentScratch = join(scratchA, "ga3333Cc");
+	await mkdir(subagentScratch, { recursive: true, mode: 0o700 });
+	await mkdir(scratchB, { mode: 0o700 });
+	t.after(async () => {
+		await rm(scratchA, { recursive: true, force: true });
+		await rm(scratchB, { recursive: true, force: true });
+	});
+	// Simulate /tmp unavailable by replacing the leading /tmp candidate with an unsafe directory.
+	const candidatesFor = (scratchDir: string) => [unsafe, ...runtimeParentCandidates({ TMPDIR: scratchDir }, scratchDir).slice(1)];
+	const regA = await SessionPresenceRegistry.create(home, undefined, candidatesFor(scratchA));
+	const regB = await SessionPresenceRegistry.create(home, undefined, candidatesFor(scratchB));
+	const regSub = await SessionPresenceRegistry.create(home, undefined, candidatesFor(subagentScratch));
+	if (pad <= 0) t.after(() => rm(regA.paths.sockets, { recursive: true, force: true }));
+	assert.equal(regA.paths.sockets.startsWith(`${sharedTmp}/`), true, "session scratch unwraps to the shared parent");
+	assert.equal(regB.paths.sockets, regA.paths.sockets, "second session with different gpXXXXXX scratch shares the exact socket directory");
+	assert.equal(regSub.paths.sockets, regA.paths.sockets, "nested subagent gaXXXXXX scratch shares the exact socket directory");
+	const received: ReceivedNotification[] = [];
+	const listener = new ActiveSessionListener(regA, "session-a", async (notification) => { received.push(notification); });
+	const client = new ActiveSessionClient(regB, "session-b");
+	t.after(async () => { client.close(); await listener.close(); });
+	await listener.start();
+	assert.deepEqual(await regB.list("session-b"), [{ sessionId: "session-a", reachability: "unknown" }], "peer discovery succeeds across sessions with different scratch TMPDIRs");
+	assert.deepEqual(await regB.resolve("session-a"), listener.record);
+	assert.deepEqual(await client.sendNotification("session-a", "hello from scratch B", { id: "scratch-msg-1" }), { id: "scratch-msg-1", accepted: true });
+	assert.deepEqual(received, [{ id: "scratch-msg-1", senderSessionId: "session-b", message: "hello from scratch B" }]);
+});
+
+test("shares a pinned runtime parent across registries with different session temp directories when /tmp is unavailable", async (t) => {
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "a")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit two distinct child runtime parents under the 100-byte socket bound");
+		return;
+	}
+	const home = join(base, "shared-profile");
+	await mkdir(join(home, "gentle-agents"), { recursive: true, mode: 0o755 });
+	const unsafe = await child("u", 0o777);
+	const sessionTmpA = await child("a", 0o700);
+	const sessionTmpB = await child("b", 0o700);
+	const regA = await SessionPresenceRegistry.create(home, undefined, [unsafe, sessionTmpA]);
+	assert.equal(regA.paths.sockets.startsWith(`${sessionTmpA}/`), true, "first session selects its safe fallback parent");
+	assert.equal(await mode(join(regA.paths.root, "runtime-parent")), 0o600, "pinned runtime-parent metadata stays private 0600");
+	const regB = await SessionPresenceRegistry.create(home, undefined, [unsafe, sessionTmpB]);
+	assert.equal(regB.paths.sockets, regA.paths.sockets, "second session with a different TMPDIR reuses the profile's pinned runtime parent");
+	assert.equal(await runtimeSocketDirectory(home, [unsafe, sessionTmpB]), regA.paths.sockets, "runtimeSocketDirectory consumers (such as intercom) reuse the same pinned parent");
+	const received: ReceivedNotification[] = [];
+	const listener = new ActiveSessionListener(regA, "peer-a", async (notification) => { received.push(notification); });
+	const client = new ActiveSessionClient(regB, "peer-b");
+	t.after(async () => { client.close(); await listener.close(); });
+	await listener.start();
+	assert.deepEqual(await regB.list("peer-b"), [{ sessionId: "peer-a", reachability: "unknown" }], "peer discovery works across registries initialized with different session temp directories");
+	assert.deepEqual(await regB.resolve("peer-a"), listener.record);
+	assert.deepEqual(await client.sendNotification("peer-a", "cross-session ping", { id: "pinned-msg-1" }), { id: "pinned-msg-1", accepted: true });
+	assert.deepEqual(received, [{ id: "pinned-msg-1", senderSessionId: "peer-b", message: "cross-session ping" }]);
+	client.close();
+	await listener.close();
+	// If the pinned parent becomes unsafe or disappears, a new session falls back cleanly and replaces the pin.
+	await chmod(sessionTmpA, 0o777);
+	const regC = await SessionPresenceRegistry.create(home, undefined, [unsafe, sessionTmpB]);
+	assert.equal(regC.paths.sockets.startsWith(`${sessionTmpB}/`), true, "unsafe pinned parent is ignored in favor of the next safe fallback");
+	assert.equal((await readFile(join(regC.paths.root, "runtime-parent"), "utf8")).trim(), await realpath(sessionTmpB), "stale pinned runtime-parent is atomically updated");
+	// A symlinked or malformed runtime-parent file is ignored and atomically replaced.
+	const pinFile = join(regC.paths.root, "runtime-parent");
+	await rm(pinFile);
+	await symlink(sessionTmpB, pinFile);
+	const regD = await SessionPresenceRegistry.create(home, undefined, [unsafe, sessionTmpB]);
+	assert.equal((await lstat(pinFile)).isSymbolicLink(), false, "symlinked runtime-parent is replaced with a regular file");
+	assert.equal(regD.paths.sockets, regC.paths.sockets);
 });
 
 test("prefers the first safe runtime parent over later safe TMPDIR candidates", async (t) => {

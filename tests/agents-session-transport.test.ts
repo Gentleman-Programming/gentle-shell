@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createConnection, createServer, Socket, type Server } from "node:net";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -651,6 +651,9 @@ await SessionPresenceRegistry.create(${JSON.stringify(home)}, undefined, [${JSON
 	lockTimeoutMs: 5_000,
 	afterReclaimMarkerAcquire: async () => {
 		process.stdout.write("acquired\\n");
+		// A pending Promise alone holds no handle; keep the event loop alive so
+		// the child only exits when the test SIGKILLs it.
+		setInterval(() => {}, 1_000);
 		await new Promise(() => {});
 	},
 });`;
@@ -673,7 +676,8 @@ await SessionPresenceRegistry.create(${JSON.stringify(home)}, undefined, [${JSON
 
 		// Kill the reclaimer before it can unlink the dead lock or its marker.
 		reclaimer.kill("SIGKILL");
-		await wait("crashed reclaimer exit", once(reclaimer, "close"));
+		const [, exitSignal] = await wait("crashed reclaimer exit", once(reclaimer, "close"));
+		assert.equal(exitSignal, "SIGKILL", "reclaimer was killed while it held the marker");
 		assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" }, "crashed reclaimer PID is dead");
 
 		// Both the dead lock and the orphaned reclaim marker with the dead PID remain on disk.
@@ -820,6 +824,99 @@ await SessionPresenceRegistry.create(${JSON.stringify(home)}, undefined, [${JSON
 		);
 		assert.equal((await lstat(markerBase)).isSymbolicLink(), true, "unsafe symlink marker is preserved");
 		assert.equal((await lstat(lockFile)).isFile(), true, "dead lock is preserved when marker is unsafe");
+	}
+
+	// Simulates transient descriptor exhaustion (EMFILE) for lock/marker reads
+	// once `armed()` is true, without touching any other file operation.
+	const emfileOpen = (failPath: (path: string) => boolean, armed: () => boolean): typeof open => (async (...args: Parameters<typeof open>) => {
+		if (armed() && failPath(String(args[0]))) throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
+		return open(...args);
+	}) as typeof open;
+	const reclaimEntries = async (transportDir: string) => (await readdir(transportDir)).filter((name) => name.startsWith(".runtime-parent.")).sort();
+
+	// (6) Unreadable lock after acquiring a later-generation marker is NOT treated
+	// as removed: earlier dead markers stay (generation 0 is never reopened while
+	// the dead lock may still exist), the dead lock stays, and the reclaimer still
+	// removes its own live-PID marker so the next start in this live process
+	// recovers instead of failing busy.
+	{
+		const { home, transportDir, lockFile, lockStat, markerBase } = await seedDeadStaleLock("unreadable-lock-after-marker", "a");
+		await writeFile(
+			markerBase,
+			`${JSON.stringify({ version: 1, token: "b".repeat(32), pid: await exitedPid(), createdAt: Date.now() })}\n`,
+			{ mode: 0o600, flag: "wx" },
+		);
+		const deadMarkerStat = await lstat(markerBase);
+		let armed = false;
+		await assert.rejects(
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], {
+				lockStaleMs: 40,
+				lockTimeoutMs: 150,
+				afterReclaimMarkerAcquire: async () => {
+					assert.equal((await lstat(`${markerBase}.1`)).isFile(), true, "reclaimer holds generation 1 behind the dead generation 0 marker");
+					armed = true;
+				},
+				// The dead generation 0 marker stays readable, so only the lock-status
+				// check decides whether it may be cleaned up.
+				openPinLockFile: emfileOpen((path) => path === lockFile || path === `${markerBase}.1`, () => armed),
+			}),
+			(error: unknown) => {
+				assert.ok(error instanceof SessionPresenceError);
+				assert.equal(error.code, "busy", "unreadable lock fails closed");
+				return true;
+			},
+		);
+		const preservedDead = await lstat(markerBase);
+		assert.equal(preservedDead.ino, deadMarkerStat.ino, "earlier dead marker is preserved when the lock is unreadable");
+		assert.equal((await lstat(lockFile)).ino, lockStat.ino, "unreadable dead lock is not removed");
+		await assert.rejects(lstat(`${markerBase}.1`), { code: "ENOENT" }, "reclaimer removes its own marker despite EMFILE on read");
+
+		const recovered = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], { lockStaleMs: 40, lockTimeoutMs: 2_000 });
+		assert.equal(recovered.paths.sockets.startsWith(`${fallbackA}/`), true, "later start in the same live process recovers");
+		assert.deepEqual(await reclaimEntries(transportDir), [], "recovery cleans up the dead lock and all markers");
+	}
+
+	// (7) Transient EMFILE while cleaning up the reclaimer's own marker after a
+	// successful reclaim still removes that live-PID marker.
+	{
+		const { home, transportDir, markerBase } = await seedDeadStaleLock("emfile-own-marker-cleanup", "c");
+		let armed = false;
+		const reg = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], {
+			lockStaleMs: 40,
+			lockTimeoutMs: 2_000,
+			afterReclaimMarkerAcquire: async () => { armed = true; },
+			openPinLockFile: emfileOpen((path) => path.startsWith(markerBase), () => armed),
+		});
+		assert.equal(reg.paths.sockets.startsWith(`${fallbackA}/`), true, "reclaim completes despite EMFILE on marker read");
+		assert.deepEqual(await reclaimEntries(transportDir), [], "own live-PID marker is removed even when it cannot be read");
+	}
+
+	// (8) Own-marker cleanup never unlinks a marker that is no longer provably
+	// ours: if the path was replaced by another inode and cannot be read, it is
+	// left in place.
+	{
+		const { home, transportDir, markerBase } = await seedDeadStaleLock("replaced-own-marker", "d");
+		const foreign = `${JSON.stringify({ version: 1, token: "e".repeat(32), pid: process.pid, createdAt: Date.now() })}\n`;
+		let armed = false;
+		let foreignIno: number | undefined;
+		const reg = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], {
+			lockStaleMs: 40,
+			lockTimeoutMs: 2_000,
+			afterReclaimMarkerAcquire: async () => {
+				// Allocate the replacement while the original still exists so the
+				// inode numbers are guaranteed to differ, then swap atomically.
+				const staged = join(transportDir, "staged-foreign-marker");
+				await writeFile(staged, foreign, { mode: 0o600, flag: "wx" });
+				foreignIno = (await lstat(staged)).ino;
+				assert.notEqual(foreignIno, (await lstat(markerBase)).ino);
+				await rename(staged, markerBase);
+				armed = true;
+			},
+			openPinLockFile: emfileOpen((path) => path.startsWith(markerBase), () => armed),
+		});
+		assert.equal(reg.paths.sockets.startsWith(`${fallbackA}/`), true, "reclaim completes");
+		assert.equal((await lstat(markerBase)).ino, foreignIno, "replaced marker that is not ours is preserved");
+		assert.equal(await readFile(markerBase, "utf8"), foreign, "replaced marker content is untouched");
 	}
 });
 

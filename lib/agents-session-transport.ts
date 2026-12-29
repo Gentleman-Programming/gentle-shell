@@ -179,6 +179,7 @@ export type RuntimeParentResolutionOptions = Readonly<{
 	beforePinPublish?: () => Promise<void>;
 	afterInitialPinRead?: () => Promise<void>;
 	openPinFile?: typeof open;
+	openPinLockFile?: typeof open;
 }>;
 
 function transportRoot(agentHome: string) {
@@ -265,10 +266,10 @@ async function readPinnedRuntimeParent(home: string, options?: RuntimeParentReso
 	} finally { await handle?.close().catch(() => {}); }
 }
 
-async function readPinLock(lockPath: string): Promise<PinLockState> {
+async function readPinLock(lockPath: string, openFile: typeof open = open): Promise<PinLockState> {
 	let handle: Awaited<ReturnType<typeof open>> | undefined;
 	try {
-		handle = await open(lockPath, OPEN_FLAGS);
+		handle = await openFile(lockPath, OPEN_FLAGS);
 		const stat = await handle.stat();
 		if (!stat.isFile() || !sameUser(stat)) return { status: "unsafe" };
 		if (stat.size === 0 || stat.size > MAX_RECORD_BYTES) return { status: "ambiguous" };
@@ -317,9 +318,26 @@ function matchesPinLockIdentity(state: PinLockState, expected: PinLockIdentity):
 		&& state.record.createdAt === expected.createdAt;
 }
 
-async function unlinkVerifiedPinLock(path: string, expected: PinLockIdentity): Promise<void> {
-	const current = await readPinLock(path);
+async function unlinkVerifiedPinLock(path: string, expected: PinLockIdentity, openFile: typeof open = open): Promise<void> {
+	const current = await readPinLock(path, openFile);
 	if (!matchesPinLockIdentity(current, expected)) return;
+	await unlink(path).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+}
+
+// Remove the reclaimer's own marker. It carries this live PID, so no other
+// starter may remove it, and leaving it behind would block every later start
+// for the profile until this process exits. Verify the full record when it is
+// readable; when the read is only ambiguous (a transient error such as EMFILE,
+// or a damaged record), fall back to fd-free lstat dev/ino identity so the
+// marker is still removed, but never unlink a path whose inode is not ours.
+async function unlinkOwnReclaimMarker(path: string, expected: PinLockIdentity, openFile: typeof open): Promise<void> {
+	const current = await readPinLock(path, openFile);
+	const ours = current.status === "owned"
+		? matchesPinLockIdentity(current, expected)
+		: current.status === "ambiguous" && await matchesPinStat(path, expected);
+	if (!ours) return;
 	await unlink(path).catch((error: NodeJS.ErrnoException) => {
 		if (error.code !== "ENOENT") throw error;
 	});
@@ -348,6 +366,7 @@ async function tryReclaimDeadLock(
 	options?: RuntimeParentResolutionOptions,
 ): Promise<boolean> {
 	await options?.beforeStaleLockUnlink?.();
+	const openLockFile = options?.openPinLockFile ?? open;
 	const targetLock = pinLockIdentity(existing);
 	const markerToken = randomBytes(16).toString("hex");
 	const markerRecord: PinLockRecord = { version: 1, token: markerToken, pid: process.pid, createdAt: Date.now() };
@@ -375,9 +394,9 @@ async function tryReclaimDeadLock(
 				break;
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-				const marker = await readPinLock(markerPath);
+				const marker = await readPinLock(markerPath, openLockFile);
 				if (marker.status === "missing") {
-					if (!matchesPinLockIdentity(await readPinLock(lockPath), targetLock)) return true;
+					if (!matchesPinLockIdentity(await readPinLock(lockPath, openLockFile), targetLock)) return true;
 					return false;
 				}
 				if (marker.status === "unsafe") fail("unsafe_path", "unsafe transport path");
@@ -395,9 +414,12 @@ async function tryReclaimDeadLock(
 	let lockGone = false;
 	try {
 		await options?.afterReclaimMarkerAcquire?.();
-		const current = await readPinLock(lockPath);
+		const current = await readPinLock(lockPath, openLockFile);
 		if (!matchesPinLockIdentity(current, targetLock)) {
-			lockGone = true;
+			// Only a missing lock or a provably different owner means the dead lock
+			// is gone. An unreadable ("ambiguous", e.g. EIO/EMFILE) or "unsafe" lock
+			// may still be the dead lock, so keep earlier dead markers and fail closed.
+			lockGone = current.status === "missing" || current.status === "owned";
 			return false;
 		}
 		await unlink(lockPath).catch((unlinkError: NodeJS.ErrnoException) => {
@@ -409,10 +431,10 @@ async function tryReclaimDeadLock(
 		if (lockGone) {
 			for (let index = deadMarkers.length - 1; index >= 0; index -= 1) {
 				const dead = deadMarkers[index];
-				await unlinkVerifiedPinLock(dead.path, dead.identity).catch(() => {});
+				await unlinkVerifiedPinLock(dead.path, dead.identity, openLockFile).catch(() => {});
 			}
 		}
-		await unlinkVerifiedPinLock(acquiredMarker.path, acquiredMarker.identity).catch(() => {});
+		await unlinkOwnReclaimMarker(acquiredMarker.path, acquiredMarker.identity, openLockFile).catch(() => {});
 	}
 }
 
@@ -500,7 +522,7 @@ async function withRuntimeParentLock<T>(
 			await unlink(tempPath).catch(() => {});
 		}
 		if (acquired) break;
-		const existing = await readPinLock(lockPath);
+		const existing = await readPinLock(lockPath, options?.openPinLockFile);
 		if (existing.status === "missing") continue;
 		if (existing.status === "unsafe") fail("unsafe_path", "unsafe transport path");
 		if (
@@ -516,7 +538,7 @@ async function withRuntimeParentLock<T>(
 	}
 	const verifyLock = async (): Promise<boolean> => {
 		if (!lockIdentity) return false;
-		return matchesPinLockIdentity(await readPinLock(lockPath), lockIdentity);
+		return matchesPinLockIdentity(await readPinLock(lockPath, options?.openPinLockFile), lockIdentity);
 	};
 	try {
 		return await action(verifyLock);
@@ -574,7 +596,7 @@ async function settleTmpFastPath(
 		}
 		if (pin.status === "invalid") return undefined;
 
-		const lock = await readPinLock(lockPath);
+		const lock = await readPinLock(lockPath, options?.openPinLockFile);
 		if (lock.status === "missing") {
 			if (!preparedTmpSockets) {
 				preparedTmpSockets = await prepareSocketsDirectory(home, preferredTmp);

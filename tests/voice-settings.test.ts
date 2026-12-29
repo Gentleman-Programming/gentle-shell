@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after } from "node:test";
 import test from "node:test";
-import { parseVoiceSettingsFile, readVoiceMaxRecordingMinutes, readVoicePushToTalk, VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA, writeVoicePushToTalk } from "../lib/voice-settings.ts";
+import { parseVoiceSettingsFile, readVoiceMaxRecordingMinutes, readVoicePushToTalk, readVoiceVocabulary, VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA, writeVoicePushToTalk } from "../lib/voice-settings.ts";
 
 // The persisted preferences, in isolated scratch config homes.
 const homes: string[] = [];
@@ -46,6 +46,26 @@ test("the public parser still returns booleans or undefined for legacy files", (
 	for (const pushToTalk of [true, false, "yes", undefined]) {
 		const raw = JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk });
 		assert.equal(parseVoiceSettingsFile(raw), typeof pushToTalk === "boolean" ? pushToTalk : undefined);
+	}
+});
+
+test("the vocabulary keeps usable words and survives toggling push-to-talk", () => {
+	const home = scratchHome();
+	const options = { gentlePiConfigHome: home };
+	const path = join(home, VOICE_SETTINGS_FILE);
+	assert.deepEqual(readVoiceVocabulary(options), []);
+	const write = (vocabulary: unknown) => writeFileSync(path, JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: false, maxRecordingMinutes: 5, vocabulary }));
+	write([" Gentle Shell ", "engram", "engram", "C#", "ñandú", "", "a/b", "score:9", "two\nlines", "x".repeat(41), 7, null]);
+	assert.deepEqual(readVoiceVocabulary(options), ["Gentle Shell", "engram", "C#", "ñandú"]);
+	writeVoicePushToTalk(true, options);
+	assert.deepEqual(readVoiceVocabulary(options), ["Gentle Shell", "engram", "C#", "ñandú"]);
+	assert.equal(readVoiceMaxRecordingMinutes(options), 5);
+	write(Array.from({ length: 150 }, (_, i) => `word${i}`));
+	assert.equal(readVoiceVocabulary(options).length, 100);
+	for (const vocabulary of ["engram", {}, null, undefined]) {
+		write(vocabulary);
+		assert.deepEqual(readVoiceVocabulary(options), []);
+		assert.equal(readVoiceMaxRecordingMinutes(options), 5, "the other settings still count");
 	}
 });
 

@@ -106,6 +106,26 @@ settles. The transcription timeout is unchanged.
 Ten minutes is the supported setting ceiling, not a verified capture or
 transcription duration on real hardware.
 
+## Vocabulary
+
+Names and technical terms the model does not know come out as similar common
+words. List them in `vocabulary`, in the same `voice-settings.json`, written the
+way you want to read them:
+
+```json
+{
+  "schema": "gentle-pi.voice-settings/v1",
+  "pushToTalk": true,
+  "vocabulary": ["Gentle Shell", "engram", "codegraph", "clippy"]
+}
+```
+
+Up to 100 entries of 40 characters at most, made of letters, digits, spaces and
+`. ' + # _ -`; anything else is skipped. Changes apply when the next recording
+starts, which loads the model again. The list makes a word more likely, it does
+not force it. A Gentle Shell older than this setting ignores the whole file while
+`vocabulary` is in it.
+
 ## Push-to-talk (hold Space)
 
 Hold Space in the editor to record; release it to stop. The transcript is

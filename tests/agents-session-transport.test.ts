@@ -609,6 +609,220 @@ test("preserves exclusive pin publication across concurrent stale-lock reclaimer
 	}
 });
 
+test("recovers from crashed reclaimers while preserving live-reclaimer exclusion and failing closed on ambiguous markers", async (t) => {
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "b")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit distinct child runtime parents under the 100-byte socket bound");
+		return;
+	}
+	const unsafe = await child("u", 0o777);
+	const fallbackA = await child("a", 0o700);
+	const fallbackB = await child("b", 0o700);
+
+	const seedDeadStaleLock = async (name: string, tokenChar: string) => {
+		const home = join(base, name);
+		const transportDir = join(home, "gentle-agents", "transport");
+		await mkdir(transportDir, { recursive: true, mode: 0o700 });
+		await chmod(transportDir, 0o700);
+		const lockFile = join(transportDir, ".runtime-parent.lock");
+		const oldDate = new Date(Date.now() - 10_000);
+		const deadPid = await exitedPid();
+		const token = tokenChar.repeat(32);
+		await writeFile(lockFile, `${JSON.stringify({ version: 1, token, pid: deadPid, createdAt: oldDate.getTime() })}\n`, { mode: 0o600, flag: "wx" });
+		await utimes(lockFile, oldDate, oldDate);
+		const lockStat = await lstat(lockFile);
+		const markerBase = join(transportDir, `.runtime-parent.reclaim.${lockStat.dev.toString(36)}.${lockStat.ino.toString(36)}.${token}`);
+		return { home, transportDir, lockFile, lockStat, markerBase, oldDate };
+	};
+
+	// (1) Crashed reclaimer: a real subprocess dies (SIGKILL) right after
+	// creating the reclaim marker and before unlinking the dead lock. Later
+	// concurrent starts detect the dead reclaimer PID, recover automatically,
+	// converge on one fallback root, and clean up the dead lock and markers.
+	{
+		const { home, transportDir, lockFile, markerBase } = await seedDeadStaleLock("crashed-reclaimer-sigkill", "2");
+		const moduleUrl = new URL("../lib/agents-session-transport.ts", import.meta.url).href;
+		const script = `import { SessionPresenceRegistry } from ${JSON.stringify(moduleUrl)};
+await SessionPresenceRegistry.create(${JSON.stringify(home)}, undefined, [${JSON.stringify(unsafe)}, ${JSON.stringify(fallbackA)}], {
+	lockStaleMs: 40,
+	lockTimeoutMs: 5_000,
+	afterReclaimMarkerAcquire: async () => {
+		process.stdout.write("acquired\\n");
+		await new Promise(() => {});
+	},
+});`;
+		const reclaimer = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "--eval", script], { stdio: ["ignore", "pipe", "pipe"] });
+		t.after(() => { if (reclaimer.exitCode === null && reclaimer.signalCode === null) reclaimer.kill("SIGKILL"); });
+		const childPid = reclaimer.pid;
+		assert.ok(typeof childPid === "number" && childPid > 0, "crashed reclaimer subprocess has a PID");
+		let stderr = "";
+		reclaimer.stderr.on("data", (chunk: Buffer) => { stderr += chunk; });
+		let stdout = "";
+		const acquired = deferred<void>();
+		reclaimer.stdout.on("data", (chunk: Buffer) => {
+			stdout += chunk;
+			if (stdout.includes("acquired")) acquired.resolve();
+		});
+		reclaimer.once("exit", (code, signal) => {
+			acquired.reject(new Error(`reclaimer exited early (code=${code}, signal=${signal}): ${stderr}`));
+		});
+		await wait("reclaimer acquires marker", acquired.promise);
+
+		// Kill the reclaimer before it can unlink the dead lock or its marker.
+		reclaimer.kill("SIGKILL");
+		await wait("crashed reclaimer exit", once(reclaimer, "close"));
+		assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" }, "crashed reclaimer PID is dead");
+
+		// Both the dead lock and the orphaned reclaim marker with the dead PID remain on disk.
+		assert.equal((await lstat(lockFile)).isFile(), true, "dead lock survived crashed reclaimer");
+		const orphanedMarker = JSON.parse(await readFile(markerBase, "utf8")) as { version: number; token: string; pid: number; createdAt: number };
+		assert.equal(orphanedMarker.version, 1, "reclaim marker uses structured v1 record");
+		assert.equal(orphanedMarker.pid, childPid, "reclaim marker records crashed reclaimer PID");
+		assert.equal(typeof orphanedMarker.createdAt, "number", "reclaim marker records creation timestamp");
+
+		const [regA, regB] = await Promise.all([
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], { lockStaleMs: 40, lockTimeoutMs: 2_000 }),
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackB], { lockStaleMs: 40, lockTimeoutMs: 2_000 }),
+		]);
+		assert.equal(regB.paths.sockets, regA.paths.sockets, "concurrent starters recovering after a crashed reclaimer converge on one root");
+		assert.equal(
+			regA.paths.sockets.startsWith(`${fallbackA}/`) || regA.paths.sockets.startsWith(`${fallbackB}/`),
+			true,
+			"recovered starter publishes one of the safe fallback parents",
+		);
+		const remaining = await readdir(transportDir);
+		assert.deepEqual(
+			remaining.filter((name) => name.startsWith(".runtime-parent.")),
+			[],
+			"recovery cleans up both the dead lock and all orphaned reclaim markers",
+		);
+	}
+
+	// (2) Chained crashed reclaimers: multiple dead-PID marker generations are
+	// recovered automatically and cleaned up once the dead lock is removed.
+	{
+		const { home, transportDir, markerBase } = await seedDeadStaleLock("crashed-reclaimer-chain", "3");
+		for (const [generation, tokenChar] of [[0, "c"], [1, "d"]] as const) {
+			const deadReclaimerPid = await exitedPid();
+			const path = generation === 0 ? markerBase : `${markerBase}.${generation}`;
+			await writeFile(
+				path,
+				`${JSON.stringify({ version: 1, token: tokenChar.repeat(32), pid: deadReclaimerPid, createdAt: Date.now() })}\n`,
+				{ mode: 0o600, flag: "wx" },
+			);
+		}
+		const recovered = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], { lockStaleMs: 40, lockTimeoutMs: 2_000 });
+		assert.equal(recovered.paths.sockets.startsWith(`${fallbackA}/`), true, "recovers past chained dead-PID markers");
+		const remaining = await readdir(transportDir);
+		assert.deepEqual(
+			remaining.filter((name) => name.startsWith(".runtime-parent.")),
+			[],
+			"all chained dead markers and the dead lock are cleaned up",
+		);
+	}
+
+	// (3a) Paused live reclaimer keeps exclusion even past lockStaleMs: another
+	// starter sees a live PID in the marker, refuses to steal or unlink it, and
+	// fails closed with busy while the live reclaimer completes cleanly on resume.
+	{
+		const { home, transportDir, lockFile, lockStat, markerBase } = await seedDeadStaleLock("paused-live-reclaimer", "4");
+		const aHoldingMarker = deferred<void>(), releaseA = deferred<void>();
+
+		const creatorA = SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], {
+			lockStaleMs: 40,
+			lockTimeoutMs: 2_000,
+			afterReclaimMarkerAcquire: async () => {
+				aHoldingMarker.resolve();
+				await releaseA.promise;
+			},
+		});
+		await wait("A acquires reclaim marker", aHoldingMarker.promise);
+		const markerStatBefore = await lstat(markerBase);
+		// Age past lockStaleMs while A is paused to verify markers are never expired by age alone.
+		await new Promise((resolveTimer) => setTimeout(resolveTimer, 60));
+
+		await assert.rejects(
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackB], { lockStaleMs: 40, lockTimeoutMs: 80 }),
+			(error: unknown) => {
+				assert.ok(error instanceof SessionPresenceError);
+				assert.equal(error.code, "busy");
+				assert.match(error.message, /\.runtime-parent\.lock/, "live-marker busy failure includes cleanup guidance");
+				return true;
+			},
+		);
+		assert.equal((await lstat(markerBase)).ino, markerStatBefore.ino, "live reclaimer's marker is preserved");
+		assert.equal((await lstat(lockFile)).ino, lockStat.ino, "dead lock is not stolen while live reclaimer holds the marker");
+
+		releaseA.resolve();
+		const regA = await creatorA;
+		assert.equal(regA.paths.sockets.startsWith(`${fallbackA}/`), true, "paused live reclaimer finishes cleanly on resume");
+		assert.deepEqual((await readdir(transportDir)).filter((name) => name.startsWith(".runtime-parent.")), [], "clean finish leaves no lock or marker files");
+	}
+
+	// (3b) Backdated live-PID marker still blocks and fails closed (never expired by age alone).
+	{
+		const { home, lockFile, markerBase, oldDate } = await seedDeadStaleLock("aged-live-marker", "5");
+		await writeFile(
+			markerBase,
+			`${JSON.stringify({ version: 1, token: "e".repeat(32), pid: process.pid, createdAt: oldDate.getTime() })}\n`,
+			{ mode: 0o600, flag: "wx" },
+		);
+		await utimes(markerBase, oldDate, oldDate);
+		const markerStatBefore = await lstat(markerBase);
+
+		await assert.rejects(
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], { lockStaleMs: 40, lockTimeoutMs: 80 }),
+			(error: unknown) => {
+				assert.ok(error instanceof SessionPresenceError);
+				assert.equal(error.code, "busy");
+				assert.match(error.message, /\.runtime-parent\.lock/, "aged live-PID marker fails closed with cleanup guidance");
+				return true;
+			},
+		);
+		assert.equal((await lstat(markerBase)).ino, markerStatBefore.ino, "aged live-PID marker is preserved");
+		assert.equal((await lstat(lockFile)).isFile(), true, "dead lock is preserved while live-PID marker exists");
+	}
+
+	// (4) Malformed/ambiguous markers fail closed even when backdated past lockStaleMs.
+	for (const [label, content, tokenChar] of [
+		["empty-marker", "", "6"],
+		["invalid-json-marker", "{broken", "7"],
+		["missing-createdAt-marker", `${JSON.stringify({ version: 1, token: "f".repeat(32), pid: await exitedPid() })}\n`, "8"],
+	] as const) {
+		const { home, lockFile, markerBase, oldDate } = await seedDeadStaleLock(label, tokenChar);
+		await writeFile(markerBase, content, { mode: 0o600, flag: "wx" });
+		await utimes(markerBase, oldDate, oldDate);
+		const markerStatBefore = await lstat(markerBase);
+
+		await assert.rejects(
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], { lockStaleMs: 40, lockTimeoutMs: 80 }),
+			(error: unknown) => {
+				assert.ok(error instanceof SessionPresenceError);
+				assert.equal(error.code, "busy");
+				assert.match(error.message, /\.runtime-parent\.lock/, `${label}: fails closed with cleanup guidance`);
+				return true;
+			},
+		);
+		assert.equal((await lstat(markerBase)).ino, markerStatBefore.ino, `${label}: ambiguous marker is preserved`);
+		assert.equal((await lstat(lockFile)).isFile(), true, `${label}: dead lock is preserved`);
+	}
+
+	// (5) Unsafe reclaim marker (symlink) fails closed with unsafe_path.
+	{
+		const { home, lockFile, markerBase } = await seedDeadStaleLock("symlink-marker", "9");
+		await symlink("missing", markerBase);
+		await rejected(
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], { lockStaleMs: 40, lockTimeoutMs: 80 }),
+			"unsafe_path",
+		);
+		assert.equal((await lstat(markerBase)).isSymbolicLink(), true, "unsafe symlink marker is preserved");
+		assert.equal((await lstat(lockFile)).isFile(), true, "dead lock is preserved when marker is unsafe");
+	}
+});
+
 test("preserves standalone safe-/tmp behavior when profile validation fails while keeping valid-pin precedence", async (t) => {
 	let safeTmp: string;
 	try {

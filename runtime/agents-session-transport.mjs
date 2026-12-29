@@ -12,7 +12,7 @@ const DIR_MODE = 0o700, FILE_MODE = 0o600, MAX_RECORD_BYTES = 8192, MAX_ENTRIES 
 // live listeners stays over the cap and keeps failing busy, unchanged.
 const SWEEP_MAX_FILES = 4096, SWEEP_PROBE_TIMEOUT_MS = 1_000, SWEEP_PROBE_CONCURRENCY = 8;
 const RUNTIME_TMP = "/tmp", RUNTIME_PREFIX = "gentle-pi-", RUNTIME_PARENT_FILE = "runtime-parent", RUNTIME_PARENT_LOCK_FILE = `.${RUNTIME_PARENT_FILE}.lock`, PROFILE_HASH_HEX_LENGTH = 32, MIN_PROFILE_HASH_HEX_LENGTH = 16, SOCKET_NAME_BYTES = 27, ANDROID_SYSTEM_UID = 1000;
-const PIN_LOCK_STALE_MS = 5_000, PIN_LOCK_TIMEOUT_MS = 6_000, PIN_LOCK_INITIAL_DELAY_MS = 5, PIN_LOCK_MAX_DELAY_MS = 50;
+const PIN_LOCK_STALE_MS = 5_000, PIN_LOCK_TIMEOUT_MS = 6_000, PIN_LOCK_INITIAL_DELAY_MS = 5, PIN_LOCK_MAX_DELAY_MS = 50, PIN_LOCK_RECLAIM_MAX_GENERATIONS = 16;
 const PIN_LOCK_TOKEN = /^[0-9a-f]{32}$/;
 const PIN_LOCK_BUSY_GUIDANCE = "runtime parent pin is busy; wait for active sessions or remove stale .runtime-parent.lock if no session is starting";
 const SCRATCH_DIR = /^(?:gp|ga)[A-Za-z0-9]{6}$/;
@@ -180,6 +180,8 @@ export function feasibleProfileHashLength(userRoot        )                     
 
 
 
+
+
 function transportRoot(agentHome        ) {
 	return join(resolve(agentHome), "gentle-agents", "transport");
 }
@@ -297,6 +299,49 @@ async function readPinLock(lockPath        )                        {
 	} finally { await handle?.close().catch(() => {}); }
 }
 
+function pinLockIdentity(owned                                            )                  {
+	return {
+		dev: owned.stat.dev,
+		ino: owned.stat.ino,
+		token: owned.record.token,
+		pid: owned.record.pid,
+		createdAt: owned.record.createdAt,
+	};
+}
+
+function matchesPinLockIdentity(state              , expected                 )          {
+	return state.status === "owned"
+		&& state.stat.dev === expected.dev
+		&& state.stat.ino === expected.ino
+		&& state.record.token === expected.token
+		&& state.record.pid === expected.pid
+		&& state.record.createdAt === expected.createdAt;
+}
+
+async function unlinkVerifiedPinLock(path        , expected                 )                {
+	const current = await readPinLock(path);
+	if (!matchesPinLockIdentity(current, expected)) return;
+	await unlink(path).catch((error                       ) => {
+		if (error.code !== "ENOENT") throw error;
+	});
+}
+
+function reclaimMarkerPath(root        , lock                                            , generation        )         {
+	const base = join(
+		root,
+		`.${RUNTIME_PARENT_FILE}.reclaim.${lock.stat.dev.toString(36)}.${lock.stat.ino.toString(36)}.${lock.record.token}`,
+	);
+	return generation === 0 ? base : `${base}.${generation}`;
+}
+
+// Coordinate stale-lock unlinking through generation-chained reclaim markers
+// that carry the same structured ownership record as .runtime-parent.lock.
+// A live (including paused) reclaimer keeps exclusion indefinitely — markers
+// are never expired by age alone. If a reclaimer crashes after publishing its
+// marker and before unlinking the dead lock, a later starter verifies the
+// prior reclaimer's PID is dead (ESRCH) and claims the next generation slot
+// atomically via link(), then unlinks the dead lock and cleans up only exact
+// verified marker identities once the dead lock is gone.
 async function tryReclaimDeadLock(
 	root        ,
 	lockPath        ,
@@ -304,36 +349,71 @@ async function tryReclaimDeadLock(
 	options                                 ,
 )                   {
 	await options?.beforeStaleLockUnlink?.();
-	const reclaimPath = join(
-		root,
-		`.${RUNTIME_PARENT_FILE}.reclaim.${existing.stat.dev.toString(36)}.${existing.stat.ino.toString(36)}.${existing.record.token}`,
-	);
-	let reclaimHandle                                              ;
+	const targetLock = pinLockIdentity(existing);
+	const markerToken = randomBytes(16).toString("hex");
+	const markerRecord                = { version: 1, token: markerToken, pid: process.pid, createdAt: Date.now() };
+	const markerTempPath = join(root, `.${RUNTIME_PARENT_FILE}.reclaim.${markerToken}.tmp`);
+	const deadMarkers                                                               = [];
+	let acquiredMarker                                                                   ;
+
 	try {
-		reclaimHandle = await open(reclaimPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), FILE_MODE);
-		await reclaimHandle.close();
-		reclaimHandle = undefined;
-	} catch (error) {
-		await reclaimHandle?.close().catch(() => {});
-		if ((error                         ).code === "EEXIST") return false;
-		throw error;
+		await writeFile(markerTempPath, `${JSON.stringify(markerRecord)}\n`, { encoding: "utf8", mode: FILE_MODE, flag: "wx" });
+		await chmod(markerTempPath, FILE_MODE);
+		const tempStat = await lstat(markerTempPath);
+		const ownIdentity                  = {
+			dev: tempStat.dev,
+			ino: tempStat.ino,
+			token: markerRecord.token,
+			pid: markerRecord.pid,
+			createdAt: markerRecord.createdAt,
+		};
+
+		for (let generation = 0; generation < PIN_LOCK_RECLAIM_MAX_GENERATIONS; generation += 1) {
+			const markerPath = reclaimMarkerPath(root, existing, generation);
+			try {
+				await link(markerTempPath, markerPath);
+				acquiredMarker = { path: markerPath, identity: ownIdentity };
+				break;
+			} catch (error) {
+				if ((error                         ).code !== "EEXIST") throw error;
+				const marker = await readPinLock(markerPath);
+				if (marker.status === "missing") {
+					if (!matchesPinLockIdentity(await readPinLock(lockPath), targetLock)) return true;
+					return false;
+				}
+				if (marker.status === "unsafe") fail("unsafe_path", "unsafe transport path");
+				if (marker.status === "ambiguous") return false;
+				if (isProcessAlive(marker.record.pid)) return false;
+				deadMarkers.push({ path: markerPath, identity: pinLockIdentity(marker) });
+			}
+		}
+	} finally {
+		await unlink(markerTempPath).catch(() => {});
 	}
+
+	if (!acquiredMarker) return false;
+
+	let lockGone = false;
 	try {
+		await options?.afterReclaimMarkerAcquire?.();
 		const current = await readPinLock(lockPath);
-		if (
-			current.status !== "owned"
-			|| current.stat.dev !== existing.stat.dev
-			|| current.stat.ino !== existing.stat.ino
-			|| current.record.token !== existing.record.token
-		) {
+		if (!matchesPinLockIdentity(current, targetLock)) {
+			lockGone = true;
 			return false;
 		}
 		await unlink(lockPath).catch((unlinkError                       ) => {
 			if (unlinkError.code !== "ENOENT") throw unlinkError;
 		});
+		lockGone = true;
 		return true;
 	} finally {
-		await unlink(reclaimPath).catch(() => {});
+		if (lockGone) {
+			for (let index = deadMarkers.length - 1; index >= 0; index -= 1) {
+				const dead = deadMarkers[index];
+				await unlinkVerifiedPinLock(dead.path, dead.identity).catch(() => {});
+			}
+		}
+		await unlinkVerifiedPinLock(acquiredMarker.path, acquiredMarker.identity).catch(() => {});
 	}
 }
 
@@ -402,46 +482,42 @@ async function withRuntimeParentLock   (
 	const lockTimeoutMs = options?.lockTimeoutMs ?? PIN_LOCK_TIMEOUT_MS;
 	const deadline = Date.now() + lockTimeoutMs;
 	let waitMs = PIN_LOCK_INITIAL_DELAY_MS;
-	let lockStat                         ;
-	let lockToken                    ;
+	let lockIdentity                             ;
 	for (;;) {
 		const token = randomBytes(16).toString("hex");
 		const tempPath = join(root, `.${RUNTIME_PARENT_FILE}.lock.${token}.tmp`);
+		let acquired = false;
 		try {
 			const payload                = { version: 1, token, pid: process.pid, createdAt: Date.now() };
 			await writeFile(tempPath, `${JSON.stringify(payload)}\n`, { encoding: "utf8", mode: FILE_MODE, flag: "wx" });
 			await chmod(tempPath, FILE_MODE);
 			const tempStat = await lstat(tempPath);
 			await link(tempPath, lockPath);
-			lockStat = { dev: tempStat.dev, ino: tempStat.ino };
-			lockToken = token;
-			break;
+			lockIdentity = { dev: tempStat.dev, ino: tempStat.ino, token: payload.token, pid: payload.pid, createdAt: payload.createdAt };
+			acquired = true;
 		} catch (error) {
 			if ((error                         ).code !== "EEXIST") throw error;
-			const existing = await readPinLock(lockPath);
-			if (existing.status === "missing") continue;
-			if (existing.status === "unsafe") fail("unsafe_path", "unsafe transport path");
-			if (
-				existing.status === "owned"
-				&& !isProcessAlive(existing.record.pid)
-				&& Date.now() - existing.stat.mtimeMs >= lockStaleMs
-			) {
-				if (await tryReclaimDeadLock(root, lockPath, existing, options)) continue;
-			}
-			if (Date.now() >= deadline) fail("busy", PIN_LOCK_BUSY_GUIDANCE);
-			await delay(waitMs);
-			waitMs = Math.min(PIN_LOCK_MAX_DELAY_MS, waitMs * 2);
 		} finally {
 			await unlink(tempPath).catch(() => {});
 		}
+		if (acquired) break;
+		const existing = await readPinLock(lockPath);
+		if (existing.status === "missing") continue;
+		if (existing.status === "unsafe") fail("unsafe_path", "unsafe transport path");
+		if (
+			existing.status === "owned"
+			&& !isProcessAlive(existing.record.pid)
+			&& Date.now() - existing.stat.mtimeMs >= lockStaleMs
+		) {
+			if (await tryReclaimDeadLock(root, lockPath, existing, options)) continue;
+		}
+		if (Date.now() >= deadline) fail("busy", PIN_LOCK_BUSY_GUIDANCE);
+		await delay(waitMs);
+		waitMs = Math.min(PIN_LOCK_MAX_DELAY_MS, waitMs * 2);
 	}
 	const verifyLock = async ()                   => {
-		if (!lockStat || !lockToken) return false;
-		const current = await readPinLock(lockPath);
-		return current.status === "owned"
-			&& current.stat.dev === lockStat.dev
-			&& current.stat.ino === lockStat.ino
-			&& current.record.token === lockToken;
+		if (!lockIdentity) return false;
+		return matchesPinLockIdentity(await readPinLock(lockPath), lockIdentity);
 	};
 	try {
 		return await action(verifyLock);

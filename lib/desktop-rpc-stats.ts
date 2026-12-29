@@ -183,12 +183,13 @@ function projectRows(sessions: readonly SessionRecord[], query: DesktopUsageStat
 	const rows: Array<DesktopUsageStatsProject & { cwd: string }> = [];
 	for (const [cwd, group] of byCwd) {
 		const summary = aggregateStats(group, { range: query.range, scope: STATS_SCOPE.PROJECT, cwd, now: query.now });
-		if (summary.sessions === 0) continue;
+		const messages = summary.models.reduce((sum, model) => sum + model.messages, 0);
+		if (messages === 0) continue;
 		rows.push({
 			cwd,
 			name: projectDisplayName(cwd),
 			sessions: summary.sessions,
-			messages: summary.models.reduce((sum, model) => sum + model.messages, 0),
+			messages,
 			tokens: summary.totals.total,
 			cost: summary.totals.cost,
 		});

@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { resolveAgentHomeDirectory } from "../lib/agent-model-resolution.ts";
 import { USER_PI_HOME_ENV } from "../lib/gentle-shell-launcher.ts";
 import { createNativeFullscreenInteraction } from "../lib/native-fullscreen-interaction.ts";
 import { withOverlayRepaint } from "../lib/overlay-repaint.ts";
@@ -49,12 +50,13 @@ export default function gentleStats(pi: ExtensionAPI, deps: GentleStatsDeps = {}
 
 	// Desktop's `get_usage_stats` reaches this panel's own loader (and its
 	// size/mtime cache) only through this versioned, adapter-shaped seam — the
-	// stats analogue of the jobs/agents owner services. The adapter reads the
-	// same roots the panel reads and never persists anything.
+	// stats analogue of the jobs/agents owner services. Desktop also includes
+	// the direct JSONL sessions written by Gentle Agents.
 	const readForDesktop = async (): Promise<DesktopStatsOwnerRead> => {
 		const roots = sessionsRoots();
-		if (!(await hasReadableSessionsRoot(roots))) return { kind: "unavailable" };
-		return { kind: "ok", sessions: await loader.load(roots), now: now() };
+		const subagentRoot = deps.sessionsRoots ? undefined : join(resolveAgentHomeDirectory({ env, home: homedir() }), "gentle-agents", "sessions");
+		if (!(await hasReadableSessionsRoot(subagentRoot ? [...roots, subagentRoot] : roots))) return { kind: "unavailable" };
+		return { kind: "ok", sessions: await loader.load(roots, subagentRoot), now: now() };
 	};
 	const unsubscribeDesktopStatsService = pi.events?.on?.(DESKTOP_STATS_SERVICE_CHANNEL, (payload: unknown) => {
 		if (!payload || typeof payload !== "object") return;

@@ -121,6 +121,8 @@ export interface VoiceSessionOptions {
 	env?: NodeJS.ProcessEnv;
 	maxRecordingMs?: number;
 	stopOnSilence?: boolean;
+	// Words the recognizer should favor, read at each take.
+	vocabulary?: () => string[];
 	startTimeoutMs?: number;
 	transcribeTimeoutMs?: number;
 	exitGraceMs?: number;
@@ -369,11 +371,13 @@ export class VoiceSession {
 			return { name: file.name, size: file.size, sha256: file.sha256 };
 		};
 		const root = voiceComponentPath(voiceHome, "runtime", runtime);
+		const vocabulary = this.options.vocabulary?.() ?? [];
 		const request = {
 			schema: VOICE_WORKER_SCHEMA,
 			target,
 			partials: this.options.onPartial !== undefined,
 			...(this.options.stopOnSilence ? { stopOnSilence: true } : {}),
+			...(vocabulary.length > 0 ? { vocabulary } : {}),
 			maxRecordingMs: this.options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs,
 			numThreads: VOICE_SESSION_DEFAULTS.numThreads,
 			runtime: { root, files: runtime.packages.flatMap((pkg) => pkg.requiredFiles.map((file) => `node_modules/${pkg.name}/${file}`)) },

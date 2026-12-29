@@ -681,3 +681,22 @@ test("a ten-minute dictation never runs out of live partials and levels", async 
 	assert.equal(partials, 2000);
 	await run.session.cancel();
 });
+
+test("each take sends the vocabulary as it is then, and none when it is empty", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	let vocabulary: string[] = [];
+	const run = scripted(fixture, { vocabulary: () => vocabulary });
+	for (const [take, words] of [[], ["engram"]].entries()) {
+		vocabulary = words;
+		const starting = run.session.startDesktop(1000);
+		await run.until(() => run.worker()?.received.filter((message) => message.type === "start-desktop").length === take + 1);
+		assert.deepEqual(run.worker().received.at(-1)!.vocabulary, take ? ["engram"] : undefined);
+		run.worker().say({ type: "recording" });
+		await starting;
+		const stopping = run.session.stop();
+		run.worker().say({ type: "transcribing" });
+		run.worker().say({ type: "result", text: "ok", truncated: false });
+		await stopping;
+	}
+	await run.session.cancel();
+});

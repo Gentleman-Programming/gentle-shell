@@ -23,10 +23,10 @@
 // tamper-proof against the same user, who can replace the files at any time.
 
 const { createHash } = require("node:crypto");
-const { createReadStream } = require("node:fs");
+const { createReadStream, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { lstat, readdir } = require("node:fs/promises");
 const path = require("node:path");
-const { release } = require("node:os");
+const { release, tmpdir } = require("node:os");
 const { addAbortSignal } = require("node:stream");
 
 const SCHEMA = "gentle.voice/v1";
@@ -99,6 +99,8 @@ const fail = (code) => {
 const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const hasExactKeys = (value, keys) => isRecord(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 const isSafeRelative = (value) => typeof value === "string" && value.split("/").every((segment) => segment !== "." && segment !== ".." && SAFE_SEGMENT.test(segment));
+// Mirrors lib/voice-settings.ts: "/" and ":" separate and weigh the engine's hotwords.
+const isVocabulary = (value) => Array.isArray(value) && value.length > 0 && value.length <= 100 && value.every((word) => typeof word === "string" && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .'+#_-]{0,39}$/u.test(word));
 const isInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 
 function parseStart(message) {
@@ -106,6 +108,7 @@ function parseStart(message) {
 	for (const key of ["partials", "stopOnSilence"]) {
 		if (typeof message?.[key] === "boolean") baseKeys.push(key);
 	}
+	if (isVocabulary(message?.vocabulary)) baseKeys.push("vocabulary");
 	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
 	if (message.schema !== SCHEMA || !["start", "start-desktop"].includes(message.type) || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
@@ -471,8 +474,9 @@ class WorkerSession {
 			if (request.type !== previous.type || request.numThreads !== previous.numThreads ||
 				JSON.stringify(request.runtime) !== JSON.stringify(previous.runtime) ||
 				JSON.stringify(request.model) !== JSON.stringify(previous.model)) fail("invalid-request");
-			// Both decode paths still await this take's model verification.
-			this.recognizer = this.warm.recognizer;
+			// Both decode paths still await this take's model verification. The
+			// recognizer is built for one vocabulary; another one loads it again.
+			if (JSON.stringify(request.vocabulary) === JSON.stringify(previous.vocabulary)) this.recognizer = this.warm.recognizer;
 			this.warm = undefined;
 		}
 		this.request = request;
@@ -504,6 +508,7 @@ class WorkerSession {
 	// Loads sherpa-onnx and the recognizer; only called once the model verified.
 	async loadRecognizer() {
 		const { request } = this;
+		let scratch;
 		const fromModel = (role) => path.join(request.model.root, request.model.files[role].name);
 		let asr;
 		try {
@@ -512,6 +517,16 @@ class WorkerSession {
 			fail("runtime-load");
 		}
 		try {
+			// The engine splits vocabulary words with a file the model does not ship:
+			// its own pieces, the earliest merged first.
+			let guided = {};
+			if (request.vocabulary) {
+				scratch = mkdtempSync(path.join(tmpdir(), "gentle-voice-"));
+				const bpeVocab = path.join(scratch, "bpe.vocab");
+				const pieces = readFileSync(fromModel("tokens"), "utf8").split("\n").map((line) => /^(\S+) (\d+)$/.exec(line)).filter((match) => match && !/^<.*>$/.test(match[1]));
+				writeFileSync(bpeVocab, pieces.map(([, piece, id]) => `${piece}\t-${id}\n`).join(""), { mode: 0o600 });
+				guided = { modelingUnit: "bpe", bpeVocab };
+			}
 			return await asr.OfflineRecognizer.createAsync({
 				featConfig: { sampleRate: TARGET_RATE, featureDim: 80 },
 				modelConfig: {
@@ -520,10 +535,15 @@ class WorkerSession {
 					numThreads: request.numThreads,
 					provider: "cpu",
 					modelType: "nemo_transducer",
+					...guided,
 				},
+				// More weight than this starts to break ordinary words.
+				...(request.vocabulary ? { decodingMethod: "modified_beam_search", maxActivePaths: 4, hotwordsScore: 1.5 } : {}),
 			});
 		} catch {
 			fail("model-load");
+		} finally {
+			if (scratch) rmSync(scratch, { recursive: true, force: true });
 		}
 	}
 
@@ -587,7 +607,7 @@ class WorkerSession {
 		if (this.state === "ended") fail("decode");
 		let text;
 		try {
-			const stream = this.recognizer.createStream();
+			const stream = this.recognizer.createStream(this.request.vocabulary?.join("/"));
 			stream.acceptWaveform({ sampleRate: TARGET_RATE, samples });
 			text = (await this.recognizer.decodeAsync(stream))?.text;
 		} catch {

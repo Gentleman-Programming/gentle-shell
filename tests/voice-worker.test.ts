@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
@@ -95,7 +95,7 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 	const raw: string[] = [];
 	const loaded: string[] = [];
 	const streams: FakeStream[] = [];
-	const recognizers: Array<{ config: any; waves: Array<{ sampleRate: number; samples: Float32Array }>; decodes: number }> = [];
+	const recognizers: Array<{ config: any; waves: Array<{ sampleRate: number; samples: Float32Array }>; decodes: number; hotwords: Array<string | undefined>; pieces: string | undefined }> = [];
 	// Native work in flight: the worker may never have two loads or decodes at once.
 	const native = { inFlight: 0, most: 0 };
 	const asNative = async <T>(work: () => Promise<T>) => {
@@ -122,11 +122,16 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 		config: any;
 		waves: Array<{ sampleRate: number; samples: Float32Array }> = [];
 		decodes = 0;
+		hotwords: Array<string | undefined> = [];
+		pieces: string | undefined;
 		constructor(config: unknown) {
 			this.config = config;
+			const { bpeVocab } = (config as any).modelConfig;
+			if (bpeVocab) this.pieces = readFileSync(bpeVocab, "utf8");
 			recognizers.push(this);
 		}
-		createStream() {
+		createStream(hotwords?: string) {
+			this.hotwords.push(hotwords);
 			const stream = {
 				samples: new Float32Array() as Float32Array,
 				acceptWaveform: (wave: { sampleRate: number; samples: Float32Array }) => {
@@ -1164,6 +1169,39 @@ test("a warm Desktop worker still rejects a changed model before decoding again"
 	assert.equal(h.messages.at(-1)!.code, "model-invalid");
 	assert.deepEqual(h.streams.map(stream => stream.closes), [1, 1]);
 	assert.equal(h.recognizers[0]!.decodes, 1);
+});
+
+test("the vocabulary guides each decode, and changing it reloads the recognizer", async (t) => {
+	const h = harness(t);
+	const tokens = "<unk> 0\n<|es|> 1\n▁en 2\ngram 3\n";
+	writeFileSync(join(h.paths.modelRoot, "tokens.txt"), tokens);
+	h.paths.modelFiles.tokens = { name: "tokens.txt", size: Buffer.byteLength(tokens), sha256: createHash("sha256").update(tokens).digest("hex") };
+	const start = (vocabulary?: string[]) => startRequest(h.paths, { type: "start-desktop", ...(vocabulary ? { vocabulary } : {}) });
+	for (const [take, vocabulary] of [undefined, ["engram", "Gentle Shell"], ["engram", "Gentle Shell"], ["codegraph"]].entries()) {
+		h.send(start(vocabulary));
+		await h.waitFor(() => h.types().filter((type) => type === "recording").length === take + 1);
+		h.streams[take]!.options.onData(interleaved(6000, 2, () => 1000));
+		h.send({ schema: SCHEMA, type: "stop" });
+		await h.waitFor(() => h.types().filter((type) => type === "result").length === take + 1);
+	}
+	assert.deepEqual(h.recognizers.map(({ hotwords }) => hotwords), [[undefined], ["engram/Gentle Shell", "engram/Gentle Shell"], ["codegraph"]]);
+	const [plain, guided] = h.recognizers;
+	assert.equal(plain!.config.decodingMethod, undefined);
+	assert.equal(guided!.config.decodingMethod, "modified_beam_search");
+	assert.equal(guided!.config.modelConfig.modelingUnit, "bpe");
+	assert.equal(guided!.pieces, "▁en\t-2\ngram\t-3\n");
+	assert.equal(existsSync(guided!.config.modelConfig.bpeVocab), false, "the scratch file is gone");
+	h.input.emit("end");
+	await h.done;
+});
+
+test("a vocabulary the engine cannot take is refused", async (t) => {
+	for (const vocabulary of [[], ["a/b"], ["a:9"], ["a\nb"], [7], "engram", Array(101).fill("a")]) {
+		const h = harness(t);
+		h.send(startRequest(h.paths, { vocabulary }));
+		await h.done;
+		assert.equal(h.messages.at(-1)!.code, "invalid-request", JSON.stringify(vocabulary));
+	}
 });
 
 test("Desktop opens each take separately but constructs one recognizer", async (t) => {

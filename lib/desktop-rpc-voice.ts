@@ -13,7 +13,7 @@ import type { DesktopRpcOutcome } from "./desktop-rpc.ts";
 import { installVoiceModel, installVoiceRuntime, readVoiceStatus, type VoiceInstallProgress } from "./voice-install.ts";
 import { diagnoseVoicePlatform, readVoicePlatformProbe, type VoicePlatformProbe } from "./voice-platform.ts";
 import { createVoiceSession, VoiceSessionError, type VoiceSession, type VoiceSessionOptions } from "./voice-session.ts";
-import { readVoiceMaxRecordingMinutes, type VoiceSettingsOptions } from "./voice-settings.ts";
+import { readVoiceMaxRecordingMinutes, readVoiceVocabulary, type VoiceSettingsOptions } from "./voice-settings.ts";
 import type { VoiceTarget } from "./voice-artifacts.ts";
 
 export const DESKTOP_VOICE_METHODS = ["voice_status", "voice_install", "voice_start", "voice_stop", "voice_cancel"] as const;
@@ -305,6 +305,7 @@ export class DesktopVoiceBridge {
 			env: this.options.env,
 			maxRecordingMs: minutes * 60_000,
 			stopOnSilence: true,
+			vocabulary: () => readVoiceVocabulary({ env: this.options.env }),
 			onPartial: (text) => {
 				if (this.session !== session || this.stopping) return;
 				this.pendingPartial = text;

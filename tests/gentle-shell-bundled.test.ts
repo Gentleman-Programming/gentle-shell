@@ -143,7 +143,7 @@ test("bundledChildEnv keeps the user's environment and adds only the bundled Pi,
 	// GENTLE_PI_CONFIG_HOME stays the user's: gentle-pi derives its bundled config
 	// folder from the prefix, and Gentle AI 4.0.0 reads that variable as a parent.
 	assert.deepEqual(env, { PATH: user.PATH, NODE_OPTIONS: user.NODE_OPTIONS, npm_config_registry: user.npm_config_registry, npm_config_prefix: user.npm_config_prefix,
-		GENTLE_PI_CONFIG_HOME: user.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_PI: "/g/node /g/cli.js", PI_SKIP_VERSION_CHECK: "1", GENTLE_SHELL_PREFIX: "/g",
+		GENTLE_PI_CONFIG_HOME: user.GENTLE_PI_CONFIG_HOME, GENTLE_PI_AGENTS_PI: "/g/node --use-system-ca /g/cli.js", PI_SKIP_VERSION_CHECK: "1", GENTLE_SHELL_PREFIX: "/g",
 		ENGRAM_BIN: "/g/runtime/engram-3.5.2/engram" });
 	// The subagent runner splits that variable on whitespace: a spaced path falls
 	// back to its own default, the running node and cli.js.
@@ -334,9 +334,9 @@ const FAKE_PI = [
 	" if (index < 0) packages.push(args[1]); else packages[index] = typeof packages[index] === 'string' ? args[1] : {...packages[index], source:args[1]}; settings.packages = packages; writeFileSync(path, JSON.stringify(settings)); }",
 	"}",
 	"if (args.includes('--version')) { console.log('1.2.0'); process.exit(0); }",
-	"const pick = ['PATH', 'GENTLE_SHELL_PI', 'GENTLE_PI_AGENTS_PI', 'PI_SKIP_VERSION_CHECK', 'npm_config_prefix', 'npm_config_registry', 'NODE_OPTIONS', 'PI_CODING_AGENT_DIR',",
+	"const pick = ['PATH', 'GENTLE_SHELL_PI', 'GENTLE_PI_AGENTS_PI', 'PI_SKIP_VERSION_CHECK', 'npm_config_prefix', 'npm_config_registry', 'NODE_OPTIONS', 'NODE_USE_SYSTEM_CA', 'PI_CODING_AGENT_DIR',",
 	"\t'GENTLE_SHELL_PREFIX', 'GENTLE_PI_CONFIG_HOME', 'ENGRAM_BIN', 'ENGRAM_URL', 'ENGRAM_SERVER_MODE', 'ENGRAM_SOCKET', 'ENGRAM_STARTUP_POLICY', 'ENGRAM_STARTUP_NOTICE', 'GENTLE_AI_HOME', 'GENTLE_AI_PI_CONFIG_DIR', 'GENTLE_AI_ENGRAM_BIN', 'GENTLE_AI_NO_SELF_UPDATE', 'GH_TOKEN', 'ENGRAM_NO_UPDATE_CHECK'];",
-	"console.log(JSON.stringify({ cli: process.argv[1], args, env: Object.fromEntries(pick.map((k) => [k, process.env[k]])) }));",
+	"console.log(JSON.stringify({ cli: process.argv[1], execArgv: process.execArgv, args, env: Object.fromEntries(pick.map((k) => [k, process.env[k]])) }));",
 ].join("\n");
 const READY_COMPATIBILITY = { revision: 1, source: "active", status: "ready", offline_automatic_opening_authorized: false, active_reuse_authorized: true,
 	instance_id: "0123456789abcdef0123456789abcdef", runtime_id: "a".repeat(32), capability: "startup-verified-store-v1" };
@@ -1076,7 +1076,11 @@ test("the bundled launcher runs only its version's Pi, with the user's environme
 	assert.deepEqual(seen.args, ["list"]);
 	assert.equal(seen.env.GENTLE_SHELL_PI, undefined);
 	assert.equal(seen.env.PI_SKIP_VERSION_CHECK, "1");
-	assert.equal(seen.env.GENTLE_PI_AGENTS_PI, `${process.execPath} ${seen.cli}`);
+	// Pi and its subagents trust the certificates the system trusts, through a
+	// Node option of their own: NODE_OPTIONS stays the user's (below).
+	assert.deepEqual(seen.execArgv, ["--use-system-ca"]);
+	assert.equal(seen.env.GENTLE_PI_AGENTS_PI, `${process.execPath} --use-system-ca ${seen.cli}`);
+	assert.equal(seen.env.NODE_USE_SYSTEM_CA, undefined);
 	// S9: what the agent runs in the user's projects sees the user's tools and settings.
 	assert.equal(seen.env.PATH, prefix.env.PATH);
 	assert.equal(seen.env.NODE_OPTIONS, prefix.env.NODE_OPTIONS);

@@ -1505,6 +1505,12 @@ test("piCommand reuses an existing pi entry point and falls back when it disappe
 	assert.deepEqual(piCommand({ ...proc, argv: [] }, () => true), { command: "pi", args: [] });
 });
 
+test("piCommand keeps the running pi's --use-system-ca and no other Node option", () => {
+	const proc = { execPath: "/bin/node", execArgv: ["--inspect", "--use-system-ca"], argv: ["/bin/node", "/x/dist/cli.js"], env: {} };
+	assert.deepEqual(piCommand(proc, () => true), { command: "/bin/node", args: ["--use-system-ca", "/x/dist/cli.js"] });
+	assert.deepEqual(piCommand({ ...proc, execArgv: ["--inspect"] }, () => true), { command: "/bin/node", args: ["/x/dist/cli.js"] });
+});
+
 test("piCommand honors the override without checking its entry", () => {
 	const proc = { execPath: "/bin/node", argv: ["/bin/node", "/x/dist/cli.js"], env: { GENTLE_PI_AGENTS_PI: " /bin/node /override/cli.js " } };
 	assert.deepEqual(piCommand(proc, () => { assert.fail("override must bypass the existence check"); }), { command: "/bin/node", args: ["/override/cli.js"] });

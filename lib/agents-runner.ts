@@ -199,6 +199,7 @@ export interface TaskRequest {
 
 interface ProcessLike {
 	execPath: string;
+	execArgv?: string[];
 	argv: string[];
 	env: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
@@ -605,7 +606,11 @@ export function piCommand(
 		return { command, args };
 	}
 	const entry = proc.argv[1];
-	if (entry && /(^|[\\/])cli\.js$/.test(entry) && exists(entry)) return { command: proc.execPath, args: [entry] };
+	if (entry && /(^|[\\/])cli\.js$/.test(entry) && exists(entry)) {
+		// A bundled Pi trusts the system's certificates through this option (#3963).
+		const systemCa = proc.execArgv?.includes("--use-system-ca") ? ["--use-system-ca"] : [];
+		return { command: proc.execPath, args: [...systemCa, entry] };
+	}
 	const isWin32 = proc.platform !== undefined
 		? proc.platform === "win32"
 		: (proc === process ? process.platform === "win32" : /^[a-zA-Z]:\\/i.test(proc.execPath) || /\\/.test(proc.execPath));

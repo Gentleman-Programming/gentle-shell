@@ -846,7 +846,7 @@ posixTest("ensureLauncher writes bin/gentle-shell that execs our Node with the c
 	const entry = join(layout.current, "node_modules/gentle-pi/bin/gentle-shell.mjs");
 	assert.equal(text, ["#!/bin/sh", "# gentle-shell bundled launcher (generated; do not edit)", `if [ ! -f ${quote(entry)} ]; then`,
 		"\techo 'gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again.' >&2", "\texit 1", "fi",
-		`exec ${quote(layout.node)} ${quote(entry)} "$@"`, ""].join("\n"));
+		`exec ${quote(layout.node)} --use-system-ca ${quote(entry)} "$@"`, ""].join("\n"));
 	assert.equal(lstatSync(layout.launcher).mode & 0o777, 0o755);
 	// Without an active version it says so; with one it passes every argument and the exit code.
 	const missing = spawnSync(layout.launcher, ["x"], { encoding: "utf8" });
@@ -857,7 +857,7 @@ posixTest("ensureLauncher writes bin/gentle-shell that execs our Node with the c
 	writeFileSync(join(layout.versions, "v", "node_modules/gentle-pi/bin/gentle-shell.mjs"), "");
 	symlinkSync("versions/v", layout.current);
 	const ran = spawnSync(layout.launcher, ["a b", "$HOME", "'"], { encoding: "utf8" });
-	assert.deepEqual([ran.status, ran.stdout], [7, `${entry}|a b|$HOME|'|`]);
+	assert.deepEqual([ran.status, ran.stdout], [7, `--use-system-ca|${entry}|a b|$HOME|'|`]);
 	ensureLauncher(layout);
 	writeFileSync(layout.launcher, "#!/bin/sh\necho user\n");
 	assert.throws(() => ensureLauncher(layout), /Conflicting launcher/);
@@ -870,7 +870,7 @@ test("ensureLauncher text for Windows reads the current pointer file", async () 
 	assert.equal(launcherText(layout), ["@echo off", "rem gentle-shell bundled launcher (generated; do not edit)", "setlocal DisableDelayedExpansion",
 		'set "GENTLE_SHELL_CURRENT="', 'if exist "%~dp0..\\current" set /p GENTLE_SHELL_CURRENT=<"%~dp0..\\current"',
 		"if not defined GENTLE_SHELL_CURRENT goto missing", `if not exist "${entry}" goto missing`,
-		`"%~dp0..\\runtime\\node-${NODE}\\node.exe" "${entry}" %*`, "exit /b %errorlevel%", ":missing",
+		`"%~dp0..\\runtime\\node-${NODE}\\node.exe" --use-system-ca "${entry}" %*`, "exit /b %errorlevel%", ":missing",
 		">&2 echo gentle-shell: no active Gentle Shell version; run the Gentle Shell installer again.", "exit /b 1", ""].join("\r\n"));
 });
 

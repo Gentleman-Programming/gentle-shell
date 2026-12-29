@@ -2250,7 +2250,7 @@ async function main() {
 		// S8: only the version's own Pi, never GENTLE_SHELL_PI, an adjacent fallback or PATH.
 		const pi = bundledPi(bundled, { platform: process.platform, fs: bundledFs });
 		if (!pi.ok) fail(pi.message, 1);
-		runtime = { kind: "bundled", command: process.execPath, args: [pi.cli], version: pi.version };
+		runtime = { kind: "bundled", command: process.execPath, args: ["--use-system-ca", pi.cli], version: pi.version };
 		bundledInstall = bundled;
 		bundledCli = pi.cli;
 		bundledMemory = engramQuiet ? { policy: "disabled", notice: ENGRAM_RECOVERY_NOTICE } : await classifyBundledMemory();

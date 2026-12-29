@@ -3589,7 +3589,7 @@ export default function gentleShell(pi: ExtensionAPI, env: NodeJS.ProcessEnv = p
 				preview: () => {
 					const current = tpsPolicy();
 					return { title: "TPS usage notification · end-of-run summary", sample: enabled
-						? `Shows one info line after each agent run: "TPS 410.0 tok/s. out …, cache r/w …, total …, 2.5s".${current.malformed ? " The saved file is malformed; saving replaces it." : ""}`
+						? `Shows one info line after each agent run: "TPS 410.0 tok/s. out …, cache r/w …, total …, 2.5s · 2026-12-27 07:49".${current.malformed ? " The saved file is malformed; saving replaces it." : ""}`
 						: "Hides the per-run token/latency summary; nothing else changes." };
 				},
 				action: async () => {

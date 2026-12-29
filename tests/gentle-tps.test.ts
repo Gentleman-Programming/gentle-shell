@@ -14,7 +14,12 @@ function assistant(usage: Partial<Usage>) {
 }
 
 const smallUsage = { input: 7, output: 20, cacheRead: 3, cacheWrite: 2, totalTokens: 32 };
-const smallNotification = `TPS 20.0 tok/s. out ${(20).toLocaleString()}, in ${(7).toLocaleString()}, cache r/w ${(3).toLocaleString()}/${(2).toLocaleString()}, total ${(32).toLocaleString()}, 1.0s`;
+const stamp = (finishedAtMs: number) => {
+	const at = new Date(finishedAtMs);
+	const two = (value: number) => String(value).padStart(2, "0");
+	return `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`;
+};
+const smallNotification = (finishedAtMs: number) => `TPS 20.0 tok/s. out ${(20).toLocaleString()}, in ${(7).toLocaleString()}, cache r/w ${(3).toLocaleString()}/${(2).toLocaleString()}, total ${(32).toLocaleString()}, 1.0s · ${stamp(finishedAtMs)}`;
 
 function harness(t: TestContext) {
 	let now = 0;
@@ -60,7 +65,7 @@ test("reports aggregate assistant usage over the whole agent run", (t) => {
 	]);
 	// Number formatting follows the host locale, just like the existing notification.
 	assert.deepEqual(h.notifications, [{
-		message: `TPS 410.0 tok/s. out ${(1_025).toLocaleString()}, in ${(1_750).toLocaleString()}, cache r/w ${(4_100).toLocaleString()}/${(50).toLocaleString()}, total ${(6_925).toLocaleString()}, 2.5s`,
+		message: `TPS 410.0 tok/s. out ${(1_025).toLocaleString()}, in ${(1_750).toLocaleString()}, cache r/w ${(4_100).toLocaleString()}/${(50).toLocaleString()}, total ${(6_925).toLocaleString()}, 2.5s · ${stamp(2_500)}`,
 		type: "info",
 	}]);
 });
@@ -71,14 +76,14 @@ test("ignores an end without a start and consumes a successful end once", (t) =>
 	assert.deepEqual(h.notifications, []);
 	h.start(2_000);
 	h.end(3_000, [assistant(smallUsage)]);
-	assert.deepEqual(h.notifications, [{ message: smallNotification, type: "info" }]);
+	assert.deepEqual(h.notifications, [{ message: smallNotification(3_000), type: "info" }]);
 	h.end(4_000, [assistant({ ...smallUsage, output: 200 })]);
-	assert.deepEqual(h.notifications, [{ message: smallNotification, type: "info" }]);
+	assert.deepEqual(h.notifications, [{ message: smallNotification(3_000), type: "info" }]);
 	h.start(5_000);
 	h.end(7_000, [assistant(smallUsage)]);
 	assert.deepEqual(h.notifications, [
-		{ message: smallNotification, type: "info" },
-		{ message: `TPS 10.0 tok/s. out ${(20).toLocaleString()}, in ${(7).toLocaleString()}, cache r/w ${(3).toLocaleString()}/${(2).toLocaleString()}, total ${(32).toLocaleString()}, 2.0s`, type: "info" },
+		{ message: smallNotification(3_000), type: "info" },
+		{ message: `TPS 10.0 tok/s. out ${(20).toLocaleString()}, in ${(7).toLocaleString()}, cache r/w ${(3).toLocaleString()}/${(2).toLocaleString()}, total ${(32).toLocaleString()}, 2.0s · ${stamp(7_000)}`, type: "info" },
 	]);
 });
 
@@ -93,7 +98,7 @@ test("suppresses headless runs and consumes their ends", (t) => {
 	assert.deepEqual(h.notifications, []);
 	h.start(4_000);
 	h.end(5_000, [assistant(smallUsage)]);
-	assert.deepEqual(h.notifications, [{ message: smallNotification, type: "info" }]);
+	assert.deepEqual(h.notifications, [{ message: smallNotification(5_000), type: "info" }]);
 });
 
 test("suppresses nonpositive elapsed time and consumes the end", (t) => {
@@ -123,7 +128,7 @@ test("a new start replaces the previous start time", (t) => {
 	h.start(1_000);
 	h.start(3_000);
 	h.end(4_000, [assistant(smallUsage)]);
-	assert.deepEqual(h.notifications, [{ message: smallNotification, type: "info" }]);
+	assert.deepEqual(h.notifications, [{ message: smallNotification(4_000), type: "info" }]);
 });
 
 function withConfigHome(t: test.TestContext): string {
@@ -152,7 +157,7 @@ test("the policy is reread every run: a later flip applies without reload", (t) 
 	const h = harness(t);
 	h.start(0);
 	h.end(1_000, [assistant(smallUsage)]);
-	assert.deepEqual(h.notifications, [{ message: smallNotification, type: "info" }]);
+	assert.deepEqual(h.notifications, [{ message: smallNotification(1_000), type: "info" }]);
 	writeTpsSettings({ enabled: false }, { gentlePiConfigHome: home });
 	h.notifications.length = 0;
 	h.start(2_000);
@@ -161,7 +166,7 @@ test("the policy is reread every run: a later flip applies without reload", (t) 
 	writeTpsSettings({ enabled: true }, { gentlePiConfigHome: home });
 	h.start(4_000);
 	h.end(5_000, [assistant(smallUsage)]);
-	assert.deepEqual(h.notifications, [{ message: smallNotification, type: "info" }]);
+	assert.deepEqual(h.notifications, [{ message: smallNotification(5_000), type: "info" }]);
 });
 
 test("a missing or malformed policy keeps the notification (fail open)", (t) => {
@@ -170,11 +175,11 @@ test("a missing or malformed policy keeps the notification (fail open)", (t) => 
 	// Missing file
 	h.start(0);
 	h.end(1_000, [assistant(smallUsage)]);
-	assert.deepEqual(h.notifications, [{ message: smallNotification, type: "info" }]);
+	assert.deepEqual(h.notifications, [{ message: smallNotification(1_000), type: "info" }]);
 	h.notifications.length = 0;
 	// Malformed file
 	writeFileSync(join(home, "tps.json"), "{oops", "utf8");
 	h.start(2_000);
 	h.end(3_000, [assistant(smallUsage)]);
-	assert.deepEqual(h.notifications, [{ message: smallNotification, type: "info" }]);
+	assert.deepEqual(h.notifications, [{ message: smallNotification(3_000), type: "info" }]);
 });

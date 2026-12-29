@@ -71,6 +71,9 @@ const CUT_WINDOW_SECONDS = 0.2;
 // much later than the previous one ended starts after a gap.
 const GAP_MARK = "…";
 const GAP_NS = 100_000_000n;
+const MICROPHONE_REQUESTS = ["list-microphones", "test-microphone"];
+// A test nobody stops closes the microphone by itself.
+const MICROPHONE_TEST_MS = 60_000;
 const SAFE_SEGMENT = /^[A-Za-z0-9@_][A-Za-z0-9._@+-]*$/;
 // Integer formats are scaled to [-1, 1]; unsigned formats are centred first.
 const SAMPLE_FORMATS = {
@@ -101,23 +104,40 @@ const hasExactKeys = (value, keys) => isRecord(value) && Object.keys(value).leng
 const isSafeRelative = (value) => typeof value === "string" && value.split("/").every((segment) => segment !== "." && segment !== ".." && SAFE_SEGMENT.test(segment));
 // Mirrors lib/voice-settings.ts: "/" and ":" separate and weigh the engine's hotwords.
 const isVocabulary = (value) => Array.isArray(value) && value.length > 0 && value.length <= 100 && value.every((word) => typeof word === "string" && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .'+#_-]{0,39}$/u.test(word));
+// Mirrors lib/voice-settings.ts.
+const isMicrophoneId = (value) => typeof value === "string" && /^[^\p{Cc}]{1,512}$/u.test(value);
 const isInteger = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 
+function checkRuntimeRequest(runtime) {
+	if (!hasExactKeys(runtime, ["root", "files"]) || typeof runtime.root !== "string" || !path.isAbsolute(runtime.root)) fail("invalid-request");
+	const { files } = runtime;
+	if (!Array.isArray(files) || files.length > MAX_TREE_ENTRIES || !files.every(isSafeRelative)) fail("invalid-request");
+	if (!files.includes(SHERPA_ENTRY) || !files.includes(CPAL_ENTRY)) fail("invalid-request");
+}
+
+// Listing the microphones, or testing one: neither needs a model.
+function parseMicrophoneRequest(message) {
+	const keys = ["schema", "type", "target", "runtime"];
+	if (message.type === "test-microphone" && isMicrophoneId(message.microphone)) keys.push("microphone");
+	if (!hasExactKeys(message, keys) || message.schema !== SCHEMA || !TARGETS.includes(message.target)) fail("invalid-request");
+	checkRuntimeRequest(message.runtime);
+	return message;
+}
+
 function parseStart(message) {
+	if (MICROPHONE_REQUESTS.includes(message?.type)) return parseMicrophoneRequest(message);
 	const baseKeys = ["schema", "type", "target", "maxRecordingMs", "numThreads", "runtime", "model"];
 	for (const key of ["partials", "stopOnSilence"]) {
 		if (typeof message?.[key] === "boolean") baseKeys.push(key);
 	}
 	if (isVocabulary(message?.vocabulary)) baseKeys.push("vocabulary");
+	if (isMicrophoneId(message?.microphone)) baseKeys.push("microphone");
 	if (!hasExactKeys(message, baseKeys)) fail("invalid-request");
 	if (message.schema !== SCHEMA || !["start", "start-desktop"].includes(message.type) || !TARGETS.includes(message.target)) fail("invalid-request");
 	if (!isInteger(message.maxRecordingMs, 1000, 600000) || !isInteger(message.numThreads, 1, 8)) fail("invalid-request");
 	const { runtime, model } = message;
-	if (!hasExactKeys(runtime, ["root", "files"]) || !hasExactKeys(model, ["root", "files"])) fail("invalid-request");
-	if (typeof runtime.root !== "string" || !path.isAbsolute(runtime.root) || typeof model.root !== "string" || !path.isAbsolute(model.root)) fail("invalid-request");
-	const runtimeFiles = runtime.files;
-	if (!Array.isArray(runtimeFiles) || runtimeFiles.length > MAX_TREE_ENTRIES || !runtimeFiles.every(isSafeRelative)) fail("invalid-request");
-	if (!runtimeFiles.includes(SHERPA_ENTRY) || !runtimeFiles.includes(CPAL_ENTRY)) fail("invalid-request");
+	if (!hasExactKeys(model, ["root", "files"]) || typeof model.root !== "string" || !path.isAbsolute(model.root)) fail("invalid-request");
+	checkRuntimeRequest(runtime);
 	if (!hasExactKeys(model.files, MODEL_ROLES)) fail("invalid-request");
 	for (const role of MODEL_ROLES) {
 		const file = model.files[role];
@@ -189,6 +209,16 @@ async function validateModel(model, uid, openRead, signal) {
 		const pin = model.files[role];
 		const digest = await sha256(openRead, path.join(model.root, pin.name), signal).catch(() => fail("model-invalid"));
 		if (digest !== pin.sha256) fail("model-invalid");
+	}
+}
+
+function listMicrophones(convenience) {
+	try {
+		return convenience.getDevices()
+			.filter((device) => device.supportsInput && isMicrophoneId(device.deviceId) && isMicrophoneId(device.name))
+			.map((device) => ({ id: device.deviceId, name: device.name, default: device.isDefaultInput === true }));
+	} catch {
+		return fail("no-input-device");
 	}
 }
 
@@ -393,6 +423,8 @@ class WorkerSession {
 		// Live partials (S3): decoding while recording, only when the parent
 		// asked for them.
 		this.partials = false;
+		// A microphone test reports the level and nothing else.
+		this.testing = false;
 		this.recognizer = undefined;
 		this.partialTimer = undefined;
 		// The live pass in flight, if any; never rejects.
@@ -445,6 +477,7 @@ class WorkerSession {
 		if (!hasExactKeys(message, ["schema", "type"]) || message.schema !== SCHEMA) fail("invalid-request");
 		if (message.type === "cancel") return this.end(undefined);
 		if (message.type === "stop") {
+			if (this.testing) return this.end(undefined);
 			if (this.state === "recording") return this.transcribe();
 			if (this.state === "loading") fail("invalid-request");
 			return undefined;
@@ -487,7 +520,9 @@ class WorkerSession {
 		} catch {
 			fail("runtime-load");
 		}
-		await this.openCapture(cpal?.convenience, request.maxRecordingMs);
+		if (request.type === "list-microphones") return this.end({ type: "microphones", microphones: listMicrophones(cpal?.convenience) });
+		this.testing = request.type === "test-microphone";
+		await this.openCapture(cpal?.convenience, this.testing ? MICROPHONE_TEST_MS : request.maxRecordingMs);
 	}
 
 	// Starts in the same step that enters recording, so no stop can see a
@@ -549,16 +584,22 @@ class WorkerSession {
 
 	async openCapture(convenience, maxRecordingMs) {
 		if (!isRecord(convenience)) fail("runtime-load");
-		let device;
-		try {
-			device = convenience.getDefaultInputDevice();
-		} catch {
-			fail("no-input-device");
+		const chosen = this.request.microphone;
+		let deviceId = chosen;
+		if (chosen !== undefined) {
+			// Never another one in its place: the user has to know who is listening.
+			if (!listMicrophones(convenience).some((microphone) => microphone.id === chosen)) fail("microphone-missing");
+		} else {
+			try {
+				deviceId = convenience.getDefaultInputDevice().deviceId;
+			} catch {
+				fail("no-input-device");
+			}
+			if (typeof deviceId !== "string" || deviceId.length === 0) fail("no-input-device");
 		}
-		if (!isRecord(device) || typeof device.deviceId !== "string" || device.deviceId.length === 0) fail("no-input-device");
 		let config;
 		try {
-			config = chooseInputConfig(convenience, device.deviceId);
+			config = chooseInputConfig(convenience, deviceId);
 		} catch (error) {
 			throw error instanceof WorkerFailure ? error : new WorkerFailure("unsupported-input");
 		}
@@ -567,7 +608,7 @@ class WorkerSession {
 		try {
 			// The native layer holds the stream weakly; this session keeps it alive.
 			this.stream = await convenience.createInputStream({
-				deviceId: device.deviceId,
+				deviceId,
 				config,
 				onData: (data, info) => this.onData(data, info),
 				// A buffer underrun or overrun, or a full callback queue, drops some
@@ -589,6 +630,7 @@ class WorkerSession {
 		if (this.state !== "loading") return this.closeStream();
 		this.state = "recording";
 		this.send({ type: "recording" });
+		if (this.testing) return;
 		this.verifyModel();
 		if (this.partials) {
 			this.modelVerified.then(() => this.schedulePartial()).catch(() => {});
@@ -688,12 +730,13 @@ class WorkerSession {
 		if (this.state !== "recording" || !ArrayBuffer.isView(data)) return;
 		const reason = this.recorder.append(data, info?.captureTimeNs);
 		if (reason) {
+			if (this.testing) return void this.end(undefined);
 			this.truncated = reason === "limit";
 			void this.transcribe().catch((error) => this.fail(error));
 			return;
 		}
 		const { level } = this.recorder.voice;
-		if (this.partials && level !== this.lastLevel) {
+		if ((this.partials || this.testing) && level !== this.lastLevel) {
 			this.lastLevel = level;
 			this.send({ type: "level", level });
 		}

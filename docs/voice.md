@@ -50,6 +50,15 @@ session directly — the TUI command and its push-to-talk are not involved.
 | `voice_start` | Answers `{ ok: true }` immediately after the synchronous checks; the microphone opens in the background. Wait for `voice_update` with `recording: true` before speaking. A failure carries an error code instead. Refuses `not_installed`, `already_recording`, `voice_unavailable`. |
 | `voice_stop` | Answers `{ ok: true }` immediately (ends recording); the transcript arrives later in a `voice_update` event as `transcript: { text, truncated }`, or the failure as `error: "no_speech" | "decode_failed"`. Refuses `not_recording`. |
 | `voice_cancel` | Discards the recording and releases the local worker, including an idle one. |
+| `voice_settings` | `{ installed, microphone, microphones, vocabulary, vocabulary_limit }`. `microphone` is the chosen `{ id, name }`, connected or not, or null for the system default. `microphones` is null until a first listing finished; a new one starts with each call and arrives in `voice_microphone`. |
+| `voice_set_settings` | Saves either `{ microphone }` (`{ id, name }` or null) or `{ vocabulary }` (the whole list) and answers like `voice_settings`. Anything it cannot save as sent is `invalid_request`. |
+| `voice_test_start` | Opens the chosen microphone to show its level; no audio is kept and no model is loaded. Closes by itself after a minute, and when a dictation starts. Refuses `not_installed`, `already_recording`. |
+| `voice_test_stop` | Closes the microphone test, if one is running. |
+
+The `voice_microphone` event carries `{ microphones, testing, level, error }`: the
+list, whether a test has the microphone open, its level from 0 to 10, and why a
+listing or test failed (`microphones_failed`, `microphone_missing`,
+`no_microphone`, `capture_failed`).
 
 **Desktop dictation stops after 15 consecutive seconds of quiet**, even if you
 haven't started speaking. Speaking again before then restarts the countdown.
@@ -106,11 +115,20 @@ settles. The transcription timeout is unchanged.
 Ten minutes is the supported setting ceiling, not a verified capture or
 transcription duration on real hardware.
 
+## Microphone
+
+Dictation records from the system's default microphone. The desktop app's
+Dictation page can choose another one, saved as `microphone` (`id` and `name`)
+in the same `voice-settings.json`; terminal dictation uses it too. If the
+chosen microphone is not connected, dictation reports `microphone_missing`
+instead of recording from a different one. A Gentle Shell older than this
+setting ignores the whole file while `microphone` or `vocabulary` is in it.
+
 ## Vocabulary
 
 Names and technical terms the model does not know come out as similar common
-words. List them in `vocabulary`, in the same `voice-settings.json`, written the
-way you want to read them:
+words. List them in the desktop app's Dictation page, or in `vocabulary`, in the
+same `voice-settings.json`, written the way you want to read them:
 
 ```json
 {
@@ -123,8 +141,7 @@ way you want to read them:
 Up to 100 entries of 40 characters at most, made of letters, digits, spaces and
 `. ' + # _ -`; anything else is skipped. Changes apply when the next recording
 starts, which loads the model again. The list makes a word more likely, it does
-not force it. A Gentle Shell older than this setting ignores the whole file while
-`vocabulary` is in it.
+not force it.
 
 ## Push-to-talk (hold Space)
 

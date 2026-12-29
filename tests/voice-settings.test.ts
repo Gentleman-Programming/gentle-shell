@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after } from "node:test";
 import test from "node:test";
-import { parseVoiceSettingsFile, readVoiceMaxRecordingMinutes, readVoicePushToTalk, readVoiceVocabulary, VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA, writeVoicePushToTalk } from "../lib/voice-settings.ts";
+import { parseVoiceSettingsFile, readVoiceMaxRecordingMinutes, readVoicePushToTalk, readVoiceVocabulary, VOICE_SETTINGS_FILE, VOICE_SETTINGS_SCHEMA, writeVoicePushToTalk, readVoiceMicrophone, updateVoiceSettings } from "../lib/voice-settings.ts";
 
 // The persisted preferences, in isolated scratch config homes.
 const homes: string[] = [];
@@ -147,4 +147,27 @@ test("the config home follows the environment when no home is given", () => {
 	const home = scratchHome();
 	writeVoicePushToTalk(true, { gentlePiConfigHome: home });
 	assert.equal(readVoicePushToTalk({ env: { GENTLE_PI_CONFIG_HOME: home } }), true);
+});
+
+test("the microphone and the vocabulary are saved one at a time and keep the rest", () => {
+	const options = { gentlePiConfigHome: scratchHome() };
+	const path = join(options.gentlePiConfigHome, VOICE_SETTINGS_FILE);
+	writeFileSync(path, JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true, maxRecordingMinutes: 5, vocabulary: ["engram"] }));
+	assert.equal(readVoiceMicrophone(options), undefined);
+	updateVoiceSettings({ microphone: { id: "wasapi:{1}", name: "Headset" } }, options);
+	updateVoiceSettings({ vocabulary: ["clippy", "Vetácora"] }, options);
+	writeVoicePushToTalk(false, options);
+	assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { schema: VOICE_SETTINGS_SCHEMA, pushToTalk: false, maxRecordingMinutes: 5, vocabulary: ["clippy", "Vetácora"], microphone: { id: "wasapi:{1}", name: "Headset" } });
+	updateVoiceSettings({ microphone: undefined }, options);
+	updateVoiceSettings({ vocabulary: [] }, options);
+	assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { schema: VOICE_SETTINGS_SCHEMA, pushToTalk: false, maxRecordingMinutes: 5 });
+});
+
+test("a malformed microphone falls back to the default and keeps the other settings", () => {
+	const options = { gentlePiConfigHome: scratchHome() };
+	for (const microphone of ["headset", { id: "" }, { id: "a", name: 3 }, { id: "a\nb", name: "x" }, { id: "x".repeat(513), name: "x" }]) {
+		writeFileSync(join(options.gentlePiConfigHome, VOICE_SETTINGS_FILE), JSON.stringify({ schema: VOICE_SETTINGS_SCHEMA, pushToTalk: true, microphone }));
+		assert.equal(readVoiceMicrophone(options), undefined);
+		assert.equal(readVoicePushToTalk(options), true);
+	}
 });

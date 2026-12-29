@@ -65,13 +65,14 @@ function startRequest(paths: Install, overrides: Record<string, unknown> = {}) {
 }
 
 interface FakeStream {
-	options: { config: { sampleRate: number; channels: number; sampleFormat: string }; onData(data: ArrayBufferView, info?: { frames: number; callbackTimeNs: bigint; captureTimeNs: bigint }): void; onError(error: unknown): void; autoStart: boolean };
+	options: { deviceId: string; config: { sampleRate: number; channels: number; sampleFormat: string }; onData(data: ArrayBufferView, info?: { frames: number; callbackTimeNs: bigint; captureTimeNs: bigint }): void; onError(error: unknown): void; autoStart: boolean };
 	closes: number;
 	close(): Promise<void>;
 }
 
 interface FakeOptions {
 	device?: unknown;
+	devices?: unknown;
 	defaults?: { sampleRate: number; channels: number; sampleFormat: string };
 	formats?: string[];
 	loadError?: string;
@@ -110,6 +111,10 @@ function harness(t: test.TestContext, fake: FakeOptions = {}, io: Record<string,
 	let exitCode: number | undefined;
 	const convenience = {
 		getDefaultInputDevice: () => ("device" in fake ? fake.device : { deviceId: "default-input" }),
+		getDevices: () => {
+			if (fake.devices instanceof Error) throw fake.devices;
+			return fake.devices ?? [];
+		},
 		getDefaultInputConfig: () => fake.defaults ?? { sampleRate: 48000, channels: 2, sampleFormat: "i16" },
 		getSupportedFormats: () => fake.formats ?? ["i16"],
 		createInputStream: async (options: FakeStream["options"]) => {
@@ -1224,4 +1229,95 @@ test("Desktop opens each take separately but constructs one recognizer", async (
 	h.input.emit("end");
 	await h.done;
 	assert.equal(h.exitCode(), 0);
+});
+
+// ---- Choosing and testing a microphone (S14) ----
+
+const DEVICES = [
+	{ deviceId: "headset", name: "Headset", supportsInput: true, isDefaultInput: true },
+	{ deviceId: "webcam", name: "Webcam", supportsInput: true, isDefaultInput: false },
+	{ deviceId: "speakers", name: "Speakers", supportsInput: false, isDefaultInput: false },
+	{ deviceId: "", name: "Broken", supportsInput: true, isDefaultInput: false },
+];
+
+const microphoneRequest = (paths: Install, type: string, overrides: Record<string, unknown> = {}) => ({
+	schema: SCHEMA,
+	type,
+	target: "linux-x64",
+	runtime: { root: paths.runtimeRoot, files: [SHERPA_ENTRY, CPAL_ENTRY, NATIVE] },
+	...overrides,
+});
+
+test("lists the microphones without opening one or loading the recognizer", async (t) => {
+	const worker = harness(t, { devices: DEVICES });
+	worker.send(microphoneRequest(worker.paths, "list-microphones"));
+	await worker.done;
+	assert.deepEqual(worker.messages, [{ schema: SCHEMA, type: "microphones", microphones: [{ id: "headset", name: "Headset", default: true }, { id: "webcam", name: "Webcam", default: false }] }]);
+	assert.equal(worker.streams.length, 0);
+	assert.ok(!worker.loaded.some(isSherpa));
+	assert.equal(worker.exitCode(), 0);
+});
+
+test("a failed microphone listing reports its code", async (t) => {
+	const worker = harness(t, { devices: new Error("private detail") });
+	worker.send(microphoneRequest(worker.paths, "list-microphones"));
+	await worker.done;
+	assert.deepEqual(worker.messages, [{ schema: SCHEMA, type: "error", code: "no-input-device" }]);
+});
+
+test("records from the chosen microphone", async (t) => {
+	const worker = harness(t, { devices: DEVICES });
+	worker.send(startRequest(worker.paths, { microphone: "webcam" }));
+	await worker.waitFor(() => worker.types().includes("recording"));
+	assert.equal(worker.streams[0]!.options.deviceId, "webcam");
+	worker.send({ schema: SCHEMA, type: "cancel" });
+	await worker.done;
+});
+
+test("a chosen microphone that is not connected is reported and no other one opens", async (t) => {
+	for (const type of ["start", "test-microphone"]) {
+		const worker = harness(t, { devices: DEVICES });
+		worker.send(type === "start" ? startRequest(worker.paths, { microphone: "gone" }) : microphoneRequest(worker.paths, type, { microphone: "gone" }));
+		await worker.done;
+		assert.deepEqual(worker.messages, [{ schema: SCHEMA, type: "error", code: "microphone-missing" }]);
+		assert.equal(worker.streams.length, 0);
+	}
+});
+
+test("a microphone test reports the level only, then closes on stop without a transcript", async (t) => {
+	const worker = harness(t, { devices: DEVICES, defaults: { sampleRate: 16000, channels: 1, sampleFormat: "f32" }, formats: ["f32"] });
+	worker.send(microphoneRequest(worker.paths, "test-microphone", { microphone: "webcam" }));
+	await worker.waitFor(() => worker.types().includes("recording"));
+	const { onData, deviceId } = worker.streams[0]!.options;
+	assert.equal(deviceId, "webcam");
+	for (let i = 0; i < 5; i++) onData(new Float32Array(1600).fill(0.2));
+	worker.send({ schema: SCHEMA, type: "stop" });
+	await worker.done;
+	assert.deepEqual(worker.types(), ["recording"]);
+	assert.equal(worker.levels.length, 1);
+	assert.equal(worker.streams[0]!.closes, 1);
+	assert.ok(!worker.loaded.some(isSherpa));
+	assert.equal(worker.exitCode(), 0);
+});
+
+test("a forgotten microphone test closes by itself after a minute", async (t) => {
+	const worker = harness(t, { defaults: { sampleRate: 16000, channels: 1, sampleFormat: "f32" }, formats: ["f32"] });
+	worker.send(microphoneRequest(worker.paths, "test-microphone"));
+	await worker.waitFor(() => worker.types().includes("recording"));
+	const { onData } = worker.streams[0]!.options;
+	for (let i = 0; i < 59; i++) onData(new Float32Array(16000));
+	assert.equal(worker.streams[0]!.closes, 0);
+	onData(new Float32Array(16000));
+	await worker.done;
+	assert.equal(worker.streams[0]!.closes, 1);
+	assert.deepEqual(worker.types(), ["recording"]);
+});
+
+test("refuses a microphone request with an unusable id or unknown fields", async (t) => {
+	for (const overrides of [{ microphone: "" }, { microphone: 7 }, { microphone: "a\nb" }, { microphone: "x".repeat(513) }, { extra: 1 }]) {
+		const worker = harness(t, { devices: DEVICES });
+		worker.send(microphoneRequest(worker.paths, "test-microphone", overrides));
+		await worker.done;
+		assert.deepEqual(worker.messages, [{ schema: SCHEMA, type: "error", code: "invalid-request" }]);
+	}
 });

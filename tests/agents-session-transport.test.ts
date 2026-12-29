@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createConnection, createServer, Socket, type Server } from "node:net";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -75,9 +75,22 @@ test("accepts only non-replaceable runtime ancestors", () => {
 	assert.equal(isSafeRuntimeAncestor(ancestor(0o775, 0), "linux"), false, "non-sticky group-writable root ancestor is unsafe");
 	assert.equal(isSafeRuntimeAncestor(ancestor(0o755, foreign), "linux"), false, "foreign-owned ancestor is unsafe on Linux");
 	assert.equal(isSafeRuntimeAncestor(ancestor(0o1777, foreign), "linux"), false, "foreign-owned sticky ancestor is unsafe on Linux");
-	assert.equal(isSafeRuntimeAncestor(ancestor(0o771, 1000), "android"), true, "Android AID_SYSTEM 0771 ancestor (/data, /data/data) is safe");
-	assert.equal(isSafeRuntimeAncestor(ancestor(0o777, 1000), "android"), false, "Android AID_SYSTEM non-sticky world-writable ancestor is unsafe");
-	if (current !== 1000) assert.equal(isSafeRuntimeAncestor(ancestor(0o771, 1000), "linux"), false, "non-root uid 1000 0771 ancestor is rejected outside Android");
+	const originalGetuid = process.getuid;
+	try {
+		// Mock a non-system Android app UID so AID_SYSTEM (1000) exercises the
+		// Android system-owner branch regardless of the host runner's UID.
+		process.getuid = () => 10234;
+		assert.equal(isSafeRuntimeAncestor(ancestor(0o771, 1000), "android"), true, "Android AID_SYSTEM 0771 ancestor (/data, /data/data) is safe for non-system app UID");
+		assert.equal(isSafeRuntimeAncestor(ancestor(0o1777, 1000), "android"), true, "Android AID_SYSTEM sticky ancestor is safe for non-system app UID");
+		assert.equal(isSafeRuntimeAncestor(ancestor(0o777, 1000), "android"), false, "Android AID_SYSTEM non-sticky world-writable ancestor is unsafe");
+		assert.equal(isSafeRuntimeAncestor(ancestor(0o771, 1000), "linux"), false, "non-root uid 1000 0771 ancestor is rejected outside Android");
+		assert.equal(isSafeRuntimeAncestor(ancestor(0o771, 10234), "android"), false, "current app user's own non-sticky group-writable 0771 ancestor stays rejected on Android");
+		assert.equal(isSafeRuntimeAncestor(ancestor(0o700, 10234), "android"), true, "current app user's own private 0700 ancestor is safe on Android");
+		process.getuid = () => 1000;
+		assert.equal(isSafeRuntimeAncestor(ancestor(0o771, 1000), "android"), false, "uid 1000 current-user branch still rejects non-sticky group-writable 0771");
+	} finally {
+		process.getuid = originalGetuid;
+	}
 	assert.equal(isSafeRuntimeAncestor(ancestor(0o755, 0, true, true), "linux"), false, "symlinked ancestor is unsafe");
 	assert.equal(isSafeRuntimeAncestor(ancestor(0o755, 0, false), "linux"), false, "non-directory ancestor is unsafe");
 });
@@ -203,24 +216,23 @@ test("skips safe parents that cannot fit the 16-char hash floor without creating
 	const currentUid = String(process.getuid!());
 	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
 	const exactFloorPad = maxFeasibleParentBytes - Buffer.byteLength(base) - 1;
-	const profile = join(base, "boundary-profile");
 
 	if (exactFloorPad > 0) {
 		const exactFloor = await child("f".repeat(exactFloorPad), 0o700);
-		const floorSockets = await runtimeSocketDirectory(profile, [exactFloor]);
+		const floorSockets = await runtimeSocketDirectory(join(base, "floor-profile"), [exactFloor]);
 		assert.equal(basename(floorSockets).length, 16, "parent at the exact 16-char floor succeeds with a 16-char hash");
 		assert.equal(Buffer.byteLength(join(floorSockets, `${"a".repeat(22)}.sock`)), 100, "exact-floor endpoint hits the 100-byte bound exactly");
 	}
 
 	const tooLongOneByte = await child("l".repeat(Math.max(1, exactFloorPad + 1)), 0o700);
 	const shortSafe = exactFloorPad > 0 ? await child("s", 0o700) : writableRoot;
-	const fallbackSockets = await runtimeSocketDirectory(profile, [tooLongOneByte, shortSafe]);
+	const fallbackSockets = await runtimeSocketDirectory(join(base, "fallback-profile"), [tooLongOneByte, shortSafe]);
 	if (exactFloorPad <= 0) t.after(() => rm(fallbackSockets, { recursive: true, force: true }));
 	assert.equal(fallbackSockets.startsWith(`${shortSafe}/`), true, "falls through past a too-long safe parent to the next feasible safe parent");
 	assert.equal(await mode(fallbackSockets), 0o700);
 	assert.deepEqual(await readdir(tooLongOneByte), [], "infeasible parent is skipped before creating gentle-pi-<uid>");
 
-	await rejected(runtimeSocketDirectory(profile, [tooLongOneByte]), "unsafe_path", tooLongOneByte);
+	await rejected(runtimeSocketDirectory(join(base, "reject-profile"), [tooLongOneByte]), "unsafe_path", tooLongOneByte);
 	assert.deepEqual(await readdir(tooLongOneByte), [], "rejected infeasible parent has no leftover directories");
 
 	if (Buffer.byteLength(join(base, "b")) <= maxFeasibleParentBytes) {
@@ -229,7 +241,7 @@ test("skips safe parents that cannot fit the 16-char hash floor without creating
 		const badUserRoot = join(badRootParent, `gentle-pi-${currentUid}`);
 		await mkdir(badUserRoot, { mode: 0o755 });
 		await chmod(badUserRoot, 0o755);
-		await rejected(runtimeSocketDirectory(profile, [badRootParent, unusedFallback]), "unsafe_path", badRootParent);
+		await rejected(runtimeSocketDirectory(join(base, "bad-root-profile"), [badRootParent, unusedFallback]), "unsafe_path", badRootParent);
 		assert.deepEqual(await readdir(unusedFallback), [], "privateDirectory validation failure stays hard and does not fall back");
 	}
 });
@@ -306,7 +318,7 @@ test("shares a pinned runtime parent across registries with different session te
 	await chmod(sessionTmpA, 0o777);
 	const regC = await SessionPresenceRegistry.create(home, undefined, [unsafe, sessionTmpB]);
 	assert.equal(regC.paths.sockets.startsWith(`${sessionTmpB}/`), true, "unsafe pinned parent is ignored in favor of the next safe fallback");
-	assert.equal((await readFile(join(regC.paths.root, "runtime-parent"), "utf8")).trim(), await realpath(sessionTmpB), "stale pinned runtime-parent is atomically updated");
+	assert.equal(JSON.parse(await readFile(join(regC.paths.root, "runtime-parent"), "utf8")), await realpath(sessionTmpB), "stale pinned runtime-parent is atomically updated");
 	// A symlinked or malformed runtime-parent file is ignored and atomically replaced.
 	const pinFile = join(regC.paths.root, "runtime-parent");
 	await rm(pinFile);
@@ -314,6 +326,204 @@ test("shares a pinned runtime parent across registries with different session te
 	const regD = await SessionPresenceRegistry.create(home, undefined, [unsafe, sessionTmpB]);
 	assert.equal((await lstat(pinFile)).isSymbolicLink(), false, "symlinked runtime-parent is replaced with a regular file");
 	assert.equal(regD.paths.sockets, regC.paths.sockets);
+});
+
+test("preserves trailing whitespace in a pinned runtime parent even when the trimmed sibling exists", async (t) => {
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "w ")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit trailing-whitespace child runtime parents under the 100-byte socket bound");
+		return;
+	}
+	const home = join(base, "ws-profile");
+	await mkdir(join(home, "gentle-agents"), { recursive: true, mode: 0o755 });
+	const unsafe = await child("u", 0o777);
+	const trimmedSibling = await child("w", 0o700);
+	const trailingSpace = await child("w ", 0o700);
+	const otherFallback = await child("o", 0o700);
+	const regA = await SessionPresenceRegistry.create(home, undefined, [unsafe, trailingSpace]);
+	const regB = await SessionPresenceRegistry.create(home, undefined, [unsafe, otherFallback]);
+	assert.equal(regA.paths.sockets.startsWith(`${trailingSpace}/`), true, "first registry selects the trailing-whitespace parent");
+	assert.equal(regB.paths.sockets, regA.paths.sockets, "second registry preserves trailing whitespace and does not adopt the trimmed sibling");
+	assert.equal(await runtimeSocketDirectory(home, [unsafe, otherFallback]), regA.paths.sockets, "runtimeSocketDirectory preserves trailing whitespace in the pinned parent");
+	assert.deepEqual(await readdir(trimmedSibling), [], "trimmed sibling directory is never adopted or created in");
+	const listener = new ActiveSessionListener(regA, "ws-peer", async () => {});
+	t.after(() => listener.close());
+	await listener.start();
+	assert.deepEqual(await regB.resolve("ws-peer"), listener.record);
+});
+
+test("coordinates concurrent stale-pin and malformed-pin replacement across creators and socket helpers", async (t) => {
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "c")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit distinct child runtime parents under the 100-byte socket bound");
+		return;
+	}
+	const unsafe = await child("u", 0o777);
+	const fallbackA = await child("a", 0o700);
+	const fallbackB = await child("b", 0o700);
+	const fallbackC = await child("c", 0o700);
+
+	for (const [index, scenario] of (["stale", "malformed", "symlink"] as const).entries()) {
+		const home = join(base, `race-${scenario}`);
+		await mkdir(join(home, "gentle-agents"), { recursive: true, mode: 0o755 });
+		const staleDir = await child(`s${index}`, 0o700);
+		const seed = await SessionPresenceRegistry.create(home, undefined, [unsafe, staleDir]);
+		const pinFile = join(seed.paths.root, "runtime-parent");
+		if (scenario === "stale") {
+			await chmod(staleDir, 0o777);
+		} else if (scenario === "malformed") {
+			await writeFile(pinFile, "{broken-json", { mode: 0o600 });
+		} else {
+			await rm(pinFile);
+			await symlink(fallbackA, pinFile);
+		}
+		const [regA, regB, helperSockets] = await Promise.all([
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA]),
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackB]),
+			runtimeSocketDirectory(home, [unsafe, fallbackC]),
+		]);
+		assert.equal(regB.paths.sockets, regA.paths.sockets, `${scenario}: concurrent creators converge on the same socket root`);
+		assert.equal(helperSockets, regA.paths.sockets, `${scenario}: concurrent runtimeSocketDirectory converges on the same socket root`);
+		const publishedPin = JSON.parse(await readFile(pinFile, "utf8"));
+		assert.equal(regA.paths.sockets.startsWith(`${publishedPin}/`), true, `${scenario}: all callers match the published pin`);
+		const listener = new ActiveSessionListener(regA, `race-${scenario}-peer`, async () => {});
+		await listener.start();
+		try {
+			assert.deepEqual(await regB.resolve(`race-${scenario}-peer`), listener.record, `${scenario}: peers resolve across concurrently created registries`);
+		} finally {
+			await listener.close();
+		}
+	}
+
+	// Deterministic contention check: a waiter blocked on .runtime-parent.lock
+	// re-reads and adopts the winner published before the lock is released.
+	const waitHome = join(base, "race-lock-wait");
+	await mkdir(join(waitHome, "gentle-agents"), { recursive: true, mode: 0o755 });
+	const staleWait = await child("s-w", 0o700);
+	const seeded = await SessionPresenceRegistry.create(waitHome, undefined, [unsafe, staleWait]);
+	await chmod(staleWait, 0o777);
+	const lockFile = join(seeded.paths.root, ".runtime-parent.lock");
+	const pinFile = join(seeded.paths.root, "runtime-parent");
+	await writeFile(lockFile, "", { mode: 0o600, flag: "wx" });
+	const waiter = SessionPresenceRegistry.create(waitHome, undefined, [unsafe, fallbackB]);
+	await new Promise((resolveTimer) => setTimeout(resolveTimer, 25));
+	await writeFile(pinFile, `${JSON.stringify(await realpath(fallbackA))}\n`, { mode: 0o600 });
+	await rm(lockFile);
+	const adopted = await waiter;
+	assert.equal(adopted.paths.sockets.startsWith(`${fallbackA}/`), true, "contender blocked on lock re-reads and adopts the published winner");
+
+	// Stale lock recovery: an abandoned lock older than the stale threshold is evicted cleanly.
+	const staleLockHome = join(base, "race-stale-lock");
+	await mkdir(join(staleLockHome, "gentle-agents", "transport"), { recursive: true, mode: 0o700 });
+	await chmod(join(staleLockHome, "gentle-agents", "transport"), 0o700);
+	const abandonedLock = join(staleLockHome, "gentle-agents", "transport", ".runtime-parent.lock");
+	await writeFile(abandonedLock, "", { mode: 0o600, flag: "wx" });
+	const oldDate = new Date(Date.now() - 10_000);
+	await utimes(abandonedLock, oldDate, oldDate);
+	const recovered = await SessionPresenceRegistry.create(staleLockHome, undefined, [unsafe, fallbackA]);
+	assert.equal(recovered.paths.sockets.startsWith(`${fallbackA}/`), true, "abandoned stale lock is evicted so fallback pinning proceeds");
+	await assert.rejects(lstat(abandonedLock), { code: "ENOENT" }, "lock file is cleaned up after pin publication");
+});
+
+test("keeps a pinned fallback profile on one root if /tmp becomes safe, while unpinned desktop profiles stay on /tmp without writing a pin", async (t) => {
+	let safeTmp: string;
+	try {
+		safeTmp = await selectRuntimeParent(["/tmp"]);
+	} catch {
+		t.skip("/tmp is not safe/feasible on this host");
+		return;
+	}
+	const { base, child } = await parentFixture(t, safeTmp);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "a")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit child fallback parents under the 100-byte socket bound");
+		return;
+	}
+	const unsafe = await child("u", 0o777);
+	const fallbackA = await child("a", 0o700);
+	const fallbackB = await child("b", 0o700);
+
+	// Desktop rule: with no pin file and safe /tmp, neither create() nor runtimeSocketDirectory() writes a pin.
+	const desktopHome = join(base, "desktop-profile");
+	await mkdir(join(desktopHome, "gentle-agents"), { recursive: true, mode: 0o755 });
+	const desktopReg = await SessionPresenceRegistry.create(desktopHome, undefined, ["/tmp", fallbackA]);
+	t.after(() => rm(desktopReg.paths.sockets, { recursive: true, force: true }));
+	assert.equal(desktopReg.paths.sockets.startsWith(`${safeTmp}/`), true, "unpinned desktop profile uses /tmp directly");
+	await assert.rejects(lstat(join(desktopReg.paths.root, "runtime-parent")), { code: "ENOENT" }, "unpinned desktop profile never writes a runtime-parent pin");
+	const untouchedHome = join(base, "desktop-helper-only");
+	const desktopHelperSockets = await runtimeSocketDirectory(untouchedHome, ["/tmp", fallbackA]);
+	t.after(() => rm(desktopHelperSockets, { recursive: true, force: true }));
+	assert.equal(desktopHelperSockets.startsWith(`${safeTmp}/`), true, "runtimeSocketDirectory keeps safe-/tmp fast path");
+	await assert.rejects(lstat(untouchedHome), { code: "ENOENT" }, "safe-/tmp fast path does not create profile directories or pin files");
+
+	// Transition rule: once a fallback is pinned, a subsequent creator seeing safe /tmp keeps the pinned root.
+	const home = join(base, "transition-profile");
+	await mkdir(join(home, "gentle-agents"), { recursive: true, mode: 0o755 });
+	const regFallback = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA]);
+	const listener = new ActiveSessionListener(regFallback, "fallback-peer", async () => {});
+	t.after(() => listener.close());
+	await listener.start();
+	const regAfterTmpSafe = await SessionPresenceRegistry.create(home, undefined, ["/tmp", fallbackB]);
+	assert.equal(regAfterTmpSafe.paths.sockets, regFallback.paths.sockets, "new session stays on the still-safe pinned fallback root even after /tmp becomes safe");
+	assert.equal(await runtimeSocketDirectory(home, ["/tmp", fallbackB]), regFallback.paths.sockets, "runtimeSocketDirectory also stays on the still-safe pinned fallback root");
+	assert.deepEqual(await regAfterTmpSafe.list(), [{ sessionId: "fallback-peer", reachability: "unknown" }]);
+	assert.deepEqual(await regAfterTmpSafe.resolve("fallback-peer"), listener.record);
+	await listener.close();
+
+	// Once the pinned fallback becomes unsafe and /tmp is safe, return to /tmp and remove the stale pin.
+	await chmod(fallbackA, 0o777);
+	const regReturnedToTmp = await SessionPresenceRegistry.create(home, undefined, ["/tmp", fallbackB]);
+	t.after(() => rm(regReturnedToTmp.paths.sockets, { recursive: true, force: true }));
+	assert.equal(regReturnedToTmp.paths.sockets.startsWith(`${safeTmp}/`), true, "stale fallback returns to safe /tmp");
+	await assert.rejects(lstat(join(regReturnedToTmp.paths.root, "runtime-parent")), { code: "ENOENT" }, "stale pin is removed when returning to /tmp");
+});
+
+test("establishes a shared fallback pin from runtimeSocketDirectory before a later registry starts", async (t) => {
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "a")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit distinct child runtime parents under the 100-byte socket bound");
+		return;
+	}
+	const unsafe = await child("u", 0o777);
+	const fallbackA = await child("a", 0o700);
+	const fallbackB = await child("b", 0o700);
+
+	// Standalone daemon starts before any Pi session creates agentHome/gentle-agents.
+	const home = join(base, "daemon-first-profile");
+	const daemonSockets = await runtimeSocketDirectory(home, [unsafe, fallbackA]);
+	assert.equal(daemonSockets.startsWith(`${fallbackA}/`), true, "standalone socket helper binds its safe fallback parent");
+	const pinFile = join(home, "gentle-agents", "transport", "runtime-parent");
+	assert.equal(await mode(pinFile), 0o600, "runtimeSocketDirectory establishes a private 0600 fallback pin");
+	assert.equal(JSON.parse(await readFile(pinFile, "utf8")), await realpath(fallbackA), "pin records the daemon's fallback parent");
+
+	// A later Pi session with a different TMPDIR adopts the daemon's pinned parent,
+	// and subsequent runtimeSocketDirectory calls keep resolving the daemon's socket dir.
+	const sessionReg = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackB]);
+	assert.equal(sessionReg.paths.sockets, daemonSockets, "later session adopts the fallback parent pinned by runtimeSocketDirectory");
+	assert.equal(await runtimeSocketDirectory(home, [unsafe, fallbackB]), daemonSockets, "subsequent runtimeSocketDirectory calls stay aligned with the running daemon");
+
+	// Existing host-owned parent modes are preserved, and symlinked parents are rejected.
+	const existingHome = join(base, "existing-daemon-home");
+	await mkdir(existingHome);
+	await chmod(existingHome, 0o755);
+	await mkdir(join(existingHome, "gentle-agents"));
+	await chmod(join(existingHome, "gentle-agents"), 0o755);
+	await runtimeSocketDirectory(existingHome, [unsafe, fallbackA]);
+	assert.equal(await mode(existingHome), 0o755, "runtimeSocketDirectory preserves existing agentHome mode");
+	assert.equal(await mode(join(existingHome, "gentle-agents")), 0o755, "runtimeSocketDirectory preserves existing gentle-agents mode");
+	const symlinkHome = join(base, "symlink-daemon-home");
+	await symlink(existingHome, symlinkHome);
+	await rejected(runtimeSocketDirectory(symlinkHome, [unsafe, fallbackA]), "unsafe_path");
 });
 
 test("prefers the first safe runtime parent over later safe TMPDIR candidates", async (t) => {

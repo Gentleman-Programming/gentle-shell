@@ -11,7 +11,8 @@ const DIR_MODE = 0o700, FILE_MODE = 0o600, MAX_RECORD_BYTES = 8192, MAX_ENTRIES 
 // liveness probe gets a short bounded connect attempt. A genuine flood of
 // live listeners stays over the cap and keeps failing busy, unchanged.
 const SWEEP_MAX_FILES = 4096, SWEEP_PROBE_TIMEOUT_MS = 1_000, SWEEP_PROBE_CONCURRENCY = 8;
-const RUNTIME_TMP = "/tmp", RUNTIME_PREFIX = "gentle-pi-", RUNTIME_PARENT_FILE = "runtime-parent", PROFILE_HASH_HEX_LENGTH = 32, MIN_PROFILE_HASH_HEX_LENGTH = 16, SOCKET_NAME_BYTES = 27, ANDROID_SYSTEM_UID = 1000;
+const RUNTIME_TMP = "/tmp", RUNTIME_PREFIX = "gentle-pi-", RUNTIME_PARENT_FILE = "runtime-parent", RUNTIME_PARENT_LOCK_FILE = `.${RUNTIME_PARENT_FILE}.lock`, PROFILE_HASH_HEX_LENGTH = 32, MIN_PROFILE_HASH_HEX_LENGTH = 16, SOCKET_NAME_BYTES = 27, ANDROID_SYSTEM_UID = 1000;
+const PIN_LOCK_STALE_MS = 5_000, PIN_LOCK_TIMEOUT_MS = 6_000, PIN_LOCK_INITIAL_DELAY_MS = 5, PIN_LOCK_MAX_DELAY_MS = 50;
 const SCRATCH_DIR = /^(?:gp|ga)[A-Za-z0-9]{6}$/;
 const SESSION = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/, TOKEN = /^[A-Za-z0-9_-]{22}$/;
 const PRESENCE_FILE = /^([A-Za-z0-9][A-Za-z0-9_-]{0,127})\.([A-Za-z0-9_-]{22})\.json$/;
@@ -155,53 +156,143 @@ export function feasibleProfileHashLength(userRoot        )                     
 
 
 
+
+
+
+
 function transportRoot(agentHome        ) {
 	return join(resolve(agentHome), "gentle-agents", "transport");
 }
 
-async function readPinnedRuntimeParent(root        )                              {
-	let handle                                              ;
+const delay = (ms        ) => new Promise      ((resolveDelay) => setTimeout(resolveDelay, ms));
+
+// Read the profile's pinned runtime parent as a JSON string so paths with
+// trailing whitespace or other legal POSIX characters round-trip losslessly.
+// Validate home, gentle-agents, and transport without following symlinks so a
+// symlinked or tampered profile directory can never redirect pin lookup.
+async function readPinnedRuntimeParent(home        )                                    {
+	const gentleAgents = join(home, "gentle-agents");
+	const root = join(gentleAgents, "transport");
+	for (const parent of [home, gentleAgents]) {
+		try {
+			const stat = await lstat(parent);
+			if (stat.isSymbolicLink() || !stat.isDirectory() || !sameUser(stat)) fail("unsafe_path", "unsafe transport path");
+		} catch (error) {
+			if (error instanceof SessionPresenceError) throw error;
+			const code = (error                         ).code;
+			if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+			boundary(error);
+		}
+	}
 	try {
 		const rootStat = await lstat(root);
-		if (rootStat.isSymbolicLink() || !rootStat.isDirectory() || !sameUser(rootStat) || (rootStat.mode & 0o777) !== DIR_MODE) return undefined;
+		if (rootStat.isSymbolicLink() || !rootStat.isDirectory() || !sameUser(rootStat) || (rootStat.mode & 0o777) !== DIR_MODE) {
+			fail("unsafe_path", "unsafe transport path");
+		}
+	} catch (error) {
+		if (error instanceof SessionPresenceError) throw error;
+		const code = (error                         ).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+		boundary(error);
+	}
+	let handle                                              ;
+	try {
 		handle = await open(join(root, RUNTIME_PARENT_FILE), OPEN_FLAGS);
 		const stat = await handle.stat();
-		if (!stat.isFile() || !sameUser(stat) || stat.size === 0 || stat.size > MAX_RECORD_BYTES) return undefined;
+		if (!stat.isFile() || !sameUser(stat) || stat.size === 0 || stat.size > MAX_RECORD_BYTES) return { status: "invalid" };
 		const buffer = Buffer.alloc(MAX_RECORD_BYTES + 1), { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-		if (bytesRead === 0 || bytesRead > MAX_RECORD_BYTES) return undefined;
-		const value = buffer.subarray(0, bytesRead).toString("utf8").trim();
-		if (!value || !isAbsolute(value) || value.includes("\0") || value.includes("\n")) return undefined;
-		return value;
-	} catch { return undefined; } finally { await handle?.close().catch(() => {}); }
+		if (bytesRead === 0 || bytesRead > MAX_RECORD_BYTES) return { status: "invalid" };
+		let value         ;
+		try { value = JSON.parse(buffer.subarray(0, bytesRead).toString("utf8")); } catch { return { status: "invalid" }; }
+		if (typeof value !== "string" || !value || !isAbsolute(value) || value.includes("\0")) return { status: "invalid" };
+		return { status: "pinned", path: value };
+	} catch (error) {
+		const code = (error                         ).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { status: "missing" };
+		return { status: "invalid" };
+	} finally { await handle?.close().catch(() => {}); }
 }
 
-async function pinRuntimeParent(root        , parent        , replace         )                              {
+async function writePinnedRuntimeParent(root        , parent        )                {
 	const target = join(root, RUNTIME_PARENT_FILE);
 	const temporary = join(root, `.${RUNTIME_PARENT_FILE}.${randomBytes(16).toString("hex")}.tmp`);
 	try {
-		await writeFile(temporary, `${parent}\n`, { encoding: "utf8", mode: FILE_MODE, flag: "wx" });
+		await writeFile(temporary, `${JSON.stringify(parent)}\n`, { encoding: "utf8", mode: FILE_MODE, flag: "wx" });
 		await chmod(temporary, FILE_MODE);
-		if (replace) {
-			await rename(temporary, target);
-			return undefined;
-		}
-		try {
-			await link(temporary, target);
-			await unlink(temporary);
-			return undefined;
-		} catch (error) {
-			if ((error                         ).code !== "EEXIST") throw error;
-			const winner = await readPinnedRuntimeParent(root);
-			if (winner) {
-				await unlink(temporary).catch(() => {});
-				return winner;
-			}
-			await rename(temporary, target);
-			return undefined;
-		}
+		await rename(temporary, target);
 	} catch (error) {
 		await unlink(temporary).catch(() => {});
 		throw error;
+	}
+}
+
+async function ensureHostDirectory(path        , recursive = false) {
+	try {
+		await lstat(path);
+	} catch (error) {
+		if ((error                         ).code !== "ENOENT") boundary(error);
+		await mkdir(path, { recursive }).catch((mkdirError                       ) => {
+			if (mkdirError.code !== "EEXIST") boundary(mkdirError);
+		});
+	}
+	await parentDirectory(path);
+}
+
+async function ensureTransportRoot(home        , createRootParents         )                  {
+	const gentleAgents = join(home, "gentle-agents");
+	const root = join(gentleAgents, "transport");
+	if (createRootParents) {
+		await ensureHostDirectory(home, true);
+		await ensureHostDirectory(gentleAgents);
+	} else {
+		await parentDirectory(home);
+		await parentDirectory(gentleAgents);
+	}
+	await privateDirectory(root, true);
+	return root;
+}
+
+async function withRuntimeParentLock   (root        , action                  )             {
+	const lockPath = join(root, RUNTIME_PARENT_LOCK_FILE);
+	const deadline = Date.now() + PIN_LOCK_TIMEOUT_MS;
+	let waitMs = PIN_LOCK_INITIAL_DELAY_MS;
+	let lockStat                                          ;
+	for (;;) {
+		let handle                                              ;
+		try {
+			handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), FILE_MODE);
+			lockStat = await handle.stat();
+			await handle.close();
+			handle = undefined;
+			break;
+		} catch (error) {
+			await handle?.close().catch(() => {});
+			if ((error                         ).code !== "EEXIST") throw error;
+			try {
+				const existing = await lstat(lockPath);
+				const stale = existing.isSymbolicLink() || !existing.isFile() || !sameUser(existing) || Date.now() - existing.mtimeMs >= PIN_LOCK_STALE_MS;
+				if (stale) {
+					await unlink(lockPath).catch((unlinkError                       ) => { if (unlinkError.code !== "ENOENT") throw unlinkError; });
+					continue;
+				}
+			} catch (statError) {
+				if ((statError                         ).code === "ENOENT") continue;
+				throw statError;
+			}
+			if (Date.now() >= deadline) fail("busy", "runtime parent pin is busy");
+			await delay(waitMs);
+			waitMs = Math.min(PIN_LOCK_MAX_DELAY_MS, waitMs * 2);
+		}
+	}
+	try {
+		return await action();
+	} finally {
+		try {
+			const current = await lstat(lockPath);
+			if (!current.isSymbolicLink() && lockStat && current.dev === lockStat.dev && current.ino === lockStat.ino) {
+				await unlink(lockPath);
+			}
+		} catch {}
 	}
 }
 
@@ -226,30 +317,66 @@ async function prepareSocketsDirectory(agentHome        , selected              
 	return sockets;
 }
 
-async function resolveRuntimeParentForHome(agentHome        , candidates                  ) {
+// Runtime-parent resolution policy:
+// 1. If the profile already has a valid, still-safe pinned fallback parent,
+//    reuse it even if /tmp later becomes safe so live peers stay on one root.
+// 2. Otherwise, when /tmp is the leading candidate and safe/feasible (standard
+//    desktop), use /tmp directly without creating or writing a pin file; if a
+//    stale or malformed pin existed, clear it under the pin lock (adopting any
+//    valid winner published concurrently).
+// 3. Otherwise, coordinate fallback selection and pin replacement under an
+//    exclusive lock so concurrent creators and standalone socket helpers
+//    (such as the intercom daemon) converge on one shared fallback parent.
+async function resolveSocketsDirectory(home        , candidates                  , createRootParents         )                  {
 	const userSegment = `${RUNTIME_PREFIX}${uid() ?? "unknown"}`;
 	const list = [...candidates];
-	// Always prefer /tmp directly when it is the leading candidate and safe/feasible,
-	// so desktop sessions stay on /tmp without consulting or writing pinned state.
-	if (list[0] === RUNTIME_TMP) {
-		const preferred = await selectFeasibleRuntimeParent(userSegment, [RUNTIME_TMP]);
-		if (preferred) return { selected: preferred, usedFallback: false, pinned: undefined                       };
-		list.shift();
+	const prefersTmp = list[0] === RUNTIME_TMP;
+	const fallbackCandidates = prefersTmp ? list.slice(1) : list;
+	const root = transportRoot(home);
+
+	const initialPin = await readPinnedRuntimeParent(home);
+	if (initialPin.status === "pinned") {
+		const reused = await selectFeasibleRuntimeParent(userSegment, [initialPin.path]);
+		if (reused) return prepareSocketsDirectory(home, reused);
 	}
-	const pinned = await readPinnedRuntimeParent(transportRoot(agentHome));
-	if (pinned) {
-		const reused = await selectFeasibleRuntimeParent(userSegment, [pinned]);
-		if (reused) return { selected: reused, usedFallback: true, pinned };
+
+	const preferredTmp = prefersTmp ? await selectFeasibleRuntimeParent(userSegment, [RUNTIME_TMP]) : undefined;
+	if (preferredTmp && initialPin.status === "missing") {
+		return prepareSocketsDirectory(home, preferredTmp);
 	}
-	const selected = await selectFeasibleRuntimeParent(userSegment, list);
-	if (!selected) fail("unsafe_path", "unsafe transport path");
-	return { selected, usedFallback: true, pinned };
+
+	if (!preferredTmp && !await selectFeasibleRuntimeParent(userSegment, fallbackCandidates)) {
+		fail("unsafe_path", "unsafe transport path");
+	}
+
+	await ensureTransportRoot(home, createRootParents);
+	return withRuntimeParentLock(root, async () => {
+		const currentPin = await readPinnedRuntimeParent(home);
+		if (currentPin.status === "pinned") {
+			const adopted = await selectFeasibleRuntimeParent(userSegment, [currentPin.path]);
+			if (adopted) return prepareSocketsDirectory(home, adopted);
+		}
+		if (prefersTmp) {
+			const latestTmp = await selectFeasibleRuntimeParent(userSegment, [RUNTIME_TMP]);
+			if (latestTmp) {
+				const sockets = await prepareSocketsDirectory(home, latestTmp);
+				await unlink(join(root, RUNTIME_PARENT_FILE)).catch((error                       ) => {
+					if (error.code !== "ENOENT") throw error;
+				});
+				return sockets;
+			}
+		}
+		const chosen = await selectFeasibleRuntimeParent(userSegment, fallbackCandidates);
+		if (!chosen) fail("unsafe_path", "unsafe transport path");
+		const sockets = await prepareSocketsDirectory(home, chosen);
+		await writePinnedRuntimeParent(root, chosen.shared);
+		return sockets;
+	});
 }
 
 export async function runtimeSocketDirectory(agentHome        , candidates                   = runtimeParentCandidates()) {
 	try {
-		const { selected } = await resolveRuntimeParentForHome(agentHome, candidates);
-		return await prepareSocketsDirectory(agentHome, selected);
+		return await resolveSocketsDirectory(resolve(agentHome), candidates, true);
 	} catch (error) { boundary(error); }
 }
 
@@ -271,22 +398,9 @@ export class SessionPresenceRegistry {
 		await parentDirectory(join(home, "gentle-agents"));
 		const root = join(home, "gentle-agents", "transport");
 		const presence = join(root, "presence");
-		const resolved = await resolveRuntimeParentForHome(home, candidates).catch(boundary);
-		const selected = resolved.selected;
-		let sockets = await prepareSocketsDirectory(home, selected).catch(boundary);
+		const sockets = await resolveSocketsDirectory(home, candidates, false).catch(boundary);
 		await privateDirectory(root, true);
 		await privateDirectory(presence, true);
-		if (resolved.usedFallback && selected.shared !== resolved.pinned) {
-			const userSegment = `${RUNTIME_PREFIX}${uid() ?? "unknown"}`;
-			try {
-				const winner = await pinRuntimeParent(root, selected.shared, resolved.pinned !== undefined);
-				if (winner) {
-					const adopted = await selectFeasibleRuntimeParent(userSegment, [winner]);
-					if (adopted) sockets = await prepareSocketsDirectory(home, adopted);
-					else await pinRuntimeParent(root, selected.shared, true);
-				}
-			} catch (error) { boundary(error); }
-		}
 		return new SessionPresenceRegistry(home, sockets, beforeCandidateOpen);
 	}
 

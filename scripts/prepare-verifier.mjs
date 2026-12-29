@@ -154,8 +154,12 @@ try {
 	};
 	const fallback = linked ? mainWorktree() : undefined;
 	const mainDependencies = fallback ? dependencyDirectories(fallback.main, "") : [];
+	// Only a real path in the linked worktree shadows the main install. A link there (typically node_modules pointing at the
+	// main worktree's install; a junction on Windows) is never a dependency directory and is never followed: it neither
+	// suppresses the fallback nor reaches the scratch, which gets the validated main install wherever the link points.
+	const shadows = path => { try { return !lstatSync(join(source, path)).isSymbolicLink(); } catch { return false; } };
 	const fallbackDependencies = mainDependencies
-		.filter(path => !existsSync(join(source, path)) && !under(dependencies, path) && !tracked.some(entry => under([path], entry) || under([entry], path)));
+		.filter(path => !shadows(path) && !under(dependencies, path) && !tracked.some(entry => under([path], entry) || under([entry], path)));
 	for (const path of fallbackDependencies) linkedDependencies.add(path);
 
 	// Unstaged tracked changes: Git materializes the index; only the differing working bytes are copied.

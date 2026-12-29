@@ -620,6 +620,42 @@ test("S24: the linked worktree's own node_modules wins over the main worktree's"
 	assert.notEqual(nodeIn(result.work, "require('main-only')").status, 0, "the main worktree's entries are not merged in");
 });
 
+test("S24: a linked worktree whose node_modules links to the main worktree's install still gets the main install", t => {
+	const l = nestedWorktree(t);
+	directoryLink("../../node_modules", join(l.worktree, "node_modules"));
+	const before = l.snapshot(); // Git lists the link as untracked: `node_modules/` ignores only directories
+	assert.equal(nodeIn(l.worktree, "console.log(require('local-dep'))").stdout.trim(), "42", "the candidate resolves through its link");
+	const result = l.prepare([]);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.equal(result.receipt.status, "ready");
+	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules"]);
+	for (const tree of [result.work, result.receipt.baselineWork]) {
+		const stat = lstatSync(join(tree, "node_modules"));
+		assert.ok(stat.isDirectory() && !stat.isSymbolicLink(), tree);
+		const probe = nodeIn(tree, "console.log(require('local-dep'))");
+		assert.equal(probe.stdout.trim(), "42", probe.stderr);
+	}
+	assert.deepEqual(l.snapshot(), before);
+});
+
+test("S24: a linked worktree's node_modules link to an unrelated directory is never followed; the main install is used", t => {
+	const l = nestedWorktree(t), elsewhere = mkdtempSync(join(l.f.root, "elsewhere-"));
+	mkdirSync(join(elsewhere, "local-dep"));
+	writeFileSync(join(elsewhere, "local-dep", "index.js"), "module.exports = 666;\n");
+	writeFileSync(join(elsewhere, "unrelated-marker"), "outside\n");
+	directoryLink(relative(l.worktree, elsewhere), join(l.worktree, "node_modules"));
+	assert.equal(nodeIn(l.worktree, "console.log(require('local-dep'))").stdout.trim(), "666");
+	const result = l.prepare([]);
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	assert.deepEqual(result.receipt.linkedDependencies, ["node_modules"]);
+	for (const tree of [result.work, result.receipt.baselineWork]) {
+		const stat = lstatSync(join(tree, "node_modules"));
+		assert.ok(stat.isDirectory() && !stat.isSymbolicLink(), tree);
+		assert.equal(existsSync(join(tree, "node_modules", "unrelated-marker")), false, "the link target's contents never reach the scratch");
+		assert.equal(nodeIn(tree, "console.log(require('local-dep'))").stdout.trim(), "42");
+	}
+});
+
 test("S24: a workspace link in the main worktree's node_modules retargets into the scratch tree", t => {
 	const l = nestedWorktree(t), main = l.f.source;
 	mkdirSync(join(main, "packages/pkg"), { recursive: true });

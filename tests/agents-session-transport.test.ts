@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createConnection, createServer, Socket, type Server } from "node:net";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -28,6 +28,15 @@ const boundedSubprocess = (command: string, args: string[], timeoutMs: number) =
 	child.once("error", (error) => { clearTimeout(timer); rejectChild(error); });
 	child.once("close", (code, signal) => { clearTimeout(timer); resolveChild({ code, signal, stdout, stderr, timedOut }); });
 });
+const exitedPid = async () => {
+	const proc = spawn(process.execPath, ["--eval", ""], { stdio: "ignore" });
+	const pid = proc.pid;
+	assert.ok(typeof pid === "number" && pid > 0, "spawned child has a PID");
+	await once(proc, "close");
+	assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "exited child PID is definitely dead");
+	return pid;
+};
+
 const rejected = async (operation: Promise<unknown>, code: string, unsafe = "") => {
 	await assert.rejects(operation, (error: unknown) => {
 		assert.ok(error instanceof SessionPresenceError);
@@ -418,17 +427,358 @@ test("coordinates concurrent stale-pin and malformed-pin replacement across crea
 	const adopted = await waiter;
 	assert.equal(adopted.paths.sockets.startsWith(`${fallbackA}/`), true, "contender blocked on lock re-reads and adopts the published winner");
 
-	// Stale lock recovery: an abandoned lock older than the stale threshold is evicted cleanly.
+	// Stale lock recovery: an abandoned lock from a dead PID older than the stale threshold is evicted cleanly.
 	const staleLockHome = join(base, "race-stale-lock");
 	await mkdir(join(staleLockHome, "gentle-agents", "transport"), { recursive: true, mode: 0o700 });
 	await chmod(join(staleLockHome, "gentle-agents", "transport"), 0o700);
 	const abandonedLock = join(staleLockHome, "gentle-agents", "transport", ".runtime-parent.lock");
-	await writeFile(abandonedLock, "", { mode: 0o600, flag: "wx" });
 	const oldDate = new Date(Date.now() - 10_000);
+	const deadPid = await exitedPid();
+	await writeFile(abandonedLock, `${JSON.stringify({ version: 1, token: "a".repeat(32), pid: deadPid, createdAt: oldDate.getTime() })}\n`, { mode: 0o600, flag: "wx" });
 	await utimes(abandonedLock, oldDate, oldDate);
 	const recovered = await SessionPresenceRegistry.create(staleLockHome, undefined, [unsafe, fallbackA]);
 	assert.equal(recovered.paths.sockets.startsWith(`${fallbackA}/`), true, "abandoned stale lock is evicted so fallback pinning proceeds");
 	await assert.rejects(lstat(abandonedLock), { code: "ENOENT" }, "lock file is cleaned up after pin publication");
+});
+
+test("preserves exclusive pin publication across concurrent stale-lock reclaimers and delayed live holders", async (t) => {
+	const writableRoot = await selectRuntimeParent();
+	const { base, child } = await parentFixture(t, writableRoot);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "b")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit distinct child runtime parents under the 100-byte socket bound");
+		return;
+	}
+	const unsafe = await child("u", 0o777);
+	const fallbackA = await child("a", 0o700);
+	const fallbackB = await child("b", 0o700);
+
+	// (a) Concurrent reclaimers: B inspects abandoned lock L, then pauses before
+	// unlinking while A reclaims L and acquires fresh lock L_A. When B resumes,
+	// B must NOT unlink A's replacement lock and both must converge on A's pin.
+	{
+		const home = join(base, "concurrent-reclaim");
+		const transportDir = join(home, "gentle-agents", "transport");
+		await mkdir(transportDir, { recursive: true, mode: 0o700 });
+		await chmod(transportDir, 0o700);
+		const lockFile = join(transportDir, ".runtime-parent.lock");
+		const pinFile = join(transportDir, "runtime-parent");
+		const oldDate = new Date(Date.now() - 10_000);
+		const deadPid = await exitedPid();
+		await writeFile(lockFile, `${JSON.stringify({ version: 1, token: "1".repeat(32), pid: deadPid, createdAt: oldDate.getTime() })}\n`, { mode: 0o600, flag: "wx" });
+		await utimes(lockFile, oldDate, oldDate);
+
+		const bAtUnlink = deferred<void>(), releaseB = deferred<void>();
+		const aHoldingLock = deferred<void>(), releaseA = deferred<void>();
+		let bHookCount = 0;
+
+		const creatorB = SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackB], {
+			lockStaleMs: 50,
+			lockTimeoutMs: 2_000,
+			beforeStaleLockUnlink: async () => {
+				if (++bHookCount === 1) {
+					bAtUnlink.resolve();
+					await releaseB.promise;
+				}
+			},
+		});
+		await wait("B reaches stale-lock reclaim", bAtUnlink.promise);
+
+		const creatorA = SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], {
+			lockStaleMs: 50,
+			lockTimeoutMs: 2_000,
+			beforePinPublish: async () => {
+				aHoldingLock.resolve();
+				await releaseA.promise;
+			},
+		});
+		await wait("A acquires fresh lock", aHoldingLock.promise);
+
+		const freshLockStat = await lstat(lockFile);
+		const freshLockContent = await readFile(lockFile, "utf8");
+
+		// Release B while A is still holding its fresh lock; B must not unlink A's lock.
+		releaseB.resolve();
+		await new Promise((resolveTimer) => setTimeout(resolveTimer, 50));
+		const afterBStat = await lstat(lockFile);
+		assert.equal(afterBStat.dev, freshLockStat.dev, "B does not replace A's fresh lock device");
+		assert.equal(afterBStat.ino, freshLockStat.ino, "B does not unlink A's fresh lock inode");
+		assert.equal(await readFile(lockFile, "utf8"), freshLockContent, "A's ownership token remains intact");
+
+		releaseA.resolve();
+		const [regA, regB] = await Promise.all([creatorA, creatorB]);
+		assert.equal(regA.paths.sockets.startsWith(`${fallbackA}/`), true, "A publishes fallbackA");
+		assert.equal(regB.paths.sockets, regA.paths.sockets, "B converges on A's socket root instead of splitting");
+		assert.equal(JSON.parse(await readFile(pinFile, "utf8")), await realpath(fallbackA), "pin file records A's winner");
+	}
+
+	// (b1) Delayed live holder: A holds a valid lock past lockStaleMs. B sees a
+	// live PID, refuses to steal the lock, waits boundedly, and fails closed with
+	// actionable cleanup guidance while A finishes cleanly.
+	{
+		const home = join(base, "delayed-live-holder");
+		const transportDir = join(home, "gentle-agents", "transport");
+		await mkdir(transportDir, { recursive: true, mode: 0o700 });
+		await chmod(transportDir, 0o700);
+		const lockFile = join(transportDir, ".runtime-parent.lock");
+		const aHolding = deferred<void>(), releaseA = deferred<void>();
+
+		const creatorA = SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], {
+			lockStaleMs: 40,
+			lockTimeoutMs: 2_000,
+			beforePinPublish: async () => {
+				aHolding.resolve();
+				await releaseA.promise;
+			},
+		});
+		await wait("A holds live lock", aHolding.promise);
+		const lockStatBefore = await lstat(lockFile);
+		await new Promise((resolveTimer) => setTimeout(resolveTimer, 60));
+
+		await assert.rejects(
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackB], { lockStaleMs: 40, lockTimeoutMs: 80 }),
+			(error: unknown) => {
+				assert.ok(error instanceof SessionPresenceError);
+				assert.equal(error.code, "busy");
+				assert.match(error.message, /\.runtime-parent\.lock/, "busy error gives actionable lock cleanup guidance");
+				return true;
+			},
+		);
+		const lockStatAfter = await lstat(lockFile);
+		assert.equal(lockStatAfter.ino, lockStatBefore.ino, "B did not steal live holder A's lock");
+
+		releaseA.resolve();
+		const regA = await creatorA;
+		assert.equal(regA.paths.sockets.startsWith(`${fallbackA}/`), true, "A completes publication cleanly after pause");
+	}
+
+	// (b2) Lost lock before publication: if A's lock is removed externally while
+	// A is paused and B publishes fallbackB, A detects lost ownership right before
+	// publishing, does NOT overwrite B's pin, and adopts B's socket root.
+	{
+		const home = join(base, "lost-lock-adopt");
+		const transportDir = join(home, "gentle-agents", "transport");
+		await mkdir(transportDir, { recursive: true, mode: 0o700 });
+		await chmod(transportDir, 0o700);
+		const lockFile = join(transportDir, ".runtime-parent.lock");
+		const pinFile = join(transportDir, "runtime-parent");
+		const aPaused = deferred<void>(), releaseA = deferred<void>();
+
+		const creatorA = SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], {
+			beforePinPublish: async () => {
+				aPaused.resolve();
+				await releaseA.promise;
+			},
+		});
+		await wait("A pauses before publish", aPaused.promise);
+
+		// Simulate external lock removal followed by B publishing fallbackB.
+		await rm(lockFile);
+		const regB = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackB]);
+		assert.equal(regB.paths.sockets.startsWith(`${fallbackB}/`), true);
+
+		releaseA.resolve();
+		const regA = await creatorA;
+		assert.equal(regA.paths.sockets, regB.paths.sockets, "resumed holder adopts B's winner instead of splitting");
+		assert.equal(JSON.parse(await readFile(pinFile, "utf8")), await realpath(fallbackB), "resumed holder does not overwrite B's pin");
+	}
+
+	// (b3) Ambiguous lock file (empty/malformed) older than lockStaleMs fails
+	// closed with guidance instead of being stolen blindly.
+	{
+		const home = join(base, "ambiguous-lock");
+		const transportDir = join(home, "gentle-agents", "transport");
+		await mkdir(transportDir, { recursive: true, mode: 0o700 });
+		await chmod(transportDir, 0o700);
+		const lockFile = join(transportDir, ".runtime-parent.lock");
+		await writeFile(lockFile, "", { mode: 0o600, flag: "wx" });
+		const oldDate = new Date(Date.now() - 10_000);
+		await utimes(lockFile, oldDate, oldDate);
+
+		await assert.rejects(
+			SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], { lockStaleMs: 40, lockTimeoutMs: 80 }),
+			(error: unknown) => {
+				assert.ok(error instanceof SessionPresenceError);
+				assert.equal(error.code, "busy");
+				assert.match(error.message, /\.runtime-parent\.lock/, "ambiguous lock failure includes cleanup guidance");
+				return true;
+			},
+		);
+		assert.equal((await lstat(lockFile)).isFile(), true, "ambiguous lock file is preserved rather than stolen");
+	}
+});
+
+test("preserves standalone safe-/tmp behavior when profile validation fails while keeping valid-pin precedence", async (t) => {
+	let safeTmp: string;
+	try {
+		safeTmp = await selectRuntimeParent(["/tmp"]);
+	} catch {
+		t.skip("/tmp is not safe/feasible on this host");
+		return;
+	}
+	const { base, child } = await parentFixture(t, safeTmp);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "b")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit child fallback parents under the 100-byte socket bound");
+		return;
+	}
+	const unsafe = await child("u", 0o777);
+	const fallbackA = await child("a", 0o700);
+	const fallbackB = await child("b", 0o700);
+
+	// 1. Symlinked agentHome: standalone helper uses safe /tmp without following
+	//    or touching the symlink target; registry creation and fallback still reject.
+	const realTarget = join(base, "real-pinned-home");
+	await mkdir(join(realTarget, "gentle-agents"), { recursive: true, mode: 0o755 });
+	const pinnedReg = await SessionPresenceRegistry.create(realTarget, undefined, [unsafe, fallbackA]);
+	const symlinkHome = join(base, "symlink-home");
+	await symlink(realTarget, symlinkHome);
+	const symlinkTmpSockets = await runtimeSocketDirectory(symlinkHome, ["/tmp", fallbackB]);
+	t.after(() => rm(symlinkTmpSockets, { recursive: true, force: true }));
+	assert.equal(symlinkTmpSockets.startsWith(`${safeTmp}/`), true, "standalone helper uses safe /tmp for symlinked agentHome");
+	assert.notEqual(symlinkTmpSockets, pinnedReg.paths.sockets, "symlinked agentHome pin is never followed");
+	await rejected(SessionPresenceRegistry.create(symlinkHome, undefined, ["/tmp", fallbackB]), "unsafe_path");
+	await rejected(runtimeSocketDirectory(symlinkHome, [unsafe, fallbackB]), "unsafe_path");
+
+	// 2. Rejected transport root (mode != 0700): standalone helper uses safe /tmp
+	//    without touching the rejected transport directory; registry and fallback reject.
+	const badRootHome = join(base, "bad-transport-root");
+	const badTransport = join(badRootHome, "gentle-agents", "transport");
+	await mkdir(badTransport, { recursive: true, mode: 0o755 });
+	await chmod(badTransport, 0o755);
+	const untrustedPin = join(badTransport, "runtime-parent");
+	await writeFile(untrustedPin, `${JSON.stringify(await realpath(fallbackA))}\n`, { mode: 0o600 });
+	const badRootTmpSockets = await runtimeSocketDirectory(badRootHome, ["/tmp", fallbackB]);
+	t.after(() => rm(badRootTmpSockets, { recursive: true, force: true }));
+	assert.equal(badRootTmpSockets.startsWith(`${safeTmp}/`), true, "standalone helper uses safe /tmp when transport root mode != 0700");
+	assert.equal(await mode(badTransport), 0o755, "rejected transport root mode is untouched");
+	assert.equal(JSON.parse(await readFile(untrustedPin, "utf8")), await realpath(fallbackA), "rejected transport root pin is untouched");
+	await rejected(SessionPresenceRegistry.create(badRootHome, undefined, ["/tmp", fallbackB]), "unsafe_path");
+	await rejected(runtimeSocketDirectory(badRootHome, [unsafe, fallbackB]), "unsafe_path");
+
+	// 3. Valid profile with a valid pin still wins over safe /tmp.
+	assert.equal(await runtimeSocketDirectory(realTarget, ["/tmp", fallbackB]), pinnedReg.paths.sockets, "valid pin still takes precedence over safe /tmp");
+});
+
+test("coordinates /tmp fast path with concurrent fallback publication while staying write-free on desktop", async (t) => {
+	let safeTmp: string;
+	try {
+		safeTmp = await selectRuntimeParent(["/tmp"]);
+	} catch {
+		t.skip("/tmp is not safe/feasible on this host");
+		return;
+	}
+	const { base, child } = await parentFixture(t, safeTmp);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "b")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit child fallback parents under the 100-byte socket bound");
+		return;
+	}
+	const unsafe = await child("u", 0o777);
+	const fallbackA = await child("a", 0o700);
+	const fallbackB = await child("b", 0o700);
+
+	// 1. A fallback pin published after the /tmp caller's initial pin read is
+	//    adopted before the fast path returns /tmp.
+	{
+		const home = join(base, "tmp-race-published");
+		await mkdir(join(home, "gentle-agents"), { recursive: true, mode: 0o755 });
+		let publishedSockets = "";
+		const regA = await SessionPresenceRegistry.create(home, undefined, ["/tmp", fallbackB], {
+			afterInitialPinRead: async () => {
+				const regB = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA]);
+				publishedSockets = regB.paths.sockets;
+			},
+		});
+		assert.equal(regA.paths.sockets, publishedSockets, "/tmp caller adopts fallback pin published concurrently after initial pin read");
+		assert.equal(regA.paths.sockets.startsWith(`${fallbackA}/`), true);
+	}
+
+	// 2. A /tmp caller observing an in-flight fallback lock waits read-only for
+	//    the publisher and adopts its pin instead of splitting onto /tmp.
+	{
+		const home = join(base, "tmp-race-inflight-lock");
+		await mkdir(join(home, "gentle-agents"), { recursive: true, mode: 0o755 });
+		const bLocked = deferred<void>(), releaseB = deferred<void>();
+		const creatorB = SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA], {
+			beforePinPublish: async () => {
+				bLocked.resolve();
+				await releaseB.promise;
+			},
+		});
+		await wait("fallback creator holds pin lock", bLocked.promise);
+
+		let helperSettled = false;
+		const helperPromise = runtimeSocketDirectory(home, ["/tmp", fallbackB]).finally(() => { helperSettled = true; });
+		await new Promise((resolveTimer) => setTimeout(resolveTimer, 40));
+		assert.equal(helperSettled, false, "/tmp fast path waits while fallback lock is active");
+
+		releaseB.resolve();
+		const [regB, helperSockets] = await Promise.all([creatorB, helperPromise]);
+		assert.equal(helperSockets, regB.paths.sockets, "/tmp helper adopts the fallback pin once the active publisher finishes");
+		assert.equal(helperSockets.startsWith(`${fallbackA}/`), true);
+	}
+});
+
+test("preserves a shared pin file when pin reads fail with unreadable I/O errors", async (t) => {
+	let safeTmp: string;
+	try {
+		safeTmp = await selectRuntimeParent(["/tmp"]);
+	} catch {
+		t.skip("/tmp is not safe/feasible on this host");
+		return;
+	}
+	const { base, child } = await parentFixture(t, safeTmp);
+	const currentUid = String(process.getuid!());
+	const maxFeasibleParentBytes = 100 - (1 + "gentle-pi-".length + currentUid.length + 1 + 16 + 1 + 27);
+	if (Buffer.byteLength(join(base, "b")) > maxFeasibleParentBytes) {
+		t.skip("host writable temp root cannot fit child fallback parents under the 100-byte socket bound");
+		return;
+	}
+	const unsafe = await child("u", 0o777);
+	const fallbackA = await child("a", 0o700);
+	const fallbackB = await child("b", 0o700);
+
+	// 1. Both pin reads hit EIO while unlink/rename/lstat succeed: caller fails
+	//    with io_error and never deletes the valid pin or splits onto /tmp.
+	const home = join(base, "unreadable-pin");
+	await mkdir(join(home, "gentle-agents"), { recursive: true, mode: 0o755 });
+	const seeded = await SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackA]);
+	const pinFile = join(seeded.paths.root, "runtime-parent");
+	const pinBefore = await readFile(pinFile, "utf8");
+	const statBefore = await lstat(pinFile);
+
+	const failingOpen = (async () => {
+		throw Object.assign(new Error("simulated EIO"), { code: "EIO" });
+	}) as unknown as typeof open;
+
+	await rejected(SessionPresenceRegistry.create(home, undefined, ["/tmp", fallbackB], { openPinFile: failingOpen }), "io_error");
+	await rejected(runtimeSocketDirectory(home, ["/tmp", fallbackB], { openPinFile: failingOpen }), "io_error");
+	await rejected(SessionPresenceRegistry.create(home, undefined, [unsafe, fallbackB], { openPinFile: failingOpen }), "io_error");
+
+	const statAfter = await lstat(pinFile);
+	assert.equal(statAfter.dev, statBefore.dev, "pin device is unchanged after unreadable-file failure");
+	assert.equal(statAfter.ino, statBefore.ino, "pin inode is untouched after unreadable-file failure");
+	assert.equal(await readFile(pinFile, "utf8"), pinBefore, "pin contents remain intact");
+
+	// 2. Locked re-read hitting EIO (after initial read saw a stale pin) also
+	//    fails closed with io_error and preserves the pin file.
+	await chmod(fallbackA, 0o777);
+	let openCalls = 0;
+	const failSecondOpen = (async (...args: Parameters<typeof open>) => {
+		openCalls += 1;
+		if (openCalls >= 2) throw Object.assign(new Error("simulated locked re-read EIO"), { code: "EIO" });
+		return open(...args);
+	}) as unknown as typeof open;
+
+	await rejected(SessionPresenceRegistry.create(home, undefined, ["/tmp", fallbackB], { openPinFile: failSecondOpen }), "io_error");
+	assert.equal(openCalls, 2, "locked re-read was reached and failed closed");
+	const statAfterLocked = await lstat(pinFile);
+	assert.equal(statAfterLocked.ino, statBefore.ino, "pin file is not removed when locked re-read is unreadable");
+	assert.equal(await readFile(pinFile, "utf8"), pinBefore, "pin contents remain intact after locked re-read failure");
 });
 
 test("keeps a pinned fallback profile on one root if /tmp becomes safe, while unpinned desktop profiles stay on /tmp without writing a pin", async (t) => {

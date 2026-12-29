@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { PARAKEET_MODEL_MANIFEST, VOICE_TARGETS, voiceRuntimeManifest, type VoiceModelManifest, type VoiceRuntimeManifest, type VoiceTarget } from "./voice-artifacts.ts";
 import { readVoiceComponentStatus, resolveVoiceHome, voiceComponentPath } from "./voice-install.ts";
 
-// One dictation session (S1-S3): record from the default microphone until stop,
+// One dictation session (S1-S3): record from the chosen or default
+// microphone until stop,
 // then transcribe locally with the installed Parakeet model. Capture, the
 // blocking model load and the decode all run in scripts/voice-worker.cjs, a
 // separate Node process, so nothing native is ever loaded into Gentle AI.
@@ -36,7 +37,7 @@ const MAX_LINES = 10_000;
 const MAX_TEXT = 16 * 1024;
 const RECORDING_MARGIN_MS = 10_000;
 
-const WORKER_ERROR_CODES = [
+export const WORKER_ERROR_CODES = [
 	"invalid-request",
 	"node-version",
 	"runtime-invalid",
@@ -44,6 +45,7 @@ const WORKER_ERROR_CODES = [
 	"runtime-load",
 	"model-load",
 	"no-input-device",
+	"microphone-missing",
 	"unsupported-input",
 	"capture",
 	"empty-audio",
@@ -67,7 +69,8 @@ const MESSAGES: Record<VoiceSessionErrorCode, string> = {
 	"runtime-load": "The voice runtime could not be loaded on this system.",
 	"model-load": "The voice model could not be loaded.",
 	"no-input-device": "No microphone was found.",
-	"unsupported-input": "The default microphone uses an unsupported audio format.",
+	"microphone-missing": "The chosen microphone is not connected.",
+	"unsupported-input": "The microphone uses an unsupported audio format.",
 	capture: "Microphone capture failed.",
 	"empty-audio": "No audio was recorded.",
 	"no-speech": "No speech was recognized.",
@@ -123,6 +126,8 @@ export interface VoiceSessionOptions {
 	stopOnSilence?: boolean;
 	// Words the recognizer should favor, read at each take.
 	vocabulary?: () => string[];
+	// The chosen microphone's id, read at each take; the system default when absent.
+	microphone?: () => string | undefined;
 	startTimeoutMs?: number;
 	transcribeTimeoutMs?: number;
 	exitGraceMs?: number;
@@ -182,7 +187,7 @@ function parseWorkerLine(line: string): WorkerMessage | undefined {
 // overrides and PATH are dropped.
 const CHILD_ENV_KEYS = ["HOME", "USERPROFILE", "SystemRoot", "SYSTEMROOT", "windir", "TEMP", "TMP", "TMPDIR", "XDG_RUNTIME_DIR", "PULSE_SERVER", "PULSE_COOKIE", "LANG", "LC_ALL", "LC_CTYPE"];
 
-function childEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function voiceWorkerEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = {};
 	for (const key of CHILD_ENV_KEYS) if (source[key] !== undefined) env[key] = source[key];
 	env.NODE_NO_WARNINGS = "1";
@@ -190,7 +195,7 @@ function childEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	return env;
 }
 
-function defaultSpawn(executable: string, args: string[], options: VoiceWorkerSpawnOptions): VoiceWorkerChild {
+export function spawnVoiceWorker(executable: string, args: string[], options: VoiceWorkerSpawnOptions): VoiceWorkerChild {
 	// SAFETY: ChildProcess provides stdin/stdout/stderr/kill/once compatible with the narrower VoiceWorkerChild; the cast only bridges that narrowing.
 	return spawn(executable, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }) as unknown as VoiceWorkerChild;
 }
@@ -372,12 +377,14 @@ export class VoiceSession {
 		};
 		const root = voiceComponentPath(voiceHome, "runtime", runtime);
 		const vocabulary = this.options.vocabulary?.() ?? [];
+		const microphone = this.options.microphone?.();
 		const request = {
 			schema: VOICE_WORKER_SCHEMA,
 			target,
 			partials: this.options.onPartial !== undefined,
 			...(this.options.stopOnSilence ? { stopOnSilence: true } : {}),
 			...(vocabulary.length > 0 ? { vocabulary } : {}),
+			...(microphone ? { microphone } : {}),
 			maxRecordingMs: this.options.maxRecordingMs ?? VOICE_SESSION_DEFAULTS.maxRecordingMs,
 			numThreads: VOICE_SESSION_DEFAULTS.numThreads,
 			runtime: { root, files: runtime.packages.flatMap((pkg) => pkg.requiredFiles.map((file) => `node_modules/${pkg.name}/${file}`)) },
@@ -392,13 +399,13 @@ export class VoiceSession {
 	private launch(root: string, type: "start" | "start-desktop"): void {
 		const workerPath = this.options.workerPath ?? fileURLToPath(VOICE_WORKER_URL);
 		// The worker runs from the runtime directory, never the user's project.
-		const child = (this.options.spawn ?? defaultSpawn)(process.execPath, [workerPath], {
+		const child = (this.options.spawn ?? spawnVoiceWorker)(process.execPath, [workerPath], {
 			cwd: root,
 			shell: false,
 			windowsHide: true,
 			detached: false,
 			stdio: ["pipe", "pipe", "pipe"],
-			env: childEnv(this.options.env ?? process.env),
+			env: voiceWorkerEnv(this.options.env ?? process.env),
 		});
 		this.child = child;
 		this.retired = undefined;

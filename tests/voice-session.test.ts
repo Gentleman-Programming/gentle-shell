@@ -646,3 +646,38 @@ test("partial messages without a callback are ignored and many partial lines do 
 	run.worker().say({ type: "result", text: "final", truncated: false });
 	assert.deepEqual(await stopping, { text: "final", truncated: false });
 });
+
+test("onLevel receives the voice level and a malformed one ends the session", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	const levels: number[] = [];
+	const run = scripted(fixture, { onPartial: () => {}, onLevel: (level) => levels.push(level) });
+	const starting = run.session.startDesktop(1000);
+	await run.until(() => run.worker()?.received.length === 1);
+	run.worker().say({ type: "recording" });
+	await starting;
+	run.worker().say({ type: "level", level: 7 });
+	run.worker().say({ type: "level", level: 0 });
+	assert.deepEqual(levels, [7, 0]);
+	run.worker().say({ type: "level", level: 11 });
+	await rejectsWith(run.session.stop(), "protocol");
+	assert.deepEqual(levels, [7, 0]);
+});
+
+test("a ten-minute dictation never runs out of live partials and levels", async (t) => {
+	const fixture = await installFixture(t, "linux-x64");
+	let partials = 0;
+	const run = scripted(fixture, { onPartial: () => partials++ });
+	const starting = run.session.startDesktop(1000);
+	await run.until(() => run.worker()?.received.length === 1);
+	run.worker().say({ type: "recording" });
+	await starting;
+	// One every 300 ms, the worker's pace.
+	for (let i = 0; i < 2000; i++) run.worker().say({ type: "partial", text: "word" });
+	// And a voice level every 100 ms.
+	for (let i = 0; i < 6000; i++) run.worker().say({ type: "level", level: i % 11 });
+	const stopping = run.session.stop();
+	run.worker().say({ type: "result", text: "word", truncated: false });
+	assert.deepEqual(await stopping, { text: "word", truncated: false });
+	assert.equal(partials, 2000);
+	await run.session.cancel();
+});
